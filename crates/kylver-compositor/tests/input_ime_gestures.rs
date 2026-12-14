@@ -55,13 +55,14 @@ use rustix::{
 };
 use smithay::{
     backend::input::{
-        AbsolutePositionEvent, Device, DeviceCapability, Event as InputEventTrait,
+        AbsolutePositionEvent, ButtonState, Device, DeviceCapability, Event as InputEventTrait,
         GestureBeginEvent, GestureEndEvent, GestureHoldBeginEvent, GestureHoldEndEvent,
         GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent,
         GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent, InputBackend,
         InputEvent, KeyState, Keycode, TouchDownEvent, TouchEvent, TouchFrameEvent,
         TouchMotionEvent, TouchSlot, TouchUpEvent, UnusedEvent,
     },
+    desktop::PopupManager,
     input::{keyboard::xkb, pointer::CursorIcon},
     reexports::wayland_server::Display,
     utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Size as SmithaySize},
@@ -97,6 +98,8 @@ use wayland_protocols::{
         },
     },
     xdg::shell::client::{
+        xdg_popup::{self, XdgPopup},
+        xdg_positioner::{self, XdgPositioner},
         xdg_surface::{self, XdgSurface},
         xdg_toplevel::{self, XdgToplevel},
         xdg_wm_base::{self, XdgWmBase},
@@ -248,6 +251,9 @@ struct FullInputClient {
     pinch_ends: Vec<i32>,
     hold_begins: Vec<u32>,
     hold_ends: Vec<i32>,
+    pointer_buttons: Vec<(u32, u32, bool)>,
+    popup_done_tags: Vec<u32>,
+    popup_configured_tags: Vec<u32>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -399,6 +405,39 @@ impl Dispatch<XdgToplevel, ()> for FullInputClient {
     }
 }
 
+impl Dispatch<XdgPositioner, ()> for FullInputClient {
+    fn event(
+        _: &mut Self,
+        _: &XdgPositioner,
+        _: xdg_positioner::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<XdgPopup, u32> for FullInputClient {
+    fn event(
+        state: &mut Self,
+        _: &XdgPopup,
+        event: xdg_popup::Event,
+        tag: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_popup::Event::Configure { .. } => {
+                state.popup_configured_tags.push(*tag);
+            }
+            xdg_popup::Event::PopupDone => {
+                state.popup_done_tags.push(*tag);
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Dispatch<WlSeat, ()> for FullInputClient {
     fn event(
         state: &mut Self,
@@ -503,13 +542,23 @@ impl Dispatch<WlKeyboard, ()> for FullInputClient {
 
 impl Dispatch<WlPointer, ()> for FullInputClient {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &WlPointer,
-        _: wl_pointer::Event,
+        event: wl_pointer::Event,
         (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let wl_pointer::Event::Button {
+            serial,
+            button,
+            state: btn_state,
+            ..
+        } = event
+        {
+            let pressed = matches!(btn_state, WEnum::Value(wl_pointer::ButtonState::Pressed));
+            state.pointer_buttons.push((serial, button, pressed));
+        }
     }
 }
 
@@ -691,7 +740,7 @@ impl Dispatch<ZwpPointerGestureHoldV1, ()> for FullInputClient {
 
 struct MappedClientWindow {
     _surface: WlSurface,
-    _xdg_surface: XdgSurface,
+    xdg_surface: XdgSurface,
     _toplevel: XdgToplevel,
     _pool: WlShmPool,
     _buffer: WlBuffer,
@@ -785,7 +834,7 @@ fn map_window(
 
     MappedClientWindow {
         _surface: surface,
-        _xdg_surface: xdg_surface,
+        xdg_surface,
         _toplevel: toplevel,
         _pool: pool,
         _buffer: buffer,
@@ -2766,5 +2815,601 @@ fn dynamic_cursor_reload_from_input_toml_watcher_resolves_native_hidpi_64px_fram
         &sprite.argb8888_premul[0..4],
         &[0xaa, 0xbb, 0xcc, 0xff],
         "must pick exact native 64px Xcursor frame rather than resampling 32px frame"
+    );
+}
+
+// ===========================================================================
+// Scenario 6 (Issue #67): Grabbing xdg_popup Survives Active IME Keyboard Grab
+// ===========================================================================
+
+fn connect_mock_ime_raw(
+    display: &mut Display<KylverState>,
+    state: &mut KylverState,
+) -> (UnixStream, u32) {
+    let (im_srv, mut im_cli) = UnixStream::pair().expect("ime pair");
+    let _im_server_client = display
+        .handle()
+        .insert_client(im_srv, Arc::new(ClientState::default()))
+        .expect("insert mock IME client");
+    raw_send_and_dispatch(
+        &mut im_cli,
+        &wl_msg_u32s(1, 1, &[2]), // wl_display::get_registry(2)
+        display,
+        state,
+    );
+    let im_globals = parse_registry_globals(&drain_raw_events(&mut im_cli), 2);
+    let (seat_g, _) = *im_globals.get("wl_seat").expect("wl_seat");
+    let (im_mgr_g, _) = *im_globals
+        .get("zwp_input_method_manager_v2")
+        .expect("zwp_input_method_manager_v2");
+
+    // Object IDs: 2 = registry, 3 = seat, 4 = zwp_input_method_manager_v2, 5 = zwp_input_method_v2.
+    let mut setup = Vec::new();
+    setup.extend_from_slice(&wl_bind_msg(2, seat_g, "wl_seat", 7, 3));
+    setup.extend_from_slice(&wl_bind_msg(
+        2,
+        im_mgr_g,
+        "zwp_input_method_manager_v2",
+        1,
+        4,
+    ));
+    setup.extend_from_slice(&wl_msg_u32s(4, 0, &[3, 5])); // get_input_method(seat=3, id=5)
+    raw_send_and_dispatch(&mut im_cli, &setup, display, state);
+    let _ = drain_raw_events(&mut im_cli);
+    assert!(
+        state.ime.has_input_method(),
+        "Mock-IME must be registered as active input method"
+    );
+    (im_cli, 5)
+}
+
+#[test]
+fn grabbing_xdg_popup_survives_active_ime_keyboard_grab() {
+    const BTN_LEFT: u32 = 0x110;
+    const BTN_RIGHT: u32 = 0x111;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (mut display, mut state) = create_isolated_state(
+        &tmp,
+        "kylver-e2e-ime-popup-grab",
+        Size::new(1280, 720),
+        None,
+        None,
+    );
+
+    // 1. Connect Mock-IME.
+    let (mut im_cli, im_obj_id) = connect_mock_ime_raw(&mut display, &mut state);
+
+    // 2. Connect Client A, map an 800x500 window at (40, 30), bind text-input, focus it.
+    let (app_conn, mut app_q, mut app_client) =
+        connect_full_client(&mut display, &mut state, ClientState::default());
+    let app_qh = app_q.handle();
+    let app_seat = app_client.seat.clone().expect("app wl_seat");
+    let ti_mgr = app_client
+        .text_input_mgr
+        .clone()
+        .expect("app zwp_text_input_manager_v3");
+    let text_input = ti_mgr.get_text_input(&app_seat, &app_qh, ());
+    app_client.text_input = Some(text_input.clone());
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+
+    let app_win = map_window(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+        800,
+        500,
+    );
+    let win_id = *state.windows.keys().next().expect("Client A window");
+    state.dispatch(Action::SetFloatingRect {
+        id: win_id,
+        rect: Rect::new(40.0, 30.0, 800.0, 500.0),
+    });
+    settle_animations(&mut state);
+
+    let server_app_surf = state
+        .windows
+        .get(&win_id)
+        .and_then(ManagedWindow::wl_surface)
+        .expect("Client A server wl_surface");
+
+    let kbd = state.keyboard.clone();
+    kbd.set_focus(
+        &mut state,
+        Some(FocusTarget::Wayland(server_app_surf.clone())),
+        SERIAL_COUNTER.next_serial(),
+    );
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+
+    // 3. Enable text-input and have Mock-IME install `InputMethodKeyboardGrab` (id=6).
+    text_input.enable();
+    text_input.commit();
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    let _ = drain_raw_events(&mut im_cli);
+    raw_send_and_dispatch(
+        &mut im_cli,
+        &wl_msg_u32s(im_obj_id, 5, &[6]), // grab_keyboard(6)
+        &mut display,
+        &mut state,
+    );
+    let _ = drain_raw_events(&mut im_cli);
+    assert!(
+        has_ime_keyboard_grab(&state),
+        "IME keyboard grab must be active before opening grabbing xdg_popup"
+    );
+
+    // 4. Right-click inside Client A's window to obtain a real pointer button serial.
+    app_client.pointer_buttons.clear();
+    state.apply_pointer_motion(Point::from((160.0, 160.0)), 100);
+    state.apply_pointer_button(BTN_RIGHT, ButtonState::Pressed, 101);
+    state.apply_pointer_button(BTN_RIGHT, ButtonState::Released, 102);
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    let grab_serial = app_client
+        .pointer_buttons
+        .iter()
+        .find_map(|&(serial, button, pressed)| (button == BTN_RIGHT && pressed).then_some(serial))
+        .expect("Client A must receive right-click button serial");
+
+    // 5. Client A creates a grabbing xdg_popup (160x120 anchored at (80, 80)) while IME grab is active.
+    let comp = app_client.compositor.clone().expect("wl_compositor");
+    let shm = app_client.shm.clone().expect("wl_shm");
+    let wm = app_client.wm_base.clone().expect("xdg_wm_base");
+
+    let popup_wl = comp.create_surface(&app_qh, ());
+    let popup_xdg = wm.get_xdg_surface(&popup_wl, &app_qh, ());
+    let pos = wm.create_positioner(&app_qh, ());
+    pos.set_size(160, 120);
+    pos.set_anchor_rect(80, 80, 10, 10);
+    pos.set_anchor(xdg_positioner::Anchor::BottomRight);
+    pos.set_gravity(xdg_positioner::Gravity::BottomRight);
+    let popup = popup_xdg.get_popup(Some(&app_win.xdg_surface), &pos, &app_qh, 1);
+    popup.grab(&app_seat, grab_serial);
+    popup_wl.commit();
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+
+    assert!(
+        app_client.popup_done_tags.is_empty(),
+        "grabbing xdg_popup must NOT be immediately dismissed while IME keyboard grab is active; got popup_done={:?}",
+        app_client.popup_done_tags
+    );
+    assert!(
+        has_ime_keyboard_grab(&state),
+        "IME keyboard grab must remain intact after xdg_popup::grab"
+    );
+    assert!(
+        state.pointer.is_grabbed(),
+        "PopupPointerGrab must be installed for the grabbing xdg_popup"
+    );
+
+    // Attach a buffer and commit the popup so pointer hit-testing works on it.
+    let cfg_serial = app_client
+        .pending_configure
+        .take()
+        .expect("popup xdg_surface.configure");
+    let pop_fd = memfd_create(c"kylver-e2e-xdg-popup", MemfdFlags::CLOEXEC).expect("popup memfd");
+    let mut pop_memfd = File::from(pop_fd);
+    let pop_stride = 160 * 4;
+    pop_memfd
+        .write_all(&vec![0xff_u8; (pop_stride * 120) as usize])
+        .expect("write popup buffer");
+    let pop_pool = shm.create_pool(pop_memfd.as_fd(), pop_stride * 120, &app_qh, ());
+    let pop_buf = pop_pool.create_buffer(0, 160, 120, pop_stride, ShmFormat::Argb8888, &app_qh, ());
+    popup_xdg.ack_configure(cfg_serial);
+    popup_wl.attach(Some(&pop_buf), 0, 0);
+    popup_wl.commit();
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+
+    assert_eq!(
+        PopupManager::popups_for_surface(&server_app_surf).count(),
+        1,
+        "popup must remain tracked under parent toplevel"
+    );
+
+    // 6. Click INSIDE the popup: client receives button event, popup stays alive, IME grab intact.
+    app_client.pointer_buttons.clear();
+    state.apply_pointer_motion(Point::from((180.0, 180.0)), 200);
+    state.apply_pointer_button(BTN_LEFT, ButtonState::Pressed, 201);
+    state.apply_pointer_button(BTN_LEFT, ButtonState::Released, 202);
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    let inner_click_serial = app_client
+        .pointer_buttons
+        .iter()
+        .find_map(|&(serial, button, pressed)| (button == BTN_LEFT && pressed).then_some(serial))
+        .expect("Client A must receive pointer button click inside grabbing popup");
+    assert!(
+        app_client.popup_done_tags.is_empty(),
+        "clicking inside the popup must NOT dismiss it"
+    );
+    assert!(
+        has_ime_keyboard_grab(&state),
+        "IME keyboard grab must remain intact while interacting with popup"
+    );
+
+    // 7. Nested grabbing popup (child of popup 1) must also succeed while IME grab is active.
+    let child_wl = comp.create_surface(&app_qh, ());
+    let child_xdg = wm.get_xdg_surface(&child_wl, &app_qh, ());
+    let child_pos = wm.create_positioner(&app_qh, ());
+    child_pos.set_size(120, 80);
+    child_pos.set_anchor_rect(100, 20, 10, 10);
+    child_pos.set_anchor(xdg_positioner::Anchor::BottomRight);
+    child_pos.set_gravity(xdg_positioner::Gravity::BottomRight);
+    let child_popup = child_xdg.get_popup(Some(&popup_xdg), &child_pos, &app_qh, 2);
+    child_popup.grab(&app_seat, inner_click_serial);
+    child_wl.commit();
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert!(
+        app_client.popup_done_tags.is_empty(),
+        "nested grabbing popup must NOT be dismissed while IME keyboard grab is active; got {:?}",
+        app_client.popup_done_tags
+    );
+    assert!(
+        has_ime_keyboard_grab(&state),
+        "IME keyboard grab must remain intact across nested popup grab"
+    );
+
+    // 8. Click OUTSIDE Client A's window/popups -> popups are dismissed AND IME grab stays intact!
+    state.apply_pointer_motion(Point::from((1100.0, 620.0)), 300);
+    state.apply_pointer_button(BTN_LEFT, ButtonState::Pressed, 301);
+    state.apply_pointer_button(BTN_LEFT, ButtonState::Released, 302);
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert!(
+        app_client.popup_done_tags.contains(&1) && app_client.popup_done_tags.contains(&2),
+        "clicking outside must dismiss both grabbing popups via popup_done; got {:?}",
+        app_client.popup_done_tags
+    );
+    assert!(
+        !state.pointer.is_grabbed(),
+        "PopupPointerGrab must be unset after outside click dismissal"
+    );
+    assert!(
+        has_ime_keyboard_grab(&state),
+        "IME keyboard grab MUST remain intact after grabbing popups are dismissed"
+    );
+
+    // 9. Confirm hardware keys still flow into Mock-IME's keyboard grab after popup dismissal.
+    let _ = drain_raw_events(&mut im_cli);
+    state.handle_key_event(xkb_keycode(EVDEV_KEY_N), KeyState::Pressed, 400);
+    state.handle_key_event(xkb_keycode(EVDEV_KEY_N), KeyState::Released, 410);
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    let post_dismiss_im_events = drain_raw_events(&mut im_cli);
+    assert!(
+        post_dismiss_im_events.iter().any(|(obj, op, payload)| {
+            *obj == 6
+                && *op == 1
+                && payload.len() >= 16
+                && decode_u32(payload, 8) == EVDEV_KEY_N
+                && decode_u32(payload, 12) == 1
+        }),
+        "hardware key 'n' must still reach Mock-IME keyboard grab after popup dismissal; got {post_dismiss_im_events:?}"
+    );
+}
+
+// ===========================================================================
+// Scenario 7 (Issue #68): text-input-v3 Emits `done(serial)` on Client Commit
+// ===========================================================================
+
+#[test]
+fn text_input_v3_emits_done_with_matching_serial_after_client_commit() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (mut display, mut state) = create_isolated_state(
+        &tmp,
+        "kylver-e2e-text-input-done",
+        Size::new(1280, 720),
+        None,
+        None,
+    );
+
+    // 1. Connect Client A WITHOUT any IME connected, bind zwp_text_input_v3, map & focus window.
+    let (app_conn, mut app_q, mut app_client) =
+        connect_full_client(&mut display, &mut state, ClientState::default());
+    let app_qh = app_q.handle();
+    let app_seat = app_client.seat.clone().expect("app wl_seat");
+    let ti_mgr = app_client
+        .text_input_mgr
+        .clone()
+        .expect("app zwp_text_input_manager_v3");
+    let text_input = ti_mgr.get_text_input(&app_seat, &app_qh, ());
+    app_client.text_input = Some(text_input.clone());
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+
+    let _app_win = map_window(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+        800,
+        500,
+    );
+    let win_id = *state.windows.keys().next().expect("Client A window");
+    let server_app_surf = state
+        .windows
+        .get(&win_id)
+        .and_then(ManagedWindow::wl_surface)
+        .expect("Client A server wl_surface");
+
+    let kbd = state.keyboard.clone();
+    kbd.set_focus(
+        &mut state,
+        Some(FocusTarget::Wayland(server_app_surf)),
+        SERIAL_COUNTER.next_serial(),
+    );
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+
+    // 2. NO IME connected: enable + set_cursor_rectangle + commit (#1), update rect + commit (#2),
+    //    disable + commit (#3) must each produce a single `done(serial)` with matching serial.
+    app_client.text_input_log.clear();
+    text_input.enable();
+    text_input.set_cursor_rectangle(10, 20, 2, 18);
+    text_input.commit();
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert_eq!(
+        app_client.text_input_log,
+        vec![TextInputLog::Done(1)],
+        "commit #1 without IME must emit exactly one done(1)"
+    );
+
+    app_client.text_input_log.clear();
+    text_input.set_cursor_rectangle(30, 40, 2, 18);
+    text_input.commit();
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert_eq!(
+        app_client.text_input_log,
+        vec![TextInputLog::Done(2)],
+        "commit #2 (set_cursor_rectangle) without IME must emit exactly one done(2)"
+    );
+
+    app_client.text_input_log.clear();
+    text_input.disable();
+    text_input.commit();
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert_eq!(
+        app_client.text_input_log,
+        vec![TextInputLog::Done(3)],
+        "commit #3 (disable) without IME must emit exactly one done(3)"
+    );
+
+    // 3. Connect an IDLE Mock-IME (never replies to client commits).
+    let (mut im_cli, im_obj_id) = connect_mock_ime_raw(&mut display, &mut state);
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert!(
+        app_client
+            .text_input_log
+            .iter()
+            .any(|ev| matches!(ev, TextInputLog::Enter)),
+        "Client A must receive enter when IME connects"
+    );
+
+    // Commit #4: enable + set_cursor_rectangle + commit -> done(4) even when IME sends nothing.
+    app_client.text_input_log.clear();
+    let _ = drain_raw_events(&mut im_cli);
+    text_input.enable();
+    text_input.set_cursor_rectangle(100, 200, 2, 18);
+    text_input.commit();
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert_eq!(
+        app_client.text_input_log,
+        vec![TextInputLog::Done(4)],
+        "commit #4 (enable) with idle IME must emit exactly one done(4)"
+    );
+    let _ = drain_raw_events(&mut im_cli); // im.serial is now 1
+
+    // Commit #5: set_cursor_rectangle + commit with idle IME -> done(5).
+    app_client.text_input_log.clear();
+    text_input.set_cursor_rectangle(140, 220, 2, 18);
+    text_input.commit();
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert_eq!(
+        app_client.text_input_log,
+        vec![TextInputLog::Done(5)],
+        "commit #5 (set_cursor_rectangle) with idle IME must emit exactly one done(5)"
+    );
+    let _ = drain_raw_events(&mut im_cli); // im.serial is now 2
+
+    // 4. Active IME sends preedit_string("ん") + commit(im_serial=2) -> single done(5), NO duplicate.
+    app_client.text_input_log.clear();
+    let mut preedit_msg = Vec::new();
+    let mut preedit_words = Vec::new();
+    wl_encode_string(&mut preedit_words, "ん");
+    preedit_words.push(0);
+    preedit_words.push(3);
+    preedit_msg.extend_from_slice(&wl_msg_u32s(im_obj_id, 1, &preedit_words)); // set_preedit_string
+    preedit_msg.extend_from_slice(&wl_msg_u32s(im_obj_id, 3, &[2])); // commit(serial=2)
+    raw_send_and_dispatch(&mut im_cli, &preedit_msg, &mut display, &mut state);
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert_eq!(
+        app_client.text_input_log,
+        vec![
+            TextInputLog::Preedit {
+                text: Some("ん".to_owned()),
+                cursor_begin: 0,
+                cursor_end: 3,
+            },
+            TextInputLog::Done(5),
+        ],
+        "IME preedit commit must emit preedit_string + single done(5)"
+    );
+
+    // 5. Commit #6 while preedit is active: set_cursor_rectangle + commit must preserve preedit
+    //    AND advance done serial to 6!
+    app_client.text_input_log.clear();
+    text_input.set_cursor_rectangle(152, 220, 2, 18);
+    text_input.commit();
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert_eq!(
+        app_client.text_input_log,
+        vec![
+            TextInputLog::Preedit {
+                text: Some("ん".to_owned()),
+                cursor_begin: 0,
+                cursor_end: 3,
+            },
+            TextInputLog::Done(6),
+        ],
+        "commit #6 during active preedit must preserve preedit and emit done(6)"
+    );
+    let _ = drain_raw_events(&mut im_cli); // im.serial is now 3
+
+    // 6. Active IME sends commit_string("日本") + commit(im_serial=3) -> clears preedit, single done(6).
+    app_client.text_input_log.clear();
+    let mut commit_msg = Vec::new();
+    let mut commit_words = Vec::new();
+    wl_encode_string(&mut commit_words, "日本");
+    commit_msg.extend_from_slice(&wl_msg_u32s(im_obj_id, 0, &commit_words)); // commit_string
+    commit_msg.extend_from_slice(&wl_msg_u32s(im_obj_id, 3, &[3])); // commit(serial=3)
+    raw_send_and_dispatch(&mut im_cli, &commit_msg, &mut display, &mut state);
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert_eq!(
+        app_client.text_input_log,
+        vec![
+            TextInputLog::Commit(Some("日本".to_owned())),
+            TextInputLog::Done(6),
+        ],
+        "IME commit_string + commit must emit commit_string + single done(6)"
+    );
+
+    // 7. Commit #7 after preedit cleared: set_cursor_rectangle + commit emits bare done(7).
+    app_client.text_input_log.clear();
+    text_input.set_cursor_rectangle(164, 220, 2, 18);
+    text_input.commit();
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert_eq!(
+        app_client.text_input_log,
+        vec![TextInputLog::Done(7)],
+        "commit #7 after preedit cleared must emit bare done(7) without stale preedit"
     );
 }

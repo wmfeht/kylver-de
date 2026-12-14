@@ -519,16 +519,34 @@ impl SinglePixelTextureCache {
         ctx: &VulkanHostContext,
         rgba: [u8; 4],
     ) -> Result<&ImportedClientTexture, GpuError> {
+        self.get_or_create_with_evicted(ctx, rgba)
+            .map(|(tex, _evicted)| tex)
+    }
+
+    /// Like [`Self::get_or_create`], additionally returning the evicted `[u8; 4]` color key when
+    /// inserting a new color displaced the oldest cached entry so downstream bind-group caches
+    /// (such as [`crate::SceneCompositor`]) can evict the stale bind group immediately.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true`.
+    pub fn get_or_create_with_evicted(
+        &mut self,
+        ctx: &VulkanHostContext,
+        rgba: [u8; 4],
+    ) -> Result<(&ImportedClientTexture, Option<[u8; 4]>), GpuError> {
         if ctx.gpu_lost() {
             return Err(GpuError::DeviceLost);
         }
 
+        let mut evicted = None;
         if !self.entries.contains_key(&rgba) {
             while self.entries.len() >= self.max_entries {
                 let Some(oldest) = self.insertion_order.pop_front() else {
                     break;
                 };
-                self.entries.remove(&oldest);
+                if self.entries.remove(&oldest).is_some() {
+                    evicted = Some(oldest);
+                }
             }
 
             let tex = create_single_pixel_texture(ctx, rgba, self.next_generation);
@@ -537,9 +555,10 @@ impl SinglePixelTextureCache {
             self.insertion_order.push_back(rgba);
         }
 
-        self.entries.get(&rgba).ok_or_else(|| {
+        let tex = self.entries.get(&rgba).ok_or_else(|| {
             GpuError::DmabufImport("single-pixel texture missing after insertion".to_owned())
-        })
+        })?;
+        Ok((tex, evicted))
     }
 
     /// Returns a cached 1×1 texture for `rgba`, if present.
@@ -600,7 +619,7 @@ pub fn foreign_queue_release_barrier(
 /// `external_queue_family == vk::QUEUE_FAMILY_IGNORED`, both `src_queue_family_index` and
 /// `dst_queue_family_index` are set to `VK_QUEUE_FAMILY_IGNORED` for a pure same-queue layout
 /// transition.
-fn build_external_queue_acquire_barrier(
+pub(crate) fn build_external_queue_acquire_barrier(
     image: vk::Image,
     external_queue_family: u32,
     local_queue_family: u32,
@@ -629,7 +648,7 @@ fn build_external_queue_acquire_barrier(
 
 /// Builds a release `VkImageMemoryBarrier` using the chosen external queue family
 /// (`VK_QUEUE_FAMILY_FOREIGN_EXT`, `VK_QUEUE_FAMILY_EXTERNAL`, or `VK_QUEUE_FAMILY_IGNORED`).
-fn build_external_queue_release_barrier(
+pub(crate) fn build_external_queue_release_barrier(
     image: vk::Image,
     external_queue_family: u32,
     local_queue_family: u32,
@@ -677,7 +696,7 @@ fn select_external_queue_family(ctx: &VulkanHostContext) -> u32 {
 
 /// Collects unique non-null DMA-BUF `vk::Image` handles from `textures` in first-seen order so a
 /// single `vkCmdPipelineBarrier` never emits duplicate barriers for the same cached texture.
-fn collect_unique_dmabuf_images(textures: &[&ImportedClientTexture]) -> Vec<vk::Image> {
+pub(crate) fn collect_unique_dmabuf_images(textures: &[&ImportedClientTexture]) -> Vec<vk::Image> {
     let mut unique = Vec::with_capacity(textures.len());
     for tex in textures {
         if !tex.is_dmabuf() {
@@ -693,39 +712,16 @@ fn collect_unique_dmabuf_images(textures: &[&ImportedClientTexture]) -> Vec<vk::
     unique
 }
 
-/// Records a batched acquire barrier into a dedicated raw `wgpu::CommandEncoder` for all unique
-/// DMA-BUF textures in `textures`.
-///
-/// Uses `VK_QUEUE_FAMILY_FOREIGN_EXT` when `supports_queue_family_foreign` is enabled on a
-/// DMA-BUF-capable context, falling back to `VK_QUEUE_FAMILY_EXTERNAL` (Vulkan 1.1+) or
-/// `VK_QUEUE_FAMILY_IGNORED` so imported images always transition cleanly from `GENERAL` to
-/// `SHADER_READ_ONLY_OPTIMAL`.
-///
-/// # `wgpu` Encoding Constraint
-/// `wgpu` 30 forbids mixing raw HAL commands (`CommandEncoder::as_hal_mut`) with high-level `wgpu`
-/// render/compute passes on the **same** `CommandEncoder`. Pass a dedicated `CommandEncoder` (or
-/// use [`encode_foreign_queue_acquire`]) and submit `[acquire_cmd, scene_cmd, release_cmd]`
-/// together in a single `wgpu::Queue::submit` call (`1` `vkQueueSubmit`).
-///
-/// Returns `true` if a Vulkan pipeline barrier was recorded, or `false` if `ctx.gpu_lost()`, no
-/// DMA-BUF images were provided, or the encoder is not backed by Vulkan.
 #[expect(
     unsafe_code,
     reason = "recording a DMA-BUF acquire barrier into a wgpu CommandEncoder requires unsafe as_hal_mut, raw_handle, and vkCmdPipelineBarrier"
 )]
-pub fn record_foreign_queue_acquire(
+fn record_foreign_queue_acquire_images(
     ctx: &VulkanHostContext,
+    interop: &VulkanInteropHandles,
     encoder: &mut wgpu::CommandEncoder,
-    textures: &[&ImportedClientTexture],
+    unique_images: &[vk::Image],
 ) -> bool {
-    if ctx.gpu_lost() {
-        return false;
-    }
-    let Some(interop) = ctx.interop() else {
-        return false;
-    };
-
-    let unique_images = collect_unique_dmabuf_images(textures);
     if unique_images.is_empty() {
         return false;
     }
@@ -733,8 +729,8 @@ pub fn record_foreign_queue_acquire(
     let external_qf = select_external_queue_family(ctx);
     let local_qf = interop.queue_family_index();
     let barriers: Vec<vk::ImageMemoryBarrier<'_>> = unique_images
-        .into_iter()
-        .map(|image| build_external_queue_acquire_barrier(image, external_qf, local_qf))
+        .iter()
+        .map(|&image| build_external_queue_acquire_barrier(image, external_qf, local_qf))
         .collect();
 
     let record = |hal_enc: Option<&mut wgpu_hal::vulkan::CommandEncoder>| -> bool {
@@ -769,27 +765,23 @@ pub fn record_foreign_queue_acquire(
     unsafe { encoder.as_hal_mut::<wgpu_hal::api::Vulkan, _, _>(record) }
 }
 
-/// Records a batched release barrier into a dedicated raw `wgpu::CommandEncoder` for all unique
+/// Records a batched acquire barrier into a dedicated raw `wgpu::CommandEncoder` for all unique
 /// DMA-BUF textures in `textures`.
 ///
 /// Uses `VK_QUEUE_FAMILY_FOREIGN_EXT` when `supports_queue_family_foreign` is enabled on a
 /// DMA-BUF-capable context, falling back to `VK_QUEUE_FAMILY_EXTERNAL` (Vulkan 1.1+) or
-/// `VK_QUEUE_FAMILY_IGNORED` so imported images transition cleanly from `SHADER_READ_ONLY_OPTIMAL`
-/// back to `GENERAL`.
+/// `VK_QUEUE_FAMILY_IGNORED` so imported images always transition cleanly from `GENERAL` to
+/// `SHADER_READ_ONLY_OPTIMAL`.
 ///
 /// # `wgpu` Encoding Constraint
 /// `wgpu` 30 forbids mixing raw HAL commands (`CommandEncoder::as_hal_mut`) with high-level `wgpu`
 /// render/compute passes on the **same** `CommandEncoder`. Pass a dedicated `CommandEncoder` (or
-/// use [`encode_foreign_queue_release`]) and submit `[acquire_cmd, scene_cmd, release_cmd]`
+/// use [`encode_foreign_queue_acquire`]) and submit `[acquire_cmd, scene_cmd, release_cmd]`
 /// together in a single `wgpu::Queue::submit` call (`1` `vkQueueSubmit`).
 ///
 /// Returns `true` if a Vulkan pipeline barrier was recorded, or `false` if `ctx.gpu_lost()`, no
 /// DMA-BUF images were provided, or the encoder is not backed by Vulkan.
-#[expect(
-    unsafe_code,
-    reason = "recording a DMA-BUF release barrier into a wgpu CommandEncoder requires unsafe as_hal_mut, raw_handle, and vkCmdPipelineBarrier"
-)]
-pub fn record_foreign_queue_release(
+pub fn record_foreign_queue_acquire(
     ctx: &VulkanHostContext,
     encoder: &mut wgpu::CommandEncoder,
     textures: &[&ImportedClientTexture],
@@ -800,8 +792,20 @@ pub fn record_foreign_queue_release(
     let Some(interop) = ctx.interop() else {
         return false;
     };
-
     let unique_images = collect_unique_dmabuf_images(textures);
+    record_foreign_queue_acquire_images(ctx, interop, encoder, &unique_images)
+}
+
+#[expect(
+    unsafe_code,
+    reason = "recording a DMA-BUF release barrier into a wgpu CommandEncoder requires unsafe as_hal_mut, raw_handle, and vkCmdPipelineBarrier"
+)]
+fn record_foreign_queue_release_images(
+    ctx: &VulkanHostContext,
+    interop: &VulkanInteropHandles,
+    encoder: &mut wgpu::CommandEncoder,
+    unique_images: &[vk::Image],
+) -> bool {
     if unique_images.is_empty() {
         return false;
     }
@@ -809,8 +813,8 @@ pub fn record_foreign_queue_release(
     let external_qf = select_external_queue_family(ctx);
     let local_qf = interop.queue_family_index();
     let barriers: Vec<vk::ImageMemoryBarrier<'_>> = unique_images
-        .into_iter()
-        .map(|image| build_external_queue_release_barrier(image, external_qf, local_qf))
+        .iter()
+        .map(|&image| build_external_queue_release_barrier(image, external_qf, local_qf))
         .collect();
 
     let record = |hal_enc: Option<&mut wgpu_hal::vulkan::CommandEncoder>| -> bool {
@@ -845,6 +849,37 @@ pub fn record_foreign_queue_release(
     unsafe { encoder.as_hal_mut::<wgpu_hal::api::Vulkan, _, _>(record) }
 }
 
+/// Records a batched release barrier into a dedicated raw `wgpu::CommandEncoder` for all unique
+/// DMA-BUF textures in `textures`.
+///
+/// Uses `VK_QUEUE_FAMILY_FOREIGN_EXT` when `supports_queue_family_foreign` is enabled on a
+/// DMA-BUF-capable context, falling back to `VK_QUEUE_FAMILY_EXTERNAL` (Vulkan 1.1+) or
+/// `VK_QUEUE_FAMILY_IGNORED` so imported images transition cleanly from `SHADER_READ_ONLY_OPTIMAL`
+/// back to `GENERAL`.
+///
+/// # `wgpu` Encoding Constraint
+/// `wgpu` 30 forbids mixing raw HAL commands (`CommandEncoder::as_hal_mut`) with high-level `wgpu`
+/// render/compute passes on the **same** `CommandEncoder`. Pass a dedicated `CommandEncoder` (or
+/// use [`encode_foreign_queue_release`]) and submit `[acquire_cmd, scene_cmd, release_cmd]`
+/// together in a single `wgpu::Queue::submit` call (`1` `vkQueueSubmit`).
+///
+/// Returns `true` if a Vulkan pipeline barrier was recorded, or `false` if `ctx.gpu_lost()`, no
+/// DMA-BUF images were provided, or the encoder is not backed by Vulkan.
+pub fn record_foreign_queue_release(
+    ctx: &VulkanHostContext,
+    encoder: &mut wgpu::CommandEncoder,
+    textures: &[&ImportedClientTexture],
+) -> bool {
+    if ctx.gpu_lost() {
+        return false;
+    }
+    let Some(interop) = ctx.interop() else {
+        return false;
+    };
+    let unique_images = collect_unique_dmabuf_images(textures);
+    record_foreign_queue_release_images(ctx, interop, encoder, &unique_images)
+}
+
 /// Allocates and finishes a standalone `wgpu::CommandBuffer` containing the batched DMA-BUF
 /// acquire barriers for `textures`, ready to prepend to a single `wgpu::Queue::submit` batch
 /// alongside the scene's `CommandBuffer`.
@@ -856,10 +891,12 @@ pub fn encode_foreign_queue_acquire(
     ctx: &VulkanHostContext,
     textures: &[&ImportedClientTexture],
 ) -> Option<wgpu::CommandBuffer> {
-    if ctx.gpu_lost()
-        || ctx.interop().is_none()
-        || collect_unique_dmabuf_images(textures).is_empty()
-    {
+    if ctx.gpu_lost() {
+        return None;
+    }
+    let interop = ctx.interop()?;
+    let unique_images = collect_unique_dmabuf_images(textures);
+    if unique_images.is_empty() {
         return None;
     }
     let mut encoder = ctx
@@ -867,7 +904,7 @@ pub fn encode_foreign_queue_acquire(
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("kylver-dmabuf-acquire-barriers"),
         });
-    if record_foreign_queue_acquire(ctx, &mut encoder, textures) {
+    if record_foreign_queue_acquire_images(ctx, interop, &mut encoder, &unique_images) {
         Some(encoder.finish())
     } else {
         None
@@ -885,10 +922,12 @@ pub fn encode_foreign_queue_release(
     ctx: &VulkanHostContext,
     textures: &[&ImportedClientTexture],
 ) -> Option<wgpu::CommandBuffer> {
-    if ctx.gpu_lost()
-        || ctx.interop().is_none()
-        || collect_unique_dmabuf_images(textures).is_empty()
-    {
+    if ctx.gpu_lost() {
+        return None;
+    }
+    let interop = ctx.interop()?;
+    let unique_images = collect_unique_dmabuf_images(textures);
+    if unique_images.is_empty() {
         return None;
     }
     let mut encoder = ctx
@@ -896,7 +935,7 @@ pub fn encode_foreign_queue_release(
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("kylver-dmabuf-release-barriers"),
         });
-    if record_foreign_queue_release(ctx, &mut encoder, textures) {
+    if record_foreign_queue_release_images(ctx, interop, &mut encoder, &unique_images) {
         Some(encoder.finish())
     } else {
         None
@@ -1040,7 +1079,8 @@ fn create_shm_texture(
 }
 
 /// Uploads a sub-rectangle `(x, y, width, height)` of `pixels` into `texture` via
-/// `wgpu::Queue::write_texture`, preserving arbitrary row strides directly.
+/// `wgpu::Queue::write_texture`, slicing only the damaged byte span and preserving arbitrary row
+/// strides directly.
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper bundling queue, texture, source layout, and destination subrect"
@@ -1056,7 +1096,14 @@ fn write_shm_subrect(
     width: u32,
     height: u32,
 ) {
-    let offset = u64::from(y) * u64::from(stride) + u64::from(x) * u64::from(bytes_per_pixel);
+    if width == 0 || height == 0 {
+        return;
+    }
+    let stride_usize = stride as usize;
+    let bpp_usize = bytes_per_pixel as usize;
+    let start = (y as usize) * stride_usize + (x as usize) * bpp_usize;
+    let subrect_bytes = ((height - 1) as usize) * stride_usize + (width as usize) * bpp_usize;
+    let subrect = &pixels[start..start + subrect_bytes];
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture,
@@ -1064,10 +1111,10 @@ fn write_shm_subrect(
             origin: wgpu::Origin3d { x, y, z: 0 },
             aspect: wgpu::TextureAspect::All,
         },
-        pixels,
+        subrect,
         wgpu::TexelCopyBufferLayout {
-            offset,
-            bytes_per_row: Some(stride),
+            offset: 0,
+            bytes_per_row: (height > 1).then_some(stride),
             rows_per_image: None,
         },
         wgpu::Extent3d {
@@ -1856,7 +1903,7 @@ impl Drop for VkMemoryListGuard<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::os::fd::AsFd;
     use std::sync::mpsc;
 
@@ -2146,6 +2193,71 @@ mod tests {
             cache.upload_full(&ctx, buf_id, 2, 2, 8, ShmPixelFormat::Argb8888, &[0; 16]),
             Err(GpuError::DeviceLost)
         ));
+    }
+
+    #[test]
+    fn shm_texture_cache_damage_upload_supports_single_row_and_tight_last_row_slice() {
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut cache = ShmTextureCache::new();
+
+        // Tightly-sized slice: (height - 1) * stride + width * 4 with no trailing padding on the
+        // last row, exercising single-row (height == 1) and bottom-right corner damage rects.
+        let width = 6_u32;
+        let height = 4_u32;
+        let stride = 32_u32; // padded beyond 6 * 4 = 24
+        let tight_len = ((height - 1) * stride + width * 4) as usize;
+        let mut pixels = vec![0xAA_u8; tight_len];
+        for y in 0..height {
+            for x in 0..width {
+                let off = (y * stride + x * 4) as usize;
+                pixels[off..off + 4].copy_from_slice(&[10, 20, 30, 255]);
+            }
+        }
+
+        let buf_id = ClientBufferId(77);
+        let _ = cache
+            .upload_full(
+                &ctx,
+                buf_id,
+                width,
+                height,
+                stride,
+                ShmPixelFormat::Abgr8888,
+                &pixels,
+            )
+            .expect("full upload on tight slice");
+
+        // Mutate a single-row interior strip (x=2..5, y=1, h=1) and the bottom-right pixel
+        // (x=5, y=3, w=1, h=1), plus an undamaged pixel (0, 0) that must stay unchanged.
+        pixels[0..4].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+        for x in 2..5_u32 {
+            let off = (stride + x * 4) as usize;
+            pixels[off..off + 4].copy_from_slice(&[100, 150, 200, 255]);
+        }
+        let br_off = (3 * stride + 5 * 4) as usize;
+        pixels[br_off..br_off + 4].copy_from_slice(&[250, 50, 25, 255]);
+
+        let entry = cache
+            .upload_damage(
+                &ctx,
+                buf_id,
+                width,
+                height,
+                stride,
+                ShmPixelFormat::Abgr8888,
+                &pixels,
+                &[(2, 1, 3, 1), (5, 3, 1, 1)],
+            )
+            .expect("single-row and bottom-right damage upload");
+        let readback = readback_texture_bytes(&ctx, entry.texture(), width, height);
+
+        assert_eq!(&readback[0..4], &[10, 20, 30, 255]);
+        for x in 2..5_u32 {
+            let idx = ((width + x) * 4) as usize;
+            assert_eq!(&readback[idx..idx + 4], &[100, 150, 200, 255]);
+        }
+        let br_idx = ((3 * width + 5) * 4) as usize;
+        assert_eq!(&readback[br_idx..br_idx + 4], &[250, 50, 25, 255]);
     }
 
     #[test]
@@ -2619,7 +2731,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         unsafe_code,
         reason = "extracting a real non-owning vk::Image handle from a wgpu::Texture for live Vulkan barrier testing requires unsafe as_hal and raw_handle"
     )]
-    fn make_live_vulkan_test_dmabuf_tex(
+    pub(crate) fn make_live_vulkan_test_dmabuf_tex(
         ctx: &VulkanHostContext,
         generation: u64,
     ) -> ImportedClientTexture {
@@ -3130,5 +3242,33 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             planes_are_disjoint(&distinct_objects).expect("distinct memfds"),
             "distinct kernel buffers must be classified as disjoint"
         );
+    }
+
+    #[test]
+    fn single_pixel_cache_get_or_create_with_evicted_reports_displaced_color() {
+        let ctx = VulkanHostContext::new_headless_fallback().expect("headless fallback ctx");
+        let mut cache = SinglePixelTextureCache::with_capacity(2);
+
+        let (_, evicted_0) = cache
+            .get_or_create_with_evicted(&ctx, [1, 2, 3, 255])
+            .expect("insert color 0");
+        assert_eq!(evicted_0, None);
+        let (_, evicted_1) = cache
+            .get_or_create_with_evicted(&ctx, [4, 5, 6, 255])
+            .expect("insert color 1");
+        assert_eq!(evicted_1, None);
+        // Cache hit must not evict.
+        let (_, evicted_hit) = cache
+            .get_or_create_with_evicted(&ctx, [1, 2, 3, 255])
+            .expect("hit color 0");
+        assert_eq!(evicted_hit, None);
+        // Third distinct color must displace oldest `[1, 2, 3, 255]`.
+        let (_, evicted_2) = cache
+            .get_or_create_with_evicted(&ctx, [7, 8, 9, 255])
+            .expect("insert color 2");
+        assert_eq!(evicted_2, Some([1, 2, 3, 255]));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get([1, 2, 3, 255]).is_none());
+        assert!(cache.get([7, 8, 9, 255]).is_some());
     }
 }

@@ -23,8 +23,8 @@ use kylver_services::notifications::{
 };
 use kylver_services::{ServiceHub, ServiceSlice, ShellSnapshot};
 use kylver_shell_core::{
-    ComponentHost, KeyboardMode, NOTIFICATION_TOAST_SURFACE_ID, PanelRole, ShellAction,
-    ShellComponent, SurfaceContext, SurfaceLayer, SurfacePlacement, SurfaceSpec,
+    ComponentHost, KeyboardMode, LogicalRect, NOTIFICATION_TOAST_SURFACE_ID, PanelRole,
+    ShellAction, ShellComponent, SurfaceContext, SurfaceLayer, SurfacePlacement, SurfaceSpec,
 };
 use rune::{Color, Cursor, Cx, El, Pixels, SurfaceFit, TextStyle, Tx, col, el, row, spacer, text};
 
@@ -403,6 +403,40 @@ impl ShellComponent for NotificationToastSurface {
                     .child(stack),
             )
     }
+
+    fn has_custom_input_region(&self) -> bool {
+        true
+    }
+
+    fn input_region(
+        &self,
+        ctx: &SurfaceContext,
+        elements: &[rune::ElementInfo],
+    ) -> Option<Vec<LogicalRect>> {
+        if !ctx.visible || ctx.snapshot.notifications.active_toasts.is_empty() {
+            return Some(Vec::new());
+        }
+        let rects = elements
+            .iter()
+            .filter(|el| {
+                !el.exiting
+                    && el
+                        .key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("toast-card-"))
+            })
+            .map(|el| LogicalRect::from_array(el.rect))
+            .filter(|rect| {
+                rect.x.is_finite()
+                    && rect.y.is_finite()
+                    && rect.width.is_finite()
+                    && rect.height.is_finite()
+                    && rect.width > 0.0
+                    && rect.height > 0.0
+            })
+            .collect();
+        Some(rects)
+    }
 }
 
 impl Drop for NotificationToastSurface {
@@ -600,6 +634,177 @@ mod tests {
         assert!(
             !hub.notifications().snapshot().timers_paused,
             "Drop must resume hover-paused notification timers"
+        );
+    }
+
+    #[test]
+    fn notification_toast_surface_computes_exact_card_input_region_and_preserves_interaction() {
+        let hub = ServiceHub::offline();
+        let initial_ctx = SurfaceContext::new(
+            NOTIFICATION_TOAST_SURFACE_ID,
+            Arc::new(hub.snapshot()),
+            None,
+            (1440.0, 900.0),
+            1.0,
+            false,
+        );
+        let mut driver = ComponentPanelDriver::new(
+            Box::new(NotificationToastSurface::new(hub.clone())),
+            initial_ctx,
+            ShellDispatcher::noop(),
+        )
+        .expect("create notification toast driver");
+
+        // 1. When hidden with 0 toasts, input region is explicitly empty (click-through).
+        assert_eq!(
+            driver.input_region(),
+            Some(Vec::new()),
+            "hidden/empty toast overlay must expose an empty click-through input region"
+        );
+
+        // 2. Ingest two toasts from distinct apps, show panel, and step layout.
+        let first = hub.notifications().ingest(IncomingNotification {
+            app_name: "Kylver Mail".to_owned(),
+            summary: "First Toast".to_owned(),
+            body: "Click outside should pass through".to_owned(),
+            expire_timeout: -1,
+            ..IncomingNotification::default()
+        });
+        let second = hub.notifications().ingest(IncomingNotification {
+            app_name: "Kylver Chat".to_owned(),
+            summary: "Second Toast".to_owned(),
+            body: "Hover and dismiss must still work".to_owned(),
+            expire_timeout: -1,
+            ..IncomingNotification::default()
+        });
+        assert!(first.id > 0 && second.id > 0);
+
+        driver.set_visible(true);
+        let two_toast_ctx = SurfaceContext::new(
+            NOTIFICATION_TOAST_SURFACE_ID,
+            Arc::new(hub.snapshot()),
+            None,
+            (1440.0, 900.0),
+            1.0,
+            true,
+        );
+        driver.on_context(&two_toast_ctx);
+        let _ = driver
+            .step_frame(0.0, &ShellDispatcher::noop())
+            .expect("step two-toast frame");
+
+        let rects = driver
+            .input_region()
+            .expect("notification toast surface must always supply an explicit input region");
+        assert_eq!(
+            rects.len(),
+            2,
+            "expected one exact input rect per visible toast card, got {rects:?}"
+        );
+        for rect in &rects {
+            assert!(
+                rect.width >= 300.0 && rect.width <= 440.0,
+                "toast card input width must match card width (not full-screen 1440px): {rect:?}"
+            );
+            assert!(
+                rect.height > 20.0 && rect.height < 300.0,
+                "toast card input height must match card height (not full-screen 900px): {rect:?}"
+            );
+            assert!(
+                !rect.contains(100.0, 450.0),
+                "desktop center point outside toast cards must not be in input region: {rect:?}"
+            );
+        }
+        // Cards are stacked vertically with a 10px gap that also passes input through.
+        let (top_card, bottom_card) = if rects[0].y <= rects[1].y {
+            (rects[0], rects[1])
+        } else {
+            (rects[1], rects[0])
+        };
+        let gap_y = top_card.y + top_card.height + (TOAST_STACK_GAP * 0.5);
+        assert!(
+            bottom_card.y >= top_card.y + top_card.height + 1.0,
+            "expected positive gap between stacked cards: top={top_card:?}, bottom={bottom_card:?}"
+        );
+        assert!(
+            !top_card.contains(top_card.x + 20.0, gap_y)
+                && !bottom_card.contains(top_card.x + 20.0, gap_y),
+            "inter-card gap must pass through"
+        );
+
+        // 3. Hovering inside the top toast card pauses notification timers; leaving resumes them.
+        let inside_x = top_card.x + top_card.width * 0.5;
+        let inside_y = top_card.y + top_card.height * 0.5;
+        driver.on_pointer_move(inside_x, inside_y);
+        let _ = driver
+            .step_frame(0.016, &ShellDispatcher::noop())
+            .expect("step hover frame");
+        assert!(
+            hub.notifications().snapshot().timers_paused,
+            "hovering inside toast card bounds must pause notification timers"
+        );
+        driver.on_pointer_leave();
+        let _ = driver
+            .step_frame(0.016, &ShellDispatcher::noop())
+            .expect("step leave frame");
+        assert!(
+            !hub.notifications().snapshot().timers_paused,
+            "leaving toast card bounds must resume notification timers"
+        );
+
+        // 4. Clicking the dismiss button inside the top toast card dismisses it and shrinks the
+        //    input region from 2 rects to 1 rect.
+        let dismiss_x = top_card.x + top_card.width - 23.0;
+        let dismiss_y = top_card.y + 23.0;
+        driver.on_pointer_move(dismiss_x, dismiss_y);
+        driver.on_pointer_button(dismiss_x, dismiss_y, rune::PointerButton::Primary, true);
+        driver.on_pointer_button(dismiss_x, dismiss_y, rune::PointerButton::Primary, false);
+        let _ = driver
+            .step_frame(0.016, &ShellDispatcher::noop())
+            .expect("step click dismiss frame");
+
+        let one_toast_snap = Arc::new(hub.snapshot());
+        assert_eq!(
+            one_toast_snap.notifications.active_toasts.len(),
+            1,
+            "clicking dismiss button inside top toast card must dismiss one toast"
+        );
+        let one_toast_ctx = SurfaceContext::new(
+            NOTIFICATION_TOAST_SURFACE_ID,
+            one_toast_snap,
+            None,
+            (1440.0, 900.0),
+            1.0,
+            true,
+        );
+        driver.on_context(&one_toast_ctx);
+        let _ = driver
+            .step_frame(0.016, &ShellDispatcher::noop())
+            .expect("step one-toast frame");
+        let after_one = driver.input_region().expect("explicit input region");
+        assert_eq!(
+            after_one.len(),
+            1,
+            "input region must shrink to 1 rect after dismissing one toast: {after_one:?}"
+        );
+
+        // 5. Dismissing the remaining toast empties the input region back to click-through.
+        let remaining_id = hub.notifications().snapshot().active_toasts[0].record.id;
+        assert!(hub.notifications().dismiss(remaining_id));
+        let empty_ctx = SurfaceContext::new(
+            NOTIFICATION_TOAST_SURFACE_ID,
+            Arc::new(hub.snapshot()),
+            None,
+            (1440.0, 900.0),
+            1.0,
+            false,
+        );
+        driver.set_visible(false);
+        driver.on_context(&empty_ctx);
+        assert_eq!(
+            driver.input_region(),
+            Some(Vec::new()),
+            "input region must return to empty once all toasts are dismissed"
         );
     }
 }

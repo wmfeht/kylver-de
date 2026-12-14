@@ -33,8 +33,10 @@ pub mod resolve;
 pub mod tab_strip;
 
 pub use hit_test::{
-    ResizeEdge, SsdHitZone, TabSlotLayout, TitlebarLayout, compute_tab_strip_layout,
-    compute_titlebar_layout, hit_test_window, hit_test_window_local, inverse_transform_point,
+    ResizeEdge, SsdHitGeometry, SsdHitZone, TabSlotLayout, TitlebarLayout,
+    compute_tab_strip_layout, compute_titlebar_layout, hit_test_window,
+    hit_test_window_geometry_local, hit_test_window_local, inverse_transform_point,
+    inverse_transform_point_with_y_offset, is_local_point_in_client_area,
 };
 pub use policy::{
     DEFAULT_FOCUSED_BORDER_PX, DEFAULT_RESIZE_HANDLE_PX, DEFAULT_UNFOCUSED_BORDER_PX, SsdInsets,

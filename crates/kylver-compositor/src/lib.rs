@@ -28,6 +28,7 @@ pub mod output_management;
 pub mod output_registry;
 pub mod perf;
 pub mod presentation;
+pub mod rlimit;
 pub mod rune_surface;
 pub mod security_context;
 pub mod session;
@@ -46,7 +47,6 @@ pub mod xwayland;
 
 use std::{
     path::{Path, PathBuf},
-    process::Command,
     time::Instant,
 };
 
@@ -311,7 +311,7 @@ pub(crate) fn spawn_initial_command(cmd: &[String], session_env: &session::Sessi
     };
     let wayland_display = session_env.get("WAYLAND_DISPLAY").unwrap_or("");
     info!(program, ?args, wayland_display, "spawning startup command");
-    if let Err(err) = Command::new(program)
+    if let Err(err) = rlimit::command(program)
         .args(args)
         .envs(session_env.as_map())
         .env_remove("WAYLAND_SOCKET")

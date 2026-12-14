@@ -1209,13 +1209,20 @@ impl RealHostBridge {
                     "mode": mode,
                 }))
             }
-            "brightness_list" => serialize_json(&self.hub.monitors().entries()),
+            "brightness_list" => {
+                let _ = self.hub.monitors().request_refresh_if_stale();
+                serialize_json(&self.hub.monitors().entries())
+            }
             "brightness_get" => {
                 let connector_opt =
                     extract_str(&params, &["connector", "monitor", "name", "output"])
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
                 if let Some(connector) = connector_opt {
+                    let _ = self
+                        .hub
+                        .monitors()
+                        .request_connector_refresh_if_stale(connector);
                     if let Some(info) = snap
                         .brightness_by_connector
                         .get(connector)
@@ -1253,6 +1260,10 @@ impl RealHostBridge {
                         || self.hub.monitors().is_offline()
                         || !focused.internal)
                 {
+                    let _ = self
+                        .hub
+                        .monitors()
+                        .request_connector_refresh_if_stale(&focused.name);
                     return serialize_json(info);
                 }
                 if let Some(any_avail) = snap
@@ -1260,6 +1271,10 @@ impl RealHostBridge {
                     .values()
                     .find(|info| info.available)
                 {
+                    let _ = self
+                        .hub
+                        .monitors()
+                        .request_connector_refresh_if_stale(&any_avail.connector);
                     return serialize_json(any_avail);
                 }
                 if snap.monitor.display_backlight.available {
@@ -8642,8 +8657,10 @@ accent = "#e87a5d"
             .expect("custom my-sunset entry");
         assert_eq!(custom["is_user"], json!(true));
         assert_eq!(custom["deletable"], json!(true));
-        assert!(custom["palette"]["background"].as_str().is_some());
-        assert!(custom["palette"]["accent"].as_str().is_some());
+        assert_eq!(custom["palette"]["background"], json!("#1c1418"));
+        assert_eq!(custom["palette"]["accent"], json!("#e87a5d"));
+        assert!(custom["palette"]["foreground"].as_str().is_some());
+        assert!(custom["palette"]["lighter_background"].as_str().is_some());
 
         let stock = entries
             .iter()
@@ -8652,6 +8669,51 @@ accent = "#e87a5d"
         assert_eq!(stock["is_stock"], json!(true));
         assert_eq!(stock["is_active"], json!(true));
         assert_eq!(stock["deletable"], json!(false));
+        assert_eq!(stock["palette"]["background"], json!("#1a1b26"));
+        assert_eq!(stock["palette"]["foreground"], json!("#c0caf5"));
+        assert_eq!(stock["palette"]["accent"], json!("#7aa2f7"));
+
+        let light = entries
+            .iter()
+            .find(|e| e["slug"] == "kylver-light")
+            .expect("stock kylver-light entry");
+        assert_eq!(light["is_light"], json!(true));
+        assert_eq!(light["is_stock"], json!(true));
+        assert_ne!(
+            light["palette"]["background"],
+            stock["palette"]["background"]
+        );
+        assert_ne!(
+            light["palette"]["foreground"],
+            stock["palette"]["foreground"]
+        );
+
+        // Launcher snapshot carries matching palette previews for dark, light, and custom themes.
+        let launcher_palettes = &hub.snapshot().launcher.theme_palettes;
+        assert_eq!(
+            launcher_palettes
+                .get("my-sunset")
+                .map(|p| p.background.as_str()),
+            Some("#1c1418")
+        );
+        assert_eq!(
+            launcher_palettes
+                .get("my-sunset")
+                .map(|p| p.accent.as_str()),
+            Some("#e87a5d")
+        );
+        assert_eq!(
+            launcher_palettes
+                .get("tokyo-night")
+                .map(|p| p.background.as_str()),
+            Some("#1a1b26")
+        );
+        assert_eq!(
+            launcher_palettes
+                .get("kylver-light")
+                .map(|p| p.background.as_str()),
+            light["palette"]["background"].as_str()
+        );
 
         // 2. theme.current returns committed ThemeCurrentInfo.
         let current = bridge
@@ -9070,6 +9132,108 @@ Layout=
                 .count()
                 >= 3
         );
+
+        hub.stop();
+    }
+
+    #[test]
+    fn brightness_list_and_get_lazily_refresh_stale_external_monitors_only_on_demand() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let drm_dir = tmp.path().join("drm");
+        let bl_dir = tmp.path().join("backlight");
+        std::fs::create_dir_all(drm_dir.join("card0-DP-1/ddc/i2c-7")).expect("mkdir ddc");
+        std::fs::create_dir_all(&bl_dir).expect("mkdir backlight");
+
+        let transport = Arc::new(kylver_services::InMemoryDdcTransport::new().with_bus(7, 60));
+        let ttl = Duration::from_millis(45);
+        let monitors = kylver_services::MonitorBrightnessService::with_deps(
+            drm_dir,
+            bl_dir,
+            transport.clone(),
+            ttl,
+            Duration::from_millis(40),
+            Duration::from_millis(15),
+            None,
+        );
+        let hub = ServiceHub::offline_with_monitors(monitors);
+        let bridge = RealHostBridge::new(
+            hub.clone(),
+            ShellDispatcher::noop(),
+            Arc::new(Mutex::new(PopupCoordinator::new())),
+        )
+        .with_offline_io_sandbox(true);
+
+        hub.update_compositor_snapshot(kylver_protocol::ipc::CompositorSnapshot {
+            outputs: vec![kylver_protocol::ipc::OutputSummary {
+                name: "DP-1".to_owned(),
+                width: 2560,
+                height: 1440,
+                internal: false,
+                focused: true,
+                ..kylver_protocol::ipc::OutputSummary::default()
+            }],
+            ..kylver_protocol::ipc::CompositorSnapshot::default()
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hub
+            .snapshot()
+            .brightness_by_connector
+            .get("DP-1")
+            .is_none_or(|b| !b.available || b.percent != 60)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(transport.get_calls(), vec![7]);
+
+        // Idle across 3x TTL -> zero background DDC reads.
+        thread::sleep(ttl * 3);
+        assert_eq!(transport.get_calls(), vec![7]);
+
+        // Opening monitor panel calls `brightness_list` -> triggers on-demand refresh of stale DP-1.
+        transport.set_bus_value(7, 42);
+        let _ = bridge
+            .compositor_call("kylver.monitor", "brightness_list", Value::Null)
+            .expect("brightness_list");
+        let refresh_deadline = Instant::now() + Duration::from_secs(2);
+        while hub
+            .snapshot()
+            .brightness_by_connector
+            .get("DP-1")
+            .map(|b| b.percent)
+            != Some(42)
+            && Instant::now() < refresh_deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(transport.get_calls(), vec![7, 7]);
+
+        // Fresh query within TTL does not trigger another DDC read.
+        transport.set_bus_value(7, 90);
+        let fresh_get = bridge
+            .compositor_call("kylver.monitor", "brightness_get", json!("DP-1"))
+            .expect("fresh brightness_get");
+        assert_eq!(fresh_get["percent"], json!(42));
+        thread::sleep(Duration::from_millis(15));
+        assert_eq!(transport.get_calls(), vec![7, 7]);
+
+        // After TTL expires, `brightness_get("DP-1")` triggers lazy refresh to 90%.
+        thread::sleep(ttl * 2);
+        let _ = bridge
+            .compositor_call("kylver.monitor", "brightness_get", json!("DP-1"))
+            .expect("stale brightness_get");
+        let get_deadline = Instant::now() + Duration::from_secs(2);
+        while hub
+            .snapshot()
+            .brightness_by_connector
+            .get("DP-1")
+            .map(|b| b.percent)
+            != Some(90)
+            && Instant::now() < get_deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(transport.get_calls(), vec![7, 7, 7]);
 
         hub.stop();
     }

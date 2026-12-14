@@ -9,7 +9,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     time::Duration,
 };
 
@@ -530,7 +530,7 @@ impl AutostartRunner {
 }
 
 fn spawn_detached_autostart_entry(entry: &AutostartEntry, env: &SessionEnv) -> std::io::Result<()> {
-    let mut cmd = Command::new(&entry.program);
+    let mut cmd = crate::rlimit::command(&entry.program);
     cmd.args(&entry.args)
         .envs(env.as_map())
         .env_remove("WAYLAND_SOCKET")

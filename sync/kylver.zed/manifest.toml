@@ -1,0 +1,44 @@
+id = "kylver.zed"
+name = "Zed Editor"
+version = "0.1.0"
+kind = "sync"
+entry = "sync.luau"
+category = "editor"
+description = "Merges Kylver theme selection, tone-adjusted overrides, and typography into Zed's settings.json."
+default_mode = "auto"
+
+templates = []
+
+[detect]
+binaries = ["zed", "zeditor"]
+paths = [
+    "$XDG_CONFIG_HOME/zed",
+]
+
+[permissions]
+writes = [
+    "$XDG_CONFIG_HOME/zed/settings.json",
+]
+reads = []
+gsettings_schemas = []
+signals = []
+commands = []
+dbus = []
+
+[defaults]
+sync_theme = true
+sync_fonts = true
+
+[[settings_schema]]
+key = "sync_theme"
+label = "Sync Editor Theme"
+description = "Update Zed's active theme using Kylver's [external.zed] hint and tone-adjusted palette overrides."
+section = "Appearance"
+type = "bool"
+
+[[settings_schema]]
+key = "sync_fonts"
+label = "Sync UI & Buffer Fonts"
+description = "Mirror Kylver's sans-serif and monospace typography tokens into Zed."
+section = "Typography"
+type = "bool"

@@ -14,6 +14,7 @@ pub mod error;
 pub mod explicit_sync;
 pub mod format_table;
 pub mod gradient_ring;
+pub mod image_atlas_mirror;
 pub mod panel_host;
 pub mod scanout_target;
 
@@ -63,8 +64,8 @@ pub use dmabuf_bridge::{
 };
 pub use error::GpuError;
 pub use explicit_sync::{
-    AcquireSyncHandle, DEFAULT_MAX_SYNC_POOL_SIZE, ExplicitSyncPool, ReleaseSyncHandle, SyncMode,
-    SyncPoolStats,
+    AcquireSyncHandle, DEFAULT_MAX_SYNC_POOL_SIZE, ExplicitSyncPool, ReclaimReport,
+    ReleaseSyncHandle, SyncMode, SyncPoolStats, WgpuSyncSubmitResult,
 };
 pub use format_table::{
     CLIENT_FORMAT_TABLE, ClientFormatInfo, DRM_FORMAT_ABGR2101010, DRM_FORMAT_ARGB2101010,
@@ -73,15 +74,18 @@ pub use format_table::{
     vk_format_to_client_format, wgpu_format_to_client_format, wgpu_format_to_fourcc,
 };
 pub use gradient_ring::GradientRingDraw;
+pub use image_atlas_mirror::MirrorImageAtlas;
 pub use panel_host::{
     DEFAULT_MAX_IDLE_RENDERERS, MemfdPanelHost, MemfdPanelSurface, PanelHostMemoryStats, PanelId,
     PanelTargetMode,
 };
 pub use scanout_target::{
     ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutModifierCaps, ScanoutSlot, ScanoutSwapchain,
-    copy_packed_pixels_to_strided, encode_scanout_acquire, encode_scanout_release,
-    record_scanout_acquire, record_scanout_release, scanout_acquire_barrier,
-    scanout_release_barrier, validate_scanout_modifier_props,
+    copy_packed_pixels_to_strided, encode_composited_acquire_barriers,
+    encode_composited_release_barriers, encode_scanout_acquire, encode_scanout_release,
+    record_composited_acquire_barriers, record_composited_release_barriers, record_scanout_acquire,
+    record_scanout_release, scanout_acquire_barrier, scanout_release_barrier,
+    validate_scanout_modifier_props,
 };
 
 #[cfg(test)]

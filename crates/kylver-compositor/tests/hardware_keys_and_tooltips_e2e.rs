@@ -882,6 +882,18 @@ fn hardware_keys_workspaces_modals_and_lockscreen_gating_e2e() {
         &mut lk_queue,
         &mut locker,
     );
+    assert!(
+        !locker.locked,
+        "locker must not receive locked before locked frame presents"
+    );
+    assert!(state.mark_all_outputs_locked_frame_presented());
+    pump(
+        &mut display,
+        &mut state,
+        &lk_conn,
+        &mut lk_queue,
+        &mut locker,
+    );
 
     assert!(
         locker.locked,

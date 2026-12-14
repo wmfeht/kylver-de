@@ -319,8 +319,8 @@ fn dispatch_brightness(hub: &ServiceHub, action: &str, args: &[String]) -> Resul
             }
             let current = hub.snapshot().monitor.display_backlight;
             let hub_clone = hub.clone();
-            drop(hub.runtime_handle().spawn_blocking(move || {
-                if let Err(err) = hub_clone.adjust_display_brightness(delta_pct) {
+            drop(hub.runtime_handle().spawn(async move {
+                if let Err(err) = hub_clone.adjust_display_brightness_async(delta_pct).await {
                     tracing::debug!(
                         delta_pct,
                         error = %err,
@@ -916,5 +916,80 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn live_hardware_display_step_refreshes_stale_ddc_monitor_before_adjusting() {
+        let tmp = TempDir::new().expect("tempdir");
+        let empty_bl = tmp.path().join("empty_backlight");
+        let drm_dir = tmp.path().join("drm");
+        fs::create_dir_all(&empty_bl).expect("mkdir empty bl");
+        fs::create_dir_all(drm_dir.join("card0-DP-1/ddc/i2c-7")).expect("mkdir ddc");
+
+        let transport =
+            std::sync::Arc::new(kylver_services::InMemoryDdcTransport::new().with_bus(7, 50));
+        let ttl = std::time::Duration::from_millis(45);
+        let monitors = kylver_services::MonitorBrightnessService::with_deps(
+            drm_dir,
+            empty_bl.clone(),
+            transport.clone(),
+            ttl,
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_millis(15),
+            None,
+        );
+        let hub = ServiceHub::offline_with_monitors(monitors);
+        hub.set_monitor_sysfs_roots(Some(empty_bl), None);
+        hub.update_compositor_snapshot(kylver_protocol::ipc::CompositorSnapshot {
+            outputs: vec![kylver_protocol::ipc::OutputSummary {
+                name: "DP-1".to_owned(),
+                width: 2560,
+                height: 1440,
+                internal: false,
+                focused: true,
+                ..kylver_protocol::ipc::OutputSummary::default()
+            }],
+            ..kylver_protocol::ipc::CompositorSnapshot::default()
+        });
+
+        let init_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while hub
+            .snapshot()
+            .brightness_by_connector
+            .get("DP-1")
+            .is_none_or(|b| !b.available || b.percent != 50)
+            && std::time::Instant::now() < init_deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(transport.get_calls(), vec![7]);
+
+        // Idle past TTL -> zero background reads.
+        std::thread::sleep(ttl * 3);
+        assert_eq!(transport.get_calls(), vec![7]);
+
+        // External brightness changed to 80%; pressing brightness-up (+5%) refreshes then steps.
+        transport.set_bus_value(7, 80);
+        let dispatcher = ShellDispatcher::noop();
+        let resp = dispatch_hardware_command(
+            &hub,
+            &dispatcher,
+            "brightness",
+            "display-step",
+            &["5".to_owned()],
+        )
+        .expect("display-step +5");
+        assert_eq!(resp["queued"], json!(true));
+
+        let step_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while hub.snapshot().monitor.display_backlight.percent != 85
+            && std::time::Instant::now() < step_deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(hub.snapshot().monitor.display_backlight.percent, 85);
+        assert_eq!(transport.get_calls(), vec![7, 7]);
+
+        hub.stop();
     }
 }

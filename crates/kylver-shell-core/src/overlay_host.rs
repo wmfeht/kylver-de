@@ -4,10 +4,13 @@
 //! All coordinates are expressed in output-local logical points so anchored cards, keyboard
 //! panels, and tooltips map directly onto `kylver_shell_panel_v1.set_geometry`.
 
-use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use kylver_tokens::SemanticTokens;
+use rune::text::RichLayoutOptions;
+use rune::{Family, TextStyle};
 use serde::{Deserialize, Serialize};
 
 use crate::surface::{
@@ -28,6 +31,26 @@ pub const TOOLTIP_PAD_X: f32 = 10.0;
 pub const TOOLTIP_PAD_Y: f32 = 7.0;
 /// Default border width for floating tooltips.
 pub const TOOLTIP_BORDER_WIDTH: f32 = 1.0;
+/// Base font size in points for floating tooltip labels at `font_scale == 1.0`.
+pub const TOOLTIP_FONT_SIZE: f32 = 11.0;
+/// Base line height in points for floating tooltip labels at `font_scale == 1.0`.
+pub const TOOLTIP_LINE_HEIGHT: f32 = 14.0;
+/// Minimum outer width in logical points for a floating tooltip bubble.
+pub const TOOLTIP_MIN_WIDTH: f32 = 36.0;
+/// Maximum outer width in logical points for a floating tooltip bubble at `font_scale == 1.0`.
+pub const TOOLTIP_MAX_WIDTH: f32 = 360.0;
+/// Minimum outer height in logical points for a floating tooltip bubble.
+pub const TOOLTIP_MIN_HEIGHT: f32 = 22.0;
+/// Maximum outer height in logical points for a floating tooltip bubble at `font_scale == 1.0`.
+pub const TOOLTIP_MAX_HEIGHT: f32 = 240.0;
+/// Horizontal slack in logical points added around shaped text width so fractional HiDPI scales
+/// never trigger an unexpected extra line wrap inside `TooltipSurface`.
+const TOOLTIP_WRAP_SLACK_PX: f32 = 2.0;
+/// Upper bound on distinct custom font-family names interned for `Family::Named`.
+const MAX_INTERNED_TOOLTIP_FONT_FAMILIES: usize = 64;
+/// Default UI sans family pinned on tooltip text styles so `measure_with` and `TooltipSurface`
+/// never diverge when thread-local `Family::Sans` changes.
+const DEFAULT_TOOLTIP_FONT_FAMILY: &str = "Inter";
 
 /// Duration for which a newly opened [`KeyboardPanelSpec`] primes keyboard focus with
 /// [`KeyboardMode::Exclusive`] before relaxing to [`KeyboardMode::OnDemand`].
@@ -95,6 +118,34 @@ impl LogicalRect {
             1
         };
         (x, y, w, h)
+    }
+
+    /// Converts this rectangle into an integer `(x, y, width, height)` box suitable for
+    /// `wl_region.add`, rounding outward (`floor` on origin, `ceil` on far edges) so fractional
+    /// layout coordinates never clip interactive borders. Returns `None` for non-finite or empty
+    /// rectangles.
+    #[must_use]
+    pub fn to_protocol_input_rect(self) -> Option<(i32, i32, i32, i32)> {
+        if !self.x.is_finite()
+            || !self.y.is_finite()
+            || !self.width.is_finite()
+            || !self.height.is_finite()
+            || self.width <= 0.0
+            || self.height <= 0.0
+        {
+            return None;
+        }
+        let x0 = self.x.floor() as i32;
+        let y0 = self.y.floor() as i32;
+        let x1 = (self.x + self.width).ceil() as i32;
+        let y1 = (self.y + self.height).ceil() as i32;
+        let width = x1.saturating_sub(x0);
+        let height = y1.saturating_sub(y0);
+        if width > 0 && height > 0 {
+            Some((x0, y0, width, height))
+        } else {
+            None
+        }
     }
 }
 
@@ -304,10 +355,12 @@ impl TooltipStateMachine {
     }
 
     /// Handles pointer hover entering a widget.
-    pub fn on_hover_enter(&mut self, request: TooltipRequest, now: Instant) -> TooltipCommand {
-        if request.text.trim().is_empty() {
+    pub fn on_hover_enter(&mut self, mut request: TooltipRequest, now: Instant) -> TooltipCommand {
+        let normalized = normalize_tooltip_text(&request.text);
+        if normalized.is_empty() {
             return self.dismiss(now, false);
         }
+        request.text = normalized;
 
         if self.is_warm(now) {
             self.phase = TooltipPhase::Visible {
@@ -394,11 +447,11 @@ impl TooltipStateMachine {
                 let Some(raw) = lookup(&request.owner_id) else {
                     return (false, TooltipCommand::Noop);
                 };
-                let next_trimmed = raw.trim();
-                if next_trimmed == request.text.trim() {
+                let next_normalized = normalize_tooltip_text(raw);
+                if next_normalized == normalize_tooltip_text(&request.text) {
                     return (false, TooltipCommand::Noop);
                 }
-                next_trimmed.to_owned()
+                next_normalized
             }
             TooltipPhase::Idle | TooltipPhase::Cooldown { .. } => {
                 return (false, TooltipCommand::Noop);
@@ -664,25 +717,184 @@ pub fn compute_request_tooltip_rect(
     }
 }
 
-/// Estimates a compact bounding width/height for a tooltip label.
+/// Clamps a tooltip typography scale factor into `[0.5, 2.5]`, defaulting to `1.0` for invalid
+/// inputs.
+#[must_use]
+pub fn clamp_tooltip_font_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.5, 2.5)
+    } else {
+        1.0
+    }
+}
+
+/// Normalizes tooltip text before layout and rendering:
+/// - converts `\r\n` and `\r` line endings to `\n`
+/// - trims leading and trailing horizontal whitespace on each line so centered lines align cleanly
+/// - removes leading and trailing blank lines (which would otherwise render as empty rows with
+///   excessive top/bottom padding)
+#[must_use]
+pub fn normalize_tooltip_text(raw: &str) -> String {
+    let unified = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<&str> = unified.split('\n').map(str::trim).collect();
+    while lines.first().is_some_and(|line| line.is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+fn sanitize_tooltip_font_family(family: Option<&str>) -> Option<String> {
+    let trimmed = family?.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("Inter")
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn intern_tooltip_font_family(family: &str) -> Option<&'static str> {
+    let trimmed = family.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("Inter")
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&interned) = guard.get(trimmed) {
+        return Some(interned);
+    }
+    if guard.len() >= MAX_INTERNED_TOOLTIP_FONT_FAMILIES {
+        return None;
+    }
+    let leaked: &'static str = Box::leak(trimmed.to_owned().into_boxed_str());
+    guard.insert(trimmed.to_owned(), leaked);
+    Some(leaked)
+}
+
+/// Builds the canonical Rune [`TextStyle`] used by both tooltip sizing and `TooltipSurface`.
+///
+/// Always specifies an explicit [`Family::Named`] (falling back to `"Inter"`) so
+/// `rune::text::measure_with` and `TooltipSurface`'s own `CpuPanelRuntime` resolve the exact same
+/// primary font even when thread-local `Family::Sans` was modified by another surface.
+#[must_use]
+pub fn tooltip_text_style(font_scale: f32, font_family: Option<&str>) -> TextStyle {
+    let scale = clamp_tooltip_font_scale(font_scale);
+    let family = font_family
+        .and_then(intern_tooltip_font_family)
+        .unwrap_or(DEFAULT_TOOLTIP_FONT_FAMILY);
+    TextStyle::new(TOOLTIP_FONT_SIZE * scale, 400.0)
+        .lh(TOOLTIP_LINE_HEIGHT * scale)
+        .family(Family::Named(family))
+}
+
+/// Visual and typographic styling applied when sizing and rendering floating tooltips.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TooltipStyle {
+    /// Border thickness in logical pixels.
+    pub border_width: f32,
+    /// Corner radius in logical pixels.
+    pub corner_radius: f32,
+    /// Typography scale factor relative to the canonical `12.0pt` base font size.
+    pub font_scale: f32,
+    /// Optional custom sans font family stack from active theme tokens.
+    pub font_family: Option<String>,
+}
+
+impl Default for TooltipStyle {
+    fn default() -> Self {
+        Self {
+            border_width: TOOLTIP_BORDER_WIDTH,
+            corner_radius: 6.0,
+            font_scale: 1.0,
+            font_family: None,
+        }
+    }
+}
+
+impl TooltipStyle {
+    /// Derives [`TooltipStyle`] from active [`SemanticTokens`], normalizing typography identically
+    /// to `KylverLook::from_tokens`.
+    #[must_use]
+    pub fn from_tokens(tokens: &SemanticTokens) -> Self {
+        let typography = tokens.typography.clone().normalized();
+        let radius = if tokens.base_radius.is_finite() {
+            (tokens.base_radius * 1.5).clamp(0.0, 12.0)
+        } else {
+            6.0
+        };
+        let font_scale = clamp_tooltip_font_scale(typography.base_size / 12.0);
+        Self {
+            border_width: TOOLTIP_BORDER_WIDTH,
+            corner_radius: radius,
+            font_scale,
+            font_family: sanitize_tooltip_font_family(Some(typography.sans.as_str())),
+        }
+    }
+}
+
+/// Measures a compact outer `(width, height)` for `label` using Rune's actual Parley text shaper,
+/// matching `TooltipSurface`'s wrapping, font scale, font family, padding, and border chrome.
+#[must_use]
+pub fn estimate_tooltip_size_with_style(label: &str, style: &TooltipStyle) -> (f32, f32) {
+    let normalized = normalize_tooltip_text(label);
+    let safe_border = if style.border_width.is_finite() {
+        style.border_width.max(0.0)
+    } else {
+        TOOLTIP_BORDER_WIDTH
+    };
+    let scale = clamp_tooltip_font_scale(style.font_scale);
+    let text_style = tooltip_text_style(scale, style.font_family.as_deref());
+    let chrome_x = TOOLTIP_PAD_X * 2.0 + safe_border * 2.0;
+    let chrome_y = TOOLTIP_PAD_Y * 2.0 + safe_border * 2.0;
+    let max_w = (TOOLTIP_MAX_WIDTH * scale.max(1.0)).round();
+    let max_h = (TOOLTIP_MAX_HEIGHT * scale.max(1.0)).round();
+    let max_content_w = (max_w - chrome_x).max(16.0);
+    let wrap_limit = (max_content_w - TOOLTIP_WRAP_SLACK_PX).max(16.0);
+
+    let (measured_w, measured_h) = rune::text::measure_with(
+        &normalized,
+        &[],
+        text_style,
+        Some(wrap_limit),
+        RichLayoutOptions::new().wrap_anywhere(),
+    );
+
+    let content_w = if measured_w.is_finite() && measured_w > 0.0 {
+        (measured_w + TOOLTIP_WRAP_SLACK_PX)
+            .ceil()
+            .min(max_content_w)
+    } else {
+        0.0
+    };
+    let content_h = if measured_h.is_finite() && measured_h > 0.0 {
+        measured_h.ceil()
+    } else {
+        (TOOLTIP_LINE_HEIGHT * scale).ceil()
+    };
+
+    let est_w = (content_w + chrome_x)
+        .ceil()
+        .clamp(TOOLTIP_MIN_WIDTH, max_w);
+    let est_h = (content_h + chrome_y)
+        .ceil()
+        .clamp(TOOLTIP_MIN_HEIGHT, max_h);
+    (est_w, est_h)
+}
+
+/// Estimates a compact bounding width/height for a tooltip label using default tooltip typography.
 #[must_use]
 pub fn estimate_tooltip_size(label: &str) -> (f32, f32) {
-    let max_line_px = label
-        .lines()
-        .map(|line| {
-            line.chars()
-                .map(|c| if c.is_ascii() { 6.6_f32 } else { 7.4_f32 })
-                .sum::<f32>()
-        })
-        .fold(6.6_f32, f32::max);
-    let line_count = label.lines().count().max(1);
-    let chrome_x = TOOLTIP_PAD_X * 2.0 + TOOLTIP_BORDER_WIDTH * 2.0;
-    let chrome_y = TOOLTIP_PAD_Y * 2.0 + TOOLTIP_BORDER_WIDTH * 2.0;
-    let est_w = (max_line_px + chrome_x).ceil().clamp(36.0, 360.0);
-    let est_h = (line_count as f32 * 14.0 + chrome_y)
-        .ceil()
-        .clamp(22.0, 180.0);
-    (est_w, est_h)
+    estimate_tooltip_size_with_style(label, &TooltipStyle::default())
 }
 
 /// Immutable snapshot of the currently visible floating tooltip for rendering inside
@@ -691,7 +903,7 @@ pub fn estimate_tooltip_size(label: &str) -> (f32, f32) {
 pub struct TooltipSnapshot {
     /// Widget or extension identifier owning this tooltip.
     pub owner_id: String,
-    /// Rendered tooltip text label.
+    /// Normalized tooltip text label.
     pub text: String,
     /// Clamped output-local bounding rectangle for the floating tooltip surface.
     pub rect: LogicalRect,
@@ -699,6 +911,10 @@ pub struct TooltipSnapshot {
     pub border_width: f32,
     /// Corner radius in logical pixels.
     pub corner_radius: f32,
+    /// Typography scale factor used when sizing [`Self::rect`].
+    pub font_scale: f32,
+    /// Optional custom sans font family stack used when sizing [`Self::rect`].
+    pub font_family: Option<String>,
     /// Optional Wayland `wl_output` registry global ID hosting the tooltip.
     pub monitor_global_id: Option<u32>,
 }
@@ -709,7 +925,7 @@ pub struct TooltipSnapshot {
 pub struct TooltipManager {
     machine: Mutex<TooltipStateMachine>,
     last_geometry: Mutex<Option<LogicalRect>>,
-    style: Mutex<(f32, f32)>,
+    style: Mutex<TooltipStyle>,
 }
 
 impl Default for TooltipManager {
@@ -725,11 +941,12 @@ impl TooltipManager {
         Self {
             machine: Mutex::new(TooltipStateMachine::new()),
             last_geometry: Mutex::new(None),
-            style: Mutex::new((TOOLTIP_BORDER_WIDTH, 6.0)),
+            style: Mutex::new(TooltipStyle::default()),
         }
     }
 
-    /// Updates `(border_width, corner_radius)` styling for rendered tooltips.
+    /// Updates `(border_width, corner_radius)` styling for rendered tooltips, recomputing any
+    /// active tooltip rectangle if border thickness changed.
     pub fn set_style(&self, border_width: f32, corner_radius: f32) {
         let safe_border = if border_width.is_finite() {
             border_width.max(0.0)
@@ -741,19 +958,79 @@ impl TooltipManager {
         } else {
             0.0
         };
-        *self
-            .style
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = (safe_border, safe_radius);
+        let changed = {
+            let mut guard = self
+                .style
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let border_changed = (guard.border_width - safe_border).abs() > 1e-4;
+            guard.border_width = safe_border;
+            guard.corner_radius = safe_radius;
+            border_changed
+        };
+        if changed {
+            self.recompute_visible_geometry();
+        }
+    }
+
+    /// Updates typography `(font_scale, font_family)` used to size and render tooltips,
+    /// recomputing any active tooltip rectangle when typography changes.
+    pub fn set_typography(&self, font_scale: f32, font_family: Option<&str>) {
+        let safe_scale = clamp_tooltip_font_scale(font_scale);
+        let safe_family = sanitize_tooltip_font_family(font_family);
+        let changed = {
+            let mut guard = self
+                .style
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let changed =
+                (guard.font_scale - safe_scale).abs() > 1e-4 || guard.font_family != safe_family;
+            guard.font_scale = safe_scale;
+            guard.font_family = safe_family;
+            changed
+        };
+        if changed {
+            self.recompute_visible_geometry();
+        }
+    }
+
+    /// Synchronizes tooltip border, corner radius, font scale, and sans font family from active
+    /// [`SemanticTokens`], recomputing any active tooltip rectangle if sizing inputs changed.
+    pub fn set_style_from_tokens(&self, tokens: &SemanticTokens) {
+        let next = TooltipStyle::from_tokens(tokens);
+        let sizing_changed = {
+            let mut guard = self
+                .style
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let sizing_changed = (guard.border_width - next.border_width).abs() > 1e-4
+                || (guard.font_scale - next.font_scale).abs() > 1e-4
+                || guard.font_family != next.font_family;
+            *guard = next;
+            sizing_changed
+        };
+        if sizing_changed {
+            self.recompute_visible_geometry();
+        }
     }
 
     /// Returns the currently configured `(border_width, corner_radius)`.
     #[must_use]
     pub fn style(&self) -> (f32, f32) {
-        *self
+        let guard = self
             .style
             .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (guard.border_width, guard.corner_radius)
+    }
+
+    /// Returns a snapshot of the full active [`TooltipStyle`].
+    #[must_use]
+    pub fn tooltip_style(&self) -> TooltipStyle {
+        self.style
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Returns the pending or visible [`TooltipRequest`], if any.
@@ -819,17 +1096,19 @@ impl TooltipManager {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.visible_request()?.clone()
         };
+        let style = self.tooltip_style();
         let rect = self.active_rect().unwrap_or_else(|| {
-            let est = estimate_tooltip_size(&req.text);
+            let est = estimate_tooltip_size_with_style(&req.text, &style);
             compute_request_tooltip_rect(&req, est, TOOLTIP_OFFSET_PX)
         });
-        let (border_width, corner_radius) = self.style();
         Some(TooltipSnapshot {
             owner_id: req.owner_id,
             text: req.text,
             rect,
-            border_width,
-            corner_radius,
+            border_width: style.border_width,
+            corner_radius: style.corner_radius,
+            font_scale: style.font_scale,
+            font_family: style.font_family,
             monitor_global_id: req.monitor_global_id,
         })
     }
@@ -929,10 +1208,24 @@ impl TooltipManager {
         cmd
     }
 
+    fn recompute_visible_geometry(&self) {
+        let Some(req) = self.visible_request() else {
+            return;
+        };
+        let style = self.tooltip_style();
+        let est = estimate_tooltip_size_with_style(&req.text, &style);
+        let rect = compute_request_tooltip_rect(&req, est, TOOLTIP_OFFSET_PX);
+        *self
+            .last_geometry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rect);
+    }
+
     fn apply_geometry(&self, cmd: &TooltipCommand) {
         match cmd {
             TooltipCommand::Show(req) => {
-                let est = estimate_tooltip_size(&req.text);
+                let style = self.tooltip_style();
+                let est = estimate_tooltip_size_with_style(&req.text, &style);
                 let rect = compute_request_tooltip_rect(req, est, TOOLTIP_OFFSET_PX);
                 *self
                     .last_geometry
@@ -2513,5 +2806,239 @@ mod tests {
 
         let _ = mgr.hover_leave("bar-launcher-btn", t0 + Duration::from_millis(450));
         assert!(mgr.active_snapshot().is_none());
+    }
+
+    #[test]
+    fn normalize_tooltip_text_strips_outer_blank_lines_and_normalizes_line_endings() {
+        assert_eq!(normalize_tooltip_text("  Hello  "), "Hello");
+        assert_eq!(
+            normalize_tooltip_text("Audio · Built-in Speaker (65%)\n"),
+            "Audio · Built-in Speaker (65%)"
+        );
+        assert_eq!(
+            normalize_tooltip_text("Line 1  \r\n  Line 2\r\n\r\n"),
+            "Line 1\nLine 2"
+        );
+        assert_eq!(
+            normalize_tooltip_text("\n\n  Title\n\n  Body  \n\n"),
+            "Title\n\nBody"
+        );
+        assert_eq!(normalize_tooltip_text("A\n\n"), "A");
+        assert_eq!(normalize_tooltip_text("   \r\n\t\n  "), "");
+    }
+
+    #[test]
+    fn estimate_tooltip_size_handles_wrapping_multiline_trailing_newlines_and_font_scale() {
+        // Single-line baseline matches 1 line (14px) + 2*7px pad + 2*1px border = 30px.
+        let (short_w, short_h) = estimate_tooltip_size("Hello");
+        assert!((TOOLTIP_MIN_WIDTH..80.0).contains(&short_w));
+        assert_eq!(short_h, 30.0);
+
+        // Trailing newlines / outer blank lines must produce identical dimensions to trimmed text.
+        assert_eq!(
+            estimate_tooltip_size("Audio · Built-in Speaker (65%)\n"),
+            estimate_tooltip_size("Audio · Built-in Speaker (65%)")
+        );
+        assert_eq!(
+            estimate_tooltip_size("Line 1\nLine 2\n\n"),
+            estimate_tooltip_size("Line 1\nLine 2")
+        );
+        assert_eq!(estimate_tooltip_size("A\n\n"), estimate_tooltip_size("A"));
+
+        // Explicit 2-line and 3-line tooltips grow by one line height per line.
+        let (_, two_line_h) = estimate_tooltip_size("Line 1\nLine 2");
+        let (_, three_line_h) = estimate_tooltip_size("Line 1\nLine 2\nLine 3");
+        assert_eq!(two_line_h, 44.0);
+        assert_eq!(three_line_h, 58.0);
+
+        // Long single-line and multi-line strings wrap within TOOLTIP_MAX_WIDTH and grow vertically
+        // instead of overflowing horizontally.
+        let (long_w, long_h) = estimate_tooltip_size(
+            "2026-12-13 · 16:00:00 (click for calendar · right-click to cycle format)",
+        );
+        assert!(long_w <= TOOLTIP_MAX_WIDTH);
+        assert!(
+            long_h > short_h,
+            "long tooltip must wrap onto multiple lines: {long_w}x{long_h}"
+        );
+
+        let (rec_w, rec_h) = estimate_tooltip_size(
+            "Record Video (Mod+Shift+R)\nLeft-click: open Video overlay · Middle-click: quick record screen · Right-click: Capture panel",
+        );
+        assert!(rec_w <= TOOLTIP_MAX_WIDTH);
+        assert!(
+            rec_h > two_line_h,
+            "long second line must wrap into >= 3 lines: {rec_w}x{rec_h}"
+        );
+
+        // Font scale increases measured dimensions monotonically.
+        let base_style = TooltipStyle::default();
+        let scaled_style = TooltipStyle {
+            font_scale: 1.5,
+            ..TooltipStyle::default()
+        };
+        let (base_w, base_h) = estimate_tooltip_size_with_style("Volume 65%", &base_style);
+        let (big_w, big_h) = estimate_tooltip_size_with_style("Volume 65%", &scaled_style);
+        assert!(big_w > base_w, "1.5x font scale must widen tooltip");
+        assert!(big_h > base_h, "1.5x font scale must heighten tooltip");
+
+        // Custom monospace family shapes wider on narrow glyphs than proportional Inter.
+        // Using the CSS family list `"ui-monospace, monospace"` resolves to the platform's
+        // installed monospace font regardless of which specific distro font pack is present.
+        let prop_style = TooltipStyle::default();
+        let mono_style = TooltipStyle {
+            font_family: Some("ui-monospace, monospace".to_owned()),
+            ..TooltipStyle::default()
+        };
+        let (prop_w, _) = estimate_tooltip_size_with_style("iiiiiiiiiiiiii", &prop_style);
+        let (mono_w, _) = estimate_tooltip_size_with_style("iiiiiiiiiiiiii", &mono_style);
+        assert!(
+            mono_w > prop_w,
+            "custom monospace font must measure wider than proportional sans on narrow glyphs: mono={mono_w}, prop={prop_w}"
+        );
+    }
+
+    #[test]
+    fn tooltip_manager_normalizes_text_and_recomputes_rect_on_token_typography_change() {
+        let mgr = TooltipManager::new();
+        let t0 = Instant::now();
+        let req = TooltipRequest {
+            owner_id: "audio".to_owned(),
+            text: "  Audio · Built-in Speaker (65%)\n\n".to_owned(),
+            anchor_rect: LogicalRect {
+                x: 400.0,
+                y: 0.0,
+                width: 32.0,
+                height: 30.0,
+            },
+            bar_edge: BarEdge::Top,
+            is_panel: false,
+            monitor_size: (1920.0, 1080.0),
+            monitor_global_id: Some(1),
+        };
+        let _ = mgr.hover_enter(req, t0);
+        let _ = mgr.tick(t0 + TOOLTIP_INITIAL_DELAY);
+
+        let snap_1x = mgr.active_snapshot().expect("visible tooltip at 1x");
+        assert_eq!(snap_1x.text, "Audio · Built-in Speaker (65%)");
+        assert_eq!(snap_1x.rect.height, 30.0);
+
+        let mut tokens = SemanticTokens::dark_default();
+        tokens.typography.base_size = 18.0; // 1.5x font scale
+        mgr.set_style_from_tokens(&tokens);
+
+        let snap_15x = mgr.active_snapshot().expect("visible tooltip at 1.5x");
+        assert!((snap_15x.font_scale - 1.5).abs() < 1e-4);
+        assert!(
+            snap_15x.rect.width > snap_1x.rect.width && snap_15x.rect.height > snap_1x.rect.height,
+            "updating tokens typography must live-resize visible tooltip: 1x={:?}, 1.5x={:?}",
+            snap_1x.rect,
+            snap_15x.rect
+        );
+    }
+
+    #[test]
+    fn default_inter_tooltip_sizing_ignores_thread_local_family_overrides() {
+        let sample = "iiiiiiiiiiiiii";
+        let baseline = estimate_tooltip_size(sample);
+
+        let _families =
+            rune::text::with_families("ui-monospace, monospace", "ui-monospace, monospace");
+        let under_override_default = estimate_tooltip_size(sample);
+        let under_override_explicit_inter = estimate_tooltip_size_with_style(
+            sample,
+            &TooltipStyle {
+                font_family: Some("Inter".to_owned()),
+                ..TooltipStyle::default()
+            },
+        );
+        let under_override_mono = estimate_tooltip_size_with_style(
+            sample,
+            &TooltipStyle {
+                font_family: Some("ui-monospace, monospace".to_owned()),
+                ..TooltipStyle::default()
+            },
+        );
+
+        assert_eq!(
+            under_override_default, baseline,
+            "default Inter tooltip sizing must stay locked to Inter despite thread-local Family::Sans override"
+        );
+        assert_eq!(under_override_explicit_inter, baseline);
+        assert!(
+            under_override_mono.0 > baseline.0,
+            "explicit ui-monospace must still measure wider than Inter: mono={under_override_mono:?}, inter={baseline:?}"
+        );
+    }
+
+    #[test]
+    fn tooltip_style_from_tokens_normalizes_unclamped_and_non_positive_base_sizes() {
+        let mut zero_tokens = SemanticTokens::dark_default();
+        zero_tokens.typography.base_size = 0.0;
+        let zero_style = TooltipStyle::from_tokens(&zero_tokens);
+        assert!(
+            (zero_style.font_scale - 0.5).abs() < 1e-6,
+            "finite base_size <= 0.0 must normalize to 6.0pt (font_scale = 0.5), got {}",
+            zero_style.font_scale
+        );
+
+        let mut neg_tokens = SemanticTokens::dark_default();
+        neg_tokens.typography.base_size = -12.0;
+        let neg_style = TooltipStyle::from_tokens(&neg_tokens);
+        assert!((neg_style.font_scale - 0.5).abs() < 1e-6);
+
+        let mut nan_tokens = SemanticTokens::dark_default();
+        nan_tokens.typography.base_size = f32::NAN;
+        let nan_style = TooltipStyle::from_tokens(&nan_tokens);
+        assert!((nan_style.font_scale - 1.0).abs() < 1e-6);
+
+        let mut huge_tokens = SemanticTokens::dark_default();
+        huge_tokens.typography.base_size = 96.0;
+        let huge_style = TooltipStyle::from_tokens(&huge_tokens);
+        assert!((huge_style.font_scale - 2.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn logical_rect_to_protocol_input_rect_rounds_outward_and_rejects_empty() {
+        assert_eq!(
+            LogicalRect {
+                x: 100.0,
+                y: 52.0,
+                width: 380.0,
+                height: 92.0,
+            }
+            .to_protocol_input_rect(),
+            Some((100, 52, 380, 92))
+        );
+        assert_eq!(
+            LogicalRect {
+                x: 1046.4,
+                y: 52.2,
+                width: 380.0,
+                height: 92.6,
+            }
+            .to_protocol_input_rect(),
+            Some((1046, 52, 381, 93))
+        );
+        assert_eq!(
+            LogicalRect {
+                x: 10.0,
+                y: 20.0,
+                width: 0.0,
+                height: 40.0,
+            }
+            .to_protocol_input_rect(),
+            None
+        );
+        assert_eq!(
+            LogicalRect {
+                x: f32::NAN,
+                y: 20.0,
+                width: 100.0,
+                height: 40.0,
+            }
+            .to_protocol_input_rect(),
+            None
+        );
     }
 }

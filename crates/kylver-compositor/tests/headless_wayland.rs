@@ -24,12 +24,21 @@ use wayland_client::{
     backend::ObjectId,
     protocol::{
         wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
-        wl_data_source, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
-        wl_subcompositor, wl_subsurface, wl_surface,
+        wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
+        wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
     },
 };
 use wayland_protocols::{
-    wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1},
+    wp::{
+        fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1},
+        pointer_constraints::zv1::client::{
+            zwp_confined_pointer_v1, zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
+        },
+        primary_selection::zv1::client::{
+            zwp_primary_selection_device_manager_v1, zwp_primary_selection_device_v1,
+            zwp_primary_selection_offer_v1, zwp_primary_selection_source_v1,
+        },
+    },
     xdg::{
         decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1},
         shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base},
@@ -109,9 +118,35 @@ struct TestClient {
     decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     seat: Option<wl_seat::WlSeat>,
     data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
+    pointer_constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
     pointer: Option<wl_pointer::WlPointer>,
+    pointer_buttons: Vec<(u32, wl_pointer::ButtonState)>,
+    last_pointer_enter_serial: Option<u32>,
+    pointer_locked: bool,
+    pointer_unlock_count: usize,
+    pointer_confined: bool,
+    pointer_unconfine_count: usize,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    keyboard_entered: bool,
+    last_keyboard_enter_serial: Option<u32>,
+    keyboard_enter_keys: Vec<Vec<u32>>,
+    keyboard_events: Vec<(u32, wl_keyboard::KeyState)>,
+    keyboard_modifiers: Vec<(u32, u32, u32, u32)>,
     data_device: Option<wl_data_device::WlDataDevice>,
+    clipboard_selection_events: Vec<bool>,
+    clipboard_selection_offer: Option<wl_data_offer::WlDataOffer>,
+    primary_selection_manager:
+        Option<zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1>,
+    primary_selection_device: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
+    primary_selection_events: Vec<bool>,
+    primary_selection_offer: Option<zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1>,
+    primary_selection_mimes: Vec<String>,
     last_button_press_serial: Option<u32>,
+    pointer_motion_count: usize,
+    pointer_entered_surface: Option<ObjectId>,
+    pointer_enter_count: usize,
+    pointer_leave_count: usize,
+    last_pointer_local: Option<(f64, f64)>,
     dnd_offers: Vec<String>,
     active_offer: Option<wl_data_offer::WlDataOffer>,
     dnd_entered: bool,
@@ -278,6 +313,26 @@ impl Dispatch<wl_registry::WlRegistry, ()> for TestClient {
                     let _ =
                         registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, ());
                 }
+                "zwp_pointer_constraints_v1" => {
+                    state.pointer_constraints = Some(
+                        registry.bind::<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ),
+                    );
+                }
+                "zwp_primary_selection_device_manager_v1" => {
+                    state.primary_selection_manager = Some(
+                        registry.bind::<zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ),
+                    );
+                }
                 _ => {}
             }
         }
@@ -382,6 +437,52 @@ wayland_client::delegate_noop!(TestClient: ignore wl_seat::WlSeat);
 wayland_client::delegate_noop!(TestClient: ignore wl_output::WlOutput);
 wayland_client::delegate_noop!(TestClient: ignore wl_data_device_manager::WlDataDeviceManager);
 wayland_client::delegate_noop!(TestClient: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
+wayland_client::delegate_noop!(TestClient: ignore zwp_pointer_constraints_v1::ZwpPointerConstraintsV1);
+wayland_client::delegate_noop!(TestClient: ignore zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1);
+
+impl Dispatch<zwp_locked_pointer_v1::ZwpLockedPointerV1, ()> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &zwp_locked_pointer_v1::ZwpLockedPointerV1,
+        event: zwp_locked_pointer_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_locked_pointer_v1::Event::Locked => {
+                state.pointer_locked = true;
+            }
+            zwp_locked_pointer_v1::Event::Unlocked => {
+                state.pointer_locked = false;
+                state.pointer_unlock_count += 1;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwp_confined_pointer_v1::ZwpConfinedPointerV1, ()> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &zwp_confined_pointer_v1::ZwpConfinedPointerV1,
+        event: zwp_confined_pointer_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_confined_pointer_v1::Event::Confined => {
+                state.pointer_confined = true;
+            }
+            zwp_confined_pointer_v1::Event::Unconfined => {
+                state.pointer_confined = false;
+                state.pointer_unconfine_count += 1;
+            }
+            _ => {}
+        }
+    }
+}
 
 impl Dispatch<wl_pointer::WlPointer, ()> for TestClient {
     fn event(
@@ -392,13 +493,90 @@ impl Dispatch<wl_pointer::WlPointer, ()> for TestClient {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_pointer::Event::Button {
-            serial,
-            state: WEnum::Value(wl_pointer::ButtonState::Pressed),
-            ..
-        } = event
-        {
-            state.last_button_press_serial = Some(serial);
+        match event {
+            wl_pointer::Event::Enter {
+                serial,
+                surface,
+                surface_x,
+                surface_y,
+            } => {
+                state.last_pointer_enter_serial = Some(serial);
+                state.pointer_entered_surface = Some(surface.id());
+                state.pointer_enter_count += 1;
+                state.last_pointer_local = Some((surface_x, surface_y));
+            }
+            wl_pointer::Event::Leave { .. } => {
+                state.pointer_entered_surface = None;
+                state.pointer_leave_count += 1;
+            }
+            wl_pointer::Event::Button {
+                serial,
+                button,
+                state: WEnum::Value(btn_state),
+                ..
+            } => {
+                state.pointer_buttons.push((button, btn_state));
+                if btn_state == wl_pointer::ButtonState::Pressed {
+                    state.last_button_press_serial = Some(serial);
+                }
+            }
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state.pointer_motion_count += 1;
+                state.last_pointer_local = Some((surface_x, surface_y));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Enter { serial, keys, .. } => {
+                state.keyboard_entered = true;
+                state.last_keyboard_enter_serial = Some(serial);
+                let parsed: Vec<u32> = keys
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_ne_bytes)
+                    .collect();
+                state.keyboard_enter_keys.push(parsed);
+            }
+            wl_keyboard::Event::Leave { .. } => {
+                state.keyboard_entered = false;
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(key_state),
+                ..
+            } => {
+                state.keyboard_events.push((key, key_state));
+            }
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
+                state
+                    .keyboard_modifiers
+                    .push((mods_depressed, mods_latched, mods_locked, group));
+            }
+            _ => {}
         }
     }
 }
@@ -433,6 +611,10 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for TestClient {
             }
             wl_data_device::Event::Drop => {
                 state.dnd_dropped = true;
+            }
+            wl_data_device::Event::Selection { id } => {
+                state.clipboard_selection_events.push(id.is_some());
+                state.clipboard_selection_offer = id;
             }
             _ => {}
         }
@@ -481,6 +663,76 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for TestClient {
                 state.dnd_finished = true;
             }
             wl_data_source::Event::Cancelled => {
+                state.dnd_cancelled = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1, ()> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
+        event: zwp_primary_selection_device_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_primary_selection_device_v1::Event::DataOffer { .. } => {}
+            zwp_primary_selection_device_v1::Event::Selection { id } => {
+                state.primary_selection_events.push(id.is_some());
+                state.primary_selection_offer = id;
+            }
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(
+        TestClient,
+        zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
+        [
+            zwp_primary_selection_device_v1::EVT_DATA_OFFER_OPCODE => (
+                zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1,
+                ()
+            ),
+        ]
+    );
+}
+
+impl Dispatch<zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1, ()> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1,
+        event: zwp_primary_selection_offer_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwp_primary_selection_offer_v1::Event::Offer { mime_type } = event {
+            state.primary_selection_mimes.push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, ()> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
+        event: zwp_primary_selection_source_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_primary_selection_source_v1::Event::Send { fd, .. } => {
+                if let Some(ref payload) = state.dnd_payload_to_send {
+                    let mut file = File::from(fd);
+                    let _ = file.write_all(payload.as_bytes());
+                }
+            }
+            zwp_primary_selection_source_v1::Event::Cancelled => {
                 state.dnd_cancelled = true;
             }
             _ => {}
@@ -3356,4 +3608,2888 @@ fn headless_xdg_activation_rejects_untrusted_focus_steal_and_accepts_clicked_cli
         .handle
         .stop()
         .expect("clean xdg_activation shutdown");
+}
+
+#[test]
+fn stalled_client_survives_pointer_motion_burst_without_disconnect() {
+    let harness = TestHarness::start(Size::new(1000, 600));
+    let (_conn, mut queue, mut state) = harness.connect();
+    let qh = queue.handle();
+
+    state.pointer = Some(
+        state
+            .seat
+            .as_ref()
+            .expect("wl_seat bound")
+            .get_pointer(&qh, ()),
+    );
+
+    let win = ManagedTestWindow::create(1, &mut state, &qh);
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win.ack_and_attach(&mut state);
+    queue.roundtrip(&mut state).expect("initial map roundtrip");
+
+    // Wait for the initial spawn scale spring (`0.94 -> 1.0`) to settle so continuous pointer
+    // focus refresh does not emit additional surface-motion updates during the exact-count burst.
+    let poses = wait_for_poses(
+        &harness.handle,
+        &mut queue,
+        &mut state,
+        Duration::from_secs(2),
+        |ps| {
+            ps.first()
+                .is_some_and(|p| (p.visual.scale - p.desired.scale).abs() < 1e-3)
+        },
+    );
+    let pose = poses
+        .first()
+        .expect("mapped window must have a visible pose");
+    let cx = f64::from(pose.visual.rect.x + pose.visual.rect.width * 0.5);
+    let cy = f64::from(pose.visual.rect.y + pose.visual.rect.height * 0.5);
+
+    // Enter the mapped surface first while the client is actively reading.
+    harness
+        .handle
+        .send_pointer_motion(cx, cy)
+        .expect("initial pointer enter");
+    queue
+        .roundtrip(&mut state)
+        .expect("roundtrip after pointer enter");
+    let motions_before_burst = state.pointer_motion_count;
+
+    // Simulate a temporarily stalled client: send a large burst of high-frequency pointer
+    // motion events while the client does not read from its Wayland socket.
+    // With wayland-backend's default 4 KiB per-client outgoing buffer, 15,000 motions
+    // overflow the kernel socket buffer + 4 KiB user buffer and disconnect the client.
+    const BURST_MOTIONS: usize = 15_000;
+    for i in 0..BURST_MOTIONS {
+        let offset = if i % 2 == 0 { 0.0 } else { 1.0 };
+        harness
+            .handle
+            .send_pointer_motion(cx + offset, cy)
+            .expect("send burst pointer motion");
+    }
+
+    // Barrier: wait until the compositor has processed all 15,000 motion events before
+    // the client resumes reading.
+    let _ = harness
+        .handle
+        .compositor_snapshot()
+        .expect("compositor snapshot barrier after motion burst");
+
+    // Client resumes reading; it must still be connected, complete a roundtrip cleanly,
+    // and receive the queued burst of motion events.
+    queue
+        .roundtrip(&mut state)
+        .expect("stalled client must survive 15,000 pointer motions without disconnect");
+    let received_burst_motions = state.pointer_motion_count - motions_before_burst;
+    assert_eq!(
+        received_burst_motions, BURST_MOTIONS,
+        "client must receive all {BURST_MOTIONS} buffered pointer motion events after resuming"
+    );
+
+    win.destroy();
+    let _ = w1_cleanup_noop(&mut queue, &mut state);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+#[test]
+fn bound_key_release_without_press() {
+    const EV_LEFTMETA: u32 = 125;
+    const EV_RIGHT: u32 = 106;
+    const EV_A: u32 = 30;
+
+    let harness = TestHarness::start(Size::new(1000, 600));
+    let (_conn, mut queue, mut state) = harness.connect();
+    let qh = queue.handle();
+
+    state.keyboard = Some(
+        state
+            .seat
+            .as_ref()
+            .expect("wl_seat bound")
+            .get_keyboard(&qh, ()),
+    );
+    queue
+        .roundtrip(&mut state)
+        .expect("wl_keyboard bind roundtrip");
+
+    let w1 = ManagedTestWindow::create(1, &mut state, &qh);
+    let w2 = ManagedTestWindow::create(2, &mut state, &qh);
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows
+            .get(&1)
+            .is_some_and(|w| w.last_size == Some((531, 576)))
+            && s.windows
+                .get(&2)
+                .is_some_and(|w| w.last_size == Some((435, 576)) && w.activated)
+    });
+    w1.ack_and_attach(&mut state);
+    w2.ack_and_attach(&mut state);
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.keyboard_entered
+    });
+
+    state.keyboard_events.clear();
+    state.keyboard_modifiers.clear();
+
+    // Mod+Right triggers ResizeFocused(+64, 0) without changing focus.
+    // Right's press is swallowed by the compositor, so its release must NOT leak to the client.
+    harness
+        .handle
+        .send_key(EV_LEFTMETA, true)
+        .expect("press Mod");
+    harness
+        .handle
+        .send_key(EV_RIGHT, true)
+        .expect("press Right");
+    harness
+        .handle
+        .send_key(EV_RIGHT, false)
+        .expect("release Right");
+    harness
+        .handle
+        .send_key(EV_LEFTMETA, false)
+        .expect("release Mod");
+
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows
+            .get(&1)
+            .is_some_and(|w| w.last_size == Some((595, 576)))
+            && s.windows
+                .get(&2)
+                .is_some_and(|w| w.last_size == Some((371, 576)))
+    });
+    let _ = harness
+        .handle
+        .compositor_snapshot()
+        .expect("barrier after Mod+Right");
+    queue
+        .roundtrip(&mut state)
+        .expect("roundtrip after Mod+Right");
+
+    let right_presses = state
+        .keyboard_events
+        .iter()
+        .filter(|&&(k, st)| k == EV_RIGHT && st == wl_keyboard::KeyState::Pressed)
+        .count();
+    let right_releases = state
+        .keyboard_events
+        .iter()
+        .filter(|&&(k, st)| k == EV_RIGHT && st == wl_keyboard::KeyState::Released)
+        .count();
+    assert_eq!(
+        (right_presses, right_releases),
+        (0, 0),
+        "intercepted Mod+Right must deliver neither press nor release of key {EV_RIGHT}, got {:?}",
+        state.keyboard_events
+    );
+
+    // Modifier key (Mod) WAS forwarded on press, so its release MUST still be forwarded.
+    let mod_presses = state
+        .keyboard_events
+        .iter()
+        .filter(|&&(k, st)| k == EV_LEFTMETA && st == wl_keyboard::KeyState::Pressed)
+        .count();
+    let mod_releases = state
+        .keyboard_events
+        .iter()
+        .filter(|&&(k, st)| k == EV_LEFTMETA && st == wl_keyboard::KeyState::Released)
+        .count();
+    assert_eq!(
+        (mod_presses, mod_releases),
+        (1, 1),
+        "forwarded modifier key must deliver both press and release, got {:?}",
+        state.keyboard_events
+    );
+    assert_eq!(
+        state.keyboard_modifiers.last().map(|m| m.0),
+        Some(0),
+        "depressed modifiers must return to 0 after releasing Mod"
+    );
+
+    // Normal unbound key still delivers both press and release cleanly.
+    state.keyboard_events.clear();
+    harness.handle.send_key(EV_A, true).expect("press A");
+    harness.handle.send_key(EV_A, false).expect("release A");
+    let _ = harness
+        .handle
+        .compositor_snapshot()
+        .expect("barrier after A");
+    queue.roundtrip(&mut state).expect("roundtrip after A");
+    assert_eq!(
+        state.keyboard_events,
+        vec![
+            (EV_A, wl_keyboard::KeyState::Pressed),
+            (EV_A, wl_keyboard::KeyState::Released),
+        ],
+        "normal unbound key must deliver press and release"
+    );
+
+    w2.destroy();
+    w1.destroy();
+    let _ = w1_cleanup_noop(&mut queue, &mut state);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+#[test]
+fn bound_key_release_after_focus_change() {
+    const EV_LEFTMETA: u32 = 125;
+    const EV_TAB: u32 = 15;
+    const EV_A: u32 = 30;
+
+    let harness = TestHarness::start(Size::new(1000, 600));
+
+    let (_conn_a, mut queue_a, mut client_a) = harness.connect();
+    let qh_a = queue_a.handle();
+    client_a.keyboard = Some(
+        client_a
+            .seat
+            .as_ref()
+            .expect("client A wl_seat bound")
+            .get_keyboard(&qh_a, ()),
+    );
+    queue_a
+        .roundtrip(&mut client_a)
+        .expect("client A keyboard bind");
+
+    let (_conn_b, mut queue_b, mut client_b) = harness.connect();
+    let qh_b = queue_b.handle();
+    client_b.keyboard = Some(
+        client_b
+            .seat
+            .as_ref()
+            .expect("client B wl_seat bound")
+            .get_keyboard(&qh_b, ()),
+    );
+    queue_b
+        .roundtrip(&mut client_b)
+        .expect("client B keyboard bind");
+
+    let win_a = ManagedTestWindow::create(1, &mut client_a, &qh_a);
+    pump_until(&mut queue_a, &mut client_a, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win_a.ack_and_attach(&mut client_a);
+    queue_a.roundtrip(&mut client_a).expect("map window A");
+
+    let win_b = ManagedTestWindow::create(2, &mut client_b, &qh_b);
+    pump_until(&mut queue_b, &mut client_b, Duration::from_secs(2), |s| {
+        s.windows
+            .get(&2)
+            .is_some_and(|w| w.last_size.is_some() && w.activated)
+    });
+    win_b.ack_and_attach(&mut client_b);
+    pump_until(&mut queue_b, &mut client_b, Duration::from_secs(2), |s| {
+        s.keyboard_entered
+    });
+    queue_a.roundtrip(&mut client_a).expect("sync client A");
+
+    client_a.keyboard_events.clear();
+    client_a.keyboard_enter_keys.clear();
+    client_a.keyboard_modifiers.clear();
+    client_b.keyboard_events.clear();
+    client_b.keyboard_enter_keys.clear();
+    client_b.keyboard_modifiers.clear();
+
+    // Mod+Tab switches focus from B -> A.
+    harness
+        .handle
+        .send_key(EV_LEFTMETA, true)
+        .expect("press Mod");
+    harness.handle.send_key(EV_TAB, true).expect("press Tab");
+
+    pump_until(&mut queue_a, &mut client_a, Duration::from_secs(2), |s| {
+        s.keyboard_entered && s.windows.get(&1).is_some_and(|w| w.activated)
+    });
+    assert_eq!(
+        client_a.keyboard_enter_keys.last().map(Vec::as_slice),
+        Some(&[EV_LEFTMETA][..]),
+        "client A wl_keyboard.enter keys must contain only forwarded Mod ({EV_LEFTMETA}), not intercepted Tab"
+    );
+
+    // Release Tab while A has focus, then release Mod.
+    harness.handle.send_key(EV_TAB, false).expect("release Tab");
+    harness
+        .handle
+        .send_key(EV_LEFTMETA, false)
+        .expect("release Mod");
+    let _ = harness
+        .handle
+        .compositor_snapshot()
+        .expect("barrier after Mod+Tab");
+    queue_a.roundtrip(&mut client_a).expect("roundtrip A");
+    queue_b.roundtrip(&mut client_b).expect("roundtrip B");
+
+    let tab_events_a: Vec<_> = client_a
+        .keyboard_events
+        .iter()
+        .copied()
+        .filter(|&(k, _)| k == EV_TAB)
+        .collect();
+    let tab_events_b: Vec<_> = client_b
+        .keyboard_events
+        .iter()
+        .copied()
+        .filter(|&(k, _)| k == EV_TAB)
+        .collect();
+    assert!(
+        tab_events_a.is_empty() && tab_events_b.is_empty(),
+        "stray Tab key event leaked after Mod+Tab focus change: client_a={tab_events_a:?}, client_b={tab_events_b:?}"
+    );
+    assert!(
+        client_a
+            .keyboard_events
+            .contains(&(EV_LEFTMETA, wl_keyboard::KeyState::Released)),
+        "client A must receive Mod release since Mod was held on enter: {:?}",
+        client_a.keyboard_events
+    );
+    assert_eq!(
+        client_a.keyboard_modifiers.last().map(|m| m.0),
+        Some(0),
+        "client A depressed modifiers must clear after Mod release"
+    );
+
+    // Now test releasing Mod BEFORE releasing Tab (Mod+Tab A -> B, release Mod, then release Tab).
+    client_a.keyboard_events.clear();
+    client_b.keyboard_events.clear();
+    harness
+        .handle
+        .send_key(EV_LEFTMETA, true)
+        .expect("press Mod");
+    harness.handle.send_key(EV_TAB, true).expect("press Tab");
+    pump_until(&mut queue_b, &mut client_b, Duration::from_secs(2), |s| {
+        s.keyboard_entered && s.windows.get(&2).is_some_and(|w| w.activated)
+    });
+    harness
+        .handle
+        .send_key(EV_LEFTMETA, false)
+        .expect("release Mod first");
+    harness
+        .handle
+        .send_key(EV_TAB, false)
+        .expect("release Tab second");
+    let _ = harness
+        .handle
+        .compositor_snapshot()
+        .expect("barrier after reverse release order");
+    queue_a.roundtrip(&mut client_a).expect("roundtrip A");
+    queue_b.roundtrip(&mut client_b).expect("roundtrip B");
+
+    assert!(
+        client_a.keyboard_events.iter().all(|&(k, _)| k != EV_TAB)
+            && client_b.keyboard_events.iter().all(|&(k, _)| k != EV_TAB),
+        "releasing Mod before Tab must still suppress Tab release: a={:?}, b={:?}",
+        client_a.keyboard_events,
+        client_b.keyboard_events
+    );
+
+    // Verify normal unbound key still works on newly focused client B.
+    client_b.keyboard_events.clear();
+    harness.handle.send_key(EV_A, true).expect("press A");
+    harness.handle.send_key(EV_A, false).expect("release A");
+    let _ = harness
+        .handle
+        .compositor_snapshot()
+        .expect("barrier after A");
+    queue_b.roundtrip(&mut client_b).expect("roundtrip B");
+    assert_eq!(
+        client_b.keyboard_events,
+        vec![
+            (EV_A, wl_keyboard::KeyState::Pressed),
+            (EV_A, wl_keyboard::KeyState::Released),
+        ],
+        "normal unbound key must still deliver press+release to focused client B"
+    );
+
+    win_b.destroy();
+    win_a.destroy();
+    let _ = w1_cleanup_noop(&mut queue_b, &mut client_b);
+    let _ = w1_cleanup_noop(&mut queue_a, &mut client_a);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+#[test]
+fn overview_key_release_does_not_leak_to_clients() {
+    const EV_LEFTMETA: u32 = 125;
+    const EV_O: u32 = 24;
+    const EV_ESC: u32 = 1;
+
+    let harness = TestHarness::start(Size::new(1000, 600));
+    let (_conn, mut queue, mut state) = harness.connect();
+    let qh = queue.handle();
+
+    state.keyboard = Some(
+        state
+            .seat
+            .as_ref()
+            .expect("wl_seat bound")
+            .get_keyboard(&qh, ()),
+    );
+    queue
+        .roundtrip(&mut state)
+        .expect("wl_keyboard bind roundtrip");
+
+    let w1 = ManagedTestWindow::create(1, &mut state, &qh);
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    w1.ack_and_attach(&mut state);
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.keyboard_entered
+    });
+
+    state.keyboard_events.clear();
+
+    // Open overview with Mod+O, then close with Escape.
+    harness
+        .handle
+        .send_key(EV_LEFTMETA, true)
+        .expect("press Mod");
+    harness.handle.send_key(EV_O, true).expect("press O");
+    harness.handle.send_key(EV_O, false).expect("release O");
+    harness
+        .handle
+        .send_key(EV_LEFTMETA, false)
+        .expect("release Mod");
+    let snap = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snapshot while in overview");
+    assert!(snap.overview.is_some(), "Mod+O must enter overview");
+
+    harness.handle.send_key(EV_ESC, true).expect("press Esc");
+    harness.handle.send_key(EV_ESC, false).expect("release Esc");
+    let snap = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snapshot after exiting overview");
+    assert!(snap.overview.is_none(), "Escape must exit overview");
+
+    queue
+        .roundtrip(&mut state)
+        .expect("roundtrip after overview exit");
+
+    let leaked: Vec<_> = state
+        .keyboard_events
+        .iter()
+        .copied()
+        .filter(|&(k, _)| k == EV_O || k == EV_ESC)
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "overview toggle/exit keys must not leak press or release to client: {leaked:?}"
+    );
+
+    // Also verify entering overview and exiting via Mod+O (where Mod is pressed while overview
+    // is active, held across exit, and released afterwards): neither Mod nor O leaks a stray
+    // key release, and the client's depressed modifiers still return to 0.
+    state.keyboard_events.clear();
+    state.keyboard_modifiers.clear();
+    harness
+        .handle
+        .send_key(EV_LEFTMETA, true)
+        .expect("press Mod to enter overview");
+    harness
+        .handle
+        .send_key(EV_O, true)
+        .expect("press O to enter overview");
+    harness
+        .handle
+        .send_key(EV_O, false)
+        .expect("release O after enter");
+    harness
+        .handle
+        .send_key(EV_LEFTMETA, false)
+        .expect("release Mod after enter");
+    assert!(
+        harness
+            .handle
+            .compositor_snapshot()
+            .expect("snapshot in overview")
+            .overview
+            .is_some()
+    );
+    queue
+        .roundtrip(&mut state)
+        .expect("flush before Mod+O exit");
+    state.keyboard_events.clear();
+    state.keyboard_modifiers.clear();
+
+    harness
+        .handle
+        .send_key(EV_LEFTMETA, true)
+        .expect("press Mod inside overview");
+    harness
+        .handle
+        .send_key(EV_O, true)
+        .expect("press O to exit overview");
+    harness
+        .handle
+        .send_key(EV_O, false)
+        .expect("release O after exit");
+    harness
+        .handle
+        .send_key(EV_LEFTMETA, false)
+        .expect("release Mod after exit");
+    assert!(
+        harness
+            .handle
+            .compositor_snapshot()
+            .expect("snapshot after Mod+O exit")
+            .overview
+            .is_none(),
+        "Mod+O inside overview must exit overview"
+    );
+    queue
+        .roundtrip(&mut state)
+        .expect("roundtrip after Mod+O exit");
+
+    assert!(
+        state.keyboard_events.is_empty(),
+        "keys pressed inside overview must not leak press or release after exit: {:?}",
+        state.keyboard_events
+    );
+    if let Some(&(depressed, _, _, _)) = state.keyboard_modifiers.last() {
+        assert_eq!(
+            depressed, 0,
+            "depressed modifiers must return to 0 after releasing suppressed Mod"
+        );
+    }
+
+    w1.destroy();
+    let _ = w1_cleanup_noop(&mut queue, &mut state);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+#[test]
+fn cursor_position_hint_over_floating_window_does_not_steal_focus_or_break_pointer_lock() {
+    const BTN_LEFT: u32 = 0x110;
+
+    let harness = TestHarness::start_with_layout(Size::new(1280, 720), Some("kylver.tiling"));
+    let (_conn_a, mut queue_a, mut client_a) = harness.connect();
+    let qh_a = queue_a.handle();
+    let (_conn_b, mut queue_b, mut client_b) = harness.connect();
+    let qh_b = queue_b.handle();
+
+    client_a.pointer = Some(
+        client_a
+            .seat
+            .as_ref()
+            .expect("client A wl_seat")
+            .get_pointer(&qh_a, ()),
+    );
+    client_b.pointer = Some(
+        client_b
+            .seat
+            .as_ref()
+            .expect("client B wl_seat")
+            .get_pointer(&qh_b, ()),
+    );
+    queue_a
+        .roundtrip(&mut client_a)
+        .expect("client A pointer bind");
+    queue_b
+        .roundtrip(&mut client_b)
+        .expect("client B pointer bind");
+
+    // Map tiled window A (window 1) and second window B (window 2).
+    let win_a = ManagedTestWindow::create(1, &mut client_a, &qh_a);
+    pump_until(&mut queue_a, &mut client_a, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win_a.ack_and_attach(&mut client_a);
+    queue_a.roundtrip(&mut client_a).expect("commit A");
+
+    let win_b = ManagedTestWindow::create(2, &mut client_b, &qh_b);
+    pump_until(&mut queue_b, &mut client_b, Duration::from_secs(2), |s| {
+        s.windows.get(&2).is_some_and(|w| w.last_size.is_some())
+    });
+    win_b.ack_and_attach(&mut client_b);
+    queue_b.roundtrip(&mut client_b).expect("commit B");
+
+    // Float window B so it overlaps tiled window A at a higher z-index.
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+V").expect("parse Mod+V"))
+        .expect("float window B");
+
+    // Wait for floating B's visual pose to settle above tiled A.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let (id_a, id_b, rect_a, rect_b) = loop {
+        let _ = queue_a.roundtrip(&mut client_a);
+        let _ = queue_b.roundtrip(&mut client_b);
+        let poses = harness.handle.window_poses().expect("query window poses");
+        if poses.len() == 2 {
+            let mut sorted = poses;
+            sorted.sort_by_key(|p| p.id);
+            let pose_a = &sorted[0];
+            let pose_b = &sorted[1];
+            if pose_b.visual.z_index > pose_a.visual.z_index
+                && pose_a.visual.opacity > 0.9
+                && pose_b.visual.opacity > 0.9
+                && pose_b.visual.rect.width > 100.0
+                && pose_b.visual.rect.height > 100.0
+            {
+                break (pose_a.id, pose_b.id, pose_a.visual.rect, pose_b.visual.rect);
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for tiled A + overlapping floating B poses"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    // Pick a point strictly inside A and outside B, and a hint point inside both A and B.
+    let a_only_x = f64::from(rect_a.x + 24.0);
+    let a_only_y = f64::from(rect_a.y + 24.0);
+    assert!(
+        a_only_x < f64::from(rect_b.x) || a_only_y < f64::from(rect_b.y),
+        "expected uncovered corner of tiled A ({rect_a:?}) outside floating B ({rect_b:?})"
+    );
+    let overlap_x =
+        f64::from(rect_b.x + rect_b.width * 0.5).min(f64::from(rect_a.x + rect_a.width - 10.0));
+    let overlap_y =
+        f64::from(rect_b.y + rect_b.height * 0.5).min(f64::from(rect_a.y + rect_a.height - 10.0));
+    assert!(
+        overlap_x >= f64::from(rect_b.x)
+            && overlap_x < f64::from(rect_b.x + rect_b.width)
+            && overlap_y >= f64::from(rect_b.y)
+            && overlap_y < f64::from(rect_b.y + rect_b.height),
+        "overlap point ({overlap_x}, {overlap_y}) must lie inside floating B ({rect_b:?})"
+    );
+
+    // Move pointer into uncovered region of tiled A and click to focus A cleanly.
+    harness
+        .handle
+        .send_pointer_motion(a_only_x, a_only_y)
+        .expect("move pointer into A");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, true)
+        .expect("press A");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, false)
+        .expect("release A");
+    pump_until(&mut queue_a, &mut client_a, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.activated)
+    });
+    pump_until(&mut queue_b, &mut client_b, Duration::from_secs(2), |s| {
+        s.windows.get(&2).is_some_and(|w| !w.activated)
+    });
+    assert_eq!(
+        harness
+            .handle
+            .compositor_snapshot()
+            .expect("snapshot")
+            .focused_window_id,
+        Some(id_a.0)
+    );
+
+    // Lock the pointer on tiled window A.
+    let constraints_a = client_a
+        .pointer_constraints
+        .as_ref()
+        .expect("client A zwp_pointer_constraints_v1");
+    let pointer_a = client_a.pointer.as_ref().expect("client A wl_pointer");
+    let locked_pointer = constraints_a.lock_pointer(
+        &win_a.surface,
+        pointer_a,
+        None,
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+        &qh_a,
+        (),
+    );
+    pump_until(&mut queue_a, &mut client_a, Duration::from_secs(2), |s| {
+        s.pointer_locked
+    });
+
+    // Set cursor position hint to a surface-local coordinate on A that falls inside floating B's
+    // visual bounds, then commit while keeping the lock active.
+    client_a.pointer_buttons.clear();
+    client_b.pointer_buttons.clear();
+    let hint_local_x = overlap_x - f64::from(rect_a.x);
+    let hint_local_y = overlap_y - f64::from(rect_a.y);
+    locked_pointer.set_cursor_position_hint(hint_local_x, hint_local_y);
+    win_a.surface.commit();
+    queue_a
+        .roundtrip(&mut client_a)
+        .expect("commit cursor_position_hint");
+    assert!(
+        client_a.pointer_locked,
+        "pointer lock must remain active after cursor_position_hint commit"
+    );
+
+    // Clicking while locked must NOT steal focus to floating B or deactivate A's pointer lock,
+    // and the button press+release must be delivered to A (not B).
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, true)
+        .expect("press while locked");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, false)
+        .expect("release while locked");
+    // Drain the FIFO `control_tx` channel before Wayland roundtrips so both button events are
+    // guaranteed processed and flushed on the compositor loop.
+    let snap_locked = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snapshot after locked click");
+    queue_a
+        .roundtrip(&mut client_a)
+        .expect("roundtrip A after locked click");
+    queue_b
+        .roundtrip(&mut client_b)
+        .expect("roundtrip B after locked click");
+
+    assert_eq!(
+        snap_locked.focused_window_id,
+        Some(id_a.0),
+        "click while pointer lock is active must keep focus on A"
+    );
+    assert!(
+        client_a.windows.get(&1).is_some_and(|w| w.activated),
+        "window A must remain activated after click during pointer lock"
+    );
+    assert!(
+        client_b.windows.get(&2).is_some_and(|w| !w.activated),
+        "overlapping floating window B must NOT become activated during A's pointer lock"
+    );
+    assert!(
+        client_a.pointer_locked && client_a.pointer_unlock_count == 0,
+        "pointer lock on A must stay active (locked={}, unlocks={})",
+        client_a.pointer_locked,
+        client_a.pointer_unlock_count
+    );
+    assert_eq!(
+        client_a.pointer_buttons,
+        vec![
+            (BTN_LEFT, wl_pointer::ButtonState::Pressed),
+            (BTN_LEFT, wl_pointer::ButtonState::Released),
+        ],
+        "locked window A must receive the pointer button press+release"
+    );
+    assert!(
+        client_b.pointer_buttons.is_empty(),
+        "overlapping floating window B must NOT receive clicks while A holds a pointer lock: {:?}",
+        client_b.pointer_buttons
+    );
+
+    // Once A destroys the pointer lock, clicking at the hinted location inside floating B must
+    // focus B and deliver the button event to B (not A) with a strictly monotonic button serial.
+    locked_pointer.destroy();
+    queue_a
+        .roundtrip(&mut client_a)
+        .expect("roundtrip A after unlock");
+    client_a.pointer_buttons.clear();
+    client_b.pointer_buttons.clear();
+    client_b.last_pointer_enter_serial = None;
+    client_b.last_button_press_serial = None;
+
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, true)
+        .expect("press B after unlock");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, false)
+        .expect("release B after unlock");
+    let snap_unlocked = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snapshot after clicking B");
+    queue_b
+        .roundtrip(&mut client_b)
+        .expect("roundtrip B after clicking B");
+    queue_a
+        .roundtrip(&mut client_a)
+        .expect("roundtrip A after clicking B");
+
+    assert_eq!(
+        snap_unlocked.focused_window_id,
+        Some(id_b.0),
+        "clicking overlapping floating window B after unlock must focus B"
+    );
+    assert!(
+        client_b.windows.get(&2).is_some_and(|w| w.activated),
+        "window B must activate once clicked after unlock"
+    );
+    assert_eq!(
+        client_b.pointer_buttons,
+        vec![
+            (BTN_LEFT, wl_pointer::ButtonState::Pressed),
+            (BTN_LEFT, wl_pointer::ButtonState::Released),
+        ],
+        "window B must receive the post-unlock press+release"
+    );
+    let enter_serial = client_b
+        .last_pointer_enter_serial
+        .expect("client B must receive wl_pointer.enter on stale focus resync");
+    let button_serial = client_b
+        .last_button_press_serial
+        .expect("client B must receive wl_pointer.button press serial");
+    assert!(
+        button_serial > enter_serial,
+        "wl_pointer.button serial ({button_serial}) must be strictly newer than resynced wl_pointer.enter serial ({enter_serial})"
+    );
+    assert!(
+        client_a.windows.get(&1).is_some_and(|w| !w.activated),
+        "window A must deactivate once B is clicked after unlock"
+    );
+    assert!(
+        client_a.pointer_buttons.is_empty(),
+        "window A must NOT receive the post-unlock click that targeted B: {:?}",
+        client_a.pointer_buttons
+    );
+
+    win_b.destroy();
+    win_a.destroy();
+    let _ = w1_cleanup_noop(&mut queue_b, &mut client_b);
+    let _ = w1_cleanup_noop(&mut queue_a, &mut client_a);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+#[test]
+fn confined_pointer_over_overlapping_floating_window_keeps_focus_and_confinement() {
+    const BTN_LEFT: u32 = 0x110;
+
+    let harness = TestHarness::start_with_layout(Size::new(1280, 720), Some("kylver.tiling"));
+    let (_conn_a, mut queue_a, mut client_a) = harness.connect();
+    let qh_a = queue_a.handle();
+    let (_conn_b, mut queue_b, mut client_b) = harness.connect();
+    let qh_b = queue_b.handle();
+
+    client_a.pointer = Some(
+        client_a
+            .seat
+            .as_ref()
+            .expect("client A wl_seat")
+            .get_pointer(&qh_a, ()),
+    );
+    client_b.pointer = Some(
+        client_b
+            .seat
+            .as_ref()
+            .expect("client B wl_seat")
+            .get_pointer(&qh_b, ()),
+    );
+    queue_a
+        .roundtrip(&mut client_a)
+        .expect("client A pointer bind");
+    queue_b
+        .roundtrip(&mut client_b)
+        .expect("client B pointer bind");
+
+    let win_a = ManagedTestWindow::create(1, &mut client_a, &qh_a);
+    pump_until(&mut queue_a, &mut client_a, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win_a.ack_and_attach(&mut client_a);
+    queue_a.roundtrip(&mut client_a).expect("commit A");
+
+    let win_b = ManagedTestWindow::create(2, &mut client_b, &qh_b);
+    pump_until(&mut queue_b, &mut client_b, Duration::from_secs(2), |s| {
+        s.windows.get(&2).is_some_and(|w| w.last_size.is_some())
+    });
+    win_b.ack_and_attach(&mut client_b);
+    queue_b.roundtrip(&mut client_b).expect("commit B");
+
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+V").expect("parse Mod+V"))
+        .expect("float window B");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let (id_a, id_b, rect_a, rect_b) = loop {
+        let _ = queue_a.roundtrip(&mut client_a);
+        let _ = queue_b.roundtrip(&mut client_b);
+        let poses = harness.handle.window_poses().expect("query window poses");
+        if poses.len() == 2 {
+            let mut sorted = poses;
+            sorted.sort_by_key(|p| p.id);
+            let pose_a = &sorted[0];
+            let pose_b = &sorted[1];
+            if pose_b.visual.z_index > pose_a.visual.z_index
+                && pose_a.visual.opacity > 0.9
+                && pose_b.visual.opacity > 0.9
+                && pose_b.visual.rect.width > 100.0
+                && pose_b.visual.rect.height > 100.0
+            {
+                break (pose_a.id, pose_b.id, pose_a.visual.rect, pose_b.visual.rect);
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for tiled A + overlapping floating B poses"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    let a_only_x = f64::from(rect_a.x + 24.0);
+    let a_only_y = f64::from(rect_a.y + 24.0);
+    let overlap_x =
+        f64::from(rect_b.x + rect_b.width * 0.5).min(f64::from(rect_a.x + rect_a.width - 10.0));
+    let overlap_y =
+        f64::from(rect_b.y + rect_b.height * 0.5).min(f64::from(rect_a.y + rect_a.height - 10.0));
+
+    harness
+        .handle
+        .send_pointer_motion(a_only_x, a_only_y)
+        .expect("move pointer into A");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, true)
+        .expect("press A");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, false)
+        .expect("release A");
+    assert_eq!(
+        harness
+            .handle
+            .compositor_snapshot()
+            .expect("snapshot after focusing A")
+            .focused_window_id,
+        Some(id_a.0)
+    );
+    pump_until(&mut queue_a, &mut client_a, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.activated)
+    });
+
+    // Confine the pointer to tiled window A.
+    let constraints_a = client_a
+        .pointer_constraints
+        .as_ref()
+        .expect("client A zwp_pointer_constraints_v1");
+    let pointer_a = client_a.pointer.as_ref().expect("client A wl_pointer");
+    let confined_pointer = constraints_a.confine_pointer(
+        &win_a.surface,
+        pointer_a,
+        None,
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+        &qh_a,
+        (),
+    );
+    pump_until(&mut queue_a, &mut client_a, Duration::from_secs(2), |s| {
+        s.pointer_confined
+    });
+
+    // Move pointer into the region of A covered by floating B and click while confined.
+    client_a.pointer_buttons.clear();
+    client_b.pointer_buttons.clear();
+    harness
+        .handle
+        .send_pointer_motion(overlap_x, overlap_y)
+        .expect("move confined pointer into overlap");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, true)
+        .expect("press while confined");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, false)
+        .expect("release while confined");
+    // Drain the FIFO `control_tx` channel before Wayland roundtrips so motion + both button events
+    // are guaranteed processed and flushed on the compositor loop.
+    let snap_confined = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snapshot after confined click");
+    queue_a
+        .roundtrip(&mut client_a)
+        .expect("roundtrip A after confined click");
+    queue_b
+        .roundtrip(&mut client_b)
+        .expect("roundtrip B after confined click");
+
+    assert_eq!(
+        snap_confined.focused_window_id,
+        Some(id_a.0),
+        "click while pointer confinement is active must keep focus on A"
+    );
+    assert!(
+        client_a.pointer_confined && client_a.pointer_unconfine_count == 0,
+        "pointer confinement on A must remain active (confined={}, unconfines={})",
+        client_a.pointer_confined,
+        client_a.pointer_unconfine_count
+    );
+    assert_eq!(
+        client_a.pointer_buttons,
+        vec![
+            (BTN_LEFT, wl_pointer::ButtonState::Pressed),
+            (BTN_LEFT, wl_pointer::ButtonState::Released),
+        ],
+        "confined window A must receive the button event"
+    );
+    assert!(
+        client_b.pointer_buttons.is_empty(),
+        "overlapping floating window B must NOT steal clicks while A is confined"
+    );
+
+    // Destroy confinement; clicking at the overlap now focuses B and delivers to B.
+    confined_pointer.destroy();
+    queue_a
+        .roundtrip(&mut client_a)
+        .expect("roundtrip A after unconfine");
+    client_a.pointer_buttons.clear();
+    client_b.pointer_buttons.clear();
+
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, true)
+        .expect("press B after unconfine");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, false)
+        .expect("release B after unconfine");
+    let snap_unconfined = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snapshot after clicking B");
+    queue_b
+        .roundtrip(&mut client_b)
+        .expect("roundtrip B after clicking B");
+    queue_a
+        .roundtrip(&mut client_a)
+        .expect("roundtrip A after clicking B");
+
+    assert_eq!(snap_unconfined.focused_window_id, Some(id_b.0));
+    assert!(client_b.windows.get(&2).is_some_and(|w| w.activated));
+    assert_eq!(
+        client_b.pointer_buttons,
+        vec![
+            (BTN_LEFT, wl_pointer::ButtonState::Pressed),
+            (BTN_LEFT, wl_pointer::ButtonState::Released),
+        ]
+    );
+    assert!(client_a.pointer_buttons.is_empty());
+
+    win_b.destroy();
+    win_a.destroy();
+    let _ = w1_cleanup_noop(&mut queue_b, &mut client_b);
+    let _ = w1_cleanup_noop(&mut queue_a, &mut client_a);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+#[test]
+fn pointer_focus_leaves_on_workspace_switch_and_reenters_on_switch_back_without_motion() {
+    let harness = TestHarness::start(Size::new(1280, 720));
+    let (_conn, mut queue, mut client) = harness.connect();
+    let qh = queue.handle();
+
+    client.pointer = Some(
+        client
+            .seat
+            .as_ref()
+            .expect("wl_seat bound")
+            .get_pointer(&qh, ()),
+    );
+
+    let win = ManagedTestWindow::create(1, &mut client, &qh);
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win.ack_and_attach(&mut client);
+    queue.roundtrip(&mut client).expect("initial map roundtrip");
+
+    // Wait briefly for initial spawn animation to settle so the window sits at its final rect.
+    std::thread::sleep(Duration::from_millis(260));
+    let poses = harness.handle.window_poses().expect("window poses");
+    let pose = poses
+        .first()
+        .expect("mapped window must have a visible pose");
+    let cx = f64::from(pose.visual.rect.x + pose.visual.rect.width * 0.5);
+    let cy = f64::from(pose.visual.rect.y + pose.visual.rect.height * 0.5);
+
+    harness
+        .handle
+        .send_pointer_motion(cx, cy)
+        .expect("move pointer over window");
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pointer_entered_surface.as_ref() == Some(&win.surface.id())
+    });
+
+    // Switch to empty workspace 2 via keyboard without moving the mouse.
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+Next").expect("parse Mod+Next"))
+        .expect("switch to workspace 2");
+    let snap = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snapshot on workspace 2");
+    assert_eq!(snap.active_workspace, 2);
+    assert_eq!(
+        harness
+            .handle
+            .pointer_target_window()
+            .expect("pointer target on empty workspace"),
+        None
+    );
+
+    // Hidden window on workspace 1 must immediately lose wl_pointer focus without any motion.
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pointer_entered_surface.is_none() && c.pointer_leave_count >= 1
+    });
+
+    // Switch back to workspace 1 via keyboard without moving the mouse: window must re-enter.
+    let enters_before_return = client.pointer_enter_count;
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+Prior").expect("parse Mod+Prior"))
+        .expect("switch back to workspace 1");
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pointer_entered_surface.as_ref() == Some(&win.surface.id())
+            && c.pointer_enter_count > enters_before_return
+    });
+
+    // Once the workspace slide animation settles, idle ticks must NOT spam redundant wl_pointer.motion.
+    std::thread::sleep(Duration::from_millis(350));
+    queue
+        .roundtrip(&mut client)
+        .expect("roundtrip after slide settle");
+    let settled_motions = client.pointer_motion_count;
+    std::thread::sleep(Duration::from_millis(80));
+    queue
+        .roundtrip(&mut client)
+        .expect("roundtrip after idle wait");
+    assert_eq!(
+        client.pointer_motion_count, settled_motions,
+        "idle animation ticks must not emit redundant wl_pointer.motion events"
+    );
+
+    win.destroy();
+    let _ = w1_cleanup_noop(&mut queue, &mut client);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+#[test]
+fn pointer_focus_updates_on_window_map_and_close_under_still_cursor() {
+    let harness = TestHarness::start(Size::new(1280, 720));
+    let (_conn, mut queue, mut client) = harness.connect();
+    let qh = queue.handle();
+
+    client.pointer = Some(
+        client
+            .seat
+            .as_ref()
+            .expect("wl_seat bound")
+            .get_pointer(&qh, ()),
+    );
+
+    // Park the pointer in the center of empty workspace 1.
+    harness
+        .handle
+        .send_pointer_motion(640.0, 360.0)
+        .expect("park pointer on empty workspace");
+    queue
+        .roundtrip(&mut client)
+        .expect("roundtrip after parking pointer");
+    assert_eq!(client.pointer_entered_surface, None);
+
+    // Map Window 1 directly under the still cursor: it must receive wl_pointer.enter without motion.
+    let win1 = ManagedTestWindow::create(1, &mut client, &qh);
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win1.ack_and_attach(&mut client);
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pointer_entered_surface.as_ref() == Some(&win1.surface.id())
+    });
+
+    // Destroy Window 1 under the still cursor: it must immediately receive wl_pointer.leave.
+    let leaves_before_close = client.pointer_leave_count;
+    win1.destroy();
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pointer_entered_surface.is_none() && c.pointer_leave_count > leaves_before_close
+    });
+
+    let _ = w1_cleanup_noop(&mut queue, &mut client);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+#[test]
+fn pointer_focus_updates_when_scroll_camera_moves_window_away_from_still_cursor() {
+    let harness = TestHarness::start_with_layout(Size::new(1000, 600), Some("kylver.scroll"));
+    let (_conn, mut queue, mut client) = harness.connect();
+    let qh = queue.handle();
+
+    client.pointer = Some(
+        client
+            .seat
+            .as_ref()
+            .expect("wl_seat bound")
+            .get_pointer(&qh, ()),
+    );
+
+    let win1 = ManagedTestWindow::create(1, &mut client, &qh);
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win1.ack_and_attach(&mut client);
+
+    let win2 = ManagedTestWindow::create(2, &mut client, &qh);
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.windows.get(&2).is_some_and(|w| w.last_size.is_some())
+    });
+    win2.ack_and_attach(&mut client);
+
+    let win3 = ManagedTestWindow::create(3, &mut client, &qh);
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.windows.get(&3).is_some_and(|w| w.last_size.is_some())
+    });
+    win3.ack_and_attach(&mut client);
+    queue.roundtrip(&mut client).expect("roundtrip 3 windows");
+
+    // Focus back to Window 1 via keyboard so Window 1 is on-screen at the left edge.
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+Left").expect("parse Mod+Left"))
+        .expect("focus win2");
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+Left").expect("parse Mod+Left"))
+        .expect("focus win1");
+
+    let poses = wait_for_poses(
+        &harness.handle,
+        &mut queue,
+        &mut client,
+        Duration::from_secs(2),
+        |ps| {
+            ps.iter().find(|p| p.id == WindowId(1)).is_some_and(|p| {
+                (p.visual.rect.x - p.desired.rect.x).abs() < 1.0
+                    && (p.visual.scale - 1.0).abs() < 1e-3
+                    && p.visual.rect.x >= 0.0
+                    && p.visual.rect.x + p.visual.rect.width <= 1000.0
+            })
+        },
+    );
+    let p1 = poses
+        .iter()
+        .find(|p| p.id == WindowId(1))
+        .expect("win1 pose");
+    let px = f64::from(p1.visual.rect.x + p1.visual.rect.width * 0.5);
+    let py = f64::from(p1.visual.rect.y + p1.visual.rect.height * 0.5);
+
+    // Move pointer over Window 1 and verify it enters Window 1.
+    harness
+        .handle
+        .send_pointer_motion(px, py)
+        .expect("move pointer over win1");
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pointer_entered_surface.as_ref() == Some(&win1.surface.id())
+    });
+
+    // Focus Window 3 via keyboard without moving the mouse: scroll camera slides Window 1 offscreen
+    // to the left and brings another column under the still cursor.
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+Right").expect("parse Mod+Right"))
+        .expect("focus win2");
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+Right").expect("parse Mod+Right"))
+        .expect("focus win3");
+
+    // Wait for scroll camera to settle with Window 1 scrolled away from (px, py).
+    let settled = wait_for_poses(
+        &harness.handle,
+        &mut queue,
+        &mut client,
+        Duration::from_secs(2),
+        |ps| {
+            let p1 = ps.iter().find(|p| p.id == WindowId(1));
+            let p3 = ps.iter().find(|p| p.id == WindowId(3));
+            matches!(
+                (p1, p3),
+                (Some(p1), Some(p3))
+                    if (p1.visual.rect.x - p1.desired.rect.x).abs() < 1.0
+                        && (p3.visual.rect.x - p3.desired.rect.x).abs() < 1.0
+                        && f64::from(p1.visual.rect.x + p1.visual.rect.width) < px
+            )
+        },
+    );
+    let _ = settled;
+
+    let expected_target = harness
+        .handle
+        .pointer_target_window()
+        .expect("pointer target after scroll")
+        .expect("another column must now sit under the still cursor");
+    assert_ne!(
+        expected_target,
+        WindowId(1),
+        "Window 1 must have scrolled away from under the cursor"
+    );
+    let expected_surface_id = match expected_target.0 {
+        2 => win2.surface.id(),
+        3 => win3.surface.id(),
+        other => panic!("unexpected window id {other} under cursor"),
+    };
+
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pointer_entered_surface.as_ref() == Some(&expected_surface_id)
+    });
+
+    // Continuous pointer focus refresh must NOT trigger hover-focus stealing away from Window 3.
+    let snap = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snapshot after scroll");
+    assert_eq!(
+        snap.focused_window_id,
+        Some(3),
+        "keyboard scroll focus must stay on Window 3 without hover-focus stealing"
+    );
+
+    win3.destroy();
+    win2.destroy();
+    win1.destroy();
+    let _ = w1_cleanup_noop(&mut queue, &mut client);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+#[test]
+fn pointer_focus_refresh_preserves_active_pointer_constraint() {
+    let harness = TestHarness::start_with_layout(Size::new(1280, 720), Some("kylver.tiling"));
+    let (_conn_a, mut queue_a, mut client_a) = harness.connect();
+    let qh_a = queue_a.handle();
+    let (_conn_b, mut queue_b, mut client_b) = harness.connect();
+    let qh_b = queue_b.handle();
+
+    client_a.pointer = Some(
+        client_a
+            .seat
+            .as_ref()
+            .expect("wl_seat bound for A")
+            .get_pointer(&qh_a, ()),
+    );
+    client_b.pointer = Some(
+        client_b
+            .seat
+            .as_ref()
+            .expect("wl_seat bound for B")
+            .get_pointer(&qh_b, ()),
+    );
+
+    let win_a = ManagedTestWindow::create(1, &mut client_a, &qh_a);
+    pump_until(&mut queue_a, &mut client_a, Duration::from_secs(2), |c| {
+        c.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win_a.ack_and_attach(&mut client_a);
+    queue_a.roundtrip(&mut client_a).expect("map A");
+
+    let win_b = ManagedTestWindow::create(2, &mut client_b, &qh_b);
+    pump_until(&mut queue_b, &mut client_b, Duration::from_secs(2), |c| {
+        c.windows.get(&2).is_some_and(|w| w.last_size.is_some())
+    });
+    win_b.ack_and_attach(&mut client_b);
+    queue_b.roundtrip(&mut client_b).expect("map B");
+
+    // Float B so it overlaps tiled A, then focus A and lock the pointer on A.
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+V").expect("parse Mod+V"))
+        .expect("float B");
+    let poses = wait_for_poses(
+        &harness.handle,
+        &mut queue_a,
+        &mut client_a,
+        Duration::from_secs(2),
+        |ps| {
+            ps.len() == 2
+                && ps.iter().all(|p| (p.visual.scale - 1.0).abs() < 1e-3)
+                && ps
+                    .iter()
+                    .any(|p| p.id == WindowId(2) && p.desired.z_index > 0)
+        },
+    );
+    let pose_a = poses.iter().find(|p| p.id == WindowId(1)).expect("pose A");
+    let pose_b = poses.iter().find(|p| p.id == WindowId(2)).expect("pose B");
+
+    // Pick a point inside A that is outside floating B to enter & lock A.
+    let ax = f64::from(pose_a.visual.rect.x + 24.0);
+    let ay = f64::from(pose_a.visual.rect.y + 48.0);
+    harness
+        .handle
+        .send_pointer_motion(ax, ay)
+        .expect("move pointer into A");
+    harness
+        .handle
+        .send_pointer_button(0x110, true)
+        .expect("click A press");
+    harness
+        .handle
+        .send_pointer_button(0x110, false)
+        .expect("click A release");
+    pump_until(&mut queue_a, &mut client_a, Duration::from_secs(2), |c| {
+        c.pointer_entered_surface.as_ref() == Some(&win_a.surface.id())
+            && c.windows.get(&1).is_some_and(|w| w.activated)
+    });
+
+    let locked_pointer = client_a
+        .pointer_constraints
+        .as_ref()
+        .expect("pointer constraints global")
+        .lock_pointer(
+            &win_a.surface,
+            client_a.pointer.as_ref().expect("pointer A"),
+            None,
+            zwp_pointer_constraints_v1::Lifetime::Persistent,
+            &qh_a,
+            (),
+        );
+    win_a.surface.commit();
+    pump_until(&mut queue_a, &mut client_a, Duration::from_secs(2), |c| {
+        c.pointer_locked
+    });
+
+    // Move pointer_location inside overlapping floating B via cursor_position_hint while locked.
+    let hint_x = f64::from(pose_b.visual.rect.x + pose_b.visual.rect.width * 0.5)
+        - f64::from(pose_a.visual.rect.x);
+    let hint_y = f64::from(pose_b.visual.rect.y + pose_b.visual.rect.height * 0.5)
+        - f64::from(pose_a.visual.rect.y);
+    locked_pointer.set_cursor_position_hint(hint_x, hint_y);
+    win_a.surface.commit();
+    queue_a.roundtrip(&mut client_a).expect("commit hint");
+    queue_b.roundtrip(&mut client_b).expect("drain B");
+    client_b.pointer_enter_count = 0;
+    client_b.pointer_motion_count = 0;
+
+    // Trigger layout dispatch + animation ticks while A stays focused and locked.
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+R").expect("parse Mod+R"))
+        .expect("dispatch resize action while locked");
+    std::thread::sleep(Duration::from_millis(80));
+    queue_a.roundtrip(&mut client_a).expect("roundtrip A");
+    queue_b.roundtrip(&mut client_b).expect("roundtrip B");
+
+    assert!(
+        client_a.pointer_locked && client_a.pointer_unlock_count == 0,
+        "continuous pointer focus refresh must NOT break an active pointer lock"
+    );
+    assert_eq!(
+        client_b.pointer_entered_surface, None,
+        "overlapping window B must NOT receive wl_pointer.enter while A holds an active pointer lock"
+    );
+    assert_eq!(
+        client_b.pointer_enter_count, 0,
+        "overlapping window B must receive zero enter events while A is locked"
+    );
+
+    locked_pointer.destroy();
+    win_b.destroy();
+    win_a.destroy();
+    let _ = w1_cleanup_noop(&mut queue_b, &mut client_b);
+    let _ = w1_cleanup_noop(&mut queue_a, &mut client_a);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+#[derive(Debug, Default, Clone)]
+struct TrackedSurfaceEvents {
+    entered_outputs: Vec<String>,
+    left_outputs: Vec<String>,
+    preferred_buffer_scales: Vec<i32>,
+    preferred_buffer_transforms: Vec<wl_output::Transform>,
+    preferred_scales: Vec<u32>,
+}
+
+#[derive(Default)]
+struct CursorScaleTestClient {
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    wm_base: Option<xdg_wm_base::XdgWmBase>,
+    seat: Option<wl_seat::WlSeat>,
+    pointer: Option<wl_pointer::WlPointer>,
+    fractional_scale_manager: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+    outputs: Vec<wl_output::WlOutput>,
+    output_names: HashMap<ObjectId, String>,
+    output_scales: HashMap<ObjectId, i32>,
+    pending_configure_serial: Option<u32>,
+    pointer_enter_serial: Option<u32>,
+    pointer_entered_surface: Option<ObjectId>,
+    surfaces: HashMap<u32, TrackedSurfaceEvents>,
+}
+
+impl CursorScaleTestClient {
+    fn connect(handle: &HeadlessHandle) -> (Connection, EventQueue<Self>, Self) {
+        let stream =
+            UnixStream::connect(handle.socket_path()).expect("connect cursor scale client");
+        let conn = Connection::from_socket(stream).expect("create Wayland connection");
+        let mut queue = conn.new_event_queue::<Self>();
+        let qh = queue.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut state = Self::default();
+        queue.roundtrip(&mut state).expect("registry roundtrip 1");
+        queue.roundtrip(&mut state).expect("registry roundtrip 2");
+        (conn, queue, state)
+    }
+
+    fn surface_events(&self, tag: u32) -> TrackedSurfaceEvents {
+        self.surfaces.get(&tag).cloned().unwrap_or_default()
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for CursorScaleTestClient {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        (): &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor = Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
+                        name,
+                        version.min(6),
+                        qh,
+                        (),
+                    ));
+                }
+                "wl_shm" => {
+                    state.shm =
+                        Some(registry.bind::<wl_shm::WlShm, _, _>(name, version.min(1), qh, ()));
+                }
+                "xdg_wm_base" => {
+                    state.wm_base = Some(registry.bind::<xdg_wm_base::XdgWmBase, _, _>(
+                        name,
+                        version.min(5),
+                        qh,
+                        (),
+                    ));
+                }
+                "wl_seat" => {
+                    state.seat =
+                        Some(registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(7), qh, ()));
+                }
+                "wp_fractional_scale_manager_v1" => {
+                    state.fractional_scale_manager = Some(
+                        registry.bind::<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ),
+                    );
+                }
+                "wl_output" => {
+                    let out =
+                        registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, ());
+                    state.outputs.push(out);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for CursorScaleTestClient {
+    fn event(
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        (): &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+            && caps.contains(wl_seat::Capability::Pointer)
+            && state.pointer.is_none()
+        {
+            state.pointer = Some(seat.get_pointer(qh, ()));
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for CursorScaleTestClient {
+    fn event(
+        state: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                serial, surface, ..
+            } => {
+                state.pointer_enter_serial = Some(serial);
+                state.pointer_entered_surface = Some(surface.id());
+            }
+            wl_pointer::Event::Leave { .. } => {
+                state.pointer_entered_surface = None;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, ()> for CursorScaleTestClient {
+    fn event(
+        state: &mut Self,
+        output: &wl_output::WlOutput,
+        event: wl_output::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_output::Event::Name { name } => {
+                state.output_names.insert(output.id(), name);
+            }
+            wl_output::Event::Scale { factor } => {
+                state.output_scales.insert(output.id(), factor);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_surface::WlSurface, u32> for CursorScaleTestClient {
+    fn event(
+        state: &mut Self,
+        _: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        &tag: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let entry = state.surfaces.entry(tag).or_default();
+        match event {
+            wl_surface::Event::Enter { output } => {
+                let name = state
+                    .output_names
+                    .get(&output.id())
+                    .cloned()
+                    .unwrap_or_else(|| format!("{:?}", output.id()));
+                entry.entered_outputs.push(name);
+            }
+            wl_surface::Event::Leave { output } => {
+                let name = state
+                    .output_names
+                    .get(&output.id())
+                    .cloned()
+                    .unwrap_or_else(|| format!("{:?}", output.id()));
+                entry.left_outputs.push(name);
+            }
+            wl_surface::Event::PreferredBufferScale { factor } => {
+                entry.preferred_buffer_scales.push(factor);
+            }
+            wl_surface::Event::PreferredBufferTransform {
+                transform: WEnum::Value(t),
+            } => {
+                entry.preferred_buffer_transforms.push(t);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, u32> for CursorScaleTestClient {
+    fn event(
+        state: &mut Self,
+        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        &tag: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            state
+                .surfaces
+                .entry(tag)
+                .or_default()
+                .preferred_scales
+                .push(scale);
+        }
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for CursorScaleTestClient {
+    fn event(
+        _: &mut Self,
+        wm_base: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, ()> for CursorScaleTestClient {
+    fn event(
+        state: &mut Self,
+        _: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            state.pending_configure_serial = Some(serial);
+        }
+    }
+}
+
+wayland_client::delegate_noop!(CursorScaleTestClient: ignore wl_compositor::WlCompositor);
+wayland_client::delegate_noop!(CursorScaleTestClient: ignore wl_shm::WlShm);
+wayland_client::delegate_noop!(CursorScaleTestClient: ignore wl_shm_pool::WlShmPool);
+wayland_client::delegate_noop!(CursorScaleTestClient: ignore wl_buffer::WlBuffer);
+wayland_client::delegate_noop!(CursorScaleTestClient: ignore xdg_toplevel::XdgToplevel);
+wayland_client::delegate_noop!(CursorScaleTestClient: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
+
+fn pump_cursor_scale_until(
+    queue: &mut EventQueue<CursorScaleTestClient>,
+    state: &mut CursorScaleTestClient,
+    timeout: Duration,
+    mut predicate: impl FnMut(&CursorScaleTestClient) -> bool,
+) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        queue.roundtrip(state).expect("cursor scale roundtrip");
+        if predicate(state) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!(
+        "timed out waiting for cursor scale event: surfaces={:?}, pointer_enter_serial={:?}, pointer_entered_surface={:?}",
+        state.surfaces, state.pointer_enter_serial, state.pointer_entered_surface,
+    );
+}
+
+fn create_cursor_test_shm_buffer(
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<CursorScaleTestClient>,
+    w: i32,
+    h: i32,
+) -> (File, wl_shm_pool::WlShmPool, wl_buffer::WlBuffer) {
+    let fd = rustix::fs::memfd_create("kylver-cursor-test-buf", MemfdFlags::CLOEXEC)
+        .expect("create memfd");
+    let mut memfd = File::from(fd);
+    let stride = w * 4;
+    memfd
+        .write_all(&vec![0xff_u8; (stride * h) as usize])
+        .expect("write shm bytes");
+    let pool = shm.create_pool(memfd.as_fd(), stride * h, qh, ());
+    let buffer = pool.create_buffer(0, w, h, stride, wl_shm::Format::Argb8888, qh, ());
+    (memfd, pool, buffer)
+}
+
+#[test]
+fn cursor_surface_enters_scaled_output_and_switches_or_hides_cleanly() {
+    let harness = TestHarness::start(Size::new(1920, 1080));
+    harness
+        .handle
+        .reconfigure_output(
+            OutputId(1),
+            OutputSummary {
+                name: "kylver-0".to_owned(),
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000,
+                scale_120: 240,
+                transform: 0,
+                x: 0,
+                y: 0,
+                enabled: true,
+                ..OutputSummary::default()
+            },
+        )
+        .expect("reconfigure kylver-0 to 2.0x");
+
+    let (_conn, mut queue, mut client) = CursorScaleTestClient::connect(&harness.handle);
+    let qh = queue.handle();
+    let compositor = client.compositor.clone().expect("wl_compositor");
+    let shm = client.shm.clone().expect("wl_shm");
+    let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+    let pointer = client.pointer.clone().expect("wl_pointer");
+    let fs_mgr = client
+        .fractional_scale_manager
+        .clone()
+        .expect("wp_fractional_scale_manager_v1");
+
+    // Verify wl_output.scale = 2 is advertised for kylver-0.
+    assert!(
+        client.output_scales.values().any(|&s| s == 2),
+        "expected wl_output.scale = 2 on kylver-0, got {:?}",
+        client.output_scales
+    );
+
+    const TAG_TOPLEVEL: u32 = 1;
+    const TAG_CURSOR_A: u32 = 2;
+    const TAG_CURSOR_B: u32 = 3;
+
+    let surface = compositor.create_surface(&qh, TAG_TOPLEVEL);
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg_surface.get_toplevel(&qh, ());
+    let (_win_memfd, win_pool, win_buf) = create_cursor_test_shm_buffer(&shm, &qh, 400, 300);
+    surface.commit();
+
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pending_configure_serial.is_some()
+            && c.surface_events(TAG_TOPLEVEL)
+                .entered_outputs
+                .iter()
+                .any(|n| n == "kylver-0")
+    });
+    let configure_serial = client
+        .pending_configure_serial
+        .take()
+        .expect("configure serial");
+    xdg_surface.ack_configure(configure_serial);
+    surface.attach(Some(&win_buf), 0, 0);
+    surface.commit();
+    queue.roundtrip(&mut client).expect("commit toplevel");
+
+    // Wait for window fade-in so hit-testing sees it, then move pointer inside.
+    let pose = {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let poses = harness.handle.window_poses().expect("query poses");
+            if let Some(p) = poses.into_iter().next()
+                && p.visual.opacity > 0.5
+            {
+                break p;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for window visibility"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let px = f64::from(pose.visual.rect.x + pose.visual.rect.width * 0.5);
+    let py = f64::from(pose.visual.rect.y + pose.visual.rect.height * 0.5);
+    harness
+        .handle
+        .send_pointer_motion(px, py)
+        .expect("move pointer into toplevel");
+
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pointer_enter_serial.is_some() && c.pointer_entered_surface == Some(surface.id())
+    });
+    let enter_serial = client.pointer_enter_serial.expect("pointer enter serial");
+
+    // 1. Set cursor surface A (fractional scale requested BEFORE set_cursor).
+    let cursor_a = compositor.create_surface(&qh, TAG_CURSOR_A);
+    let cursor_a_fs = fs_mgr.get_fractional_scale(&cursor_a, &qh, TAG_CURSOR_A);
+    let (_ca_memfd, ca_pool, ca_buf) = create_cursor_test_shm_buffer(&shm, &qh, 48, 48);
+    cursor_a.set_buffer_scale(2);
+    cursor_a.attach(Some(&ca_buf), 0, 0);
+    cursor_a.commit();
+    pointer.set_cursor(enter_serial, Some(&cursor_a), 0, 0);
+
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        let ev = c.surface_events(TAG_CURSOR_A);
+        ev.entered_outputs == vec!["kylver-0"]
+            && ev.preferred_buffer_scales.last() == Some(&2)
+            && ev.preferred_scales.last() == Some(&240)
+    });
+
+    // 2. Switch to cursor surface B BEFORE requesting wp_fractional_scale_v1:
+    //    cursor A must leave kylver-0, and cursor B must immediately receive wl_surface.enter
+    //    and preferred_buffer_scale(2) even without wp_fractional_scale_v1.
+    let cursor_b = compositor.create_surface(&qh, TAG_CURSOR_B);
+    let (_cb_memfd, cb_pool, cb_buf) = create_cursor_test_shm_buffer(&shm, &qh, 48, 48);
+    cursor_b.set_buffer_scale(2);
+    cursor_b.attach(Some(&cb_buf), 0, 0);
+    cursor_b.commit();
+    pointer.set_cursor(enter_serial, Some(&cursor_b), 0, 0);
+
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        let ev_a = c.surface_events(TAG_CURSOR_A);
+        let ev_b = c.surface_events(TAG_CURSOR_B);
+        ev_a.left_outputs == vec!["kylver-0"]
+            && ev_b.entered_outputs == vec!["kylver-0"]
+            && ev_b.preferred_buffer_scales.last() == Some(&2)
+    });
+
+    // Requesting wp_fractional_scale_v1 after set_cursor must immediately report 240.
+    let cursor_b_fs = fs_mgr.get_fractional_scale(&cursor_b, &qh, TAG_CURSOR_B);
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.surface_events(TAG_CURSOR_B).preferred_scales.last() == Some(&240)
+    });
+
+    // 3. Hide cursor (surface = None): cursor B must leave kylver-0.
+    pointer.set_cursor(enter_serial, None, 0, 0);
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.surface_events(TAG_CURSOR_B).left_outputs == vec!["kylver-0"]
+    });
+
+    // 4. Re-activate cursor A, then destroy it while active: compositor must not retain dead handles.
+    pointer.set_cursor(enter_serial, Some(&cursor_a), 0, 0);
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.surface_events(TAG_CURSOR_A).entered_outputs == vec!["kylver-0", "kylver-0"]
+    });
+    cursor_a_fs.destroy();
+    cursor_a.destroy();
+    queue
+        .roundtrip(&mut client)
+        .expect("destroy active cursor A");
+
+    // Re-activating cursor B after A's destruction must still cleanly enter kylver-0.
+    pointer.set_cursor(enter_serial, Some(&cursor_b), 0, 0);
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.surface_events(TAG_CURSOR_B).entered_outputs == vec!["kylver-0", "kylver-0"]
+    });
+
+    cursor_b_fs.destroy();
+    cursor_b.destroy();
+    ca_buf.destroy();
+    ca_pool.destroy();
+    cb_buf.destroy();
+    cb_pool.destroy();
+    toplevel.destroy();
+    xdg_surface.destroy();
+    win_buf.destroy();
+    win_pool.destroy();
+    surface.destroy();
+    let _ = queue.roundtrip(&mut client);
+    harness.handle.stop().expect("clean cursor scale shutdown");
+}
+
+#[test]
+fn cursor_surface_tracks_pointer_crossing_different_scale_outputs_and_output_removal() {
+    let harness = TestHarness::start_with_layout(Size::new(1280, 720), Some("kylver.floating"));
+
+    // Add second output DP-2 at x = 1280 with 2.0x scale (1920x1080 -> logical 960x540).
+    let out2_id = harness
+        .handle
+        .add_virtual_output(OutputSummary {
+            name: "DP-2".to_owned(),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 120_000,
+            scale_120: 240,
+            transform: 0,
+            x: 1280,
+            y: 0,
+            enabled: true,
+            ..OutputSummary::default()
+        })
+        .expect("add DP-2 at 2.0x");
+    assert_eq!(out2_id, OutputId(2));
+
+    let (_conn, mut queue, mut client) = CursorScaleTestClient::connect(&harness.handle);
+    let qh = queue.handle();
+    let compositor = client.compositor.clone().expect("wl_compositor");
+    let shm = client.shm.clone().expect("wl_shm");
+    let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+    let pointer = client.pointer.clone().expect("wl_pointer");
+    let fs_mgr = client
+        .fractional_scale_manager
+        .clone()
+        .expect("wp_fractional_scale_manager_v1");
+
+    const TAG_TOPLEVEL: u32 = 1;
+    const TAG_CURSOR: u32 = 2;
+
+    let surface = compositor.create_surface(&qh, TAG_TOPLEVEL);
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg_surface.get_toplevel(&qh, ());
+    let (_win_memfd, win_pool, win_buf) = create_cursor_test_shm_buffer(&shm, &qh, 600, 400);
+    surface.commit();
+
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pending_configure_serial.is_some()
+            && c.surface_events(TAG_TOPLEVEL)
+                .entered_outputs
+                .iter()
+                .any(|n| n == "kylver-0")
+    });
+    let configure_serial = client
+        .pending_configure_serial
+        .take()
+        .expect("configure serial");
+    xdg_surface.ack_configure(configure_serial);
+    surface.attach(Some(&win_buf), 0, 0);
+    surface.commit();
+    queue
+        .roundtrip(&mut client)
+        .expect("commit floating window");
+
+    let pose = {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let poses = harness.handle.window_poses().expect("query poses");
+            if let Some(p) = poses.into_iter().next()
+                && p.visual.opacity > 0.5
+            {
+                break p;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for floating window fade-in"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    // Drag the floating window so it straddles the boundary x = 1280 between kylver-0 and DP-2
+    // while keeping its center on kylver-0 (workspace 1).
+    let start_x = f64::from(pose.visual.rect.x + pose.visual.rect.width * 0.5);
+    let start_y = f64::from(pose.visual.rect.y + pose.visual.rect.height * 0.5);
+    const KEY_LEFTMETA: u32 = 125;
+    const BTN_LEFT: u32 = 0x110;
+    harness
+        .handle
+        .send_pointer_motion(start_x, start_y)
+        .expect("move pointer onto window");
+    harness
+        .handle
+        .send_key(KEY_LEFTMETA, true)
+        .expect("press Mod");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, true)
+        .expect("begin drag");
+    harness
+        .handle
+        .send_pointer_motion(1160.0, 260.0)
+        .expect("drag window across boundary");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, false)
+        .expect("end drag");
+    harness
+        .handle
+        .send_key(KEY_LEFTMETA, false)
+        .expect("release Mod");
+
+    // Wait for spring settle so the window spans both outputs around x = 1280.
+    let straddling = {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let poses = harness.handle.window_poses().expect("query poses");
+            if let Some(p) = poses.into_iter().next()
+                && p.visual.rect.x < 1200.0
+                && p.visual.rect.x + p.visual.rect.width > 1360.0
+            {
+                break p;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for straddling window pose"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let mid_y = f64::from(straddling.visual.rect.y + straddling.visual.rect.height * 0.5);
+
+    // Place pointer on the kylver-0 (1.0x) half of the window and set a custom cursor surface.
+    harness
+        .handle
+        .send_pointer_motion(1200.0, mid_y)
+        .expect("move pointer to kylver-0 half");
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pointer_enter_serial.is_some() && c.pointer_entered_surface == Some(surface.id())
+    });
+    let enter_serial = client.pointer_enter_serial.expect("pointer enter serial");
+
+    let cursor = compositor.create_surface(&qh, TAG_CURSOR);
+    let cursor_fs = fs_mgr.get_fractional_scale(&cursor, &qh, TAG_CURSOR);
+    let (_c_memfd, c_pool, c_buf) = create_cursor_test_shm_buffer(&shm, &qh, 24, 24);
+    cursor.attach(Some(&c_buf), 0, 0);
+    cursor.commit();
+    pointer.set_cursor(enter_serial, Some(&cursor), 0, 0);
+
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        let ev = c.surface_events(TAG_CURSOR);
+        ev.entered_outputs == vec!["kylver-0"]
+            && ev.preferred_scales.last() == Some(&120)
+            && ev.preferred_buffer_scales.last() == Some(&1)
+    });
+
+    // Move pointer across into the DP-2 (2.0x) half of the same window: cursor stays active and
+    // must leave kylver-0, enter DP-2, and update preferred scale to 240 / 2.
+    harness
+        .handle
+        .send_pointer_motion(1360.0, mid_y)
+        .expect("move pointer to DP-2 half");
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        let ev = c.surface_events(TAG_CURSOR);
+        ev.left_outputs.last().map(String::as_str) == Some("kylver-0")
+            && ev.entered_outputs.last().map(String::as_str) == Some("DP-2")
+            && ev.preferred_scales.last() == Some(&240)
+            && ev.preferred_buffer_scales.last() == Some(&2)
+    });
+
+    // Move pointer back to kylver-0 (1.0x): must leave DP-2, enter kylver-0, scale back to 120 / 1.
+    harness
+        .handle
+        .send_pointer_motion(1200.0, mid_y)
+        .expect("move pointer back to kylver-0 half");
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        let ev = c.surface_events(TAG_CURSOR);
+        ev.left_outputs.last().map(String::as_str) == Some("DP-2")
+            && ev.entered_outputs.last().map(String::as_str) == Some("kylver-0")
+            && ev.preferred_scales.last() == Some(&120)
+            && ev.preferred_buffer_scales.last() == Some(&1)
+    });
+
+    // Cross back to DP-2, then hot-unplug DP-2: cursor must leave DP-2, enter kylver-0, and
+    // drop preferred scale back to 120 / 1.
+    harness
+        .handle
+        .send_pointer_motion(1360.0, mid_y)
+        .expect("move pointer to DP-2 before removal");
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        let ev = c.surface_events(TAG_CURSOR);
+        ev.entered_outputs.last().map(String::as_str) == Some("DP-2")
+            && ev.preferred_scales.last() == Some(&240)
+    });
+
+    assert!(
+        harness
+            .handle
+            .remove_virtual_output(out2_id)
+            .expect("remove DP-2")
+    );
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        let ev = c.surface_events(TAG_CURSOR);
+        ev.left_outputs.last().map(String::as_str) == Some("DP-2")
+            && ev.entered_outputs.last().map(String::as_str) == Some("kylver-0")
+            && ev.preferred_scales.last() == Some(&120)
+            && ev.preferred_buffer_scales.last() == Some(&1)
+    });
+
+    cursor_fs.destroy();
+    cursor.destroy();
+    c_buf.destroy();
+    c_pool.destroy();
+    toplevel.destroy();
+    xdg_surface.destroy();
+    win_buf.destroy();
+    win_pool.destroy();
+    surface.destroy();
+    let _ = queue.roundtrip(&mut client);
+    harness
+        .handle
+        .stop()
+        .expect("clean cross-output cursor shutdown");
+}
+
+#[test]
+fn cursor_surface_updates_preferred_scale_and_transform_on_live_output_reconfigure() {
+    let harness = TestHarness::start(Size::new(1920, 1080));
+
+    let (_conn, mut queue, mut client) = CursorScaleTestClient::connect(&harness.handle);
+    let qh = queue.handle();
+    let compositor = client.compositor.clone().expect("wl_compositor");
+    let shm = client.shm.clone().expect("wl_shm");
+    let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+    let pointer = client.pointer.clone().expect("wl_pointer");
+    let fs_mgr = client
+        .fractional_scale_manager
+        .clone()
+        .expect("wp_fractional_scale_manager_v1");
+
+    const TAG_TOPLEVEL: u32 = 1;
+    const TAG_CURSOR: u32 = 2;
+
+    let surface = compositor.create_surface(&qh, TAG_TOPLEVEL);
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg_surface.get_toplevel(&qh, ());
+    let (_win_memfd, win_pool, win_buf) = create_cursor_test_shm_buffer(&shm, &qh, 400, 300);
+    surface.commit();
+
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pending_configure_serial.is_some()
+    });
+    let configure_serial = client
+        .pending_configure_serial
+        .take()
+        .expect("configure serial");
+    xdg_surface.ack_configure(configure_serial);
+    surface.attach(Some(&win_buf), 0, 0);
+    surface.commit();
+    queue.roundtrip(&mut client).expect("commit toplevel");
+
+    let pose = {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let poses = harness.handle.window_poses().expect("query poses");
+            if let Some(p) = poses.into_iter().next()
+                && p.visual.opacity > 0.5
+            {
+                break p;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for window fade-in"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let px = f64::from(pose.visual.rect.x + pose.visual.rect.width * 0.5);
+    let py = f64::from(pose.visual.rect.y + pose.visual.rect.height * 0.5);
+    harness
+        .handle
+        .send_pointer_motion(px, py)
+        .expect("move pointer into toplevel");
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pointer_enter_serial.is_some() && c.pointer_entered_surface == Some(surface.id())
+    });
+    let enter_serial = client.pointer_enter_serial.expect("pointer enter serial");
+
+    let cursor = compositor.create_surface(&qh, TAG_CURSOR);
+    let cursor_fs = fs_mgr.get_fractional_scale(&cursor, &qh, TAG_CURSOR);
+    let (_c_memfd, c_pool, c_buf) = create_cursor_test_shm_buffer(&shm, &qh, 24, 24);
+    cursor.attach(Some(&c_buf), 0, 0);
+    cursor.commit();
+    pointer.set_cursor(enter_serial, Some(&cursor), 0, 0);
+
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        let ev = c.surface_events(TAG_CURSOR);
+        ev.entered_outputs == vec!["kylver-0"]
+            && ev.preferred_scales.last() == Some(&120)
+            && ev.preferred_buffer_scales.last() == Some(&1)
+    });
+
+    // Live reconfigure output to 1.5x (180) + 90-degree transform while cursor surface is active.
+    harness
+        .handle
+        .reconfigure_output(
+            OutputId(1),
+            OutputSummary {
+                name: "kylver-0".to_owned(),
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000,
+                scale_120: 180,
+                transform: 1,
+                x: 0,
+                y: 0,
+                enabled: true,
+                ..OutputSummary::default()
+            },
+        )
+        .expect("reconfigure kylver-0 to 1.5x rotated 90");
+
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        let ev = c.surface_events(TAG_CURSOR);
+        ev.preferred_scales.last() == Some(&180)
+            && ev.preferred_buffer_scales.last() == Some(&2)
+            && ev.preferred_buffer_transforms.last() == Some(&wl_output::Transform::_90)
+    });
+
+    // Live reconfigure output to 2.0x (240) + Normal transform.
+    harness
+        .handle
+        .reconfigure_output(
+            OutputId(1),
+            OutputSummary {
+                name: "kylver-0".to_owned(),
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000,
+                scale_120: 240,
+                transform: 0,
+                x: 0,
+                y: 0,
+                enabled: true,
+                ..OutputSummary::default()
+            },
+        )
+        .expect("reconfigure kylver-0 to 2.0x normal");
+
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        let ev = c.surface_events(TAG_CURSOR);
+        ev.preferred_scales.last() == Some(&240)
+            && ev.preferred_buffer_scales.last() == Some(&2)
+            && ev.preferred_buffer_transforms.last() == Some(&wl_output::Transform::Normal)
+    });
+
+    cursor_fs.destroy();
+    cursor.destroy();
+    c_buf.destroy();
+    c_pool.destroy();
+    toplevel.destroy();
+    xdg_surface.destroy();
+    win_buf.destroy();
+    win_pool.destroy();
+    surface.destroy();
+    let _ = queue.roundtrip(&mut client);
+    harness
+        .handle
+        .stop()
+        .expect("clean live reconfigure cursor shutdown");
+}
+
+#[test]
+fn clipboard_selection_cleared_when_owner_disconnects() {
+    let harness = TestHarness::start(Size::new(1000, 600));
+    let (conn_a, mut queue_a, mut state_a) = harness.connect();
+    let qh_a = queue_a.handle();
+    let (_conn_b, mut queue_b, mut state_b) = harness.connect();
+    let qh_b = queue_b.handle();
+
+    state_a.keyboard = Some(
+        state_a
+            .seat
+            .as_ref()
+            .expect("seat A")
+            .get_keyboard(&qh_a, ()),
+    );
+    state_a.data_device = Some(
+        state_a
+            .data_device_manager
+            .as_ref()
+            .expect("ddm A")
+            .get_data_device(state_a.seat.as_ref().expect("seat A"), &qh_a, ()),
+    );
+    state_b.keyboard = Some(
+        state_b
+            .seat
+            .as_ref()
+            .expect("seat B")
+            .get_keyboard(&qh_b, ()),
+    );
+    state_b.data_device = Some(
+        state_b
+            .data_device_manager
+            .as_ref()
+            .expect("ddm B")
+            .get_data_device(state_b.seat.as_ref().expect("seat B"), &qh_b, ()),
+    );
+
+    // 1. Client A maps a window, takes keyboard focus, and sets clipboard selection.
+    let win_a = ManagedTestWindow::create(1, &mut state_a, &qh_a);
+    pump_until(&mut queue_a, &mut state_a, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win_a.ack_and_attach(&mut state_a);
+    pump_until(&mut queue_a, &mut state_a, Duration::from_secs(2), |s| {
+        s.keyboard_entered && s.last_keyboard_enter_serial.is_some()
+    });
+    let serial_a = state_a.last_keyboard_enter_serial.expect("serial A");
+
+    let source_a = state_a
+        .data_device_manager
+        .as_ref()
+        .expect("ddm A")
+        .create_data_source(&qh_a, ());
+    source_a.offer("text/plain".to_owned());
+    state_a
+        .data_device
+        .as_ref()
+        .expect("dd A")
+        .set_selection(Some(&source_a), serial_a);
+    queue_a
+        .roundtrip(&mut state_a)
+        .expect("roundtrip A set_selection");
+
+    // 2. Client B maps a window, takes focus, and receives the selection offer.
+    let win_b = ManagedTestWindow::create(2, &mut state_b, &qh_b);
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.windows.get(&2).is_some_and(|w| w.last_size.is_some())
+    });
+    win_b.ack_and_attach(&mut state_b);
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.clipboard_selection_events.last() == Some(&true)
+    });
+    assert!(state_b.clipboard_selection_offer.is_some());
+
+    // 3. Client A disconnects abruptly (socket shut down & resources dropped).
+    drop(source_a);
+    drop(win_a);
+    drop(queue_a);
+    drop(state_a);
+    drop(conn_a);
+
+    // 4. Client B must promptly receive wl_data_device.selection(None).
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.clipboard_selection_events.last() == Some(&false)
+    });
+    assert!(
+        state_b.clipboard_selection_offer.is_none(),
+        "Client B must receive wl_data_device.selection(None) when owner disconnects; events={:?}",
+        state_b.clipboard_selection_events
+    );
+
+    win_b.destroy();
+    let _ = w1_cleanup_noop(&mut queue_b, &mut state_b);
+    harness.handle.stop().expect("clean shutdown");
+}
+
+#[test]
+fn clipboard_selection_cleared_when_live_owner_destroys_data_source() {
+    let harness = TestHarness::start(Size::new(1000, 600));
+    let (_conn_a, mut queue_a, mut state_a) = harness.connect();
+    let qh_a = queue_a.handle();
+    let (_conn_b, mut queue_b, mut state_b) = harness.connect();
+    let qh_b = queue_b.handle();
+
+    // Even when Client A answers eager snapshot sends with a non-empty payload,
+    // explicitly destroying wl_data_source while still connected must clear the selection
+    // rather than leaving a dead offer or resurrecting a destroyed source.
+    state_a.dnd_payload_to_send = Some("live-client-copied".to_owned());
+    state_a.keyboard = Some(
+        state_a
+            .seat
+            .as_ref()
+            .expect("seat A")
+            .get_keyboard(&qh_a, ()),
+    );
+    state_a.data_device = Some(
+        state_a
+            .data_device_manager
+            .as_ref()
+            .expect("ddm A")
+            .get_data_device(state_a.seat.as_ref().expect("seat A"), &qh_a, ()),
+    );
+    state_b.keyboard = Some(
+        state_b
+            .seat
+            .as_ref()
+            .expect("seat B")
+            .get_keyboard(&qh_b, ()),
+    );
+    state_b.data_device = Some(
+        state_b
+            .data_device_manager
+            .as_ref()
+            .expect("ddm B")
+            .get_data_device(state_b.seat.as_ref().expect("seat B"), &qh_b, ()),
+    );
+
+    let win_a = ManagedTestWindow::create(1, &mut state_a, &qh_a);
+    pump_until(&mut queue_a, &mut state_a, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win_a.ack_and_attach(&mut state_a);
+    pump_until(&mut queue_a, &mut state_a, Duration::from_secs(2), |s| {
+        s.keyboard_entered && s.last_keyboard_enter_serial.is_some()
+    });
+    let serial_a = state_a.last_keyboard_enter_serial.expect("serial A");
+
+    let source_a = state_a
+        .data_device_manager
+        .as_ref()
+        .expect("ddm A")
+        .create_data_source(&qh_a, ());
+    source_a.offer("text/plain".to_owned());
+    state_a
+        .data_device
+        .as_ref()
+        .expect("dd A")
+        .set_selection(Some(&source_a), serial_a);
+    queue_a
+        .roundtrip(&mut state_a)
+        .expect("roundtrip A set_selection");
+
+    // Pump A once more so it handles any eager snapshot `send` event.
+    std::thread::sleep(Duration::from_millis(25));
+    queue_a
+        .roundtrip(&mut state_a)
+        .expect("roundtrip A snapshot");
+
+    let win_b = ManagedTestWindow::create(2, &mut state_b, &qh_b);
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.windows.get(&2).is_some_and(|w| w.last_size.is_some())
+    });
+    win_b.ack_and_attach(&mut state_b);
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.clipboard_selection_events.last() == Some(&true)
+    });
+
+    // Client A stays connected, but explicitly destroys its wl_data_source.
+    source_a.destroy();
+    queue_a
+        .roundtrip(&mut state_a)
+        .expect("roundtrip A destroy source");
+
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.clipboard_selection_events.last() == Some(&false)
+    });
+    assert!(
+        state_b.clipboard_selection_offer.is_none(),
+        "Client B must receive wl_data_device.selection(None) when owner destroys wl_data_source; events={:?}",
+        state_b.clipboard_selection_events
+    );
+
+    win_a.destroy();
+    win_b.destroy();
+    let _ = w1_cleanup_noop(&mut queue_a, &mut state_a);
+    let _ = w1_cleanup_noop(&mut queue_b, &mut state_b);
+    harness.handle.stop().expect("clean shutdown");
+}
+
+#[test]
+fn clipboard_selection_not_cleared_when_superseded_owner_disconnects() {
+    let harness = TestHarness::start(Size::new(1000, 600));
+    let (conn_a, mut queue_a, mut state_a) = harness.connect();
+    let qh_a = queue_a.handle();
+    let (_conn_b, mut queue_b, mut state_b) = harness.connect();
+    let qh_b = queue_b.handle();
+
+    state_a.keyboard = Some(
+        state_a
+            .seat
+            .as_ref()
+            .expect("seat A")
+            .get_keyboard(&qh_a, ()),
+    );
+    state_a.data_device = Some(
+        state_a
+            .data_device_manager
+            .as_ref()
+            .expect("ddm A")
+            .get_data_device(state_a.seat.as_ref().expect("seat A"), &qh_a, ()),
+    );
+    state_b.keyboard = Some(
+        state_b
+            .seat
+            .as_ref()
+            .expect("seat B")
+            .get_keyboard(&qh_b, ()),
+    );
+    state_b.data_device = Some(
+        state_b
+            .data_device_manager
+            .as_ref()
+            .expect("ddm B")
+            .get_data_device(state_b.seat.as_ref().expect("seat B"), &qh_b, ()),
+    );
+
+    let win_a = ManagedTestWindow::create(1, &mut state_a, &qh_a);
+    pump_until(&mut queue_a, &mut state_a, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win_a.ack_and_attach(&mut state_a);
+    pump_until(&mut queue_a, &mut state_a, Duration::from_secs(2), |s| {
+        s.keyboard_entered && s.last_keyboard_enter_serial.is_some()
+    });
+    let serial_a = state_a.last_keyboard_enter_serial.expect("serial A");
+
+    let source_a = state_a
+        .data_device_manager
+        .as_ref()
+        .expect("ddm A")
+        .create_data_source(&qh_a, ());
+    source_a.offer("text/plain".to_owned());
+    state_a
+        .data_device
+        .as_ref()
+        .expect("dd A")
+        .set_selection(Some(&source_a), serial_a);
+    queue_a.roundtrip(&mut state_a).expect("roundtrip A");
+
+    // Client B maps, takes focus, and takes over clipboard ownership.
+    let win_b = ManagedTestWindow::create(2, &mut state_b, &qh_b);
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.windows.get(&2).is_some_and(|w| w.last_size.is_some())
+    });
+    win_b.ack_and_attach(&mut state_b);
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.keyboard_entered && s.last_keyboard_enter_serial.is_some()
+    });
+    let serial_b = state_b.last_keyboard_enter_serial.expect("serial B");
+
+    let source_b = state_b
+        .data_device_manager
+        .as_ref()
+        .expect("ddm B")
+        .create_data_source(&qh_b, ());
+    source_b.offer("text/plain".to_owned());
+    state_b
+        .data_device
+        .as_ref()
+        .expect("dd B")
+        .set_selection(Some(&source_b), serial_b);
+    queue_b
+        .roundtrip(&mut state_b)
+        .expect("roundtrip B takeover");
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.clipboard_selection_events.last() == Some(&true)
+    });
+    let events_before_a_exit = state_b.clipboard_selection_events.len();
+
+    // Previous owner A disconnects.
+    drop(source_a);
+    drop(win_a);
+    drop(queue_a);
+    drop(state_a);
+    drop(conn_a);
+
+    // Wait a few event-loop ticks and verify Client B's clipboard was NOT cleared.
+    std::thread::sleep(Duration::from_millis(80));
+    queue_b
+        .roundtrip(&mut state_b)
+        .expect("roundtrip B after A exit");
+    assert_eq!(
+        state_b.clipboard_selection_events.len(),
+        events_before_a_exit,
+        "disconnecting superseded owner A must not emit selection(None) to B; events={:?}",
+        state_b.clipboard_selection_events
+    );
+    assert!(state_b.clipboard_selection_offer.is_some());
+
+    source_b.destroy();
+    win_b.destroy();
+    let _ = w1_cleanup_noop(&mut queue_b, &mut state_b);
+    harness.handle.stop().expect("clean shutdown");
+}
+
+#[test]
+fn primary_selection_cleared_on_owner_disconnect_and_source_destroy_but_not_after_takeover() {
+    let harness = TestHarness::start(Size::new(1000, 600));
+    let (conn_a, mut queue_a, mut state_a) = harness.connect();
+    let qh_a = queue_a.handle();
+    let (_conn_b, mut queue_b, mut state_b) = harness.connect();
+    let qh_b = queue_b.handle();
+
+    state_a.keyboard = Some(
+        state_a
+            .seat
+            .as_ref()
+            .expect("seat A")
+            .get_keyboard(&qh_a, ()),
+    );
+    state_a.primary_selection_device = Some(
+        state_a
+            .primary_selection_manager
+            .as_ref()
+            .expect("psm A")
+            .get_device(state_a.seat.as_ref().expect("seat A"), &qh_a, ()),
+    );
+    state_b.keyboard = Some(
+        state_b
+            .seat
+            .as_ref()
+            .expect("seat B")
+            .get_keyboard(&qh_b, ()),
+    );
+    state_b.primary_selection_device = Some(
+        state_b
+            .primary_selection_manager
+            .as_ref()
+            .expect("psm B")
+            .get_device(state_b.seat.as_ref().expect("seat B"), &qh_b, ()),
+    );
+
+    // 1. Client A maps, takes focus, sets primary selection source_a1.
+    let win_a = ManagedTestWindow::create(1, &mut state_a, &qh_a);
+    pump_until(&mut queue_a, &mut state_a, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win_a.ack_and_attach(&mut state_a);
+    pump_until(&mut queue_a, &mut state_a, Duration::from_secs(2), |s| {
+        s.keyboard_entered && s.last_keyboard_enter_serial.is_some()
+    });
+    let serial_a = state_a.last_keyboard_enter_serial.expect("serial A");
+
+    let source_a1 = state_a
+        .primary_selection_manager
+        .as_ref()
+        .expect("psm A")
+        .create_source(&qh_a, ());
+    source_a1.offer("text/plain".to_owned());
+    state_a
+        .primary_selection_device
+        .as_ref()
+        .expect("psd A")
+        .set_selection(Some(&source_a1), serial_a);
+    queue_a
+        .roundtrip(&mut state_a)
+        .expect("roundtrip A primary1");
+
+    // 2. Client B maps, takes focus, receives primary selection offer.
+    let win_b = ManagedTestWindow::create(2, &mut state_b, &qh_b);
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.windows.get(&2).is_some_and(|w| w.last_size.is_some())
+    });
+    win_b.ack_and_attach(&mut state_b);
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.primary_selection_events.last() == Some(&true)
+    });
+
+    // 3. Client A explicitly destroys source_a1 while still connected -> B receives selection(None).
+    source_a1.destroy();
+    queue_a
+        .roundtrip(&mut state_a)
+        .expect("roundtrip A destroy primary1");
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.primary_selection_events.last() == Some(&false)
+    });
+    assert!(
+        state_b.primary_selection_offer.is_none(),
+        "Client B must receive primary selection(None) when owner destroys source; events={:?}",
+        state_b.primary_selection_events
+    );
+
+    // 4. Focus back to A via Mod+Tab, set source_a2, then focus B via Mod+Tab
+    //    and disconnect A -> B receives primary selection(None).
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+Tab").expect("parse Mod+Tab"))
+        .expect("focus A via Mod+Tab");
+    pump_until(&mut queue_a, &mut state_a, Duration::from_secs(2), |s| {
+        s.keyboard_entered
+    });
+    // Drain Client B's keyboard Leave before focusing back onto B.
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        !s.keyboard_entered
+    });
+    let serial_a2 = state_a.last_keyboard_enter_serial.expect("serial A2");
+
+    let source_a2 = state_a
+        .primary_selection_manager
+        .as_ref()
+        .expect("psm A")
+        .create_source(&qh_a, ());
+    source_a2.offer("text/plain".to_owned());
+    state_a
+        .primary_selection_device
+        .as_ref()
+        .expect("psd A")
+        .set_selection(Some(&source_a2), serial_a2);
+    queue_a
+        .roundtrip(&mut state_a)
+        .expect("roundtrip A primary2");
+
+    // Focus B via Mod+Tab.
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+Tab").expect("parse Mod+Tab"))
+        .expect("focus B via Mod+Tab");
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.keyboard_entered && s.primary_selection_events.last() == Some(&true)
+    });
+
+    // Disconnect A -> B must receive primary selection(None).
+    drop(source_a2);
+    drop(win_a);
+    drop(queue_a);
+    drop(state_a);
+    drop(conn_a);
+
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.primary_selection_events.last() == Some(&false)
+    });
+    assert!(
+        state_b.primary_selection_offer.is_none(),
+        "Client B must receive primary selection(None) when owner disconnects; events={:?}",
+        state_b.primary_selection_events
+    );
+
+    // 5. Connect Client C, C takes primary, then B takes over primary, then C disconnects ->
+    //    B's primary selection must NOT be cleared.
+    let (conn_c, mut queue_c, mut state_c) = harness.connect();
+    let qh_c = queue_c.handle();
+    state_c.keyboard = Some(
+        state_c
+            .seat
+            .as_ref()
+            .expect("seat C")
+            .get_keyboard(&qh_c, ()),
+    );
+    state_c.primary_selection_device = Some(
+        state_c
+            .primary_selection_manager
+            .as_ref()
+            .expect("psm C")
+            .get_device(state_c.seat.as_ref().expect("seat C"), &qh_c, ()),
+    );
+    let win_c = ManagedTestWindow::create(3, &mut state_c, &qh_c);
+    pump_until(&mut queue_c, &mut state_c, Duration::from_secs(2), |s| {
+        s.windows.get(&3).is_some_and(|w| w.last_size.is_some())
+    });
+    win_c.ack_and_attach(&mut state_c);
+    pump_until(&mut queue_c, &mut state_c, Duration::from_secs(2), |s| {
+        s.keyboard_entered && s.last_keyboard_enter_serial.is_some()
+    });
+    let serial_c = state_c.last_keyboard_enter_serial.expect("serial C");
+    let source_c = state_c
+        .primary_selection_manager
+        .as_ref()
+        .expect("psm C")
+        .create_source(&qh_c, ());
+    source_c.offer("text/plain".to_owned());
+    state_c
+        .primary_selection_device
+        .as_ref()
+        .expect("psd C")
+        .set_selection(Some(&source_c), serial_c);
+    queue_c
+        .roundtrip(&mut state_c)
+        .expect("roundtrip C primary");
+    // Drain Client B's keyboard Leave (from C mapping and taking focus) before focusing B.
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        !s.keyboard_entered
+    });
+
+    // Focus B via Mod+Tab (toggles focus from C back to B).
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+Tab").expect("parse Mod+Tab"))
+        .expect("focus B via Mod+Tab");
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.keyboard_entered && s.last_keyboard_enter_serial.is_some()
+    });
+    let serial_b = state_b.last_keyboard_enter_serial.expect("serial B");
+    let source_b = state_b
+        .primary_selection_manager
+        .as_ref()
+        .expect("psm B")
+        .create_source(&qh_b, ());
+    source_b.offer("text/plain".to_owned());
+    state_b
+        .primary_selection_device
+        .as_ref()
+        .expect("psd B")
+        .set_selection(Some(&source_b), serial_b);
+    queue_b
+        .roundtrip(&mut state_b)
+        .expect("roundtrip B primary takeover");
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.primary_selection_events.last() == Some(&true)
+    });
+    let primary_events_before_c_exit = state_b.primary_selection_events.len();
+
+    drop(source_c);
+    drop(win_c);
+    drop(queue_c);
+    drop(state_c);
+    drop(conn_c);
+
+    std::thread::sleep(Duration::from_millis(80));
+    queue_b
+        .roundtrip(&mut state_b)
+        .expect("roundtrip B after C exit");
+    assert_eq!(
+        state_b.primary_selection_events.len(),
+        primary_events_before_c_exit,
+        "disconnecting superseded primary owner C must not clear B's primary selection; events={:?}",
+        state_b.primary_selection_events
+    );
+    assert!(state_b.primary_selection_offer.is_some());
+
+    source_b.destroy();
+    win_b.destroy();
+    let _ = w1_cleanup_noop(&mut queue_b, &mut state_b);
+    harness.handle.stop().expect("clean shutdown");
 }

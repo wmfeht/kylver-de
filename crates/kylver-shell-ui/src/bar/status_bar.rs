@@ -8,8 +8,8 @@
 //!   [`ShellAction::CycleLayout`].
 //! - **Center zone:** Optional truncated active window title chip (`center_begin`) + live wall
 //!   clock (`center`) from [`kylver_services::ClockSnapshot`].
-//! - **Right zone:** Interactive active layout chip, floating-window indicator badge, active
-//!   workspace window count pill, and an extensible hook for Slice 2 system indicators.
+//! - **Right zone:** Floating-window indicator badge (when a floating window is focused) and an
+//!   extensible hook for Slice 2 / Luau system indicators.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -291,23 +291,6 @@ pub fn focused_window_title(compositor: &KylverCompositorSnapshot) -> Option<&st
     } else {
         None
     }
-}
-
-/// Returns the number of windows on the currently active workspace.
-#[must_use]
-pub fn active_workspace_window_count(compositor: &KylverCompositorSnapshot) -> usize {
-    if let Some(ws) = compositor.active_workspace() {
-        return ws.window_count;
-    }
-    let active_id = compositor.active_workspace_id();
-    if active_id == 0 {
-        return compositor.visible_windows().len();
-    }
-    compositor
-        .visible_windows()
-        .into_iter()
-        .filter(|w| w.workspace_id == active_id)
-        .count()
 }
 
 /// Concrete Rune state owned by [`RunePanelComponent<StatusBarState>`] for a mounted status bar.
@@ -1396,9 +1379,7 @@ fn builtin_bar_anchor_meta(key: &str) -> (BarSection, usize, bool) {
     match key {
         "bar-active-window" => (BarSection::CenterBegin, 0, false),
         "bar-clock" => (BarSection::Center, 0, false),
-        "bar-layout-chip" => (BarSection::Right, 0, false),
-        "bar-floating-indicator" => (BarSection::Right, 1, false),
-        "bar-window-count" => (BarSection::Right, 2, false),
+        "bar-floating-indicator" => (BarSection::Right, 0, false),
         _ => (BarSection::Right, 100, false),
     }
 }
@@ -1646,28 +1627,11 @@ fn render_status_bar<S: StatusBarActionSink>(
 
     let center_end = center_end_ext;
 
-    let mut right = vec![
-        layout_chip::<S>(
-            ctx,
-            look,
-            params.edge,
-            params.metrics,
-            compact_horizontal,
-            &anchor_ctx,
-        ),
-        window_count_pill::<S>(
-            ctx,
-            look,
-            params.edge,
-            params.metrics,
-            compact_horizontal,
-            &anchor_ctx,
-        ),
-    ];
+    let mut right = Vec::new();
     if let Some(float_badge) =
         floating_indicator_badge::<S>(ctx, look, params.edge, params.metrics, &anchor_ctx)
     {
-        right.insert(1, float_badge);
+        right.push(float_badge);
     }
     if let Some(zone_right) = right_ext {
         right.extend(zone_right);
@@ -1998,75 +1962,6 @@ fn clock_chip<S: StatusBarActionSink>(
     attach_bar_control_anchor_and_tooltip::<S>(chip, "bar-clock", None, anchor_ctx)
 }
 
-fn layout_chip<S: StatusBarActionSink>(
-    ctx: &SurfaceContext,
-    look: &KylverLook,
-    edge: BarEdge,
-    metrics: BarMetrics,
-    compact: bool,
-    anchor_ctx: &BarAnchorContext<'_>,
-) -> El {
-    let kit = &look.kit;
-    let raw_layout = ctx.snapshot.compositor.active_layout();
-    let label_text = format_layout_label(raw_layout);
-    let tooltip_text = format!("Active layout: {label_text} — Click to cycle");
-    let layout_icon = resolve_layout_icon(raw_layout).unwrap_or(IconName::LayoutMaster);
-    let font_label = TextStyle::new(11.0 * metrics.font_scale, 500.0);
-
-    let chip = if edge.is_horizontal() {
-        let mut pill = row()
-            .key("bar-layout-chip")
-            .role("button")
-            .label(format!("Active layout: {label_text} — click to cycle"))
-            .h((metrics.size_horizontal - 6.0).max(18.0))
-            .px(if compact {
-                6.0 * metrics.font_scale
-            } else {
-                7.0 * metrics.font_scale
-            })
-            .gap(5.0 * metrics.font_scale)
-            .items_center()
-            .radius(metrics.corner_radius)
-            .fill(kit.alpha(look.bg_elevated, 0.78))
-            .hover_fill(kit.alpha(look.text_strong, 0.10))
-            .press_fill(kit.alpha(look.text_strong, 0.20))
-            .press_scale(0.95)
-            .cursor(Cursor::Pointer)
-            .child(icon_el(
-                layout_icon,
-                12.5 * metrics.font_scale,
-                look.text_accent,
-            ));
-        if !compact {
-            pill = pill.child(text(label_text).font(font_label).color(look.text_strong));
-        }
-        pill
-    } else {
-        el().key("bar-layout-chip")
-            .role("button")
-            .label(format!("Active layout: {label_text} — click to cycle"))
-            .w(metrics.size_vertical)
-            .h(metrics.status_slot)
-            .center()
-            .radius(metrics.corner_radius)
-            .hover_fill(kit.alpha(look.text_strong, 0.10))
-            .press_fill(kit.alpha(look.text_strong, 0.20))
-            .press_scale(0.92)
-            .cursor(Cursor::Pointer)
-            .child(icon_el(layout_icon, metrics.icon_size, look.text_accent))
-    }
-    .on_press(|sink: &mut S| {
-        sink.emit_action(ShellAction::CycleLayout);
-    });
-
-    attach_bar_control_anchor_and_tooltip::<S>(
-        chip,
-        "bar-layout-chip",
-        Some(tooltip_text),
-        anchor_ctx,
-    )
-}
-
 fn floating_indicator_badge<S: StatusBarActionSink>(
     ctx: &SurfaceContext,
     look: &KylverLook,
@@ -2128,82 +2023,6 @@ fn floating_indicator_badge<S: StatusBarActionSink>(
         Some("Focused window is floating — Click to tile".to_owned()),
         anchor_ctx,
     ))
-}
-
-fn window_count_pill<S: StatusBarActionSink>(
-    ctx: &SurfaceContext,
-    look: &KylverLook,
-    edge: BarEdge,
-    metrics: BarMetrics,
-    compact: bool,
-    anchor_ctx: &BarAnchorContext<'_>,
-) -> El {
-    let kit = &look.kit;
-    let count = active_workspace_window_count(&ctx.snapshot.compositor);
-    let font_count = TextStyle::new(11.0 * metrics.font_scale, 500.0);
-    let count_label = if compact {
-        count.to_string()
-    } else {
-        match count {
-            0 => "0".to_owned(),
-            1 => "1 win".to_owned(),
-            n => format!("{n} wins"),
-        }
-    };
-    let tooltip_text = if count == 1 {
-        "1 window on active workspace".to_owned()
-    } else {
-        format!("{count} windows on active workspace")
-    };
-
-    let pill = if edge.is_horizontal() {
-        row()
-            .key("bar-window-count")
-            .role("status")
-            .label(format!("{count} windows on active workspace"))
-            .h((metrics.size_horizontal - 6.0).max(18.0))
-            .px(if compact {
-                6.0 * metrics.font_scale
-            } else {
-                7.0 * metrics.font_scale
-            })
-            .gap(4.0 * metrics.font_scale)
-            .items_center()
-            .radius(metrics.corner_radius)
-            .fill(kit.alpha(look.bg_elevated, 0.65))
-            .child(icon_el(
-                IconName::AppWindow,
-                12.0 * metrics.font_scale,
-                look.text_muted,
-            ))
-            .child(text(count_label).font(font_count).color(look.text_muted))
-    } else {
-        col()
-            .key("bar-window-count")
-            .role("status")
-            .label(format!("{count} windows on active workspace"))
-            .w(metrics.size_vertical)
-            .py(3.0 * metrics.font_scale)
-            .gap(2.0)
-            .items_center()
-            .child(icon_el(
-                IconName::AppWindow,
-                12.0 * metrics.font_scale,
-                look.text_muted,
-            ))
-            .child(
-                text(count.to_string())
-                    .font(font_count)
-                    .color(look.text_muted),
-            )
-    };
-
-    attach_bar_control_anchor_and_tooltip::<S>(
-        pill,
-        "bar-window-count",
-        Some(tooltip_text),
-        anchor_ctx,
-    )
 }
 
 fn fallback_capture_controls<S: StatusBarActionSink>(
@@ -2517,9 +2336,23 @@ mod tests {
             ShellAction::ToggleLauncher(None)
         );
 
-        // 4. Clicking right-zone layout chip also queues ShellAction::CycleLayout.
-        click_rect_center(&mut bar, "bar-layout-chip", &dispatcher);
-        assert_eq!(next_non_tooltip_action(&rx), ShellAction::CycleLayout);
+        // 4. Right-hand layout chip and window count pill are no longer rendered.
+        assert!(
+            bar.cpu_runtime()
+                .runtime()
+                .state
+                .layout_rect("bar-layout-chip")
+                .is_none(),
+            "bar-layout-chip must not be rendered"
+        );
+        assert!(
+            bar.cpu_runtime()
+                .runtime()
+                .state
+                .layout_rect("bar-window-count")
+                .is_none(),
+            "bar-window-count must not be rendered"
+        );
 
         // 5. Clicking floating indicator badge queues ShellAction::ToggleFloat(77).
         click_rect_center(&mut bar, "bar-floating-indicator", &dispatcher);
@@ -3054,8 +2887,6 @@ mod tests {
             "bar-ws-2",
             "bar-ws-3",
             "bar-clock",
-            "bar-layout-chip",
-            "bar-window-count",
         ] {
             let entry = anchors
                 .get(Some("DP-1"), Some(42), key)
@@ -3071,6 +2902,18 @@ mod tests {
                 entry.rect
             );
         }
+        assert!(
+            anchors
+                .get(Some("DP-1"), Some(42), "bar-layout-chip")
+                .is_none(),
+            "bar-layout-chip must not be registered in BarAnchorRegistry"
+        );
+        assert!(
+            anchors
+                .get(Some("DP-1"), Some(42), "bar-window-count")
+                .is_none(),
+            "bar-window-count must not be registered in BarAnchorRegistry"
+        );
 
         let hover_expect =
             |bar: &mut RunePanelComponent<StatusBarState>, key: &str, expected_text: &str| {
@@ -3123,17 +2966,11 @@ mod tests {
         );
         let ws2_rect = hover_expect(&mut bar, "bar-ws-2", "Workspace 2 (0 windows)");
         let ws3_rect = hover_expect(&mut bar, "bar-ws-3", "Workspace 3 (1 window)");
-        let layout_rect = hover_expect(
-            &mut bar,
-            "bar-layout-chip",
-            "Active layout: dwindle — Click to cycle",
-        );
 
         // Distinct buttons must have distinct horizontal anchor positions.
         assert!(launcher_rect.x < ws1_rect.x);
         assert!(ws1_rect.x < ws2_rect.x);
         assert!(ws2_rect.x < ws3_rect.x);
-        assert!(ws3_rect.x < layout_rect.x);
 
         // Moving pointer off the bar emits HideTooltip for the last hovered owner.
         bar.on_pointer_leave();
@@ -3142,16 +2979,13 @@ mod tests {
         while let Ok(action) = rx.try_recv() {
             if action
                 == (ShellAction::HideTooltip {
-                    owner: Some("bar-layout-chip".to_owned()),
+                    owner: Some("bar-ws-3".to_owned()),
                 })
             {
                 saw_hide = true;
             }
         }
-        assert!(
-            saw_hide,
-            "pointer leave must emit HideTooltip for bar-layout-chip"
-        );
+        assert!(saw_hide, "pointer leave must emit HideTooltip for bar-ws-3");
     }
 
     #[test]
@@ -3407,6 +3241,152 @@ mod tests {
             ws1.window_count, 1,
             "stashed window on WS 1 must not inflate WS 1 window_count"
         );
-        assert_eq!(active_workspace_window_count(&snap), 1);
+    }
+
+    #[test]
+    fn floating_indicator_renders_cleanly_without_layout_chip_or_window_count_pill() {
+        let anchors = Arc::new(BarAnchorRegistry::new());
+        let output = OutputInfo::new(9, "DP-1", 1440.0, 900.0, 1.0, 60_000);
+        let snap = demo_snapshot(1, true, BarBackgroundMode::Opaque);
+        let ctx = SurfaceContext::new(
+            bar_panel_id(&output.connector_name),
+            snap,
+            Some(output.clone()),
+            (1440.0, BAR_HEIGHT),
+            1.0,
+            true,
+        );
+        let mut bar = StatusBar::for_output(&output)
+            .with_bar_anchors(Arc::clone(&anchors))
+            .with_shell_fonts(embedded_shell_fonts())
+            .into_rune_component(ctx)
+            .expect("create floating-window status bar");
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+
+        // Step frames to lay out widgets without panicking when right starts empty.
+        let _ = bar.step_frame(0.0, &dispatcher).expect("frame 1");
+        bar.cpu_runtime_mut().mark_dirty();
+        let _ = bar.step_frame(1.0 / 60.0, &dispatcher).expect("frame 2");
+
+        // Neither layout chip nor window count pill may be present.
+        assert!(
+            bar.cpu_runtime()
+                .runtime()
+                .state
+                .layout_rect("bar-layout-chip")
+                .is_none()
+        );
+        assert!(
+            bar.cpu_runtime()
+                .runtime()
+                .state
+                .layout_rect("bar-window-count")
+                .is_none()
+        );
+        assert!(
+            anchors
+                .get(Some("DP-1"), Some(9), "bar-layout-chip")
+                .is_none()
+        );
+        assert!(
+            anchors
+                .get(Some("DP-1"), Some(9), "bar-window-count")
+                .is_none()
+        );
+
+        // Floating indicator badge must be laid out at the start of the right zone.
+        let float_anchor = anchors
+            .get(Some("DP-1"), Some(9), "bar-floating-indicator")
+            .expect("bar-floating-indicator anchor must be recorded");
+        assert_eq!(float_anchor.section, BarSection::Right);
+        assert_eq!(float_anchor.order, 0);
+        assert!(
+            float_anchor.rect.width > 10.0 && float_anchor.rect.height > 10.0,
+            "floating indicator anchor must have positive dimensions: {:?}",
+            float_anchor.rect
+        );
+
+        // Clicking the floating badge dispatches ToggleFloat for the focused window (77).
+        click_rect_center(&mut bar, "bar-floating-indicator", &dispatcher);
+        assert_eq!(next_non_tooltip_action(&rx), ShellAction::ToggleFloat(77));
+
+        // Vertical edge with a focused floating window also renders cleanly without panicking.
+        let v_snap = demo_snapshot(1, true, BarBackgroundMode::Opaque);
+        let v_ctx = SurfaceContext::new(
+            bar_panel_id(&output.connector_name),
+            v_snap,
+            Some(output.clone()),
+            (32.0, 900.0),
+            1.0,
+            true,
+        );
+        let mut v_bar = StatusBar::for_output(&output)
+            .with_edge(BarEdge::Left)
+            .with_shell_fonts(embedded_shell_fonts())
+            .into_rune_component(v_ctx)
+            .expect("create vertical floating-window status bar");
+        let _ = v_bar.step_frame(0.0, &dispatcher).expect("v frame 1");
+        v_bar.cpu_runtime_mut().mark_dirty();
+        let _ = v_bar
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("v frame 2");
+        assert!(
+            v_bar
+                .cpu_runtime()
+                .runtime()
+                .state
+                .layout_rect("bar-floating-indicator")
+                .is_some(),
+            "vertical bar must render floating indicator when focused window is floating"
+        );
+        assert!(
+            v_bar
+                .cpu_runtime()
+                .runtime()
+                .state
+                .layout_rect("bar-layout-chip")
+                .is_none()
+        );
+        assert!(
+            v_bar
+                .cpu_runtime()
+                .runtime()
+                .state
+                .layout_rect("bar-window-count")
+                .is_none()
+        );
+
+        // Non-floating focused window omits bar-floating-indicator as well as the removed pills.
+        let mut tiled_bar = make_test_bar(1, false, BarBackgroundMode::Opaque);
+        let _ = tiled_bar.step_frame(0.0, &dispatcher).expect("t frame 1");
+        tiled_bar.cpu_runtime_mut().mark_dirty();
+        let _ = tiled_bar
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("t frame 2");
+        assert!(
+            tiled_bar
+                .cpu_runtime()
+                .runtime()
+                .state
+                .layout_rect("bar-floating-indicator")
+                .is_none()
+        );
+        assert!(
+            tiled_bar
+                .cpu_runtime()
+                .runtime()
+                .state
+                .layout_rect("bar-layout-chip")
+                .is_none()
+        );
+        assert!(
+            tiled_bar
+                .cpu_runtime()
+                .runtime()
+                .state
+                .layout_rect("bar-window-count")
+                .is_none()
+        );
     }
 }

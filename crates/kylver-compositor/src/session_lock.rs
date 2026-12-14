@@ -7,7 +7,7 @@
 //! omits `return;` after posting `Error::InvalidUnlock` and its `GetLockSurface` handler does not
 //! validate active lock ownership or prune dead outputs across crashes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering},
@@ -61,13 +61,25 @@ pub fn register_session_lock_global(display_handle: &DisplayHandle) {
 /// User data attached to each `ext_session_lock_v1` Wayland resource.
 #[derive(Debug)]
 pub struct SessionLockUserData {
+    /// Whether this lock object was accepted as the active session lock (as opposed to a
+    /// competing lock rejected with `finished()` or an unlocked/crashed lock).
+    active: AtomicBool,
+    /// Whether `ext_session_lock_v1::locked` has been emitted for this resource.
     locked: AtomicBool,
 }
 
 impl SessionLockUserData {
-    fn new(locked: bool) -> Self {
+    fn accepted() -> Self {
         Self {
-            locked: AtomicBool::new(locked),
+            active: AtomicBool::new(true),
+            locked: AtomicBool::new(false),
+        }
+    }
+
+    fn rejected() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            locked: AtomicBool::new(false),
         }
     }
 }
@@ -304,12 +316,17 @@ pub struct LockSurfaceEntry {
 /// Live `ext-session-lock-v1` session held by a single Wayland client.
 #[derive(Debug)]
 pub struct ActiveLockSession {
-    /// Confirmed `ext_session_lock_v1` protocol resource for the owning locker client.
+    /// Active `ext_session_lock_v1` protocol resource for the owning locker client.
     pub lock_resource: ExtSessionLockV1,
     /// Wayland client identifier of the owning locker.
     pub client_id: ClientId,
     /// Whether `ext_session_lock_v1::locked` has been sent to the owning client.
     pub confirmed: bool,
+    /// Active (enabled and powered-on) outputs that still must present a blank or lock-surface
+    /// frame before `ext_session_lock_v1::locked` may be emitted.
+    ///
+    /// Empty once [`Self::confirmed`] is `true`.
+    pub pending_locked_outputs: HashSet<OutputId>,
     /// Per-output lock surfaces keyed by compositor [`OutputId`].
     pub surfaces: HashMap<OutputId, LockSurfaceEntry>,
 }
@@ -318,13 +335,20 @@ pub struct ActiveLockSession {
 /// commit-readiness evaluation, and locked key policies.
 #[derive(Debug, Default)]
 pub struct SessionLockRuntime {
-    /// Active confirmed lock session, if any (`None` when unlocked, waiting to lock, or crashed).
+    /// Active lock session (either awaiting initial locked-frame presentation or confirmed), if
+    /// any (`None` when unlocked, waiting for a locker to connect, or crashed).
     pub active: Option<ActiveLockSession>,
     /// Policy governing VT switching and media/brightness keys while locked.
     pub policy: LockPolicy,
     /// Queue of opted-in [`LockedMediaKey`] presses intercepted while locked for downstream
     /// audio/backlight dispatch hooks.
     pub pending_media_keys: Vec<LockedMediaKey>,
+    /// Outputs currently powered off / blanked by the active backend (e.g. DRM CRTC cleared via
+    /// DPMS-off or nested solid-black standby already presented).
+    powered_off_outputs: HashSet<OutputId>,
+    /// Whether display presentation is currently paused at the session level (e.g. DRM VT
+    /// switched away via `SessionEvent::PauseSession`).
+    presentation_paused: bool,
 }
 
 impl SessionLockRuntime {
@@ -334,19 +358,79 @@ impl SessionLockRuntime {
         Self::default()
     }
 
-    /// Returns `true` if a confirmed lock session is active and its owning `ext_session_lock_v1`
-    /// resource is still alive.
+    /// Returns `true` if a live lock session is active (either awaiting initial locked-frame
+    /// presentation or already confirmed) and its owning `ext_session_lock_v1` resource is still
+    /// alive.
     #[must_use]
     pub fn has_live_lock(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|session| session.lock_resource.is_alive())
+    }
+
+    /// Returns `true` if a confirmed lock session (`ext_session_lock_v1::locked` already sent) is
+    /// active and its owning resource is still alive.
+    #[must_use]
+    pub fn has_confirmed_lock(&self) -> bool {
         self.active
             .as_ref()
             .is_some_and(|session| session.confirmed && session.lock_resource.is_alive())
     }
 
+    /// Returns `true` if an accepted lock session is currently waiting for one or more active
+    /// outputs to present a blank or lock-surface frame before emitting
+    /// `ext_session_lock_v1::locked`.
+    #[must_use]
+    pub fn has_pending_locked_outputs(&self) -> bool {
+        self.active.as_ref().is_some_and(|session| {
+            !session.confirmed
+                && session.lock_resource.is_alive()
+                && !session.pending_locked_outputs.is_empty()
+        })
+    }
+
+    /// Returns `true` if `output_id` is currently awaited before `ext_session_lock_v1::locked` can
+    /// be emitted.
+    #[must_use]
+    pub fn is_output_pending_locked(&self, output_id: OutputId) -> bool {
+        self.active.as_ref().is_some_and(|session| {
+            !session.confirmed
+                && session.lock_resource.is_alive()
+                && session.pending_locked_outputs.contains(&output_id)
+        })
+    }
+
+    /// Returns `true` if `output_id` is currently tracked as powered off (DPMS-off / blanked) for
+    /// session-lock presentation gating.
+    #[must_use]
+    pub fn is_output_powered_off(&self, output_id: OutputId) -> bool {
+        self.powered_off_outputs.contains(&output_id)
+    }
+
+    /// Returns `true` if display presentation is currently paused (e.g. inactive VT session).
+    #[must_use]
+    pub const fn is_presentation_paused(&self) -> bool {
+        self.presentation_paused
+    }
+
+    /// Removes `output_id` from tracked powered-off outputs when an output is unplugged.
+    pub fn handle_output_removed(&mut self, output_id: OutputId) {
+        self.powered_off_outputs.remove(&output_id);
+    }
+
     /// Returns `true` iff `lock` is the exact live `ext_session_lock_v1` resource owning the
-    /// active confirmed lock session.
+    /// active lock session (whether awaiting initial frame presentation or already confirmed).
     #[must_use]
     pub fn active_lock_matches(&self, lock: &ExtSessionLockV1) -> bool {
+        self.active.as_ref().is_some_and(|session| {
+            session.lock_resource.is_alive() && session.lock_resource.id() == lock.id()
+        })
+    }
+
+    /// Returns `true` iff `lock` is the exact live, confirmed (`locked()` already sent)
+    /// `ext_session_lock_v1` resource owning the active lock session.
+    #[must_use]
+    pub fn active_confirmed_lock_matches(&self, lock: &ExtSessionLockV1) -> bool {
         self.active.as_ref().is_some_and(|session| {
             session.confirmed
                 && session.lock_resource.is_alive()
@@ -354,12 +438,13 @@ impl SessionLockRuntime {
         })
     }
 
-    /// Returns the Wayland [`ClientId`] of the currently live owning locker, if any.
+    /// Returns the Wayland [`ClientId`] of the currently live owning locker (whether awaiting
+    /// initial frame presentation or already confirmed), if any.
     #[must_use]
     pub fn active_client_id(&self) -> Option<ClientId> {
         self.active
             .as_ref()
-            .filter(|session| session.confirmed && session.lock_resource.is_alive())
+            .filter(|session| session.lock_resource.is_alive())
             .map(|session| session.client_id.clone())
     }
 
@@ -383,11 +468,26 @@ impl SessionLockRuntime {
         })
     }
 
-    /// Looks up the lock surface entry registered for `output_id`, if any.
+    /// Looks up the lock surface entry registered for `output_id` on the confirmed active lock
+    /// session, if any.
     #[must_use]
     pub fn surface_for_output(&self, output_id: OutputId) -> Option<&LockSurfaceEntry> {
         let session = self.active.as_ref()?;
         if !session.confirmed || !session.lock_resource.is_alive() {
+            return None;
+        }
+        session
+            .surfaces
+            .get(&output_id)
+            .filter(|entry| entry.lock_surface.alive())
+    }
+
+    /// Looks up the lock surface entry registered for `output_id` on the active lock session
+    /// (including while initial locked-frame presentation is still pending), if any.
+    #[must_use]
+    pub fn active_surface_for_output(&self, output_id: OutputId) -> Option<&LockSurfaceEntry> {
+        let session = self.active.as_ref()?;
+        if !session.lock_resource.is_alive() {
             return None;
         }
         session
@@ -544,13 +644,13 @@ impl Dispatch<ExtSessionLockManagerV1, ()> for KylverState {
                         client_id = ?client.id(),
                         "rejecting competing ext-session-lock-v1 lock request while already locked"
                     );
-                    let lock = data_init.init(id, SessionLockUserData::new(false));
+                    let lock = data_init.init(id, SessionLockUserData::rejected());
                     lock.finished();
                     return;
                 }
 
                 let client_id = client.id();
-                let lock = data_init.init(id, SessionLockUserData::new(true));
+                let lock = data_init.init(id, SessionLockUserData::accepted());
 
                 // Ensure pure core state enters `Locking` first when an external locker locks
                 // directly from `Unlocked`, so `pre_lock_focus` is preserved and overview/grabs
@@ -563,23 +663,32 @@ impl Dispatch<ExtSessionLockManagerV1, ()> for KylverState {
                 // and `LockedCrashed` recovery paths.
                 state.enforce_lock_entry_lockdown();
 
+                let pending_locked_outputs = state.collect_pending_locked_outputs();
+                let pending_count = pending_locked_outputs.len();
+
                 state.session_lock.active = Some(ActiveLockSession {
-                    lock_resource: lock.clone(),
+                    lock_resource: lock,
                     client_id: client_id.clone(),
-                    confirmed: true,
+                    confirmed: false,
+                    pending_locked_outputs,
                     surfaces: HashMap::new(),
                 });
 
-                lock.locked();
-                state.dispatch(Action::SessionLockConfirmed);
                 state.clear_seat_focus_for_lock();
                 state.needs_redraw = true;
 
-                info!(
-                    ?client_id,
-                    phase = state.core.session_lock_phase().as_str(),
-                    "confirmed ext-session-lock-v1 session lock"
-                );
+                // Per `ext-session-lock-v1`, `locked` MUST NOT be sent until every active
+                // (enabled, powered-on) output has presented a blank or lock-surface frame.
+                // When zero active outputs need presentation (e.g. headless 0-output, all DPMS-off,
+                // or inactive VT), confirm immediately.
+                if !state.try_confirm_pending_session_lock() {
+                    info!(
+                        ?client_id,
+                        pending_outputs = pending_count,
+                        phase = state.core.session_lock_phase().as_str(),
+                        "accepted ext-session-lock-v1 request; deferring locked() until active outputs present"
+                    );
+                }
             }
             ext_session_lock_manager_v1::Request::Destroy => {}
             _ => {}
@@ -604,7 +713,8 @@ impl Dispatch<ExtSessionLockV1, SessionLockUserData> for KylverState {
                 output,
             } => {
                 // Reject competing or inactive locks immediately without touching active state.
-                if !data.locked.load(Ordering::Acquire)
+                // Accepted locks may create lock surfaces before `locked` is sent (pipelining).
+                if !data.active.load(Ordering::Acquire)
                     || !state.session_lock.active_lock_matches(lock)
                 {
                     let _ = data_init.init(id, LockSurfaceUserData::inert(surface.downgrade()));
@@ -659,7 +769,11 @@ impl Dispatch<ExtSessionLockV1, SessionLockUserData> for KylverState {
                 let width = u32::try_from(logical.width.max(1)).unwrap_or(1);
                 let height = u32::try_from(logical.height.max(1)).unwrap_or(1);
 
-                if state.session_lock.surface_for_output(output_id).is_some() {
+                if state
+                    .session_lock
+                    .active_surface_for_output(output_id)
+                    .is_some()
+                {
                     let _ = data_init.init(id, LockSurfaceUserData::inert(surface.downgrade()));
                     lock.post_error(
                         ext_session_lock_v1::Error::DuplicateOutput,
@@ -794,20 +908,25 @@ impl Dispatch<ExtSessionLockV1, SessionLockUserData> for KylverState {
                     );
                 }
 
-                // Immediately focus the new lock surface if no live lock surface holds keyboard
-                // focus.
-                let already_focused_lock = matches!(
-                    state.keyboard.current_focus(),
-                    Some(FocusTarget::LockSurface(ref surf))
-                        if surf.alive() && state.session_lock.contains_surface(&surf.id())
-                );
-                if !already_focused_lock {
-                    let keyboard = state.keyboard.clone();
-                    if keyboard.is_grabbed() {
-                        keyboard.unset_grab(state);
+                // Focus the new lock surface once the lock is confirmed (`locked` sent) if no live
+                // lock surface already holds keyboard focus. While `locked` is still pending,
+                // keyboard focus stays cleared until confirmation.
+                if state.session_lock.has_confirmed_lock()
+                    && state.core.session_lock_phase() == SessionLockPhase::Locked
+                {
+                    let already_focused_lock = matches!(
+                        state.keyboard.current_focus(),
+                        Some(FocusTarget::LockSurface(ref surf))
+                            if surf.alive() && state.session_lock.contains_surface(&surf.id())
+                    );
+                    if !already_focused_lock {
+                        let keyboard = state.keyboard.clone();
+                        if keyboard.is_grabbed() {
+                            keyboard.unset_grab(state);
+                        }
+                        let serial = SERIAL_COUNTER.next_serial();
+                        keyboard.set_focus(state, Some(FocusTarget::LockSurface(surface)), serial);
                     }
-                    let serial = SERIAL_COUNTER.next_serial();
-                    keyboard.set_focus(state, Some(FocusTarget::LockSurface(surface)), serial);
                 }
 
                 state.needs_redraw = true;
@@ -821,10 +940,11 @@ impl Dispatch<ExtSessionLockV1, SessionLockUserData> for KylverState {
             }
             ext_session_lock_v1::Request::UnlockAndDestroy => {
                 // CRITICAL SECURITY INVARIANT: ONLY the exact active, confirmed `ext_session_lock_v1`
-                // resource may unlock the session. Competing or rejected lock objects MUST receive
-                // `Error::InvalidUnlock` and return immediately without touching lock state.
+                // resource (for which `locked` has already been sent) may unlock the session.
+                // Competing, rejected, or not-yet-locked objects MUST receive `Error::InvalidUnlock`
+                // and return immediately without touching lock state.
                 if !data.locked.load(Ordering::Acquire)
-                    || !state.session_lock.active_lock_matches(lock)
+                    || !state.session_lock.active_confirmed_lock_matches(lock)
                 {
                     lock.post_error(
                         ext_session_lock_v1::Error::InvalidUnlock,
@@ -834,6 +954,7 @@ impl Dispatch<ExtSessionLockV1, SessionLockUserData> for KylverState {
                 }
 
                 data.locked.store(false, Ordering::Release);
+                data.active.store(false, Ordering::Release);
                 let client_id = state.session_lock.active_client_id();
                 state.session_lock.clear();
                 state.dispatch(Action::SessionUnlocked);
@@ -848,14 +969,22 @@ impl Dispatch<ExtSessionLockV1, SessionLockUserData> for KylverState {
                     "unlocked ext-session-lock-v1 session"
                 );
             }
-            ext_session_lock_v1::Request::Destroy
+            ext_session_lock_v1::Request::Destroy => {
                 if data.locked.load(Ordering::Acquire)
-                    && state.session_lock.active_lock_matches(lock) =>
-            {
-                lock.post_error(
-                    ext_session_lock_v1::Error::InvalidDestroy,
-                    "cannot destroy active session lock without unlock_and_destroy",
-                );
+                    && state.session_lock.active_confirmed_lock_matches(lock)
+                {
+                    lock.post_error(
+                        ext_session_lock_v1::Error::InvalidDestroy,
+                        "cannot destroy active session lock without unlock_and_destroy",
+                    );
+                } else if data.active.swap(false, Ordering::AcqRel)
+                    && state.session_lock.active_lock_matches(lock)
+                {
+                    // Valid protocol destruction before `locked` was sent: stay safely locked in
+                    // `LockedCrashed` so a replacement locker can take over and never emit
+                    // `locked` on the destroyed resource.
+                    state.handle_active_lock_crash();
+                }
             }
             _ => {}
         }
@@ -867,7 +996,8 @@ impl Dispatch<ExtSessionLockV1, SessionLockUserData> for KylverState {
         resource: &ExtSessionLockV1,
         data: &SessionLockUserData,
     ) {
-        if data.locked.swap(false, Ordering::AcqRel)
+        data.locked.store(false, Ordering::Release);
+        if data.active.swap(false, Ordering::AcqRel)
             && state
                 .session_lock
                 .active
@@ -949,6 +1079,203 @@ impl KylverState {
         self.needs_redraw = true;
     }
 
+    /// Collects all currently active (enabled, powered-on) outputs that must present a blank or
+    /// lock-surface frame before `ext_session_lock_v1::locked` may be sent.
+    ///
+    /// Returns an empty set when display presentation is paused (inactive VT) or no outputs are
+    /// enabled and powered on.
+    fn collect_pending_locked_outputs(&self) -> HashSet<OutputId> {
+        if self.session_lock.presentation_paused {
+            return HashSet::new();
+        }
+        self.outputs
+            .iter()
+            .filter(|out| out.enabled && !self.session_lock.powered_off_outputs.contains(&out.id))
+            .map(|out| out.id)
+            .collect()
+    }
+
+    /// Emits `ext_session_lock_v1::locked` and transitions core state to
+    /// [`SessionLockPhase::Locked`] when an accepted lock session has no remaining
+    /// `pending_locked_outputs` waiting for initial locked-frame presentation.
+    ///
+    /// Returns `true` iff `ext_session_lock_v1::locked` was just emitted.
+    fn try_confirm_pending_session_lock(&mut self) -> bool {
+        let (lock_resource, client_id) = {
+            let Some(active) = self.session_lock.active.as_mut() else {
+                return false;
+            };
+            if active.confirmed {
+                return false;
+            }
+            if !active.lock_resource.is_alive() {
+                self.handle_active_lock_crash();
+                return false;
+            }
+            if !active.pending_locked_outputs.is_empty() {
+                return false;
+            }
+            active.confirmed = true;
+            (active.lock_resource.clone(), active.client_id.clone())
+        };
+
+        if let Some(user_data) = lock_resource.data::<SessionLockUserData>() {
+            user_data.locked.store(true, Ordering::Release);
+        }
+        lock_resource.locked();
+        self.dispatch(Action::SessionLockConfirmed);
+        self.sync_lock_keyboard_focus();
+        self.refresh_pointer_focus(self.elapsed_ms());
+        self.sync_lock_state_broadcast();
+        self.recompute_idle_inhibition(std::time::Instant::now());
+        self.needs_redraw = true;
+        let _ = self.display_handle.flush_clients();
+
+        info!(
+            ?client_id,
+            phase = self.core.session_lock_phase().as_str(),
+            "confirmed ext-session-lock-v1 session lock after locked frame presentation"
+        );
+        true
+    }
+
+    /// Notifies the session-lock runtime that a locked (blank or lock-surface) frame has been
+    /// physically presented on `output_id` (e.g. DRM `DrmEvent::VBlank` completion, post-present
+    /// in nested `wgpu::Surface`, or headless present tick).
+    ///
+    /// Once every required active output has presented a locked frame, emits
+    /// `ext_session_lock_v1::locked`, flushes Wayland clients immediately, and returns `true`.
+    pub fn mark_output_locked_frame_presented(&mut self, output_id: OutputId) -> bool {
+        let should_try_confirm = {
+            let Some(active) = self.session_lock.active.as_mut() else {
+                return false;
+            };
+            if active.confirmed {
+                return false;
+            }
+            if !active.lock_resource.is_alive() {
+                self.handle_active_lock_crash();
+                return false;
+            }
+            let _ = active.pending_locked_outputs.remove(&output_id);
+            active.pending_locked_outputs.is_empty()
+        };
+        if should_try_confirm {
+            self.try_confirm_pending_session_lock()
+        } else {
+            false
+        }
+    }
+
+    /// Marks every currently enabled output as having presented a locked frame.
+    ///
+    /// Used by the headless backend frame tick and deterministic direct-state tests. Returns
+    /// `true` iff `ext_session_lock_v1::locked` was just emitted.
+    pub fn mark_all_outputs_locked_frame_presented(&mut self) -> bool {
+        let ids: Vec<OutputId> = self
+            .outputs
+            .iter()
+            .filter(|out| out.enabled)
+            .map(|out| out.id)
+            .collect();
+        let mut confirmed = false;
+        for id in ids {
+            if self.mark_output_locked_frame_presented(id) {
+                confirmed = true;
+            }
+        }
+        if !confirmed {
+            confirmed = self.try_confirm_pending_session_lock();
+        }
+        confirmed
+    }
+
+    /// Updates whether `output_id` is currently powered on (`true`) or powered off / blanked
+    /// (`false`, e.g. DRM CRTC cleared via DPMS-off or nested DPMS solid-black standby presented)
+    /// for `ext-session-lock-v1` presentation gating.
+    ///
+    /// Powering off an output removes it from any pending lock-confirmation set and immediately
+    /// emits `ext_session_lock_v1::locked` if all remaining active outputs have presented.
+    /// Returns `true` iff `ext_session_lock_v1::locked` was just emitted.
+    pub fn set_output_powered_for_lock(&mut self, output_id: OutputId, powered: bool) -> bool {
+        if powered {
+            self.session_lock.powered_off_outputs.remove(&output_id);
+            if !self.session_lock.presentation_paused
+                && self.outputs.get(output_id).is_some_and(|out| out.enabled)
+                && let Some(active) = self.session_lock.active.as_mut()
+                && !active.confirmed
+                && active.lock_resource.is_alive()
+            {
+                active.pending_locked_outputs.insert(output_id);
+                self.needs_redraw = true;
+            }
+            return false;
+        }
+
+        self.session_lock.powered_off_outputs.insert(output_id);
+        let should_try_confirm = {
+            let Some(active) = self.session_lock.active.as_mut() else {
+                return false;
+            };
+            if active.confirmed {
+                return false;
+            }
+            let _ = active.pending_locked_outputs.remove(&output_id);
+            active.pending_locked_outputs.is_empty()
+        };
+        if should_try_confirm {
+            self.try_confirm_pending_session_lock()
+        } else {
+            false
+        }
+    }
+
+    /// Updates whether display presentation is currently paused at the session level (e.g.
+    /// inactive VT after `SessionEvent::PauseSession`).
+    ///
+    /// Pausing presentation clears any pending lock-confirmation outputs and immediately emits
+    /// `ext_session_lock_v1::locked` so a lock requested while the VT is inactive never hangs.
+    /// Returns `true` iff `ext_session_lock_v1::locked` was just emitted.
+    pub fn set_session_lock_presentation_paused(&mut self, paused: bool) -> bool {
+        self.session_lock.presentation_paused = paused;
+        if !paused {
+            return false;
+        }
+        let should_try_confirm = {
+            let Some(active) = self.session_lock.active.as_mut() else {
+                return false;
+            };
+            if active.confirmed {
+                return false;
+            }
+            active.pending_locked_outputs.clear();
+            true
+        };
+        if should_try_confirm {
+            self.try_confirm_pending_session_lock()
+        } else {
+            false
+        }
+    }
+
+    /// Adds a newly enabled, powered-on output to `pending_locked_outputs` if an accepted lock is
+    /// still waiting for initial locked-frame presentation.
+    pub(crate) fn on_output_added_for_session_lock(&mut self, output_id: OutputId) {
+        if self.session_lock.presentation_paused
+            || self.session_lock.powered_off_outputs.contains(&output_id)
+            || !self.outputs.get(output_id).is_some_and(|out| out.enabled)
+        {
+            return;
+        }
+        if let Some(active) = self.session_lock.active.as_mut()
+            && !active.confirmed
+            && active.lock_resource.is_alive()
+        {
+            active.pending_locked_outputs.insert(output_id);
+            self.needs_redraw = true;
+        }
+    }
+
     /// Administratively unlocks the session in response to a trusted `systemd-logind`
     /// `org.freedesktop.login1.Session.Unlock` signal (`loginctl unlock-session`).
     ///
@@ -967,6 +1294,7 @@ impl KylverState {
         let client_id = self.session_lock.active_client_id();
         if let Some(active) = self.session_lock.active.take() {
             if let Some(user_data) = active.lock_resource.data::<SessionLockUserData>() {
+                user_data.active.store(false, Ordering::Release);
                 user_data.locked.store(false, Ordering::Release);
             }
             if active.lock_resource.is_alive() {
@@ -1058,7 +1386,6 @@ impl KylverState {
     pub fn sync_rune_lock_surface_commits(&mut self) -> bool {
         let mut newly_committed: Vec<OutputId> = Vec::new();
         if let Some(active) = self.session_lock.active.as_ref()
-            && active.confirmed
             && active.lock_resource.is_alive()
         {
             for (&output_id, entry) in &active.surfaces {
@@ -1184,6 +1511,7 @@ impl KylverState {
 
         // 1. Cancel any active drag-and-drop session without re-entering desktop surfaces.
         if self.dnd_active {
+            self.last_pointer_surface_local = None;
             let pointer = self.pointer.clone();
             pointer.motion(
                 self,
@@ -1257,6 +1585,7 @@ impl KylverState {
         }
         keyboard.set_focus(self, None, serial);
 
+        self.last_pointer_surface_local = None;
         let pointer = self.pointer.clone();
         pointer.motion(
             self,
@@ -1271,7 +1600,7 @@ impl KylverState {
 
         // Reset cursor image so a pre-lock background client's custom cursor bitmap or hidden
         // cursor never persists onto the lock screen.
-        self.cursor_status = CursorImageStatus::default_named();
+        self.set_cursor_status(CursorImageStatus::default_named());
 
         set_data_device_focus(&self.display_handle, &self.seat, None);
         set_primary_focus(&self.display_handle, &self.seat, None);
@@ -1283,7 +1612,7 @@ impl KylverState {
     /// locking, before any lock surface exists, or in `LockedCrashed`).
     pub(crate) fn sync_lock_keyboard_focus(&mut self) {
         let desired = if self.core.session_lock_phase() == SessionLockPhase::Locked
-            && self.session_lock.has_live_lock()
+            && self.session_lock.has_confirmed_lock()
         {
             let keep_current = match self.keyboard.current_focus() {
                 Some(FocusTarget::LockSurface(ref surf))
@@ -1340,11 +1669,17 @@ impl KylverState {
         ))
     }
 
-    /// Re-configures any live lock surfaces whose owning output changed logical dimensions and
-    /// prunes entries for removed/disabled outputs.
+    /// Re-configures any live lock surfaces whose owning output changed logical dimensions, prunes
+    /// entries and pending-locked outputs for removed/disabled outputs, and confirms a pending
+    /// lock immediately if no active outputs remain unpresented.
     pub(crate) fn reconfigure_lock_surfaces_for_outputs(&mut self) {
+        self.session_lock
+            .powered_off_outputs
+            .retain(|&output_id| self.outputs.get(output_id).is_some());
+
         let mut updates: Vec<(OutputId, u32, u32, kylver_core::Rect, WlSurface)> = Vec::new();
         let mut removed_any = false;
+        let mut should_try_confirm = false;
         if let Some(active) = self.session_lock.active.as_mut() {
             let before = active.surfaces.len();
             active.surfaces.retain(|&output_id, entry| {
@@ -1374,9 +1709,20 @@ impl KylverState {
                 true
             });
             removed_any = active.surfaces.len() != before;
+
+            if !active.confirmed {
+                active.pending_locked_outputs.retain(|&output_id| {
+                    self.outputs.get(output_id).is_some_and(|out| out.enabled)
+                        && !self.session_lock.powered_off_outputs.contains(&output_id)
+                });
+                should_try_confirm = active.pending_locked_outputs.is_empty();
+            }
         }
         for (output_id, _w, _h, rect, surf) in updates {
             self.sync_surface_outputs_for_lock(&surf, rect, output_id);
+        }
+        if should_try_confirm {
+            let _ = self.try_confirm_pending_session_lock();
         }
         if removed_any && self.core.is_locked() {
             self.sync_lock_keyboard_focus();
@@ -2363,6 +2709,18 @@ mod tests {
                 &mut lock_queue,
                 &mut locker,
             );
+            assert_eq!(
+                locker.locked_events, 0,
+                "locker must NOT receive Locked before a locked frame is presented"
+            );
+            assert!(state.mark_all_outputs_locked_frame_presented());
+            pump_pair(
+                &mut display,
+                &mut state,
+                &lock_conn,
+                &mut lock_queue,
+                &mut locker,
+            );
 
             assert_eq!(locker.locked_events, 1, "locker must receive Locked event");
             assert_eq!(locker.finished_events, 0);
@@ -2563,6 +2921,15 @@ mod tests {
                 &mut rlock_queue,
                 &mut rlocker,
             );
+            assert_eq!(rlocker.locked_events, 0);
+            assert!(state.mark_all_outputs_locked_frame_presented());
+            pump_pair(
+                &mut display,
+                &mut state,
+                &rlock_conn,
+                &mut rlock_queue,
+                &mut rlocker,
+            );
             assert_eq!(rlocker.locked_events, 1);
 
             let rlock_comp = rlocker.compositor.clone().expect("comp");
@@ -2707,6 +3074,15 @@ mod tests {
             );
             let rec_mgr = rec_locker.lock_manager.clone().expect("rec lock mgr");
             let rec_lock = rec_mgr.lock(&rec_qh, ());
+            pump_pair(
+                &mut display,
+                &mut state,
+                &rec_conn,
+                &mut rec_queue,
+                &mut rec_locker,
+            );
+            assert_eq!(rec_locker.locked_events, 0);
+            assert!(state.mark_all_outputs_locked_frame_presented());
             pump_pair(
                 &mut display,
                 &mut state,
@@ -2878,6 +3254,9 @@ mod tests {
 
             let l1_mgr = l1.lock_manager.clone().expect("l1 lock manager");
             let l1_lock = l1_mgr.lock(&l1_qh, ());
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(l1.locked_events, 0);
+            assert!(state.mark_all_outputs_locked_frame_presented());
             pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
             pump_pair(
                 &mut display,
@@ -3140,6 +3519,9 @@ mod tests {
             let l3_mgr = l3.lock_manager.clone().expect("l3 lock manager");
             let l3_lock = l3_mgr.lock(&l3_qh, ());
             pump_pair(&mut display, &mut state, &l3_conn, &mut l3_queue, &mut l3);
+            assert_eq!(l3.locked_events, 0);
+            assert!(state.mark_all_outputs_locked_frame_presented());
+            pump_pair(&mut display, &mut state, &l3_conn, &mut l3_queue, &mut l3);
             assert_eq!(l3.locked_events, 1);
             assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locked);
 
@@ -3235,6 +3617,9 @@ mod tests {
 
             let l1_mgr = l1.lock_manager.clone().expect("l1 lock manager");
             let l1_lock = l1_mgr.lock(&l1_qh, ());
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(l1.locked_events, 0);
+            assert!(state.mark_all_outputs_locked_frame_presented());
             pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
             assert_eq!(l1.locked_events, 1);
             assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locked);
@@ -3455,6 +3840,9 @@ mod tests {
             let l1_out = l1.output.clone().expect("wl_output");
             let l1_lock = l1_mgr.lock(&l1_qh, ());
             pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(l1.locked_events, 0);
+            assert!(state.mark_all_outputs_locked_frame_presented());
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
             assert_eq!(l1.locked_events, 1);
             assert_eq!(l1.finished_events, 0);
 
@@ -3532,6 +3920,9 @@ mod tests {
             let l2_mgr = l2.lock_manager.clone().expect("locker 2 lock manager");
             let _l2_lock = l2_mgr.lock(&l2_qh, ());
             pump_pair(&mut display, &mut state, &l2_conn, &mut l2_queue, &mut l2);
+            assert_eq!(l2.locked_events, 0);
+            assert!(state.mark_all_outputs_locked_frame_presented());
+            pump_pair(&mut display, &mut state, &l2_conn, &mut l2_queue, &mut l2);
             assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locked);
 
             // Drop locker 2 without `unlock_and_destroy` -> transitions to LockedCrashed.
@@ -3557,6 +3948,275 @@ mod tests {
                 state.keyboard.current_focus(),
                 Some(FocusTarget::Wayland(_))
             ));
+        }
+
+        #[test]
+        fn locked_event_waits_for_all_active_outputs_and_handles_removal_dpms_and_early_teardown() {
+            use kylver_protocol::ipc::OutputSummary;
+
+            let mut display = Display::<KylverState>::new().expect("wayland display");
+            let mut state = KylverState::new(
+                display.handle(),
+                "test-lock-deferred".to_owned(),
+                Size::new(1280, 720),
+                false,
+                None,
+                None,
+                None,
+            )
+            .expect("init KylverState");
+            let out1 = state.primary_output().expect("primary output").id;
+            let out2 = state.add_output(OutputSummary {
+                name: "DP-2".to_owned(),
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000,
+                scale_120: 120,
+                x: 1280,
+                y: 0,
+                transform: 0,
+                enabled: true,
+                ..OutputSummary::default()
+            });
+
+            let connect_locker =
+                |display: &mut Display<KylverState>,
+                 state: &mut KylverState|
+                 -> (Connection, EventQueue<TestLockerClient>, TestLockerClient) {
+                    let (srv, cli) = UnixStream::pair().expect("locker socket pair");
+                    display
+                        .handle()
+                        .insert_client(srv, Arc::new(ClientState::default()))
+                        .expect("insert locker");
+                    let conn = Connection::from_socket(cli).expect("locker conn");
+                    let mut queue = conn.new_event_queue::<TestLockerClient>();
+                    let qh = queue.handle();
+                    let _reg = conn.display().get_registry(&qh, ());
+                    let mut client = TestLockerClient::default();
+                    pump_pair(display, state, &conn, &mut queue, &mut client);
+                    (conn, queue, client)
+                };
+
+            // 1. Two active outputs: locked() MUST stay deferred until BOTH output 1 and output 2
+            //    present a locked frame. Competing second locker while pending gets finished().
+            let (l1_conn, mut l1_queue, mut l1) = connect_locker(&mut display, &mut state);
+            let l1_qh = l1_queue.handle();
+            let l1_mgr = l1.lock_manager.clone().expect("l1 lock manager");
+            state.needs_redraw = false;
+            let l1_lock = l1_mgr.lock(&l1_qh, ());
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+
+            assert_eq!(
+                l1.locked_events, 0,
+                "locked() must NOT be sent before active outputs present"
+            );
+            assert_eq!(l1.finished_events, 0);
+            assert!(state.needs_redraw, "lock() must mark outputs for redraw");
+            assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locking);
+            assert!(state.session_lock.has_live_lock());
+            assert!(!state.session_lock.has_confirmed_lock());
+            assert!(state.session_lock.is_output_pending_locked(out1));
+            assert!(state.session_lock.is_output_pending_locked(out2));
+
+            // Competing locker while first lock is STILL pending presentation MUST get finished().
+            let (l2_conn, mut l2_queue, mut l2) = connect_locker(&mut display, &mut state);
+            let l2_qh = l2_queue.handle();
+            let l2_mgr = l2.lock_manager.clone().expect("l2 lock manager");
+            let _l2_lock = l2_mgr.lock(&l2_qh, ());
+            pump_pair(&mut display, &mut state, &l2_conn, &mut l2_queue, &mut l2);
+            assert_eq!(
+                l2.finished_events, 1,
+                "competing locker while first lock is pending presentation must get finished()"
+            );
+            assert_eq!(l2.locked_events, 0);
+
+            // Present on output 1 only -> STILL must NOT send locked()!
+            assert!(!state.mark_output_locked_frame_presented(out1));
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(
+                l1.locked_events, 0,
+                "presenting output 1 alone must NOT send locked() while output 2 is pending"
+            );
+            assert!(!state.session_lock.is_output_pending_locked(out1));
+            assert!(state.session_lock.is_output_pending_locked(out2));
+
+            // Presenting output 1 a second time is a no-op while output 2 is still pending.
+            assert!(!state.mark_output_locked_frame_presented(out1));
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(l1.locked_events, 0);
+
+            // Present on output 2 -> NOW locked() fires exactly ONCE!
+            assert!(state.mark_output_locked_frame_presented(out2));
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(
+                l1.locked_events, 1,
+                "presenting output 2 must send locked() once both outputs presented"
+            );
+            assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locked);
+            assert!(state.session_lock.has_confirmed_lock());
+            assert!(!state.session_lock.has_pending_locked_outputs());
+
+            // Subsequent frame presents MUST NOT emit a duplicate locked() event.
+            assert!(!state.mark_output_locked_frame_presented(out1));
+            assert!(!state.mark_output_locked_frame_presented(out2));
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(l1.locked_events, 1);
+
+            l1_lock.unlock_and_destroy();
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Unlocked);
+
+            // 2. Powering off (DPMS-off) a pending output unblocks locked().
+            let l1_lock2 = l1_mgr.lock(&l1_qh, ());
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(l1.locked_events, 1);
+            assert!(!state.mark_output_locked_frame_presented(out1));
+            assert!(state.set_output_powered_for_lock(out2, false));
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(
+                l1.locked_events, 2,
+                "powering off remaining pending output must unblock locked()"
+            );
+            l1_lock2.unlock_and_destroy();
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Unlocked);
+
+            // Restore out2 powered on for next check.
+            assert!(!state.set_output_powered_for_lock(out2, true));
+
+            // 3b. Regression: DPMS-off -> disable (`reconfigure_output(enabled = false)`) ->
+            //     re-enable (`reconfigure_output(enabled = true)`) must clear stale
+            //     `powered_off_outputs` so the re-enabled output is awaited before `locked()`.
+            assert!(!state.set_output_powered_for_lock(out2, false));
+            assert!(state.session_lock.is_output_powered_off(out2));
+            let mut out2_disabled = state.outputs.get(out2).expect("out2").info.clone();
+            out2_disabled.enabled = false;
+            state
+                .reconfigure_output(out2, out2_disabled)
+                .expect("disable out2");
+            assert!(
+                !state.session_lock.is_output_powered_off(out2),
+                "disabling a DPMS-off output must clear stale powered_off_outputs entry"
+            );
+            let mut out2_reenabled = state.outputs.get(out2).expect("out2").info.clone();
+            out2_reenabled.enabled = true;
+            state
+                .reconfigure_output(out2, out2_reenabled)
+                .expect("re-enable out2");
+
+            let l1_lock_reenable = l1_mgr.lock(&l1_qh, ());
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(l1.locked_events, 2);
+            assert!(state.session_lock.is_output_pending_locked(out1));
+            assert!(
+                state.session_lock.is_output_pending_locked(out2),
+                "re-enabled output must be awaited before emitting locked()"
+            );
+            assert!(!state.mark_output_locked_frame_presented(out1));
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(
+                l1.locked_events, 2,
+                "presenting out1 alone must not emit locked() while re-enabled out2 is pending"
+            );
+            assert!(state.mark_output_locked_frame_presented(out2));
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(l1.locked_events, 3);
+            l1_lock_reenable.unlock_and_destroy();
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Unlocked);
+
+            // 3c. Removing a pending output unblocks locked().
+            let l1_lock3 = l1_mgr.lock(&l1_qh, ());
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(l1.locked_events, 3);
+            assert!(!state.mark_output_locked_frame_presented(out1));
+            assert!(state.remove_output(out2).is_some());
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(
+                l1.locked_events, 4,
+                "removing remaining pending output must unblock locked()"
+            );
+            l1_lock3.unlock_and_destroy();
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Unlocked);
+
+            // 4. Zero active outputs (all outputs DPMS-off OR 0 outputs OR VT paused) sends
+            //    locked() immediately without hanging.
+            assert!(!state.set_output_powered_for_lock(out1, false));
+            let l1_lock4 = l1_mgr.lock(&l1_qh, ());
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(
+                l1.locked_events, 5,
+                "lock() when all outputs are DPMS-off must send locked() immediately"
+            );
+            l1_lock4.unlock_and_destroy();
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert!(!state.set_output_powered_for_lock(out1, true));
+
+            // VT paused (inactive session): sends locked() immediately.
+            assert!(!state.set_session_lock_presentation_paused(true));
+            let l1_lock5 = l1_mgr.lock(&l1_qh, ());
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(
+                l1.locked_events, 6,
+                "lock() while VT presentation is paused must send locked() immediately"
+            );
+            l1_lock5.unlock_and_destroy();
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert!(!state.set_session_lock_presentation_paused(false));
+
+            // 5. Client calling `destroy()` before `locked()` was sent is protocol-valid (no
+            //    InvalidDestroy), transitions safely to `LockedCrashed`, and subsequent frame
+            //    presentation does not panic or emit `locked()`.
+            let l1_lock6 = l1_mgr.lock(&l1_qh, ());
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(l1.locked_events, 6);
+            l1_lock6.destroy();
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert!(
+                l1_conn.protocol_error().is_none(),
+                "destroy() before locked() must NOT post InvalidDestroy"
+            );
+            assert_eq!(
+                state.core.session_lock_phase(),
+                SessionLockPhase::LockedCrashed
+            );
+            assert!(!state.mark_output_locked_frame_presented(out1));
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(l1.locked_events, 6);
+
+            // 6. Client calling `unlock_and_destroy()` before `locked()` was sent posts
+            //    `Error::InvalidUnlock` and keeps session locked (`LockedCrashed`).
+            let (l3_conn, mut l3_queue, mut l3) = connect_locker(&mut display, &mut state);
+            let l3_qh = l3_queue.handle();
+            let l3_mgr = l3.lock_manager.clone().expect("l3 lock manager");
+            let l3_lock = l3_mgr.lock(&l3_qh, ());
+            l3_lock.unlock_and_destroy();
+            pump_pair(&mut display, &mut state, &l3_conn, &mut l3_queue, &mut l3);
+            assert!(
+                l3_conn.protocol_error().is_some(),
+                "unlock_and_destroy() before locked() must post InvalidUnlock protocol error"
+            );
+            assert_eq!(
+                state.core.session_lock_phase(),
+                SessionLockPhase::LockedCrashed,
+                "invalid early unlock_and_destroy must never unlock the session"
+            );
+            assert!(!state.mark_output_locked_frame_presented(out1));
+
+            // 7. Zero outputs registered at all -> locked() fires immediately.
+            assert!(state.remove_output(out1).is_some());
+            assert_eq!(state.outputs.len(), 0);
+            let l1_lock7 = l1_mgr.lock(&l1_qh, ());
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(
+                l1.locked_events, 7,
+                "lock() with zero outputs must send locked() immediately"
+            );
+            assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locked);
+            l1_lock7.unlock_and_destroy();
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Unlocked);
         }
     }
 }

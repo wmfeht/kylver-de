@@ -120,6 +120,42 @@ pub struct TabSlotLayout {
     pub close_button: Option<Rect>,
 }
 
+/// Lightweight, allocation-free window decoration geometry required for SSD hit-testing.
+///
+/// Mirrors the geometry fields of [`SsdWindowSpec`] without owning `title`, `app_id`, or
+/// `Vec<SsdTabItem>`, enabling zero-allocation hit-testing and pointer-motion fast paths.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SsdHitGeometry {
+    /// Effective decoration style (post-negotiation).
+    pub style: DecorationStyle,
+    /// Active focus / grab / drop-target state.
+    pub state: SsdWindowState,
+    /// Whether the window is currently floating rather than tiled.
+    pub is_floating: bool,
+    /// Whether the window is currently maximized.
+    pub is_maximized: bool,
+    /// Outer window logical width.
+    pub width: f32,
+    /// Outer window logical height.
+    pub height: f32,
+}
+
+impl SsdHitGeometry {
+    /// Extracts the hit-testing geometry fields from an [`SsdWindowSpec`] without cloning any
+    /// owned metadata.
+    #[must_use]
+    pub const fn from_spec(spec: &SsdWindowSpec) -> Self {
+        Self {
+            style: spec.style,
+            state: spec.state,
+            is_floating: spec.is_floating,
+            is_maximized: spec.is_maximized,
+            width: spec.pose.rect.width,
+            height: spec.pose.rect.height,
+        }
+    }
+}
+
 /// Computes window-local rectangles for a [`DecorationStyle::FloatingTitlebar`] of outer `width`.
 #[must_use]
 pub fn compute_titlebar_layout(
@@ -260,13 +296,30 @@ pub fn inverse_transform_point(
     point_x: f32,
     point_y: f32,
 ) -> Option<(f32, f32)> {
+    inverse_transform_point_with_y_offset(pose, 0.0, point_x, point_y)
+}
+
+/// Maps a compositor logical point `(point_x, point_y)` into window-local coordinates using `pose`
+/// shifted vertically by `offset_y` (e.g. an active workspace-slide offset), without cloning
+/// [`WindowPose`].
+///
+/// Produces bit-for-bit identical results to cloning `pose`, adding `offset_y` to `pose.rect.y`,
+/// and calling [`inverse_transform_point`].
+#[must_use]
+pub fn inverse_transform_point_with_y_offset(
+    pose: &WindowPose,
+    offset_y: f32,
+    point_x: f32,
+    point_y: f32,
+) -> Option<(f32, f32)> {
+    let rect_y = pose.rect.y + offset_y;
     if !point_x.is_finite()
         || !point_y.is_finite()
         || !pose.scale.is_finite()
         || !pose.rotation.is_finite()
         || !pose.opacity.is_finite()
         || !pose.rect.x.is_finite()
-        || !pose.rect.y.is_finite()
+        || !rect_y.is_finite()
         || !pose.rect.width.is_finite()
         || !pose.rect.height.is_finite()
         || !pose.anchor.x.is_finite()
@@ -286,7 +339,7 @@ pub fn inverse_transform_point(
     let anchor_local_x = pose.rect.width * pose.anchor.x;
     let anchor_local_y = pose.rect.height * pose.anchor.y;
     let origin_x = pose.rect.x + anchor_local_x;
-    let origin_y = pose.rect.y + anchor_local_y;
+    let origin_y = rect_y + anchor_local_y;
 
     let dx = point_x - origin_x;
     let dy = point_y - origin_y;
@@ -320,6 +373,51 @@ pub fn hit_test_window(
     hit_test_window_local(spec, &metrics, local_x, local_y)
 }
 
+/// Returns `true` when window-local coordinates `(local_x, local_y)` lie strictly inside the inner
+/// client content region of `geom` (outside all border resize handles, floating titlebar chrome,
+/// and tab-strip chrome).
+///
+/// Guaranteed to agree identically with [`hit_test_window_local`] returning
+/// `Some(SsdHitZone::ClientArea)`, while requiring zero [`SsdWindowSpec`] construction or heap
+/// allocation.
+#[must_use]
+pub fn is_local_point_in_client_area(
+    geom: &SsdHitGeometry,
+    metrics: &SsdMetrics,
+    local_x: f32,
+    local_y: f32,
+) -> bool {
+    let width = geom.width;
+    let height = geom.height;
+    if !local_x.is_finite()
+        || !local_y.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || local_x < 0.0
+        || local_x >= width
+        || local_y < 0.0
+        || local_y >= height
+    {
+        return false;
+    }
+
+    if geom.style == DecorationStyle::None {
+        return true;
+    }
+
+    if detect_resize_edge(geom, metrics, local_x, local_y).is_some() {
+        return false;
+    }
+
+    match geom.style {
+        DecorationStyle::None | DecorationStyle::TilingBorder => true,
+        DecorationStyle::FloatingTitlebar | DecorationStyle::TabStrip => {
+            let insets = metrics.insets(geom.style, geom.state);
+            local_y >= insets.top
+        }
+    }
+}
+
 /// Hit-tests already inverse-transformed window-local coordinates `(local_x, local_y)` against
 /// `spec` using pre-computed [`SsdMetrics`].
 #[must_use]
@@ -329,8 +427,23 @@ pub fn hit_test_window_local(
     local_x: f32,
     local_y: f32,
 ) -> Option<SsdHitZone> {
-    let width = spec.pose.rect.width;
-    let height = spec.pose.rect.height;
+    let geom = SsdHitGeometry::from_spec(spec);
+    hit_test_window_geometry_local(&geom, spec.tabs.len(), metrics, local_x, local_y)
+}
+
+/// Hit-tests already inverse-transformed window-local coordinates `(local_x, local_y)` against
+/// lightweight [`SsdHitGeometry`] and `tab_count` using pre-computed [`SsdMetrics`], without
+/// requiring an owned [`SsdWindowSpec`].
+#[must_use]
+pub fn hit_test_window_geometry_local(
+    geom: &SsdHitGeometry,
+    tab_count: usize,
+    metrics: &SsdMetrics,
+    local_x: f32,
+    local_y: f32,
+) -> Option<SsdHitZone> {
+    let width = geom.width;
+    let height = geom.height;
     if !local_x.is_finite()
         || !local_y.is_finite()
         || !width.is_finite()
@@ -343,21 +456,20 @@ pub fn hit_test_window_local(
         return None;
     }
 
-    if spec.style == DecorationStyle::None {
+    if geom.style == DecorationStyle::None {
         return Some(SsdHitZone::ClientArea);
     }
 
-    if let Some(edge) = detect_resize_edge(spec, metrics, local_x, local_y, width, height) {
+    if let Some(edge) = detect_resize_edge(geom, metrics, local_x, local_y) {
         return Some(SsdHitZone::BorderResize(edge));
     }
 
-    let insets = metrics.insets(spec.style, spec.state);
-    match spec.style {
-        DecorationStyle::None => Some(SsdHitZone::ClientArea),
-        DecorationStyle::TilingBorder => Some(SsdHitZone::ClientArea),
+    let insets = metrics.insets(geom.style, geom.state);
+    match geom.style {
+        DecorationStyle::None | DecorationStyle::TilingBorder => Some(SsdHitZone::ClientArea),
         DecorationStyle::FloatingTitlebar => {
             if local_y < insets.top {
-                let layout = compute_titlebar_layout(width, spec.state, metrics);
+                let layout = compute_titlebar_layout(width, geom.state, metrics);
                 if layout
                     .close_button
                     .is_some_and(|r| r.contains(local_x, local_y))
@@ -383,7 +495,7 @@ pub fn hit_test_window_local(
         }
         DecorationStyle::TabStrip => {
             if local_y < insets.top {
-                let slots = compute_tab_strip_layout(width, spec.state, spec.tabs.len(), metrics);
+                let slots = compute_tab_strip_layout(width, geom.state, tab_count, metrics);
                 for slot in &slots {
                     if slot
                         .close_button
@@ -404,19 +516,19 @@ pub fn hit_test_window_local(
 }
 
 fn detect_resize_edge(
-    spec: &SsdWindowSpec,
+    geom: &SsdHitGeometry,
     metrics: &SsdMetrics,
     local_x: f32,
     local_y: f32,
-    width: f32,
-    height: f32,
 ) -> Option<ResizeEdge> {
-    if spec.is_maximized || spec.style == DecorationStyle::None {
+    if geom.is_maximized || geom.style == DecorationStyle::None {
         return None;
     }
 
-    let bw = metrics.border_width(spec.state);
-    let (side_band, top_band, bottom_band, corner_span) = if spec.is_floating {
+    let width = geom.width;
+    let height = geom.height;
+    let bw = metrics.border_width(geom.state);
+    let (side_band, top_band, bottom_band, corner_span) = if geom.is_floating {
         let side = metrics.resize_handle_thickness.max(bw);
         // Keep the top grab band strictly above titlebar buttons & tab pills.
         let top = bw.max(4.0);
@@ -955,5 +1067,100 @@ mod tests {
             ..WindowPose::default()
         };
         assert_eq!(inverse_transform_point(&inf_anchor, 100.0, 100.0), None);
+    }
+
+    #[test]
+    fn is_local_point_in_client_area_matches_hit_test_window_local_across_all_styles() {
+        let tokens = SemanticTokens::dark_default();
+        let metrics = SsdMetrics::from_tokens(&tokens);
+        let styles = [
+            DecorationStyle::None,
+            DecorationStyle::TilingBorder,
+            DecorationStyle::FloatingTitlebar,
+            DecorationStyle::TabStrip,
+        ];
+        let states = [
+            SsdWindowState::Normal,
+            SsdWindowState::Focused,
+            SsdWindowState::Grabbed,
+            SsdWindowState::DropTarget,
+        ];
+
+        for style in styles {
+            for state in states {
+                for is_floating in [false, true] {
+                    for is_maximized in [false, true] {
+                        let pose = WindowPose {
+                            rect: Rect::new(50.0, 40.0, 320.0, 220.0),
+                            ..WindowPose::default()
+                        };
+                        let spec = SsdWindowSpec {
+                            window_id: WindowId(1),
+                            title: String::from("Test"),
+                            app_id: String::from("test.app"),
+                            style,
+                            state,
+                            is_floating,
+                            is_maximized,
+                            pose,
+                            tabs: Vec::new(),
+                            hovered_zone: None,
+                        };
+                        let geom = SsdHitGeometry::from_spec(&spec);
+
+                        // Sample borders, resize margins, titlebar/tab strip, corners, interior,
+                        // and out-of-bounds coordinates.
+                        let xs = [
+                            -1.0_f32, 0.0, 0.5, 1.5, 2.5, 3.5, 5.5, 6.0, 6.5, 20.0, 160.0, 313.5,
+                            314.0, 316.5, 319.5, 320.0,
+                        ];
+                        let ys = [
+                            -1.0_f32, 0.0, 0.5, 1.5, 3.5, 4.5, 16.0, 33.0, 34.0, 36.0, 110.0,
+                            213.5, 214.0, 217.5, 219.5, 220.0,
+                        ];
+                        for &lx in &xs {
+                            for &ly in &ys {
+                                let expected = hit_test_window_local(&spec, &metrics, lx, ly)
+                                    == Some(SsdHitZone::ClientArea);
+                                let actual = is_local_point_in_client_area(&geom, &metrics, lx, ly);
+                                assert_eq!(
+                                    actual, expected,
+                                    "mismatch for style={style:?} state={state:?} floating={is_floating} maximized={is_maximized} at ({lx}, {ly})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inverse_transform_point_with_y_offset_matches_shifted_pose() {
+        let base_pose = WindowPose {
+            rect: Rect::new(120.0, 80.0, 400.0, 300.0),
+            scale: 1.15,
+            anchor: Anchor { x: 0.5, y: 0.5 },
+            rotation: 0.2,
+            opacity: 1.0,
+            ..WindowPose::default()
+        };
+        let offset_y = -180.5_f32;
+        let mut shifted = base_pose.clone();
+        shifted.rect.y += offset_y;
+
+        for (px, py) in [
+            (200.0_f32, 40.0_f32),
+            (320.0, 50.0),
+            (10.0, 10.0),
+            (500.0, 200.0),
+            (f32::NAN, 50.0),
+        ] {
+            assert_eq!(
+                inverse_transform_point_with_y_offset(&base_pose, offset_y, px, py),
+                inverse_transform_point(&shifted, px, py),
+                "offset transform mismatch at ({px}, {py})"
+            );
+        }
     }
 }

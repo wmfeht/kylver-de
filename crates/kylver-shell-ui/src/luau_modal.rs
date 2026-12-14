@@ -12,7 +12,7 @@ use kylver_shell_core::{
     PanelRole, ShellAction, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceLayer,
     SurfacePlacement, SurfaceSpec,
 };
-use rune::{Color, Cx, El, Key, KeyEvent, Tx, el};
+use rune::{Color, Cx, El, Key, KeyEvent, Tx, col, el};
 
 use crate::luau_renderer::{
     ExtensionActionSink, LuauActionSink, RenderViewCtx, ScaledImagePool, default_image_cache,
@@ -22,15 +22,23 @@ use crate::luau_renderer::{
 /// Slices subscribed to by [`LuauModalSurface`].
 pub const LUAU_MODAL_SLICES: &[ServiceSlice] = &ServiceSlice::ALL;
 
-/// Computes the output-local modal frame rectangle for `spec` on `output_size`.
-#[must_use]
-pub fn resolve_modal_rect(spec: &ModalSpec, output_size: (f32, f32)) -> LogicalRect {
-    let mon_w = if output_size.0.is_finite() {
+#[derive(Clone, Copy, Debug)]
+struct ModalConstraints {
+    mon_width: f32,
+    mon_height: f32,
+    max_width: f32,
+    max_height: f32,
+    explicit_width: Option<f32>,
+    explicit_height: Option<f32>,
+}
+
+fn resolve_modal_constraints(spec: &ModalSpec, output_size: (f32, f32)) -> ModalConstraints {
+    let mon_width = if output_size.0.is_finite() {
         output_size.0.max(320.0)
     } else {
         1920.0
     };
-    let mon_h = if output_size.1.is_finite() {
+    let mon_height = if output_size.1.is_finite() {
         output_size.1.max(240.0)
     } else {
         1080.0
@@ -45,47 +53,68 @@ pub fn resolve_modal_rect(spec: &ModalSpec, output_size: (f32, f32)) -> LogicalR
     } else {
         0.9
     };
-    let max_w = (mon_w * max_w_frac).max(240.0);
-    let max_h = (mon_h * max_h_frac).max(160.0);
-    let clamp_dim = |val: Option<f32>, default: f32, lo: f32, hi: f32| -> f32 {
-        val.filter(|v| v.is_finite())
-            .unwrap_or(default)
-            .clamp(lo, hi)
-    };
+    let max_width = (mon_width * max_w_frac).max(240.0).min(mon_width);
+    let max_height = (mon_height * max_h_frac).max(160.0).min(mon_height);
+    let explicit_width = spec
+        .width
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(240.0, max_width));
+    let explicit_height = spec
+        .height
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(160.0, max_height));
 
+    ModalConstraints {
+        mon_width,
+        mon_height,
+        max_width,
+        max_height,
+        explicit_width,
+        explicit_height,
+    }
+}
+
+/// Computes the output-local modal frame rectangle for `spec` on `output_size`.
+///
+/// When `spec.width` or `spec.height` is omitted, that dimension resolves to the maximum allowed
+/// envelope from `max_width_fraction` / `max_height_fraction` so unsized modals (such as frameless
+/// carousels) are not constrained to an undersized fixed fallback.
+#[must_use]
+pub fn resolve_modal_rect(spec: &ModalSpec, output_size: (f32, f32)) -> LogicalRect {
+    let c = resolve_modal_constraints(spec, output_size);
     match spec.placement {
         ModalPlacement::Fullscreen => LogicalRect {
             x: 0.0,
             y: 0.0,
-            width: mon_w,
-            height: mon_h,
+            width: c.mon_width,
+            height: c.mon_height,
         },
         ModalPlacement::Center => {
-            let w = clamp_dim(spec.width, 560.0, 240.0, max_w);
-            let h = clamp_dim(spec.height, 420.0, 160.0, max_h);
+            let w = c.explicit_width.unwrap_or(c.max_width);
+            let h = c.explicit_height.unwrap_or(c.max_height);
             LogicalRect {
-                x: ((mon_w - w) * 0.5).max(0.0),
-                y: ((mon_h - h) * 0.5).max(0.0),
+                x: ((c.mon_width - w) * 0.5).max(0.0),
+                y: ((c.mon_height - h) * 0.5).max(0.0),
                 width: w,
                 height: h,
             }
         }
         ModalPlacement::TopDock => {
-            let w = clamp_dim(spec.width, 620.0, 240.0, max_w);
-            let h = clamp_dim(spec.height, 360.0, 160.0, max_h);
+            let w = c.explicit_width.unwrap_or(c.max_width);
+            let h = c.explicit_height.unwrap_or(c.max_height);
             LogicalRect {
-                x: ((mon_w - w) * 0.5).max(0.0),
-                y: 44.0_f32.min((mon_h - h).max(0.0)),
+                x: ((c.mon_width - w) * 0.5).max(0.0),
+                y: 44.0_f32.min((c.mon_height - h).max(0.0)),
                 width: w,
                 height: h,
             }
         }
         ModalPlacement::BottomDock => {
-            let w = clamp_dim(spec.width, 620.0, 240.0, max_w);
-            let h = clamp_dim(spec.height, 320.0, 160.0, max_h);
+            let w = c.explicit_width.unwrap_or(c.max_width);
+            let h = c.explicit_height.unwrap_or(c.max_height);
             LogicalRect {
-                x: ((mon_w - w) * 0.5).max(0.0),
-                y: (mon_h - h - 24.0).max(0.0),
+                x: ((c.mon_width - w) * 0.5).max(0.0),
+                y: (c.mon_height - h - 24.0).max(0.0),
                 width: w,
                 height: h,
             }
@@ -490,7 +519,7 @@ impl ShellComponent for LuauModalSurface {
         let look = crate::look_from_snapshot(&ctx.snapshot);
         let panel_style = PanelStyle::from_look(&look);
         let output_size = ctx.output_size();
-        let rect = resolve_modal_rect(&modal.spec, output_size);
+        let constraints = resolve_modal_constraints(&modal.spec, output_size);
 
         let modal_ctx = ModalCtx {
             monitor_name: ctx.output_name().unwrap_or("primary").to_owned(),
@@ -536,25 +565,82 @@ impl ShellComponent for LuauModalSurface {
             .with_image_pool(Arc::clone(&self.image_pool))
             .with_panel_style(panel_style);
 
+        let dock_margin = match modal.spec.placement {
+            ModalPlacement::TopDock => 44.0_f32.min(
+                (constraints.mon_height - constraints.explicit_height.unwrap_or(160.0)).max(0.0),
+            ),
+            ModalPlacement::BottomDock => 24.0_f32.min(
+                (constraints.mon_height - constraints.explicit_height.unwrap_or(160.0)).max(0.0),
+            ),
+            ModalPlacement::Center | ModalPlacement::Fullscreen => 0.0,
+        };
+        let effective_max_h = match modal.spec.placement {
+            ModalPlacement::TopDock | ModalPlacement::BottomDock => constraints
+                .max_height
+                .min((constraints.mon_height - dock_margin).max(160.0)),
+            ModalPlacement::Center | ModalPlacement::Fullscreen => constraints.max_height,
+        };
+
         let body = render_view_node(&view_node, &render_ctx);
-        let framed = match modal.spec.chrome {
-            ModalChrome::Card => panel_card_frame_with_effects(
+        let framed = match (modal.spec.placement, modal.spec.chrome) {
+            (ModalPlacement::Fullscreen, ModalChrome::Card) => panel_card_frame_with_effects(
                 &format!("luau-modal-card:{}", modal.ext_id),
                 &modal.ext_id,
-                rect.width,
+                constraints.mon_width,
                 panel_style.corner_radius,
                 1.0,
                 &look,
                 Some(&look.effects),
                 [body],
             )
+            .w_full()
+            .h_full()
             .on_background_press(|_host: &mut ComponentHost| {}),
-            ModalChrome::Frameless => el()
+            (ModalPlacement::Fullscreen, ModalChrome::Frameless) => col()
                 .key(format!("luau-modal-frameless:{}", modal.ext_id))
-                .w(rect.width)
-                .max_h(rect.height)
+                .w_full()
+                .h_full()
                 .on_background_press(|_host: &mut ComponentHost| {})
                 .child(body),
+            (_, ModalChrome::Card) => {
+                let mut card = panel_card_frame_with_effects(
+                    &format!("luau-modal-card:{}", modal.ext_id),
+                    &modal.ext_id,
+                    constraints.explicit_width.unwrap_or(constraints.max_width),
+                    panel_style.corner_radius,
+                    1.0,
+                    &look,
+                    Some(&look.effects),
+                    [body],
+                )
+                .max_w(constraints.max_width)
+                .max_h(effective_max_h)
+                .on_background_press(|_host: &mut ComponentHost| {});
+                if constraints.explicit_width.is_none() {
+                    card = card.w_fit().min_w(240.0_f32.min(constraints.max_width));
+                }
+                if let Some(h) = constraints.explicit_height {
+                    card = card.h(h.min(effective_max_h));
+                }
+                card
+            }
+            (_, ModalChrome::Frameless) => {
+                let mut frame = col()
+                    .key(format!("luau-modal-frameless:{}", modal.ext_id))
+                    .max_w(constraints.max_width)
+                    .max_h(effective_max_h)
+                    .on_background_press(|_host: &mut ComponentHost| {})
+                    .child(body);
+                if let Some(w) = constraints.explicit_width {
+                    frame = frame.w(w);
+                } else {
+                    frame = frame.w_fit().items_center();
+                }
+                if let Some(h) = constraints.explicit_height {
+                    frame = frame.h(h.min(effective_max_h));
+                }
+                frame
+            }
         };
 
         let scrim_color = if modal.spec.backdrop_dim {
@@ -570,8 +656,7 @@ impl ShellComponent for LuauModalSurface {
 
         let mut backdrop = el()
             .key("luau-modal-backdrop")
-            .w_full()
-            .h_full()
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .fill(scrim_color);
 
         if modal.spec.dismiss_on_outside_click {
@@ -605,15 +690,37 @@ impl ShellComponent for LuauModalSurface {
             });
         }
 
-        el().key("luau-modal-root")
-            .w_full()
-            .h_full()
-            .child(backdrop)
-            .child(
-                el().key(format!("luau-modal-pos:{}", modal.ext_id))
-                    .absolute(rect.x, rect.y)
-                    .child(framed),
-            )
+        let mut pos = el()
+            .key(format!("luau-modal-pos:{}", modal.ext_id))
+            .child(framed);
+
+        let root = match modal.spec.placement {
+            ModalPlacement::Fullscreen => {
+                pos = pos.w_full().h_full();
+                col().key("luau-modal-root").w_full().h_full()
+            }
+            ModalPlacement::Center => col().key("luau-modal-root").w_full().h_full().center(),
+            ModalPlacement::TopDock => {
+                pos = pos.mt(dock_margin);
+                col()
+                    .key("luau-modal-root")
+                    .w_full()
+                    .h_full()
+                    .items_center()
+                    .justify_start()
+            }
+            ModalPlacement::BottomDock => {
+                pos = pos.mb(dock_margin);
+                col()
+                    .key("luau-modal-root")
+                    .w_full()
+                    .h_full()
+                    .items_center()
+                    .justify_end()
+            }
+        };
+
+        root.child(backdrop).child(pos)
     }
 }
 
@@ -1256,6 +1363,920 @@ return M
             pool.len(),
             0,
             "image_pool must be empty immediately when active_modal transitions Some(_)->None externally"
+        );
+
+        hub.stop();
+    }
+
+    struct PickerMockBridge {
+        wallpapers: Vec<serde_json::Value>,
+        themes: Vec<serde_json::Value>,
+    }
+
+    impl kylver_luau::HostBridge for PickerMockBridge {
+        fn service_call(
+            &self,
+            _ext_id: &str,
+            domain: kylver_luau::ServiceDomain,
+            method: &str,
+            _params: serde_json::Value,
+        ) -> kylver_luau::HostResult<serde_json::Value> {
+            match (domain, method) {
+                (kylver_luau::ServiceDomain::Theme, "backgrounds") => {
+                    Ok(serde_json::Value::Array(self.wallpapers.clone()))
+                }
+                (kylver_luau::ServiceDomain::Theme, "list") => {
+                    Ok(serde_json::Value::Array(self.themes.clone()))
+                }
+                (kylver_luau::ServiceDomain::Theme, "prefetch_thumbnails") => {
+                    Ok(json!({ "ok": true }))
+                }
+                (kylver_luau::ServiceDomain::Power, "capabilities") => Ok(json!({
+                    "can_lock": true,
+                    "can_logout": true,
+                    "can_suspend": true,
+                    "can_reboot": true,
+                    "can_shutdown": true,
+                })),
+                (kylver_luau::ServiceDomain::Compositor, "keybinds") => Ok(json!([
+                    {
+                        "id": "kb.launcher",
+                        "keys": "Super+Space",
+                        "label": "Open Launcher",
+                        "description": "Toggle the Start Menu launcher",
+                        "category": "Shell & Apps",
+                        "overridden": false,
+                    },
+                    {
+                        "id": "kb.wallpaper",
+                        "keys": "Super+Shift+W",
+                        "label": "Wallpaper Picker",
+                        "description": "Open the wallpaper coverflow modal",
+                        "category": "System & Overlays",
+                        "overridden": false,
+                    }
+                ])),
+                _ => Ok(serde_json::Value::Null),
+            }
+        }
+    }
+
+    fn test_component_host_view(host: &ComponentHost, cx: &mut Cx<ComponentHost>) -> El {
+        host.component.view(&host.ctx, cx)
+    }
+
+    struct ModalLayoutHarness {
+        runtime: kylver_shell_core::CpuPanelRuntime<ComponentHost>,
+        dispatcher: ShellDispatcher,
+        glass: kylver_protocol::shm_ring::PanelGlassSpec,
+    }
+
+    impl ModalLayoutHarness {
+        fn new(
+            surface: LuauModalSurface,
+            initial_ctx: SurfaceContext,
+            dispatcher: ShellDispatcher,
+        ) -> Self {
+            let glass = surface.spec().glass_spec();
+            let logical_size = initial_ctx.logical_size;
+            let scale = initial_ctx.scale;
+            let mut component: Box<dyn ShellComponent> = Box::new(surface);
+            component.on_context(&initial_ctx);
+            let host = ComponentHost::new(component, initial_ctx, dispatcher.clone());
+            let runtime = kylver_shell_core::CpuPanelRuntime::new(
+                LUAU_MODAL_SURFACE_ID,
+                host,
+                test_component_host_view,
+                logical_size,
+                scale,
+            )
+            .expect("create modal CpuPanelRuntime");
+            Self {
+                runtime,
+                dispatcher,
+                glass,
+            }
+        }
+
+        fn set_viewport_and_context(&mut self, ctx: SurfaceContext) {
+            self.runtime.set_viewport(ctx.logical_size, ctx.scale);
+            let _ = self.runtime.update_state(|host, _tx| {
+                host.ctx = ctx;
+                host.component.on_context(&host.ctx);
+                true
+            });
+        }
+
+        fn open_modal(&mut self, args: &[String]) {
+            let dispatcher = self.dispatcher.clone();
+            let mut result = None;
+            let _ = self.runtime.update_state(|host, _tx| {
+                result = Some(host.component.on_command("open", args, &dispatcher));
+                true
+            });
+            let res = result
+                .expect("command executed")
+                .unwrap_or_else(|e| panic!("open modal {args:?} failed: {e}"));
+            assert_eq!(res["visible"], json!(true));
+        }
+
+        fn step(&mut self, dt: f64) {
+            let _ = self
+                .runtime
+                .step_frame(dt, self.glass)
+                .expect("step modal frame");
+        }
+
+        fn settle_and_step(&mut self) {
+            self.runtime.runtime_mut().settle_all();
+            self.runtime.mark_dirty();
+            self.step(1.0 / 60.0);
+        }
+
+        fn click(&mut self, x: f32, y: f32) {
+            self.runtime.pointer_move(x, y);
+            self.runtime
+                .pointer_button(x, y, rune::PointerButton::Primary, true);
+            self.runtime
+                .pointer_button(x, y, rune::PointerButton::Primary, false);
+            self.step(1.0 / 60.0);
+        }
+
+        fn element_info(&self, key: &str) -> rune::ElementInfo {
+            self.runtime
+                .runtime()
+                .elements()
+                .into_iter()
+                .find(|el| el.key.as_deref() == Some(key) && !el.exiting)
+                .unwrap_or_else(|| {
+                    let keys: Vec<String> = self
+                        .runtime
+                        .runtime()
+                        .elements()
+                        .into_iter()
+                        .filter_map(|e| e.key)
+                        .collect();
+                    panic!("missing element `{key}`; present keys: {keys:?}")
+                })
+        }
+
+        fn element_rect(&self, key: &str) -> [f32; 4] {
+            self.element_info(key).rect
+        }
+
+        fn element_target(&self, key: &str) -> [f32; 4] {
+            self.element_info(key).target
+        }
+    }
+
+    fn bundled_extensions_dir() -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions")
+    }
+
+    fn assert_centered_in_viewport(
+        label: &str,
+        rect: [f32; 4],
+        viewport: (f32, f32),
+        tolerance: f32,
+    ) {
+        let [x, y, w, h] = rect;
+        assert!(
+            w > 0.0 && h > 0.0,
+            "{label}: expected positive dimensions, got rect={rect:?}"
+        );
+        assert!(
+            x >= -tolerance
+                && y >= -tolerance
+                && x + w <= viewport.0 + tolerance
+                && y + h <= viewport.1 + tolerance,
+            "{label}: rect={rect:?} overflowed viewport={viewport:?}"
+        );
+        let center_x = x + w * 0.5;
+        let center_y = y + h * 0.5;
+        let expected_cx = viewport.0 * 0.5;
+        let expected_cy = viewport.1 * 0.5;
+        assert!(
+            (center_x - expected_cx).abs() <= tolerance,
+            "{label}: horizontally off-center: rect={rect:?} center_x={center_x} expected={expected_cx} viewport={viewport:?}"
+        );
+        assert!(
+            (center_y - expected_cy).abs() <= tolerance,
+            "{label}: vertically off-center: rect={rect:?} center_y={center_y} expected={expected_cy} viewport={viewport:?}"
+        );
+    }
+
+    fn sample_wallpapers() -> Vec<serde_json::Value> {
+        (1..=5)
+            .map(|i| {
+                json!({
+                    "path": format!("/nonexistent/wallpaper-{i}.png"),
+                    "filename": format!("wallpaper-{i}.png"),
+                    "label": format!("Wallpaper {i}"),
+                    "theme_slug": "tokyo-night",
+                    "is_user": false,
+                    "is_video": false,
+                    "is_active": i == 3,
+                    "width": 1920,
+                    "height": 1080,
+                    "file_size": 128_000,
+                })
+            })
+            .collect()
+    }
+
+    fn sample_themes() -> Vec<serde_json::Value> {
+        ["tokyo-night", "catppuccin", "gruvbox", "nord", "rose-pine"]
+            .into_iter()
+            .enumerate()
+            .map(|(idx, slug)| {
+                json!({
+                    "slug": slug,
+                    "name": slug,
+                    "dir": format!("/nonexistent/themes/{slug}"),
+                    "is_user": false,
+                    "is_stock": true,
+                    "deletable": false,
+                    "is_active": idx == 2,
+                    "is_light": false,
+                    "background_count": 1,
+                    "palette": {
+                        "background": "#1a1b26",
+                        "foreground": "#c0caf5",
+                        "accent": "#7aa2f7",
+                    },
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn wallpaper_and_theme_pickers_are_centered_across_standard_and_hidpi_viewports() {
+        let bridge = Arc::new(PickerMockBridge {
+            wallpapers: sample_wallpapers(),
+            themes: sample_themes(),
+        });
+        let mut mgr = ExtensionManager::with_dirs(bridge, Some(bundled_extensions_dir()), None);
+        let errs = mgr.discover_and_load();
+        assert!(errs.is_empty(), "bundled extension load errors: {errs:?}");
+
+        let exts = Arc::new(Mutex::new(mgr));
+        let active_modal = ActiveModalState::new();
+        let (tx, _rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        let surface =
+            LuauModalSurface::new(Arc::clone(&exts), active_modal.clone(), dispatcher.clone());
+
+        let hub = ServiceHub::offline();
+        let mut snap = hub.snapshot();
+        snap.theme.tokens.motion.animations_enabled = false;
+        let snap = Arc::new(snap);
+
+        let initial_output =
+            kylver_shell_core::OutputInfo::new(1, "DP-1", 1920.0, 1080.0, 1.0, 60_000);
+        let initial_ctx = SurfaceContext::new(
+            LUAU_MODAL_SURFACE_ID,
+            Arc::clone(&snap),
+            Some(initial_output),
+            (1920.0, 1080.0),
+            1.0,
+            true,
+        );
+        let mut harness = ModalLayoutHarness::new(surface, initial_ctx, dispatcher);
+
+        // Standard 1080p, 1440p @ 1.5x (logical 1707x960 and 2560x1440), and 4K @ 2.0x / 1.0x.
+        let viewports = [
+            ("1080p@1x", "DP-1", (1920.0_f32, 1080.0_f32), 1.0_f32),
+            ("1440p@1.5x-logical", "DP-2", (1707.0, 960.0), 1.5),
+            ("1440p@1.5x-native", "DP-2", (2560.0, 1440.0), 1.5),
+            ("4K@2x-logical", "HDMI-A-1", (1920.0, 1080.0), 2.0),
+            ("4K@1x-native", "HDMI-A-1", (3840.0, 2160.0), 1.0),
+        ];
+
+        for (tag, out_name, size, scale) in viewports {
+            let output =
+                kylver_shell_core::OutputInfo::new(1, out_name, size.0, size.1, scale, 60_000);
+            let ctx = SurfaceContext::new(
+                LUAU_MODAL_SURFACE_ID,
+                Arc::clone(&snap),
+                Some(output),
+                size,
+                scale,
+                true,
+            );
+            harness.set_viewport_and_context(ctx);
+
+            for (modal_id, frame_key, stage_key) in [
+                (
+                    "kylver.wallpaper-picker",
+                    "luau-modal-frameless:kylver.wallpaper-picker",
+                    "luau:kylver.wallpaper-picker:wp-carousel-stage",
+                ),
+                (
+                    "kylver.theme-picker",
+                    "luau-modal-frameless:kylver.theme-picker",
+                    "luau:kylver.theme-picker:theme-carousel-stage",
+                ),
+            ] {
+                harness.open_modal(&[modal_id.to_owned()]);
+                harness.step(1.0 / 60.0);
+
+                // Immediate layout target must already be centered on frame 0.
+                assert_centered_in_viewport(
+                    &format!("{modal_id} target ({tag})"),
+                    harness.element_target(frame_key),
+                    size,
+                    1.5,
+                );
+
+                // Settled rendered rect must match target and keep the full carousel stage centered.
+                harness.settle_and_step();
+                let frame_rect = harness.element_rect(frame_key);
+                let stage_rect = harness.element_rect(stage_key);
+
+                assert_centered_in_viewport(
+                    &format!("{modal_id} frame ({tag})"),
+                    frame_rect,
+                    size,
+                    1.5,
+                );
+                assert!(
+                    (stage_rect[0] + stage_rect[2] * 0.5 - size.0 * 0.5).abs() <= 1.5,
+                    "{modal_id} stage ({tag}) horizontally off-center: stage={stage_rect:?} viewport={size:?}"
+                );
+                assert!(
+                    stage_rect[0] >= -1.0 && stage_rect[0] + stage_rect[2] <= size.0 + 1.0,
+                    "{modal_id} stage ({tag}) overflowed viewport horizontally: stage={stage_rect:?} viewport={size:?}"
+                );
+                // Frame width must match the carousel stage width (not the legacy 560px fallback).
+                assert!(
+                    (frame_rect[2] - stage_rect[2]).abs() <= 2.0 && frame_rect[2] > 1000.0,
+                    "{modal_id} frame ({tag}) width should hug carousel stage: frame={frame_rect:?} stage={stage_rect:?}"
+                );
+            }
+        }
+
+        hub.stop();
+    }
+
+    #[test]
+    fn frameless_pickers_dismiss_on_scrim_click_and_preserve_on_interior_click() {
+        let bridge = Arc::new(PickerMockBridge {
+            wallpapers: sample_wallpapers(),
+            themes: sample_themes(),
+        });
+        let mut mgr = ExtensionManager::with_dirs(bridge, Some(bundled_extensions_dir()), None);
+        assert!(mgr.discover_and_load().is_empty());
+
+        let exts = Arc::new(Mutex::new(mgr));
+        let active_modal = ActiveModalState::new();
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        let surface =
+            LuauModalSurface::new(Arc::clone(&exts), active_modal.clone(), dispatcher.clone());
+
+        let hub = ServiceHub::offline();
+        let mut snap = hub.snapshot();
+        snap.theme.tokens.motion.animations_enabled = false;
+        let output = kylver_shell_core::OutputInfo::new(1, "DP-1", 1920.0, 1080.0, 1.0, 60_000);
+        let ctx = SurfaceContext::new(
+            LUAU_MODAL_SURFACE_ID,
+            Arc::new(snap),
+            Some(output),
+            (1920.0, 1080.0),
+            1.0,
+            true,
+        );
+        let mut harness = ModalLayoutHarness::new(surface, ctx, dispatcher);
+
+        for (modal_id, frame_key) in [
+            (
+                "kylver.wallpaper-picker",
+                "luau-modal-frameless:kylver.wallpaper-picker",
+            ),
+            (
+                "kylver.theme-picker",
+                "luau-modal-frameless:kylver.theme-picker",
+            ),
+        ] {
+            harness.open_modal(&[modal_id.to_owned()]);
+            harness.step(1.0 / 60.0);
+            while rx.try_recv().is_ok() {}
+
+            let frame_rect = harness.element_rect(frame_key);
+            assert_centered_in_viewport(modal_id, frame_rect, (1920.0, 1080.0), 1.5);
+
+            // Click on non-interactive bottom-right corner inside the frameless wrapper
+            // (well beyond the legacy 560px wrapper edge) -> must NOT dismiss.
+            let inside_x = frame_rect[0] + frame_rect[2] - 8.0;
+            let inside_y = frame_rect[1] + frame_rect[3] - 4.0;
+            harness.click(inside_x, inside_y);
+            assert!(
+                active_modal.is_open(),
+                "{modal_id}: clicking inside centered frameless modal at ({inside_x}, {inside_y}) must not dismiss"
+            );
+
+            // Click outside on the dimmed scrim (top, left, and right margins) -> must dismiss.
+            let scrim_points = [
+                ("top", 960.0_f32, (frame_rect[1] * 0.5).max(8.0)),
+                ("left", (frame_rect[0] * 0.5).max(4.0), 540.0),
+                (
+                    "right",
+                    (frame_rect[0]
+                        + frame_rect[2]
+                        + (1920.0 - (frame_rect[0] + frame_rect[2])) * 0.5)
+                        .min(1916.0),
+                    540.0,
+                ),
+            ];
+            for (side, scrim_x, scrim_y) in scrim_points {
+                if !active_modal.is_open() {
+                    harness.open_modal(&[modal_id.to_owned()]);
+                    harness.step(1.0 / 60.0);
+                    harness.settle_and_step();
+                    while rx.try_recv().is_ok() {}
+                }
+                harness.click(scrim_x, scrim_y);
+                assert!(
+                    !active_modal.is_open(),
+                    "{modal_id}: clicking {side} scrim at ({scrim_x}, {scrim_y}) must dismiss"
+                );
+                let mut saw_hide = false;
+                while let Ok(action) = rx.try_recv() {
+                    if action == ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned()) {
+                        saw_hide = true;
+                    }
+                }
+                assert!(
+                    saw_hide,
+                    "{modal_id}: {side} scrim click must dispatch HidePanel"
+                );
+            }
+        }
+
+        hub.stop();
+    }
+
+    #[test]
+    fn card_modals_with_intrinsic_and_explicit_sizes_are_centered_vertically_and_horizontally() {
+        let bridge = Arc::new(PickerMockBridge {
+            wallpapers: Vec::new(),
+            themes: Vec::new(),
+        });
+        let mut mgr = ExtensionManager::with_dirs(bridge, Some(bundled_extensions_dir()), None);
+        assert!(mgr.discover_and_load().is_empty());
+
+        let exts = Arc::new(Mutex::new(mgr));
+        let active_modal = ActiveModalState::new();
+        let (tx, _rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        let surface =
+            LuauModalSurface::new(Arc::clone(&exts), active_modal.clone(), dispatcher.clone());
+
+        let hub = ServiceHub::offline();
+        let mut snap = hub.snapshot();
+        snap.theme.tokens.motion.animations_enabled = false;
+        let snap = Arc::new(snap);
+        let output = kylver_shell_core::OutputInfo::new(2, "DP-2", 1920.0, 1080.0, 1.5, 60_000);
+        let ctx = SurfaceContext::new(
+            LUAU_MODAL_SURFACE_ID,
+            Arc::clone(&snap),
+            Some(output),
+            (1920.0, 1080.0),
+            1.5,
+            true,
+        );
+        let mut harness = ModalLayoutHarness::new(surface, ctx, dispatcher);
+
+        // `kylver.menu-dialog` omits manifest width/height and sizes itself per mode:
+        // power = 380px inner, confirm = 400px inner, keybindings = 740px inner (+30px card chrome).
+        for (alias, min_expected_w, max_expected_w) in [
+            ("menu.power", 390.0_f32, 430.0_f32),
+            ("menu.confirm", 410.0, 450.0),
+            ("menu.keybindings", 750.0, 790.0),
+        ] {
+            harness.open_modal(&[alias.to_owned(), "{}".to_owned()]);
+            harness.step(1.0 / 60.0);
+            assert_centered_in_viewport(
+                &format!("{alias} target"),
+                harness.element_target("luau-modal-card:kylver.menu-dialog"),
+                (1920.0, 1080.0),
+                1.5,
+            );
+            harness.settle_and_step();
+
+            let card_rect = harness.element_rect("luau-modal-card:kylver.menu-dialog");
+            assert_centered_in_viewport(alias, card_rect, (1920.0, 1080.0), 1.5);
+            assert!(
+                card_rect[2] >= min_expected_w && card_rect[2] <= max_expected_w,
+                "{alias}: expected intrinsic card width in [{min_expected_w}, {max_expected_w}], got {card_rect:?}"
+            );
+        }
+
+        // `kylver.wallpaper-picker` empty state (0 wallpapers) must also center cleanly.
+        harness.open_modal(&["kylver.wallpaper-picker".to_owned()]);
+        harness.step(1.0 / 60.0);
+        let empty_rect = harness.element_rect("luau-modal-frameless:kylver.wallpaper-picker");
+        assert_centered_in_viewport(
+            "wallpaper-picker empty state",
+            empty_rect,
+            (1920.0, 1080.0),
+            1.5,
+        );
+
+        // Explicit-width + auto-height bundled card modals must honor explicit widths and center
+        // both horizontally and vertically according to their intrinsic content heights.
+        for (modal_id, expected_w) in [
+            ("kylver.polkit", 420.0_f32),
+            ("kylver.emojis", 480.0),
+            ("kylver.portal-picker", 560.0),
+            ("kylver.clipboard", 680.0),
+        ] {
+            harness.open_modal(&[modal_id.to_owned()]);
+            harness.step(1.0 / 60.0);
+            harness.settle_and_step();
+            let card_rect = harness.element_rect(&format!("luau-modal-card:{modal_id}"));
+            assert_centered_in_viewport(modal_id, card_rect, (1920.0, 1080.0), 1.5);
+            assert!(
+                (card_rect[2] - expected_w).abs() <= 1.0,
+                "{modal_id} must honor explicit width {expected_w}: {card_rect:?}"
+            );
+        }
+
+        hub.stop();
+    }
+
+    #[test]
+    fn explicit_sized_and_docked_modal_placements_and_resolve_modal_rect() {
+        let tmp = TempDir::new().expect("tempdir");
+        for (dir_name, id, placement, extra) in [
+            (
+                "center-fixed",
+                "test.center-fixed",
+                "center",
+                "width = 480\nheight = 360",
+            ),
+            (
+                "top-dock",
+                "test.top-dock",
+                "top-dock",
+                "width = 500\nheight = 240",
+            ),
+            (
+                "bottom-dock",
+                "test.bottom-dock",
+                "bottom-dock",
+                "width = 520\nheight = 200",
+            ),
+            ("fullscreen", "test.fullscreen", "fullscreen", ""),
+        ] {
+            let ext_dir = tmp.path().join(dir_name);
+            std::fs::create_dir_all(&ext_dir).expect("mkdir");
+            std::fs::write(
+                ext_dir.join("manifest.toml"),
+                format!(
+                    r#"
+id = "{id}"
+name = "{id}"
+version = "0.1.0"
+kinds = ["modal"]
+
+[modal]
+placement = "{placement}"
+chrome = "card"
+{extra}
+"#
+                ),
+            )
+            .expect("manifest");
+            std::fs::write(
+                ext_dir.join("init.luau"),
+                r#"
+local M = {}
+function M.render_modal(_state, _ctx)
+    return ui.col({ ui.text("Modal Body") })
+end
+return M
+"#,
+            )
+            .expect("script");
+        }
+
+        let mut mgr = ExtensionManager::with_dirs(
+            Arc::new(NoopHostBridge),
+            Some(tmp.path().to_path_buf()),
+            None,
+        );
+        assert!(mgr.discover_and_load().is_empty());
+
+        let exts = Arc::new(Mutex::new(mgr));
+        let active_modal = ActiveModalState::new();
+        let (tx, _rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        let surface =
+            LuauModalSurface::new(Arc::clone(&exts), active_modal.clone(), dispatcher.clone());
+
+        let hub = ServiceHub::offline();
+        let ctx = SurfaceContext::new(
+            LUAU_MODAL_SURFACE_ID,
+            Arc::new(hub.snapshot()),
+            None,
+            (1440.0, 900.0),
+            1.0,
+            true,
+        );
+        let mut harness = ModalLayoutHarness::new(surface, ctx, dispatcher);
+
+        // 1. Explicit Center 480x360 on 1440x900 -> [480, 270, 480, 360].
+        harness.open_modal(&["test.center-fixed".to_owned()]);
+        harness.step(1.0 / 60.0);
+        let center_rect = harness.element_rect("luau-modal-card:test.center-fixed");
+        assert_centered_in_viewport("center-fixed", center_rect, (1440.0, 900.0), 1.0);
+        assert!((center_rect[2] - 480.0).abs() <= 1.0 && (center_rect[3] - 360.0).abs() <= 1.0);
+
+        // 2. TopDock 500x240 -> horizontally centered, y = 44.0.
+        harness.open_modal(&["test.top-dock".to_owned()]);
+        harness.step(1.0 / 60.0);
+        let top_rect = harness.element_rect("luau-modal-card:test.top-dock");
+        assert!((top_rect[0] + top_rect[2] * 0.5 - 720.0).abs() <= 1.0);
+        assert!(
+            (top_rect[1] - 44.0).abs() <= 1.0,
+            "top-dock should sit 44px from top: {top_rect:?}"
+        );
+
+        // 3. BottomDock 520x200 -> horizontally centered, bottom 24px above viewport bottom.
+        harness.open_modal(&["test.bottom-dock".to_owned()]);
+        harness.step(1.0 / 60.0);
+        let bot_rect = harness.element_rect("luau-modal-card:test.bottom-dock");
+        assert!((bot_rect[0] + bot_rect[2] * 0.5 - 720.0).abs() <= 1.0);
+        assert!(
+            ((bot_rect[1] + bot_rect[3]) - (900.0 - 24.0)).abs() <= 1.0,
+            "bottom-dock should sit 24px above bottom: {bot_rect:?}"
+        );
+
+        // 4. Fullscreen -> covers full [0, 0, 1440, 900].
+        harness.open_modal(&["test.fullscreen".to_owned()]);
+        harness.step(1.0 / 60.0);
+        let fs_rect = harness.element_rect("luau-modal-card:test.fullscreen");
+        assert!(
+            fs_rect[0].abs() <= 1.0
+                && fs_rect[1].abs() <= 1.0
+                && (fs_rect[2] - 1440.0).abs() <= 1.0
+                && (fs_rect[3] - 900.0).abs() <= 1.0,
+            "fullscreen modal must span viewport: {fs_rect:?}"
+        );
+
+        // 5. `resolve_modal_rect` returns max-fraction envelope when width/height are omitted.
+        let unsized_spec = ModalSpec {
+            placement: ModalPlacement::Center,
+            width: None,
+            height: None,
+            max_width_fraction: 0.94,
+            max_height_fraction: 0.85,
+            chrome: ModalChrome::Frameless,
+            ..ModalSpec::default()
+        };
+        let env_rect = resolve_modal_rect(&unsized_spec, (1920.0, 1080.0));
+        assert!((env_rect.width - 1920.0 * 0.94).abs() <= 0.1);
+        assert!((env_rect.height - 1080.0 * 0.85).abs() <= 0.1);
+        assert!((env_rect.x + env_rect.width * 0.5 - 960.0).abs() <= 0.1);
+        assert!((env_rect.y + env_rect.height * 0.5 - 540.0).abs() <= 0.1);
+
+        hub.stop();
+    }
+
+    /// Rasterizes the live `CpuPanelRuntime` scene through Rune's CPU reference painter
+    /// (`rune::render::cpu_boot::paint`, which samples `runtime.images`) and returns tightly
+    /// packed RGBA8 pixels `(width * height * 4)`.
+    fn rasterize_modal_rgba(harness: &ModalLayoutHarness, width: u32, height: u32) -> Vec<u8> {
+        let rt = harness.runtime.runtime();
+        let scene = rune::render::cpu_boot::Scene::new(
+            &rt.instances,
+            &rt.text.atlas,
+            &rt.images,
+            (width, height),
+            [0.0, 0.0, 0.0, 1.0],
+        )
+        .fade_stops(rt.fade_stops())
+        .srgb_blend(rt.srgb_blend())
+        .font_smoothing(rt.font_smoothing())
+        .degraded(true);
+
+        let mut bgra = vec![0_u8; (width as usize) * (height as usize) * 4];
+        let mut target = rune::render::cpu_boot::Target::new(&mut bgra, width, height);
+        let _report = rune::render::cpu_boot::paint(&scene, &mut target, 1)
+            .expect("cpu_boot paint modal scene");
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        bgra
+    }
+
+    #[test]
+    fn wallpaper_picker_discovers_thumbnails_fallbacks_and_renders_vivid_wallpaper_pixels() {
+        use kylver_protocol::shm_ring::ShmRingReader;
+        use kylver_services::ServicePaths;
+        use kylver_shell_core::{PopupCoordinator, RealHostBridge};
+        use rune::render::KIND_IMAGE;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = ServicePaths::in_dir(tmp.path());
+        let wp_dir = tmp.path().join("config/wallpapers");
+        std::fs::create_dir_all(&wp_dir).expect("mkdir wallpapers");
+
+        // 1. Standard local PNG wallpaper (vivid magenta: R~235, G~35, B~195).
+        let small_wp = wp_dir.join("01-vivid-magenta.png");
+        let small_img = image::RgbaImage::from_pixel(320, 180, image::Rgba([235, 35, 195, 255]));
+        small_img.save(&small_wp).expect("save small png");
+
+        // 2. Large (> 1 MiB) and high-resolution (> 4096px wide, 5K-class 4480x2520) noisy PNG
+        //    wallpaper in vivid emerald green (R~20..50, G~210..245, B~40..70) so it exceeds
+        //    both `LARGE_IMAGE_BYTES` (1 MiB) and the old 4096px `MAX_DECODE_SOURCE_DIMENSION`!
+        let large_wp = wp_dir.join("02-large-emerald.png");
+        let mut large_img = image::RgbaImage::new(4480, 2520);
+        let mut rng: u32 = 0x1234_5678;
+        for px in large_img.pixels_mut() {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let n = (rng >> 24) as u8;
+            *px = image::Rgba([
+                20 + (n & 0x1f),
+                205 + ((n >> 3) & 0x2f),
+                40 + (n & 0x1f),
+                255,
+            ]);
+        }
+        large_img.save(&large_wp).expect("save large high-res png");
+        let large_size = std::fs::metadata(&large_wp).expect("stat large").len();
+        assert!(
+            large_size > 1_048_576,
+            "large wallpaper must exceed 1 MiB LARGE_IMAGE_BYTES gate, got {large_size} bytes"
+        );
+
+        let hub = ServiceHub::with_paths(paths);
+        let active_modal = ActiveModalState::new();
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+
+        let bridge = Arc::new(
+            RealHostBridge::new(hub.clone(), dispatcher.clone(), popups)
+                .with_active_modal(active_modal.clone())
+                .with_virtual_timers(true),
+        );
+        let exts = Arc::new(Mutex::new(ExtensionManager::with_dirs(
+            Arc::clone(&bridge) as Arc<dyn kylver_luau::HostBridge>,
+            Some(bundled_extensions_dir()),
+            None,
+        )));
+        bridge.attach_extensions(&exts);
+        {
+            let mut mgr = exts.lock().expect("lock mgr");
+            let errs = mgr.discover_and_load();
+            assert!(errs.is_empty(), "bundled extension load errors: {errs:?}");
+            bridge.refresh_modal_cache_from(&mgr);
+        }
+
+        let surface =
+            LuauModalSurface::new(Arc::clone(&exts), active_modal.clone(), dispatcher.clone());
+        let mut snap = hub.snapshot();
+        snap.theme.tokens.motion.animations_enabled = false;
+        let output = kylver_shell_core::OutputInfo::new(1, "DP-1", 1280.0, 720.0, 1.0, 60_000);
+        let ctx = SurfaceContext::new(
+            LUAU_MODAL_SURFACE_ID,
+            Arc::new(snap),
+            Some(output),
+            (1280.0, 720.0),
+            1.0,
+            true,
+        );
+        let mut harness = ModalLayoutHarness::new(surface, ctx, dispatcher);
+
+        // Open Wallpaper Picker: triggers `shell.theme.backgrounds` discovery + background
+        // `prefetch_thumbnails` + fallback timer for the >1 MiB wallpaper.
+        harness.open_modal(&["kylver.wallpaper-picker".to_owned()]);
+        harness.step(1.0 / 60.0);
+        harness.settle_and_step();
+
+        // Active card #1 (01-vivid-magenta.png) renders immediately with KIND_IMAGE + v2 ring.
+        assert!(
+            harness
+                .runtime
+                .instances()
+                .iter()
+                .any(|inst| inst.params[1] == KIND_IMAGE),
+            "wallpaper picker must emit KIND_IMAGE instances"
+        );
+        assert!(
+            harness.runtime.ring_layout().image_region_bytes() > 0,
+            "CpuPanelRuntime must upgrade memfd ring to v2 with RGBA8 image region"
+        );
+        let reader = ShmRingReader::from_fd(
+            harness.runtime.try_clone_ring_fd().expect("clone ring fd"),
+            harness.runtime.ring_layout().total_byte_size(),
+        )
+        .expect("open v2 ShmRingReader");
+
+        // Verify steady-state next frame sends zero dirty image records (stable `Pixels` handle).
+        harness.runtime.mark_dirty();
+        let steady_meta = harness
+            .runtime
+            .step_frame(1.0 / 60.0, harness.glass)
+            .expect("steady step")
+            .expect("steady commit");
+        let steady_delta = reader
+            .read_slot_image_delta(steady_meta.slot_idx as usize)
+            .expect("read steady delta")
+            .expect("v2 image delta header");
+        assert!(
+            steady_delta.updates.is_empty(),
+            "steady redraw with cached wallpaper images must emit zero dirty image records"
+        );
+
+        // Rasterize frame and assert vivid magenta wallpaper pixels inside card #1!
+        let small_canon = std::fs::canonicalize(&small_wp).expect("canon small");
+        let small_card_key = format!(
+            "luau:kylver.wallpaper-picker:wp-card:{}",
+            small_canon.to_string_lossy()
+        );
+        let card1_rect = harness.element_rect(&small_card_key);
+        let rgba1 = rasterize_modal_rgba(&harness, 1280, 720);
+        let cx1 = (card1_rect[0] + card1_rect[2] * 0.5).round() as usize;
+        let cy1 = (card1_rect[1] + card1_rect[3] * 0.5).round() as usize;
+        let px1 = &rgba1[(cy1 * 1280 + cx1) * 4..(cy1 * 1280 + cx1) * 4 + 4];
+        assert!(
+            px1[0] > 180 && px1[1] < 80 && px1[2] > 150 && px1[3] > 240,
+            "expected vivid magenta wallpaper pixels at center of active card #1 ({cx1}, {cy1}), got {px1:?}"
+        );
+
+        // Now navigate right to card #2 (4480x2520, > 1 MiB vivid emerald wallpaper).
+        // First trigger virtual fallback timer so even before/without thumbnail completion the
+        // large >4096px wallpaper displays directly, AND wait for background thumbnail generation
+        // to emit `theme.thumbnail_ready` + `RequestRedraw`!
+        let _ = bridge.advance_virtual_timers(700);
+        let _ = harness.runtime.update_state(|host, tx_rune| {
+            let right = KeyEvent {
+                key: Key::Right,
+                mods: rune::Mods::default(),
+            };
+            host.component
+                .on_key(&host.ctx, &right, tx_rune, &host.dispatcher);
+            true
+        });
+        harness.step(1.0 / 60.0);
+        harness.settle_and_step();
+
+        let large_canon = std::fs::canonicalize(&large_wp).expect("canon large");
+        let large_card_key = format!(
+            "luau:kylver.wallpaper-picker:wp-card:{}",
+            large_canon.to_string_lossy()
+        );
+        let card2_rect = harness.element_rect(&large_card_key);
+        let rgba2 = rasterize_modal_rgba(&harness, 1280, 720);
+        let cx2 = (card2_rect[0] + card2_rect[2] * 0.5).round() as usize;
+        let cy2 = (card2_rect[1] + card2_rect[3] * 0.5).round() as usize;
+        let px2 = &rgba2[(cy2 * 1280 + cx2) * 4..(cy2 * 1280 + cx2) * 4 + 4];
+        assert!(
+            px2[0] < 90 && px2[1] > 170 && px2[2] < 100 && px2[3] > 240,
+            "expected vivid emerald pixels for >1 MiB / >4096px wallpaper card #2 ({cx2}, {cy2}), got {px2:?}"
+        );
+
+        // Wait (bounded) for background thumbnail worker to cache thumbnails for BOTH wallpapers
+        // and deliver `theme.thumbnail_ready` + `RequestRedraw`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut saw_redraw = false;
+        while std::time::Instant::now() < deadline {
+            while let Ok(action) = rx.try_recv() {
+                if action == ShellAction::RequestRedraw {
+                    saw_redraw = true;
+                }
+            }
+            let entries = hub.list_wallpapers(None, false);
+            if entries.len() == 2 && entries.iter().all(|e| e.thumbnail_path.is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+
+        let catalog = hub.list_wallpapers(None, false);
+        assert_eq!(catalog.len(), 2, "must discover both local wallpapers");
+        assert!(
+            catalog.iter().all(|e| e.thumbnail_path.is_some()),
+            "background thumbnailer must generate cached thumbnails for both small and >4096px wallpapers: {catalog:?}"
+        );
+        assert!(
+            saw_redraw,
+            "theme.thumbnail_ready delivery must dispatch ShellAction::RequestRedraw"
+        );
+
+        // Re-step after thumbnail_ready updates entry.thumbnail_path and verify card #2 still
+        // renders vivid emerald pixels from its cached JPEG thumbnail!
+        harness.runtime.mark_dirty();
+        harness.step(1.0 / 60.0);
+        harness.settle_and_step();
+        let rgba2_thumb = rasterize_modal_rgba(&harness, 1280, 720);
+        let px2_thumb = &rgba2_thumb[(cy2 * 1280 + cx2) * 4..(cy2 * 1280 + cx2) * 4 + 4];
+        assert!(
+            px2_thumb[0] < 100 && px2_thumb[1] > 165 && px2_thumb[2] < 110 && px2_thumb[3] > 240,
+            "expected vivid emerald pixels from cached thumbnail for card #2, got {px2_thumb:?}"
         );
 
         hub.stop();

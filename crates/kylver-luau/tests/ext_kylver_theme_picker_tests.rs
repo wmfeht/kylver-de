@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use kylver_luau::{
     ExtensionCapability, ExtensionKind, ExtensionManager, HostBridge, HostError, HostResult,
-    ModalChrome, ModalCtx, ModalKeyPolicy, ModalPlacement, MonitorCtx, ServiceDomain,
+    IconSource, ModalChrome, ModalCtx, ModalKeyPolicy, ModalPlacement, MonitorCtx, ServiceDomain,
     SettingFieldKind, TimerSpec, UiCommand, ViewNode,
 };
 use serde_json::{Value, json};
@@ -1320,14 +1320,48 @@ fn bar_widget_horizontal_vertical_and_ipc_targets() {
         ..MonitorCtx::default()
     };
 
-    for monitor_ctx in [&horiz_ctx, &vert_ctx] {
-        match mgr.render_bar("kylver.theme-picker", monitor_ctx) {
-            Some(ViewNode::BarIconButton { props, glyph, .. }) => {
-                assert_eq!(props.events.key.as_deref(), Some("theme-picker-bar-widget"));
-                assert_eq!(glyph.as_deref(), Some("󰏘"));
-                assert!(props.events.on_press.is_some());
+    for (monitor_ctx, expect_vertical) in [(&horiz_ctx, false), (&vert_ctx, true)] {
+        let Some(node) = mgr.render_bar("kylver.theme-picker", monitor_ctx) else {
+            panic!("render_bar must return a ViewNode");
+        };
+        let props = match (&node, expect_vertical) {
+            (ViewNode::Row { props, .. }, false) | (ViewNode::Col { props, .. }, true) => props,
+            (other, _) => panic!(
+                "expected {} container for render_bar (vertical={expect_vertical}), got {other:?}",
+                if expect_vertical { "Col" } else { "Row" }
+            ),
+        };
+        assert_eq!(props.events.key.as_deref(), Some("theme-picker-bar-widget"));
+        assert_eq!(
+            props.events.tooltip.as_deref(),
+            Some("Theme Picker — Tokyo Night")
+        );
+        assert!(props.events.on_press.is_some());
+
+        match find_node_by_key(&node, "theme-picker-bar-icon") {
+            Some(ViewNode::Icon {
+                source: IconSource::Glyph(glyph),
+                ..
+            }) => assert_eq!(glyph, "󰏘"),
+            other => panic!("expected palette glyph icon in bar widget, got {other:?}"),
+        }
+        match find_node_by_key(&node, "theme-picker-bar-swatch") {
+            Some(ViewNode::Row { props, .. }) => {
+                assert_eq!(props.style.bg.as_deref(), Some("#1a1b26"));
             }
-            other => panic!("expected BarIconButton for render_bar, got {other:?}"),
+            other => panic!("expected bar swatch pill Row, got {other:?}"),
+        }
+        match find_node_by_key(&node, "theme-picker-bar-swatch-accent") {
+            Some(ViewNode::Box { props, .. }) => {
+                assert_eq!(props.style.bg.as_deref(), Some("#7aa2f7"));
+            }
+            other => panic!("expected bar swatch accent Box, got {other:?}"),
+        }
+        match find_node_by_key(&node, "theme-picker-bar-swatch-fg") {
+            Some(ViewNode::Box { props, .. }) => {
+                assert_eq!(props.style.bg.as_deref(), Some("#c0caf5"));
+            }
+            other => panic!("expected bar swatch fg Box, got {other:?}"),
         }
     }
 
@@ -1693,4 +1727,383 @@ fn failed_preview_does_not_mark_preview_active_and_reopen_reverts_lingering_prev
         ipc_status(&mut mgr, "theme-picker")["preview_active"],
         json!(false)
     );
+}
+
+#[test]
+fn theme_cards_and_bar_swatch_reflect_exact_dark_light_and_custom_palettes() {
+    let themes = vec![
+        json!({
+            "slug": "tokyo-night",
+            "name": "Tokyo Night",
+            "dir": "",
+            "is_user": false,
+            "is_stock": true,
+            "deletable": false,
+            "is_active": true,
+            "is_light": false,
+            "preview_path": "/usr/share/kylver/themes/tokyo-night/bg.png",
+            "preview_file_size": 450_000,
+            "thumbnail_path": "/cache/thumbs/tokyo-night.jpg",
+            "background_count": 1,
+            "palette": {
+                "background": "#1a1b26",
+                "dark_background": "#16161e",
+                "darker_background": "#101118",
+                "lighter_background": "#292e42",
+                "foreground": "#c0caf5",
+                "accent": "#7aa2f7",
+                "selection": "#33467c",
+                "muted": "#8890b0",
+                "red": "#f7768e",
+                "orange": "#ee927a",
+                "yellow": "#e0af68",
+                "green": "#9ece6a",
+                "cyan": "#8ab6b8",
+                "blue": "#7aa2f7",
+                "magenta": "#b68cc4"
+            }
+        }),
+        json!({
+            "slug": "kylver-light",
+            "name": "Kylver Light",
+            "dir": "",
+            "is_user": false,
+            "is_stock": true,
+            "deletable": false,
+            "is_active": false,
+            "is_light": true,
+            "preview_path": null,
+            "preview_file_size": null,
+            "thumbnail_path": null,
+            "background_count": 0,
+            "palette": {
+                "background": "#f5f7fa",
+                "dark_background": "#e1e5eb",
+                "darker_background": "#ced4de",
+                "lighter_background": "#ffffff",
+                "foreground": "#1e293b",
+                "accent": "#2563eb",
+                "selection": "#bcccf5",
+                "muted": "#64748b",
+                "red": "#dc2626",
+                "orange": "#d25814",
+                "yellow": "#ca8a04",
+                "green": "#16a34a",
+                "cyan": "#1e80a2",
+                "blue": "#2563eb",
+                "magenta": "#7d458c"
+            }
+        }),
+        json!({
+            "slug": "my-sunset",
+            "name": "My Sunset",
+            "dir": "/home/tester/.config/kylver/themes",
+            "is_user": true,
+            "is_stock": false,
+            "deletable": true,
+            "is_active": false,
+            "is_light": false,
+            "preview_path": null,
+            "preview_file_size": null,
+            "thumbnail_path": null,
+            "background_count": 0,
+            "palette": {
+                "background": "#1c1418",
+                "dark_background": "#150f12",
+                "darker_background": "#100b0d",
+                "lighter_background": "#2f2229",
+                "foreground": "#f5e6d3",
+                "accent": "#e87a5d",
+                "selection": "#55322b",
+                "muted": "#a88f86",
+                "red": "#e05a6d",
+                "orange": "#ea8b54",
+                "yellow": "#f2c14e",
+                "green": "#7bc47f",
+                "cyan": "#b49e6d",
+                "blue": "#e87a5d",
+                "magenta": "#e46b65"
+            }
+        }),
+    ];
+
+    let bridge = Arc::new(ThemeMockBridge::new(themes));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+    let bar_ctx = MonitorCtx {
+        monitor_name: "DP-1".to_owned(),
+        vertical: false,
+        ..MonitorCtx::default()
+    };
+
+    open_theme_picker(&mut mgr, &ctx);
+    let tree = render_theme_modal(&mut mgr, &ctx);
+
+    let expected_cards: &[(&str, &str, &str, [&str; 9])] = &[
+        (
+            "tokyo-night",
+            "#1a1b26",
+            "#c0caf5",
+            [
+                "#1a1b26", "#292e42", "#c0caf5", "#7aa2f7", "#f7768e", "#e0af68", "#9ece6a",
+                "#8ab6b8", "#b68cc4",
+            ],
+        ),
+        (
+            "kylver-light",
+            "#f5f7fa",
+            "#1e293b",
+            [
+                "#f5f7fa", "#ffffff", "#1e293b", "#2563eb", "#dc2626", "#ca8a04", "#16a34a",
+                "#1e80a2", "#7d458c",
+            ],
+        ),
+        (
+            "my-sunset",
+            "#1c1418",
+            "#f5e6d3",
+            [
+                "#1c1418", "#2f2229", "#f5e6d3", "#e87a5d", "#e05a6d", "#f2c14e", "#7bc47f",
+                "#b49e6d", "#e46b65",
+            ],
+        ),
+    ];
+
+    for (slug, exp_bg, exp_fg, exp_swatches) in expected_cards {
+        let footer_key = format!("theme-footer:{slug}");
+        match find_node_by_key(&tree, &footer_key) {
+            Some(ViewNode::Col { props, .. }) => {
+                assert_eq!(
+                    props.style.bg.as_deref(),
+                    Some(*exp_bg),
+                    "footer bg mismatch for {slug}"
+                );
+            }
+            other => panic!("expected footer Col '{footer_key}', got {other:?}"),
+        }
+
+        let name_key = format!("theme-name:{slug}");
+        match find_node_by_key(&tree, &name_key) {
+            Some(ViewNode::Text { props, .. }) => {
+                assert_eq!(
+                    props.style.color.as_deref(),
+                    Some(*exp_fg),
+                    "theme name fg mismatch for {slug}"
+                );
+            }
+            other => panic!("expected theme name Text '{name_key}', got {other:?}"),
+        }
+
+        for (i, exp_hex) in exp_swatches.iter().enumerate() {
+            let swatch_key = format!("theme-swatch:{slug}:{}", i + 1);
+            match find_node_by_key(&tree, &swatch_key) {
+                Some(ViewNode::Box { props, .. }) => {
+                    assert_eq!(
+                        props.style.bg.as_deref(),
+                        Some(*exp_hex),
+                        "swatch {swatch_key} bg mismatch"
+                    );
+                    assert!(
+                        props.style.border_color.is_some(),
+                        "swatch {swatch_key} must carry a contrast border"
+                    );
+                }
+                other => panic!("expected swatch Box '{swatch_key}', got {other:?}"),
+            }
+        }
+    }
+
+    // Live-previewing the light theme updates the bar swatch preview to Kylver Light's palette.
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "ArrowRight" })));
+    let bar_light = mgr
+        .render_bar("kylver.theme-picker", &bar_ctx)
+        .expect("bar node during light preview");
+    match find_node_by_key(&bar_light, "theme-picker-bar-swatch") {
+        Some(ViewNode::Row { props, .. }) => {
+            assert_eq!(props.style.bg.as_deref(), Some("#f5f7fa"));
+        }
+        other => panic!("expected light bar swatch Row, got {other:?}"),
+    }
+    match find_node_by_key(&bar_light, "theme-picker-bar-swatch-accent") {
+        Some(ViewNode::Box { props, .. }) => {
+            assert_eq!(props.style.bg.as_deref(), Some("#2563eb"));
+        }
+        other => panic!("expected light bar accent Box, got {other:?}"),
+    }
+    match find_node_by_key(&bar_light, "theme-picker-bar-swatch-fg") {
+        Some(ViewNode::Box { props, .. }) => {
+            assert_eq!(props.style.bg.as_deref(), Some("#1e293b"));
+        }
+        other => panic!("expected light bar fg Box, got {other:?}"),
+    }
+
+    // Stepping to custom user theme updates bar swatch to My Sunset; Escape reverts to Tokyo Night.
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "ArrowRight" })));
+    let bar_custom = mgr
+        .render_bar("kylver.theme-picker", &bar_ctx)
+        .expect("bar node during custom preview");
+    match find_node_by_key(&bar_custom, "theme-picker-bar-swatch") {
+        Some(ViewNode::Row { props, .. }) => {
+            assert_eq!(props.style.bg.as_deref(), Some("#1c1418"));
+        }
+        other => panic!("expected custom bar swatch Row, got {other:?}"),
+    }
+    match find_node_by_key(&bar_custom, "theme-picker-bar-swatch-accent") {
+        Some(ViewNode::Box { props, .. }) => {
+            assert_eq!(props.style.bg.as_deref(), Some("#e87a5d"));
+        }
+        other => panic!("expected custom bar accent Box, got {other:?}"),
+    }
+
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "Escape" })));
+    let bar_reverted = mgr
+        .render_bar("kylver.theme-picker", &bar_ctx)
+        .expect("bar node after revert");
+    match find_node_by_key(&bar_reverted, "theme-picker-bar-swatch") {
+        Some(ViewNode::Row { props, .. }) => {
+            assert_eq!(props.style.bg.as_deref(), Some("#1a1b26"));
+        }
+        other => panic!("expected reverted bar swatch Row, got {other:?}"),
+    }
+}
+
+#[test]
+fn malformed_and_missing_palette_strings_fall_back_cleanly_for_dark_and_light_themes() {
+    let themes = vec![
+        json!({
+            "slug": "bad-dark",
+            "name": "Bad Dark",
+            "dir": "",
+            "is_user": true,
+            "is_stock": false,
+            "deletable": true,
+            "is_active": true,
+            "is_light": false,
+            "preview_path": "/usr/share/kylver/themes/bad-dark/bg.png",
+            "preview_file_size": 100_000,
+            "thumbnail_path": "/cache/thumbs/bad-dark.jpg",
+            "background_count": 1,
+            "palette": {
+                "background": "   ",
+                "foreground": "not-a-hex",
+                "accent": "#zzzzzz",
+                "lighter_background": "#12345",
+                "red": "#€",
+                "yellow": "rgb(1,2,3)",
+                "green": "  #9ece6a  "
+            }
+        }),
+        json!({
+            "slug": "bad-light",
+            "name": "Bad Light",
+            "dir": "",
+            "is_user": true,
+            "is_stock": false,
+            "deletable": true,
+            "is_active": false,
+            "is_light": true,
+            "preview_path": null,
+            "preview_file_size": null,
+            "thumbnail_path": null,
+            "background_count": 0,
+            "palette": {
+                "background": "#😀",
+                "foreground": "   ",
+                "accent": "bad"
+            }
+        }),
+    ];
+
+    let bridge = Arc::new(ThemeMockBridge::new(themes));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+    let bar_ctx = MonitorCtx {
+        monitor_name: "DP-1".to_owned(),
+        vertical: false,
+        ..MonitorCtx::default()
+    };
+
+    open_theme_picker(&mut mgr, &ctx);
+    let tree = render_theme_modal(&mut mgr, &ctx);
+
+    // Dark theme malformed fields fall back to distinct dark defaults; trimmed valid hex is preserved.
+    match find_node_by_key(&tree, "theme-footer:bad-dark") {
+        Some(ViewNode::Col { props, .. }) => {
+            assert_eq!(props.style.bg.as_deref(), Some("#1a1b26"));
+        }
+        other => panic!("expected bad-dark footer Col, got {other:?}"),
+    }
+    match find_node_by_key(&tree, "theme-name:bad-dark") {
+        Some(ViewNode::Text { props, .. }) => {
+            assert_eq!(props.style.color.as_deref(), Some("#c0caf5"));
+        }
+        other => panic!("expected bad-dark name Text, got {other:?}"),
+    }
+    match find_node_by_key(&tree, "theme-img:bad-dark") {
+        Some(ViewNode::Image { placeholder_bg, .. }) => {
+            assert_eq!(placeholder_bg.as_deref(), Some("#1a1b26"));
+        }
+        other => panic!("expected bad-dark Image, got {other:?}"),
+    }
+    // Swatch 7 is `green` which had valid surrounding-whitespace hex "  #9ece6a  " -> trimmed "#9ece6a".
+    match find_node_by_key(&tree, "theme-swatch:bad-dark:7") {
+        Some(ViewNode::Box { props, .. }) => {
+            assert_eq!(props.style.bg.as_deref(), Some("#9ece6a"));
+        }
+        other => panic!("expected trimmed green swatch Box, got {other:?}"),
+    }
+
+    // Light theme malformed/missing fields fall back to distinct light defaults (never dark defaults).
+    match find_node_by_key(&tree, "theme-footer:bad-light") {
+        Some(ViewNode::Col { props, .. }) => {
+            assert_eq!(props.style.bg.as_deref(), Some("#f5f7fa"));
+        }
+        other => panic!("expected bad-light footer Col, got {other:?}"),
+    }
+    match find_node_by_key(&tree, "theme-name:bad-light") {
+        Some(ViewNode::Text { props, .. }) => {
+            assert_eq!(props.style.color.as_deref(), Some("#1f2937"));
+        }
+        other => panic!("expected bad-light name Text, got {other:?}"),
+    }
+    match find_node_by_key(&tree, "theme-swatch:bad-light:4") {
+        Some(ViewNode::Box { props, .. }) => {
+            assert_eq!(props.style.bg.as_deref(), Some("#2563eb"));
+        }
+        other => panic!("expected bad-light fallback accent swatch Box, got {other:?}"),
+    }
+
+    // Bar swatch falls back cleanly to distinct dark/light defaults too.
+    let bar_dark = mgr
+        .render_bar("kylver.theme-picker", &bar_ctx)
+        .expect("bar node for bad-dark");
+    match find_node_by_key(&bar_dark, "theme-picker-bar-swatch") {
+        Some(ViewNode::Row { props, .. }) => {
+            assert_eq!(props.style.bg.as_deref(), Some("#1a1b26"));
+        }
+        other => panic!("expected bad-dark bar swatch Row, got {other:?}"),
+    }
+    match find_node_by_key(&bar_dark, "theme-picker-bar-swatch-fg") {
+        Some(ViewNode::Box { props, .. }) => {
+            assert_eq!(props.style.bg.as_deref(), Some("#c0caf5"));
+        }
+        other => panic!("expected bad-dark bar fg Box, got {other:?}"),
+    }
+
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "ArrowRight" })));
+    let bar_light = mgr
+        .render_bar("kylver.theme-picker", &bar_ctx)
+        .expect("bar node for bad-light preview");
+    match find_node_by_key(&bar_light, "theme-picker-bar-swatch") {
+        Some(ViewNode::Row { props, .. }) => {
+            assert_eq!(props.style.bg.as_deref(), Some("#f5f7fa"));
+        }
+        other => panic!("expected bad-light bar swatch Row, got {other:?}"),
+    }
+    match find_node_by_key(&bar_light, "theme-picker-bar-swatch-fg") {
+        Some(ViewNode::Box { props, .. }) => {
+            assert_eq!(props.style.bg.as_deref(), Some("#1f2937"));
+        }
+        other => panic!("expected bad-light bar fg Box, got {other:?}"),
+    }
 }

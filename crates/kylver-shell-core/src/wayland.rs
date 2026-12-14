@@ -24,7 +24,8 @@ use rune::{Key, KeyEvent, KeyModifierState, Mods, PointerButton, TouchPhase};
 use thiserror::Error;
 use wayland_client::backend::ObjectId;
 use wayland_client::protocol::{
-    wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_surface, wl_touch,
+    wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_surface,
+    wl_touch,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols::ext::idle_notify::v1::client::{
@@ -907,6 +908,8 @@ pub struct WaylandPanelHandle {
     panel_id: String,
     surface: wl_surface::WlSurface,
     panel: KylverShellPanelV1,
+    compositor: wl_compositor::WlCompositor,
+    qh: QueueHandle<WaylandShellState>,
     destroyed: bool,
 }
 
@@ -955,6 +958,35 @@ impl WaylandPanelHandle {
     /// Shows or hides this panel on the compositor.
     pub fn set_visible(&self, visible: bool) {
         self.panel.set_visible(u32::from(visible));
+    }
+
+    /// Sets or clears the `wl_surface` input region (in surface-local logical coordinates) and
+    /// commits the surface so the compositor updates hit-testing immediately.
+    ///
+    /// - `None` restores the Wayland default (entire panel geometry accepts input).
+    /// - `Some(&[])` installs an empty `wl_region` (full pointer/touch pass-through).
+    /// - `Some(rects)` installs the union of `(x, y, width, height)` rectangles.
+    pub fn set_input_region(&self, rects: Option<&[(i32, i32, i32, i32)]>) {
+        if self.destroyed {
+            return;
+        }
+        match rects {
+            None => {
+                self.surface.set_input_region(None);
+                self.surface.commit();
+            }
+            Some(rects) => {
+                let region = self.compositor.create_region(&self.qh, ());
+                for &(x, y, width, height) in rects {
+                    if width > 0 && height > 0 {
+                        region.add(x, y, width, height);
+                    }
+                }
+                self.surface.set_input_region(Some(&region));
+                self.surface.commit();
+                region.destroy();
+            }
+        }
     }
 
     /// Commits a populated ring slot carrying Rune draw instances and dirty `R8` atlas rows.
@@ -1335,6 +1367,8 @@ impl WaylandShellState {
             panel_id,
             surface,
             panel,
+            compositor: compositor.clone(),
+            qh: self.qh.clone(),
             destroyed: false,
         })
     }
@@ -1972,6 +2006,18 @@ impl Dispatch<wl_surface::WlSurface, ()> for WaylandShellState {
         _state: &mut Self,
         _proxy: &wl_surface::WlSurface,
         _event: wl_surface::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_region::WlRegion, ()> for WaylandShellState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_region::WlRegion,
+        _event: wl_region::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,

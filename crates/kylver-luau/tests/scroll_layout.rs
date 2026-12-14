@@ -5,10 +5,13 @@ use std::{collections::BTreeMap, path::Path};
 
 use kylver_core::{
     Action, CompositorState, DecorationStyle, Direction, DragKind, Effect, GesturePhase,
-    KeyModifiers, LayoutEngine, LayoutEvent, LayoutValue, Rect, ResizeEdges, Size, TabPosition,
-    WindowId, reduce_with_layout,
+    KeyModifiers, LayoutEngine, LayoutEvent, LayoutValue, MovedWindow, Rect, ResizeEdges, Size,
+    TabPosition, WindowId, reduce_with_layout,
 };
-use kylver_luau::{DEFAULT_SCROLL_LAYOUT_ID, LayoutPluginRegistry, LuauLayoutPlugin};
+use kylver_luau::{
+    DEFAULT_DWINDLE_LAYOUT_ID, DEFAULT_MASTER_LAYOUT_ID, DEFAULT_SCROLL_LAYOUT_ID,
+    LayoutPluginRegistry, LuauLayoutPlugin,
+};
 
 fn layouts_dir() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts")
@@ -74,7 +77,7 @@ fn ws_order(state: &CompositorState, reg: &mut LayoutPluginRegistry, ws: u32) ->
 #[test]
 fn window_insertion_right_of_focused_without_shrinking_existing_columns() {
     // Output 1920x1080, outer = 12, inner = 10 => viewport_w = 1896, viewport_h = 1056.
-    // Gap-aware 0.5 column width = round((1896 + 10) * 0.5 - 10) = 943.
+    // Gap-aware 0.5 column width = floor((1896 + 10) * 0.5 - 10 + 1e-6) = 943.
     let (mut state, mut reg) = new_scroll_harness(1920, 1080);
 
     add_win(&mut state, &mut reg, 1);
@@ -146,13 +149,16 @@ fn gap_aware_proportion_math_and_always_center_single_column() {
     assert_eq!(pose(&state, 1).rect.x, 12.0);
     assert_eq!(pose(&state, 2).rect.x, 12.0 + 943.0 + 10.0);
 
-    // Three 0.33333 columns on viewport_w = 1898 (output 1922, outer 12, inner 10):
-    // round((1898 + 10) * 0.33333 - 10) = 626; 626 * 3 + 20 = 1898 exact!
+    // Three 1/3 columns on viewport_w = 1898 (output 1922, outer 12, inner 10):
+    // floor((1898 + 10) * (1/3) - 10 + 1e-6) = 626; 626 * 3 + 20 = 1898 exact!
     let (mut state3, mut reg3) = new_scroll_harness(1922, 1080);
     for id in 1..=3 {
         add_win(&mut state3, &mut reg3, id);
         let mut args = BTreeMap::new();
-        args.insert("spec".to_owned(), LayoutValue::String("0.33333".to_owned()));
+        args.insert(
+            "spec".to_owned(),
+            LayoutValue::String("0.3333333333".to_owned()),
+        );
         cmd(&mut state3, &mut reg3, "set_column_width", args);
     }
     let total = pose(&state3, 1).rect.width
@@ -315,13 +321,13 @@ fn column_width_presets_set_maximize_expand_and_edges() {
     let (mut state, mut reg) = new_scroll_harness(1920, 1080);
     let _ = reduce_with_layout(&mut state, Action::SetTopInset(36), Some(&mut reg));
     // viewport_w = 1896, inner = 10.
-    // Presets: 0.33333 -> 625, 0.5 -> 943, 0.66667 -> 1261.
+    // Presets (floored): 0.33333 -> 625, 0.5 -> 943, 0.66667 -> 1260.
     add_win(&mut state, &mut reg, 1);
     assert_eq!(pose(&state, 1).rect.width, 943.0);
 
     // Forward preset cycle: 0.5 -> 0.66667 -> 0.33333 -> 0.5.
     cmd0(&mut state, &mut reg, "switch_preset_column_width");
-    assert_eq!(pose(&state, 1).rect.width, 1261.0);
+    assert_eq!(pose(&state, 1).rect.width, 1260.0);
     cmd0(&mut state, &mut reg, "switch_preset_column_width");
     assert_eq!(pose(&state, 1).rect.width, 625.0);
 
@@ -329,7 +335,7 @@ fn column_width_presets_set_maximize_expand_and_edges() {
     let mut back = BTreeMap::new();
     back.insert("backwards".to_owned(), LayoutValue::Bool(true));
     cmd(&mut state, &mut reg, "switch_preset_column_width", back);
-    assert_eq!(pose(&state, 1).rect.width, 1261.0);
+    assert_eq!(pose(&state, 1).rect.width, 1260.0);
 
     // `set_column_width` absolute px and relative %.
     let mut px_args = BTreeMap::new();
@@ -1012,7 +1018,7 @@ strut_bottom = 30
     // outer = 12, inner = 10, top_inset = 36, struts L=40, R=60, T=20, B=30.
     // viewport_x0 = 40 + 12 = 52
     // viewport_y0 = 36 + 20 + 12 = 68
-    // viewport_w  = 1920 - 40 - 60 - 24 = 1796 => 0.5 col_w = round((1796 + 10) * 0.5 - 10) = 893
+    // viewport_w  = 1920 - 40 - 60 - 24 = 1796 => 0.5 col_w = floor((1796 + 10) * 0.5 - 10 + 1e-6) = 893
     // viewport_h  = 1080 - 36 - 20 - 30 - 24 = 970
     add_win(&mut state, &mut reg, 1);
     let r = pose(&state, 1).rect;
@@ -1243,7 +1249,7 @@ fn cancelled_resize_drag_preserves_proportion_width_and_auto_height() {
 
     // Resize output from 1920x1080 to 1600x900:
     // If proportion 0.5 and auto height were truly preserved (not converted to fixed px!),
-    // col 1 width becomes round((1576 + 10) * 0.5 - 10) = 783 and heights split 876 evenly!
+    // col 1 width becomes floor((1576 + 10) * 0.5 - 10 + 1e-6) = 783 and heights split 876 evenly!
     let _ = reduce_with_layout(
         &mut state,
         Action::OutputResized(Size::new(1600, 900)),
@@ -1753,4 +1759,2245 @@ always_center_single_column = false
         .set_name("@scroll_config_cache_test")
         .exec()
         .expect("in-VM scroll config cache invalidation checks must pass");
+}
+
+#[test]
+fn floating_focus_leaves_background_tiled_strip_untouched_and_resizes_floating_window() {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    add_win(&mut state, &mut reg, 1);
+    add_win(&mut state, &mut reg, 2);
+    add_win(&mut state, &mut reg, 3);
+
+    // Float window 3; it stays focused above the tiled strip of columns [1] and [2].
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ToggleFloating { id: WindowId(3) },
+        Some(&mut reg),
+    );
+    assert!(win(&state, 3).floating);
+    assert_eq!(state.focused_window(), Some(WindowId(3)));
+
+    let w1_before = pose(&state, 1).clone();
+    let w2_before = pose(&state, 2).clone();
+    let w3_before = pose(&state, 3).clone();
+    let order_before = ws_order(&state, &mut reg, 1);
+    assert_eq!(w1_before.rect.width, 943.0);
+    assert_eq!(w2_before.rect.width, 943.0);
+    assert_ne!(w1_before.rect.x, w2_before.rect.x);
+    assert_eq!(order_before, vec![WindowId(1), WindowId(2)]);
+
+    // Focused-column and focused-window commands must return `handled = false` and must NOT
+    // mutate background tiled columns or camera when a floating window is focused.
+    let column_commands: Vec<(&str, BTreeMap<String, LayoutValue>)> = vec![
+        ("consume_or_expel_right", BTreeMap::new()),
+        ("consume_or_expel_left", BTreeMap::new()),
+        ("consume_window_into_column", BTreeMap::new()),
+        ("expel_window_from_column", BTreeMap::new()),
+        ("maximize_column", BTreeMap::new()),
+        ("expand_column_to_available_width", BTreeMap::new()),
+        ("toggle_maximize_window_to_edges", BTreeMap::new()),
+        ("switch_preset_column_width", BTreeMap::new()),
+        (
+            "set_column_width",
+            BTreeMap::from([("spec".to_owned(), LayoutValue::String("1000px".to_owned()))]),
+        ),
+        ("switch_preset_window_height", BTreeMap::new()),
+        ("reset_window_height", BTreeMap::new()),
+        (
+            "set_window_height",
+            BTreeMap::from([("spec".to_owned(), LayoutValue::String("400px".to_owned()))]),
+        ),
+        ("toggle_column_tabbed_display", BTreeMap::new()),
+        ("center_column", BTreeMap::new()),
+        ("center_visible_columns", BTreeMap::new()),
+        ("move_column_to_first", BTreeMap::new()),
+        ("move_column_to_last", BTreeMap::new()),
+        (
+            "move_column_to_index",
+            BTreeMap::from([("index".to_owned(), LayoutValue::Int(2))]),
+        ),
+        (
+            "move_column_to_workspace",
+            BTreeMap::from([("target".to_owned(), LayoutValue::Int(2))]),
+        ),
+    ];
+
+    for (command, args) in column_commands {
+        let input = state.layout_input_for_workspace(1);
+        let fx = reg
+            .on_command(1, command, &args, &input)
+            .expect("on_command must not error");
+        assert!(
+            !fx.handled,
+            "command `{command}` must return handled = false when a floating window is focused"
+        );
+        let _ = cmd(&mut state, &mut reg, command, args);
+        assert_eq!(
+            pose(&state, 1),
+            &w1_before,
+            "command `{command}` must not mutate tiled window 1"
+        );
+        assert_eq!(
+            pose(&state, 2),
+            &w2_before,
+            "command `{command}` must not mutate tiled window 2"
+        );
+        assert_eq!(win(&state, 1).workspace, 1);
+        assert_eq!(win(&state, 2).workspace, 1);
+        assert_eq!(state.active_workspace(), 1);
+        assert_eq!(state.focused_window(), Some(WindowId(3)));
+        assert_eq!(ws_order(&state, &mut reg, 1), order_before);
+    }
+
+    // `MoveDirection` and `Mod+Ctrl+Scroll` must not swap or move background tiled columns.
+    for dir in [
+        Direction::Left,
+        Direction::Right,
+        Direction::Up,
+        Direction::Down,
+    ] {
+        let _ = reduce_with_layout(&mut state, Action::MoveDirection(dir), Some(&mut reg));
+        assert_eq!(pose(&state, 1), &w1_before);
+        assert_eq!(pose(&state, 2), &w2_before);
+        assert_eq!(win(&state, 1).workspace, 1);
+        assert_eq!(win(&state, 2).workspace, 1);
+        assert_eq!(state.active_workspace(), 1);
+        assert_eq!(state.focused_window(), Some(WindowId(3)));
+        assert_eq!(ws_order(&state, &mut reg, 1), order_before);
+    }
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::LayoutScrollAxis {
+            dx: 0.0,
+            dy: 1.0,
+            modifiers: KeyModifiers {
+                mod_key: true,
+                shift: false,
+                ctrl: true,
+            },
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1), &w1_before);
+    assert_eq!(pose(&state, 2), &w2_before);
+    assert_eq!(ws_order(&state, &mut reg, 1), order_before);
+
+    // `ResizeFocused` must return `handled = false` from scroll layout so `kylver-core`'s
+    // floating fallback resizes window 3 while keeping tiled windows 1 and 2 untouched.
+    let resize_effects = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused {
+            dx: 100.0,
+            dy: 50.0,
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1), &w1_before);
+    assert_eq!(pose(&state, 2), &w2_before);
+    assert!(
+        (pose(&state, 3).rect.width - (w3_before.rect.width + 100.0)).abs() <= 1.0,
+        "floating window 3 width must grow by +100: before={}, after={}",
+        w3_before.rect.width,
+        pose(&state, 3).rect.width
+    );
+    assert!(
+        (pose(&state, 3).rect.height - (w3_before.rect.height + 50.0)).abs() <= 1.0,
+        "floating window 3 height must grow by +50: before={}, after={}",
+        w3_before.rect.height,
+        pose(&state, 3).rect.height
+    );
+    assert!(
+        resize_effects.iter().any(|fx| matches!(
+            fx,
+            Effect::ConfigureWindow {
+                id: WindowId(3),
+                tiled: false,
+                ..
+            }
+        )),
+        "resizing floating window 3 must emit ConfigureWindow for window 3"
+    );
+
+    // Non-finite `ResizeFocused` deltas on a focused floating window must be rejected safely.
+    let w3_resized = pose(&state, 3).rect;
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused {
+            dx: f32::NAN,
+            dy: f32::INFINITY,
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 3).rect, w3_resized);
+
+    // Workspace-level and explicit strip-focus commands still work while a floating window
+    // is focused.
+    let center_args =
+        BTreeMap::from([("mode".to_owned(), LayoutValue::String("always".to_owned()))]);
+    let center_fx = reg
+        .on_command(
+            1,
+            "set_center_focused_column",
+            &center_args,
+            &state.layout_input_for_workspace(1),
+        )
+        .expect("set_center_focused_column must not error");
+    assert!(center_fx.handled);
+
+    cmd0(&mut state, &mut reg, "focus_column_first");
+    assert_eq!(state.focused_window(), Some(WindowId(1)));
+    assert_eq!(pose(&state, 1).rect.width, 943.0);
+
+    // Once focus is back on tiled window 1, scroll column commands and resize work as normal.
+    cmd0(&mut state, &mut reg, "maximize_column");
+    assert_eq!(pose(&state, 1).rect.width, 1896.0);
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused {
+            dx: -100.0,
+            dy: 0.0,
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.width, 1796.0);
+}
+
+#[test]
+fn only_floating_window_on_workspace_rejects_column_commands_and_allows_resize() {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    add_win(&mut state, &mut reg, 1);
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ToggleFloating { id: WindowId(1) },
+        Some(&mut reg),
+    );
+    assert!(win(&state, 1).floating);
+    assert_eq!(state.focused_window(), Some(WindowId(1)));
+    assert!(ws_order(&state, &mut reg, 1).is_empty());
+
+    let before = pose(&state, 1).rect;
+    for command in [
+        "maximize_column",
+        "consume_or_expel_right",
+        "switch_preset_column_width",
+        "center_column",
+    ] {
+        let fx = reg
+            .on_command(
+                1,
+                command,
+                &BTreeMap::new(),
+                &state.layout_input_for_workspace(1),
+            )
+            .expect("on_command must not error");
+        assert!(
+            !fx.handled,
+            "`{command}` must return handled = false when only a floating window exists"
+        );
+    }
+
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused {
+            dx: 80.0,
+            dy: -40.0,
+        },
+        Some(&mut reg),
+    );
+    assert!((pose(&state, 1).rect.width - (before.width + 80.0)).abs() <= 1.0);
+    assert!((pose(&state, 1).rect.height - (before.height - 40.0)).abs() <= 1.0);
+}
+
+#[test]
+fn floating_focus_direction_navigates_floating_windows_without_touching_tiled_strip_or_switching_workspace()
+ {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    add_win(&mut state, &mut reg, 1);
+    add_win(&mut state, &mut reg, 2);
+    add_win(&mut state, &mut reg, 3);
+    add_win(&mut state, &mut reg, 4);
+
+    // Float windows 3 (left) and 4 (right) above tiled columns [1] and [2], with window 3 focused.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::SetFloatingRect {
+            id: WindowId(3),
+            rect: Rect::new(100.0, 100.0, 400.0, 300.0),
+        },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::SetFloatingRect {
+            id: WindowId(4),
+            rect: Rect::new(700.0, 100.0, 400.0, 300.0),
+        },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(3) },
+        Some(&mut reg),
+    );
+
+    assert!(!win(&state, 1).floating);
+    assert!(!win(&state, 2).floating);
+    assert!(win(&state, 3).floating);
+    assert!(win(&state, 4).floating);
+    assert_eq!(state.focused_window(), Some(WindowId(3)));
+    assert_eq!(state.active_workspace(), 1);
+
+    let w1_before = pose(&state, 1).clone();
+    let w2_before = pose(&state, 2).clone();
+    let order_before = ws_order(&state, &mut reg, 1);
+    assert_eq!(order_before, vec![WindowId(1), WindowId(2)]);
+
+    // Scroll layout must decline `FocusDirection` (`handled = false`) in all four directions
+    // whenever a floating window is focused so `kylver-core`'s directional fallback runs.
+    for dir in [
+        Direction::Left,
+        Direction::Right,
+        Direction::Up,
+        Direction::Down,
+    ] {
+        let fx = reg
+            .on_event(
+                1,
+                &LayoutEvent::FocusDirection { dir },
+                &state.layout_input_for_workspace(1),
+            )
+            .expect("focus_direction must not error");
+        assert!(
+            !fx.handled,
+            "scroll layout must return handled = false for FocusDirection({dir:?}) while floating window 3 is focused"
+        );
+        assert_eq!(fx.focus, None);
+        assert_eq!(fx.switch_workspace, None);
+    }
+
+    // `Mod+Scroll` (without Ctrl) must also decline while a floating window is focused and must
+    // not jump focus into the background tiled strip.
+    let scroll_fx = reg
+        .on_event(
+            1,
+            &LayoutEvent::ScrollAxis {
+                dx: 0.0,
+                dy: -1.0,
+                modifiers: KeyModifiers {
+                    mod_key: true,
+                    shift: false,
+                    ctrl: false,
+                },
+            },
+            &state.layout_input_for_workspace(1),
+        )
+        .expect("scroll_axis must not error");
+    assert!(!scroll_fx.handled);
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::LayoutScrollAxis {
+            dx: 0.0,
+            dy: -1.0,
+            modifiers: KeyModifiers {
+                mod_key: true,
+                shift: false,
+                ctrl: false,
+            },
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(3)));
+    assert_eq!(pose(&state, 1), &w1_before);
+    assert_eq!(pose(&state, 2), &w2_before);
+
+    // Repro bullet 1: Right from floating window 3 (x=100) focuses floating window 4 (x=700).
+    let right_fx = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Right),
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(4)));
+    assert_eq!(state.active_workspace(), 1);
+    assert!(
+        pose(&state, 4).z_index > pose(&state, 3).z_index,
+        "newly focused floating window 4 must be raised above floating window 3"
+    );
+    assert!(right_fx.contains(&Effect::SetKeyboardFocus {
+        id: Some(WindowId(4))
+    }));
+    assert_eq!(pose(&state, 1), &w1_before);
+    assert_eq!(pose(&state, 2), &w2_before);
+
+    // Right again from rightmost floating window 4 stays on 4 (never jumps into tiled strip).
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Right),
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(4)));
+    assert_eq!(state.active_workspace(), 1);
+
+    // Left from floating window 4 returns focus to floating window 3.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Left),
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(3)));
+    assert_eq!(state.active_workspace(), 1);
+
+    // Repro bullet 2: Left from leftmost floating window 3 must NOT jump to tiled window 1 or 2.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Left),
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(3)));
+    assert_eq!(state.active_workspace(), 1);
+    assert_eq!(pose(&state, 1), &w1_before);
+    assert_eq!(pose(&state, 2), &w2_before);
+
+    // Repro bullet 3: Down / Up from floating window 3 must NOT switch workspaces or clear focus.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Down),
+        Some(&mut reg),
+    );
+    assert_eq!(state.active_workspace(), 1);
+    assert_eq!(state.focused_window(), Some(WindowId(3)));
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Up),
+        Some(&mut reg),
+    );
+    assert_eq!(state.active_workspace(), 1);
+    assert_eq!(state.focused_window(), Some(WindowId(3)));
+    assert_eq!(pose(&state, 1), &w1_before);
+    assert_eq!(pose(&state, 2), &w2_before);
+    assert_eq!(ws_order(&state, &mut reg, 1), order_before);
+
+    // Vertical floating-to-floating navigation: add floating window 5 directly below window 3.
+    add_win(&mut state, &mut reg, 5);
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::SetFloatingRect {
+            id: WindowId(5),
+            rect: Rect::new(100.0, 500.0, 400.0, 300.0),
+        },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(3) },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Down),
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(5)));
+    assert_eq!(state.active_workspace(), 1);
+    // Down from bottommost floating window 5 stays on 5 without switching workspace.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Down),
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(5)));
+    assert_eq!(state.active_workspace(), 1);
+    // Up returns to floating window 3.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Up),
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(3)));
+
+    // Once focus returns to the tiled strip, normal scroll directional focus and workspace-edge
+    // switching still work as before.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(2) },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Left),
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(1)));
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Right),
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(2)));
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Down),
+        Some(&mut reg),
+    );
+    assert_eq!(state.active_workspace(), 2);
+}
+
+#[test]
+fn only_floating_windows_on_workspace_focus_direction_navigates_between_them() {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    add_win(&mut state, &mut reg, 1);
+    add_win(&mut state, &mut reg, 2);
+
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::SetFloatingRect {
+            id: WindowId(1),
+            rect: Rect::new(100.0, 100.0, 400.0, 300.0),
+        },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::SetFloatingRect {
+            id: WindowId(2),
+            rect: Rect::new(700.0, 100.0, 400.0, 300.0),
+        },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut reg),
+    );
+
+    assert!(win(&state, 1).floating);
+    assert!(win(&state, 2).floating);
+    assert!(ws_order(&state, &mut reg, 1).is_empty());
+    assert_eq!(state.focused_window(), Some(WindowId(1)));
+
+    // Scroll layout declines FocusDirection even when `#state.columns == 0` because a floating
+    // window is focused.
+    for dir in [
+        Direction::Left,
+        Direction::Right,
+        Direction::Up,
+        Direction::Down,
+    ] {
+        let fx = reg
+            .on_event(
+                1,
+                &LayoutEvent::FocusDirection { dir },
+                &state.layout_input_for_workspace(1),
+            )
+            .expect("focus_direction must not error");
+        assert!(
+            !fx.handled,
+            "scroll layout must return handled = false for FocusDirection({dir:?}) on floating-only workspace"
+        );
+        assert_eq!(fx.switch_workspace, None);
+    }
+
+    // Repro bullet 4: Right moves focus from floating window 1 to floating window 2.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Right),
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(2)));
+    assert_eq!(state.active_workspace(), 1);
+
+    // Left moves focus back from floating window 2 to floating window 1.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Left),
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(1)));
+    assert_eq!(state.active_workspace(), 1);
+
+    // Down / Up do not switch workspaces while floating windows are focused.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Down),
+        Some(&mut reg),
+    );
+    assert_eq!(state.active_workspace(), 1);
+    assert_eq!(state.focused_window(), Some(WindowId(1)));
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Up),
+        Some(&mut reg),
+    );
+    assert_eq!(state.active_workspace(), 1);
+    assert_eq!(state.focused_window(), Some(WindowId(1)));
+
+    // On a genuinely empty workspace (no tiled or floating windows), Down still switches workspace.
+    let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut reg));
+    assert_eq!(state.active_workspace(), 2);
+    assert_eq!(state.focused_window(), None);
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Down),
+        Some(&mut reg),
+    );
+    assert_eq!(state.active_workspace(), 3);
+}
+
+#[test]
+fn odd_viewport_two_half_columns_stay_visible_without_camera_shift() {
+    let outer = 12.0_f32;
+    let inner = 10.0_f32;
+
+    let (mut state, mut reg) = new_scroll_harness(1517, 853);
+    let mut next_ws = 1_u32;
+    let mut next_id = 1_u64;
+
+    for (out_w, out_h, expected_col_w) in [
+        (1517, 853, 741.0_f32),
+        (1707, 960, 836.0_f32),
+        (1536, 864, 751.0_f32),
+        (1600, 900, 783.0_f32),
+    ] {
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::OutputResized(Size::new(out_w, out_h)),
+            Some(&mut reg),
+        );
+        let vp_left = outer;
+        let vp_w = out_w as f32 - outer * 2.0;
+        let vp_right = vp_left + vp_w;
+
+        for mode in ["on-overflow", "never"] {
+            let ws = next_ws;
+            next_ws += 1;
+            let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(ws), Some(&mut reg));
+
+            let mut mode_args = BTreeMap::new();
+            mode_args.insert("mode".to_owned(), LayoutValue::String(mode.to_owned()));
+            cmd(&mut state, &mut reg, "set_center_focused_column", mode_args);
+
+            let id1 = next_id;
+            let id2 = next_id + 1;
+            next_id += 2;
+            add_win(&mut state, &mut reg, id1);
+            add_win(&mut state, &mut reg, id2);
+
+            let r1_f2 = pose(&state, id1).rect;
+            let r2_f2 = pose(&state, id2).rect;
+            assert_eq!(
+                r1_f2.width, expected_col_w,
+                "{out_w}x{out_h} ({mode}): col 1 width"
+            );
+            assert_eq!(
+                r2_f2.width, expected_col_w,
+                "{out_w}x{out_h} ({mode}): col 2 width"
+            );
+            assert!(
+                r1_f2.width + inner + r2_f2.width <= vp_w,
+                "{out_w}x{out_h} ({mode}): two 0.5 columns must not overflow viewport {vp_w}"
+            );
+            assert!(
+                r1_f2.x >= vp_left && r1_f2.x + r1_f2.width <= vp_right,
+                "{out_w}x{out_h} ({mode}, focus=2): col 1 must be fully visible: {r1_f2:?} in [{vp_left}, {vp_right}]"
+            );
+            assert!(
+                r2_f2.x >= vp_left && r2_f2.x + r2_f2.width <= vp_right,
+                "{out_w}x{out_h} ({mode}, focus=2): col 2 must be fully visible: {r2_f2:?} in [{vp_left}, {vp_right}]"
+            );
+            assert!(pose(&state, id1).hover_focusable);
+            assert!(pose(&state, id2).hover_focusable);
+
+            // Switching focus back to column 1 must keep both columns visible with zero camera shift.
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::FocusWindow { id: WindowId(id1) },
+                Some(&mut reg),
+            );
+            let r1_f1 = pose(&state, id1).rect;
+            let r2_f1 = pose(&state, id2).rect;
+            assert_eq!(
+                r1_f1, r1_f2,
+                "{out_w}x{out_h} ({mode}): focusing col 1 must not shift camera"
+            );
+            assert_eq!(
+                r2_f1, r2_f2,
+                "{out_w}x{out_h} ({mode}): focusing col 1 must not shift col 2"
+            );
+
+            // Switching focus back to column 2 must also keep camera completely stationary.
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::FocusWindow { id: WindowId(id2) },
+                Some(&mut reg),
+            );
+            assert_eq!(pose(&state, id1).rect, r1_f2);
+            assert_eq!(pose(&state, id2).rect, r2_f2);
+        }
+    }
+
+    // Verify the `"auto"` width fallback (uncommitted client -> 0.5 proportion) at 1517x853.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::OutputResized(Size::new(1517, 853)),
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(next_ws), Some(&mut reg));
+    let mut mode_args = BTreeMap::new();
+    mode_args.insert(
+        "mode".to_owned(),
+        LayoutValue::String("on-overflow".to_owned()),
+    );
+    cmd(&mut state, &mut reg, "set_center_focused_column", mode_args);
+    let auto1 = next_id;
+    let auto2 = next_id + 1;
+    for id in [auto1, auto2] {
+        add_win(&mut state, &mut reg, id);
+        let mut auto_args = BTreeMap::new();
+        auto_args.insert("spec".to_owned(), LayoutValue::String("auto".to_owned()));
+        cmd(&mut state, &mut reg, "set_column_width", auto_args);
+    }
+    let r1 = pose(&state, auto1).rect;
+    let r2 = pose(&state, auto2).rect;
+    assert_eq!(r1.width, 741.0);
+    assert_eq!(r2.width, 741.0);
+    assert!(r1.x >= outer && r2.x + r2.width <= 1517.0 - outer);
+
+    // Verify odd working-area width caused by an odd strut on an even output (1920 -> vp.w = 1895).
+    let tmp = tempfile::tempdir().expect("create temp plugin root");
+    let plugin_dir = tmp.path().join("scroll");
+    std::fs::create_dir_all(&plugin_dir).expect("create scroll override dir");
+    std::fs::copy(
+        layouts_dir().join("scroll/layout.luau"),
+        plugin_dir.join("layout.luau"),
+    )
+    .expect("copy layout.luau");
+    std::fs::write(
+        plugin_dir.join("manifest.toml"),
+        r#"
+id = "kylver.scroll"
+name = "Scroll"
+version = "0.2.0"
+kind = "layout"
+entry = "layout.luau"
+
+[defaults]
+default_column_width = "0.5"
+center_focused_column = "on-overflow"
+strut_left = 1
+"#,
+    )
+    .expect("write manifest with odd strut");
+    let mut strut_reg = LayoutPluginRegistry::discover(
+        vec![tmp.path().to_path_buf()],
+        Some(DEFAULT_SCROLL_LAYOUT_ID),
+    );
+    assert!(strut_reg.is_plugin_loaded());
+    let mut strut_state = CompositorState::new(Size::new(1920, 1080));
+    let _ = reduce_with_layout(
+        &mut strut_state,
+        Action::SetAvailableLayouts {
+            layouts: vec![DEFAULT_SCROLL_LAYOUT_ID.to_owned()],
+            default_layout: DEFAULT_SCROLL_LAYOUT_ID.to_owned(),
+        },
+        Some(&mut strut_reg),
+    );
+    add_win(&mut strut_state, &mut strut_reg, 1);
+    add_win(&mut strut_state, &mut strut_reg, 2);
+    // vp.x0 = 13, vp.w = 1920 - 1 - 24 = 1895 => floor((1895 + 10) * 0.5 - 10 + 1e-6) = 942.
+    let sr1 = pose(&strut_state, 1).rect;
+    let sr2 = pose(&strut_state, 2).rect;
+    assert_eq!(sr1.width, 942.0);
+    assert_eq!(sr2.width, 942.0);
+    assert!(sr1.x >= 13.0 && sr2.x + sr2.width <= 13.0 + 1895.0);
+    let _ = reduce_with_layout(
+        &mut strut_state,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut strut_reg),
+    );
+    assert_eq!(pose(&strut_state, 1).rect, sr1);
+    assert_eq!(pose(&strut_state, 2).rect, sr2);
+}
+
+#[test]
+fn proportional_thirds_and_full_width_never_overflow_across_viewport_widths() {
+    let outer = 12.0_f32;
+    let inner = 10.0_f32;
+
+    let (mut state, mut reg) = new_scroll_harness(1517, 900);
+    let mut next_ws = 1_u32;
+    let mut next_id = 1_u64;
+
+    // Cover all three mod-3 remainders of (vp_w + inner) around odd/fractional-scale widths.
+    for out_w in [1517, 1518, 1519, 1707, 1708, 1709, 1920, 1921, 1922] {
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::OutputResized(Size::new(out_w, 900)),
+            Some(&mut reg),
+        );
+        let vp_left = outer;
+        let vp_w = out_w as f32 - outer * 2.0;
+        let vp_right = vp_left + vp_w;
+
+        for spec in ["0.3333333333", "0.33333"] {
+            let ws = next_ws;
+            next_ws += 1;
+            let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(ws), Some(&mut reg));
+
+            let mut mode_args = BTreeMap::new();
+            mode_args.insert(
+                "mode".to_owned(),
+                LayoutValue::String("on-overflow".to_owned()),
+            );
+            cmd(&mut state, &mut reg, "set_center_focused_column", mode_args);
+
+            let ids = [next_id, next_id + 1, next_id + 2];
+            next_id += 3;
+            for id in ids {
+                add_win(&mut state, &mut reg, id);
+                let mut w_args = BTreeMap::new();
+                w_args.insert("spec".to_owned(), LayoutValue::String(spec.to_owned()));
+                cmd(&mut state, &mut reg, "set_column_width", w_args);
+            }
+
+            let total = pose(&state, ids[0]).rect.width
+                + pose(&state, ids[1]).rect.width
+                + pose(&state, ids[2]).rect.width
+                + inner * 2.0;
+            assert!(
+                total <= vp_w,
+                "out_w={out_w} spec={spec}: three 1/3 columns overflowed viewport ({total} > {vp_w})"
+            );
+            if spec == "0.3333333333" && ((out_w - 24 + 10) % 3 == 0) {
+                assert_eq!(
+                    total, vp_w,
+                    "out_w={out_w}: exact 1/3 columns should fill divisible viewport width"
+                );
+            }
+
+            let snap: [Rect; 3] = [
+                pose(&state, ids[0]).rect,
+                pose(&state, ids[1]).rect,
+                pose(&state, ids[2]).rect,
+            ];
+            for r in snap {
+                assert!(
+                    r.x >= vp_left && r.x + r.width <= vp_right,
+                    "out_w={out_w} spec={spec}: column must fit in [{vp_left}, {vp_right}]: {r:?}"
+                );
+            }
+
+            // Cycling focus across all three columns must not shift camera.
+            for id in [ids[0], ids[1], ids[2], ids[0]] {
+                let _ = reduce_with_layout(
+                    &mut state,
+                    Action::FocusWindow { id: WindowId(id) },
+                    Some(&mut reg),
+                );
+                assert_eq!(
+                    [
+                        pose(&state, ids[0]).rect,
+                        pose(&state, ids[1]).rect,
+                        pose(&state, ids[2]).rect,
+                    ],
+                    snap,
+                    "out_w={out_w} spec={spec}: focusing col {id} must not shift camera"
+                );
+            }
+        }
+    }
+
+    // Single 1.0 (100%) column must still fill the full working area width across odd & even widths.
+    for out_w in [1517, 1707, 1920] {
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::OutputResized(Size::new(out_w, 900)),
+            Some(&mut reg),
+        );
+        let vp_w = out_w as f32 - outer * 2.0;
+        for spec in ["1.0", "100%"] {
+            let ws = next_ws;
+            next_ws += 1;
+            let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(ws), Some(&mut reg));
+            let id = next_id;
+            next_id += 1;
+            add_win(&mut state, &mut reg, id);
+            let mut w_args = BTreeMap::new();
+            w_args.insert("spec".to_owned(), LayoutValue::String(spec.to_owned()));
+            cmd(&mut state, &mut reg, "set_column_width", w_args);
+            let r = pose(&state, id).rect;
+            assert_eq!(
+                r.width, vp_w,
+                "out_w={out_w} spec={spec}: 1.0 column must fill full viewport width"
+            );
+            assert_eq!(r.x, outer);
+        }
+    }
+}
+
+#[test]
+fn keyboard_column_resize_clamps_to_viewport_width_without_accumulation() {
+    // Output 1920x1080, outer = 12, inner = 10 => viewport_w = 1896.
+    // Issue #23 repro: 30 presses of +100px previously left the column at 3943px.
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    add_win(&mut state, &mut reg, 1);
+    assert_eq!(pose(&state, 1).rect.width, 943.0);
+
+    for _ in 0..30 {
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::ResizeFocused { dx: 100.0, dy: 0.0 },
+            Some(&mut reg),
+        );
+    }
+    let at_max = pose(&state, 1);
+    assert_eq!(
+        at_max.rect.width, 1896.0,
+        "repeated +100px keyboard resize must clamp at working area width (vp.w)"
+    );
+    assert_eq!(at_max.rect.x, 12.0);
+    assert!(at_max.hover_focusable);
+
+    // One -100px press must shrink immediately from vp.w (no hidden accumulation past vp.w).
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused {
+            dx: -100.0,
+            dy: 0.0,
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(
+        pose(&state, 1).rect.width,
+        1796.0,
+        "single -100px after upper clamp must shrink immediately from vp.w"
+    );
+
+    // Repeated -100px presses clamp at MIN_COL_WIDTH_PX (160) with no hidden underflow.
+    for _ in 0..30 {
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::ResizeFocused {
+                dx: -100.0,
+                dy: 0.0,
+            },
+            Some(&mut reg),
+        );
+    }
+    assert_eq!(pose(&state, 1).rect.width, 160.0);
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused { dx: 100.0, dy: 0.0 },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.width, 260.0);
+
+    // Multi-column workspace: growing col 1 clamps at vp.w without disturbing col 2.
+    add_win(&mut state, &mut reg, 2);
+    assert_eq!(pose(&state, 2).rect.width, 943.0);
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut reg),
+    );
+    for _ in 0..30 {
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::ResizeFocused { dx: 100.0, dy: 0.0 },
+            Some(&mut reg),
+        );
+    }
+    assert_eq!(pose(&state, 1).rect.width, 1896.0);
+    assert_eq!(pose(&state, 2).rect.width, 943.0);
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused {
+            dx: -100.0,
+            dy: 0.0,
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.width, 1796.0);
+
+    // Respects configured struts: working area width = 1920 - 40 - 60 - 24 = 1796.
+    let tmp = tempfile::tempdir().expect("create temp plugin root");
+    let plugin_dir = tmp.path().join("scroll");
+    std::fs::create_dir_all(&plugin_dir).expect("create scroll override dir");
+    std::fs::copy(
+        layouts_dir().join("scroll/layout.luau"),
+        plugin_dir.join("layout.luau"),
+    )
+    .expect("copy layout.luau");
+    std::fs::write(
+        plugin_dir.join("manifest.toml"),
+        r#"
+id = "kylver.scroll"
+name = "Scroll"
+version = "0.2.0"
+kind = "layout"
+entry = "layout.luau"
+
+[defaults]
+default_column_width = "0.5"
+strut_left = 40
+strut_right = 60
+"#,
+    )
+    .expect("write manifest with struts");
+    let mut strut_reg = LayoutPluginRegistry::discover(
+        vec![tmp.path().to_path_buf()],
+        Some(DEFAULT_SCROLL_LAYOUT_ID),
+    );
+    assert!(strut_reg.is_plugin_loaded());
+    let mut strut_state = CompositorState::new(Size::new(1920, 1080));
+    let _ = reduce_with_layout(
+        &mut strut_state,
+        Action::SetAvailableLayouts {
+            layouts: vec![DEFAULT_SCROLL_LAYOUT_ID.to_owned()],
+            default_layout: DEFAULT_SCROLL_LAYOUT_ID.to_owned(),
+        },
+        Some(&mut strut_reg),
+    );
+    add_win(&mut strut_state, &mut strut_reg, 1);
+    for _ in 0..30 {
+        let _ = reduce_with_layout(
+            &mut strut_state,
+            Action::ResizeFocused { dx: 100.0, dy: 0.0 },
+            Some(&mut strut_reg),
+        );
+    }
+    assert_eq!(pose(&strut_state, 1).rect.width, 1796.0);
+    let _ = reduce_with_layout(
+        &mut strut_state,
+        Action::ResizeFocused {
+            dx: -100.0,
+            dy: 0.0,
+        },
+        Some(&mut strut_reg),
+    );
+    assert_eq!(pose(&strut_state, 1).rect.width, 1696.0);
+}
+
+#[test]
+fn set_column_width_interactive_resize_and_fixed_widths_clamp_to_viewport() {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    // viewport_w = 1896.
+    add_win(&mut state, &mut reg, 1);
+
+    // 1. Relative pixel `set_column_width` (+100px / -100px and bare +100 / -100).
+    for _ in 0..30 {
+        let mut args = BTreeMap::new();
+        args.insert("spec".to_owned(), LayoutValue::String("+100px".to_owned()));
+        cmd(&mut state, &mut reg, "set_column_width", args);
+    }
+    assert_eq!(pose(&state, 1).rect.width, 1896.0);
+    let mut shrink_px = BTreeMap::new();
+    shrink_px.insert("spec".to_owned(), LayoutValue::String("-100px".to_owned()));
+    cmd(&mut state, &mut reg, "set_column_width", shrink_px);
+    assert_eq!(pose(&state, 1).rect.width, 1796.0);
+
+    for _ in 0..10 {
+        let mut args = BTreeMap::new();
+        args.insert("spec".to_owned(), LayoutValue::String("+100".to_owned()));
+        cmd(&mut state, &mut reg, "set_column_width", args);
+    }
+    assert_eq!(pose(&state, 1).rect.width, 1896.0);
+
+    // 2. Relative percentage `set_column_width` (+10% / -10%).
+    for _ in 0..20 {
+        let mut args = BTreeMap::new();
+        args.insert("spec".to_owned(), LayoutValue::String("+10%".to_owned()));
+        cmd(&mut state, &mut reg, "set_column_width", args);
+    }
+    assert_eq!(pose(&state, 1).rect.width, 1896.0);
+    let mut shrink_pct = BTreeMap::new();
+    shrink_pct.insert("spec".to_owned(), LayoutValue::String("-10%".to_owned()));
+    cmd(&mut state, &mut reg, "set_column_width", shrink_pct);
+    assert!(pose(&state, 1).rect.width < 1896.0);
+
+    // 3. Oversized absolute pixel `set_column_width` clamps stored fixed px to vp.w.
+    let mut huge_px = BTreeMap::new();
+    huge_px.insert("spec".to_owned(), LayoutValue::String("5000px".to_owned()));
+    cmd(&mut state, &mut reg, "set_column_width", huge_px);
+    assert_eq!(pose(&state, 1).rect.width, 1896.0);
+    // Growing the output afterwards must stay at 1896 (not jump to 2536 from an unclamped 5000px).
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::OutputResized(Size::new(2560, 1080)),
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.width, 1896.0);
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::OutputResized(Size::new(1920, 1080)),
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused {
+            dx: -100.0,
+            dy: 0.0,
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.width, 1796.0);
+
+    // 4. Interactive resize drag far past right edge clamps at vp.w with no accumulation.
+    let start_w = pose(&state, 1).rect.width;
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::BeginResize {
+            window: WindowId(1),
+            pointer: (start_w, 500.0),
+            edges: Some(ResizeEdges::RIGHT),
+        },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::UpdateGrab {
+            pointer: (start_w + 3000.0, 500.0),
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.width, 1896.0);
+    let _ = reduce_with_layout(&mut state, Action::EndGrab, Some(&mut reg));
+    assert_eq!(pose(&state, 1).rect.width, 1896.0);
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused {
+            dx: -100.0,
+            dy: 0.0,
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.width, 1796.0);
+
+    // 5. Existing fixed width clamps dynamically when output shrinks, restores on re-expand,
+    //    and shrinks immediately from the clamped width if resized while small.
+    let mut fixed_1400 = BTreeMap::new();
+    fixed_1400.insert("spec".to_owned(), LayoutValue::String("1400px".to_owned()));
+    cmd(&mut state, &mut reg, "set_column_width", fixed_1400);
+    assert_eq!(pose(&state, 1).rect.width, 1400.0);
+
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::OutputResized(Size::new(1200, 800)),
+        Some(&mut reg),
+    );
+    // vp.w = 1200 - 24 = 1176.
+    assert_eq!(pose(&state, 1).rect.width, 1176.0);
+
+    // Restoring the output restores the saved 1400px fixed width.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::OutputResized(Size::new(1920, 1080)),
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.width, 1400.0);
+
+    // Shrinking while output is 1200x800 starts from the visible 1176px (zero dead zone).
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::OutputResized(Size::new(1200, 800)),
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused {
+            dx: -100.0,
+            dy: 0.0,
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.width, 1076.0);
+
+    // 6. Very narrow output (vp.w < MIN_COL_WIDTH_PX) must clamp cleanly without inverting bounds.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::OutputResized(Size::new(120, 800)),
+        Some(&mut reg),
+    );
+    // vp.w = 120 - 24 = 96.
+    assert_eq!(pose(&state, 1).rect.width, 96.0);
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused { dx: 100.0, dy: 0.0 },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.width, 96.0);
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused {
+            dx: -100.0,
+            dy: 0.0,
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.width, 96.0);
+}
+
+#[test]
+fn stacked_window_height_resize_clamps_without_accumulation() {
+    // Output 1920x1080, outer = 12, inner = 10 => vp.h = 1056.
+    // With 2 stacked windows: avail_h = 1046, min_h = 100, max_h = 946.
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    add_win(&mut state, &mut reg, 1);
+    add_win(&mut state, &mut reg, 2);
+    cmd0(&mut state, &mut reg, "consume_or_expel_left");
+
+    // Focus top window 1 and grow height repeatedly via keyboard.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut reg),
+    );
+    for _ in 0..20 {
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::ResizeFocused { dx: 0.0, dy: 100.0 },
+            Some(&mut reg),
+        );
+    }
+    assert_eq!(pose(&state, 1).rect.height, 946.0);
+    assert_eq!(pose(&state, 2).rect.height, 100.0);
+
+    // One -100px step shrinks immediately from 946 to 846.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused {
+            dx: 0.0,
+            dy: -100.0,
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.height, 846.0);
+    assert_eq!(pose(&state, 2).rect.height, 200.0);
+
+    // `set_window_height` oversized pixel spec clamps to max_h (946) with immediate -100px shrink.
+    let mut huge_h = BTreeMap::new();
+    huge_h.insert("spec".to_owned(), LayoutValue::String("5000px".to_owned()));
+    cmd(&mut state, &mut reg, "set_window_height", huge_h);
+    assert_eq!(pose(&state, 1).rect.height, 946.0);
+    assert_eq!(pose(&state, 2).rect.height, 100.0);
+
+    let mut shrink_h = BTreeMap::new();
+    shrink_h.insert("spec".to_owned(), LayoutValue::String("-100px".to_owned()));
+    cmd(&mut state, &mut reg, "set_window_height", shrink_h);
+    assert_eq!(pose(&state, 1).rect.height, 846.0);
+    assert_eq!(pose(&state, 2).rect.height, 200.0);
+
+    // Interactive vertical resize drag also clamps cleanly at max_h without accumulation.
+    let start_h = pose(&state, 1).rect.height;
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::BeginResize {
+            window: WindowId(1),
+            pointer: (500.0, start_h),
+            edges: Some(ResizeEdges::BOTTOM),
+        },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::UpdateGrab {
+            pointer: (500.0, start_h + 2000.0),
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.height, 946.0);
+    assert_eq!(pose(&state, 2).rect.height, 100.0);
+    let _ = reduce_with_layout(&mut state, Action::EndGrab, Some(&mut reg));
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused {
+            dx: 0.0,
+            dy: -100.0,
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.height, 846.0);
+}
+
+#[test]
+fn move_column_to_workspace_preserves_preset_fixed_and_maximized_widths() {
+    // Output 1920x1080, outer = 12, inner = 10 => vp.w = 1896.
+    // Presets: 0.33333 => 625, 0.5 => 943, 0.66667 => 1260.
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    add_win(&mut state, &mut reg, 1);
+    add_win(&mut state, &mut reg, 2);
+
+    // Issue #12 repro: cycle window 2 to 0.66667 preset (1260px), move to workspace 2 (never
+    // previously initialized), then switch to workspace 2.
+    cmd0(&mut state, &mut reg, "switch_preset_column_width");
+    assert_eq!(pose(&state, 2).rect.width, 1260.0);
+
+    let mut args = BTreeMap::new();
+    args.insert("target".to_owned(), LayoutValue::Int(2));
+    cmd(&mut state, &mut reg, "move_column_to_workspace", args);
+
+    assert_eq!(win(&state, 2).workspace, 2);
+    assert_eq!(state.active_workspace(), 1);
+    assert_eq!(state.focused_window(), Some(WindowId(1)));
+
+    let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut reg));
+    assert_eq!(state.focused_window(), Some(WindowId(2)));
+    assert_eq!(
+        pose(&state, 2).rect.width,
+        1260.0,
+        "column preset width must survive move_column_to_workspace"
+    );
+
+    // Preset index must also survive: next preset cycles from 0.66667 (idx 3) to 0.33333 (idx 1).
+    cmd0(&mut state, &mut reg, "switch_preset_column_width");
+    assert_eq!(pose(&state, 2).rect.width, 625.0);
+
+    // Manual fixed width survives relative `target = "down"` and `target = "up"` moves.
+    let mut fixed = BTreeMap::new();
+    fixed.insert("spec".to_owned(), LayoutValue::String("777px".to_owned()));
+    cmd(&mut state, &mut reg, "set_column_width", fixed);
+    assert_eq!(pose(&state, 2).rect.width, 777.0);
+
+    let mut down = BTreeMap::new();
+    down.insert("target".to_owned(), LayoutValue::String("down".to_owned()));
+    cmd(&mut state, &mut reg, "move_column_to_workspace", down);
+    let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(3), Some(&mut reg));
+    assert_eq!(pose(&state, 2).rect.width, 777.0);
+
+    let mut up = BTreeMap::new();
+    up.insert("target".to_owned(), LayoutValue::String("up".to_owned()));
+    cmd(&mut state, &mut reg, "move_column_to_workspace", up);
+    let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut reg));
+    assert_eq!(pose(&state, 2).rect.width, 777.0);
+
+    // Maximized column state and saved pre-maximize width survive move_column_to_workspace.
+    cmd0(&mut state, &mut reg, "maximize_column");
+    assert_eq!(pose(&state, 2).rect.width, 1896.0);
+
+    let mut to_ws4 = BTreeMap::new();
+    to_ws4.insert("target".to_owned(), LayoutValue::Int(4));
+    cmd(&mut state, &mut reg, "move_column_to_workspace", to_ws4);
+    let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(4), Some(&mut reg));
+    assert_eq!(pose(&state, 2).rect.width, 1896.0);
+
+    cmd0(&mut state, &mut reg, "maximize_column");
+    assert_eq!(
+        pose(&state, 2).rect.width,
+        777.0,
+        "unmaximizing on target workspace must restore pre-maximize saved_width"
+    );
+}
+
+#[test]
+fn move_column_to_workspace_preserves_stacked_column_order_and_heights() {
+    // Output 1920x1080, outer = 12, inner = 10 => vp.w = 1896, vp.h = 1056.
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    add_win(&mut state, &mut reg, 1);
+    add_win(&mut state, &mut reg, 2);
+    add_win(&mut state, &mut reg, 3);
+
+    // Stack window 2 into column 1 -> columns [[1, 2], [3]].
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(2) },
+        Some(&mut reg),
+    );
+    cmd0(&mut state, &mut reg, "consume_or_expel_left");
+
+    // Focus top window 1, set column width to 1260px preset and window 1 height to 300px.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut reg),
+    );
+    cmd0(&mut state, &mut reg, "switch_preset_column_width");
+    let mut h_args = BTreeMap::new();
+    h_args.insert("spec".to_owned(), LayoutValue::String("300px".to_owned()));
+    cmd(&mut state, &mut reg, "set_window_height", h_args);
+
+    assert_eq!(pose(&state, 1).rect.width, 1260.0);
+    assert_eq!(pose(&state, 2).rect.width, 1260.0);
+    assert_eq!(pose(&state, 1).rect.x, pose(&state, 2).rect.x);
+    assert_eq!(pose(&state, 1).rect.height, 300.0);
+    assert_eq!(pose(&state, 2).rect.height, 746.0);
+    assert!(pose(&state, 1).rect.y < pose(&state, 2).rect.y);
+
+    // Move the stacked column to workspace 2 while focused on top window 1.
+    let mut args = BTreeMap::new();
+    args.insert("target".to_owned(), LayoutValue::Int(2));
+    cmd(&mut state, &mut reg, "move_column_to_workspace", args);
+
+    assert_eq!(win(&state, 1).workspace, 2);
+    assert_eq!(win(&state, 2).workspace, 2);
+    assert_eq!(win(&state, 3).workspace, 1);
+    assert_eq!(state.focused_window(), Some(WindowId(3)));
+
+    // Switch to workspace 2: stack must remain ONE column with identical width, order, heights,
+    // and focus on window 1.
+    let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut reg));
+    assert_eq!(state.focused_window(), Some(WindowId(1)));
+    assert_eq!(
+        ws_order(&state, &mut reg, 2),
+        vec![WindowId(1), WindowId(2)]
+    );
+    assert_eq!(
+        pose(&state, 1).rect.x,
+        pose(&state, 2).rect.x,
+        "stacked windows must arrive in a single column, not split into two columns"
+    );
+    assert_eq!(pose(&state, 1).rect.width, 1260.0);
+    assert_eq!(pose(&state, 2).rect.width, 1260.0);
+    assert_eq!(pose(&state, 1).rect.height, 300.0);
+    assert_eq!(pose(&state, 2).rect.height, 746.0);
+    assert!(pose(&state, 1).rect.y < pose(&state, 2).rect.y);
+}
+
+#[test]
+fn move_column_to_workspace_preserves_tabbed_display_and_active_tab() {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    add_win(&mut state, &mut reg, 1);
+    add_win(&mut state, &mut reg, 2);
+    add_win(&mut state, &mut reg, 3);
+
+    // Build a 3-window tabbed column [1, 2, 3], width 1100px, with middle tab 2 active.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(2) },
+        Some(&mut reg),
+    );
+    cmd0(&mut state, &mut reg, "consume_or_expel_left");
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(3) },
+        Some(&mut reg),
+    );
+    cmd0(&mut state, &mut reg, "consume_or_expel_left");
+
+    let mut w_args = BTreeMap::new();
+    w_args.insert("spec".to_owned(), LayoutValue::String("1100px".to_owned()));
+    cmd(&mut state, &mut reg, "set_column_width", w_args);
+    cmd0(&mut state, &mut reg, "toggle_column_tabbed_display");
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(2) },
+        Some(&mut reg),
+    );
+
+    let mut mv = BTreeMap::new();
+    mv.insert("target".to_owned(), LayoutValue::Int(2));
+    cmd(&mut state, &mut reg, "move_column_to_workspace", mv);
+
+    let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut reg));
+    assert_eq!(state.focused_window(), Some(WindowId(2)));
+    assert_eq!(
+        ws_order(&state, &mut reg, 2),
+        vec![WindowId(1), WindowId(2), WindowId(3)]
+    );
+    assert_eq!(pose(&state, 2).rect.width, 1100.0);
+    assert!(!pose(&state, 2).hidden);
+    assert!(pose(&state, 1).hidden);
+    assert!(pose(&state, 3).hidden);
+    assert_eq!(pose(&state, 2).decorations, DecorationStyle::TabStrip);
+    let strip = pose(&state, 2)
+        .tab_strip
+        .as_ref()
+        .expect("tabbed column must preserve tab_strip metadata");
+    assert_eq!(strip.tabs.len(), 3);
+    assert_eq!(strip.tabs[0].id, WindowId(1));
+    assert!(!strip.tabs[0].active);
+    assert_eq!(strip.tabs[1].id, WindowId(2));
+    assert!(strip.tabs[1].active);
+    assert_eq!(strip.tabs[2].id, WindowId(3));
+    assert!(!strip.tabs[2].active);
+}
+
+#[test]
+fn move_column_to_workspace_inserts_next_to_target_focused_column() {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+
+    // Seed workspace 2 with columns [[10], [20], [30]] and focus column 1 (`10`).
+    let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut reg));
+    add_win(&mut state, &mut reg, 10);
+    add_win(&mut state, &mut reg, 20);
+    add_win(&mut state, &mut reg, 30);
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(10) },
+        Some(&mut reg),
+    );
+
+    // Build stacked column [1, 2] of width 700px on workspace 1 and move it to workspace 2.
+    let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(1), Some(&mut reg));
+    add_win(&mut state, &mut reg, 1);
+    add_win(&mut state, &mut reg, 2);
+    cmd0(&mut state, &mut reg, "consume_or_expel_left");
+    let mut w_args = BTreeMap::new();
+    w_args.insert("spec".to_owned(), LayoutValue::String("700px".to_owned()));
+    cmd(&mut state, &mut reg, "set_column_width", w_args);
+
+    let mut mv = BTreeMap::new();
+    mv.insert("target".to_owned(), LayoutValue::Int(2));
+    cmd(&mut state, &mut reg, "move_column_to_workspace", mv);
+
+    let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut reg));
+    assert_eq!(
+        ws_order(&state, &mut reg, 2),
+        vec![
+            WindowId(10),
+            WindowId(1),
+            WindowId(2),
+            WindowId(20),
+            WindowId(30)
+        ]
+    );
+    assert_eq!(pose(&state, 1).rect.x, pose(&state, 2).rect.x);
+    assert!(pose(&state, 10).rect.x < pose(&state, 1).rect.x);
+    assert!(pose(&state, 1).rect.x < pose(&state, 20).rect.x);
+    assert!(pose(&state, 20).rect.x < pose(&state, 30).rect.x);
+    assert_eq!(pose(&state, 1).rect.width, 700.0);
+    assert_eq!(pose(&state, 2).rect.width, 700.0);
+    assert_eq!(pose(&state, 10).rect.width, 943.0);
+    assert_eq!(pose(&state, 20).rect.width, 943.0);
+    assert_eq!(pose(&state, 30).rect.width, 943.0);
+}
+
+#[test]
+fn move_direction_edge_workspace_crossing_preserves_column_width() {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    add_win(&mut state, &mut reg, 1);
+    add_win(&mut state, &mut reg, 2);
+
+    // Resize single-window column 2 to 1260px preset, then edge-move Down -> ws 2 and Up -> ws 1.
+    cmd0(&mut state, &mut reg, "switch_preset_column_width");
+    assert_eq!(pose(&state, 2).rect.width, 1260.0);
+
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::MoveDirection(Direction::Down),
+        Some(&mut reg),
+    );
+    assert_eq!(state.active_workspace(), 2);
+    assert_eq!(state.focused_window(), Some(WindowId(2)));
+    assert_eq!(pose(&state, 2).rect.width, 1260.0);
+
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::MoveDirection(Direction::Up),
+        Some(&mut reg),
+    );
+    assert_eq!(state.active_workspace(), 1);
+    assert_eq!(state.focused_window(), Some(WindowId(2)));
+    assert_eq!(pose(&state, 2).rect.width, 1260.0);
+
+    // Edge-move Up on workspace 1 is a same-workspace no-op and preserves width.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::MoveDirection(Direction::Up),
+        Some(&mut reg),
+    );
+    assert_eq!(state.active_workspace(), 1);
+    assert_eq!(state.focused_window(), Some(WindowId(2)));
+    assert_eq!(pose(&state, 2).rect.width, 1260.0);
+
+    // Edge-move Down from bottom of a stacked column [3, 4] of width 800px carries 800px width
+    // to workspace 2 with full viewport height while leaving 3 at 800px on workspace 1.
+    add_win(&mut state, &mut reg, 3);
+    add_win(&mut state, &mut reg, 4);
+    cmd0(&mut state, &mut reg, "consume_or_expel_left");
+    let mut w_args = BTreeMap::new();
+    w_args.insert("spec".to_owned(), LayoutValue::String("800px".to_owned()));
+    cmd(&mut state, &mut reg, "set_column_width", w_args);
+    assert_eq!(state.focused_window(), Some(WindowId(4)));
+
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::MoveDirection(Direction::Down),
+        Some(&mut reg),
+    );
+    assert_eq!(state.active_workspace(), 2);
+    assert_eq!(state.focused_window(), Some(WindowId(4)));
+    assert_eq!(pose(&state, 4).rect.width, 800.0);
+    assert_eq!(pose(&state, 4).rect.height, 1056.0);
+
+    let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(1), Some(&mut reg));
+    assert_eq!(win(&state, 3).workspace, 1);
+    assert_eq!(pose(&state, 3).rect.width, 800.0);
+}
+
+#[test]
+fn move_column_to_workspace_edge_cases_same_ws_non_scroll_and_partial_close() {
+    let mut reg =
+        LayoutPluginRegistry::discover(vec![layouts_dir()], Some(DEFAULT_SCROLL_LAYOUT_ID));
+    let mut state = CompositorState::new(Size::new(1920, 1080));
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::SetAvailableLayouts {
+            layouts: vec![
+                DEFAULT_SCROLL_LAYOUT_ID.to_owned(),
+                DEFAULT_MASTER_LAYOUT_ID.to_owned(),
+                DEFAULT_DWINDLE_LAYOUT_ID.to_owned(),
+            ],
+            default_layout: DEFAULT_SCROLL_LAYOUT_ID.to_owned(),
+        },
+        Some(&mut reg),
+    );
+
+    // Configure ws 2 as `kylver.master` and ws 3 as `kylver.dwindle`.
+    let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut reg));
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::SetWorkspaceLayout(DEFAULT_MASTER_LAYOUT_ID.to_owned()),
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(3), Some(&mut reg));
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::SetWorkspaceLayout(DEFAULT_DWINDLE_LAYOUT_ID.to_owned()),
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(1), Some(&mut reg));
+
+    // 1. Moving to the same workspace is a complete no-op.
+    add_win(&mut state, &mut reg, 1);
+    add_win(&mut state, &mut reg, 2);
+    cmd0(&mut state, &mut reg, "consume_or_expel_left");
+    cmd0(&mut state, &mut reg, "switch_preset_column_width");
+    cmd0(&mut state, &mut reg, "toggle_column_tabbed_display");
+    let before_1 = pose(&state, 1).clone();
+    let before_2 = pose(&state, 2).clone();
+
+    let mut same_ws = BTreeMap::new();
+    same_ws.insert("target".to_owned(), LayoutValue::Int(1));
+    cmd(&mut state, &mut reg, "move_column_to_workspace", same_ws);
+    assert_eq!(win(&state, 1).workspace, 1);
+    assert_eq!(win(&state, 2).workspace, 1);
+    assert_eq!(pose(&state, 1), &before_1);
+    assert_eq!(pose(&state, 2), &before_2);
+
+    // 2. Moving a scroll column to `kylver.master` (ws 2) degrades gracefully without errors.
+    let mut to_master = BTreeMap::new();
+    to_master.insert("target".to_owned(), LayoutValue::Int(2));
+    cmd(&mut state, &mut reg, "move_column_to_workspace", to_master);
+    let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut reg));
+    assert_eq!(win(&state, 1).workspace, 2);
+    assert_eq!(win(&state, 2).workspace, 2);
+    assert!(!pose(&state, 1).hidden);
+    assert!(!pose(&state, 2).hidden);
+    assert!(
+        pose(&state, 1).rect.x < pose(&state, 2).rect.x,
+        "master layout must place windows 1 and 2 in master + stack columns"
+    );
+
+    // 3. Moving a scroll column to `kylver.dwindle` (ws 3) also degrades gracefully.
+    let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(1), Some(&mut reg));
+    add_win(&mut state, &mut reg, 3);
+    add_win(&mut state, &mut reg, 4);
+    cmd0(&mut state, &mut reg, "consume_or_expel_left");
+    let mut to_dwindle = BTreeMap::new();
+    to_dwindle.insert("target".to_owned(), LayoutValue::Int(3));
+    cmd(&mut state, &mut reg, "move_column_to_workspace", to_dwindle);
+    let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(3), Some(&mut reg));
+    assert_eq!(win(&state, 3).workspace, 3);
+    assert_eq!(win(&state, 4).workspace, 3);
+    assert!(pose(&state, 3).rect.width > 0.0 && pose(&state, 4).rect.width > 0.0);
+
+    // 4. Partial close before arrival: metadata references [10, 20, 30] with active_window_idx=2
+    //    (window 20), but window 10 closed before arrival so only [20, 30] arrive on ws 5.
+    let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(5), Some(&mut reg));
+    let mut meta_wins = Vec::new();
+    for wid in [10_i64, 20, 30] {
+        let mut w_tbl = BTreeMap::new();
+        w_tbl.insert("id".to_owned(), LayoutValue::Int(wid));
+        let mut h_tbl = BTreeMap::new();
+        h_tbl.insert("kind".to_owned(), LayoutValue::String("auto".to_owned()));
+        h_tbl.insert("weight".to_owned(), LayoutValue::Float(1.0));
+        w_tbl.insert("height".to_owned(), LayoutValue::Map(h_tbl));
+        w_tbl.insert("maximized_to_edges".to_owned(), LayoutValue::Bool(false));
+        meta_wins.push(LayoutValue::Map(w_tbl));
+    }
+    let mut width_tbl = BTreeMap::new();
+    width_tbl.insert("kind".to_owned(), LayoutValue::String("fixed".to_owned()));
+    width_tbl.insert("px".to_owned(), LayoutValue::Int(1200));
+    let mut meta_tbl = BTreeMap::new();
+    meta_tbl.insert(
+        "kind".to_owned(),
+        LayoutValue::String("scroll_column".to_owned()),
+    );
+    meta_tbl.insert("version".to_owned(), LayoutValue::Int(1));
+    meta_tbl.insert("windows".to_owned(), LayoutValue::List(meta_wins));
+    meta_tbl.insert("width".to_owned(), LayoutValue::Map(width_tbl));
+    meta_tbl.insert("maximized".to_owned(), LayoutValue::Bool(false));
+    meta_tbl.insert(
+        "display".to_owned(),
+        LayoutValue::String("tabbed".to_owned()),
+    );
+    meta_tbl.insert("active_window_idx".to_owned(), LayoutValue::Int(2));
+
+    // Put windows 20 and 30 on ws 5 without running scroll's WindowAdded, then dispatch WindowsMovedIn.
+    let _ = reduce_with_layout(&mut state, Action::WindowAdded { id: WindowId(20) }, None);
+    let _ = reduce_with_layout(&mut state, Action::WindowAdded { id: WindowId(30) }, None);
+    let input_ws5 = state.layout_input_for_workspace(5);
+    let fx = reg
+        .on_event(
+            5,
+            &LayoutEvent::WindowsMovedIn {
+                windows: vec![
+                    MovedWindow {
+                        id: WindowId(20),
+                        app_id: String::new(),
+                        title: String::new(),
+                    },
+                    MovedWindow {
+                        id: WindowId(30),
+                        app_id: String::new(),
+                        title: String::new(),
+                    },
+                ],
+                metadata: Some(LayoutValue::Map(meta_tbl)),
+            },
+            &input_ws5,
+        )
+        .expect("WindowsMovedIn must succeed when a window closed before arrival");
+    assert!(fx.handled);
+    assert_eq!(fx.focus, Some(WindowId(20)));
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(20) },
+        Some(&mut reg),
+    );
+    assert_eq!(
+        ws_order(&state, &mut reg, 5),
+        vec![WindowId(20), WindowId(30)]
+    );
+    assert_eq!(pose(&state, 20).rect.width, 1200.0);
+    assert!(!pose(&state, 20).hidden);
+    assert!(pose(&state, 30).hidden);
+    let strip = pose(&state, 20)
+        .tab_strip
+        .as_ref()
+        .expect("tab_strip must still be preserved for surviving windows");
+    assert_eq!(strip.tabs.len(), 2);
+    assert_eq!(strip.tabs[0].id, WindowId(20));
+    assert!(strip.tabs[0].active);
+    assert_eq!(strip.tabs[1].id, WindowId(30));
+    assert!(!strip.tabs[1].active);
+}
+
+#[test]
+fn toggle_floating_on_scrolled_off_column_clamps_into_owning_output() {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    let _ = reduce_with_layout(&mut state, Action::SetTopInset(36), Some(&mut reg));
+    for id in 1..=4 {
+        add_win(&mut state, &mut reg, id);
+    }
+
+    // With 4 half-width columns focused on column 4, column 1 is scrolled completely off-screen left.
+    let col1_before = pose(&state, 1).rect;
+    assert!(
+        col1_before.x + col1_before.width <= 0.0,
+        "expected column 1 to be scrolled off-screen before ToggleFloating, got {col1_before:?}"
+    );
+
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ToggleFloating { id: WindowId(1) },
+        Some(&mut reg),
+    );
+    assert!(win(&state, 1).floating);
+    let floated1 = pose(&state, 1).rect;
+    assert_eq!(win(&state, 1).floating_rect, Some(floated1));
+    assert!(
+        floated1.x >= 0.0
+            && floated1.x + floated1.width <= 1920.0
+            && floated1.y >= 36.0
+            && floated1.y + floated1.height <= 1080.0,
+        "floating a scrolled-off column must land inside primary usable area [0..1920]x[36..1080], got {floated1:?}"
+    );
+
+    // Repeat on a non-origin secondary output at (1920, 0, 1920, 1080) with top inset=36.
+    let out2 = kylver_core::OutputCoreState {
+        id: kylver_core::OutputId(2),
+        name: "DP-2".to_owned(),
+        logical_rect: Rect::new(1920.0, 0.0, 1920.0, 1080.0),
+        scale_120: 120,
+        transform: 0,
+        insets: kylver_core::OutputInsets::new(36, 0, 0, 0),
+        active_workspace: 2,
+        prev_workspace: 2,
+        mirror_of: None,
+        enabled: true,
+    };
+    let _ = reduce_with_layout(&mut state, Action::OutputAdded(out2), Some(&mut reg));
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusOutput {
+            id: kylver_core::OutputId(2),
+        },
+        Some(&mut reg),
+    );
+    for id in 11..=14 {
+        add_win(&mut state, &mut reg, id);
+    }
+
+    let col11_before = pose(&state, 11).rect;
+    assert!(
+        col11_before.x + col11_before.width <= 1920.0,
+        "expected output 2 column 11 to be scrolled left of output 2, got {col11_before:?}"
+    );
+
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ToggleFloating { id: WindowId(11) },
+        Some(&mut reg),
+    );
+    assert!(win(&state, 11).floating);
+    let floated11 = pose(&state, 11).rect;
+    assert_eq!(win(&state, 11).floating_rect, Some(floated11));
+    assert!(
+        floated11.x >= 1920.0
+            && floated11.x + floated11.width <= 3840.0
+            && floated11.y >= 36.0
+            && floated11.y + floated11.height <= 1080.0,
+        "floating a scrolled-off column on output 2 must land inside output 2 [1920..3840]x[36..1080], got {floated11:?}"
+    );
+}
+
+#[test]
+fn focus_cycle_follows_reordered_column_order_and_ignores_swap_master() {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    for id in 1..=4 {
+        add_win(&mut state, &mut reg, id);
+    }
+    assert_eq!(
+        ws_order(&state, &mut reg, 1),
+        vec![WindowId(1), WindowId(2), WindowId(3), WindowId(4)]
+    );
+
+    // Initial order: FocusNext from w4 cycles 1 -> 2 -> 3 -> 4.
+    let mut seq = Vec::new();
+    for _ in 0..4 {
+        let _ = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+        seq.push(state.focused_window().expect("focused"));
+    }
+    assert_eq!(
+        seq,
+        vec![WindowId(1), WindowId(2), WindowId(3), WindowId(4)]
+    );
+
+    // Focus w1 and move it right twice: columns become [w2, w3, w1, w4].
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::MoveDirection(Direction::Right),
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::MoveDirection(Direction::Right),
+        Some(&mut reg),
+    );
+    assert_eq!(
+        ws_order(&state, &mut reg, 1),
+        vec![WindowId(2), WindowId(3), WindowId(1), WindowId(4)]
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(1)));
+
+    // FocusNext from w1 must follow column order: w4 -> w2 -> w3 -> w1.
+    let mut next_seq = Vec::new();
+    for _ in 0..4 {
+        let _ = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+        next_seq.push(state.focused_window().expect("focused"));
+    }
+    assert_eq!(
+        next_seq,
+        vec![WindowId(4), WindowId(2), WindowId(3), WindowId(1)],
+        "FocusNext must follow on-screen column order after MoveDirection reordering"
+    );
+
+    // FocusPrev from w1 must mirror column order: w3 -> w2 -> w4 -> w1.
+    let mut prev_seq = Vec::new();
+    for _ in 0..4 {
+        let _ = reduce_with_layout(&mut state, Action::FocusPrev, Some(&mut reg));
+        prev_seq.push(state.focused_window().expect("focused"));
+    }
+    assert_eq!(
+        prev_seq,
+        vec![WindowId(3), WindowId(2), WindowId(4), WindowId(1)],
+        "FocusPrev must mirror on-screen column order after MoveDirection reordering"
+    );
+
+    // SwapMaster in scroll moves no columns and must not desync FocusNext/FocusPrev or state.order.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(3) },
+        Some(&mut reg),
+    );
+    let order_before_swap = state.active_workspace_window_order();
+    let _ = reduce_with_layout(&mut state, Action::SwapMaster, Some(&mut reg));
+    assert_eq!(
+        state.active_workspace_window_order(),
+        order_before_swap,
+        "SwapMaster must be a no-op on scroll layout"
+    );
+    assert_eq!(
+        ws_order(&state, &mut reg, 1),
+        vec![WindowId(2), WindowId(3), WindowId(1), WindowId(4)]
+    );
+
+    let mut after_swap_next = Vec::new();
+    for _ in 0..4 {
+        let _ = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+        after_swap_next.push(state.focused_window().expect("focused"));
+    }
+    assert_eq!(
+        after_swap_next,
+        vec![WindowId(1), WindowId(4), WindowId(2), WindowId(3)],
+        "SwapMaster in scroll must not alter FocusNext cycle"
+    );
+
+    // Adding w5 while w2 is focused inserts w5 right of w2: [w2, w5, w3, w1, w4].
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(2) },
+        Some(&mut reg),
+    );
+    add_win(&mut state, &mut reg, 5);
+    assert_eq!(state.focused_window(), Some(WindowId(5)));
+    assert_eq!(
+        ws_order(&state, &mut reg, 1),
+        vec![
+            WindowId(2),
+            WindowId(5),
+            WindowId(3),
+            WindowId(1),
+            WindowId(4)
+        ]
+    );
+    let _ = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+    assert_eq!(state.focused_window(), Some(WindowId(3)));
+    let _ = reduce_with_layout(&mut state, Action::FocusPrev, Some(&mut reg));
+    assert_eq!(state.focused_window(), Some(WindowId(5)));
+    let _ = reduce_with_layout(&mut state, Action::FocusPrev, Some(&mut reg));
+    assert_eq!(state.focused_window(), Some(WindowId(2)));
+}
+
+#[test]
+fn focus_cycle_walks_stacked_and_tabbed_columns_top_to_bottom() {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    for id in 1..=4 {
+        add_win(&mut state, &mut reg, id);
+    }
+
+    // Focus w2, consume w3 into w2's column -> [[w1], [w2, w3], [w4]].
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(2) },
+        Some(&mut reg),
+    );
+    cmd0(&mut state, &mut reg, "consume_window_into_column");
+    assert_eq!(
+        ws_order(&state, &mut reg, 1),
+        vec![WindowId(1), WindowId(2), WindowId(3), WindowId(4)]
+    );
+
+    // Move stacked column right -> [[w1], [w4], [w2, w3]].
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::MoveDirection(Direction::Right),
+        Some(&mut reg),
+    );
+    // Focus w3 and move it up within the stack -> [[w1], [w4], [w3, w2]].
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(3) },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::MoveDirection(Direction::Up),
+        Some(&mut reg),
+    );
+    assert_eq!(
+        ws_order(&state, &mut reg, 1),
+        vec![WindowId(1), WindowId(4), WindowId(3), WindowId(2)]
+    );
+
+    // Stacked column: FocusNext from w1 walks columns left-to-right, top-to-bottom within column.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut reg),
+    );
+    let mut stacked_next = Vec::new();
+    for _ in 0..4 {
+        let _ = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+        stacked_next.push(state.focused_window().expect("focused"));
+    }
+    assert_eq!(
+        stacked_next,
+        vec![WindowId(4), WindowId(3), WindowId(2), WindowId(1)],
+        "FocusNext must walk columns left-to-right and stacked windows top-to-bottom"
+    );
+
+    let mut stacked_prev = Vec::new();
+    for _ in 0..4 {
+        let _ = reduce_with_layout(&mut state, Action::FocusPrev, Some(&mut reg));
+        stacked_prev.push(state.focused_window().expect("focused"));
+    }
+    assert_eq!(
+        stacked_prev,
+        vec![WindowId(2), WindowId(3), WindowId(4), WindowId(1)],
+        "FocusPrev must reverse column and stack order"
+    );
+
+    // Convert column 3 ([w3, w2]) to tabbed display with w3 active and w2 hidden.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(3) },
+        Some(&mut reg),
+    );
+    cmd0(&mut state, &mut reg, "toggle_column_tabbed_display");
+    assert!(!pose(&state, 3).hidden);
+    assert!(pose(&state, 2).hidden);
+
+    // Cycle forward across tabbed column: w4 -> w3 (visible) -> w2 (unhidden!) -> w1.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(4) },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+    assert_eq!(state.focused_window(), Some(WindowId(3)));
+    assert!(!pose(&state, 3).hidden);
+    assert!(pose(&state, 2).hidden);
+
+    let _ = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+    assert_eq!(state.focused_window(), Some(WindowId(2)));
+    assert!(
+        !pose(&state, 2).hidden && pose(&state, 3).hidden,
+        "FocusNext onto a background tab must activate and unhide it"
+    );
+
+    let _ = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+    assert_eq!(state.focused_window(), Some(WindowId(1)));
+
+    // Cycle backward across tabbed column: w1 -> w2 (visible) -> w3 (unhidden!) -> w4.
+    let _ = reduce_with_layout(&mut state, Action::FocusPrev, Some(&mut reg));
+    assert_eq!(state.focused_window(), Some(WindowId(2)));
+    assert!(!pose(&state, 2).hidden && pose(&state, 3).hidden);
+
+    let _ = reduce_with_layout(&mut state, Action::FocusPrev, Some(&mut reg));
+    assert_eq!(state.focused_window(), Some(WindowId(3)));
+    assert!(
+        !pose(&state, 3).hidden && pose(&state, 2).hidden,
+        "FocusPrev onto an earlier tab must activate and unhide it"
+    );
+
+    let _ = reduce_with_layout(&mut state, Action::FocusPrev, Some(&mut reg));
+    assert_eq!(state.focused_window(), Some(WindowId(4)));
+}
+
+#[test]
+fn focus_cycle_with_mixed_tiled_floating_and_fullscreen_in_scroll() {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    for id in 1..=5 {
+        add_win(&mut state, &mut reg, id);
+    }
+
+    // Float w4 and w5; reorder tiled columns [w1, w2, w3] -> [w2, w3, w1].
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ToggleFloating { id: WindowId(4) },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ToggleFloating { id: WindowId(5) },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::MoveDirection(Direction::Right),
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::MoveDirection(Direction::Right),
+        Some(&mut reg),
+    );
+    assert_eq!(
+        ws_order(&state, &mut reg, 1),
+        vec![WindowId(2), WindowId(3), WindowId(1)]
+    );
+
+    // Canonical cycle order is tiled columns [w2, w3, w1] followed by floating [w4, w5].
+    let mut next_seq = Vec::new();
+    for _ in 0..5 {
+        let _ = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+        next_seq.push(state.focused_window().expect("focused"));
+    }
+    assert_eq!(
+        next_seq,
+        vec![
+            WindowId(4),
+            WindowId(5),
+            WindowId(2),
+            WindowId(3),
+            WindowId(1)
+        ],
+        "FocusNext must cycle tiled columns in order then floating windows"
+    );
+
+    // FocusPrev from w2 wraps to last floating window (w5), then w4, then last column (w1).
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(2) },
+        Some(&mut reg),
+    );
+    let mut prev_seq = Vec::new();
+    for _ in 0..5 {
+        let _ = reduce_with_layout(&mut state, Action::FocusPrev, Some(&mut reg));
+        prev_seq.push(state.focused_window().expect("focused"));
+    }
+    assert_eq!(
+        prev_seq,
+        vec![
+            WindowId(5),
+            WindowId(4),
+            WindowId(1),
+            WindowId(3),
+            WindowId(2)
+        ],
+        "FocusPrev must reverse tiled + floating canonical order"
+    );
+
+    // Fullscreen on reordered w1: FocusNext moves to floating w4 (next in order) and exits fullscreen.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::SetFullscreen {
+            id: WindowId(1),
+            fullscreen: true,
+        },
+        Some(&mut reg),
+    );
+    assert!(win(&state, 1).fullscreen);
+    let fs_next_fx = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+    assert_eq!(state.focused_window(), Some(WindowId(4)));
+    assert!(
+        !win(&state, 1).fullscreen,
+        "FocusNext from fullscreen w1 to non-fullscreen w4 must exit fullscreen on w1"
+    );
+    assert!(
+        fs_next_fx.iter().any(|fx| matches!(
+            fx,
+            Effect::ConfigureWindow {
+                id,
+                fullscreen: false,
+                ..
+            } if *id == WindowId(1)
+        )),
+        "exiting fullscreen on FocusNext must emit ConfigureWindow(fullscreen=false)"
+    );
+
+    // Tiled-only reordered columns [w2, w3, w1, w4] with fullscreen: FocusNext/FocusPrev follow
+    // column order and exit fullscreen cleanly.
+    let (mut fs_state, mut fs_reg) = new_scroll_harness(1920, 1080);
+    for id in 1..=4 {
+        add_win(&mut fs_state, &mut fs_reg, id);
+    }
+    let _ = reduce_with_layout(
+        &mut fs_state,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut fs_reg),
+    );
+    let _ = reduce_with_layout(
+        &mut fs_state,
+        Action::MoveDirection(Direction::Right),
+        Some(&mut fs_reg),
+    );
+    let _ = reduce_with_layout(
+        &mut fs_state,
+        Action::MoveDirection(Direction::Right),
+        Some(&mut fs_reg),
+    );
+    assert_eq!(
+        ws_order(&fs_state, &mut fs_reg, 1),
+        vec![WindowId(2), WindowId(3), WindowId(1), WindowId(4)]
+    );
+
+    let _ = reduce_with_layout(
+        &mut fs_state,
+        Action::SetFullscreen {
+            id: WindowId(1),
+            fullscreen: true,
+        },
+        Some(&mut fs_reg),
+    );
+    let _ = reduce_with_layout(&mut fs_state, Action::FocusNext, Some(&mut fs_reg));
+    assert_eq!(fs_state.focused_window(), Some(WindowId(4)));
+    assert!(!win(&fs_state, 1).fullscreen);
+
+    let _ = reduce_with_layout(
+        &mut fs_state,
+        Action::SetFullscreen {
+            id: WindowId(1),
+            fullscreen: true,
+        },
+        Some(&mut fs_reg),
+    );
+    let _ = reduce_with_layout(&mut fs_state, Action::FocusPrev, Some(&mut fs_reg));
+    assert_eq!(fs_state.focused_window(), Some(WindowId(3)));
+    assert!(!win(&fs_state, 1).fullscreen);
+
+    // Two fullscreen windows in reordered columns [w2, w1]: cycling keeps both fullscreen and
+    // raises the newly focused fullscreen window above the other.
+    let (mut two_fs, mut two_reg) = new_scroll_harness(1920, 1080);
+    add_win(&mut two_fs, &mut two_reg, 1);
+    add_win(&mut two_fs, &mut two_reg, 2);
+    let _ = reduce_with_layout(
+        &mut two_fs,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut two_reg),
+    );
+    let _ = reduce_with_layout(
+        &mut two_fs,
+        Action::MoveDirection(Direction::Right),
+        Some(&mut two_reg),
+    );
+    assert_eq!(
+        ws_order(&two_fs, &mut two_reg, 1),
+        vec![WindowId(2), WindowId(1)]
+    );
+    let _ = reduce_with_layout(
+        &mut two_fs,
+        Action::SetFullscreen {
+            id: WindowId(2),
+            fullscreen: true,
+        },
+        Some(&mut two_reg),
+    );
+    let _ = reduce_with_layout(
+        &mut two_fs,
+        Action::SetFullscreen {
+            id: WindowId(1),
+            fullscreen: true,
+        },
+        Some(&mut two_reg),
+    );
+    assert_eq!(two_fs.focused_window(), Some(WindowId(1)));
+    let _ = reduce_with_layout(&mut two_fs, Action::FocusNext, Some(&mut two_reg));
+    assert_eq!(two_fs.focused_window(), Some(WindowId(2)));
+    assert!(win(&two_fs, 1).fullscreen && win(&two_fs, 2).fullscreen);
+    assert!(pose(&two_fs, 2).z_index > pose(&two_fs, 1).z_index);
+    let _ = reduce_with_layout(&mut two_fs, Action::FocusPrev, Some(&mut two_reg));
+    assert_eq!(two_fs.focused_window(), Some(WindowId(1)));
+    assert!(win(&two_fs, 1).fullscreen && win(&two_fs, 2).fullscreen);
+    assert!(pose(&two_fs, 1).z_index > pose(&two_fs, 2).z_index);
 }

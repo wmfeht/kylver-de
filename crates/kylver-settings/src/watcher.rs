@@ -31,19 +31,23 @@ pub enum ConfigChange {
     Monitors,
     /// `$XDG_CONFIG_HOME/autostart/*.desktop` changed.
     Autostart,
+    /// `sync.toml` changed (config/status refresh only; no plugin recompilation needed).
+    SyncConfig,
+    /// `~/.config/kylver/sync/` or files under it changed (requires plugin re-discovery).
+    Sync,
 }
 
 /// Active `notify` watcher guarding live reload of Kylver configuration files.
 pub struct ConfigWatcher {
-    _watcher: RecommendedWatcher,
     stop_tx: Option<mpsc::Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl ConfigWatcher {
-    /// Starts watching `config_dir` (e.g. `~/.config/kylver`), its `themes/` subdirectory, and
-    /// the sibling XDG `autostart/` directory (`$XDG_CONFIG_HOME/autostart`), forwarding
-    /// debounced [`ConfigChange`] signals to a `calloop` channel.
+    /// Starts watching `config_dir` (e.g. `~/.config/kylver`), its `themes/` and `sync/`
+    /// subdirectories (dynamically attaching a recursive watch if `sync/` is created after
+    /// startup), and the sibling XDG `autostart/` directory (`$XDG_CONFIG_HOME/autostart`),
+    /// forwarding debounced [`ConfigChange`] signals to a `calloop` channel.
     ///
     /// # Errors
     /// Returns a [`notify::Error`] if initializing the OS file watcher fails.
@@ -53,11 +57,16 @@ impl ConfigWatcher {
             let _ = raw_tx.send(res);
         })?;
 
+        let mut sync_dir_watched = false;
         if config_dir.is_dir() {
             let _ = watcher.watch(&config_dir, RecursiveMode::NonRecursive);
             let themes_dir = config_dir.join("themes");
             if themes_dir.is_dir() {
                 let _ = watcher.watch(&themes_dir, RecursiveMode::NonRecursive);
+            }
+            let sync_dir = config_dir.join("sync");
+            if sync_dir.is_dir() {
+                sync_dir_watched = watcher.watch(&sync_dir, RecursiveMode::Recursive).is_ok();
             }
             let nested_autostart = config_dir.join("autostart");
             if nested_autostart.is_dir() {
@@ -75,12 +84,20 @@ impl ConfigWatcher {
 
         let thread = thread::Builder::new()
             .name("kylver-settings-watcher".to_owned())
-            .spawn(move || run_debounce_loop(config_dir, raw_rx, stop_rx, out_tx))
+            .spawn(move || {
+                run_debounce_loop(
+                    config_dir,
+                    watcher,
+                    sync_dir_watched,
+                    raw_rx,
+                    stop_rx,
+                    out_tx,
+                );
+            })
             .map_err(notify::Error::io)?;
 
         Ok((
             Self {
-                _watcher: watcher,
                 stop_tx: Some(stop_tx),
                 thread: Some(thread),
             },
@@ -113,10 +130,13 @@ fn autostart_dir_for(config_dir: &Path) -> Option<PathBuf> {
 
 fn run_debounce_loop(
     config_dir: PathBuf,
+    mut watcher: RecommendedWatcher,
+    mut sync_dir_watched: bool,
     raw_rx: mpsc::Receiver<notify::Result<Event>>,
     stop_rx: mpsc::Receiver<()>,
     out_tx: channel::Sender<ConfigChange>,
 ) {
+    let sync_dir = config_dir.join("sync");
     let mut pending: HashSet<ConfigChange> = HashSet::new();
     let mut flush_at: Option<Instant> = None;
 
@@ -136,6 +156,16 @@ fn run_debounce_loop(
             Ok(Ok(event)) => {
                 if !is_relevant_event_kind(event.kind) {
                     continue;
+                }
+                if !sync_dir_watched && sync_dir.is_dir() {
+                    if watcher.watch(&sync_dir, RecursiveMode::Recursive).is_ok() {
+                        sync_dir_watched = true;
+                        pending.insert(ConfigChange::Sync);
+                        flush_at = Some(Instant::now() + WATCH_DEBOUNCE);
+                    }
+                } else if sync_dir_watched && !sync_dir.is_dir() {
+                    let _ = watcher.unwatch(&sync_dir);
+                    sync_dir_watched = false;
                 }
                 for path in &event.paths {
                     if let Some(change) = classify_path(&config_dir, path) {
@@ -188,6 +218,8 @@ pub fn classify_path(config_dir: &Path, path: &Path) -> Option<ConfigChange> {
             "pins.toml" => Some(ConfigChange::Pins),
             "input.toml" => Some(ConfigChange::Input),
             "monitors.toml" | "night_light.toml" => Some(ConfigChange::Monitors),
+            "sync.toml" => Some(ConfigChange::SyncConfig),
+            "sync" => Some(ConfigChange::Sync),
             _ => None,
         };
     }
@@ -197,6 +229,11 @@ pub fn classify_path(config_dir: &Path, path: &Path) -> Option<ConfigChange> {
         && path.extension().and_then(|ext| ext.to_str()) == Some("toml")
     {
         return Some(ConfigChange::Theme);
+    }
+
+    let sync_dir = config_dir.join("sync");
+    if path.starts_with(&sync_dir) {
+        return Some(ConfigChange::Sync);
     }
 
     let is_desktop = path.extension().and_then(|ext| ext.to_str()) == Some("desktop");
@@ -258,6 +295,22 @@ mod tests {
             Some(ConfigChange::Monitors)
         );
         assert_eq!(
+            ConfigWatcher::classify_path(root, &root.join("sync.toml")),
+            Some(ConfigChange::SyncConfig)
+        );
+        assert_eq!(
+            ConfigWatcher::classify_path(root, &root.join("sync")),
+            Some(ConfigChange::Sync)
+        );
+        assert_eq!(
+            ConfigWatcher::classify_path(root, &root.join("sync/kylver.kitty/sync.luau")),
+            Some(ConfigChange::Sync)
+        );
+        assert_eq!(
+            ConfigWatcher::classify_path(root, &root.join("sync/kylver.kitty/.sync.luau.tmp")),
+            None
+        );
+        assert_eq!(
             ConfigWatcher::classify_path(
                 root,
                 Path::new("/tmp/test-config/autostart/syncthing.desktop")
@@ -281,5 +334,54 @@ mod tests {
         );
         assert_eq!(classify_path(root, &root.join(".theme.toml.tmp.123")), None);
         assert_eq!(classify_path(root, &root.join("unrelated.txt")), None);
+    }
+
+    #[test]
+    fn dynamically_watches_sync_dir_created_after_startup() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let config_dir = tmp.path().join("kylver");
+        std::fs::create_dir_all(&config_dir).expect("create config_dir");
+
+        // Spawn watcher BEFORE `sync/` exists.
+        let (_watcher, rx) = ConfigWatcher::spawn(config_dir.clone()).expect("spawn watcher");
+
+        // Create `sync/` after startup, wait for the dynamic watch to attach, then write a reducer.
+        let plugin_dir = config_dir.join("sync/kylver.kitty");
+        std::fs::create_dir_all(&plugin_dir).expect("create sync/kylver.kitty");
+
+        let mut received = Vec::new();
+        let mut loop_ev = calloop::EventLoop::<Vec<ConfigChange>>::try_new().expect("event loop");
+        loop_ev
+            .handle()
+            .insert_source(rx, |ev, _, changes| {
+                if let calloop::channel::Event::Msg(change) = ev {
+                    changes.push(change);
+                }
+            })
+            .expect("insert channel");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !received.contains(&ConfigChange::Sync) {
+            let _ = loop_ev.dispatch(Some(Duration::from_millis(50)), &mut received);
+        }
+        assert!(
+            received.contains(&ConfigChange::Sync),
+            "creating sync/ after startup must emit ConfigChange::Sync, got {received:?}"
+        );
+
+        // Now modify a file inside the newly watched `sync/kylver.kitty/` directory and verify
+        // a second `ConfigChange::Sync` event fires via the dynamically attached recursive watch!
+        received.clear();
+        std::fs::write(plugin_dir.join("sync.luau"), "-- updated reducer\n")
+            .expect("write sync.luau");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !received.contains(&ConfigChange::Sync) {
+            let _ = loop_ev.dispatch(Some(Duration::from_millis(50)), &mut received);
+        }
+        assert!(
+            received.contains(&ConfigChange::Sync),
+            "editing sync/kylver.kitty/sync.luau after dynamic watch attach must emit ConfigChange::Sync"
+        );
     }
 }

@@ -1,0 +1,60 @@
+id = "kylver.qt"
+name = "Qt 5 / Qt 6 & KDE"
+version = "0.1.0"
+kind = "sync"
+entry = "sync.luau"
+category = "toolkit"
+description = "Syncs Kylver color palette to qt5ct, qt6ct, and KDE kdeglobals."
+default_mode = "auto"
+
+templates = [
+    "templates/kylver.conf.tmpl",
+]
+
+[detect]
+binaries = ["qt5ct", "qt6ct"]
+paths = [
+    "$XDG_CONFIG_HOME/qt5ct",
+    "$XDG_CONFIG_HOME/qt6ct",
+    "$XDG_CONFIG_HOME/kdeglobals",
+]
+
+[permissions]
+writes = [
+    "$XDG_CONFIG_HOME/qt5ct/colors/kylver.conf",
+    "$XDG_CONFIG_HOME/qt5ct/qt5ct.conf",
+    "$XDG_CONFIG_HOME/qt6ct/colors/kylver.conf",
+    "$XDG_CONFIG_HOME/qt6ct/qt6ct.conf",
+    "$XDG_CONFIG_HOME/kdeglobals",
+]
+reads = []
+gsettings_schemas = []
+signals = []
+commands = []
+dbus = []
+
+[defaults]
+sync_qt5ct = true
+sync_qt6ct = true
+sync_kdeglobals = true
+
+[[settings_schema]]
+key = "sync_qt5ct"
+label = "Sync Qt5ct Palette"
+description = "Write the Kylver Qt color scheme and activate it in qt5ct.conf."
+section = "Toolkits"
+type = "bool"
+
+[[settings_schema]]
+key = "sync_qt6ct"
+label = "Sync Qt6ct Palette"
+description = "Write the Kylver Qt color scheme and activate it in qt6ct.conf."
+section = "Toolkits"
+type = "bool"
+
+[[settings_schema]]
+key = "sync_kdeglobals"
+label = "Sync KDE kdeglobals"
+description = "Merge Kylver palette roles into kdeglobals for KDE and Qt platform plugins."
+section = "Toolkits"
+type = "bool"

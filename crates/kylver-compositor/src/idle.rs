@@ -1160,6 +1160,9 @@ mod tests {
             .expect("ext_session_lock_manager_v1");
         let lock = lock_mgr.lock(&qh, ());
         pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(!client.lock_confirmed);
+        assert!(state.mark_all_outputs_locked_frame_presented());
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
         assert!(client.lock_confirmed);
         assert!(state.core.is_locked());
         assert!(
@@ -1594,6 +1597,8 @@ mod tests {
         let lock_wl = compositor.create_surface(&qh, ());
         let _lock_surf = lock.get_lock_surface(&lock_wl, &output, &qh, ());
         let _inhibitor = inhibit_mgr.create_inhibitor(&lock_wl, &qh, ());
+        pump_cli(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(state.mark_all_outputs_locked_frame_presented());
         pump_cli(&mut display, &mut state, &conn, &mut queue, &mut client);
 
         assert!(state.core.is_locked());

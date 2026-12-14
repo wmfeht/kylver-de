@@ -8,7 +8,8 @@
 //! desktop services (SNI/DBusMenu tray, PipeWire/WirePlumber audio, NetworkManager, UPower +
 //! PowerProfilesDaemon, BlueZ, MPRIS2 media, `org.freedesktop.Notifications` daemon, Fcitx5,
 //! clipboard history, idle inhibition, IANA timezone/solar/lunar helpers, bounded HTTP/process
-//! I/O, and bounded image thumbnails) without linking GPU, Smithay, Rune, or Luau crates.
+//! I/O, bounded image thumbnails, and sandboxed external theme & settings sync) without linking
+//! GPU, Smithay, or Rune crates.
 
 pub mod autostart;
 pub mod bluetooth;
@@ -32,6 +33,7 @@ pub mod pipewire;
 pub mod polkit;
 pub mod portal_picker;
 pub mod power;
+pub mod sync;
 pub mod theme;
 pub mod thumbnails;
 pub mod tray;
@@ -182,6 +184,22 @@ pub use power::{
     PowerProfileSnapshot, PowerService, PowerSnapshot, SessionPowerAction,
     default_charge_limit_state_path, logind_can_result_is_allowed, read_charge_limit,
     read_charge_limit_in, write_charge_limit_in,
+};
+pub use sync::{
+    DEFAULT_SYNC_DEBOUNCE_MS, DetectEnv, HostDetectEnv, HostReloadRunner, MAX_RELOAD_PIPE_BYTES,
+    MAX_SYNC_DEBOUNCE_MS, MAX_SYNC_READ_BYTES, MAX_SYNC_READ_FILES_PER_PATTERN,
+    MAX_SYNC_TARGET_READ_BYTES, MIN_SYNC_DEBOUNCE_MS, MockDetectEnv, MockReloadRunner,
+    OwnedFileRecord, RELOAD_COMMAND_TIMEOUT, RecordedDbusCall, ReloadRunner,
+    SYNC_LEDGER_SCHEMA_VERSION, SYSTEM_FLATPAK_APP_DIR, SyncConfig, SyncLedger,
+    SyncPluginDescriptor, SyncRuntimeInputs, SyncService, TargetLedgerEntry, TargetUserConfig,
+    apply_ini_merge, apply_json_merge, apply_managed_block, apply_toml_merge,
+    create_first_touch_backup, default_sync_config_path, detect_target, expand_sync_path,
+    find_matching_pids_in, find_matching_pids_with_uids_in, format_gsettings_value,
+    gsettings_values_equal, parse_proc_status_real_uid, parse_proc_status_uids,
+    read_allowed_sync_files, read_regular_file_bounded, read_regular_file_bounded_optional,
+    resolve_safe_symlink_destination, sanitize_target_dir_name, sha256_hex,
+    strip_jsonc_comments_and_trailing_commas, strip_managed_block, sync_backups_dir_with_env,
+    sync_config_path_with_env, sync_ledger_path_with_env, unified_diff, verify_safe_write_target,
 };
 pub use theme::{
     BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, SUPPORTED_WALLPAPER_EXTENSIONS, SYSTEM_THEME_PATH,
@@ -601,19 +619,33 @@ pub struct ServicePaths {
     pub command_history: Option<PathBuf>,
     /// Directories scanned for `$PATH` executable completions in the `>` command runner.
     pub path_dirs: Vec<PathBuf>,
+    /// Optional per-user `sync.toml` configuration path (`~/.config/kylver/sync.toml` in live
+    /// mode).
+    pub sync_config: Option<PathBuf>,
+    /// Ascending-precedence external sync plugin search directories (`sync/`).
+    pub sync_dirs: Vec<PathBuf>,
+    /// Optional per-user `input.toml` configuration path (`~/.config/kylver/input.toml` in live
+    /// mode).
+    pub input_config: Option<PathBuf>,
+    /// Optional XDG environment snapshot used by [`SyncService`] to expand anchored paths
+    /// hermetically without touching the host environment in tests.
+    pub xdg_env: Option<kylver_tokens::XdgEnv>,
 }
 
 impl ServicePaths {
     /// Builds paths pointing at the live Linux desktop environment (`~/.config/kylver/*`,
     /// `~/.local/state/kylver`, `~/.cache/kylver`, `$XDG_DATA_DIRS` / `$XDG_DATA_HOME`
-    /// `kylver/{shell.toml,theme.toml,themes,wallpapers}`, and standard XDG application/icon/recent
-    /// locations).
+    /// `kylver/{shell.toml,theme.toml,themes,wallpapers,sync}`, and standard XDG
+    /// application/icon/recent locations).
     #[must_use]
     pub fn live() -> Self {
         let env = kylver_tokens::XdgEnv::from_env();
         let system_shell_configs = kylver_tokens::kylver_data_file_candidates(&env, "shell.toml");
         let system_themes = kylver_tokens::kylver_data_file_candidates(&env, "theme.toml");
         let themes_dirs = kylver_tokens::loader::default_themes_dirs_with_env(&env);
+        let sync_config = sync::sync_config_path_with_env(&env);
+        let sync_dirs = kylver_tokens::default_sync_dirs();
+        let input_config = kylver_tokens::user_input_path_with_env(&env);
         let path_dirs = std::env::var_os("PATH")
             .map(|raw| {
                 std::env::split_paths(&raw)
@@ -639,12 +671,24 @@ impl ServicePaths {
             fcitx5_profile: Some(fcitx5::default_profile_path()),
             command_history: launcher::default_command_history_path(),
             path_dirs,
+            sync_config,
+            sync_dirs,
+            input_config,
+            xdg_env: Some(env),
         }
     }
 
     /// Builds completely isolated paths rooted inside `root` (ideal for `TempDir` unit tests).
     #[must_use]
     pub fn in_dir(root: &Path) -> Self {
+        let xdg = kylver_tokens::XdgEnv {
+            home: Some(root.to_path_buf()),
+            xdg_config_home: Some(root.join("config")),
+            xdg_data_home: Some(root.join("data")),
+            xdg_state_home: Some(root.join("state")),
+            xdg_cache_home: Some(root.join("cache")),
+            ..kylver_tokens::XdgEnv::default()
+        };
         Self {
             system_shell_configs: vec![root.join("system/shell.toml")],
             shell_config: Some(root.join("config/shell.toml")),
@@ -663,6 +707,10 @@ impl ServicePaths {
             fcitx5_profile: Some(root.join("config/fcitx5/profile")),
             command_history: Some(root.join("state/command-history.json")),
             path_dirs: vec![root.join("bin")],
+            sync_config: Some(root.join("config/kylver/sync.toml")),
+            sync_dirs: vec![root.join("system/sync"), root.join("config/kylver/sync")],
+            input_config: Some(root.join("config/kylver/input.toml")),
+            xdg_env: Some(xdg),
         }
     }
 
@@ -687,6 +735,10 @@ impl ServicePaths {
             fcitx5_profile: None,
             command_history: None,
             path_dirs: Vec::new(),
+            sync_config: None,
+            sync_dirs: Vec::new(),
+            input_config: None,
+            xdg_env: None,
         }
     }
 
@@ -789,6 +841,9 @@ struct ServiceHubInner {
     polkit: PolkitAgent,
     portal_picker: PortalPickerService,
     thumbnails: ThumbnailManager,
+    sync: SyncService,
+    input_store: kylver_tokens::InputConfigStore,
+    sync_trigger_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<bool>>>,
     paths: ServicePaths,
     running: Arc<AtomicBool>,
     session_running: Arc<AtomicBool>,
@@ -801,6 +856,10 @@ impl ServiceHubInner {
     fn stop(&self) {
         self.running.store(false, Ordering::Release);
         self.session_running.store(false, Ordering::Release);
+        *self
+            .sync_trigger_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.bluetooth.stop();
         self.idle.stop();
         self.fcitx5.stop();
@@ -822,6 +881,26 @@ impl ServiceHubInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+    }
+
+    fn sync_runtime_inputs(&self) -> SyncRuntimeInputs {
+        let committed_theme = self.theme.committed_snapshot();
+        let input = self.input_store.snapshot().config;
+        SyncRuntimeInputs::from_theme_and_input(&committed_theme, input)
+    }
+
+    fn request_sync(&self, reload_plugins: bool) {
+        if self.sync.is_offline() {
+            return;
+        }
+        if let Some(tx) = self
+            .sync_trigger_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            let _ = tx.send(reload_plugins);
+        }
     }
 
     fn snapshot(&self) -> ShellSnapshot {
@@ -942,7 +1021,28 @@ impl ServiceHubInner {
             snap.theme = next.clone();
             true
         });
+        self.refresh_launcher_themes();
+        self.request_sync(false);
         next
+    }
+
+    fn refresh_launcher_themes(&self) {
+        let theme_entries = self.theme.available_theme_palettes();
+        let theme_names: Vec<String> = theme_entries.iter().map(|(slug, _)| slug.clone()).collect();
+        let theme_palettes: BTreeMap<String, ThemePaletteSummary> =
+            theme_entries.into_iter().collect();
+        self.mutate_slice(ServiceSlice::Launcher, |snap| {
+            let next_tree = launcher::build_kylver_menu_tree(&snap.launcher.apps, &theme_names);
+            if snap.launcher.theme_palettes != theme_palettes
+                || snap.launcher.menu_tree != next_tree
+            {
+                snap.launcher.theme_palettes = theme_palettes;
+                snap.launcher.menu_tree = next_tree;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     fn apply_theme_toml(&self, toml_payload: &str) -> Result<ThemeSnapshot, ServiceError> {
@@ -953,6 +1053,7 @@ impl ServiceHubInner {
             snap.theme = next.clone();
             true
         });
+        self.request_sync(false);
         Ok(next)
     }
 
@@ -964,6 +1065,7 @@ impl ServiceHubInner {
             snap.theme = next.clone();
             true
         });
+        self.request_sync(false);
         Ok(next)
     }
 
@@ -993,7 +1095,10 @@ impl ServiceHubInner {
 
     fn refresh_launcher(&self) {
         let max_recent = self.snapshot().config.launcher.max_recent;
-        let theme_names = self.theme.available_themes();
+        let theme_entries = self.theme.available_theme_palettes();
+        let theme_names: Vec<String> = theme_entries.iter().map(|(slug, _)| slug.clone()).collect();
+        let theme_palettes: BTreeMap<String, ThemePaletteSummary> =
+            theme_entries.into_iter().collect();
         let disk_command_history = self
             .paths
             .command_history
@@ -1009,6 +1114,7 @@ impl ServiceHubInner {
             Some(&self.icon_cache),
             &theme_names,
         )
+        .with_theme_palettes(theme_palettes)
         .with_command_runner_data(
             disk_command_history.clone().unwrap_or_default(),
             path_executables,
@@ -1148,7 +1254,10 @@ impl ServiceHub {
         };
 
         let compositor = KylverCompositorSnapshot::disconnected();
-        let theme_names = theme.available_themes();
+        let theme_entries = theme.available_theme_palettes();
+        let theme_names: Vec<String> = theme_entries.iter().map(|(slug, _)| slug.clone()).collect();
+        let theme_palettes: BTreeMap<String, ThemePaletteSummary> =
+            theme_entries.into_iter().collect();
         let command_history = paths
             .command_history
             .as_deref()
@@ -1164,6 +1273,7 @@ impl ServiceHub {
             Some(&icon_cache),
             &theme_names,
         )
+        .with_theme_palettes(theme_palettes)
         .with_command_runner_data(command_history, path_executables);
 
         let tray = TrayService::with_icon_paths(
@@ -1245,6 +1355,57 @@ impl ServiceHub {
         );
         let polkit = PolkitAgent::offline();
         let portal_picker = PortalPickerService::offline();
+        let sync = if let Some(xdg) = paths.xdg_env.clone() {
+            let sync_config_path = paths
+                .sync_config
+                .clone()
+                .or_else(|| sync::sync_config_path_with_env(&xdg));
+            let ledger_path = paths
+                .state_dir
+                .as_ref()
+                .map(|d| d.join("sync-state.json"))
+                .or_else(|| sync::sync_ledger_path_with_env(&xdg));
+            let backups_dir = paths
+                .state_dir
+                .as_ref()
+                .map(|d| d.join("sync-backups"))
+                .or_else(|| sync::sync_backups_dir_with_env(&xdg));
+            let detector = Arc::new(HostDetectEnv::new(
+                paths.path_dirs.clone(),
+                xdg.data_home()
+                    .map(|d| d.join("flatpak").join("app"))
+                    .into_iter()
+                    .chain(std::iter::once(PathBuf::from(SYSTEM_FLATPAK_APP_DIR)))
+                    .collect(),
+            ));
+            let reloader = Arc::new(HostReloadRunner::new());
+            let tagged_dirs: Vec<(PathBuf, kylver_luau::ManifestSource)> = paths
+                .sync_dirs
+                .iter()
+                .map(|dir| {
+                    (
+                        dir.clone(),
+                        kylver_luau::classify_sync_dir_source(dir, &xdg),
+                    )
+                })
+                .collect();
+            SyncService::with_env_and_runners(
+                xdg,
+                tagged_dirs,
+                sync_config_path,
+                ledger_path,
+                backups_dir,
+                detector,
+                reloader,
+            )
+        } else {
+            SyncService::offline()
+        };
+        let input_store = if let Some(input_path) = paths.input_config.clone() {
+            kylver_tokens::InputConfigStore::load_from_paths(None, Some(input_path))
+        } else {
+            kylver_tokens::InputConfigStore::in_memory(kylver_tokens::InputConfig::default())
+        };
 
         let initial = ShellSnapshot {
             compositor,
@@ -1292,6 +1453,9 @@ impl ServiceHub {
             polkit,
             portal_picker,
             thumbnails,
+            sync,
+            input_store,
+            sync_trigger_tx: Mutex::new(None),
             paths,
             running: Arc::new(AtomicBool::new(false)),
             session_running: Arc::new(AtomicBool::new(false)),
@@ -1522,6 +1686,19 @@ impl ServiceHub {
         &self.inner.portal_picker
     }
 
+    /// Returns the external theme & settings sync service handle.
+    #[must_use]
+    pub fn sync(&self) -> &SyncService {
+        &self.inner.sync
+    }
+
+    /// Builds current [`SyncRuntimeInputs`] from the committed theme snapshot and `input.toml`
+    /// configuration.
+    #[must_use]
+    pub fn sync_runtime_inputs(&self) -> SyncRuntimeInputs {
+        self.inner.sync_runtime_inputs()
+    }
+
     /// Returns the cached [`DisplayBrightnessInfo`] for `connector`, if known.
     #[must_use]
     pub fn brightness_for_connector(&self, connector: &str) -> Option<DisplayBrightnessInfo> {
@@ -1578,15 +1755,20 @@ impl ServiceHub {
         self.inner.monitors.refresh_all(force).await
     }
 
-    /// Schedules a non-blocking background refresh of all tracked monitors on the hub's Tokio
-    /// runtime (no-op in offline mode).
+    /// Schedules a non-blocking background refresh of tracked monitors on the hub's Tokio
+    /// runtime (no-op in offline mode; when `force` is `false`, only refreshes connectors whose
+    /// cache is stale and not already refreshing).
     pub fn request_monitor_brightness_refresh(&self, force: bool) {
         if self.inner.monitors.is_offline() {
             return;
         }
+        if !force {
+            let _ = self.inner.monitors.request_refresh_if_stale();
+            return;
+        }
         let monitors = self.inner.monitors.clone();
         drop(self.inner.runtime_handle.spawn(async move {
-            let _ = monitors.refresh_all(force).await;
+            let _ = monitors.refresh_all(true).await;
         }));
     }
 
@@ -1707,6 +1889,79 @@ impl ServiceHub {
             true
         });
         Ok(result)
+    }
+
+    /// Asynchronously adjusts display brightness relatively by `delta_pct` (`1..=100`).
+    ///
+    /// When falling back to an external DDC/CI monitor (no sysfs backlight), lazily refreshes
+    /// that connector first if its cache is older than [`DEFAULT_BRIGHTNESS_CACHE_TTL`] (and
+    /// outside the post-write holdoff window) so brightness keys stay accurate after external
+    /// monitor OSD changes without background polling.
+    ///
+    /// # Errors
+    /// Returns an error message if no sysfs backlight or DDC/CI display is available or updating
+    /// brightness fails.
+    pub async fn adjust_display_brightness_async(
+        &self,
+        delta_pct: i32,
+    ) -> Result<BacklightStatus, String> {
+        let backlight_root = self
+            .inner
+            .backlight_root
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+
+        if let Some(root) = backlight_root
+            && read_backlight_status_in(&root).available
+        {
+            let hub = self.clone();
+            return tokio::task::spawn_blocking(move || hub.adjust_display_brightness(delta_pct))
+                .await
+                .map_err(|err| format!("display brightness worker failed: {err}"))?;
+        }
+
+        let snap = self.snapshot();
+        let preferred_connector = snap
+            .compositor
+            .focused_output()
+            .map(|o| o.name.as_str())
+            .filter(|name| {
+                snap.brightness_by_connector
+                    .get(*name)
+                    .is_some_and(|info| info.available)
+            })
+            .map(str::to_owned)
+            .or_else(|| {
+                snap.brightness_by_connector
+                    .iter()
+                    .find_map(|(name, info)| info.available.then(|| name.clone()))
+            });
+
+        if let Some(connector) = preferred_connector {
+            let _ = self
+                .inner
+                .monitors
+                .refresh_connector(&connector, false)
+                .await;
+            let updated = self
+                .inner
+                .monitors
+                .adjust_brightness(&connector, delta_pct)?;
+            let status = BacklightStatus {
+                available: updated.available,
+                percent: updated.percent,
+                device: Some(updated.connector),
+            };
+            let result = status.clone();
+            self.inner.mutate_slice(ServiceSlice::Monitor, |snap| {
+                snap.monitor.display_backlight = status;
+                true
+            });
+            return Ok(result);
+        }
+
+        self.adjust_display_brightness(delta_pct)
     }
 
     /// Sets keyboard LED backlight brightness to an absolute `percent` (`0..=100`), updates
@@ -2071,6 +2326,13 @@ impl ServiceHub {
         self.inner.theme.available_themes()
     }
 
+    /// Returns all available themes (bundled presets, system themes, and custom user themes)
+    /// paired with their derived 15-color [`ThemePaletteSummary`].
+    #[must_use]
+    pub fn available_theme_palettes(&self) -> Vec<(String, ThemePaletteSummary)> {
+        self.inner.theme.available_theme_palettes()
+    }
+
     /// Lists all available themes enriched with 15-color [`ThemePaletteSummary`] palettes,
     /// ownership/deletable flags, active status, theme-matched wallpapers, and cached thumbnails.
     #[must_use]
@@ -2150,6 +2412,7 @@ impl ServiceHub {
             snap.theme = next.clone();
             true
         });
+        self.inner.request_sync(false);
         Ok(next)
     }
 
@@ -2164,6 +2427,7 @@ impl ServiceHub {
             snap.theme = next.clone();
             true
         });
+        self.inner.request_sync(false);
         Ok(next)
     }
 
@@ -2178,6 +2442,7 @@ impl ServiceHub {
             snap.theme = next.clone();
             true
         });
+        self.inner.request_sync(false);
         Ok(next)
     }
 
@@ -2649,6 +2914,116 @@ impl ServiceHub {
                 }
             }
         }
+
+        // 5. External theme & settings sync debounced worker + watcher on `sync.toml`,
+        //    `input.toml`, and `sync/` plugin directories.
+        if !self.inner.sync.is_offline() {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+            *self
+                .inner
+                .sync_trigger_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
+
+            let inner = Arc::clone(&self.inner);
+            let running = Arc::clone(&self.inner.running);
+            let rt_for_blocking = rt.clone();
+            let sync_task = rt.spawn(async move {
+                let mut pending = false;
+                let mut needs_reload = false;
+                let sleep = tokio::time::sleep(Duration::from_secs(3600));
+                tokio::pin!(sleep);
+
+                loop {
+                    if !running.load(Ordering::Acquire) {
+                        break;
+                    }
+                    tokio::select! {
+                        msg = rx.recv() => {
+                            match msg {
+                                Some(reload_flag) => {
+                                    needs_reload |= reload_flag;
+                                    pending = true;
+                                    let delay = Duration::from_millis(inner.sync.config().debounce_ms);
+                                    sleep.as_mut().reset(tokio::time::Instant::now() + delay);
+                                }
+                                None => break,
+                            }
+                        }
+                        () = &mut sleep, if pending => {
+                            pending = false;
+                            let do_reload = std::mem::take(&mut needs_reload);
+                            if !running.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let inner_bg = Arc::clone(&inner);
+                            let _ = rt_for_blocking
+                                .spawn_blocking(move || {
+                                    if do_reload {
+                                        if let Err(err) = inner_bg.sync.reload_config() {
+                                            tracing::warn!(
+                                                error = %err,
+                                                "ignoring invalid sync.toml during reload"
+                                            );
+                                        }
+                                        inner_bg.sync.reload_plugins();
+                                    }
+                                    let _ = inner_bg.input_store.reload();
+                                    let cfg = inner_bg.sync.config();
+                                    if cfg.enabled && cfg.auto_sync_on_change {
+                                        let inputs = inner_bg.sync_runtime_inputs();
+                                        if let Err(err) = inner_bg.sync.run(None, false, &inputs) {
+                                            tracing::warn!(
+                                                error = %err,
+                                                "background external theme sync pass failed"
+                                            );
+                                        }
+                                    }
+                                })
+                                .await;
+                        }
+                    }
+                }
+            });
+            self.record_task(sync_task);
+
+            let (sync_cfg_path, sync_dirs) = self.inner.sync.watched_paths();
+            let mut sync_targets = Vec::new();
+            if let Some(cfg_path) = sync_cfg_path {
+                sync_targets.push(WatchTarget::file(cfg_path));
+            }
+            if let Some(input_path) = self.inner.paths.input_config.clone() {
+                sync_targets.push(WatchTarget::file(input_path));
+            }
+            for dir in &sync_dirs {
+                sync_targets.push(WatchTarget::dir(dir.clone()));
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        let sub = entry.path();
+                        if sub.is_dir() {
+                            sync_targets.push(WatchTarget::dir(sub));
+                        }
+                    }
+                }
+            }
+            if !sync_targets.is_empty() {
+                let inner = Arc::clone(&self.inner);
+                match spawn_debounced_watcher(
+                    &rt,
+                    sync_targets,
+                    DEFAULT_DEBOUNCE,
+                    Arc::clone(&self.inner.running),
+                    move || {
+                        inner.request_sync(true);
+                    },
+                ) {
+                    Ok(guard) => self.record_watcher(guard),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to start external sync watcher");
+                    }
+                }
+            }
+        }
     }
 
     /// Starts live Slice 2 desktop session services on the shared background Tokio runtime:
@@ -2684,12 +3059,8 @@ impl ServiceHub {
                 .start(&rt, Arc::clone(&running), move |next| {
                     if let Some(inner) = weak.upgrade() {
                         inner.mutate_slice(ServiceSlice::Tray, |snap| {
-                            if snap.tray != next {
-                                snap.tray = next;
-                                true
-                            } else {
-                                false
-                            }
+                            snap.tray = next;
+                            true
                         });
                     }
                 });
@@ -3919,5 +4290,76 @@ mod tests {
         let cleared_disk = hub.clear_command_history().expect("clear persisted");
         assert_eq!(cleared_disk, 1);
         assert!(CommandHistoryStore::load_from_path(&hist_path).is_empty());
+    }
+
+    #[test]
+    fn service_hub_adjust_display_brightness_async_lazily_refreshes_stale_ddc_before_stepping() {
+        let dir = tempfile::tempdir().expect("desktop tempdir");
+        let empty_bl_dir = dir.path().join("empty_backlight");
+        let drm_dir = dir.path().join("drm");
+        std::fs::create_dir_all(&empty_bl_dir).expect("mkdir empty backlight");
+        std::fs::create_dir_all(drm_dir.join("card0-DP-1/ddc/i2c-7")).expect("mkdir ddc");
+
+        let transport = Arc::new(InMemoryDdcTransport::new().with_bus(7, 60));
+        let ttl = Duration::from_millis(45);
+        let monitors = MonitorBrightnessService::with_deps(
+            drm_dir,
+            empty_bl_dir.clone(),
+            Arc::clone(&transport) as Arc<dyn DdcTransport>,
+            ttl,
+            Duration::from_millis(200),
+            Duration::from_millis(15),
+            None,
+        );
+        let hub = ServiceHub::offline_with_monitors(monitors);
+        hub.set_monitor_sysfs_roots(Some(empty_bl_dir), None);
+
+        hub.update_compositor_snapshot(CompositorSnapshot {
+            outputs: vec![kylver_protocol::ipc::OutputSummary {
+                name: "DP-1".to_owned(),
+                width: 2560,
+                height: 1440,
+                refresh_mhz: 144_000,
+                scale_120: 120,
+                focused: true,
+                ..kylver_protocol::ipc::OutputSummary::default()
+            }],
+            ..CompositorSnapshot::default()
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while hub
+            .snapshot()
+            .brightness_by_connector
+            .get("DP-1")
+            .is_none_or(|b| !b.available || b.percent != 60)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(transport.get_calls(), vec![7]);
+
+        // Stay idle well past TTL: no background polling occurs.
+        std::thread::sleep(ttl * 3);
+        assert_eq!(transport.get_calls(), vec![7]);
+
+        // Simulate external monitor OSD change to 85% before pressing brightness-down (-5%).
+        transport.set_bus_value(7, 85);
+        let stepped = hub
+            .runtime_handle()
+            .block_on(hub.adjust_display_brightness_async(-5))
+            .expect("async step -5");
+        assert_eq!(stepped.percent, 80);
+        assert_eq!(transport.get_calls(), vec![7, 7]);
+
+        // Immediate second press stays inside TTL + write holdoff -> no redundant get_brightness.
+        let stepped_again = hub
+            .runtime_handle()
+            .block_on(hub.adjust_display_brightness_async(-5))
+            .expect("second async step -5");
+        assert_eq!(stepped_again.percent, 75);
+        assert_eq!(transport.get_calls(), vec![7, 7]);
+
+        hub.stop();
     }
 }

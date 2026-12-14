@@ -1,0 +1,46 @@
+id = "kylver.neovim"
+name = "Neovim"
+version = "0.1.0"
+kind = "sync"
+entry = "sync.luau"
+category = "editor"
+description = "Writes a Lua module exporting the active Kylver theme metadata, optional native colorscheme, and full tone-adjusted palette."
+default_mode = "auto"
+
+templates = [
+    "templates/kylver_theme.lua.tmpl",
+]
+
+[detect]
+binaries = ["nvim"]
+paths = [
+    "$XDG_CONFIG_HOME/nvim",
+]
+
+[permissions]
+writes = [
+    "$XDG_CONFIG_HOME/nvim/lua/kylver_theme.lua",
+]
+reads = []
+gsettings_schemas = []
+signals = []
+commands = []
+dbus = []
+
+[defaults]
+prefer_native_theme = true
+transparent_bg = false
+
+[[settings_schema]]
+key = "prefer_native_theme"
+label = "Prefer Native Colorscheme Hint"
+description = "Export the theme's [external.neovim].colorscheme hint when tone is set to default; non-default tones always expose generated palette colors."
+section = "Appearance"
+type = "bool"
+
+[[settings_schema]]
+key = "transparent_bg"
+label = "Transparent Background"
+description = "Set transparent_bg = true in the generated Neovim theme module."
+section = "Appearance"
+type = "bool"

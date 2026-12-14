@@ -1920,11 +1920,15 @@ pub enum BadgeTone {
     Accent,
     /// Neutral muted pill.
     Muted,
-    /// Error / conflict danger pill.
+    /// Positive / synced success pill.
+    Success,
+    /// Attention / conflict warning pill.
+    Warning,
+    /// Error / danger pill.
     Danger,
 }
 
-/// Compact status pill badge (`Active`, `Disabled`, `Error`, `Match`, `Custom`).
+/// Compact status pill badge (`Active`, `Synced`, `Conflict`, `Disabled`, `Error`, `Match`, `Custom`).
 #[must_use]
 pub fn badge_pill(look: &KylverLook, label: impl Into<String>, tone: BadgeTone) -> El {
     let kit = &look.kit;
@@ -1936,6 +1940,8 @@ pub fn badge_pill(look: &KylverLook, label: impl Into<String>, tone: BadgeTone) 
             c.text_accent,
         ),
         BadgeTone::Muted => (look.fill.muted, panel_border(look), c.text_muted),
+        BadgeTone::Success => (c.success.bg, c.success.border, c.success.fg),
+        BadgeTone::Warning => (c.warning.bg, c.warning.border, c.warning.fg),
         BadgeTone::Danger => (c.danger.bg, c.danger.border, c.danger.fg),
     };
     row()
@@ -3188,7 +3194,16 @@ pub fn monitor_arrangement_canvas(
             (card_surface(look), 1.0, control_border(look))
         };
 
-        let res_label = format!("{}×{}", output.width, output.height);
+        let res_label = if output.refresh_mhz > 0 {
+            format!(
+                "{}×{} · {}",
+                output.width,
+                output.height,
+                crate::pages::displays::format_refresh_label(output.refresh_mhz)
+            )
+        } else {
+            format!("{}×{}", output.width, output.height)
+        };
         let name_drag = output.name.clone();
         let name_click = output.name.clone();
         let name_key = output.name.clone();

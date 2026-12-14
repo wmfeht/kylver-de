@@ -13,13 +13,14 @@ pub mod recent;
 pub mod routes;
 pub mod search;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use kylver_protocol::ipc::WindowSummary;
 
 use crate::config::LauncherConfig;
 use crate::icon_lookup::XdgIconCache;
-use crate::theme::bundled_preset_names;
+use crate::theme::{ThemePaletteSummary, bundled_preset_names, bundled_presets, preset_by_name};
 
 pub use actions::{
     build_command_line_with_env, build_desktop_app_command, build_exec_command,
@@ -60,6 +61,16 @@ pub use search::{
     search_score, searchable_token,
 };
 
+fn bundled_theme_palettes() -> BTreeMap<String, ThemePaletteSummary> {
+    bundled_presets()
+        .into_iter()
+        .map(|tokens| {
+            let palette = ThemePaletteSummary::from_tokens(&tokens);
+            (tokens.name, palette)
+        })
+        .collect()
+}
+
 /// Immutable reactive snapshot of launcher data maintained inside [`crate::ShellSnapshot`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LauncherSnapshot {
@@ -73,6 +84,9 @@ pub struct LauncherSnapshot {
     pub pins: PinStore,
     /// Built-in Kylver menu tree populated with apps and bundled theme presets.
     pub menu_tree: MenuTree,
+    /// Derived 15-color palette summaries keyed by theme slug (bundled dark/light presets,
+    /// system themes, and custom user themes) for inline theme color previews.
+    pub theme_palettes: BTreeMap<String, ThemePaletteSummary>,
     /// Persistent MRU history for the `>` command runner (`command-history.json`).
     pub command_history: CommandHistoryStore,
     /// Cached deduplicated sorted `$PATH` executable basenames for `>` command completion.
@@ -96,6 +110,7 @@ impl LauncherSnapshot {
             recent_files: Vec::new(),
             pins: PinStore::default(),
             menu_tree,
+            theme_palettes: bundled_theme_palettes(),
             command_history: CommandHistoryStore::default(),
             path_executables: Vec::new(),
         }
@@ -147,15 +162,34 @@ impl LauncherSnapshot {
         let mut pins = pins_path.map(PinStore::load_or_default).unwrap_or_default();
         pins.seed_defaults_from_apps(&apps);
         let menu_tree = build_kylver_menu_tree(&apps, theme_names);
+        let mut theme_palettes = BTreeMap::new();
+        for name in theme_names {
+            let slug = name.as_ref();
+            if let Some(tokens) = preset_by_name(slug) {
+                theme_palettes.insert(slug.to_owned(), ThemePaletteSummary::from_tokens(&tokens));
+            }
+        }
         Self {
             apps,
             open_windows,
             recent_files,
             pins,
             menu_tree,
+            theme_palettes,
             command_history: CommandHistoryStore::default(),
             path_executables: Vec::new(),
         }
+    }
+
+    /// Attaches theme palette preview summaries (including custom user and system themes) to this
+    /// snapshot.
+    #[must_use]
+    pub fn with_theme_palettes(
+        mut self,
+        theme_palettes: BTreeMap<String, ThemePaletteSummary>,
+    ) -> Self {
+        self.theme_palettes = theme_palettes;
+        self
     }
 
     /// Attaches command-runner history and cached `$PATH` executable basenames to this snapshot.

@@ -7,14 +7,16 @@
 use std::os::fd::{BorrowedFd, OwnedFd};
 
 use kylver_protocol::shm_ring::{
-    DEFAULT_MAX_INSTANCES, FrameCommitMeta, INSTANCE_BYTE_SIZE, PanelGlassSpec, RING_SLOTS,
-    RingLayout, ShmRingError, ShmRingWriter,
+    DEFAULT_MAX_INSTANCES, FrameCommitMeta, INSTANCE_BYTE_SIZE, ImagePageUpdate,
+    MAX_IMAGE_REGION_BYTES, PanelGlassSpec, RING_SLOTS, RingLayout, ShmRingError, ShmRingWriter,
+    encoded_image_delta_size,
 };
 use kylver_services::ServiceSlice;
+use rune::image::pixels::ImagePage;
 use rune::render::Instance;
 use rune::text::ATLAS_SIZE;
 use rune::{
-    Cx, El, Env, FontSmoothing, Ime, KeyEvent, KeyModifierState, Mods, Picked, PointerButton,
+    Cx, El, Env, FontSmoothing, Ime, KeyEvent, KeyModifierState, Mods, Pick, Picked, PointerButton,
     Runtime, TouchPhase, Tx,
 };
 use thiserror::Error;
@@ -40,8 +42,18 @@ pub enum PanelRuntimeError {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SentImagePageState {
+    active: bool,
+    width: u32,
+    height: u32,
+}
+
+/// Minimum per-slot RGBA8 image region size allocated once a panel emits `KIND_IMAGE` pages (`1 MiB`).
+const INITIAL_IMAGE_REGION_BYTES: usize = 1024 * 1024;
+
 /// CPU-only Rune runtime paired with a double-buffered [`ShmRingWriter`] and incremental `R8`
-/// glyph atlas dirty-row tracking.
+/// glyph atlas and RGBA8 image atlas dirty-row tracking.
 pub struct CpuPanelRuntime<S: 'static> {
     panel_id: String,
     runtime: Runtime<S>,
@@ -57,6 +69,8 @@ pub struct CpuPanelRuntime<S: 'static> {
     last_atlas_height: u32,
     last_atlas_resets: u64,
     force_full_atlas_resync: bool,
+    last_image_pages: Vec<SentImagePageState>,
+    force_full_image_resync: bool,
     logical_size: (f32, f32),
     scale: f32,
 }
@@ -144,6 +158,8 @@ impl<S: 'static> CpuPanelRuntime<S> {
             last_atlas_height: 0,
             last_atlas_resets,
             force_full_atlas_resync: false,
+            last_image_pages: Vec::new(),
+            force_full_image_resync: false,
             logical_size: (safe_w, safe_h),
             scale: safe_scale,
         })
@@ -228,10 +244,11 @@ impl<S: 'static> CpuPanelRuntime<S> {
         self.dirty = true;
     }
 
-    /// Forces a full `0..max_seen_row` `R8` glyph atlas upload on the next committed frame
-    /// (called after compositor `gpu_reset` or ring re-attachment).
+    /// Forces a full `0..max_seen_row` `R8` glyph atlas and RGBA8 image atlas upload on the next
+    /// committed frame (called after compositor `gpu_reset` or ring re-attachment).
     pub fn force_full_atlas_resync(&mut self) {
         self.force_full_atlas_resync = true;
+        self.force_full_image_resync = true;
         self.dirty = true;
     }
 
@@ -287,7 +304,12 @@ impl<S: 'static> CpuPanelRuntime<S> {
     /// Forwards a panel-local pointer motion event into Rune.
     pub fn pointer_move(&mut self, x: f32, y: f32) {
         self.runtime.pointer_move(x, y);
-        let next_hover = self.runtime.element_at(x, y);
+        // Query live interactive hit targets first so `.inert()` decorative overlays (such as
+        // `startmenu-panel-border`) never shadow hover transitions between buttons underneath.
+        let next_hover = self
+            .runtime
+            .element_at_with(x, y, Pick::new().interactive(true))
+            .or_else(|| self.runtime.element_at(x, y));
         if next_hover != self.last_hover
             || self.runtime.pressing()
             || self.runtime.has_pending_input()
@@ -462,6 +484,7 @@ impl<S: 'static> CpuPanelRuntime<S> {
         self.dirty
             || self.wants_next_frame
             || self.force_full_atlas_resync
+            || self.force_full_image_resync
             || self.runtime.has_pending_input()
     }
 
@@ -495,7 +518,37 @@ impl<S: 'static> CpuPanelRuntime<S> {
             }
         })?;
 
-        self.ensure_ring_capacity(instance_count, atlas_height)?;
+        let has_image_activity = !self.runtime.images.pages.is_empty()
+            || !self.last_image_pages.is_empty()
+            || self.ring.layout().image_region_bytes() > 0;
+        let (delta_image_bytes, full_image_bytes) = if has_image_activity {
+            let delta_updates = collect_image_updates(
+                &self.runtime.images.pages,
+                &self.last_image_pages,
+                self.force_full_image_resync,
+            )?;
+            let delta_bytes = encoded_image_delta_size(&delta_updates)?;
+            let full_bytes = if self.force_full_image_resync {
+                delta_bytes
+            } else {
+                let full_updates = collect_image_updates(
+                    &self.runtime.images.pages,
+                    &self.last_image_pages,
+                    true,
+                )?;
+                encoded_image_delta_size(&full_updates)?
+            };
+            (delta_bytes, full_bytes)
+        } else {
+            (0, 0)
+        };
+
+        self.ensure_ring_capacity(
+            instance_count,
+            atlas_height,
+            delta_image_bytes,
+            full_image_bytes,
+        )?;
 
         let current_resets = self.runtime.text.atlas.resets();
         if current_resets != self.last_atlas_resets {
@@ -548,6 +601,38 @@ impl<S: 'static> CpuPanelRuntime<S> {
             )?;
         }
 
+        if self.ring.layout().image_region_bytes() > 0 {
+            let full_resync = self.force_full_image_resync;
+            let page_count = u32::try_from(self.runtime.images.pages.len()).map_err(|_| {
+                PanelRuntimeError::CapacityOverflow {
+                    reason: "image atlas page count overflowed u32",
+                }
+            })?;
+            let updates = collect_image_updates(
+                &self.runtime.images.pages,
+                &self.last_image_pages,
+                full_resync,
+            )?;
+            let _written_img =
+                self.ring
+                    .write_slot_image_delta(slot, full_resync, page_count, &updates)?;
+            for page in &mut self.runtime.images.pages {
+                page.dirty = None;
+            }
+            self.last_image_pages = self
+                .runtime
+                .images
+                .pages
+                .iter()
+                .map(|p| SentImagePageState {
+                    active: p.is_active(),
+                    width: if p.is_active() { p.width } else { 0 },
+                    height: if p.is_active() { p.height } else { 0 },
+                })
+                .collect();
+            self.force_full_image_resync = false;
+        }
+
         self.dirty = false;
         self.wants_next_frame = animating;
         self.in_flight_seq = Some(self.frame_seq);
@@ -569,11 +654,14 @@ impl<S: 'static> CpuPanelRuntime<S> {
         &mut self,
         needed_instances: usize,
         needed_atlas_height: u32,
+        needed_delta_image_bytes: usize,
+        needed_full_image_bytes: usize,
     ) -> Result<(), PanelRuntimeError> {
         let cur = *self.ring.layout();
         let needs_instances_growth = needed_instances > cur.max_instances() as usize;
         let needs_atlas_growth = needed_atlas_height > cur.atlas_max_height();
-        if !needs_instances_growth && !needs_atlas_growth {
+        let needs_image_growth = needed_delta_image_bytes > cur.image_region_bytes();
+        if !needs_instances_growth && !needs_atlas_growth && !needs_image_growth {
             return Ok(());
         }
 
@@ -603,21 +691,128 @@ impl<S: 'static> CpuPanelRuntime<S> {
             cur.atlas_max_height()
         };
 
-        let next_layout = RingLayout::new(next_instances, ATLAS_SIZE, next_atlas_height)?;
+        let required_image_bytes = needed_full_image_bytes.max(needed_delta_image_bytes);
+        if required_image_bytes > MAX_IMAGE_REGION_BYTES as usize {
+            return Err(PanelRuntimeError::CapacityOverflow {
+                reason: "image atlas delta exceeded MAX_IMAGE_REGION_BYTES",
+            });
+        }
+        let next_image_region_bytes = if required_image_bytes == 0 && cur.image_region_bytes() == 0
+        {
+            0_u32
+        } else {
+            let grown = required_image_bytes
+                .max(cur.image_region_bytes())
+                .max(INITIAL_IMAGE_REGION_BYTES)
+                .checked_next_power_of_two()
+                .unwrap_or(MAX_IMAGE_REGION_BYTES as usize)
+                .min(MAX_IMAGE_REGION_BYTES as usize);
+            u32::try_from(grown).map_err(|_| PanelRuntimeError::CapacityOverflow {
+                reason: "image region bytes overflowed u32",
+            })?
+        };
+
+        let next_layout = RingLayout::with_image_region(
+            next_instances,
+            ATLAS_SIZE,
+            next_atlas_height,
+            next_image_region_bytes,
+        )?;
         let memfd_name = sanitize_memfd_name(&self.panel_id);
         self.ring = ShmRingWriter::create(&memfd_name, next_layout)?;
         self.ring_needs_reattach = true;
         self.force_full_atlas_resync = true;
+        if next_image_region_bytes > 0 {
+            self.force_full_image_resync = true;
+        }
         self.next_slot = 0;
         tracing::debug!(
             panel_id = %self.panel_id,
             max_instances = next_instances,
             atlas_max_height = next_atlas_height,
+            image_region_bytes = next_image_region_bytes,
             byte_size = self.ring.byte_size(),
             "grew panel memfd ring"
         );
         Ok(())
     }
+}
+
+fn collect_image_updates<'a>(
+    pages: &'a [ImagePage],
+    prev: &[SentImagePageState],
+    full_resync: bool,
+) -> Result<Vec<ImagePageUpdate<'a>>, PanelRuntimeError> {
+    let mut updates = Vec::new();
+    for (idx, page) in pages.iter().enumerate() {
+        let page_idx = u32::try_from(idx).map_err(|_| PanelRuntimeError::CapacityOverflow {
+            reason: "image page index overflowed u32",
+        })?;
+        let prior = prev.get(idx).copied();
+        if !page.is_active() || page.width == 0 || page.height == 0 {
+            if full_resync || prior.is_some_and(|p| p.active) {
+                updates.push(ImagePageUpdate {
+                    page_idx,
+                    active: false,
+                    width: 0,
+                    height: 0,
+                    dirty_y_start: 0,
+                    dirty_y_end: 0,
+                    rgba: &[],
+                });
+            }
+            continue;
+        }
+
+        let (w, h) = (page.width, page.height);
+        let row_bytes = (w as usize)
+            .checked_mul(4)
+            .ok_or(PanelRuntimeError::CapacityOverflow {
+                reason: "image page row stride overflowed usize",
+            })?;
+        let max_rows = u32::try_from(page.data.len() / row_bytes.max(1)).unwrap_or(0);
+        let clamped_h = h.min(max_rows);
+        if clamped_h == 0 {
+            if full_resync || prior.is_some_and(|p| p.active) {
+                updates.push(ImagePageUpdate {
+                    page_idx,
+                    active: false,
+                    width: 0,
+                    height: 0,
+                    dirty_y_start: 0,
+                    dirty_y_end: 0,
+                    rgba: &[],
+                });
+            }
+            continue;
+        }
+
+        let resized_or_new =
+            full_resync || prior.is_none_or(|p| !p.active || p.width != w || p.height != clamped_h);
+        let dirty_range = if resized_or_new {
+            Some((0_u32, clamped_h))
+        } else {
+            page.dirty
+                .map(|(y0, y1)| (y0.min(clamped_h), y1.min(clamped_h)))
+        };
+
+        if let Some((y0, y1)) = dirty_range
+            && y1 > y0
+        {
+            let start = (y0 as usize) * row_bytes;
+            let end = (y1 as usize) * row_bytes;
+            updates.push(ImagePageUpdate {
+                page_idx,
+                active: true,
+                width: w,
+                height: clamped_h,
+                dirty_y_start: y0,
+                dirty_y_end: y1,
+                rgba: &page.data[start..end],
+            });
+        }
+    }
+    Ok(updates)
 }
 
 fn sanitize_memfd_name(panel_id: &str) -> String {
@@ -670,6 +865,9 @@ type GeometryHook<S> =
     Box<dyn Fn(&S, &SurfaceSpec, (f32, f32), bool) -> crate::overlay_host::LogicalRect>;
 type ExclusiveZoneHook<S> =
     Box<dyn Fn(&S, &SurfaceSpec, bool, bool) -> Option<(crate::surface::BarEdge, u32)>>;
+type InputRegionHook<S> = Box<
+    dyn Fn(&S, &SurfaceSpec, &[rune::ElementInfo]) -> Option<Vec<crate::overlay_host::LogicalRect>>,
+>;
 
 /// Generic [`PanelDriver`] wrapper hosting any concrete Rune state type `S` inside a CPU-only
 /// [`CpuPanelRuntime<S>`] without requiring components to touch Wayland or `memfd` plumbing.
@@ -687,6 +885,7 @@ pub struct RunePanelComponent<S: 'static> {
     keyboard_mode_fn: Option<KeyboardModeHook<S>>,
     geometry_fn: Option<GeometryHook<S>>,
     exclusive_zone_fn: Option<ExclusiveZoneHook<S>>,
+    input_region_fn: Option<InputRegionHook<S>>,
 }
 
 impl<S: 'static> RunePanelComponent<S> {
@@ -729,6 +928,7 @@ impl<S: 'static> RunePanelComponent<S> {
             keyboard_mode_fn: None,
             geometry_fn: None,
             exclusive_zone_fn: None,
+            input_region_fn: None,
         })
     }
 
@@ -833,6 +1033,22 @@ impl<S: 'static> RunePanelComponent<S> {
         hook: impl Fn(&S, &SurfaceSpec, bool, bool) -> Option<(crate::surface::BarEdge, u32)> + 'static,
     ) -> Self {
         self.exclusive_zone_fn = Some(Box::new(hook));
+        self
+    }
+
+    /// Installs a dynamic `wl_surface` input region resolver `(state, spec, elements)` reading
+    /// live state `S` and laid-out Rune elements.
+    #[must_use]
+    pub fn with_input_region_fn(
+        mut self,
+        hook: impl Fn(
+            &S,
+            &SurfaceSpec,
+            &[rune::ElementInfo],
+        ) -> Option<Vec<crate::overlay_host::LogicalRect>>
+        + 'static,
+    ) -> Self {
+        self.input_region_fn = Some(Box::new(hook));
         self
     }
 
@@ -1069,6 +1285,12 @@ impl<S: 'static> PanelDriver for RunePanelComponent<S> {
             }
         }
     }
+
+    fn input_region(&self) -> Option<Vec<crate::overlay_host::LogicalRect>> {
+        let hook = self.input_region_fn.as_ref()?;
+        let elements = self.runtime.runtime().elements();
+        hook(&self.runtime.runtime().state, &self.spec, &elements)
+    }
 }
 
 fn component_host_view(host: &ComponentHost, cx: &mut Cx<ComponentHost>) -> El {
@@ -1273,6 +1495,15 @@ impl PanelDriver for ComponentPanelDriver {
         _dispatcher: &ShellDispatcher,
     ) -> Result<Option<FrameCommitMeta>, PanelRuntimeError> {
         self.runtime.step_frame(dt, self.spec.glass_spec())
+    }
+
+    fn input_region(&self) -> Option<Vec<crate::overlay_host::LogicalRect>> {
+        let host = &self.runtime.runtime().state;
+        if !host.component.has_custom_input_region() {
+            return None;
+        }
+        let elements = self.runtime.runtime().elements();
+        host.component.input_region(&host.ctx, &elements)
     }
 }
 
@@ -1886,5 +2117,220 @@ mod tests {
             after_row0_y < before_row0_y,
             "vertical touch pan must scroll list content upward (before={before_row0_y}, after={after_row0_y})"
         );
+    }
+
+    #[test]
+    fn pointer_move_under_inert_overlay_marks_dirty_between_interactive_buttons() {
+        use rune::row;
+
+        fn overlay_view(_state: &TestState, _cx: &mut Cx<TestState>) -> El {
+            let btn_a = el()
+                .key("btn-a")
+                .w(40.0)
+                .h(40.0)
+                .fill(Color::TRANSPARENT)
+                .hover_fill(Color {
+                    r: 0.2,
+                    g: 0.5,
+                    b: 0.9,
+                    a: 0.4,
+                })
+                .on_press(|s: &mut TestState| s.clicks += 1);
+            let btn_b = el()
+                .key("btn-b")
+                .w(40.0)
+                .h(40.0)
+                .fill(Color::TRANSPARENT)
+                .hover_fill(Color {
+                    r: 0.9,
+                    g: 0.2,
+                    b: 0.2,
+                    a: 0.4,
+                })
+                .on_press(|s: &mut TestState| s.clicks += 1);
+            let inert_border = el()
+                .key("inert-panel-border")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .border(1.0, Color::WHITE.alpha(0.2))
+                .inert();
+            row()
+                .key("panel")
+                .w_full()
+                .h_full()
+                .gap(8.0)
+                .child(btn_a)
+                .child(btn_b)
+                .child(inert_border)
+        }
+
+        let mut rt = CpuPanelRuntime::new(
+            "inert-hover-test",
+            TestState::default(),
+            overlay_view,
+            (160.0, 60.0),
+            1.0,
+        )
+        .expect("create runtime");
+        let _ = rt
+            .step_frame(0.0, PanelGlassSpec::default())
+            .expect("initial frame");
+        assert!(!rt.needs_frame());
+
+        let (ax, ay) = rt.runtime().find("btn-a").expect("btn-a");
+        let (bx, by) = rt.runtime().find("btn-b").expect("btn-b");
+
+        rt.pointer_move(ax, ay);
+        assert!(rt.needs_frame(), "hovering btn-a must mark runtime dirty");
+        let _ = rt
+            .step_frame(0.1, PanelGlassSpec::default())
+            .expect("hover btn-a");
+        rt.runtime_mut().settle_all();
+        let _ = rt
+            .step_frame(0.1, PanelGlassSpec::default())
+            .expect("settle btn-a");
+
+        // Moving directly to btn-b underneath the `.inert()` border overlay must still mark dirty.
+        rt.pointer_move(bx, by);
+        assert!(
+            rt.needs_frame(),
+            "moving from btn-a to btn-b beneath an inert overlay must mark runtime dirty"
+        );
+    }
+
+    #[test]
+    fn cpu_panel_runtime_streams_image_atlas_deltas_and_reuses_steady_frames() {
+        use kylver_protocol::shm_ring::{RING_VERSION_IMAGES, ShmRingReader};
+        use rune::{Pixels, SurfaceFit};
+
+        struct ImgPanelState {
+            pixels: Option<Pixels>,
+            tick: u32,
+        }
+
+        fn img_panel_view(state: &ImgPanelState, _cx: &mut Cx<ImgPanelState>) -> El {
+            let mut root = el().w_full().h_full();
+            if let Some(px) = state.pixels.as_ref() {
+                root = root.child(el().size(96.0, 54.0).pixels_fit(px, SurfaceFit::Fill));
+            }
+            root
+        }
+
+        let mut rgba = Vec::with_capacity(64 * 36 * 4);
+        for _ in 0..(64 * 36) {
+            rgba.extend_from_slice(&[240, 80, 30, 255]);
+        }
+        let px = Pixels::from_rgba(64, 36, rgba);
+
+        let mut rt = CpuPanelRuntime::new(
+            "img-stream-test",
+            ImgPanelState {
+                pixels: Some(px),
+                tick: 0,
+            },
+            img_panel_view,
+            (120.0, 80.0),
+            1.0,
+        )
+        .expect("create runtime");
+        assert_eq!(rt.ring_layout().image_region_bytes(), 0);
+        let _ = rt.take_ring_reattach();
+
+        // First frame emitting KIND_IMAGE must auto-grow the ring to v2 with an image region and
+        // request ring reattach.
+        let meta1 = rt
+            .step_frame(0.0, PanelGlassSpec::default())
+            .expect("step 1")
+            .expect("commit 1");
+        assert!(
+            rt.take_ring_reattach(),
+            "growing to v2 image ring must request reattach"
+        );
+        assert!(rt.ring_layout().image_region_bytes() > 0);
+        assert_eq!(rt.ring_layout().to_header().version, RING_VERSION_IMAGES);
+
+        let reader = ShmRingReader::from_fd(
+            rt.try_clone_ring_fd().expect("clone fd"),
+            rt.ring_layout().total_byte_size(),
+        )
+        .expect("open v2 reader");
+        let delta1 = reader
+            .read_slot_image_delta(meta1.slot_idx as usize)
+            .expect("read delta 1")
+            .expect("image delta present");
+        assert!(delta1.full_resync);
+        assert!(delta1.page_count >= 1);
+        assert!(!delta1.updates.is_empty());
+        assert!(delta1.updates[0].active);
+        assert!(!delta1.updates[0].rgba.is_empty());
+
+        // Subsequent redraw with the same stable `Pixels` handle must emit zero dirty image
+        // records (zero per-frame pixel re-uploads!).
+        rt.update_state(|s, _tx| {
+            s.tick += 1;
+            true
+        });
+        let meta2 = rt
+            .step_frame(1.0 / 60.0, PanelGlassSpec::default())
+            .expect("step 2")
+            .expect("commit 2");
+        assert!(!rt.take_ring_reattach());
+        let delta2 = reader
+            .read_slot_image_delta(meta2.slot_idx as usize)
+            .expect("read delta 2")
+            .expect("header present");
+        assert!(!delta2.full_resync);
+        assert_eq!(delta2.page_count, delta1.page_count);
+        assert!(
+            delta2.updates.is_empty(),
+            "stable Pixels handle must produce zero dirty image records on steady redraw"
+        );
+
+        // `force_full_atlas_resync` (e.g. after gpu_reset) must resend full image pages.
+        rt.force_full_atlas_resync();
+        let meta3 = rt
+            .step_frame(1.0 / 60.0, PanelGlassSpec::default())
+            .expect("step 3")
+            .expect("commit 3");
+        let delta3 = reader
+            .read_slot_image_delta(meta3.slot_idx as usize)
+            .expect("read delta 3")
+            .expect("resync delta");
+        assert!(delta3.full_resync);
+        assert!(!delta3.updates.is_empty());
+
+        // Removing the image and settling exit transitions stops emitting KIND_IMAGE instances
+        // and resting the image atlas clears page_count to 0 so the host releases GPU textures.
+        rt.update_state(|s, _tx| {
+            s.pixels = None;
+            true
+        });
+        let _meta4 = rt
+            .step_frame(1.0 / 60.0, PanelGlassSpec::default())
+            .expect("step 4")
+            .expect("commit 4");
+        rt.runtime_mut().settle_all();
+        rt.mark_dirty();
+        let _meta4b = rt
+            .step_frame(1.0 / 60.0, PanelGlassSpec::default())
+            .expect("step 4b")
+            .expect("commit 4b");
+        assert!(
+            !rt.instances()
+                .iter()
+                .any(|inst| inst.params[1] == rune::render::KIND_IMAGE),
+            "removing the image node and settling must stop emitting KIND_IMAGE instances"
+        );
+        rt.runtime_mut().images.rest();
+        rt.mark_dirty();
+        let meta5 = rt
+            .step_frame(1.0 / 60.0, PanelGlassSpec::default())
+            .expect("step 5")
+            .expect("commit 5");
+        let delta5 = reader
+            .read_slot_image_delta(meta5.slot_idx as usize)
+            .expect("read delta 5")
+            .expect("cleared delta");
+        assert_eq!(delta5.page_count, 0);
+        assert!(delta5.updates.is_empty());
     }
 }

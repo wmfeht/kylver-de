@@ -1330,4 +1330,186 @@ mod tests {
 
         server.join().expect("server thread finished");
     }
+
+    #[test]
+    fn mock_socket_sync_round_trip_human_and_json() {
+        use kylver_protocol::ipc::{
+            SyncCommand, SyncFileDiff, SyncPreviewReport, SyncRunReport, SyncStatusSnapshot,
+            SyncTargetMode, SyncTargetPreview, SyncTargetRunOutcome, SyncTargetState,
+            SyncTargetSummary, SyncToneOverride,
+        };
+        use kylver_tokens::ThemeTone;
+
+        let status_snap = SyncStatusSnapshot {
+            enabled: true,
+            auto_sync_on_change: true,
+            global_tone: ThemeTone::Darker,
+            last_context_hash: Some("sha256:cafe".to_owned()),
+            targets: vec![SyncTargetSummary {
+                id: "kylver.kitty".to_owned(),
+                name: "Kitty Terminal".to_owned(),
+                category: "terminal".to_owned(),
+                source: "bundled".to_owned(),
+                mode: SyncTargetMode::Auto,
+                tone_override: None,
+                effective_tone: ThemeTone::Darker,
+                detected: true,
+                active: true,
+                status: SyncTargetState::Ok,
+                last_run_unix: Some(1_797_200_000),
+                last_error: None,
+                conflict_paths: Vec::new(),
+                owned_file_count: 2,
+            }],
+        };
+        let status_reply = ControlResponse::ok_data(
+            "ok",
+            serde_json::to_value(&status_snap).expect("serialize status"),
+        );
+
+        let preview_report = SyncPreviewReport {
+            global_tone: ThemeTone::Darker,
+            targets: vec![SyncTargetPreview {
+                target_id: "kylver.kitty".to_owned(),
+                detected: true,
+                active: true,
+                effective_tone: ThemeTone::Darker,
+                files: vec![SyncFileDiff {
+                    path: "/home/u/.config/kitty/kylver-theme.conf".to_owned(),
+                    op_kind: "write".to_owned(),
+                    changed: true,
+                    conflict: false,
+                    unified_diff: "--- a\n+++ b\n@@ -1 +1 @@\n-bg #000\n+bg #111\n".to_owned(),
+                }],
+                gsettings: Vec::new(),
+                reloads: vec!["signal USR1 -> kitty".to_owned()],
+                error: None,
+            }],
+        };
+        let preview_reply = ControlResponse::ok_data(
+            "ok",
+            serde_json::to_value(&preview_report).expect("serialize preview"),
+        );
+
+        let run_reply = ControlResponse::ok_data(
+            "ok",
+            serde_json::to_value(SyncRunReport {
+                targets: vec![SyncTargetRunOutcome {
+                    target_id: "kylver.kitty".to_owned(),
+                    status: SyncTargetState::Ok,
+                    files_written: 1,
+                    files_unchanged: 1,
+                    gsettings_changed: 0,
+                    reloads_fired: 1,
+                    conflicts: Vec::new(),
+                    error: None,
+                }],
+            })
+            .expect("serialize run"),
+        );
+
+        let revert_reply = ControlResponse::ok_data(
+            "ok",
+            serde_json::to_value(SyncTargetRunOutcome {
+                target_id: "kylver.kitty".to_owned(),
+                status: SyncTargetState::Ok,
+                files_written: 2,
+                files_unchanged: 0,
+                ..SyncTargetRunOutcome::default()
+            })
+            .expect("serialize revert"),
+        );
+
+        let (_dir, sock_path, server) = spawn_mock_server(vec![
+            (
+                ControlRequest::Sync {
+                    command: SyncCommand::Status,
+                },
+                status_reply.clone(),
+            ),
+            (
+                ControlRequest::Sync {
+                    command: SyncCommand::Status,
+                },
+                status_reply,
+            ),
+            (
+                ControlRequest::Sync {
+                    command: SyncCommand::Preview {
+                        target: Some("kylver.kitty".to_owned()),
+                    },
+                },
+                preview_reply,
+            ),
+            (
+                ControlRequest::Sync {
+                    command: SyncCommand::SetTone {
+                        target: None,
+                        tone: SyncToneOverride::Darker,
+                    },
+                },
+                run_reply.clone(),
+            ),
+            (
+                ControlRequest::Sync {
+                    command: SyncCommand::SetSetting {
+                        target: "kylver.kitty".to_owned(),
+                        key: "opacity_override".to_owned(),
+                        value: json!(0.85),
+                    },
+                },
+                run_reply,
+            ),
+            (
+                ControlRequest::Sync {
+                    command: SyncCommand::Revert {
+                        target: "kylver.kitty".to_owned(),
+                    },
+                },
+                revert_reply,
+            ),
+        ]);
+
+        let (code, out, err) = run_cli(&sock_path, &["sync", "status"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert!(out.contains("Tone:       darker"));
+        assert!(out.contains("kylver.kitty"));
+
+        let (code, out, err) = run_cli(&sock_path, &["sync", "status", "--json"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let parsed: ControlResponse = serde_json::from_str(&out).expect("valid sync status JSON");
+        assert!(parsed.is_ok());
+
+        let (code, out, err) = run_cli(&sock_path, &["sync", "preview", "kylver.kitty"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert!(out.contains("[kylver.kitty]"));
+        assert!(out.contains("+bg #111"));
+        assert!(out.contains("signal USR1 -> kitty"));
+
+        let (code, out, err) = run_cli(&sock_path, &["sync", "tone", "darker"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert!(out.contains("Global sync tone set to darker."));
+
+        let (code, out, err) = run_cli(
+            &sock_path,
+            &["sync", "set", "kylver.kitty", "opacity_override", "0.85"],
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert!(out.contains("Updated setting opacity_override for kylver.kitty."));
+
+        let (code, out, err) = run_cli(&sock_path, &["sync", "revert", "kylver.kitty"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(
+            out.trim(),
+            "Reverted kylver.kitty: status=ok, 2 restored/removed, 0 unchanged"
+        );
+
+        server.join().expect("server thread finished");
+    }
 }

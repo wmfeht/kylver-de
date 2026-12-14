@@ -21,8 +21,8 @@ use anyhow::Context;
 use kylver_core::{Action, CloseOverviewMode, DpmsMode, LayoutValue, OverviewDirection, WindowId};
 use kylver_protocol::ipc::{
     CaptureAction, ControlRequest, ControlResponse, DecorationCommand, Direction, DpmsAction,
-    InputCommand, LockAction, MonitorCommand, NightLightCommand, OverviewAction, ThemeCommand,
-    WallpaperCommand, bind_listener, socket_path_for_display,
+    InputCommand, LockAction, MonitorCommand, NightLightCommand, OverviewAction, SyncCommand,
+    ThemeCommand, WallpaperCommand, bind_listener, socket_path_for_display,
 };
 use kylver_tokens::{
     CursorConfigOverride, KeyboardConfigOverride, MAX_ACCEL_SPEED, MAX_CURSOR_SIZE,
@@ -55,6 +55,21 @@ const IPC_WRITE_DEADLINE: Duration = Duration::from_secs(2);
 /// receives a clean JSON error before its client socket read timeout expires.
 const SHELL_REPLY_TIMEOUT: Duration = Duration::from_millis(1500);
 
+/// Extended server-side reply timeout for relayed `ControlRequest::Sync` passes, which may
+/// evaluate multiple `.luau` reducers, write config files, and run `gsettings`/reload hooks.
+const SYNC_SHELL_REPLY_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Reserved internal `kylver_shell_v1.shell_command` target used to relay `ControlRequest::Sync`
+/// commands to `kylver-shell`'s `SyncService`.
+const SYNC_SHELL_COMMAND_TARGET: &str = "__kylver_sync__";
+
+/// Action string paired with [`SYNC_SHELL_COMMAND_TARGET`] on `kylver_shell_v1.shell_command`.
+const SYNC_SHELL_COMMAND_ACTION: &str = "sync";
+
+/// Conservative byte cap for inline `shell_command` JSON payloads so Wayland's 4096-byte outgoing
+/// message buffer is never exceeded.
+const MAX_INLINE_SHELL_COMMAND_ARGS_BYTES: usize = 3072;
+
 struct PendingReader {
     stream: UnixStream,
     buf: Vec<u8>,
@@ -75,7 +90,7 @@ struct PendingWriter {
 
 enum DispatchOutcome {
     Immediate(ControlResponse),
-    Relayed { seq: u32 },
+    Relayed { seq: u32, timeout: Duration },
 }
 
 enum ReadProgress {
@@ -307,12 +322,12 @@ impl IpcServer {
                         DispatchOutcome::Immediate(response) => {
                             self.enqueue_response(reader.stream, &response, now);
                         }
-                        DispatchOutcome::Relayed { seq } => {
+                        DispatchOutcome::Relayed { seq, timeout } => {
                             self.pending_replies.insert(
                                 seq,
                                 PendingShellReply {
                                     stream: reader.stream,
-                                    deadline: now + SHELL_REPLY_TIMEOUT,
+                                    deadline: now + timeout,
                                 },
                             );
                         }
@@ -444,21 +459,38 @@ fn flush_writer_once(writer: &mut PendingWriter) -> bool {
     true
 }
 
+fn is_control_response_envelope(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let Some(status) = obj.get("status").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    if status != "ok" && status != "err" {
+        return false;
+    }
+    obj.keys()
+        .all(|key| matches!(key.as_str(), "status" | "message" | "data"))
+}
+
 fn format_shell_reply(reply: &ShellCommandReply) -> ControlResponse {
     if !reply.ok {
         let trimmed = reply.json_payload.trim();
         if trimmed.is_empty() {
             return ControlResponse::err("shell command failed");
         }
-        if let Ok(ControlResponse::Err { message }) =
-            serde_json::from_str::<ControlResponse>(trimmed)
-        {
-            return ControlResponse::err(message);
-        }
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
-            && let Some(msg) = val.get("message").and_then(serde_json::Value::as_str)
-        {
-            return ControlResponse::err(msg);
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if let Some(obj) = val.as_object()
+                && is_control_response_envelope(obj)
+                && let Ok(ControlResponse::Err { message }) =
+                    serde_json::from_value::<ControlResponse>(val.clone())
+            {
+                return ControlResponse::err(message);
+            }
+            if let Some(msg) = val
+                .get("message")
+                .or_else(|| val.get("error"))
+                .and_then(serde_json::Value::as_str)
+            {
+                return ControlResponse::err(msg);
+            }
         }
         return ControlResponse::err(trimmed);
     }
@@ -467,10 +499,13 @@ fn format_shell_reply(reply: &ShellCommandReply) -> ControlResponse {
     if trimmed.is_empty() {
         return ControlResponse::ok("ok");
     }
-    if let Ok(parsed) = serde_json::from_str::<ControlResponse>(trimmed) {
-        return parsed;
-    }
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(obj) = val.as_object()
+            && is_control_response_envelope(obj)
+            && let Ok(parsed) = serde_json::from_value::<ControlResponse>(val.clone())
+        {
+            return parsed;
+        }
         if let Some(s) = val.as_str() {
             return ControlResponse::ok(s);
         }
@@ -1045,6 +1080,7 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
         ControlRequest::Input { command } => {
             DispatchOutcome::Immediate(handle_input_command(state, command))
         }
+        ControlRequest::Sync { command } => handle_sync_command(state, command),
         ControlRequest::Quit => {
             state.dispatch(Action::Quit);
             DispatchOutcome::Immediate(ControlResponse::ok("Compositor shutdown requested"))
@@ -1404,6 +1440,9 @@ fn relay_shell_command(
     action: &str,
     args: &[String],
 ) -> DispatchOutcome {
+    if target.trim() == SYNC_SHELL_COMMAND_TARGET {
+        return DispatchOutcome::Immediate(ControlResponse::err("reserved internal shell target"));
+    }
     if !state.shell.is_connected() {
         return DispatchOutcome::Immediate(ControlResponse::err("kylver-shell is not connected"));
     }
@@ -1412,7 +1451,45 @@ fn relay_shell_command(
     state
         .shell
         .send_shell_command(seq, target, action, &args_json);
-    DispatchOutcome::Relayed { seq }
+    DispatchOutcome::Relayed {
+        seq,
+        timeout: SHELL_REPLY_TIMEOUT,
+    }
+}
+
+fn handle_sync_command(state: &mut KylverState, command: SyncCommand) -> DispatchOutcome {
+    if let Err(msg) = command.validate() {
+        return DispatchOutcome::Immediate(ControlResponse::err(msg));
+    }
+    if !state.shell.is_connected() {
+        return DispatchOutcome::Immediate(ControlResponse::err(
+            "kylver-shell is not connected; start kylver-shell to run external app sync",
+        ));
+    }
+    let args_json = match serde_json::to_string(&command) {
+        Ok(json) => json,
+        Err(err) => {
+            return DispatchOutcome::Immediate(ControlResponse::err(format!(
+                "failed to serialize sync command: {err}"
+            )));
+        }
+    };
+    if args_json.len() > MAX_INLINE_SHELL_COMMAND_ARGS_BYTES {
+        return DispatchOutcome::Immediate(ControlResponse::err(
+            "sync command payload exceeds maximum inline Wayland command size",
+        ));
+    }
+    let seq = state.shell.next_command_seq();
+    state.shell.send_shell_command(
+        seq,
+        SYNC_SHELL_COMMAND_TARGET,
+        SYNC_SHELL_COMMAND_ACTION,
+        &args_json,
+    );
+    DispatchOutcome::Relayed {
+        seq,
+        timeout: SYNC_SHELL_REPLY_TIMEOUT,
+    }
 }
 
 fn handle_theme_command(state: &mut KylverState, command: ThemeCommand) -> ControlResponse {
@@ -3660,5 +3737,379 @@ mod tests {
             panic!("expected Err when unstashing non-stashed window");
         };
         assert!(message.contains("not stashed"));
+    }
+
+    #[test]
+    fn sync_ipc_validates_rejects_disconnected_shell_and_formats_replies() {
+        use kylver_protocol::ipc::{
+            SyncStatusSnapshot, SyncTargetRunOutcome, SyncTargetState, SyncToneOverride,
+        };
+        use kylver_tokens::ThemeTone;
+
+        let display = smithay::reexports::wayland_server::Display::<KylverState>::new()
+            .expect("create display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "wayland-ipc-sync-test".to_owned(),
+            kylver_core::Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        state.headless_mode = true;
+
+        // 1. Invalid global `inherit` tone is rejected immediately before checking shell connection.
+        let DispatchOutcome::Immediate(ControlResponse::Err { message }) = handle_request(
+            &mut state,
+            ControlRequest::Sync {
+                command: SyncCommand::SetTone {
+                    target: None,
+                    tone: SyncToneOverride::Inherit,
+                },
+            },
+        ) else {
+            panic!("global SetTone(Inherit) must be rejected immediately");
+        };
+        assert!(
+            message.contains("inherit"),
+            "expected inherit validation diagnostic, got: {message}"
+        );
+
+        // 2. Valid sync command without a connected kylver-shell returns a clear diagnostic.
+        let DispatchOutcome::Immediate(ControlResponse::Err { message }) = handle_request(
+            &mut state,
+            ControlRequest::Sync {
+                command: SyncCommand::List,
+            },
+        ) else {
+            panic!("sync command without shell must return immediate error");
+        };
+        assert_eq!(
+            message,
+            "kylver-shell is not connected; start kylver-shell to run external app sync"
+        );
+
+        // 3. Sync commands are rejected while the session is locked.
+        state.dispatch(Action::LockSession);
+        let DispatchOutcome::Immediate(ControlResponse::Err { message }) = handle_request(
+            &mut state,
+            ControlRequest::Sync {
+                command: SyncCommand::Status,
+            },
+        ) else {
+            panic!("sync command while locked must be denied");
+        };
+        assert_eq!(message, "session is locked");
+
+        // 4. format_shell_reply preserves structured sync DTOs (including SyncTargetRunOutcome
+        //    which carries `"status": "ok"`) and unwraps `{"error": ...}` failure payloads.
+        let status_payload = serde_json::to_string(&SyncStatusSnapshot {
+            enabled: true,
+            auto_sync_on_change: true,
+            global_tone: ThemeTone::Darker,
+            last_context_hash: Some("sha256:abc".to_owned()),
+            targets: Vec::new(),
+        })
+        .expect("encode SyncStatusSnapshot");
+        let status_resp = format_shell_reply(&ShellCommandReply {
+            seq: 1,
+            ok: true,
+            json_payload: status_payload,
+        });
+        let ControlResponse::Ok {
+            data: Some(status_data),
+            ..
+        } = status_resp
+        else {
+            panic!("expected ControlResponse::Ok with SyncStatusSnapshot data");
+        };
+        let decoded_status: SyncStatusSnapshot =
+            serde_json::from_value(status_data).expect("decode SyncStatusSnapshot");
+        assert_eq!(decoded_status.global_tone, ThemeTone::Darker);
+
+        let revert_payload = serde_json::to_string(&SyncTargetRunOutcome {
+            target_id: "kylver.kitty".to_owned(),
+            status: SyncTargetState::Ok,
+            files_written: 2,
+            files_unchanged: 1,
+            ..SyncTargetRunOutcome::default()
+        })
+        .expect("encode SyncTargetRunOutcome");
+        let revert_resp = format_shell_reply(&ShellCommandReply {
+            seq: 2,
+            ok: true,
+            json_payload: revert_payload,
+        });
+        let ControlResponse::Ok {
+            data: Some(revert_data),
+            ..
+        } = revert_resp
+        else {
+            panic!("SyncTargetRunOutcome with status=ok must preserve payload data");
+        };
+        let decoded_revert: SyncTargetRunOutcome =
+            serde_json::from_value(revert_data).expect("decode SyncTargetRunOutcome");
+        assert_eq!(decoded_revert.target_id, "kylver.kitty");
+        assert_eq!(decoded_revert.status, SyncTargetState::Ok);
+        assert_eq!(decoded_revert.files_written, 2);
+
+        let err_resp = format_shell_reply(&ShellCommandReply {
+            seq: 3,
+            ok: false,
+            json_payload: r#"{"error":"unknown sync target `nope`"}"#.to_owned(),
+        });
+        assert_eq!(err_resp, ControlResponse::err("unknown sync target `nope`"));
+
+        let envelope_resp = format_shell_reply(&ShellCommandReply {
+            seq: 4,
+            ok: true,
+            json_payload: serde_json::to_string(&ControlResponse::ok("already wrapped"))
+                .expect("encode envelope"),
+        });
+        assert_eq!(envelope_resp, ControlResponse::ok("already wrapped"));
+    }
+
+    #[test]
+    fn sync_ipc_relays_command_to_connected_shell_and_returns_deferred_reply() {
+        use std::io::{BufRead, BufReader};
+        use std::sync::Arc;
+
+        use kylver_protocol::ipc::{SyncStatusSnapshot, SyncToneOverride};
+        use kylver_protocol::wayland::client::kylver_shell_manager_v1::{
+            self, KylverShellManagerV1,
+        };
+        use kylver_tokens::ThemeTone;
+        use wayland_client::{Connection, Dispatch, QueueHandle, protocol::wl_registry};
+
+        #[derive(Default)]
+        struct MockSyncShell {
+            manager: Option<KylverShellManagerV1>,
+            received: Vec<(u32, String, String, String)>,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for MockSyncShell {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                    && interface == "kylver_shell_manager_v1"
+                {
+                    state.manager = Some(registry.bind::<KylverShellManagerV1, _, _>(
+                        name,
+                        version.min(4),
+                        qh,
+                        (),
+                    ));
+                }
+            }
+        }
+
+        impl Dispatch<KylverShellManagerV1, ()> for MockSyncShell {
+            fn event(
+                state: &mut Self,
+                _proxy: &KylverShellManagerV1,
+                event: kylver_shell_manager_v1::Event,
+                (): &(),
+                _: &Connection,
+                _qh: &QueueHandle<Self>,
+            ) {
+                if let kylver_shell_manager_v1::Event::ShellCommand {
+                    seq,
+                    target,
+                    action,
+                    args_json,
+                } = event
+                {
+                    state.received.push((seq, target, action, args_json));
+                }
+            }
+        }
+
+        let dir = tempfile::TempDir::new().expect("create tempdir");
+        let sock_path = dir.path().join("kylver-sync-relay.sock");
+        let mut server = IpcServer::bind(sock_path.clone()).expect("bind IpcServer");
+
+        let mut display = smithay::reexports::wayland_server::Display::<KylverState>::new()
+            .expect("create display");
+        let mut dh = display.handle();
+        let mut state = KylverState::new(
+            dh.clone(),
+            "wayland-ipc-sync-relay-test".to_owned(),
+            kylver_core::Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        state.headless_mode = true;
+
+        // Connect a trusted shell client over an in-memory socket pair.
+        let (srv_sock, cli_sock) = UnixStream::pair().expect("unix socket pair");
+        dh.insert_client(
+            srv_sock,
+            Arc::new(crate::state::ClientState::trusted_shell()),
+        )
+        .expect("insert trusted shell client");
+
+        let conn = Connection::from_socket(cli_sock).expect("wayland client connection");
+        let mut queue = conn.new_event_queue::<MockSyncShell>();
+        let qh = queue.handle();
+        let _registry = conn.display().get_registry(&qh, ());
+        let mut shell = MockSyncShell::default();
+
+        for _ in 0..10 {
+            let _ = conn.flush();
+            let _ = display.dispatch_clients(&mut state);
+            let _ = display.flush_clients();
+            let _ = queue.dispatch_pending(&mut shell);
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            let _ = queue.dispatch_pending(&mut shell);
+            if state.shell.is_connected() && shell.manager.is_some() {
+                break;
+            }
+        }
+        assert!(state.shell.is_connected(), "shell manager must be bound");
+
+        // Send a ControlRequest::Sync over the control socket.
+        let mut peer = UnixStream::connect(&sock_path).expect("connect to IpcServer");
+        peer.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read timeout");
+        let req = ControlRequest::Sync {
+            command: SyncCommand::SetTone {
+                target: Some("kylver.kitty".to_owned()),
+                tone: SyncToneOverride::Darker,
+            },
+        };
+        let mut line = serde_json::to_string(&req).expect("serialize request");
+        line.push('\n');
+        peer.write_all(line.as_bytes()).expect("write request");
+        peer.flush().expect("flush request");
+
+        // Poll IPC server -> flushes shell_command to Wayland shell client.
+        for _ in 0..10 {
+            let _ = server.poll(&mut state);
+            let _ = display.flush_clients();
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            let _ = queue.dispatch_pending(&mut shell);
+            if !shell.received.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(server.has_pending_replies());
+        assert_eq!(shell.received.len(), 1);
+        let (seq, target, action, args_json) = &shell.received[0];
+        assert_eq!(target, SYNC_SHELL_COMMAND_TARGET);
+        assert_eq!(action, SYNC_SHELL_COMMAND_ACTION);
+        let decoded_cmd: SyncCommand =
+            serde_json::from_str(args_json).expect("decode relayed SyncCommand");
+        assert_eq!(
+            decoded_cmd,
+            SyncCommand::SetTone {
+                target: Some("kylver.kitty".to_owned()),
+                tone: SyncToneOverride::Darker,
+            }
+        );
+
+        // Shell sends deferred shell_reply back -> compositor resolves and writes ControlResponse.
+        let expected_snap = SyncStatusSnapshot {
+            enabled: true,
+            auto_sync_on_change: true,
+            global_tone: ThemeTone::Contrast,
+            last_context_hash: Some("sha256:relay".to_owned()),
+            targets: Vec::new(),
+        };
+        let reply_json = serde_json::to_string(&expected_snap).expect("encode reply");
+        shell
+            .manager
+            .as_ref()
+            .expect("bound shell manager")
+            .shell_reply(*seq, 1, reply_json);
+
+        for _ in 0..10 {
+            let _ = conn.flush();
+            let _ = display.dispatch_clients(&mut state);
+            let _ = server.poll(&mut state);
+            if !server.has_active_io() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let mut reader = BufReader::new(peer);
+        let mut reply_line = String::new();
+        reader.read_line(&mut reply_line).expect("read IPC reply");
+        let resp: ControlResponse =
+            serde_json::from_str(reply_line.trim()).expect("decode ControlResponse");
+        let ControlResponse::Ok {
+            data: Some(data), ..
+        } = resp
+        else {
+            panic!("expected Ok response with SyncStatusSnapshot data, got {resp:?}");
+        };
+        let actual_snap: SyncStatusSnapshot =
+            serde_json::from_value(data).expect("decode SyncStatusSnapshot");
+        assert_eq!(actual_snap, expected_snap);
+
+        // Verify direct relay timeout distinction: Sync commands get 12s while generic shell
+        // commands keep 1500ms, and generic shell commands cannot target `__kylver_sync__`.
+        assert!(matches!(
+            handle_request(
+                &mut state,
+                ControlRequest::Sync {
+                    command: SyncCommand::List,
+                },
+            ),
+            DispatchOutcome::Relayed { timeout, .. } if timeout == SYNC_SHELL_REPLY_TIMEOUT
+        ));
+        assert!(matches!(
+            handle_request(
+                &mut state,
+                ControlRequest::ShellToggle {
+                    id: "launcher".to_owned(),
+                },
+            ),
+            DispatchOutcome::Relayed { timeout, .. } if timeout == SHELL_REPLY_TIMEOUT
+        ));
+        for forbidden in [
+            ControlRequest::ShellShow {
+                id: SYNC_SHELL_COMMAND_TARGET.to_owned(),
+            },
+            ControlRequest::ShellHide {
+                id: SYNC_SHELL_COMMAND_TARGET.to_owned(),
+            },
+            ControlRequest::ShellToggle {
+                id: format!("  {SYNC_SHELL_COMMAND_TARGET}  "),
+            },
+            ControlRequest::ShellDispatch {
+                target: SYNC_SHELL_COMMAND_TARGET.to_owned(),
+                action: "sync".to_owned(),
+                args: vec![r#"{"op":"list"}"#.to_owned()],
+            },
+        ] {
+            let DispatchOutcome::Immediate(ControlResponse::Err { message }) =
+                handle_request(&mut state, forbidden)
+            else {
+                panic!("reserved __kylver_sync__ target must be rejected via generic shell IPC");
+            };
+            assert_eq!(message, "reserved internal shell target");
+        }
     }
 }

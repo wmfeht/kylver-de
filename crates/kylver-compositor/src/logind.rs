@@ -7,6 +7,7 @@
 //! or `org.freedesktop.login1` is unavailable (CI, containers, non-systemd environments).
 
 use std::{
+    collections::HashMap,
     fs,
     future::poll_fn,
     path::Path,
@@ -26,9 +27,9 @@ use tracing::{debug, info, warn};
 use zbus::{
     Address, Connection, Proxy,
     export::futures_core::Stream,
-    message::Message,
+    fdo::{PropertiesChangedStream, PropertiesProxy},
     proxy::{CacheProperties, SignalStream},
-    zvariant::{OwnedFd, OwnedObjectPath},
+    zvariant::{OwnedFd, OwnedObjectPath, Value},
 };
 
 use crate::{
@@ -45,6 +46,10 @@ pub const LOGIND_MANAGER_PATH: &str = "/org/freedesktop/login1";
 
 /// D-Bus interface name for `org.freedesktop.login1.Manager`.
 pub const LOGIND_MANAGER_INTERFACE: &str = "org.freedesktop.login1.Manager";
+
+/// D-Bus property name on `org.freedesktop.login1.Manager` reporting whether the laptop lid is
+/// currently closed.
+pub const LOGIND_LID_CLOSED_PROPERTY: &str = "LidClosed";
 
 /// D-Bus interface name for `org.freedesktop.login1.Session`.
 pub const LOGIND_SESSION_INTERFACE: &str = "org.freedesktop.login1.Session";
@@ -414,6 +419,43 @@ impl SleepInhibitCoordinator {
     }
 }
 
+/// Parsed outcome from an `org.freedesktop.DBus.Properties.PropertiesChanged` signal emitted on
+/// `/org/freedesktop/login1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LidClosedPropertyChange {
+    /// `changed_properties` contained [`LOGIND_LID_CLOSED_PROPERTY`] with a boolean value.
+    Value(bool),
+    /// `invalidated_properties` listed [`LOGIND_LID_CLOSED_PROPERTY`] without an inline value;
+    /// callers should re-query `LidClosed` via `org.freedesktop.DBus.Properties.Get`.
+    Invalidated,
+    /// The signal targeted a different interface, lacked `LidClosed`, or carried a non-boolean
+    /// value.
+    Ignored,
+}
+
+/// Parses an `org.freedesktop.DBus.Properties.PropertiesChanged` payload from
+/// `/org/freedesktop/login1` for [`LOGIND_MANAGER_INTERFACE`] / [`LOGIND_LID_CLOSED_PROPERTY`].
+#[must_use]
+pub fn parse_logind_lid_closed_properties_changed<'a>(
+    interface_name: &str,
+    changed_properties: &HashMap<&'a str, Value<'a>>,
+    invalidated_properties: &[&'a str],
+) -> LidClosedPropertyChange {
+    if interface_name != LOGIND_MANAGER_INTERFACE {
+        return LidClosedPropertyChange::Ignored;
+    }
+    if let Some(value) = changed_properties.get(LOGIND_LID_CLOSED_PROPERTY) {
+        return match bool::try_from(value) {
+            Ok(closed) => LidClosedPropertyChange::Value(closed),
+            Err(_) => LidClosedPropertyChange::Ignored,
+        };
+    }
+    if invalidated_properties.contains(&LOGIND_LID_CLOSED_PROPERTY) {
+        return LidClosedPropertyChange::Invalidated;
+    }
+    LidClosedPropertyChange::Ignored
+}
+
 /// Events forwarded from the background `systemd-logind` system D-Bus task to the compositor main
 /// loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -431,6 +473,15 @@ pub enum LogindEvent {
     Unlock,
     /// `org.freedesktop.login1.Manager.PrepareForSleep(before_sleep)` received.
     PrepareForSleep(bool),
+    /// Authoritative `org.freedesktop.login1.Manager.LidClosed` snapshot queried on startup,
+    /// system resume (`PrepareForSleep(false)`), or VT reactivation.
+    LidClosedSynced(bool),
+    /// Live `org.freedesktop.login1.Manager.LidClosed` transition received via
+    /// `org.freedesktop.DBus.Properties.PropertiesChanged`.
+    LidClosedChanged(bool),
+    /// `org.freedesktop.login1.Manager.LidClosed` monitoring stopped (e.g. `PropertiesChanged`
+    /// stream ended); compositor should fall back to `libinput` `Switch::Lid`.
+    LidMonitoringUnavailable,
 }
 
 impl LogindEvent {
@@ -443,8 +494,38 @@ impl LogindEvent {
             Self::Unlock => Some(DbusCommand::UnlockSession),
             Self::PrepareForSleep(true) => Some(DbusCommand::PrepareForSleep),
             Self::PrepareForSleep(false) => Some(DbusCommand::SystemResume),
-            Self::Connected { .. } | Self::Disconnected => None,
+            Self::Connected { .. }
+            | Self::Disconnected
+            | Self::LidClosedSynced(_)
+            | Self::LidClosedChanged(_)
+            | Self::LidMonitoringUnavailable => None,
         }
+    }
+}
+
+/// Authoritative `org.freedesktop.login1.Manager.LidClosed` update surfaced by
+/// [`LogindBridge::poll`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogindLidUpdate {
+    /// Snapshot queried on startup, `PrepareForSleep(false)` resume, or VT reactivation.
+    Synced(bool),
+    /// Live `PropertiesChanged` transition on `org.freedesktop.login1.Manager.LidClosed`.
+    Changed(bool),
+    /// `systemd-logind` disconnected or lid property monitoring stopped; fall back to `libinput`.
+    Unavailable,
+}
+
+const fn merge_lid_update(
+    prev: Option<LogindLidUpdate>,
+    next: LogindLidUpdate,
+) -> Option<LogindLidUpdate> {
+    match (prev, next) {
+        (Some(LogindLidUpdate::Changed(prev_closed)), LogindLidUpdate::Synced(next_closed))
+            if prev_closed == next_closed =>
+        {
+            Some(LogindLidUpdate::Changed(prev_closed))
+        }
+        (_, other) => Some(other),
     }
 }
 
@@ -458,6 +539,8 @@ enum LogindControl {
     ReacquireSleepInhibitor,
     /// Reconfigure the hardware switch `"block"` inhibitor (`lid` / `power` keys).
     UpdateHardwareInhibitor(Option<&'static str>),
+    /// Re-query `org.freedesktop.login1.Manager.LidClosed` (e.g. after VT reactivation).
+    QueryLidClosed,
     /// Invoke `org.freedesktop.login1.Manager.Suspend(true)`.
     Suspend,
     /// Invoke `org.freedesktop.login1.Manager.Reboot(true)`.
@@ -480,11 +563,14 @@ pub struct LogindPollOutcome {
     /// Whether system resume reacquired the sleep inhibitor and dispatched
     /// `Action::SetDpms(DpmsMode::On)`.
     pub resumed_from_sleep: bool,
+    /// Latest authoritative `org.freedesktop.login1.Manager.LidClosed` update (or loss of
+    /// monitoring) processed during this poll.
+    pub lid_update: Option<LogindLidUpdate>,
 }
 
 /// Non-blocking `systemd-logind` system D-Bus bridge managing session `Lock`/`Unlock` signals,
-/// pre-suspend `"delay"` sleep inhibition, hardware lid/power `"block"` inhibitors, and system
-/// power RPCs (`Suspend`, `Reboot`, `PowerOff`).
+/// pre-suspend `"delay"` sleep inhibition, hardware lid/power `"block"` inhibitors, authoritative
+/// `LidClosed` state monitoring, and system power RPCs (`Suspend`, `Reboot`, `PowerOff`).
 pub struct LogindBridge {
     runtime: Option<tokio::runtime::Runtime>,
     shutdown_tx: watch::Sender<bool>,
@@ -495,6 +581,7 @@ pub struct LogindBridge {
     coordinator: SleepInhibitCoordinator,
     config: LogindConfig,
     session_path: Option<String>,
+    lid_closed: Option<bool>,
 }
 
 impl LogindBridge {
@@ -596,6 +683,7 @@ impl LogindBridge {
             coordinator: SleepInhibitCoordinator::offline(),
             config,
             session_path: None,
+            lid_closed: None,
         }
     }
 
@@ -615,6 +703,7 @@ impl LogindBridge {
             coordinator: SleepInhibitCoordinator::offline(),
             config,
             session_path: None,
+            lid_closed: None,
         }
     }
 
@@ -682,6 +771,21 @@ impl LogindBridge {
         self.send_control(LogindControl::Reboot)
     }
 
+    /// Returns the last authoritative `org.freedesktop.login1.Manager.LidClosed` state reported
+    /// by `systemd-logind`, or `None` when offline or unavailable.
+    #[must_use]
+    pub const fn lid_closed(&self) -> Option<bool> {
+        self.lid_closed
+    }
+
+    /// Queues a non-blocking re-query of `org.freedesktop.login1.Manager.LidClosed` on the
+    /// background task (e.g. after VT reactivation).
+    ///
+    /// Returns `true` if queued, or `false` when offline.
+    pub fn request_lid_state_refresh(&self) -> bool {
+        self.send_control(LogindControl::QueryLidClosed)
+    }
+
     /// Queues a non-blocking `org.freedesktop.login1.Manager.PowerOff(true)` RPC on the background
     /// task.
     ///
@@ -692,7 +796,8 @@ impl LogindBridge {
 
     /// Drains queued `systemd-logind` events, drives [`SleepInhibitCoordinator`] using
     /// `state.is_session_lock_secure() && frame_submitted_while_locked`, handles trusted `Lock` /
-    /// admin `Unlock` / `PrepareForSleep` / resume DPMS wake, and ticks the 4 s safety deadline.
+    /// admin `Unlock` / `PrepareForSleep` / resume DPMS wake / authoritative `LidClosed` updates,
+    /// and ticks the 4 s safety deadline.
     pub fn poll(
         &mut self,
         state: &mut KylverState,
@@ -711,7 +816,10 @@ impl LogindBridge {
                 }
                 LogindEvent::Disconnected => {
                     self.session_path = None;
+                    self.lid_closed = None;
                     self.coordinator.mark_offline();
+                    outcome.lid_update =
+                        merge_lid_update(outcome.lid_update, LogindLidUpdate::Unavailable);
                 }
                 LogindEvent::Lock => {
                     if !state.core.is_locked() {
@@ -735,6 +843,21 @@ impl LogindBridge {
                         now,
                     );
                     self.apply_coordinator_action(state, action, &mut outcome);
+                }
+                LogindEvent::LidClosedSynced(closed) => {
+                    self.lid_closed = Some(closed);
+                    outcome.lid_update =
+                        merge_lid_update(outcome.lid_update, LogindLidUpdate::Synced(closed));
+                }
+                LogindEvent::LidClosedChanged(closed) => {
+                    self.lid_closed = Some(closed);
+                    outcome.lid_update =
+                        merge_lid_update(outcome.lid_update, LogindLidUpdate::Changed(closed));
+                }
+                LogindEvent::LidMonitoringUnavailable => {
+                    self.lid_closed = None;
+                    outcome.lid_update =
+                        merge_lid_update(outcome.lid_update, LogindLidUpdate::Unavailable);
                 }
             }
         }
@@ -819,6 +942,7 @@ impl LogindBridge {
             ),
             config,
             session_path: Some(LOGIND_SESSION_AUTO_PATH.to_owned()),
+            lid_closed: None,
         };
         (bridge, event_tx, control_rx)
     }
@@ -858,7 +982,10 @@ where
     poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
 }
 
-async fn next_opt_signal(stream: &mut Option<SignalStream<'_>>) -> Option<Message> {
+async fn next_opt_stream_item<S>(stream: &mut Option<S>) -> Option<S::Item>
+where
+    S: Stream + Unpin,
+{
     match stream.as_mut() {
         Some(s) => next_stream_item(s).await,
         None => std::future::pending().await,
@@ -1064,6 +1191,18 @@ async fn run_logind_task(mut ctx: LogindTaskContext) {
         }
     };
 
+    // Subscribe to `PropertiesChanged` on `/org/freedesktop/login1` BEFORE reading the initial
+    // `LidClosed` property so no transition between the initial query and subscription is lost.
+    let mut props_changed_stream = subscribe_manager_properties_changed(&conn).await;
+    let initial_lid_closed = if props_changed_stream.is_some() {
+        query_lid_closed(&manager).await
+    } else {
+        None
+    };
+    if initial_lid_closed.is_none() {
+        props_changed_stream = None;
+    }
+
     let (mut lock_stream, mut unlock_stream) =
         subscribe_session_lock_signals(&conn, &session_path).await;
 
@@ -1073,6 +1212,7 @@ async fn run_logind_task(mut ctx: LogindTaskContext) {
         session_path = session_path.as_str(),
         lock_on_sleep = ctx.config.lock_on_sleep,
         hw_inhibit = ctx.config.hardware_inhibit_what().unwrap_or("none"),
+        initial_lid_closed = ?initial_lid_closed,
         "kylver systemd-logind bridge active"
     );
     emit_event(
@@ -1082,6 +1222,13 @@ async fn run_logind_task(mut ctx: LogindTaskContext) {
             session_path: session_path.as_str().to_owned(),
         },
     );
+    if let Some(closed) = initial_lid_closed {
+        emit_event(
+            &ctx.event_tx,
+            ctx.waker.as_ref(),
+            LogindEvent::LidClosedSynced(closed),
+        );
+    }
 
     loop {
         tokio::select! {
@@ -1093,6 +1240,22 @@ async fn run_logind_task(mut ctx: LogindTaskContext) {
                 let Some(ctrl) = maybe_ctrl else {
                     break;
                 };
+                if matches!(ctrl, LogindControl::QueryLidClosed) {
+                    if props_changed_stream.is_some()
+                        && let Some(closed) = query_lid_closed(&manager).await
+                    {
+                        debug!(
+                            lid_closed = closed,
+                            "re-synced org.freedesktop.login1.Manager.LidClosed on demand"
+                        );
+                        emit_event(
+                            &ctx.event_tx,
+                            ctx.waker.as_ref(),
+                            LogindEvent::LidClosedSynced(closed),
+                        );
+                    }
+                    continue;
+                }
                 handle_logind_control(
                     &manager,
                     ctrl,
@@ -1109,6 +1272,20 @@ async fn run_logind_task(mut ctx: LogindTaskContext) {
                 match msg.body().deserialize::<bool>() {
                     Ok(before_sleep) => {
                         info!(before_sleep, "received org.freedesktop.login1.Manager.PrepareForSleep");
+                        if !before_sleep
+                            && props_changed_stream.is_some()
+                            && let Some(closed) = query_lid_closed(&manager).await
+                        {
+                            debug!(
+                                lid_closed = closed,
+                                "re-synced org.freedesktop.login1.Manager.LidClosed after system resume"
+                            );
+                            emit_event(
+                                &ctx.event_tx,
+                                ctx.waker.as_ref(),
+                                LogindEvent::LidClosedSynced(closed),
+                            );
+                        }
                         emit_event(
                             &ctx.event_tx,
                             ctx.waker.as_ref(),
@@ -1120,7 +1297,60 @@ async fn run_logind_task(mut ctx: LogindTaskContext) {
                     }
                 }
             }
-            maybe_lock = next_opt_signal(&mut lock_stream) => {
+            maybe_props = next_opt_stream_item(&mut props_changed_stream) => {
+                let Some(signal) = maybe_props else {
+                    debug!("logind PropertiesChanged signal stream ended; falling back to libinput lid state");
+                    props_changed_stream = None;
+                    emit_event(
+                        &ctx.event_tx,
+                        ctx.waker.as_ref(),
+                        LogindEvent::LidMonitoringUnavailable,
+                    );
+                    continue;
+                };
+                match signal.args() {
+                    Ok(args) => {
+                        match parse_logind_lid_closed_properties_changed(
+                            args.interface_name().as_str(),
+                            args.changed_properties(),
+                            args.invalidated_properties(),
+                        ) {
+                            LidClosedPropertyChange::Value(closed) => {
+                                info!(
+                                    lid_closed = closed,
+                                    "received org.freedesktop.login1.Manager.LidClosed property change"
+                                );
+                                emit_event(
+                                    &ctx.event_tx,
+                                    ctx.waker.as_ref(),
+                                    LogindEvent::LidClosedChanged(closed),
+                                );
+                            }
+                            LidClosedPropertyChange::Invalidated => {
+                                if let Some(closed) = query_lid_closed(&manager).await {
+                                    info!(
+                                        lid_closed = closed,
+                                        "re-queried invalidated org.freedesktop.login1.Manager.LidClosed property"
+                                    );
+                                    emit_event(
+                                        &ctx.event_tx,
+                                        ctx.waker.as_ref(),
+                                        LogindEvent::LidClosedChanged(closed),
+                                    );
+                                }
+                            }
+                            LidClosedPropertyChange::Ignored => {}
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            "failed to deserialize logind PropertiesChanged signal arguments"
+                        );
+                    }
+                }
+            }
+            maybe_lock = next_opt_stream_item(&mut lock_stream) => {
                 if maybe_lock.is_some() {
                     info!("received org.freedesktop.login1.Session.Lock");
                     emit_event(&ctx.event_tx, ctx.waker.as_ref(), LogindEvent::Lock);
@@ -1128,7 +1358,7 @@ async fn run_logind_task(mut ctx: LogindTaskContext) {
                     lock_stream = None;
                 }
             }
-            maybe_unlock = next_opt_signal(&mut unlock_stream) => {
+            maybe_unlock = next_opt_stream_item(&mut unlock_stream) => {
                 if maybe_unlock.is_some() {
                     info!("received org.freedesktop.login1.Session.Unlock");
                     emit_event(&ctx.event_tx, ctx.waker.as_ref(), LogindEvent::Unlock);
@@ -1144,6 +1374,78 @@ async fn run_logind_task(mut ctx: LogindTaskContext) {
     ctx.connected.store(false, Ordering::Release);
     emit_event(&ctx.event_tx, ctx.waker.as_ref(), LogindEvent::Disconnected);
     drop(conn);
+}
+
+async fn subscribe_manager_properties_changed(
+    conn: &Connection,
+) -> Option<PropertiesChangedStream> {
+    let builder = match PropertiesProxy::builder(conn)
+        .destination(LOGIND_BUS_NAME)
+        .and_then(|b| b.path(LOGIND_MANAGER_PATH))
+    {
+        Ok(b) => b.cache_properties(CacheProperties::No),
+        Err(err) => {
+            warn!(
+                error = %err,
+                "failed to configure logind PropertiesProxy; falling back to libinput lid state"
+            );
+            return None;
+        }
+    };
+
+    let props = match tokio::time::timeout(LOGIND_CONNECT_TIMEOUT, builder.build()).await {
+        Ok(Ok(proxy)) => proxy,
+        Ok(Err(err)) => {
+            warn!(
+                error = %err,
+                "failed to build logind PropertiesProxy; falling back to libinput lid state"
+            );
+            return None;
+        }
+        Err(_) => {
+            warn!("timed out building logind PropertiesProxy; falling back to libinput lid state");
+            return None;
+        }
+    };
+
+    match tokio::time::timeout(LOGIND_CONNECT_TIMEOUT, props.receive_properties_changed()).await {
+        Ok(Ok(stream)) => Some(stream),
+        Ok(Err(err)) => {
+            warn!(
+                error = %err,
+                "failed to subscribe to logind PropertiesChanged; falling back to libinput lid state"
+            );
+            None
+        }
+        Err(_) => {
+            warn!(
+                "timed out subscribing to logind PropertiesChanged; falling back to libinput lid state"
+            );
+            None
+        }
+    }
+}
+
+async fn query_lid_closed(manager: &Proxy<'_>) -> Option<bool> {
+    match tokio::time::timeout(
+        LOGIND_CONNECT_TIMEOUT,
+        manager.get_property::<bool>(LOGIND_LID_CLOSED_PROPERTY),
+    )
+    .await
+    {
+        Ok(Ok(closed)) => Some(closed),
+        Ok(Err(err)) => {
+            debug!(
+                error = %err,
+                "failed to read org.freedesktop.login1.Manager.LidClosed property"
+            );
+            None
+        }
+        Err(_) => {
+            warn!("timed out reading org.freedesktop.login1.Manager.LidClosed property");
+            None
+        }
+    }
 }
 
 async fn subscribe_session_lock_signals(
@@ -1284,6 +1586,7 @@ async fn handle_logind_control(
                 *hw_inhibitor = None;
             }
         }
+        LogindControl::QueryLidClosed => {}
         LogindControl::Suspend => spawn_power_rpc(manager, "Suspend"),
         LogindControl::Reboot => spawn_power_rpc(manager, "Reboot"),
         LogindControl::PowerOff => spawn_power_rpc(manager, "PowerOff"),
@@ -1909,6 +2212,10 @@ power_button_action = "lock"
         let out_res = l1.output.clone().expect("output");
         let lock_res = mgr.lock(&l1_qh, ());
         pump_locker(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+        assert_eq!(l1.locked_events, 0);
+        assert!(state.mark_all_outputs_locked_frame_presented());
+        pump_locker(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+        assert_eq!(l1.locked_events, 1);
         let surf = comp.create_surface(&l1_qh, ());
         let role = lock_res.get_lock_surface(&surf, &out_res, &l1_qh, ());
         pump_locker(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
@@ -2030,5 +2337,217 @@ power_button_action = "lock"
             None
         );
         assert_eq!(LogindEvent::Disconnected.to_dbus_command(), None);
+        assert_eq!(LogindEvent::LidClosedSynced(true).to_dbus_command(), None);
+        assert_eq!(LogindEvent::LidClosedChanged(false).to_dbus_command(), None);
+        assert_eq!(
+            LogindEvent::LidMonitoringUnavailable.to_dbus_command(),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_logind_lid_closed_properties_changed_handles_values_invalidation_and_unrelated_signals()
+     {
+        // Explicit `LidClosed = true` / `false` on `org.freedesktop.login1.Manager`.
+        let changed_true = HashMap::from([(LOGIND_LID_CLOSED_PROPERTY, Value::from(true))]);
+        assert_eq!(
+            parse_logind_lid_closed_properties_changed(
+                LOGIND_MANAGER_INTERFACE,
+                &changed_true,
+                &[]
+            ),
+            LidClosedPropertyChange::Value(true)
+        );
+
+        let changed_false = HashMap::from([
+            ("PreparingForSleep", Value::from(false)),
+            (LOGIND_LID_CLOSED_PROPERTY, Value::from(false)),
+        ]);
+        assert_eq!(
+            parse_logind_lid_closed_properties_changed(
+                LOGIND_MANAGER_INTERFACE,
+                &changed_false,
+                &[],
+            ),
+            LidClosedPropertyChange::Value(false)
+        );
+
+        // Unrelated properties and empty payloads are ignored.
+        let unrelated = HashMap::from([
+            ("PreparingForSleep", Value::from(true)),
+            ("BlockInhibited", Value::from("handle-lid-switch")),
+        ]);
+        assert_eq!(
+            parse_logind_lid_closed_properties_changed(LOGIND_MANAGER_INTERFACE, &unrelated, &[]),
+            LidClosedPropertyChange::Ignored
+        );
+        let empty: HashMap<&str, Value<'_>> = HashMap::new();
+        assert_eq!(
+            parse_logind_lid_closed_properties_changed(LOGIND_MANAGER_INTERFACE, &empty, &[]),
+            LidClosedPropertyChange::Ignored
+        );
+
+        // Invalidated `LidClosed` triggers a follow-up `Get` re-query; unrelated invalidations
+        // are ignored.
+        assert_eq!(
+            parse_logind_lid_closed_properties_changed(
+                LOGIND_MANAGER_INTERFACE,
+                &empty,
+                &[LOGIND_LID_CLOSED_PROPERTY],
+            ),
+            LidClosedPropertyChange::Invalidated
+        );
+        assert_eq!(
+            parse_logind_lid_closed_properties_changed(
+                LOGIND_MANAGER_INTERFACE,
+                &empty,
+                &["BlockInhibited"],
+            ),
+            LidClosedPropertyChange::Ignored
+        );
+
+        // Non-boolean `LidClosed` payload is rejected cleanly without panicking.
+        let wrong_type = HashMap::from([(LOGIND_LID_CLOSED_PROPERTY, Value::from("closed"))]);
+        assert_eq!(
+            parse_logind_lid_closed_properties_changed(LOGIND_MANAGER_INTERFACE, &wrong_type, &[]),
+            LidClosedPropertyChange::Ignored
+        );
+
+        // Wrong D-Bus interface is always ignored even when `LidClosed` key is present.
+        assert_eq!(
+            parse_logind_lid_closed_properties_changed(
+                LOGIND_SESSION_INTERFACE,
+                &changed_true,
+                &[LOGIND_LID_CLOSED_PROPERTY],
+            ),
+            LidClosedPropertyChange::Ignored
+        );
+    }
+
+    #[test]
+    fn logind_bridge_poll_tracks_lid_closed_sync_signals_vt_refresh_and_disconnect() {
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "test-logind-lid".to_owned(),
+            Size::new(640, 480),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        // Offline bridge never queues refresh commands and reports no cached lid state.
+        let offline = LogindBridge::offline(LogindConfig::default());
+        assert_eq!(offline.lid_closed(), None);
+        assert!(!offline.request_lid_state_refresh());
+
+        let (mut bridge, event_tx, mut control_rx) = LogindBridge::with_mock_channels_for_test(
+            LogindConfig::default(),
+            SleepInhibitState::Armed,
+        );
+        assert_eq!(bridge.lid_closed(), None);
+
+        // On-demand VT refresh queues `QueryLidClosed`.
+        assert!(bridge.request_lid_state_refresh());
+        assert_eq!(
+            control_rx.try_recv().ok(),
+            Some(LogindControl::QueryLidClosed)
+        );
+
+        let t0 = Instant::now();
+
+        // Startup initial sync (`LidClosed = true`).
+        event_tx
+            .send(LogindEvent::LidClosedSynced(true))
+            .expect("send initial LidClosedSynced(true)");
+        let out_init = bridge.poll(&mut state, false, t0);
+        assert!(out_init.handled_any);
+        assert_eq!(out_init.lid_update, Some(LogindLidUpdate::Synced(true)));
+        assert_eq!(bridge.lid_closed(), Some(true));
+
+        // Live `PropertiesChanged` transition (`LidClosed = false`).
+        event_tx
+            .send(LogindEvent::LidClosedChanged(false))
+            .expect("send LidClosedChanged(false)");
+        let out_open = bridge.poll(&mut state, false, t0 + Duration::from_secs(1));
+        assert_eq!(out_open.lid_update, Some(LogindLidUpdate::Changed(false)));
+        assert_eq!(bridge.lid_closed(), Some(false));
+
+        // Coalescing within one poll: a live close followed by a matching sync retains `Changed`
+        // so lid-close policy is not downgraded, while a subsequent `Changed(false)` supersedes
+        // an earlier `Changed(true)`.
+        event_tx
+            .send(LogindEvent::LidClosedChanged(true))
+            .expect("send LidClosedChanged(true)");
+        event_tx
+            .send(LogindEvent::LidClosedSynced(true))
+            .expect("send matching LidClosedSynced(true)");
+        let out_coalesce = bridge.poll(&mut state, false, t0 + Duration::from_secs(2));
+        assert_eq!(
+            out_coalesce.lid_update,
+            Some(LogindLidUpdate::Changed(true))
+        );
+        assert_eq!(bridge.lid_closed(), Some(true));
+
+        // Resume sequence: `LidClosedSynced(false)` + `PrepareForSleep(false)` delivered together
+        // wakes DPMS and exposes the authoritative lid-open sync in the same poll.
+        event_tx
+            .send(LogindEvent::PrepareForSleep(true))
+            .expect("send PrepareForSleep(true)");
+        let _ = bridge.poll(&mut state, false, t0 + Duration::from_secs(3));
+        let _ = bridge.poll(
+            &mut state,
+            false,
+            t0 + Duration::from_secs(3) + DEFAULT_SLEEP_LOCK_TIMEOUT,
+        );
+        assert_eq!(bridge.sleep_state(), SleepInhibitState::Suspended);
+        assert_eq!(
+            control_rx.try_recv().ok(),
+            Some(LogindControl::ReleaseSleepInhibitor)
+        );
+        state.dispatch(Action::SetDpms(DpmsMode::Off));
+
+        event_tx
+            .send(LogindEvent::LidClosedSynced(false))
+            .expect("send resume LidClosedSynced(false)");
+        event_tx
+            .send(LogindEvent::PrepareForSleep(false))
+            .expect("send PrepareForSleep(false)");
+        let out_resume = bridge.poll(&mut state, false, t0 + Duration::from_secs(60));
+        assert!(out_resume.resumed_from_sleep);
+        assert_eq!(out_resume.lid_update, Some(LogindLidUpdate::Synced(false)));
+        assert_eq!(bridge.lid_closed(), Some(false));
+        assert!(state.core.is_dpms_on());
+        assert_eq!(
+            control_rx.try_recv().ok(),
+            Some(LogindControl::ReacquireSleepInhibitor)
+        );
+
+        // Losing `PropertiesChanged` monitoring clears cached lid state and notifies caller to
+        // fall back to libinput without taking sleep inhibition offline.
+        event_tx
+            .send(LogindEvent::LidMonitoringUnavailable)
+            .expect("send LidMonitoringUnavailable");
+        let out_unavail = bridge.poll(&mut state, false, t0 + Duration::from_secs(61));
+        assert_eq!(out_unavail.lid_update, Some(LogindLidUpdate::Unavailable));
+        assert_eq!(bridge.lid_closed(), None);
+        assert_eq!(bridge.sleep_state(), SleepInhibitState::Armed);
+
+        // Re-sync then full disconnect also emits `Unavailable` and clears lid state.
+        event_tx
+            .send(LogindEvent::LidClosedSynced(true))
+            .expect("send LidClosedSynced(true)");
+        let _ = bridge.poll(&mut state, false, t0 + Duration::from_secs(62));
+        assert_eq!(bridge.lid_closed(), Some(true));
+
+        event_tx
+            .send(LogindEvent::Disconnected)
+            .expect("send Disconnected");
+        let out_disc = bridge.poll(&mut state, false, t0 + Duration::from_secs(63));
+        assert_eq!(out_disc.lid_update, Some(LogindLidUpdate::Unavailable));
+        assert_eq!(bridge.lid_closed(), None);
+        assert_eq!(bridge.sleep_state(), SleepInhibitState::Offline);
     }
 }

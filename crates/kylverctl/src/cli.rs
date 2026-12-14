@@ -7,8 +7,8 @@ use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use kylver_protocol::ipc::{
     BarAction, CaptureAction, CaptureAudioMode, CaptureOverlayMode, CaptureTarget, ControlRequest,
     DecorationCommand, Direction, DpmsAction, InputCommand, LauncherAction, LockAction,
-    MonitorCommand, NightLightCommand, OverviewAction, ThemeCommand, WallpaperCommand,
-    default_socket_path,
+    MonitorCommand, NightLightCommand, OverviewAction, SyncCommand, SyncTargetMode,
+    SyncToneOverride, ThemeCommand, WallpaperCommand, default_socket_path,
 };
 use kylver_tokens::{
     AccelProfile, ClickMethod, MAX_ACCEL_SPEED, MAX_CURSOR_SIZE, MAX_REPEAT_DELAY_MS,
@@ -170,7 +170,7 @@ pub enum Command {
 
     /// Open or focus the Kylver Desktop Settings window, optionally navigating to a page.
     Settings {
-        /// Optional settings page slug (`appearance`, `bar`, `launcher`, `notifications`, `keybinds`, `extensions`, `system`, `about`).
+        /// Optional settings page slug (`appearance`, `app-sync`, `bar`, `launcher`, `notifications`, `keybinds`, `extensions`, `system`, `about`).
         #[arg(value_name = "PAGE", value_parser = parse_non_empty)]
         page: Option<String>,
     },
@@ -214,6 +214,13 @@ pub enum Command {
         command: InputSubcommand,
     },
 
+    /// Inspect, preview, execute, configure, or revert external app theme & settings sync.
+    Sync {
+        /// External app sync operation to run.
+        #[command(subcommand)]
+        command: SyncSubcommand,
+    },
+
     /// Ask the compositor session to shut down cleanly.
     Quit,
 
@@ -255,6 +262,7 @@ impl Command {
             ),
             Self::Dpms { output, command } => command.to_request(output.clone()),
             Self::Input { command } => command.to_request(),
+            Self::Sync { command } => command.to_request(),
             Self::Quit => ControlRequest::Quit,
             Self::Doctor { .. } => return None,
         })
@@ -1937,6 +1945,186 @@ impl InputCursorSubcommand {
             },
         }
     }
+}
+
+/// Theme tone / contrast CLI argument for `kylverctl sync tone`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SyncToneArg {
+    /// Unmodified base theme tokens and derived ramps.
+    Default,
+    /// Deeper surface luminance ramp while preserving elevation steps and WCAG contrast.
+    Darker,
+    /// Lifted, softer surface luminance ramp while keeping WCAG AA legibility intact.
+    Lighter,
+    /// High-contrast separation meeting elevated WCAG floors.
+    Contrast,
+    /// Clear a per-target tone override and inherit the global tone (requires `--target`).
+    Inherit,
+}
+
+impl From<SyncToneArg> for SyncToneOverride {
+    fn from(value: SyncToneArg) -> Self {
+        match value {
+            SyncToneArg::Default => Self::Default,
+            SyncToneArg::Darker => Self::Darker,
+            SyncToneArg::Lighter => Self::Lighter,
+            SyncToneArg::Contrast => Self::Contrast,
+            SyncToneArg::Inherit => Self::Inherit,
+        }
+    }
+}
+
+/// Subcommands under `kylverctl sync`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum SyncSubcommand {
+    /// List all discovered external sync targets, modes, tones, and detection states.
+    List,
+
+    /// Show global sync status, active tone, context hash, and per-target reconciliation states.
+    Status,
+
+    /// Set the global theme tone/contrast modifier or set/clear a per-target override.
+    Tone {
+        /// Tone value (`default`, `darker`, `lighter`, `contrast`, or `inherit` with `--target`).
+        #[arg(value_enum, requires_if("inherit", "target"))]
+        tone: SyncToneArg,
+
+        /// Optional target plugin ID to override instead of changing the global tone.
+        #[arg(long, value_name = "ID", value_parser = parse_non_empty)]
+        target: Option<String>,
+    },
+
+    /// Run sync reducers in dry-run mode and display unified diffs without touching disk.
+    Preview {
+        /// Optional target plugin ID (previews all active targets when omitted).
+        #[arg(value_name = "TARGET", value_parser = parse_non_empty)]
+        target: Option<String>,
+    },
+
+    /// Execute external app sync immediately for all active targets or one target.
+    Run {
+        /// Optional target plugin ID (syncs all active targets when omitted).
+        #[arg(value_name = "TARGET", value_parser = parse_non_empty)]
+        target: Option<String>,
+
+        /// Overwrite conflicting Kylver-owned files instead of pausing with conflict status.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+
+    /// Force-enable a sync target in `sync.toml` and reconcile.
+    Enable {
+        /// Target plugin ID (for example: `kylver.kitty`).
+        #[arg(value_name = "TARGET", value_parser = parse_non_empty)]
+        target: String,
+    },
+
+    /// Disable a sync target in `sync.toml`.
+    Disable {
+        /// Target plugin ID (for example: `kylver.zed`).
+        #[arg(value_name = "TARGET", value_parser = parse_non_empty)]
+        target: String,
+    },
+
+    /// Set a sync target back to automatic host-detection mode in `sync.toml` and reconcile.
+    Auto {
+        /// Target plugin ID (for example: `kylver.kitty`).
+        #[arg(value_name = "TARGET", value_parser = parse_non_empty)]
+        target: String,
+    },
+
+    /// Update a single per-target plugin setting validated against `[[settings_schema]]`.
+    Set {
+        /// Target plugin ID.
+        #[arg(value_name = "TARGET", value_parser = parse_non_empty)]
+        target: String,
+
+        /// Setting key declared in the target manifest's `[[settings_schema]]`.
+        #[arg(value_name = "KEY", value_parser = parse_non_empty)]
+        key: String,
+
+        /// Setting value (parsed as JSON first so `true`, `0.85`, `42`, `["a","b"]` stay typed,
+        /// falling back to a string for bare values).
+        #[arg(
+            value_name = "VALUE",
+            allow_hyphen_values = true,
+            value_parser = parse_sync_setting_value
+        )]
+        value: serde_json::Value,
+    },
+
+    /// Reset all user setting overrides for a target back to manifest `[defaults]`.
+    Reset {
+        /// Target plugin ID whose settings should be reset.
+        #[arg(value_name = "TARGET", value_parser = parse_non_empty)]
+        target: String,
+    },
+
+    /// Cleanly undo all Kylver-managed changes for a target using the state ledger and backups.
+    Revert {
+        /// Target plugin ID to revert.
+        #[arg(value_name = "TARGET", value_parser = parse_non_empty)]
+        target: String,
+    },
+
+    /// Re-discover sync manifests, reducers, and templates from disk.
+    Reload,
+}
+
+impl SyncSubcommand {
+    /// Converts this sync subcommand into a [`ControlRequest`].
+    #[must_use]
+    pub fn to_request(&self) -> ControlRequest {
+        let command = match self {
+            Self::List => SyncCommand::List,
+            Self::Status => SyncCommand::Status,
+            Self::Tone { tone, target } => SyncCommand::SetTone {
+                target: target.clone(),
+                tone: (*tone).into(),
+            },
+            Self::Preview { target } => SyncCommand::Preview {
+                target: target.clone(),
+            },
+            Self::Run { target, force } => SyncCommand::Run {
+                target: target.clone(),
+                force: *force,
+            },
+            Self::Enable { target } => SyncCommand::SetMode {
+                target: target.clone(),
+                mode: SyncTargetMode::Enabled,
+            },
+            Self::Disable { target } => SyncCommand::SetMode {
+                target: target.clone(),
+                mode: SyncTargetMode::Disabled,
+            },
+            Self::Auto { target } => SyncCommand::SetMode {
+                target: target.clone(),
+                mode: SyncTargetMode::Auto,
+            },
+            Self::Set { target, key, value } => SyncCommand::SetSetting {
+                target: target.clone(),
+                key: key.clone(),
+                value: value.clone(),
+            },
+            Self::Reset { target } => SyncCommand::ResetSettings {
+                target: target.clone(),
+            },
+            Self::Revert { target } => SyncCommand::Revert {
+                target: target.clone(),
+            },
+            Self::Reload => SyncCommand::Reload,
+        };
+        ControlRequest::Sync { command }
+    }
+}
+
+/// Parses a `kylverctl sync set <target> <key> <value>` value as JSON first (preserving booleans,
+/// numbers, arrays, objects, and `null`), falling back to a raw JSON string for bare values.
+///
+/// # Errors
+/// This parser never fails; the [`Result`] signature satisfies `clap`'s `value_parser` contract.
+pub fn parse_sync_setting_value(raw: &str) -> Result<serde_json::Value, std::convert::Infallible> {
+    Ok(serde_json::from_str(raw).unwrap_or_else(|_| serde_json::Value::String(raw.to_owned())))
 }
 
 /// Parses a CLI boolean flag value (`true`/`false`, `on`/`off`, `yes`/`no`, `1`/`0`).
@@ -3924,5 +4112,243 @@ mod tests {
         );
         assert!(parse(&["overview", "scroll", "NaN"]).is_err());
         assert!(parse(&["overview", "move", "diagonal"]).is_err());
+    }
+
+    #[test]
+    fn parses_all_sync_subcommands_and_typed_setting_values() {
+        use serde_json::json;
+
+        assert_eq!(
+            parse(&["sync", "list"]).expect("sync list").to_request(),
+            Some(ControlRequest::Sync {
+                command: SyncCommand::List,
+            })
+        );
+        assert_eq!(
+            parse(&["sync", "status"])
+                .expect("sync status")
+                .to_request(),
+            Some(ControlRequest::Sync {
+                command: SyncCommand::Status,
+            })
+        );
+        assert_eq!(
+            parse(&["sync", "reload"])
+                .expect("sync reload")
+                .to_request(),
+            Some(ControlRequest::Sync {
+                command: SyncCommand::Reload,
+            })
+        );
+
+        // Global tones
+        for (arg, expected) in [
+            ("default", SyncToneOverride::Default),
+            ("darker", SyncToneOverride::Darker),
+            ("lighter", SyncToneOverride::Lighter),
+            ("contrast", SyncToneOverride::Contrast),
+        ] {
+            let req = parse(&["sync", "tone", arg])
+                .expect("sync tone global")
+                .to_request()
+                .expect("request");
+            assert_eq!(
+                req,
+                ControlRequest::Sync {
+                    command: SyncCommand::SetTone {
+                        target: None,
+                        tone: expected,
+                    },
+                }
+            );
+        }
+
+        // Per-target tone including `inherit`
+        assert_eq!(
+            parse(&["sync", "tone", "inherit", "--target", "kylver.kitty"])
+                .expect("sync tone inherit --target")
+                .to_request(),
+            Some(ControlRequest::Sync {
+                command: SyncCommand::SetTone {
+                    target: Some("kylver.kitty".to_owned()),
+                    tone: SyncToneOverride::Inherit,
+                },
+            })
+        );
+        assert_eq!(
+            parse(&["sync", "tone", "darker", "--target", "kylver.ghostty"])
+                .expect("sync tone darker --target")
+                .to_request(),
+            Some(ControlRequest::Sync {
+                command: SyncCommand::SetTone {
+                    target: Some("kylver.ghostty".to_owned()),
+                    tone: SyncToneOverride::Darker,
+                },
+            })
+        );
+
+        // Preview & Run
+        assert_eq!(
+            parse(&["sync", "preview"])
+                .expect("sync preview all")
+                .to_request(),
+            Some(ControlRequest::Sync {
+                command: SyncCommand::Preview { target: None },
+            })
+        );
+        assert_eq!(
+            parse(&["sync", "preview", "kylver.kitty"])
+                .expect("sync preview target")
+                .to_request(),
+            Some(ControlRequest::Sync {
+                command: SyncCommand::Preview {
+                    target: Some("kylver.kitty".to_owned()),
+                },
+            })
+        );
+        assert_eq!(
+            parse(&["sync", "run"]).expect("sync run all").to_request(),
+            Some(ControlRequest::Sync {
+                command: SyncCommand::Run {
+                    target: None,
+                    force: false,
+                },
+            })
+        );
+        assert_eq!(
+            parse(&["sync", "run", "--force"])
+                .expect("sync run --force")
+                .to_request(),
+            Some(ControlRequest::Sync {
+                command: SyncCommand::Run {
+                    target: None,
+                    force: true,
+                },
+            })
+        );
+        assert_eq!(
+            parse(&["sync", "run", "kylver.kitty", "--force"])
+                .expect("sync run target --force")
+                .to_request(),
+            Some(ControlRequest::Sync {
+                command: SyncCommand::Run {
+                    target: Some("kylver.kitty".to_owned()),
+                    force: true,
+                },
+            })
+        );
+
+        // Enable / Disable / Auto / Reset / Revert
+        assert_eq!(
+            parse(&["sync", "enable", "kylver.kitty"])
+                .expect("sync enable")
+                .to_request(),
+            Some(ControlRequest::Sync {
+                command: SyncCommand::SetMode {
+                    target: "kylver.kitty".to_owned(),
+                    mode: SyncTargetMode::Enabled,
+                },
+            })
+        );
+        assert_eq!(
+            parse(&["sync", "disable", "kylver.zed"])
+                .expect("sync disable")
+                .to_request(),
+            Some(ControlRequest::Sync {
+                command: SyncCommand::SetMode {
+                    target: "kylver.zed".to_owned(),
+                    mode: SyncTargetMode::Disabled,
+                },
+            })
+        );
+        assert_eq!(
+            parse(&["sync", "auto", "kylver.kitty"])
+                .expect("sync auto")
+                .to_request(),
+            Some(ControlRequest::Sync {
+                command: SyncCommand::SetMode {
+                    target: "kylver.kitty".to_owned(),
+                    mode: SyncTargetMode::Auto,
+                },
+            })
+        );
+        assert_eq!(
+            parse(&["sync", "reset", "kylver.kitty"])
+                .expect("sync reset")
+                .to_request(),
+            Some(ControlRequest::Sync {
+                command: SyncCommand::ResetSettings {
+                    target: "kylver.kitty".to_owned(),
+                },
+            })
+        );
+        assert_eq!(
+            parse(&["sync", "revert", "kylver.kitty"])
+                .expect("sync revert")
+                .to_request(),
+            Some(ControlRequest::Sync {
+                command: SyncCommand::Revert {
+                    target: "kylver.kitty".to_owned(),
+                },
+            })
+        );
+
+        // Typed JSON parsing + bare string fallback for `sync set`
+        for (raw, expected) in [
+            ("true", json!(true)),
+            ("false", json!(false)),
+            ("0.85", json!(0.85)),
+            ("42", json!(42)),
+            ("-5", json!(-5)),
+            (r#"["a","b"]"#, json!(["a", "b"])),
+            (r#"{"k":1}"#, json!({"k": 1})),
+            ("semantic", json!("semantic")),
+            ("JetBrains Mono", json!("JetBrains Mono")),
+            ("", json!("")),
+        ] {
+            let req = parse(&["sync", "set", "kylver.kitty", "some_key", raw])
+                .expect("sync set")
+                .to_request()
+                .expect("request");
+            assert_eq!(
+                req,
+                ControlRequest::Sync {
+                    command: SyncCommand::SetSetting {
+                        target: "kylver.kitty".to_owned(),
+                        key: "some_key".to_owned(),
+                        value: expected,
+                    },
+                },
+                "mismatch for raw value {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_sync_cli_arguments() {
+        let bad_cases: &[&[&str]] = &[
+            &["sync"],
+            &["sync", "tone"],
+            &["sync", "tone", "inherit"],
+            &["sync", "tone", "bogus"],
+            &["sync", "tone", "darker", "--target", "   "],
+            &["sync", "preview", "   "],
+            &["sync", "run", "   "],
+            &["sync", "enable"],
+            &["sync", "enable", "   "],
+            &["sync", "disable"],
+            &["sync", "auto"],
+            &["sync", "set", "kylver.kitty", "key"],
+            &["sync", "set", "kylver.kitty", "   ", "true"],
+            &["sync", "reset"],
+            &["sync", "revert"],
+        ];
+
+        for case in bad_cases {
+            assert!(
+                parse(case).is_err(),
+                "expected parse failure for invalid sync argv: {case:?}"
+            );
+        }
     }
 }

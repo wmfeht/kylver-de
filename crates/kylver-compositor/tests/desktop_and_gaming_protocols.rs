@@ -18,6 +18,7 @@ use std::{
 
 use kylver_compositor::{
     BackendKind, CompositorConfig, ShellOwnershipMode,
+    focus::FocusTarget,
     presentation::{
         CLOCK_MONOTONIC_ID, PendingPresentationFeedbacks, compose_presentation_flags,
         compute_presentation_refresh, mode_frame_interval, surface_content_type,
@@ -28,6 +29,7 @@ use kylver_compositor::{
     state::{ClientState, KylverState},
 };
 use kylver_core::{Action, Rect, Size};
+use kylver_protocol::ipc::{OutputModeSummary, OutputSummary};
 use kylver_ssd::SsdNegotiationPolicy;
 use rustix::fs::MemfdFlags;
 use smithay::{
@@ -1356,4 +1358,718 @@ fn wp_presentation_time_tearing_control_and_content_type_wire_round_trips() {
     );
     assert_eq!(err.object_interface, "wp_tearing_control_manager_v1");
     let _ = tc2.id();
+}
+
+// ---------------------------------------------------------------------------
+// 7. Issue #78: Child windows (modal & non-modal) open on their parent's
+//    workspace & output without stealing focus on the active workspace
+// ---------------------------------------------------------------------------
+
+fn find_window_by_title(state: &KylverState, title: &str) -> kylver_core::WindowId {
+    state
+        .core
+        .window_order()
+        .iter()
+        .copied()
+        .find(|&id| state.core.window(id).is_some_and(|w| w.title == title))
+        .unwrap_or_else(|| panic!("expected window with title {title:?}"))
+}
+
+#[test]
+fn child_windows_open_on_parent_workspace_and_preserve_active_workspace_focus() {
+    let mut display: Display<KylverState> = Display::new().expect("display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "wayland-child-ws-test".to_owned(),
+        Size::new(1600, 900),
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("KylverState");
+    state.headless_mode = true;
+    state.dispatch(Action::SetTopInset(36));
+
+    let (srv, cli) = UnixStream::pair().expect("pair");
+    display
+        .handle()
+        .insert_client(srv, Arc::new(ClientState::default()))
+        .expect("insert client");
+    let conn = Connection::from_socket(cli).expect("conn");
+    let mut queue = conn.new_event_queue::<DesktopClient>();
+    let qh = queue.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut client = DesktopClient::default();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+
+    let comp = client.compositor.clone().expect("wl_compositor");
+    let shm = client.shm.clone().expect("wl_shm");
+    let wm = client.wm_base.clone().expect("xdg_wm_base");
+    let wm_dialog = client.wm_dialog.clone().expect("xdg_wm_dialog_v1");
+
+    // 1. Map parent P on workspace 1 at an off-center floating rect so centering on P
+    //    is clearly distinguishable from centering on workspace 2's usable area.
+    let p_surf = comp.create_surface(&qh, ());
+    let p_xdg = wm.get_xdg_surface(&p_surf, &qh, ());
+    let p_tl = p_xdg.get_toplevel(&qh, ());
+    p_tl.set_title("parent-ws1".to_owned());
+    p_surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let _p_buf = attach_solid_shm(&shm, &qh, &p_surf, 760, 500);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let parent_id = *state.windows.keys().next().expect("parent window");
+    let parent_rect = Rect::new(80.0, 70.0, 760.0, 500.0);
+    state.dispatch(Action::SetFloatingRect {
+        id: parent_id,
+        rect: parent_rect,
+    });
+    for _ in 0..180 {
+        if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+            break;
+        }
+    }
+
+    // 2. Switch to workspace 2 and map two windows (W2a, W2b), explicitly focusing the older W2a
+    //    so naive fallback to the last window in order cannot mask focus restoration bugs.
+    state.dispatch(Action::SwitchWorkspace(2));
+    assert_eq!(state.core.active_workspace(), 2);
+
+    let w2a_surf = comp.create_surface(&qh, ());
+    let w2a_xdg = wm.get_xdg_surface(&w2a_surf, &qh, ());
+    let w2a_tl = w2a_xdg.get_toplevel(&qh, ());
+    w2a_tl.set_title("ws2-a".to_owned());
+    w2a_surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let _w2a_buf = attach_solid_shm(&shm, &qh, &w2a_surf, 640, 480);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let w2a_id = state
+        .windows
+        .keys()
+        .copied()
+        .find(|&id| id != parent_id)
+        .expect("w2a");
+
+    let w2b_surf = comp.create_surface(&qh, ());
+    let w2b_xdg = wm.get_xdg_surface(&w2b_surf, &qh, ());
+    let w2b_tl = w2b_xdg.get_toplevel(&qh, ());
+    w2b_tl.set_title("ws2-b".to_owned());
+    w2b_surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let _w2b_buf = attach_solid_shm(&shm, &qh, &w2b_surf, 640, 480);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let w2b_id = state
+        .windows
+        .keys()
+        .copied()
+        .find(|&id| id != parent_id && id != w2a_id)
+        .expect("w2b");
+
+    state.dispatch(Action::FocusWindow { id: w2a_id });
+    assert_eq!(state.core.focused_window(), Some(w2a_id));
+    let w2a_server_surf = state
+        .windows
+        .get(&w2a_id)
+        .and_then(kylver_compositor::xwayland::ManagedWindow::wl_surface)
+        .expect("w2a server surface");
+
+    // 3. While workspace 2 is active, client creates modal child M (`set_parent(P)` +
+    //    `xdg_dialog_v1::set_modal()`) and non-modal child T (`set_parent(P)` only).
+    let m_surf = comp.create_surface(&qh, ());
+    let m_xdg = wm.get_xdg_surface(&m_surf, &qh, ());
+    let m_tl = m_xdg.get_toplevel(&qh, ());
+    m_tl.set_title("modal-child".to_owned());
+    m_tl.set_parent(Some(&p_tl));
+    let m_dlg = wm_dialog.get_xdg_dialog(&m_tl, &qh, ());
+    m_dlg.set_modal();
+    m_surf.commit();
+
+    let t_surf = comp.create_surface(&qh, ());
+    let t_xdg = wm.get_xdg_surface(&t_surf, &qh, ());
+    let t_tl = t_xdg.get_toplevel(&qh, ());
+    t_tl.set_title("non-modal-child".to_owned());
+    t_tl.set_parent(Some(&p_tl));
+    t_surf.commit();
+
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let _m_buf = attach_solid_shm(&shm, &qh, &m_surf, 360, 220);
+    let _t_buf = attach_solid_shm(&shm, &qh, &t_surf, 480, 320);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+
+    let modal_id = find_window_by_title(&state, "modal-child");
+    let non_modal_id = find_window_by_title(&state, "non-modal-child");
+
+    // Both M and T MUST be placed on workspace 1 (parent P's workspace), NOT workspace 2!
+    let m_win = state.core.window(modal_id).expect("modal window");
+    let t_win = state.core.window(non_modal_id).expect("non-modal window");
+    assert_eq!(
+        m_win.workspace, 1,
+        "modal child M must open on parent's workspace 1, not active workspace 2"
+    );
+    assert_eq!(
+        t_win.workspace, 1,
+        "non-modal child T must open on parent's workspace 1, not active workspace 2"
+    );
+    assert!(m_win.floating, "modal child M must auto-float");
+    assert!(
+        m_win.urgent,
+        "background modal child M must be marked urgent"
+    );
+    assert!(
+        !m_win.activated,
+        "background modal child M must not be activated"
+    );
+    assert!(
+        !t_win.activated,
+        "background non-modal child T must not be activated"
+    );
+
+    // M MUST be centered on P's rect (80, 70, 760, 500) -> center (460, 320), clamped inside
+    // workspace 1's usable rect [0..1600, 36..900].
+    let m_rect = m_win.floating_rect.expect("modal floating rect");
+    let expected_cx = parent_rect.x + parent_rect.width * 0.5;
+    let expected_cy = parent_rect.y + parent_rect.height * 0.5;
+    let actual_cx = m_rect.x + m_rect.width * 0.5;
+    let actual_cy = m_rect.y + m_rect.height * 0.5;
+    assert!(
+        (actual_cx - expected_cx).abs() <= 1.0 && (actual_cy - expected_cy).abs() <= 1.0,
+        "modal M center ({actual_cx}, {actual_cy}) must align with parent P center ({expected_cx}, {expected_cy}), rect={m_rect:?}"
+    );
+    assert!(m_rect.x >= 0.0 && m_rect.x + m_rect.width <= 1600.0);
+    assert!(m_rect.y >= 36.0 && m_rect.y + m_rect.height <= 900.0);
+
+    // Neither M nor T may steal focus on active workspace 2: W2a MUST retain keyboard focus!
+    assert_eq!(state.core.active_workspace(), 2);
+    assert_eq!(
+        state.core.focused_window(),
+        Some(w2a_id),
+        "W2a on active workspace 2 must keep core focus"
+    );
+    assert_eq!(
+        state.keyboard.current_focus(),
+        Some(FocusTarget::Wayland(w2a_server_surf)),
+        "W2a on active workspace 2 must keep Wayland keyboard focus"
+    );
+    assert!(state.core.window(w2a_id).expect("w2a").activated);
+
+    // 4. Reverse order: `set_modal()` BEFORE `set_parent(P)` before first buffer commit must
+    //    also relocate to workspace 1, re-center on P, and keep W2a focused.
+    let m2_surf = comp.create_surface(&qh, ());
+    let m2_xdg = wm.get_xdg_surface(&m2_surf, &qh, ());
+    let m2_tl = m2_xdg.get_toplevel(&qh, ());
+    m2_tl.set_title("modal-before-parent".to_owned());
+    let m2_dlg = wm_dialog.get_xdg_dialog(&m2_tl, &qh, ());
+    m2_dlg.set_modal();
+    m2_tl.set_parent(Some(&p_tl));
+    m2_surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let _m2_buf = attach_solid_shm(&shm, &qh, &m2_surf, 360, 220);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let modal2_id = find_window_by_title(&state, "modal-before-parent");
+    let m2_win = state.core.window(modal2_id).expect("modal2");
+    assert_eq!(m2_win.workspace, 1);
+    let m2_rect = m2_win.floating_rect.expect("modal2 floating rect");
+    let m2_cx = m2_rect.x + m2_rect.width * 0.5;
+    let m2_cy = m2_rect.y + m2_rect.height * 0.5;
+    assert!(
+        (m2_cx - expected_cx).abs() <= 1.0 && (m2_cy - expected_cy).abs() <= 1.0,
+        "reverse-order modal M2 center ({m2_cx}, {m2_cy}) must align with parent P center ({expected_cx}, {expected_cy})"
+    );
+    assert_eq!(state.core.focused_window(), Some(w2a_id));
+
+    // Destroy M2 so only P, M, T remain on workspace 1 for the switch-back check.
+    m2_dlg.destroy();
+    m2_tl.destroy();
+    m2_xdg.destroy();
+    m2_surf.destroy();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert_eq!(state.core.focused_window(), Some(w2a_id));
+
+    // 5. Already-mapped window W2b manually on workspace 2 calling `set_parent(P)` later must
+    //    NOT be teleported away from workspace 2!
+    w2b_tl.set_parent(Some(&p_tl));
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert_eq!(
+        state.core.window(w2b_id).expect("w2b").workspace,
+        2,
+        "already-mapped window must NOT be teleported across workspaces on late set_parent"
+    );
+
+    // 6. Switching back to workspace 1 shows P, M, T properly and focuses modal M.
+    state.dispatch(Action::SwitchWorkspace(1));
+    assert_eq!(state.core.active_workspace(), 1);
+    assert_eq!(state.core.window(parent_id).expect("p").workspace, 1);
+    assert_eq!(state.core.window(modal_id).expect("m").workspace, 1);
+    assert_eq!(state.core.window(non_modal_id).expect("t").workspace, 1);
+    assert_eq!(
+        state.core.focused_window(),
+        Some(modal_id),
+        "switching back to workspace 1 should focus modal child M of P"
+    );
+    assert!(
+        !state.core.window(modal_id).expect("m").urgent,
+        "focusing modal M upon switching to workspace 1 must clear urgency"
+    );
+
+    let _ = (w2a_tl, m_dlg, m_tl, t_tl);
+}
+
+#[test]
+fn child_windows_open_on_parent_output_and_workspace_in_multi_monitor() {
+    let mut display: Display<KylverState> = Display::new().expect("display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "wayland-child-multimon-test".to_owned(),
+        Size::new(1600, 900),
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("KylverState");
+    state.headless_mode = true;
+    state.dispatch(Action::SetTopInset(36));
+
+    let out1 = state.core.focused_output();
+    let out2 = state.add_output(OutputSummary {
+        name: "HDMI-A-1".to_owned(),
+        width: 1920,
+        height: 1080,
+        refresh_mhz: 60_000,
+        scale_120: 120,
+        focused: false,
+        x: 1600,
+        y: 0,
+        transform: 0,
+        physical_width_mm: 530,
+        physical_height_mm: 300,
+        internal: false,
+        make: "Kylver".to_owned(),
+        model: "Side-24".to_owned(),
+        serial: "HDMI1-0002".to_owned(),
+        description: "Kylver Side-24 (HDMI-A-1)".to_owned(),
+        mirror_of: None,
+        available_modes: vec![OutputModeSummary {
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+        }],
+        enabled: true,
+        active_workspace: 2,
+        gamma_controlled: false,
+    });
+    assert_ne!(out1, out2);
+    state.dispatch(Action::SwitchWorkspaceOnOutput {
+        output: out2,
+        workspace: 2,
+    });
+    state.dispatch(Action::FocusOutput { id: out1 });
+
+    let (srv, cli) = UnixStream::pair().expect("pair");
+    display
+        .handle()
+        .insert_client(srv, Arc::new(ClientState::default()))
+        .expect("insert client");
+    let conn = Connection::from_socket(cli).expect("conn");
+    let mut queue = conn.new_event_queue::<DesktopClient>();
+    let qh = queue.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut client = DesktopClient::default();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+
+    let comp = client.compositor.clone().expect("wl_compositor");
+    let shm = client.shm.clone().expect("wl_shm");
+    let wm = client.wm_base.clone().expect("xdg_wm_base");
+    let wm_dialog = client.wm_dialog.clone().expect("xdg_wm_dialog_v1");
+
+    // Map parent P on output 1 / workspace 1 at (120, 100, 800, 500).
+    let p_surf = comp.create_surface(&qh, ());
+    let p_xdg = wm.get_xdg_surface(&p_surf, &qh, ());
+    let p_tl = p_xdg.get_toplevel(&qh, ());
+    p_tl.set_title("out1-parent".to_owned());
+    p_surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let _p_buf = attach_solid_shm(&shm, &qh, &p_surf, 800, 500);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let parent_id = *state.windows.keys().next().expect("parent");
+    let parent_rect = Rect::new(120.0, 100.0, 800.0, 500.0);
+    state.dispatch(Action::SetFloatingRect {
+        id: parent_id,
+        rect: parent_rect,
+    });
+    assert_eq!(state.core.output_for_window(parent_id), Some(out1));
+    assert_eq!(state.core.window(parent_id).expect("p").workspace, 1);
+
+    // Focus output 2 (displaying workspace 2) and map W2 on output 2 / workspace 2.
+    state.dispatch(Action::FocusOutput { id: out2 });
+    assert_eq!(state.core.focused_output(), out2);
+    assert_eq!(state.core.active_workspace(), 2);
+
+    let w2_surf = comp.create_surface(&qh, ());
+    let w2_xdg = wm.get_xdg_surface(&w2_surf, &qh, ());
+    let w2_tl = w2_xdg.get_toplevel(&qh, ());
+    w2_tl.set_title("out2-win".to_owned());
+    w2_surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let _w2_buf = attach_solid_shm(&shm, &qh, &w2_surf, 800, 600);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let w2_id = state
+        .windows
+        .keys()
+        .copied()
+        .find(|&id| id != parent_id)
+        .expect("w2");
+    assert_eq!(state.core.output_for_window(w2_id), Some(out2));
+    assert_eq!(state.core.focused_window(), Some(w2_id));
+
+    // Create modal child M and non-modal child T of P while output 2 / ws 2 is focused.
+    let m_surf = comp.create_surface(&qh, ());
+    let m_xdg = wm.get_xdg_surface(&m_surf, &qh, ());
+    let m_tl = m_xdg.get_toplevel(&qh, ());
+    m_tl.set_title("out1-modal".to_owned());
+    m_tl.set_parent(Some(&p_tl));
+    let m_dlg = wm_dialog.get_xdg_dialog(&m_tl, &qh, ());
+    m_dlg.set_modal();
+    m_surf.commit();
+
+    let t_surf = comp.create_surface(&qh, ());
+    let t_xdg = wm.get_xdg_surface(&t_surf, &qh, ());
+    let t_tl = t_xdg.get_toplevel(&qh, ());
+    t_tl.set_title("out1-nonmodal".to_owned());
+    t_tl.set_parent(Some(&p_tl));
+    t_surf.commit();
+
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let _m_buf = attach_solid_shm(&shm, &qh, &m_surf, 360, 220);
+    let _t_buf = attach_solid_shm(&shm, &qh, &t_surf, 480, 320);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+
+    let modal_id = find_window_by_title(&state, "out1-modal");
+    let non_modal_id = find_window_by_title(&state, "out1-nonmodal");
+
+    // Both children must land on output 1 / workspace 1!
+    assert_eq!(state.core.window(modal_id).expect("m").workspace, 1);
+    assert_eq!(state.core.output_for_window(modal_id), Some(out1));
+    assert_eq!(state.core.window(non_modal_id).expect("t").workspace, 1);
+    assert_eq!(state.core.output_for_window(non_modal_id), Some(out1));
+
+    // Modal M must be centered on P inside output 1's usable rect [0..1600, 36..900].
+    let m_rect = state
+        .core
+        .window(modal_id)
+        .expect("m")
+        .floating_rect
+        .expect("m floating rect");
+    let expected_cx = parent_rect.x + parent_rect.width * 0.5;
+    let expected_cy = parent_rect.y + parent_rect.height * 0.5;
+    let actual_cx = m_rect.x + m_rect.width * 0.5;
+    let actual_cy = m_rect.y + m_rect.height * 0.5;
+    assert!(
+        (actual_cx - expected_cx).abs() <= 1.0 && (actual_cy - expected_cy).abs() <= 1.0,
+        "multi-monitor modal M center ({actual_cx}, {actual_cy}) must align with parent P center ({expected_cx}, {expected_cy}), rect={m_rect:?}"
+    );
+    assert!(m_rect.x >= 0.0 && m_rect.x + m_rect.width <= 1600.0);
+
+    // Output 2 and W2 must retain focus (no output hijack!).
+    assert_eq!(state.core.focused_output(), out2);
+    assert_eq!(state.core.active_workspace(), 2);
+    assert_eq!(state.core.focused_window(), Some(w2_id));
+
+    // Even when output 2's workspace is empty (focused == None), creating a modal child of P
+    // on output 1 must NOT hijack focused_output away from output 2!
+    w2_tl.destroy();
+    w2_xdg.destroy();
+    w2_surf.destroy();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert_eq!(state.core.focused_output(), out2);
+    assert_eq!(state.core.focused_window(), None);
+
+    let m3_surf = comp.create_surface(&qh, ());
+    let m3_xdg = wm.get_xdg_surface(&m3_surf, &qh, ());
+    let m3_tl = m3_xdg.get_toplevel(&qh, ());
+    m3_tl.set_title("out1-modal-empty-out2".to_owned());
+    m3_tl.set_parent(Some(&p_tl));
+    let m3_dlg = wm_dialog.get_xdg_dialog(&m3_tl, &qh, ());
+    m3_dlg.set_modal();
+    m3_surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let modal3_id = find_window_by_title(&state, "out1-modal-empty-out2");
+    assert_eq!(state.core.window(modal3_id).expect("m3").workspace, 1);
+    assert_eq!(state.core.output_for_window(modal3_id), Some(out1));
+    assert_eq!(
+        state.core.focused_output(),
+        out2,
+        "modal on output 1 must not hijack focused_output from empty output 2"
+    );
+    assert_eq!(state.core.focused_window(), None);
+
+    let _ = (m_dlg, m_tl, t_tl, m3_dlg, m3_tl);
+}
+
+#[test]
+fn child_window_on_inactive_parent_workspace_preserves_active_fullscreen_and_lock_guard() {
+    let mut display: Display<KylverState> = Display::new().expect("display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "wayland-child-fs-preserve-test".to_owned(),
+        Size::new(1600, 900),
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("KylverState");
+    state.headless_mode = true;
+    state.dispatch(Action::SetTopInset(36));
+
+    let (srv, cli) = UnixStream::pair().expect("pair");
+    display
+        .handle()
+        .insert_client(srv, Arc::new(ClientState::default()))
+        .expect("insert client");
+    let conn = Connection::from_socket(cli).expect("conn");
+    let mut queue = conn.new_event_queue::<DesktopClient>();
+    let qh = queue.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut client = DesktopClient::default();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+
+    let comp = client.compositor.clone().expect("wl_compositor");
+    let shm = client.shm.clone().expect("wl_shm");
+    let wm = client.wm_base.clone().expect("xdg_wm_base");
+    let wm_dialog = client.wm_dialog.clone().expect("xdg_wm_dialog_v1");
+
+    // 1. Map parent P on workspace 1.
+    let p_surf = comp.create_surface(&qh, ());
+    let p_xdg = wm.get_xdg_surface(&p_surf, &qh, ());
+    let p_tl = p_xdg.get_toplevel(&qh, ());
+    p_tl.set_title("parent-ws1".to_owned());
+    p_surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let _p_buf = attach_solid_shm(&shm, &qh, &p_surf, 800, 600);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let parent_id = find_window_by_title(&state, "parent-ws1");
+
+    // 2. Switch to workspace 2 and fullscreen W2.
+    state.dispatch(Action::SwitchWorkspace(2));
+    let w2_surf = comp.create_surface(&qh, ());
+    let w2_xdg = wm.get_xdg_surface(&w2_surf, &qh, ());
+    let w2_tl = w2_xdg.get_toplevel(&qh, ());
+    w2_tl.set_title("ws2-fullscreen".to_owned());
+    w2_surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let _w2_buf = attach_solid_shm(&shm, &qh, &w2_surf, 1600, 900);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let w2_id = find_window_by_title(&state, "ws2-fullscreen");
+    state.dispatch(Action::SetFullscreen {
+        id: w2_id,
+        fullscreen: true,
+    });
+    assert!(state.core.window(w2_id).expect("w2").fullscreen);
+    assert_eq!(state.core.focused_window(), Some(w2_id));
+    assert_eq!(state.core.last_fullscreen_focus(2), Some(w2_id));
+
+    // 3. Create both a modal child M and a non-modal child T of ws1 parent P in a single burst
+    //    (creating both toplevels BEFORE calling set_parent on either!).
+    let m_surf = comp.create_surface(&qh, ());
+    let m_xdg = wm.get_xdg_surface(&m_surf, &qh, ());
+    let m_tl = m_xdg.get_toplevel(&qh, ());
+    m_tl.set_title("ws1-modal-bg".to_owned());
+
+    let t_surf = comp.create_surface(&qh, ());
+    let t_xdg = wm.get_xdg_surface(&t_surf, &qh, ());
+    let t_tl = t_xdg.get_toplevel(&qh, ());
+    t_tl.set_title("ws1-nonmodal-bg".to_owned());
+
+    m_tl.set_parent(Some(&p_tl));
+    let m_dlg = wm_dialog.get_xdg_dialog(&m_tl, &qh, ());
+    m_dlg.set_modal();
+    m_surf.commit();
+
+    t_tl.set_parent(Some(&p_tl));
+    t_surf.commit();
+
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let _m_buf = attach_solid_shm(&shm, &qh, &m_surf, 360, 220);
+    let _t_buf = attach_solid_shm(&shm, &qh, &t_surf, 480, 320);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+
+    let m_id = find_window_by_title(&state, "ws1-modal-bg");
+    let t_id = find_window_by_title(&state, "ws1-nonmodal-bg");
+    assert_eq!(state.core.window(m_id).expect("m").workspace, 1);
+    assert_eq!(state.core.window(t_id).expect("t").workspace, 1);
+
+    // W2 on active workspace 2 MUST remain fullscreen and focused at FULLSCREEN_Z!
+    let w2 = state.core.window(w2_id).expect("w2");
+    assert!(
+        w2.fullscreen,
+        "fullscreen window on active workspace 2 must stay fullscreen when a workspace 1 child opens"
+    );
+    assert_eq!(state.core.focused_window(), Some(w2_id));
+    assert_eq!(state.core.last_fullscreen_focus(2), Some(w2_id));
+    assert_eq!(w2.desired_pose.z_index, 500);
+    assert_eq!(state.core.window(parent_id).expect("p").workspace, 1);
+
+    // 4. While session-locked, a blocked MoveWindowsToWorkspace on an unmapped child must NOT
+    //    drop its pending placement before set_parent arrives.
+    state.dispatch(Action::LockSession);
+    let lock_surf = comp.create_surface(&qh, ());
+    let lock_xdg = wm.get_xdg_surface(&lock_surf, &qh, ());
+    let lock_tl = lock_xdg.get_toplevel(&qh, ());
+    lock_tl.set_title("locked-child".to_owned());
+    lock_surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let lock_child_id = find_window_by_title(&state, "locked-child");
+    state.dispatch(Action::MoveWindowsToWorkspace {
+        windows: vec![lock_child_id],
+        workspace: 3,
+    });
+    assert_eq!(
+        state
+            .core
+            .window(lock_child_id)
+            .expect("lock_child")
+            .workspace,
+        2,
+        "MoveWindowsToWorkspace is a blocked no-op while session-locked"
+    );
+
+    lock_tl.set_parent(Some(&p_tl));
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert_eq!(
+        state
+            .core
+            .window(lock_child_id)
+            .expect("lock_child")
+            .workspace,
+        1,
+        "blocked MoveWindowsToWorkspace while locked must not prevent set_parent relocation to ws 1"
+    );
+    assert_eq!(state.core.focused_window(), None);
+
+    let _ = (w2_tl, m_dlg, m_tl, t_tl, lock_tl);
 }

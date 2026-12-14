@@ -12,7 +12,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     time::{Duration, Instant},
 };
 
@@ -590,7 +590,7 @@ fn spawn_locker_process(
     let xcursor_size = crate::cursor_theme::effective_cursor_size().to_string();
     let xcursor_theme = crate::cursor_theme::effective_cursor_theme_name();
 
-    let mut cmd = Command::new(&binary);
+    let mut cmd = crate::rlimit::command(&binary);
     cmd.arg("--locker")
         .args(extra_args)
         .stdin(Stdio::null())

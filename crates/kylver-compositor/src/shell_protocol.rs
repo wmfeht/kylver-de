@@ -10,7 +10,7 @@ use std::{
         unix::{fs::FileExt, net::UnixStream},
     },
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::Child,
     sync::Arc,
     time::Instant,
 };
@@ -221,6 +221,10 @@ pub struct ShellPanelRecord {
     pub pending_ring: Option<ShmRingReader>,
     /// Latest `commit_frame` awaiting consumption by `MemfdPanelHost` in GPU-backed backends.
     pub pending_commit: Option<FrameCommitMeta>,
+    /// Superseded unconsumed commits whose incremental dirty `R8` glyph atlas rows still reside in
+    /// untouched ring slots and must be synced into `MemfdPanelHost`'s `MirrorAtlas` ahead of
+    /// [`Self::pending_commit`].
+    pub superseded_atlas_commits: Vec<FrameCommitMeta>,
     /// Frosted-glass backdrop blur and opacity metadata from the latest commit.
     pub last_glass: PanelGlassSpec,
     /// Whether the panel requested another animation frame on its latest commit.
@@ -475,17 +479,17 @@ impl ShellProtocolState {
             .filter(|panel| {
                 panel.visible && panel.keyboard_interactivity == KeyboardInteractivity::Exclusive
             })
-            .max_by_key(|panel| (panel_layer_rank(panel.layer), panel.id))
+            .max_by_key(|panel| panel_stacking_key(panel))
             .map(|panel| panel.surface.clone())
     }
 
-    /// Returns visible panels ordered front-to-back (highest [`PanelLayer`] first, then newest
-    /// [`PanelId`] first).
+    /// Returns visible panels ordered front-to-back (highest [`PanelLayer`] first, capture UI
+    /// above regular panels within the same layer, then newest [`PanelId`] first).
     #[must_use]
     pub fn visible_panels_front_to_back(&self) -> Vec<&ShellPanelRecord> {
         let mut list: Vec<&ShellPanelRecord> =
             self.panels.values().filter(|panel| panel.visible).collect();
-        list.sort_by_key(|panel| (panel_layer_rank(panel.layer), panel.id));
+        list.sort_by_key(|panel| panel_stacking_key(panel));
         list.reverse();
         list
     }
@@ -1151,7 +1155,7 @@ pub fn spawn_trusted_shell_with_args(
     };
     let xcursor_theme = crate::xwayland::sanitize_cursor_theme(&xcursor_theme).to_owned();
     let xcursor_size = cursor_size_px.to_string();
-    let mut cmd = Command::new(&binary);
+    let mut cmd = crate::rlimit::command(&binary);
     cmd.args(args)
         .env("WAYLAND_SOCKET", child_fd.to_string())
         .env("WAYLAND_DISPLAY", socket_name)
@@ -1238,6 +1242,25 @@ pub const fn panel_layer_rank(layer: PanelLayer) -> u8 {
         PanelLayer::Overlay => 4,
         _ => 3,
     }
+}
+
+/// Deterministic Z-order and exclusive keyboard focus key for a shell panel (higher sorts in
+/// front).
+///
+/// Within the same [`PanelLayer`], capture UI (`capture-overlay`, then `capture-hud`) always
+/// stacks strictly above regular shell panels (such as `launcher`, `luau-modal`, or
+/// `notification-toast`) regardless of creation order (`PanelId`). This guarantees that opening
+/// screenshot/video capture while the Start Menu, a bar popup, or a modal is visible renders
+/// `capture-overlay` on top and routes pointer hit-testing and exclusive keyboard focus cleanly
+/// to `capture-overlay`.
+#[must_use]
+fn panel_stacking_key(panel: &ShellPanelRecord) -> (u8, u8, PanelId) {
+    let capture_tier = match panel.panel_key.as_str() {
+        crate::capture::CAPTURE_OVERLAY_PANEL_KEY => 2,
+        crate::capture::CAPTURE_HUD_PANEL_KEY => 1,
+        _ => 0,
+    };
+    (panel_layer_rank(panel.layer), capture_tier, panel.id)
 }
 
 /// Wire string name for [`PanelRole`] used in [`PanelSummary`].
@@ -1377,6 +1400,7 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
                     ring_fd: None,
                     pending_ring: None,
                     pending_commit: None,
+                    superseded_atlas_commits: Vec::new(),
                     last_glass: PanelGlassSpec::default(),
                     wants_next_frame: false,
                     last_frame_seq: None,
@@ -1659,6 +1683,11 @@ impl Dispatch<KylverShellPanelV1, PanelId> for KylverState {
                             panel.ring_layout = Some(layout);
                             panel.ring_fd = retained_fd.map(|fd| (fd, byte_size_usize));
                             panel.pending_ring = Some(reader);
+                            for old in panel.superseded_atlas_commits.drain(..) {
+                                if resource.is_alive() {
+                                    resource.frame_done(old.slot_idx, old.frame_seq);
+                                }
+                            }
                             state.needs_redraw = true;
                             debug!(
                                 panel = %panel_id,
@@ -1701,6 +1730,7 @@ impl Dispatch<KylverShellPanelV1, PanelId> for KylverState {
                 }
                 if changed {
                     state.sync_shell_exclusive_zone();
+                    state.sync_pointer_focus_if_changed(state.elapsed_ms());
                     state.push_shell_state_snapshot();
                     state.needs_redraw = true;
                 }
@@ -1811,6 +1841,11 @@ impl Dispatch<KylverShellPanelV1, PanelId> for KylverState {
                         capture_dirty_target = Some((panel.output_id, panel.output_name.clone()));
                     }
                     if headless_ack {
+                        for old in panel.superseded_atlas_commits.drain(..) {
+                            if resource.is_alive() {
+                                resource.frame_done(old.slot_idx, old.frame_seq);
+                            }
+                        }
                         if let Some(prev) = panel.pending_commit.take()
                             && resource.is_alive()
                         {
@@ -1819,10 +1854,16 @@ impl Dispatch<KylverShellPanelV1, PanelId> for KylverState {
                         panel.last_frame_seq = Some(frame_seq);
                         resource.frame_done(slot_idx, frame_seq);
                     } else {
-                        if let Some(prev) = panel.pending_commit.replace(meta)
-                            && resource.is_alive()
-                        {
-                            resource.frame_done(prev.slot_idx, prev.frame_seq);
+                        let evicted = crate::rune_surface::coalesce_pending_commit(
+                            &mut panel.pending_commit,
+                            &mut panel.superseded_atlas_commits,
+                            meta,
+                            panel.ring_layout.is_some(),
+                        );
+                        if resource.is_alive() {
+                            for old in evicted {
+                                resource.frame_done(old.slot_idx, old.frame_seq);
+                            }
                         }
                         state.needs_redraw = true;
                     }
@@ -3197,6 +3238,21 @@ mod tests {
             &mut lock_queue,
             &mut locker,
         );
+        assert!(!locker.locked);
+        assert!(state.mark_all_outputs_locked_frame_presented());
+        pump_all(
+            &mut display,
+            &mut state,
+            &v3_conn,
+            &mut v3_queue,
+            &mut v3_client,
+            &v4_conn,
+            &mut v4_queue,
+            &mut v4_client,
+            &lock_conn,
+            &mut lock_queue,
+            &mut locker,
+        );
         assert!(locker.locked);
         let (_, w, h) = locker.configured.expect("lock surface configure");
 
@@ -3273,6 +3329,7 @@ mod tests {
             &mut lock_queue,
             &mut locker,
         );
+        assert!(state.mark_all_outputs_locked_frame_presented());
         lock2_surf_wl.attach(Some(&buf), 0, 0);
         lock2_surf_wl.commit();
         pump_all(
@@ -4394,6 +4451,801 @@ mod tests {
                 vec!["-e".to_owned(), "/bin/true".to_owned(), "--htop".to_owned()]
             )],
             "Terminal=true disconnected fallback must wrap exec_argv with configured terminal `-e`"
+        );
+    }
+
+    #[test]
+    fn superseded_atlas_commits_are_bounded_without_ring_and_defer_frame_done_until_consumed_or_evicted()
+     {
+        use kylver_protocol::{
+            shm_ring::{RING_SLOTS, RingLayout, ShmRingWriter},
+            wayland::client::{
+                kylver_shell_manager_v1::{
+                    Event as ClientManagerEvent, KylverShellManagerV1 as ClientManager,
+                    PanelLayer as ClientLayer, PanelRole as ClientRole,
+                },
+                kylver_shell_panel_v1::{
+                    Event as ClientPanelEvent, KylverShellPanelV1 as ClientPanel,
+                },
+            },
+        };
+        use wayland_client::{
+            Connection, Dispatch, QueueHandle,
+            protocol::{wl_compositor, wl_registry, wl_surface},
+        };
+
+        #[derive(Default)]
+        struct PanelCommitClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            manager: Option<ClientManager>,
+            frame_dones: Vec<(u32, u32)>,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for PanelCommitClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        "kylver_shell_manager_v1" => {
+                            state.manager = Some(registry.bind(name, version.min(3), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<wl_compositor::WlCompositor, ()> for PanelCommitClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_compositor::WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_surface::WlSurface, ()> for PanelCommitClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_surface::WlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ClientManager, ()> for PanelCommitClient {
+            fn event(
+                _: &mut Self,
+                _: &ClientManager,
+                _: ClientManagerEvent,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ClientPanel, ()> for PanelCommitClient {
+            fn event(
+                state: &mut Self,
+                _: &ClientPanel,
+                event: ClientPanelEvent,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let ClientPanelEvent::FrameDone {
+                    slot_idx,
+                    frame_seq,
+                } = event
+                {
+                    state.frame_dones.push((slot_idx, frame_seq));
+                }
+            }
+        }
+
+        fn pump(
+            display: &mut Display<KylverState>,
+            state: &mut KylverState,
+            conn: &Connection,
+            queue: &mut wayland_client::EventQueue<PanelCommitClient>,
+            client: &mut PanelCommitClient,
+        ) {
+            for _ in 0..8 {
+                let _ = conn.flush();
+                display.dispatch_clients(state).expect("server dispatch");
+                display.flush_clients().expect("server flush");
+                let _ = queue.dispatch_pending(client);
+                if let Some(guard) = conn.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = queue.dispatch_pending(client);
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-superseded-bounds-test".to_owned(),
+            Size::new(1280, 720),
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::trusted_shell()))
+            .expect("insert trusted shell");
+
+        let conn = Connection::from_socket(client_sock).expect("connect shell");
+        let mut queue = conn.new_event_queue::<PanelCommitClient>();
+        let qh = queue.handle();
+        let mut client = PanelCommitClient::default();
+        let _registry = conn.display().get_registry(&qh, ());
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let compositor = client.compositor.clone().expect("wl_compositor");
+        let manager = client.manager.clone().expect("kylver_shell_manager_v1");
+        let surface = compositor.create_surface(&qh, ());
+        let panel = manager.create_panel(
+            &surface,
+            None,
+            ClientRole::Bar,
+            ClientLayer::Top,
+            "bar:bounds-test".to_owned(),
+            &qh,
+            (),
+        );
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        // 1. Without an attached ring (`ring_layout == None`), bursting commits with arbitrary
+        //    distinct `slot_idx` values MUST NOT grow `superseded_atlas_commits` at all and must
+        //    acknowledge each superseded commit immediately.
+        for (i, slot_idx) in [0_u32, 1, 2, 7, 42, u32::MAX].into_iter().enumerate() {
+            let seq = (i + 1) as u32;
+            panel.commit_frame(slot_idx, seq, 0, 0, 32, 2048, 128, 0, 255, 0);
+        }
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let rec = state.shell.panels().next().expect("panel record");
+        assert!(
+            rec.superseded_atlas_commits.is_empty(),
+            "superseded_atlas_commits must remain empty when ring_layout is None, got {:?}",
+            rec.superseded_atlas_commits
+        );
+        assert_eq!(rec.pending_commit.map(|c| c.frame_seq), Some(6));
+        assert_eq!(
+            client.frame_dones,
+            vec![(0, 1), (1, 2), (2, 3), (7, 4), (42, 5)]
+        );
+        client.frame_dones.clear();
+
+        // 2. Attach a valid ring -> flush stale pending commit first via ack_headless_shell_frames.
+        state.ack_headless_shell_frames();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(client.frame_dones, vec![(u32::MAX, 6)]);
+        client.frame_dones.clear();
+
+        let layout = RingLayout::new(64, 2048, 128).expect("ring layout");
+        let writer = ShmRingWriter::create("shell-bounds-test", layout).expect("writer");
+        panel.attach_ring(writer.as_fd(), writer.byte_size_u32());
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        // 3. Burst Commit 10 (slot 0, dirty 0..32) + Commit 11 (slot 1, dirty 0..0):
+        //    Commit 10 must be retained (capped at RING_SLOTS - 1) and MUST NOT receive premature
+        //    `frame_done` while unread!
+        panel.commit_frame(0, 10, 0, 0, 32, 2048, 128, 0, 255, 0);
+        panel.commit_frame(1, 11, 0, 0, 0, 2048, 128, 0, 255, 0);
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let rec = state.shell.panels().next().expect("panel record");
+        assert_eq!(rec.superseded_atlas_commits.len(), 1);
+        assert!(rec.superseded_atlas_commits.len() <= RING_SLOTS.saturating_sub(1));
+        assert_eq!(rec.superseded_atlas_commits[0].frame_seq, 10);
+        assert_eq!(rec.pending_commit.map(|c| c.frame_seq), Some(11));
+        assert!(
+            client.frame_dones.is_empty(),
+            "retained superseded commit must not emit premature frame_done: {:?}",
+            client.frame_dones
+        );
+
+        // 4. Overwriting slot 0 with Commit 12 (slot 0, dirty 32..48) must evict Commit 10 and
+        //    immediately acknowledge both evicted Commit 10 and non-dirty Commit 11 in order.
+        panel.commit_frame(0, 12, 0, 32, 48, 2048, 128, 0, 255, 0);
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let rec = state.shell.panels().next().expect("panel record");
+        assert!(rec.superseded_atlas_commits.is_empty());
+        assert_eq!(rec.pending_commit.map(|c| c.frame_seq), Some(12));
+        assert_eq!(client.frame_dones, vec![(0, 10), (1, 11)]);
+        client.frame_dones.clear();
+
+        // 5. Retain Commit 12 by superseding with Commit 13 (slot 1), then re-attach a ring:
+        //    `attach_ring` must drain `superseded_atlas_commits` and emit Commit 12's `frame_done`.
+        panel.commit_frame(1, 13, 0, 0, 0, 2048, 128, 0, 255, 0);
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(client.frame_dones.is_empty());
+        let writer2 = ShmRingWriter::create("shell-bounds-test-2", layout).expect("writer2");
+        panel.attach_ring(writer2.as_fd(), writer2.byte_size_u32());
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let rec = state.shell.panels().next().expect("panel record");
+        assert!(rec.superseded_atlas_commits.is_empty());
+        assert_eq!(client.frame_dones, vec![(0, 12)]);
+    }
+
+    #[test]
+    fn capture_overlay_stacks_above_launcher_and_modal_regardless_of_creation_order() {
+        use kylver_core::Size;
+        use kylver_protocol::wayland::client::{
+            kylver_shell_manager_v1::{
+                KeyboardInteractivity as ClientKb, KylverShellManagerV1 as ClientMgr,
+                PanelLayer as ClientLayer, PanelRole as ClientRole,
+            },
+            kylver_shell_panel_v1::KylverShellPanelV1 as ClientPanel,
+        };
+        use smithay::reexports::wayland_server::Display;
+        use wayland_client::{
+            Connection, Dispatch as ClientDispatch, QueueHandle,
+            protocol::{wl_compositor::WlCompositor, wl_registry::WlRegistry, wl_surface},
+        };
+
+        #[derive(Default)]
+        struct StackingClient {
+            compositor: Option<WlCompositor>,
+            manager: Option<ClientMgr>,
+        }
+
+        impl ClientDispatch<WlRegistry, ()> for StackingClient {
+            fn event(
+                state: &mut Self,
+                registry: &WlRegistry,
+                event: wayland_client::protocol::wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wayland_client::protocol::wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind::<WlCompositor, _, _>(
+                                name,
+                                version.min(6),
+                                qh,
+                                (),
+                            ));
+                        }
+                        "kylver_shell_manager_v1" => {
+                            state.manager = Some(registry.bind::<ClientMgr, _, _>(
+                                name,
+                                version.min(4),
+                                qh,
+                                (),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        wayland_client::delegate_noop!(StackingClient: ignore WlCompositor);
+        wayland_client::delegate_noop!(StackingClient: ignore wl_surface::WlSurface);
+        wayland_client::delegate_noop!(StackingClient: ignore ClientMgr);
+        wayland_client::delegate_noop!(StackingClient: ignore ClientPanel);
+
+        fn pump(
+            display: &mut Display<KylverState>,
+            state: &mut KylverState,
+            conn: &Connection,
+            queue: &mut wayland_client::EventQueue<StackingClient>,
+            client: &mut StackingClient,
+        ) {
+            for _ in 0..8 {
+                let _ = conn.flush();
+                display.dispatch_clients(state).expect("server dispatch");
+                display.flush_clients().expect("server flush");
+                let _ = queue.dispatch_pending(client);
+                if let Some(guard) = conn.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = queue.dispatch_pending(client);
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-capture-stacking-test".to_owned(),
+            Size::new(1280, 720),
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::trusted_shell()))
+            .expect("insert trusted shell");
+
+        let conn = Connection::from_socket(client_sock).expect("connect shell");
+        let mut queue = conn.new_event_queue::<StackingClient>();
+        let qh = queue.handle();
+        let mut client = StackingClient::default();
+        let _registry = conn.display().get_registry(&qh, ());
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let compositor = client.compositor.clone().expect("wl_compositor");
+        let manager = client.manager.clone().expect("kylver_shell_manager_v1");
+
+        // Deliberately mount `capture-overlay` and `capture-hud` FIRST so they receive LOWER
+        // `PanelId`s than `launcher`, `luau-modal`, and `luau-panel`.
+        let cap_overlay_surf = compositor.create_surface(&qh, ());
+        let cap_overlay = manager.create_panel(
+            &cap_overlay_surf,
+            None,
+            ClientRole::Modal,
+            ClientLayer::Overlay,
+            crate::capture::CAPTURE_OVERLAY_PANEL_KEY.to_owned(),
+            &qh,
+            (),
+        );
+        cap_overlay.set_geometry(0, 0, 1280, 720);
+
+        let cap_hud_surf = compositor.create_surface(&qh, ());
+        let cap_hud = manager.create_panel(
+            &cap_hud_surf,
+            None,
+            ClientRole::Hud,
+            ClientLayer::Overlay,
+            crate::capture::CAPTURE_HUD_PANEL_KEY.to_owned(),
+            &qh,
+            (),
+        );
+        cap_hud.set_geometry(0, 0, 1280, 720);
+
+        let launcher_surf = compositor.create_surface(&qh, ());
+        let launcher = manager.create_panel(
+            &launcher_surf,
+            None,
+            ClientRole::Launcher,
+            ClientLayer::Overlay,
+            "launcher".to_owned(),
+            &qh,
+            (),
+        );
+        launcher.set_geometry(0, 0, 1280, 720);
+
+        let modal_surf = compositor.create_surface(&qh, ());
+        let modal = manager.create_panel(
+            &modal_surf,
+            None,
+            ClientRole::Modal,
+            ClientLayer::Overlay,
+            "luau-modal".to_owned(),
+            &qh,
+            (),
+        );
+        modal.set_geometry(0, 0, 1280, 720);
+
+        let popup_surf = compositor.create_surface(&qh, ());
+        let popup = manager.create_panel(
+            &popup_surf,
+            None,
+            ClientRole::Panel,
+            ClientLayer::Top,
+            "luau-panel".to_owned(),
+            &qh,
+            (),
+        );
+        popup.set_geometry(0, 0, 1280, 720);
+
+        // Open Start Menu + bar popup + modal + capture-hud + capture-overlay simultaneously.
+        launcher.set_keyboard_interactivity(ClientKb::Exclusive);
+        launcher.set_visible(1);
+        modal.set_keyboard_interactivity(ClientKb::Exclusive);
+        modal.set_visible(1);
+        popup.set_keyboard_interactivity(ClientKb::OnDemand);
+        popup.set_visible(1);
+        cap_hud.set_keyboard_interactivity(ClientKb::None);
+        cap_hud.set_visible(1);
+        cap_overlay.set_keyboard_interactivity(ClientKb::Exclusive);
+        cap_overlay.set_visible(1);
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let keys_front_to_back: Vec<&str> = state
+            .shell
+            .visible_panels_front_to_back()
+            .into_iter()
+            .map(|p| p.panel_key.as_str())
+            .collect();
+        assert_eq!(
+            keys_front_to_back,
+            vec![
+                crate::capture::CAPTURE_OVERLAY_PANEL_KEY,
+                crate::capture::CAPTURE_HUD_PANEL_KEY,
+                "luau-modal",
+                "launcher",
+                "luau-panel",
+            ],
+            "capture-overlay and capture-hud must stack strictly above launcher/modal/popup regardless of PanelId"
+        );
+
+        let cap_overlay_server_surf = state
+            .shell
+            .panels()
+            .find(|p| p.panel_key == crate::capture::CAPTURE_OVERLAY_PANEL_KEY)
+            .expect("capture-overlay record")
+            .surface
+            .clone();
+        let launcher_server_surf = state
+            .shell
+            .panels()
+            .find(|p| p.panel_key == "launcher")
+            .expect("launcher record")
+            .surface
+            .clone();
+
+        assert_eq!(
+            state.shell.exclusive_keyboard_surface(),
+            Some(cap_overlay_server_surf.clone()),
+            "capture-overlay must win exclusive_keyboard_surface over higher-ID launcher/modal"
+        );
+        assert_eq!(
+            state.keyboard.current_focus(),
+            Some(crate::focus::FocusTarget::ShellPanel(
+                cap_overlay_server_surf.clone()
+            )),
+            "seat keyboard focus must move onto capture-overlay"
+        );
+
+        state.pointer_location = (400.0, 300.0).into();
+        assert_eq!(
+            state.shell_panel_under_pointer().map(|(target, _)| target),
+            Some(crate::focus::FocusTarget::ShellPanel(
+                cap_overlay_server_surf
+            )),
+            "pointer hit-testing must hit capture-overlay above launcher and modal"
+        );
+
+        // Closing capture-overlay (and modal) restores keyboard & pointer focus cleanly to launcher.
+        cap_overlay.set_keyboard_interactivity(ClientKb::None);
+        cap_overlay.set_visible(0);
+        modal.set_keyboard_interactivity(ClientKb::None);
+        modal.set_visible(0);
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        assert_eq!(
+            state.shell.exclusive_keyboard_surface(),
+            Some(launcher_server_surf.clone()),
+            "exclusive keyboard focus must return cleanly to Start Menu after capture closes"
+        );
+        assert_eq!(
+            state.keyboard.current_focus(),
+            Some(crate::focus::FocusTarget::ShellPanel(
+                launcher_server_surf.clone()
+            )),
+            "seat keyboard focus must return cleanly to Start Menu after capture closes"
+        );
+        assert_eq!(
+            state.shell_panel_under_pointer().map(|(target, _)| target),
+            Some(crate::focus::FocusTarget::ShellPanel(launcher_server_surf)),
+            "pointer hit-testing must return to Start Menu after capture closes"
+        );
+
+        // Closing Start Menu leaves no stuck exclusive keyboard focus.
+        launcher.set_keyboard_interactivity(ClientKb::None);
+        launcher.set_visible(0);
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(state.shell.exclusive_keyboard_surface(), None);
+        assert_eq!(state.keyboard.current_focus(), None);
+    }
+
+    #[test]
+    fn shell_panel_hit_testing_honors_wl_surface_input_region() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+
+        use kylver_core::Size;
+        use kylver_protocol::wayland::client::{
+            kylver_shell_manager_v1::{
+                KylverShellManagerV1 as ClientMgr, PanelLayer as ClientLayer,
+                PanelRole as ClientRole,
+            },
+            kylver_shell_panel_v1::KylverShellPanelV1 as ClientPanel,
+        };
+        use smithay::reexports::wayland_server::Display;
+        use wayland_client::protocol::{
+            wl_compositor::WlCompositor, wl_region::WlRegion, wl_registry, wl_surface,
+        };
+        use wayland_client::{Connection, Dispatch, QueueHandle};
+
+        #[derive(Default)]
+        struct InputRegionClient {
+            compositor: Option<WlCompositor>,
+            manager: Option<ClientMgr>,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for InputRegionClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind::<WlCompositor, _, _>(
+                                name,
+                                version.min(6),
+                                qh,
+                                (),
+                            ));
+                        }
+                        "kylver_shell_manager_v1" => {
+                            state.manager = Some(registry.bind::<ClientMgr, _, _>(
+                                name,
+                                version.min(5),
+                                qh,
+                                (),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        wayland_client::delegate_noop!(InputRegionClient: ignore WlCompositor);
+        wayland_client::delegate_noop!(InputRegionClient: ignore wl_surface::WlSurface);
+        wayland_client::delegate_noop!(InputRegionClient: ignore WlRegion);
+        wayland_client::delegate_noop!(InputRegionClient: ignore ClientMgr);
+        wayland_client::delegate_noop!(InputRegionClient: ignore ClientPanel);
+
+        fn pump(
+            display: &mut Display<KylverState>,
+            state: &mut KylverState,
+            conn: &Connection,
+            queue: &mut wayland_client::EventQueue<InputRegionClient>,
+            client: &mut InputRegionClient,
+        ) {
+            for _ in 0..8 {
+                let _ = conn.flush();
+                display.dispatch_clients(state).expect("server dispatch");
+                display.flush_clients().expect("server flush");
+                let _ = queue.dispatch_pending(client);
+                if let Some(guard) = conn.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = queue.dispatch_pending(client);
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-panel-input-region-test".to_owned(),
+            Size::new(1280, 720),
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::trusted_shell()))
+            .expect("insert trusted shell");
+
+        let conn = Connection::from_socket(client_sock).expect("connect shell");
+        let mut queue = conn.new_event_queue::<InputRegionClient>();
+        let qh = queue.handle();
+        let mut client = InputRegionClient::default();
+        let _registry = conn.display().get_registry(&qh, ());
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let compositor = client.compositor.clone().expect("wl_compositor");
+        let manager = client.manager.clone().expect("kylver_shell_manager_v1");
+
+        // Docked top bar `(0, 0, 1280, 32)`.
+        let bar_surf = compositor.create_surface(&qh, ());
+        let bar = manager.create_panel(
+            &bar_surf,
+            None,
+            ClientRole::Bar,
+            ClientLayer::Bar,
+            "bar:HEADLESS-1".to_owned(),
+            &qh,
+            (),
+        );
+        bar.set_geometry(0, 0, 1280, 32);
+        bar.set_visible(1);
+
+        // Full-screen Overlay notification toast surface `(0, 0, 1280, 720)`.
+        let toast_surf = compositor.create_surface(&qh, ());
+        let toast = manager.create_panel(
+            &toast_surf,
+            None,
+            ClientRole::Notification,
+            ClientLayer::Overlay,
+            "notifications-toast".to_owned(),
+            &qh,
+            (),
+        );
+        toast.set_geometry(0, 0, 1280, 720);
+        toast.set_visible(1);
+
+        // Offset Top panel `(100, 100, 300, 200)` with a surface-local input region `(20, 30, 100, 50)`
+        // corresponding to output-local `(120..220, 130..180)`.
+        let offset_surf = compositor.create_surface(&qh, ());
+        let offset_panel = manager.create_panel(
+            &offset_surf,
+            None,
+            ClientRole::Panel,
+            ClientLayer::Top,
+            "offset-panel".to_owned(),
+            &qh,
+            (),
+        );
+        offset_panel.set_geometry(100, 100, 300, 200);
+        let offset_region = compositor.create_region(&qh, ());
+        offset_region.add(20, 30, 100, 50);
+        offset_surf.set_input_region(Some(&offset_region));
+        offset_surf.commit();
+        offset_region.destroy();
+        offset_panel.set_visible(1);
+
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let bar_server_surf = state
+            .shell
+            .panels()
+            .find(|p| p.panel_key == "bar:HEADLESS-1")
+            .expect("bar record")
+            .surface
+            .clone();
+        let toast_server_surf = state
+            .shell
+            .panels()
+            .find(|p| p.panel_key == "notifications-toast")
+            .expect("toast record")
+            .surface
+            .clone();
+        let offset_server_surf = state
+            .shell
+            .panels()
+            .find(|p| p.panel_key == "offset-panel")
+            .expect("offset-panel record")
+            .surface
+            .clone();
+
+        // 1. Before setting an input region (`None`), Wayland default intercepts everywhere.
+        state.pointer_location = (500.0, 400.0).into();
+        assert_eq!(
+            state.shell_panel_under_pointer().map(|(t, _)| t),
+            Some(crate::focus::FocusTarget::ShellPanel(
+                toast_server_surf.clone()
+            ))
+        );
+
+        // 2. Empty wl_region makes full-screen notification overlay completely click-through.
+        let empty = compositor.create_region(&qh, ());
+        toast_surf.set_input_region(Some(&empty));
+        toast_surf.commit();
+        empty.destroy();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        state.pointer_location = (500.0, 400.0).into();
+        assert_eq!(state.shell_panel_under_pointer(), None);
+        state.pointer_location = (200.0, 16.0).into();
+        assert_eq!(
+            state.shell_panel_under_pointer().map(|(t, _)| t),
+            Some(crate::focus::FocusTarget::ShellPanel(
+                bar_server_surf.clone()
+            ))
+        );
+
+        // 3. Bounded 2-card toast input region: cards hit toast; gap, bar, desktop, and offset
+        //    panel pass straight through the Overlay notification surface.
+        let cards = compositor.create_region(&qh, ());
+        cards.add(886, 52, 380, 90);
+        cards.add(886, 152, 380, 90);
+        toast_surf.set_input_region(Some(&cards));
+        toast_surf.commit();
+        cards.destroy();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        // Inside toast card 1 & card 2 -> hits notifications-toast.
+        for pt in [
+            (886.0, 52.0),
+            (1050.0, 95.0),
+            (1265.9, 141.9),
+            (950.0, 190.0),
+        ] {
+            state.pointer_location = pt.into();
+            assert_eq!(
+                state.shell_panel_under_pointer().map(|(t, _)| t),
+                Some(crate::focus::FocusTarget::ShellPanel(
+                    toast_server_surf.clone()
+                )),
+                "point {pt:?} inside toast card must hit notifications-toast"
+            );
+        }
+        // Gap between toast cards `(y = 142..152)` & desktop outside cards -> passes through!
+        for pt in [
+            (950.0, 146.0),
+            (885.9, 90.0),
+            (1266.0, 90.0),
+            (500.0, 400.0),
+        ] {
+            state.pointer_location = pt.into();
+            assert_eq!(
+                state.shell_panel_under_pointer(),
+                None,
+                "point {pt:?} outside toast cards must pass through"
+            );
+        }
+        // Bar behind notification overlay remains interactive.
+        state.pointer_location = (200.0, 16.0).into();
+        assert_eq!(
+            state.shell_panel_under_pointer().map(|(t, _)| t),
+            Some(crate::focus::FocusTarget::ShellPanel(bar_server_surf))
+        );
+
+        // 4. Offset panel translates output-local point to surface-local before checking input_region.
+        state.pointer_location = (150.0, 150.0).into();
+        assert_eq!(
+            state.shell_panel_under_pointer().map(|(t, _)| t),
+            Some(crate::focus::FocusTarget::ShellPanel(offset_server_surf)),
+            "point inside offset panel's surface-local input region must hit offset-panel"
+        );
+        state.pointer_location = (110.0, 110.0).into();
+        assert_eq!(
+            state.shell_panel_under_pointer(),
+            None,
+            "point inside offset panel geometry but outside its input region must pass through"
+        );
+
+        // 5. Resetting input_region to None restores full-geometry hit-testing.
+        toast_surf.set_input_region(None);
+        toast_surf.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        state.pointer_location = (500.0, 400.0).into();
+        assert_eq!(
+            state.shell_panel_under_pointer().map(|(t, _)| t),
+            Some(crate::focus::FocusTarget::ShellPanel(toast_server_surf))
         );
     }
 }

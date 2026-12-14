@@ -18,7 +18,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -1506,7 +1506,7 @@ fn spawn_png_encoder_worker(
 }
 
 fn probe_ffmpeg_encoder() -> String {
-    let output = Command::new("ffmpeg")
+    let output = crate::rlimit::command("ffmpeg")
         .args(["-hide_banner", "-encoders"])
         .env_remove("WAYLAND_SOCKET")
         .output();
@@ -1525,7 +1525,7 @@ fn probe_ffmpeg_encoder() -> String {
 }
 
 fn resolve_default_pulse_monitor() -> Option<String> {
-    let out = Command::new("pactl")
+    let out = crate::rlimit::command("pactl")
         .args(["get-default-sink"])
         .env_remove("WAYLAND_SOCKET")
         .output()
@@ -1549,7 +1549,7 @@ fn spawn_ffmpeg_recorder(
     audio: CaptureAudioMode,
     encoder: &str,
 ) -> Result<Child, String> {
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = crate::rlimit::command("ffmpeg");
     cmd.env_remove("WAYLAND_SOCKET")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

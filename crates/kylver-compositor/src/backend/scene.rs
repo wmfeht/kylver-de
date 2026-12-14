@@ -14,6 +14,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs::File,
     io::{Cursor, Read as _},
+    os::fd::OwnedFd,
     path::Path,
     time::{Duration, Instant},
 };
@@ -25,18 +26,20 @@ use kylver_core::{
     WindowDecorationContext, WindowId, WindowPose,
 };
 use kylver_gpu::{
-    AsyncCaptureReadback, BackdropBlurPipeline, BackdropBlurRegion, BlurPassStats,
-    CaptureBlitReport, CaptureCropRect, CapturePixelFormat, CaptureReadbackResult,
+    AcquireSyncHandle, AsyncCaptureReadback, BackdropBlurPipeline, BackdropBlurRegion,
+    BlurPassStats, CaptureBlitReport, CaptureCropRect, CapturePixelFormat, CaptureReadbackResult,
     CaptureSlotTicket, ClientBufferId, ClientDmabufDesc, DecorationDrawOutput,
     DecorationRenderHost, DecorationSurfaceId, DirectScanoutDecision, DirectScanoutFallbackReason,
-    DirectScanoutStats, DmabufCaptureBlitter, DmabufImportCache, DmabufPlaneDesc,
+    DirectScanoutStats, DmabufCaptureBlitter, DmabufImportCache, DmabufPlaneDesc, ExplicitSyncPool,
     ExternalTextureRef, GpuError, GradientRingDraw, ImportedClientTexture, MAX_DMABUF_PLANES,
     MemfdPanelHost, OutputScanoutCaps, OutputTransform, OverlayBlocker, OverlayBlockerKind,
-    PanelId, ScanoutCandidateSurface, ScanoutDmabufDesc, SceneCompositor, SceneCompositorStats,
-    SceneFrame, SceneItem, SceneLoadOp, SceneQuad, SceneQuadFlags, SceneResources, SceneTextureKey,
-    ShmPixelFormat, ShmTextureCache, SinglePixelTextureCache, SsdDrawItem, VulkanHostContext,
-    encode_foreign_queue_acquire, encode_foreign_queue_release, evaluate_direct_scanout,
-    fourcc_to_client_format, is_identity_color_matrix, select_capture_blit_plan,
+    PanelId, ReleaseSyncHandle, ScanoutCandidateSurface, ScanoutDmabufDesc, ScanoutSlot,
+    SceneCompositor, SceneCompositorStats, SceneFrame, SceneItem, SceneLoadOp, SceneQuad,
+    SceneQuadFlags, SceneResources, SceneTextureKey, ShmPixelFormat, ShmTextureCache,
+    SinglePixelTextureCache, SsdDrawItem, VulkanHostContext, encode_composited_acquire_barriers,
+    encode_composited_release_barriers, encode_foreign_queue_acquire, encode_foreign_queue_release,
+    evaluate_direct_scanout, fourcc_to_client_format, is_identity_color_matrix,
+    select_capture_blit_plan,
 };
 use kylver_protocol::{
     shm_ring::PanelGlassSpec,
@@ -321,6 +324,80 @@ pub struct StageBFrameReport {
     /// Whether an intermediate texture was used because the output target lacked
     /// [`wgpu::TextureUsages::TEXTURE_BINDING`].
     pub used_intermediate_blur_target: bool,
+    /// Number of `wgpu::CommandBuffer`s submitted in the frame's `wgpu::Queue::submit` batch
+    /// (`1..=3` on the merged scanout/DMA-BUF path: `[pre_barriers?, scene, post_barriers?]`).
+    pub submitted_command_buffers: usize,
+}
+
+/// Outcome of explicit-sync semaphore signaling recorded on [`StageBExplicitSyncBatch`].
+#[derive(Debug, Default)]
+pub enum StageBExplicitSyncOutcome {
+    /// No release signal semaphore was requested (or explicit sync was inactive).
+    #[default]
+    NotSignaled,
+    /// The staged release semaphore was signaled on the frame submission and exported as a live
+    /// Linux `SYNC_FD`.
+    SyncFd(OwnedFd),
+    /// The staged release semaphore was signaled and Vulkan reported `fd == -1` (already signaled).
+    AlreadySignaled,
+}
+
+/// Explicit-sync wait/signal semaphore batch attached directly to [`StageBSceneHost`]'s single
+/// `wgpu::Queue::submit` call via [`ExplicitSyncPool::submit_wgpu_with_sync`].
+///
+/// Any unsubmitted handles are automatically cancelled back into `pool` on [`Drop`] so early
+/// errors inside frame encoding can never leak pooled `VkSemaphore`s.
+pub struct StageBExplicitSyncBatch<'a> {
+    /// Pool owning the acquire/release semaphore handles.
+    pub pool: &'a mut ExplicitSyncPool,
+    /// Client acquire wait semaphores to stage before `wgpu::Queue::submit`.
+    pub waits: Vec<AcquireSyncHandle>,
+    /// Optional compositor release signal semaphore to stage on `wgpu::Queue::submit`.
+    pub signal: Option<ReleaseSyncHandle>,
+    /// Output slot populated with the release signaling outcome after submission.
+    pub outcome: &'a mut StageBExplicitSyncOutcome,
+}
+
+impl StageBExplicitSyncBatch<'_> {
+    /// Cancels any unsubmitted acquire/release handles back into `self.pool`.
+    pub fn cancel_unsubmitted(&mut self) {
+        for handle in self.waits.drain(..) {
+            self.pool.cancel_acquire(handle);
+        }
+        if let Some(handle) = self.signal.take() {
+            self.pool.cancel_release(handle);
+        }
+    }
+}
+
+impl Drop for StageBExplicitSyncBatch<'_> {
+    fn drop(&mut self) {
+        self.cancel_unsubmitted();
+    }
+}
+
+/// Optional scanout barrier slots and explicit-sync attachments merged into a single
+/// [`StageBSceneHost`] frame submission (at most `3` `CommandEncoder`s and `1` `vkQueueSubmit`).
+#[derive(Default)]
+pub struct StageBScanoutSubmission<'a> {
+    /// Scanout slot whose acquire barrier is merged into the single pre-scene barrier
+    /// `CommandEncoder` alongside any active client DMA-BUF acquire barriers.
+    pub acquire_slot: Option<&'a ScanoutSlot>,
+    /// Scanout slot whose release barrier is merged into the single post-scene barrier
+    /// `CommandEncoder` alongside any active client DMA-BUF release barriers.
+    pub release_slot: Option<&'a ScanoutSlot>,
+    /// Optional explicit-sync wait/signal semaphores staged onto `wgpu_hal::vulkan::Queue`.
+    pub explicit_sync: Option<StageBExplicitSyncBatch<'a>>,
+}
+
+/// Internal submission hook differentiating legacy pre/post command buffers from merged scanout
+/// barrier + explicit-sync submission.
+enum StageBSubmitHooks<'a> {
+    CommandBuffers {
+        pre: Option<wgpu::CommandBuffer>,
+        post: Option<wgpu::CommandBuffer>,
+    },
+    Scanout(StageBScanoutSubmission<'a>),
 }
 
 /// Resolved GPU texture metadata for a single committed Wayland surface after
@@ -877,8 +954,11 @@ pub struct StageBSceneHost {
     next_deco_view_id: u64,
     deco_ctx_generation: u64,
     last_deco_sync_key: Option<DecorationSyncKey>,
+    last_wallpaper_sync_key: Option<(u64, u32, u32)>,
     #[cfg(test)]
     pub(crate) deco_sync_full_runs: u64,
+    #[cfg(test)]
+    pub(crate) wallpaper_sync_runs: u64,
     intermediate_target: Option<PooledRenderTarget>,
     capture_target: Option<PooledRenderTarget>,
     next_target_generation: u64,
@@ -944,8 +1024,11 @@ impl StageBSceneHost {
             next_deco_view_id: INTERMEDIATE_SCENE_VIEW_ID + 1,
             deco_ctx_generation: 0,
             last_deco_sync_key: None,
+            last_wallpaper_sync_key: None,
             #[cfg(test)]
             deco_sync_full_runs: 0,
+            #[cfg(test)]
+            wallpaper_sync_runs: 0,
             intermediate_target: None,
             capture_target: None,
             next_target_generation: 1,
@@ -989,7 +1072,19 @@ impl StageBSceneHost {
     ///
     /// Returns `true` if a newly decoded wallpaper or crossfade step requires a redraw.
     pub fn sync_wallpaper(&mut self, state: &KylverState) -> bool {
+        let out = state.core.output_size();
+        let out_w = u32::try_from(out.width.max(1)).unwrap_or(1);
+        let out_h = u32::try_from(out.height.max(1)).unwrap_or(1);
         let snap = state.theme_store.snapshot();
+        let sync_key = (snap.revision, out_w, out_h);
+        if !self.wallpaper.has_pending_work() && self.last_wallpaper_sync_key == Some(sync_key) {
+            return false;
+        }
+        self.last_wallpaper_sync_key = Some(sync_key);
+        #[cfg(test)]
+        {
+            self.wallpaper_sync_runs = self.wallpaper_sync_runs.saturating_add(1);
+        }
         let bg = snap.tokens.surface.base;
         let bg_rgba = [
             (bg.r.clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -997,9 +1092,6 @@ impl StageBSceneHost {
             (bg.b.clamp(0.0, 1.0) * 255.0).round() as u8,
             255,
         ];
-        let out = state.core.output_size();
-        let out_w = u32::try_from(out.width.max(1)).unwrap_or(1);
-        let out_h = u32::try_from(out.height.max(1)).unwrap_or(1);
         let changed = self.wallpaper.sync(
             snap.tokens.wallpaper.as_deref(),
             snap.tokens.wallpaper_fit,
@@ -1996,7 +2088,9 @@ impl StageBSceneHost {
                 }
                 DecorationSurfaceId::NineSlicePatch(_)
                 | DecorationSurfaceId::WindowNineSlice { .. }
-                | DecorationSurfaceId::WindowFullFrame { .. } => false,
+                | DecorationSurfaceId::WindowFullFrame { .. } => {
+                    self.decoration_host.sampleable_view(*surf_id).is_none()
+                }
             })
             .collect();
         for stale in stale_ids {
@@ -3064,7 +3158,7 @@ impl StageBSceneHost {
         spec: OutputRenderTargetSpec,
         options: StageBRenderOptions,
     ) -> Result<StageBFrameReport, GpuError> {
-        self.render_output_frame_into_view_with_cmds(
+        self.render_output_frame_into_view_with_scanout(
             state,
             panel_host,
             target_view,
@@ -3072,8 +3166,7 @@ impl StageBSceneHost {
             target_format,
             spec,
             options,
-            None,
-            None,
+            StageBScanoutSubmission::default(),
         )
     }
 
@@ -3101,6 +3194,72 @@ impl StageBSceneHost {
         pre_submit_cmd: Option<wgpu::CommandBuffer>,
         post_submit_cmd: Option<wgpu::CommandBuffer>,
     ) -> Result<StageBFrameReport, GpuError> {
+        self.render_output_frame_into_view_inner(
+            state,
+            panel_host,
+            target_view,
+            target_texture,
+            target_format,
+            spec,
+            options,
+            StageBSubmitHooks::CommandBuffers {
+                pre: pre_submit_cmd,
+                post: post_submit_cmd,
+            },
+        )
+    }
+
+    /// Encodes and submits a complete per-output Stage B compositor frame into `target_view` with
+    /// merged pre-scene/post-scene scanout + client DMA-BUF barrier encoders (`5 -> 3`
+    /// `CommandEncoder`s) and optional staged explicit-sync wait/signal semaphores (`3 -> 1`
+    /// `vkQueueSubmit`).
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`], [`GpuError::InvalidDimensions`], [`GpuError::SyncObj`],
+    /// or any encoding/renderer initialization error from [`MemfdPanelHost`], [`SceneCompositor`],
+    /// or [`BackdropBlurPipeline`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches the per-output Stage B single-submit presentation contract with merged scanout barriers and explicit sync"
+    )]
+    pub fn render_output_frame_into_view_with_scanout(
+        &mut self,
+        state: &mut KylverState,
+        panel_host: &mut MemfdPanelHost,
+        target_view: &wgpu::TextureView,
+        target_texture: Option<&wgpu::Texture>,
+        target_format: wgpu::TextureFormat,
+        spec: OutputRenderTargetSpec,
+        options: StageBRenderOptions,
+        scanout: StageBScanoutSubmission<'_>,
+    ) -> Result<StageBFrameReport, GpuError> {
+        self.render_output_frame_into_view_inner(
+            state,
+            panel_host,
+            target_view,
+            target_texture,
+            target_format,
+            spec,
+            options,
+            StageBSubmitHooks::Scanout(scanout),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared Stage B frame encoding core parameterized by submission hooks"
+    )]
+    fn render_output_frame_into_view_inner(
+        &mut self,
+        state: &mut KylverState,
+        panel_host: &mut MemfdPanelHost,
+        target_view: &wgpu::TextureView,
+        target_texture: Option<&wgpu::Texture>,
+        target_format: wgpu::TextureFormat,
+        spec: OutputRenderTargetSpec,
+        options: StageBRenderOptions,
+        hooks: StageBSubmitHooks<'_>,
+    ) -> Result<StageBFrameReport, GpuError> {
         if panel_host.gpu_lost() {
             return Err(GpuError::DeviceLost);
         }
@@ -3114,15 +3273,14 @@ impl StageBSceneHost {
 
         let _ = state.poll_session_lock();
         if state.core.is_locked() {
-            return self.render_locked_output_frame_into_view_with_cmds(
+            return self.render_locked_output_frame_into_view_inner(
                 state,
                 panel_host,
                 target_view,
                 target_format,
                 spec,
                 options,
-                pre_submit_cmd,
-                post_submit_cmd,
+                hooks,
             );
         }
 
@@ -3268,8 +3426,12 @@ impl StageBSceneHost {
         // 2. Sync live client buffers (DMA-BUF, wl_shm, single-pixel).
         let synced = self.sync_surface_buffers_with_extra(ctx, state, options.only_window);
 
-        // Update zero-copy resize crossfade snapshots for all active-workspace windows.
+        // Update zero-copy resize crossfade snapshots for all active-workspace windows, then prune
+        // any expired crossfades across all workspaces (including windows not visible on this
+        // output/workspace) so `_held_buffer` drops promptly and `has_active_crossfades()` never
+        // stays stuck `true` after switching workspaces mid-crossfade.
         self.update_window_snapshots(state, &synced, now);
+        self.prune_expired_crossfades(now);
 
         // 3. Collect ordered visible windows for `scene_output_id`'s active workspace back-to-front
         //    (subtracting global logical origin `(src_origin_x, src_origin_y)` into output-local
@@ -4496,26 +4658,18 @@ impl StageBSceneHost {
             scene_passes_encoded += 1;
         }
 
-        // 6. Bracket ONLY DMA-BUFs actually sampled in this frame pass with foreign-queue
-        //    acquire/release barriers, submitting ALL command buffers in ONE `ctx.queue().submit`.
+        // 6. Bracket ONLY DMA-BUFs actually sampled in this frame pass (plus any scanout slot and
+        //    staged explicit-sync semaphores) with merged foreign-queue acquire/release barriers in
+        //    ONE `wgpu::Queue::submit` call.
         let active_dmabuf_textures: Vec<&ImportedClientTexture> = drawn_dmabuf_ids
             .iter()
             .filter_map(|&id| self.dmabuf_cache.get(id))
             .collect();
         let active_dmabuf_count = active_dmabuf_textures.len();
 
-        let acquire_cmd = encode_foreign_queue_acquire(ctx, &active_dmabuf_textures);
         let scene_cmd = encoder.finish();
-        let release_cmd = encode_foreign_queue_release(ctx, &active_dmabuf_textures);
-
-        let submit_cmds = [
-            pre_submit_cmd,
-            acquire_cmd,
-            Some(scene_cmd),
-            release_cmd,
-            post_submit_cmd,
-        ];
-        let _submission = ctx.queue().submit(submit_cmds.into_iter().flatten());
+        let submitted_command_buffers =
+            submit_stage_b_commands(ctx, scene_cmd, &active_dmabuf_textures, hooks)?;
 
         Ok(StageBFrameReport {
             dirty_panels_encoded,
@@ -4524,6 +4678,7 @@ impl StageBSceneHost {
             compositor_stats: self.compositor.stats(),
             active_dmabuf_count,
             used_intermediate_blur_target: use_intermediate,
+            submitted_command_buffers,
         })
     }
 
@@ -4538,9 +4693,9 @@ impl StageBSceneHost {
     /// `LockedCrashed`, renders solid opaque black (plus optional cursor) only.
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirrors render_output_frame_into_view_with_cmds single-submit contract for locked frames"
+        reason = "mirrors render_output_frame_into_view_inner single-submit contract for locked frames"
     )]
-    fn render_locked_output_frame_into_view_with_cmds(
+    fn render_locked_output_frame_into_view_inner(
         &mut self,
         state: &mut KylverState,
         panel_host: &mut MemfdPanelHost,
@@ -4548,8 +4703,7 @@ impl StageBSceneHost {
         target_format: wgpu::TextureFormat,
         spec: OutputRenderTargetSpec,
         options: StageBRenderOptions,
-        pre_submit_cmd: Option<wgpu::CommandBuffer>,
-        post_submit_cmd: Option<wgpu::CommandBuffer>,
+        hooks: StageBSubmitHooks<'_>,
     ) -> Result<StageBFrameReport, GpuError> {
         const LOCK_CLEAR_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
@@ -4893,18 +5047,9 @@ impl StageBSceneHost {
             .collect();
         let active_dmabuf_count = active_dmabuf_textures.len();
 
-        let acquire_cmd = encode_foreign_queue_acquire(ctx, &active_dmabuf_textures);
         let scene_cmd = encoder.finish();
-        let release_cmd = encode_foreign_queue_release(ctx, &active_dmabuf_textures);
-
-        let submit_cmds = [
-            pre_submit_cmd,
-            acquire_cmd,
-            Some(scene_cmd),
-            release_cmd,
-            post_submit_cmd,
-        ];
-        let _submission = ctx.queue().submit(submit_cmds.into_iter().flatten());
+        let submitted_command_buffers =
+            submit_stage_b_commands(ctx, scene_cmd, &active_dmabuf_textures, hooks)?;
 
         Ok(StageBFrameReport {
             dirty_panels_encoded,
@@ -4916,6 +5061,7 @@ impl StageBSceneHost {
             compositor_stats: self.compositor.stats(),
             active_dmabuf_count,
             used_intermediate_blur_target: use_intermediate,
+            submitted_command_buffers,
         })
     }
 
@@ -4937,7 +5083,7 @@ impl StageBSceneHost {
         }
 
         let mut dirty_encoded = 0_usize;
-        let mut deferred_done: Option<(PanelId, u32, u32)> = None;
+        let mut deferred_dones: Vec<(PanelId, u32, u32)> = Vec::new();
         let mut device_lost = false;
         let mut resolved_panel_id: Option<PanelId> = None;
 
@@ -4954,6 +5100,11 @@ impl StageBSceneHost {
                 if let Err(err) =
                     panel_host.register_panel(record.id, &record.panel_key, width, height)
                 {
+                    for old in record.superseded_atlas_commits.drain(..) {
+                        if record.resource.is_alive() {
+                            record.resource.frame_done(old.slot_idx, old.frame_seq);
+                        }
+                    }
                     if let Some(commit) = record.pending_commit.take()
                         && record.resource.is_alive()
                     {
@@ -4979,6 +5130,11 @@ impl StageBSceneHost {
                 && let Err(err) = panel_host.resize(record.id, width, height)
             {
                 if matches!(err, GpuError::DeviceLost) {
+                    for old in record.superseded_atlas_commits.drain(..) {
+                        if record.resource.is_alive() {
+                            record.resource.frame_done(old.slot_idx, old.frame_seq);
+                        }
+                    }
                     if let Some(commit) = record.pending_commit.take()
                         && record.resource.is_alive()
                     {
@@ -5014,16 +5170,47 @@ impl StageBSceneHost {
                 && resolved_panel_id.is_some()
                 && let Some(commit) = record.pending_commit.take()
             {
+                let mut synced_superseded =
+                    Vec::with_capacity(record.superseded_atlas_commits.len());
+                for superseded in record.superseded_atlas_commits.drain(..) {
+                    if let Err(err) = panel_host.queue_commit(record.id, superseded) {
+                        warn!(
+                            panel = %record.id,
+                            frame_seq = superseded.frame_seq,
+                            error = %err,
+                            "skipping faulty superseded lock kylver_rune_surface_v1 atlas commit"
+                        );
+                        if record.resource.is_alive() {
+                            record
+                                .resource
+                                .frame_done(superseded.slot_idx, superseded.frame_seq);
+                        }
+                    } else {
+                        synced_superseded.push(superseded);
+                    }
+                }
                 match panel_host.ingest_commit_into_encoder(record.id, &commit, encoder) {
                     Ok(encoded) => {
                         if encoded {
                             dirty_encoded += 1;
                         }
                         record.last_frame_seq = Some(commit.frame_seq);
-                        deferred_done = Some((record.id, commit.slot_idx, commit.frame_seq));
+                        for superseded in synced_superseded {
+                            deferred_dones.push((
+                                record.id,
+                                superseded.slot_idx,
+                                superseded.frame_seq,
+                            ));
+                        }
+                        deferred_dones.push((record.id, commit.slot_idx, commit.frame_seq));
                     }
                     Err(GpuError::DeviceLost) => {
                         if record.resource.is_alive() {
+                            for superseded in synced_superseded {
+                                record
+                                    .resource
+                                    .frame_done(superseded.slot_idx, superseded.frame_seq);
+                            }
                             record
                                 .resource
                                 .frame_done(commit.slot_idx, commit.frame_seq);
@@ -5038,6 +5225,11 @@ impl StageBSceneHost {
                             "skipping faulty lock kylver_rune_surface_v1 commit"
                         );
                         if record.resource.is_alive() {
+                            for superseded in synced_superseded {
+                                record
+                                    .resource
+                                    .frame_done(superseded.slot_idx, superseded.frame_seq);
+                            }
                             record
                                 .resource
                                 .frame_done(commit.slot_idx, commit.frame_seq);
@@ -5047,7 +5239,7 @@ impl StageBSceneHost {
             }
         }
 
-        if let Some((panel_id, slot_idx, frame_seq)) = deferred_done {
+        for (panel_id, slot_idx, frame_seq) in deferred_dones {
             state
                 .rune_surfaces
                 .queue_frame_done(panel_id, slot_idx, frame_seq);
@@ -5606,6 +5798,11 @@ impl StageBSceneHost {
                 if let Err(err) =
                     panel_host.register_panel(panel.id, &panel.panel_key, width, height)
                 {
+                    for old in panel.superseded_atlas_commits.drain(..) {
+                        if panel.resource.is_alive() {
+                            panel.resource.frame_done(old.slot_idx, old.frame_seq);
+                        }
+                    }
                     if let Some(commit) = panel.pending_commit.take()
                         && panel.resource.is_alive()
                     {
@@ -5629,6 +5826,11 @@ impl StageBSceneHost {
                 && let Err(err) = panel_host.resize(panel.id, width, height)
             {
                 if matches!(err, GpuError::DeviceLost) {
+                    for old in panel.superseded_atlas_commits.drain(..) {
+                        if panel.resource.is_alive() {
+                            panel.resource.frame_done(old.slot_idx, old.frame_seq);
+                        }
+                    }
                     if let Some(commit) = panel.pending_commit.take()
                         && panel.resource.is_alive()
                     {
@@ -5647,6 +5849,25 @@ impl StageBSceneHost {
             }
 
             if let Some(commit) = panel.pending_commit.take() {
+                let mut synced_superseded =
+                    Vec::with_capacity(panel.superseded_atlas_commits.len());
+                for superseded in panel.superseded_atlas_commits.drain(..) {
+                    if let Err(err) = panel_host.queue_commit(panel.id, superseded) {
+                        warn!(
+                            panel = %panel.id,
+                            frame_seq = superseded.frame_seq,
+                            error = %err,
+                            "skipping faulty superseded shell panel atlas commit"
+                        );
+                        if panel.resource.is_alive() {
+                            panel
+                                .resource
+                                .frame_done(superseded.slot_idx, superseded.frame_seq);
+                        }
+                    } else {
+                        synced_superseded.push(superseded);
+                    }
+                }
                 match panel_host.ingest_commit_into_encoder(panel.id, &commit, encoder) {
                     Ok(encoded) => {
                         if encoded {
@@ -5654,17 +5875,34 @@ impl StageBSceneHost {
                         }
                         panel.last_frame_seq = Some(commit.frame_seq);
                         if panel.visible {
+                            for superseded in synced_superseded {
+                                deferred_frame_dones.push((
+                                    panel.id,
+                                    superseded.slot_idx,
+                                    superseded.frame_seq,
+                                ));
+                            }
                             deferred_frame_dones.push((
                                 panel.id,
                                 commit.slot_idx,
                                 commit.frame_seq,
                             ));
                         } else if panel.resource.is_alive() {
+                            for superseded in synced_superseded {
+                                panel
+                                    .resource
+                                    .frame_done(superseded.slot_idx, superseded.frame_seq);
+                            }
                             panel.resource.frame_done(commit.slot_idx, commit.frame_seq);
                         }
                     }
                     Err(GpuError::DeviceLost) => {
                         if panel.resource.is_alive() {
+                            for superseded in synced_superseded {
+                                panel
+                                    .resource
+                                    .frame_done(superseded.slot_idx, superseded.frame_seq);
+                            }
                             panel.resource.frame_done(commit.slot_idx, commit.frame_seq);
                         }
                         device_lost = true;
@@ -5680,6 +5918,11 @@ impl StageBSceneHost {
                             "skipping faulty shell panel commit on Stage B MemfdPanelHost"
                         );
                         if panel.resource.is_alive() {
+                            for superseded in synced_superseded {
+                                panel
+                                    .resource
+                                    .frame_done(superseded.slot_idx, superseded.frame_seq);
+                            }
                             panel.resource.frame_done(commit.slot_idx, commit.frame_seq);
                         }
                     }
@@ -5702,6 +5945,11 @@ impl StageBSceneHost {
                     if let Err(err) =
                         panel_host.register_panel(record.id, &record.panel_key, width, height)
                     {
+                        for old in record.superseded_atlas_commits.drain(..) {
+                            if record.resource.is_alive() {
+                                record.resource.frame_done(old.slot_idx, old.frame_seq);
+                            }
+                        }
                         if let Some(commit) = record.pending_commit.take()
                             && record.resource.is_alive()
                         {
@@ -5726,6 +5974,11 @@ impl StageBSceneHost {
                 }) && let Err(err) = panel_host.resize(record.id, width, height)
                 {
                     if matches!(err, GpuError::DeviceLost) {
+                        for old in record.superseded_atlas_commits.drain(..) {
+                            if record.resource.is_alive() {
+                                record.resource.frame_done(old.slot_idx, old.frame_seq);
+                            }
+                        }
                         if let Some(commit) = record.pending_commit.take()
                             && record.resource.is_alive()
                         {
@@ -5756,12 +6009,38 @@ impl StageBSceneHost {
                 }
 
                 if let Some(commit) = record.pending_commit.take() {
+                    let mut synced_superseded =
+                        Vec::with_capacity(record.superseded_atlas_commits.len());
+                    for superseded in record.superseded_atlas_commits.drain(..) {
+                        if let Err(err) = panel_host.queue_commit(record.id, superseded) {
+                            warn!(
+                                panel = %record.id,
+                                frame_seq = superseded.frame_seq,
+                                error = %err,
+                                "skipping faulty superseded kylver_rune_surface_v1 atlas commit"
+                            );
+                            if record.resource.is_alive() {
+                                record
+                                    .resource
+                                    .frame_done(superseded.slot_idx, superseded.frame_seq);
+                            }
+                        } else {
+                            synced_superseded.push(superseded);
+                        }
+                    }
                     match panel_host.ingest_commit_into_encoder(record.id, &commit, encoder) {
                         Ok(encoded) => {
                             if encoded {
                                 dirty_encoded += 1;
                             }
                             record.last_frame_seq = Some(commit.frame_seq);
+                            for superseded in synced_superseded {
+                                deferred_rune_frame_dones.push((
+                                    record.id,
+                                    superseded.slot_idx,
+                                    superseded.frame_seq,
+                                ));
+                            }
                             deferred_rune_frame_dones.push((
                                 record.id,
                                 commit.slot_idx,
@@ -5770,6 +6049,11 @@ impl StageBSceneHost {
                         }
                         Err(GpuError::DeviceLost) => {
                             if record.resource.is_alive() {
+                                for superseded in synced_superseded {
+                                    record
+                                        .resource
+                                        .frame_done(superseded.slot_idx, superseded.frame_seq);
+                                }
                                 record
                                     .resource
                                     .frame_done(commit.slot_idx, commit.frame_seq);
@@ -5785,6 +6069,11 @@ impl StageBSceneHost {
                                 "skipping faulty kylver_rune_surface_v1 commit on Stage B MemfdPanelHost"
                             );
                             if record.resource.is_alive() {
+                                for superseded in synced_superseded {
+                                    record
+                                        .resource
+                                        .frame_done(superseded.slot_idx, superseded.frame_seq);
+                                }
                                 record
                                     .resource
                                     .frame_done(commit.slot_idx, commit.frame_seq);
@@ -5871,9 +6160,20 @@ impl StageBSceneHost {
             if is_fallback {
                 extracted.wl_buffer.release();
             }
-            if let Err(err) = self.single_pixel_cache.get_or_create(ctx, rgba) {
-                debug!(error = %err, "single-pixel texture cache creation failed");
-                return None;
+            match self
+                .single_pixel_cache
+                .get_or_create_with_evicted(ctx, rgba)
+            {
+                Ok((_, Some(evicted_rgba))) => {
+                    let _ = self
+                        .compositor
+                        .evict_texture(SceneTextureKey::SinglePixel(evicted_rgba));
+                }
+                Ok((_, None)) => {}
+                Err(err) => {
+                    debug!(error = %err, "single-pixel texture cache creation failed");
+                    return None;
+                }
             }
             let resolved = ResolvedSurfaceBuffer {
                 texture_key: SceneTextureKey::SinglePixel(rgba),
@@ -6022,73 +6322,82 @@ impl StageBSceneHost {
             Vec::new()
         };
 
-        let copy_res = copy_wl_shm_buffer_bytes(&extracted.wl_buffer);
+        let use_damage_upload = prev_shm_commit.is_some()
+            && !damage_rects.is_empty()
+            && self.shm_cache.contains(buffer_id);
+
+        let upload_res = with_wl_shm_buffer_bytes(&extracted.wl_buffer, |validated, pixels| {
+            let imported = if use_damage_upload {
+                self.shm_cache.upload_damage(
+                    ctx,
+                    buffer_id,
+                    validated.width,
+                    validated.height,
+                    validated.stride,
+                    validated.format,
+                    pixels,
+                    &damage_rects,
+                )
+            } else {
+                self.shm_cache.upload_full(
+                    ctx,
+                    buffer_id,
+                    validated.width,
+                    validated.height,
+                    validated.stride,
+                    validated.format,
+                    pixels,
+                )
+            }?;
+            Ok::<_, GpuError>((
+                validated.width,
+                validated.height,
+                imported.format().is_opaque,
+            ))
+        });
+
         // When `track_renderer_buffers == false`, we took `NewBuffer` out of `SurfaceAttributes`
-        // and finished reading the CPU pixels, so release the `wl_buffer` immediately so
-        // single-buffered `wl_shm` clients never stall. When `track_renderer_buffers == true`,
-        // Smithay's `RendererSurfaceState` owns `Arc<InnerBuffer>` and sends `wl_buffer::release`
-        // on replacement/destruction (calling it manually here would emit a duplicate release).
+        // and finished reading the CPU pixels inside `with_wl_shm_buffer_bytes`, so release the
+        // `wl_buffer` immediately so single-buffered `wl_shm` clients never stall. When
+        // `track_renderer_buffers == true`, Smithay's `RendererSurfaceState` owns
+        // `Arc<InnerBuffer>` and sends `wl_buffer::release` on replacement/destruction (calling it
+        // manually here would emit a duplicate release).
         if is_fallback {
             extracted.wl_buffer.release();
         }
 
-        match copy_res {
-            Ok(shm_copy) => {
-                let upload_res = if prev_shm_commit.is_some()
-                    && !damage_rects.is_empty()
-                    && self.shm_cache.contains(buffer_id)
-                {
-                    self.shm_cache.upload_damage(
-                        ctx,
-                        buffer_id,
-                        shm_copy.width,
-                        shm_copy.height,
-                        shm_copy.stride,
-                        shm_copy.format,
-                        &shm_copy.bytes,
-                        &damage_rects,
-                    )
-                } else {
-                    self.shm_cache.upload_full(
-                        ctx,
-                        buffer_id,
-                        shm_copy.width,
-                        shm_copy.height,
-                        shm_copy.stride,
-                        shm_copy.format,
-                        &shm_copy.bytes,
-                    )
-                };
-                match upload_res {
-                    Ok(imported) => {
-                        if let Some(commit) = extracted.commit {
-                            self.shm_commits.insert(shm_key, commit);
-                        }
-                        let resolved = ResolvedSurfaceBuffer {
-                            texture_key: SceneTextureKey::ShmBuffer(buffer_id),
-                            buffer_id: Some(buffer_id),
-                            buffer_size: (shm_copy.width, shm_copy.height),
-                            surface_size: extracted.surface_size,
-                            src_uv: extracted.src_uv,
-                            commit: extracted.commit,
-                            is_dmabuf: false,
-                            dmabuf_format: None,
-                            buffer_transform: extracted.buffer_transform,
-                            is_opaque: extracted.is_opaque || imported.format().is_opaque,
-                            held_buffer: None,
-                        };
-                        if is_fallback {
-                            self.fallback_surfaces.insert(surface_id, resolved.clone());
-                        }
-                        Some(resolved)
-                    }
-                    Err(err) => {
-                        trace!(buffer = %buffer_id, error = %err, "wl_shm upload failed");
-                        None
-                    }
+        match upload_res {
+            Ok(Ok((width, height, format_is_opaque))) => {
+                if let Some(commit) = extracted.commit {
+                    self.shm_commits.insert(shm_key, commit);
                 }
+                let resolved = ResolvedSurfaceBuffer {
+                    texture_key: SceneTextureKey::ShmBuffer(buffer_id),
+                    buffer_id: Some(buffer_id),
+                    buffer_size: (width, height),
+                    surface_size: extracted.surface_size,
+                    src_uv: extracted.src_uv,
+                    commit: extracted.commit,
+                    is_dmabuf: false,
+                    dmabuf_format: None,
+                    buffer_transform: extracted.buffer_transform,
+                    is_opaque: extracted.is_opaque || format_is_opaque,
+                    held_buffer: None,
+                };
+                if is_fallback {
+                    self.fallback_surfaces.insert(surface_id, resolved.clone());
+                }
+                Some(resolved)
+            }
+            Ok(Err(err)) => {
+                trace!(buffer = %buffer_id, error = %err, "wl_shm upload failed");
+                None
             }
             Err(err) => {
+                // If Smithay caught SIGBUS while reading client shared memory inside
+                // `with_buffer_contents`, drop any half-uploaded cache entry for this buffer.
+                self.shm_cache.evict(buffer_id);
+                self.shm_commits.remove(&shm_key);
                 trace!(buffer = %buffer_id, error = %err, "skipping unsupported wl_buffer");
                 None
             }
@@ -6163,6 +6472,15 @@ impl StageBSceneHost {
         }
     }
 
+    fn prune_expired_crossfades(&mut self, now: Instant) {
+        self.crossfades.retain(|_, fade| {
+            crossfade_old_alpha(
+                now.saturating_duration_since(fade.started_at),
+                fade.duration,
+            ) > 0.001
+        });
+    }
+
     fn active_crossfade(&mut self, win_id: WindowId, now: Instant) -> Option<ActiveCrossfadeDraw> {
         let alpha = {
             let fade = self.crossfades.get(&win_id)?;
@@ -6182,6 +6500,62 @@ impl StageBSceneHost {
             geo_offset: f.old_geo_offset,
             alpha,
         })
+    }
+}
+
+/// Submits a finished Stage B scene `CommandBuffer` bracketed by pre/post acquire/release barrier
+/// command buffers (merged into at most `3` command buffers total on the [`StageBSubmitHooks::Scanout`]
+/// path) and optional staged explicit-sync wait/signal semaphores in **one** `wgpu::Queue::submit`.
+fn submit_stage_b_commands(
+    ctx: &VulkanHostContext,
+    scene_cmd: wgpu::CommandBuffer,
+    active_dmabuf_textures: &[&ImportedClientTexture],
+    hooks: StageBSubmitHooks<'_>,
+) -> Result<usize, GpuError> {
+    match hooks {
+        StageBSubmitHooks::CommandBuffers { pre, post } => {
+            let acquire_cmd = encode_foreign_queue_acquire(ctx, active_dmabuf_textures);
+            let release_cmd = encode_foreign_queue_release(ctx, active_dmabuf_textures);
+            let submit_cmds = [pre, acquire_cmd, Some(scene_cmd), release_cmd, post];
+            let submitted_count = submit_cmds.iter().filter(|cmd| cmd.is_some()).count();
+            let _submission = ctx.queue().submit(submit_cmds.into_iter().flatten());
+            Ok(submitted_count)
+        }
+        StageBSubmitHooks::Scanout(mut scanout) => {
+            let pre_barrier_cmd = encode_composited_acquire_barriers(
+                ctx,
+                scanout.acquire_slot,
+                active_dmabuf_textures,
+            );
+            let post_barrier_cmd = encode_composited_release_barriers(
+                ctx,
+                scanout.release_slot,
+                active_dmabuf_textures,
+            );
+            let submit_cmds = [pre_barrier_cmd, Some(scene_cmd), post_barrier_cmd];
+            let submitted_count = submit_cmds.iter().filter(|cmd| cmd.is_some()).count();
+
+            if let Some(mut sync) = scanout.explicit_sync.take() {
+                let waits = std::mem::take(&mut sync.waits);
+                let signal = sync.signal.take();
+                let requested_signal = signal.as_ref().is_some_and(|s| !s.is_noop());
+                let res = sync.pool.submit_wgpu_with_sync(
+                    ctx,
+                    submit_cmds.into_iter().flatten(),
+                    waits,
+                    signal,
+                )?;
+                *sync.outcome = match res.release_sync_fd {
+                    Some(fd) => StageBExplicitSyncOutcome::SyncFd(fd),
+                    None if requested_signal => StageBExplicitSyncOutcome::AlreadySignaled,
+                    None => StageBExplicitSyncOutcome::NotSignaled,
+                };
+            } else {
+                let _submission = ctx.queue().submit(submit_cmds.into_iter().flatten());
+            }
+
+            Ok(submitted_count)
+        }
     }
 }
 
@@ -7452,14 +7826,7 @@ const fn map_smithay_transform(transform: Transform) -> OutputTransform {
     }
 }
 
-struct CopiedShmBuffer {
-    width: u32,
-    height: u32,
-    stride: u32,
-    format: ShmPixelFormat,
-    bytes: Vec<u8>,
-}
-
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ValidatedShmCopy {
     width: u32,
     height: u32,
@@ -7494,6 +7861,9 @@ fn validate_shm_copy_params(data: BufferData, pool_len: usize) -> Result<Validat
     if end > pool_len {
         return Err("wl_shm buffer exceeds shm pool bounds".to_owned());
     }
+    if isize::try_from(end).is_err() {
+        return Err("wl_shm buffer span exceeds isize::MAX".to_owned());
+    }
     Ok(ValidatedShmCopy {
         width,
         height,
@@ -7504,32 +7874,38 @@ fn validate_shm_copy_params(data: BufferData, pool_len: usize) -> Result<Validat
     })
 }
 
-/// Copies a client `wl_shm` buffer into an owned tightly-bounded `Vec<u8>` without constructing a
-/// `&[u8]` slice over client-mutable shared memory.
+/// Borrows a validated client `wl_shm` pixel slice directly from Smithay's SIGBUS-guarded
+/// `with_buffer_contents` mapping without allocating or copying into an intermediate `Vec<u8>`.
 #[expect(
     unsafe_code,
-    reason = "Smithay 0.7's wl_shm::with_buffer_contents provides a raw *const u8 pointer into client shared memory; raw copy_nonoverlapping into an owned Vec avoids UB from aliased &[u8] slices"
+    reason = "Smithay 0.7's wl_shm::with_buffer_contents exposes a raw *const u8 into the SIGBUS-guarded shm pool mapping; constructing a tightly scoped &[u8] inside the closure enables zero-copy wgpu::Queue::write_texture uploads"
 )]
-fn copy_wl_shm_buffer_bytes(buffer: &WlBuffer) -> Result<CopiedShmBuffer, String> {
+fn with_wl_shm_buffer_bytes<T, F>(buffer: &WlBuffer, f: F) -> Result<T, String>
+where
+    F: FnOnce(ValidatedShmCopy, &[u8]) -> T,
+{
     with_buffer_contents(buffer, |ptr, pool_len, data| {
         let validated = validate_shm_copy_params(data, pool_len)?;
-        let mut bytes = vec![0_u8; validated.byte_len];
-        let src_ptr = ptr.wrapping_add(validated.offset);
-        // SAFETY: `validated.offset + validated.byte_len <= pool_len` was verified by
-        // `validate_shm_copy_params`, `src_ptr` points inside the SIGBUS-guarded shm pool mapping
-        // held for this closure's duration, and `bytes` is a freshly allocated disjoint Rust Vec
-        // of exact length `validated.byte_len`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(src_ptr, bytes.as_mut_ptr(), validated.byte_len);
+        if ptr.is_null() {
+            return Err("null wl_shm pool mapping pointer".to_owned());
         }
-
-        Ok(CopiedShmBuffer {
-            width: validated.width,
-            height: validated.height,
-            stride: validated.stride,
-            format: validated.format,
-            bytes,
-        })
+        let src_ptr = ptr.wrapping_add(validated.offset);
+        if src_ptr.is_null() {
+            return Err("null wl_shm buffer slice pointer".to_owned());
+        }
+        // SAFETY:
+        // - `ptr` is non-null and backed by Smithay's `RwLock<MemMap>` read guard + thread-local
+        //   SIGBUS handler for the entire duration of this closure.
+        // - `validate_shm_copy_params` verified `validated.offset + validated.byte_len <= pool_len`
+        //   and `<= isize::MAX`, with `validated.byte_len >= 4`, so `src_ptr` is non-null,
+        //   trivially aligned for `u8` (align = 1), and valid for reads of `validated.byte_len`
+        //   initialized bytes within a single mapped object.
+        // - Per the Wayland `wl_shm` protocol, the client must not mutate this committed buffer
+        //   until the compositor sends `wl_buffer.release` (which happens strictly after this
+        //   closure returns).
+        // - The slice lifetime is strictly confined to `f` inside this closure and never escapes.
+        let pixels = unsafe { std::slice::from_raw_parts(src_ptr, validated.byte_len) };
+        Ok(f(validated, pixels))
     })
     .map_err(|err| format!("wl_shm read error: {err:?}"))?
 }
@@ -8698,21 +9074,28 @@ mod tests {
             .expect("B1 buffer_id");
         assert_eq!(scene_host.shm_commits.len(), 1);
 
-        // Verify `copy_wl_shm_buffer_bytes` directly on the server's committed WlBuffer (non-zero
-        // offset + padded stride).
+        // Verify `with_wl_shm_buffer_bytes` directly on the server's committed WlBuffer (non-zero
+        // offset + padded stride) without allocating an intermediate full-frame `Vec<u8>`.
         let server_surf = state
             .windows
             .values()
             .next()
             .and_then(ManagedWindow::wl_surface)
             .expect("server wl_surface");
-        let copied = with_renderer_surface_state(&server_surf, |rs| {
+        let (validated, first_pixel) = with_renderer_surface_state(&server_surf, |rs| {
             let b = rs.buffer().expect("attached wl_buffer");
-            copy_wl_shm_buffer_bytes(b).expect("copy_wl_shm_buffer_bytes")
+            with_wl_shm_buffer_bytes(b, |validated, pixels| {
+                assert_eq!(pixels.len(), validated.byte_len);
+                (validated, [pixels[0], pixels[1], pixels[2], pixels[3]])
+            })
+            .expect("with_wl_shm_buffer_bytes")
         })
         .expect("renderer surface state");
-        assert_eq!((copied.width, copied.height, copied.stride), (4, 4, 24));
-        assert_eq!(&copied.bytes[0..4], &[255, 0, 0, 255]);
+        assert_eq!(
+            (validated.width, validated.height, validated.stride),
+            (4, 4, 24)
+        );
+        assert_eq!(first_pixel, [255, 0, 0, 255]);
 
         // Commit 2: B2 full buffer (green) with partial damage rect (0, 0, 2, 2).
         surf.attach(Some(&b2), 0, 0);
@@ -8785,6 +9168,314 @@ mod tests {
         assert_eq!(scene_host.shm_commits.len(), 1);
         assert!(!scene_host.shm_cache.contains(b1_id));
         assert!(scene_host.shm_cache.contains(b2_id));
+    }
+
+    #[test]
+    fn direct_wl_shm_upload_fallback_release_order_and_non_shm_rejection() {
+        use std::{fs::File, io::Write, os::fd::AsFd};
+        use wayland_client::protocol::{
+            wl_buffer as c_wl_buffer, wl_shm as c_wl_shm, wl_shm_pool as c_wl_shm_pool,
+        };
+        use wayland_protocols::{
+            wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::{
+                self, WpSinglePixelBufferManagerV1,
+            },
+            xdg::shell::client::{
+                xdg_surface as c_xdg_surface, xdg_toplevel as c_xdg_toplevel,
+                xdg_wm_base as c_xdg_wm_base,
+            },
+        };
+
+        #[derive(Default)]
+        struct FallbackShmClient {
+            compositor: Option<WlCompositor>,
+            shm: Option<c_wl_shm::WlShm>,
+            wm_base: Option<c_xdg_wm_base::XdgWmBase>,
+            spb_mgr: Option<WpSinglePixelBufferManagerV1>,
+            configured: bool,
+            releases: usize,
+        }
+
+        impl Dispatch<WlRegistry, ()> for FallbackShmClient {
+            fn event(
+                s: &mut Self,
+                reg: &WlRegistry,
+                ev: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            s.compositor = Some(reg.bind(name, version.min(5), qh, ()));
+                        }
+                        "wl_shm" => {
+                            s.shm = Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            s.wm_base = Some(reg.bind(name, version.min(3), qh, ()));
+                        }
+                        "wp_single_pixel_buffer_manager_v1" => {
+                            s.spb_mgr = Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<WlCompositor, ()> for FallbackShmClient {
+            fn event(
+                _: &mut Self,
+                _: &WlCompositor,
+                _: wayland_client::protocol::wl_compositor::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSurface, ()> for FallbackShmClient {
+            fn event(
+                _: &mut Self,
+                _: &WlSurface,
+                _: wl_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<c_wl_shm::WlShm, ()> for FallbackShmClient {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_shm::WlShm,
+                _: c_wl_shm::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<c_wl_shm_pool::WlShmPool, ()> for FallbackShmClient {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_shm_pool::WlShmPool,
+                _: c_wl_shm_pool::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<c_wl_buffer::WlBuffer, ()> for FallbackShmClient {
+            fn event(
+                s: &mut Self,
+                _: &c_wl_buffer::WlBuffer,
+                ev: c_wl_buffer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if matches!(ev, c_wl_buffer::Event::Release) {
+                    s.releases += 1;
+                }
+            }
+        }
+        impl Dispatch<WpSinglePixelBufferManagerV1, ()> for FallbackShmClient {
+            fn event(
+                _: &mut Self,
+                _: &WpSinglePixelBufferManagerV1,
+                _: wp_single_pixel_buffer_manager_v1::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<c_xdg_wm_base::XdgWmBase, ()> for FallbackShmClient {
+            fn event(
+                _: &mut Self,
+                wm: &c_xdg_wm_base::XdgWmBase,
+                ev: c_xdg_wm_base::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let c_xdg_wm_base::Event::Ping { serial } = ev {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<c_xdg_surface::XdgSurface, ()> for FallbackShmClient {
+            fn event(
+                s: &mut Self,
+                xs: &c_xdg_surface::XdgSurface,
+                ev: c_xdg_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let c_xdg_surface::Event::Configure { serial } = ev {
+                    xs.ack_configure(serial);
+                    s.configured = true;
+                }
+            }
+        }
+        impl Dispatch<c_xdg_toplevel::XdgToplevel, ()> for FallbackShmClient {
+            fn event(
+                _: &mut Self,
+                _: &c_xdg_toplevel::XdgToplevel,
+                _: c_xdg_toplevel::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<FallbackShmClient>,
+                    client: &mut FallbackShmClient| {
+            for _ in 0..6 {
+                conn.flush().expect("flush");
+                display.dispatch_clients(state).expect("dispatch server");
+                display.flush_clients().expect("flush server");
+                if let Some(g) = conn.prepare_read() {
+                    let _ = g.read();
+                }
+                queue.dispatch_pending(client).expect("dispatch client");
+            }
+        };
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-shm-fallback-test".to_owned(),
+            Size::new(320, 200),
+            false, // track_renderer_buffers = false -> exercises `is_fallback` release path
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("pair");
+        let _sc = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = Connection::from_socket(client_sock).expect("conn");
+        let mut queue = conn.new_event_queue::<FallbackShmClient>();
+        let qh = queue.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut client = FallbackShmClient::default();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let comp = client.compositor.as_ref().expect("compositor").clone();
+        let shm = client.shm.as_ref().expect("wl_shm").clone();
+        let wm = client.wm_base.as_ref().expect("xdg_wm_base").clone();
+        let spb_mgr = client.spb_mgr.as_ref().expect("spb").clone();
+
+        let surf = comp.create_surface(&qh, ());
+        let xdg_surf = wm.get_xdg_surface(&surf, &qh, ());
+        let _toplevel = xdg_surf.get_toplevel(&qh, ());
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(client.configured);
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut scene_host =
+            StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+
+        // Create an opaque XRGB8888 wl_shm buffer with non-zero offset (16) and padded stride (20).
+        let w = 3_i32;
+        let h = 2_i32;
+        let stride = 20_i32;
+        let offset = 16_usize;
+        let total_pool = offset + (stride * h) as usize;
+        let mut pool_data = vec![0_u8; total_pool];
+        for row in 0..(h as usize) {
+            for col in 0..(w as usize) {
+                let p = offset + row * (stride as usize) + col * 4;
+                // BGRA bytes: B=0x12, G=0x34, R=0x56, X=0xFF
+                pool_data[p..p + 4].copy_from_slice(&[0x12, 0x34, 0x56, 0xFF]);
+            }
+        }
+        let mut shm_file: File = tempfile::tempfile().expect("shm tempfile");
+        shm_file.write_all(&pool_data).expect("write shm pool");
+        shm_file.flush().expect("flush shm pool");
+
+        let pool = shm.create_pool(shm_file.as_fd(), total_pool as i32, &qh, ());
+        let buf = pool.create_buffer(
+            offset as i32,
+            w,
+            h,
+            stride,
+            c_wl_shm::Format::Xrgb8888,
+            &qh,
+            (),
+        );
+
+        surf.attach(Some(&buf), 0, 0);
+        surf.damage_buffer(0, 0, w, h);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(
+            client.releases, 0,
+            "wl_buffer must not be released before sync_surface_buffers reads it"
+        );
+
+        let synced = scene_host.sync_surface_buffers(panel_host.context(), &mut state);
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(
+            client.releases, 1,
+            "is_fallback direct wl_shm upload must emit wl_buffer.release after upload completes"
+        );
+
+        let resolved = synced.surfaces.values().next().expect("synced surface");
+        assert!(resolved.is_opaque, "Xrgb8888 buffer must resolve as opaque");
+        assert_eq!(resolved.buffer_size, (3, 2));
+        let buf_id = resolved.buffer_id.expect("SHM buffer_id");
+        let tex = scene_host.shm_cache.get(buf_id).expect("uploaded SHM tex");
+        let readback = readback_texture_rgba(panel_host.context(), tex.texture(), 3, 2)
+            .expect("readback Xrgb8888 texture");
+        assert_eq!(pixel_at(&readback, 3, 2, 1), [0x12, 0x34, 0x56, 0xFF]);
+
+        // Verify `with_wl_shm_buffer_bytes` rejects a non-SHM single-pixel WlBuffer cleanly.
+        let spb_buf = spb_mgr.create_u32_rgba_buffer(0, u32::MAX, 0, u32::MAX, &qh, ());
+        surf.attach(Some(&spb_buf), 0, 0);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let server_surf = state
+            .windows
+            .values()
+            .next()
+            .and_then(ManagedWindow::wl_surface)
+            .expect("server wl_surface");
+        let non_shm_err = smithay::wayland::compositor::with_states(&server_surf, |states| {
+            let mut attrs = states
+                .cached_state
+                .get::<smithay::wayland::compositor::SurfaceAttributes>();
+            match attrs.current().buffer.as_ref() {
+                Some(smithay::wayland::compositor::BufferAssignment::NewBuffer(wl_buf)) => {
+                    with_wl_shm_buffer_bytes(wl_buf, |_, _| ()).is_err()
+                }
+                _ => false,
+            }
+        });
+        assert!(
+            non_shm_err,
+            "with_wl_shm_buffer_bytes must reject non-SHM buffers with Err"
+        );
     }
 
     #[test]
@@ -12365,7 +13056,7 @@ mod tests {
         assert_eq!(
             pixel_at(&rgba_1x_reloaded, 96, 40, 40),
             [0, 0, 255, 255],
-            "cursor_generation bump must reload theme and update rendered 1.0x pixels"
+            "cursor_generation bump must reload theme and update rendered 1x pixels"
         );
     }
 
@@ -12611,5 +13302,432 @@ mod tests {
             decode_png_icon_file(&bomb_path).is_none(),
             "decode_png_icon_file must reject 4096x4096 PNG via image::Limits before pixel allocation"
         );
+    }
+
+    #[test]
+    fn render_output_frame_into_view_with_scanout_reports_command_count_and_cancels_sync_on_error()
+    {
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-scanout-submit-test".to_owned(),
+            Size::new(64, 64),
+            true,
+            None,
+            None,
+            None,
+            kylver_tokens::ThemeStore::new(SemanticTokens::dark_default()),
+        )
+        .expect("init state");
+        state.headless_mode = true;
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut panel_host = MemfdPanelHost::new_offscreen(ctx);
+        let mut explicit_sync = ExplicitSyncPool::with_max_pool_size(panel_host.context(), 4);
+        let mut host = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+
+        let tex = panel_host
+            .context()
+            .device()
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("kylver-test-scanout-submit-target"),
+                size: wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let focused = state.core.focused_output();
+
+        // 1. Steady-state frame with no scanout slot and no DMA-BUF surfaces submits ONLY 1
+        //    CommandBuffer (no empty pre/post barrier encoders allocated).
+        let mut outcome = StageBExplicitSyncOutcome::NotSignaled;
+        let signal = explicit_sync
+            .prepare_release_sync()
+            .expect("prepare release sync");
+        let report = host
+            .render_output_frame_into_view_with_scanout(
+                &mut state,
+                &mut panel_host,
+                &view,
+                Some(&tex),
+                wgpu::TextureFormat::Rgba8Unorm,
+                OutputRenderTargetSpec::unscaled(focused, (64, 64)),
+                StageBRenderOptions {
+                    include_cursor: false,
+                    ..StageBRenderOptions::display()
+                },
+                StageBScanoutSubmission {
+                    acquire_slot: None,
+                    release_slot: None,
+                    explicit_sync: Some(StageBExplicitSyncBatch {
+                        pool: &mut explicit_sync,
+                        waits: Vec::new(),
+                        signal: Some(signal),
+                        outcome: &mut outcome,
+                    }),
+                },
+            )
+            .expect("render frame with scanout submission");
+        assert_eq!(
+            report.submitted_command_buffers, 1,
+            "zero scanout/DMA-BUF barriers must submit only the scene CommandBuffer"
+        );
+        if explicit_sync.is_explicit() {
+            assert!(
+                matches!(
+                    outcome,
+                    StageBExplicitSyncOutcome::SyncFd(_)
+                        | StageBExplicitSyncOutcome::AlreadySignaled
+                ),
+                "explicit sync submission with release handle must report SyncFd or AlreadySignaled"
+            );
+            for _ in 0..200 {
+                let _ = explicit_sync.reclaim_completed(panel_host.context());
+                if explicit_sync.stats().in_flight_semaphores == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(explicit_sync.stats().in_flight_semaphores, 0);
+        } else {
+            assert!(matches!(outcome, StageBExplicitSyncOutcome::NotSignaled));
+        }
+
+        // 2. Early InvalidDimensions error must automatically cancel any unsubmitted release
+        //    semaphore back to idle via `StageBExplicitSyncBatch::drop`.
+        let stats_before_err = explicit_sync.stats();
+        let err_signal = explicit_sync
+            .prepare_release_sync()
+            .expect("prepare release sync for error path");
+        let mut err_outcome = StageBExplicitSyncOutcome::NotSignaled;
+        let err = host.render_output_frame_into_view_with_scanout(
+            &mut state,
+            &mut panel_host,
+            &view,
+            Some(&tex),
+            wgpu::TextureFormat::Rgba8Unorm,
+            OutputRenderTargetSpec::unscaled(focused, (0, 64)),
+            StageBRenderOptions::display(),
+            StageBScanoutSubmission {
+                acquire_slot: None,
+                release_slot: None,
+                explicit_sync: Some(StageBExplicitSyncBatch {
+                    pool: &mut explicit_sync,
+                    waits: Vec::new(),
+                    signal: Some(err_signal),
+                    outcome: &mut err_outcome,
+                }),
+            },
+        );
+        assert!(matches!(
+            err,
+            Err(GpuError::InvalidDimensions {
+                width: 0,
+                height: 64
+            })
+        ));
+        assert_eq!(
+            explicit_sync.stats().in_flight_semaphores,
+            stats_before_err.in_flight_semaphores,
+            "early render error must never leave unsubmitted semaphores in-flight"
+        );
+        assert_eq!(
+            explicit_sync.stats().idle_semaphores,
+            stats_before_err.idle_semaphores,
+            "early render error must return unsubmitted release semaphore to idle"
+        );
+
+        explicit_sync.destroy();
+    }
+
+    #[test]
+    fn stage_b_sustained_composited_frame_loop_bounds_caches_and_explicit_sync_batches() {
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-sustained-loop-test".to_owned(),
+            Size::new(64, 64),
+            true,
+            None,
+            None,
+            None,
+            kylver_tokens::ThemeStore::new(SemanticTokens::dark_default()),
+        )
+        .expect("init state");
+        state.headless_mode = true;
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut explicit_sync = ExplicitSyncPool::with_max_pool_size(panel_host.context(), 8);
+        let mut host = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+
+        let tex = panel_host
+            .context()
+            .device()
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("kylver-test-sustained-loop-target"),
+                size: wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let focused = state.core.focused_output();
+
+        // Warm up 10 frames, then run 150 sustained composited frames verifying every internal
+        // cache, bind-group table, uniform slab, and explicit-sync tracker stays strictly bounded.
+        let mut baseline_bind_groups = 0_usize;
+        let mut baseline_uniform_cap = 0_usize;
+        for frame_idx in 0_u32..160 {
+            let reclaim = explicit_sync.reclaim_completed_with_report(panel_host.context());
+            assert!(
+                reclaim.polled_wgpu,
+                "each composited frame tick must perform non-blocking wgpu maintenance polling"
+            );
+            // Under real-GPU load an unpaced tight loop can temporarily outrun 8 in-flight
+            // Vulkan fences; wait briefly for at least one slot to retire (like VBlank pacing).
+            let mut wait_spins = 0_u32;
+            while explicit_sync.in_flight_batch_count() >= 8 && wait_spins < 200 {
+                std::thread::sleep(Duration::from_millis(1));
+                let _ = explicit_sync.reclaim_completed_with_report(panel_host.context());
+                wait_spins += 1;
+            }
+
+            let signal = explicit_sync
+                .prepare_release_sync()
+                .expect("prepare release sync");
+            let mut outcome = StageBExplicitSyncOutcome::NotSignaled;
+            let report = host
+                .render_output_frame_into_view_with_scanout(
+                    &mut state,
+                    &mut panel_host,
+                    &view,
+                    Some(&tex),
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    OutputRenderTargetSpec::unscaled(focused, (64, 64)),
+                    StageBRenderOptions::display(),
+                    StageBScanoutSubmission {
+                        acquire_slot: None,
+                        release_slot: None,
+                        explicit_sync: Some(StageBExplicitSyncBatch {
+                            pool: &mut explicit_sync,
+                            waits: Vec::new(),
+                            signal: Some(signal),
+                            outcome: &mut outcome,
+                        }),
+                    },
+                )
+                .expect("render sustained frame");
+            assert_eq!(report.submitted_command_buffers, 1);
+
+            if frame_idx == 10 {
+                baseline_bind_groups = report.compositor_stats.cached_bind_groups;
+                baseline_uniform_cap = report.compositor_stats.uniform_slab_capacity;
+            } else if frame_idx > 10 {
+                assert_eq!(
+                    report.compositor_stats.cached_bind_groups, baseline_bind_groups,
+                    "steady-state compositing must not grow SceneCompositor cached_bind_groups"
+                );
+                assert_eq!(
+                    report.compositor_stats.uniform_slab_capacity, baseline_uniform_cap,
+                    "steady-state compositing must not grow uniform slab capacity"
+                );
+                assert_eq!(
+                    report.compositor_stats.bind_groups_created_last_frame, 0,
+                    "steady-state compositing must allocate 0 new bind groups per frame"
+                );
+            }
+
+            assert!(
+                explicit_sync.in_flight_batch_count() <= 8,
+                "explicit sync in-flight batches must remain bounded under sustained compositing"
+            );
+        }
+
+        // Drain any remaining GPU batches non-blockingly and verify all tracking state returns to
+        // its bounded steady-state baseline.
+        for _ in 0..200 {
+            let report = explicit_sync.reclaim_completed_with_report(panel_host.context());
+            assert!(report.polled_wgpu);
+            if explicit_sync.in_flight_batch_count() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(explicit_sync.in_flight_batch_count(), 0);
+        assert_eq!(explicit_sync.stats().in_flight_semaphores, 0);
+        assert!(host.dmabuf_cache.is_empty());
+        assert!(host.window_snapshots.is_empty());
+        assert!(host.crossfades.is_empty());
+        assert!(host.retired_surface_buffers.is_empty());
+        assert!(host.shm_commits.is_empty());
+        assert!(host.fallback_surfaces.is_empty());
+        assert!(host.deco_view_ids.is_empty());
+
+        explicit_sync.destroy();
+    }
+
+    #[test]
+    fn stage_b_single_pixel_eviction_bounds_scene_compositor_bind_groups() {
+        let ctx = VulkanHostContext::new_headless_fallback().expect("headless fallback ctx");
+        let mut host = StageBSceneHost::new(&ctx).expect("init StageBSceneHost");
+        host.single_pixel_cache = SinglePixelTextureCache::with_capacity(8);
+
+        let tex = ctx.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("kylver-test-spb-bound-target"),
+            size: wgpu::Extent3d {
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        for idx in 0_u8..32 {
+            let rgba = [idx, idx.wrapping_mul(3), idx.wrapping_mul(7), 255];
+            let (_, evicted) = host
+                .single_pixel_cache
+                .get_or_create_with_evicted(&ctx, rgba)
+                .expect("create single-pixel texture");
+            if let Some(evicted_rgba) = evicted {
+                let _ = host
+                    .compositor
+                    .evict_texture(SceneTextureKey::SinglePixel(evicted_rgba));
+            }
+            let item = SceneItem::TexturedQuad {
+                texture: SceneTextureKey::SinglePixel(rgba),
+                quad: SceneQuad::new(WindowPose {
+                    rect: Rect::new(0.0, 0.0, 16.0, 16.0),
+                    ..WindowPose::default()
+                }),
+            };
+            let items = [item];
+            let frame = SceneFrame::new(16, 16, [0.0, 0.0, 0.0, 1.0], &items);
+            let mut resources = SceneResources {
+                single_pixel: Some(&host.single_pixel_cache),
+                ..SceneResources::default()
+            };
+            let mut enc = ctx
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("kylver-test-spb-bound-enc"),
+                });
+            host.compositor
+                .encode_scene_pass(
+                    &ctx,
+                    &mut enc,
+                    &view,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    &frame,
+                    &mut resources,
+                )
+                .expect("encode single-pixel pass");
+            let _ = ctx.queue().submit([enc.finish()]);
+            let _ = ctx.device().poll(wgpu::PollType::Poll);
+
+            assert!(host.single_pixel_cache.len() <= 8);
+            assert!(
+                host.compositor.stats().cached_bind_groups <= 8,
+                "evicting displaced single-pixel colors must cap SceneCompositor cached_bind_groups (got {})",
+                host.compositor.stats().cached_bind_groups
+            );
+        }
+    }
+
+    #[test]
+    fn stage_b_off_workspace_resize_crossfade_expires_cleanly() {
+        let ctx = VulkanHostContext::new_headless_fallback().expect("headless fallback ctx");
+        let mut host = StageBSceneHost::new(&ctx).expect("init StageBSceneHost");
+
+        let started_at = Instant::now() - RESIZE_CROSSFADE_DURATION - Duration::from_millis(50);
+        let win_id = WindowId(42);
+        host.crossfades.insert(
+            win_id,
+            StageBResizeCrossfade {
+                old_texture_key: SceneTextureKey::SinglePixel([255, 255, 255, 255]),
+                old_surface_size: (400, 300),
+                old_src_uv: Rect::new(0.0, 0.0, 1.0, 1.0),
+                old_geo_offset: (0, 0).into(),
+                _held_buffer: None,
+                started_at,
+                duration: RESIZE_CROSSFADE_DURATION,
+            },
+        );
+        assert!(host.has_active_crossfades());
+
+        // Even without `win_id` appearing in `ordered_windows`, `prune_expired_crossfades` must
+        // clear the expired entry so `has_active_crossfades()` stops requesting continuous redraws.
+        host.prune_expired_crossfades(Instant::now());
+        assert!(!host.has_active_crossfades());
+        assert!(host.crossfades.is_empty());
+    }
+
+    #[test]
+    fn stage_b_sync_wallpaper_skips_steady_state_and_detects_revision_or_size_changes() {
+        use std::path::Path;
+
+        use kylver_core::Action;
+        use kylver_tokens::ThemeStore;
+
+        let ctx = VulkanHostContext::new_headless_fallback().expect("headless fallback ctx");
+        let mut host = StageBSceneHost::new(&ctx).expect("init StageBSceneHost");
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-stage-b-wallpaper-fastpath".to_owned(),
+            Size::new(1280, 720),
+            false,
+            Some(&layouts_dir),
+            None,
+            Some("kylver.master"),
+            ThemeStore::load_from_paths(None, None),
+        )
+        .expect("init KylverState");
+
+        // First call syncs once.
+        assert!(!host.sync_wallpaper(&state));
+        assert_eq!(host.wallpaper_sync_runs, 1);
+
+        // Steady-state calls with unchanged theme revision and output size hit O(1) skip.
+        for _ in 0..10 {
+            assert!(!host.sync_wallpaper(&state));
+        }
+        assert_eq!(host.wallpaper_sync_runs, 1);
+
+        // Bumping theme revision invalidates the fast-path key and runs sync once more.
+        let _ = state.theme_store.reload();
+        assert!(!host.sync_wallpaper(&state));
+        assert_eq!(host.wallpaper_sync_runs, 2);
+        assert!(!host.sync_wallpaper(&state));
+        assert_eq!(host.wallpaper_sync_runs, 2);
+
+        // Changing output size invalidates the fast-path key and runs sync once more.
+        state.dispatch(Action::OutputResized(Size::new(1920, 1080)));
+        assert!(!host.sync_wallpaper(&state));
+        assert_eq!(host.wallpaper_sync_runs, 3);
+        assert!(!host.sync_wallpaper(&state));
+        assert_eq!(host.wallpaper_sync_runs, 3);
     }
 }

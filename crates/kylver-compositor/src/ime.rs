@@ -13,16 +13,19 @@
 //!   [`FocusTarget::LockSurface`], IME popups are suppressed/cleared, and `zwp_virtual_keyboard_v1`
 //!   key and modifier injections are dropped at protocol dispatch time.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU32, Ordering},
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 use kylver_core::OutputId;
 use smithay::{
     backend::input::{KeyState, Keycode},
     desktop::{PopupKind, PopupManager, find_popup_root_surface},
-    input::keyboard::{FilterResult, Keysym, KeysymHandle, ModifiersState, xkb},
+    input::keyboard::{FilterResult, KeyboardHandle, Keysym, KeysymHandle, ModifiersState, xkb},
     reexports::{
         wayland_protocols::wp::text_input::zv3::server::{
             zwp_text_input_manager_v3::ZwpTextInputManagerV3,
@@ -139,6 +142,30 @@ impl Drop for VirtualKeyboardDispatchGuard {
     }
 }
 
+/// Per-`zwp_text_input_v3` client instance commit-serial and enable-state tracking so Kylver can
+/// emit protocol-mandated `zwp_text_input_v3.done(serial)` replies after client `commit` requests
+/// without diverging from Smithay 0.7's internal serial counter.
+#[derive(Debug, Default, Clone, Copy)]
+struct TextInputInstanceState {
+    /// Total `zwp_text_input_v3.commit` requests received on this object (mirrors Smithay's
+    /// internal `Instance::serial`, wrapping on overflow).
+    serial: u32,
+    /// Staged `enable` (`Some(true)`) or `disable` (`Some(false)`) awaiting `commit`.
+    pending_enable: Option<bool>,
+    /// Whether this `zwp_text_input_v3` instance is currently enabled.
+    enabled: bool,
+}
+
+/// Active preedit string last committed by `zwp_input_method_v2`, preserved across client-side
+/// `zwp_text_input_v3.commit` acknowledgements so sending `done(serial)` never wipes live CJK
+/// composition text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActivePreedit {
+    text: String,
+    cursor_begin: i32,
+    cursor_end: i32,
+}
+
 /// Compositor-side runtime state for the Wayland IME stack (`zwp_text_input_v3`,
 /// `zwp_input_method_v2`, and `zwp_virtual_keyboard_manager_v1`).
 #[derive(Debug, Default)]
@@ -160,6 +187,19 @@ pub struct ImeState {
     /// rectangles are cleared even when Smithay's `WlSurface::enter` updated `TextInputHandle`
     /// before `SeatHandler::focus_changed` ran.
     last_focused_surface: Option<ObjectId>,
+    /// Per-instance serial & enable state keyed by `ZwpTextInputV3` object ID.
+    text_input_instances: HashMap<ObjectId, TextInputInstanceState>,
+    /// Currently active `ZwpTextInputV3` object ID for the focused surface (mirrors Smithay's
+    /// `active_text_input_id`, including when no `zwp_input_method_v2` daemon is connected).
+    active_text_input_id: Option<ObjectId>,
+    /// Uncommitted preedit string staged by `zwp_input_method_v2::set_preedit_string` awaiting
+    /// `zwp_input_method_v2::commit`.
+    pending_im_preedit: Option<ActivePreedit>,
+    /// Most recently committed preedit string currently displayed by the active client.
+    active_im_preedit: Option<ActivePreedit>,
+    /// Whether `zwp_input_method_v2` has staged uncommitted text events (`commit_string`,
+    /// `set_preedit_string`, or `delete_surrounding_text`) awaiting `zwp_input_method_v2::commit`.
+    im_has_pending_events: bool,
 }
 
 impl ImeState {
@@ -324,6 +364,32 @@ impl ImeState {
         self.popups.clear();
         true
     }
+
+    /// Resets active text-input enablement and live preedit tracking (e.g. on focus change,
+    /// session lock, or IME attach/detach) while preserving each `zwp_text_input_v3` object's
+    /// lifetime commit serial counter.
+    fn reset_active_text_input_state(&mut self) {
+        self.active_text_input_id = None;
+        self.pending_im_preedit = None;
+        self.active_im_preedit = None;
+        self.im_has_pending_events = false;
+        for inst in self.text_input_instances.values_mut() {
+            inst.pending_enable = None;
+            inst.enabled = false;
+        }
+    }
+
+    /// Removes per-instance tracking for a destroyed `zwp_text_input_v3` object and clears active
+    /// text-input/preedit state if it was the active instance.
+    fn remove_text_input_instance(&mut self, resource_id: &ObjectId) {
+        self.text_input_instances.remove(resource_id);
+        if self.active_text_input_id.as_ref() == Some(resource_id) {
+            self.active_text_input_id = None;
+            self.pending_im_preedit = None;
+            self.active_im_preedit = None;
+            self.im_has_pending_events = false;
+        }
+    }
 }
 
 /// Computes the clamped output-local logical top-left origin for an IME candidate popup.
@@ -441,14 +507,19 @@ pub const fn should_bypass_ime_grab(
     false
 }
 
+/// Returns `true` when `keyboard` currently has a Smithay [`InputMethodKeyboardGrab`] installed.
+#[must_use]
+pub fn is_ime_keyboard_grab(keyboard: &KeyboardHandle<KylverState>) -> bool {
+    keyboard
+        .with_grab(|_, grab| grab.downcast_ref::<InputMethodKeyboardGrab>().is_some())
+        .unwrap_or(false)
+}
+
 /// Returns `true` when the primary seat keyboard currently has a Smithay
 /// [`InputMethodKeyboardGrab`] installed.
 #[must_use]
 pub fn has_ime_keyboard_grab(state: &KylverState) -> bool {
-    state
-        .keyboard
-        .with_grab(|_, grab| grab.downcast_ref::<InputMethodKeyboardGrab>().is_some())
-        .unwrap_or(false)
+    is_ime_keyboard_grab(&state.keyboard)
 }
 
 /// Unsets an active [`InputMethodKeyboardGrab`] on `state.keyboard` without disturbing any other
@@ -503,8 +574,10 @@ pub fn sync_text_input_focus(state: &mut KylverState, focused: Option<&FocusTarg
                 state.ime.last_cursor_rectangle = None;
                 state.ime.pending_cursor_rectangle = None;
                 state.ime.last_focused_surface = Some(target_id);
+                state.ime.reset_active_text_input_state();
             }
             if prev_focus.as_ref() != Some(&surface) {
+                state.ime.reset_active_text_input_state();
                 if prev_focus.is_some() && has_im {
                     text_input.leave();
                 }
@@ -524,6 +597,7 @@ pub fn sync_text_input_focus(state: &mut KylverState, focused: Option<&FocusTarg
             state.ime.last_focused_surface = None;
             state.ime.last_cursor_rectangle = None;
             state.ime.pending_cursor_rectangle = None;
+            state.ime.reset_active_text_input_state();
             if state.ime.clear_popups() {
                 state.needs_redraw = true;
             }
@@ -614,19 +688,21 @@ where
             let dnd_active = state.dnd_active;
             let session_locked = state.core.is_locked();
 
-            let bypass = should_bypass_ime_grab(
-                modifiers,
-                mod_sym,
-                overview_active,
-                dnd_active,
-                session_locked,
-            ) || should_bypass_ime_grab(
-                modifiers,
-                raw_sym,
-                overview_active,
-                dnd_active,
-                session_locked,
-            );
+            let bypass = state.is_key_suppressed(keycode)
+                || should_bypass_ime_grab(
+                    modifiers,
+                    mod_sym,
+                    overview_active,
+                    dnd_active,
+                    session_locked,
+                )
+                || should_bypass_ime_grab(
+                    modifiers,
+                    raw_sym,
+                    overview_active,
+                    dnd_active,
+                    session_locked,
+                );
             if bypass {
                 InterceptDecision::Bypass {
                     result: compositor_filter(state, modifiers, keysym_handle),
@@ -656,6 +732,8 @@ where
                 keyboard.input_forward(state, keycode, key_state, serial, time, mods_changed);
             } else if !suppress_ime_forward {
                 keyboard.input_forward(state, keycode, key_state, serial, time, mods_changed);
+            } else if key_state == KeyState::Pressed {
+                state.suppress_key(keycode);
             }
             ImeKeyRouting::Fallthrough(None)
         }
@@ -1051,6 +1129,23 @@ impl Dispatch<ZwpTextInputV3, TextInputUserData> for KylverState {
             return;
         }
 
+        let resource_id = resource.id();
+        let is_commit = matches!(&request, zwp_text_input_v3::Request::Commit);
+        let commit_serial = if is_commit {
+            let inst = state
+                .ime
+                .text_input_instances
+                .entry(resource_id.clone())
+                .or_default();
+            inst.serial = inst.serial.wrapping_add(1);
+            Some(inst.serial)
+        } else {
+            None
+        };
+
+        let mut pending_enable_for_commit: Option<bool> = None;
+        let mut is_focused_client = false;
+
         if state.core.is_locked() {
             // Ensure text-input focus is cleared so Smithay still increments commit serials
             // (preventing protocol desync on unlock) while discarding all IME activation and
@@ -1065,14 +1160,32 @@ impl Dispatch<ZwpTextInputV3, TextInputUserData> for KylverState {
             state.ime.last_focused_surface = None;
             state.ime.pending_cursor_rectangle = None;
             state.ime.last_cursor_rectangle = None;
+            state.ime.reset_active_text_input_state();
         } else {
-            let is_focused_client = state
+            is_focused_client = state
                 .seat
                 .text_input()
                 .focus()
-                .is_some_and(|focus| focus.id().same_client_as(&resource.id()));
+                .is_some_and(|focus| focus.id().same_client_as(&resource_id));
             if is_focused_client {
                 match &request {
+                    zwp_text_input_v3::Request::Enable => {
+                        let inst = state
+                            .ime
+                            .text_input_instances
+                            .entry(resource_id.clone())
+                            .or_default();
+                        inst.pending_enable = Some(true);
+                    }
+                    zwp_text_input_v3::Request::Disable => {
+                        let inst = state
+                            .ime
+                            .text_input_instances
+                            .entry(resource_id.clone())
+                            .or_default();
+                        inst.pending_enable = Some(false);
+                        state.ime.pending_cursor_rectangle = None;
+                    }
                     zwp_text_input_v3::Request::SetCursorRectangle {
                         x,
                         y,
@@ -1084,22 +1197,89 @@ impl Dispatch<ZwpTextInputV3, TextInputUserData> for KylverState {
                             ((*width).max(0), (*height).max(0)).into(),
                         ));
                     }
-                    zwp_text_input_v3::Request::Disable => {
-                        state.ime.pending_cursor_rectangle = None;
-                    }
                     zwp_text_input_v3::Request::Commit => {
                         if let Some(rect) = state.ime.pending_cursor_rectangle.take() {
                             state.ime.last_cursor_rectangle = Some(rect);
                         }
+                        pending_enable_for_commit = state
+                            .ime
+                            .text_input_instances
+                            .get_mut(&resource_id)
+                            .and_then(|inst| inst.pending_enable.take());
                     }
                     _ => {}
                 }
             }
         }
 
+        let is_destroy = matches!(&request, zwp_text_input_v3::Request::Destroy);
+        if is_destroy {
+            state.ime.remove_text_input_instance(&resource_id);
+        }
+
         <TextInputManagerState as Dispatch<ZwpTextInputV3, TextInputUserData, Self>>::request(
             state, client, resource, request, data, dhandle, data_init,
         );
+
+        // Smithay 0.7 only emits `zwp_text_input_v3.done` when the IME daemon issues
+        // `zwp_input_method_v2.commit`, never in response to client-side `zwp_text_input_v3.commit`.
+        // Emit `done(serial)` here so clients waiting for their commit serial to advance (e.g.
+        // JetBrains IDEs) do not stall when no IME is running or when the IME does not reply.
+        if let Some(serial) = commit_serial
+            && !state.core.is_locked()
+            && is_focused_client
+        {
+            let blocked_by_other_active = state
+                .ime
+                .active_text_input_id
+                .as_ref()
+                .is_some_and(|active_id| *active_id != resource_id);
+            if !blocked_by_other_active {
+                let should_send_done = match pending_enable_for_commit {
+                    Some(true) => {
+                        state.ime.active_text_input_id = Some(resource_id.clone());
+                        if let Some(inst) = state.ime.text_input_instances.get_mut(&resource_id) {
+                            inst.enabled = true;
+                        }
+                        state.ime.active_im_preedit = None;
+                        state.ime.pending_im_preedit = None;
+                        state.ime.im_has_pending_events = false;
+                        true
+                    }
+                    Some(false) => {
+                        if state.ime.active_text_input_id.as_ref() == Some(&resource_id) {
+                            state.ime.active_text_input_id = None;
+                        }
+                        if let Some(inst) = state.ime.text_input_instances.get_mut(&resource_id) {
+                            inst.enabled = false;
+                        }
+                        state.ime.active_im_preedit = None;
+                        state.ime.pending_im_preedit = None;
+                        state.ime.im_has_pending_events = false;
+                        true
+                    }
+                    None => {
+                        state.ime.active_text_input_id.as_ref() == Some(&resource_id)
+                            && state
+                                .ime
+                                .text_input_instances
+                                .get(&resource_id)
+                                .is_some_and(|inst| inst.enabled)
+                            && !state.ime.im_has_pending_events
+                    }
+                };
+                if should_send_done {
+                    if let Some(preedit) = state.ime.active_im_preedit.as_ref() {
+                        resource.preedit_string(
+                            Some(preedit.text.clone()),
+                            preedit.cursor_begin,
+                            preedit.cursor_end,
+                        );
+                    }
+                    resource.done(serial);
+                }
+            }
+        }
     }
 
     fn destroyed(
@@ -1108,6 +1288,7 @@ impl Dispatch<ZwpTextInputV3, TextInputUserData> for KylverState {
         resource: &ZwpTextInputV3,
         data: &TextInputUserData,
     ) {
+        state.ime.remove_text_input_instance(&resource.id());
         <TextInputManagerState as Dispatch<ZwpTextInputV3, TextInputUserData, Self>>::destroyed(
             state, client, resource, data,
         );
@@ -1141,6 +1322,9 @@ impl Dispatch<ZwpInputMethodManagerV2, ()> for KylverState {
                 }
                 state.ime.active_input_method_count =
                     state.ime.active_input_method_count.saturating_add(1);
+                // Smithay sends `zwp_text_input_v3.enter` to any focused text input when an IME
+                // attaches, invalidating prior enabled state until the client re-enables.
+                state.ime.reset_active_text_input_state();
                 <InputMethodManagerState as Dispatch<ZwpInputMethodManagerV2, (), Self>>::request(
                     state,
                     client,
@@ -1250,6 +1434,38 @@ impl Dispatch<ZwpInputMethodV2, InputMethodUserData<Self>> for KylverState {
             }
         }
 
+        match &request {
+            zwp_input_method_v2::Request::SetPreeditString {
+                text,
+                cursor_begin,
+                cursor_end,
+            } => {
+                if state.ime.active_text_input_id.is_some() {
+                    state.ime.im_has_pending_events = true;
+                    state.ime.pending_im_preedit = if text.is_empty() {
+                        None
+                    } else {
+                        Some(ActivePreedit {
+                            text: text.clone(),
+                            cursor_begin: *cursor_begin,
+                            cursor_end: *cursor_end,
+                        })
+                    };
+                }
+            }
+            zwp_input_method_v2::Request::CommitString { .. }
+            | zwp_input_method_v2::Request::DeleteSurroundingText { .. } => {
+                if state.ime.active_text_input_id.is_some() {
+                    state.ime.im_has_pending_events = true;
+                }
+            }
+            zwp_input_method_v2::Request::Commit { .. } => {
+                state.ime.im_has_pending_events = false;
+                state.ime.active_im_preedit = state.ime.pending_im_preedit.take();
+            }
+            _ => {}
+        }
+
         <InputMethodManagerState as Dispatch<ZwpInputMethodV2, InputMethodUserData<Self>, Self>>::request(
             state, client, resource, request, data, dhandle, data_init,
         );
@@ -1262,6 +1478,7 @@ impl Dispatch<ZwpInputMethodV2, InputMethodUserData<Self>> for KylverState {
         data: &InputMethodUserData<Self>,
     ) {
         state.ime.active_input_method_count = state.ime.active_input_method_count.saturating_sub(1);
+        state.ime.reset_active_text_input_state();
         <InputMethodManagerState as Dispatch<ZwpInputMethodV2, InputMethodUserData<Self>, Self>>::destroyed(
             state, client, resource, data,
         );

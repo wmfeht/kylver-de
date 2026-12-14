@@ -34,11 +34,11 @@ use kylver_gpu::{
     ExportedDmabuf, GpuError, HardwareCursorCandidate, HardwareCursorCaps, MAX_DMABUF_PLANES,
     MemfdPanelHost, MemfdPanelSurface, MultiPlaneScanoutDecision, OutputScanoutCaps,
     OutputTransform, OverlayBlocker, OverlayBlockerKind, OverlayPlaneAssignment, OverlayPlaneCaps,
-    OverlayPromotionCandidate, PanelId, PanelTargetMode, ScanoutCandidateSurface,
+    OverlayPromotionCandidate, PanelId, PanelTargetMode, ReclaimReport, ScanoutCandidateSurface,
     ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutFormatModifier, ScanoutSwapchain,
     SceneTextureKey, TearingPolicy, VulkanHostContext, copy_packed_pixels_to_strided,
-    encode_scanout_acquire, encode_scanout_release, evaluate_hardware_cursor,
-    evaluate_multi_plane_scanout, fourcc_to_client_format,
+    encode_scanout_release, evaluate_hardware_cursor, evaluate_multi_plane_scanout,
+    fourcc_to_client_format,
 };
 use kylver_protocol::{
     ipc::{OutputModeSummary, OutputSummary},
@@ -67,7 +67,10 @@ use smithay::{
         udev::{self, UdevBackend, UdevEvent},
     },
     desktop::{PopupManager, WindowSurfaceType, utils::under_from_surface_tree},
-    input::pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
+    input::{
+        keyboard::LedState,
+        pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
+    },
     reexports::{
         calloop::{
             EventLoop, Interest, LoopHandle, Mode as TriggerMode, PostAction, generic::Generic,
@@ -77,12 +80,14 @@ use smithay::{
             Device as BasicDrmDevice, DriverCapability,
             buffer::Buffer as DrmBuffer,
             control::{
-                Device as ControlDevice, Mode, ModeTypeFlags, connector, crtc,
-                dumbbuffer::DumbBuffer, framebuffer, plane, property,
+                AtomicCommitFlags, Device as ControlDevice, Mode, ModeFlags, ModeTypeFlags,
+                atomic::AtomicModeReq, connector, crtc, dumbbuffer::DumbBuffer, framebuffer, plane,
+                property,
             },
         },
         input::{
-            Event as LibinputEvent, Libinput,
+            Device as LibinputDevice, DeviceCapability as LibinputDeviceCapability,
+            Event as LibinputEvent, Led as LibinputLed, Libinput,
             event::{
                 DeviceEvent as LibinputDeviceEvent, EventTrait as LibinputEventTrait,
                 SwitchEvent as LibinputSwitchEvent,
@@ -118,7 +123,8 @@ use crate::{
     ShellSupervisor,
     autostart::AutostartRunner,
     backend::scene::{
-        CURSOR_HEIGHT, CURSOR_WIDTH, OutputRenderTargetSpec, StageBRenderOptions, StageBSceneHost,
+        CURSOR_HEIGHT, CURSOR_WIDTH, OutputRenderTargetSpec, StageBExplicitSyncBatch,
+        StageBExplicitSyncOutcome, StageBRenderOptions, StageBScanoutSubmission, StageBSceneHost,
     },
     build_session_env,
     capture::{CAPTURE_HUD_PANEL_KEY, CAPTURE_OVERLAY_PANEL_KEY},
@@ -127,14 +133,15 @@ use crate::{
     dbus::DbusBridge,
     dpms::{
         DpmsController, DrmConnectorDpms, DrmLockPowerPolicy, InputWakeKind, LidCloseOutcome,
-        OutputPowerState, classify_evdev_key_wake, evaluate_lid_close_policy,
-        has_external_connected_display,
+        LidStateSource, LidStateTransition, OutputPowerState, classify_evdev_key_wake,
+        evaluate_lid_close_policy, has_external_connected_display,
+        should_keep_internal_clamshell_off,
     },
     edid::{ParsedEdid, parse_edid},
     gamma_control::{GammaLut, MAX_GAMMA_LUT_SIZE, PendingGammaUpdate},
     input_config::DeviceRegistry,
     ipc::{IpcServer, resolve_control_socket_path},
-    logind::{LogindBridge, LogindConfig, SleepInhibitState},
+    logind::{LogindBridge, LogindConfig, LogindLidUpdate, SleepInhibitState},
     monitors::{
         MonitorConfigStore, PendingOutputChange, SavedMonitorConfig, is_internal_connector,
         logical_output_size,
@@ -158,7 +165,7 @@ use crate::{
     },
     state::{ClientState, InputDeviceContext, KylverState, resolve_committed_surface_size},
     syncobj::{
-        PendingReleaseSyncQueue, ReleaseSyncOutcome, SurfaceSyncPoints, surface_sync_points,
+        PendingReleaseSyncQueue, SurfaceSyncPoints, surface_sync_points,
         take_release_point_preserving_acquire_from_states, take_surface_sync_points,
         take_surface_sync_points_from_states,
     },
@@ -177,6 +184,10 @@ const PANEL_RENDERER_IDLE_RECLAIM_FRAMES: u64 = 120;
 /// Throttled cadence for `wl_surface.frame` callbacks on inactive workspaces so hidden windows do
 /// not spin at 144 Hz while still avoiding swapchain stalls in background apps.
 const INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Short backoff before retrying a DRM commit after a transient kernel `EBUSY` response (for
+/// example while an earlier non-blocking cursor-plane-only commit is finishing on the CRTC).
+const DRM_EBUSY_RETRY_DELAY: Duration = Duration::from_millis(2);
 
 /// Preferred scanout FourCCs in priority order for GBM swapchain allocation.
 const PREFERRED_SCANOUT_FOURCCS: [Fourcc; 4] = [
@@ -221,17 +232,13 @@ impl DiscoveredConnector {
     }
 
     fn mode_summaries(&self) -> Vec<OutputModeSummary> {
-        self.available_modes
+        let candidates: Vec<DrmModeCandidate> = self
+            .available_modes
             .iter()
-            .map(|m| {
-                let (w, h) = m.size();
-                OutputModeSummary {
-                    width: u32::from(w),
-                    height: u32::from(h),
-                    refresh_mhz: u32::try_from(mode_refresh_mhz(m).max(1_000)).unwrap_or(60_000),
-                }
-            })
-            .collect()
+            .map(DrmModeCandidate::from_drm_mode)
+            .collect();
+        let preferred = DrmModeCandidate::from_drm_mode(&self.preferred_mode);
+        build_mode_summaries(&candidates, preferred)
     }
 }
 
@@ -453,13 +460,14 @@ fn map_buffer_hotspot_for_transform(
 }
 
 /// Selects the single enabled independent [`OutputId`] owning the hardware cursor plane for
-/// `pointer_location` across all `(id, logical_rect, enabled, is_mirror)` outputs.
-fn select_cursor_owner_output(
-    outputs: &[(OutputId, Rect, bool, bool)],
+/// `pointer_location` from an iterator of `(id, logical_rect, enabled, is_mirror)` tuples without
+/// heap allocation.
+fn select_cursor_owner_output_iter(
+    outputs: impl IntoIterator<Item = (OutputId, Rect, bool, bool)>,
     pointer_location: Point<f64, Logical>,
 ) -> Option<OutputId> {
     outputs
-        .iter()
+        .into_iter()
         .find(|(_, rect, enabled, is_mirror)| {
             *enabled
                 && !*is_mirror
@@ -468,7 +476,17 @@ fn select_cursor_owner_output(
                 && pointer_location.x < f64::from(rect.x + rect.width.max(1.0))
                 && pointer_location.y < f64::from(rect.y + rect.height.max(1.0))
         })
-        .map(|(id, _, _, _)| *id)
+        .map(|(id, _, _, _)| id)
+}
+
+/// Selects the single enabled independent [`OutputId`] owning the hardware cursor plane for
+/// `pointer_location` across all `(id, logical_rect, enabled, is_mirror)` outputs.
+#[cfg(test)]
+fn select_cursor_owner_output(
+    outputs: &[(OutputId, Rect, bool, bool)],
+    pointer_location: Point<f64, Logical>,
+) -> Option<OutputId> {
+    select_cursor_owner_output_iter(outputs.iter().copied(), pointer_location)
 }
 
 /// Creates a DRM property blob for a serialized `struct drm_color_lut` slice (`8` bytes/entry)
@@ -1224,6 +1242,261 @@ fn atomic_cursor_has_pending_update(
     tracker.is_active() && current_state != last_applied
 }
 
+/// Cached KMS property handles on a CRTC cursor plane required for cursor-plane-only atomic
+/// position updates (`CRTC_X` and `CRTC_Y`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DrmCursorPlaneAtomicProps {
+    crtc_x: Option<property::Handle>,
+    crtc_y: Option<property::Handle>,
+}
+
+impl DrmCursorPlaneAtomicProps {
+    /// Probes `plane` on `drm` for `"CRTC_X"` and `"CRTC_Y"` property handles.
+    fn probe(drm: &impl ControlDevice, plane: plane::Handle) -> Self {
+        let Ok(props) = drm.get_properties(plane) else {
+            return Self::default();
+        };
+        let mut out = Self::default();
+        for (&handle, _) in props.iter() {
+            let Ok(info) = drm.get_property(handle) else {
+                continue;
+            };
+            match info.name().to_bytes() {
+                b"CRTC_X" => out.crtc_x = Some(handle),
+                b"CRTC_Y" => out.crtc_y = Some(handle),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    const fn is_supported(self) -> bool {
+        self.crtc_x.is_some() && self.crtc_y.is_some()
+    }
+}
+
+/// Returns `true` when `err` represents a transient kernel `EBUSY` (`errno == 16`) response.
+fn is_io_error_busy(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::ResourceBusy || err.raw_os_error() == Some(16)
+}
+
+/// Returns `true` when a Smithay [`smithay::backend::drm::DrmError`] wraps a transient kernel
+/// `EBUSY` response from `drmModeAtomicCommit` / `drmModePageFlip`.
+fn is_drm_error_busy(err: &smithay::backend::drm::DrmError) -> bool {
+    matches!(
+        err,
+        smithay::backend::drm::DrmError::Access(access) if is_io_error_busy(&access.source)
+    )
+}
+
+/// Submits a cursor-plane-only atomic KMS commit updating only `CRTC_X` and `CRTC_Y` using
+/// `AtomicCommitFlags::NONBLOCK` (without `PAGE_FLIP_EVENT` or `ALLOW_MODESET`).
+///
+/// Precondition: `cursor_plane` is already attached on its CRTC with the target `FB_ID`,
+/// dimensions, and transform, so only its screen-space origin `(origin.0, origin.1)` changed.
+fn submit_drm_cursor_plane_move(
+    drm: &impl ControlDevice,
+    cursor_plane: plane::Handle,
+    props: DrmCursorPlaneAtomicProps,
+    origin: (i32, i32),
+) -> std::io::Result<()> {
+    let (Some(crtc_x_prop), Some(crtc_y_prop)) = (props.crtc_x, props.crtc_y) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "DRM cursor plane is missing CRTC_X/CRTC_Y property handles for cursor-only atomic commit",
+        ));
+    };
+    let mut req = AtomicModeReq::new();
+    req.add_property(
+        cursor_plane,
+        crtc_x_prop,
+        property::Value::SignedRange(i64::from(origin.0)),
+    );
+    req.add_property(
+        cursor_plane,
+        crtc_y_prop,
+        property::Value::SignedRange(i64::from(origin.1)),
+    );
+    drm.atomic_commit(AtomicCommitFlags::NONBLOCK, req)
+}
+
+/// Snapshot of global compositor and input state captured around `handle_drm_input` to decide
+/// whether a pointer motion event is eligible for a cursor-plane-only DRM update instead of a
+/// full-scene redraw across all enabled outputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PointerMotionCommitContext {
+    /// Whether the handled input event was `PointerMotion` or `PointerMotionAbsolute`.
+    is_pointer_motion: bool,
+    /// Whether this input event woke one or more sleeping DPMS outputs.
+    woke_dpms: bool,
+    /// Whether `SsdHoverState` changed visual hover zone or resize icon.
+    ssd_hover_changed: bool,
+    /// Whether an interactive compositor move/resize grab is active.
+    active_grab: bool,
+    /// Whether workspace overview mode is active.
+    overview_active: bool,
+    /// Whether a Wayland drag-and-drop session or drag icon surface is active.
+    dnd_active: bool,
+    /// Whether a Wayland pointer lock or confinement constraint is active.
+    pointer_constraint_active: bool,
+    /// Whether `KylverState::needs_redraw` is already set (e.g., cursor sprite/surface change,
+    /// focus-follows-mouse focus change, output focus change, or dispatched compositor action).
+    state_needs_redraw: bool,
+    /// Whether `core.focused_window()` changed during this pointer motion.
+    focused_window_changed: bool,
+    /// Whether `core.focused_output()` changed during this pointer motion.
+    focused_output_changed: bool,
+    /// Whether the hardware cursor owner output changed (cross-output pointer transition).
+    cursor_owner_output_changed: bool,
+    /// Whether a VT switch was queued while handling this event.
+    vt_switch_pending: bool,
+}
+
+/// Returns `true` when global compositor and input state allows handling a pointer motion event
+/// via direct hardware cursor plane updates rather than marking all enabled outputs dirty.
+#[must_use]
+const fn should_use_cursor_plane_only_commit(ctx: PointerMotionCommitContext) -> bool {
+    ctx.is_pointer_motion
+        && !ctx.woke_dpms
+        && !ctx.ssd_hover_changed
+        && !ctx.active_grab
+        && !ctx.overview_active
+        && !ctx.dnd_active
+        && !ctx.pointer_constraint_active
+        && !ctx.state_needs_redraw
+        && !ctx.focused_window_changed
+        && !ctx.focused_output_changed
+        && !ctx.cursor_owner_output_changed
+        && !ctx.vt_switch_pending
+}
+
+/// Per-output cursor and presentation state snapshot captured immediately after
+/// [`sync_all_hw_cursors`] to plan whether an output can update via cursor-plane-only DRM commit
+/// or must fall back to `needs_redraw = true`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OutputCursorMotionSnapshot {
+    /// Whether this output slot is enabled and powered on (`!dpms_off`).
+    is_active_output: bool,
+    /// Whether this output mirrors another output (mirrored outputs render the cursor in software).
+    is_mirror: bool,
+    /// Whether this output uses legacy (non-atomic) KMS.
+    is_legacy: bool,
+    /// Whether the pointer currently belongs to this output (or to its mirror source).
+    pointer_on_this_output: bool,
+    /// Whether the hardware cursor plane was active on this output BEFORE `sync_all_hw_cursors`.
+    was_hw_cursor_active: bool,
+    /// Whether the hardware cursor plane is active on this output AFTER `sync_all_hw_cursors`.
+    is_hw_cursor_active: bool,
+    /// Whether this output still needs its initial modeset commit or has a pending modeset.
+    needs_modeset_or_first_frame: bool,
+    /// Whether a primary-plane VBlank/page-flip is already in flight on this CRTC.
+    vblank_pending: bool,
+    /// Whether this output slot already has `needs_redraw = true` scheduled.
+    already_needs_redraw: bool,
+    /// Whether the atomic cursor plane handle and `CRTC_X`/`CRTC_Y` properties are available.
+    atomic_cursor_move_supported: bool,
+    /// Atomic cursor plane attachment tracker.
+    tracker: AtomicCursorPlaneTracker,
+    /// Desired atomic cursor state `(fb, pos, hotspot, transform)` after `sync_all_hw_cursors`.
+    current_atomic: Option<AtomicCursorAppliedState>,
+    /// Last atomic cursor state confirmed committed to this CRTC.
+    last_applied_atomic: Option<AtomicCursorAppliedState>,
+}
+
+/// Action to execute on a single DRM output slot for a pure pointer motion event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointerMotionCommitPlan {
+    /// No DRM commit and no scene redraw required on this output (inactive/unaffected output,
+    /// legacy cursor ioctl already applied, or physical cursor origin unchanged).
+    NoOp,
+    /// Submit an atomic cursor-plane-only commit updating `CRTC_X`/`CRTC_Y` to `origin` with
+    /// `AtomicCommitFlags::NONBLOCK` (no `PAGE_FLIP_EVENT`, no `needs_redraw`, no `vblank_pending`).
+    AtomicCursorPlaneMove { origin: (i32, i32) },
+    /// Fall back to marking this output slot dirty (`needs_redraw = true`) so the next full
+    /// commit applies the cursor sprite/attach/detach/software-cursor/mirror update or coalesces
+    /// the cursor position behind an in-flight `vblank_pending` primary flip.
+    FallbackNeedsRedraw,
+}
+
+/// Evaluates [`PointerMotionCommitPlan`] for a single DRM output slot when global
+/// [`should_use_cursor_plane_only_commit`] returned `true`.
+#[must_use]
+fn plan_output_cursor_motion_commit(snap: OutputCursorMotionSnapshot) -> PointerMotionCommitPlan {
+    if !snap.is_active_output {
+        return PointerMotionCommitPlan::NoOp;
+    }
+
+    // Mirrored outputs draw the cursor in software onto the mirrored framebuffer; only outputs
+    // mirroring the pointer's current output need to redraw.
+    if snap.is_mirror {
+        return if snap.pointer_on_this_output {
+            PointerMotionCommitPlan::FallbackNeedsRedraw
+        } else {
+            PointerMotionCommitPlan::NoOp
+        };
+    }
+
+    if snap.is_legacy {
+        // On legacy KMS, `sync_all_hw_cursors` already executed `set_cursor2`/`move_cursor` (on
+        // the owner output) or `clear_cursor` (on non-owner outputs). Fall back to redraw only if
+        // software cursor compositing is active or transitioning to/from hardware cursor so a
+        // baked software cursor is never left stale on the primary plane.
+        if snap.pointer_on_this_output {
+            if snap.was_hw_cursor_active && snap.is_hw_cursor_active {
+                return PointerMotionCommitPlan::NoOp;
+            }
+            return PointerMotionCommitPlan::FallbackNeedsRedraw;
+        }
+        return PointerMotionCommitPlan::NoOp;
+    }
+
+    // Atomic KMS path.
+    if !snap.pointer_on_this_output {
+        if !snap.was_hw_cursor_active && !snap.is_hw_cursor_active && !snap.tracker.plane_attached {
+            return PointerMotionCommitPlan::NoOp;
+        }
+        return PointerMotionCommitPlan::FallbackNeedsRedraw;
+    }
+
+    if !snap.was_hw_cursor_active
+        || !snap.is_hw_cursor_active
+        || !snap.tracker.plane_attached
+        || snap.needs_modeset_or_first_frame
+        || !snap.atomic_cursor_move_supported
+    {
+        return PointerMotionCommitPlan::FallbackNeedsRedraw;
+    }
+
+    let (
+        Some((cur_fb, cur_pos, cur_hotspot, cur_transform)),
+        Some((prev_fb, prev_pos, prev_hotspot, prev_transform)),
+    ) = (snap.current_atomic, snap.last_applied_atomic)
+    else {
+        return PointerMotionCommitPlan::FallbackNeedsRedraw;
+    };
+
+    // Sprite double-buffer `FB_ID` swap or plane rotation change requires a full synchronized
+    // atomic commit rather than a position-only `CRTC_X`/`CRTC_Y` commit.
+    if cur_fb != prev_fb || cur_transform != prev_transform {
+        return PointerMotionCommitPlan::FallbackNeedsRedraw;
+    }
+
+    let cur_origin = cursor_plane_origin(cur_pos, cur_hotspot);
+    let prev_origin = cursor_plane_origin(prev_pos, prev_hotspot);
+    if cur_origin == prev_origin {
+        return PointerMotionCommitPlan::NoOp;
+    }
+
+    // If a primary-plane flip is already in flight on this CRTC or a full redraw is already
+    // queued for this turn, avoid a redundant or guaranteed-EBUSY atomic cursor-only commit and
+    // coalesce the updated cursor position into the next frame.
+    if snap.vblank_pending || snap.already_needs_redraw {
+        return PointerMotionCommitPlan::FallbackNeedsRedraw;
+    }
+
+    PointerMotionCommitPlan::AtomicCursorPlaneMove { origin: cur_origin }
+}
+
 /// Outcome of uploading a named XCursor sprite into [`DrmHardwareCursor`]'s KMS dumb buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NamedCursorUpload {
@@ -1308,6 +1581,7 @@ struct DrmHardwareCursor {
     drm_fd: DrmDeviceFd,
     crtc: crtc::Handle,
     cursor_plane: Option<plane::Handle>,
+    atomic_move_props: DrmCursorPlaneAtomicProps,
     supported_transforms: Vec<OutputTransform>,
     is_legacy: bool,
     caps: HardwareCursorCaps,
@@ -1335,6 +1609,7 @@ impl DrmHardwareCursor {
         crtc: crtc::Handle,
         cursor_size: smithay::utils::Size<u32, BufferCoords>,
         cursor_plane_info: Option<&PlaneInfo>,
+        atomic_move_props: DrmCursorPlaneAtomicProps,
         supported_transforms: Vec<OutputTransform>,
         is_legacy: bool,
     ) -> Self {
@@ -1354,6 +1629,7 @@ impl DrmHardwareCursor {
             drm_fd,
             crtc,
             cursor_plane: cursor_plane_info.map(|info| info.handle),
+            atomic_move_props,
             supported_transforms,
             is_legacy,
             caps,
@@ -1849,6 +2125,33 @@ impl DrmHardwareCursor {
         )
     }
 
+    const fn cursor_plane(&self) -> Option<plane::Handle> {
+        self.cursor_plane
+    }
+
+    const fn atomic_move_props(&self) -> DrmCursorPlaneAtomicProps {
+        self.atomic_move_props
+    }
+
+    /// Submits a cursor-plane-only atomic `CRTC_X`/`CRTC_Y` update and records it as applied on
+    /// success. On failure (including `EBUSY`), leaves `last_applied_atomic` untouched so the
+    /// updated cursor position is preserved and committed on the next full frame.
+    fn apply_atomic_cursor_plane_move(
+        &mut self,
+        drm: &impl ControlDevice,
+        origin: (i32, i32),
+    ) -> std::io::Result<()> {
+        let Some(plane) = self.cursor_plane else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "atomic DRM hardware cursor has no cursor plane handle",
+            ));
+        };
+        submit_drm_cursor_plane_move(drm, plane, self.atomic_move_props, origin)?;
+        self.mark_atomic_commit_applied();
+        Ok(())
+    }
+
     /// Handles an atomic commit failure while the hardware cursor plane was active.
     ///
     /// When the failing commit used a non-`Normal` hardware plane rotation, downgrades
@@ -1975,9 +2278,14 @@ struct DrmOutputSlot {
     pending_frame: Option<PresentedFrame>,
     last_vblank: Option<LastVBlankSample>,
     vblank_pending: bool,
+    busy_retry_at: Option<Instant>,
     dpms_off: bool,
     locked_frame_pending: bool,
     locked_frame_presented: bool,
+    /// Whether the currently queued KMS commit rendered a locked (blank or lock-surface) frame
+    /// while `core.is_locked()`, promoted on `DrmEvent::VBlank` to
+    /// `KylverState::mark_output_locked_frame_presented`.
+    session_lock_frame_pending: bool,
     needs_redraw: bool,
     first_frame: bool,
     last_frame_direct_scanout: bool,
@@ -2033,6 +2341,275 @@ impl DrmOutputSlot {
     }
 }
 
+/// Tracks per-turn non-blocking `wgpu::Device::poll(wgpu::PollType::Poll)` maintenance state on
+/// the DRM backend so completed submissions and deferred GPU resource drops are always reclaimed
+/// promptly (including across VBlank → idle transitions and when `VulkanFence` /
+/// `ExportedFencePair` or zero explicit-sync batches are active) while never double-polling in
+/// the same event-loop turn.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DrmWgpuMaintenance {
+    dirty: bool,
+    polled_this_turn: bool,
+    poll_count: u64,
+}
+
+impl DrmWgpuMaintenance {
+    const fn new() -> Self {
+        Self {
+            dirty: false,
+            polled_this_turn: false,
+            poll_count: 0,
+        }
+    }
+
+    fn begin_turn(&mut self) {
+        self.polled_this_turn = false;
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    const fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    const fn should_poll_post_turn(&self, has_in_flight_batches: bool) -> bool {
+        !self.polled_this_turn && (self.dirty || has_in_flight_batches)
+    }
+
+    fn record_poll(&mut self, still_has_in_flight_batches: bool) {
+        self.dirty = still_has_in_flight_batches;
+        self.polled_this_turn = true;
+        self.poll_count = self.poll_count.saturating_add(1);
+    }
+
+    fn reset(&mut self) {
+        self.dirty = false;
+        self.polled_this_turn = false;
+    }
+
+    /// Reclaims completed explicit-sync batches and guarantees one non-blocking
+    /// `wgpu::Device::poll(wgpu::PollType::Poll)` when `!ctx.gpu_lost()`, without double-polling.
+    fn run_poll(
+        &mut self,
+        ctx: &VulkanHostContext,
+        explicit_sync: &mut ExplicitSyncPool,
+    ) -> ReclaimReport {
+        let mut report = explicit_sync.reclaim_completed_with_report(ctx);
+        if !report.polled_wgpu && !ctx.gpu_lost() {
+            let _ = ctx.device().poll(wgpu::PollType::Poll);
+            report.polled_wgpu = true;
+        }
+        if report.polled_wgpu {
+            self.record_poll(explicit_sync.in_flight_batch_count() > 0);
+        }
+        report
+    }
+
+    #[cfg(test)]
+    const fn poll_count(&self) -> u64 {
+        self.poll_count
+    }
+}
+
+/// Per-source FD readiness flags populated by `calloop` callbacks during
+/// `EventLoop::dispatch()` so the Stage B DRM loop only dispatches subsystems
+/// whose file descriptors became readable (plus explicit state-driven fallbacks
+/// such as active IPC I/O or due XWayland restart timers).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DrmLoopReadiness {
+    listener: bool,
+    wayland: bool,
+    xwayland: bool,
+    ipc: bool,
+}
+
+impl DrmLoopReadiness {
+    /// Returns an initial readiness set with every source marked ready so the
+    /// first DRM event-loop iteration drains any startup connections/events.
+    const fn initial() -> Self {
+        Self {
+            listener: true,
+            wayland: true,
+            xwayland: true,
+            ipc: true,
+        }
+    }
+
+    /// Marks the Wayland listening socket FD as readable.
+    const fn mark_listener_ready(&mut self) {
+        self.listener = true;
+    }
+
+    /// Marks the Wayland display poll FD as readable (or a newly accepted client pending).
+    const fn mark_wayland_ready(&mut self) {
+        self.wayland = true;
+    }
+
+    /// Marks the XWayland `calloop` epoll FD as readable.
+    const fn mark_xwayland_ready(&mut self) {
+        self.xwayland = true;
+    }
+
+    /// Marks the control IPC listener FD as readable.
+    const fn mark_ipc_ready(&mut self) {
+        self.ipc = true;
+    }
+
+    /// Takes the accumulated readiness flags for the current turn and resets all
+    /// flags to `false` for the next `EventLoop::dispatch()`.
+    const fn take(&mut self) -> Self {
+        let taken = *self;
+        *self = Self {
+            listener: false,
+            wayland: false,
+            xwayland: false,
+            ipc: false,
+        };
+        taken
+    }
+
+    /// Returns `true` if the Wayland listening socket should be drained via `accept()`.
+    const fn should_accept_wayland(self) -> bool {
+        self.listener
+    }
+
+    /// Returns `true` if connected Wayland clients should be dispatched (either
+    /// because `wayland_poll_fd` fired or because new clients were accepted on
+    /// this turn).
+    const fn should_dispatch_wayland(self, accepted_new_clients: bool) -> bool {
+        self.wayland || accepted_new_clients
+    }
+
+    /// Returns `true` if `XWaylandHost::dispatch()` should run on this turn
+    /// (FD readable, pending crash restart flag, or scheduled restart timer due).
+    const fn should_dispatch_xwayland(self, needs_restart: bool, restart_due: bool) -> bool {
+        self.xwayland || needs_restart || restart_due
+    }
+
+    /// Returns `true` if `IpcServer::poll()` should run on this turn (listener
+    /// FD readable or in-flight non-blocking reader/reply/writer I/O active).
+    const fn should_poll_ipc(self, has_active_io: bool) -> bool {
+        self.ipc || has_active_io
+    }
+}
+
+/// Abstraction over a `libinput` device handle for keyboard LED synchronization, allowing
+/// deterministic unit testing without physical `/dev/input` hardware.
+trait KeyboardLedDevice {
+    /// Returns the kernel sysfs device name (e.g. `"event3"`).
+    fn sysname(&self) -> &str;
+
+    /// Returns `true` when the device advertises keyboard capability
+    /// (`LIBINPUT_DEVICE_CAP_KEYBOARD`).
+    fn has_keyboard_capability(&self) -> bool;
+
+    /// Programs the device's physical LEDs to match `leds`.
+    fn led_update(&mut self, leds: LibinputLed);
+}
+
+impl KeyboardLedDevice for LibinputDevice {
+    fn sysname(&self) -> &str {
+        Self::sysname(self)
+    }
+
+    fn has_keyboard_capability(&self) -> bool {
+        self.has_capability(LibinputDeviceCapability::Keyboard)
+    }
+
+    fn led_update(&mut self, leds: LibinputLed) {
+        Self::led_update(self, leds);
+    }
+}
+
+/// Converts Smithay's XKB [`LedState`] into the `libinput` [`LibinputLed`] bitmask covering Caps
+/// Lock, Num Lock, and Scroll Lock (every LED flag exposed by `libinput`).
+fn led_state_to_libinput_leds(led_state: LedState) -> LibinputLed {
+    LibinputLed::from(led_state)
+}
+
+/// Tracks keyboard-capable `libinput` devices on the DRM backend and synchronizes their physical
+/// Caps/Num/Scroll Lock LEDs with Smithay's active XKB [`LedState`].
+#[derive(Debug)]
+struct KeyboardLedTracker<D> {
+    devices: BTreeMap<String, D>,
+}
+
+impl<D> Default for KeyboardLedTracker<D> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<D> KeyboardLedTracker<D> {
+    /// Creates an empty [`KeyboardLedTracker`].
+    const fn new() -> Self {
+        Self {
+            devices: BTreeMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.devices.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.devices.is_empty()
+    }
+
+    #[cfg(test)]
+    fn get(&self, sysname: &str) -> Option<&D> {
+        self.devices.get(sysname)
+    }
+}
+
+impl<D: KeyboardLedDevice> KeyboardLedTracker<D> {
+    /// Tracks `device` if it has keyboard capability (deduplicating by sysname) and immediately
+    /// applies `current_led_state` to its physical LEDs.
+    ///
+    /// Non-keyboard devices are ignored and return `false`.
+    fn on_device_added(&mut self, mut device: D, current_led_state: LedState) -> bool {
+        if !device.has_keyboard_capability() {
+            return false;
+        }
+        device.led_update(led_state_to_libinput_leds(current_led_state));
+        let sysname = device.sysname().to_owned();
+        self.devices.insert(sysname, device);
+        true
+    }
+
+    /// Removes a disconnected device by sysname, returning `true` if it was tracked as a keyboard.
+    fn on_device_removed(&mut self, device: &D) -> bool {
+        self.devices.remove(device.sysname()).is_some()
+    }
+
+    /// Applies `led_state` to every currently tracked keyboard device, returning the number of
+    /// devices updated.
+    fn apply_led_state(&mut self, led_state: LedState) -> usize {
+        let leds = led_state_to_libinput_leds(led_state);
+        for device in self.devices.values_mut() {
+            device.led_update(leds);
+        }
+        self.devices.len()
+    }
+
+    /// Applies `pending_led_state` across all tracked keyboards when present, returning the number
+    /// of updated devices (or `None` if no LED change was pending).
+    fn flush_pending(&mut self, pending_led_state: Option<LedState>) -> Option<usize> {
+        pending_led_state.map(|led_state| self.apply_led_state(led_state))
+    }
+
+    /// Unconditionally re-applies `current_led_state` across every tracked keyboard device after
+    /// VT resume (`SessionEvent::ActivateSession`) so physical LEDs stay synchronized even if
+    /// another VT modified them while paused.
+    fn reapply_on_resume(&mut self, current_led_state: LedState) -> usize {
+        self.apply_led_state(current_led_state)
+    }
+}
+
 struct DrmRuntime {
     state: KylverState,
     display_handle: DisplayHandle,
@@ -2040,6 +2617,7 @@ struct DrmRuntime {
     session: LibSeatSession,
     libinput_context: Libinput,
     devices: DeviceRegistry,
+    keyboard_leds: KeyboardLedTracker<LibinputDevice>,
     primary_node: DrmNode,
     render_node: DrmNode,
     async_flip_caps: DrmAsyncFlipCaps,
@@ -2053,6 +2631,8 @@ struct DrmRuntime {
     outputs: BTreeMap<OutputId, DrmOutputSlot>,
     explicit_sync: ExplicitSyncPool,
     pending_release_syncs: PendingReleaseSyncQueue,
+    wgpu_maintenance: DrmWgpuMaintenance,
+    loop_readiness: DrmLoopReadiness,
     scene: StageBSceneHost,
     panel_host: MemfdPanelHost,
     exporter: GbmFramebufferExporter<DrmDeviceFd>,
@@ -2186,7 +2766,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     let explicit_sync = ExplicitSyncPool::new(panel_host.context());
     let exporter = GbmFramebufferExporter::new(gbm.clone(), Some(render_node));
 
-    let mut display: Display<KylverState> = Display::new().context("failed to create Display")?;
+    let mut display: Display<KylverState> = crate::backend::create_wayland_display()?;
     let listener = match config.socket_name.as_deref() {
         Some(name) => ListeningSocket::bind(name)
             .with_context(|| format!("failed to bind Wayland socket `{name}`"))?,
@@ -2495,8 +3075,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     slot.has_ctm_color_override = false;
                     slot.last_night_light_sync = None;
                     slot.vblank_pending = false;
+                    slot.busy_retry_at = None;
                     slot.locked_frame_pending = false;
                     slot.locked_frame_presented = false;
+                    slot.session_lock_frame_pending = false;
                     slot.last_frame_direct_scanout = false;
                     slot.active_overlay_planes.clear();
                     slot.pending_frame = None;
@@ -2508,6 +3090,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.libinput_context.suspend();
                 rt.drm.pause();
                 rt.session_active = false;
+                let _ = rt.state.set_session_lock_presentation_paused(true);
                 rt.dpms.clear_wake_key_swallow();
                 rt.consumed_ssd_buttons.clear();
                 rt.overlay_fb_cache.clear();
@@ -2522,6 +3105,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 for slot in rt.outputs.values_mut() {
                     slot.locked_frame_pending = false;
                     slot.locked_frame_presented = false;
+                    slot.session_lock_frame_pending = false;
                 }
                 if let Err(err) = rt.libinput_context.resume() {
                     warn!(?err, "failed to resume libinput");
@@ -2538,6 +3122,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     warn!(error = %err, "failed to reactivate DRM device");
                 }
                 rt.session_active = true;
+                let _ = rt.state.set_session_lock_presentation_paused(false);
                 rt.dpms.clear_wake_key_swallow();
                 if should_lock_on_vt_return(
                     rt.lock_policy.lock_on_vt_return,
@@ -2554,6 +3139,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     xkb_runtime.verify_clean_on_resume(&mut rt.state, &keyboard, serial, time_ms);
                     rt.state.xkb_runtime = xkb_runtime;
                 }
+                reapply_drm_keyboard_leds_on_resume(rt);
                 if !rt.state.core.is_dpms_on() {
                     rt.state.dispatch(Action::SetDpms(DpmsMode::On));
                     let _ = rt.state.take_pending_dpms_apply();
@@ -2561,19 +3147,25 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.last_core_dpms_on = rt.state.core.is_dpms_on();
                 reconcile_drm_outputs(rt, true);
 
+                let _ = rt.logind.request_lid_state_refresh();
                 let now = Instant::now();
-                let keep_internal_clamshell_off = rt.dpms.is_lid_closed()
-                    && has_external_connected_display(
-                        rt.outputs
-                            .values()
-                            .filter(|s| s.enabled)
-                            .map(|s| s.name.as_str()),
-                    );
+                let has_external = has_external_connected_display(
+                    rt.outputs
+                        .values()
+                        .filter(|s| s.enabled)
+                        .map(|s| s.name.as_str()),
+                );
+                let keep_internal_clamshell_off = should_keep_internal_clamshell_off(
+                    rt.dpms.is_lid_closed(),
+                    rt.lock_policy.lid_close_action,
+                    has_external,
+                );
 
                 rt.consumed_ssd_buttons.clear();
                 rt.client_fb_cache.clear();
                 rt.overlay_fb_cache.clear();
                 let mut pending_overlay_dones = Vec::new();
+                let mut resumed_output_power: Vec<(OutputId, bool)> = Vec::new();
                 for (&output_id, slot) in &mut rt.outputs {
                     if let Err(err) = slot.drm_surface.reset_state() {
                         warn!(
@@ -2601,6 +3193,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     slot.backdrop_blur.invalidate();
                     slot.last_night_light_sync = None;
                     slot.vblank_pending = false;
+                    slot.busy_retry_at = None;
                     if slot.enabled {
                         if keep_internal_clamshell_off && is_internal_connector(&slot.name) {
                             let _ = slot.drm_surface.clear();
@@ -2611,6 +3204,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                             );
                             slot.dpms_off = true;
                             slot.needs_redraw = false;
+                            resumed_output_power.push((output_id, false));
                             rt.dpms
                                 .mark_output_state(&slot.name, OutputPowerState::Off, now);
                         } else {
@@ -2626,10 +3220,14 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                                 .reapply_or_reset(&rt.drm, slot.crtc, active_lut.as_ref());
                             slot.needs_redraw = true;
                             slot.first_frame = true;
+                            resumed_output_power.push((output_id, true));
                             rt.dpms
                                 .mark_output_state(&slot.name, OutputPowerState::On, now);
                         }
                     }
+                }
+                for (output_id, powered) in resumed_output_power {
+                    let _ = rt.state.set_output_powered_for_lock(output_id, powered);
                 }
                 flush_overlay_frame_dones(&rt.state, pending_overlay_dones);
                 let _ = rt.state.update_drm_syncobj_device(rt.drm_fd.clone());
@@ -2642,6 +3240,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     handle
         .insert_source(drm_notifier, |event, meta, rt| match event {
             DrmEvent::VBlank(crtc) => {
+                let mut session_lock_presented_output: Option<OutputId> = None;
                 if let Some(&output_id) = rt.crtc_to_output.get(&crtc)
                     && let Some(slot) = rt.outputs.get_mut(&output_id)
                 {
@@ -2654,10 +3253,14 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         .map(|frame| std::mem::take(&mut frame.feedbacks));
                     slot.current_frame = promoted;
                     slot.vblank_pending = false;
+                    slot.busy_retry_at = None;
                     promote_locked_frame_on_vblank(
                         &mut slot.locked_frame_pending,
                         &mut slot.locked_frame_presented,
                     );
+                    if std::mem::take(&mut slot.session_lock_frame_pending) {
+                        session_lock_presented_output = Some(output_id);
+                    }
                     slot.last_client_frame_cb = Instant::now();
                     let (vblank_ts, vblank_seq, has_hw_metadata) =
                         drm_event_metadata_to_timestamp(*meta, rt.state.presentation_clock_id());
@@ -2695,6 +3298,14 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     send_visible_frame_callbacks_for_output(&rt.state, output_id, mirror_source);
                     flush_overlay_frame_dones(&rt.state, overlay_dones);
                     flush_panel_frame_dones_for_output(&mut rt.state, output_id);
+                    rt.wgpu_maintenance.mark_dirty();
+                }
+                if let Some(presented_output_id) = session_lock_presented_output
+                    && rt
+                        .state
+                        .mark_output_locked_frame_presented(presented_output_id)
+                {
+                    rt.mark_all_enabled_outputs_dirty();
                 }
                 sync_drm_locked_frame_submitted(rt);
                 if rt.locked_frame_submitted
@@ -2703,7 +3314,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         SleepInhibitState::WaitingForLock { .. }
                     )
                 {
-                    let _ = rt.logind.poll(&mut rt.state, true, Instant::now());
+                    let _ = poll_drm_logind(rt, true, Instant::now());
                 }
             }
             DrmEvent::Error(err) => {
@@ -2725,7 +3336,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     handle
         .insert_source(
             Generic::new(listener_poll_fd, Interest::READ, TriggerMode::Level),
-            |_, _, _rt| Ok(PostAction::Continue),
+            |_, _, rt| {
+                rt.loop_readiness.mark_listener_ready();
+                Ok(PostAction::Continue)
+            },
         )
         .map_err(|err| anyhow::anyhow!("failed to register Wayland listener poll fd: {err}"))?;
 
@@ -2737,7 +3351,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     handle
         .insert_source(
             Generic::new(wayland_poll_fd, Interest::READ, TriggerMode::Level),
-            |_, _, _rt| Ok(PostAction::Continue),
+            |_, _, rt| {
+                rt.loop_readiness.mark_wayland_ready();
+                Ok(PostAction::Continue)
+            },
         )
         .map_err(|err| anyhow::anyhow!("failed to register Wayland poll fd: {err}"))?;
 
@@ -2746,7 +3363,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         handle
             .insert_source(
                 Generic::new(xwayland_poll_fd, Interest::READ, TriggerMode::Level),
-                |_, _, _rt| Ok(PostAction::Continue),
+                |_, _, rt| {
+                    rt.loop_readiness.mark_xwayland_ready();
+                    Ok(PostAction::Continue)
+                },
             )
             .map_err(|err| anyhow::anyhow!("failed to register XWayland poll fd: {err}"))?;
     }
@@ -2756,7 +3376,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         handle
             .insert_source(
                 Generic::new(ipc_poll_fd, Interest::READ, TriggerMode::Level),
-                |_, _, _rt| Ok(PostAction::Continue),
+                |_, _, rt| {
+                    rt.loop_readiness.mark_ipc_ready();
+                    Ok(PostAction::Continue)
+                },
             )
             .map_err(|err| anyhow::anyhow!("failed to register IPC poll fd: {err}"))?;
     }
@@ -2898,6 +3521,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     let lock_policy = DrmLockPowerPolicy::load_default();
     let power_button_action = load_power_button_action_default();
     let mut dpms = DpmsController::with_wake_grace(lock_policy.wake_grace);
+    dpms.set_lid_close_action(lock_policy.lid_close_action);
     for slot in outputs.values() {
         dpms.register_output(&slot.name, OutputPowerState::On);
     }
@@ -2910,6 +3534,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         session,
         libinput_context,
         devices: DeviceRegistry::new(),
+        keyboard_leds: KeyboardLedTracker::new(),
         primary_node,
         render_node,
         async_flip_caps,
@@ -2918,6 +3543,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         outputs,
         explicit_sync,
         pending_release_syncs: PendingReleaseSyncQueue::new(),
+        wgpu_maintenance: DrmWgpuMaintenance::new(),
+        loop_readiness: DrmLoopReadiness::initial(),
         scene,
         panel_host,
         exporter,
@@ -2939,6 +3566,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         last_inactive_frame_cb: Instant::now(),
     };
     drain_pending_libinput_events(&mut rt);
+    let _ = poll_drm_logind(&mut rt, false, Instant::now());
+    flush_pending_drm_keyboard_leds(&mut rt);
     sync_all_hw_cursors(&mut rt);
     sync_drm_gamma_and_night_light(&mut rt);
 
@@ -2955,6 +3584,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
     let loop_result: anyhow::Result<()> = (|| {
         while !rt.state.should_quit {
+            rt.wgpu_maintenance.begin_turn();
+
             let global_scene_work = animating
                 || rt.scene.has_active_crossfades()
                 || rt.scene.has_active_wallpaper_animation()
@@ -2966,6 +3597,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             let mut any_active_output = false;
             let mut any_ready_work = false;
             let mut any_render_work = false;
+            let loop_now = Instant::now();
+            let mut next_busy_retry: Option<Duration> = None;
             let mut any_vblank_pending = false;
 
             for slot in rt.outputs.values() {
@@ -2983,15 +3616,27 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 if slot_work {
                     any_render_work = true;
                     if !slot.vblank_pending {
-                        any_ready_work = true;
+                        if let Some(retry_at) = slot.busy_retry_at
+                            && retry_at > loop_now
+                        {
+                            let remaining = retry_at.saturating_duration_since(loop_now);
+                            next_busy_retry =
+                                Some(next_busy_retry.map_or(remaining, |prev| prev.min(remaining)));
+                        } else {
+                            any_ready_work = true;
+                        }
                     }
                 }
             }
 
+            let has_pending_wgpu_drain = !any_vblank_pending
+                && (rt.explicit_sync.in_flight_batch_count() > 0 || rt.wgpu_maintenance.is_dirty());
             let has_async_wait = rt.state.shell.any_wants_next_frame()
                 || rt.state.rune_surfaces.any_wants_next_frame()
                 || rt.ipc_server.as_ref().is_some_and(IpcServer::has_active_io)
-                || !rt.pending_release_syncs.is_empty();
+                || !rt.pending_release_syncs.is_empty()
+                || has_pending_wgpu_drain
+                || rt.state.clipboard_persistence.has_pending_async_work();
             let base_timeout = if !rt.session_active || !any_active_output {
                 if has_async_wait {
                     Duration::from_millis(16)
@@ -3044,6 +3689,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             wait_timeout = compute_drm_wait_timeout(
                 wait_timeout,
                 &[
+                    next_busy_retry,
                     shell_supervisor.next_wakeup(now),
                     xwayland.as_ref().and_then(|xw| xw.next_wakeup(now)),
                     rt.state.night_light.next_wakeup(now),
@@ -3063,36 +3709,55 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 break;
             }
 
-            while let Some(stream) = listener.accept().context("Wayland socket accept failed")? {
-                let client_state = classify_accepted_client(
-                    &stream,
-                    config.shell_ownership,
-                    external_trust.as_ref(),
-                );
-                match display
-                    .handle()
-                    .insert_client(stream, Arc::new(client_state))
+            let readiness = rt.loop_readiness.take();
+
+            let mut accepted_new_clients = false;
+            if readiness.should_accept_wayland() {
+                while let Some(stream) =
+                    listener.accept().context("Wayland socket accept failed")?
                 {
-                    Ok(client) => clients.push(client),
-                    Err(err) => warn!(error = %err, "failed to insert Wayland client"),
+                    let client_state = classify_accepted_client(
+                        &stream,
+                        config.shell_ownership,
+                        external_trust.as_ref(),
+                    );
+                    match display
+                        .handle()
+                        .insert_client(stream, Arc::new(client_state))
+                    {
+                        Ok(client) => {
+                            clients.push(client);
+                            accepted_new_clients = true;
+                        }
+                        Err(err) => warn!(error = %err, "failed to insert Wayland client"),
+                    }
                 }
             }
 
-            display
-                .dispatch_clients(&mut rt.state)
-                .context("Wayland client dispatch failed")?;
-            register_pending_syncobj_sources(&mut rt);
-            register_pending_security_contexts(&mut rt);
+            if readiness.should_dispatch_wayland(accepted_new_clients) {
+                display
+                    .dispatch_clients(&mut rt.state)
+                    .context("Wayland client dispatch failed")?;
+                register_pending_syncobj_sources(&mut rt);
+                register_pending_security_contexts(&mut rt);
+            }
             if rt.state.take_inactive_sync_commit() {
                 signal_inactive_workspace_explicit_sync_points(&rt.state);
             }
 
-            if let Some(ref mut xw) = xwayland {
+            let poll_now = Instant::now();
+            if let Some(ref mut xw) = xwayland
+                && readiness.should_dispatch_xwayland(
+                    rt.state.xwayland_needs_restart,
+                    xw.supervisor().is_restart_due(poll_now),
+                )
+            {
                 xw.dispatch(&mut rt.state);
             }
             let _ = rt.state.poll_clipboard_persistence();
 
             if let Some(ref mut srv) = rt.ipc_server
+                && readiness.should_poll_ipc(srv.has_active_io())
                 && srv.poll(&mut rt.state)
             {
                 rt.mark_all_enabled_outputs_dirty();
@@ -3106,6 +3771,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 &session_env_pairs,
                 true,
             ) {
+                rt.loop_readiness.mark_wayland_ready();
                 rt.mark_all_enabled_outputs_dirty();
             }
 
@@ -3113,7 +3779,6 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.mark_all_enabled_outputs_dirty();
             }
 
-            let poll_now = Instant::now();
             if rt.state.poll_session_lock() {
                 rt.mark_all_enabled_outputs_dirty();
             }
@@ -3122,11 +3787,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.mark_all_enabled_outputs_dirty();
             }
             sync_drm_locked_frame_submitted(&mut rt);
-            if rt
-                .logind
-                .poll(&mut rt.state, rt.locked_frame_submitted, poll_now)
-                .handled_any
-            {
+            let locked_frame_submitted = rt.locked_frame_submitted;
+            if poll_drm_logind(&mut rt, locked_frame_submitted, poll_now) {
                 rt.mark_all_enabled_outputs_dirty();
             }
             if !matches!(
@@ -3154,6 +3816,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.mark_all_enabled_outputs_dirty();
             }
             if rt.session_active {
+                flush_pending_drm_keyboard_leds(&mut rt);
                 sync_drm_dpms_from_core(&mut rt);
                 sync_drm_gamma_and_night_light(&mut rt);
             }
@@ -3192,16 +3855,26 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         rt.panel_host.context_generation(),
                         &mut rt.state,
                     );
+                    if deco_updated {
+                        rt.wgpu_maintenance.mark_dirty();
+                    }
                     let wallpaper_updated = rt.scene.sync_wallpaper(&rt.state);
                     let rune_pending = rt.state.rune_surfaces.has_pending_commits();
                     let shell_pending = rt.state.shell.has_pending_commits();
                     let has_crossfades = rt.scene.has_active_crossfades();
 
+                    let render_now = Instant::now();
                     let ready_output_ids: Vec<OutputId> = rt
                         .outputs
                         .values()
                         .filter(|slot| {
                             if !slot.is_active() || slot.vblank_pending {
+                                return false;
+                            }
+                            if slot
+                                .busy_retry_at
+                                .is_some_and(|retry_at| retry_at > render_now)
+                            {
                                 return false;
                             }
                             let pending_panel_render = shell_pending
@@ -3215,6 +3888,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                                 || rune_pending
                                 || has_crossfades
                                 || slot.first_frame
+                                || rt
+                                    .state
+                                    .session_lock
+                                    .is_output_pending_locked(slot.output_id)
                         })
                         .map(|slot| slot.output_id)
                         .collect();
@@ -3225,9 +3902,13 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                             render_drm_output_frame(&mut rt, output_id);
                         }
                         rt.panel_host.advance_frame();
-                        let _ = rt
+                        if rt
                             .panel_host
-                            .reclaim_idle_renderers(PANEL_RENDERER_IDLE_RECLAIM_FRAMES);
+                            .reclaim_idle_renderers(PANEL_RENDERER_IDLE_RECLAIM_FRAMES)
+                            > 0
+                        {
+                            rt.wgpu_maintenance.mark_dirty();
+                        }
                         sync_drm_locked_frame_submitted(&mut rt);
                         if rt.locked_frame_submitted
                             && matches!(
@@ -3235,7 +3916,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                                 SleepInhibitState::WaitingForLock { .. }
                             )
                         {
-                            let _ = rt.logind.poll(&mut rt.state, true, Instant::now());
+                            let _ = poll_drm_logind(&mut rt, true, Instant::now());
                         }
                     }
 
@@ -3256,6 +3937,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                             None,
                             !any_hw_cursor_active,
                         );
+                        rt.wgpu_maintenance.mark_dirty();
                     }
                 }
 
@@ -3315,6 +3997,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.state.shell.flush_frame_dones();
                 rt.state.rune_surfaces.flush_frame_dones();
             }
+
+            let _ = flush_drm_wgpu_maintenance_if_needed(&mut rt);
 
             rt.state
                 .flush_display_clients(&mut display)
@@ -3387,12 +4071,34 @@ fn resolve_connector_mode_and_scale(
     disc: &DiscoveredConnector,
     saved_cfg: Option<&SavedMonitorConfig>,
 ) -> (Mode, u32, u8) {
-    let mode = saved_cfg
-        .and_then(|saved| {
-            let (sw, sh) = saved.width.zip(saved.height)?;
-            find_matching_drm_mode(&disc.available_modes, sw, sh, saved.refresh_mhz)
-        })
-        .unwrap_or(disc.preferred_mode);
+    let candidates: Vec<DrmModeCandidate> = disc
+        .available_modes
+        .iter()
+        .map(DrmModeCandidate::from_drm_mode)
+        .collect();
+    let mode = if let Some(preferred_idx) = disc
+        .available_modes
+        .iter()
+        .position(|m| *m == disc.preferred_mode)
+    {
+        let resolved_idx = resolve_mode_index_with_saved(&candidates, preferred_idx, saved_cfg);
+        disc.available_modes
+            .get(resolved_idx)
+            .copied()
+            .unwrap_or(disc.preferred_mode)
+    } else {
+        saved_cfg
+            .and_then(|saved| {
+                let (sw, sh) = saved.width.zip(saved.height).or_else(|| {
+                    saved.refresh_mhz.map(|_| {
+                        let (pw, ph) = disc.preferred_mode.size();
+                        (u32::from(pw), u32::from(ph))
+                    })
+                })?;
+                find_matching_drm_mode(&disc.available_modes, sw, sh, saved.refresh_mhz)
+            })
+            .unwrap_or(disc.preferred_mode)
+    };
     let scale_120 = saved_cfg
         .and_then(|c| c.scale_120)
         .filter(|&s| (60..=480).contains(&s))
@@ -3492,6 +4198,10 @@ fn create_drm_output_slot(
     let cursor_plane_info = (!drm_surface.is_legacy())
         .then(|| drm_surface.planes().cursor.first().cloned())
         .flatten();
+    let cursor_atomic_props = cursor_plane_info
+        .as_ref()
+        .map(|info| DrmCursorPlaneAtomicProps::probe(&drm_surface, info.handle))
+        .unwrap_or_default();
     let cursor_supported_transforms = cursor_plane_info
         .as_ref()
         .map(|info| query_plane_supported_transforms(&drm_surface, info.handle))
@@ -3501,6 +4211,7 @@ fn create_drm_output_slot(
         crtc_handle,
         drm.cursor_size(),
         cursor_plane_info.as_ref(),
+        cursor_atomic_props,
         cursor_supported_transforms,
         drm_surface.is_legacy(),
     );
@@ -3563,9 +4274,11 @@ fn create_drm_output_slot(
         pending_frame: None,
         last_vblank: None,
         vblank_pending: false,
+        busy_retry_at: None,
         dpms_off: false,
         locked_frame_pending: false,
         locked_frame_presented: false,
+        session_lock_frame_pending: false,
         needs_redraw: true,
         first_frame: true,
         last_frame_direct_scanout: false,
@@ -3753,6 +4466,8 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                         slot.pending_frame = None;
                         mode_switch_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
                         slot.vblank_pending = false;
+                        slot.session_lock_frame_pending = false;
+                        slot.busy_retry_at = None;
                         slot.first_frame = true;
                         slot.needs_redraw = true;
                         switched_mode = Some(replacement);
@@ -3842,10 +4557,12 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                 .set_power(&rt.drm, slot.connector, OutputPowerState::On);
             slot.enabled = true;
             slot.dpms_off = false;
+            slot.session_lock_frame_pending = false;
             slot.hw_cursor.reinitialize();
             slot.current_frame = None;
             slot.pending_frame = None;
             slot.vblank_pending = false;
+            slot.busy_retry_at = None;
             slot.last_night_light_sync = None;
             slot.first_frame = true;
             slot.needs_redraw = true;
@@ -3857,6 +4574,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                 "rescued previously disabled DRM output slot after last active display disconnected"
             );
         }
+        let _ = rt.state.set_output_powered_for_lock(slot_id, true);
         if let Some(mut summary) = rt.state.outputs.get(slot_id).map(|m| m.info.clone())
             && !summary.enabled
         {
@@ -3929,6 +4647,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                 slot.mirror_of = rt.state.outputs.get(output_id).and_then(|m| m.mirror_of);
                 rt.state
                     .set_output_gamma_size(output_id, slot.gamma.gamma_size());
+                let _ = rt.state.set_output_powered_for_lock(output_id, true);
                 rt.crtc_to_output.insert(crtc_handle, output_id);
                 rt.outputs.insert(output_id, slot);
                 info!(
@@ -4084,7 +4803,23 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
             slot.last_night_light_sync = None;
         }
     }
+    if !force_probe && rt.session_active {
+        let has_external = has_external_connected_display(
+            rt.outputs
+                .values()
+                .filter(|s| s.enabled)
+                .map(|s| s.name.as_str()),
+        );
+        if should_keep_internal_clamshell_off(
+            rt.dpms.is_lid_closed(),
+            rt.lock_policy.lid_close_action,
+            has_external,
+        ) {
+            let _ = power_off_drm_slots(rt, true, None, Instant::now());
+        }
+    }
     rt.state.pointer_location = rt.state.clamp_pointer(rt.state.pointer_location);
+    rt.state.sync_cursor_output_membership();
     rt.state.sync_output_management();
     rt.state.sync_xwayland_scale();
     sync_all_hw_cursors(rt);
@@ -4204,6 +4939,11 @@ fn promote_locked_frame_on_vblank(pending: &mut bool, presented: &mut bool) {
 /// Synchronizes `rt.locked_frame_submitted` against VBlank-presented per-slot flags and clears
 /// stale pending/presented bits whenever the session is unlocked or not yet lock-secure.
 fn sync_drm_locked_frame_submitted(rt: &mut DrmRuntime) {
+    if !rt.state.core.is_locked() {
+        for slot in rt.outputs.values_mut() {
+            slot.session_lock_frame_pending = false;
+        }
+    }
     let is_lock_secure = rt.state.is_session_lock_secure();
     if !is_lock_secure {
         for slot in rt.outputs.values_mut() {
@@ -4309,6 +5049,7 @@ fn power_off_drm_slots(
     now: Instant,
 ) -> bool {
     let mut pending_overlay_dones = Vec::new();
+    let mut powered_off_ids = Vec::new();
     let mut powered_off_any = false;
 
     for (&output_id, slot) in &mut rt.outputs {
@@ -4351,11 +5092,14 @@ fn power_off_drm_slots(
         }
         slot.dpms_off = true;
         slot.vblank_pending = false;
+        slot.busy_retry_at = None;
         slot.locked_frame_pending = false;
         slot.locked_frame_presented = false;
+        slot.session_lock_frame_pending = false;
         slot.needs_redraw = false;
         rt.dpms
             .mark_output_state(&slot.name, OutputPowerState::Off, now);
+        powered_off_ids.push(output_id);
         powered_off_any = true;
         info!(
             ?output_id,
@@ -4367,6 +5111,15 @@ fn power_off_drm_slots(
     }
 
     if powered_off_any {
+        let mut confirmed_lock = false;
+        for output_id in powered_off_ids {
+            if rt.state.set_output_powered_for_lock(output_id, false) {
+                confirmed_lock = true;
+            }
+        }
+        if confirmed_lock {
+            rt.mark_all_enabled_outputs_dirty();
+        }
         flush_overlay_frame_dones(&rt.state, pending_overlay_dones);
         rt.overlay_fb_cache.clear();
         rt.state.shell.flush_frame_dones();
@@ -4397,14 +5150,19 @@ fn wake_drm_slots(
     target_output: Option<&str>,
     now: Instant,
 ) -> bool {
+    let has_external = has_external_connected_display(
+        rt.outputs
+            .values()
+            .filter(|s| s.enabled)
+            .map(|s| s.name.as_str()),
+    );
     let keep_internal_clamshell_off = target_output.is_none()
-        && rt.dpms.is_lid_closed()
-        && has_external_connected_display(
-            rt.outputs
-                .values()
-                .filter(|s| s.enabled)
-                .map(|s| s.name.as_str()),
+        && should_keep_internal_clamshell_off(
+            rt.dpms.is_lid_closed(),
+            rt.lock_policy.lid_close_action,
+            has_external,
         );
+    let mut woken_ids = Vec::new();
     let mut woke_any = false;
 
     for (&output_id, slot) in &mut rt.outputs {
@@ -4446,8 +5204,10 @@ fn wake_drm_slots(
         }
         slot.dpms_off = false;
         slot.vblank_pending = false;
+        slot.busy_retry_at = None;
         slot.locked_frame_pending = false;
         slot.locked_frame_presented = false;
+        slot.session_lock_frame_pending = false;
         slot.current_frame = None;
         slot.pending_frame = None;
         slot.active_overlay_planes.clear();
@@ -4463,6 +5223,7 @@ fn wake_drm_slots(
         slot.needs_redraw = true;
         rt.dpms
             .mark_output_state(&slot.name, OutputPowerState::On, now);
+        woken_ids.push(output_id);
         woke_any = true;
         info!(
             ?output_id,
@@ -4474,6 +5235,9 @@ fn wake_drm_slots(
     }
 
     if woke_any {
+        for output_id in woken_ids {
+            let _ = rt.state.set_output_powered_for_lock(output_id, true);
+        }
         if wake_kind.is_some() {
             rt.dpms.record_wake(now, rt.state.core.is_locked());
         } else {
@@ -4513,87 +5277,182 @@ fn sync_drm_dpms_from_core(rt: &mut DrmRuntime) {
     }
 }
 
-/// Applies the configured laptop lid-switch policy on `Switch::Lid` (`On` = closed, `Off` = open).
-fn handle_lid_switch_toggle(rt: &mut DrmRuntime, lid_closed: bool, now: Instant) {
-    rt.dpms.set_lid_closed(lid_closed);
-    if !lid_closed {
-        info!("laptop lid opened; waking sleeping DRM outputs");
-        let _ = wake_drm_slots(rt, Some(InputWakeKind::LidOpen), None, now);
-        if !rt.state.core.is_dpms_on() {
-            rt.state.dispatch(Action::SetDpms(DpmsMode::On));
-            let _ = rt.state.take_pending_dpms_apply();
-            rt.last_core_dpms_on = rt.state.core.is_dpms_on();
+/// Polls [`LogindBridge`] and immediately reconciles any authoritative `LidClosed` updates
+/// delivered by `org.freedesktop.login1.Manager`.
+fn poll_drm_logind(rt: &mut DrmRuntime, frame_submitted_while_locked: bool, now: Instant) -> bool {
+    let outcome = rt
+        .logind
+        .poll(&mut rt.state, frame_submitted_while_locked, now);
+    if let Some(lid_update) = outcome.lid_update {
+        handle_logind_lid_update(rt, lid_update, now);
+    }
+    outcome.handled_any
+}
+
+/// Applies an authoritative `org.freedesktop.login1.Manager.LidClosed` update (or loss of
+/// `logind` monitoring) to [`DpmsController`] and the active DRM outputs.
+fn handle_logind_lid_update(rt: &mut DrmRuntime, update: LogindLidUpdate, now: Instant) {
+    let transition = match update {
+        LogindLidUpdate::Synced(closed) => {
+            rt.dpms.apply_lid_state(LidStateSource::LogindSync, closed)
         }
-        rt.mark_all_enabled_outputs_dirty();
+        LogindLidUpdate::Changed(closed) => rt
+            .dpms
+            .apply_lid_state(LidStateSource::LogindSignal, closed),
+        LogindLidUpdate::Unavailable => {
+            rt.dpms.clear_logind_lid_authority();
+            return;
+        }
+    };
+    if !rt.session_active {
+        debug!(
+            ?update,
+            ?transition,
+            "recorded logind lid-state update while DRM session is inactive"
+        );
         return;
     }
+    apply_lid_state_transition(rt, transition, now);
+}
 
-    let has_external = has_external_connected_display(
-        rt.outputs
-            .values()
-            .filter(|s| s.enabled)
-            .map(|s| s.name.as_str()),
-    );
-    let outcome = evaluate_lid_close_policy(rt.lock_policy.lid_close_action, has_external);
-    info!(
-        configured = rt.lock_policy.lid_close_action.as_str(),
-        has_external,
-        ?outcome,
-        "laptop lid closed; applying lid-close power policy"
-    );
+/// Applies a fallback `libinput` `Switch::Lid` toggle (`On` = closed, `Off` = open).
+///
+/// Ignored when `systemd-logind` `LidClosed` monitoring is authoritative, or when the reported
+/// state matches the currently recorded lid state.
+fn handle_lid_switch_toggle(rt: &mut DrmRuntime, lid_closed: bool, now: Instant) {
+    let transition = rt
+        .dpms
+        .apply_lid_state(LidStateSource::LibinputFallback, lid_closed);
+    if transition == LidStateTransition::Unchanged {
+        debug!(
+            lid_closed,
+            logind_authoritative = rt.dpms.is_logind_lid_authoritative(),
+            "ignoring libinput Switch::Lid toggle (superseded by logind or unchanged)"
+        );
+        return;
+    }
+    apply_lid_state_transition(rt, transition, now);
+}
 
-    match outcome {
-        LidCloseOutcome::DisableInternalPanel => {
-            let _ = power_off_drm_slots(rt, true, None, now);
-        }
-        LidCloseOutcome::LockOnly => {
-            if !rt.state.core.is_locked() {
-                rt.state.dispatch(Action::LockSession);
-            }
-            let _ = power_off_drm_slots(rt, true, None, now);
-            if !rt.outputs.values().any(DrmOutputSlot::is_active) && rt.state.core.is_dpms_on() {
-                rt.state.dispatch(Action::SetDpms(DpmsMode::Off));
+/// Executes DRM output DPMS and power-policy side effects for a reconciled [`LidStateTransition`].
+fn apply_lid_state_transition(rt: &mut DrmRuntime, transition: LidStateTransition, now: Instant) {
+    match transition {
+        LidStateTransition::Unchanged => {}
+        LidStateTransition::Opened => {
+            info!("laptop lid opened; waking sleeping DRM outputs");
+            let _ = wake_drm_slots(rt, Some(InputWakeKind::LidOpen), None, now);
+            if !rt.state.core.is_dpms_on() {
+                rt.state.dispatch(Action::SetDpms(DpmsMode::On));
                 let _ = rt.state.take_pending_dpms_apply();
                 rt.last_core_dpms_on = rt.state.core.is_dpms_on();
             }
             rt.mark_all_enabled_outputs_dirty();
         }
-        LidCloseOutcome::LockAndSuspend => {
-            if !rt.state.core.is_locked() {
-                rt.state.dispatch(Action::LockSession);
-            }
-            let _ = power_off_drm_slots(rt, false, None, now);
-            if rt.state.core.is_dpms_on() {
-                rt.state.dispatch(Action::SetDpms(DpmsMode::Off));
-                let _ = rt.state.take_pending_dpms_apply();
-                rt.last_core_dpms_on = rt.state.core.is_dpms_on();
-            }
-            if !rt.logind.suspend() {
-                debug!("lid-close LockAndSuspend requested while LogindBridge is offline");
+        LidStateTransition::SyncedClosed => {
+            let has_external = has_external_connected_display(
+                rt.outputs
+                    .values()
+                    .filter(|s| s.enabled)
+                    .map(|s| s.name.as_str()),
+            );
+            if should_keep_internal_clamshell_off(
+                true,
+                rt.lock_policy.lid_close_action,
+                has_external,
+            ) {
+                info!(
+                    configured = rt.lock_policy.lid_close_action.as_str(),
+                    has_external,
+                    "authoritative logind LidClosed=true synced; applying clamshell internal panel power-off"
+                );
+                if power_off_drm_slots(rt, true, None, now) {
+                    rt.mark_all_enabled_outputs_dirty();
+                }
+            } else {
+                debug!(
+                    configured = rt.lock_policy.lid_close_action.as_str(),
+                    has_external,
+                    "authoritative logind LidClosed=true synced without external clamshell target; preserving current power state"
+                );
             }
         }
-        LidCloseOutcome::Ignore => {}
+        LidStateTransition::Closed => {
+            let has_external = has_external_connected_display(
+                rt.outputs
+                    .values()
+                    .filter(|s| s.enabled)
+                    .map(|s| s.name.as_str()),
+            );
+            let outcome = evaluate_lid_close_policy(rt.lock_policy.lid_close_action, has_external);
+            info!(
+                configured = rt.lock_policy.lid_close_action.as_str(),
+                has_external,
+                ?outcome,
+                "laptop lid closed; applying lid-close power policy"
+            );
+
+            match outcome {
+                LidCloseOutcome::DisableInternalPanel => {
+                    let _ = power_off_drm_slots(rt, true, None, now);
+                }
+                LidCloseOutcome::LockOnly => {
+                    if !rt.state.core.is_locked() {
+                        rt.state.dispatch(Action::LockSession);
+                    }
+                    let _ = power_off_drm_slots(rt, true, None, now);
+                    if !rt.outputs.values().any(DrmOutputSlot::is_active)
+                        && rt.state.core.is_dpms_on()
+                    {
+                        rt.state.dispatch(Action::SetDpms(DpmsMode::Off));
+                        let _ = rt.state.take_pending_dpms_apply();
+                        rt.last_core_dpms_on = rt.state.core.is_dpms_on();
+                    }
+                    rt.mark_all_enabled_outputs_dirty();
+                }
+                LidCloseOutcome::LockAndSuspend => {
+                    if !rt.state.core.is_locked() {
+                        rt.state.dispatch(Action::LockSession);
+                    }
+                    let _ = power_off_drm_slots(rt, false, None, now);
+                    if rt.state.core.is_dpms_on() {
+                        rt.state.dispatch(Action::SetDpms(DpmsMode::Off));
+                        let _ = rt.state.take_pending_dpms_apply();
+                        rt.last_core_dpms_on = rt.state.core.is_dpms_on();
+                    }
+                    if !rt.logind.suspend() {
+                        debug!("lid-close LockAndSuspend requested while LogindBridge is offline");
+                    }
+                }
+                LidCloseOutcome::Ignore => {}
+            }
+        }
     }
 }
 
-/// Synchronizes hardware cursor planes across all DRM output slots so ONLY the single enabled,
-/// powered-on independent output containing `rt.state.pointer_location` activates its hardware
-/// cursor plane while every other output cleanly hides its cursor plane.
-fn sync_all_hw_cursors(rt: &mut DrmRuntime) {
-    let ssd_icon = rt.scene.ssd_hover.cursor_icon();
-    let descriptors: Vec<(OutputId, Rect, bool, bool)> = rt
-        .outputs
-        .values()
-        .map(|slot| {
+/// Returns the enabled, powered-on independent [`OutputId`] currently containing
+/// `rt.state.pointer_location`, without allocating.
+fn current_cursor_owner_output(rt: &DrmRuntime) -> Option<OutputId> {
+    select_cursor_owner_output_iter(
+        rt.outputs.values().map(|slot| {
             (
                 slot.output_id,
                 slot.logical_rect(&rt.state),
                 slot.is_active(),
                 slot.mirror_of.is_some(),
             )
-        })
-        .collect();
-    let owner_id = select_cursor_owner_output(&descriptors, rt.state.pointer_location);
+        }),
+        rt.state.pointer_location,
+    )
+}
+
+/// Synchronizes hardware cursor planes across all DRM output slots so ONLY the single enabled,
+/// powered-on independent output containing `rt.state.pointer_location` activates its hardware
+/// cursor plane while every other output cleanly hides its cursor plane.
+///
+/// Returns the resolved cursor owner [`OutputId`] (if any).
+fn sync_all_hw_cursors(rt: &mut DrmRuntime) -> Option<OutputId> {
+    let ssd_icon = rt.scene.ssd_hover.cursor_icon();
+    let owner_id = current_cursor_owner_output(rt);
 
     for slot in rt.outputs.values_mut() {
         if !slot.is_active() {
@@ -4614,6 +5473,73 @@ fn sync_all_hw_cursors(rt: &mut DrmRuntime) {
             scale_120,
             output_transform,
         );
+    }
+    owner_id
+}
+
+/// Applies cursor-plane-only DRM updates across output slots for a pure pointer motion event,
+/// falling back to `slot.needs_redraw = true` on any slot whose cursor plane cannot be updated
+/// independently (sprite `FB_ID` swap, rotation change, software cursor, mirrored output, active
+/// `vblank_pending`, or atomic commit `EBUSY`/error).
+fn apply_cursor_plane_only_pointer_motion(
+    rt: &mut DrmRuntime,
+    owner_output: Option<OutputId>,
+    prev_owner_output: Option<OutputId>,
+    prev_owner_was_hw_active: bool,
+    prev_other_hw_cursor_active: bool,
+) {
+    if prev_other_hw_cursor_active {
+        rt.mark_all_enabled_outputs_dirty();
+        return;
+    }
+
+    for (&output_id, slot) in &mut rt.outputs {
+        let is_mirror = slot.mirror_of.is_some();
+        let pointer_on_this_output = if is_mirror {
+            owner_output.is_some() && slot.mirror_of == owner_output
+        } else {
+            owner_output == Some(output_id)
+        };
+        let was_hw_cursor_active =
+            !is_mirror && prev_owner_output == Some(output_id) && prev_owner_was_hw_active;
+        let snap = OutputCursorMotionSnapshot {
+            is_active_output: slot.is_active(),
+            is_mirror,
+            is_legacy: slot.drm_surface.is_legacy(),
+            pointer_on_this_output,
+            was_hw_cursor_active,
+            is_hw_cursor_active: slot.hw_cursor.is_active(),
+            needs_modeset_or_first_frame: slot.first_frame || slot.drm_surface.commit_pending(),
+            vblank_pending: slot.vblank_pending,
+            already_needs_redraw: slot.needs_redraw,
+            atomic_cursor_move_supported: slot.hw_cursor.cursor_plane().is_some()
+                && slot.hw_cursor.atomic_move_props().is_supported(),
+            tracker: slot.hw_cursor.tracker,
+            current_atomic: slot.hw_cursor.current_atomic_state(),
+            last_applied_atomic: slot.hw_cursor.last_applied_atomic,
+        };
+        match plan_output_cursor_motion_commit(snap) {
+            PointerMotionCommitPlan::NoOp => {}
+            PointerMotionCommitPlan::AtomicCursorPlaneMove { origin } => {
+                if let Err(err) = slot
+                    .hw_cursor
+                    .apply_atomic_cursor_plane_move(&rt.drm, origin)
+                {
+                    debug!(
+                        ?output_id,
+                        connector = %slot.name,
+                        ?origin,
+                        ebusy = is_io_error_busy(&err),
+                        error = %err,
+                        "cursor-plane-only DRM atomic commit failed; falling back to output redraw"
+                    );
+                    slot.needs_redraw = true;
+                }
+            }
+            PointerMotionCommitPlan::FallbackNeedsRedraw => {
+                slot.needs_redraw = true;
+            }
+        }
     }
 }
 
@@ -4715,17 +5641,41 @@ fn drain_pending_libinput_events(rt: &mut DrmRuntime) {
     }
 }
 
+fn flush_pending_drm_keyboard_leds(rt: &mut DrmRuntime) {
+    let pending = rt.state.take_pending_led_state();
+    if let Some(updated) = rt.keyboard_leds.flush_pending(pending) {
+        debug!(
+            led_state = ?pending,
+            updated,
+            "applied pending XKB LED state to libinput keyboard devices"
+        );
+    }
+}
+
+fn reapply_drm_keyboard_leds_on_resume(rt: &mut DrmRuntime) {
+    let _ = rt.state.take_pending_led_state();
+    let led_state = rt.state.current_led_state();
+    let updated = rt.keyboard_leds.reapply_on_resume(led_state);
+    debug!(
+        ?led_state,
+        updated, "reapplied XKB LED state across libinput keyboard devices after VT resume"
+    );
+}
+
 fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>) {
     const BTN_LEFT: u32 = 0x110;
 
     let event = match event {
         InputEvent::DeviceAdded { device } => {
             let input_cfg = rt.state.input_config();
-            let summary = rt.devices.on_device_added(device, &input_cfg);
+            let led_state = rt.state.current_led_state();
+            let summary = rt.devices.on_device_added(device.clone(), &input_cfg);
+            let led_synced = rt.keyboard_leds.on_device_added(device, led_state);
             debug!(
                 sysname = %summary.sysname,
                 name = %summary.name,
                 kind = %summary.kind,
+                led_synced,
                 "registered hotplugged libinput device"
             );
             sync_drm_device_registry(rt);
@@ -4734,7 +5684,13 @@ fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>
         InputEvent::DeviceRemoved { device } => {
             let sysname = device.sysname().to_owned();
             let removed = rt.devices.on_device_removed(&device);
-            debug!(sysname = %sysname, removed, "removed disconnected libinput device");
+            let led_removed = rt.keyboard_leds.on_device_removed(&device);
+            debug!(
+                sysname = %sysname,
+                removed,
+                led_removed,
+                "removed disconnected libinput device"
+            );
             sync_drm_device_registry(rt);
             return;
         }
@@ -4818,8 +5774,10 @@ fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>
     }
 
     // Wake sleeping wake-eligible outputs on qualifying user input.
+    let mut woke_dpms = false;
     if rt.dpms.should_wake_on_input(wake_kind) {
         let woke = wake_drm_slots(rt, Some(wake_kind), None, now);
+        woke_dpms = woke;
         if woke && !rt.state.core.is_dpms_on() {
             rt.state.dispatch(Action::SetDpms(DpmsMode::On));
             let _ = rt.state.take_pending_dpms_apply();
@@ -4853,10 +5811,11 @@ fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>
             if rt.state.core.active_grab().is_some() {
                 rt.state.dispatch(Action::EndGrab);
             }
-            let _ = rt.scene.ssd_hover.update_from_pointer(
+            let _ = rt.scene.ssd_hover.update_from_pointer_with_policy(
                 &rt.state,
                 rt.state.pointer_location.x as f32,
                 rt.state.pointer_location.y as f32,
+                rt.scene.ssd_negotiation(),
             );
             rt.mark_all_enabled_outputs_dirty();
             return;
@@ -4890,29 +5849,93 @@ fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>
                 } else if let Some(act) = action {
                     rt.state.dispatch(act);
                 }
-                let _ = rt.scene.ssd_hover.update_from_pointer(&rt.state, px, py);
+                let _ = rt.scene.ssd_hover.update_from_pointer_with_policy(
+                    &rt.state,
+                    px,
+                    py,
+                    rt.scene.ssd_negotiation(),
+                );
                 rt.mark_all_enabled_outputs_dirty();
                 return;
             }
         }
     }
 
+    let is_pointer_motion = matches!(
+        event,
+        InputEvent::PointerMotion { .. } | InputEvent::PointerMotionAbsolute { .. }
+    );
+    let prev_focused_window = rt.state.core.focused_window();
+    let prev_focused_output = rt.state.core.focused_output();
+    let (prev_cursor_owner, prev_owner_was_hw_active, prev_other_hw_cursor_active) =
+        if is_pointer_motion {
+            let owner = current_cursor_owner_output(rt);
+            let owner_active = owner
+                .and_then(|id| rt.outputs.get(&id))
+                .is_some_and(|slot| slot.hw_cursor.is_active());
+            let other_active = rt
+                .outputs
+                .iter()
+                .any(|(&id, slot)| Some(id) != owner && slot.hw_cursor.is_active());
+            (owner, owner_active, other_active)
+        } else {
+            (None, false, false)
+        };
+
     let device_ctx = extract_drm_device_context(&rt.devices, &event);
     rt.state
         .handle_input_event_with_device_context::<LibinputInputBackend>(event, device_ctx.as_ref());
-    let _ = rt.scene.ssd_hover.update_from_pointer(
-        &rt.state,
-        rt.state.pointer_location.x as f32,
-        rt.state.pointer_location.y as f32,
-    );
-    sync_all_hw_cursors(rt);
-    if let Some(vt) = rt.state.take_pending_vt_switch() {
+    flush_pending_drm_keyboard_leds(rt);
+    let ssd_hover_changed = if rt.state.core.is_locked()
+        || rt.state.core.active_grab().is_some()
+        || rt.state.has_popup_grab()
+        || rt.state.dnd_active
+        || pointer_obstructed_above_windows(&rt.state)
+    {
+        rt.scene.ssd_hover.clear()
+    } else {
+        rt.scene.ssd_hover.update_from_pointer_with_policy(
+            &rt.state,
+            rt.state.pointer_location.x as f32,
+            rt.state.pointer_location.y as f32,
+            rt.scene.ssd_negotiation(),
+        )
+    };
+    let next_cursor_owner = sync_all_hw_cursors(rt);
+    let pending_vt = rt.state.take_pending_vt_switch();
+    if let Some(vt) = pending_vt {
         info!(vt, "switching virtual terminal via libseat");
         if let Err(err) = rt.session.change_vt(vt) {
             warn!(vt, error = %err, "failed to switch virtual terminal");
         }
     }
-    rt.mark_all_enabled_outputs_dirty();
+
+    let commit_ctx = PointerMotionCommitContext {
+        is_pointer_motion,
+        woke_dpms,
+        ssd_hover_changed,
+        active_grab: rt.state.core.active_grab().is_some(),
+        overview_active: rt.state.core.is_overview_active(),
+        dnd_active: rt.state.dnd_active || rt.state.dnd_icon.is_some(),
+        pointer_constraint_active: rt.state.has_active_pointer_constraint(),
+        state_needs_redraw: rt.state.needs_redraw,
+        focused_window_changed: rt.state.core.focused_window() != prev_focused_window,
+        focused_output_changed: rt.state.core.focused_output() != prev_focused_output,
+        cursor_owner_output_changed: prev_cursor_owner != next_cursor_owner,
+        vt_switch_pending: pending_vt.is_some(),
+    };
+
+    if should_use_cursor_plane_only_commit(commit_ctx) {
+        apply_cursor_plane_only_pointer_motion(
+            rt,
+            next_cursor_owner,
+            prev_cursor_owner,
+            prev_owner_was_hw_active,
+            prev_other_hw_cursor_active,
+        );
+    } else {
+        rt.mark_all_enabled_outputs_dirty();
+    }
 }
 
 fn drm_frame_interval(refresh_mhz: u32) -> Duration {
@@ -4950,7 +5973,9 @@ fn register_pending_security_contexts(rt: &mut DrmRuntime) {
         let context = source.context().clone();
         let cb_context = context.clone();
         if let Err(err) = handle.insert_source(source, move |stream, &mut (), rt| {
-            let _ = accept_sandboxed_client(&rt.display_handle, stream, &cb_context);
+            if accept_sandboxed_client(&rt.display_handle, stream, &cb_context).is_some() {
+                rt.loop_readiness.mark_wayland_ready();
+            }
         }) {
             warn!(
                 sandbox_engine = ?context.sandbox_engine,
@@ -5237,21 +6262,24 @@ fn flush_panel_frame_dones_for_output(state: &mut KylverState, _output_id: Outpu
     state.rune_surfaces.flush_frame_dones();
 }
 
-/// Shared per-tick maintenance executed once before rendering any ready DRM output slots.
-fn prepare_drm_render_tick(rt: &mut DrmRuntime) {
-    if rt.panel_host.gpu_lost() {
-        recover_drm_gpu_lost(rt);
-    }
-
-    let _ = rt.explicit_sync.reclaim_completed(rt.panel_host.context());
-    let _ = rt.pending_release_syncs.poll_completed();
-    signal_inactive_workspace_explicit_sync_points(&rt.state);
+/// Evicts destroyed Wayland client buffers, dead client framebuffers, and removed shell/rune
+/// panels from DRM and Stage B GPU caches. Returns `true` if any GPU-backed cache entry was
+/// removed so deferred `wgpu-core` drops are reclaimed promptly.
+fn drain_drm_evictions(rt: &mut DrmRuntime) -> bool {
+    let mut evicted_any = false;
 
     let evicted = rt.state.take_evicted_client_buffers();
-    rt.scene.evict_client_buffers(&evicted);
-    rt.client_fb_cache.evict(&evicted);
+    if !evicted.is_empty() {
+        rt.scene.evict_client_buffers(&evicted);
+        rt.client_fb_cache.evict(&evicted);
+        evicted_any = true;
+    }
+
     let dead_ids = rt.client_fb_cache.prune_dead();
-    rt.scene.evict_client_buffers(&dead_ids);
+    if !dead_ids.is_empty() {
+        rt.scene.evict_client_buffers(&dead_ids);
+        evicted_any = true;
+    }
 
     for removed_id in rt
         .state
@@ -5266,10 +6294,58 @@ fn prepare_drm_render_tick(rt: &mut DrmRuntime) {
             .compositor
             .evict_texture(SceneTextureKey::ShellPanel(removed_id));
         rt.overlay_fb_cache.remove(&removed_id);
+        evicted_any = true;
     }
-    sync_all_hw_cursors(rt);
+
     rt.overlay_fb_cache
         .retain(|panel_id, _| rt.panel_host.panel(*panel_id).is_some());
+
+    evicted_any
+}
+
+/// Runs one non-blocking `wgpu` + explicit-sync maintenance pass (reclaiming completed semaphores,
+/// Vulkan fences, `wgpu-core` submission trackers, deferred GPU drops, and client release syncs)
+/// without blocking VSync or double-polling.
+fn maintain_drm_wgpu_and_sync(rt: &mut DrmRuntime) -> ReclaimReport {
+    let report = rt
+        .wgpu_maintenance
+        .run_poll(rt.panel_host.context(), &mut rt.explicit_sync);
+    if !rt.pending_release_syncs.is_empty() {
+        let _ = rt.pending_release_syncs.poll_completed();
+    }
+    report
+}
+
+/// Flushes deferred `wgpu` maintenance at the end of a DRM event-loop turn when VBlank completed,
+/// GPU resources were evicted while idle, or explicit-sync batches remain in flight and
+/// [`prepare_drm_render_tick`] did not already poll this turn.
+fn flush_drm_wgpu_maintenance_if_needed(rt: &mut DrmRuntime) -> Option<ReclaimReport> {
+    if drain_drm_evictions(rt) {
+        rt.wgpu_maintenance.mark_dirty();
+    }
+    if rt
+        .wgpu_maintenance
+        .should_poll_post_turn(rt.explicit_sync.in_flight_batch_count() > 0)
+    {
+        Some(maintain_drm_wgpu_and_sync(rt))
+    } else {
+        None
+    }
+}
+
+/// Shared per-tick maintenance executed once before rendering any ready DRM output slots.
+fn prepare_drm_render_tick(rt: &mut DrmRuntime) {
+    if rt.panel_host.gpu_lost() {
+        recover_drm_gpu_lost(rt);
+    }
+
+    // Evict destroyed client buffers and closed panels BEFORE running the tick's single
+    // non-blocking `wgpu::Device::poll(PollType::Poll)` so deferred `wgpu-core` drops are
+    // reclaimed immediately on the same tick.
+    let _ = drain_drm_evictions(rt);
+    let _ = maintain_drm_wgpu_and_sync(rt);
+    signal_inactive_workspace_explicit_sync_points(&rt.state);
+    sync_all_hw_cursors(rt);
 }
 
 fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
@@ -5407,6 +6483,16 @@ fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
                     "DMA-BUF scanout slot path unavailable; falling back to CPU dumb-buffer scanout"
                 );
             }
+            Err(CompositedFrameError::Busy) => {
+                debug!(
+                    ?output_id,
+                    connector = %slot.name,
+                    "DRM commit returned EBUSY; keeping output dirty for short backoff retry"
+                );
+                slot.busy_retry_at = Some(Instant::now() + DRM_EBUSY_RETRY_DELAY);
+                slot.needs_redraw = true;
+                handled = true;
+            }
             Err(CompositedFrameError::RetryLater(reason)) => {
                 warn!(
                     ?output_id,
@@ -5450,6 +6536,7 @@ fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
 enum CompositedFrameError {
     DeviceLost,
     FallbackToCpu(String),
+    Busy,
     RetryLater(String),
 }
 
@@ -5697,12 +6784,45 @@ fn try_direct_scanout_frame_for_slot(
         }
 
         if let Some(commit) = pending_commit {
+            let superseded_commits: Vec<_> = rt
+                .state
+                .shell
+                .panel_mut(panel_id)
+                .map(|rec| std::mem::take(&mut rec.superseded_atlas_commits))
+                .unwrap_or_default();
+            let mut synced_superseded = Vec::with_capacity(superseded_commits.len());
+            for superseded in superseded_commits {
+                if let Err(err) = rt.panel_host.queue_commit(panel_id, superseded) {
+                    debug!(
+                        ?panel_id,
+                        frame_seq = superseded.frame_seq,
+                        error = %err,
+                        "skipping faulty superseded overlay panel atlas commit"
+                    );
+                    if let Some(rec) = rt.state.shell.panel(panel_id)
+                        && rec.resource.is_alive()
+                    {
+                        rec.resource
+                            .frame_done(superseded.slot_idx, superseded.frame_seq);
+                    }
+                } else {
+                    synced_superseded.push(superseded);
+                }
+            }
             if let Err(err) = rt.panel_host.ingest_commit(panel_id, &commit) {
                 debug!(
                     ?panel_id,
                     error = %err,
                     "promoted overlay panel commit ingest failed; falling back to compositing"
                 );
+                if let Some(rec) = rt.state.shell.panel(panel_id)
+                    && rec.resource.is_alive()
+                {
+                    for superseded in synced_superseded {
+                        rec.resource
+                            .frame_done(superseded.slot_idx, superseded.frame_seq);
+                    }
+                }
                 return Err(DirectScanoutFallbackReason::ObstructedByOverlay(
                     OverlayBlockerKind::HudOrOsd,
                 ));
@@ -5710,6 +6830,9 @@ fn try_direct_scanout_frame_for_slot(
             if let Some(rec) = rt.state.shell.panel_mut(panel_id) {
                 rec.pending_commit = None;
                 rec.last_frame_seq = Some(commit.frame_seq);
+            }
+            for superseded in synced_superseded {
+                queued_overlay_dones.push((panel_id, superseded.slot_idx, superseded.frame_seq));
             }
             queued_overlay_dones.push((panel_id, commit.slot_idx, commit.frame_seq));
         }
@@ -5839,7 +6962,8 @@ fn try_direct_scanout_frame_for_slot(
         for (pid, slot_idx, frame_seq) in queued_overlay_dones {
             rt.state.shell.queue_frame_done(pid, slot_idx, frame_seq);
         }
-        if overlays.is_empty() && cursor_was_active {
+        let busy = is_drm_error_busy(&err);
+        if overlays.is_empty() && cursor_was_active && !busy {
             if slot.hw_cursor.handle_atomic_commit_error() {
                 debug!(
                     connector = %slot.name,
@@ -5850,7 +6974,7 @@ fn try_direct_scanout_frame_for_slot(
             return Err(DirectScanoutFallbackReason::SoftwareCursorActive);
         }
         if !overlays.is_empty() {
-            if output_transform != OutputTransform::Normal {
+            if !busy && output_transform != OutputTransform::Normal {
                 for assignment in overlays {
                     if let Some(supported) = slot
                         .overlay_plane_supported_transforms
@@ -5870,7 +6994,7 @@ fn try_direct_scanout_frame_for_slot(
                 OverlayBlockerKind::HudOrOsd,
             ));
         }
-        if primary_transform_plan.kms_transform != Transform::Normal {
+        if !busy && primary_transform_plan.kms_transform != Transform::Normal {
             slot.primary_plane_supported_transforms
                 .retain(|&t| t != output_transform);
         }
@@ -5905,8 +7029,10 @@ fn try_direct_scanout_frame_for_slot(
         feedbacks,
     ));
     slot.vblank_pending = true;
+    slot.busy_retry_at = None;
     slot.first_frame = false;
     slot.locked_frame_pending = false;
+    slot.session_lock_frame_pending = false;
     slot.needs_redraw = false;
     Ok(())
 }
@@ -5970,30 +7096,20 @@ fn render_composited_dmabuf_frame_for_slot(
     };
 
     // Collect committed client explicit-sync timeline points for surfaces visible on this output
-    // and submit Vulkan acquire waits on the shared queue before sampling DMA-BUFs.
+    // and import their acquire `SYNC_FD`s into pooled semaphores staged directly onto the single
+    // `wgpu::Queue::submit` call below (eliminating the separate pre-scene `vkQueueSubmit`).
     let scene_output_id = slot.mirror_of.unwrap_or(slot.output_id);
     let client_syncs = collect_composited_explicit_sync_points_for_output(
         &rt.state,
         scene_output_id,
         pointer_on_this_output,
     );
-    if let Err(err) = submit_composited_acquire_waits(
-        rt.panel_host.context(),
-        &mut rt.explicit_sync,
-        &client_syncs,
-    ) {
-        if matches!(err, GpuError::DeviceLost) {
-            signal_all_client_releases(&client_syncs);
-            return Err(CompositedFrameError::DeviceLost);
-        }
-        warn!(
-            error = %err,
-            "failed to submit composited explicit-sync acquire waits; continuing frame"
-        );
-    }
+    let has_client_release_points = client_syncs.iter().any(|pts| pts.release_point.is_some());
 
     // Check capture work before encoding so steady-state composited frames (the 99.9% case)
-    // batch scanout acquire + Stage B scene/blur + scanout release into ONE `queue.submit` call!
+    // merge scanout + client DMA-BUF barriers into 1 pre-scene and 1 post-scene CommandEncoder
+    // (3 encoders total instead of 5) AND attach acquire wait + release signal semaphores onto
+    // ONE `wgpu::Queue::submit` call (1 `vkQueueSubmit` instead of 3–4)!
     let is_primary_capture_slot = rt
         .state
         .primary_output()
@@ -6010,9 +7126,42 @@ fn render_composited_dmabuf_frame_for_slot(
             && (rt.state.capture.has_work_due()
                 || rt.state.has_due_image_copy_captures()
                 || rt.scene.capture_readback.in_flight_count() > 0));
-    let acquire_cmd = encode_scanout_acquire(rt.panel_host.context(), scanout_slot);
-    let release_cmd = if !had_capture_work {
-        encode_scanout_release(rt.panel_host.context(), scanout_slot)
+
+    let need_release_sync =
+        rt.explicit_sync.is_explicit() && (has_client_release_points || slot.supports_in_fence);
+    let acquire_waits = match prepare_composited_acquire_waits(&mut rt.explicit_sync, &client_syncs)
+    {
+        Ok(waits) => waits,
+        Err(GpuError::DeviceLost) => {
+            signal_all_client_releases(&client_syncs);
+            return Err(CompositedFrameError::DeviceLost);
+        }
+        Err(err) => {
+            warn!(
+                error = %err,
+                "failed to import composited explicit-sync acquire waits; continuing frame"
+            );
+            Vec::new()
+        }
+    };
+    let release_signal = if !had_capture_work && need_release_sync {
+        match rt.explicit_sync.prepare_release_sync() {
+            Ok(handle) => Some(handle),
+            Err(GpuError::DeviceLost) => {
+                for handle in acquire_waits {
+                    rt.explicit_sync.cancel_acquire(handle);
+                }
+                signal_all_client_releases(&client_syncs);
+                return Err(CompositedFrameError::DeviceLost);
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "prepare_release_sync failed; will fall back to device poll before KMS flip"
+                );
+                None
+            }
+        }
     } else {
         None
     };
@@ -6042,8 +7191,9 @@ fn render_composited_dmabuf_frame_for_slot(
         mirror_source: slot.mirror_of,
         color_matrix: slot.shader_ctm.map(|ctm| ctm.to_f32_array()),
     };
+    let mut sync_outcome = StageBExplicitSyncOutcome::NotSignaled;
     std::mem::swap(&mut rt.scene.backdrop_blur, &mut slot.backdrop_blur);
-    let render_res = rt.scene.render_output_frame_into_view_with_cmds(
+    let render_res = rt.scene.render_output_frame_into_view_with_scanout(
         &mut rt.state,
         &mut rt.panel_host,
         scanout_slot.view(),
@@ -6056,22 +7206,43 @@ fn render_composited_dmabuf_frame_for_slot(
             only_window: None,
             target_source_key: scanout_source_key,
         },
-        acquire_cmd,
-        release_cmd,
+        StageBScanoutSubmission {
+            acquire_slot: Some(scanout_slot),
+            release_slot: (!had_capture_work).then_some(scanout_slot),
+            explicit_sync: Some(StageBExplicitSyncBatch {
+                pool: &mut rt.explicit_sync,
+                waits: acquire_waits,
+                signal: release_signal,
+                outcome: &mut sync_outcome,
+            }),
+        },
     );
     std::mem::swap(&mut rt.scene.backdrop_blur, &mut slot.backdrop_blur);
+    rt.wgpu_maintenance.mark_dirty();
     if let Err(err) = render_res {
-        signal_all_client_releases(&client_syncs);
         return Err(match err {
-            GpuError::DeviceLost => CompositedFrameError::DeviceLost,
+            GpuError::DeviceLost => {
+                signal_all_client_releases(&client_syncs);
+                CompositedFrameError::DeviceLost
+            }
             other => {
+                // `render_output_frame_into_view_with_scanout` may have already submitted
+                // `scene_cmd` (sampling client DMA-BUFs) before explicit-sync export failed; wait
+                // for GPU completion so clients cannot reuse buffers while the GPU is still
+                // reading them.
+                let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                });
+                signal_all_client_releases(&client_syncs);
                 CompositedFrameError::RetryLater(format!("Stage B scene render failed: {other}"))
             }
         });
     }
 
     // Run due screenshots / screencopy / async recordings while the rendered scanout texture is
-    // still owned by our Vulkan queue so zero-re-render reuse works cleanly, then release for KMS.
+    // still owned by our Vulkan queue so zero-re-render reuse works cleanly, then release for KMS
+    // (batching the post-capture release signal semaphore onto the scanout release submit).
     if had_capture_work {
         let rendered_target = (scanout_slot.supports_copy_src()
             || scanout_slot.supports_sampling())
@@ -6089,9 +7260,63 @@ fn render_composited_dmabuf_frame_for_slot(
             // COPY_SRC or TEXTURE_BINDING capture pass transitioned its Vulkan layout.
             restore_color_attachment_layout(rt.panel_host.context(), scanout_slot.view());
         }
-        if let Some(post_capture_release) =
-            encode_scanout_release(rt.panel_host.context(), scanout_slot)
-        {
+        let post_capture_release = encode_scanout_release(rt.panel_host.context(), scanout_slot);
+        let post_capture_signal = if need_release_sync {
+            match rt.explicit_sync.prepare_release_sync() {
+                Ok(handle) => Some(handle),
+                Err(GpuError::DeviceLost) => {
+                    signal_all_client_releases(&client_syncs);
+                    return Err(CompositedFrameError::DeviceLost);
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "post-capture prepare_release_sync failed; falling back to device poll"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Some(sig_handle) = post_capture_signal {
+            let requested_signal = !sig_handle.is_noop();
+            match rt.explicit_sync.submit_wgpu_with_sync(
+                rt.panel_host.context(),
+                post_capture_release,
+                Vec::new(),
+                Some(sig_handle),
+            ) {
+                Ok(res) => {
+                    sync_outcome = match res.release_sync_fd {
+                        Some(fd) => StageBExplicitSyncOutcome::SyncFd(fd),
+                        None if requested_signal => StageBExplicitSyncOutcome::AlreadySignaled,
+                        None => StageBExplicitSyncOutcome::NotSignaled,
+                    };
+                }
+                Err(GpuError::DeviceLost) => {
+                    signal_all_client_releases(&client_syncs);
+                    return Err(CompositedFrameError::DeviceLost);
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "post-capture staged release sync submit failed; waiting for GPU before retrying frame"
+                    );
+                    // `scene_cmd` was already submitted on the GPU and may still be sampling
+                    // client DMA-BUFs; wait for GPU completion before signaling client releases.
+                    let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
+                        submission_index: None,
+                        timeout: None,
+                    });
+                    signal_all_client_releases(&client_syncs);
+                    return Err(CompositedFrameError::RetryLater(format!(
+                        "post-capture scanout release submit failed: {err}"
+                    )));
+                }
+            }
+        } else if let Some(post_capture_release) = post_capture_release {
             let _ = rt
                 .panel_host
                 .context()
@@ -6100,53 +7325,37 @@ fn render_composited_dmabuf_frame_for_slot(
         }
     }
 
-    // Bridge compositor release `SYNC_FD` back into each composited client's explicit release
-    // timeline point via `PendingReleaseSyncQueue` (non-blocking) before handing off to KMS.
-    let release_sync = match attach_composited_release_syncs(
-        rt.panel_host.context(),
-        &mut rt.explicit_sync,
-        &mut rt.pending_release_syncs,
-        client_syncs,
-    ) {
-        Ok(res) => res,
-        Err(GpuError::DeviceLost) => return Err(CompositedFrameError::DeviceLost),
-        Err(_) => CompositedReleaseSyncResult::NoTargets,
-    };
-
-    // Synchronize GPU writes with KMS scanout: reuse the completion `SYNC_FD` already exported for
-    // client release syncs when available (saving 2 `vkQueueSubmit`s + `vkGetFenceFdKHR`),
-    // otherwise export a fence `SYNC_FD` or fall back cleanly to `wgpu::Device::poll(Wait)`.
-    let in_fence = match release_sync {
-        CompositedReleaseSyncResult::SyncFd(fd) if slot.supports_in_fence => Some(fd),
-        CompositedReleaseSyncResult::AlreadySignaled => None,
-        _ if slot.supports_in_fence
-            && rt.explicit_sync.is_explicit()
-            && rt.explicit_sync.supports_fence_sync_fd_export() =>
-        {
-            match rt
-                .explicit_sync
-                .export_fence_sync_fd(rt.panel_host.context())
-            {
-                Ok(fd) => fd,
-                Err(GpuError::DeviceLost) => return Err(CompositedFrameError::DeviceLost),
-                Err(err) => {
-                    debug!(
-                        error = %err,
-                        "export_fence_sync_fd failed; falling back to wgpu device poll before KMS flip"
-                    );
-                    let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
-                        submission_index: None,
-                        timeout: None,
-                    });
-                    None
-                }
+    // Bridge the single exported completion `SYNC_FD` back into each composited client's explicit
+    // release timeline point via `PendingReleaseSyncQueue` (non-blocking) AND reuse it directly as
+    // KMS `IN_FENCE_FD` (zero extra `vkQueueSubmit`s!), falling back cleanly to
+    // `wgpu::Device::poll(Wait)` whenever explicit sync or `IN_FENCE_FD` is unavailable.
+    let in_fence = match sync_outcome {
+        StageBExplicitSyncOutcome::SyncFd(master_fd) => {
+            attach_release_sync_fd_to_clients(
+                &mut rt.pending_release_syncs,
+                client_syncs,
+                &master_fd,
+            );
+            if slot.supports_in_fence {
+                Some(master_fd)
+            } else {
+                let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                });
+                None
             }
         }
-        _ => {
+        StageBExplicitSyncOutcome::AlreadySignaled => {
+            signal_all_client_releases(&client_syncs);
+            None
+        }
+        StageBExplicitSyncOutcome::NotSignaled => {
             let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
                 submission_index: None,
                 timeout: None,
             });
+            signal_all_client_releases(&client_syncs);
             None
         }
     };
@@ -6177,9 +7386,13 @@ fn render_composited_dmabuf_frame_for_slot(
         slot.first_frame,
     )
     .map_err(|err| {
-        CompositedFrameError::RetryLater(format!(
-            "DRM commit/page_flip failed for composited GBM frame: {err}"
-        ))
+        if is_drm_error_busy(&err) {
+            CompositedFrameError::Busy
+        } else {
+            CompositedFrameError::RetryLater(format!(
+                "DRM commit/page_flip failed for composited GBM frame: {err}"
+            ))
+        }
     })?;
 
     slot.active_overlay_planes.clear();
@@ -6189,8 +7402,10 @@ fn render_composited_dmabuf_frame_for_slot(
         feedbacks,
     ));
     slot.vblank_pending = true;
+    slot.busy_retry_at = None;
     slot.first_frame = false;
     slot.locked_frame_pending = rt.state.is_session_lock_secure();
+    slot.session_lock_frame_pending = rt.state.core.is_locked();
     slot.needs_redraw = cursor_failed;
     Ok(())
 }
@@ -6242,20 +7457,21 @@ fn render_composited_cpu_fallback_frame_for_slot(
         scene_output_id,
         pointer_on_this_output,
     );
-    if let Err(err) = submit_composited_acquire_waits(
-        rt.panel_host.context(),
-        &mut rt.explicit_sync,
-        &client_syncs,
-    ) {
-        if matches!(err, GpuError::DeviceLost) {
+    let acquire_waits = match prepare_composited_acquire_waits(&mut rt.explicit_sync, &client_syncs)
+    {
+        Ok(waits) => waits,
+        Err(GpuError::DeviceLost) => {
             signal_all_client_releases(&client_syncs);
             return Err(GpuError::DeviceLost);
         }
-        warn!(
-            error = %err,
-            "failed to submit CPU-fallback explicit-sync acquire waits; continuing frame"
-        );
-    }
+        Err(err) => {
+            warn!(
+                error = %err,
+                "failed to import CPU-fallback explicit-sync acquire waits; continuing frame"
+            );
+            Vec::new()
+        }
+    };
 
     let include_cursor = if slot.hw_cursor.is_active() {
         false
@@ -6276,8 +7492,9 @@ fn render_composited_cpu_fallback_frame_for_slot(
         mirror_source: slot.mirror_of,
         color_matrix: slot.shader_ctm.map(|ctm| ctm.to_f32_array()),
     };
+    let mut sync_outcome = StageBExplicitSyncOutcome::NotSignaled;
     std::mem::swap(&mut rt.scene.backdrop_blur, &mut slot.backdrop_blur);
-    let render_res = rt.scene.render_output_frame_into_view(
+    let render_res = rt.scene.render_output_frame_into_view_with_scanout(
         &mut rt.state,
         &mut rt.panel_host,
         target_view,
@@ -6290,9 +7507,25 @@ fn render_composited_cpu_fallback_frame_for_slot(
             only_window: None,
             target_source_key: None,
         },
+        StageBScanoutSubmission {
+            acquire_slot: None,
+            release_slot: None,
+            explicit_sync: Some(StageBExplicitSyncBatch {
+                pool: &mut rt.explicit_sync,
+                waits: acquire_waits,
+                signal: None,
+                outcome: &mut sync_outcome,
+            }),
+        },
     );
     std::mem::swap(&mut rt.scene.backdrop_blur, &mut slot.backdrop_blur);
     if let Err(err) = render_res {
+        if !matches!(err, GpuError::DeviceLost) {
+            let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
+        }
         signal_all_client_releases(&client_syncs);
         return Err(err);
     }
@@ -6330,13 +7563,19 @@ fn render_composited_cpu_fallback_frame_for_slot(
     {
         Ok(pixels) => pixels,
         Err(err) => {
+            if !matches!(err, GpuError::DeviceLost) {
+                let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                });
+            }
             signal_all_client_releases(&client_syncs);
             return Err(err);
         }
     };
 
     // Readback waited for GPU completion; bridge or signal client release timeline points cleanly.
-    let _ = attach_composited_release_syncs(
+    attach_composited_release_syncs(
         rt.panel_host.context(),
         &mut rt.explicit_sync,
         &mut rt.pending_release_syncs,
@@ -6366,7 +7605,7 @@ fn render_composited_cpu_fallback_frame_for_slot(
         false,
         false,
     );
-    let cursor_failed = queue_composited_planes(
+    let cursor_failed = match queue_composited_planes(
         &slot.drm_surface,
         (out_w, out_h),
         fb_handle,
@@ -6375,12 +7614,23 @@ fn render_composited_cpu_fallback_frame_for_slot(
         &slot.active_overlay_planes,
         &mut slot.hw_cursor,
         slot.first_frame,
-    )
-    .map_err(|err| {
-        GpuError::ScanoutTarget(format!(
-            "DRM commit/page_flip failed for CPU fallback: {err}"
-        ))
-    })?;
+    ) {
+        Ok(failed) => failed,
+        Err(err) if is_drm_error_busy(&err) => {
+            debug!(
+                connector = %slot.name,
+                "DRM CPU-fallback commit returned EBUSY; keeping output dirty for short backoff retry"
+            );
+            slot.busy_retry_at = Some(Instant::now() + DRM_EBUSY_RETRY_DELAY);
+            slot.needs_redraw = true;
+            return Ok(());
+        }
+        Err(err) => {
+            return Err(GpuError::ScanoutTarget(format!(
+                "DRM commit/page_flip failed for CPU fallback: {err}"
+            )));
+        }
+    };
 
     slot.active_overlay_planes.clear();
     slot.pending_frame = Some(PresentedFrame::new(
@@ -6388,9 +7638,12 @@ fn render_composited_cpu_fallback_frame_for_slot(
         feedbacks,
     ));
     slot.vblank_pending = true;
+    slot.busy_retry_at = None;
     slot.first_frame = false;
     slot.locked_frame_pending = rt.state.is_session_lock_secure();
+    slot.session_lock_frame_pending = rt.state.core.is_locked();
     slot.needs_redraw = cursor_failed;
+    rt.wgpu_maintenance.mark_dirty();
     Ok(())
 }
 
@@ -6423,6 +7676,7 @@ fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
     }
 
     rt.explicit_sync = ExplicitSyncPool::new(rt.panel_host.context());
+    rt.wgpu_maintenance.reset();
     let primary_formats = rt.primary_plane_formats_for_dmabuf();
     let _ = rt.state.init_dmabuf_from_vulkan(
         rt.panel_host.context().drm_format_modifiers(),
@@ -6669,15 +7923,14 @@ fn signal_surface_tree_explicit_sync_points(roots: &[WlSurface]) {
     signal_all_client_releases(&pending);
 }
 
-/// Imports every client acquire timeline point's `SYNC_FD` into `explicit_sync` and submits a
-/// batched wait on `ctx`'s Vulkan queue before compositing samples those buffers.
-fn submit_composited_acquire_waits(
-    ctx: &VulkanHostContext,
+/// Imports every client acquire timeline point's `SYNC_FD` into pooled `explicit_sync` semaphores
+/// ready to be staged directly onto the frame's `wgpu::Queue::submit` call.
+fn prepare_composited_acquire_waits(
     explicit_sync: &mut ExplicitSyncPool,
     client_syncs: &[SurfaceSyncPoints],
-) -> Result<(), GpuError> {
+) -> Result<Vec<AcquireSyncHandle>, GpuError> {
     if client_syncs.is_empty() || !explicit_sync.is_explicit() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let mut waits: Vec<AcquireSyncHandle> = Vec::new();
@@ -6709,29 +7962,42 @@ fn submit_composited_acquire_waits(
         }
     }
 
-    if waits.is_empty() {
-        return Ok(());
-    }
-
-    if let Err(err) = explicit_sync.submit_wait_and_signal_batch(ctx, &waits, None) {
-        for handle in waits {
-            explicit_sync.cancel_acquire(handle);
-        }
-        return Err(err);
-    }
-
-    Ok(())
+    Ok(waits)
 }
 
-/// Outcome of [`attach_composited_release_syncs`], allowing the caller to reuse the exported
-/// GPU-completion `SYNC_FD` directly as KMS `IN_FENCE_FD` without a second Vulkan fence export.
-enum CompositedReleaseSyncResult {
-    /// No composited client had an explicit-sync release point (or explicit sync fell back).
-    NoTargets,
-    /// GPU work was already complete when release sync ran (`fd == -1` or waited via `poll(Wait)`).
-    AlreadySignaled,
-    /// Live `sync_file` FD signaling completion of the composited frame on the Vulkan queue.
-    SyncFd(OwnedFd),
+/// Duplicates `master_fd` and attaches it to every client surface's explicit-sync release timeline
+/// point via `PendingReleaseSyncQueue` (non-blocking), falling back to immediate signaling per
+/// surface if `dup` or syncobj import fails.
+fn attach_release_sync_fd_to_clients(
+    pending_release_syncs: &mut PendingReleaseSyncQueue,
+    client_syncs: Vec<SurfaceSyncPoints>,
+    master_fd: &OwnedFd,
+) {
+    for points in client_syncs {
+        let Some(release_point) = points.release_point.as_ref() else {
+            continue;
+        };
+        let dup_fd = match fcntl_dupfd_cloexec(master_fd, 0) {
+            Ok(fd) => fd,
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "failed to dup release SYNC_FD; signaling client release point directly"
+                );
+                let _ = release_point.signal();
+                continue;
+            }
+        };
+        if let Err(err) =
+            pending_release_syncs.enqueue_release_sync_file(release_point.clone(), dup_fd)
+        {
+            warn!(
+                error = %err,
+                "failed to attach release SYNC_FD to client timeline point; signaling directly"
+            );
+            let _ = release_point.signal();
+        }
+    }
 }
 
 /// Signals a compositor release semaphore after compositing and attaches the resulting `SYNC_FD` to
@@ -6741,13 +8007,13 @@ fn attach_composited_release_syncs(
     explicit_sync: &mut ExplicitSyncPool,
     pending_release_syncs: &mut PendingReleaseSyncQueue,
     client_syncs: Vec<SurfaceSyncPoints>,
-) -> Result<CompositedReleaseSyncResult, GpuError> {
+) -> Result<(), GpuError> {
     let release_targets: Vec<SurfaceSyncPoints> = client_syncs
         .into_iter()
         .filter(|pts| pts.release_point.is_some())
         .collect();
     if release_targets.is_empty() {
-        return Ok(CompositedReleaseSyncResult::NoTargets);
+        return Ok(());
     }
 
     if !explicit_sync.is_explicit() {
@@ -6756,7 +8022,7 @@ fn attach_composited_release_syncs(
             timeout: None,
         });
         signal_all_client_releases(&release_targets);
-        return Ok(CompositedReleaseSyncResult::AlreadySignaled);
+        return Ok(());
     }
 
     let release_handle = match explicit_sync.prepare_release_sync() {
@@ -6775,7 +8041,7 @@ fn attach_composited_release_syncs(
                 timeout: None,
             });
             signal_all_client_releases(&release_targets);
-            return Ok(CompositedReleaseSyncResult::AlreadySignaled);
+            return Ok(());
         }
     };
 
@@ -6800,42 +8066,19 @@ fn attach_composited_release_syncs(
                 timeout: None,
             });
             signal_all_client_releases(&release_targets);
-            return Ok(CompositedReleaseSyncResult::AlreadySignaled);
+            return Ok(());
         }
     };
 
     let Some(master_fd) = exported_fd else {
         // Already signaled (`fd == -1`); signal all client release points immediately.
         signal_all_client_releases(&release_targets);
-        return Ok(CompositedReleaseSyncResult::AlreadySignaled);
+        return Ok(());
     };
 
-    for points in release_targets {
-        let dup_fd = match fcntl_dupfd_cloexec(&master_fd, 0) {
-            Ok(fd) => fd,
-            Err(err) => {
-                warn!(
-                    error = %err,
-                    "failed to dup release SYNC_FD; signaling client release point directly"
-                );
-                let _ = points.signal_release();
-                continue;
-            }
-        };
-        match points.import_release_sync_file(dup_fd) {
-            Ok(ReleaseSyncOutcome::Pending(pending)) => pending_release_syncs.push(pending),
-            Ok(ReleaseSyncOutcome::SignaledImmediately | ReleaseSyncOutcome::NoReleasePoint) => {}
-            Err(err) => {
-                warn!(
-                    error = %err,
-                    "failed to attach release SYNC_FD to client timeline point; signaling directly"
-                );
-                let _ = points.signal_release();
-            }
-        }
-    }
+    attach_release_sync_fd_to_clients(pending_release_syncs, release_targets, &master_fd);
 
-    Ok(CompositedReleaseSyncResult::SyncFd(master_fd))
+    Ok(())
 }
 
 fn signal_all_client_releases(client_syncs: &[SurfaceSyncPoints]) {
@@ -6853,7 +8096,7 @@ fn signal_all_client_releases(client_syncs: &[SurfaceSyncPoints]) {
 /// override-redirect window, or native `xdg_popup` lies beneath the current logical pointer
 /// position (in which case pointer clicks must target that overlay rather than window SSD chrome).
 fn pointer_obstructed_above_windows(state: &KylverState) -> bool {
-    if state.core.is_overview_active() {
+    if state.core.is_overview_active() || state.has_active_pointer_constraint() {
         return true;
     }
     let px = state.pointer_location.x;
@@ -6861,78 +8104,48 @@ fn pointer_obstructed_above_windows(state: &KylverState) -> bool {
 
     // 1. Above-window visible shell panels (excluding click-through HUDs), hit-tested in each
     //    panel's owning output-local coordinate space (mirroring `KylverState::panel_at_layer`).
-    for panel in state.shell.visible_panels_front_to_back() {
-        if panel.role == PanelRole::Hud {
-            continue;
-        }
-        if matches!(panel.layer, PanelLayer::Background | PanelLayer::Bottom) {
-            continue;
-        }
-        let (out_x, out_y, has_fullscreen) = if let Some(out) = state.panel_output(panel) {
-            if !out.is_independent() {
-                continue;
-            }
-            (
-                f64::from(out.logical_rect.x),
-                f64::from(out.logical_rect.y),
-                state.core.has_fullscreen_on_output(out.id),
-            )
-        } else {
-            (0.0, 0.0, state.core.has_active_fullscreen())
-        };
-        if has_fullscreen && panel.layer != PanelLayer::Overlay {
-            continue;
-        }
-        if panel.geometry.contains(px - out_x, py - out_y) {
-            return true;
-        }
+    if crate::ssd_input::has_obstructing_panel_at(state, px, py) {
+        return true;
     }
 
     // 2. X11 override-redirect windows (menus, tooltips, dropdowns).
-    for or_win in state.override_redirect_windows.iter().rev() {
-        if !or_win.alive() || or_win.wl_surface().is_none() {
-            continue;
-        }
-        let geo = or_win.geometry();
-        if px >= f64::from(geo.loc.x)
-            && py >= f64::from(geo.loc.y)
-            && px < f64::from(geo.loc.x + geo.size.w.max(1))
-            && py < f64::from(geo.loc.y + geo.size.h.max(1))
-        {
-            return true;
-        }
+    if crate::ssd_input::has_override_redirect_at(state, px, py) {
+        return true;
     }
 
-    // 3. Native Wayland `xdg_popup` trees.
-    let mut ordered: Vec<(WindowId, WindowPose)> = state
-        .core
-        .windows_back_to_front()
-        .into_iter()
-        .map(|w| {
-            (
-                w.id,
-                state
-                    .visual_pose(w.id)
-                    .unwrap_or_else(|| w.desired_pose.clone()),
-            )
-        })
-        .collect();
-    ordered.sort_by_key(|(id, pose)| (pose.z_index, *id));
-    ordered.reverse();
-
-    for (win_id, pose) in ordered {
+    // 3. Native Wayland `xdg_popup` trees (peek before computing insets so popup-free frames
+    //    incur zero allocations).
+    for &win_id in state.core.window_order() {
+        let Some(win) = state.core.window(win_id) else {
+            continue;
+        };
+        if !state.core.is_workspace_visible(win.workspace) {
+            continue;
+        }
         let Some(ManagedWindow::Wayland(toplevel)) = state.windows.get(&win_id) else {
             continue;
         };
+        let mut popups = PopupManager::popups_for_surface(toplevel.wl_surface()).peekable();
+        if popups.peek().is_none() {
+            continue;
+        }
+        let (pose, offset_x, offset_y) =
+            state
+                .reconciler
+                .visual_pose_ref(win_id)
+                .unwrap_or((&win.desired_pose, 0.0, 0.0));
+        let mut pose_rect = pose.rect;
+        pose_rect.x += offset_x;
+        pose_rect.y += offset_y;
         let insets = crate::ssd_input::window_content_insets(
             state,
             win_id,
             kylver_ssd::SsdNegotiationPolicy::default(),
         );
-        let content_rect = insets.content_rect(pose.rect);
+        let content_rect = insets.content_rect(pose_rect);
         let win_origin_x = content_rect.x.round() as i32;
         let win_origin_y = content_rect.y.round() as i32;
-        for (popup, popup_loc) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
+        for (popup, popup_loc) in popups {
             let popup_geo_loc = popup.geometry().loc;
             let popup_origin_x = f64::from(win_origin_x + popup_loc.x - popup_geo_loc.x);
             let popup_origin_y = f64::from(win_origin_y + popup_loc.y - popup_geo_loc.y);
@@ -7125,7 +8338,7 @@ fn queue_composited_planes(
             hw_cursor.mark_atomic_commit_applied();
             Ok(false)
         }
-        Err(err) if cursor_active && !drm_surface.is_legacy() => {
+        Err(err) if cursor_active && !drm_surface.is_legacy() && !is_drm_error_busy(&err) => {
             let downgraded_rotation = hw_cursor.handle_atomic_commit_error();
             if downgraded_rotation {
                 warn!(
@@ -8232,8 +9445,65 @@ const fn fourcc_family_codes(fourcc: Fourcc) -> [u32; 2] {
     }
 }
 
+/// Linux DRM format modifier vendor prefix for Intel (`DRM_FORMAT_MOD_VENDOR_INTEL`).
+const DRM_FORMAT_MOD_VENDOR_INTEL: u64 = 0x01;
+
+/// Encodes an Intel DRM format modifier (`fourcc_mod_code(INTEL, val)` from `drm_fourcc.h`).
+const fn intel_drm_modifier(val: u64) -> u64 {
+    (DRM_FORMAT_MOD_VENDOR_INTEL << 56) | (val & 0x00ff_ffff_ffff_ffff)
+}
+
+const I915_FORMAT_MOD_Y_TILED_CCS: u64 = intel_drm_modifier(4);
+const I915_FORMAT_MOD_YF_TILED_CCS: u64 = intel_drm_modifier(5);
+const I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS: u64 = intel_drm_modifier(6);
+const I915_FORMAT_MOD_Y_TILED_GEN12_MC_CCS: u64 = intel_drm_modifier(7);
+const I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS_CC: u64 = intel_drm_modifier(8);
+const I915_FORMAT_MOD_4_TILED_DG2_RC_CCS: u64 = intel_drm_modifier(10);
+const I915_FORMAT_MOD_4_TILED_DG2_MC_CCS: u64 = intel_drm_modifier(11);
+const I915_FORMAT_MOD_4_TILED_DG2_RC_CCS_CC: u64 = intel_drm_modifier(12);
+const I915_FORMAT_MOD_4_TILED_MTL_RC_CCS: u64 = intel_drm_modifier(13);
+const I915_FORMAT_MOD_4_TILED_MTL_MC_CCS: u64 = intel_drm_modifier(14);
+const I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC: u64 = intel_drm_modifier(15);
+const I915_FORMAT_MOD_4_TILED_LNL_CCS: u64 = intel_drm_modifier(16);
+const I915_FORMAT_MOD_4_TILED_BMG_CCS: u64 = intel_drm_modifier(17);
+
+/// Returns `true` if `modifier` is an Intel i915/Xe Color Control Surface (CCS) compressed DRM
+/// format modifier.
+///
+/// Intel CCS modifiers consume extra display-engine bandwidth and DDB blocks; allocating
+/// compositor scanout swapchains with CCS can starve multi-monitor setups and leave a third
+/// monitor black on Intel iGPUs (matching upstream niri `e261b641`).
+///
+/// `drm-fourcc 2.2.0` only defines named `Modifier` variants for `I915_y_tiled_ccs`,
+/// `I915_y_tiled_gen12_rc_ccs`, and `I915_y_tiled_gen12_mc_ccs`, mapping newer Gen12+/DG2/MTL/
+/// LNL/BMG CCS codes to `Modifier::Unrecognized(u64)`. Matching the canonical `drm_fourcc.h`
+/// `u64` codes covers every Intel CCS modifier while preserving non-CCS Intel tiling modifiers
+/// (`X_TILED`, `Y_TILED`, `Yf_TILED`, `4_TILED`), other vendors (AMD/NVIDIA/etc.), and `LINEAR`.
+const fn is_intel_ccs_modifier(modifier: u64) -> bool {
+    matches!(
+        modifier,
+        I915_FORMAT_MOD_Y_TILED_CCS
+            | I915_FORMAT_MOD_YF_TILED_CCS
+            | I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS
+            | I915_FORMAT_MOD_Y_TILED_GEN12_MC_CCS
+            | I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS_CC
+            | I915_FORMAT_MOD_4_TILED_DG2_RC_CCS
+            | I915_FORMAT_MOD_4_TILED_DG2_MC_CCS
+            | I915_FORMAT_MOD_4_TILED_DG2_RC_CCS_CC
+            | I915_FORMAT_MOD_4_TILED_MTL_RC_CCS
+            | I915_FORMAT_MOD_4_TILED_MTL_MC_CCS
+            | I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC
+            | I915_FORMAT_MOD_4_TILED_LNL_CCS
+            | I915_FORMAT_MOD_4_TILED_BMG_CCS
+    )
+}
+
 /// Pure DRM/GBM scanout swapchain format and modifier negotiation across KMS primary plane
 /// capabilities and Vulkan renderable `(fourcc, modifier)` pairs.
+///
+/// Excludes Intel i915/Xe CCS compressed modifiers from the preferred scanout swapchain set so
+/// multi-monitor Intel iGPU setups do not exhaust display-engine bandwidth; falls back to CCS
+/// modifiers only in the degenerate case where no preferred FourCC shares any non-CCS modifier.
 fn negotiate_scanout_format(
     primary_plane_formats: &[ScanoutFormatModifier],
     vulkan_modifiers: &[DrmFormatModifier],
@@ -8261,6 +9531,8 @@ fn negotiate_scanout_format(
             use_opaque: false,
         };
     }
+
+    let mut ccs_only_fallback: Option<ScanoutFormatSelection> = None;
 
     for fourcc in PREFERRED_SCANOUT_FOURCCS {
         let code = fourcc as u32;
@@ -8319,8 +9591,30 @@ fn negotiate_scanout_format(
             continue;
         }
 
-        // Order explicit tiled/compressed modifiers first, LINEAR second, INVALID last.
-        intersected.sort_by_key(|&m| match m {
+        let mut non_ccs: Vec<u64> = intersected
+            .iter()
+            .copied()
+            .filter(|&m| !is_intel_ccs_modifier(m))
+            .collect();
+
+        if non_ccs.is_empty() {
+            if ccs_only_fallback.is_none() {
+                intersected.sort_by_key(|&m| match m {
+                    DRM_FORMAT_MOD_INVALID => 2_u8,
+                    DRM_FORMAT_MOD_LINEAR => 1_u8,
+                    _ => 0_u8,
+                });
+                ccs_only_fallback = Some(ScanoutFormatSelection {
+                    fourcc,
+                    modifiers: intersected.into_iter().map(Modifier::from).collect(),
+                    use_opaque: !exact_plane_supported,
+                });
+            }
+            continue;
+        }
+
+        // Order explicit non-CCS tiled/compressed modifiers first, LINEAR second, INVALID last.
+        non_ccs.sort_by_key(|&m| match m {
             DRM_FORMAT_MOD_INVALID => 2_u8,
             DRM_FORMAT_MOD_LINEAR => 1_u8,
             _ => 0_u8,
@@ -8328,9 +9622,18 @@ fn negotiate_scanout_format(
 
         return ScanoutFormatSelection {
             fourcc,
-            modifiers: intersected.into_iter().map(Modifier::from).collect(),
+            modifiers: non_ccs.into_iter().map(Modifier::from).collect(),
             use_opaque: !exact_plane_supported,
         };
+    }
+
+    if let Some(fallback) = ccs_only_fallback {
+        debug!(
+            fourcc = ?fallback.fourcc,
+            modifier_count = fallback.modifiers.len(),
+            "no non-CCS scanout modifier overlap found; falling back to Intel CCS modifiers"
+        );
+        return fallback;
     }
 
     ScanoutFormatSelection {
@@ -8456,8 +9759,32 @@ fn collect_connector_possible_crtcs(
     crtcs
 }
 
-/// Discovers all currently connected DRM connectors with at least one valid mode, decoding EDID
-/// metadata and enumerating each connector's eligible CRTC handles.
+/// Returns `true` if a connector's `(property_name, raw_value)` pairs include the DRM
+/// `"non-desktop"` property with a non-zero value (such as VR headsets intended for DRM leasing
+/// rather than desktop compositing).
+fn is_non_desktop_connector_props<'a>(props: impl IntoIterator<Item = (&'a [u8], u64)>) -> bool {
+    props
+        .into_iter()
+        .any(|(name, value)| name == b"non-desktop" && value != 0)
+}
+
+/// Probes `connector` for the DRM `"non-desktop"` property and returns `true` when its value is
+/// non-zero (e.g. VR headsets that must not be configured as desktop monitors).
+fn connector_is_non_desktop(drm: &impl ControlDevice, connector: connector::Handle) -> bool {
+    let Ok(props) = drm.get_properties(connector) else {
+        return false;
+    };
+    props.iter().any(|(&prop_handle, &raw_value)| {
+        let Ok(info) = drm.get_property(prop_handle) else {
+            return false;
+        };
+        is_non_desktop_connector_props([(info.name().to_bytes(), raw_value)])
+    })
+}
+
+/// Discovers all currently connected desktop DRM connectors with at least one valid mode,
+/// skipping `"non-desktop"` connectors (e.g. VR headsets), decoding EDID metadata, and
+/// enumerating each connector's eligible CRTC handles.
 fn discover_connected_outputs(
     drm: &DrmDevice,
     probe: bool,
@@ -8474,6 +9801,15 @@ fn discover_connected_outputs(
         if conn.state() != connector::State::Connected || conn.modes().is_empty() {
             continue;
         }
+        let name = format!("{}-{}", conn.interface().as_str(), conn.interface_id());
+        if connector_is_non_desktop(drm, conn_handle) {
+            debug!(
+                connector = ?conn_handle,
+                name = %name,
+                "skipping non-desktop DRM connector (e.g. VR headset)"
+            );
+            continue;
+        }
         let Some(preferred_mode) = select_best_mode(conn.modes()) else {
             continue;
         };
@@ -8481,12 +9817,12 @@ fn discover_connected_outputs(
         if possible_crtcs.is_empty() {
             warn!(
                 connector = ?conn_handle,
+                name = %name,
                 "connected DRM connector reports zero eligible CRTCs; skipping"
             );
             continue;
         }
 
-        let name = format!("{}-{}", conn.interface().as_str(), conn.interface_id());
         let edid = read_connector_edid(drm, conn_handle);
         let conn_mm = conn.size().unwrap_or((0, 0));
         let (physical_width_mm, physical_height_mm) = if conn_mm.0 > 0 && conn_mm.1 > 0 {
@@ -8520,29 +9856,266 @@ fn discover_connected_outputs(
     Ok(discovered)
 }
 
-fn select_best_mode(modes: &[Mode]) -> Option<Mode> {
-    if let Some(preferred) = modes
-        .iter()
-        .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
-    {
-        return Some(*preferred);
+/// Pure DRM display mode descriptor consumed by default mode selection, `monitors.toml`
+/// matching, and deduplicated `OutputModeSummary` generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DrmModeCandidate {
+    width: u16,
+    height: u16,
+    refresh_mhz: i32,
+    preferred: bool,
+    interlaced: bool,
+}
+
+impl DrmModeCandidate {
+    fn from_drm_mode(mode: &Mode) -> Self {
+        let (width, height) = mode.size();
+        Self {
+            width,
+            height,
+            refresh_mhz: mode_refresh_mhz(mode),
+            preferred: mode.mode_type().contains(ModeTypeFlags::PREFERRED),
+            interlaced: mode.flags().contains(ModeFlags::INTERLACE),
+        }
+    }
+}
+
+fn compute_mode_refresh_mhz(
+    clock_khz: u32,
+    htotal: u16,
+    vtotal: u16,
+    vscan: u16,
+    vrefresh: u32,
+    interlaced: bool,
+    doublescan: bool,
+) -> i32 {
+    let htotal = u64::from(htotal);
+    let vtotal = u64::from(vtotal);
+    let clock_khz = u64::from(clock_khz);
+    if htotal > 0 && vtotal > 0 && clock_khz > 0 {
+        let denom = htotal * vtotal;
+        let mut refresh = (clock_khz * 1_000_000 + denom / 2) / denom;
+        if interlaced {
+            refresh = refresh.saturating_mul(2);
+        }
+        if doublescan {
+            refresh /= 2;
+        }
+        if vscan > 1 {
+            refresh /= u64::from(vscan);
+        }
+        refresh.clamp(1_000, i32::MAX as u64) as i32
+    } else {
+        i32::try_from(vrefresh)
+            .unwrap_or(60)
+            .max(1)
+            .saturating_mul(1_000)
+    }
+}
+
+fn select_best_mode_index(modes: &[DrmModeCandidate]) -> Option<usize> {
+    if modes.is_empty() {
+        return None;
     }
 
-    modes.iter().copied().max_by_key(|m| {
-        let (w, h) = m.size();
-        (u32::from(w) * u32::from(h), m.vrefresh())
-    })
+    let has_non_zero = modes.iter().any(|m| m.width > 0 && m.height > 0);
+    let valid = |m: &&DrmModeCandidate| !has_non_zero || (m.width > 0 && m.height > 0);
+
+    // 1. Determine the connector's native resolution:
+    //    - Prefer the resolution of an EDID `PREFERRED` mode (preferring progressive over
+    //      interlaced, then largest pixel area if multiple PREFERRED entries exist).
+    //    - Fall back to the highest-resolution progressive mode (or highest-resolution mode
+    //      overall when only interlaced modes exist) if EDID flags no PREFERRED mode.
+    let native_size = modes
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| valid(m) && m.preferred)
+        .max_by_key(|&(idx, m)| {
+            (
+                !m.interlaced,
+                u64::from(m.width) * u64::from(m.height),
+                m.width,
+                m.height,
+                m.refresh_mhz,
+                std::cmp::Reverse(idx),
+            )
+        })
+        .or_else(|| {
+            modes
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| valid(m))
+                .max_by_key(|&(idx, m)| {
+                    (
+                        !m.interlaced,
+                        u64::from(m.width) * u64::from(m.height),
+                        m.width,
+                        m.height,
+                        m.refresh_mhz,
+                        std::cmp::Reverse(idx),
+                    )
+                })
+        })
+        .map(|(_, m)| (m.width, m.height))?;
+
+    // 2. Among all modes at the native resolution, prefer progressive scanout and the highest
+    //    vertical refresh rate (e.g. 240 Hz > 144 Hz > 120 Hz > 60 Hz), breaking exact ties by
+    //    EDID PREFERRED flag and original DRM mode order.
+    modes
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| (m.width, m.height) == native_size)
+        .max_by_key(|&(idx, m)| {
+            (
+                !m.interlaced,
+                m.refresh_mhz,
+                m.preferred,
+                std::cmp::Reverse(idx),
+            )
+        })
+        .map(|(idx, _)| idx)
+}
+
+fn select_matching_mode_index(
+    modes: &[DrmModeCandidate],
+    width: u32,
+    height: u32,
+    refresh_mhz: Option<u32>,
+) -> Option<usize> {
+    let matching: Vec<(usize, &DrmModeCandidate)> = modes
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| u32::from(m.width) == width && u32::from(m.height) == height)
+        .collect();
+    if matching.is_empty() {
+        return None;
+    }
+
+    // Prefer progressive scanout whenever any progressive mode exists at the requested resolution.
+    let has_progressive = matching.iter().any(|(_, m)| !m.interlaced);
+    let eligible = matching
+        .into_iter()
+        .filter(|(_, m)| !has_progressive || !m.interlaced);
+
+    if let Some(target_mhz) = refresh_mhz {
+        let target = i64::from(target_mhz);
+        eligible
+            .min_by_key(|&(idx, m)| ((i64::from(m.refresh_mhz) - target).abs(), !m.preferred, idx))
+            .map(|(idx, _)| idx)
+    } else {
+        eligible
+            .max_by_key(|&(idx, m)| (m.refresh_mhz, m.preferred, std::cmp::Reverse(idx)))
+            .map(|(idx, _)| idx)
+    }
+}
+
+fn resolve_mode_index_with_saved(
+    modes: &[DrmModeCandidate],
+    preferred_idx: usize,
+    saved_cfg: Option<&SavedMonitorConfig>,
+) -> usize {
+    let Some(saved) = saved_cfg else {
+        return preferred_idx;
+    };
+
+    if let Some((sw, sh)) = saved.width.zip(saved.height)
+        && let Some(idx) = select_matching_mode_index(modes, sw, sh, saved.refresh_mhz)
+    {
+        return idx;
+    }
+
+    if saved.width.is_none()
+        && saved.height.is_none()
+        && let Some(target_refresh) = saved.refresh_mhz
+        && let Some(pref) = modes.get(preferred_idx)
+        && let Some(idx) = select_matching_mode_index(
+            modes,
+            u32::from(pref.width),
+            u32::from(pref.height),
+            Some(target_refresh),
+        )
+    {
+        return idx;
+    }
+
+    preferred_idx
+}
+
+fn build_mode_summaries(
+    candidates: &[DrmModeCandidate],
+    preferred: DrmModeCandidate,
+) -> Vec<OutputModeSummary> {
+    let progressive_resolutions: HashSet<(u16, u16)> = candidates
+        .iter()
+        .filter(|m| m.width > 0 && m.height > 0 && !m.interlaced)
+        .map(|m| (m.width, m.height))
+        .collect();
+
+    let mut seen: HashSet<(u32, u32, u32)> = HashSet::with_capacity(candidates.len());
+    let mut summaries = Vec::with_capacity(candidates.len());
+
+    for candidate in candidates {
+        if candidate.width == 0 || candidate.height == 0 {
+            continue;
+        }
+        if candidate.interlaced
+            && progressive_resolutions.contains(&(candidate.width, candidate.height))
+        {
+            continue;
+        }
+        let width = u32::from(candidate.width);
+        let height = u32::from(candidate.height);
+        let refresh_mhz = u32::try_from(candidate.refresh_mhz.max(1_000)).unwrap_or(60_000);
+        if seen.insert((width, height, refresh_mhz)) {
+            summaries.push(OutputModeSummary {
+                width,
+                height,
+                refresh_mhz,
+            });
+        }
+    }
+
+    let native_w = u32::from(preferred.width);
+    let native_h = u32::from(preferred.height);
+    let preferred_refresh = u32::try_from(preferred.refresh_mhz.max(1_000)).unwrap_or(60_000);
+
+    summaries.sort_by(|a, b| {
+        let a_native = a.width == native_w && a.height == native_h;
+        let b_native = b.width == native_w && b.height == native_h;
+        let a_pref = a_native && a.refresh_mhz == preferred_refresh;
+        let b_pref = b_native && b.refresh_mhz == preferred_refresh;
+        let area_a = u64::from(a.width) * u64::from(a.height);
+        let area_b = u64::from(b.width) * u64::from(b.height);
+
+        b_native
+            .cmp(&a_native)
+            .then_with(|| b_pref.cmp(&a_pref))
+            .then_with(|| area_b.cmp(&area_a))
+            .then_with(|| b.width.cmp(&a.width))
+            .then_with(|| b.height.cmp(&a.height))
+            .then_with(|| b.refresh_mhz.cmp(&a.refresh_mhz))
+    });
+
+    summaries
+}
+
+fn select_best_mode(modes: &[Mode]) -> Option<Mode> {
+    let candidates: Vec<DrmModeCandidate> =
+        modes.iter().map(DrmModeCandidate::from_drm_mode).collect();
+    select_best_mode_index(&candidates).and_then(|idx| modes.get(idx).copied())
 }
 
 fn mode_refresh_mhz(mode: &Mode) -> i32 {
-    let htotal = u64::from(mode.hsync().2);
-    let vtotal = u64::from(mode.vsync().2);
-    let clock_khz = u64::from(mode.clock());
-    if htotal > 0 && vtotal > 0 && clock_khz > 0 {
-        ((clock_khz * 1_000_000) / (htotal * vtotal)).clamp(1_000, i32::MAX as u64) as i32
-    } else {
-        i32::try_from(mode.vrefresh()).unwrap_or(60).max(1) * 1_000
-    }
+    let flags = mode.flags();
+    compute_mode_refresh_mhz(
+        mode.clock(),
+        mode.hsync().2,
+        mode.vsync().2,
+        mode.vscan(),
+        mode.vrefresh(),
+        flags.contains(ModeFlags::INTERLACE),
+        flags.contains(ModeFlags::DBLSCAN),
+    )
 }
 
 fn find_matching_drm_mode(
@@ -8551,25 +10124,10 @@ fn find_matching_drm_mode(
     height: u32,
     refresh_mhz: Option<u32>,
 ) -> Option<Mode> {
-    let matching: Vec<Mode> = modes
-        .iter()
-        .copied()
-        .filter(|m| {
-            let (w, h) = m.size();
-            u32::from(w) == width && u32::from(h) == height
-        })
-        .collect();
-    if matching.is_empty() {
-        return None;
-    }
-    if let Some(target_mhz) = refresh_mhz {
-        let target = i64::from(target_mhz);
-        matching
-            .into_iter()
-            .min_by_key(|m| (i64::from(mode_refresh_mhz(m)) - target).abs())
-    } else {
-        matching.into_iter().max_by_key(mode_refresh_mhz)
-    }
+    let candidates: Vec<DrmModeCandidate> =
+        modes.iter().map(DrmModeCandidate::from_drm_mode).collect();
+    select_matching_mode_index(&candidates, width, height, refresh_mhz)
+        .and_then(|idx| modes.get(idx).copied())
 }
 
 /// Pure snapshot of a managed output slot inspected by [`plan_drm_output_change_dispatch`].
@@ -8757,6 +10315,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
             slot.current_frame = None;
             slot.pending_frame = None;
             slot.vblank_pending = false;
+            slot.busy_retry_at = None;
             slot.active_overlay_planes.clear();
             pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
             slot.last_frame_direct_scanout = false;
@@ -8773,6 +10332,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
                 .set_power(&rt.drm, slot.connector, OutputPowerState::Off);
             slot.enabled = false;
             slot.dpms_off = false;
+            slot.session_lock_frame_pending = false;
             slot.mirror_of = None;
             slot.needs_redraw = false;
             slot.last_night_light_sync = None;
@@ -8791,9 +10351,11 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
                     .set_power(&rt.drm, slot.connector, OutputPowerState::On);
                 slot.enabled = true;
                 slot.dpms_off = false;
+                slot.session_lock_frame_pending = false;
                 slot.hw_cursor.reinitialize();
                 slot.first_frame = true;
                 slot.vblank_pending = false;
+                slot.busy_retry_at = None;
                 slot.current_frame = None;
                 slot.pending_frame = None;
                 rt.dpms.register_output(&slot.name, OutputPowerState::On);
@@ -8864,6 +10426,8 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
                 slot.pending_frame = None;
                 pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
                 slot.vblank_pending = false;
+                slot.session_lock_frame_pending = false;
+                slot.busy_retry_at = None;
                 slot.first_frame = true;
                 clear_overlay_cache = true;
             } else if scale_or_transform_changed {
@@ -8878,6 +10442,9 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
     }
 
     flush_overlay_frame_dones(&rt.state, pending_overlay_dones);
+    if enable_crtc {
+        let _ = rt.state.set_output_powered_for_lock(target_id, true);
+    }
 
     if clear_overlay_cache {
         rt.overlay_fb_cache.clear();
@@ -8917,6 +10484,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
     }
 
     rt.state.pointer_location = rt.state.clamp_pointer(rt.state.pointer_location);
+    rt.state.sync_cursor_output_membership();
     sync_all_hw_cursors(rt);
     sync_drm_gamma_and_night_light(rt);
     let scale = f64::from(target_scale_120) / 120.0;
@@ -8942,19 +10510,32 @@ mod tests {
     };
     use smithay::{
         backend::allocator::{Fourcc, Modifier},
-        input::pointer::{CursorIcon, CursorImageStatus},
+        input::{
+            keyboard::LedState,
+            pointer::{CursorIcon, CursorImageStatus},
+        },
         reexports::{
             drm::control::{framebuffer, plane},
+            input::Led as LibinputLed,
             rustix::fs::makedev,
         },
     };
 
     use super::{
         AtomicCursorPlaneTracker, ClientFramebufferCache, HardwareCursorPlan, HardwareCursorSource,
+        I915_FORMAT_MOD_4_TILED_BMG_CCS, I915_FORMAT_MOD_4_TILED_DG2_MC_CCS,
+        I915_FORMAT_MOD_4_TILED_DG2_RC_CCS, I915_FORMAT_MOD_4_TILED_DG2_RC_CCS_CC,
+        I915_FORMAT_MOD_4_TILED_LNL_CCS, I915_FORMAT_MOD_4_TILED_MTL_MC_CCS,
+        I915_FORMAT_MOD_4_TILED_MTL_RC_CCS, I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC,
+        I915_FORMAT_MOD_Y_TILED_CCS, I915_FORMAT_MOD_Y_TILED_GEN12_MC_CCS,
+        I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS, I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS_CC,
+        I915_FORMAT_MOD_YF_TILED_CCS, KeyboardLedDevice, KeyboardLedTracker,
         ScanoutFormatSelection, build_atomic_cursor_plane_state, build_overlay_plane_caps,
-        classify_cursor_status, collect_composited_explicit_sync_points, cursor_plane_origin,
-        drm_frame_interval, drm_node_id_from_rdev, negotiate_scanout_format,
-        pack_rgba_to_argb8888_cursor, plan_hardware_cursor, select_free_dumb_slot_index,
+        classify_cursor_status, collect_composited_explicit_sync_points, connector_is_non_desktop,
+        cursor_plane_origin, drm_frame_interval, drm_node_id_from_rdev, intel_drm_modifier,
+        is_intel_ccs_modifier, is_non_desktop_connector_props, led_state_to_libinput_leds,
+        negotiate_scanout_format, pack_rgba_to_argb8888_cursor, plan_hardware_cursor,
+        select_free_dumb_slot_index,
     };
     use crate::backend::scene::{CURSOR_HEIGHT, CURSOR_WIDTH, default_cursor_rgba};
 
@@ -9063,6 +10644,271 @@ mod tests {
                 use_opaque: false,
             }
         );
+    }
+
+    #[test]
+    fn is_intel_ccs_modifier_matches_all_intel_ccs_codes_and_preserves_others() {
+        // Named drm-fourcc 2.2.0 Intel CCS variants match our canonical u64 constants.
+        assert_eq!(
+            u64::from(Modifier::I915_y_tiled_ccs),
+            I915_FORMAT_MOD_Y_TILED_CCS
+        );
+        assert_eq!(
+            u64::from(Modifier::I915_y_tiled_gen12_rc_ccs),
+            I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS
+        );
+        assert_eq!(
+            u64::from(Modifier::I915_y_tiled_gen12_mc_ccs),
+            I915_FORMAT_MOD_Y_TILED_GEN12_MC_CCS
+        );
+
+        let all_intel_ccs = [
+            I915_FORMAT_MOD_Y_TILED_CCS,
+            I915_FORMAT_MOD_YF_TILED_CCS,
+            I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS,
+            I915_FORMAT_MOD_Y_TILED_GEN12_MC_CCS,
+            I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS_CC,
+            I915_FORMAT_MOD_4_TILED_DG2_RC_CCS,
+            I915_FORMAT_MOD_4_TILED_DG2_MC_CCS,
+            I915_FORMAT_MOD_4_TILED_DG2_RC_CCS_CC,
+            I915_FORMAT_MOD_4_TILED_MTL_RC_CCS,
+            I915_FORMAT_MOD_4_TILED_MTL_MC_CCS,
+            I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC,
+            I915_FORMAT_MOD_4_TILED_LNL_CCS,
+            I915_FORMAT_MOD_4_TILED_BMG_CCS,
+        ];
+        for modifier in all_intel_ccs {
+            assert!(
+                is_intel_ccs_modifier(modifier),
+                "expected Intel CCS modifier {modifier:#018x} to be filtered"
+            );
+        }
+
+        // Non-CCS Intel tiling modifiers, Linear/Invalid, and other vendors must be preserved.
+        let i915_yf_tiled = intel_drm_modifier(3);
+        let i915_4_tiled = intel_drm_modifier(9);
+        let amd_same_low_bits: u64 = 0x0200_0000_0000_0004;
+        let preserved = [
+            DRM_FORMAT_MOD_LINEAR,
+            DRM_FORMAT_MOD_INVALID,
+            u64::from(Modifier::I915_x_tiled),
+            u64::from(Modifier::I915_y_tiled),
+            i915_yf_tiled,
+            i915_4_tiled,
+            amd_same_low_bits,
+            u64::from(Modifier::Nvidia_16bx2_block_four_gob),
+            u64::from(Modifier::Nvidia_tegra_tiled),
+            u64::from(Modifier::Broadcom_uif),
+            u64::from(Modifier::Qcom_compressed),
+        ];
+        for modifier in preserved {
+            assert!(
+                !is_intel_ccs_modifier(modifier),
+                "expected non-Intel-CCS modifier {modifier:#018x} to be preserved"
+            );
+        }
+    }
+
+    #[test]
+    fn negotiate_scanout_format_filters_intel_ccs_modifiers_preserving_tiled_and_linear() {
+        let i915_4_tiled = intel_drm_modifier(9);
+        let shared_mods = [
+            DRM_FORMAT_MOD_LINEAR,
+            u64::from(Modifier::I915_y_tiled_ccs),
+            I915_FORMAT_MOD_YF_TILED_CCS,
+            u64::from(Modifier::I915_y_tiled_gen12_rc_ccs),
+            u64::from(Modifier::I915_y_tiled_gen12_mc_ccs),
+            I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS_CC,
+            I915_FORMAT_MOD_4_TILED_DG2_RC_CCS,
+            I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC,
+            I915_FORMAT_MOD_4_TILED_LNL_CCS,
+            I915_FORMAT_MOD_4_TILED_BMG_CCS,
+            u64::from(Modifier::I915_x_tiled),
+            u64::from(Modifier::I915_y_tiled),
+            i915_4_tiled,
+        ];
+
+        let plane_formats: Vec<ScanoutFormatModifier> = shared_mods
+            .iter()
+            .map(|&m| ScanoutFormatModifier::new(DRM_FORMAT_XRGB8888, m))
+            .collect();
+        let vulkan_mods: Vec<DrmFormatModifier> = shared_mods
+            .iter()
+            .map(|&m| DrmFormatModifier {
+                fourcc: DRM_FORMAT_XRGB8888,
+                modifier: m,
+                sampleable: true,
+                renderable: true,
+            })
+            .collect();
+
+        let selected = negotiate_scanout_format(&plane_formats, &vulkan_mods, true);
+        assert_eq!(
+            selected,
+            ScanoutFormatSelection {
+                fourcc: Fourcc::Xrgb8888,
+                modifiers: vec![
+                    Modifier::I915_x_tiled,
+                    Modifier::I915_y_tiled,
+                    Modifier::from(i915_4_tiled),
+                    Modifier::Linear,
+                ],
+                use_opaque: false,
+            }
+        );
+    }
+
+    #[test]
+    fn negotiate_scanout_format_prefers_non_ccs_fourcc_and_falls_back_when_only_ccs_exists() {
+        // When the first preferred FourCC (Xrgb8888) only intersects on CCS while a later
+        // preferred FourCC (Xbgr8888) has non-CCS overlap, prefer the non-CCS FourCC.
+        let plane_mixed = vec![
+            ScanoutFormatModifier::new(DRM_FORMAT_XRGB8888, I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS),
+            ScanoutFormatModifier::new(DRM_FORMAT_XBGR8888, u64::from(Modifier::I915_y_tiled)),
+            ScanoutFormatModifier::new(DRM_FORMAT_XBGR8888, DRM_FORMAT_MOD_LINEAR),
+        ];
+        let vk_mixed = vec![
+            DrmFormatModifier {
+                fourcc: DRM_FORMAT_XRGB8888,
+                modifier: I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS,
+                sampleable: true,
+                renderable: true,
+            },
+            DrmFormatModifier {
+                fourcc: DRM_FORMAT_XBGR8888,
+                modifier: u64::from(Modifier::I915_y_tiled),
+                sampleable: true,
+                renderable: true,
+            },
+            DrmFormatModifier {
+                fourcc: DRM_FORMAT_XBGR8888,
+                modifier: DRM_FORMAT_MOD_LINEAR,
+                sampleable: true,
+                renderable: true,
+            },
+        ];
+        let selected_non_ccs = negotiate_scanout_format(&plane_mixed, &vk_mixed, true);
+        assert_eq!(
+            selected_non_ccs,
+            ScanoutFormatSelection {
+                fourcc: Fourcc::Xbgr8888,
+                modifiers: vec![Modifier::I915_y_tiled, Modifier::Linear],
+                use_opaque: false,
+            }
+        );
+
+        // Degenerate edge case: if every preferred FourCC ONLY shares Intel CCS modifiers, fall
+        // back to the first preferred FourCC's CCS modifiers rather than leaving zero modifiers.
+        let plane_ccs_only = vec![ScanoutFormatModifier::new(
+            DRM_FORMAT_XRGB8888,
+            I915_FORMAT_MOD_4_TILED_MTL_RC_CCS,
+        )];
+        let vk_ccs_only = vec![DrmFormatModifier {
+            fourcc: DRM_FORMAT_XRGB8888,
+            modifier: I915_FORMAT_MOD_4_TILED_MTL_RC_CCS,
+            sampleable: true,
+            renderable: true,
+        }];
+        let selected_ccs_fallback = negotiate_scanout_format(&plane_ccs_only, &vk_ccs_only, true);
+        assert_eq!(
+            selected_ccs_fallback,
+            ScanoutFormatSelection {
+                fourcc: Fourcc::Xrgb8888,
+                modifiers: vec![Modifier::from(I915_FORMAT_MOD_4_TILED_MTL_RC_CCS)],
+                use_opaque: false,
+            }
+        );
+
+        // Non-Intel vendor modifiers (AMD/NVIDIA) are preserved unchanged.
+        let amd_tiled: u64 = 0x0200_0000_0000_0004;
+        let nv_tiled = u64::from(Modifier::Nvidia_16bx2_block_four_gob);
+        let plane_other_vendors = vec![
+            ScanoutFormatModifier::new(DRM_FORMAT_XRGB8888, amd_tiled),
+            ScanoutFormatModifier::new(DRM_FORMAT_XRGB8888, nv_tiled),
+            ScanoutFormatModifier::new(DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR),
+        ];
+        let vk_other_vendors = vec![
+            DrmFormatModifier {
+                fourcc: DRM_FORMAT_XRGB8888,
+                modifier: amd_tiled,
+                sampleable: true,
+                renderable: true,
+            },
+            DrmFormatModifier {
+                fourcc: DRM_FORMAT_XRGB8888,
+                modifier: nv_tiled,
+                sampleable: true,
+                renderable: true,
+            },
+            DrmFormatModifier {
+                fourcc: DRM_FORMAT_XRGB8888,
+                modifier: DRM_FORMAT_MOD_LINEAR,
+                sampleable: true,
+                renderable: true,
+            },
+        ];
+        let selected_vendors =
+            negotiate_scanout_format(&plane_other_vendors, &vk_other_vendors, true);
+        assert_eq!(
+            selected_vendors,
+            ScanoutFormatSelection {
+                fourcc: Fourcc::Xrgb8888,
+                modifiers: vec![
+                    Modifier::from(amd_tiled),
+                    Modifier::Nvidia_16bx2_block_four_gob,
+                    Modifier::Linear,
+                ],
+                use_opaque: false,
+            }
+        );
+    }
+
+    #[test]
+    fn is_non_desktop_connector_props_detects_non_zero_property_and_ignores_others() {
+        // Explicit non-desktop = 1 (VR headset / HMD) must be skipped.
+        assert!(is_non_desktop_connector_props([(
+            b"non-desktop".as_slice(),
+            1
+        )]));
+        // Any non-zero value is treated as non-desktop.
+        assert!(is_non_desktop_connector_props([
+            (b"DPMS".as_slice(), 0),
+            (b"non-desktop".as_slice(), 2),
+            (b"EDID".as_slice(), 42),
+        ]));
+
+        // Desktop display with non-desktop = 0 must NOT be skipped.
+        assert!(!is_non_desktop_connector_props([(
+            b"non-desktop".as_slice(),
+            0
+        )]));
+        assert!(!is_non_desktop_connector_props([
+            (b"DPMS".as_slice(), 3),
+            (b"non-desktop".as_slice(), 0),
+            (b"CRTC_ID".as_slice(), 51),
+        ]));
+
+        // Missing non-desktop property or empty list defaults to desktop display.
+        assert!(!is_non_desktop_connector_props([]));
+        assert!(!is_non_desktop_connector_props([
+            (b"DPMS".as_slice(), 1),
+            (b"EDID".as_slice(), 99),
+            (b"Content Type".as_slice(), 1),
+        ]));
+
+        // Exact property name match only (ignore casing / underscore / prefix variants).
+        assert!(!is_non_desktop_connector_props([
+            (b"NON-DESKTOP".as_slice(), 1),
+            (b"non_desktop".as_slice(), 1),
+            (b"non-desktop-extra".as_slice(), 1),
+        ]));
+
+        // Unreadable DRM connector properties fail closed to desktop (`false`) without panicking.
+        let fake_drm = FakeGammaDrmDevice::new();
+        let conn = smithay::reexports::drm::control::connector::Handle::from(
+            NonZeroU32::new(77).expect("non-zero connector handle"),
+        );
+        assert!(!connector_is_non_desktop(&fake_drm, conn));
     }
 
     #[test]
@@ -11965,6 +13811,1321 @@ mod tests {
         assert!(
             surface_tree_has_frame_callbacks(popup_surface.wl_surface()),
             "locked send_visible_frame_callbacks_for_output must NOT signal IME popup frame callbacks"
+        );
+    }
+
+    fn mode_cand(
+        width: u16,
+        height: u16,
+        refresh_mhz: i32,
+        preferred: bool,
+        interlaced: bool,
+    ) -> super::DrmModeCandidate {
+        super::DrmModeCandidate {
+            width,
+            height,
+            refresh_mhz,
+            preferred,
+            interlaced,
+        }
+    }
+
+    #[test]
+    fn select_best_mode_prefers_highest_refresh_at_native_resolution() {
+        use super::select_best_mode_index;
+
+        // Monitor advertises 4K@60Hz as EDID PREFERRED alongside 4K@144Hz, 4K@240Hz,
+        // and a lower-res 1080p@360Hz mode: must pick native 4K@240Hz.
+        let modes = vec![
+            mode_cand(3840, 2160, 60_000, true, false),
+            mode_cand(3840, 2160, 120_000, false, false),
+            mode_cand(3840, 2160, 144_000, false, false),
+            mode_cand(3840, 2160, 240_000, false, false),
+            mode_cand(2560, 1440, 300_000, false, false),
+            mode_cand(1920, 1080, 360_000, false, false),
+        ];
+        assert_eq!(select_best_mode_index(&modes), Some(3));
+
+        // Native 1440p monitor whose EDID also exposes a downscaled 4K@30Hz HDMI mode:
+        // must stick to native EDID PREFERRED resolution (2560x1440) and pick 240Hz there.
+        let native_1440p = vec![
+            mode_cand(3840, 2160, 30_000, false, false),
+            mode_cand(2560, 1440, 60_000, true, false),
+            mode_cand(2560, 1440, 144_000, false, false),
+            mode_cand(2560, 1440, 240_000, false, false),
+            mode_cand(1920, 1080, 360_000, false, false),
+        ];
+        assert_eq!(select_best_mode_index(&native_1440p), Some(3));
+
+        assert_eq!(select_best_mode_index(&[]), None);
+    }
+
+    #[test]
+    fn select_best_mode_prefers_progressive_over_interlaced_and_handles_missing_preferred() {
+        use super::select_best_mode_index;
+
+        // Interlaced 120Hz must NOT override progressive 60Hz at native resolution.
+        let interlaced_high = vec![
+            mode_cand(1920, 1080, 60_000, true, false),
+            mode_cand(1920, 1080, 120_000, false, true),
+        ];
+        assert_eq!(select_best_mode_index(&interlaced_high), Some(0));
+
+        // Even if EDID flagged an interlaced mode PREFERRED, progressive at native resolution wins.
+        let preferred_interlaced = vec![
+            mode_cand(1920, 1080, 60_000, true, true),
+            mode_cand(1920, 1080, 144_000, false, false),
+        ];
+        assert_eq!(select_best_mode_index(&preferred_interlaced), Some(1));
+
+        // No PREFERRED flag at all: pick highest progressive resolution, then highest refresh.
+        // An interlaced 4K mode must not beat progressive 1440p, and lower-res 1080p@240Hz
+        // must not override 1440p@165Hz.
+        let no_preferred = vec![
+            mode_cand(1920, 1080, 240_000, false, false),
+            mode_cand(2560, 1440, 60_000, false, false),
+            mode_cand(2560, 1440, 165_000, false, false),
+            mode_cand(3840, 2160, 60_000, false, true),
+        ];
+        assert_eq!(select_best_mode_index(&no_preferred), Some(2));
+
+        // Interlaced-only connector still selects highest resolution + refresh cleanly.
+        let interlaced_only = vec![
+            mode_cand(1280, 720, 60_000, false, true),
+            mode_cand(1920, 1080, 50_000, false, true),
+            mode_cand(1920, 1080, 60_000, false, true),
+        ];
+        assert_eq!(select_best_mode_index(&interlaced_only), Some(2));
+
+        // Exact tie at native resolution + refresh prefers the EDID PREFERRED timing.
+        let tie_prefers_preferred = vec![
+            mode_cand(3840, 2160, 144_000, false, false),
+            mode_cand(3840, 2160, 144_000, true, false),
+        ];
+        assert_eq!(select_best_mode_index(&tie_prefers_preferred), Some(1));
+    }
+
+    #[test]
+    fn resolve_mode_with_saved_respects_monitors_toml_override_and_defaults_to_high_refresh() {
+        use super::{resolve_mode_index_with_saved, select_best_mode_index};
+        use crate::monitors::SavedMonitorConfig;
+
+        let modes = vec![
+            mode_cand(3840, 2160, 60_000, true, false),   // 0
+            mode_cand(3840, 2160, 120_000, false, false), // 1
+            mode_cand(3840, 2160, 144_000, false, false), // 2
+            mode_cand(3840, 2160, 240_000, false, false), // 3 (default preferred)
+            mode_cand(2560, 1440, 60_000, false, false),  // 4
+            mode_cand(2560, 1440, 144_000, false, false), // 5
+            mode_cand(2560, 1440, 240_000, false, true),  // 6 (interlaced)
+        ];
+        let preferred_idx = select_best_mode_index(&modes).expect("preferred mode");
+        assert_eq!(preferred_idx, 3);
+
+        // No monitors.toml entry -> native 4K@240Hz.
+        assert_eq!(
+            resolve_mode_index_with_saved(&modes, preferred_idx, None),
+            3
+        );
+
+        // monitors.toml entry with only scale/position -> still defaults to native 4K@240Hz.
+        let layout_only = SavedMonitorConfig {
+            name: "DP-1".to_owned(),
+            scale_120: Some(180),
+            x: Some(0),
+            y: Some(0),
+            ..SavedMonitorConfig::default()
+        };
+        assert_eq!(
+            resolve_mode_index_with_saved(&modes, preferred_idx, Some(&layout_only)),
+            3
+        );
+
+        // Explicit monitors.toml override to 4K@60Hz MUST win over 4K@240Hz default.
+        let explicit_60hz = SavedMonitorConfig {
+            name: "DP-1".to_owned(),
+            width: Some(3840),
+            height: Some(2160),
+            refresh_mhz: Some(60_000),
+            ..SavedMonitorConfig::default()
+        };
+        assert_eq!(
+            resolve_mode_index_with_saved(&modes, preferred_idx, Some(&explicit_60hz)),
+            0
+        );
+
+        // Explicit monitors.toml override to 1440p without refresh picks highest progressive (144Hz,
+        // NOT interlaced 240Hz).
+        let explicit_1440p = SavedMonitorConfig {
+            name: "DP-1".to_owned(),
+            width: Some(2560),
+            height: Some(1440),
+            refresh_mhz: None,
+            ..SavedMonitorConfig::default()
+        };
+        assert_eq!(
+            resolve_mode_index_with_saved(&modes, preferred_idx, Some(&explicit_1440p)),
+            5
+        );
+
+        // Explicit monitors.toml refresh-only override applies at native resolution.
+        let explicit_refresh_only = SavedMonitorConfig {
+            name: "DP-1".to_owned(),
+            refresh_mhz: Some(120_000),
+            ..SavedMonitorConfig::default()
+        };
+        assert_eq!(
+            resolve_mode_index_with_saved(&modes, preferred_idx, Some(&explicit_refresh_only)),
+            1
+        );
+
+        // Unavailable saved resolution gracefully falls back to native 4K@240Hz.
+        let stale_mode = SavedMonitorConfig {
+            name: "DP-1".to_owned(),
+            width: Some(5120),
+            height: Some(2880),
+            refresh_mhz: Some(60_000),
+            ..SavedMonitorConfig::default()
+        };
+        assert_eq!(
+            resolve_mode_index_with_saved(&modes, preferred_idx, Some(&stale_mode)),
+            3
+        );
+    }
+
+    #[test]
+    fn build_mode_summaries_deduplicates_drops_shadowed_interlaced_and_orders_native_first() {
+        use kylver_protocol::ipc::OutputModeSummary;
+
+        use super::{build_mode_summaries, select_best_mode_index};
+
+        let modes = vec![
+            mode_cand(3840, 2160, 60_000, true, false),
+            mode_cand(3840, 2160, 144_000, false, false),
+            mode_cand(3840, 2160, 240_000, false, false),
+            mode_cand(3840, 2160, 144_000, false, false), // exact duplicate
+            mode_cand(3840, 2160, 120_000, false, false),
+            mode_cand(1920, 1080, 60_000, false, true), // shadowed by progressive 1080p
+            mode_cand(1920, 1080, 120_000, false, true), // shadowed by progressive 1080p
+            mode_cand(1920, 1080, 60_000, false, false),
+            mode_cand(1920, 1080, 240_000, false, false),
+            mode_cand(720, 480, 60_000, false, true), // interlaced-only resolution retained
+        ];
+        let best = modes[select_best_mode_index(&modes).expect("best mode")];
+        let summaries = build_mode_summaries(&modes, best);
+
+        assert_eq!(
+            summaries,
+            vec![
+                OutputModeSummary {
+                    width: 3840,
+                    height: 2160,
+                    refresh_mhz: 240_000,
+                },
+                OutputModeSummary {
+                    width: 3840,
+                    height: 2160,
+                    refresh_mhz: 144_000,
+                },
+                OutputModeSummary {
+                    width: 3840,
+                    height: 2160,
+                    refresh_mhz: 120_000,
+                },
+                OutputModeSummary {
+                    width: 3840,
+                    height: 2160,
+                    refresh_mhz: 60_000,
+                },
+                OutputModeSummary {
+                    width: 1920,
+                    height: 1080,
+                    refresh_mhz: 240_000,
+                },
+                OutputModeSummary {
+                    width: 1920,
+                    height: 1080,
+                    refresh_mhz: 60_000,
+                },
+                OutputModeSummary {
+                    width: 720,
+                    height: 480,
+                    refresh_mhz: 60_000,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn compute_mode_refresh_mhz_handles_exact_ntsc_high_refresh_interlace_and_fallback() {
+        use super::compute_mode_refresh_mhz;
+
+        // 1920x1080 @ 60.000 Hz CEA-861 timing.
+        assert_eq!(
+            compute_mode_refresh_mhz(148_500, 2200, 1125, 0, 60, false, false),
+            60_000
+        );
+        // 1920x1080 @ 59.940 Hz NTSC timing.
+        assert_eq!(
+            compute_mode_refresh_mhz(148_352, 2200, 1125, 0, 60, false, false),
+            59_940
+        );
+        // 3840x2160 @ 240.000 Hz timing.
+        assert_eq!(
+            compute_mode_refresh_mhz(2_112_000, 4000, 2200, 0, 240, false, false),
+            240_000
+        );
+        // Interlaced timing doubles field rate; doublescan halves; vscan divides.
+        assert_eq!(
+            compute_mode_refresh_mhz(74_250, 2200, 1125, 0, 60, true, false),
+            60_000
+        );
+        assert_eq!(
+            compute_mode_refresh_mhz(148_500, 2200, 1125, 0, 30, false, true),
+            30_000
+        );
+        assert_eq!(
+            compute_mode_refresh_mhz(148_500, 2200, 1125, 2, 30, false, false),
+            30_000
+        );
+        // Zero clock falls back to vrefresh * 1000.
+        assert_eq!(
+            compute_mode_refresh_mhz(0, 0, 0, 0, 144, false, false),
+            144_000
+        );
+    }
+
+    #[test]
+    fn drm_wgpu_maintenance_polls_once_per_active_tick_and_on_vblank_to_idle() {
+        use kylver_gpu::{ExplicitSyncPool, VulkanHostContext};
+
+        use super::DrmWgpuMaintenance;
+
+        let ctx = VulkanHostContext::new_headless_fallback().expect("headless fallback ctx");
+        let mut explicit_sync = ExplicitSyncPool::new(&ctx);
+        let mut maint = DrmWgpuMaintenance::new();
+
+        // Turn 1: steady 144 Hz active tick (`VBlank` -> `prepare_drm_render_tick` -> `render` ->
+        // post-turn check) MUST run non-blocking `wgpu::Device::poll(PollType::Poll)` EXACTLY
+        // ONCE (never double-polling in the same event-loop turn).
+        maint.begin_turn();
+        maint.mark_dirty(); // DrmEvent::VBlank fired
+        let report = maint.run_poll(&ctx, &mut explicit_sync); // prepare_drm_render_tick
+        assert!(report.polled_wgpu);
+        assert_eq!(maint.poll_count(), 1);
+        maint.mark_dirty(); // render_composited_dmabuf_frame_for_slot submitted new frame
+        assert!(
+            !maint.should_poll_post_turn(explicit_sync.in_flight_batch_count() > 0),
+            "post-turn maintenance must NOT double-poll when prepare_drm_render_tick already polled this turn"
+        );
+        assert!(
+            maint.is_dirty(),
+            "dirty flag must remain set for the newly submitted frame's upcoming VBlank"
+        );
+
+        // Turn 2: final VBlank arrives and desktop goes IDLE (no `prepare_drm_render_tick`).
+        // Post-turn maintenance MUST poll ONCE so the final frame's `wgpu-core` submission and
+        // any dropped window/panel GPU textures are reclaimed immediately.
+        maint.begin_turn();
+        maint.mark_dirty(); // DrmEvent::VBlank fired for final frame
+        assert!(maint.should_poll_post_turn(explicit_sync.in_flight_batch_count() > 0));
+        let post_report = maint.run_poll(&ctx, &mut explicit_sync);
+        assert!(post_report.polled_wgpu);
+        assert_eq!(maint.poll_count(), 2);
+        assert!(!maint.is_dirty());
+
+        // Turn 3: subsequent completely idle turn with 0 in-flight batches performs 0 extra polls.
+        maint.begin_turn();
+        assert!(!maint.should_poll_post_turn(explicit_sync.in_flight_batch_count() > 0));
+        assert_eq!(maint.poll_count(), 2);
+
+        // Turn 4: idle turn where a background client disconnects and evicts buffers marks dirty
+        // and triggers exactly one non-blocking poll to free deferred `wgpu-core` drops.
+        maint.begin_turn();
+        maint.mark_dirty();
+        assert!(maint.should_poll_post_turn(explicit_sync.in_flight_batch_count() > 0));
+        let evict_report = maint.run_poll(&ctx, &mut explicit_sync);
+        assert!(evict_report.polled_wgpu);
+        assert_eq!(maint.poll_count(), 3);
+        assert!(!maint.is_dirty());
+    }
+
+    #[test]
+    fn drm_wgpu_maintenance_retires_real_wgpu_work_with_vulkan_fence_or_zero_batches() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        use kylver_gpu::{ExplicitSyncPool, VulkanHostContext};
+
+        use super::DrmWgpuMaintenance;
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut explicit_sync = ExplicitSyncPool::with_max_pool_size(&ctx, 4);
+        let mut maint = DrmWgpuMaintenance::new();
+
+        // When hardware explicit sync is active, enqueue a `VulkanFence` (non-WgpuSubmission)
+        // batch to mirror the original Issue #97 failure mode where `needs_wgpu_poll` was `false`.
+        if explicit_sync.is_explicit() {
+            let rel = explicit_sync
+                .prepare_release_sync()
+                .expect("prepare release sync");
+            let fd = explicit_sync
+                .submit_wait_and_signal_batch(&ctx, &[], Some(&rel))
+                .expect("submit VulkanFence batch");
+            drop(fd);
+            assert_eq!(explicit_sync.in_flight_batch_count(), 1);
+        }
+
+        // Submit real wgpu work + buffer drop + map_async callback that ONLY completes when
+        // `wgpu::Device::poll(PollType::Poll)` runs.
+        let dropped_tex = ctx.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("kylver-test-drm-maint-dropped-tex"),
+            size: wgpu::Extent3d {
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let staging = ctx.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kylver-test-drm-maint-staging"),
+            size: 64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let enc = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kylver-test-drm-maint-enc"),
+            });
+        let _sub = ctx.queue().submit([enc.finish()]);
+        drop(dropped_tex);
+
+        let mapped = Arc::new(AtomicBool::new(false));
+        let mapped_cb = Arc::clone(&mapped);
+        staging
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                if res.is_ok() {
+                    mapped_cb.store(true, Ordering::Release);
+                }
+            });
+
+        for _ in 0..200 {
+            maint.begin_turn();
+            maint.mark_dirty();
+            let report = maint.run_poll(&ctx, &mut explicit_sync);
+            assert!(report.polled_wgpu);
+            if mapped.load(Ordering::Acquire) && explicit_sync.in_flight_batch_count() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        assert!(
+            mapped.load(Ordering::Acquire),
+            "DRM maintenance loop must drive wgpu::Device::poll(PollType::Poll) to completion"
+        );
+        assert_eq!(explicit_sync.in_flight_batch_count(), 0);
+        assert_eq!(explicit_sync.stats().in_flight_semaphores, 0);
+        staging.unmap();
+        drop(staging);
+        explicit_sync.destroy();
+    }
+
+    #[test]
+    fn drm_loop_readiness_dispatches_only_ready_subsystems_and_handles_fallbacks() {
+        use std::os::fd::AsFd;
+
+        use smithay::reexports::calloop::{
+            EventLoop, Interest, Mode as TriggerMode, PostAction, generic::Generic,
+        };
+        use smithay::reexports::rustix::{
+            io::{read as rustix_read, write as rustix_write},
+            pipe::pipe as rustix_pipe,
+        };
+
+        use super::DrmLoopReadiness;
+
+        // 1. Initial readiness drains all four FD sources on startup, and take() resets all flags.
+        let mut readiness = DrmLoopReadiness::initial();
+        let first = readiness.take();
+        assert!(first.should_accept_wayland());
+        assert!(first.should_dispatch_wayland(false));
+        assert!(first.should_dispatch_xwayland(false, false));
+        assert!(first.should_poll_ipc(false));
+
+        let second = readiness.take();
+        assert!(!second.should_accept_wayland());
+        assert!(!second.should_dispatch_wayland(false));
+        assert!(!second.should_dispatch_xwayland(false, false));
+        assert!(!second.should_poll_ipc(false));
+
+        // 2. Fallback predicates still trigger without FD readiness when state demands it.
+        assert!(second.should_dispatch_wayland(true)); // newly accepted Wayland client
+        assert!(second.should_dispatch_xwayland(true, false)); // xwayland_needs_restart
+        assert!(second.should_dispatch_xwayland(false, true)); // backoff restart_due
+        assert!(second.should_poll_ipc(true)); // active non-blocking IPC reader/reply/writer I/O
+
+        // 3. Real calloop EventLoop with 4 Level-triggered pipe FDs mirroring drm.rs:
+        //    only the signaled FD marks its subsystem ready, including with Duration::ZERO timeout.
+        let (listener_r, listener_w) = rustix_pipe().expect("listener pipe");
+        let (wayland_r, wayland_w) = rustix_pipe().expect("wayland pipe");
+        let (xwayland_r, xwayland_w) = rustix_pipe().expect("xwayland pipe");
+        let (ipc_r, ipc_w) = rustix_pipe().expect("ipc pipe");
+
+        let mut event_loop: EventLoop<'static, DrmLoopReadiness> =
+            EventLoop::try_new().expect("create calloop EventLoop");
+        let handle = event_loop.handle();
+        handle
+            .insert_source(
+                Generic::new(
+                    listener_r
+                        .as_fd()
+                        .try_clone_to_owned()
+                        .expect("clone listener fd"),
+                    Interest::READ,
+                    TriggerMode::Level,
+                ),
+                |_, _, r| {
+                    r.mark_listener_ready();
+                    Ok(PostAction::Continue)
+                },
+            )
+            .expect("insert listener source");
+        handle
+            .insert_source(
+                Generic::new(
+                    wayland_r
+                        .as_fd()
+                        .try_clone_to_owned()
+                        .expect("clone wayland fd"),
+                    Interest::READ,
+                    TriggerMode::Level,
+                ),
+                |_, _, r| {
+                    r.mark_wayland_ready();
+                    Ok(PostAction::Continue)
+                },
+            )
+            .expect("insert wayland source");
+        handle
+            .insert_source(
+                Generic::new(
+                    xwayland_r
+                        .as_fd()
+                        .try_clone_to_owned()
+                        .expect("clone xwayland fd"),
+                    Interest::READ,
+                    TriggerMode::Level,
+                ),
+                |_, _, r| {
+                    r.mark_xwayland_ready();
+                    Ok(PostAction::Continue)
+                },
+            )
+            .expect("insert xwayland source");
+        handle
+            .insert_source(
+                Generic::new(
+                    ipc_r.as_fd().try_clone_to_owned().expect("clone ipc fd"),
+                    Interest::READ,
+                    TriggerMode::Level,
+                ),
+                |_, _, r| {
+                    r.mark_ipc_ready();
+                    Ok(PostAction::Continue)
+                },
+            )
+            .expect("insert ipc source");
+
+        // Idle wakeup (e.g. VBlank/timer): no FD readable -> zero subsystems dispatched.
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut readiness)
+            .expect("idle dispatch");
+        let snap = readiness.take();
+        assert!(!snap.should_accept_wayland());
+        assert!(!snap.should_dispatch_wayland(false));
+        assert!(!snap.should_dispatch_xwayland(false, false));
+        assert!(!snap.should_poll_ipc(false));
+
+        // Signal only Wayland pipe -> ONLY wayland_ready fires (even with Duration::ZERO timeout).
+        assert_eq!(rustix_write(&wayland_w, &[1_u8]).expect("write wayland"), 1);
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut readiness)
+            .expect("wayland dispatch");
+        let snap = readiness.take();
+        assert!(!snap.should_accept_wayland());
+        assert!(snap.should_dispatch_wayland(false));
+        assert!(!snap.should_dispatch_xwayland(false, false));
+        assert!(!snap.should_poll_ipc(false));
+        // Level-triggered semantics: until drained, next dispatch fires wayland_ready again.
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut readiness)
+            .expect("level-triggered re-dispatch");
+        assert!(readiness.take().should_dispatch_wayland(false));
+        let mut buf = [0_u8; 4];
+        assert_eq!(rustix_read(&wayland_r, &mut buf).expect("drain wayland"), 1);
+
+        // Signal listener + IPC simultaneously -> only listener and IPC fire.
+        assert_eq!(
+            rustix_write(&listener_w, &[1_u8]).expect("write listener"),
+            1
+        );
+        assert_eq!(rustix_write(&ipc_w, &[1_u8]).expect("write ipc"), 1);
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut readiness)
+            .expect("listener+ipc dispatch");
+        let snap = readiness.take();
+        assert!(snap.should_accept_wayland());
+        assert!(!snap.should_dispatch_wayland(false));
+        assert!(snap.should_dispatch_wayland(true));
+        assert!(!snap.should_dispatch_xwayland(false, false));
+        assert!(snap.should_poll_ipc(false));
+        assert_eq!(
+            rustix_read(&listener_r, &mut buf).expect("drain listener"),
+            1
+        );
+        assert_eq!(rustix_read(&ipc_r, &mut buf).expect("drain ipc"), 1);
+
+        // Signal only XWayland pipe -> only XWayland fires.
+        assert_eq!(
+            rustix_write(&xwayland_w, &[1_u8]).expect("write xwayland"),
+            1
+        );
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut readiness)
+            .expect("xwayland dispatch");
+        let snap = readiness.take();
+        assert!(!snap.should_accept_wayland());
+        assert!(!snap.should_dispatch_wayland(false));
+        assert!(snap.should_dispatch_xwayland(false, false));
+        assert!(!snap.should_poll_ipc(false));
+        assert_eq!(
+            rustix_read(&xwayland_r, &mut buf).expect("drain xwayland"),
+            1
+        );
+
+        // After draining all pipes, next dispatch is completely quiet again.
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut readiness)
+            .expect("post-drain idle dispatch");
+        let snap = readiness.take();
+        assert_eq!(snap, DrmLoopReadiness::default());
+    }
+
+    #[test]
+    fn pointer_motion_commit_context_gates_cursor_plane_only_path() {
+        use super::{PointerMotionCommitContext, should_use_cursor_plane_only_commit};
+
+        let base = PointerMotionCommitContext {
+            is_pointer_motion: true,
+            woke_dpms: false,
+            ssd_hover_changed: false,
+            active_grab: false,
+            overview_active: false,
+            dnd_active: false,
+            pointer_constraint_active: false,
+            state_needs_redraw: false,
+            focused_window_changed: false,
+            focused_output_changed: false,
+            cursor_owner_output_changed: false,
+            vt_switch_pending: false,
+        };
+
+        // Pure pointer motion with unchanged state is eligible for cursor-plane-only commit.
+        assert!(should_use_cursor_plane_only_commit(base));
+
+        // Non-pointer-motion input events (keyboard, buttons, scroll) always trigger redraw.
+        assert!(!should_use_cursor_plane_only_commit(
+            PointerMotionCommitContext {
+                is_pointer_motion: false,
+                ..base
+            }
+        ));
+        // Waking a sleeping DPMS output requires a full redraw.
+        assert!(!should_use_cursor_plane_only_commit(
+            PointerMotionCommitContext {
+                woke_dpms: true,
+                ..base
+            }
+        ));
+        // SSD hover visual/icon transition requires a full redraw.
+        assert!(!should_use_cursor_plane_only_commit(
+            PointerMotionCommitContext {
+                ssd_hover_changed: true,
+                ..base
+            }
+        ));
+        // Active move/resize grab requires a full redraw.
+        assert!(!should_use_cursor_plane_only_commit(
+            PointerMotionCommitContext {
+                active_grab: true,
+                ..base
+            }
+        ));
+        // Workspace overview active requires a full redraw.
+        assert!(!should_use_cursor_plane_only_commit(
+            PointerMotionCommitContext {
+                overview_active: true,
+                ..base
+            }
+        ));
+        // Active DnD drag / drag icon requires a full redraw.
+        assert!(!should_use_cursor_plane_only_commit(
+            PointerMotionCommitContext {
+                dnd_active: true,
+                ..base
+            }
+        ));
+        // Active pointer lock or confinement constraint falls back cleanly.
+        assert!(!should_use_cursor_plane_only_commit(
+            PointerMotionCommitContext {
+                pointer_constraint_active: true,
+                ..base
+            }
+        ));
+        // Any state mutation already marking needs_redraw (e.g. cursor surface change, panel/tooltip).
+        assert!(!should_use_cursor_plane_only_commit(
+            PointerMotionCommitContext {
+                state_needs_redraw: true,
+                ..base
+            }
+        ));
+        // Focus-follows-mouse window focus transition requires a full redraw.
+        assert!(!should_use_cursor_plane_only_commit(
+            PointerMotionCommitContext {
+                focused_window_changed: true,
+                ..base
+            }
+        ));
+        // Focused output change requires a full redraw.
+        assert!(!should_use_cursor_plane_only_commit(
+            PointerMotionCommitContext {
+                focused_output_changed: true,
+                ..base
+            }
+        ));
+        // Cross-output cursor owner transition (hiding on old output & attaching on new output).
+        assert!(!should_use_cursor_plane_only_commit(
+            PointerMotionCommitContext {
+                cursor_owner_output_changed: true,
+                ..base
+            }
+        ));
+        // Pending VT switch falls back cleanly.
+        assert!(!should_use_cursor_plane_only_commit(
+            PointerMotionCommitContext {
+                vt_switch_pending: true,
+                ..base
+            }
+        ));
+    }
+
+    #[test]
+    fn plan_output_cursor_motion_commit_covers_atomic_legacy_mirror_and_fallbacks() {
+        use std::num::NonZeroU32;
+
+        use smithay::utils::Transform;
+
+        use super::{
+            AtomicCursorPlaneTracker, OutputCursorMotionSnapshot, PointerMotionCommitPlan,
+            plan_output_cursor_motion_commit,
+        };
+
+        let fb1 = framebuffer::Handle::from(NonZeroU32::new(201).expect("non-zero fb1"));
+        let fb2 = framebuffer::Handle::from(NonZeroU32::new(202).expect("non-zero fb2"));
+        let attached_active = AtomicCursorPlaneTracker {
+            available: true,
+            active: true,
+            plane_attached: true,
+        };
+
+        let atomic_owner_move = OutputCursorMotionSnapshot {
+            is_active_output: true,
+            is_mirror: false,
+            is_legacy: false,
+            pointer_on_this_output: true,
+            was_hw_cursor_active: true,
+            is_hw_cursor_active: true,
+            needs_modeset_or_first_frame: false,
+            vblank_pending: false,
+            already_needs_redraw: false,
+            atomic_cursor_move_supported: true,
+            tracker: attached_active,
+            current_atomic: Some((fb1, (320, 180), (4, 6), Transform::Normal)),
+            last_applied_atomic: Some((fb1, (300, 180), (4, 6), Transform::Normal)),
+        };
+
+        // 1. Pure atomic cursor move with unchanged FB_ID/transform -> AtomicCursorPlaneMove.
+        assert_eq!(
+            plan_output_cursor_motion_commit(atomic_owner_move),
+            PointerMotionCommitPlan::AtomicCursorPlaneMove { origin: (316, 174) }
+        );
+
+        // 2. Negative screen-space origin near top-left edge with non-zero hotspot works cleanly.
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                current_atomic: Some((fb1, (2, 1), (8, 10), Transform::Normal)),
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::AtomicCursorPlaneMove { origin: (-6, -9) }
+        );
+
+        // 3. Subpixel/clamped motion where physical origin did not change -> NoOp (0 ioctls).
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                current_atomic: Some((fb1, (300, 180), (4, 6), Transform::Normal)),
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::NoOp
+        );
+
+        // 4. Cursor sprite FB_ID swap falls back to needs_redraw = true.
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                current_atomic: Some((fb2, (320, 180), (4, 6), Transform::Normal)),
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::FallbackNeedsRedraw
+        );
+
+        // 5. Plane rotation change falls back to needs_redraw = true.
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                current_atomic: Some((fb1, (320, 180), (4, 6), Transform::_90)),
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::FallbackNeedsRedraw
+        );
+
+        // 6. Software cursor active (or just transitioned from software cursor) falls back.
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                is_hw_cursor_active: false,
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::FallbackNeedsRedraw
+        );
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                was_hw_cursor_active: false,
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::FallbackNeedsRedraw
+        );
+
+        // 7. Unattached cursor plane, pending modeset/first_frame, or missing CRTC_X/Y props fall back.
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                tracker: AtomicCursorPlaneTracker {
+                    available: true,
+                    active: true,
+                    plane_attached: false,
+                },
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::FallbackNeedsRedraw
+        );
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                needs_modeset_or_first_frame: true,
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::FallbackNeedsRedraw
+        );
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                atomic_cursor_move_supported: false,
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::FallbackNeedsRedraw
+        );
+
+        // 8. In-flight primary flip (`vblank_pending`) or already-dirty output coalesces cleanly.
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                vblank_pending: true,
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::FallbackNeedsRedraw
+        );
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                already_needs_redraw: true,
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::FallbackNeedsRedraw
+        );
+
+        // 9. Multi-monitor non-owner atomic output: detached -> NoOp; still attached -> Fallback.
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                pointer_on_this_output: false,
+                was_hw_cursor_active: false,
+                is_hw_cursor_active: false,
+                tracker: AtomicCursorPlaneTracker {
+                    available: true,
+                    active: false,
+                    plane_attached: false,
+                },
+                last_applied_atomic: None,
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::NoOp
+        );
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                pointer_on_this_output: false,
+                was_hw_cursor_active: false,
+                is_hw_cursor_active: false,
+                tracker: AtomicCursorPlaneTracker {
+                    available: true,
+                    active: false,
+                    plane_attached: true,
+                },
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::FallbackNeedsRedraw
+        );
+
+        // 10. Inactive (DPMS-off) output is always NoOp.
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                is_active_output: false,
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::NoOp
+        );
+
+        // 11. Mirrored output redraws ONLY when mirroring the pointer owner output.
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                is_mirror: true,
+                pointer_on_this_output: true,
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::FallbackNeedsRedraw
+        );
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                is_mirror: true,
+                pointer_on_this_output: false,
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::NoOp
+        );
+
+        // 12. Legacy KMS: active HW cursor already updated via move_cursor -> NoOp; software cursor -> Fallback.
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                is_legacy: true,
+                atomic_cursor_move_supported: false,
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::NoOp
+        );
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                is_legacy: true,
+                is_hw_cursor_active: false,
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::FallbackNeedsRedraw
+        );
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                is_legacy: true,
+                pointer_on_this_output: false,
+                was_hw_cursor_active: false,
+                is_hw_cursor_active: false,
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::NoOp
+        );
+    }
+
+    #[test]
+    fn submit_drm_cursor_plane_move_uses_nonblock_only_and_handles_ebusy_and_errors() {
+        use std::{
+            cell::RefCell,
+            fs::File,
+            io,
+            num::NonZeroU32,
+            os::fd::{AsFd, BorrowedFd},
+        };
+
+        use smithay::{
+            backend::drm::DrmError,
+            reexports::drm::{
+                Device as BasicDrmDevice,
+                control::{
+                    AtomicCommitFlags, Device as ControlDevice, atomic::AtomicModeReq, property,
+                },
+            },
+            utils::Transform,
+        };
+
+        use super::{
+            AtomicCursorPlaneTracker, DrmCursorPlaneAtomicProps, atomic_cursor_has_pending_update,
+            is_drm_error_busy, is_io_error_busy, submit_drm_cursor_plane_move,
+        };
+
+        #[derive(Default)]
+        struct MockCursorDrmState {
+            commits: Vec<u32>,
+            next_error: Option<i32>,
+        }
+
+        struct MockCursorDrmDevice {
+            dummy_fd: File,
+            state: RefCell<MockCursorDrmState>,
+        }
+
+        impl MockCursorDrmDevice {
+            fn new() -> Self {
+                Self {
+                    dummy_fd: File::open("/dev/null").expect("open /dev/null for mock DRM fd"),
+                    state: RefCell::new(MockCursorDrmState::default()),
+                }
+            }
+        }
+
+        impl AsFd for MockCursorDrmDevice {
+            fn as_fd(&self) -> BorrowedFd<'_> {
+                self.dummy_fd.as_fd()
+            }
+        }
+
+        impl BasicDrmDevice for MockCursorDrmDevice {}
+
+        impl ControlDevice for MockCursorDrmDevice {
+            fn atomic_commit(
+                &self,
+                flags: AtomicCommitFlags,
+                _req: AtomicModeReq,
+            ) -> io::Result<()> {
+                let mut st = self.state.borrow_mut();
+                st.commits.push(flags.bits());
+                if let Some(errno) = st.next_error.take() {
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
+                Ok(())
+            }
+        }
+
+        let drm = MockCursorDrmDevice::new();
+        let cursor_plane = plane::Handle::from(NonZeroU32::new(77).expect("non-zero cursor plane"));
+        let props = DrmCursorPlaneAtomicProps {
+            crtc_x: Some(property::Handle::from(
+                NonZeroU32::new(10).expect("non-zero CRTC_X"),
+            )),
+            crtc_y: Some(property::Handle::from(
+                NonZeroU32::new(11).expect("non-zero CRTC_Y"),
+            )),
+        };
+        let fb = framebuffer::Handle::from(NonZeroU32::new(301).expect("non-zero fb"));
+        let mut tracker = AtomicCursorPlaneTracker::default();
+        tracker.mark_ready();
+        tracker.set_active(true);
+        tracker.mark_atomic_commit_applied();
+        let mut last_applied = Some((fb, (100, 100), (4, 6), Transform::Normal));
+
+        // 1. Missing CRTC_X/CRTC_Y props fails with Unsupported without touching DRM ioctl.
+        let missing_err = submit_drm_cursor_plane_move(
+            &drm,
+            cursor_plane,
+            DrmCursorPlaneAtomicProps::default(),
+            (96, 94),
+        )
+        .expect_err("missing CRTC_X/CRTC_Y must fail");
+        assert_eq!(missing_err.kind(), io::ErrorKind::Unsupported);
+        assert!(drm.state.borrow().commits.is_empty());
+
+        // 2. Successful cursor-plane-only commit uses strictly AtomicCommitFlags::NONBLOCK
+        //    (NO PAGE_FLIP_EVENT, NO ALLOW_MODESET, NO PAGE_FLIP_ASYNC) and clears pending state.
+        let moved_state = Some((fb, (140, 120), (4, 6), Transform::Normal));
+        assert!(atomic_cursor_has_pending_update(
+            false,
+            tracker,
+            moved_state,
+            last_applied,
+        ));
+        submit_drm_cursor_plane_move(&drm, cursor_plane, props, (136, 114))
+            .expect("atomic cursor-plane-only move should succeed");
+        last_applied = moved_state;
+        assert!(!atomic_cursor_has_pending_update(
+            false,
+            tracker,
+            moved_state,
+            last_applied,
+        ));
+        let recorded = drm.state.borrow().commits.clone();
+        assert_eq!(recorded, vec![AtomicCommitFlags::NONBLOCK.bits()]);
+        assert_eq!(recorded[0] & AtomicCommitFlags::PAGE_FLIP_EVENT.bits(), 0);
+        assert_eq!(recorded[0] & AtomicCommitFlags::ALLOW_MODESET.bits(), 0);
+        assert_eq!(recorded[0] & AtomicCommitFlags::PAGE_FLIP_ASYNC.bits(), 0);
+
+        // 3. Negative screen-space origin (near top-left corner with hotspot) commits cleanly.
+        submit_drm_cursor_plane_move(&drm, cursor_plane, props, (-4, -6))
+            .expect("negative cursor origin should commit cleanly");
+
+        // 4. Kernel EBUSY leaves `last_applied` untouched so pending cursor update is preserved
+        //    for the fallback redraw, and `is_io_error_busy` classifies both errno 16 & ResourceBusy.
+        drm.state.borrow_mut().next_error = Some(16); // EBUSY
+        let next_moved = Some((fb, (200, 150), (4, 6), Transform::Normal));
+        let ebusy_err = submit_drm_cursor_plane_move(&drm, cursor_plane, props, (196, 144))
+            .expect_err("simulated EBUSY should propagate");
+        assert!(is_io_error_busy(&ebusy_err));
+        assert!(is_io_error_busy(&io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "busy"
+        )));
+        assert!(atomic_cursor_has_pending_update(
+            false,
+            tracker,
+            next_moved,
+            last_applied,
+        ));
+
+        // 5. Non-EBUSY errors (e.g. EINVAL, DeviceInactive) are NOT misclassified as busy.
+        drm.state.borrow_mut().next_error = Some(22); // EINVAL
+        let einval_err = submit_drm_cursor_plane_move(&drm, cursor_plane, props, (196, 144))
+            .expect_err("simulated EINVAL should propagate");
+        assert!(!is_io_error_busy(&einval_err));
+        assert!(!is_drm_error_busy(&DrmError::DeviceInactive));
+    }
+
+    #[test]
+    fn led_state_to_libinput_leds_maps_all_caps_num_scroll_combinations() {
+        let cases = [
+            (
+                LedState {
+                    num: None,
+                    caps: None,
+                    scroll: None,
+                },
+                LibinputLed::empty(),
+            ),
+            (
+                LedState {
+                    num: Some(false),
+                    caps: Some(false),
+                    scroll: Some(false),
+                },
+                LibinputLed::empty(),
+            ),
+            (
+                LedState {
+                    num: Some(false),
+                    caps: Some(true),
+                    scroll: Some(false),
+                },
+                LibinputLed::CAPSLOCK,
+            ),
+            (
+                LedState {
+                    num: Some(true),
+                    caps: Some(false),
+                    scroll: Some(false),
+                },
+                LibinputLed::NUMLOCK,
+            ),
+            (
+                LedState {
+                    num: Some(false),
+                    caps: Some(false),
+                    scroll: Some(true),
+                },
+                LibinputLed::SCROLLLOCK,
+            ),
+            (
+                LedState {
+                    num: Some(true),
+                    caps: Some(true),
+                    scroll: None,
+                },
+                LibinputLed::NUMLOCK | LibinputLed::CAPSLOCK,
+            ),
+            (
+                LedState {
+                    num: None,
+                    caps: Some(true),
+                    scroll: Some(true),
+                },
+                LibinputLed::CAPSLOCK | LibinputLed::SCROLLLOCK,
+            ),
+            (
+                LedState {
+                    num: Some(true),
+                    caps: Some(false),
+                    scroll: Some(true),
+                },
+                LibinputLed::NUMLOCK | LibinputLed::SCROLLLOCK,
+            ),
+            (
+                LedState {
+                    num: Some(true),
+                    caps: Some(true),
+                    scroll: Some(true),
+                },
+                LibinputLed::NUMLOCK | LibinputLed::CAPSLOCK | LibinputLed::SCROLLLOCK,
+            ),
+        ];
+
+        for (led_state, expected) in cases {
+            assert_eq!(
+                led_state_to_libinput_leds(led_state),
+                expected,
+                "unexpected libinput Led mask for {led_state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn keyboard_led_tracker_tracks_dedups_syncs_removes_and_reapplies_on_resume() {
+        #[derive(Debug, Clone)]
+        struct FakeLedDevice {
+            sysname: String,
+            keyboard_cap: bool,
+            updates: Vec<LibinputLed>,
+        }
+
+        impl FakeLedDevice {
+            fn new(sysname: &str, keyboard_cap: bool) -> Self {
+                Self {
+                    sysname: sysname.to_owned(),
+                    keyboard_cap,
+                    updates: Vec::new(),
+                }
+            }
+        }
+
+        impl KeyboardLedDevice for FakeLedDevice {
+            fn sysname(&self) -> &str {
+                &self.sysname
+            }
+
+            fn has_keyboard_capability(&self) -> bool {
+                self.keyboard_cap
+            }
+
+            fn led_update(&mut self, leds: LibinputLed) {
+                self.updates.push(leds);
+            }
+        }
+
+        let caps_only = LedState {
+            num: Some(false),
+            caps: Some(true),
+            scroll: Some(false),
+        };
+        let caps_and_num = LedState {
+            num: Some(true),
+            caps: Some(true),
+            scroll: Some(false),
+        };
+        let all_on = LedState {
+            num: Some(true),
+            caps: Some(true),
+            scroll: Some(true),
+        };
+        let all_off = LedState {
+            num: Some(false),
+            caps: Some(false),
+            scroll: Some(false),
+        };
+
+        let mut tracker: KeyboardLedTracker<FakeLedDevice> = KeyboardLedTracker::new();
+        assert!(tracker.is_empty());
+
+        // 1. Non-keyboard device (mouse/touchpad) is ignored without touching LEDs.
+        let mouse = FakeLedDevice::new("event4", false);
+        assert!(!tracker.on_device_added(mouse.clone(), caps_only));
+        assert!(tracker.is_empty());
+        assert!(!tracker.on_device_removed(&mouse));
+
+        // 2. Adding a keyboard immediately applies the current LedState.
+        assert!(tracker.on_device_added(FakeLedDevice::new("event3", true), caps_only));
+        assert_eq!(tracker.len(), 1);
+        assert_eq!(
+            tracker.get("event3").expect("event3 tracked").updates,
+            vec![LibinputLed::CAPSLOCK]
+        );
+
+        // 3. Duplicate DeviceAdded for the same sysname deduplicates without growing the map
+        //    and applies the latest LedState cleanly.
+        assert!(tracker.on_device_added(FakeLedDevice::new("event3", true), caps_and_num));
+        assert_eq!(tracker.len(), 1);
+        assert_eq!(
+            tracker.get("event3").expect("event3 tracked").updates,
+            vec![LibinputLed::CAPSLOCK | LibinputLed::NUMLOCK]
+        );
+
+        // 4. Adding a second keyboard (e.g. external USB or composite keyboard+pointer) syncs it
+        //    immediately with current LedState.
+        assert!(tracker.on_device_added(FakeLedDevice::new("event9", true), caps_and_num));
+        assert_eq!(tracker.len(), 2);
+        assert_eq!(
+            tracker.get("event9").expect("event9 tracked").updates,
+            vec![LibinputLed::CAPSLOCK | LibinputLed::NUMLOCK]
+        );
+
+        // 5. flush_pending(None) is a no-op; flush_pending(Some(...)) updates ALL keyboards.
+        assert_eq!(tracker.flush_pending(None), None);
+        assert_eq!(tracker.flush_pending(Some(all_on)), Some(2));
+        let all_leds = LibinputLed::NUMLOCK | LibinputLed::CAPSLOCK | LibinputLed::SCROLLLOCK;
+        assert_eq!(
+            tracker.get("event3").expect("event3 tracked").updates,
+            vec![LibinputLed::CAPSLOCK | LibinputLed::NUMLOCK, all_leds]
+        );
+        assert_eq!(
+            tracker.get("event9").expect("event9 tracked").updates,
+            vec![LibinputLed::CAPSLOCK | LibinputLed::NUMLOCK, all_leds]
+        );
+
+        // 6. VT resume unconditionally re-applies current LedState across all tracked keyboards.
+        assert_eq!(tracker.reapply_on_resume(all_on), 2);
+        assert_eq!(
+            tracker.get("event3").expect("event3 tracked").updates,
+            vec![
+                LibinputLed::CAPSLOCK | LibinputLed::NUMLOCK,
+                all_leds,
+                all_leds,
+            ]
+        );
+        assert_eq!(
+            tracker.get("event9").expect("event9 tracked").updates,
+            vec![
+                LibinputLed::CAPSLOCK | LibinputLed::NUMLOCK,
+                all_leds,
+                all_leds,
+            ]
+        );
+
+        // 7. Removing event3 stops further updates to it while continuing to update event9.
+        let removed_dev = FakeLedDevice::new("event3", true);
+        assert!(tracker.on_device_removed(&removed_dev));
+        assert!(!tracker.on_device_removed(&removed_dev));
+        assert_eq!(tracker.len(), 1);
+        assert!(tracker.get("event3").is_none());
+
+        assert_eq!(tracker.apply_led_state(all_off), 1);
+        assert_eq!(
+            tracker.get("event9").expect("event9 tracked").updates,
+            vec![
+                LibinputLed::CAPSLOCK | LibinputLed::NUMLOCK,
+                all_leds,
+                all_leds,
+                LibinputLed::empty(),
+            ]
         );
     }
 }

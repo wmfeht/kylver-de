@@ -27,7 +27,8 @@ use kylver_luau::{
     ExtensionKind, ExtensionManager, ExtensionStatus, ManifestSource, ModalCtx, ModalSpec,
 };
 use kylver_protocol::ipc::{
-    ActivitySnapshot, AppCatalogWireEntry, PanelSummary, sd_notify_ready, sd_notify_stopping,
+    ActivitySnapshot, AppCatalogWireEntry, PanelSummary, SyncCommand, sd_notify_ready,
+    sd_notify_stopping,
 };
 use kylver_protocol::shm_ring::FrameCommitMeta;
 use kylver_services::bluetooth::validate_bluetooth_address;
@@ -58,9 +59,9 @@ use crate::luau_host::{
     sync_extensions_config,
 };
 use crate::overlay_host::{
-    BarAnchorRegistry, BarSection, LogicalRect, PopupCoordinator, TOOLTIP_BORDER_WIDTH,
-    TOOLTIP_OFFSET_PX, TooltipCommand, TooltipManager, TooltipRequest,
-    compute_request_tooltip_rect, estimate_tooltip_size, fallback_anchor_for_section,
+    BarAnchorRegistry, BarSection, LogicalRect, PopupCoordinator, TOOLTIP_OFFSET_PX,
+    TooltipCommand, TooltipManager, TooltipRequest, compute_request_tooltip_rect,
+    estimate_tooltip_size_with_style, fallback_anchor_for_section,
 };
 use crate::panel_runtime::PanelRuntimeError;
 use crate::signals::ShutdownSignalWatcher;
@@ -87,6 +88,13 @@ pub const PORTAL_PICKER_MODAL_EXTENSION_ID: &str = "kylver.portal-picker";
 /// Canonical modal command alias for Kylver's unified session confirmation dialog
 /// (`kylver.menu-dialog`).
 pub const MENU_CONFIRM_MODAL_ID: &str = "menu.confirm";
+
+/// Reserved internal `kylver_shell_v1.shell_command` target used by `kylver` to relay
+/// `ControlRequest::Sync` operations to [`ServiceHub::sync`].
+pub const SYNC_SHELL_COMMAND_TARGET: &str = "__kylver_sync__";
+
+/// Action name paired with [`SYNC_SHELL_COMMAND_TARGET`] on `kylver_shell_v1.shell_command`.
+pub const SYNC_SHELL_COMMAND_ACTION: &str = "sync";
 
 /// Default countdown duration in seconds for destructive session confirmations (`0` disables
 /// automatic countdown).
@@ -146,6 +154,7 @@ trait PanelTransport {
     fn set_exclusive_zone(&self, zone: Option<(BarEdge, u32)>);
     fn set_keyboard_interactivity(&self, mode: KeyboardMode);
     fn set_visible(&self, visible: bool);
+    fn set_input_region(&self, rects: Option<&[(i32, i32, i32, i32)]>);
     fn commit_frame(&self, meta: &FrameCommitMeta);
 }
 
@@ -172,6 +181,10 @@ impl PanelTransport for WaylandPanelHandle {
 
     fn set_visible(&self, visible: bool) {
         WaylandPanelHandle::set_visible(self, visible);
+    }
+
+    fn set_input_region(&self, rects: Option<&[(i32, i32, i32, i32)]>) {
+        WaylandPanelHandle::set_input_region(self, rects);
     }
 
     fn commit_frame(&self, meta: &FrameCommitMeta) {
@@ -388,6 +401,7 @@ struct MountedPanel {
     last_exclusive_zone: Option<(BarEdge, u32)>,
     last_keyboard_mode: Option<KeyboardMode>,
     last_visible: Option<bool>,
+    last_input_region: Option<Vec<(i32, i32, i32, i32)>>,
     last_frame_time: Instant,
     in_flight_seq: Option<u32>,
     wayland: Box<dyn PanelTransport>,
@@ -693,9 +707,13 @@ impl ShellHost {
             activity_dispatcher.dispatch(ShellAction::SimulateUserActivity);
         });
 
-        let tooltip_radius = (initial_snapshot.theme.tokens.base_radius * 1.5).clamp(0.0, 12.0);
         self.tooltips
-            .set_style(TOOLTIP_BORDER_WIDTH, tooltip_radius);
+            .set_style_from_tokens(&initial_snapshot.theme.tokens);
+
+        let (sync_reply_tx, sync_reply_rx): (
+            Sender<DeferredShellReply>,
+            Channel<DeferredShellReply>,
+        ) = channel::channel();
 
         let (activity_pipewire_ready, activity_media_ready, activity_tray_ready) =
             initial_activity_service_readiness(
@@ -708,6 +726,7 @@ impl ShellHost {
             hub: self.hub.clone(),
             wayland: wayland_state,
             dispatcher,
+            sync_reply_tx: Some(sync_reply_tx),
             bar_factory: self.bar_factory.take(),
             cutouts: self.cutouts,
             bar_anchors: self.bar_anchors,
@@ -817,6 +836,26 @@ impl ShellHost {
                 |event, _, rt: &mut HostRuntime<WaylandShellState>| {
                     if let ChannelEvent::Msg(snapshot) = event {
                         rt.apply_service_snapshot(snapshot);
+                    }
+                },
+            )
+            .map_err(|err| err.error)?;
+
+        let reply_conn = connection.clone();
+        loop_handle
+            .insert_source(
+                sync_reply_rx,
+                move |event, _, rt: &mut HostRuntime<WaylandShellState>| {
+                    if let ChannelEvent::Msg(reply) = event {
+                        rt.wayland.shell_reply(reply.seq, reply.ok, &reply.payload);
+                        if let Err(err) = reply_conn.flush()
+                            && !is_would_block(&err)
+                        {
+                            tracing::debug!(
+                                error = %err,
+                                "Wayland flush after deferred sync shell_reply failed"
+                            );
+                        }
                     }
                 },
             )
@@ -1149,10 +1188,17 @@ fn run_event_loop<T: HostTransport>(
 #[cfg(test)]
 type LaunchedDesktopAppLog = Arc<Mutex<Vec<(String, u32, String, Vec<String>, bool)>>>;
 
+struct DeferredShellReply {
+    seq: u32,
+    ok: bool,
+    payload: String,
+}
+
 struct HostRuntime<T: HostTransport> {
     hub: ServiceHub,
     wayland: T,
     dispatcher: ShellDispatcher,
+    sync_reply_tx: Option<Sender<DeferredShellReply>>,
     bar_factory: Option<BarDriverFactory>,
     cutouts: DisplayCutouts,
     bar_anchors: Arc<BarAnchorRegistry>,
@@ -1681,6 +1727,7 @@ impl<T: HostTransport> HostRuntime<T> {
             last_exclusive_zone: None,
             last_keyboard_mode: None,
             last_visible: None,
+            last_input_region: None,
             last_frame_time: Instant::now(),
             in_flight_seq: None,
             wayland: wayland_panel,
@@ -1791,6 +1838,8 @@ impl<T: HostTransport> HostRuntime<T> {
             panel.last_keyboard_mode = Some(kb_mode);
         }
 
+        sync_panel_input_region(panel);
+
         if panel.last_visible != Some(visible) {
             panel.wayland.set_visible(visible);
             panel.last_visible = Some(visible);
@@ -1873,8 +1922,11 @@ impl<T: HostTransport> HostRuntime<T> {
         }
 
         if theme_changed {
-            let radius = (self.latest_snapshot.theme.tokens.base_radius * 1.5).clamp(0.0, 12.0);
-            self.tooltips.set_style(TOOLTIP_BORDER_WIDTH, radius);
+            self.tooltips
+                .set_style_from_tokens(&self.latest_snapshot.theme.tokens);
+            if let Some(req) = self.tooltips.visible_request() {
+                self.apply_tooltip_command(TooltipCommand::Show(req));
+            }
         }
 
         if config_changed || idle_changed || power_changed {
@@ -2013,11 +2065,18 @@ impl<T: HostTransport> HostRuntime<T> {
             match event {
                 WaylandEvent::OutputChanged(change) => self.handle_output_change(change),
                 WaylandEvent::StateSnapshot(snapshot) => {
+                    let was_dpms_on = self.idle_daemon.lock_status().dpms_on;
+                    let next_dpms_on = snapshot.dpms_on;
                     let _ = self
                         .idle_daemon
-                        .sync_from_compositor_snapshot(snapshot.locked, snapshot.dpms_on);
+                        .sync_from_compositor_snapshot(snapshot.locked, next_dpms_on);
                     self.idle_daemon.sync_to_service(self.hub.idle());
                     self.hub.update_compositor_snapshot(*snapshot);
+                    if was_dpms_on && !next_dpms_on {
+                        self.hub.monitors().invalidate_cache(None);
+                    } else if !was_dpms_on && next_dpms_on {
+                        let _ = self.hub.monitors().request_refresh_if_stale();
+                    }
                 }
                 WaylandEvent::ThemeChanged(toml_payload) => {
                     if let Err(err) = self.hub.apply_theme_toml(&toml_payload) {
@@ -2060,6 +2119,18 @@ impl<T: HostTransport> HostRuntime<T> {
                 } => {
                     let _ = self.idle_daemon.on_dpms_changed(&output_name, powered);
                     self.idle_daemon.sync_to_service(self.hub.idle());
+                    let trimmed = output_name.trim();
+                    let target = (!trimmed.is_empty()).then_some(trimmed);
+                    if !powered {
+                        self.hub.monitors().invalidate_cache(target);
+                    } else if let Some(connector) = target {
+                        let _ = self
+                            .hub
+                            .monitors()
+                            .request_connector_refresh_if_stale(connector);
+                    } else {
+                        let _ = self.hub.monitors().request_refresh_if_stale();
+                    }
                 }
                 WaylandEvent::LockStateChanged { locked, secure } => {
                     let _ = self.idle_daemon.on_lock_state_changed(locked, secure);
@@ -2658,8 +2729,8 @@ impl<T: HostTransport> HostRuntime<T> {
                     .map(|o| format!("bar:{}", o.connector_name))
             });
 
-        let radius = (self.latest_snapshot.theme.tokens.base_radius * 1.5).clamp(0.0, 12.0);
-        self.tooltips.set_style(TOOLTIP_BORDER_WIDTH, radius);
+        self.tooltips
+            .set_style_from_tokens(&self.latest_snapshot.theme.tokens);
 
         let request = TooltipRequest {
             owner_id: owner,
@@ -2691,7 +2762,8 @@ impl<T: HostTransport> HostRuntime<T> {
         match cmd {
             TooltipCommand::Show(req) => {
                 let rect = self.tooltips.active_rect().unwrap_or_else(|| {
-                    let est = estimate_tooltip_size(&req.text);
+                    let style = self.tooltips.tooltip_style();
+                    let est = estimate_tooltip_size_with_style(&req.text, &style);
                     compute_request_tooltip_rect(&req, est, TOOLTIP_OFFSET_PX)
                 });
                 let target_output = req
@@ -3553,21 +3625,12 @@ impl<T: HostTransport> HostRuntime<T> {
     fn handle_capture_command(&mut self, action: &str, args_json: &str) {
         match action {
             "overlay" | "show" | "open" => {
-                // Close any open bar popup/launcher so the capture overlay owns focus cleanly.
-                let _ = self
-                    .popups
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .dismiss();
-                self.set_panel_visibility(LUAU_PANEL_SURFACE_ID, false);
-                let launcher_id = self.launcher_panel_id.clone();
-                if self
-                    .panels
-                    .get(&launcher_id)
-                    .is_some_and(|p| p.driver.is_visible())
-                {
-                    self.set_panel_visibility(&launcher_id, false);
-                }
+                // Keep any open Start Menu (`launcher`), bar popout (`luau-panel`), or modal
+                // (`luau-modal`) visible beneath `capture-overlay` so users can screenshot or
+                // record them. The compositor stacks `capture-overlay` strictly above all other
+                // shell panels for rendering, pointer hit-testing, and exclusive keyboard focus,
+                // while excluding `capture-overlay` itself from captured frames.
+                self.held_repeat = None;
 
                 let mode = serde_json::from_str::<serde_json::Value>(args_json)
                     .ok()
@@ -3693,6 +3756,11 @@ impl<T: HostTransport> HostRuntime<T> {
     }
 
     fn handle_shell_command(&mut self, seq: u32, target: &str, action: &str, args_json: &str) {
+        if target == SYNC_SHELL_COMMAND_TARGET {
+            self.dispatch_sync_shell_command(seq, action, args_json);
+            return;
+        }
+
         let args = parse_command_args(args_json);
         let result: Result<serde_json::Value, String> = match target {
             "shell" => self.handle_builtin_shell_command(action, &args),
@@ -3747,6 +3815,16 @@ impl<T: HostTransport> HostRuntime<T> {
             },
         };
 
+        self.finish_shell_command_reply(seq, target, action, result);
+    }
+
+    fn finish_shell_command_reply(
+        &self,
+        seq: u32,
+        target: &str,
+        action: &str,
+        result: Result<serde_json::Value, String>,
+    ) {
         if seq == 0 {
             if let Err(err_msg) = result {
                 tracing::debug!(
@@ -3759,16 +3837,78 @@ impl<T: HostTransport> HostRuntime<T> {
             return;
         }
 
-        match result {
-            Ok(val) => {
-                let payload = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned());
-                self.wayland.shell_reply(seq, true, &payload);
+        let (ok, payload) = encode_shell_command_reply(result);
+        self.wayland.shell_reply(seq, ok, &payload);
+    }
+
+    fn dispatch_sync_shell_command(&self, seq: u32, action: &str, args_json: &str) {
+        let cmd = match parse_sync_shell_command(action, args_json) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                self.finish_shell_command_reply(seq, SYNC_SHELL_COMMAND_TARGET, action, Err(err));
+                return;
             }
-            Err(err_msg) => {
-                let payload = serde_json::json!({ "error": err_msg }).to_string();
-                self.wayland.shell_reply(seq, false, &payload);
-            }
+        };
+
+        // Live `calloop` hosts offload disk I/O, Luau reducer evaluation, and `gsettings`/reload
+        // hooks onto `ServiceHub`'s blocking worker pool so UI frames never stall, delivering the
+        // completed reply back onto the `calloop` thread via `sync_reply_tx`.
+        if let Some(reply_tx) = self.sync_reply_tx.clone() {
+            let hub = self.hub.clone();
+            let action_owned = action.to_owned();
+            drop(self.hub.spawn_blocking(move || {
+                let result = match catch_unwind(AssertUnwindSafe(|| {
+                    let inputs = hub.sync_runtime_inputs();
+                    hub.sync()
+                        .handle_ipc_command(&cmd, &inputs)
+                        .map_err(|err| err.to_string())
+                })) {
+                    Ok(res) => res,
+                    Err(payload) => {
+                        let msg = panic_payload_message(payload.as_ref());
+                        tracing::error!(
+                            panic = %msg,
+                            "isolated panic while executing background sync IPC command"
+                        );
+                        Err(format!("sync command panicked: {msg}"))
+                    }
+                };
+
+                if seq == 0 {
+                    if let Err(err_msg) = result {
+                        tracing::debug!(
+                            target = SYNC_SHELL_COMMAND_TARGET,
+                            action = %action_owned,
+                            error = %err_msg,
+                            "fire-and-forget sync shell_command failed"
+                        );
+                    }
+                    return;
+                }
+
+                let (ok, payload) = encode_shell_command_reply(result);
+                if reply_tx
+                    .send(DeferredShellReply { seq, ok, payload })
+                    .is_err()
+                {
+                    tracing::debug!(
+                        seq,
+                        "dropping deferred sync shell_reply because shell event loop shut down"
+                    );
+                }
+            }));
+            return;
         }
+
+        // Offline/headless unit tests without a `calloop` reply channel execute synchronously for
+        // deterministic, zero-flake assertions.
+        let inputs = self.hub.sync_runtime_inputs();
+        let result = self
+            .hub
+            .sync()
+            .handle_ipc_command(&cmd, &inputs)
+            .map_err(|err| err.to_string());
+        self.finish_shell_command_reply(seq, SYNC_SHELL_COMMAND_TARGET, action, result);
     }
 
     fn handle_polkit_command(
@@ -4306,6 +4446,7 @@ impl<T: HostTransport> HostRuntime<T> {
                 Ok(serde_json::json!({ "ok": true, "cleared": cleared }))
             }
             "monitors-brightness" => {
+                let _ = self.hub.monitors().request_refresh_if_stale();
                 let map = self.hub.snapshot().brightness_by_connector;
                 serde_json::to_value(&map)
                     .map_err(|err| format!("failed to serialize monitor brightness: {err}"))
@@ -4946,6 +5087,7 @@ impl<T: HostTransport> HostRuntime<T> {
                             .wayland
                             .attach_ring(panel.driver.ring_fd(), panel.driver.ring_byte_size());
                     }
+                    sync_panel_input_region(panel);
                     panel.wayland.commit_frame(&meta);
                     panel.in_flight_seq = Some(meta.frame_seq);
                 }
@@ -5409,6 +5551,24 @@ fn guard_panel_call<R>(panel_id: &str, op: &str, f: impl FnOnce() -> R) -> Optio
     }
 }
 
+fn sync_panel_input_region(panel: &mut MountedPanel) {
+    let Some(raw) = guard_panel_call(&panel.panel_id, "input_region", || {
+        panel.driver.input_region()
+    }) else {
+        return;
+    };
+    let next = raw.map(|rects| {
+        rects
+            .into_iter()
+            .filter_map(LogicalRect::to_protocol_input_rect)
+            .collect::<Vec<_>>()
+    });
+    if panel.last_input_region != next {
+        panel.wayland.set_input_region(next.as_deref());
+        panel.last_input_region = next;
+    }
+}
+
 fn parse_command_args(args_json: &str) -> Vec<String> {
     let trimmed = args_json.trim();
     if trimmed.is_empty() {
@@ -5426,6 +5586,29 @@ fn parse_command_args(args_json: &str) -> Vec<String> {
         Ok(serde_json::Value::Null) => Vec::new(),
         Ok(other) => vec![other.to_string()],
         Err(_) => vec![trimmed.to_owned()],
+    }
+}
+
+fn parse_sync_shell_command(action: &str, args_json: &str) -> Result<SyncCommand, String> {
+    if action != SYNC_SHELL_COMMAND_ACTION {
+        return Err(format!("unknown sync command action `{action}`"));
+    }
+    let cmd: SyncCommand = serde_json::from_str(args_json.trim())
+        .map_err(|err| format!("invalid sync command payload: {err}"))?;
+    cmd.validate().map_err(str::to_owned)?;
+    Ok(cmd)
+}
+
+fn encode_shell_command_reply(result: Result<serde_json::Value, String>) -> (bool, String) {
+    match result {
+        Ok(val) => {
+            let payload = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned());
+            (true, payload)
+        }
+        Err(err_msg) => {
+            let payload = serde_json::json!({ "error": err_msg }).to_string();
+            (false, payload)
+        }
     }
 }
 
@@ -5728,10 +5911,12 @@ mod tests {
     use crate::cutout::NotchSpec;
     use crate::overlay_host::{
         BarSection, BarWidgetAnchor, TOOLTIP_INITIAL_DELAY, TOOLTIP_WARM_WINDOW,
-        TOOLTIP_WATCHDOG_INTERVAL, TooltipRequest,
+        TOOLTIP_WATCHDOG_INTERVAL, TooltipRequest, estimate_tooltip_size,
     };
     use crate::panel_runtime::RunePanelComponent;
     use crate::surface::SurfaceSpec;
+
+    type RecordedInputRegion = (String, Option<Vec<(i32, i32, i32, i32)>>);
 
     #[derive(Default)]
     struct MockRecords {
@@ -5743,7 +5928,9 @@ mod tests {
         geometries: Vec<(String, (i32, i32, u32, u32))>,
         keyboard_modes: Vec<(String, KeyboardMode)>,
         visibilities: Vec<(String, bool)>,
+        input_regions: Vec<RecordedInputRegion>,
         shell_replies: Vec<(u32, bool, String)>,
+        capture_requests: Vec<(String, String)>,
         quit_session_calls: usize,
         night_light_calls: Vec<(bool, u32, String)>,
         dpms_calls: Vec<(DpmsMode, Option<String>)>,
@@ -5800,6 +5987,17 @@ mod tests {
                 .expect("records lock")
                 .visibilities
                 .push((self.panel_id.clone(), visible));
+        }
+
+        fn set_input_region(&self, rects: Option<&[(i32, i32, i32, i32)]>) {
+            self.records
+                .lock()
+                .expect("records lock")
+                .input_regions
+                .push((
+                    self.panel_id.clone(),
+                    rects.map(<[(i32, i32, i32, i32)]>::to_vec),
+                ));
         }
 
         fn commit_frame(&self, meta: &FrameCommitMeta) {
@@ -5915,7 +6113,13 @@ mod tests {
                 .push((seq, ok, json_payload.to_owned()));
         }
 
-        fn capture_request(&self, _action: &str, _args_json: &str) {}
+        fn capture_request(&self, action: &str, args_json: &str) {
+            self.records
+                .lock()
+                .expect("records lock")
+                .capture_requests
+                .push((action.to_owned(), args_json.to_owned()));
+        }
 
         fn quit_session(&self) -> bool {
             self.records
@@ -6086,6 +6290,7 @@ mod tests {
             hub,
             wayland: transport,
             dispatcher: ShellDispatcher::noop(),
+            sync_reply_tx: None,
             bar_factory: Some(Box::new(|out, _disp| {
                 let spec =
                     SurfaceSpec::bar(format!("bar:{}", out.connector_name), BarEdge::Top, 30.0);
@@ -6529,6 +6734,7 @@ kinds = ["service"]
             hub: hub.clone(),
             wayland: transport,
             dispatcher: ShellDispatcher::noop(),
+            sync_reply_tx: None,
             bar_factory: None,
             cutouts: DisplayCutouts::empty(),
             bar_anchors: Arc::new(BarAnchorRegistry::new()),
@@ -9892,6 +10098,889 @@ return M
         assert_eq!(
             launched_guard[1],
             ("htop".to_owned(), 2, "htop".to_owned(), Vec::new(), true)
+        );
+    }
+
+    #[test]
+    fn shell_command_sync_handles_list_status_tone_preview_and_invalid_inherit() {
+        use kylver_protocol::ipc::{
+            SyncPreviewReport, SyncRunReport, SyncStatusSnapshot, SyncTargetRunOutcome,
+            SyncTargetState, SyncToneOverride,
+        };
+        use kylver_services::ServicePaths;
+        use kylver_tokens::ThemeTone;
+
+        let tmp = tempfile::TempDir::new().expect("create tempdir");
+        let paths = ServicePaths::in_dir(tmp.path());
+
+        // Create a real hermetically isolated sync plugin under `config/kylver/sync/kylver.test-app/`.
+        let plugin_dir = tmp.path().join("config/kylver/sync/kylver.test-app");
+        std::fs::create_dir_all(&plugin_dir).expect("mkdir plugin");
+        std::fs::write(
+            plugin_dir.join("manifest.toml"),
+            r#"
+id = "kylver.test-app"
+name = "Test App"
+version = "0.1.0"
+kind = "sync"
+entry = "sync.luau"
+category = "terminal"
+description = "Hermetic test sync target"
+default_mode = "always"
+
+[detect]
+binaries = []
+paths = []
+
+[permissions]
+writes = ["$XDG_CONFIG_HOME/test-app/theme.conf"]
+reads = []
+gsettings_schemas = []
+signals = []
+commands = []
+"#,
+        )
+        .expect("write manifest.toml");
+        std::fs::write(
+            plugin_dir.join("sync.luau"),
+            r#"
+--!strict
+local Sync = {}
+function Sync.reduce(ctx: SyncContext): SyncPlan
+	return {
+		ops = {
+			{
+				kind = "write",
+				path = "$XDG_CONFIG_HOME/test-app/theme.conf",
+				content = "tone=" .. ctx.theme.tone .. "\nbg=" .. ctx.theme.surface.base .. "\n",
+			},
+		},
+	}
+end
+return Sync
+"#,
+        )
+        .expect("write sync.luau");
+
+        let hub = ServiceHub::with_paths(paths);
+        let (mut runtime, records) =
+            new_test_host_with_hub(hub, DisplayCutouts::empty(), tmp.path().join("stay-awake"));
+
+        let send_sync = |rt: &mut HostRuntime<MockHostTransport>,
+                         recs: &Arc<Mutex<MockRecords>>,
+                         seq: u32,
+                         cmd: &SyncCommand|
+         -> (bool, String) {
+            let args_json = serde_json::to_string(cmd).expect("serialize SyncCommand");
+            rt.wayland.push_event(WaylandEvent::ShellCommand {
+                seq,
+                target: SYNC_SHELL_COMMAND_TARGET.to_owned(),
+                action: SYNC_SHELL_COMMAND_ACTION.to_owned(),
+                args_json,
+            });
+            rt.process_wayland_events();
+            let rec = recs.lock().expect("records lock");
+            let last = rec.shell_replies.last().expect("expected shell_reply");
+            assert_eq!(last.0, seq);
+            (last.1, last.2.clone())
+        };
+
+        // 1. List discovers our plugin with default tone and never-run status.
+        let (ok, payload) = send_sync(&mut runtime, &records, 1, &SyncCommand::List);
+        assert!(ok, "List must succeed: {payload}");
+        let list_snap: SyncStatusSnapshot =
+            serde_json::from_str(&payload).expect("decode SyncStatusSnapshot");
+        assert_eq!(list_snap.global_tone, ThemeTone::Default);
+        assert_eq!(list_snap.targets.len(), 1);
+        assert_eq!(list_snap.targets[0].id, "kylver.test-app");
+        assert!(list_snap.targets[0].active);
+
+        // 2. Preview produces unified diff with ZERO disk writes.
+        let target_file = tmp.path().join("config/test-app/theme.conf");
+        assert!(!target_file.exists());
+        let (ok, payload) = send_sync(
+            &mut runtime,
+            &records,
+            2,
+            &SyncCommand::Preview {
+                target: Some("kylver.test-app".to_owned()),
+            },
+        );
+        assert!(ok, "Preview must succeed: {payload}");
+        let preview: SyncPreviewReport =
+            serde_json::from_str(&payload).expect("decode SyncPreviewReport");
+        assert_eq!(preview.targets.len(), 1);
+        assert_eq!(preview.targets[0].files.len(), 1);
+        assert!(preview.targets[0].files[0].changed);
+        assert!(
+            preview.targets[0].files[0]
+                .unified_diff
+                .contains("+tone=default")
+        );
+        assert!(!target_file.exists(), "Preview must not write to disk");
+
+        // 3. Global SetTone(Darker) updates global tone and reconciles the active target.
+        let (ok, payload) = send_sync(
+            &mut runtime,
+            &records,
+            3,
+            &SyncCommand::SetTone {
+                target: None,
+                tone: SyncToneOverride::Darker,
+            },
+        );
+        assert!(ok, "SetTone(Darker) must succeed: {payload}");
+        let run_report: SyncRunReport =
+            serde_json::from_str(&payload).expect("decode SyncRunReport");
+        assert_eq!(run_report.targets.len(), 1);
+        assert_eq!(run_report.targets[0].status, SyncTargetState::Ok);
+        assert_eq!(run_report.targets[0].files_written, 1);
+        let written = std::fs::read_to_string(&target_file).expect("read synced file");
+        assert!(written.contains("tone=darker"));
+
+        // 4. Status reflects updated global tone and synced target status.
+        let (ok, payload) = send_sync(&mut runtime, &records, 4, &SyncCommand::Status);
+        assert!(ok, "Status must succeed: {payload}");
+        let status_snap: SyncStatusSnapshot =
+            serde_json::from_str(&payload).expect("decode SyncStatusSnapshot");
+        assert_eq!(status_snap.global_tone, ThemeTone::Darker);
+        assert_eq!(status_snap.targets[0].effective_tone, ThemeTone::Darker);
+        assert_eq!(status_snap.targets[0].status, SyncTargetState::Ok);
+
+        // 5. Invalid global SetTone(Inherit) returns ok=false with a clear error message.
+        let (ok, payload) = send_sync(
+            &mut runtime,
+            &records,
+            5,
+            &SyncCommand::SetTone {
+                target: None,
+                tone: SyncToneOverride::Inherit,
+            },
+        );
+        assert!(!ok, "global SetTone(Inherit) must fail");
+        let err_val: serde_json::Value = serde_json::from_str(&payload).expect("decode error JSON");
+        assert!(
+            err_val["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("inherit")),
+            "expected inherit diagnostic, got {err_val}"
+        );
+
+        // 6. Revert cleanly removes the Kylver-created file and returns SyncTargetRunOutcome.
+        let (ok, payload) = send_sync(
+            &mut runtime,
+            &records,
+            6,
+            &SyncCommand::Revert {
+                target: "kylver.test-app".to_owned(),
+            },
+        );
+        assert!(ok, "Revert must succeed: {payload}");
+        let revert: SyncTargetRunOutcome =
+            serde_json::from_str(&payload).expect("decode SyncTargetRunOutcome");
+        assert_eq!(revert.target_id, "kylver.test-app");
+        assert_eq!(revert.status, SyncTargetState::Ok);
+        assert_eq!(revert.files_written, 1);
+        assert!(
+            !target_file.exists(),
+            "Revert must remove Kylver-created file"
+        );
+    }
+
+    #[test]
+    fn shell_command_sync_offloads_to_blocking_pool_and_replies_on_calloop_thread() {
+        use kylver_protocol::ipc::{SyncStatusSnapshot, SyncToneOverride};
+        use kylver_tokens::ThemeTone;
+
+        let (mut runtime, records) = new_test_host(DisplayCutouts::empty());
+        let (reply_tx, reply_rx): (Sender<DeferredShellReply>, Channel<DeferredShellReply>) =
+            channel::channel();
+        runtime.sync_reply_tx = Some(reply_tx);
+
+        let mut event_loop: EventLoop<'_, HostRuntime<MockHostTransport>> =
+            EventLoop::try_new().expect("create calloop EventLoop");
+        let calloop_thread = std::thread::current().id();
+        let reply_thread: Arc<Mutex<Option<std::thread::ThreadId>>> = Arc::new(Mutex::new(None));
+        let reply_thread_cb = Arc::clone(&reply_thread);
+        event_loop
+            .handle()
+            .insert_source(
+                reply_rx,
+                move |event, _, rt: &mut HostRuntime<MockHostTransport>| {
+                    if let ChannelEvent::Msg(reply) = event {
+                        *reply_thread_cb.lock().expect("reply_thread lock") =
+                            Some(std::thread::current().id());
+                        rt.wayland.shell_reply(reply.seq, reply.ok, &reply.payload);
+                    }
+                },
+            )
+            .expect("insert sync_reply_rx source");
+
+        // 1. Valid command is offloaded to the blocking pool and does NOT send an immediate inline
+        //    reply on the calling turn.
+        runtime.wayland.push_event(WaylandEvent::ShellCommand {
+            seq: 77,
+            target: SYNC_SHELL_COMMAND_TARGET.to_owned(),
+            action: SYNC_SHELL_COMMAND_ACTION.to_owned(),
+            args_json: serde_json::to_string(&SyncCommand::Status).expect("encode Status"),
+        });
+        runtime.process_wayland_events();
+        assert!(
+            records
+                .lock()
+                .expect("records lock")
+                .shell_replies
+                .is_empty(),
+            "offloaded sync command must not block or emit inline reply before calloop dispatch"
+        );
+
+        // Drive calloop until the background blocking worker delivers the DeferredShellReply.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            event_loop
+                .dispatch(Some(Duration::from_millis(50)), &mut runtime)
+                .expect("dispatch calloop");
+            if !records
+                .lock()
+                .expect("records lock")
+                .shell_replies
+                .is_empty()
+            {
+                break;
+            }
+        }
+
+        assert_eq!(
+            *reply_thread.lock().expect("reply_thread lock"),
+            Some(calloop_thread),
+            "deferred shell_reply must be emitted on the calloop thread"
+        );
+        {
+            let rec = records.lock().expect("records lock");
+            assert_eq!(rec.shell_replies.len(), 1);
+            assert_eq!(rec.shell_replies[0].0, 77);
+            assert!(rec.shell_replies[0].1);
+            let snap: SyncStatusSnapshot =
+                serde_json::from_str(&rec.shell_replies[0].2).expect("decode SyncStatusSnapshot");
+            assert_eq!(snap.global_tone, ThemeTone::Default);
+        }
+
+        // 2. Invalid command fails fast on validation without needing a blocking worker round-trip.
+        runtime.wayland.push_event(WaylandEvent::ShellCommand {
+            seq: 78,
+            target: SYNC_SHELL_COMMAND_TARGET.to_owned(),
+            action: SYNC_SHELL_COMMAND_ACTION.to_owned(),
+            args_json: serde_json::to_string(&SyncCommand::SetTone {
+                target: None,
+                tone: SyncToneOverride::Inherit,
+            })
+            .expect("encode invalid SetTone"),
+        });
+        runtime.process_wayland_events();
+        {
+            let rec = records.lock().expect("records lock");
+            let last = rec
+                .shell_replies
+                .last()
+                .expect("fast validation error reply");
+            assert_eq!(last.0, 78);
+            assert!(!last.1);
+            assert!(last.2.contains("inherit"));
+        }
+    }
+
+    #[test]
+    fn host_monitors_brightness_and_dpms_wake_refresh_stale_ddc_on_demand() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let drm_dir = tmp.path().join("drm");
+        let bl_dir = tmp.path().join("backlight");
+        std::fs::create_dir_all(drm_dir.join("card0-DP-1/ddc/i2c-7")).expect("mkdir ddc");
+        std::fs::create_dir_all(&bl_dir).expect("mkdir backlight");
+
+        let transport = Arc::new(kylver_services::InMemoryDdcTransport::new().with_bus(7, 65));
+        let ttl = Duration::from_millis(45);
+        let monitors = kylver_services::MonitorBrightnessService::with_deps(
+            drm_dir,
+            bl_dir,
+            transport.clone(),
+            ttl,
+            Duration::from_millis(40),
+            Duration::from_millis(15),
+            None,
+        );
+        let hub = ServiceHub::offline_with_monitors(monitors);
+        let (mut host, _records) = new_test_host_with_hub(
+            hub.clone(),
+            DisplayCutouts::empty(),
+            tmp.path().join("stay-awake"),
+        );
+
+        hub.update_compositor_snapshot(kylver_protocol::ipc::CompositorSnapshot {
+            outputs: vec![kylver_protocol::ipc::OutputSummary {
+                name: "DP-1".to_owned(),
+                width: 2560,
+                height: 1440,
+                internal: false,
+                focused: true,
+                ..kylver_protocol::ipc::OutputSummary::default()
+            }],
+            ..kylver_protocol::ipc::CompositorSnapshot::default()
+        });
+        let init_deadline = Instant::now() + Duration::from_secs(2);
+        while hub
+            .snapshot()
+            .brightness_by_connector
+            .get("DP-1")
+            .is_none_or(|b| !b.available || b.percent != 65)
+            && Instant::now() < init_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(transport.get_calls(), vec![7]);
+
+        // Idle across 3x TTL: zero background reads.
+        std::thread::sleep(ttl * 3);
+        assert_eq!(transport.get_calls(), vec![7]);
+
+        // Opening Settings -> Displays (`monitors-brightness`) lazily refreshes stale DP-1.
+        transport.set_bus_value(7, 38);
+        let _ = host
+            .handle_settings_command("monitors-brightness", &[])
+            .expect("monitors-brightness");
+        let settings_deadline = Instant::now() + Duration::from_secs(2);
+        while hub
+            .snapshot()
+            .brightness_by_connector
+            .get("DP-1")
+            .map(|b| b.percent)
+            != Some(38)
+            && Instant::now() < settings_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(transport.get_calls(), vec![7, 7]);
+
+        // Immediate repeat query within TTL produces no extra read.
+        let second = host
+            .handle_settings_command("monitors-brightness", &[])
+            .expect("fresh monitors-brightness");
+        assert_eq!(second["DP-1"]["percent"], 38);
+        std::thread::sleep(Duration::from_millis(15));
+        assert_eq!(transport.get_calls(), vec![7, 7]);
+
+        // DPMS off invalidates cache without reading; DPMS wake refreshes even before TTL elapses.
+        host.wayland.push_event(WaylandEvent::DpmsChanged {
+            output_name: "DP-1".to_owned(),
+            powered: false,
+        });
+        host.process_wayland_events();
+        assert_eq!(transport.get_calls(), vec![7, 7]);
+
+        transport.set_bus_value(7, 91);
+        host.wayland.push_event(WaylandEvent::DpmsChanged {
+            output_name: "DP-1".to_owned(),
+            powered: true,
+        });
+        host.process_wayland_events();
+        let wake_deadline = Instant::now() + Duration::from_secs(2);
+        while hub
+            .snapshot()
+            .brightness_by_connector
+            .get("DP-1")
+            .map(|b| b.percent)
+            != Some(91)
+            && Instant::now() < wake_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(transport.get_calls(), vec![7, 7, 7]);
+
+        hub.stop();
+    }
+
+    #[test]
+    fn capture_overlay_preserves_open_start_menu_bar_popup_and_modal() {
+        use crate::overlay_host::{PopoutKind, PopupCardSpec};
+        type RecordedCommands = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+
+        let (mut runtime, records) = new_test_host(DisplayCutouts::empty());
+
+        let launcher_commands: RecordedCommands = Arc::new(Mutex::new(Vec::new()));
+        let launcher_cmds_cb = Arc::clone(&launcher_commands);
+        let launcher_driver = RunePanelComponent::new(
+            SurfaceSpec::launcher(DEFAULT_LAUNCHER_PANEL_ID),
+            MockPanelState::default(),
+            mock_panel_view,
+        )
+        .expect("launcher driver")
+        .with_on_command(move |_state, action, args, _disp| {
+            launcher_cmds_cb
+                .lock()
+                .expect("launcher_commands lock")
+                .push((action.to_owned(), args.to_vec()));
+            Ok(serde_json::json!({ "ok": true }))
+        });
+        runtime
+            .mount_panel(Box::new(launcher_driver), None)
+            .expect("mount launcher");
+
+        let popup_spec = SurfaceSpec {
+            panel_id: LUAU_PANEL_SURFACE_ID.to_owned(),
+            role: PanelRole::Panel,
+            layer: SurfaceLayer::Top,
+            placement: crate::surface::SurfacePlacement::FullScreen,
+            exclusive_zone: None,
+            keyboard_mode: KeyboardMode::OnDemand,
+            initially_visible: false,
+            glass_blur_px: 16,
+            glass_opacity_u8: 238,
+        };
+        let popup_driver =
+            RunePanelComponent::new(popup_spec, MockPanelState::default(), mock_panel_view)
+                .expect("popup driver");
+        runtime
+            .mount_panel(Box::new(popup_driver), None)
+            .expect("mount luau-panel");
+
+        let modal_spec = SurfaceSpec {
+            panel_id: LUAU_MODAL_SURFACE_ID.to_owned(),
+            role: PanelRole::Modal,
+            layer: SurfaceLayer::Overlay,
+            placement: crate::surface::SurfacePlacement::FullScreen,
+            exclusive_zone: None,
+            keyboard_mode: KeyboardMode::Exclusive,
+            initially_visible: false,
+            glass_blur_px: 18,
+            glass_opacity_u8: 238,
+        };
+        let modal_driver =
+            RunePanelComponent::new(modal_spec, MockPanelState::default(), mock_panel_view)
+                .expect("modal driver");
+        runtime
+            .mount_panel(Box::new(modal_driver), None)
+            .expect("mount luau-modal");
+
+        let capture_commands: RecordedCommands = Arc::new(Mutex::new(Vec::new()));
+        let capture_cmds_cb = Arc::clone(&capture_commands);
+        let capture_driver = RunePanelComponent::new(
+            SurfaceSpec::capture_overlay(),
+            MockPanelState::default(),
+            mock_panel_view,
+        )
+        .expect("capture overlay driver")
+        .with_on_command(move |_state, action, args, _disp| {
+            capture_cmds_cb
+                .lock()
+                .expect("capture_commands lock")
+                .push((action.to_owned(), args.to_vec()));
+            Ok(serde_json::json!({ "ok": true }))
+        });
+        runtime
+            .mount_panel(Box::new(capture_driver), None)
+            .expect("mount capture-overlay");
+
+        // Open Start Menu, an anchored bar popup, and a modal before starting capture.
+        runtime.handle_launcher_command("show", None);
+        runtime.set_panel_visibility(LUAU_PANEL_SURFACE_ID, true);
+        let _ = runtime.popups.lock().expect("popups lock").request_popout(
+            PopoutKind::Card(PopupCardSpec {
+                owner_id: "kylver.audio".to_owned(),
+                panel_id: LUAU_PANEL_SURFACE_ID.to_owned(),
+                section: BarSection::Right,
+                anchor_rect: LogicalRect {
+                    x: 1320.0,
+                    y: 0.0,
+                    width: 48.0,
+                    height: 30.0,
+                },
+                size: (320.0, 260.0),
+                max_height: None,
+                bar_edge: BarEdge::Top,
+                bar_thickness: 30.0,
+                gaps_out: 8.0,
+                monitor_size: (1440.0, 900.0),
+                monitor_global_id: None,
+                outside_click_dismiss: true,
+            }),
+            false,
+            Instant::now(),
+        );
+        runtime.set_panel_visibility(LUAU_MODAL_SURFACE_ID, true);
+
+        // Simulate an active key repeat on Start Menu right before capture starts.
+        let launcher_key = runtime.panels[DEFAULT_LAUNCHER_PANEL_ID]
+            .wayland
+            .surface_key();
+        runtime.held_repeat = Some(HeldRepeatKey {
+            surface_key: launcher_key,
+            raw_keycode: 30,
+            event: KeyEvent::from(Key::Text("a".to_owned())),
+            next_fire: Instant::now() + Duration::from_millis(50),
+        });
+
+        records.lock().expect("records").visibilities.clear();
+        records.lock().expect("records").keyboard_modes.clear();
+        launcher_commands.lock().expect("launcher_commands").clear();
+
+        // 1. Compositor triggers screenshot capture overlay (`Print` / `Mod+Shift+S`).
+        runtime.wayland.push_event(WaylandEvent::CaptureCommand {
+            action: "overlay".to_owned(),
+            args_json: r#"{"mode":"screenshot"}"#.to_owned(),
+        });
+        runtime.process_wayland_events();
+
+        assert!(
+            runtime.panels[CAPTURE_OVERLAY_SURFACE_ID]
+                .driver
+                .is_visible(),
+            "capture-overlay must become visible"
+        );
+        assert!(
+            runtime.panels[DEFAULT_LAUNCHER_PANEL_ID]
+                .driver
+                .is_visible(),
+            "Start Menu (launcher) must stay visible when screenshot capture starts"
+        );
+        assert!(
+            runtime.panels[LUAU_PANEL_SURFACE_ID].driver.is_visible(),
+            "bar popup (luau-panel) must stay visible when screenshot capture starts"
+        );
+        assert_eq!(
+            runtime.popups.lock().expect("popups").active_popout_owner(),
+            Some("kylver.audio"),
+            "PopupCoordinator must keep the active bar popout open during capture"
+        );
+        assert!(
+            runtime.panels[LUAU_MODAL_SURFACE_ID].driver.is_visible(),
+            "luau-modal must stay visible when screenshot capture starts"
+        );
+        assert!(
+            runtime.held_repeat.is_none(),
+            "opening capture-overlay must clear any held key repeat from underlying panels"
+        );
+        assert!(
+            launcher_commands
+                .lock()
+                .expect("launcher_commands")
+                .is_empty(),
+            "launcher must not receive close command when capture-overlay opens"
+        );
+        {
+            let rec = records.lock().expect("records");
+            assert!(
+                !rec.visibilities
+                    .iter()
+                    .any(|(id, vis)| id == DEFAULT_LAUNCHER_PANEL_ID && !*vis),
+                "launcher must never emit set_visible(false) when capture starts: {:?}",
+                rec.visibilities
+            );
+            assert!(
+                !rec.visibilities
+                    .iter()
+                    .any(|(id, vis)| id == LUAU_PANEL_SURFACE_ID && !*vis),
+                "luau-panel must never emit set_visible(false) when capture starts: {:?}",
+                rec.visibilities
+            );
+            assert!(
+                rec.visibilities
+                    .contains(&(CAPTURE_OVERLAY_SURFACE_ID.to_owned(), true)),
+                "capture-overlay must emit set_visible(true)"
+            );
+            assert!(
+                rec.keyboard_modes.contains(&(
+                    CAPTURE_OVERLAY_SURFACE_ID.to_owned(),
+                    KeyboardMode::Exclusive
+                )),
+                "capture-overlay must request KeyboardMode::Exclusive while visible"
+            );
+        }
+        assert_eq!(
+            *capture_commands.lock().expect("capture_commands"),
+            vec![("show".to_owned(), vec!["screenshot".to_owned()])]
+        );
+
+        // 2. Cancelling capture hides capture-overlay with KeyboardMode::None and leaves Start
+        //    Menu, bar popup, and modal cleanly visible and usable.
+        records.lock().expect("records").visibilities.clear();
+        records.lock().expect("records").keyboard_modes.clear();
+        runtime.handle_action(ShellAction::CloseCaptureOverlay);
+
+        assert!(
+            !runtime.panels[CAPTURE_OVERLAY_SURFACE_ID]
+                .driver
+                .is_visible(),
+            "cancelling capture must hide capture-overlay"
+        );
+        assert!(
+            runtime.panels[DEFAULT_LAUNCHER_PANEL_ID]
+                .driver
+                .is_visible(),
+            "Start Menu must remain visible after cancelling capture"
+        );
+        assert!(
+            runtime.panels[LUAU_PANEL_SURFACE_ID].driver.is_visible(),
+            "bar popup must remain visible after cancelling capture"
+        );
+        assert_eq!(
+            runtime.popups.lock().expect("popups").active_popout_owner(),
+            Some("kylver.audio"),
+            "active popout owner must remain intact after cancelling capture"
+        );
+        {
+            let rec = records.lock().expect("records");
+            assert!(
+                rec.visibilities
+                    .contains(&(CAPTURE_OVERLAY_SURFACE_ID.to_owned(), false)),
+                "capture-overlay must emit set_visible(false) on cancel"
+            );
+            assert!(
+                rec.keyboard_modes
+                    .contains(&(CAPTURE_OVERLAY_SURFACE_ID.to_owned(), KeyboardMode::None)),
+                "capture-overlay must drop to KeyboardMode::None on cancel"
+            );
+        }
+        assert_eq!(
+            *capture_commands.lock().expect("capture_commands"),
+            vec![
+                ("show".to_owned(), vec!["screenshot".to_owned()]),
+                ("close".to_owned(), Vec::new()),
+            ]
+        );
+
+        // 3. Start Menu remains cleanly dismissible after capture cancels.
+        runtime.handle_launcher_command("close", None);
+        assert!(
+            !runtime.panels[DEFAULT_LAUNCHER_PANEL_ID]
+                .driver
+                .is_visible(),
+            "Start Menu must close cleanly after capture ends"
+        );
+        assert_eq!(
+            records
+                .lock()
+                .expect("records")
+                .keyboard_modes
+                .iter()
+                .rev()
+                .find(|(id, _)| id == DEFAULT_LAUNCHER_PANEL_ID)
+                .map(|(_, m)| *m),
+            Some(KeyboardMode::None),
+            "closing Start Menu must release exclusive keyboard mode"
+        );
+    }
+
+    #[test]
+    fn capture_overlay_completion_keeps_start_menu_visible_for_screenshot() {
+        let (mut runtime, records) = new_test_host(DisplayCutouts::empty());
+
+        let launcher_driver = RunePanelComponent::new(
+            SurfaceSpec::launcher(DEFAULT_LAUNCHER_PANEL_ID),
+            MockPanelState::default(),
+            mock_panel_view,
+        )
+        .expect("launcher driver");
+        runtime
+            .mount_panel(Box::new(launcher_driver), None)
+            .expect("mount launcher");
+
+        let capture_driver = RunePanelComponent::new(
+            SurfaceSpec::capture_overlay(),
+            MockPanelState::default(),
+            mock_panel_view,
+        )
+        .expect("capture driver");
+        runtime
+            .mount_panel(Box::new(capture_driver), None)
+            .expect("mount capture-overlay");
+
+        // Open Start Menu, then open screenshot overlay via ShellAction.
+        runtime.handle_launcher_command("show", None);
+        runtime.handle_action(ShellAction::OpenCaptureOverlay(Some(
+            "screenshot".to_owned(),
+        )));
+        assert!(
+            runtime.panels[DEFAULT_LAUNCHER_PANEL_ID]
+                .driver
+                .is_visible()
+        );
+        assert!(
+            runtime.panels[CAPTURE_OVERLAY_SURFACE_ID]
+                .driver
+                .is_visible()
+        );
+
+        // Complete screenshot (exact sequence emitted by `CaptureOverlayState::commit_capture`):
+        // CloseCaptureOverlay followed by CaptureRequest("screenshot", ...).
+        let payload = r#"{"kind":"screenshot","target":{"kind":"full-screen"},"include_cursor":false,"copy_to_clipboard":true,"save_path":null}"#;
+        runtime.handle_action(ShellAction::CloseCaptureOverlay);
+        runtime.handle_action(ShellAction::CaptureRequest {
+            action: "screenshot".to_owned(),
+            args_json: payload.to_owned(),
+        });
+
+        assert!(
+            !runtime.panels[CAPTURE_OVERLAY_SURFACE_ID]
+                .driver
+                .is_visible(),
+            "capture-overlay must be hidden before compositor captures screenshot"
+        );
+        assert!(
+            runtime.panels[DEFAULT_LAUNCHER_PANEL_ID]
+                .driver
+                .is_visible(),
+            "Start Menu must stay visible when CaptureRequest runs so it appears in the screenshot"
+        );
+        assert_eq!(
+            runtime.panels[DEFAULT_LAUNCHER_PANEL_ID].last_keyboard_mode,
+            Some(KeyboardMode::Exclusive),
+            "Start Menu retains KeyboardMode::Exclusive so compositor restores keyboard focus cleanly"
+        );
+        assert_eq!(
+            runtime.panels[CAPTURE_OVERLAY_SURFACE_ID].last_keyboard_mode,
+            Some(KeyboardMode::None),
+            "capture-overlay must drop to KeyboardMode::None on completion"
+        );
+        assert_eq!(
+            records.lock().expect("records").capture_requests,
+            vec![("screenshot".to_owned(), payload.to_owned())]
+        );
+
+        // Toggling Start Menu afterwards closes it cleanly.
+        runtime.handle_launcher_command("toggle", None);
+        assert!(
+            !runtime.panels[DEFAULT_LAUNCHER_PANEL_ID]
+                .driver
+                .is_visible()
+        );
+    }
+
+    #[test]
+    fn host_syncs_and_deduplicates_custom_panel_input_region() {
+        let (mut runtime, records) = new_test_host(DisplayCutouts::empty());
+
+        // 1. Standard panel without custom input region must never emit `set_input_region`.
+        let standard_driver = RunePanelComponent::new(
+            SurfaceSpec::launcher(DEFAULT_LAUNCHER_PANEL_ID),
+            MockPanelState::default(),
+            mock_panel_view,
+        )
+        .expect("launcher driver");
+        runtime
+            .mount_panel(Box::new(standard_driver), None)
+            .expect("mount standard panel");
+        assert!(
+            records.lock().expect("records").input_regions.is_empty(),
+            "panels using default full-surface input must not emit redundant set_input_region"
+        );
+
+        // 2. Full-screen notification panel with custom input region emits empty region on mount
+        //    (click-through before layout), exact card rect after step_frame, deduplicates
+        //    unchanged frames, and resets to empty when hidden.
+        #[derive(Default)]
+        struct ToastLikeState {
+            visible: bool,
+            card_count: usize,
+        }
+
+        fn toast_like_view(state: &ToastLikeState, _cx: &mut Cx<ToastLikeState>) -> El {
+            let mut root = el().key("toast-root").w_full().h_full();
+            for idx in 0..state.card_count {
+                let y = 52.0 + (idx as f32) * 100.0;
+                root = root.child(
+                    el().key(format!("toast-card-{idx}"))
+                        .absolute(1046.0, y)
+                        .size(380.0, 90.0)
+                        .fill(Color::WHITE),
+                );
+            }
+            root
+        }
+
+        let spec = SurfaceSpec {
+            panel_id: "notifications-toast".to_owned(),
+            role: PanelRole::Notification,
+            layer: SurfaceLayer::Overlay,
+            placement: crate::surface::SurfacePlacement::FullScreen,
+            exclusive_zone: None,
+            keyboard_mode: KeyboardMode::None,
+            initially_visible: false,
+            glass_blur_px: 14,
+            glass_opacity_u8: 236,
+        };
+        let toast_driver = RunePanelComponent::new(
+            spec,
+            ToastLikeState {
+                visible: false,
+                card_count: 1,
+            },
+            toast_like_view,
+        )
+        .expect("toast driver")
+        .with_on_show(|s| s.visible = true)
+        .with_on_hide(|s| s.visible = false)
+        .with_input_region_fn(|state, _spec, elements| {
+            if !state.visible {
+                return Some(Vec::new());
+            }
+            let rects = elements
+                .iter()
+                .filter(|e| {
+                    !e.exiting
+                        && e.key
+                            .as_deref()
+                            .is_some_and(|k| k.starts_with("toast-card-"))
+                })
+                .map(|e| LogicalRect::from_array(e.rect))
+                .collect();
+            Some(rects)
+        });
+
+        runtime
+            .mount_panel(Box::new(toast_driver), None)
+            .expect("mount toast panel");
+        assert_eq!(
+            records.lock().expect("records").input_regions,
+            vec![("notifications-toast".to_owned(), Some(Vec::new()))],
+            "custom-input panel must install an empty click-through region on mount"
+        );
+
+        // Show & commit frame -> input region updates to exact laid-out toast card rect.
+        runtime.set_panel_visibility("notifications-toast", true);
+        runtime.commit_pending_frames();
+        {
+            let rec = records.lock().expect("records");
+            assert_eq!(
+                rec.input_regions,
+                vec![
+                    ("notifications-toast".to_owned(), Some(Vec::new())),
+                    (
+                        "notifications-toast".to_owned(),
+                        Some(vec![(1046, 52, 380, 90)])
+                    ),
+                ],
+                "committing a frame must sync the exact laid-out card rect to wl_surface input region"
+            );
+        }
+
+        // Complete frame_done and re-commit with identical layout -> deduplicated (no extra call).
+        if let Some(panel) = runtime.panels.get_mut("notifications-toast") {
+            let seq = panel.in_flight_seq.take().expect("in-flight frame");
+            panel.driver.on_frame_done(0, seq);
+            panel.driver.on_pointer_move(1100.0, 80.0);
+        }
+        runtime.commit_pending_frames();
+        assert_eq!(
+            records.lock().expect("records").input_regions.len(),
+            2,
+            "unchanged card layout must not emit duplicate set_input_region calls"
+        );
+
+        // Hiding resets input region back to empty click-through.
+        runtime.set_panel_visibility("notifications-toast", false);
+        assert_eq!(
+            records.lock().expect("records").input_regions.last(),
+            Some(&("notifications-toast".to_owned(), Some(Vec::new()))),
+            "hiding panel must clear its wl_surface input region back to empty"
         );
     }
 }

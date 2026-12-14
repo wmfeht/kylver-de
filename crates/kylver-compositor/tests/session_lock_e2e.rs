@@ -571,6 +571,7 @@ struct LockerClient {
     locked: bool,
     finished: bool,
     last_configure: Option<(u32, u32, u32)>,
+    frame_dones: Vec<(u32, u32)>,
     key_events: usize,
     pointer_events: usize,
 }
@@ -785,13 +786,20 @@ impl Dispatch<KylverRuneSurfaceManagerV1, ()> for LockerClient {
 }
 impl Dispatch<KylverRuneSurfaceV1, ()> for LockerClient {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &KylverRuneSurfaceV1,
-        _: kylver_rune_surface_v1::Event,
+        event: kylver_rune_surface_v1::Event,
         (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let kylver_rune_surface_v1::Event::FrameDone {
+            slot_idx,
+            frame_seq,
+        } = event
+        {
+            state.frame_dones.push((slot_idx, frame_seq));
+        }
     }
 }
 
@@ -994,10 +1002,10 @@ fn full_lock_lifecycle_llvmpipe_pixel_readback() {
         &mut locker,
     );
     assert!(
-        locker.locked,
-        "locker must receive ext_session_lock_v1::locked"
+        !locker.locked,
+        "locker must NOT receive ext_session_lock_v1::locked before locked frame presents"
     );
-    assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locked);
+    assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locking);
     assert!(
         !state.is_session_lock_secure(),
         "lock must NOT be secure before lock surface commits"
@@ -1013,6 +1021,24 @@ fn full_lock_lifecycle_llvmpipe_pixel_readback() {
         out_h,
     );
     assert_all_pixels_solid_black(&pre_commit_px, "locked before surface commit");
+
+    assert!(state.mark_all_outputs_locked_frame_presented());
+    pump(
+        &mut display,
+        &mut state,
+        &lock_conn,
+        &mut lock_queue,
+        &mut locker,
+    );
+    assert!(
+        locker.locked,
+        "locker must receive ext_session_lock_v1::locked after locked frame presents"
+    );
+    assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locked);
+    assert!(
+        !state.is_session_lock_secure(),
+        "lock must NOT be secure before lock surface commits"
+    );
 
     // 3. Commit a bright cyan kylver_rune_surface_v1 lock surface -> lock surface visible,
     //    background red client 0% visible.
@@ -1276,6 +1302,16 @@ fn exclusive_input_isolation_while_locked() {
         &mut lock_queue,
         &mut locker,
     );
+    assert!(!locker.locked);
+    assert!(state.mark_all_outputs_locked_frame_presented());
+    pump(
+        &mut display,
+        &mut state,
+        &lock_conn,
+        &mut lock_queue,
+        &mut locker,
+    );
+    assert!(locker.locked);
     let lock_surf = locker
         .compositor
         .as_ref()
@@ -1559,8 +1595,17 @@ fn keybind_ipc_and_screencopy_lockdown_while_locked() {
         .as_ref()
         .expect("ext_session_lock_manager_v1")
         .lock(&lock_qh, ());
-    lock_queue.roundtrip(&mut locker).expect("lock ack");
-    assert!(locker.locked);
+    let lock_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < lock_deadline && !locker.locked {
+        lock_queue.roundtrip(&mut locker).expect("lock ack");
+        if !locker.locked {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert!(
+        locker.locked,
+        "headless backend frame tick must present locked frame and emit locked()"
+    );
 
     let lock_surf = locker
         .compositor
@@ -1879,6 +1924,9 @@ fn crash_resilience_dead_man_switch_and_reacquire() {
             .expect("ext_session_lock_manager_v1")
             .lock(&l1_qh, ());
         pump(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+        assert!(!l1.locked);
+        assert!(state.mark_all_outputs_locked_frame_presented());
+        pump(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
         assert!(l1.locked);
 
         let surf1 = l1
@@ -1982,6 +2030,9 @@ fn crash_resilience_dead_man_switch_and_reacquire() {
         .as_ref()
         .expect("ext_session_lock_manager_v1")
         .lock(&l2_qh, ());
+    pump(&mut display, &mut state, &l2_conn, &mut l2_queue, &mut l2);
+    assert!(!l2.locked);
+    assert!(state.mark_all_outputs_locked_frame_presented());
     pump(&mut display, &mut state, &l2_conn, &mut l2_queue, &mut l2);
     assert!(
         l2.locked && !l2.finished,
@@ -2087,6 +2138,9 @@ fn built_in_locker_supervisor_spawns_kylver_shell_locker_and_respawns_on_crash()
         }
         display.dispatch_clients(&mut state).expect("dispatch");
         let _ = state.poll_session_lock();
+        if state.core.is_locked() {
+            let _ = state.mark_all_outputs_locked_frame_presented();
+        }
         state.ack_headless_shell_frames();
         let _ = supervisor.poll(&mut state, &sock_name, &extra_env, Instant::now());
         display.flush_clients().expect("flush");
@@ -2174,6 +2228,9 @@ fn built_in_locker_supervisor_spawns_kylver_shell_locker_and_respawns_on_crash()
         }
         display.dispatch_clients(&mut state).expect("dispatch");
         let _ = state.poll_session_lock();
+        if state.core.is_locked() {
+            let _ = state.mark_all_outputs_locked_frame_presented();
+        }
         state.ack_headless_shell_frames();
         let _ = supervisor.poll(&mut state, &sock_name, &extra_env, Instant::now());
         display.flush_clients().expect("flush");
@@ -2190,4 +2247,765 @@ fn built_in_locker_supervisor_spawns_kylver_shell_locker_and_respawns_on_crash()
     // 4. Clean teardown stops and reaps the replacement locker child.
     supervisor.shutdown(Duration::from_secs(2));
     assert!(supervisor.child_pid().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Test 6 & 7: Lock screen text rendering regression tests (Issue #56)
+// ---------------------------------------------------------------------------
+
+fn count_bright_pixels_in_rect(
+    rgba: &[u8],
+    width: u32,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    threshold: u8,
+) -> usize {
+    let mut lit = 0_usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let px = pixel_at(rgba, width, x, y);
+            if px[3] > 200 && (px[0] >= threshold || px[1] >= threshold || px[2] >= threshold) {
+                lit += 1;
+            }
+        }
+    }
+    lit
+}
+
+fn warm_recycled_renderer_with_text(panel_host: &mut MemfdPanelHost, label: &'static str) {
+    use kylver_gpu::PanelId;
+    use rune::{TextStyle, text};
+
+    fn bar_view(label: &&'static str, _: &mut Cx<&'static str>) -> El {
+        col()
+            .w_full()
+            .h_full()
+            .fill(Color {
+                r: 0.05,
+                g: 0.05,
+                b: 0.08,
+                a: 1.0,
+            })
+            .child(
+                text(*label)
+                    .font(TextStyle::new(24.0, 600.0))
+                    .color(Color::WHITE),
+            )
+    }
+
+    let mut bar_rt = Runtime::new(label, bar_view, (800.0, 48.0), Env::new(true, 1.0));
+    bar_rt.set_font_smoothing(FontSmoothing::Off);
+    let _ = bar_rt.frame(0.0);
+    let layout =
+        RingLayout::new(4096, rune::text::ATLAS_SIZE, rune::text::ATLAS_SIZE).expect("ring layout");
+    let writer = ShmRingWriter::create("repro-bar", layout).expect("writer");
+    let reader = kylver_protocol::shm_ring::ShmRingReader::from_fd(
+        writer.try_clone_fd().expect("clone"),
+        writer.byte_size(),
+    )
+    .expect("reader");
+    let inst_count = writer
+        .write_slot_instances(0, bytemuck::cast_slice(bar_rt.instances.as_slice()))
+        .expect("write bar instances");
+    let atlas_h = (bar_rt.text.atlas.data.len() / (rune::text::ATLAS_SIZE as usize)) as u32;
+    let (y0, y1) = bar_rt.text.atlas.dirty.take().unwrap_or((0, atlas_h));
+    let y1 = y1.min(atlas_h);
+    writer
+        .write_slot_atlas_rows(
+            0,
+            y0,
+            y1,
+            &bar_rt.text.atlas.data[(y0 as usize * rune::text::ATLAS_SIZE as usize)
+                ..(y1 as usize * rune::text::ATLAS_SIZE as usize)],
+        )
+        .expect("write bar atlas");
+    let bar_id = PanelId(1);
+    panel_host
+        .register_panel(bar_id, "bar:warm", 800, 48)
+        .expect("register bar");
+    panel_host.attach_ring(bar_id, reader).expect("attach bar");
+    let meta = kylver_protocol::shm_ring::FrameCommitMeta {
+        slot_idx: 0,
+        frame_seq: 1,
+        instance_count: inst_count,
+        atlas_dirty_y_start: y0,
+        atlas_dirty_y_end: y1,
+        atlas_width: rune::text::ATLAS_SIZE,
+        atlas_height: atlas_h,
+        glass: kylver_protocol::shm_ring::PanelGlassSpec::default(),
+        wants_next_frame: false,
+    };
+    panel_host.ingest_commit(bar_id, &meta).expect("render bar");
+    assert!(panel_host.release_panel_renderer(bar_id));
+    assert_eq!(panel_host.memory_stats().idle_pooled_renderers, 1);
+}
+
+#[test]
+fn kylver_shell_locker_text_renders_crisply_with_recycled_renderer_and_pointer_burst() {
+    let shell_bin = resolve_or_build_shell_binary();
+    let tmp = TempDir::new().expect("tempdir");
+    let sock_name = format!("kylver-locker-text-e2e-{}", std::process::id());
+    let sock_path = tmp.path().join(&sock_name);
+
+    let listener =
+        ListeningSocket::bind_absolute(sock_path).expect("bind Wayland listening socket");
+    let out_w = 1280_u32;
+    let out_h = 720_u32;
+    let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+    let mut state = KylverState::new(
+        display.handle(),
+        sock_name.clone(),
+        Size::new(out_w as i32, out_h as i32),
+        true,
+        None,
+        None,
+        None,
+    )
+    .expect("init KylverState");
+
+    let vulkan_ctx = VulkanHostContext::new_headless_fallback().expect("init VulkanHostContext");
+    let mut panel_host = MemfdPanelHost::new_internal_texture(vulkan_ctx);
+    panel_host.set_max_idle_renderers(1);
+    let mut scene = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+    let target_tex = panel_host
+        .context()
+        .device()
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("lock-text-e2e-target"),
+            size: wgpu::Extent3d {
+                width: out_w,
+                height: out_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+    let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    // Populate the 1-slot idle Renderer pool with StatusBar glyphs so any missed lock-screen
+    // glyph atlas upload would sample stale StatusBar texels and render garbled text.
+    warm_recycled_renderer_with_text(
+        &mut panel_host,
+        "STATUS BAR WORKSPACE 1 2 3 CPU 99% MEM 88% NETWORK WIFI VOLUME",
+    );
+
+    let extra_env = vec![(
+        "XDG_RUNTIME_DIR".to_owned(),
+        tmp.path().to_string_lossy().into_owned(),
+    )];
+    let mut supervisor =
+        LockerSupervisor::with_defaults(Some(shell_bin)).with_extra_args(["--no-watchers"]);
+    state.dispatch(Action::LockSession);
+    let _ = supervisor.poll(&mut state, &sock_name, &extra_env, Instant::now());
+
+    // Place pointer inside the lock surface so `on_lock_surface_commit` immediately delivers
+    // `wl_pointer::Enter` before the first VSync render.
+    state.pointer_location = Point::from((640.0, 360.0));
+
+    let mut clients = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        while let Some(stream) = listener.accept().expect("accept client") {
+            let client = display
+                .handle()
+                .insert_client(stream, Arc::new(ClientState::default()))
+                .expect("insert locker client");
+            clients.push(client);
+        }
+        display.dispatch_clients(&mut state).expect("dispatch");
+        let _ = state.poll_session_lock();
+        if state.core.is_locked() {
+            let _ = state.mark_all_outputs_locked_frame_presented();
+        }
+        display.flush_clients().expect("flush");
+        if state.is_session_lock_secure() {
+            // Allow any follow-up events (`Locked`, `wl_pointer::Enter`, `wl_keyboard::Enter`)
+            // to round-trip back from the locker before the first compositor render.
+            thread::sleep(Duration::from_millis(80));
+            display
+                .dispatch_clients(&mut state)
+                .expect("dispatch burst");
+            let _ = state.poll_session_lock();
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(
+        state.is_session_lock_secure(),
+        "kylver-shell --locker must secure lock surface within timeout"
+    );
+
+    // Regression check 1: NativeSessionLocker must obey `frame_done` backpressure and never
+    // overwrite its first unconsumed frame (`seq=1` carrying `0..Y1` dirty glyph atlas rows).
+    let pending_commit = state
+        .rune_surfaces
+        .surfaces()
+        .find_map(|rec| rec.pending_commit)
+        .expect("lock rune surface must have pending initial commit before first render");
+    assert_eq!(
+        pending_commit.frame_seq, 1,
+        "locker must wait for frame_done before committing frame 2"
+    );
+    assert!(
+        pending_commit.atlas_dirty_y_end > pending_commit.atlas_dirty_y_start,
+        "initial lock commit must carry non-empty dirty R8 glyph atlas rows: {pending_commit:?}"
+    );
+    let expected_atlas_rows = pending_commit.atlas_dirty_y_end;
+
+    // Render frame 1 via StageBSceneHost (checking out the recycled StatusBar Renderer).
+    let rgba_frame1 = render_and_readback(
+        &mut scene,
+        &mut state,
+        &mut panel_host,
+        &target_tex,
+        &target_view,
+        out_w,
+        out_h,
+    );
+    state.rune_surfaces.flush_frame_dones();
+    display.flush_clients().expect("flush frame_done");
+
+    let lock_panel_id = state
+        .rune_surfaces
+        .surfaces()
+        .next()
+        .expect("lock rune surface")
+        .id;
+    let lock_panel = panel_host
+        .panel(lock_panel_id)
+        .expect("lock panel registered on MemfdPanelHost");
+    assert!(
+        lock_panel.atlas().max_seen_row() >= expected_atlas_rows,
+        "lock panel MirrorAtlas must ingest initial glyph rows (expected >= {expected_atlas_rows}, got {})",
+        lock_panel.atlas().max_seen_row()
+    );
+
+    // Regression check 2: verify crisp lit text pixels in hero clock, auth card, top-right badge,
+    // and bottom power pills (which previously went blank/garbled when atlas rows were dropped).
+    let hero_clock_lit = count_bright_pixels_in_rect(&rgba_frame1, out_w, 460, 180, 820, 310, 150);
+    assert!(
+        hero_clock_lit > 1000,
+        "hero clock digits must render bright crisp glyph pixels, got {hero_clock_lit}"
+    );
+    let power_pills_lit = count_bright_pixels_in_rect(&rgba_frame1, out_w, 440, 650, 840, 710, 150);
+    assert!(
+        power_pills_lit > 120,
+        "bottom power action pills (Suspend/Reboot/Shutdown) must render visible text/icons, got {power_pills_lit}"
+    );
+    let top_badge_lit = count_bright_pixels_in_rect(&rgba_frame1, out_w, 1140, 15, 1265, 70, 140);
+    assert!(
+        top_badge_lit > 20,
+        "top-right XKB status strip must render visible badge text/icon, got {top_badge_lit}"
+    );
+
+    // Regression check 3: after `frame_done`, any deferred follow-up commit (from `wl_pointer::Enter`
+    // / `Locked`) must arrive cleanly and preserve identical crisp text pixels.
+    let follow_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < follow_deadline && !state.rune_surfaces.has_pending_commits() {
+        display.dispatch_clients(&mut state).expect("dispatch");
+        display.flush_clients().expect("flush");
+        thread::sleep(Duration::from_millis(10));
+    }
+    if state.rune_surfaces.has_pending_commits() {
+        let rgba_frame2 = render_and_readback(
+            &mut scene,
+            &mut state,
+            &mut panel_host,
+            &target_tex,
+            &target_view,
+            out_w,
+            out_h,
+        );
+        state.rune_surfaces.flush_frame_dones();
+        display.flush_clients().expect("flush");
+
+        let hero_clock_lit_2 =
+            count_bright_pixels_in_rect(&rgba_frame2, out_w, 460, 180, 820, 310, 150);
+        let power_pills_lit_2 =
+            count_bright_pixels_in_rect(&rgba_frame2, out_w, 440, 650, 840, 710, 150);
+        assert!(
+            hero_clock_lit_2 > 1000 && power_pills_lit_2 > 120,
+            "deferred follow-up lock frame must keep crisp glyphs (clock={hero_clock_lit_2}, pills={power_pills_lit_2})"
+        );
+    }
+
+    supervisor.shutdown(Duration::from_secs(2));
+}
+
+#[test]
+fn coalesced_rune_surface_commits_preserve_dirty_glyph_atlas_rows_on_recycled_renderer() {
+    use rune::{TextStyle, text};
+
+    fn lock_label_view(label: &&'static str, _: &mut Cx<&'static str>) -> El {
+        col()
+            .w_full()
+            .h_full()
+            .fill(Color {
+                r: 0.08,
+                g: 0.11,
+                b: 0.16,
+                a: 1.0,
+            })
+            .center()
+            .child(
+                text(*label)
+                    .font(TextStyle::new(36.0, 600.0))
+                    .color(Color::WHITE),
+            )
+    }
+
+    let out_w = 400_u32;
+    let out_h = 160_u32;
+
+    // 1. Render a clean single-commit reference frame of `"LOCKED 09:42"` on an isolated host.
+    let mut ref_rt = Runtime::new(
+        "LOCKED 09:42",
+        lock_label_view,
+        (out_w as f32, out_h as f32),
+        Env::new(true, 1.0),
+    );
+    ref_rt.set_font_smoothing(FontSmoothing::Off);
+    let _ = ref_rt.frame(0.0);
+    let layout =
+        RingLayout::new(4096, rune::text::ATLAS_SIZE, rune::text::ATLAS_SIZE).expect("ring layout");
+    let ref_writer = ShmRingWriter::create("lock-ref-text", layout).expect("ref writer");
+    let inst_bytes: &[u8] = bytemuck::cast_slice(ref_rt.instances.as_slice());
+    let inst_count = ref_writer
+        .write_slot_instances(0, inst_bytes)
+        .expect("write slot 0 instances");
+    let _ = ref_writer
+        .write_slot_instances(1, inst_bytes)
+        .expect("write slot 1 instances");
+    let atlas_h = (ref_rt.text.atlas.data.len() / (rune::text::ATLAS_SIZE as usize)) as u32;
+    let (dirty_y0, dirty_y1) = ref_rt.text.atlas.dirty.take().expect("initial dirty rows");
+    let dirty_y1 = dirty_y1.min(atlas_h);
+    assert!(dirty_y1 > dirty_y0);
+    ref_writer
+        .write_slot_atlas_rows(
+            0,
+            dirty_y0,
+            dirty_y1,
+            &ref_rt.text.atlas.data[(dirty_y0 as usize * rune::text::ATLAS_SIZE as usize)
+                ..(dirty_y1 as usize * rune::text::ATLAS_SIZE as usize)],
+        )
+        .expect("write slot 0 atlas rows");
+
+    let reference_rgba = {
+        let ctx = VulkanHostContext::new_headless_fallback().expect("ref VulkanHostContext");
+        let mut host = MemfdPanelHost::new_offscreen(ctx);
+        let reader = kylver_protocol::shm_ring::ShmRingReader::from_fd(
+            ref_writer.try_clone_fd().expect("clone ref fd"),
+            ref_writer.byte_size(),
+        )
+        .expect("ref reader");
+        let pid = kylver_gpu::PanelId(99);
+        host.register_panel(pid, "ref-lock", out_w, out_h)
+            .expect("register ref");
+        host.attach_ring(pid, reader).expect("attach ref");
+        let meta = kylver_protocol::shm_ring::FrameCommitMeta {
+            slot_idx: 0,
+            frame_seq: 1,
+            instance_count: inst_count,
+            atlas_dirty_y_start: dirty_y0,
+            atlas_dirty_y_end: dirty_y1,
+            atlas_width: rune::text::ATLAS_SIZE,
+            atlas_height: atlas_h,
+            glass: kylver_protocol::shm_ring::PanelGlassSpec::default(),
+            wants_next_frame: false,
+        };
+        host.ingest_commit(pid, &meta).expect("render ref");
+        host.panel(pid)
+            .and_then(|p| p.output())
+            .and_then(kylver_gpu::PanelRenderOutput::as_pixels)
+            .expect("ref pixels")
+            .to_vec()
+    };
+    assert!(
+        count_bright_pixels_in_rect(&reference_rgba, out_w, 0, 0, out_w, out_h, 180) > 150,
+        "reference LOCKED 09:42 frame must contain crisp text pixels"
+    );
+
+    // 2. Now connect a lock client to KylverState with a warm recycled StatusBar Renderer in
+    //    MemfdPanelHost, and burst TWO back-to-back commits BEFORE the compositor renders:
+    //    - Commit 1 (slot 0, seq 1, dirty=dirty_y0..dirty_y1)
+    //    - Commit 2 (slot 1, seq 2, dirty=0..0)
+    //    The compositor MUST retain Commit 1's dirty atlas rows in `superseded_atlas_commits` and
+    //    sync them into `MirrorAtlas` before encoding Commit 2 so the output matches byte-for-byte!
+    let mut display: Display<KylverState> = Display::new().expect("display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "kylver-coalesced-atlas-test".to_owned(),
+        Size::new(out_w as i32, out_h as i32),
+        true,
+        None,
+        None,
+        None,
+    )
+    .expect("state");
+
+    let ctx = VulkanHostContext::new_headless_fallback().expect("VulkanHostContext");
+    let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+    panel_host.set_max_idle_renderers(1);
+    let mut scene = StageBSceneHost::new(panel_host.context()).expect("StageBSceneHost");
+    warm_recycled_renderer_with_text(&mut panel_host, "STATUS BAR GARBAGE TEST TEXT 1234567890");
+
+    let target_tex = panel_host
+        .context()
+        .device()
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("coalesced-atlas-target"),
+            size: wgpu::Extent3d {
+                width: out_w,
+                height: out_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+    let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let (server_sock, client_sock) = UnixStream::pair().expect("socketpair");
+    let _client = display
+        .handle()
+        .insert_client(server_sock, Arc::new(ClientState::default()))
+        .expect("insert client");
+    let conn = Connection::from_socket(client_sock).expect("client conn");
+    let mut queue = conn.new_event_queue::<LockerClient>();
+    let qh = queue.handle();
+    let mut locker = LockerClient::default();
+    let _reg = conn.display().get_registry(&qh, ());
+    pump(&mut display, &mut state, &conn, &mut queue, &mut locker);
+
+    let lock_mgr = locker
+        .lock_manager
+        .clone()
+        .expect("ext_session_lock_manager_v1");
+    let comp = locker.compositor.clone().expect("wl_compositor");
+    let out = locker.output.clone().expect("wl_output");
+    let rune_mgr = locker
+        .rune_manager
+        .clone()
+        .expect("kylver_rune_surface_manager_v1");
+
+    let lock = lock_mgr.lock(&qh, ());
+    let wl_surface = comp.create_surface(&qh, ());
+    let _lock_surface = lock.get_lock_surface(&wl_surface, &out, &qh, ());
+    let rune_surface = rune_mgr.attach_surface(&wl_surface, &qh, ());
+    pump(&mut display, &mut state, &conn, &mut queue, &mut locker);
+    assert!(!locker.locked);
+    assert!(state.mark_all_outputs_locked_frame_presented());
+    pump(&mut display, &mut state, &conn, &mut queue, &mut locker);
+    assert!(locker.locked);
+
+    let (_serial, cw, ch) = locker.last_configure.expect("lock configure");
+    assert_eq!((cw, ch), (out_w, out_h));
+    rune_surface.attach_ring(ref_writer.as_fd(), ref_writer.byte_size_u32());
+    // Burst Commit 1 (slot 0, dirty rows) AND Commit 2 (slot 1, 0..0 dirty rows) before render!
+    rune_surface.commit_frame(
+        0,
+        1,
+        inst_count,
+        dirty_y0,
+        dirty_y1,
+        rune::text::ATLAS_SIZE,
+        atlas_h,
+        out_w,
+        out_h,
+        0,
+        255,
+        0,
+    );
+    rune_surface.commit_frame(
+        1,
+        2,
+        inst_count,
+        0,
+        0,
+        rune::text::ATLAS_SIZE,
+        atlas_h,
+        out_w,
+        out_h,
+        0,
+        255,
+        0,
+    );
+    wl_surface.commit();
+    pump(&mut display, &mut state, &conn, &mut queue, &mut locker);
+    assert!(state.is_session_lock_secure());
+
+    // Compositor must hold Commit 2 as pending AND Commit 1 in `superseded_atlas_commits`,
+    // without prematurely releasing Commit 1's ring slot via `frame_done` before `MemfdPanelHost`
+    // reads it!
+    let rec = state
+        .rune_surfaces
+        .surfaces()
+        .next()
+        .expect("rune surface record");
+    assert_eq!(rec.pending_commit.map(|c| c.frame_seq), Some(2));
+    assert_eq!(rec.superseded_atlas_commits.len(), 1);
+    assert_eq!(rec.superseded_atlas_commits[0].frame_seq, 1);
+    assert!(
+        locker.frame_dones.is_empty(),
+        "compositor must not prematurely emit frame_done for retained superseded commit before reading its ring slot, got {:?}",
+        locker.frame_dones
+    );
+
+    let actual_rgba = render_and_readback(
+        &mut scene,
+        &mut state,
+        &mut panel_host,
+        &target_tex,
+        &target_view,
+        out_w,
+        out_h,
+    );
+    assert_eq!(
+        actual_rgba, reference_rgba,
+        "coalesced commits between VSyncs must preserve Commit 1 dirty atlas rows with zero stale glyph bleed"
+    );
+
+    // Once rendered and flushed, both Commit 1 (superseded) and Commit 2 (rendered) must receive
+    // `frame_done` in ascending sequence order.
+    state.rune_surfaces.flush_frame_dones();
+    pump(&mut display, &mut state, &conn, &mut queue, &mut locker);
+    assert_eq!(
+        locker.frame_dones,
+        vec![(0, 1), (1, 2)],
+        "both retained superseded commit and latest commit must be acknowledged after render"
+    );
+
+    lock.unlock_and_destroy();
+    pump(&mut display, &mut state, &conn, &mut queue, &mut locker);
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: ext-session-lock-v1 locked() waits for every active output to present
+//         a locked frame (Issue #74)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ext_session_lock_defers_locked_until_every_active_output_presents_locked_frame() {
+    use kylver_protocol::ipc::OutputSummary;
+
+    // Part A: Deterministic two-output Wayland + llvmpipe verification.
+    let ctx =
+        VulkanHostContext::new_headless_fallback().expect("headless llvmpipe VulkanHostContext");
+    let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+    let mut scene = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+
+    let out_w = 256_u32;
+    let out_h = 160_u32;
+    let target_tex = panel_host
+        .context()
+        .device()
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("issue-74-locked-present-target"),
+            size: wgpu::Extent3d {
+                width: out_w,
+                height: out_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+    let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let mut display: Display<KylverState> = Display::new().expect("Wayland display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "kylver-issue-74-e2e".to_owned(),
+        Size::new(out_w as i32, out_h as i32),
+        true,
+        None,
+        None,
+        None,
+    )
+    .expect("init KylverState");
+    let out1 = state.primary_output().expect("primary output").id;
+    let out2 = state.add_output(OutputSummary {
+        name: "DP-2".to_owned(),
+        width: out_w,
+        height: out_h,
+        refresh_mhz: 60_000,
+        scale_120: 120,
+        x: out_w as i32,
+        y: 0,
+        transform: 0,
+        enabled: true,
+        ..OutputSummary::default()
+    });
+
+    let (srv_lock, cli_lock) = UnixStream::pair().expect("lock socket pair");
+    display
+        .handle()
+        .insert_client(srv_lock, Arc::new(ClientState::default()))
+        .expect("insert lock client");
+    let lock_conn = Connection::from_socket(cli_lock).expect("lock conn");
+    let mut lock_queue = lock_conn.new_event_queue::<LockerClient>();
+    let lock_qh = lock_queue.handle();
+    let _lock_reg = lock_conn.display().get_registry(&lock_qh, ());
+    let mut locker = LockerClient::default();
+    pump(
+        &mut display,
+        &mut state,
+        &lock_conn,
+        &mut lock_queue,
+        &mut locker,
+    );
+
+    let lock_mgr = locker
+        .lock_manager
+        .clone()
+        .expect("ext_session_lock_manager_v1");
+    let lock = lock_mgr.lock(&lock_qh, ());
+    pump(
+        &mut display,
+        &mut state,
+        &lock_conn,
+        &mut lock_queue,
+        &mut locker,
+    );
+
+    // Before either output presents a locked frame, locked() MUST stay deferred.
+    assert!(
+        !locker.locked,
+        "locked() must NOT be sent immediately on lock() before locked frames present"
+    );
+    assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locking);
+
+    // Render and present solid-black locked frame on output 1 ONLY -> still deferred!
+    let px_out1 = render_and_readback(
+        &mut scene,
+        &mut state,
+        &mut panel_host,
+        &target_tex,
+        &target_view,
+        out_w,
+        out_h,
+    );
+    assert_all_pixels_solid_black(&px_out1, "output 1 locked frame");
+    assert!(!state.mark_output_locked_frame_presented(out1));
+    pump(
+        &mut display,
+        &mut state,
+        &lock_conn,
+        &mut lock_queue,
+        &mut locker,
+    );
+    assert!(
+        !locker.locked,
+        "locked() must NOT be sent after only output 1 presents while output 2 is pending"
+    );
+
+    // Render and present solid-black locked frame on output 2 -> NOW locked() fires!
+    let px_out2 = render_and_readback(
+        &mut scene,
+        &mut state,
+        &mut panel_host,
+        &target_tex,
+        &target_view,
+        out_w,
+        out_h,
+    );
+    assert_all_pixels_solid_black(&px_out2, "output 2 locked frame");
+    assert!(state.mark_output_locked_frame_presented(out2));
+    pump(
+        &mut display,
+        &mut state,
+        &lock_conn,
+        &mut lock_queue,
+        &mut locker,
+    );
+    assert!(
+        locker.locked,
+        "locked() must fire once both active outputs have presented locked frames"
+    );
+    assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locked);
+
+    lock.unlock_and_destroy();
+    pump(
+        &mut display,
+        &mut state,
+        &lock_conn,
+        &mut lock_queue,
+        &mut locker,
+    );
+    assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Unlocked);
+
+    // Part B: Real multi-output headless backend emits locked() after its frame present tick.
+    let tmp = TempDir::new().expect("tempdir");
+    let sock_path = tmp.path().join("kylver-issue-74-headless.sock");
+    let handle = spawn_headless(CompositorConfig {
+        backend: BackendKind::Headless,
+        socket_name: Some(sock_path.to_string_lossy().into_owned()),
+        initial_size: Size::new(1280, 720),
+        shell_ownership: ShellOwnershipMode::Disabled,
+        ..CompositorConfig::default()
+    })
+    .expect("spawn headless compositor");
+
+    let _virtual_out2 = handle
+        .add_virtual_output(OutputSummary {
+            name: "HEADLESS-2".to_owned(),
+            width: 1280,
+            height: 720,
+            refresh_mhz: 60_000,
+            scale_120: 120,
+            x: 1280,
+            y: 0,
+            transform: 0,
+            enabled: true,
+            ..OutputSummary::default()
+        })
+        .expect("add second virtual output");
+
+    let stream = UnixStream::connect(handle.socket_path()).expect("connect headless locker");
+    let conn = Connection::from_socket(stream).expect("headless lock conn");
+    let mut queue = conn.new_event_queue::<LockerClient>();
+    let qh = queue.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut h_locker = LockerClient::default();
+    queue.roundtrip(&mut h_locker).expect("headless registry");
+
+    let h_lock = h_locker
+        .lock_manager
+        .as_ref()
+        .expect("ext_session_lock_manager_v1")
+        .lock(&qh, ());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !h_locker.locked {
+        queue
+            .roundtrip(&mut h_locker)
+            .expect("wait headless locked");
+        if !h_locker.locked {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert!(
+        h_locker.locked && !h_locker.finished,
+        "multi-output headless backend must deliver locked() after frame present tick"
+    );
+
+    h_lock.unlock_and_destroy();
+    queue.roundtrip(&mut h_locker).expect("headless unlock");
+    handle.stop().expect("stop headless compositor");
 }

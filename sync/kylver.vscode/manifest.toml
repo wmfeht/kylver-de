@@ -1,0 +1,46 @@
+id = "kylver.vscode"
+name = "Visual Studio Code"
+version = "0.1.0"
+kind = "sync"
+entry = "sync.luau"
+category = "editor"
+description = "Merges Kylver workbench theme, optional tone-adjusted colorCustomizations, and editor font into VS Code settings.json."
+default_mode = "opt-in"
+
+templates = []
+
+[detect]
+binaries = ["code", "code-oss"]
+paths = [
+    "$XDG_CONFIG_HOME/Code/User",
+    "$XDG_CONFIG_HOME/Code - OSS/User",
+]
+
+[permissions]
+writes = [
+    "$XDG_CONFIG_HOME/Code/User/settings.json",
+    "$XDG_CONFIG_HOME/Code - OSS/User/settings.json",
+]
+reads = []
+gsettings_schemas = []
+signals = []
+commands = []
+dbus = []
+
+[defaults]
+sync_color_customizations = true
+sync_font = true
+
+[[settings_schema]]
+key = "sync_color_customizations"
+label = "Sync Workbench Color Customizations"
+description = "Merge tone-adjusted Kylver surface, border, and integrated terminal ANSI colors into workbench.colorCustomizations."
+section = "Appearance"
+type = "bool"
+
+[[settings_schema]]
+key = "sync_font"
+label = "Sync Editor & Terminal Font"
+description = "Mirror Kylver's monospace typography token into VS Code's editor and integrated terminal."
+section = "Typography"
+type = "bool"

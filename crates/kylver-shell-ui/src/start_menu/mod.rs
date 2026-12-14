@@ -27,8 +27,8 @@ pub use state::{
     ContextMenuOrigin, ContextMenuState, FOOTER_POWER_ACTIONS, FooterPowerAction, HomeFocus,
     LIST_VIEWPORT_KEY, MENU_VIEWPORT_KEY, OMACAST_HEIGHT, OMACAST_PIN_GRID_COLS, OMACAST_WIDTH,
     PAGE_STEP, PIN_GRID_COLS, PINNED_VIEWPORT_KEY, PinnedTile, QUERY_FIELD_KEY, RECENT_FOLDER_ID,
-    RELOAD_THEME_ITEM_ID, START_MENU_HEIGHT, START_MENU_ID, START_MENU_SLICES, START_MENU_WIDTH,
-    SearchRow, SearchSection, StartMenuState, TreeRow, TreeRowKind, ViewMode,
+    RELOAD_THEME_ITEM_ID, SETTINGS_BUTTON_KEY, START_MENU_HEIGHT, START_MENU_ID, START_MENU_SLICES,
+    START_MENU_WIDTH, SearchRow, SearchSection, StartMenuState, TreeRow, TreeRowKind, ViewMode,
     alt_digit_to_pin_index, monogram_for, panel_size, physical_digit_to_pin_index, pinned_tile_key,
     row_element_key, session_power_action_for, tree_row_key,
 };
@@ -1311,18 +1311,14 @@ mod tests {
         );
 
         // Clicking an interactive control inside `startmenu-panel` must fire normally.
-        let (rx_btn_x, rx_btn_y) = panel
-            .cpu_runtime()
-            .runtime()
-            .find("startmenu-reload-theme-btn")
-            .expect("reload theme button laid out");
-        panel.on_pointer_move(rx_btn_x, rx_btn_y);
-        panel.on_pointer_button(rx_btn_x, rx_btn_y, PointerButton::Primary, true);
-        panel.on_pointer_button(rx_btn_x, rx_btn_y, PointerButton::Primary, false);
-        let _ = panel
-            .step_frame(1.0 / 60.0, &dispatcher)
-            .expect("after reload button click");
-        assert_eq!(drain_rx(&rx), vec![ShellAction::ReloadTheme]);
+        assert!(
+            panel
+                .cpu_runtime()
+                .runtime()
+                .find("startmenu-reload-theme-btn")
+                .is_none(),
+            "duplicate footer reload-theme button must not be rendered"
+        );
 
         let (apps_x, apps_y) = panel
             .cpu_runtime()
@@ -1339,6 +1335,22 @@ mod tests {
             &panel.cpu_runtime().runtime().state.mode,
             ViewMode::Browse { route, .. } if route == "apps"
         ));
+
+        let (settings_x, settings_y) = panel
+            .cpu_runtime()
+            .runtime()
+            .find(SETTINGS_BUTTON_KEY)
+            .expect("footer settings button laid out");
+        panel.on_pointer_move(settings_x, settings_y);
+        panel.on_pointer_button(settings_x, settings_y, PointerButton::Primary, true);
+        panel.on_pointer_button(settings_x, settings_y, PointerButton::Primary, false);
+        let _ = panel
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("after settings button click");
+        assert_eq!(
+            drain_rx(&rx),
+            vec![ShellAction::OpenSettings(None), ShellAction::HideLauncher]
+        );
 
         // Also verify component_view absorbs interior clicks and dismisses on scrim clicks.
         let hub = ServiceHub::offline();
@@ -3035,5 +3047,689 @@ mod tests {
             "activating pinned RELOAD_THEME_ITEM_ID must clear any open context menu"
         );
         assert_eq!(state.take_actions(), vec![ShellAction::ReloadTheme]);
+    }
+
+    fn find_rect_instance(
+        instances: &[rune::render::Instance],
+        rect: [f32; 4],
+    ) -> Option<rune::render::Instance> {
+        let eps = 1.5;
+        instances.iter().copied().rfind(|inst| {
+            inst.params[1] == 0.0
+                && (inst.rect[0] - rect[0]).abs() <= eps
+                && (inst.rect[1] - rect[1]).abs() <= eps
+                && (inst.rect[2] - rect[2]).abs() <= eps
+                && (inst.rect[3] - rect[3]).abs() <= eps
+        })
+    }
+
+    fn find_icon_instance_inside(
+        instances: &[rune::render::Instance],
+        rect: [f32; 4],
+    ) -> Option<rune::render::Instance> {
+        let [x, y, w, h] = rect;
+        instances.iter().copied().rfind(|inst| {
+            inst.params[1] != 0.0
+                && inst.rect[0] >= x - 1.0
+                && inst.rect[1] >= y - 1.0
+                && inst.rect[0] + inst.rect[2] <= x + w + 1.0
+                && inst.rect[1] + inst.rect[3] <= y + h + 1.0
+        })
+    }
+
+    fn approx_rgba(a: [f32; 4], b: [f32; 4], tol: f32) -> bool {
+        (a[0] - b[0]).abs() <= tol
+            && (a[1] - b[1]).abs() <= tol
+            && (a[2] - b[2]).abs() <= tol
+            && (a[3] - b[3]).abs() <= tol
+    }
+
+    fn expected_premul(c: rune::Color, srgb: bool) -> [f32; 4] {
+        if srgb {
+            c.premul_srgb(1.0)
+        } else {
+            c.premul(1.0)
+        }
+    }
+
+    fn component_host_runtime() -> (
+        kylver_shell_core::CpuPanelRuntime<ComponentHost>,
+        mpsc::Receiver<ShellAction>,
+        KylverLook,
+    ) {
+        use kylver_protocol::shm_ring::PanelGlassSpec;
+
+        let hub = ServiceHub::offline();
+        let snap = Arc::new(hub.snapshot());
+        let look = crate::look_from_snapshot(&snap);
+        let ctx = SurfaceContext::new(START_MENU_ID, snap, None, (1440.0, 900.0), 1.0, true);
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        let mut comp = StartMenu::new();
+        comp.on_context(&ctx);
+        let host = ComponentHost::new(Box::new(comp), ctx, dispatcher);
+        let mut rt = kylver_shell_core::CpuPanelRuntime::new(
+            START_MENU_ID,
+            host,
+            |host, cx| host.component.view(&host.ctx, cx),
+            (1440.0, 900.0),
+            1.0,
+        )
+        .expect("component host runtime");
+        let _ = rt
+            .step_frame(0.0, PanelGlassSpec::default())
+            .expect("initial component frame");
+        (rt, rx, look)
+    }
+
+    #[test]
+    fn footer_settings_button_replaces_duplicate_reload_icon_and_keeps_ctrl_r() {
+        use kylver_kit::icons::IconName;
+        use kylver_protocol::shm_ring::PanelGlassSpec;
+
+        // 1. Icon mapping uses IconName::Settings for Settings and only Reboot uses Refresh.
+        assert_eq!(view::FOOTER_SETTINGS_ICON, IconName::Settings);
+        let refresh_actions: Vec<_> = FOOTER_POWER_ACTIONS
+            .iter()
+            .filter(|a| view::footer_power_icon(a.kind) == IconName::Refresh)
+            .map(|a| a.kind)
+            .collect();
+        assert_eq!(refresh_actions, vec![PowerActionKind::Reboot]);
+
+        // 2. Direct footer_bar: no reload-theme button, Settings button has distinct icon from
+        //    Reboot, emits OpenSettings(None) + HideLauncher, and Ctrl+R still emits ReloadTheme.
+        let (mut panel, dispatcher, rx) = fixture_panel(LauncherLayout::StartMenu);
+        panel.on_keyboard_enter();
+        assert!(
+            panel
+                .cpu_runtime()
+                .runtime()
+                .find("startmenu-reload-theme-btn")
+                .is_none()
+        );
+        let (settings_rect, _) = panel
+            .cpu_runtime()
+            .runtime()
+            .presented(SETTINGS_BUTTON_KEY)
+            .expect("settings button laid out in footer_bar");
+        let (reboot_rect, _) = panel
+            .cpu_runtime()
+            .runtime()
+            .presented("startmenu-power-3")
+            .expect("reboot button laid out in footer_bar");
+        let instances = panel.cpu_runtime().instances();
+        let settings_icon = find_icon_instance_inside(instances, settings_rect)
+            .expect("settings button renders an icon");
+        let reboot_icon =
+            find_icon_instance_inside(instances, reboot_rect).expect("reboot renders an icon");
+        assert_ne!(
+            settings_icon.uv, reboot_icon.uv,
+            "Settings gear icon must not reuse Reboot's refresh icon glyph"
+        );
+        let a11y_json = panel.cpu_runtime().runtime().a11y_json();
+        assert!(
+            a11y_json.contains("Settings (Ctrl+,)"),
+            "footer Settings button accessibility label must identify Settings"
+        );
+        assert!(
+            !a11y_json.contains("Reload Theme (Ctrl+R)"),
+            "footer must not contain removed Reload Theme button label"
+        );
+
+        // Ctrl+R continues to reload theme even after footer button replacement.
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        send_key(&mut panel, key_text("r", ctrl), &dispatcher);
+        assert_eq!(drain_rx(&rx), vec![ShellAction::ReloadTheme]);
+
+        // Clicking Settings in footer_bar opens Settings and dismisses the Start Menu.
+        let (sx, sy) = panel
+            .cpu_runtime()
+            .runtime()
+            .find(SETTINGS_BUTTON_KEY)
+            .expect("settings center");
+        panel.on_pointer_move(sx, sy);
+        panel.on_pointer_button(sx, sy, PointerButton::Primary, true);
+        panel.on_pointer_button(sx, sy, PointerButton::Primary, false);
+        let _ = panel
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("after footer settings click");
+        assert_eq!(
+            drain_rx(&rx),
+            vec![ShellAction::OpenSettings(None), ShellAction::HideLauncher]
+        );
+        assert!(!panel.cpu_runtime().runtime().state.visible);
+
+        // 3. component_footer_bar: mirrors the same Settings button and omits reload-theme button.
+        let (mut comp_rt, comp_rx, _look) = component_host_runtime();
+        assert!(
+            comp_rt
+                .runtime()
+                .find("startmenu-reload-theme-btn")
+                .is_none()
+        );
+        let (comp_settings_rect, _) = comp_rt
+            .runtime()
+            .presented(SETTINGS_BUTTON_KEY)
+            .expect("settings button laid out in component_footer_bar");
+        let (comp_reboot_rect, _) = comp_rt
+            .runtime()
+            .presented("startmenu-power-3")
+            .expect("reboot button laid out in component_footer_bar");
+        let comp_instances = comp_rt.instances();
+        let comp_settings_icon = find_icon_instance_inside(comp_instances, comp_settings_rect)
+            .expect("component settings button renders an icon");
+        let comp_reboot_icon = find_icon_instance_inside(comp_instances, comp_reboot_rect)
+            .expect("component reboot button renders an icon");
+        assert_ne!(
+            comp_settings_icon.uv, comp_reboot_icon.uv,
+            "component_footer_bar Settings icon must be distinct from Reboot"
+        );
+        let (csx, csy) = comp_rt
+            .runtime()
+            .find(SETTINGS_BUTTON_KEY)
+            .expect("component settings center");
+        comp_rt.pointer_move(csx, csy);
+        comp_rt.pointer_button(csx, csy, PointerButton::Primary, true);
+        comp_rt.pointer_button(csx, csy, PointerButton::Primary, false);
+        let _ = comp_rt
+            .step_frame(1.0 / 60.0, PanelGlassSpec::default())
+            .expect("after component settings click");
+        assert_eq!(
+            drain_rx(&comp_rx),
+            vec![ShellAction::OpenSettings(None), ShellAction::HideLauncher]
+        );
+    }
+
+    #[test]
+    fn footer_button_hover_and_press_highlighting_matches_menu_items_and_distinguishes_danger() {
+        use kylver_protocol::shm_ring::PanelGlassSpec;
+        use kylver_tokens::SemanticTokens;
+        use rune_kit::TableStyle;
+
+        // 1. Style helper contract holds on both dark and light themes.
+        for tokens in [
+            SemanticTokens::dark_default(),
+            kylver_tokens::presets::kylver_light(),
+        ] {
+            let look = KylverLook::from_tokens(&tokens);
+            let normal = view::footer_button_style(&look, false);
+            let danger = view::footer_button_style(&look, true);
+            assert_eq!(normal.hover_fill, TableStyle::from_kit(&look.kit).selected);
+            assert_eq!(normal.hover_border, look.kit.c.border_focus);
+            assert_eq!(normal.press_fill, look.kit.c.pressed);
+            assert_eq!(normal.hover_icon, look.kit.c.icon_accent);
+            assert_eq!(danger.hover_border, look.border_danger);
+            assert_ne!(
+                danger.hover_fill, normal.hover_fill,
+                "danger hover fill must remain distinct from normal hover fill"
+            );
+            assert_ne!(
+                danger.hover_border, normal.hover_border,
+                "danger hover border must remain distinct from normal hover border"
+            );
+            assert_ne!(
+                danger.press_fill, normal.press_fill,
+                "danger press fill must remain distinct from normal press fill"
+            );
+            assert_ne!(
+                danger.hover_icon, normal.hover_icon,
+                "danger icon must remain visually distinct on hover"
+            );
+        }
+
+        // 2. Verify actual rendered hover/press fills and borders on `footer_bar`.
+        let (mut panel, dispatcher, _rx) = fixture_panel(LauncherLayout::StartMenu);
+        let srgb = panel.cpu_runtime().runtime().srgb_blend();
+        let look = panel.cpu_runtime().runtime().state.look.clone();
+        let normal_style = view::footer_button_style(&look, false);
+        let danger_style = view::footer_button_style(&look, true);
+
+        let verify_button_hover_and_press =
+            |panel: &mut kylver_shell_core::RunePanelComponent<StartMenuState>,
+             key: &str,
+             style: view::FooterButtonStyle| {
+                let (rect, _) = panel
+                    .cpu_runtime()
+                    .runtime()
+                    .presented(key)
+                    .expect("footer button presented");
+                let (cx, cy) = panel
+                    .cpu_runtime()
+                    .runtime()
+                    .find(key)
+                    .expect("footer button center");
+
+                // At rest: no hover highlight fill/border rect should be painted.
+                assert!(
+                    find_rect_instance(panel.cpu_runtime().instances(), rect).is_none(),
+                    "{key} must not paint a hover highlight rect at rest"
+                );
+
+                // Move pointer onto the button and settle animations.
+                panel.on_pointer_move(cx, cy);
+                panel.cpu_runtime_mut().runtime_mut().settle_all();
+                let _ = panel
+                    .step_frame(0.25, &dispatcher)
+                    .expect("step hovered footer button");
+                panel.cpu_runtime_mut().runtime_mut().settle_all();
+                let _ = panel
+                    .step_frame(0.25, &dispatcher)
+                    .expect("settle hovered footer button");
+
+                let hovered = find_rect_instance(panel.cpu_runtime().instances(), rect)
+                    .expect("hovered footer button must paint highlight rect");
+                assert!(
+                    hovered.params[0] >= 1.0,
+                    "{key} hover highlight must paint a visible 1px border"
+                );
+                assert!(
+                    approx_rgba(hovered.fill, expected_premul(style.hover_fill, srgb), 0.02),
+                    "{key} hover fill {:?} != expected {:?}",
+                    hovered.fill,
+                    expected_premul(style.hover_fill, srgb)
+                );
+                assert!(
+                    approx_rgba(
+                        hovered.border,
+                        expected_premul(style.hover_border, srgb),
+                        0.02
+                    ),
+                    "{key} hover border {:?} != expected {:?}",
+                    hovered.border,
+                    expected_premul(style.hover_border, srgb)
+                );
+                let hovered_icon = find_icon_instance_inside(panel.cpu_runtime().instances(), rect)
+                    .expect("hovered footer button icon");
+                assert!(
+                    approx_rgba(
+                        hovered_icon.fill,
+                        expected_premul(style.hover_icon, srgb),
+                        0.02
+                    ),
+                    "{key} hovered icon color {:?} != expected {:?}",
+                    hovered_icon.fill,
+                    expected_premul(style.hover_icon, srgb)
+                );
+
+                // Press down (without releasing over the button) to inspect press fill feedback.
+                panel.on_pointer_button(cx, cy, PointerButton::Primary, true);
+                panel.cpu_runtime_mut().runtime_mut().settle_all();
+                let _ = panel
+                    .step_frame(0.25, &dispatcher)
+                    .expect("step pressed footer button");
+                panel.cpu_runtime_mut().runtime_mut().settle_all();
+                let _ = panel
+                    .step_frame(0.25, &dispatcher)
+                    .expect("settle pressed footer button");
+
+                let pressed = find_rect_instance(panel.cpu_runtime().instances(), rect)
+                    .expect("pressed footer button must paint pressed rect");
+                assert!(
+                    approx_rgba(pressed.fill, expected_premul(style.press_fill, srgb), 0.02),
+                    "{key} press fill {:?} != expected {:?}",
+                    pressed.fill,
+                    expected_premul(style.press_fill, srgb)
+                );
+                assert!(
+                    approx_rgba(
+                        pressed.border,
+                        expected_premul(style.press_border, srgb),
+                        0.02
+                    ),
+                    "{key} press border {:?} != expected {:?}",
+                    pressed.border,
+                    expected_premul(style.press_border, srgb)
+                );
+
+                // Release pointer off-target so we do not trigger the button action.
+                panel.on_pointer_move(0.0, 0.0);
+                panel.on_pointer_button(0.0, 0.0, PointerButton::Primary, false);
+                panel.cpu_runtime_mut().runtime_mut().settle_all();
+                let _ = panel
+                    .step_frame(0.25, &dispatcher)
+                    .expect("reset pointer off footer button");
+            };
+
+        verify_button_hover_and_press(&mut panel, SETTINGS_BUTTON_KEY, normal_style);
+        verify_button_hover_and_press(&mut panel, "startmenu-power-0", normal_style);
+        verify_button_hover_and_press(&mut panel, "startmenu-power-4", danger_style);
+
+        // 3. Verify identical rendered hover highlighting on `component_footer_bar`.
+        let (mut comp_rt, _comp_rx, comp_look) = component_host_runtime();
+        let comp_srgb = comp_rt.runtime().srgb_blend();
+        let comp_normal = view::footer_button_style(&comp_look, false);
+        let comp_danger = view::footer_button_style(&comp_look, true);
+
+        for (key, style) in [
+            (SETTINGS_BUTTON_KEY, comp_normal),
+            ("startmenu-power-0", comp_normal),
+            ("startmenu-power-4", comp_danger),
+        ] {
+            let (rect, _) = comp_rt
+                .runtime()
+                .presented(key)
+                .expect("component footer button presented");
+            let (cx, cy) = comp_rt
+                .runtime()
+                .find(key)
+                .expect("component footer button center");
+            comp_rt.pointer_move(cx, cy);
+            comp_rt.runtime_mut().settle_all();
+            let _ = comp_rt
+                .step_frame(0.25, PanelGlassSpec::default())
+                .expect("component hover step");
+            comp_rt.runtime_mut().settle_all();
+            let _ = comp_rt
+                .step_frame(0.25, PanelGlassSpec::default())
+                .expect("component hover settle");
+
+            let hovered = find_rect_instance(comp_rt.instances(), rect)
+                .expect("component hovered footer button must paint highlight rect");
+            assert!(
+                hovered.params[0] >= 1.0,
+                "component {key} hover highlight must paint a visible 1px border"
+            );
+            assert!(
+                approx_rgba(
+                    hovered.fill,
+                    expected_premul(style.hover_fill, comp_srgb),
+                    0.02
+                ),
+                "component {key} hover fill {:?} != expected {:?}",
+                hovered.fill,
+                expected_premul(style.hover_fill, comp_srgb)
+            );
+            assert!(
+                approx_rgba(
+                    hovered.border,
+                    expected_premul(style.hover_border, comp_srgb),
+                    0.02
+                ),
+                "component {key} hover border {:?} != expected {:?}",
+                hovered.border,
+                expected_premul(style.hover_border, comp_srgb)
+            );
+        }
+    }
+
+    #[test]
+    fn start_menu_themes_display_inline_color_swatches_for_dark_light_and_custom_themes() {
+        use std::collections::BTreeMap;
+
+        use kylver_services::launcher::build_kylver_menu_tree;
+        use kylver_services::{ServiceHub, ServicePaths, ThemePaletteSummary};
+
+        use crate::luau_renderer::parse_hex_color;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = ServicePaths::in_dir(dir.path());
+        let user_themes = dir.path().join("config/themes");
+        std::fs::create_dir_all(&user_themes).expect("mkdir user themes");
+        std::fs::write(
+            user_themes.join("my-sunset.toml"),
+            r##"
+name = "My Sunset"
+is_light = false
+
+[surface]
+base = "#1c1418"
+elevated = "#2f2229"
+accent = "#e87a5d"
+
+[text]
+strong = "#f5e6d3"
+danger = "#e05a6d"
+warning = "#f2c14e"
+success = "#7bc47f"
+"##,
+        )
+        .expect("write custom sunset theme");
+        std::fs::write(
+            dir.path().join("config/theme.toml"),
+            "preset = \"my-sunset\"\n",
+        )
+        .expect("write user theme.toml");
+
+        let hub = ServiceHub::with_paths(paths);
+        let snap = hub.snapshot();
+        assert_eq!(snap.theme.active_preset, "my-sunset");
+        assert!(snap.launcher.theme_palettes.contains_key("my-sunset"));
+        assert!(snap.launcher.theme_palettes.contains_key("tokyo-night"));
+        assert!(snap.launcher.theme_palettes.contains_key("kylver-light"));
+
+        let (tx, _rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        let mut panel = StartMenu::from_state(StartMenuState::from_snapshot(&snap))
+            .into_rune_panel()
+            .expect("create start menu panel from snapshot");
+        panel.set_viewport((1280.0, 900.0), 1.0);
+        panel.set_visible(true);
+
+        // Verify custom theme active matching uses canonical preset slug even when display name differs.
+        assert!(
+            panel
+                .cpu_runtime()
+                .runtime()
+                .state
+                .is_active_theme("my-sunset")
+        );
+        assert!(
+            !panel
+                .cpu_runtime()
+                .runtime()
+                .state
+                .is_active_theme("tokyo-night")
+        );
+
+        let ctx = SurfaceContext::new(
+            START_MENU_ID,
+            Arc::new(snap.clone()),
+            None,
+            (1280.0, 900.0),
+            1.0,
+            true,
+        );
+        panel.on_context(&ctx);
+
+        let verify_palette_rendered =
+            |panel: &kylver_shell_core::RunePanelComponent<StartMenuState>,
+             slug: &str,
+             palette: &ThemePaletteSummary| {
+                let srgb = panel.cpu_runtime().runtime().srgb_blend();
+                let base_key = state::theme_swatch_key(slug);
+                let (pill_rect, _) = panel
+                    .cpu_runtime()
+                    .runtime()
+                    .presented(&base_key)
+                    .unwrap_or_else(|| panic!("expected theme swatch pill '{base_key}'"));
+                let pill_inst = find_rect_instance(panel.cpu_runtime().instances(), pill_rect)
+                    .unwrap_or_else(|| panic!("expected painted rect for '{base_key}'"));
+                let exp_bg = parse_hex_color(&palette.background).expect("parse bg hex");
+                assert!(
+                    approx_rgba(pill_inst.fill, expected_premul(exp_bg, srgb), 0.02),
+                    "{base_key} bg fill {:?} != expected {:?}",
+                    pill_inst.fill,
+                    expected_premul(exp_bg, srgb)
+                );
+
+                for (slot, hex) in [
+                    ("surface", palette.lighter_background.as_str()),
+                    ("fg", palette.foreground.as_str()),
+                    ("accent", palette.accent.as_str()),
+                    ("red", palette.red.as_str()),
+                    ("yellow", palette.yellow.as_str()),
+                    ("green", palette.green.as_str()),
+                ] {
+                    let dot_key = format!("{base_key}-{slot}");
+                    let (dot_rect, _) = panel
+                        .cpu_runtime()
+                        .runtime()
+                        .presented(&dot_key)
+                        .unwrap_or_else(|| panic!("expected swatch dot '{dot_key}'"));
+                    let dot_inst = find_rect_instance(panel.cpu_runtime().instances(), dot_rect)
+                        .unwrap_or_else(|| panic!("expected painted rect for '{dot_key}'"));
+                    let exp_color = parse_hex_color(hex).expect("parse slot hex");
+                    assert!(
+                        approx_rgba(dot_inst.fill, expected_premul(exp_color, srgb), 0.02),
+                        "{dot_key} fill {:?} != expected {:?}",
+                        dot_inst.fill,
+                        expected_premul(exp_color, srgb)
+                    );
+                }
+            };
+
+        // 1. Browse view (`appearance.themes`): renders swatches for dark, light, and custom themes.
+        let _ = panel
+            .on_command("show", &["appearance.themes".to_owned()], &dispatcher)
+            .expect("show appearance.themes");
+        panel.cpu_runtime_mut().runtime_mut().settle_all();
+        let _ = panel
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("render browse themes");
+
+        for slug in ["tokyo-night", "kylver-light", "my-sunset"] {
+            let pal = snap
+                .launcher
+                .theme_palettes
+                .get(slug)
+                .unwrap_or_else(|| panic!("palette for {slug}"));
+            verify_palette_rendered(&panel, slug, pal);
+        }
+
+        // 2. Search view: searching for custom theme renders its inline palette swatch.
+        panel.cpu_runtime_mut().runtime_mut().state.query.text = "sunset".to_owned();
+        panel.cpu_runtime_mut().runtime_mut().state.rebuild_all();
+        panel.cpu_runtime_mut().runtime_mut().settle_all();
+        let _ = panel
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("render search themes");
+        let sunset_pal = snap
+            .launcher
+            .theme_palettes
+            .get("my-sunset")
+            .expect("my-sunset palette");
+        verify_palette_rendered(&panel, "my-sunset", sunset_pal);
+
+        // 3. Home left-column submenu drilldown (`Appearance -> Themes`): renders TreeRow swatches.
+        let mut custom_launcher = fixture_launcher();
+        let theme_names = ["tokyo-night", "kylver-light", "my-sunset"];
+        custom_launcher.menu_tree = build_kylver_menu_tree(&custom_launcher.apps, &theme_names);
+        let mut palettes = BTreeMap::new();
+        for slug in theme_names {
+            if let Some(pal) = snap.launcher.theme_palettes.get(slug) {
+                palettes.insert(slug.to_owned(), pal.clone());
+            }
+        }
+        custom_launcher.theme_palettes = palettes;
+
+        let mut tree_state = StartMenuState::new(
+            KylverLook::default(),
+            custom_launcher,
+            LauncherConfig::default(),
+        );
+        tree_state.visible = true;
+        tree_state.mode = ViewMode::Home;
+        tree_state.menu_folder = "appearance.themes".to_owned();
+        tree_state.rebuild_all();
+
+        let (tx2, _rx2) = mpsc::channel();
+        let disp2 = ShellDispatcher::from_mpsc(tx2);
+        let mut tree_panel = StartMenu::from_state(tree_state)
+            .into_rune_panel()
+            .expect("create home submenu panel");
+        tree_panel.set_viewport((1280.0, 900.0), 1.0);
+        tree_panel.set_visible(true);
+        tree_panel.cpu_runtime_mut().runtime_mut().settle_all();
+        let _ = tree_panel
+            .step_frame(1.0 / 60.0, &disp2)
+            .expect("render home themes submenu");
+
+        for slug in theme_names {
+            let pal = snap
+                .launcher
+                .theme_palettes
+                .get(slug)
+                .unwrap_or_else(|| panic!("palette for {slug}"));
+            verify_palette_rendered(&tree_panel, slug, pal);
+        }
+
+        // 4. Malformed / non-ASCII UTF-8 palette fields must fall back cleanly to KylverLook without panicking.
+        let mut bad_launcher = fixture_launcher();
+        bad_launcher.menu_tree = build_kylver_menu_tree(&bad_launcher.apps, &["broken-theme"]);
+        bad_launcher.theme_palettes.insert(
+            "broken-theme".to_owned(),
+            ThemePaletteSummary {
+                background: "#€".to_owned(),
+                dark_background: "#éa".to_owned(),
+                darker_background: "#😀".to_owned(),
+                lighter_background: "#ééé".to_owned(),
+                foreground: "#😀😀".to_owned(),
+                accent: "not-a-color".to_owned(),
+                selection: "   ".to_owned(),
+                muted: "#12345".to_owned(),
+                red: "#€".to_owned(),
+                orange: "#éa".to_owned(),
+                yellow: "#😀".to_owned(),
+                green: "#ééé".to_owned(),
+                cyan: "".to_owned(),
+                blue: "#zzzzzz".to_owned(),
+                magenta: "#".to_owned(),
+            },
+        );
+        let fallback_look = KylverLook::default();
+        let mut bad_state = StartMenuState::new(
+            fallback_look.clone(),
+            bad_launcher,
+            LauncherConfig::default(),
+        );
+        bad_state.open_route("appearance.themes", None);
+        let (tx3, _rx3) = mpsc::channel();
+        let disp3 = ShellDispatcher::from_mpsc(tx3);
+        let mut bad_panel = StartMenu::from_state(bad_state)
+            .into_rune_panel()
+            .expect("create panel with malformed palette");
+        bad_panel.set_viewport((1280.0, 900.0), 1.0);
+        bad_panel.set_visible(true);
+        bad_panel.cpu_runtime_mut().runtime_mut().settle_all();
+        let _ = bad_panel
+            .step_frame(1.0 / 60.0, &disp3)
+            .expect("render malformed palette without panicking");
+
+        let bad_srgb = bad_panel.cpu_runtime().runtime().srgb_blend();
+        let bad_base = state::theme_swatch_key("broken-theme");
+        let (bad_pill_rect, _) = bad_panel
+            .cpu_runtime()
+            .runtime()
+            .presented(&bad_base)
+            .expect("malformed theme swatch pill must still render");
+        let bad_pill_inst = find_rect_instance(bad_panel.cpu_runtime().instances(), bad_pill_rect)
+            .expect("malformed theme swatch pill rect");
+        assert!(
+            approx_rgba(
+                bad_pill_inst.fill,
+                expected_premul(fallback_look.bg_base, bad_srgb),
+                0.02
+            ),
+            "malformed background must fall back to look.bg_base"
+        );
+        let (bad_accent_rect, _) = bad_panel
+            .cpu_runtime()
+            .runtime()
+            .presented(&format!("{bad_base}-accent"))
+            .expect("malformed theme accent dot must still render");
+        let bad_accent_inst =
+            find_rect_instance(bad_panel.cpu_runtime().instances(), bad_accent_rect)
+                .expect("malformed theme accent dot rect");
+        assert!(
+            approx_rgba(
+                bad_accent_inst.fill,
+                expected_premul(fallback_look.accent, bad_srgb),
+                0.02
+            ),
+            "malformed accent must fall back to look.accent"
+        );
     }
 }

@@ -75,27 +75,60 @@ local Card = {}
 
 Card.LARGE_IMAGE_BYTES = 1048576
 
-local DEFAULT_BG = "#1a1b26"
-local DEFAULT_DARK_BG = "#161722"
-local DEFAULT_DARKER_BG = "#12131c"
-local DEFAULT_LIGHTER_BG = "#24283b"
-local DEFAULT_FG = "#c0caf5"
-local DEFAULT_MUTED = "#565f89"
-local DEFAULT_ACCENT = "#7aa2f7"
-local DEFAULT_RED = "#f7768e"
-local DEFAULT_YELLOW = "#e0af68"
-local DEFAULT_GREEN = "#9ece6a"
-local DEFAULT_BLUE = "#7aa2f7"
-local DEFAULT_CYAN = "#7dcfff"
+local DARK_DEFAULTS: { [string]: string } = {
+	background = "#1a1b26",
+	dark_background = "#161722",
+	darker_background = "#12131c",
+	lighter_background = "#24283b",
+	foreground = "#c0caf5",
+	muted = "#565f89",
+	accent = "#7aa2f7",
+	red = "#f7768e",
+	orange = "#ff9e64",
+	yellow = "#e0af68",
+	green = "#9ece6a",
+	blue = "#7aa2f7",
+	cyan = "#7dcfff",
+	magenta = "#bb9af7",
+}
 
-local SWATCH_ORDER: { { key: string, fallback: string } } = {
-	{ key = "accent", fallback = "#7aa2f7" },
-	{ key = "red", fallback = "#f7768e" },
-	{ key = "orange", fallback = "#ff9e64" },
-	{ key = "yellow", fallback = "#e0af68" },
-	{ key = "green", fallback = "#9ece6a" },
-	{ key = "blue", fallback = "#7aa2f7" },
-	{ key = "magenta", fallback = "#bb9af7" },
+local LIGHT_DEFAULTS: { [string]: string } = {
+	background = "#f5f7fa",
+	dark_background = "#e9edf3",
+	darker_background = "#dce2eb",
+	lighter_background = "#ffffff",
+	foreground = "#1f2937",
+	muted = "#64748b",
+	accent = "#2563eb",
+	red = "#dc2626",
+	orange = "#ea580c",
+	yellow = "#ca8a04",
+	green = "#16a34a",
+	blue = "#2563eb",
+	cyan = "#0891b2",
+	magenta = "#9333ea",
+}
+
+local POSTER_SWATCH_ORDER: { string } = {
+	"accent",
+	"red",
+	"orange",
+	"yellow",
+	"green",
+	"cyan",
+	"magenta",
+}
+
+local FOOTER_SWATCH_ORDER: { string } = {
+	"background",
+	"lighter_background",
+	"foreground",
+	"accent",
+	"red",
+	"yellow",
+	"green",
+	"cyan",
+	"magenta",
 }
 
 local function resolve_radius(corner_radius: number, max_radius: number): number
@@ -105,15 +138,39 @@ local function resolve_radius(corner_radius: number, max_radius: number): number
 	return math.min(corner_radius, max_radius)
 end
 
-local function palette_color(palette: ThemePalette?, key: string, fallback: string): string
+local function default_palette_color(key: string, is_light: boolean?): string
+	local defaults = if is_light == true then LIGHT_DEFAULTS else DARK_DEFAULTS
+	return defaults[key] or (if is_light == true then "#1f2937" else "#c0caf5")
+end
+
+local function sanitize_hex_color(raw: any): string?
+	if type(raw) ~= "string" then
+		return nil
+	end
+	local trimmed = string.match(raw, "^%s*(.-)%s*$")
+	if trimmed == nil then
+		return nil
+	end
+	local digits = string.match(trimmed, "^#([0-9a-fA-F]+)$")
+	if digits == nil then
+		return nil
+	end
+	local len = #digits
+	if len == 3 or len == 4 or len == 6 or len == 8 then
+		return "#" .. digits
+	end
+	return nil
+end
+
+function Card.palette_color(palette: ThemePalette?, key: string, is_light: boolean?): string
 	local pal_any: any = palette
 	if type(pal_any) == "table" then
-		local value = pal_any[key]
-		if type(value) == "string" and value ~= "" then
-			return value
+		local valid = sanitize_hex_color(pal_any[key])
+		if valid ~= nil then
+			return valid
 		end
 	end
-	return fallback
+	return default_palette_color(key, is_light)
 end
 
 --- Strictly validates that an image source is a safe local absolute filesystem path
@@ -203,18 +260,20 @@ local function render_palette_poster(
 	corner_radius: number
 ): ViewNode
 	local pal = entry.palette
-	local bg = palette_color(pal, "background", DEFAULT_BG)
-	local dark_bg = palette_color(pal, "dark_background", DEFAULT_DARK_BG)
-	local darker_bg = palette_color(pal, "darker_background", DEFAULT_DARKER_BG)
-	local lighter = palette_color(pal, "lighter_background", DEFAULT_LIGHTER_BG)
-	local accent = palette_color(pal, "accent", DEFAULT_ACCENT)
-	local fg = palette_color(pal, "foreground", DEFAULT_FG)
-	local muted = palette_color(pal, "muted", DEFAULT_MUTED)
-	local red = palette_color(pal, "red", DEFAULT_RED)
-	local yellow = palette_color(pal, "yellow", DEFAULT_YELLOW)
-	local green = palette_color(pal, "green", DEFAULT_GREEN)
-	local blue = palette_color(pal, "blue", DEFAULT_BLUE)
-	local cyan = palette_color(pal, "cyan", DEFAULT_CYAN)
+	local entry_light = entry.is_light == true
+	local bg = Card.palette_color(pal, "background", entry_light)
+	local dark_bg = Card.palette_color(pal, "dark_background", entry_light)
+	local darker_bg = Card.palette_color(pal, "darker_background", entry_light)
+	local lighter = Card.palette_color(pal, "lighter_background", entry_light)
+	local accent = Card.palette_color(pal, "accent", entry_light)
+	local fg = Card.palette_color(pal, "foreground", entry_light)
+	local muted = Card.palette_color(pal, "muted", entry_light)
+	local red = Card.palette_color(pal, "red", entry_light)
+	local yellow = Card.palette_color(pal, "yellow", entry_light)
+	local green = Card.palette_color(pal, "green", entry_light)
+	local blue = Card.palette_color(pal, "blue", entry_light)
+	local cyan = Card.palette_color(pal, "cyan", entry_light)
+	local bar_border = if entry_light then "#00000022" else "#ffffff22"
 
 	local mono_radius = resolve_radius(corner_radius, 12)
 	local window_radius = resolve_radius(corner_radius, 10)
@@ -226,8 +285,8 @@ local function render_palette_poster(
 	local window_w = math.max(160, math.floor(width * 0.66))
 
 	local ansi_bars: { ViewNode } = {}
-	for i, spec in ipairs(SWATCH_ORDER) do
-		local swatch = palette_color(pal, spec.key, spec.fallback)
+	for i, key in ipairs(POSTER_SWATCH_ORDER) do
+		local swatch = Card.palette_color(pal, key, entry_light)
 		table.insert(
 			ansi_bars,
 			ui.box({
@@ -236,6 +295,8 @@ local function render_palette_poster(
 				height = 9,
 				radius = bar_radius,
 				bg = swatch,
+				border_width = 1,
+				border_color = bar_border,
 			})
 		)
 	end
@@ -423,7 +484,7 @@ function Card.render(
 				fit = "cover",
 				decode_width = decode_w,
 				decode_height = decode_h,
-				placeholder_bg = palette_color(entry.palette, "background", "surface.raised"),
+				placeholder_bg = Card.palette_color(entry.palette, "background", entry.is_light == true),
 			})
 		)
 	else
@@ -529,18 +590,26 @@ function Card.render(
 		)
 	end
 
-	-- 7-swatch palette strip in the frosted footer
+	-- Full palette swatch strip in the footer: background, surface, foreground, accent, and
+	-- semantic colors, framed with subtle contrast borders so every swatch stays legible on both
+	-- dark and light themes.
+	local entry_light = entry.is_light == true
+	local footer_bg = Card.palette_color(entry.palette, "background", entry_light)
+	local footer_fg = Card.palette_color(entry.palette, "foreground", entry_light)
+	local swatch_border = if entry_light then "#00000028" else "#ffffff28"
 	local swatches: { ViewNode } = {}
-	for i, spec in ipairs(SWATCH_ORDER) do
-		local hex = palette_color(entry.palette, spec.key, spec.fallback)
+	for i, key in ipairs(FOOTER_SWATCH_ORDER) do
+		local hex = Card.palette_color(entry.palette, key, entry_light)
 		table.insert(
 			swatches,
 			ui.box({
 				key = string.format("theme-swatch:%s:%d", entry.slug, i),
 				width = 22,
-				height = 8,
+				height = 9,
 				radius = swatch_radius,
 				bg = hex,
+				border_width = 1,
+				border_color = swatch_border,
 			})
 		)
 	end
@@ -591,14 +660,13 @@ function Card.render(
 			padding = { v = 10, h = 18 },
 			gap = 8,
 			justify = "center",
-			bg = "surface.base",
-			backdrop_blur = 12,
+			bg = footer_bg,
 		}, {
 			ui.text(entry.name, {
 				key = "theme-name:" .. entry.slug,
 				font_size = 15,
 				font_weight = "semibold",
-				color = "text.strong",
+				color = footer_fg,
 				ellipsize = true,
 			}),
 			ui.row({
@@ -630,7 +698,7 @@ function Card.render(
 		width = hero_w,
 		height = hero_h,
 		radius = card_radius,
-		bg = palette_color(entry.palette, "background", DEFAULT_BG),
+		bg = footer_bg,
 		clip = true,
 		translate_x = transform.translate_x,
 		translate_y = transform.translate_y,

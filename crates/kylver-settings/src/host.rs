@@ -6,21 +6,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use kylver_kit::ShellFonts;
 use kylver_luau::{
     BUILTIN_KEYBINDS, DEFAULT_RESIZE_STEP_PX, EnumOption, KeybindCategory, KeybindOverrides,
-    LockscreenKeybindPolicy, SettingFieldKind, SettingFieldSchema, WorkspaceLayoutConfig,
-    default_keybinds_path, default_layouts_config_path, detect_conflicts, format_key_chord,
-    validate_chord,
+    LockscreenKeybindPolicy, ManifestSource, SettingFieldKind, SettingFieldSchema, SyncCategory,
+    SyncDefaultMode, WorkspaceLayoutConfig, classify_sync_dir_source, default_keybinds_path,
+    default_layouts_config_path, detect_conflicts, format_key_chord, validate_chord,
 };
 use kylver_protocol::ipc::{
     BarAction, CompositorSnapshot, ControlRequest, ControlResponse, DecorationCommand,
     InputCommand, InputDeviceSummary, InputSnapshot, LauncherAction, MonitorCommand,
-    NightLightCommand, NightLightSnapshot, OutputModeSummary, OutputSummary, ThemeCommand,
-    WallpaperCommand, default_socket_path as compositor_socket_path, send_request,
+    NightLightCommand, NightLightSnapshot, OutputModeSummary, OutputSummary, SyncCommand,
+    SyncFileDiff, SyncPreviewReport, SyncRunReport, SyncStatusSnapshot, SyncTargetMode,
+    SyncTargetPreview, SyncTargetRunOutcome, SyncTargetState, SyncTargetSummary, SyncToneOverride,
+    ThemeCommand, WallpaperCommand, default_socket_path as compositor_socket_path, send_request,
 };
 use kylver_services::bluetooth::validate_bluetooth_address;
 use kylver_services::network::VpnConnection;
@@ -30,19 +32,21 @@ use kylver_services::{
     BacklightStatus, BarLayoutConfig, BatterySnapshot, BatteryState, BluetoothAdapter,
     BluetoothDevice, BluetoothSnapshot, BrightnessBackend, ChargeLimitSnapshot,
     CommandHistoryStore, ConnectivityState, DEFAULT_CHARGE_LIMIT_PERCENT, DisplayBrightnessInfo,
-    EditorTarget, IdleMonitorStatus, MAX_CHARGE_LIMIT_PERCENT, MIN_CHARGE_LIMIT_PERCENT,
-    MicPeakSnapshot, NetworkDeviceInfo, NetworkKind, NetworkSnapshot, NewAutostartSpec, PinEntry,
-    PinStore, PipeWireSnapshot, PowerProfileSnapshot, PowerSnapshot, ServicePaths, ShellConfig,
-    WifiAccessPoint, create_autostart_entry, create_autostart_entry_in, default_xdg_icon_dirs,
-    detect_editor_display_name, kylver_config_dir, list_autostart_entries,
+    EditorTarget, HostDetectEnv, HostReloadRunner, IdleMonitorStatus, MAX_CHARGE_LIMIT_PERCENT,
+    MIN_CHARGE_LIMIT_PERCENT, MicPeakSnapshot, NetworkDeviceInfo, NetworkKind, NetworkSnapshot,
+    NewAutostartSpec, PinEntry, PinStore, PipeWireSnapshot, PowerProfileSnapshot, PowerSnapshot,
+    SYSTEM_FLATPAK_APP_DIR, ServicePaths, ShellConfig, SyncPluginDescriptor, SyncRuntimeInputs,
+    SyncService, WifiAccessPoint, create_autostart_entry, create_autostart_entry_in,
+    default_xdg_icon_dirs, detect_editor_display_name, kylver_config_dir, list_autostart_entries,
     list_autostart_entries_in, open_in_editor as services_open_in_editor, read_backlight_status,
     remove_autostart_entry, remove_autostart_entry_in, set_autostart_enabled,
-    set_autostart_enabled_in, set_backlight_percent,
+    set_autostart_enabled_in, set_backlight_percent, sync_backups_dir_with_env,
+    sync_config_path_with_env, sync_ledger_path_with_env,
 };
 use kylver_tokens::{
     DEFAULT_DECORATION_ID, InputConfig, InputConfigStore, SemanticTokens, ThemeCatalogInfo,
-    ThemeOverride, ThemeSnapshot, ThemeStore, WallpaperFit, XdgEnv, bundled_presets,
-    kylver_data_dirs, user_theme_path, user_themes_dir,
+    ThemeOverride, ThemeSnapshot, ThemeStore, ThemeTone, WallpaperFit, XdgEnv, bundled_presets,
+    default_sync_dirs, kylver_data_dirs, user_theme_path, user_themes_dir,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -287,6 +291,10 @@ pub struct SettingsDiagnostics {
     pub decorations_dir: PathBuf,
     /// Path to `extensions/`.
     pub extensions_dir: PathBuf,
+    /// Path to `sync.toml`.
+    pub sync_config_path: PathBuf,
+    /// Path to `sync/`.
+    pub sync_dir: PathBuf,
 }
 
 const fn default_night_light_day_k() -> u32 {
@@ -988,6 +996,84 @@ pub trait KylverSettingsHost: Send + Sync {
     /// # Errors
     /// Returns a human-readable error string if clearing fails.
     fn clear_command_history(&self) -> Result<(), String>;
+
+    // ── External App Sync ─────────────────────────────────────────────────────
+
+    /// Returns the current global external sync status snapshot (`enabled`, `auto_sync_on_change`,
+    /// `global_tone`, and per-target summaries).
+    fn sync_status(&self) -> SyncStatusSnapshot;
+
+    /// Returns rich [`SyncPluginDescriptor`] entries for all discovered external sync plugins.
+    fn sync_plugin_descriptors(&self) -> Vec<SyncPluginDescriptor>;
+
+    /// Updates the master `enabled` toggle for external app sync.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if persisting `sync.toml` fails.
+    fn sync_set_enabled(&self, enabled: bool) -> Result<(), String>;
+
+    /// Updates the `auto_sync_on_change` toggle for external app sync.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if persisting `sync.toml` fails.
+    fn sync_set_auto(&self, auto_sync: bool) -> Result<(), String>;
+
+    /// Updates the global Strata-style [`ThemeTone`] applied to external sync targets.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if persisting `sync.toml` fails.
+    fn sync_set_global_tone(&self, tone: ThemeTone) -> Result<(), String>;
+
+    /// Updates a sync target's activation mode (`auto`, `enabled`, or `disabled`).
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if `id` is unknown or persistence fails.
+    fn sync_set_target_mode(&self, id: &str, mode: SyncTargetMode) -> Result<(), String>;
+
+    /// Updates or clears (`SyncToneOverride::Inherit`) a sync target's tone override.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if `id` is unknown or persistence fails.
+    fn sync_set_target_tone(&self, id: &str, tone: SyncToneOverride) -> Result<(), String>;
+
+    /// Updates a single RuneShell-style setting key for sync target `id`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if `id` is unknown, validation fails, or persistence
+    /// fails.
+    fn sync_set_target_setting(&self, id: &str, key: &str, value: Value) -> Result<(), String>;
+
+    /// Resets all user setting overrides for sync target `id` back to manifest `[defaults]`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if `id` is unknown or persistence fails.
+    fn sync_reset_target_settings(&self, id: &str) -> Result<(), String>;
+
+    /// Executes sync immediately for all active targets (`target = None`) or a specific target
+    /// (`target = Some(id)`), optionally force-overwriting conflicting Kylver-owned files.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if `target` is unknown or execution fails.
+    fn sync_run(&self, target: Option<&str>, force: bool) -> Result<SyncRunReport, String>;
+
+    /// Evaluates dry-run unified diffs, GSettings mutations, and reload hooks without modifying
+    /// disk.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if `target` is unknown or evaluation fails.
+    fn sync_preview(&self, target: Option<&str>) -> Result<SyncPreviewReport, String>;
+
+    /// Cleanly reverts all Kylver-managed files and blocks for sync target `id`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if `id` is unknown or revert fails.
+    fn sync_revert(&self, id: &str) -> Result<SyncTargetRunOutcome, String>;
+
+    /// Re-discovers sync plugins and reloads `sync.toml` from disk.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if reloading fails.
+    fn sync_reload_plugins(&self) -> Result<(), String>;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1425,8 +1511,15 @@ pub fn default_bar_layout() -> BarLayoutConfig {
 // LiveSettingsHost
 // ─────────────────────────────────────────────────────────────────────────────
 
+enum SyncIpcOutcome {
+    Ok(Option<Value>),
+    ShellError(String),
+    Unavailable,
+}
+
 /// Production [`KylverSettingsHost`] wired to `~/.config/kylver/` atomic TOML stores,
-/// `kylver_services::editor::open_in_editor`, and `kylver` compositor + `kylver-shell` IPC.
+/// `kylver_services::editor::open_in_editor`, `kylver_services::SyncService`, and `kylver`
+/// compositor + `kylver-shell` IPC.
 pub struct LiveSettingsHost {
     theme_store: ThemeStore,
     service_paths: ServicePaths,
@@ -1435,6 +1528,8 @@ pub struct LiveSettingsHost {
     socket_path: PathBuf,
     shell_fonts: Option<&'static ShellFonts>,
     isolated_paths: bool,
+    sync_service: SyncService,
+    sync_config_path: Option<PathBuf>,
     cached_bar_hidden: Mutex<bool>,
     cached_stay_awake: Mutex<bool>,
 }
@@ -1445,6 +1540,20 @@ impl LiveSettingsHost {
     #[must_use]
     pub fn new(shell_fonts: Option<&'static ShellFonts>) -> Self {
         let service_paths = ServicePaths::live();
+        let xdg = service_paths
+            .xdg_env
+            .clone()
+            .unwrap_or_else(XdgEnv::from_env);
+        let sync_dirs = if service_paths.sync_dirs.is_empty() {
+            default_sync_dirs()
+        } else {
+            service_paths.sync_dirs.clone()
+        };
+        let sync_config_path = service_paths
+            .sync_config
+            .clone()
+            .or_else(|| sync_config_path_with_env(&xdg));
+        let sync_service = SyncService::new(xdg, sync_dirs);
         Self {
             theme_store: ThemeStore::load_default(),
             service_paths,
@@ -1453,6 +1562,8 @@ impl LiveSettingsHost {
             socket_path: compositor_socket_path(),
             shell_fonts,
             isolated_paths: false,
+            sync_service,
+            sync_config_path,
             cached_bar_hidden: Mutex::new(false),
             cached_stay_awake: Mutex::new(false),
         }
@@ -1491,6 +1602,54 @@ impl LiveSettingsHost {
             wallpaper_state_path,
             service_paths.wallpaper_dirs.clone(),
         );
+        let sync_config_path = service_paths.sync_config.clone().or_else(|| {
+            service_paths
+                .shell_config
+                .as_deref()
+                .and_then(Path::parent)
+                .map(|dir| dir.join("sync.toml"))
+        });
+        let sync_service = if service_paths.xdg_env.is_some()
+            || !service_paths.sync_dirs.is_empty()
+            || service_paths.sync_config.is_some()
+        {
+            let xdg = service_paths.xdg_env.clone().unwrap_or_default();
+            let ledger_path = service_paths
+                .state_dir
+                .as_ref()
+                .map(|dir| dir.join("sync-state.json"))
+                .or_else(|| sync_ledger_path_with_env(&xdg));
+            let backups_dir = service_paths
+                .state_dir
+                .as_ref()
+                .map(|dir| dir.join("sync-backups"))
+                .or_else(|| sync_backups_dir_with_env(&xdg));
+            let detector = Arc::new(HostDetectEnv::new(
+                service_paths.path_dirs.clone(),
+                xdg.data_home()
+                    .map(|d| d.join("flatpak").join("app"))
+                    .into_iter()
+                    .chain(std::iter::once(PathBuf::from(SYSTEM_FLATPAK_APP_DIR)))
+                    .collect(),
+            ));
+            let reloader = Arc::new(HostReloadRunner::new());
+            let tagged_dirs: Vec<(PathBuf, ManifestSource)> = service_paths
+                .sync_dirs
+                .iter()
+                .map(|dir| (dir.clone(), classify_sync_dir_source(dir, &xdg)))
+                .collect();
+            SyncService::with_env_and_runners(
+                xdg,
+                tagged_dirs,
+                sync_config_path.clone(),
+                ledger_path,
+                backups_dir,
+                detector,
+                reloader,
+            )
+        } else {
+            SyncService::offline()
+        };
         Self {
             theme_store,
             service_paths,
@@ -1499,9 +1658,60 @@ impl LiveSettingsHost {
             socket_path,
             shell_fonts,
             isolated_paths: true,
+            sync_service,
+            sync_config_path,
             cached_bar_hidden: Mutex::new(false),
             cached_stay_awake: Mutex::new(false),
         }
+    }
+
+    fn sync_runtime_inputs(&self) -> SyncRuntimeInputs {
+        let theme = self.theme_snapshot();
+        let input = self.input_config_store().snapshot().config;
+        SyncRuntimeInputs::from_theme_and_input(&theme, input)
+    }
+
+    fn try_sync_ipc(&self, command: SyncCommand) -> SyncIpcOutcome {
+        match self.send_ipc(&ControlRequest::Sync { command }) {
+            Ok(ControlResponse::Ok { data, .. }) => SyncIpcOutcome::Ok(data),
+            Ok(ControlResponse::Err { message }) => {
+                if message.contains("kylver-shell is not connected") {
+                    SyncIpcOutcome::Unavailable
+                } else {
+                    SyncIpcOutcome::ShellError(message)
+                }
+            }
+            Err(_) => SyncIpcOutcome::Unavailable,
+        }
+    }
+
+    fn run_local_sync_if_active(&self, target: Option<&str>) -> Result<(), String> {
+        let cfg = self.sync_service.config();
+        if !cfg.enabled || !cfg.auto_sync_on_change {
+            return Ok(());
+        }
+        if let Some(id) = target {
+            let active = self
+                .sync_service
+                .status_snapshot()
+                .targets
+                .iter()
+                .any(|t| t.id == id && t.active);
+            if !active {
+                return Ok(());
+            }
+        }
+        let inputs = self.sync_runtime_inputs();
+        self.sync_service
+            .run(target, false, &inputs)
+            .map(|_| ())
+            .map_err(|err| format!("Sync failed: {err}"))
+    }
+
+    fn notify_shell_sync_reload(&self) {
+        let _ = self.send_ipc(&ControlRequest::Sync {
+            command: SyncCommand::Reload,
+        });
     }
 
     fn input_config_store(&self) -> InputConfigStore {
@@ -2334,6 +2544,12 @@ impl KylverSettingsHost for LiveSettingsHost {
             ),
         };
 
+        let sync_config_path = self
+            .sync_config_path
+            .clone()
+            .unwrap_or_else(|| config_dir.join("sync.toml"));
+        let sync_dir = config_dir.join("sync");
+
         SettingsDiagnostics {
             compositor_connected,
             socket_path: self.socket_path.display().to_string(),
@@ -2350,6 +2566,8 @@ impl KylverSettingsHost for LiveSettingsHost {
             layouts_dir: config_dir.join("layouts"),
             decorations_dir: config_dir.join("decorations"),
             extensions_dir: config_dir.join("extensions"),
+            sync_config_path,
+            sync_dir,
             config_dir,
             theme_path,
             themes_dir,
@@ -2362,6 +2580,7 @@ impl KylverSettingsHost for LiveSettingsHost {
 
     fn reload_all(&self) -> Result<(), String> {
         let _ = self.theme_store.reload();
+        let _ = self.sync_reload_plugins();
         let _ = self.send_ipc(&ControlRequest::Theme {
             command: ThemeCommand::Reload,
         });
@@ -2940,6 +3159,207 @@ impl KylverSettingsHost for LiveSettingsHost {
             }
         }
     }
+
+    // ── External App Sync ─────────────────────────────────────────────────────
+
+    fn sync_status(&self) -> SyncStatusSnapshot {
+        if let SyncIpcOutcome::Ok(Some(data)) = self.try_sync_ipc(SyncCommand::Status)
+            && let Ok(snapshot) = serde_json::from_value::<SyncStatusSnapshot>(data)
+        {
+            return snapshot;
+        }
+        let _ = self.sync_service.reload_config();
+        self.sync_service.status_snapshot()
+    }
+
+    fn sync_plugin_descriptors(&self) -> Vec<SyncPluginDescriptor> {
+        let _ = self.sync_service.reload_config();
+        let mut descriptors = self.sync_service.plugin_descriptors();
+        if let SyncIpcOutcome::Ok(Some(data)) = self.try_sync_ipc(SyncCommand::Status)
+            && let Ok(snapshot) = serde_json::from_value::<SyncStatusSnapshot>(data)
+        {
+            for desc in &mut descriptors {
+                if let Some(live) = snapshot.targets.iter().find(|t| t.id == desc.id) {
+                    desc.mode = live.mode;
+                    desc.tone_override = live.tone_override;
+                    desc.effective_tone = live.effective_tone;
+                    desc.detected = live.detected;
+                    desc.active = live.active;
+                    desc.status = live.status;
+                    desc.last_run_unix = live.last_run_unix;
+                    desc.last_error.clone_from(&live.last_error);
+                    desc.conflict_paths.clone_from(&live.conflict_paths);
+                    desc.owned_file_count = live.owned_file_count;
+                }
+            }
+        }
+        descriptors
+    }
+
+    fn sync_set_enabled(&self, enabled: bool) -> Result<(), String> {
+        self.sync_service
+            .set_enabled(enabled)
+            .map_err(|err| format!("Failed to update sync enabled state: {err}"))?;
+        self.notify_shell_sync_reload();
+        Ok(())
+    }
+
+    fn sync_set_auto(&self, auto_sync: bool) -> Result<(), String> {
+        self.sync_service
+            .set_auto_sync(auto_sync)
+            .map_err(|err| format!("Failed to update auto-sync setting: {err}"))?;
+        self.notify_shell_sync_reload();
+        Ok(())
+    }
+
+    fn sync_set_global_tone(&self, tone: ThemeTone) -> Result<(), String> {
+        match self.try_sync_ipc(SyncCommand::SetTone {
+            target: None,
+            tone: SyncToneOverride::from(tone),
+        }) {
+            SyncIpcOutcome::Ok(_) => Ok(()),
+            SyncIpcOutcome::ShellError(msg) => Err(msg),
+            SyncIpcOutcome::Unavailable => {
+                self.sync_service
+                    .set_global_tone(tone)
+                    .map_err(|err| format!("Failed to update global theme tone: {err}"))?;
+                self.run_local_sync_if_active(None)
+            }
+        }
+    }
+
+    fn sync_set_target_mode(&self, id: &str, mode: SyncTargetMode) -> Result<(), String> {
+        match self.try_sync_ipc(SyncCommand::SetMode {
+            target: id.to_owned(),
+            mode,
+        }) {
+            SyncIpcOutcome::Ok(_) => Ok(()),
+            SyncIpcOutcome::ShellError(msg) => Err(msg),
+            SyncIpcOutcome::Unavailable => {
+                self.sync_service
+                    .set_target_mode(id, mode)
+                    .map_err(|err| format!("Failed to update target mode for `{id}`: {err}"))?;
+                self.run_local_sync_if_active(Some(id))
+            }
+        }
+    }
+
+    fn sync_set_target_tone(&self, id: &str, tone: SyncToneOverride) -> Result<(), String> {
+        match self.try_sync_ipc(SyncCommand::SetTone {
+            target: Some(id.to_owned()),
+            tone,
+        }) {
+            SyncIpcOutcome::Ok(_) => Ok(()),
+            SyncIpcOutcome::ShellError(msg) => Err(msg),
+            SyncIpcOutcome::Unavailable => {
+                self.sync_service
+                    .set_target_tone(id, tone)
+                    .map_err(|err| format!("Failed to update target tone for `{id}`: {err}"))?;
+                self.run_local_sync_if_active(Some(id))
+            }
+        }
+    }
+
+    fn sync_set_target_setting(&self, id: &str, key: &str, value: Value) -> Result<(), String> {
+        match self.try_sync_ipc(SyncCommand::SetSetting {
+            target: id.to_owned(),
+            key: key.to_owned(),
+            value: value.clone(),
+        }) {
+            SyncIpcOutcome::Ok(_) => Ok(()),
+            SyncIpcOutcome::ShellError(msg) => Err(msg),
+            SyncIpcOutcome::Unavailable => {
+                self.sync_service
+                    .set_target_setting(id, key, value)
+                    .map_err(|err| format!("Failed to update `{key}` for `{id}`: {err}"))?;
+                self.run_local_sync_if_active(Some(id))
+            }
+        }
+    }
+
+    fn sync_reset_target_settings(&self, id: &str) -> Result<(), String> {
+        match self.try_sync_ipc(SyncCommand::ResetSettings {
+            target: id.to_owned(),
+        }) {
+            SyncIpcOutcome::Ok(_) => Ok(()),
+            SyncIpcOutcome::ShellError(msg) => Err(msg),
+            SyncIpcOutcome::Unavailable => {
+                self.sync_service
+                    .reset_target_settings(id)
+                    .map_err(|err| format!("Failed to reset settings for `{id}`: {err}"))?;
+                self.run_local_sync_if_active(Some(id))
+            }
+        }
+    }
+
+    fn sync_run(&self, target: Option<&str>, force: bool) -> Result<SyncRunReport, String> {
+        match self.try_sync_ipc(SyncCommand::Run {
+            target: target.map(str::to_owned),
+            force,
+        }) {
+            SyncIpcOutcome::Ok(Some(data)) => serde_json::from_value(data)
+                .map_err(|err| format!("Invalid sync run response from kylver-shell: {err}")),
+            SyncIpcOutcome::Ok(None) => Ok(SyncRunReport::default()),
+            SyncIpcOutcome::ShellError(msg) => Err(msg),
+            SyncIpcOutcome::Unavailable => {
+                let _ = self.sync_service.reload_config();
+                let inputs = self.sync_runtime_inputs();
+                self.sync_service
+                    .run(target, force, &inputs)
+                    .map_err(|err| format!("Sync failed: {err}"))
+            }
+        }
+    }
+
+    fn sync_preview(&self, target: Option<&str>) -> Result<SyncPreviewReport, String> {
+        match self.try_sync_ipc(SyncCommand::Preview {
+            target: target.map(str::to_owned),
+        }) {
+            SyncIpcOutcome::Ok(Some(data)) => serde_json::from_value(data)
+                .map_err(|err| format!("Invalid sync preview response from kylver-shell: {err}")),
+            SyncIpcOutcome::Ok(None) => Ok(SyncPreviewReport::default()),
+            SyncIpcOutcome::ShellError(msg) => Err(msg),
+            SyncIpcOutcome::Unavailable => {
+                let _ = self.sync_service.reload_config();
+                let inputs = self.sync_runtime_inputs();
+                self.sync_service
+                    .preview(target, &inputs)
+                    .map_err(|err| format!("Preview failed: {err}"))
+            }
+        }
+    }
+
+    fn sync_revert(&self, id: &str) -> Result<SyncTargetRunOutcome, String> {
+        match self.try_sync_ipc(SyncCommand::Revert {
+            target: id.to_owned(),
+        }) {
+            SyncIpcOutcome::Ok(Some(data)) => serde_json::from_value(data)
+                .map_err(|err| format!("Invalid sync revert response from kylver-shell: {err}")),
+            SyncIpcOutcome::Ok(None) => Ok(SyncTargetRunOutcome {
+                target_id: id.to_owned(),
+                status: SyncTargetState::Ok,
+                ..SyncTargetRunOutcome::default()
+            }),
+            SyncIpcOutcome::ShellError(msg) => Err(msg),
+            SyncIpcOutcome::Unavailable => {
+                let _ = self.sync_service.reload_config();
+                self.sync_service
+                    .revert(id)
+                    .map_err(|err| format!("Revert failed for `{id}`: {err}"))
+            }
+        }
+    }
+
+    fn sync_reload_plugins(&self) -> Result<(), String> {
+        match self.try_sync_ipc(SyncCommand::Reload) {
+            SyncIpcOutcome::ShellError(msg) => Err(msg),
+            SyncIpcOutcome::Ok(_) | SyncIpcOutcome::Unavailable => {
+                let _ = self.sync_service.reload_config();
+                self.sync_service.reload_plugins();
+                Ok(())
+            }
+        }
+    }
 }
 
 fn format_pin_label(id: &str) -> String {
@@ -3085,6 +3505,10 @@ struct InMemoryInner {
     audio: PipeWireSnapshot,
     power_lock: PowerLockSnapshot,
     autostart: Vec<AutostartEntry>,
+    sync_enabled: bool,
+    sync_auto: bool,
+    sync_global_tone: ThemeTone,
+    sync_targets: Vec<SyncPluginDescriptor>,
     test_notifications_sent: u32,
     wallpaper_picker_opened: u32,
     launcher_reloads: u32,
@@ -3094,9 +3518,13 @@ struct InMemoryInner {
     network_scans: u32,
     audio_test_sounds: u32,
     command_history_clears: u32,
+    sync_reload_calls: u32,
     extension_reloads: Vec<String>,
     reset_defaults_calls: Vec<Option<String>>,
     editor_opens: Vec<EditorTarget>,
+    sync_run_calls: Vec<(Option<String>, bool)>,
+    sync_revert_calls: Vec<String>,
+    sync_preview_calls: Vec<Option<String>>,
 }
 
 /// Deterministic in-memory [`KylverSettingsHost`] pre-populated with realistic fixtures for
@@ -3374,6 +3802,10 @@ impl InMemorySettingsHost {
                 audio: default_fixture_audio(),
                 power_lock: default_fixture_power_lock(),
                 autostart: default_fixture_autostart(),
+                sync_enabled: true,
+                sync_auto: true,
+                sync_global_tone: ThemeTone::Default,
+                sync_targets: default_fixture_sync_targets(),
                 test_notifications_sent: 0,
                 wallpaper_picker_opened: 0,
                 launcher_reloads: 0,
@@ -3383,9 +3815,13 @@ impl InMemorySettingsHost {
                 network_scans: 0,
                 audio_test_sounds: 0,
                 command_history_clears: 0,
+                sync_reload_calls: 0,
                 extension_reloads: Vec::new(),
                 reset_defaults_calls: Vec::new(),
                 editor_opens: Vec::new(),
+                sync_run_calls: Vec::new(),
+                sync_revert_calls: Vec::new(),
+                sync_preview_calls: Vec::new(),
             }),
         }
     }
@@ -3500,6 +3936,45 @@ impl InMemorySettingsHost {
             .editor_opens
             .clone()
     }
+
+    /// Returns recorded `(target, force)` calls passed to `sync_run` in tests.
+    #[must_use]
+    pub fn sync_run_calls(&self) -> Vec<(Option<String>, bool)> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sync_run_calls
+            .clone()
+    }
+
+    /// Returns recorded target IDs passed to `sync_revert` in tests.
+    #[must_use]
+    pub fn sync_revert_calls(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sync_revert_calls
+            .clone()
+    }
+
+    /// Returns recorded target filters passed to `sync_preview` in tests.
+    #[must_use]
+    pub fn sync_preview_calls(&self) -> Vec<Option<String>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sync_preview_calls
+            .clone()
+    }
+
+    /// Returns how many times `sync_reload_plugins` was called in tests.
+    #[must_use]
+    pub fn sync_reload_calls(&self) -> u32 {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sync_reload_calls
+    }
 }
 
 fn default_fixture_input_config() -> InputConfigSnapshot {
@@ -3596,7 +4071,7 @@ fn default_fixture_displays() -> DisplaysSnapshot {
         name: "DP-1".to_owned(),
         width: 3840,
         height: 2160,
-        refresh_mhz: 144_000,
+        refresh_mhz: 240_000,
         scale_120: 180,
         focused: false,
         x: 1707,
@@ -3614,7 +4089,17 @@ fn default_fixture_displays() -> DisplaysSnapshot {
             OutputModeSummary {
                 width: 3840,
                 height: 2160,
+                refresh_mhz: 240_000,
+            },
+            OutputModeSummary {
+                width: 3840,
+                height: 2160,
                 refresh_mhz: 144_000,
+            },
+            OutputModeSummary {
+                width: 3840,
+                height: 2160,
+                refresh_mhz: 120_000,
             },
             OutputModeSummary {
                 width: 3840,
@@ -3625,6 +4110,11 @@ fn default_fixture_displays() -> DisplaysSnapshot {
                 width: 2560,
                 height: 1440,
                 refresh_mhz: 144_000,
+            },
+            OutputModeSummary {
+                width: 2560,
+                height: 1440,
+                refresh_mhz: 60_000,
             },
         ],
         enabled: true,
@@ -4026,6 +4516,303 @@ fn default_fixture_autostart() -> Vec<AutostartEntry> {
             desktop_path: PathBuf::from("/virtual/config/autostart/syncthing.desktop"),
             only_show_in: Vec::new(),
             not_show_in: Vec::new(),
+        },
+    ]
+}
+
+fn default_fixture_sync_targets() -> Vec<SyncPluginDescriptor> {
+    let mut kitty_defaults = serde_json::Map::new();
+    kitty_defaults.insert("sync_font".to_owned(), Value::Bool(true));
+    kitty_defaults.insert("sync_opacity".to_owned(), Value::Bool(true));
+    kitty_defaults.insert("opacity_override".to_owned(), serde_json::json!(0.0));
+    kitty_defaults.insert("font_size_delta".to_owned(), serde_json::json!(0));
+    kitty_defaults.insert(
+        "palette_style".to_owned(),
+        Value::String("semantic".to_owned()),
+    );
+    kitty_defaults.insert("extra_includes".to_owned(), serde_json::json!([]));
+
+    let kitty_schema = vec![
+        SettingFieldSchema {
+            key: "sync_font".to_owned(),
+            label: "Sync Monospace Font".to_owned(),
+            description: Some(
+                "Write Kylver's monospace typography token into Kitty's theme include.".to_owned(),
+            ),
+            section: Some("Appearance".to_owned()),
+            kind: SettingFieldKind::Bool,
+        },
+        SettingFieldSchema {
+            key: "sync_opacity".to_owned(),
+            label: "Sync Background Opacity".to_owned(),
+            description: Some(
+                "Mirror Kylver's surface opacity token to Kitty's background_opacity.".to_owned(),
+            ),
+            section: Some("Appearance".to_owned()),
+            kind: SettingFieldKind::Bool,
+        },
+        SettingFieldSchema {
+            key: "opacity_override".to_owned(),
+            label: "Custom Opacity Override".to_owned(),
+            description: Some(
+                "Leave at 0 to follow Kylver's surface opacity token, or set an explicit opacity."
+                    .to_owned(),
+            ),
+            section: Some("Appearance".to_owned()),
+            kind: SettingFieldKind::Float {
+                min: Some(0.0),
+                max: Some(1.0),
+                step: Some(0.05),
+                unit: None,
+            },
+        },
+        SettingFieldSchema {
+            key: "font_size_delta".to_owned(),
+            label: "Font Size Offset".to_owned(),
+            description: Some("Relative font size adjustment for Kitty terminal.".to_owned()),
+            section: Some("Appearance".to_owned()),
+            kind: SettingFieldKind::Int {
+                min: Some(-4),
+                max: Some(8),
+                step: Some(1),
+                unit: Some("pt".to_owned()),
+            },
+        },
+        SettingFieldSchema {
+            key: "palette_style".to_owned(),
+            label: "Palette Style".to_owned(),
+            description: Some(
+                "Choose between full semantic colors or desaturated muted accents.".to_owned(),
+            ),
+            section: Some("Colors".to_owned()),
+            kind: SettingFieldKind::Enum {
+                options: vec![
+                    EnumOption {
+                        value: "semantic".to_owned(),
+                        label: "Semantic".to_owned(),
+                        description: Some("Match Kylver theme colors directly".to_owned()),
+                    },
+                    EnumOption {
+                        value: "muted".to_owned(),
+                        label: "Muted".to_owned(),
+                        description: Some("Soften ANSI saturation for long sessions".to_owned()),
+                    },
+                ],
+            },
+        },
+        SettingFieldSchema {
+            key: "extra_includes".to_owned(),
+            label: "Extra Include Files".to_owned(),
+            description: Some("Additional Kitty include snippets appended after theme.".to_owned()),
+            section: Some("Advanced".to_owned()),
+            kind: SettingFieldKind::StringList,
+        },
+    ];
+
+    let mut gtk_defaults = serde_json::Map::new();
+    gtk_defaults.insert("sync_font".to_owned(), Value::Bool(true));
+    gtk_defaults.insert("sync_cursor".to_owned(), Value::Bool(true));
+    gtk_defaults.insert("custom_css_note".to_owned(), Value::String(String::new()));
+    let gtk_schema = vec![
+        SettingFieldSchema {
+            key: "sync_font".to_owned(),
+            label: "Sync Interface Font".to_owned(),
+            description: Some("Apply Kylver's sans-serif font to GTK3/GTK4 settings.".to_owned()),
+            section: Some("Typography".to_owned()),
+            kind: SettingFieldKind::Bool,
+        },
+        SettingFieldSchema {
+            key: "sync_cursor".to_owned(),
+            label: "Sync Cursor Theme".to_owned(),
+            description: Some(
+                "Mirror cursor theme and size into GSettings and GTK INI.".to_owned(),
+            ),
+            section: Some("Pointer".to_owned()),
+            kind: SettingFieldKind::Bool,
+        },
+        SettingFieldSchema {
+            key: "custom_css_note".to_owned(),
+            label: "Custom CSS Comment".to_owned(),
+            description: Some("Optional header comment written into kylver-colors.css.".to_owned()),
+            section: Some("Advanced".to_owned()),
+            kind: SettingFieldKind::String {
+                placeholder: Some("Managed by Kylver".to_owned()),
+                secret: false,
+            },
+        },
+    ];
+
+    vec![
+        SyncPluginDescriptor {
+            id: "kylver.gtk".to_owned(),
+            name: "GTK 3 / 4 & GSettings".to_owned(),
+            version: "0.1.0".to_owned(),
+            category: SyncCategory::Toolkit,
+            description:
+                "Syncs Kylver theme colors, font, cursor, and color-scheme to GTK and GSettings."
+                    .to_owned(),
+            default_mode: SyncDefaultMode::Auto,
+            source: ManifestSource::Bundled,
+            plugin_dir: PathBuf::from("/usr/share/kylver/sync/kylver.gtk"),
+            entry_path: PathBuf::from("/usr/share/kylver/sync/kylver.gtk/sync.luau"),
+            mode: SyncTargetMode::Auto,
+            tone_override: None,
+            effective_tone: ThemeTone::Default,
+            detected: true,
+            active: true,
+            status: SyncTargetState::Ok,
+            last_run_unix: Some(1_797_200_000),
+            last_error: None,
+            conflict_paths: Vec::new(),
+            owned_file_count: 3,
+            defaults: gtk_defaults.clone(),
+            settings_schema: gtk_schema,
+            user_settings: serde_json::Map::new(),
+            resolved_settings: gtk_defaults,
+            uses_commands: false,
+            trusted_for_commands: true,
+        },
+        SyncPluginDescriptor {
+            id: "kylver.kitty".to_owned(),
+            name: "Kitty Terminal".to_owned(),
+            version: "0.1.0".to_owned(),
+            category: SyncCategory::Terminal,
+            description: "Syncs Kylver theme colors, ANSI 16 palette, font, and opacity to Kitty."
+                .to_owned(),
+            default_mode: SyncDefaultMode::Auto,
+            source: ManifestSource::Bundled,
+            plugin_dir: PathBuf::from("/usr/share/kylver/sync/kylver.kitty"),
+            entry_path: PathBuf::from("/usr/share/kylver/sync/kylver.kitty/sync.luau"),
+            mode: SyncTargetMode::Auto,
+            tone_override: None,
+            effective_tone: ThemeTone::Default,
+            detected: true,
+            active: true,
+            status: SyncTargetState::Ok,
+            last_run_unix: Some(1_797_200_000),
+            last_error: None,
+            conflict_paths: Vec::new(),
+            owned_file_count: 2,
+            defaults: kitty_defaults.clone(),
+            settings_schema: kitty_schema,
+            user_settings: serde_json::Map::new(),
+            resolved_settings: kitty_defaults,
+            uses_commands: false,
+            trusted_for_commands: true,
+        },
+        SyncPluginDescriptor {
+            id: "kylver.ghostty".to_owned(),
+            name: "Ghostty Terminal".to_owned(),
+            version: "0.1.0".to_owned(),
+            category: SyncCategory::Terminal,
+            description:
+                "Syncs Kylver palette and ANSI 16 colors to Ghostty with live SIGUSR2 reload."
+                    .to_owned(),
+            default_mode: SyncDefaultMode::Auto,
+            source: ManifestSource::Bundled,
+            plugin_dir: PathBuf::from("/usr/share/kylver/sync/kylver.ghostty"),
+            entry_path: PathBuf::from("/usr/share/kylver/sync/kylver.ghostty/sync.luau"),
+            mode: SyncTargetMode::Auto,
+            tone_override: Some(ThemeTone::Darker),
+            effective_tone: ThemeTone::Darker,
+            detected: true,
+            active: true,
+            status: SyncTargetState::Conflict,
+            last_run_unix: Some(1_797_199_900),
+            last_error: None,
+            conflict_paths: vec!["/virtual/config/ghostty/kylver-theme".to_owned()],
+            owned_file_count: 2,
+            defaults: serde_json::Map::new(),
+            settings_schema: Vec::new(),
+            user_settings: serde_json::Map::new(),
+            resolved_settings: serde_json::Map::new(),
+            uses_commands: false,
+            trusted_for_commands: true,
+        },
+        SyncPluginDescriptor {
+            id: "kylver.zed".to_owned(),
+            name: "Zed Editor".to_owned(),
+            version: "0.1.0".to_owned(),
+            category: SyncCategory::Editor,
+            description: "Merges Kylver theme hints and typography into Zed settings.json."
+                .to_owned(),
+            default_mode: SyncDefaultMode::Auto,
+            source: ManifestSource::Bundled,
+            plugin_dir: PathBuf::from("/usr/share/kylver/sync/kylver.zed"),
+            entry_path: PathBuf::from("/usr/share/kylver/sync/kylver.zed/sync.luau"),
+            mode: SyncTargetMode::Auto,
+            tone_override: None,
+            effective_tone: ThemeTone::Default,
+            detected: false,
+            active: false,
+            status: SyncTargetState::NotDetected,
+            last_run_unix: None,
+            last_error: None,
+            conflict_paths: Vec::new(),
+            owned_file_count: 0,
+            defaults: serde_json::Map::new(),
+            settings_schema: Vec::new(),
+            user_settings: serde_json::Map::new(),
+            resolved_settings: serde_json::Map::new(),
+            uses_commands: false,
+            trusted_for_commands: true,
+        },
+        SyncPluginDescriptor {
+            id: "kylver.neovim".to_owned(),
+            name: "Neovim".to_owned(),
+            version: "0.1.0".to_owned(),
+            category: SyncCategory::Editor,
+            description:
+                "Writes lua/kylver_theme.lua palette module and optional colorscheme hint."
+                    .to_owned(),
+            default_mode: SyncDefaultMode::Auto,
+            source: ManifestSource::Bundled,
+            plugin_dir: PathBuf::from("/usr/share/kylver/sync/kylver.neovim"),
+            entry_path: PathBuf::from("/usr/share/kylver/sync/kylver.neovim/sync.luau"),
+            mode: SyncTargetMode::Disabled,
+            tone_override: None,
+            effective_tone: ThemeTone::Default,
+            detected: true,
+            active: false,
+            status: SyncTargetState::Disabled,
+            last_run_unix: None,
+            last_error: None,
+            conflict_paths: Vec::new(),
+            owned_file_count: 0,
+            defaults: serde_json::Map::new(),
+            settings_schema: Vec::new(),
+            user_settings: serde_json::Map::new(),
+            resolved_settings: serde_json::Map::new(),
+            uses_commands: false,
+            trusted_for_commands: true,
+        },
+        SyncPluginDescriptor {
+            id: "kylver.btop".to_owned(),
+            name: "btop System Monitor".to_owned(),
+            version: "0.1.0".to_owned(),
+            category: SyncCategory::Cli,
+            description: "Generates btop theme file and sends SIGUSR2 to running btop sessions."
+                .to_owned(),
+            default_mode: SyncDefaultMode::Auto,
+            source: ManifestSource::User,
+            plugin_dir: PathBuf::from("/virtual/config/kylver/sync/kylver.btop"),
+            entry_path: PathBuf::from("/virtual/config/kylver/sync/kylver.btop/sync.luau"),
+            mode: SyncTargetMode::Enabled,
+            tone_override: None,
+            effective_tone: ThemeTone::Default,
+            detected: true,
+            active: true,
+            status: SyncTargetState::Error,
+            last_run_unix: Some(1_797_199_800),
+            last_error: Some("sync.luau:14: attempt to index nil with 'accent'".to_owned()),
+            conflict_paths: Vec::new(),
+            owned_file_count: 1,
+            defaults: serde_json::Map::new(),
+            settings_schema: Vec::new(),
+            user_settings: serde_json::Map::new(),
+            resolved_settings: serde_json::Map::new(),
+            uses_commands: false,
+            trusted_for_commands: false,
         },
     ]
 }
@@ -4540,6 +5327,8 @@ impl KylverSettingsHost for InMemorySettingsHost {
             layouts_dir: root.join("layouts"),
             decorations_dir: root.join("decorations"),
             extensions_dir: root.join("extensions"),
+            sync_config_path: root.join("sync.toml"),
+            sync_dir: root.join("sync"),
             config_dir: root,
         }
     }
@@ -5426,6 +6215,310 @@ impl KylverSettingsHost for InMemorySettingsHost {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.command_history_clears = g.command_history_clears.saturating_add(1);
+        Ok(())
+    }
+
+    // ── External App Sync ─────────────────────────────────────────────────────
+
+    fn sync_status(&self) -> SyncStatusSnapshot {
+        let g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let targets = g
+            .sync_targets
+            .iter()
+            .map(|t| SyncTargetSummary {
+                id: t.id.clone(),
+                name: t.name.clone(),
+                category: t.category.as_str().to_owned(),
+                source: match t.source {
+                    ManifestSource::Bundled => "bundled".to_owned(),
+                    ManifestSource::User => "user".to_owned(),
+                },
+                mode: t.mode,
+                tone_override: t.tone_override,
+                effective_tone: t.effective_tone,
+                detected: t.detected,
+                active: t.active,
+                status: t.status,
+                last_run_unix: t.last_run_unix,
+                last_error: t.last_error.clone(),
+                conflict_paths: t.conflict_paths.clone(),
+                owned_file_count: t.owned_file_count,
+            })
+            .collect();
+        SyncStatusSnapshot {
+            enabled: g.sync_enabled,
+            auto_sync_on_change: g.sync_auto,
+            global_tone: g.sync_global_tone,
+            last_context_hash: Some("sha256:fixture".to_owned()),
+            targets,
+        }
+    }
+
+    fn sync_plugin_descriptors(&self) -> Vec<SyncPluginDescriptor> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sync_targets
+            .clone()
+    }
+
+    fn sync_set_enabled(&self, enabled: bool) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.sync_enabled = enabled;
+        Ok(())
+    }
+
+    fn sync_set_auto(&self, auto_sync: bool) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.sync_auto = auto_sync;
+        Ok(())
+    }
+
+    fn sync_set_global_tone(&self, tone: ThemeTone) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.sync_global_tone = tone;
+        for target in &mut g.sync_targets {
+            if target.tone_override.is_none() {
+                target.effective_tone = tone;
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_set_target_mode(&self, id: &str, mode: SyncTargetMode) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(target) = g.sync_targets.iter_mut().find(|t| t.id == id) else {
+            return Err(format!("Unknown sync target `{id}`"));
+        };
+        target.mode = mode;
+        target.active = match mode {
+            SyncTargetMode::Enabled => true,
+            SyncTargetMode::Disabled => false,
+            SyncTargetMode::Auto => target.detected,
+        };
+        target.status = match mode {
+            SyncTargetMode::Disabled => SyncTargetState::Disabled,
+            SyncTargetMode::Auto if !target.detected => SyncTargetState::NotDetected,
+            _ => match target.status {
+                SyncTargetState::Disabled | SyncTargetState::NotDetected => {
+                    SyncTargetState::NeverRun
+                }
+                other => other,
+            },
+        };
+        Ok(())
+    }
+
+    fn sync_set_target_tone(&self, id: &str, tone: SyncToneOverride) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let global = g.sync_global_tone;
+        let Some(target) = g.sync_targets.iter_mut().find(|t| t.id == id) else {
+            return Err(format!("Unknown sync target `{id}`"));
+        };
+        target.tone_override = tone.as_tone();
+        target.effective_tone = target.tone_override.unwrap_or(global);
+        Ok(())
+    }
+
+    fn sync_set_target_setting(&self, id: &str, key: &str, value: Value) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(target) = g.sync_targets.iter_mut().find(|t| t.id == id) else {
+            return Err(format!("Unknown sync target `{id}`"));
+        };
+        target.user_settings.insert(key.to_owned(), value.clone());
+        target.resolved_settings.insert(key.to_owned(), value);
+        Ok(())
+    }
+
+    fn sync_reset_target_settings(&self, id: &str) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(target) = g.sync_targets.iter_mut().find(|t| t.id == id) else {
+            return Err(format!("Unknown sync target `{id}`"));
+        };
+        target.user_settings.clear();
+        target.resolved_settings = target.defaults.clone();
+        Ok(())
+    }
+
+    fn sync_run(&self, target: Option<&str>, force: bool) -> Result<SyncRunReport, String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.sync_run_calls.push((target.map(str::to_owned), force));
+        if let Some(id) = target
+            && !g.sync_targets.iter().any(|t| t.id == id)
+        {
+            return Err(format!("Unknown sync target `{id}`"));
+        }
+        let enabled = g.sync_enabled;
+        let mut outcomes = Vec::new();
+        for item in &mut g.sync_targets {
+            let selected = match target {
+                Some(id) => item.id == id,
+                None => enabled && item.active,
+            };
+            if !selected {
+                continue;
+            }
+            if !force && !item.conflict_paths.is_empty() {
+                outcomes.push(SyncTargetRunOutcome {
+                    target_id: item.id.clone(),
+                    status: SyncTargetState::Conflict,
+                    conflicts: item.conflict_paths.clone(),
+                    ..SyncTargetRunOutcome::default()
+                });
+                continue;
+            }
+            item.conflict_paths.clear();
+            item.last_error = None;
+            item.status = SyncTargetState::Ok;
+            item.last_run_unix = Some(1_797_200_100);
+            item.owned_file_count = item.owned_file_count.max(1);
+            outcomes.push(SyncTargetRunOutcome {
+                target_id: item.id.clone(),
+                status: SyncTargetState::Ok,
+                files_written: 1,
+                files_unchanged: 0,
+                gsettings_changed: usize::from(item.id == "kylver.gtk"),
+                reloads_fired: usize::from(item.category == SyncCategory::Terminal),
+                conflicts: Vec::new(),
+                error: None,
+            });
+        }
+        Ok(SyncRunReport { targets: outcomes })
+    }
+
+    fn sync_preview(&self, target: Option<&str>) -> Result<SyncPreviewReport, String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.sync_preview_calls.push(target.map(str::to_owned));
+        if let Some(id) = target
+            && !g.sync_targets.iter().any(|t| t.id == id)
+        {
+            return Err(format!("Unknown sync target `{id}`"));
+        }
+        let global_tone = g.sync_global_tone;
+        let base_tokens = g.theme_snapshot.tokens.clone();
+        let enabled = g.sync_enabled;
+        let mut previews = Vec::new();
+        for item in &g.sync_targets {
+            let selected = match target {
+                Some(id) => item.id == id,
+                None => enabled && item.active,
+            };
+            if !selected {
+                continue;
+            }
+            let toned = base_tokens.with_tone(item.effective_tone);
+            let bg_hex = toned.surface.base.to_hex_rgb();
+            let fg_hex = toned.text.base.to_hex_rgb();
+            let accent_hex = toned.surface.accent.to_hex_rgb();
+            let slug = item.id.strip_prefix("kylver.").unwrap_or(&item.id);
+            let file_path = format!("/virtual/config/{slug}/kylver-theme.conf");
+            let conflict = !item.conflict_paths.is_empty();
+            let diff = format!(
+                "--- {file_path}\n+++ {file_path}\n@@ -1,3 +1,3 @@\n-background #101218\n+background {bg_hex}\n-foreground #d8dee9\n+foreground {fg_hex}\n-accent #5e9cff\n+accent {accent_hex}\n"
+            );
+            let gsettings = if item.id == "kylver.gtk" {
+                vec![format!(
+                    "org.gnome.desktop.interface color-scheme = '{}'",
+                    if toned.is_light {
+                        "prefer-light"
+                    } else {
+                        "prefer-dark"
+                    }
+                )]
+            } else {
+                Vec::new()
+            };
+            let reloads = match item.id.as_str() {
+                "kylver.kitty" => vec!["signal SIGUSR1 -> kitty".to_owned()],
+                "kylver.ghostty" => vec!["signal SIGUSR2 -> ghostty".to_owned()],
+                "kylver.btop" => vec!["signal SIGUSR2 -> btop".to_owned()],
+                _ => Vec::new(),
+            };
+            previews.push(SyncTargetPreview {
+                target_id: item.id.clone(),
+                detected: item.detected,
+                active: item.active,
+                effective_tone: item.effective_tone,
+                files: vec![SyncFileDiff {
+                    path: file_path,
+                    op_kind: "write".to_owned(),
+                    changed: true,
+                    conflict,
+                    unified_diff: diff,
+                }],
+                gsettings,
+                reloads,
+                error: item.last_error.clone(),
+            });
+        }
+        Ok(SyncPreviewReport {
+            global_tone,
+            targets: previews,
+        })
+    }
+
+    fn sync_revert(&self, id: &str) -> Result<SyncTargetRunOutcome, String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.sync_revert_calls.push(id.to_owned());
+        let Some(target) = g.sync_targets.iter_mut().find(|t| t.id == id) else {
+            return Err(format!("Unknown sync target `{id}`"));
+        };
+        let reverted_files = target.owned_file_count;
+        target.owned_file_count = 0;
+        target.conflict_paths.clear();
+        target.last_error = None;
+        target.status = match target.mode {
+            SyncTargetMode::Disabled => SyncTargetState::Disabled,
+            SyncTargetMode::Auto if !target.detected => SyncTargetState::NotDetected,
+            _ => SyncTargetState::NeverRun,
+        };
+        Ok(SyncTargetRunOutcome {
+            target_id: id.to_owned(),
+            status: SyncTargetState::Ok,
+            files_written: reverted_files,
+            ..SyncTargetRunOutcome::default()
+        })
+    }
+
+    fn sync_reload_plugins(&self) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.sync_reload_calls = g.sync_reload_calls.saturating_add(1);
         Ok(())
     }
 }

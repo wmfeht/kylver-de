@@ -8,7 +8,6 @@ use std::{
         net::UnixStream,
     },
     path::{Path, PathBuf},
-    process::Command,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -79,7 +78,10 @@ use smithay::{
     },
     input::{
         Seat, SeatHandler, SeatState,
-        keyboard::{FilterResult, KeyboardHandle, Layout, ModifiersState, XkbConfig, xkb},
+        keyboard::{
+            FilterResult, KeyboardHandle, KeyboardTarget, Keysym, KeysymHandle, Layout, LedState,
+            ModifiersState, XkbConfig, xkb,
+        },
         pointer::{
             AxisFrame, ButtonEvent, CursorImageStatus, Focus,
             GestureHoldBeginEvent as PointerGestureHoldBeginEvent,
@@ -273,6 +275,7 @@ enum PendingBufferCommitKind {
 struct PendingCommitInfo {
     kind: PendingBufferCommitKind,
     visual_dirty: bool,
+    input_region_changed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -719,6 +722,18 @@ pub struct CachedGhostAppMeta {
     pub terminal: bool,
 }
 
+/// Tracks an unmapped Wayland `xdg_toplevel` until its first buffer commit or explicit user move
+/// so a subsequent `xdg_toplevel::set_parent` can relocate the child onto its parent's workspace
+/// and output while cleanly restoring focus and any temporarily exited fullscreen state on the
+/// previously active workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingToplevelPlacement {
+    initial_workspace: u32,
+    prev_focus: Option<WindowId>,
+    exited_fullscreen: Vec<WindowId>,
+    prev_last_fullscreen_focus: Option<WindowId>,
+}
+
 /// Unified Smithay + [`kylver_core`] compositor state shared by nested and headless backends.
 pub struct KylverState {
     /// Pure Elm compositor model.
@@ -836,8 +851,17 @@ pub struct KylverState {
     /// Latest XKB locked modifier flags (`Caps Lock`, `Num Lock`) mirrored into
     /// [`CompositorSnapshot::keyboard_locks`].
     pub keyboard_locks: KeyboardLockState,
+    /// Latest XKB keyboard LED state (`Caps Lock`, `Num Lock`, `Scroll Lock`) reported by Smithay.
+    led_state: LedState,
+    /// Pending XKB keyboard LED state update awaiting application to physical `libinput`
+    /// keyboard devices on the DRM backend.
+    pending_led_state: Option<LedState>,
     /// Active compositor-side key-repeat timer for a held repeatable hardware/compositor shortcut.
     active_key_repeat: Option<ActiveKeyRepeat>,
+    /// Hardware keycodes whose `KeyState::Pressed` event was intercepted by the compositor
+    /// (keybind, overview, VT switch, DnD cancel, or locked-session allowlist) so their matching
+    /// `KeyState::Released` event is also suppressed instead of leaking to clients.
+    suppressed_keys: HashSet<Keycode>,
     /// Wayland display handle for flushing and globals.
     pub display_handle: DisplayHandle,
     /// Socket name (`WAYLAND_DISPLAY`) bound by this compositor instance.
@@ -858,6 +882,9 @@ pub struct KylverState {
     pub foreign_toplevels: ForeignToplevelRegistry,
     /// Set of currently modal `xdg_dialog_v1` managed windows.
     pub modal_windows: HashSet<WindowId>,
+    /// Newly created unmapped Wayland toplevels eligible for parent-workspace placement on
+    /// `xdg_toplevel::set_parent`.
+    pending_toplevel_placement: HashMap<WindowId, PendingToplevelPlacement>,
     /// Timestamp of the most recent visual bell pulse (for scene flash and shell hooks).
     pub last_visual_bell: Option<Instant>,
     /// Cumulative number of accepted `xdg_system_bell_v1::ring` requests.
@@ -1067,6 +1094,10 @@ pub struct KylverState {
     pub override_redirect_windows: Vec<X11Surface>,
     /// Current logical pointer position.
     pub pointer_location: Point<f64, Logical>,
+    /// Surface-local pointer coordinates last delivered to `self.pointer`'s current focus, used
+    /// by [`Self::sync_pointer_focus_if_changed`] to avoid redundant `wl_pointer.motion` events
+    /// when neither the surface under the cursor nor its surface-local coordinates changed.
+    pub(crate) last_pointer_surface_local: Option<Point<f64, Logical>>,
     /// Compositor start instant for Wayland millisecond timestamps.
     pub start_time: Instant,
     /// Set to `true` when the compositor should exit its event loop.
@@ -1381,6 +1412,7 @@ impl KylverState {
         };
         let xkb_runtime = XkbRuntimeState::from_keyboard_handle(&keyboard, effective_kb_cfg);
         let last_applied_keyboard = xkb_runtime.config().clone();
+        let initial_led_state = keyboard.led_state();
         let pointer = seat.add_pointer();
         let touch = seat.add_touch();
 
@@ -1537,7 +1569,10 @@ impl KylverState {
             last_output_refresh_mhz: 60_000,
             modifiers: ModifiersState::default(),
             keyboard_locks: KeyboardLockState::default(),
+            led_state: initial_led_state,
+            pending_led_state: None,
             active_key_repeat: None,
+            suppressed_keys: HashSet::new(),
             display_handle,
             socket_name,
             compositor_state,
@@ -1548,6 +1583,7 @@ impl KylverState {
             foreign_toplevel_list,
             foreign_toplevels,
             modal_windows: HashSet::new(),
+            pending_toplevel_placement: HashMap::new(),
             last_visual_bell: None,
             system_bell_count: 0,
             pending_bell_event: None,
@@ -1637,6 +1673,7 @@ impl KylverState {
             x11_to_window: HashMap::new(),
             override_redirect_windows: Vec::new(),
             pointer_location: (0.0, 0.0).into(),
+            last_pointer_surface_local: None,
             start_time: now,
             should_quit: false,
             needs_redraw: true,
@@ -2168,10 +2205,30 @@ impl KylverState {
             );
             self.execute_effects(cancel_effects);
         }
+        if !self.core.is_locked() {
+            match &action {
+                Action::MoveFocusedToWorkspace(_) => {
+                    if let Some(focused) = self.core.focused_window() {
+                        self.pending_toplevel_placement.remove(&focused);
+                    }
+                }
+                Action::MoveWindowsToWorkspace { windows, .. } => {
+                    for id in windows {
+                        self.pending_toplevel_placement.remove(id);
+                    }
+                }
+                Action::MoveWindowToOutput { window, .. } => {
+                    self.pending_toplevel_placement.remove(window);
+                }
+                _ => {}
+            }
+        }
         if matches!(
             action,
             Action::WindowMetadataChanged { .. }
                 | Action::WindowAdded { .. }
+                | Action::WindowAddedOnWorkspace { .. }
+                | Action::RelocateWindowToWorkspace { .. }
                 | Action::WindowRemoved { .. }
                 | Action::ToggleFloating { .. }
                 | Action::ToggleFocusedFloating
@@ -2341,6 +2398,7 @@ impl KylverState {
             .reconciler
             .reconcile_with_animations(&self.core, 0.0, animations_enabled);
         self.sync_x11_geometries();
+        self.sync_pointer_focus_if_changed(self.elapsed_ms());
         if should_broadcast {
             self.sync_all_window_output_memberships();
             self.push_shell_state_snapshot();
@@ -2569,6 +2627,38 @@ impl KylverState {
     #[must_use]
     pub fn take_pending_device_reconfig(&mut self) -> bool {
         std::mem::take(&mut self.pending_device_reconfig)
+    }
+
+    /// Returns the latest XKB keyboard LED state reported by Smithay.
+    #[must_use]
+    pub const fn current_led_state(&self) -> LedState {
+        self.led_state
+    }
+
+    /// Consumes and returns any pending XKB keyboard LED state update awaiting application to
+    /// physical `libinput` keyboard devices on the DRM backend.
+    #[must_use]
+    pub fn take_pending_led_state(&mut self) -> Option<LedState> {
+        self.pending_led_state.take()
+    }
+
+    /// Records an updated XKB [`LedState`] and marks it pending for hardware keyboard LED sync.
+    pub(crate) fn record_led_state(&mut self, led_state: LedState) {
+        self.led_state = led_state;
+        self.pending_led_state = Some(led_state);
+    }
+
+    /// Reconciles cached LED state against Smithay's [`KeyboardHandle::led_state`], queueing a
+    /// pending LED sync whenever the state changed outside [`SeatHandler::led_state_changed`]
+    /// (for example via [`KeyboardHandle::set_modifier_state`]).
+    pub fn sync_led_state_from_keyboard(&mut self) -> bool {
+        let current = self.keyboard.led_state();
+        if current != self.led_state {
+            self.record_led_state(current);
+            true
+        } else {
+            false
+        }
     }
 
     /// Replaces the cached connected input device summaries (and derives `device_mapped_outputs`
@@ -3512,7 +3602,7 @@ impl KylverState {
         let activation_token = self.mint_external_activation_token(None);
         let (xcursor_theme, cursor_size_px) = self.effective_cursor_config();
         let xcursor_size = cursor_size_px.to_string();
-        let mut cmd = Command::new(program);
+        let mut cmd = crate::rlimit::command(program);
         cmd.args(args)
             .env("WAYLAND_DISPLAY", &self.socket_name)
             .env("XDG_SESSION_TYPE", "wayland")
@@ -4235,6 +4325,11 @@ impl KylverState {
     /// available (headless or fallback mode).
     pub fn ack_headless_shell_frames(&mut self) {
         for panel in self.shell.panels_mut() {
+            for old in panel.superseded_atlas_commits.drain(..) {
+                if panel.resource.is_alive() {
+                    panel.resource.frame_done(old.slot_idx, old.frame_seq);
+                }
+            }
             if let Some(meta) = panel.pending_commit.take() {
                 panel.last_frame_seq = Some(meta.frame_seq);
                 if panel.resource.is_alive() {
@@ -4244,6 +4339,11 @@ impl KylverState {
         }
         let _ = self.rune_surfaces.prune_dead_surfaces();
         for record in self.rune_surfaces.surfaces_mut() {
+            for old in record.superseded_atlas_commits.drain(..) {
+                if record.resource.is_alive() {
+                    record.resource.frame_done(old.slot_idx, old.frame_seq);
+                }
+            }
             if let Some(meta) = record.pending_commit.take() {
                 record.last_frame_seq = Some(meta.frame_seq);
                 if record.resource.is_alive() {
@@ -4314,7 +4414,7 @@ impl KylverState {
             }
             let local_px = px - out_x;
             let local_py = py - out_y;
-            if panel.geometry.contains(local_px, local_py) {
+            if shell_panel_contains_input_point(panel, local_px, local_py) {
                 let origin: Point<f64, Logical> = (
                     out_x + f64::from(panel.geometry.x),
                     out_y + f64::from(panel.geometry.y),
@@ -4523,6 +4623,7 @@ impl KylverState {
         self.last_tick = now;
         let scale_was_animating = self.reconciler.is_scale_animating();
         let slide_was_active = self.reconciler.is_workspace_sliding();
+        let prev_geom_rev = self.reconciler.geometry_revision();
         let snap = self.theme_store.snapshot();
         let pose_anim = self.reconciler.reconcile_with_animations(
             &self.core,
@@ -4539,6 +4640,9 @@ impl KylverState {
         let ssd_anim = self
             .ssd_engine
             .tick(dt, snap.tokens.motion.animations_enabled);
+        if self.reconciler.geometry_revision() != prev_geom_rev {
+            self.sync_pointer_focus_if_changed(self.elapsed_ms());
+        }
         let bell_anim = self.visual_bell_alpha(now) > 0.0;
         pose_anim || ssd_anim || bell_anim
     }
@@ -4805,8 +4909,9 @@ impl KylverState {
                 break;
             }
             let parent_z = self
-                .visual_pose(parent_id)
-                .map_or(parent_win.desired_pose.z_index, |pose| pose.z_index);
+                .reconciler
+                .visual_pose_ref(parent_id)
+                .map_or(parent_win.desired_pose.z_index, |(pose, _, _)| pose.z_index);
             chain[len] = (parent_id, parent_z);
             len += 1;
             cursor = parent_id;
@@ -4824,7 +4929,24 @@ impl KylverState {
         effective
     }
 
-    fn usable_rect_for_window(&self, win_id: WindowId) -> Rect {
+    /// Mirrors the current acyclic `xdg_dialog_v1` modal parent graph into [`kylver_core::CompositorState`]
+    /// so fullscreen focus checks preserve a fullscreen ancestor while its modal child is focused.
+    fn sync_core_modal_parents(&mut self) {
+        let links: Vec<(WindowId, WindowId)> = self
+            .modal_windows
+            .iter()
+            .filter_map(|&modal_id| {
+                self.modal_parent_window(modal_id)
+                    .map(|parent_id| (modal_id, parent_id))
+            })
+            .collect();
+        self.core.clear_modal_parents();
+        for (modal_id, parent_id) in links {
+            self.core.set_modal_parent(modal_id, Some(parent_id));
+        }
+    }
+
+    pub(crate) fn usable_rect_for_window(&self, win_id: WindowId) -> Rect {
         self.core
             .output_for_window(win_id)
             .and_then(|oid| self.core.output(oid))
@@ -4841,6 +4963,145 @@ impl KylverState {
             })
     }
 
+    fn resolve_pending_prev_focus(
+        &self,
+        workspace: u32,
+        start: Option<WindowId>,
+    ) -> Option<WindowId> {
+        let mut cur = start;
+        let max_steps = self.pending_toplevel_placement.len().saturating_add(1);
+        for _ in 0..max_steps {
+            let id = cur?;
+            let Some(pending) = self.pending_toplevel_placement.get(&id) else {
+                return Some(id);
+            };
+            if pending.initial_workspace != workspace {
+                return Some(id);
+            }
+            cur = pending.prev_focus;
+        }
+        None
+    }
+
+    fn relocate_unmapped_child_to_parent_workspace(&mut self, id: WindowId) -> bool {
+        if !self.pending_toplevel_placement.contains_key(&id) {
+            return false;
+        }
+        let Some(parent_id) = self.modal_parent_window(id) else {
+            return false;
+        };
+        let Some(parent_ws) = self.core.window(parent_id).map(|w| w.workspace) else {
+            return false;
+        };
+        let Some(win_ws) = self.core.window(id).map(|w| w.workspace) else {
+            return false;
+        };
+        if win_ws == parent_ws {
+            return false;
+        }
+
+        // Include any unmapped transitive children still sitting on `win_ws` (e.g., if a nested
+        // dialog attached to `id` before `id` attached to `parent_id`).
+        let mut to_move = vec![id];
+        let mut scan_idx = 0usize;
+        while scan_idx < to_move.len() {
+            let parent_cursor = to_move[scan_idx];
+            scan_idx += 1;
+            let mut children: Vec<WindowId> = self
+                .pending_toplevel_placement
+                .keys()
+                .copied()
+                .filter(|&cand| {
+                    !to_move.contains(&cand)
+                        && self
+                            .core
+                            .window(cand)
+                            .is_some_and(|w| w.workspace == win_ws)
+                        && self.modal_parent_window(cand) == Some(parent_cursor)
+                })
+                .collect();
+            children.sort_unstable();
+            to_move.extend(children);
+        }
+
+        let focused_moved_entry = self
+            .core
+            .focused_window()
+            .filter(|fid| to_move.contains(fid))
+            .and_then(|focused_moved| self.pending_toplevel_placement.get(&focused_moved))
+            .filter(|entry| entry.initial_workspace == win_ws)
+            .cloned();
+
+        let restore_focus = focused_moved_entry
+            .as_ref()
+            .and_then(|entry| self.resolve_pending_prev_focus(win_ws, entry.prev_focus))
+            .filter(|&prev_id| {
+                !to_move.contains(&prev_id)
+                    && self
+                        .core
+                        .window(prev_id)
+                        .is_some_and(|w| w.workspace == win_ws)
+            });
+        let restore_fullscreen: Vec<WindowId> = focused_moved_entry
+            .as_ref()
+            .map(|entry| {
+                entry
+                    .exited_fullscreen
+                    .iter()
+                    .copied()
+                    .filter(|&fs_id| {
+                        !to_move.contains(&fs_id)
+                            && self
+                                .core
+                                .window(fs_id)
+                                .is_some_and(|w| w.workspace == win_ws)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let restore_last_fullscreen_focus = focused_moved_entry
+            .as_ref()
+            .and_then(|entry| entry.prev_last_fullscreen_focus)
+            .filter(|&fs_id| {
+                !to_move.contains(&fs_id)
+                    && self
+                        .core
+                        .window(fs_id)
+                        .is_some_and(|w| w.workspace == win_ws)
+            });
+
+        self.dispatch(Action::RelocateWindowToWorkspace {
+            windows: to_move.clone(),
+            workspace: parent_ws,
+            restore_focus,
+            restore_fullscreen,
+            restore_last_fullscreen_focus,
+        });
+
+        for &wid in &to_move {
+            if let Some(entry) = self.pending_toplevel_placement.get_mut(&wid) {
+                entry.initial_workspace = parent_ws;
+                entry.prev_focus = None;
+                entry.exited_fullscreen.clear();
+                entry.prev_last_fullscreen_focus = None;
+            }
+        }
+        for entry in self.pending_toplevel_placement.values_mut() {
+            if entry.prev_focus.is_some_and(|fid| to_move.contains(&fid)) {
+                entry.prev_focus = restore_focus;
+            }
+        }
+
+        for &wid in &to_move {
+            if self.modal_windows.contains(&wid)
+                && let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&wid).cloned()
+            {
+                self.apply_modal_presentation(wid, &toplevel);
+            }
+        }
+        true
+    }
+
     fn apply_modal_presentation(&mut self, id: WindowId, toplevel: &ToplevelSurface) {
         let Some(win) = self.core.window(id) else {
             return;
@@ -4852,9 +5113,22 @@ impl KylverState {
                 .window(pid)
                 .is_some_and(|pw| pw.workspace == win_ws)
         });
+        // Use the parent's workspace-local desired rect (falling back to the non-slid reconciler
+        // pose) so active workspace-slide offsets never push the anchor off-screen.
         let anchor_rect = same_ws_parent
-            .and_then(|pid| self.visual_pose(pid))
-            .map_or(usable, |pose| pose.rect);
+            .and_then(|pid| {
+                self.core
+                    .window(pid)
+                    .map(|pw| pw.desired_pose.rect)
+                    .filter(|r| r.width >= 1.0 && r.height >= 1.0)
+                    .or_else(|| {
+                        self.reconciler
+                            .visual_pose_ref(pid)
+                            .map(|(pose, _, _)| pose.rect)
+                            .filter(|r| r.width >= 1.0 && r.height >= 1.0)
+                    })
+            })
+            .unwrap_or(usable);
 
         let insets = crate::ssd_input::floating_window_ssd_insets(
             self,
@@ -4913,7 +5187,7 @@ impl KylverState {
             && self.core.is_workspace_visible(win_ws)
             && (focused == Some(id)
                 || same_ws_parent.is_some_and(|pid| focused == Some(pid))
-                || focused.is_none());
+                || (focused.is_none() && win_ws == self.core.active_workspace()));
         if can_focus {
             self.dispatch(Action::FocusWindow { id });
         } else if !self.core.is_locked() {
@@ -6277,6 +6551,9 @@ impl KylverState {
         self.sync_shell_exclusive_zone();
         self.sync_all_window_output_memberships();
         self.sync_xwayland_scale();
+        if self.core.is_locked() {
+            self.on_output_added_for_session_lock(id);
+        }
         self.push_shell_state_snapshot();
         self.needs_redraw = true;
         id
@@ -6315,6 +6592,7 @@ impl KylverState {
         if !closed_panels.is_empty() {
             self.sync_shell_keyboard_focus();
         }
+        self.session_lock.handle_output_removed(id);
         if self.core.is_locked() {
             self.reconfigure_lock_surfaces_for_outputs();
         }
@@ -6356,6 +6634,7 @@ impl KylverState {
 
         if !enabled {
             let _ = self.gamma_control.handle_output_disabled(id);
+            self.session_lock.handle_output_removed(id);
             if let Some(ref prev_name) = old_name {
                 self.image_capture.handle_output_removed(prev_name);
             }
@@ -6429,6 +6708,9 @@ impl KylverState {
         self.sync_xwayland_scale();
         self.sync_shell_exclusive_zone();
         if self.core.is_locked() {
+            if !was_enabled && enabled {
+                self.on_output_added_for_session_lock(id);
+            }
             self.reconfigure_lock_surfaces_for_outputs();
         }
         let time_ms = self.elapsed_ms();
@@ -7067,7 +7349,7 @@ impl KylverState {
 
     /// Synchronizes `wl_output::enter` / `wl_output::leave` membership and preferred fractional
     /// scale for every managed window, its subsurfaces, popups, override-redirect X11 windows,
-    /// `kylver_shell_v1` panels, and any active DnD preview icon.
+    /// `kylver_shell_v1` panels, active client cursor surface, and any active DnD preview icon.
     pub fn sync_all_window_output_memberships(&self) {
         let ids: Vec<WindowId> = self.windows.keys().copied().collect();
         for id in ids {
@@ -7085,8 +7367,80 @@ impl KylverState {
                 self.sync_surface_outputs_inner(&wl, bounds, None);
             }
         }
+        self.sync_cursor_output_membership();
         self.sync_dnd_icon_output_membership();
         self.sync_panel_output_memberships();
+    }
+
+    /// Synchronizes `wl_output::enter` / `wl_output::leave` membership and preferred fractional
+    /// scale / buffer scale / buffer transform for the active client cursor surface (and any
+    /// subsurfaces) based on the output under [`Self::pointer_location`].
+    pub fn sync_cursor_output_membership(&self) {
+        let CursorImageStatus::Surface(ref cursor_surface) = self.cursor_status else {
+            return;
+        };
+        if !cursor_surface.is_alive() {
+            return;
+        }
+        let target = self
+            .outputs
+            .output_at_point(self.pointer_location)
+            .or_else(|| self.focused_output())
+            .or_else(|| self.primary_output());
+        if let Some(out) = target {
+            self.sync_surface_outputs_inner(cursor_surface, out.logical_rect, Some(out.id));
+        } else {
+            self.leave_surface_tree_all_outputs(cursor_surface);
+        }
+    }
+
+    /// Updates [`Self::cursor_status`], leaving all entered outputs on any replaced client cursor
+    /// surface and synchronizing output membership and preferred scale for a newly active cursor
+    /// surface.
+    pub(crate) fn set_cursor_status(&mut self, image: CursorImageStatus) {
+        let image = match image {
+            CursorImageStatus::Surface(surf) if !surf.is_alive() => {
+                CursorImageStatus::default_named()
+            }
+            other => other,
+        };
+        let prev = std::mem::replace(&mut self.cursor_status, image);
+        if let CursorImageStatus::Surface(ref old_surface) = prev {
+            let kept_same = matches!(
+                &self.cursor_status,
+                CursorImageStatus::Surface(new_surface) if new_surface == old_surface
+            );
+            if !kept_same {
+                self.leave_surface_tree_all_outputs(old_surface);
+            }
+        }
+        self.sync_cursor_output_membership();
+    }
+
+    fn leave_surface_tree_all_outputs(&self, surface: &WlSurface) {
+        with_surface_tree_downward(
+            surface,
+            (),
+            |_, _, &()| TraversalAction::DoChildren(()),
+            |surf, states, &()| {
+                let entered: Vec<OutputId> = states
+                    .data_map
+                    .get::<Mutex<SurfaceOutputState>>()
+                    .map(|lock| {
+                        let mut guard = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        std::mem::take(&mut guard.entered)
+                    })
+                    .unwrap_or_default();
+                for oid in entered {
+                    if let Some(out) = self.outputs.get(oid) {
+                        out.wl_output.leave(surf);
+                    }
+                }
+            },
+            |_, _, &()| true,
+        );
     }
 
     fn sync_panel_output_memberships(&self) {
@@ -7137,6 +7491,9 @@ impl KylverState {
                 leave_surface_tree_on_output(&wl, output_id, wl_output);
             }
         }
+        if let CursorImageStatus::Surface(ref cursor_surface) = self.cursor_status {
+            leave_surface_tree_on_output(cursor_surface, output_id, wl_output);
+        }
         if let Some(ref icon) = self.dnd_icon {
             leave_surface_tree_on_output(&icon.surface, output_id, wl_output);
         }
@@ -7169,6 +7526,29 @@ impl KylverState {
     #[must_use]
     pub fn take_pending_vt_switch(&mut self) -> Option<i32> {
         self.pending_vt_switch.take()
+    }
+
+    /// Returns `true` if `keycode`'s press was intercepted by the compositor and its release
+    /// should likewise be suppressed from client delivery.
+    #[must_use]
+    pub(crate) fn is_key_suppressed(&self, keycode: Keycode) -> bool {
+        self.suppressed_keys.contains(&keycode)
+    }
+
+    /// Marks `keycode` as suppressed so its matching release is intercepted instead of leaked.
+    pub(crate) fn suppress_key(&mut self, keycode: Keycode) {
+        self.suppressed_keys.insert(keycode);
+    }
+
+    /// Removes `keycode` from the suppressed-key set, returning `true` if it was present.
+    pub(crate) fn take_suppressed_key(&mut self, keycode: Keycode) -> bool {
+        self.suppressed_keys.remove(&keycode)
+    }
+
+    /// Clears all tracked suppressed keycodes (e.g. across VT switch / session pause or nested
+    /// host focus loss where physical releases are no longer expected).
+    pub fn clear_suppressed_keys(&mut self) {
+        self.suppressed_keys.clear();
     }
 
     /// Releases all currently tracked pressed keys through [`Self::xkb_runtime`] and clears
@@ -7373,6 +7753,7 @@ impl KylverState {
         // 3. Cancel active drag-and-drop without re-entering desktop surfaces when locked.
         if self.dnd_active {
             if self.core.is_locked() {
+                self.last_pointer_surface_local = None;
                 let pointer = self.pointer.clone();
                 pointer.motion(
                     self,
@@ -7640,6 +8021,7 @@ impl KylverState {
         self.sync_image_copy_cursors();
         self.needs_redraw = true;
         if self.overview_pan_drag {
+            self.sync_cursor_output_membership();
             if !self.core.overview().is_filtered() {
                 if delta.y != 0.0 {
                     self.dispatch(Action::OverviewScrollY(-delta.y as f32));
@@ -7656,6 +8038,7 @@ impl KylverState {
         );
         if let Some(panel_hit) = bar_or_overlay {
             let serial = SERIAL_COUNTER.next_serial();
+            self.record_pointer_motion_target(Some(&panel_hit), next);
             let pointer = self.pointer.clone();
             pointer.motion(
                 self,
@@ -7667,6 +8050,7 @@ impl KylverState {
                 },
             );
             pointer.frame(self);
+            self.sync_cursor_output_membership();
             if self.core.overview().hovered_item.is_some() {
                 self.dispatch(Action::OverviewHoverItem(None));
             }
@@ -7675,6 +8059,7 @@ impl KylverState {
 
         if self.pointer.current_focus().is_some() {
             let serial = SERIAL_COUNTER.next_serial();
+            self.last_pointer_surface_local = None;
             let pointer = self.pointer.clone();
             pointer.motion(
                 self,
@@ -7687,6 +8072,7 @@ impl KylverState {
             );
             pointer.frame(self);
         }
+        self.sync_cursor_output_membership();
 
         let hovered = self.overview_item_at(next.x as f32, next.y as f32);
         if hovered != self.core.overview().hovered_item {
@@ -7804,6 +8190,7 @@ impl KylverState {
                         };
                         self.pointer_location = next;
                         self.sync_image_copy_cursors();
+                        self.last_pointer_surface_local = Some(next - bounds.loc);
                         let pointer = self.pointer.clone();
                         pointer.motion(
                             self,
@@ -7816,6 +8203,7 @@ impl KylverState {
                         );
                         pointer.relative_motion(self, Some((focus, bounds.loc)), &rel_event);
                         pointer.frame(self);
+                        self.sync_cursor_output_membership();
                         return true;
                     }
                 }
@@ -7832,6 +8220,7 @@ impl KylverState {
         let under_hit = self.surface_under_pointer_with_window();
         let hit_window_id = under_hit.as_ref().and_then(|(_, _, id)| *id);
         let under = under_hit.map(|(target, origin, _)| (target, origin));
+        self.record_pointer_motion_target(under.as_ref(), next);
         let pointer = self.pointer.clone();
         pointer.motion(
             self,
@@ -7844,6 +8233,7 @@ impl KylverState {
         );
         pointer.relative_motion(self, under.clone(), &rel_event);
         pointer.frame(self);
+        self.sync_cursor_output_membership();
 
         if !self.core.is_locked()
             && let Some((ref target, origin)) = under
@@ -7878,7 +8268,7 @@ impl KylverState {
             return;
         }
 
-        if self.is_pointer_locked() {
+        if self.has_active_pointer_constraint() {
             let utime = u64::from(time_msec) * 1_000;
             let _ = self.apply_relative_pointer_motion(delta, delta, time_msec, utime);
             return;
@@ -7891,6 +8281,7 @@ impl KylverState {
         let under_hit = self.surface_under_pointer_with_window();
         let hit_window_id = under_hit.as_ref().and_then(|(_, _, id)| *id);
         let under = under_hit.map(|(target, origin, _)| (target, origin));
+        self.record_pointer_motion_target(under.as_ref(), pos);
         let pointer = self.pointer.clone();
         pointer.motion(
             self,
@@ -7913,6 +8304,7 @@ impl KylverState {
             );
         }
         pointer.frame(self);
+        self.sync_cursor_output_membership();
         if !self.core.is_locked()
             && let Some((ref target, origin)) = under
         {
@@ -8103,11 +8495,74 @@ impl KylverState {
         self.pointer.is_grabbed()
     }
 
+    #[inline]
+    pub(crate) fn record_pointer_motion_target(
+        &mut self,
+        under: Option<&(FocusTarget, Point<f64, Logical>)>,
+        location: Point<f64, Logical>,
+    ) {
+        self.last_pointer_surface_local = under.map(|(_, origin)| location - *origin);
+    }
+
+    /// Synchronizes pointer focus at the current cursor position if (and only if) the surface
+    /// under the pointer or its surface-local coordinates changed since the last pointer update.
+    ///
+    /// No-ops while a pointer grab (`xdg_popup` / DnD), compositor interactive move/resize grab,
+    /// or active pointer lock/confinement is held, and never triggers focus-follows-mouse hover
+    /// stealing.
+    pub fn sync_pointer_focus_if_changed(&mut self, time_msec: u32) {
+        if self.pointer.is_grabbed()
+            || self.dnd_active
+            || self.core.active_grab().is_some()
+            || self.has_active_pointer_constraint()
+        {
+            return;
+        }
+        let under = self.surface_under_pointer();
+        let current_focus = self.pointer.current_focus();
+        let unchanged = match (current_focus.as_ref(), under.as_ref()) {
+            (None, None) => true,
+            (Some(cur), Some((next, next_origin))) if cur == next => {
+                let next_local = self.pointer_location - *next_origin;
+                self.last_pointer_surface_local.is_some_and(|prev| {
+                    (prev.x - next_local.x).abs() < 1e-6 && (prev.y - next_local.y).abs() < 1e-6
+                })
+            }
+            _ => false,
+        };
+        if unchanged {
+            if under.is_none() {
+                self.last_pointer_surface_local = None;
+            }
+            return;
+        }
+        self.record_pointer_motion_target(under.as_ref(), self.pointer_location);
+        let serial = SERIAL_COUNTER.next_serial();
+        let pointer = self.pointer.clone();
+        pointer.motion(
+            self,
+            under,
+            &MotionEvent {
+                location: self.pointer_location,
+                serial,
+                time: time_msec,
+            },
+        );
+        pointer.frame(self);
+    }
+
     /// Refreshes pointer focus (or active `DnDGrab` target surface) at the current pointer
     /// coordinates without moving the cursor (used after DnD drops and cross-workspace drags).
+    ///
+    /// No-ops while an active pointer lock or confinement is held so unrelated panel/output
+    /// refreshes never emit `wl_pointer.motion` or steal focus from the constrained surface.
     pub fn refresh_pointer_focus(&mut self, time_msec: u32) {
+        if self.has_active_pointer_constraint() {
+            return;
+        }
         let serial = SERIAL_COUNTER.next_serial();
         let under = self.surface_under_pointer();
+        self.record_pointer_motion_target(under.as_ref(), self.pointer_location);
         let pointer = self.pointer.clone();
         pointer.motion(
             self,
@@ -8127,6 +8582,7 @@ impl KylverState {
         if !self.dnd_active {
             return;
         }
+        self.last_pointer_surface_local = None;
         let pointer = self.pointer.clone();
         // Clear the DnD hover focus first so `DnDGrab::unset` treats the release as cancelled
         // rather than a validated drop on the surface under the cursor.
@@ -8241,7 +8697,7 @@ impl KylverState {
                                 mode: CloseOverviewMode::Cancel,
                             });
                         }
-                        self.refresh_pointer_focus(time_msec);
+                        self.sync_pointer_focus_if_changed(time_msec);
                     }
                     BTN_MIDDLE => {
                         if let Some(OverviewItemId::Window(win_id)) = self.overview_item_at(px, py)
@@ -8264,9 +8720,10 @@ impl KylverState {
             return;
         }
 
-        // When an xdg_popup or DnD grab is active, deliver button events directly to Smithay's
-        // grab without starting window move/resize grabs or stealing focus mid-drag.
-        if !self.pointer.is_grabbed() {
+        // When an xdg_popup, DnD grab, or active pointer lock/confinement is active, deliver
+        // button events directly to the current pointer focus without starting window move/resize
+        // grabs or stealing focus via hit-testing at `pointer_location`.
+        if !self.pointer.is_grabbed() && !self.has_active_pointer_constraint() {
             if state == ButtonState::Pressed {
                 self.sync_pointer_output_focus(self.pointer_location);
             }
@@ -8353,6 +8810,30 @@ impl KylverState {
                     }
                 }
             }
+
+            // If pointer focus is stale relative to the surface currently under `pointer_location`
+            // (for example right after a locked pointer is destroyed following a
+            // `set_cursor_position_hint` over an overlapping window), synchronize pointer focus
+            // before delivering the press so the clicked surface receives the event.
+            if state == ButtonState::Pressed {
+                let under = self.surface_under_pointer();
+                if self.pointer.current_focus().as_ref() != under.as_ref().map(|(target, _)| target)
+                {
+                    let enter_serial = SERIAL_COUNTER.next_serial();
+                    self.record_pointer_motion_target(under.as_ref(), self.pointer_location);
+                    let pointer = self.pointer.clone();
+                    pointer.motion(
+                        self,
+                        under,
+                        &MotionEvent {
+                            location: self.pointer_location,
+                            serial: enter_serial,
+                            time: time_msec,
+                        },
+                    );
+                    pointer.frame(self);
+                }
+            }
         }
 
         let target_client = (state == ButtonState::Pressed)
@@ -8363,19 +8844,20 @@ impl KylverState {
             })
             .flatten();
         let was_dnd = self.dnd_active;
+        let button_serial = SERIAL_COUNTER.next_serial();
         let pointer = self.pointer.clone();
         pointer.button(
             self,
             &ButtonEvent {
                 button,
                 state,
-                serial,
+                serial: button_serial,
                 time: time_msec,
             },
         );
         pointer.frame(self);
         if let Some(client_id) = target_client {
-            self.record_input_serial(serial, client_id, Instant::now());
+            self.record_input_serial(button_serial, client_id, Instant::now());
         }
 
         // Immediately snap normal pointer focus onto the drop target after a DnD release so hover
@@ -8435,6 +8917,86 @@ impl KylverState {
             },
             key_name,
         )
+    }
+
+    /// Collects deduplicated candidate keysyms for keybind resolution in precedence order:
+    ///
+    /// 1. `modified_sym()` — honors layout layers (e.g. Neo layer 4 producing `Left` from `S`).
+    /// 2. `raw_syms().first()` — honors level-1 symbols when Shift/modifiers alter the modified
+    ///    keysym (e.g. `Mod+Shift+1` produces `exclam` modified and `1` raw).
+    /// 3. `raw_latin_sym_or_raw_current_sym()` — falls back to a Latin/ASCII layout symbol when a
+    ///    non-Latin layout (e.g. Cyrillic `ru,us`) is active so Latin-key binds still fire.
+    #[must_use]
+    fn keybind_candidate_syms(keysym_handle: &KeysymHandle<'_>) -> ([Keysym; 3], usize) {
+        let mut syms = [Keysym::new(xkb::keysyms::KEY_NoSymbol); 3];
+        let mut len = 0_usize;
+
+        let mut push_unique = |sym: Keysym| {
+            if sym.raw() == xkb::keysyms::KEY_NoSymbol || syms[..len].contains(&sym) {
+                return;
+            }
+            syms[len] = sym;
+            len += 1;
+        };
+
+        push_unique(keysym_handle.modified_sym());
+        if let Some(raw_sym) = keysym_handle.raw_syms().first().copied() {
+            push_unique(raw_sym);
+        }
+        if let Some(latin_sym) = keysym_handle.raw_latin_sym_or_raw_current_sym() {
+            push_unique(latin_sym);
+        }
+
+        (syms, len)
+    }
+
+    /// Evaluates deduplicated candidate keybinds (`modified_sym`, `raw_sym`,
+    /// `raw_latin_sym_or_raw_current_sym`) in precedence order, stopping at the first registered
+    /// bind matching `workflow_registry.dispatch_key_with_policy`.
+    ///
+    /// Deduplicates both raw [`Keysym`]s and canonicalized [`KeyChord`]s (for example `KEY_W` and
+    /// `KEY_w` both canonicalize to `"w"`) so the workflow registry is never queried twice for the
+    /// same chord.
+    fn dispatch_workflow_key_candidates(
+        &self,
+        modifiers: &ModifiersState,
+        keysym_handle: &KeysymHandle<'_>,
+        has_active_fullscreen: bool,
+        locked: bool,
+        is_repeat: bool,
+    ) -> Option<(KeyChord, Keysym, Vec<Action>)> {
+        let (candidate_syms, sym_count) = Self::keybind_candidate_syms(keysym_handle);
+        if sym_count == 0 {
+            return None;
+        }
+
+        let ctx = self.workflow_context();
+        let mut tried_chords: [Option<KeyChord>; 3] = [None, None, None];
+        let mut tried_len = 0_usize;
+
+        for &sym in &candidate_syms[..sym_count] {
+            let key_name = xkb::keysym_get_name(sym);
+            if key_name.is_empty() {
+                continue;
+            }
+            let chord = Self::build_key_chord_from_xkb(modifiers, &key_name, has_active_fullscreen);
+            if tried_chords[..tried_len]
+                .iter()
+                .flatten()
+                .any(|prev| prev == &chord)
+            {
+                continue;
+            }
+            if let Some(actions) = self
+                .workflow_registry
+                .dispatch_key_with_policy(&chord, &ctx, locked, is_repeat)
+            {
+                return Some((chord, sym, actions));
+            }
+            tried_chords[tried_len] = Some(chord);
+            tried_len += 1;
+        }
+        None
     }
 
     /// Arms the compositor-side auto-repeat timer for a held repeatable shortcut or hardware key
@@ -8579,6 +9141,8 @@ impl KylverState {
             self.sync_lock_keyboard_focus();
         }
         let serial = SERIAL_COUNTER.next_serial();
+        let prev_modifiers = self.modifiers;
+        let mut suppressed_release = false;
         let mut cancel_dnd = false;
         let mut overview_close_window: Option<WindowId> = None;
         let mut matched_chord: Option<KeyChord> = None;
@@ -8592,147 +9156,145 @@ impl KylverState {
             time,
             |state, modifiers, keysym_handle| {
                 state.modifiers = *modifiers;
-                if key_state == KeyState::Pressed {
-                    let raw_sym = keysym_handle
-                        .raw_syms()
-                        .first()
-                        .copied()
-                        .unwrap_or_else(|| keysym_handle.modified_sym());
-                    let mod_sym = keysym_handle.modified_sym();
-                    if Self::is_idle_wake_suppressed_key(
-                        keycode.raw(),
-                        raw_sym.raw(),
-                        mod_sym.raw(),
-                    ) {
-                        suppress_idle_wake = true;
-                    }
-                }
-                if state.is_session_locked() {
-                    if key_state == KeyState::Pressed {
-                        if state.session_lock.policy.allow_vt_switch_while_locked
-                            && let Some(vt) = vt_switch_target(keysym_handle.modified_sym().raw())
-                        {
-                            state.pending_vt_switch = Some(vt);
-                            return FilterResult::Intercept(Vec::new());
-                        }
-                        if state.session_lock.policy.allow_media_keys {
-                            let raw_sym = keysym_handle
-                                .raw_syms()
-                                .first()
-                                .copied()
-                                .unwrap_or_else(|| keysym_handle.modified_sym());
-                            let mod_sym = keysym_handle.modified_sym();
-                            let key_name = {
-                                let raw_name = xkb::keysym_get_name(raw_sym);
-                                if raw_name.is_empty() {
-                                    xkb::keysym_get_name(mod_sym)
-                                } else {
-                                    raw_name
-                                }
-                            };
-                            if !key_name.is_empty() {
-                                let chord =
-                                    Self::build_key_chord_from_xkb(modifiers, &key_name, false);
-                                let ctx = state.workflow_context();
-                                if let Some(actions) = state
-                                    .workflow_registry
-                                    .dispatch_key_with_policy(&chord, &ctx, true, is_repeat)
-                                {
-                                    if !actions.is_empty() {
-                                        let media_key =
-                                            crate::session_lock::classify_locked_media_key(
-                                                raw_sym.raw(),
-                                            )
-                                            .or_else(
-                                                || {
-                                                    crate::session_lock::classify_locked_media_key(
-                                                        mod_sym.raw(),
-                                                    )
-                                                },
-                                            );
-                                        if let Some(key) = media_key {
-                                            state.session_lock.record_media_key(key);
-                                        }
-                                    }
-                                    matched_chord = Some(chord);
-                                    return FilterResult::Intercept(actions);
-                                }
-                            }
-                        }
+                if key_state == KeyState::Released {
+                    if state.suppressed_keys.remove(&keycode) {
+                        suppressed_release = true;
+                        return FilterResult::Intercept(Vec::new());
                     }
                     return FilterResult::Forward;
                 }
-                if key_state == KeyState::Pressed {
-                    if let Some(vt) = vt_switch_target(keysym_handle.modified_sym().raw()) {
+
+                // `key_state == KeyState::Pressed` from here down.
+                let raw_sym = keysym_handle
+                    .raw_syms()
+                    .first()
+                    .copied()
+                    .unwrap_or_else(|| keysym_handle.modified_sym());
+                let mod_sym = keysym_handle.modified_sym();
+                if Self::is_idle_wake_suppressed_key(keycode.raw(), raw_sym.raw(), mod_sym.raw()) {
+                    suppress_idle_wake = true;
+                }
+
+                let result = if state.is_session_locked() {
+                    if state.session_lock.policy.allow_vt_switch_while_locked
+                        && let Some(vt) = vt_switch_target(mod_sym.raw())
+                    {
                         state.pending_vt_switch = Some(vt);
-                        return FilterResult::Intercept(Vec::new());
+                        FilterResult::Intercept(Vec::new())
+                    } else if state.session_lock.policy.allow_media_keys
+                        && let Some((chord, matched_sym, actions)) = state
+                            .dispatch_workflow_key_candidates(
+                                modifiers,
+                                &keysym_handle,
+                                false,
+                                true,
+                                is_repeat,
+                            )
+                    {
+                        if !actions.is_empty() {
+                            let media_key =
+                                crate::session_lock::classify_locked_media_key(matched_sym.raw())
+                                    .or_else(|| {
+                                        crate::session_lock::classify_locked_media_key(
+                                            raw_sym.raw(),
+                                        )
+                                    })
+                                    .or_else(|| {
+                                        crate::session_lock::classify_locked_media_key(
+                                            mod_sym.raw(),
+                                        )
+                                    });
+                            if let Some(key) = media_key {
+                                state.session_lock.record_media_key(key);
+                            }
+                        }
+                        matched_chord = Some(chord);
+                        FilterResult::Intercept(actions)
+                    } else {
+                        FilterResult::Forward
                     }
-
-                    let sym = keysym_handle
-                        .raw_syms()
-                        .first()
-                        .copied()
-                        .unwrap_or_else(|| keysym_handle.modified_sym());
-                    let mod_sym = keysym_handle.modified_sym();
-
-                    if state.core.is_overview_active() {
-                        let key_mods = KeyModifiers {
-                            mod_key: modifiers.logo || modifiers.alt,
-                            shift: modifiers.shift,
-                            ctrl: modifiers.ctrl,
-                        };
-                        let typed_char = (!modifiers.ctrl && !modifiers.logo && !modifiers.alt)
-                            .then(|| mod_sym.key_char())
-                            .flatten()
-                            .filter(|ch| !ch.is_control());
+                } else if let Some(vt) = vt_switch_target(mod_sym.raw()) {
+                    state.pending_vt_switch = Some(vt);
+                    FilterResult::Intercept(Vec::new())
+                } else if state.core.is_overview_active() {
+                    let key_mods = KeyModifiers {
+                        mod_key: modifiers.logo || modifiers.alt,
+                        shift: modifiers.shift,
+                        ctrl: modifiers.ctrl,
+                    };
+                    let typed_char = (!modifiers.ctrl && !modifiers.logo && !modifiers.alt)
+                        .then(|| mod_sym.key_char())
+                        .flatten()
+                        .filter(|ch| !ch.is_control());
+                    let outcome = if typed_char.is_some() {
                         let key_name = if mod_sym.raw() == xkb::keysyms::KEY_ISO_Left_Tab {
                             "ISO_Left_Tab".to_owned()
-                        } else if typed_char.is_some() && sym != mod_sym {
-                            xkb::keysym_get_name(mod_sym)
                         } else {
-                            xkb::keysym_get_name(sym)
-                        };
-                        return match state.overview_key_outcome(&key_name, key_mods, typed_char) {
-                            OverviewKeyOutcome::Actions(actions) => {
-                                FilterResult::Intercept(actions)
-                            }
-                            OverviewKeyOutcome::CloseWindow(win_id) => {
-                                overview_close_window = Some(win_id);
-                                FilterResult::Intercept(Vec::new())
-                            }
-                            OverviewKeyOutcome::Swallow => FilterResult::Intercept(Vec::new()),
-                        };
-                    }
-
-                    if state.dnd_active && sym.raw() == xkb::keysyms::KEY_Escape {
-                        cancel_dnd = true;
-                        return FilterResult::Intercept(Vec::new());
-                    }
-                    let key_name = {
-                        let raw_name = xkb::keysym_get_name(sym);
-                        if raw_name.is_empty() {
                             xkb::keysym_get_name(mod_sym)
-                        } else {
-                            raw_name
+                        };
+                        state.overview_key_outcome(&key_name, key_mods, typed_char)
+                    } else {
+                        let (candidate_syms, sym_count) =
+                            Self::keybind_candidate_syms(&keysym_handle);
+                        let mut matched = OverviewKeyOutcome::Swallow;
+                        for &cand_sym in &candidate_syms[..sym_count] {
+                            let key_name = if cand_sym.raw() == xkb::keysyms::KEY_ISO_Left_Tab {
+                                "ISO_Left_Tab".to_owned()
+                            } else {
+                                xkb::keysym_get_name(cand_sym)
+                            };
+                            if key_name.is_empty() {
+                                continue;
+                            }
+                            let next = state.overview_key_outcome(&key_name, key_mods, None);
+                            if !matches!(next, OverviewKeyOutcome::Swallow) {
+                                matched = next;
+                                break;
+                            }
                         }
+                        matched
                     };
-                    if !key_name.is_empty() {
-                        let chord = Self::build_key_chord_from_xkb(
-                            modifiers,
-                            &key_name,
-                            state.core.has_active_fullscreen(),
-                        );
-                        let ctx = state.workflow_context();
-                        if let Some(actions) = state
-                            .workflow_registry
-                            .dispatch_key_with_policy(&chord, &ctx, false, is_repeat)
-                        {
-                            matched_chord = Some(chord);
-                            return FilterResult::Intercept(actions);
+                    match outcome {
+                        OverviewKeyOutcome::Actions(actions) => FilterResult::Intercept(actions),
+                        OverviewKeyOutcome::CloseWindow(win_id) => {
+                            overview_close_window = Some(win_id);
+                            FilterResult::Intercept(Vec::new())
+                        }
+                        OverviewKeyOutcome::Swallow => FilterResult::Intercept(Vec::new()),
+                    }
+                } else if state.dnd_active
+                    && (mod_sym.raw() == xkb::keysyms::KEY_Escape
+                        || raw_sym.raw() == xkb::keysyms::KEY_Escape)
+                {
+                    cancel_dnd = true;
+                    FilterResult::Intercept(Vec::new())
+                } else if let Some((chord, _, actions)) = state.dispatch_workflow_key_candidates(
+                    modifiers,
+                    &keysym_handle,
+                    state.core.has_active_fullscreen(),
+                    false,
+                    is_repeat,
+                ) {
+                    matched_chord = Some(chord);
+                    FilterResult::Intercept(actions)
+                } else {
+                    FilterResult::Forward
+                };
+
+                match result {
+                    FilterResult::Intercept(actions) => {
+                        state.suppressed_keys.insert(keycode);
+                        FilterResult::Intercept(actions)
+                    }
+                    FilterResult::Forward => {
+                        if is_repeat && state.suppressed_keys.contains(&keycode) {
+                            FilterResult::Intercept(Vec::new())
+                        } else {
+                            state.suppressed_keys.remove(&keycode);
+                            FilterResult::Forward
                         }
                     }
                 }
-                FilterResult::Forward
             },
         );
 
@@ -8767,6 +9329,23 @@ impl KylverState {
             self.push_shell_state_snapshot();
         }
 
+        // If a suppressed modifier key release changed XKB modifier state (for example, releasing
+        // `Super` that was originally pressed while Overview was open and held across exit),
+        // broadcast the updated modifier mask to the focused surface without leaking a stray key
+        // release event.
+        if suppressed_release
+            && prev_modifiers.serialized != mod_state.serialized
+            && (!self.core.is_locked()
+                || matches!(
+                    self.keyboard.current_focus(),
+                    Some(FocusTarget::LockSurface(_))
+                ))
+            && let Some(focus) = self.keyboard.current_focus()
+        {
+            let seat = self.seat.clone();
+            KeyboardTarget::modifiers(&focus, &seat, self, mod_state, serial);
+        }
+
         if key_state == KeyState::Pressed && !suppress_idle_wake {
             self.notify_user_activity(now);
         }
@@ -8794,6 +9373,7 @@ impl KylverState {
         } else if let Some(win_id) = overview_close_window {
             let _ = self.close_window(win_id);
         } else if let Some(actions) = intercepted_actions {
+            let had_actions = !actions.is_empty();
             if key_state == KeyState::Pressed
                 && !is_repeat
                 && let Some(chord) = matched_chord
@@ -8807,7 +9387,7 @@ impl KylverState {
             // If the user switched workspaces mid-drag (e.g. `Mod+2` while dragging a
             // file), immediately deliver `wl_data_device::enter` to the newly visible
             // window under the pointer.
-            if self.dnd_active {
+            if had_actions && self.dnd_active {
                 self.refresh_pointer_focus(time);
             }
         }
@@ -9071,7 +9651,7 @@ impl KylverState {
                     mode: CloseOverviewMode::Cancel,
                 });
             }
-            self.refresh_pointer_focus(time_msec);
+            self.sync_pointer_focus_if_changed(time_msec);
             return;
         }
 
@@ -9811,6 +10391,7 @@ impl KylverState {
                             && self.surface_supports_tablet(&wl)
                         {
                             tool.proximity_in(pos, (wl, origin), &tablet, serial, time_ms);
+                            self.sync_cursor_output_membership();
                         } else {
                             self.apply_pointer_motion(pos, time_ms);
                         }
@@ -9866,6 +10447,7 @@ impl KylverState {
                 {
                     queue_tablet_tool_axes(&tool, &event);
                     tool.motion(pos, Some((wl, origin)), &tablet, serial, time_ms);
+                    self.sync_cursor_output_membership();
                 } else {
                     tool.proximity_out(time_ms);
                     self.apply_pointer_motion(pos, time_ms);
@@ -9930,6 +10512,7 @@ impl KylverState {
                     }
                     queue_tablet_tool_axes(&tool, &event);
                     tool.motion(pos, Some((wl, origin)), &tablet, serial, time_ms);
+                    self.sync_cursor_output_membership();
                     match event.tip_state() {
                         TabletToolTipState::Down => {
                             tool.tip_down(serial, time_ms);
@@ -10086,6 +10669,16 @@ impl KylverState {
         if self.core.is_locked() {
             return self
                 .lock_surface_under_point(pos)
+                .map(|(target, origin)| (target, origin, None));
+        }
+
+        if self.core.is_overview_active() {
+            return self
+                .shell_panel_under_point_in_layers(
+                    pos,
+                    panel_layer_rank(PanelLayer::Bar),
+                    panel_layer_rank(PanelLayer::Overlay),
+                )
                 .map(|(target, origin)| (target, origin, None));
         }
 
@@ -10490,6 +11083,35 @@ fn send_frames_surface_tree(surface: &WlSurface, time: u32) {
     );
 }
 
+/// Returns `true` when output-local logical point `(local_px, local_py)` lies inside both
+/// `panel.geometry` and the panel `wl_surface`'s committed `input_region`.
+///
+/// Per the Wayland specification, `SurfaceAttributes::input_region == None` means the entire
+/// surface accepts input, whereas `Some(region)` restricts input to points inside `region`
+/// (in surface-local logical coordinates), so an empty `wl_region` makes the panel click-through.
+#[must_use]
+pub(crate) fn shell_panel_contains_input_point(
+    panel: &ShellPanelRecord,
+    local_px: f64,
+    local_py: f64,
+) -> bool {
+    if !panel.geometry.contains(local_px, local_py) {
+        return false;
+    }
+    let surf_x = local_px - f64::from(panel.geometry.x);
+    let surf_y = local_py - f64::from(panel.geometry.y);
+    let surf_pt: Point<i32, Logical> = (surf_x.floor() as i32, surf_y.floor() as i32).into();
+    with_states(&panel.surface, |states| {
+        states
+            .cached_state
+            .get::<SurfaceAttributes>()
+            .current()
+            .input_region
+            .as_ref()
+            .is_none_or(|region| region.contains(surf_pt))
+    })
+}
+
 impl CompositorHandler for KylverState {
     fn compositor_state(&mut self) -> &mut CompositorState {
         &mut self.compositor_state
@@ -10510,13 +11132,18 @@ impl CompositorHandler for KylverState {
             let syncobj_enabled = state.drm_syncobj_state.is_some();
             let is_subsurface = get_parent(surface).is_some();
             let maybe_acquire = with_states(surface, |states| {
-                let (kind, mut visual_dirty) = {
+                let (kind, mut visual_dirty, input_region_changed) = {
                     let mut cached = states.cached_state.get::<SurfaceAttributes>();
                     let cur_scale = cached.current().buffer_scale;
                     let cur_transform = cached.current().buffer_transform;
                     let cur_opaque_rects = cached
                         .current()
                         .opaque_region
+                        .as_ref()
+                        .map(|r| r.rects.clone());
+                    let cur_input_rects = cached
+                        .current()
+                        .input_region
                         .as_ref()
                         .map(|r| r.rects.clone());
                     let pending = cached.pending();
@@ -10536,13 +11163,24 @@ impl CompositorHandler for KylverState {
                         }
                         _ => true,
                     };
+                    let input_region_changed = match (&pending.input_region, &cur_input_rects) {
+                        (None, None) => false,
+                        (Some(p), Some(c)) => {
+                            p.rects.len() != c.len()
+                                || p.rects.iter().zip(c.iter()).any(|((pk, pr), (ck, cr))| {
+                                    std::mem::discriminant(pk) != std::mem::discriminant(ck)
+                                        || pr != cr
+                                })
+                        }
+                        _ => true,
+                    };
                     let dirty = kind != PendingBufferCommitKind::None
                         || !pending.damage.is_empty()
                         || pending.buffer_delta.is_some()
                         || pending.buffer_scale != cur_scale
                         || pending.buffer_transform != cur_transform
                         || opaque_changed;
-                    (kind, dirty)
+                    (kind, dirty, input_region_changed)
                 };
                 if !visual_dirty {
                     let mut vp = states.cached_state.get::<ViewportCachedState>();
@@ -10583,7 +11221,11 @@ impl CompositorHandler for KylverState {
                         .commits
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.push_back(PendingCommitInfo { kind, visual_dirty });
+                    guard.push_back(PendingCommitInfo {
+                        kind,
+                        visual_dirty,
+                        input_region_changed,
+                    });
                 }
                 if !syncobj_enabled || kind != PendingBufferCommitKind::NewBuffer {
                     return None;
@@ -10633,6 +11275,7 @@ impl CompositorHandler for KylverState {
                     .unwrap_or(PendingCommitInfo {
                         kind: PendingBufferCommitKind::None,
                         visual_dirty: true,
+                        input_region_changed: false,
                     });
 
                 let mut guard = states.cached_state.get::<SurfaceAttributes>();
@@ -10738,17 +11381,26 @@ impl CompositorHandler for KylverState {
         // Notify PopupManager of popup surface commits and ensure initial configure is sent.
         self.popups.commit(surface);
         let _ = crate::ime::on_ime_popup_commit(self, surface, fallback_size);
+        let is_popup_surface = self.popups.find_popup(surface).is_some();
         if let Some(PopupKind::Xdg(ref popup)) = self.popups.find_popup(surface)
             && !popup.is_initial_configure_sent()
             && let Err(err) = popup.send_configure()
         {
             warn!(error = %err, "failed to send initial xdg_popup configure on commit");
         }
-
-        if get_parent(surface).is_some()
-            && let Some(win_id) = self.window_id_for_surface(surface)
+        if is_popup_surface
+            || commit_buffer_kind == PendingBufferCommitKind::Removed
+            || commit_info.input_region_changed
         {
-            self.sync_window_output_membership(win_id);
+            self.sync_pointer_focus_if_changed(self.elapsed_ms());
+        }
+
+        if get_parent(surface).is_some() {
+            if let Some(win_id) = self.window_id_for_surface(surface) {
+                self.sync_window_output_membership(win_id);
+            } else if matches!(self.cursor_status, CursorImageStatus::Surface(_)) {
+                self.sync_cursor_output_membership();
+            }
         }
 
         if self.idle_tracker.inhibitor_surface_count() > 0
@@ -10808,13 +11460,17 @@ impl CompositorHandler for KylverState {
                         .surface(&surface.id())
                         .and_then(RuneSurfaceRecord::logical_size)
                 });
-        if let Some(size) = committed_size
-            && self
+        if let Some(size) = committed_size {
+            // Once a toplevel commits its first mapped buffer/frame, its initial workspace
+            // placement is settled so late `set_parent` calls never teleport mapped windows.
+            self.pending_toplevel_placement.remove(&win_id);
+            if self
                 .core
                 .window(win_id)
                 .is_none_or(|w| w.committed_size != size)
-        {
-            self.dispatch(Action::WindowCommittedSize { id: win_id, size });
+            {
+                self.dispatch(Action::WindowCommittedSize { id: win_id, size });
+            }
         }
 
         // For floating Wayland windows with fixed client dimensions (`min_size == max_size > 0`,
@@ -10878,6 +11534,23 @@ impl CompositorHandler for KylverState {
             }
         }
     }
+
+    fn destroyed(&mut self, surface: &WlSurface) {
+        if matches!(&self.cursor_status, CursorImageStatus::Surface(cs) if cs == surface) {
+            self.set_cursor_status(CursorImageStatus::default_named());
+            self.sync_image_copy_cursors();
+            self.needs_redraw = true;
+        }
+        if self
+            .dnd_icon
+            .as_ref()
+            .is_some_and(|icon| icon.surface == *surface)
+            && let Some(icon) = self.dnd_icon.take()
+        {
+            self.leave_surface_tree_all_outputs(&icon.surface);
+            self.needs_redraw = true;
+        }
+    }
 }
 
 impl BufferHandler for KylverState {
@@ -10928,6 +11601,30 @@ impl XdgShellHandler for KylverState {
         let id = self.core.allocate_window_id();
         let wl_surface = surface.wl_surface().clone();
         let wl_id = wl_surface.id();
+        let initial_workspace = self.core.active_workspace();
+        let raw_prev_focus = self.core.focused_window();
+        let prev_focus = self.resolve_pending_prev_focus(initial_workspace, raw_prev_focus);
+        let inherited_fullscreen = raw_prev_focus
+            .and_then(|pf| self.pending_toplevel_placement.get(&pf))
+            .filter(|entry| entry.initial_workspace == initial_workspace)
+            .map(|entry| {
+                (
+                    entry.exited_fullscreen.clone(),
+                    entry.prev_last_fullscreen_focus,
+                )
+            });
+        let pre_fullscreen: Vec<WindowId> = self
+            .core
+            .window_order()
+            .iter()
+            .copied()
+            .filter(|&wid| {
+                self.core
+                    .window(wid)
+                    .is_some_and(|w| w.workspace == initial_workspace && w.fullscreen)
+            })
+            .collect();
+        let pre_last_fullscreen_focus = self.core.last_fullscreen_focus(initial_workspace);
         self.enter_surface_on_focused_output(&wl_surface);
         self.windows.insert(id, ManagedWindow::Wayland(surface));
         self.surface_to_window.insert(wl_id, id);
@@ -10938,6 +11635,36 @@ impl XdgShellHandler for KylverState {
             .unwrap_or_default();
         info!(?id, "new xdg_toplevel");
         self.dispatch(Action::WindowAdded { id });
+        let mut exited_fullscreen: Vec<WindowId> = pre_fullscreen
+            .into_iter()
+            .filter(|&wid| {
+                self.core
+                    .window(wid)
+                    .is_some_and(|w| w.workspace == initial_workspace && !w.fullscreen)
+            })
+            .collect();
+        let mut prev_last_fullscreen_focus = (!exited_fullscreen.is_empty())
+            .then_some(pre_last_fullscreen_focus)
+            .flatten();
+        if let Some((inherited_fs, inherited_lff)) = inherited_fullscreen {
+            for wid in inherited_fs {
+                if !exited_fullscreen.contains(&wid) {
+                    exited_fullscreen.push(wid);
+                }
+            }
+            if prev_last_fullscreen_focus.is_none() {
+                prev_last_fullscreen_focus = inherited_lff;
+            }
+        }
+        self.pending_toplevel_placement.insert(
+            id,
+            PendingToplevelPlacement {
+                initial_workspace,
+                prev_focus,
+                exited_fullscreen,
+                prev_last_fullscreen_focus,
+            },
+        );
         self.foreign_toplevels
             .register::<Self>(&mut self.foreign_toplevel_list, id, title, app_id);
         self.sync_window_output_membership(id);
@@ -10977,15 +11704,19 @@ impl XdgShellHandler for KylverState {
             } else {
                 None
             };
+            self.pending_toplevel_placement.remove(&id);
             self.surface_to_window.remove(&wl_id);
             self.windows.remove(&id);
+            if was_modal || !self.modal_windows.is_empty() {
+                self.sync_core_modal_parents();
+            }
             self.foreign_toplevels
                 .remove(&mut self.foreign_toplevel_list, id);
             info!(?id, "xdg_toplevel destroyed");
-            self.dispatch(Action::WindowRemoved { id });
             if was_modal {
                 self.restore_focus_after_modal(modal_parent, was_focused);
             }
+            self.dispatch(Action::WindowRemoved { id });
         }
         if !self.rune_surfaces.prune_dead_surfaces().is_empty() {
             self.needs_redraw = true;
@@ -11021,6 +11752,7 @@ impl XdgShellHandler for KylverState {
 
     fn popup_destroyed(&mut self, _surface: PopupSurface) {
         self.popups.cleanup();
+        self.sync_pointer_focus_if_changed(self.elapsed_ms());
         self.recompute_idle_inhibition(Instant::now());
         self.needs_redraw = true;
     }
@@ -11042,18 +11774,26 @@ impl XdgShellHandler for KylverState {
             .grab_popup(FocusTarget::Wayland(root_surface), kind, &seat, serial)
         {
             Ok(mut grab) => {
-                if self.shell.exclusive_keyboard_surface().is_none()
-                    && let Some(keyboard) = seat.get_keyboard()
+                let keyboard = self
+                    .shell
+                    .exclusive_keyboard_surface()
+                    .is_none()
+                    .then(|| seat.get_keyboard())
+                    .flatten();
+                let ime_keyboard_grab_active = keyboard
+                    .as_ref()
+                    .is_some_and(crate::ime::is_ime_keyboard_grab);
+
+                // Do not treat an active IME keyboard grab as a conflicting grab: let the popup's
+                // pointer grab proceed and leave the IME keyboard grab intact.
+                if let Some(ref keyboard) = keyboard
+                    && !ime_keyboard_grab_active
+                    && keyboard.is_grabbed()
+                    && !(keyboard.has_grab(serial)
+                        || keyboard.has_grab(grab.previous_serial().unwrap_or(serial)))
                 {
-                    if keyboard.is_grabbed()
-                        && !(keyboard.has_grab(serial)
-                            || keyboard.has_grab(grab.previous_serial().unwrap_or(serial)))
-                    {
-                        grab.ungrab(PopupUngrabStrategy::All);
-                        return;
-                    }
-                    keyboard.set_focus(self, grab.current_grab(), serial);
-                    keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
+                    grab.ungrab(PopupUngrabStrategy::All);
+                    return;
                 }
                 if let Some(pointer) = seat.get_pointer() {
                     if pointer.is_grabbed()
@@ -11064,6 +11804,12 @@ impl XdgShellHandler for KylverState {
                         return;
                     }
                     pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
+                }
+                if let Some(keyboard) = keyboard
+                    && !ime_keyboard_grab_active
+                {
+                    keyboard.set_focus(self, grab.current_grab(), serial);
+                    keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
                 }
             }
             Err(err) => {
@@ -11089,6 +11835,7 @@ impl XdgShellHandler for KylverState {
         if let Err(err) = surface.send_configure() {
             warn!(error = %err, "failed to configure repositioned xdg_popup");
         }
+        self.sync_pointer_focus_if_changed(self.elapsed_ms());
         self.needs_redraw = true;
     }
 
@@ -11243,13 +11990,18 @@ impl XdgShellHandler for KylverState {
     }
 
     fn parent_changed(&mut self, surface: ToplevelSurface) {
-        if let Some(&id) = self.surface_to_window.get(&surface.wl_surface().id()) {
-            if self.maybe_rescue_overview_close_modal_for_child(id) {
-                return;
-            }
-            if self.modal_windows.contains(&id) {
-                self.apply_modal_presentation(id, &surface);
-            }
+        if !self.modal_windows.is_empty() {
+            self.sync_core_modal_parents();
+        }
+        let Some(&id) = self.surface_to_window.get(&surface.wl_surface().id()) else {
+            return;
+        };
+        if self.maybe_rescue_overview_close_modal_for_child(id) {
+            return;
+        }
+        let relocated = self.relocate_unmapped_child_to_parent_workspace(id);
+        if !relocated && self.modal_windows.contains(&id) {
+            self.apply_modal_presentation(id, &surface);
         }
     }
 }
@@ -11261,6 +12013,7 @@ impl XdgDialogHandler for KylverState {
         };
         if is_modal {
             self.modal_windows.insert(id);
+            self.sync_core_modal_parents();
             if self.maybe_rescue_overview_close_modal_for_child(id) {
                 return;
             }
@@ -11269,6 +12022,7 @@ impl XdgDialogHandler for KylverState {
             let was_focused = self.core.focused_window() == Some(id);
             let parent_id = self.modal_parent_window(id);
             if self.modal_windows.remove(&id) {
+                self.sync_core_modal_parents();
                 self.restore_focus_after_modal(parent_id, was_focused);
             }
         }
@@ -11345,9 +12099,13 @@ impl SeatHandler for KylverState {
                 return;
             }
         }
-        self.cursor_status = image;
+        self.set_cursor_status(image);
         self.sync_image_copy_cursors();
         self.needs_redraw = true;
+    }
+
+    fn led_state_changed(&mut self, _seat: &Seat<Self>, led_state: LedState) {
+        self.record_led_state(led_state);
     }
 }
 
@@ -11356,7 +12114,8 @@ impl TabletSeatHandler for KylverState {
         if self.core.is_locked() {
             return;
         }
-        self.cursor_status = image;
+        self.set_cursor_status(image);
+        self.sync_image_copy_cursors();
         self.needs_redraw = true;
     }
 }
@@ -11669,10 +12428,12 @@ impl PointerConstraintsHandler for KylverState {
             .is_some_and(|wl| wl == *surface);
 
         if !currently_focused
+            && !self.has_active_pointer_constraint()
             && let Some((target, origin)) = self.surface_under_pointer()
             && target.wl_surface().is_some_and(|wl| wl.as_ref() == surface)
         {
             let serial = SERIAL_COUNTER.next_serial();
+            self.last_pointer_surface_local = Some(self.pointer_location - origin);
             let ptr = self.pointer.clone();
             ptr.motion(
                 self,
@@ -11716,14 +12477,31 @@ impl PointerConstraintsHandler for KylverState {
         pointer: &PointerHandle<Self>,
         location: Point<f64, Logical>,
     ) {
-        if self.core.is_locked() {
+        if self.core.is_locked() || !location.x.is_finite() || !location.y.is_finite() {
             return;
         }
-        let active = with_pointer_constraint(surface, pointer, |constraint| {
-            constraint.is_some_and(|c| c.is_active())
+        let focused = pointer
+            .current_focus()
+            .and_then(|f| f.wl_surface().map(std::borrow::Cow::into_owned))
+            .is_some_and(|wl| wl == *surface);
+        if !focused {
+            return;
+        }
+        let active_lock = with_pointer_constraint(surface, pointer, |constraint| {
+            matches!(
+                constraint.as_deref(),
+                Some(PointerConstraint::Locked(_))
+                    if constraint.as_ref().is_some_and(|c| c.is_active())
+            )
         });
-        if active && let Some(bounds) = self.surface_bounds_for_wl(surface) {
-            self.pointer_location = self.clamp_pointer(bounds.loc + location);
+        if active_lock && let Some(bounds) = self.surface_bounds_for_wl(surface) {
+            let local_x = location.x.clamp(0.0, (bounds.size.w - 1.0).max(0.0));
+            let local_y = location.y.clamp(0.0, (bounds.size.h - 1.0).max(0.0));
+            let next = self.clamp_pointer((bounds.loc.x + local_x, bounds.loc.y + local_y).into());
+            self.pointer_location = next;
+            pointer.set_location(next);
+            self.sync_cursor_output_membership();
+            self.sync_image_copy_cursors();
             self.needs_redraw = true;
         }
     }
@@ -11740,6 +12518,9 @@ delegate_xdg_dialog!(KylverState);
 delegate_xdg_system_bell!(KylverState);
 delegate_foreign_toplevel_list!(KylverState);
 delegate_seat!(KylverState);
+// `wl_data_device` and `zwp_primary_selection_v1` are delegated in `crate::data_control` so
+// `WlDataDevice` and `ZwpPrimarySelectionDeviceV1` can record exact owner & source liveness
+// as well as `(ClientId, ObjectId)` selection ownership for stash freeze exemption.
 delegate_viewporter!(KylverState);
 delegate_single_pixel_buffer!(KylverState);
 delegate_fractional_scale!(KylverState);
@@ -17001,15 +17782,22 @@ mod tests {
         );
         assert!(m1_rect.y >= 36.0 && m1_rect.y + m1_rect.height <= 900.0);
 
-        // Even if parent is fullscreen (z=500), modal effective z-index must strictly exceed it.
+        // Even if parent is fullscreen (z=500), modal effective z-index must strictly exceed it,
+        // and redirecting focus to the modal child must keep the parent fullscreen.
         state.dispatch(Action::SetFullscreen {
             id: parent_id,
             fullscreen: true,
         });
+        assert_eq!(state.core.focused_window(), Some(modal1_id));
+        assert!(
+            state.core.window(parent_id).expect("parent").fullscreen,
+            "fullscreen parent must stay fullscreen while focus redirects to its modal child"
+        );
         let parent_fs_z = state
             .visual_pose(parent_id)
             .expect("fullscreen parent pose")
             .z_index;
+        assert_eq!(parent_fs_z, 500);
         let m1_z = state.visual_pose(modal1_id).expect("modal1 pose").z_index;
         assert!(
             state.effective_modal_z_index(modal1_id, m1_z)
@@ -17097,6 +17885,103 @@ mod tests {
         modal1_dlg.set_modal();
         pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
         assert_eq!(state.core.focused_window(), None);
+    }
+
+    #[test]
+    fn xdg_dialog_modal_destroy_preserves_fullscreen_parent_with_intervening_window() {
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-xdg-dialog-fs-destroy-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        let (server_sock, client_sock) = UnixStream::pair().expect("socketpair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+
+        let conn = wayland_client::Connection::from_socket(client_sock).expect("client connection");
+        let mut queue = conn.new_event_queue::<DesktopProtoClient>();
+        let qh = queue.handle();
+        let wl_display = conn.display();
+        let _registry = wl_display.get_registry(&qh, ());
+        let mut client = DesktopProtoClient::default();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let compositor = client.compositor.clone().expect("wl_compositor");
+        let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+        let wm_dialog = client.wm_dialog.clone().expect("xdg_wm_dialog_v1 bound");
+
+        // Create windows in order [P, U, M] where U is an intervening non-fullscreen window.
+        let p_surf = compositor.create_surface(&qh, ());
+        let p_xdg = wm_base.get_xdg_surface(&p_surf, &qh, ());
+        let p_tl = p_xdg.get_toplevel(&qh, ());
+        p_surf.commit();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let p_id = *state.windows.keys().next().expect("parent window");
+
+        let u_surf = compositor.create_surface(&qh, ());
+        let u_xdg = wm_base.get_xdg_surface(&u_surf, &qh, ());
+        let u_tl = u_xdg.get_toplevel(&qh, ());
+        u_surf.commit();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let u_id = state
+            .windows
+            .keys()
+            .copied()
+            .find(|&id| id != p_id)
+            .expect("unrelated window");
+
+        let m_surf = compositor.create_surface(&qh, ());
+        let m_xdg = wm_base.get_xdg_surface(&m_surf, &qh, ());
+        let m_tl = m_xdg.get_toplevel(&qh, ());
+        m_tl.set_parent(Some(&p_tl));
+        let m_dlg = wm_dialog.get_xdg_dialog(&m_tl, &qh, ());
+        m_surf.commit();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let m_id = state
+            .windows
+            .keys()
+            .copied()
+            .find(|&id| id != p_id && id != u_id)
+            .expect("modal window");
+        assert_eq!(state.core.window_order(), &[p_id, u_id, m_id]);
+
+        m_dlg.set_modal();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(state.core.focused_window(), Some(m_id));
+
+        // Fullscreen parent P -> focus redirects to modal M while P stays fullscreen.
+        state.dispatch(Action::SetFullscreen {
+            id: p_id,
+            fullscreen: true,
+        });
+        assert_eq!(state.core.focused_window(), Some(m_id));
+        assert!(state.core.window(p_id).expect("parent").fullscreen);
+        assert!(!state.core.window(u_id).expect("unrelated").fullscreen);
+
+        // Destroying focused modal M must restore focus directly to fullscreen parent P without
+        // transiently focusing U and kicking P out of fullscreen.
+        m_dlg.destroy();
+        m_tl.destroy();
+        m_xdg.destroy();
+        m_surf.destroy();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        assert!(!state.modal_windows.contains(&m_id));
+        assert_eq!(state.core.focused_window(), Some(p_id));
+        assert!(
+            state.core.window(p_id).expect("parent").fullscreen,
+            "closing modal child M must keep parent P fullscreen even when U follows P in order"
+        );
+        assert_eq!(state.visual_pose(p_id).expect("parent pose").z_index, 500);
+        let _ = (p_tl, p_xdg, p_surf, u_tl, u_xdg, u_surf);
     }
 
     #[test]
@@ -21370,5 +22255,1048 @@ mod tests {
                 .mirror_of,
             None
         );
+    }
+
+    #[test]
+    fn non_latin_layout_ru_us_triggers_keybinds_and_overview_toggle() {
+        const EV_LEFTMETA: u32 = 125;
+        const EV_LEFTSHIFT: u32 = 42;
+        const EV_O: u32 = 24;
+        const EV_F: u32 = 33;
+        const EV_2: u32 = 3;
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-non-latin-keybind-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let w1 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w1 });
+        assert_eq!(state.core.focused_window(), Some(w1));
+
+        let keyboard = state.keyboard.clone();
+        keyboard
+            .set_xkb_config(
+                &mut state,
+                XkbConfig {
+                    layout: "ru,us",
+                    ..XkbConfig::default()
+                },
+            )
+            .expect("compile ru,us XKB keymap");
+
+        // Mod+O must open overview even while Russian (group 0) is active.
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Pressed, 10);
+        state.handle_key_event(Keycode::new(EV_O + 8), KeyState::Pressed, 11);
+        state.handle_key_event(Keycode::new(EV_O + 8), KeyState::Released, 12);
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Released, 13);
+        assert!(
+            state.core.is_overview_active(),
+            "Mod+O must open overview when ru,us (Russian) layout is active"
+        );
+
+        // Mod+O must also close overview while Russian layout is active.
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Pressed, 20);
+        state.handle_key_event(Keycode::new(EV_O + 8), KeyState::Pressed, 21);
+        state.handle_key_event(Keycode::new(EV_O + 8), KeyState::Released, 22);
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Released, 23);
+        assert!(
+            !state.core.is_overview_active(),
+            "Mod+O must close overview when ru,us (Russian) layout is active"
+        );
+
+        // Mod+Shift+F must toggle fullscreen on Russian layout (falls back to Latin `f`).
+        assert!(!state.core.window(w1).expect("w1 exists").fullscreen);
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Pressed, 30);
+        state.handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Pressed, 31);
+        state.handle_key_event(Keycode::new(EV_F + 8), KeyState::Pressed, 32);
+        state.handle_key_event(Keycode::new(EV_F + 8), KeyState::Released, 33);
+        state.handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Released, 34);
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Released, 35);
+        assert!(
+            state.core.window(w1).expect("w1 exists").fullscreen,
+            "Mod+Shift+F must toggle fullscreen while Russian layout is active"
+        );
+
+        // Mod+Shift+2 must move the focused window to workspace 2 on Russian layout.
+        assert_eq!(state.core.window(w1).expect("w1 exists").workspace, 1);
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Pressed, 40);
+        state.handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Pressed, 41);
+        state.handle_key_event(Keycode::new(EV_2 + 8), KeyState::Pressed, 42);
+        state.handle_key_event(Keycode::new(EV_2 + 8), KeyState::Released, 43);
+        state.handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Released, 44);
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Released, 45);
+        assert_eq!(
+            state.core.window(w1).expect("w1 exists").workspace,
+            2,
+            "Mod+Shift+2 must move focused window to workspace 2 while Russian layout is active"
+        );
+    }
+
+    #[test]
+    fn neo_layer4_modified_sym_triggers_mod_left_bind() {
+        const EV_LEFTMETA: u32 = 125;
+        const EV_RIGHTALT: u32 = 100;
+        const EV_S: u32 = 31;
+        const EV_LEFT: u32 = 105;
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-neo-layer4-keybind-test".to_owned(),
+            Size::new(1920, 1080),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let _ = state.set_layout("master").expect("switch to master layout");
+        let w1 = state.core.allocate_window_id();
+        let w2 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w1 });
+        state.dispatch(Action::WindowAdded { id: w2 });
+        let start_ratio = state.core.master_ratio();
+        let start_workspace = state.core.active_workspace();
+
+        let keyboard = state.keyboard.clone();
+        keyboard
+            .set_xkb_config(
+                &mut state,
+                XkbConfig {
+                    layout: "de",
+                    variant: "neo",
+                    ..XkbConfig::default()
+                },
+            )
+            .expect("compile de(neo) XKB keymap");
+
+        // In de(neo), physical S is `i` on layer 1 and `Left` on layer 4 (Right Alt / Mod4).
+        // Super + Right Alt + S must match `Mod+Left` (resize) via modified_sym(), NOT raw `Mod+I`
+        // (workspace switch).
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Pressed, 10);
+        state.handle_key_event(Keycode::new(EV_RIGHTALT + 8), KeyState::Pressed, 11);
+        state.handle_key_event(Keycode::new(EV_S + 8), KeyState::Pressed, 12);
+        state.handle_key_event(Keycode::new(EV_S + 8), KeyState::Released, 13);
+        state.handle_key_event(Keycode::new(EV_RIGHTALT + 8), KeyState::Released, 14);
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Released, 15);
+
+        let ratio_after_neo = state.core.master_ratio();
+        assert_eq!(
+            state.core.active_workspace(),
+            start_workspace,
+            "Neo layer-4 S (modified `Left`) must not fire raw `Mod+I` workspace switch"
+        );
+        assert!(
+            ratio_after_neo < start_ratio,
+            "Neo layer-4 Super+RightAlt+S must trigger Mod+Left resize (start={start_ratio}, after={ratio_after_neo})"
+        );
+
+        // Control check: real Mod+Left produces the same resize step direction.
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Pressed, 20);
+        state.handle_key_event(Keycode::new(EV_LEFT + 8), KeyState::Pressed, 21);
+        state.handle_key_event(Keycode::new(EV_LEFT + 8), KeyState::Released, 22);
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Released, 23);
+        let ratio_after_arrow = state.core.master_ratio();
+        assert!(
+            ratio_after_arrow < ratio_after_neo,
+            "real Mod+Left arrow should continue decreasing master_ratio"
+        );
+
+        // Also verify Neo layer-4 RightAlt+S (`Left`) navigates selection in overview.
+        state.dispatch(Action::OpenOverview);
+        let before_sel = state.core.overview().selected;
+        state.handle_key_event(Keycode::new(EV_RIGHTALT + 8), KeyState::Pressed, 30);
+        state.handle_key_event(Keycode::new(EV_S + 8), KeyState::Pressed, 31);
+        state.handle_key_event(Keycode::new(EV_S + 8), KeyState::Released, 32);
+        state.handle_key_event(Keycode::new(EV_RIGHTALT + 8), KeyState::Released, 33);
+        assert_ne!(
+            state.core.overview().selected,
+            before_sel,
+            "Neo layer-4 RightAlt+S (`Left`) must navigate overview selection"
+        );
+    }
+
+    #[test]
+    fn shift_chords_and_fullscreen_alt_policy_preserved() {
+        const EV_LEFTMETA: u32 = 125;
+        const EV_LEFTALT: u32 = 56;
+        const EV_LEFTSHIFT: u32 = 42;
+        const EV_1: u32 = 2;
+        const EV_2: u32 = 3;
+        const EV_O: u32 = 24;
+        const EV_F: u32 = 33;
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-shift-fullscreen-keybind-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let w1 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w1 });
+        assert_eq!(state.core.window(w1).expect("w1 exists").workspace, 1);
+
+        // Mod+Shift+2 (modified `at`, raw `2`) must match `Mod+Shift+2`.
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Pressed, 10);
+        state.handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Pressed, 11);
+        state.handle_key_event(Keycode::new(EV_2 + 8), KeyState::Pressed, 12);
+        state.handle_key_event(Keycode::new(EV_2 + 8), KeyState::Released, 13);
+        state.handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Released, 14);
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Released, 15);
+        assert_eq!(state.core.window(w1).expect("w1 exists").workspace, 2);
+
+        // Switch to workspace 2 and move back via Mod+Shift+1 (modified `exclam`, raw `1`).
+        state.dispatch(Action::SwitchWorkspace(2));
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Pressed, 20);
+        state.handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Pressed, 21);
+        state.handle_key_event(Keycode::new(EV_1 + 8), KeyState::Pressed, 22);
+        state.handle_key_event(Keycode::new(EV_1 + 8), KeyState::Released, 23);
+        state.handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Released, 24);
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Released, 25);
+        assert_eq!(state.core.window(w1).expect("w1 exists").workspace, 1);
+
+        // Make w1 fullscreen on workspace 1 via Mod+Shift+F.
+        state.dispatch(Action::SwitchWorkspace(1));
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Pressed, 30);
+        state.handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Pressed, 31);
+        state.handle_key_event(Keycode::new(EV_F + 8), KeyState::Pressed, 32);
+        state.handle_key_event(Keycode::new(EV_F + 8), KeyState::Released, 33);
+        state.handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Released, 34);
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Released, 35);
+        assert!(state.core.has_active_fullscreen());
+
+        // While fullscreen is active, Alt+O must NOT be stolen as Mod+O (`allow_alt_mod = false`).
+        state.handle_key_event(Keycode::new(EV_LEFTALT + 8), KeyState::Pressed, 40);
+        state.handle_key_event(Keycode::new(EV_O + 8), KeyState::Pressed, 41);
+        state.handle_key_event(Keycode::new(EV_O + 8), KeyState::Released, 42);
+        state.handle_key_event(Keycode::new(EV_LEFTALT + 8), KeyState::Released, 43);
+        assert!(
+            !state.core.is_overview_active(),
+            "Alt+O must not steal Alt while a fullscreen window is active"
+        );
+
+        // Super+O must still work while fullscreen is active.
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Pressed, 50);
+        state.handle_key_event(Keycode::new(EV_O + 8), KeyState::Pressed, 51);
+        state.handle_key_event(Keycode::new(EV_O + 8), KeyState::Released, 52);
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Released, 53);
+        assert!(
+            state.core.is_overview_active(),
+            "Super+O must still open overview while a fullscreen window is active"
+        );
+    }
+
+    #[test]
+    fn suppressed_keys_track_all_intercept_paths_and_clear_on_session_pause() {
+        const EV_LEFTCTRL: u32 = 29;
+        const EV_LEFTALT: u32 = 56;
+        const EV_LEFTMETA: u32 = 125;
+        const EV_RIGHT: u32 = 106;
+        const EV_F2: u32 = 60;
+        const EV_ESC: u32 = 1;
+        const EV_VOL_UP: u32 = 115;
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-suppressed-keys-unit-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let w1 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w1 });
+
+        // 1. Bound key press inserts into `suppressed_keys`, forwarded modifier does NOT.
+        let mod_code = Keycode::new(EV_LEFTMETA + 8);
+        let right_code = Keycode::new(EV_RIGHT + 8);
+        state.handle_key_event(mod_code, KeyState::Pressed, 10);
+        assert!(
+            !state.is_key_suppressed(mod_code),
+            "forwarded modifier must not be marked suppressed"
+        );
+        state.handle_key_event(right_code, KeyState::Pressed, 11);
+        assert!(
+            state.is_key_suppressed(right_code),
+            "intercepted Mod+Right must mark Right as suppressed"
+        );
+
+        // Releasing Mod while holding Right, followed by a repeat Press of Right, keeps Right suppressed.
+        state.handle_key_event(mod_code, KeyState::Released, 12);
+        state.handle_key_event(right_code, KeyState::Pressed, 13);
+        assert!(
+            state.is_key_suppressed(right_code),
+            "repeat press of an already-suppressed key must remain suppressed"
+        );
+        state.handle_key_event(right_code, KeyState::Released, 14);
+        assert!(
+            !state.is_key_suppressed(right_code),
+            "releasing Right must consume and clear its suppressed entry"
+        );
+
+        // 2. DnD Escape intercept marks Esc suppressed until released.
+        let esc_code = Keycode::new(EV_ESC + 8);
+        state.dnd_active = true;
+        state.handle_key_event(esc_code, KeyState::Pressed, 20);
+        assert!(
+            state.is_key_suppressed(esc_code),
+            "DnD Escape intercept must mark Esc suppressed"
+        );
+        state.handle_key_event(esc_code, KeyState::Released, 21);
+        assert!(!state.is_key_suppressed(esc_code));
+
+        // 3. Mod+Escape locks the session; releasing Escape AFTER entering lock state must
+        //    still consume `suppressed_keys` (so no stray Escape release leaks to lock surface).
+        state.handle_key_event(mod_code, KeyState::Pressed, 30);
+        state.handle_key_event(esc_code, KeyState::Pressed, 31);
+        assert!(state.core.is_locked(), "Mod+Escape must lock the session");
+        assert!(
+            state.is_key_suppressed(esc_code),
+            "Mod+Escape must remain suppressed across lock transition"
+        );
+        state.handle_key_event(esc_code, KeyState::Released, 32);
+        assert!(
+            !state.is_key_suppressed(esc_code),
+            "releasing Escape while locked must consume its pre-lock suppressed entry"
+        );
+        state.handle_key_event(mod_code, KeyState::Released, 33);
+
+        // 4. Locked-session allowlisted media key marks key suppressed until released.
+        let vol_up_code = Keycode::new(EV_VOL_UP + 8);
+        state.handle_key_event(vol_up_code, KeyState::Pressed, 40);
+        assert!(
+            state.is_key_suppressed(vol_up_code),
+            "locked-session media key must be marked suppressed"
+        );
+        state.handle_key_event(vol_up_code, KeyState::Released, 41);
+        assert!(!state.is_key_suppressed(vol_up_code));
+
+        // 5. VT switch (Ctrl+Alt+F2) marks F2 suppressed while Ctrl/Alt stay unsuppressed;
+        //    session pause clears `suppressed_keys`.
+        let ctrl_code = Keycode::new(EV_LEFTCTRL + 8);
+        let alt_code = Keycode::new(EV_LEFTALT + 8);
+        let f2_code = Keycode::new(EV_F2 + 8);
+        state.handle_key_event(ctrl_code, KeyState::Pressed, 50);
+        state.handle_key_event(alt_code, KeyState::Pressed, 51);
+        state.handle_key_event(f2_code, KeyState::Pressed, 52);
+        assert_eq!(state.take_pending_vt_switch(), Some(2));
+        assert!(!state.is_key_suppressed(ctrl_code));
+        assert!(!state.is_key_suppressed(alt_code));
+        assert!(state.is_key_suppressed(f2_code));
+
+        state.reset_input_state_for_session_pause();
+        assert!(
+            !state.is_key_suppressed(f2_code),
+            "reset_input_state_for_session_pause must clear suppressed_keys"
+        );
+    }
+
+    #[test]
+    fn active_pointer_lock_blocks_ssd_stealing_refresh_focus_and_clamps_out_of_bounds_hint() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+
+        use wayland_client::{
+            Connection, Dispatch, QueueHandle,
+            protocol::{wl_compositor, wl_pointer, wl_registry, wl_seat, wl_surface},
+        };
+        use wayland_protocols::{
+            wp::pointer_constraints::zv1::client::{
+                zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
+            },
+            xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
+        };
+
+        #[derive(Default)]
+        struct LockTestClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            seat: Option<wl_seat::WlSeat>,
+            constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
+            pointer: Option<wl_pointer::WlPointer>,
+            locked: bool,
+            unlocks: usize,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for LockTestClient {
+            fn event(
+                state: &mut Self,
+                reg: &wl_registry::WlRegistry,
+                ev: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(reg.bind(name, version.min(6), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(reg.bind(name, version.min(5), qh, ()));
+                        }
+                        "wl_seat" => {
+                            state.seat = Some(reg.bind(name, version.min(7), qh, ()));
+                        }
+                        "zwp_pointer_constraints_v1" => {
+                            state.constraints = Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<xdg_surface::XdgSurface, ()> for LockTestClient {
+            fn event(
+                _: &mut Self,
+                surf: &xdg_surface::XdgSurface,
+                ev: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = ev {
+                    surf.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<zwp_locked_pointer_v1::ZwpLockedPointerV1, ()> for LockTestClient {
+            fn event(
+                state: &mut Self,
+                _: &zwp_locked_pointer_v1::ZwpLockedPointerV1,
+                ev: zwp_locked_pointer_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match ev {
+                    zwp_locked_pointer_v1::Event::Locked => state.locked = true,
+                    zwp_locked_pointer_v1::Event::Unlocked => {
+                        state.locked = false;
+                        state.unlocks += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        wayland_client::delegate_noop!(LockTestClient: ignore wl_compositor::WlCompositor);
+        wayland_client::delegate_noop!(LockTestClient: ignore wl_surface::WlSurface);
+        wayland_client::delegate_noop!(LockTestClient: ignore xdg_wm_base::XdgWmBase);
+        wayland_client::delegate_noop!(LockTestClient: ignore xdg_toplevel::XdgToplevel);
+        wayland_client::delegate_noop!(LockTestClient: ignore wl_seat::WlSeat);
+        wayland_client::delegate_noop!(LockTestClient: ignore wl_pointer::WlPointer);
+        wayland_client::delegate_noop!(
+            LockTestClient: ignore zwp_pointer_constraints_v1::ZwpPointerConstraintsV1
+        );
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    eq: &mut wayland_client::EventQueue<LockTestClient>,
+                    cli: &mut LockTestClient| {
+            for _ in 0..8 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(guard) = conn.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = eq.dispatch_pending(cli);
+            }
+        };
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-pointer-lock-ssd-unit-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let (s_sock, c_sock) = UnixStream::pair().expect("unix pair");
+        let _ = s_sock.set_nonblocking(true);
+        let _ = c_sock.set_nonblocking(true);
+        display
+            .handle()
+            .insert_client(s_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = Connection::from_socket(c_sock).expect("client connection");
+        let mut eq = conn.new_event_queue::<LockTestClient>();
+        let qh = eq.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut cli = LockTestClient::default();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+
+        cli.pointer = Some(cli.seat.as_ref().expect("wl_seat").get_pointer(&qh, ()));
+        let surf_a = cli
+            .compositor
+            .as_ref()
+            .expect("wl_compositor")
+            .create_surface(&qh, ());
+        let xdg_a = cli
+            .wm_base
+            .as_ref()
+            .expect("xdg_wm_base")
+            .get_xdg_surface(&surf_a, &qh, ());
+        let _top_a = xdg_a.get_toplevel(&qh, ());
+        surf_a.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        surf_a.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+
+        let win_a = *state.core.window_order().first().expect("window A mapped");
+        // Add floating window B overlapping A with a standard floating SSD titlebar.
+        let win_b = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: win_b });
+        state.dispatch(Action::SetFloatingRect {
+            id: win_b,
+            rect: kylver_core::Rect::new(400.0, 150.0, 400.0, 300.0),
+        });
+        state.dispatch(Action::FocusWindow { id: win_a });
+        for _ in 0..180 {
+            if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+                break;
+            }
+        }
+
+        // Move pointer into uncovered A and lock pointer on A.
+        state.apply_pointer_motion((50.0, 50.0).into(), 10);
+        let locked_ptr = cli
+            .constraints
+            .as_ref()
+            .expect("pointer constraints")
+            .lock_pointer(
+                &surf_a,
+                cli.pointer.as_ref().expect("wl_pointer"),
+                None,
+                zwp_pointer_constraints_v1::Lifetime::Persistent,
+                &qh,
+                (),
+            );
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert!(cli.locked && state.is_pointer_locked());
+
+        // Hint directly onto floating B's SSD titlebar region (y = 150 + 14 = 164).
+        let a_bounds = state.visual_pose(win_a).expect("pose A").rect;
+        let titlebar_x = 600.0_f64;
+        let titlebar_y = 164.0_f64;
+        locked_ptr.set_cursor_position_hint(
+            titlebar_x - f64::from(a_bounds.x),
+            titlebar_y - f64::from(a_bounds.y),
+        );
+        surf_a.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+
+        // SSD hit-testing, routing, and hover fast-path updates must all yield None / Miss while
+        // pointer lock is active (both over B's titlebar and inside A's client area).
+        let mut ssd_hover = crate::ssd_input::SsdHoverState::new();
+        assert_eq!(
+            crate::ssd_input::hit_test_windows_ssd(&state, titlebar_x as f32, titlebar_y as f32),
+            None,
+            "SSD hit-test must return None while a pointer lock is active"
+        );
+        assert_eq!(
+            crate::ssd_input::route_ssd_button_press(
+                &state,
+                titlebar_x as f32,
+                titlebar_y as f32,
+                true
+            ),
+            crate::ssd_input::SsdPointerOutcome::Miss,
+            "SSD button routing must NOT steal clicks while a pointer lock is active"
+        );
+        // Pre-seed hover state on A's client area so `update_from_pointer` enters the fast path;
+        // while locked, it must clear back to `(None, None)` instead of returning `ClientArea`.
+        ssd_hover.update(Some((win_a, kylver_ssd::SsdHitZone::ClientArea)));
+        assert!(
+            ssd_hover.update_from_pointer(&state, 50.0, 50.0),
+            "SsdHoverState::update_from_pointer must clear pre-existing client-area hover while locked"
+        );
+        assert_eq!(
+            ssd_hover.hovered(),
+            (None, None),
+            "SsdHoverState must remain cleared on fast-path coordinates while pointer lock is active"
+        );
+        assert!(
+            !ssd_hover.update_from_pointer(&state, titlebar_x as f32, titlebar_y as f32),
+            "SsdHoverState must stay cleared over B's titlebar while locked"
+        );
+        assert_eq!(ssd_hover.hovered(), (None, None));
+
+        // Unrelated `refresh_pointer_focus` must NOT break the lock or change focus to B.
+        state.refresh_pointer_focus(20);
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert!(
+            state.is_pointer_locked() && cli.locked && cli.unlocks == 0,
+            "refresh_pointer_focus must preserve active pointer lock"
+        );
+
+        // Out-of-bounds cursor_position_hint must be clamped within A's surface bounds.
+        locked_ptr.set_cursor_position_hint(99_999.0, -500.0);
+        surf_a.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert!(
+            state.pointer_location.x <= f64::from(a_bounds.x + a_bounds.width)
+                && state.pointer_location.y >= f64::from(a_bounds.y),
+            "out-of-bounds cursor_position_hint must clamp to locking surface bounds: {:?} vs {:?}",
+            state.pointer_location,
+            a_bounds
+        );
+
+        // After destroying the lock, SSD hit-testing and hover on B's titlebar work normally again.
+        locked_ptr.destroy();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert!(!state.has_active_pointer_constraint());
+        assert!(
+            ssd_hover.update_from_pointer(&state, titlebar_x as f32, titlebar_y as f32),
+            "SsdHoverState must resume tracking B's titlebar once unlocked"
+        );
+        assert_eq!(ssd_hover.window_id(), Some(win_b));
+        assert!(
+            matches!(
+                crate::ssd_input::route_ssd_button_press(
+                    &state,
+                    titlebar_x as f32,
+                    titlebar_y as f32,
+                    true
+                ),
+                crate::ssd_input::SsdPointerOutcome::HandledAction { window_id, .. }
+                    if window_id == win_b
+            ),
+            "SSD titlebar click on floating B must work normally once pointer lock is released"
+        );
+    }
+
+    #[test]
+    fn continuous_pointer_focus_sync_resets_cursor_respects_guards_and_avoids_hover_steal() {
+        use std::os::unix::net::UnixStream;
+        use wayland_client::{
+            Connection, Dispatch, Proxy, QueueHandle,
+            protocol::{wl_compositor, wl_pointer, wl_registry, wl_seat, wl_surface},
+        };
+        use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+        #[derive(Default)]
+        struct SyncTestClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            seat: Option<wl_seat::WlSeat>,
+            pointer: Option<wl_pointer::WlPointer>,
+            entered_surface: Option<wayland_client::backend::ObjectId>,
+            enters: usize,
+            leaves: usize,
+            motions: usize,
+            last_local: Option<(f64, f64)>,
+        }
+        impl Dispatch<wl_registry::WlRegistry, ()> for SyncTestClient {
+            fn event(
+                state: &mut Self,
+                reg: &wl_registry::WlRegistry,
+                ev: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(reg.bind(name, version.min(6), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(reg.bind(name, version.min(5), qh, ()));
+                        }
+                        "wl_seat" => {
+                            state.seat = Some(reg.bind(name, version.min(7), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<xdg_surface::XdgSurface, ()> for SyncTestClient {
+            fn event(
+                _: &mut Self,
+                surf: &xdg_surface::XdgSurface,
+                ev: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = ev {
+                    surf.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<wl_pointer::WlPointer, ()> for SyncTestClient {
+            fn event(
+                state: &mut Self,
+                _: &wl_pointer::WlPointer,
+                ev: wl_pointer::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match ev {
+                    wl_pointer::Event::Enter {
+                        surface,
+                        surface_x,
+                        surface_y,
+                        ..
+                    } => {
+                        state.entered_surface = Some(surface.id());
+                        state.enters += 1;
+                        state.last_local = Some((surface_x, surface_y));
+                    }
+                    wl_pointer::Event::Leave { .. } => {
+                        state.entered_surface = None;
+                        state.leaves += 1;
+                    }
+                    wl_pointer::Event::Motion {
+                        surface_x,
+                        surface_y,
+                        ..
+                    } => {
+                        state.motions += 1;
+                        state.last_local = Some((surface_x, surface_y));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        wayland_client::delegate_noop!(SyncTestClient: ignore wl_compositor::WlCompositor);
+        wayland_client::delegate_noop!(SyncTestClient: ignore wl_surface::WlSurface);
+        wayland_client::delegate_noop!(SyncTestClient: ignore xdg_wm_base::XdgWmBase);
+        wayland_client::delegate_noop!(SyncTestClient: ignore xdg_toplevel::XdgToplevel);
+        wayland_client::delegate_noop!(SyncTestClient: ignore wl_seat::WlSeat);
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    eq: &mut wayland_client::EventQueue<SyncTestClient>,
+                    cli: &mut SyncTestClient| {
+            for _ in 0..8 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(guard) = conn.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = eq.dispatch_pending(cli);
+            }
+        };
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let theme_path = tmp.path().join("theme.toml");
+        std::fs::write(&theme_path, "[motion]\nanimations_enabled = false\n")
+            .expect("write reduced-motion theme.toml");
+        let theme_store = ThemeStore::load_from_paths(None, Some(theme_path));
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-pointer-sync-unit-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+            theme_store,
+        )
+        .expect("init KylverState");
+
+        let (s_sock, c_sock) = UnixStream::pair().expect("unix pair");
+        let _ = s_sock.set_nonblocking(true);
+        let _ = c_sock.set_nonblocking(true);
+        display
+            .handle()
+            .insert_client(s_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = Connection::from_socket(c_sock).expect("client connection");
+        let mut eq = conn.new_event_queue::<SyncTestClient>();
+        let qh = eq.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut cli = SyncTestClient::default();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+
+        let comp = cli.compositor.as_ref().expect("wl_compositor").clone();
+        let wm = cli.wm_base.as_ref().expect("xdg_wm_base").clone();
+        let seat = cli.seat.as_ref().expect("wl_seat").clone();
+        cli.pointer = Some(seat.get_pointer(&qh, ()));
+
+        let surf_a = comp.create_surface(&qh, ());
+        let xdg_a = wm.get_xdg_surface(&surf_a, &qh, ());
+        let _top_a = xdg_a.get_toplevel(&qh, ());
+        surf_a.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+
+        let win_a = *state.core.window_order().first().expect("win_a registered");
+        let a_rect = state.core.window(win_a).expect("win_a").desired_pose.rect;
+        let cx = f64::from(a_rect.x + a_rect.width * 0.5);
+        let cy = f64::from(a_rect.y + a_rect.height * 0.5);
+
+        state.apply_pointer_motion((cx, cy).into(), 1);
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(cli.entered_surface, Some(surf_a.id()));
+
+        // 1. Repeated idle sync_pointer_focus_if_changed emits ZERO redundant wl_pointer.motion.
+        let motions_before_idle = cli.motions;
+        state.sync_pointer_focus_if_changed(2);
+        state.sync_pointer_focus_if_changed(3);
+        let _ = state.tick_animations();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(
+            cli.motions, motions_before_idle,
+            "unchanged surface and surface-local coords must not emit redundant wl_pointer.motion"
+        );
+
+        // 2. Switching to empty workspace 2 leaves surf_a AND resets custom CursorImageStatus.
+        state.cursor_status = CursorImageStatus::Named(smithay::input::pointer::CursorIcon::Text);
+        state.dispatch(Action::SwitchWorkspace(2));
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(state.pointer.current_focus(), None);
+        assert_eq!(cli.entered_surface, None);
+        assert_eq!(
+            state.cursor_status,
+            CursorImageStatus::default_named(),
+            "leaving a client surface on workspace switch must reset CursorImageStatus to default"
+        );
+
+        // 3. Switching back to workspace 1 re-enters surf_a without motion; opening overview leaves
+        //    surf_a and resets a Hidden cursor back to default; closing overview re-enters surf_a.
+        state.dispatch(Action::SwitchWorkspace(1));
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(cli.entered_surface, Some(surf_a.id()));
+
+        state.cursor_status = CursorImageStatus::Hidden;
+        state.dispatch(Action::OpenOverview);
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(state.pointer.current_focus(), None);
+        assert_eq!(cli.entered_surface, None);
+        assert_eq!(
+            state.cursor_status,
+            CursorImageStatus::default_named(),
+            "opening overview must clear client pointer focus and reset hidden cursor"
+        );
+
+        state.dispatch(Action::CloseOverview {
+            mode: CloseOverviewMode::Cancel,
+        });
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(cli.entered_surface, Some(surf_a.id()));
+
+        // 4. Moving a floating window under a still cursor updates surface-local coordinates.
+        state.dispatch(Action::ToggleFloating { id: win_a });
+        state.dispatch(Action::SetFloatingRect {
+            id: win_a,
+            rect: Rect::new(cx as f32 - 200.0, cy as f32 - 150.0, 400.0, 300.0),
+        });
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        let local_before_move = cli.last_local.expect("local coords before move");
+        let motions_before_move = cli.motions;
+        state.dispatch(Action::SetFloatingRect {
+            id: win_a,
+            rect: Rect::new(cx as f32 - 100.0, cy as f32 - 150.0, 400.0, 300.0),
+        });
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert!(
+            cli.motions > motions_before_move,
+            "moving a window under a still cursor must emit wl_pointer.motion"
+        );
+        let local_after_move = cli.last_local.expect("local coords after move");
+        assert!(
+            (local_after_move.0 - local_before_move.0).abs() > 50.0,
+            "surface-local x must shift when window moves under still cursor: {local_before_move:?} -> {local_after_move:?}"
+        );
+
+        // 5. Guards: dnd_active and compositor active_grab suppress sync_pointer_focus_if_changed.
+        state.dnd_active = true;
+        let motions_before_guard = cli.motions;
+        state.dispatch(Action::SwitchWorkspace(2));
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(
+            cli.entered_surface,
+            Some(surf_a.id()),
+            "sync_pointer_focus_if_changed must no-op while dnd_active is true"
+        );
+        assert_eq!(cli.motions, motions_before_guard);
+        state.dnd_active = false;
+        state.sync_pointer_focus_if_changed(10);
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(cli.entered_surface, None);
+
+        // Restore workspace 1 and verify no focus-follows-mouse stealing when a new window
+        // moves under a still cursor while another window owns keyboard focus.
+        state.dispatch(Action::SwitchWorkspace(1));
+        let surf_b = comp.create_surface(&qh, ());
+        let xdg_b = wm.get_xdg_surface(&surf_b, &qh, ());
+        let _top_b = xdg_b.get_toplevel(&qh, ());
+        surf_b.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        let win_b = *state
+            .core
+            .window_order()
+            .iter()
+            .find(|&&id| id != win_a)
+            .expect("win_b registered");
+        assert_eq!(state.core.focused_window(), Some(win_b));
+        // Move win_a directly under the still cursor while win_b remains keyboard-focused.
+        state.dispatch(Action::SetFloatingRect {
+            id: win_a,
+            rect: Rect::new(cx as f32 - 100.0, cy as f32 - 100.0, 200.0, 200.0),
+        });
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(
+            state.core.focused_window(),
+            Some(win_b),
+            "sync_pointer_focus_if_changed must NOT steal keyboard focus via focus-follows-mouse"
+        );
+    }
+
+    #[test]
+    fn seat_handler_led_state_changed_tracks_caps_num_scroll_lock_and_keymap_reload() {
+        // XKB keycodes = Linux evdev code + 8.
+        const KEY_CAPSLOCK: u32 = 58 + 8;
+        const KEY_NUMLOCK: u32 = 69 + 8;
+        const KEY_SCROLLLOCK: u32 = 70 + 8;
+
+        let display: smithay::reexports::wayland_server::Display<KylverState> =
+            smithay::reexports::wayland_server::Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-led-state-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("state");
+
+        // Startup state has no active lock LEDs and no pending update yet.
+        assert_eq!(state.take_pending_led_state(), None);
+        assert!(!state.current_led_state().caps.unwrap_or(false));
+        assert!(!state.current_led_state().num.unwrap_or(false));
+        assert!(!state.current_led_state().scroll.unwrap_or(false));
+
+        // 1. Toggle Caps Lock ON through handle_key_event -> SeatHandler::led_state_changed fires.
+        state.handle_key_event(Keycode::new(KEY_CAPSLOCK), KeyState::Pressed, 10);
+        state.handle_key_event(Keycode::new(KEY_CAPSLOCK), KeyState::Released, 11);
+        let pending_caps = state
+            .take_pending_led_state()
+            .expect("pressing Caps Lock must queue a pending LedState update");
+        assert_eq!(pending_caps.caps, Some(true));
+        assert!(!pending_caps.num.unwrap_or(false));
+        assert!(!pending_caps.scroll.unwrap_or(false));
+        assert_eq!(state.current_led_state(), pending_caps);
+        assert_eq!(
+            state.take_pending_led_state(),
+            None,
+            "pending LedState must drain to None once consumed"
+        );
+
+        // 2. Toggle Num Lock ON -> both Caps and Num active.
+        state.handle_key_event(Keycode::new(KEY_NUMLOCK), KeyState::Pressed, 20);
+        state.handle_key_event(Keycode::new(KEY_NUMLOCK), KeyState::Released, 21);
+        let pending_num = state
+            .take_pending_led_state()
+            .expect("pressing Num Lock must queue a pending LedState update");
+        assert_eq!(pending_num.caps, Some(true));
+        assert_eq!(pending_num.num, Some(true));
+        assert_eq!(state.current_led_state(), pending_num);
+
+        // 3. Toggle Scroll Lock ON (if mapped in the system XKB keymap) and also verify direct
+        //    SeatHandler::led_state_changed delivery for Scroll Lock.
+        state.handle_key_event(Keycode::new(KEY_SCROLLLOCK), KeyState::Pressed, 30);
+        state.handle_key_event(Keycode::new(KEY_SCROLLLOCK), KeyState::Released, 31);
+        if let Some(pending_scroll) = state.take_pending_led_state() {
+            assert_eq!(pending_scroll.scroll, Some(true));
+            assert_eq!(state.current_led_state(), pending_scroll);
+        } else {
+            let seat = state.seat.clone();
+            let scroll_on = LedState {
+                num: Some(true),
+                caps: Some(true),
+                scroll: Some(true),
+            };
+            SeatHandler::led_state_changed(&mut state, &seat, scroll_on);
+            assert_eq!(state.current_led_state(), scroll_on);
+            assert_eq!(state.take_pending_led_state(), Some(scroll_on));
+            assert_eq!(state.take_pending_led_state(), None);
+        }
+
+        // 4. Toggle Caps Lock OFF -> Caps becomes false while Num remains true.
+        state.handle_key_event(Keycode::new(KEY_CAPSLOCK), KeyState::Pressed, 40);
+        state.handle_key_event(Keycode::new(KEY_CAPSLOCK), KeyState::Released, 41);
+        let pending_caps_off = state
+            .take_pending_led_state()
+            .expect("toggling Caps Lock off must queue a pending LedState update");
+        assert_eq!(pending_caps_off.caps, Some(false));
+        assert_eq!(pending_caps_off.num, Some(true));
+
+        // 5. Keymap reload resets XKB state and queues updated LedState via Smithay's
+        //    update_xkb_state -> SeatHandler::led_state_changed.
+        let reloaded_cfg = KeyboardConfig {
+            layout: "us,de".to_owned(),
+            ..KeyboardConfig::default()
+        };
+        state
+            .apply_keyboard_config_live(&reloaded_cfg)
+            .expect("valid keymap reload must succeed");
+        let pending_reload = state
+            .take_pending_led_state()
+            .expect("keymap reload resetting active Num Lock must queue a pending LedState update");
+        assert!(!pending_reload.caps.unwrap_or(false));
+        assert!(!pending_reload.num.unwrap_or(false));
+        assert!(!pending_reload.scroll.unwrap_or(false));
+        assert!(!state.keyboard_locks.caps_lock && !state.keyboard_locks.num_lock);
+
+        // 6. Direct KeyboardHandle::set_modifier_state (which does not invoke SeatHandler) is
+        //    reconciled by sync_led_state_from_keyboard.
+        let _ = state.keyboard.set_modifier_state(ModifiersState {
+            caps_lock: true,
+            num_lock: true,
+            ..ModifiersState::default()
+        });
+        assert_eq!(state.take_pending_led_state(), None);
+        assert!(state.sync_led_state_from_keyboard());
+        let pending_synced = state
+            .take_pending_led_state()
+            .expect("sync_led_state_from_keyboard must queue changed LED state");
+        assert_eq!(pending_synced.caps, Some(true));
+        assert_eq!(pending_synced.num, Some(true));
+        assert!(!state.sync_led_state_from_keyboard());
     }
 }

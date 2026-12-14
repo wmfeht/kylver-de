@@ -191,8 +191,9 @@ fn verify_staging_passes_for_valid_destdir_install_with_all_real_assets() {
         .verify()
         .expect("valid staged FHS tree must pass verification");
     assert!(summary.contains("5 binaries"), "summary: {summary}");
-    assert!(summary.contains("7 asset dirs"), "summary: {summary}");
+    assert!(summary.contains("8 asset dirs"), "summary: {summary}");
     assert!(summary.contains("22 extensions"), "summary: {summary}");
+    assert!(summary.contains("12 sync targets"), "summary: {summary}");
     assert!(summary.contains("4 systemd units"), "summary: {summary}");
     assert!(summary.contains("3 D-Bus services"), "summary: {summary}");
 

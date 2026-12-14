@@ -88,8 +88,15 @@ export type ResizeEdges = {
 	bottom: boolean,
 }
 
+export type MovedWindow = {
+	id: number,
+	app_id: string,
+	title: string,
+}
+
 export type LayoutEvent =
 	| { type: "window_added", id: number, app_id: string, title: string }
+	| { type: "windows_moved_in", windows: { MovedWindow }, metadata: LayoutValue? }
 	| { type: "window_removed", id: number }
 	| { type: "window_focused", id: number?, prev_id: number? }
 	| { type: "window_floating_changed", id: number, floating: boolean }
@@ -141,7 +148,7 @@ export type LayoutEffects = {
 	close: { number }?,
 	toggle_floating: number?,
 	set_fullscreen: { id: number, fullscreen: boolean }?,
-	move_to_workspace: { windows: { number }, target: WorkspaceTarget }?,
+	move_to_workspace: { windows: { number }, target: WorkspaceTarget, metadata: LayoutValue? }?,
 	switch_workspace: WorkspaceTarget?,
 	snap_springs: boolean?,
 	drop_preview: Rect?,

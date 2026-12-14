@@ -1,0 +1,60 @@
+id = "kylver.xresources"
+name = "Xresources (XWayland)"
+version = "0.1.0"
+kind = "sync"
+entry = "sync.luau"
+category = "toolkit"
+description = "Syncs cursor theme, cursor size, DPI, and ANSI 16 colors into ~/.Xresources for XWayland apps."
+default_mode = "auto"
+
+templates = []
+
+[detect]
+binaries = ["xrdb"]
+paths = ["$HOME/.Xresources"]
+
+[permissions]
+writes = [
+    "$HOME/.Xresources",
+]
+reads = []
+gsettings_schemas = []
+signals = []
+commands = [
+    { program = "xrdb", args_prefix = ["-merge"] },
+]
+dbus = []
+
+[defaults]
+sync_cursor = true
+sync_colors = true
+sync_dpi = true
+run_xrdb = false
+
+[[settings_schema]]
+key = "sync_cursor"
+label = "Sync Xcursor Theme & Size"
+description = "Write Xcursor.theme and Xcursor.size entries inside the managed Xresources block."
+section = "Input"
+type = "bool"
+
+[[settings_schema]]
+key = "sync_colors"
+label = "Sync ANSI 16 Terminal Colors"
+description = "Write *.background, *.foreground, and *.color0..15 entries for X11 applications."
+section = "Colors"
+type = "bool"
+
+[[settings_schema]]
+key = "sync_dpi"
+label = "Sync Font DPI"
+description = "Write Xft.dpi matching Kylver's appearance DPI setting."
+section = "Typography"
+type = "bool"
+
+[[settings_schema]]
+key = "run_xrdb"
+label = "Live Reload with xrdb -merge"
+description = "Run `xrdb -merge ~/.Xresources` after changes to refresh running XWayland apps."
+section = "Reload"
+type = "bool"
