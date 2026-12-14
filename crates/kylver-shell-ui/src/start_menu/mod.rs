@@ -19,6 +19,7 @@ pub mod view;
 use kylver_kit::fonts::{
     ShellFonts, apply_shell_fonts_to_runtime, register_shell_fonts_on_runtime,
 };
+use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::{ServiceSlice, ShellSnapshot};
 use kylver_shell_core::{
     ComponentHost, KeyboardMode, PanelDriver, PanelRuntimeError, RunePanelComponent,
@@ -189,6 +190,19 @@ impl ShellComponent for StartMenu {
 
     fn interested_slices(&self) -> &'static [ServiceSlice] {
         START_MENU_SLICES
+    }
+
+    fn glass_spec(&self, ctx: &SurfaceContext) -> PanelGlassSpec {
+        let look = crate::look_from_snapshot(&ctx.snapshot);
+        crate::panel_glass_spec_from_look(&look)
+    }
+
+    fn font_families(&self, ctx: &SurfaceContext) -> Option<(String, String)> {
+        let look = crate::look_from_snapshot(&ctx.snapshot);
+        Some(crate::shell_font_families_for_look(
+            &look,
+            self.explicit_fonts.as_ref(),
+        ))
     }
 
     fn on_show(&mut self) {

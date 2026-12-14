@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use kylver_kit::look::KylverLook;
 use kylver_luau::{ExtensionKind, ExtensionManager, ExtensionStatus, ManifestSource, MonitorCtx};
+use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::{BarLayoutConfig, BarZone, ServiceSlice};
 use kylver_shell_core::{
     BarAnchorRegistry, BarEdge, BarSection, BarWidgetAnchor, ComponentHost, LogicalRect,
@@ -22,7 +23,9 @@ use kylver_shell_core::{
 };
 use rune::{Cx, El, el};
 
-use crate::bar::chrome::{BarMetrics, FiveZoneBarOptions, FiveZoneSlots, compose_five_zone_bar};
+use crate::bar::chrome::{
+    BarMetrics, FiveZoneBarOptions, FiveZoneSlots, bar_glass_spec, compose_five_zone_bar,
+};
 use crate::bar::status_bar::{
     BAR_HEIGHT, RightIndicatorsHook, StatusBar, StatusBarState, ZoneIndicatorsHook, bar_panel_id,
 };
@@ -401,6 +404,16 @@ impl ShellComponent for LuauStatusBar {
 
     fn interested_slices(&self) -> &'static [ServiceSlice] {
         LUAU_BAR_SLICES
+    }
+
+    fn glass_spec(&self, ctx: &SurfaceContext) -> PanelGlassSpec {
+        let look = crate::look_from_snapshot(&ctx.snapshot);
+        bar_glass_spec(ctx.snapshot.config.bar.background, &look)
+    }
+
+    fn font_families(&self, ctx: &SurfaceContext) -> Option<(String, String)> {
+        let look = crate::look_from_snapshot(&ctx.snapshot);
+        Some(crate::shell_font_families_for_look(&look, None))
     }
 
     fn view(&self, ctx: &SurfaceContext, cx: &mut Cx<ComponentHost>) -> El {
@@ -977,5 +990,75 @@ return M
             vec!["kylver.indicators".to_owned(), "acme.weather".to_owned()],
             "user custom bar extensions must be preserved alongside default_bundled()"
         );
+    }
+
+    #[test]
+    fn luau_status_bar_dynamically_inherits_bar_glass_spec_and_font_families() {
+        let mgr = Arc::new(Mutex::new(ExtensionManager::with_dirs(
+            Arc::new(NoopHostBridge),
+            None,
+            None,
+        )));
+        let composer = LuauBarExtensions::new(
+            mgr,
+            Arc::new(BarAnchorRegistry::new()),
+            ShellDispatcher::noop(),
+        );
+        let bar = LuauStatusBar::new("bar:DP-1", composer);
+
+        let hub = ServiceHub::offline();
+        let mut trans_snap = hub.snapshot();
+        trans_snap.config.bar.background = crate::BarBackgroundMode::Transparent;
+        trans_snap.theme.tokens.typography.sans = "IBM Plex Sans".to_owned();
+        trans_snap.theme.tokens.typography.mono = "Fira Code".to_owned();
+        trans_snap.theme.revision = 1;
+        let trans_ctx = SurfaceContext::new(
+            "bar:DP-1",
+            Arc::new(trans_snap.clone()),
+            None,
+            (1440.0, BAR_HEIGHT),
+            1.0,
+            true,
+        );
+        let mut driver =
+            ComponentPanelDriver::new(Box::new(bar), trans_ctx, ShellDispatcher::noop())
+                .expect("mount LuauStatusBar");
+        assert_eq!(
+            driver.glass_spec(),
+            PanelGlassSpec {
+                blur_px: 0,
+                opacity_u8: u8::MAX,
+            }
+        );
+
+        let mut glassy_snap = trans_snap;
+        glassy_snap.config.bar.background = crate::BarBackgroundMode::Glassy;
+        glassy_snap.theme.tokens.transparency.surface_opacity = 0.72;
+        glassy_snap.theme.tokens.transparency.backdrop_blur = 14.0;
+        glassy_snap.theme.tokens.typography.sans = "Ubuntu".to_owned();
+        glassy_snap.theme.revision = 2;
+        let glassy_ctx = SurfaceContext::new(
+            "bar:DP-1",
+            Arc::new(glassy_snap),
+            None,
+            (1440.0, BAR_HEIGHT),
+            1.0,
+            true,
+        );
+        driver.on_context(&glassy_ctx);
+        let meta = driver
+            .step_frame(0.0, &ShellDispatcher::noop())
+            .expect("step LuauStatusBar glassy")
+            .expect("commit LuauStatusBar glassy");
+        assert_eq!(meta.glass.blur_px, 14);
+        assert!(meta.glass.opacity_u8 > 0 && meta.glass.opacity_u8 < u8::MAX);
+        let (sans, _) = driver
+            .cpu_runtime()
+            .runtime()
+            .state
+            .component
+            .font_families(&glassy_ctx)
+            .expect("LuauStatusBar font_families");
+        assert!(sans.contains("Ubuntu"));
     }
 }

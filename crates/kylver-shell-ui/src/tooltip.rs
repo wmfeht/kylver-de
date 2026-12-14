@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use kylver_kit::look::KylverLook;
+use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::ServiceSlice;
 use kylver_shell_core::{
     ComponentHost, LogicalRect, ShellComponent, SurfaceContext, SurfaceSpec, TOOLTIP_BORDER_WIDTH,
@@ -36,14 +37,15 @@ pub struct TooltipPalette {
 
 /// Resolves WCAG-compliant `(bg, border, fg)` colors for a floating tooltip from `look`.
 ///
-/// Uses `bg = look.kit.alpha(look.bg_overlay, 0.96)`, `border = look.border_base`, and
-/// `fg = look.text_strong` when it satisfies [`MIN_TOOLTIP_CONTRAST_RATIO`] (`>= 4.5:1`) against
-/// `bg` composited over `look.bg_base`, falling back to high-contrast theme or black/white ink
-/// when a custom theme produces low contrast.
+/// Uses `bg = look.transparency.panel_fill(look.bg_overlay)`,
+/// `border = look.transparency.frosted_border(look.border_base)`, and `fg = look.text_strong`
+/// when it satisfies [`MIN_TOOLTIP_CONTRAST_RATIO`] (`>= 4.5:1`) against `bg` composited over
+/// `look.bg_base`, falling back to high-contrast theme or black/white ink when a custom theme
+/// produces low contrast.
 #[must_use]
 pub fn resolve_tooltip_palette(look: &KylverLook) -> TooltipPalette {
-    let bg = look.kit.alpha(look.bg_overlay, 0.96);
-    let border = look.border_base;
+    let bg = look.transparency.panel_fill(look.bg_overlay);
+    let border = look.transparency.frosted_border(look.border_base);
     let opaque_base = composite_srgb_over(look.bg_base, Color::BLACK);
     let effective_bg = composite_srgb_over(bg, opaque_base);
     let contrast = |ink: Color| linear_contrast_ratio(Color { a: 1.0, ..ink }, effective_bg);
@@ -131,6 +133,16 @@ impl ShellComponent for TooltipSurface {
 
     fn interested_slices(&self) -> &'static [ServiceSlice] {
         &TOOLTIP_SLICES
+    }
+
+    fn glass_spec(&self, ctx: &SurfaceContext) -> PanelGlassSpec {
+        let look = crate::look_from_snapshot(&ctx.snapshot);
+        crate::panel_glass_spec_from_look(&look)
+    }
+
+    fn font_families(&self, ctx: &SurfaceContext) -> Option<(String, String)> {
+        let look = crate::look_from_snapshot(&ctx.snapshot);
+        Some(crate::shell_font_families_for_look(&look, None))
     }
 
     fn on_context(&mut self, ctx: &SurfaceContext) {
@@ -564,5 +576,79 @@ mod tests {
         let style = mgr.tooltip_style();
         assert!((style.font_scale - 1.5).abs() < 1e-4);
         assert_eq!(style.font_family.as_deref(), Some("DejaVu Sans"));
+    }
+
+    #[test]
+    fn tooltip_surface_dynamically_inherits_transparency_glass_and_fonts() {
+        let mgr = Arc::new(TooltipManager::new());
+        let surface = TooltipSurface::new(mgr);
+        let dispatcher = ShellDispatcher::noop();
+        let hub = ServiceHub::offline();
+
+        let mut opaque_snap = hub.snapshot();
+        opaque_snap.theme.tokens.transparency.surface_opacity = 1.0;
+        opaque_snap.theme.tokens.transparency.raised_opacity = 1.0;
+        opaque_snap.theme.tokens.transparency.frosted_glass = false;
+        opaque_snap.theme.tokens.typography.sans = "IBM Plex Sans".to_owned();
+        opaque_snap.theme.revision = 1;
+        let opaque_look = KylverLook::from_tokens(&opaque_snap.theme.tokens);
+        assert!(
+            (resolve_tooltip_palette(&opaque_look).bg.a - 1.0).abs() < 1e-4,
+            "disabled transparency must yield fully opaque tooltip background"
+        );
+
+        let opaque_ctx = SurfaceContext::new(
+            TOOLTIP_SURFACE_ID,
+            Arc::new(opaque_snap.clone()),
+            None,
+            (180.0, 30.0),
+            1.0,
+            true,
+        );
+        let mut driver =
+            ComponentPanelDriver::new(Box::new(surface), opaque_ctx, dispatcher.clone())
+                .expect("mount TooltipSurface");
+        assert_eq!(driver.glass_spec(), PanelGlassSpec::default());
+
+        let mut glass_snap = opaque_snap;
+        glass_snap.theme.tokens.transparency.surface_opacity = 0.50;
+        glass_snap.theme.tokens.transparency.frosted_glass = true;
+        glass_snap.theme.tokens.transparency.backdrop_blur = 14.0;
+        glass_snap.theme.tokens.typography.sans = "Ubuntu".to_owned();
+        glass_snap.theme.revision = 2;
+        let glass_look = KylverLook::from_tokens(&glass_snap.theme.tokens);
+        assert!(
+            resolve_tooltip_palette(&glass_look).bg.a < 0.60,
+            "translucent theme must yield translucent tooltip background"
+        );
+
+        let glass_ctx = SurfaceContext::new(
+            TOOLTIP_SURFACE_ID,
+            Arc::new(glass_snap),
+            None,
+            (180.0, 30.0),
+            1.0,
+            true,
+        );
+        driver.on_context(&glass_ctx);
+        let meta = driver
+            .step_frame(0.0, &dispatcher)
+            .expect("step tooltip glass")
+            .expect("commit tooltip glass");
+        assert_eq!(
+            meta.glass,
+            PanelGlassSpec {
+                blur_px: 14,
+                opacity_u8: 128,
+            }
+        );
+        let (sans, _) = driver
+            .cpu_runtime()
+            .runtime()
+            .state
+            .component
+            .font_families(&glass_ctx)
+            .expect("TooltipSurface font_families");
+        assert!(sans.contains("Ubuntu"));
     }
 }

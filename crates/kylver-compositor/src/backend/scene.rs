@@ -4134,9 +4134,11 @@ impl StageBSceneHost {
                     && let Some(rune_surf) = state.rune_surfaces.surface(&wl_surface.id())
                 {
                     if let Some(panel_surf) = panel_host_ref.panel(rune_surf.id) {
-                        let surf_alpha = (pose.opacity
-                            * (f32::from(rune_surf.last_glass.opacity_u8) / 255.0))
-                            .clamp(0.0, 1.0);
+                        // Rune surfaces author per-element premultiplied alpha inside their
+                        // offscreen texture (background fills track user transparency while
+                        // foreground text and icons remain fully opaque). Keep the quad at
+                        // `pose.opacity` so translucent glass metadata never fades foreground
+                        // content or double-attenuates background alpha.
                         let rune_size = (
                             i32::try_from(panel_surf.width().max(1)).unwrap_or(1),
                             i32::try_from(panel_surf.height().max(1)).unwrap_or(1),
@@ -4153,7 +4155,6 @@ impl StageBSceneHost {
                                 SceneQuad::new(child_pose_sharing_pivot(pose, final_rect));
                             quad.corner_radius_px = content_radius_px;
                             quad.uv_rect = final_uv;
-                            quad.opacity_override = Some(surf_alpha);
                             pending_items.push(SceneItem::TexturedQuad {
                                 texture: SceneTextureKey::ShellPanel(rune_surf.id),
                                 quad,
@@ -14388,6 +14389,514 @@ mod tests {
                 )
             },
             "visible ShellPanel with blur_px=0, opacity_u8=0 must still block Direct Scanout"
+        );
+    }
+
+    #[test]
+    fn stage_b_transparent_and_glassy_bar_keep_foreground_opaque_and_background_accurate() {
+        use std::path::Path;
+
+        use kylver_gpu::{
+            DirectScanoutDecision, DirectScanoutFallbackReason, OutputScanoutCaps,
+            OverlayBlockerKind, TearingPolicy,
+        };
+        use kylver_tokens::ThemeStore;
+
+        let out_w = 320_u32;
+        let out_h = 200_u32;
+        let bar_h = 30_u32;
+
+        let make_state_and_bar = |name: &str,
+                                  bg_color: Color,
+                                  fg_color: Color,
+                                  glass: PanelGlassSpec| {
+            #[derive(Clone, Copy)]
+            struct BarTestModel {
+                bg: Color,
+                fg: Color,
+            }
+            fn bar_test_view(m: &BarTestModel, _: &mut Cx<BarTestModel>) -> El {
+                el().w_full()
+                    .h_full()
+                    .fill(m.bg)
+                    .child(el().absolute(120.0, 6.0).size(60.0, 18.0).fill(m.fg))
+            }
+
+            let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+            let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+            // Solid vivid magenta desktop backdrop so any tint/blur/fade on the bar is
+            // unmistakably measurable in readback pixels.
+            let mut tokens = SemanticTokens::dark_default();
+            tokens.surface.base = kylver_tokens::Rgba {
+                r: 0.90,
+                g: 0.10,
+                b: 0.50,
+                a: 1.0,
+            };
+            tokens.transparency.frosted_glass = true;
+            tokens.transparency.surface_opacity = 0.72;
+            let theme_store = ThemeStore::new(tokens);
+
+            let mut state = KylverState::new_with_theme_store(
+                display.handle(),
+                name.to_owned(),
+                Size::new(out_w as i32, out_h as i32),
+                true,
+                Some(&layouts_dir),
+                None,
+                Some("kylver.master"),
+                theme_store,
+            )
+            .expect("init KylverState");
+
+            let (conn, queue, client) = connect_mock_shell(&mut display, &mut state);
+            let qh = queue.handle();
+            let compositor: &WlCompositor = client.compositor.as_ref().expect("wl_compositor");
+            let mgr = client.manager.as_ref().expect("kylver_shell_manager_v1");
+
+            let surface = compositor.create_surface(&qh, ());
+            let panel = mgr.create_panel(
+                &surface,
+                None,
+                PanelRole::Bar,
+                PanelLayer::Bar,
+                "bar:DP-1".to_owned(),
+                &qh,
+                (),
+            );
+            panel.set_geometry(0, 0, out_w, bar_h);
+            panel.set_exclusive_zone(Edge::Top, bar_h as i32);
+            panel.set_keyboard_interactivity(KeyboardInteractivity::None);
+            panel.set_visible(1);
+
+            let mut rt = Runtime::new(
+                BarTestModel {
+                    bg: bg_color,
+                    fg: fg_color,
+                },
+                bar_test_view,
+                (out_w as f32, bar_h as f32),
+                Env::new(true, 1.0),
+            );
+            rt.set_font_smoothing(FontSmoothing::Off);
+            rt.set_transparent(true);
+            let _ = rt.frame(0.0);
+
+            let layout = RingLayout::new(1024, rune::text::ATLAS_SIZE, 256).expect("ring layout");
+            let writer = ShmRingWriter::create(name, layout).expect("create ring");
+            let inst_bytes: &[u8] = bytemuck::cast_slice(rt.instances.as_slice());
+            let count = writer
+                .write_slot_instances(0, inst_bytes)
+                .expect("write slot 0");
+            assert!(count >= 1, "bar runtime must emit at least foreground rect");
+            let atlas_h =
+                u32::try_from(rt.text.atlas.data.len() / (rune::text::ATLAS_SIZE as usize))
+                    .expect("atlas height");
+            let ring_fd = writer.try_clone_fd().expect("clone ring fd");
+            panel.attach_ring(
+                std::os::fd::AsFd::as_fd(&ring_fd),
+                u32::try_from(writer.byte_size()).expect("ring bytes fit u32"),
+            );
+            panel.commit_frame(
+                0,
+                1,
+                count,
+                0,
+                0,
+                rune::text::ATLAS_SIZE,
+                atlas_h,
+                glass.blur_px,
+                u32::from(glass.opacity_u8),
+                0,
+            );
+            conn.flush().expect("flush bar requests");
+            display
+                .dispatch_clients(&mut state)
+                .expect("dispatch bar requests");
+            display.flush_clients().expect("flush server events");
+
+            let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+            let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+            let mut scene_host =
+                StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+            let (target_tex, target_view) = create_offscreen_target(
+                panel_host.context(),
+                out_w,
+                out_h,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            );
+            let report = scene_host
+                .render_frame_into_view(
+                    &mut state,
+                    &mut panel_host,
+                    &target_view,
+                    Some(&target_tex),
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    (out_w, out_h),
+                    StageBRenderOptions::display(),
+                )
+                .expect("render bar scene");
+            assert_eq!(
+                report.dirty_panels_encoded, 1,
+                "bar shell panel must encode on Stage B"
+            );
+            let rgba = readback_texture_rgba(panel_host.context(), &target_tex, out_w, out_h)
+                .expect("readback bar frame");
+
+            let scanout_caps = OutputScanoutCaps {
+                output_size: Size::new(out_w as i32, out_h as i32),
+                scale: 1.0,
+                transform: OutputTransform::Normal,
+                primary_plane_formats: Vec::new(),
+                supports_explicit_sync: false,
+                has_hardware_cursor: true,
+                has_ctm_color_override: false,
+                supports_async_flip: false,
+                tearing_policy: TearingPolicy::Off,
+            };
+            let scanout = scene_host.evaluate_output_scanout(&state, &scanout_caps);
+            drop((panel, surface, writer, conn, queue, client, display));
+            (rgba, report, scanout)
+        };
+
+        let fg_opaque_green = Color {
+            r: 0.02,
+            g: 0.90,
+            b: 0.05,
+            a: 1.0,
+        };
+
+        // 1. Transparent bar (`bg.a == 0.0`, `blur_px = 0`, `opacity_u8 = 255`):
+        //    - Background pixel inside bar matches backdrop untouched (no tint/blur pass),
+        //    - Foreground widget pixel stays 100% opaque bright green (not faded!),
+        //    - Still blocks direct scanout so bar widgets stay visible over fullscreen content.
+        let (trans_rgba, trans_report, trans_scanout) = make_state_and_bar(
+            "kylver-stage-b-transparent-bar",
+            Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            },
+            fg_opaque_green,
+            PanelGlassSpec {
+                blur_px: 0,
+                opacity_u8: u8::MAX,
+            },
+        );
+        assert_eq!(
+            trans_report.blur_stats.blur_passes_executed, 0,
+            "transparent bar must not run backdrop blur or tint overlay passes"
+        );
+        assert_eq!(
+            trans_scanout,
+            DirectScanoutDecision::Composite {
+                reason: DirectScanoutFallbackReason::ObstructedByOverlay(
+                    OverlayBlockerKind::ShellPanel
+                )
+            },
+            "visible transparent bar must block Direct Scanout"
+        );
+        let backdrop_px = pixel_at(&trans_rgba, out_w, 20, 100);
+        let trans_bar_bg_px = pixel_at(&trans_rgba, out_w, 20, 15);
+        let trans_bar_fg_px = pixel_at(&trans_rgba, out_w, 150, 15);
+        assert_eq!(
+            trans_bar_bg_px, backdrop_px,
+            "transparent bar background pixel must match desktop backdrop untouched: bar={trans_bar_bg_px:?}, backdrop={backdrop_px:?}"
+        );
+        assert!(
+            trans_bar_fg_px[1] >= 220 && trans_bar_fg_px[0] <= 40 && trans_bar_fg_px[3] == 255,
+            "transparent bar foreground pixel must remain 100% opaque bright green, got {trans_bar_fg_px:?}"
+        );
+
+        // 2. Glassy bar (`bg.a == 0.72` dark fill, `blur_px = 14`, `opacity_u8 = 184`):
+        //    - Runs backdrop blur passes,
+        //    - Background is visibly translucent over the bright magenta backdrop (not opaque black),
+        //    - Foreground bright green widget stays 100% opaque (NOT faded by 184/255!).
+        let (glass_rgba, glass_report, _) = make_state_and_bar(
+            "kylver-stage-b-glassy-bar",
+            Color {
+                r: 0.01,
+                g: 0.01,
+                b: 0.02,
+                a: 0.72,
+            },
+            fg_opaque_green,
+            PanelGlassSpec {
+                blur_px: 14,
+                opacity_u8: 184,
+            },
+        );
+        assert!(
+            glass_report.blur_stats.blur_passes_executed >= 2,
+            "glassy bar must execute backdrop blur passes, got {:?}",
+            glass_report.blur_stats
+        );
+        let glass_bar_bg_px = pixel_at(&glass_rgba, out_w, 20, 15);
+        let glass_bar_fg_px = pixel_at(&glass_rgba, out_w, 150, 15);
+        assert!(
+            glass_bar_bg_px[0] < backdrop_px[0].saturating_sub(40) && glass_bar_bg_px[0] > 15,
+            "glassy bar background must blend translucently over magenta backdrop without double-attenuation: bg={glass_bar_bg_px:?}, backdrop={backdrop_px:?}"
+        );
+        assert!(
+            glass_bar_fg_px[1] >= 220 && glass_bar_fg_px[0] <= 40 && glass_bar_fg_px[3] == 255,
+            "glassy bar foreground pixel must remain 100% opaque (un-attenuated by glass.opacity_u8), got {glass_bar_fg_px:?}"
+        );
+    }
+
+    #[test]
+    fn stage_b_rune_surface_translucent_glass_keeps_opaque_foreground_full_alpha() {
+        use std::path::Path;
+        use std::time::Duration;
+
+        use kylver_protocol::wayland::client::{
+            kylver_rune_surface_manager_v1::KylverRuneSurfaceManagerV1,
+            kylver_rune_surface_v1::{self, KylverRuneSurfaceV1},
+        };
+        use kylver_tokens::ThemeStore;
+        use rune::render::{Instance, KIND_RECT, NO_CLIP};
+        use wayland_client::protocol::{wl_compositor, wl_registry, wl_surface};
+        use wayland_client::{Connection, Dispatch, QueueHandle};
+        use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+        #[derive(Default)]
+        struct RuneGlassClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            rune_manager: Option<KylverRuneSurfaceManagerV1>,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for RuneGlassClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(registry.bind(name, version.min(5), qh, ()));
+                        }
+                        "kylver_rune_surface_manager_v1" => {
+                            state.rune_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<wl_compositor::WlCompositor, ()> for RuneGlassClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_compositor::WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_surface::WlSurface, ()> for RuneGlassClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_surface::WlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<xdg_wm_base::XdgWmBase, ()> for RuneGlassClient {
+            fn event(
+                _: &mut Self,
+                wm: &xdg_wm_base::XdgWmBase,
+                event: xdg_wm_base::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = event {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_surface::XdgSurface, ()> for RuneGlassClient {
+            fn event(
+                _: &mut Self,
+                xdg: &xdg_surface::XdgSurface,
+                event: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = event {
+                    xdg.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_toplevel::XdgToplevel, ()> for RuneGlassClient {
+            fn event(
+                _: &mut Self,
+                _: &xdg_toplevel::XdgToplevel,
+                _: xdg_toplevel::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<KylverRuneSurfaceManagerV1, ()> for RuneGlassClient {
+            fn event(
+                _: &mut Self,
+                _: &KylverRuneSurfaceManagerV1,
+                _: kylver_protocol::wayland::client::kylver_rune_surface_manager_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<KylverRuneSurfaceV1, ()> for RuneGlassClient {
+            fn event(
+                _: &mut Self,
+                _: &KylverRuneSurfaceV1,
+                _: kylver_rune_surface_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<RuneGlassClient>,
+                    client: &mut RuneGlassClient| {
+            for _ in 0..8 {
+                conn.flush().expect("client flush");
+                display.dispatch_clients(state).expect("server dispatch");
+                display.flush_clients().expect("server flush");
+                if let Some(guard) = queue.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = queue.dispatch_pending(client);
+            }
+        };
+
+        let ctx = VulkanHostContext::new().expect("VulkanHostContext");
+        let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut scene = StageBSceneHost::new(panel_host.context()).expect("StageBSceneHost");
+        let mut display: Display<KylverState> = Display::new().expect("Display::new");
+        let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-stage-b-rune-glass-fg".to_owned(),
+            Size::new(320, 200),
+            true,
+            Some(&layouts_dir),
+            None,
+            Some("kylver.master"),
+            ThemeStore::load_from_paths(None, None),
+        )
+        .expect("KylverState");
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = Connection::from_socket(client_sock).expect("Connection");
+        let mut queue = conn.new_event_queue::<RuneGlassClient>();
+        let qh = queue.handle();
+        let _registry = conn.display().get_registry(&qh, ());
+        let mut client = RuneGlassClient::default();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let compositor = client.compositor.clone().expect("wl_compositor");
+        let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+        let rune_mgr = client
+            .rune_manager
+            .clone()
+            .expect("kylver_rune_surface_manager_v1");
+
+        let surface = compositor.create_surface(&qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+        let _toplevel = xdg_surface.get_toplevel(&qh, ());
+        let rune_surface = rune_mgr.attach_surface(&surface, &qh, ());
+        surface.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let layout = RingLayout::new(16, 64, 32).expect("valid layout");
+        let writer = ShmRingWriter::create("stage-b-rune-glass-fg", layout).expect("create ring");
+        rune_surface.attach_ring(writer.as_fd(), writer.byte_size_u32());
+
+        // Opaque bright green foreground rect committed with translucent glass metadata
+        // (`glass_opacity_u8 = 64` ~ 25%). The quad must NOT fade the opaque foreground to 25%!
+        let green_inst = Instance {
+            rect: [0.0, 0.0, 320.0, 200.0],
+            radii: [0.0; 4],
+            fill: [0.05, 0.95, 0.15, 1.0],
+            border: [0.0; 4],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            uv: [0.0; 4],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        };
+        let count = writer
+            .write_slot_instances(0, bytemuck::bytes_of(&green_inst))
+            .expect("write slot 0");
+        assert_eq!(count, 1);
+        rune_surface.commit_frame(0, 1, 1, 0, 0, 64, 32, 320, 200, 12, 64, 0);
+        surface.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        for _ in 0..200 {
+            state.last_tick = state
+                .last_tick
+                .checked_sub(Duration::from_millis(16))
+                .unwrap_or(state.last_tick);
+            if !state.tick_animations() {
+                break;
+            }
+        }
+
+        let (target_tex, target_view) = create_offscreen_target(
+            panel_host.context(),
+            320,
+            200,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let _ = scene
+            .render_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &target_view,
+                Some(&target_tex),
+                wgpu::TextureFormat::Rgba8Unorm,
+                (320, 200),
+                StageBRenderOptions::display(),
+            )
+            .expect("render frame");
+
+        let rgba =
+            readback_texture_rgba(panel_host.context(), &target_tex, 320, 200).expect("readback");
+        let center = pixel_at(&rgba, 320, 160, 100);
+        assert!(
+            center[1] >= 220 && center[0] <= 40 && center[3] == 255,
+            "opaque foreground inside translucent kylver_rune_surface_v1 (glass_opacity_u8=64) must stay full brightness green, got {center:?}"
         );
     }
 }

@@ -315,6 +315,7 @@ pub struct StatusBarState {
     zone_indicators: Option<ZoneIndicatorsHook>,
     bar_anchors: Option<Arc<BarAnchorRegistry>>,
     layout_rects: HashMap<String, LogicalRect>,
+    explicit_fonts: Option<ShellFonts>,
 }
 
 impl std::fmt::Debug for StatusBarState {
@@ -358,6 +359,7 @@ impl StatusBarState {
             zone_indicators: None,
             bar_anchors: None,
             layout_rects: HashMap::new(),
+            explicit_fonts: None,
         }
     }
 
@@ -430,6 +432,27 @@ impl StatusBarState {
         self.bar_anchors.as_ref()
     }
 
+    /// Configures explicit [`ShellFonts`] used when live-syncing font families via
+    /// [`Self::sync_context_with_tx`].
+    #[must_use]
+    pub fn with_shell_fonts(mut self, fonts: Option<ShellFonts>) -> Self {
+        self.explicit_fonts = fonts;
+        self
+    }
+
+    /// Resolves the active `(sans, mono)` CSS font-family stack from [`Self::look`].
+    #[must_use]
+    pub fn resolved_font_families(&self) -> (String, String) {
+        crate::shell_font_families_for_look(&self.look, self.explicit_fonts.as_ref())
+    }
+
+    /// Pushes [`Self::look`]'s resolved `(sans, mono)` font families onto Rune via
+    /// [`Tx::set_font_families`].
+    pub fn sync_font_families(&self, tx: &mut Tx) {
+        let (sans, mono) = self.resolved_font_families();
+        tx.set_font_families(sans, mono);
+    }
+
     /// Translates a bar-local `[x, y, width, height]` rectangle into output-local logical
     /// coordinates accounting for bar edge, thickness, floating margins, and shadow bleed.
     #[must_use]
@@ -482,14 +505,26 @@ impl StatusBarState {
     /// when `theme.revision` changes and re-translating cached built-in bar widget anchors into
     /// any attached [`BarAnchorRegistry`]. Returns `true` to trigger a Rune frame rebuild.
     pub fn sync_context(&mut self, ctx: &SurfaceContext) -> bool {
+        self.sync_context_with_tx(ctx, None)
+    }
+
+    /// Updates state from a newly pushed [`SurfaceContext`] and live-syncs Rune font families
+    /// via `tx` whenever theme typography families change.
+    pub fn sync_context_with_tx(&mut self, ctx: &SurfaceContext, tx: Option<&mut Tx>) -> bool {
         self.panel_id.clone_from(&ctx.panel_id);
         self.visible = ctx.visible;
+        let prev_families = self.look.families.clone();
         if ctx.snapshot.theme.revision != self.last_theme_revision
             || ctx.snapshot.config.scrollbars != self.last_scrollbars
         {
             self.look = crate::look_from_snapshot(&ctx.snapshot);
             self.last_theme_revision = ctx.snapshot.theme.revision;
             self.last_scrollbars = ctx.snapshot.config.scrollbars.clone();
+            if let Some(tx) = tx
+                && self.look.families != prev_families
+            {
+                self.sync_font_families(tx);
+            }
         }
         self.ctx = ctx.clone();
         self.refresh_bar_anchors();
@@ -910,11 +945,12 @@ impl StatusBar {
             .with_min_workspaces(self.min_workspaces)
             .with_right_indicators(self.right_indicators)
             .with_zone_indicators(self.zone_indicators)
-            .with_bar_anchors(self.bar_anchors);
+            .with_bar_anchors(self.bar_anchors)
+            .with_shell_fonts(self.explicit_fonts.clone());
 
         let mut component = RunePanelComponent::new(spec, state, status_bar_view)?
             .with_interested_slices(&STATUS_BAR_SLICES)
-            .with_on_snapshot(|s, ctx| s.sync_context(ctx))
+            .with_on_snapshot_tx(|s, ctx, tx| s.sync_context_with_tx(ctx, Some(tx)))
             .with_glass_fn(|s, _spec| s.glass_spec())
             .with_geometry_fn(|s, _spec, output_size, floating| {
                 s.desired_geometry(output_size, floating)
@@ -973,6 +1009,24 @@ impl ShellComponent for StatusBar {
 
     fn interested_slices(&self) -> &'static [ServiceSlice] {
         &STATUS_BAR_SLICES
+    }
+
+    fn glass_spec(&self, ctx: &SurfaceContext) -> PanelGlassSpec {
+        let look = crate::look_from_snapshot(&ctx.snapshot);
+        let background = if self.background_overridden {
+            self.background
+        } else {
+            ctx.snapshot.config.bar.background
+        };
+        bar_glass_spec(background, &look)
+    }
+
+    fn font_families(&self, ctx: &SurfaceContext) -> Option<(String, String)> {
+        let look = crate::look_from_snapshot(&ctx.snapshot);
+        Some(crate::shell_font_families_for_look(
+            &look,
+            self.explicit_fonts.as_ref(),
+        ))
     }
 
     fn view(&self, ctx: &SurfaceContext, _cx: &mut Cx<ComponentHost>) -> El {
@@ -3388,5 +3442,157 @@ mod tests {
                 .layout_rect("bar-window-count")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn transparent_and_glassy_status_bar_keep_foreground_opaque_and_background_accurate() {
+        let (tx, _rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+
+        // Baseline Opaque bar foreground glyph alphas (primary text like clock/occupied workspace
+        // has alpha 1.0, while intentionally muted empty workspace numbers use 0.72).
+        let mut opaque_bar = make_test_bar(1, false, BarBackgroundMode::Opaque);
+        let _ = opaque_bar
+            .step_frame(0.0, &dispatcher)
+            .expect("step opaque bar")
+            .expect("opaque bar commit");
+        let opaque_glyph_alphas: Vec<f32> = opaque_bar
+            .cpu_runtime()
+            .instances()
+            .iter()
+            .filter(|inst| inst.params[1] == rune::render::KIND_GLYPH)
+            .map(|inst| inst.fill[3])
+            .collect();
+        assert!(
+            opaque_glyph_alphas.iter().any(|&a| (a - 1.0).abs() < 1e-4),
+            "opaque baseline must include 100% opaque foreground glyphs"
+        );
+
+        // 1. Transparent bar: glass spec emits blur_px=0, opacity_u8=255; background rect has
+        //    alpha == 0 (or is elided by Rune), while EVERY foreground glyph keeps the exact same
+        //    full opacity as Opaque (including 100% opaque primary clock/workspace glyphs).
+        let mut trans_bar = make_test_bar(1, false, BarBackgroundMode::Transparent);
+        let trans_meta = trans_bar
+            .step_frame(0.0, &dispatcher)
+            .expect("step transparent bar")
+            .expect("transparent bar commit");
+        assert_eq!(trans_meta.glass.blur_px, 0);
+        assert_eq!(trans_meta.glass.opacity_u8, u8::MAX);
+        assert_eq!(trans_bar.glass_spec().blur_px, 0);
+        assert_eq!(trans_bar.glass_spec().opacity_u8, u8::MAX);
+
+        let trans_instances = trans_bar.cpu_runtime().instances();
+        let bar_bg_rect = trans_instances.iter().find(|inst| {
+            inst.params[1] == rune::render::KIND_RECT
+                && inst.rect[2] >= 1400.0
+                && inst.rect[3] >= BAR_HEIGHT - 1.0
+        });
+        if let Some(bg) = bar_bg_rect {
+            assert!(
+                bg.fill[3] <= f32::EPSILON,
+                "transparent bar background rect must have alpha 0, got {}",
+                bg.fill[3]
+            );
+        }
+        let trans_glyph_alphas: Vec<f32> = trans_instances
+            .iter()
+            .filter(|inst| inst.params[1] == rune::render::KIND_GLYPH)
+            .map(|inst| inst.fill[3])
+            .collect();
+        assert_eq!(
+            trans_glyph_alphas, opaque_glyph_alphas,
+            "transparent bar foreground glyph alphas must match opaque baseline without attenuation"
+        );
+        assert!(
+            trans_glyph_alphas.iter().any(|&a| (a - 1.0).abs() < 1e-4),
+            "transparent bar must keep primary foreground glyphs 100% opaque (alpha 1.0)"
+        );
+
+        // 2. Glassy bar: glass spec emits blur_px > 0 and 0 < opacity_u8 < 255; background rect
+        //    is translucent matching `glass_alpha` (no double attenuation), while EVERY foreground
+        //    glyph keeps its exact un-attenuated opacity.
+        let mut glassy_bar = make_test_bar(1, false, BarBackgroundMode::Glassy);
+        let glassy_meta = glassy_bar
+            .step_frame(0.0, &dispatcher)
+            .expect("step glassy bar")
+            .expect("glassy bar commit");
+        assert!(glassy_meta.glass.blur_px > 0);
+        assert!(glassy_meta.glass.opacity_u8 > 0 && glassy_meta.glass.opacity_u8 < u8::MAX);
+
+        let glassy_instances = glassy_bar.cpu_runtime().instances();
+        let glassy_bg = glassy_instances
+            .iter()
+            .find(|inst| {
+                inst.params[1] == rune::render::KIND_RECT
+                    && inst.rect[2] >= 1400.0
+                    && inst.rect[3] >= BAR_HEIGHT - 1.0
+                    && inst.fill[3] > 0.0
+            })
+            .expect("glassy bar must emit translucent background rect");
+        assert!(
+            glassy_bg.fill[3] >= 0.40 && glassy_bg.fill[3] <= 0.92,
+            "glassy bar background fill must stay translucent in [0.40, 0.92], got {}",
+            glassy_bg.fill[3]
+        );
+        let glassy_glyph_alphas: Vec<f32> = glassy_instances
+            .iter()
+            .filter(|inst| inst.params[1] == rune::render::KIND_GLYPH)
+            .map(|inst| inst.fill[3])
+            .collect();
+        assert_eq!(
+            glassy_glyph_alphas, opaque_glyph_alphas,
+            "glassy bar foreground glyph alphas must match opaque baseline without attenuation"
+        );
+    }
+
+    #[test]
+    fn status_bar_live_updates_font_families_on_theme_change() {
+        let mut bar = make_test_bar(1, false, BarBackgroundMode::Opaque);
+        let (tx, _rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+
+        let (init_sans, init_mono) = bar.cpu_runtime().runtime().state.resolved_font_families();
+        assert!(init_sans.contains(DEFAULT_UI_FONT_FAMILY));
+        assert!(init_mono.contains(DEFAULT_MONO_FONT_FAMILY));
+
+        let output = OutputInfo::new(1, "DP-1", 1440.0, 900.0, 1.0, 60_000);
+        let mut next_snap = (*demo_snapshot(1, false, BarBackgroundMode::Opaque)).clone();
+        next_snap.theme.tokens.typography.sans = "IBM Plex Sans".to_owned();
+        next_snap.theme.tokens.typography.mono = "FiraCode Nerd Font".to_owned();
+        next_snap.theme.revision += 1;
+        let next_ctx = SurfaceContext::new(
+            bar_panel_id(&output.connector_name),
+            Arc::new(next_snap),
+            Some(output),
+            (1440.0, BAR_HEIGHT),
+            1.0,
+            true,
+        );
+
+        bar.on_context(&next_ctx);
+        let _ = bar
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("step bar after live font change");
+
+        let (updated_sans, updated_mono) =
+            bar.cpu_runtime().runtime().state.resolved_font_families();
+        assert!(
+            updated_sans.contains("IBM Plex Sans"),
+            "StatusBar must live-propagate custom sans font: {updated_sans}"
+        );
+        assert!(
+            updated_mono.contains("FiraCode Nerd Font"),
+            "StatusBar must live-propagate custom mono font: {updated_mono}"
+        );
+
+        // ShellComponent adapter must also report dynamic glass_spec and font_families.
+        let comp = StatusBar::new().with_shell_fonts(embedded_shell_fonts());
+        let (comp_sans, comp_mono) = comp
+            .font_families(&next_ctx)
+            .expect("ShellComponent StatusBar font_families");
+        assert!(comp_sans.contains("IBM Plex Sans"));
+        assert!(comp_mono.contains("FiraCode Nerd Font"));
+        assert_eq!(comp.glass_spec(&next_ctx).blur_px, 0);
+        assert_eq!(comp.glass_spec(&next_ctx).opacity_u8, u8::MAX);
     }
 }

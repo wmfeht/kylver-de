@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use kylver_kit::panel_ui::{PanelStyle, panel_card_frame_with_effects};
 use kylver_luau::{ExtensionManager, ModalChrome, ModalCtx, ModalPlacement, ModalSpec};
+use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::ServiceSlice;
 use kylver_shell_core::{
     ActiveModal, ActiveModalState, ComponentHost, KeyboardMode, LUAU_MODAL_SURFACE_ID, LogicalRect,
@@ -324,6 +325,16 @@ impl ShellComponent for LuauModalSurface {
 
     fn interested_slices(&self) -> &'static [ServiceSlice] {
         LUAU_MODAL_SLICES
+    }
+
+    fn glass_spec(&self, ctx: &SurfaceContext) -> PanelGlassSpec {
+        let look = crate::look_from_snapshot(&ctx.snapshot);
+        crate::panel_glass_spec_from_look(&look)
+    }
+
+    fn font_families(&self, ctx: &SurfaceContext) -> Option<(String, String)> {
+        let look = crate::look_from_snapshot(&ctx.snapshot);
+        Some(crate::shell_font_families_for_look(&look, None))
     }
 
     fn on_show(&mut self) {
@@ -2419,5 +2430,80 @@ return M
             rx.try_recv().expect("HidePanel for nil modal"),
             ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned())
         );
+    }
+
+    #[test]
+    fn luau_modal_dynamically_inherits_transparency_glass_and_live_fonts() {
+        let mgr = Arc::new(Mutex::new(ExtensionManager::with_dirs(
+            Arc::new(kylver_luau::NoopHostBridge),
+            None,
+            None,
+        )));
+        let active_modal = ActiveModalState::new();
+        let dispatcher = ShellDispatcher::noop();
+        let surface = LuauModalSurface::new(mgr, active_modal, dispatcher.clone());
+
+        let hub = kylver_services::ServiceHub::offline();
+        let mut disabled_snap = hub.snapshot();
+        disabled_snap.theme.tokens.transparency.surface_opacity = 1.0;
+        disabled_snap.theme.tokens.transparency.raised_opacity = 1.0;
+        disabled_snap.theme.tokens.transparency.frosted_glass = false;
+        disabled_snap.theme.tokens.typography.sans = "IBM Plex Sans".to_owned();
+        disabled_snap.theme.tokens.typography.mono = "Fira Code".to_owned();
+        disabled_snap.theme.revision = 1;
+        let disabled_ctx = SurfaceContext::new(
+            LUAU_MODAL_SURFACE_ID,
+            Arc::new(disabled_snap.clone()),
+            None,
+            (1440.0, 900.0),
+            1.0,
+            true,
+        );
+
+        let mut driver =
+            ComponentPanelDriver::new(Box::new(surface), disabled_ctx, dispatcher.clone())
+                .expect("mount LuauModalSurface");
+        let meta_disabled = driver
+            .step_frame(0.0, &dispatcher)
+            .expect("step modal disabled")
+            .expect("commit modal disabled");
+        assert_eq!(meta_disabled.glass, PanelGlassSpec::default());
+
+        let mut frosted_snap = disabled_snap;
+        frosted_snap.theme.tokens.transparency.surface_opacity = 0.55;
+        frosted_snap.theme.tokens.transparency.frosted_glass = true;
+        frosted_snap.theme.tokens.transparency.backdrop_blur = 20.0;
+        frosted_snap.theme.tokens.typography.sans = "Ubuntu".to_owned();
+        frosted_snap.theme.tokens.typography.mono = "JetBrains Mono".to_owned();
+        frosted_snap.theme.revision = 2;
+        let frosted_ctx = SurfaceContext::new(
+            LUAU_MODAL_SURFACE_ID,
+            Arc::new(frosted_snap),
+            None,
+            (1440.0, 900.0),
+            1.0,
+            true,
+        );
+        driver.on_context(&frosted_ctx);
+        let meta_frosted = driver
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("step modal frosted")
+            .expect("commit modal frosted");
+        assert_eq!(
+            meta_frosted.glass,
+            PanelGlassSpec {
+                blur_px: 20,
+                opacity_u8: 140,
+            }
+        );
+        let (sans, mono) = driver
+            .cpu_runtime()
+            .runtime()
+            .state
+            .component
+            .font_families(&frosted_ctx)
+            .expect("LuauModalSurface font_families");
+        assert!(sans.contains("Ubuntu"));
+        assert!(mono.contains("JetBrains Mono"));
     }
 }

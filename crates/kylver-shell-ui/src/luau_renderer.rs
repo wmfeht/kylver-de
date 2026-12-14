@@ -9,7 +9,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::f32::consts::TAU;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use image::imageops::FilterType;
@@ -3080,7 +3080,7 @@ fn render_canvas_node<S: LuauHostTarget>(
                 let size = finite_clamped(font_size.unwrap_or(12.0), 12.0, 6.0, 128.0);
                 let mut style = TextStyle::new(size, 400.0);
                 if let Some(fam) = font_family.as_deref() {
-                    style = style.family(Family::Named(resolve_font_family(Some(fam), look)));
+                    style = style.family(resolve_rune_family(Some(fam), look));
                 }
                 root = root.child(
                     el().absolute(*x, *y)
@@ -3266,7 +3266,10 @@ fn apply_style_only(mut node_el: El, style: &NodeStyle, ctx: &RenderViewCtx<'_>)
     if let Some(ps) = style.press_scale.filter(|v| v.is_finite() && *v > 0.0) {
         node_el = node_el.press_scale(ps);
     }
-    if let Some(blur) = style.backdrop_blur.filter(|v| v.is_finite() && *v > 0.0) {
+    if look.transparency.enabled
+        && look.transparency.frosted_glass
+        && let Some(blur) = style.backdrop_blur.filter(|v| v.is_finite() && *v > 0.0)
+    {
         node_el = node_el.backdrop_blur(blur);
     }
     if let Some(shadows) = style.shadow.as_ref() {
@@ -3644,11 +3647,11 @@ fn build_styled_text(
     let base_size = style
         .font_size
         .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(look.base_font_size)
+        .unwrap_or(12.0)
         * font_scale;
-    let family = resolve_font_family(style.font_family.as_deref(), look);
+    let family = resolve_rune_family(style.font_family.as_deref(), look);
     let weight = style.font_weight.map_or(400.0, map_font_weight);
-    let mut ts = TextStyle::new(base_size.clamp(6.0, 200.0), weight).family(Family::Named(family));
+    let mut ts = TextStyle::new(base_size.clamp(6.0, 200.0), weight).family(family);
     if style.italic {
         ts.italic = true;
     }
@@ -3696,11 +3699,12 @@ fn render_icon_source(
             if let Some(icon_name) = resolve_named_icon(glyph) {
                 icon_el(icon_name, size, color)
             } else {
-                let family = font_family.map_or_else(active_nerd_font_family, |f| {
-                    resolve_font_family(Some(f), look)
-                });
+                let family = font_family.map_or_else(
+                    || Family::Named(active_nerd_font_family()),
+                    |f| resolve_rune_family(Some(f), look),
+                );
                 text(glyph)
-                    .font(TextStyle::new(size, 400.0).family(Family::Named(family)))
+                    .font(TextStyle::new(size, 400.0).family(family))
                     .color(color)
             }
         }
@@ -3798,18 +3802,21 @@ pub fn resolve_color(token: &str, look: &KylverLook) -> Color {
         "transparent" | "none" => Color::TRANSPARENT,
         "white" => Color::WHITE,
         "black" => Color::BLACK,
-        "bg" | "bg.base" | "surface.base" => look.bg_base,
+        "bg" | "bg.base" | "surface.base" => c.bg_base,
+        "surface.opaque" => look.transparency.opaque(look.bg_base),
         "surface.deep" | "bg.deep" => Color {
             r: (look.bg_base.r * 0.72).clamp(0.0, 1.0),
             g: (look.bg_base.g * 0.72).clamp(0.0, 1.0),
             b: (look.bg_base.b * 0.72).clamp(0.0, 1.0),
-            a: 1.0,
+            a: c.bg_base.a,
         },
-        "bg.raised" | "surface.raised" => look.bg_raised,
+        "bg.raised" | "surface.raised" => c.surface_raised,
         "bar.bg" | "surface.bar" => look.bg_bar,
-        "bar.fg" => look.text_strong,
-        "bg.elevated" | "surface.elevated" | "card.bg" => look.bg_elevated,
-        "popup.bg" | "panel.bg" | "surface.overlay" | "overlay.bg" => look.bg_overlay,
+        "bar.fg" | "popup.fg" => look.text_strong,
+        "bg.elevated" | "surface.elevated" | "card.bg" => c.layer_02,
+        "popup.bg" | "panel.bg" | "surface.overlay" | "overlay.bg" => {
+            look.transparency.panel_fill(look.bg_overlay)
+        }
         "scrim" | "surface.scrim" => look.bg_scrim,
         "muted.bg" | "fill.muted" => look.fill.muted,
         "highlight" | "fill.highlight" => look.fill.highlight,
@@ -3929,14 +3936,78 @@ pub fn resolve_named_icon(name: &str) -> Option<IconName> {
     }
 }
 
+/// Upper bound on distinct custom font-family names interned by [`resolve_font_family`].
+const MAX_INTERNED_FONT_FAMILIES: usize = 128;
+
+fn intern_font_family(name: &str, fallback: &'static str) -> &'static str {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return fallback;
+    }
+    if trimmed.eq_ignore_ascii_case(kylver_kit::fonts::DEFAULT_UI_FONT_FAMILY) {
+        return kylver_kit::fonts::DEFAULT_UI_FONT_FAMILY;
+    }
+    if trimmed.eq_ignore_ascii_case(kylver_kit::fonts::DEFAULT_MONO_FONT_FAMILY) {
+        return kylver_kit::fonts::DEFAULT_MONO_FONT_FAMILY;
+    }
+    let nerd = active_nerd_font_family();
+    if trimmed.eq_ignore_ascii_case(nerd) {
+        return nerd;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&interned) = guard.get(trimmed) {
+        return interned;
+    }
+    if guard.len() >= MAX_INTERNED_FONT_FAMILIES {
+        return fallback;
+    }
+    let leaked: &'static str = Box::leak(trimmed.to_owned().into_boxed_str());
+    guard.insert(trimmed.to_owned(), leaked);
+    leaked
+}
+
 /// Resolves an optional font family hint (`"mono"`, `"sans"`, `"nerd"`, or explicit family name)
-/// into a static family string suitable for [`rune::Family::Named`].
+/// into a static family string suitable for [`rune::Family::Named`], inheriting the user's
+/// configured [`kylver_kit::look::Families`] from `look`.
 #[must_use]
-pub fn resolve_font_family(hint: Option<&str>, _look: &KylverLook) -> &'static str {
-    match hint.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("mono" | "monospace") => kylver_kit::fonts::DEFAULT_MONO_FONT_FAMILY,
+pub fn resolve_font_family(hint: Option<&str>, look: &KylverLook) -> &'static str {
+    let trimmed = hint.map(str::trim).filter(|s| !s.is_empty());
+    match trimmed.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("sans" | "sans-serif" | "ui" | "default" | "body") => intern_font_family(
+            &look.families.sans,
+            kylver_kit::fonts::DEFAULT_UI_FONT_FAMILY,
+        ),
+        Some("mono" | "monospace" | "code") => intern_font_family(
+            &look.families.mono,
+            kylver_kit::fonts::DEFAULT_MONO_FONT_FAMILY,
+        ),
         Some("nerd" | "icon" | "icons") => active_nerd_font_family(),
-        _ => kylver_kit::fonts::DEFAULT_UI_FONT_FAMILY,
+        Some(_) => {
+            let explicit = trimmed.unwrap_or_default();
+            let fallback = intern_font_family(
+                &look.families.sans,
+                kylver_kit::fonts::DEFAULT_UI_FONT_FAMILY,
+            );
+            intern_font_family(explicit, fallback)
+        }
+    }
+}
+
+/// Resolves an optional font family hint into a [`rune::Family`], using [`Family::Sans`] and
+/// [`Family::Mono`] for semantic UI/mono text so Rune's runtime family stacks (configured from
+/// `look.families` plus Nerd Font PUA fallback) apply and live-update seamlessly.
+#[must_use]
+fn resolve_rune_family(hint: Option<&str>, look: &KylverLook) -> Family {
+    let trimmed = hint.map(str::trim).filter(|s| !s.is_empty());
+    match trimmed.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("sans" | "sans-serif" | "ui" | "default" | "body") => Family::Sans,
+        Some("mono" | "monospace" | "code") => Family::Mono,
+        Some("nerd" | "icon" | "icons") => Family::Named(active_nerd_font_family()),
+        Some(_) => Family::Named(resolve_font_family(trimmed, look)),
     }
 }
 
@@ -5543,6 +5614,147 @@ mod tests {
         assert!(
             has_pixel(&delta3, [0x11, 0xdd, 0x55, 0xff]),
             "overwritten SVG tray icon must upload updated green pixels to ImageAtlas"
+        );
+    }
+
+    #[test]
+    fn resolve_font_family_inherits_look_sans_mono_explicit_and_keeps_nerd_icons() {
+        let mut tokens = kylver_tokens::SemanticTokens::dark_default();
+        tokens.typography.sans = "IBM Plex Sans".to_owned();
+        tokens.typography.mono = "Fira Code".to_owned();
+        let look = KylverLook::from_tokens(&tokens);
+
+        // Default and sans hints inherit `look.families.sans`.
+        assert_eq!(resolve_font_family(None, &look), "IBM Plex Sans");
+        assert_eq!(resolve_font_family(Some(""), &look), "IBM Plex Sans");
+        assert_eq!(resolve_font_family(Some("sans"), &look), "IBM Plex Sans");
+        assert_eq!(resolve_font_family(Some("UI"), &look), "IBM Plex Sans");
+
+        // Mono hints inherit `look.families.mono`.
+        assert_eq!(resolve_font_family(Some("mono"), &look), "Fira Code");
+        assert_eq!(resolve_font_family(Some("Monospace"), &look), "Fira Code");
+
+        // Icon / nerd hints stay pinned to the active Nerd Font family.
+        let nerd = active_nerd_font_family();
+        assert_eq!(resolve_font_family(Some("nerd"), &look), nerd);
+        assert_eq!(resolve_font_family(Some("icon"), &look), nerd);
+        assert_eq!(resolve_font_family(Some("icons"), &look), nerd);
+
+        // Explicit custom family names resolve directly; control chars fall back cleanly.
+        assert_eq!(
+            resolve_font_family(Some("Source Sans 3"), &look),
+            "Source Sans 3"
+        );
+        assert_eq!(
+            resolve_font_family(Some("bad\nfont"), &look),
+            "IBM Plex Sans"
+        );
+
+        // Semantic Rune families map sans/mono to runtime stacks while keeping nerd icons pinned.
+        assert_eq!(resolve_rune_family(None, &look), Family::Sans);
+        assert_eq!(resolve_rune_family(Some("sans"), &look), Family::Sans);
+        assert_eq!(resolve_rune_family(Some("mono"), &look), Family::Mono);
+        assert_eq!(
+            resolve_rune_family(Some("nerd"), &look),
+            Family::Named(nerd)
+        );
+        assert_eq!(
+            resolve_rune_family(Some("Source Sans 3"), &look),
+            Family::Named("Source Sans 3")
+        );
+    }
+
+    #[test]
+    fn resolve_color_inherits_transparency_and_default_text_scales_once() {
+        // 1. Disabled transparency -> opaque surface fills (`a == 1.0`).
+        let mut opaque_tokens = kylver_tokens::SemanticTokens::dark_default();
+        opaque_tokens.transparency.surface_opacity = 1.0;
+        opaque_tokens.transparency.raised_opacity = 1.0;
+        opaque_tokens.transparency.frosted_glass = false;
+        let opaque_look = KylverLook::from_tokens(&opaque_tokens);
+        assert!((resolve_color("popup.bg", &opaque_look).a - 1.0).abs() < 1e-4);
+        assert!((resolve_color("surface.overlay", &opaque_look).a - 1.0).abs() < 1e-4);
+        assert!((resolve_color("surface.base", &opaque_look).a - 1.0).abs() < 1e-4);
+        assert!((resolve_color("surface.raised", &opaque_look).a - 1.0).abs() < 1e-4);
+        assert!((resolve_color("surface.opaque", &opaque_look).a - 1.0).abs() < 1e-4);
+        assert_eq!(
+            resolve_color("popup.fg", &opaque_look),
+            opaque_look.text_strong
+        );
+
+        // 2. Translucent theme -> overlay, base, raised, and elevated tokens reflect opacity,
+        //    while `surface.opaque` remains strictly opaque (`1.0`).
+        let mut glass_tokens = kylver_tokens::SemanticTokens::dark_default();
+        glass_tokens.transparency.surface_opacity = 0.45;
+        glass_tokens.transparency.raised_opacity = 0.60;
+        glass_tokens.transparency.frosted_glass = true;
+        glass_tokens.typography.base_size = 18.0; // font_scale = 1.5
+        let glass_look = KylverLook::from_tokens(&glass_tokens);
+        assert!(
+            resolve_color("popup.bg", &glass_look).a < 0.50,
+            "popup.bg must inherit overlay_opacity, got {}",
+            resolve_color("popup.bg", &glass_look).a
+        );
+        assert!(
+            (resolve_color("surface.base", &glass_look).a - 0.45).abs() < 0.02,
+            "surface.base must track surface_opacity, got {}",
+            resolve_color("surface.base", &glass_look).a
+        );
+        assert!(
+            (resolve_color("surface.raised", &glass_look).a - 0.60).abs() < 0.02,
+            "surface.raised must track raised_opacity, got {}",
+            resolve_color("surface.raised", &glass_look).a
+        );
+        assert!(
+            (resolve_color("surface.elevated", &glass_look).a - 0.60).abs() < 0.02,
+            "surface.elevated must track raised_opacity, got {}",
+            resolve_color("surface.elevated", &glass_look).a
+        );
+        assert!(
+            (resolve_color("surface.opaque", &glass_look).a - 1.0).abs() < 1e-4,
+            "surface.opaque must remain fully opaque"
+        );
+
+        // 3. Default text without explicit `font_size` scales once with `font_scale` (18pt, not 27pt).
+        struct FontScaleState {
+            look: KylverLook,
+            node: ViewNode,
+        }
+        impl LuauHostTarget for FontScaleState {
+            fn emit_shell_action(&mut self, _action: ShellAction) {}
+        }
+        fn render_font_scale_state(s: &FontScaleState, _cx: &mut rune::Cx<FontScaleState>) -> El {
+            let ctx = RenderViewCtx::panel(&s.look, "test.font-scale", Arc::new(NoopActionSink));
+            render_view_node_for::<FontScaleState>(&s.node, &ctx)
+        }
+        let text_node = ViewNode::Text {
+            props: NodeProps::default(),
+            text: "Sample".to_owned(),
+            align: TextAlign::Left,
+        };
+        let render_to_height = |look: &KylverLook| -> f32 {
+            let mut rt = rune::Runtime::new(
+                FontScaleState {
+                    look: look.clone(),
+                    node: text_node.clone(),
+                },
+                render_font_scale_state,
+                (200.0, 100.0),
+                rune::Env::new(true, 1.0),
+            );
+            rt.set_font_smoothing(rune::FontSmoothing::Off);
+            let _ = rt.frame(0.0);
+            rt.instances
+                .iter()
+                .filter(|i| i.params[1] == rune::render::KIND_GLYPH)
+                .map(|i| i.rect[3])
+                .fold(0.0_f32, f32::max)
+        };
+        let h_12 = render_to_height(&opaque_look);
+        let h_18 = render_to_height(&glass_look);
+        assert!(
+            h_18 > h_12 * 1.25 && h_18 < h_12 * 1.85,
+            "18pt base_size must scale ~1.5x (not double-scaled 2.25x): h_12={h_12}, h_18={h_18}"
         );
     }
 }

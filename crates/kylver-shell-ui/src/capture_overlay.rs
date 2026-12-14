@@ -29,7 +29,7 @@ use kylver_shell_core::{
 };
 use rune::{
     Color, Cursor, Cx, El, Family, Key, KeyEvent, KeyModifierState, Mods, PointerButton, TextStyle,
-    col, el, row, text,
+    Tx, col, el, row, text,
 };
 
 /// Slices subscribed to by [`CaptureOverlay`].
@@ -129,7 +129,20 @@ impl Default for CaptureOverlayState {
 impl CaptureOverlayState {
     /// Applies a reactive [`SurfaceContext`] snapshot to this overlay state.
     pub fn apply_context(&mut self, ctx: &SurfaceContext) -> bool {
-        self.look = KylverLook::from_tokens(&ctx.snapshot.theme.tokens);
+        self.apply_context_with_tx(ctx, None)
+    }
+
+    /// Applies a reactive [`SurfaceContext`] snapshot and live-syncs Rune font families via `tx`
+    /// whenever theme typography families change.
+    pub fn apply_context_with_tx(&mut self, ctx: &SurfaceContext, tx: Option<&mut Tx>) -> bool {
+        let prev_families = self.look.families.clone();
+        self.look = crate::look_from_snapshot(&ctx.snapshot);
+        if let Some(tx) = tx
+            && self.look.families != prev_families
+        {
+            let (sans, mono) = crate::shell_font_families_for_look(&self.look, None);
+            tx.set_font_families(sans, mono);
+        }
         let (w, h) = ctx.logical_size;
         if w.is_finite() && w >= 1.0 && h.is_finite() && h >= 1.0 {
             self.viewport = (w, h);
@@ -591,30 +604,34 @@ impl CaptureOverlay {
     /// Returns [`PanelRuntimeError`] if creating the backing `memfd` ring fails.
     pub fn new(dispatcher: ShellDispatcher) -> Result<Self, PanelRuntimeError> {
         let spec = SurfaceSpec::capture_overlay();
-        let inner = RunePanelComponent::new(spec, CaptureOverlayState::default(), render_overlay)?
-            .with_interested_slices(CAPTURE_OVERLAY_SLICES)
-            .with_on_snapshot(CaptureOverlayState::apply_context)
-            .with_on_key(|state, event, _tx| state.handle_key(event))
-            .with_on_action_drain(|state, disp| state.drain_actions(disp))
-            .with_on_command(|state, action, args, disp| match action {
-                "show" | "open" | "overlay" => {
-                    let mode = match args.first().map(String::as_str) {
-                        Some("video") => CaptureOverlayMode::Video,
-                        _ => CaptureOverlayMode::Screenshot,
-                    };
-                    state.open_with_mode(mode);
-                    state.drain_actions(disp);
-                    Ok(serde_json::json!({ "ok": true, "mode": mode.as_str() }))
-                }
-                "close" | "hide" => {
-                    state.drag_start = None;
-                    state.move_offset = None;
-                    state.drain_actions(disp);
-                    Ok(serde_json::json!({ "ok": true }))
-                }
-                other => Err(format!("unknown capture-overlay command `{other}`")),
-            })
-            .with_keyboard_mode_fn(|_, _| KeyboardMode::Exclusive);
+        let mut inner =
+            RunePanelComponent::new(spec, CaptureOverlayState::default(), render_overlay)?
+                .with_interested_slices(CAPTURE_OVERLAY_SLICES)
+                .with_on_snapshot_tx(|state, ctx, tx| state.apply_context_with_tx(ctx, Some(tx)))
+                .with_on_key(|state, event, _tx| state.handle_key(event))
+                .with_on_action_drain(|state, disp| state.drain_actions(disp))
+                .with_on_command(|state, action, args, disp| match action {
+                    "show" | "open" | "overlay" => {
+                        let mode = match args.first().map(String::as_str) {
+                            Some("video") => CaptureOverlayMode::Video,
+                            _ => CaptureOverlayMode::Screenshot,
+                        };
+                        state.open_with_mode(mode);
+                        state.drain_actions(disp);
+                        Ok(serde_json::json!({ "ok": true, "mode": mode.as_str() }))
+                    }
+                    "close" | "hide" => {
+                        state.drag_start = None;
+                        state.move_offset = None;
+                        state.drain_actions(disp);
+                        Ok(serde_json::json!({ "ok": true }))
+                    }
+                    other => Err(format!("unknown capture-overlay command `{other}`")),
+                })
+                .with_keyboard_mode_fn(|_, _| KeyboardMode::Exclusive);
+
+        let rt = inner.cpu_runtime_mut().runtime_mut();
+        let _ = kylver_kit::fonts::register_shell_fonts_on_runtime(rt, None);
 
         Ok(Self {
             inner,
