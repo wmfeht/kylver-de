@@ -704,7 +704,7 @@ fn visual_pose_ref<'a>(state: &'a KylverState, win: &'a WindowState) -> (&'a Win
     state
         .reconciler
         .visual_pose_ref(win.id)
-        .unwrap_or((&win.desired_pose, 0.0))
+        .map_or((&win.desired_pose, 0.0), |(pose, _ox, oy)| (pose, oy))
 }
 
 /// Resolves lightweight [`SsdHitGeometry`] for `win` at `pose` without cloning `title`, `app_id`,
@@ -1985,7 +1985,9 @@ mod tests {
         assert!(changed);
         assert_eq!(path, HoverUpdatePath::FullHitTest);
         assert_eq!(hover.hovered(), (None, None));
-        state.dispatch(Action::CloseOverview { confirm: false });
+        state.dispatch(Action::CloseOverview {
+            mode: kylver_core::CloseOverviewMode::Cancel,
+        });
         settle_reconciler(&mut state);
 
         // 5. Re-enter client area via fast path, then move window away from pointer so pointer

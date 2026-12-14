@@ -1062,6 +1062,138 @@ fn closing_unfocused_earlier_tab_in_three_tab_column_preserves_active_tab() {
 }
 
 #[test]
+fn scroll_stash_unstash_and_overview_confirm_vs_pull_column_placement() {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    // Workspace 1: 3 columns [1, 2, 3] (50% each, so 1 & 2 fill viewport, 3 overflows right).
+    add_win(&mut state, &mut reg, 1);
+    add_win(&mut state, &mut reg, 2);
+    add_win(&mut state, &mut reg, 3);
+    assert_eq!(
+        ws_order(&state, &mut reg, 1),
+        vec![WindowId(1), WindowId(2), WindowId(3)]
+    );
+
+    // Focus column 1 (so column 3 is scrolled off-screen to the right).
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut reg),
+    );
+    assert!(
+        pose(&state, 3).rect.x >= 1900.0,
+        "column 3 should be scrolled off-screen right when column 1 is focused, got x={}",
+        pose(&state, 3).rect.x
+    );
+
+    // 1. Same-workspace Overview Confirm on column 3: scrolls viewport to reveal column 3 without
+    // reordering columns.
+    let _ = reduce_with_layout(&mut state, Action::OpenOverview, Some(&mut reg));
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::OverviewSelectWindow(WindowId(3)),
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::CloseOverview {
+            mode: kylver_core::CloseOverviewMode::Confirm,
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(3)));
+    assert_eq!(
+        ws_order(&state, &mut reg, 1),
+        vec![WindowId(1), WindowId(2), WindowId(3)]
+    );
+    assert!(
+        pose(&state, 3).rect.x >= 0.0
+            && pose(&state, 3).rect.x + pose(&state, 3).rect.width <= 1920.0,
+        "Confirm on scroll column 3 must scroll viewport to reveal it: {:?}",
+        pose(&state, 3).rect
+    );
+
+    // 2. Stash column 2: scroll layout receives WindowRemoved and drops column 2 cleanly.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(2) },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(&mut state, Action::StashFocused, Some(&mut reg));
+    assert!(state.is_window_stashed(WindowId(2)));
+    assert_eq!(
+        ws_order(&state, &mut reg, 1),
+        vec![WindowId(1), WindowId(3)],
+        "scroll must drop stashed window 2 from columns immediately"
+    );
+
+    // 3. Focus column 1, then Confirm stashed window 2 in Overview -> unstashes and inserts as a
+    // new column immediately adjacent to column 1 (`[1, 2, 3]`) and reveals it in viewport!
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(&mut state, Action::OpenOverview, Some(&mut reg));
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::OverviewSelectWindow(WindowId(2)),
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::CloseOverview {
+            mode: kylver_core::CloseOverviewMode::Confirm,
+        },
+        Some(&mut reg),
+    );
+    assert!(!state.is_window_stashed(WindowId(2)));
+    assert_eq!(state.focused_window(), Some(WindowId(2)));
+    assert_eq!(
+        ws_order(&state, &mut reg, 1),
+        vec![WindowId(1), WindowId(2), WindowId(3)],
+        "unstashing into scroll must insert immediately right of the focused column (1)"
+    );
+    assert!(
+        pose(&state, 2).rect.x >= 0.0
+            && pose(&state, 2).rect.x + pose(&state, 2).rect.width <= 1920.0,
+        "unstashed scroll column 2 must be scrolled into view: {:?}",
+        pose(&state, 2).rect
+    );
+
+    // 4. Add window 4 on workspace 2, return to workspace 1 (focus column 1), open Overview,
+    // preview ws 2, and PullToCurrent window 4 -> inserts adjacent to column 1 (`[1, 4, 2, 3]`)!
+    let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut reg));
+    add_win(&mut state, &mut reg, 4);
+    let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(1), Some(&mut reg));
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(&mut state, Action::OpenOverview, Some(&mut reg));
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::OverviewSwitchWorkspaceDelta(1),
+        Some(&mut reg),
+    );
+    assert_eq!(state.overview().selected, Some(WindowId(4)));
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::CloseOverview {
+            mode: kylver_core::CloseOverviewMode::PullToCurrent,
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(state.active_workspace(), 1);
+    assert_eq!(state.focused_window(), Some(WindowId(4)));
+    assert_eq!(
+        ws_order(&state, &mut reg, 1),
+        vec![WindowId(1), WindowId(4), WindowId(2), WindowId(3)],
+        "PullToCurrent into scroll must insert as a new column adjacent to focused column 1"
+    );
+}
+
+#[test]
 fn cancelled_resize_drag_preserves_proportion_width_and_auto_height() {
     let (mut state, mut reg) = new_scroll_harness(1920, 1080);
     add_win(&mut state, &mut reg, 1);

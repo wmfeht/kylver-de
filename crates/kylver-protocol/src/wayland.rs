@@ -130,7 +130,7 @@ mod tests {
         use wayland_client::Proxy;
 
         let iface = KylverShellManagerV1::interface();
-        assert_eq!(iface.version, 5);
+        assert_eq!(iface.version, 6);
         assert_eq!(iface.requests[12].name, "quit_session");
         assert_eq!(iface.requests[12].since, 2);
         assert_eq!(iface.requests[13].name, "set_night_light");
@@ -143,10 +143,16 @@ mod tests {
         assert_eq!(iface.requests[16].since, 5);
         assert_eq!(iface.requests[17].name, "set_keyboard_layout_index");
         assert_eq!(iface.requests[17].since, 5);
+        assert_eq!(iface.requests[18].name, "sync_app_catalog_fd");
+        assert_eq!(iface.requests[18].since, 6);
+        assert_eq!(iface.requests[19].name, "sync_activity_snapshot");
+        assert_eq!(iface.requests[19].since, 6);
         assert_eq!(iface.events[10].name, "dpms_changed");
         assert_eq!(iface.events[10].since, 4);
         assert_eq!(iface.events[11].name, "lock_state_changed");
         assert_eq!(iface.events[11].since, 4);
+        assert_eq!(iface.events[12].name, "launch_desktop_app");
+        assert_eq!(iface.events[12].since, 6);
         let _assert_quit_session: fn(&KylverShellManagerV1) = KylverShellManagerV1::quit_session;
         let _assert_set_night_light: fn(&KylverShellManagerV1, u32, u32, String) =
             KylverShellManagerV1::set_night_light;
@@ -157,6 +163,13 @@ mod tests {
             KylverShellManagerV1::switch_keyboard_layout;
         let _assert_set_keyboard_layout_index: fn(&KylverShellManagerV1, u32) =
             KylverShellManagerV1::set_keyboard_layout_index;
+        let _assert_sync_app_catalog_fd: fn(
+            &KylverShellManagerV1,
+            std::os::fd::BorrowedFd<'_>,
+            u32,
+        ) = KylverShellManagerV1::sync_app_catalog_fd;
+        let _assert_sync_activity_snapshot: fn(&KylverShellManagerV1, String) =
+            KylverShellManagerV1::sync_activity_snapshot;
 
         assert_eq!(PanelRole::Bar as u32, 0);
         assert_eq!(PanelRole::Launcher as u32, 1);
@@ -229,6 +242,12 @@ mod tests {
             ManagerEvent::LockStateChanged { locked, secure } => {
                 let _ = (locked, secure);
             }
+            ManagerEvent::LaunchDesktopApp {
+                desktop_id,
+                target_workspace,
+            } => {
+                let _ = (desktop_id, target_workspace);
+            }
         };
 
         let _assert_panel_events = |ev: PanelEvent| match ev {
@@ -285,7 +304,7 @@ mod tests {
         use wayland_server::Resource;
 
         let iface = KylverShellManagerV1::interface();
-        assert_eq!(iface.version, 5);
+        assert_eq!(iface.version, 6);
         assert_eq!(iface.requests[12].name, "quit_session");
         assert_eq!(iface.requests[12].since, 2);
         assert_eq!(iface.requests[13].name, "set_night_light");
@@ -298,10 +317,16 @@ mod tests {
         assert_eq!(iface.requests[16].since, 5);
         assert_eq!(iface.requests[17].name, "set_keyboard_layout_index");
         assert_eq!(iface.requests[17].since, 5);
+        assert_eq!(iface.requests[18].name, "sync_app_catalog_fd");
+        assert_eq!(iface.requests[18].since, 6);
+        assert_eq!(iface.requests[19].name, "sync_activity_snapshot");
+        assert_eq!(iface.requests[19].since, 6);
         assert_eq!(iface.events[10].name, "dpms_changed");
         assert_eq!(iface.events[10].since, 4);
         assert_eq!(iface.events[11].name, "lock_state_changed");
         assert_eq!(iface.events[11].since, 4);
+        assert_eq!(iface.events[12].name, "launch_desktop_app");
+        assert_eq!(iface.events[12].since, 6);
 
         assert_eq!(PanelRole::Bar as u32, 0);
         assert_eq!(PanelRole::Notification as u32, 5);
@@ -382,6 +407,12 @@ mod tests {
             }
             ManagerRequest::SetKeyboardLayoutIndex { index } => {
                 let _ = index;
+            }
+            ManagerRequest::SyncAppCatalogFd { memfd, byte_size } => {
+                let _ = (memfd, byte_size);
+            }
+            ManagerRequest::SyncActivitySnapshot { json_payload } => {
+                let _ = json_payload;
             }
         };
 

@@ -1,5 +1,5 @@
 //! Zero-`unsafe` double-buffered Linux `memfd` ring for streaming CPU-rasterized Rune instances,
-//! incremental `R8` glyph atlas strips, and incremental RGBA8 [`rune::render::ImageAtlas`] page
+//! incremental `R8` glyph atlas strips, and incremental RGBA8 `rune::render::ImageAtlas` page
 //! updates from `kylver-shell` / `kylver-settings` to `kylver`.
 //!
 //! # Binary Layout
@@ -187,7 +187,7 @@ pub enum ShmRingError {
 /// Borrowed per-page RGBA8 image atlas update passed to [`ShmRingWriter::write_slot_image_delta`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImagePageUpdate<'a> {
-    /// Zero-based page index in Rune's [`rune::render::ImageAtlas`].
+    /// Zero-based page index in Rune's `rune::render::ImageAtlas`.
     pub page_idx: u32,
     /// `true` if the page is active (`width > 0 && height > 0`); `false` if emptied/inactive.
     pub active: bool,
@@ -206,7 +206,7 @@ pub struct ImagePageUpdate<'a> {
 /// Owned per-page RGBA8 image atlas update decoded by [`ShmRingReader::read_slot_image_delta`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedImagePageUpdate {
-    /// Zero-based page index in Rune's [`rune::render::ImageAtlas`].
+    /// Zero-based page index in Rune's `rune::render::ImageAtlas`.
     pub page_idx: u32,
     /// `true` if the page is active; `false` if emptied/inactive.
     pub active: bool,

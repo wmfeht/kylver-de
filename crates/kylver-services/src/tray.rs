@@ -105,6 +105,9 @@ pub struct TrayItem {
     pub service_key: String,
     /// D-Bus bus name owning this SNI object.
     pub bus_name: String,
+    /// D-Bus connection owner Unix PID resolved via `org.freedesktop.DBus.GetConnectionUnixProcessID`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_pid: Option<u32>,
     /// D-Bus object path (typically `/StatusNotifierItem`).
     pub object_path: String,
     /// Application-reported `Id` property (e.g. `"steam"`, `"nm-applet"`).
@@ -1243,10 +1246,17 @@ impl TrayService {
             .map(|(k, (b, p))| (k.clone(), b.clone(), p.clone()))
             .collect();
 
+        let dbus_proxy = DBusProxy::new(conn).await.ok();
         let mut items = Vec::with_capacity(entries.len());
         for (service_key, bus_name, object_path) in entries {
             if let Some(item) = self
-                .fetch_sni_item(conn, &service_key, &bus_name, &object_path)
+                .fetch_sni_item(
+                    conn,
+                    dbus_proxy.as_ref(),
+                    &service_key,
+                    &bus_name,
+                    &object_path,
+                )
                 .await
             {
                 items.push(item);
@@ -1283,6 +1293,7 @@ impl TrayService {
     async fn fetch_sni_item(
         &self,
         conn: &Connection,
+        dbus_proxy: Option<&DBusProxy<'_>>,
         service_key: &str,
         bus_name: &str,
         object_path: &str,
@@ -1417,9 +1428,19 @@ impl TrayService {
             .map(|p| p.to_string())
             .filter(|p| !p.is_empty() && p != "/");
 
+        let owner_pid = match (dbus_proxy, zbus::names::BusName::try_from(bus_name).ok()) {
+            (Some(dbus), Some(parsed_bus)) => dbus
+                .get_connection_unix_process_id(parsed_bus)
+                .await
+                .ok()
+                .filter(|&pid| pid > 0),
+            _ => None,
+        };
+
         Some(TrayItem {
             service_key: service_key.to_owned(),
             bus_name: bus_name.to_owned(),
+            owner_pid,
             object_path: object_path.to_owned(),
             id,
             title,
@@ -1625,6 +1646,7 @@ mod tests {
             TrayItem {
                 service_key: ":1.1/StatusNotifierItem".to_owned(),
                 bus_name: ":1.1".to_owned(),
+                owner_pid: None,
                 object_path: "/StatusNotifierItem".to_owned(),
                 id: "steam".to_owned(),
                 title: "Steam".to_owned(),
@@ -1642,6 +1664,7 @@ mod tests {
             TrayItem {
                 service_key: ":1.2/StatusNotifierItem".to_owned(),
                 bus_name: ":1.2".to_owned(),
+                owner_pid: None,
                 object_path: "/StatusNotifierItem".to_owned(),
                 id: "nm-applet".to_owned(),
                 title: "Network".to_owned(),
@@ -1659,6 +1682,7 @@ mod tests {
             TrayItem {
                 service_key: ":1.3/StatusNotifierItem".to_owned(),
                 bus_name: ":1.3".to_owned(),
+                owner_pid: None,
                 object_path: "/StatusNotifierItem".to_owned(),
                 id: "hidden".to_owned(),
                 title: "Hidden".to_owned(),

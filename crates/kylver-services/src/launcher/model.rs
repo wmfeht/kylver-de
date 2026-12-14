@@ -728,6 +728,7 @@ mod tests {
             maximized: false,
             urgent: false,
             geometry: [0, 0, 800, 600],
+            ..WindowSummary::default()
         };
         let entry = OpenWindowEntry::from(&summary);
         assert_eq!(entry.item_id(), "window.77");

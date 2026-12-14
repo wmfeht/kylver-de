@@ -2946,9 +2946,11 @@ mod tests {
         assert!(big_h > base_h, "1.5x font scale must heighten tooltip");
 
         // Custom monospace family shapes wider on narrow glyphs than proportional Inter.
+        // Using the CSS family list `"ui-monospace, monospace"` resolves to the platform's
+        // installed monospace font regardless of which specific distro font pack is present.
         let prop_style = TooltipStyle::default();
         let mono_style = TooltipStyle {
-            font_family: Some("DejaVu Sans Mono".to_owned()),
+            font_family: Some("ui-monospace, monospace".to_owned()),
             ..TooltipStyle::default()
         };
         let (prop_w, _) = estimate_tooltip_size_with_style("iiiiiiiiiiiiii", &prop_style);
@@ -3003,7 +3005,8 @@ mod tests {
         let sample = "iiiiiiiiiiiiii";
         let baseline = estimate_tooltip_size(sample);
 
-        let _families = rune::text::with_families("DejaVu Sans Mono", "DejaVu Sans Mono");
+        let _families =
+            rune::text::with_families("ui-monospace, monospace", "ui-monospace, monospace");
         let under_override_default = estimate_tooltip_size(sample);
         let under_override_explicit_inter = estimate_tooltip_size_with_style(
             sample,
@@ -3015,7 +3018,7 @@ mod tests {
         let under_override_mono = estimate_tooltip_size_with_style(
             sample,
             &TooltipStyle {
-                font_family: Some("DejaVu Sans Mono".to_owned()),
+                font_family: Some("ui-monospace, monospace".to_owned()),
                 ..TooltipStyle::default()
             },
         );
@@ -3027,7 +3030,7 @@ mod tests {
         assert_eq!(under_override_explicit_inter, baseline);
         assert!(
             under_override_mono.0 > baseline.0,
-            "explicit DejaVu Sans Mono must still measure wider than Inter: mono={under_override_mono:?}, inter={baseline:?}"
+            "explicit ui-monospace must still measure wider than Inter: mono={under_override_mono:?}, inter={baseline:?}"
         );
     }
 

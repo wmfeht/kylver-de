@@ -262,6 +262,7 @@ pub fn build_compositor_snapshot(
                     maximized: false,
                     urgent: false,
                     geometry: [80, 60, 1200, 760],
+                    ..WindowSummary::default()
                 },
                 WindowSummary {
                     id: 102,
@@ -274,6 +275,7 @@ pub fn build_compositor_snapshot(
                     maximized: false,
                     urgent: false,
                     geometry: [0, 32, 720, 868],
+                    ..WindowSummary::default()
                 },
                 WindowSummary {
                     id: 103,
@@ -286,6 +288,7 @@ pub fn build_compositor_snapshot(
                     maximized: false,
                     urgent: false,
                     geometry: [0, 32, 1440, 868],
+                    ..WindowSummary::default()
                 },
                 WindowSummary {
                     id: 104,
@@ -298,6 +301,7 @@ pub fn build_compositor_snapshot(
                     maximized: false,
                     urgent: false,
                     geometry: [0, 32, 1440, 868],
+                    ..WindowSummary::default()
                 },
             ];
             CompositorSnapshot {
@@ -419,6 +423,7 @@ pub fn build_compositor_snapshot(
                     maximized: false,
                     urgent: false,
                     geometry: [0, 32, 720, 868],
+                    ..WindowSummary::default()
                 },
                 WindowSummary {
                     id: 102,
@@ -431,6 +436,7 @@ pub fn build_compositor_snapshot(
                     maximized: false,
                     urgent: false,
                     geometry: [720, 32, 720, 434],
+                    ..WindowSummary::default()
                 },
                 WindowSummary {
                     id: 103,
@@ -443,6 +449,7 @@ pub fn build_compositor_snapshot(
                     maximized: false,
                     urgent: false,
                     geometry: [720, 466, 720, 434],
+                    ..WindowSummary::default()
                 },
                 WindowSummary {
                     id: 104,
@@ -455,6 +462,7 @@ pub fn build_compositor_snapshot(
                     maximized: false,
                     urgent: false,
                     geometry: [0, 32, 1440, 868],
+                    ..WindowSummary::default()
                 },
                 WindowSummary {
                     id: 105,
@@ -467,6 +475,7 @@ pub fn build_compositor_snapshot(
                     maximized: false,
                     urgent: false,
                     geometry: [0, 32, 1440, 868],
+                    ..WindowSummary::default()
                 },
             ],
             outputs: vec![primary_output, secondary_output],
@@ -681,6 +690,7 @@ fn build_pipewire_snapshot(profile: FixtureProfile) -> PipeWireSnapshot {
                     name: "Spotify".to_owned(),
                     description: "Playback".to_owned(),
                     app_name: Some("Spotify".to_owned()),
+                    sec_pid: None,
                     direction: AudioStreamDirection::Playback,
                     volume: 0.72,
                     volume_pct: 72,
@@ -692,6 +702,7 @@ fn build_pipewire_snapshot(profile: FixtureProfile) -> PipeWireSnapshot {
                     name: "Firefox".to_owned(),
                     description: "YouTube — Ambient Synth".to_owned(),
                     app_name: Some("Firefox".to_owned()),
+                    sec_pid: None,
                     direction: AudioStreamDirection::Playback,
                     volume: 0.40,
                     volume_pct: 40,
@@ -766,6 +777,7 @@ fn build_pipewire_snapshot(profile: FixtureProfile) -> PipeWireSnapshot {
                     name: "Spotify".to_owned(),
                     description: "Music Playback".to_owned(),
                     app_name: Some("Spotify".to_owned()),
+                    sec_pid: None,
                     direction: AudioStreamDirection::Playback,
                     volume: 0.80,
                     volume_pct: 80,
@@ -777,6 +789,7 @@ fn build_pipewire_snapshot(profile: FixtureProfile) -> PipeWireSnapshot {
                     name: "Firefox".to_owned(),
                     description: "Audio Stream".to_owned(),
                     app_name: Some("Firefox".to_owned()),
+                    sec_pid: None,
                     direction: AudioStreamDirection::Playback,
                     volume: 0.50,
                     volume_pct: 50,
@@ -1224,6 +1237,8 @@ fn build_media_players(profile: FixtureProfile) -> Vec<MprisPlayer> {
                 bus_name: "org.mpris.MediaPlayer2.spotify".to_owned(),
                 key: "spotify".to_owned(),
                 identity: "Spotify".to_owned(),
+                desktop_entry: Some("spotify".to_owned()),
+                owner_pid: None,
                 playback_status: PlaybackStatus::Playing,
                 title: "Midnight City".to_owned(),
                 artist: "M83".to_owned(),
@@ -1246,6 +1261,8 @@ fn build_media_players(profile: FixtureProfile) -> Vec<MprisPlayer> {
                 bus_name: "org.mpris.MediaPlayer2.firefox.instance_1".to_owned(),
                 key: "firefox".to_owned(),
                 identity: "Firefox".to_owned(),
+                desktop_entry: Some("firefox".to_owned()),
+                owner_pid: None,
                 playback_status: PlaybackStatus::Paused,
                 title: "Kylver Architecture Walkthrough".to_owned(),
                 artist: "Kylver Dev".to_owned(),
@@ -1270,6 +1287,8 @@ fn build_media_players(profile: FixtureProfile) -> Vec<MprisPlayer> {
                 bus_name: "org.mpris.MediaPlayer2.spotify".to_owned(),
                 key: "spotify".to_owned(),
                 identity: "Spotify".to_owned(),
+                desktop_entry: Some("spotify".to_owned()),
+                owner_pid: None,
                 playback_status: PlaybackStatus::Playing,
                 title: "A Very Long Ambient Synthwave Track Title Testing Horizontal Bar Marquee"
                     .to_owned(),
@@ -1293,6 +1312,8 @@ fn build_media_players(profile: FixtureProfile) -> Vec<MprisPlayer> {
                 bus_name: "org.mpris.MediaPlayer2.firefox.instance_1".to_owned(),
                 key: "firefox".to_owned(),
                 identity: "Firefox".to_owned(),
+                desktop_entry: Some("firefox".to_owned()),
+                owner_pid: None,
                 playback_status: PlaybackStatus::Paused,
                 title: "Wayland Layer-Shell Deep Dive".to_owned(),
                 artist: "Desktop Engineering".to_owned(),
@@ -1315,6 +1336,8 @@ fn build_media_players(profile: FixtureProfile) -> Vec<MprisPlayer> {
                 bus_name: "org.mpris.MediaPlayer2.vlc".to_owned(),
                 key: "vlc".to_owned(),
                 identity: "VLC Media Player".to_owned(),
+                desktop_entry: Some("vlc".to_owned()),
+                owner_pid: None,
                 playback_status: PlaybackStatus::Paused,
                 title: "capture-demo.mp4".to_owned(),
                 artist: String::new(),
@@ -1526,6 +1549,7 @@ fn build_tray_snapshot(profile: FixtureProfile) -> TraySnapshot {
     let make_item = |id: &str, title: &str, status: TrayStatus| TrayItem {
         service_key: format!(":1.42/org/ayatana/NotificationItem/{id}"),
         bus_name: format!("org.kylver.fixture.{id}"),
+        owner_pid: None,
         object_path: "/StatusNotifierItem".to_owned(),
         id: id.to_owned(),
         title: title.to_owned(),

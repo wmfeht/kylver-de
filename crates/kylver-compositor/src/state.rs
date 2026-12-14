@@ -3,17 +3,22 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::{BufRead, BufReader, Write},
-    os::unix::{io::OwnedFd, net::UnixStream},
+    os::unix::{
+        io::{AsFd, OwnedFd},
+        net::UnixStream,
+    },
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use kylver_core::{
-    Action, AudioAction, BrightnessAction, BrightnessTarget, CompositorState as CoreState,
-    DEFAULT_OVERVIEW_LABEL_GAP, DpmsMode, Effect, GesturePhase, KeyChord, KeyModifiers,
-    MediaAction, NotificationAction, OutputId, OutputInsets, Rect, ResizeEdges, Size, SpringConfig,
-    SpringReconciler, WindowDecorationContext, WindowId, WindowPose,
+    Action, AudioAction, BrightnessAction, BrightnessTarget, CloseOverviewMode,
+    CompositorState as CoreState, DEFAULT_OVERVIEW_LABEL_GAP, DpmsMode, Effect, GesturePhase,
+    KeyChord, KeyModifiers, MediaAction, NotificationAction, OVERVIEW_FILTER_HUD_INSET, OutputId,
+    OutputInsets, OverviewDirection, OverviewItemId, Rect, ResizeEdges, Size, SpringConfig,
+    SpringReconciler, StashSuspendState, WindowDecorationContext, WindowId, WindowPose,
+    hit_test_card_or_label_scrolled,
 };
 use kylver_gpu::{
     CaptureDmabufFormat, ClientBufferId, DrmFormatModifier, PanelId, ScanoutFormatModifier,
@@ -25,10 +30,10 @@ use kylver_luau::{
 };
 use kylver_protocol::{
     ipc::{
-        CaptureAction, CaptureAudioMode, CaptureEventPayload, CaptureOverlayMode, CaptureTarget,
-        CompositorSnapshot, CursorSnapshot, InputDeviceSummary, InputSnapshot,
-        KeyboardLayoutSnapshot, KeyboardLockState, NightLightCommand, NightLightSnapshot,
-        OutputSummary, OverviewSnapshot, WindowSummary, WorkspaceSnapshot,
+        AppCatalogWireEntry, CaptureAction, CaptureAudioMode, CaptureEventPayload,
+        CaptureOverlayMode, CaptureTarget, CompositorSnapshot, CursorSnapshot, InputDeviceSummary,
+        InputSnapshot, KeyboardLayoutSnapshot, KeyboardLockState, NightLightCommand,
+        NightLightSnapshot, OutputSummary, OverviewSnapshot, WindowSummary, WorkspaceSnapshot,
     },
     wayland::server::{
         kylver_rune_surface_manager_v1::KylverRuneSurfaceManagerV1,
@@ -219,9 +224,14 @@ use crate::{
     session_lock::SessionLockRuntime,
     shell_protocol::{ShellPanelRecord, ShellProtocolState, panel_layer_rank},
     shell_supervisor::{ShellOwnershipMode, SupervisorStatus},
+    stash::{
+        OverviewConfig, StashConfig, StashEvalDecision, StashSuspendManager, StashWindowContext,
+        open_pidfd,
+    },
     syncobj::{
         SyncobjInitStatus, build_vulkan_dmabuf_feedback, clear_surface_sync_points,
         evaluate_syncobj_readiness, snapshot_surface_sync_points,
+        surface_has_unsignaled_acquire_point,
     },
     theme_watch::ThemeWatcher,
     xkb_state::XkbRuntimeState,
@@ -236,6 +246,11 @@ const MIN_WORKSPACE_SLOTS: u32 = 5;
 /// Minimum elapsed time between accepted `xdg_system_bell_v1::ring` requests per client (or for
 /// unattributed / global visual bell pulses) to prevent bell storms from misbehaving clients.
 pub const BELL_MIN_INTERVAL: Duration = Duration::from_millis(150);
+
+/// Maximum window after an overview `xdg_toplevel::close` request during which a transient modal
+/// dialog (`xdg_toplevel::set_parent`) or `xdg_activation_v1` request triggers automatic
+/// `"Save changes?"` modal rescue out of overview/Stash.
+const OVERVIEW_CLOSE_RESCUE_WINDOW: Duration = Duration::from_secs(10);
 
 /// Visual decay duration for a compositor visual bell pulse.
 pub const VISUAL_BELL_DURATION: Duration = Duration::from_millis(180);
@@ -651,6 +666,70 @@ struct ActiveKeyRepeat {
     interval: Duration,
 }
 
+/// TTL for pending ghost-card launch workspace affinity entries (`15 s`).
+const GHOST_LAUNCH_AFFINITY_TTL: Duration = Duration::from_secs(15);
+/// Maximum concurrent pending ghost-card launch affinity entries tracked by [`KylverState`].
+const MAX_PENDING_GHOST_LAUNCH_AFFINITIES: usize = 16;
+
+/// Short-lived launch affinity recorded when executing [`Effect::LaunchDesktopApp`] so slow-starting
+/// applications still map onto the workspace where the user triggered the ghost launch even if the
+/// user switches workspaces during startup.
+#[derive(Debug, Clone)]
+struct PendingGhostLaunchAffinity {
+    desktop_id: String,
+    app_id: String,
+    exec_basename: String,
+    target_workspace: u32,
+    target_output: OutputId,
+    expires_at: Instant,
+}
+
+impl PendingGhostLaunchAffinity {
+    fn matches_app_id(&self, incoming_app_id: &str) -> bool {
+        let needle = incoming_app_id.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        let needle_leaf = needle.rsplit('.').next().unwrap_or(needle);
+        let check = |cand: &str| {
+            let trimmed = cand.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            if trimmed.eq_ignore_ascii_case(needle) {
+                return true;
+            }
+            let cand_leaf = trimmed.rsplit('.').next().unwrap_or(trimmed);
+            !cand_leaf.is_empty()
+                && (cand_leaf.eq_ignore_ascii_case(needle)
+                    || cand_leaf.eq_ignore_ascii_case(needle_leaf))
+        };
+        check(&self.app_id) || check(&self.desktop_id) || check(&self.exec_basename)
+    }
+}
+
+/// Cached desktop application metadata synced from `kylver-shell` over `kylver_shell_v1` v6 for
+/// ghost card rendering (icon lookup, display name) and disconnected-shell fallback execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedGhostAppMeta {
+    /// Canonical `.desktop` entry ID (e.g. `"org.gimp.GIMP"`).
+    pub desktop_id: String,
+    /// Localized display name (e.g. `"GIMP"`).
+    pub name: String,
+    /// Wayland `app_id` / `StartupWMClass`.
+    pub app_id: String,
+    /// Basename of the `.desktop` executable (e.g. `"gimp"`, `"firefox"`).
+    pub exec_basename: String,
+    /// Raw `.desktop` `Icon=` name.
+    pub icon_name: String,
+    /// Resolved absolute path to the PNG/SVG icon file on disk, if available.
+    pub icon_path: Option<String>,
+    /// Fallback command argv used when `kylver-shell` is disconnected.
+    pub exec_argv: Vec<String>,
+    /// Whether the `.desktop` entry specifies `Terminal=true`.
+    pub terminal: bool,
+}
+
 /// Tracks an unmapped Wayland `xdg_toplevel` until its first buffer commit or explicit user move
 /// so a subsequent `xdg_toplevel::set_parent` can relocate the child onto its parent's workspace
 /// and output while cleanly restoring focus and any temporarily exited fullscreen/maximized state
@@ -859,6 +938,41 @@ pub struct KylverState {
     /// Bounded compositor-side clipboard persistence store with `x-kde-passwordManagerHint`
     /// zero-leak protection.
     pub clipboard_persistence: ClipboardPersistenceStore,
+    /// Hybrid Window Stash suspension manager (`WaylandSuspended` + `systemd --user`
+    /// `FreezeUnit`/`ThawUnit`).
+    pub stash: StashSuspendManager,
+    /// Cached synced Start Menu app catalog metadata & fallback `exec_argv` keyed by `desktop_id`.
+    app_catalog_cache: HashMap<String, CachedGhostAppMeta>,
+    /// Short-lived workspace affinities for recently launched overview ghost apps (`15 s` TTL).
+    pending_ghost_launches: Vec<PendingGhostLaunchAffinity>,
+    /// Newly mapped windows that have not yet received their first non-empty `app_id` (or an
+    /// explicit `xdg_activation_v1` routing), eligible once for ghost-launch workspace affinity.
+    unrouted_new_windows: HashSet<WindowId>,
+    /// Captured `(pid, pidfd)` per native Wayland toplevel window (recorded on `new_toplevel` to
+    /// prevent PID-reuse TOCTOU windows between window creation and stashing).
+    wayland_window_pidfds: HashMap<WindowId, (u32, OwnedFd)>,
+    /// Wayland client currently owning the clipboard (`wl_data_source` / data-control), if any.
+    pub(crate) clipboard_owner_client: Option<ClientId>,
+    /// Exact Wayland source `ObjectId` backing `clipboard_owner_client`, if known.
+    pub(crate) clipboard_owner_source:
+        Option<smithay::reexports::wayland_server::backend::ObjectId>,
+    /// Wayland client currently owning the primary selection (`zwp_primary_selection_source_v1`),
+    /// if any.
+    pub(crate) primary_selection_owner_client: Option<ClientId>,
+    /// Exact Wayland source `ObjectId` backing `primary_selection_owner_client`, if known.
+    pub(crate) primary_selection_owner_source:
+        Option<smithay::reexports::wayland_server::backend::ObjectId>,
+    /// Transient selection-owner `(ClientId, ObjectId)` captured from the exact Wayland selection
+    /// source resource during `SetSelection` / `SetPrimarySelection`.
+    pub(crate) pending_selection_owner_client: Option<(
+        ClientId,
+        smithay::reexports::wayland_server::backend::ObjectId,
+    )>,
+    /// Recent overview `xdg_toplevel::close` requests tracked for `"Save changes?"` modal rescue.
+    pub(crate) recent_overview_close_requests: HashMap<WindowId, Instant>,
+    /// Test-only set of windows simulated to have unsignaled `linux-drm-syncobj-v1` acquire points.
+    #[cfg(test)]
+    pub test_unsignaled_sync_windows: HashSet<WindowId>,
     /// `wp_viewporter` global state (critical for Chromium video/canvas/HiDPI scaling).
     pub viewporter_state: ViewporterState,
     /// `wp_single_pixel_buffer_v1` global state (used heavily by Chromium Ozone solid quads).
@@ -1238,7 +1352,7 @@ impl KylverState {
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&display_handle);
         let xwayland_keyboard_grab_state = XWaylandKeyboardGrabState::new::<Self>(&display_handle);
         let _shell_manager_global =
-            display_handle.create_global::<Self, KylverShellManagerV1, ()>(5, ());
+            display_handle.create_global::<Self, KylverShellManagerV1, ()>(6, ());
         let _rune_surface_manager_global =
             display_handle.create_global::<Self, KylverRuneSurfaceManagerV1, ()>(1, ());
         let _screencopy_global =
@@ -1253,6 +1367,11 @@ impl KylverState {
         let rune_surfaces = RuneSurfaceState::new();
         let capture = CaptureManager::new();
         let image_capture = ImageCopyCaptureManager::new();
+
+        #[cfg(test)]
+        let stash = StashSuspendManager::offline(StashConfig::default());
+        #[cfg(not(test))]
+        let stash = StashSuspendManager::with_systemd(StashConfig::load_default());
 
         #[cfg(test)]
         let input_store = InputConfigStore::in_memory(InputConfig::default());
@@ -1397,6 +1516,12 @@ impl KylverState {
             }
         }
 
+        #[cfg(test)]
+        let overview_cfg = OverviewConfig::default();
+        #[cfg(not(test))]
+        let overview_cfg = OverviewConfig::load_default();
+        core.set_overview_config(overview_cfg.cell_size, overview_cfg.max_ghost_cards);
+
         let now = Instant::now();
         let spring_config = SpringConfig {
             workspace_slide_gap: initial_theme.tokens.motion.workspace_slide_gap,
@@ -1495,6 +1620,19 @@ impl KylverState {
             ext_data_control_state,
             wlr_data_control_state,
             clipboard_persistence,
+            stash,
+            app_catalog_cache: HashMap::new(),
+            pending_ghost_launches: Vec::new(),
+            unrouted_new_windows: HashSet::new(),
+            wayland_window_pidfds: HashMap::new(),
+            clipboard_owner_client: None,
+            clipboard_owner_source: None,
+            primary_selection_owner_client: None,
+            primary_selection_owner_source: None,
+            pending_selection_owner_client: None,
+            recent_overview_close_requests: HashMap::new(),
+            #[cfg(test)]
+            test_unsignaled_sync_windows: HashSet::new(),
             viewporter_state,
             single_pixel_buffer_state,
             fractional_scale_state,
@@ -2084,9 +2222,7 @@ impl KylverState {
                 },
                 Some(&mut self.layout_registry),
             );
-            for effect in cancel_effects {
-                self.execute_effect(effect);
-            }
+            self.execute_effects(cancel_effects);
         }
         if !self.core.is_locked() {
             match &action {
@@ -2119,6 +2255,11 @@ impl KylverState {
                 | Action::SetMaximized { .. }
                 | Action::ToggleMaximize
                 | Action::SetUrgent { .. }
+                | Action::StashFocused
+                | Action::StashWindow(_)
+                | Action::UnstashWindow { .. }
+                | Action::ToggleStashSelectedInOverview
+                | Action::WindowSuspendStateChanged { .. }
         ) {
             self.metadata_revision = self.metadata_revision.wrapping_add(1);
         }
@@ -2127,8 +2268,10 @@ impl KylverState {
             Action::FocusWindow { .. }
                 | Action::UpdateGrab { .. }
                 | Action::WindowCommittedSize { .. }
+                | Action::OverviewHoverItem(_)
                 | Action::OverviewHoverWindow(_)
                 | Action::OverviewPanCamera(_)
+                | Action::OverviewScrollY(_)
                 | Action::OverviewFilterAppend(_)
                 | Action::OverviewFilterPop
                 | Action::OverviewFilterPopWord
@@ -2143,8 +2286,10 @@ impl KylverState {
             action,
             Action::UpdateGrab { .. }
                 | Action::WindowCommittedSize { .. }
+                | Action::OverviewHoverItem(_)
                 | Action::OverviewHoverWindow(_)
                 | Action::OverviewPanCamera(_)
+                | Action::OverviewScrollY(_)
                 | Action::LayoutGesture {
                     phase: GesturePhase::Update,
                     ..
@@ -2156,6 +2301,16 @@ impl KylverState {
         );
         let prev_workspace_layouts =
             persist_layout_change.then(|| self.core.workspace_layouts().clone());
+        let added_window_id = match action {
+            Action::WindowAdded { id } => Some(id),
+            _ => None,
+        };
+        let metadata_app_id = match &action {
+            Action::WindowMetadataChanged { id, app_id, .. } if !app_id.trim().is_empty() => {
+                Some((*id, app_id.clone()))
+            }
+            _ => None,
+        };
         let removed_window_id = match action {
             Action::WindowRemoved { id } => Some(id),
             _ => None,
@@ -2170,10 +2325,17 @@ impl KylverState {
         {
             self.persist_workspace_layouts();
         }
-        for effect in effects {
-            self.execute_effect(effect);
+        self.execute_effects(effects);
+        if let Some(added_id) = added_window_id {
+            self.unrouted_new_windows.insert(added_id);
+        }
+        if let Some((meta_id, app_id)) = metadata_app_id
+            && self.unrouted_new_windows.remove(&meta_id)
+        {
+            self.try_apply_ghost_launch_affinity(meta_id, &app_id, Instant::now());
         }
         if let Some(removed_id) = removed_window_id {
+            self.unrouted_new_windows.remove(&removed_id);
             self.image_capture.handle_window_removed(removed_id);
         }
         if !self.core.is_locked() && self.image_capture.has_damage_tracking_sessions() {
@@ -2196,9 +2358,7 @@ impl KylverState {
                         cycle_action.clone(),
                         Some(&mut self.layout_registry),
                     );
-                    for effect in step_effects {
-                        self.execute_effect(effect);
-                    }
+                    self.execute_effects(step_effects);
                     let Some(cur) = self.core.focused_window() else {
                         resolved = None;
                         break;
@@ -2220,9 +2380,7 @@ impl KylverState {
                     Action::FocusWindow { id: target_modal },
                     Some(&mut self.layout_registry),
                 );
-                for effect in modal_effects {
-                    self.execute_effect(effect);
-                }
+                self.execute_effects(modal_effects);
             }
         }
         let now_overview = self.core.is_overview_active();
@@ -2243,9 +2401,7 @@ impl KylverState {
                 },
                 Some(&mut self.layout_registry),
             );
-            for effect in cancel_effects {
-                self.execute_effect(effect);
-            }
+            self.execute_effects(cancel_effects);
         }
         if now_overview {
             self.deactivate_pointer_constraint();
@@ -2367,6 +2523,15 @@ impl KylverState {
         let perf_snap = self.perf.snapshot();
         let overview = if self.core.is_overview_active() {
             let ov = self.core.overview();
+            let ghost_app_ids: Vec<String> = ov
+                .filtered_items
+                .iter()
+                .filter_map(|item| item.ghost_app_id().map(str::to_owned))
+                .collect();
+            let selected_ghost_app_id = ov
+                .selected_item
+                .as_ref()
+                .and_then(|item| item.ghost_app_id().map(str::to_owned));
             Some(OverviewSnapshot {
                 active: ov.active,
                 workspace: ov.workspace,
@@ -2374,6 +2539,11 @@ impl KylverState {
                 window_ids: ov.items.iter().map(|id| id.0).collect(),
                 filter_query: ov.filter_query.clone(),
                 total_window_count: ov.all_items.len(),
+                ghost_app_ids,
+                selected_ghost_app_id,
+                scroll_x: ov.camera_x,
+                scroll_y: ov.camera_y,
+                stashed_window_count: self.core.stash_len(),
             })
         } else {
             None
@@ -2753,7 +2923,9 @@ impl KylverState {
         self.core
             .window_order()
             .iter()
-            .filter_map(|&id| {
+            .copied()
+            .chain(self.core.stashed_window_order())
+            .filter_map(|id| {
                 let win_state = self.core.window(id)?;
                 let (app_id, title) = self
                     .windows
@@ -2784,6 +2956,8 @@ impl KylverState {
                     maximized: win_state.maximized,
                     urgent: win_state.urgent,
                     geometry,
+                    stashed: win_state.stashed,
+                    suspend_state: win_state.stash_suspend_state.as_str().to_owned(),
                 })
             })
             .collect()
@@ -3126,9 +3300,14 @@ impl KylverState {
     }
 
     /// Focuses window `id`, switching to its workspace first if needed. Returns `true` if the
-    /// window exists.
+    /// window exists and is not stashed.
     pub fn focus_window(&mut self, id: WindowId) -> bool {
-        let Some(workspace) = self.core.window(id).map(|w| w.workspace) else {
+        let Some(workspace) = self
+            .core
+            .window(id)
+            .filter(|w| !w.stashed)
+            .map(|w| w.workspace)
+        else {
             return false;
         };
         if workspace != self.core.active_workspace() {
@@ -3240,8 +3419,816 @@ impl KylverState {
         SettingsLaunchOutcome::Spawned { program, args }
     }
 
+    /// Updates the compositor's `[stash]` configuration and immediately re-evaluates all stashed
+    /// windows.
+    pub fn set_stash_config(&mut self, config: StashConfig) {
+        self.stash.set_config(config);
+        self.reevaluate_stashed_windows();
+    }
+
+    /// Updates the compositor's `[overview]` configuration (`cell_size`, `max_ghost_cards`) and
+    /// syncs it into [`kylver_core::CompositorState`].
+    pub fn set_overview_config(&mut self, config: OverviewConfig) {
+        let sanitized = config.sanitized();
+        self.core
+            .set_overview_config(sanitized.cell_size, sanitized.max_ghost_cards);
+        self.metadata_revision = self.metadata_revision.wrapping_add(1);
+    }
+
+    /// Reloads layered `[stash]` and `[overview]` sections from `shell.toml` / `kylver.toml`
+    /// default paths and applies them live.
+    pub fn reload_shell_toml_config(&mut self) {
+        self.set_stash_config(StashConfig::load_default());
+        self.set_overview_config(OverviewConfig::load_default());
+    }
+
+    /// Reloads layered `[stash]` and `[overview]` sections from explicit `paths` in ascending
+    /// precedence order and applies them live.
+    pub fn reload_shell_toml_from_paths(&mut self, paths: &[PathBuf]) {
+        self.set_stash_config(StashConfig::load_layered(paths));
+        self.set_overview_config(OverviewConfig::load_layered(paths));
+    }
+
+    fn record_ghost_launch_affinity(
+        &mut self,
+        desktop_id: &str,
+        target_workspace: u32,
+        target_output: OutputId,
+        now: Instant,
+    ) {
+        self.pending_ghost_launches
+            .retain(|entry| entry.expires_at > now);
+        while self.pending_ghost_launches.len() >= MAX_PENDING_GHOST_LAUNCH_AFFINITIES {
+            self.pending_ghost_launches.remove(0);
+        }
+        let meta = self.ghost_app_meta(desktop_id);
+        let app_id = meta
+            .as_ref()
+            .map_or_else(|| desktop_id.to_owned(), |m| m.app_id.clone());
+        let exec_basename = meta
+            .as_ref()
+            .map_or_else(String::new, |m| m.exec_basename.clone());
+        self.pending_ghost_launches
+            .push(PendingGhostLaunchAffinity {
+                desktop_id: desktop_id.to_owned(),
+                app_id,
+                exec_basename,
+                target_workspace: target_workspace.max(1),
+                target_output,
+                expires_at: now + GHOST_LAUNCH_AFFINITY_TTL,
+            });
+    }
+
+    fn try_apply_ghost_launch_affinity(&mut self, id: WindowId, app_id: &str, now: Instant) {
+        self.pending_ghost_launches
+            .retain(|entry| entry.expires_at > now);
+        let Some(idx) = self
+            .pending_ghost_launches
+            .iter()
+            .position(|entry| entry.matches_app_id(app_id))
+        else {
+            return;
+        };
+        let affinity = self.pending_ghost_launches.remove(idx);
+        let current_ws = self
+            .core
+            .window(id)
+            .filter(|w| !w.stashed)
+            .map(|w| w.workspace);
+        if let Some(ws) = current_ws
+            && ws != affinity.target_workspace
+        {
+            info!(
+                ?id,
+                app_id,
+                desktop_id = %affinity.desktop_id,
+                from_workspace = ws,
+                target_workspace = affinity.target_workspace,
+                target_output = ?affinity.target_output,
+                "routing newly mapped ghost-launched window to launch affinity workspace"
+            );
+            self.dispatch(Action::MoveWindowsToWorkspace {
+                windows: vec![id],
+                workspace: affinity.target_workspace,
+            });
+            self.sync_window_output_membership(id);
+        }
+    }
+
+    /// Ingests a synced Start Menu application catalog from `kylver-shell` (`sync_app_catalog_fd`
+    /// v6), caches display metadata & fallback `exec_argv` keyed by `desktop_id`, and dispatches
+    /// [`Action::SyncAppCatalog`] so `Mod+O` ghost cards evaluate synchronously at 0 ms latency.
+    pub fn on_shell_app_catalog_sync(&mut self, wire_entries: Vec<AppCatalogWireEntry>) {
+        let mut next_cache = HashMap::with_capacity(wire_entries.len());
+        let mut core_entries = Vec::with_capacity(wire_entries.len());
+
+        for entry in wire_entries {
+            let desktop_id = entry.desktop_id.trim();
+            if desktop_id.is_empty() {
+                continue;
+            }
+            let desktop_id = desktop_id.to_owned();
+            let app_id = if entry.app_id.trim().is_empty() {
+                desktop_id.clone()
+            } else {
+                entry.app_id.clone()
+            };
+            let name = if entry.name.trim().is_empty() {
+                desktop_id.clone()
+            } else {
+                entry.name.clone()
+            };
+            let icon_path = entry
+                .icon_path
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty());
+
+            next_cache.insert(
+                desktop_id.clone(),
+                CachedGhostAppMeta {
+                    desktop_id: desktop_id.clone(),
+                    name: name.clone(),
+                    app_id: app_id.clone(),
+                    exec_basename: entry.exec_basename.clone(),
+                    icon_name: entry.icon_name.clone(),
+                    icon_path: icon_path.clone(),
+                    exec_argv: entry.exec_argv,
+                    terminal: entry.terminal,
+                },
+            );
+
+            core_entries.push(kylver_core::AppCatalogEntry {
+                desktop_id,
+                name,
+                generic_name: entry.generic_name,
+                app_id,
+                keywords: entry.keywords,
+                exec_basename: entry.exec_basename,
+                icon_name: entry.icon_name,
+                icon_path,
+                pinned: entry.pinned,
+                recent_rank: entry.recent_rank,
+            });
+        }
+
+        self.app_catalog_cache = next_cache;
+        self.metadata_revision = self.metadata_revision.wrapping_add(1);
+        self.dispatch(Action::SyncAppCatalog(core_entries));
+    }
+
+    /// Looks up cached ghost launcher metadata for `desktop_id` (falling back to any entry synced
+    /// directly via [`Action::SyncAppCatalog`]).
+    #[must_use]
+    pub fn ghost_app_meta(&self, desktop_id: &str) -> Option<CachedGhostAppMeta> {
+        if let Some(meta) = self.app_catalog_cache.get(desktop_id) {
+            return Some(meta.clone());
+        }
+        self.core
+            .app_catalog()
+            .iter()
+            .find(|e| e.desktop_id == desktop_id)
+            .map(|e| CachedGhostAppMeta {
+                desktop_id: e.desktop_id.clone(),
+                name: if e.name.trim().is_empty() {
+                    e.desktop_id.clone()
+                } else {
+                    e.name.clone()
+                },
+                app_id: if e.app_id.trim().is_empty() {
+                    e.desktop_id.clone()
+                } else {
+                    e.app_id.clone()
+                },
+                exec_basename: e.exec_basename.clone(),
+                icon_name: e.icon_name.clone(),
+                icon_path: e.icon_path.clone(),
+                exec_argv: Vec::new(),
+                terminal: false,
+            })
+    }
+
+    fn spawn_process_effect(&mut self, program: &str, args: &[String]) {
+        #[cfg(test)]
+        self.spawned_commands
+            .push((program.to_owned(), args.to_vec()));
+        info!(
+            cmd = %program,
+            ?args,
+            wayland_display = %self.socket_name,
+            xwayland_display = ?self.xwayland_display,
+            "executing SpawnProcess effect"
+        );
+        let activation_token = self.mint_external_activation_token(None);
+        let (xcursor_theme, cursor_size_px) = self.effective_cursor_config();
+        let xcursor_size = cursor_size_px.to_string();
+        let mut cmd = crate::rlimit::command(program);
+        cmd.args(args)
+            .env("WAYLAND_DISPLAY", &self.socket_name)
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env("XDG_ACTIVATION_TOKEN", &activation_token)
+            .env("XCURSOR_SIZE", xcursor_size)
+            .env("XCURSOR_THEME", xcursor_theme)
+            .env_remove("WAYLAND_SOCKET");
+        if std::env::var("RUST_LOG")
+            .ok()
+            .is_some_and(|v| v.starts_with("kylver="))
+        {
+            cmd.env_remove("RUST_LOG");
+        }
+        if let Some(ref xdisp) = self.xwayland_display {
+            cmd.env("DISPLAY", xdisp);
+        } else {
+            cmd.env_remove("DISPLAY");
+        }
+        if let Err(err) = cmd.spawn() {
+            self.xdg_activation_state
+                .remove_token(&XdgActivationToken::from(activation_token));
+            warn!(cmd = %program, error = %err, "failed to spawn process");
+        }
+    }
+
+    /// Returns `true` if `xdg_wm_base::ping` hung-client checks should be sent for `id`.
+    ///
+    /// Always returns `false` for `ProcessFrozen` stashed windows so frozen clients are never
+    /// falsely flagged as unresponsive.
+    #[must_use]
+    pub fn should_ping_window(&self, id: WindowId) -> bool {
+        !self.stash.is_window_frozen(id)
+    }
+
+    /// Returns the shortest remaining duration until any stashed window's 250 ms freeze grace timer
+    /// expires at `now`.
+    #[must_use]
+    pub fn next_stash_freeze_deadline(&self, now: Instant) -> Option<Duration> {
+        self.stash.next_deadline(now)
+    }
+
+    /// Ingests an [`kylver_protocol::ipc::ActivitySnapshot`] pushed from `kylver-shell` over
+    /// `kylver_shell_v1` v6 and re-evaluates all stashed windows.
+    pub fn on_shell_activity_snapshot(&mut self, snapshot: kylver_protocol::ipc::ActivitySnapshot) {
+        self.stash.on_activity_snapshot(snapshot);
+        self.reevaluate_stashed_windows();
+    }
+
+    /// Shell-restart fail-safe: marks the shell activity snapshot stale so all new `FreezeUnit`
+    /// transitions hold at `WaylandSuspended` until a fresh `sync_activity_snapshot` arrives.
+    pub fn on_shell_activity_disconnected(&mut self) {
+        self.stash.on_shell_disconnected();
+    }
+
+    /// Flushes outgoing Wayland events to all clients, explicitly probing per-client flush status
+    /// for any `ClientId` currently owning a `ProcessFrozen` stashed window so sustained
+    /// `WouldBlock` (`EAGAIN`) backpressure proactively thaws that client instead of letting
+    /// `wayland-server` disconnect it.
+    ///
+    /// # Errors
+    /// Returns any non-`WouldBlock` I/O error returned by `display.flush_clients()`.
+    pub fn flush_display_clients(
+        &mut self,
+        display: &mut smithay::reexports::wayland_server::Display<Self>,
+    ) -> std::io::Result<()> {
+        let frozen_clients = self.frozen_window_client_ids();
+        for client_id in frozen_clients {
+            match display.backend().flush(Some(client_id.clone())) {
+                Ok(()) => self.stash.clear_client_backpressure(&client_id),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    self.on_frozen_client_flush_would_block(&client_id);
+                }
+                Err(_) => {}
+            }
+        }
+        match display.flush_clients() {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Returns distinct Wayland [`ClientId`]s that currently own at least one `ProcessFrozen`
+    /// window.
+    fn frozen_window_client_ids(&self) -> Vec<ClientId> {
+        let mut seen: HashSet<ClientId> = HashSet::new();
+        let mut out = Vec::new();
+        for win_id in self.stash.frozen_window_ids() {
+            if let Some(ManagedWindow::Wayland(tl)) = self.windows.get(&win_id)
+                && let Ok(client) = self.display_handle.get_client(tl.wl_surface().id())
+            {
+                let cid = client.id();
+                if seen.insert(cid.clone()) {
+                    out.push(cid);
+                }
+            }
+        }
+        out
+    }
+
+    /// Records a per-client `WouldBlock` (`EAGAIN`) flush event for `client_id` and proactively
+    /// thaws its `ProcessFrozen` windows once backpressure becomes sustained.
+    pub fn on_frozen_client_flush_would_block(&mut self, client_id: &ClientId) {
+        let windows_for_client: Vec<WindowId> = self
+            .stash
+            .frozen_window_ids()
+            .into_iter()
+            .filter(|&win_id| {
+                self.windows
+                    .get(&win_id)
+                    .and_then(|managed| match managed {
+                        ManagedWindow::Wayland(tl) => self
+                            .display_handle
+                            .get_client(tl.wl_surface().id())
+                            .ok()
+                            .map(|c| c.id()),
+                        ManagedWindow::X11(_) => None,
+                    })
+                    .as_ref()
+                    == Some(client_id)
+            })
+            .collect();
+        let transitions = self
+            .stash
+            .on_client_flush_backpressure(client_id.clone(), &windows_for_client);
+        for (win_id, state) in transitions {
+            self.mirror_window_suspend_state(win_id, state);
+        }
+    }
+
+    /// Immediately thaws any `ProcessFrozen` windows owned by `client_id` (e.g. before reading a
+    /// clipboard or primary-selection paste pipe from that client).
+    pub(crate) fn thaw_frozen_windows_for_client(&mut self, client_id: &ClientId) {
+        let matching_ids: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter_map(|(&win_id, managed)| {
+                let ManagedWindow::Wayland(tl) = managed else {
+                    return None;
+                };
+                let cid = self
+                    .display_handle
+                    .get_client(tl.wl_surface().id())
+                    .ok()?
+                    .id();
+                (&cid == client_id && self.stash.is_window_frozen(win_id)).then_some(win_id)
+            })
+            .collect();
+        for win_id in matching_ids {
+            if self.stash.thaw_window(win_id) {
+                self.mirror_window_suspend_state(win_id, StashSuspendState::WaylandSuspended);
+            }
+        }
+    }
+
+    /// Resolves the native Wayland client ID and OS peer PID for `id` (never XWayland), preferring
+    /// the PID captured at toplevel creation when available.
+    fn wayland_client_and_pid(&self, id: WindowId) -> Option<(ClientId, Option<u32>)> {
+        let ManagedWindow::Wayland(toplevel) = self.windows.get(&id)? else {
+            return None;
+        };
+        let client = self
+            .display_handle
+            .get_client(toplevel.wl_surface().id())
+            .ok()?;
+        let pid = self
+            .wayland_window_pidfds
+            .get(&id)
+            .map(|(captured_pid, _)| *captured_pid)
+            .or_else(|| {
+                client
+                    .get_credentials(&self.display_handle)
+                    .ok()
+                    .and_then(|creds| u32::try_from(creds.pid).ok())
+                    .filter(|&p| p > 0)
+            });
+        Some((client.id(), pid))
+    }
+
+    /// Captures the native Wayland client's `(pid, pidfd)` at toplevel creation so later systemd
+    /// unit resolution is immune to connect-to-stash PID reuse.
+    fn capture_wayland_window_pidfd(&mut self, id: WindowId) {
+        let Some((_, Some(pid))) = self.wayland_client_and_pid(id) else {
+            return;
+        };
+        if let Some(pidfd) = open_pidfd(pid) {
+            self.wayland_window_pidfds.insert(id, (pid, pidfd));
+        }
+    }
+
+    /// Resolves (with PID-level caching) the systemd user unit name for a native Wayland window
+    /// `id` via its captured `pidfd` (never XWayland).
+    fn resolve_wayland_window_systemd_unit(&mut self, id: WindowId) -> Option<String> {
+        if let Some((pid, pidfd)) = self.wayland_window_pidfds.get(&id) {
+            let pid = *pid;
+            let borrowed = pidfd.as_fd();
+            return self.stash.resolve_unit_for_pidfd_cached(borrowed, pid);
+        }
+        let (_, Some(pid)) = self.wayland_client_and_pid(id)? else {
+            return None;
+        };
+        if let Some(pidfd) = open_pidfd(pid) {
+            let resolved = self.stash.resolve_unit_for_pidfd_cached(pidfd.as_fd(), pid);
+            self.wayland_window_pidfds.insert(id, (pid, pidfd));
+            return resolved;
+        }
+        None
+    }
+
+    /// Builds the full safety evaluation context for a managed or core-only stashed window `id`.
+    fn build_stash_window_context(&mut self, id: WindowId) -> Option<StashWindowContext> {
+        let app_id = self.core.window(id)?.app_id.clone();
+
+        enum WinKind {
+            X11,
+            Wayland(WlSurface),
+            CoreOnly,
+        }
+        let kind = match self.windows.get(&id) {
+            Some(ManagedWindow::X11(_)) => WinKind::X11,
+            Some(ManagedWindow::Wayland(tl)) => WinKind::Wayland(tl.wl_surface().clone()),
+            None => WinKind::CoreOnly,
+        };
+
+        match kind {
+            WinKind::X11 => Some(StashWindowContext {
+                id,
+                app_id,
+                is_wayland: false,
+                client_pid: None,
+                systemd_unit: None,
+                live_windows_in_unit: 0,
+                has_idle_inhibitor: false,
+                is_being_captured: self.image_capture.is_window_captured(id)
+                    || self.capture.is_recording_window(id),
+                owns_selection: false,
+                has_unsignaled_explicit_sync: false,
+                has_active_child_workload: false,
+            }),
+            WinKind::Wayland(surface) => {
+                let (client_id, client_pid) = match self.wayland_client_and_pid(id) {
+                    Some((cid, pid)) => (Some(cid), pid),
+                    None => (None, None),
+                };
+                let systemd_unit = self.resolve_wayland_window_systemd_unit(id);
+
+                // Count all live managed Wayland windows sharing the resolved systemd unit (uses
+                // cached per-PID resolution so zero redundant D-Bus RPCs occur).
+                let live_windows_in_unit = if let Some(ref target_unit) = systemd_unit {
+                    let other_wayland_ids: Vec<WindowId> = self
+                        .windows
+                        .iter()
+                        .filter_map(|(&other_id, managed)| {
+                            (other_id != id && matches!(managed, ManagedWindow::Wayland(_)))
+                                .then_some(other_id)
+                        })
+                        .collect();
+                    let mut count = 1_usize;
+                    for other_id in other_wayland_ids {
+                        if self
+                            .resolve_wayland_window_systemd_unit(other_id)
+                            .as_deref()
+                            == Some(target_unit.as_str())
+                        {
+                            count += 1;
+                        }
+                    }
+                    count
+                } else {
+                    0
+                };
+
+                let has_idle_inhibitor = self.idle_tracker.surface_has_inhibitor(&surface)
+                    || client_id.as_ref().is_some_and(|cid| {
+                        self.idle_tracker
+                            .client_has_inhibitor(&self.display_handle, cid)
+                    });
+                let is_being_captured = self.image_capture.is_window_captured(id)
+                    || self.capture.is_recording_window(id);
+                let owns_selection = client_id.as_ref().is_some_and(|cid| {
+                    self.clipboard_owner_client.as_ref() == Some(cid)
+                        || self.primary_selection_owner_client.as_ref() == Some(cid)
+                });
+                let has_unsignaled_explicit_sync = {
+                    #[cfg(test)]
+                    let test_flag = self.test_unsignaled_sync_windows.contains(&id);
+                    #[cfg(not(test))]
+                    let test_flag = false;
+                    test_flag || surface_has_unsignaled_acquire_point(&surface)
+                };
+                let has_active_child_workload = {
+                    #[cfg(test)]
+                    let active = false;
+                    #[cfg(not(test))]
+                    let active = client_pid
+                        .is_some_and(crate::stash::process_has_active_pty_or_child_workload);
+                    active
+                };
+
+                Some(StashWindowContext {
+                    id,
+                    app_id,
+                    is_wayland: true,
+                    client_pid,
+                    systemd_unit,
+                    live_windows_in_unit,
+                    has_idle_inhibitor,
+                    is_being_captured,
+                    owns_selection,
+                    has_unsignaled_explicit_sync,
+                    has_active_child_workload,
+                })
+            }
+            WinKind::CoreOnly => Some(StashWindowContext {
+                id,
+                app_id,
+                is_wayland: true,
+                client_pid: None,
+                systemd_unit: None,
+                live_windows_in_unit: 0,
+                has_idle_inhibitor: false,
+                is_being_captured: self.image_capture.is_window_captured(id)
+                    || self.capture.is_recording_window(id),
+                owns_selection: false,
+                has_unsignaled_explicit_sync: false,
+                has_active_child_workload: false,
+            }),
+        }
+    }
+
+    fn mirror_window_suspend_state(&mut self, id: WindowId, state: StashSuspendState) {
+        let _ = kylver_core::reduce_with_layout(
+            &mut self.core,
+            Action::WindowSuspendStateChanged { id, state },
+            None,
+        );
+        self.needs_redraw = true;
+        self.decorations_dirty = true;
+    }
+
+    fn apply_stash_eval_decision(&mut self, id: WindowId, decision: StashEvalDecision) {
+        match self.windows.get(&id) {
+            Some(ManagedWindow::Wayland(toplevel)) => {
+                let needs_configure = toplevel.with_pending_state(|pending| {
+                    let had_suspended = pending.states.contains(xdg_toplevel::State::Suspended);
+                    let had_activated = pending.states.contains(xdg_toplevel::State::Activated);
+                    let had_fullscreen = pending.states.contains(xdg_toplevel::State::Fullscreen);
+                    pending.states.unset(xdg_toplevel::State::Activated);
+                    pending.states.unset(xdg_toplevel::State::Fullscreen);
+                    if decision.set_wayland_suspended {
+                        pending.states.set(xdg_toplevel::State::Suspended);
+                    } else {
+                        pending.states.unset(xdg_toplevel::State::Suspended);
+                    }
+                    had_activated
+                        || had_fullscreen
+                        || (had_suspended != decision.set_wayland_suspended)
+                });
+                if needs_configure {
+                    toplevel.send_configure();
+                }
+            }
+            Some(ManagedWindow::X11(x11)) => {
+                let _ = x11.set_fullscreen(false);
+                let _ = x11.set_activated(false);
+            }
+            None => {}
+        }
+        self.mirror_window_suspend_state(id, decision.state);
+    }
+
+    /// Evaluates keep-active exemptions and freeze eligibility for a single stashed window `id`.
+    pub fn evaluate_stash_suspend_for_window(&mut self, id: WindowId, now: Instant) {
+        if !self.core.is_window_stashed(id) {
+            return;
+        }
+        let Some(ctx) = self.build_stash_window_context(id) else {
+            return;
+        };
+        let decision = self.stash.evaluate_window(&ctx, now);
+        self.apply_stash_eval_decision(id, decision);
+    }
+
+    /// Re-evaluates all currently stashed windows (called when `ActivitySnapshot`, idle
+    /// inhibitors, toplevel captures, selection ownership, or `[stash]` config changes).
+    pub fn reevaluate_stashed_windows(&mut self) {
+        let stashed_ids = self.core.stashed_window_order();
+        if stashed_ids.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        for id in stashed_ids {
+            self.evaluate_stash_suspend_for_window(id, now);
+        }
+    }
+
+    /// Advances stashed-window 250 ms freeze grace timers at `now` and mirrors any resulting
+    /// [`StashSuspendState`] transitions into `kylver-core`.
+    ///
+    /// Performs an O(1) early return when no freeze deadline is currently due (zero per-frame
+    /// D-Bus/proc overhead). Returns `true` if any stashed window transitioned state.
+    pub fn tick_stash_suspend(&mut self, now: Instant) -> bool {
+        if !self.stash.has_due_freeze(now) {
+            return false;
+        }
+        let due_ids = self.stash.due_freeze_window_ids(now);
+        let mut contexts = Vec::with_capacity(due_ids.len());
+        for id in due_ids {
+            if self.core.is_window_stashed(id)
+                && let Some(ctx) = self.build_stash_window_context(id)
+            {
+                contexts.push(ctx);
+            }
+        }
+        if contexts.is_empty() {
+            return false;
+        }
+        let transitions = self.stash.tick(now, &contexts);
+        if transitions.is_empty() {
+            return false;
+        }
+        for (id, next_state) in transitions {
+            if next_state == StashSuspendState::StashedExempt
+                && let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&id)
+            {
+                let was_suspended = toplevel.with_pending_state(|pending| {
+                    let had = pending.states.contains(xdg_toplevel::State::Suspended);
+                    pending.states.unset(xdg_toplevel::State::Suspended);
+                    had
+                });
+                if was_suspended {
+                    toplevel.send_configure();
+                }
+            }
+            self.mirror_window_suspend_state(id, next_state);
+        }
+        self.push_shell_state_snapshot();
+        true
+    }
+
+    /// Records a close request sent while overview is active for `"Save changes?"` modal rescue.
+    fn record_overview_close_request(&mut self, id: WindowId, now: Instant) {
+        self.recent_overview_close_requests
+            .retain(|_, &mut at| now.saturating_duration_since(at) <= OVERVIEW_CLOSE_RESCUE_WINDOW);
+        if self.core.is_overview_active() {
+            self.recent_overview_close_requests.insert(id, now);
+        }
+    }
+
+    fn has_fresh_overview_close_request(&mut self, id: WindowId, now: Instant) -> bool {
+        self.recent_overview_close_requests
+            .retain(|_, &mut at| now.saturating_duration_since(at) <= OVERVIEW_CLOSE_RESCUE_WINDOW);
+        self.recent_overview_close_requests.contains_key(&id)
+    }
+
+    /// Rescues a close-triggered `"Save changes?"` modal dialog (or activation) so a stashed or
+    /// off-workspace window prompting the user is never stranded behind overview or hidden in
+    /// Stash: unstashes the parent (if stashed), exits overview directly onto that
+    /// workspace/monitor, and focuses the modal dialog.
+    fn rescue_overview_close_modal(
+        &mut self,
+        parent_id: WindowId,
+        modal_child_id: Option<WindowId>,
+    ) {
+        self.recent_overview_close_requests.remove(&parent_id);
+        let Some(parent_win) = self.core.window(parent_id).cloned() else {
+            return;
+        };
+
+        let target_workspace = if parent_win.stashed {
+            if self.core.is_overview_active() {
+                self.dispatch(Action::CloseOverview {
+                    mode: CloseOverviewMode::Cancel,
+                });
+            }
+            let dest_ws = self.core.active_workspace();
+            self.dispatch(Action::UnstashWindow {
+                id: parent_id,
+                target_workspace: dest_ws,
+            });
+            dest_ws
+        } else {
+            let parent_ws = parent_win.workspace;
+            let parent_output = self.core.output_for_window(parent_id);
+            if self.core.is_overview_active() {
+                self.dispatch(Action::CloseOverview {
+                    mode: CloseOverviewMode::Cancel,
+                });
+            }
+            if let Some(out_id) = parent_output
+                && out_id != self.core.focused_output()
+            {
+                self.dispatch(Action::FocusOutput { id: out_id });
+            }
+            if self.core.active_workspace() != parent_ws {
+                self.dispatch(Action::SwitchWorkspace(parent_ws));
+            }
+            parent_ws
+        };
+
+        if let Some(child_id) = modal_child_id {
+            if self
+                .core
+                .window(child_id)
+                .is_some_and(|w| w.workspace != target_workspace)
+            {
+                self.dispatch(Action::MoveWindowsToWorkspace {
+                    windows: vec![child_id],
+                    workspace: target_workspace,
+                });
+            }
+            if self.modal_windows.contains(&child_id)
+                && let Some(ManagedWindow::Wayland(tl)) = self.windows.get(&child_id).cloned()
+            {
+                self.apply_modal_presentation(child_id, &tl);
+            }
+            self.dispatch(Action::FocusWindow { id: child_id });
+        } else {
+            self.dispatch(Action::FocusWindow { id: parent_id });
+        }
+
+        info!(
+            parent_id = parent_id.0,
+            modal_child_id = ?modal_child_id.map(|w| w.0),
+            target_workspace,
+            "rescued close-triggered modal dialog out of overview/stash"
+        );
+    }
+
+    /// Resolves the immediate transient/modal parent window for either a Wayland `xdg_toplevel`
+    /// (`xdg_toplevel::set_parent`) or an XWayland `X11Surface` (`WM_TRANSIENT_FOR`).
+    fn transient_parent_window(&self, window_id: WindowId) -> Option<WindowId> {
+        match self.windows.get(&window_id)? {
+            ManagedWindow::Wayland(_) => self.modal_parent_window(window_id),
+            ManagedWindow::X11(x11) => {
+                let parent_x11_id = x11.is_transient_for()?;
+                let parent_id = *self.x11_to_window.get(&parent_x11_id)?;
+                (parent_id != window_id && self.core.window(parent_id).is_some())
+                    .then_some(parent_id)
+            }
+        }
+    }
+
+    pub(crate) fn maybe_rescue_overview_close_modal_for_child(
+        &mut self,
+        child_id: WindowId,
+    ) -> bool {
+        if !self.core.is_overview_active() || self.core.is_locked() {
+            return false;
+        }
+        let Some(parent_id) = self.transient_parent_window(child_id) else {
+            return false;
+        };
+        if !self.has_fresh_overview_close_request(parent_id, Instant::now()) {
+            return false;
+        }
+        self.rescue_overview_close_modal(parent_id, Some(child_id));
+        true
+    }
+
+    fn maybe_rescue_overview_close_activation(&mut self, target_id: WindowId) -> bool {
+        if !self.core.is_overview_active() || self.core.is_locked() {
+            return false;
+        }
+        let now = Instant::now();
+        if self.has_fresh_overview_close_request(target_id, now) {
+            self.rescue_overview_close_modal(target_id, None);
+            return true;
+        }
+        if let Some(parent_id) = self.transient_parent_window(target_id)
+            && self.has_fresh_overview_close_request(parent_id, now)
+        {
+            self.rescue_overview_close_modal(parent_id, Some(target_id));
+            return true;
+        }
+        false
+    }
+
+    /// Synchronously thaws any frozen systemd unit and clears `xdg_toplevel::State::Suspended`
+    /// before closing a stashed Wayland toplevel so the client wakes promptly to process
+    /// `xdg_toplevel::close` (e.g. `"Save changes?"` dialogs).
+    fn wake_stashed_toplevel_before_close(&mut self, id: WindowId) {
+        if !self.core.is_window_stashed(id) {
+            return;
+        }
+        if self.stash.thaw_window(id) {
+            self.mirror_window_suspend_state(id, StashSuspendState::WaylandSuspended);
+        }
+        if let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&id) {
+            let was_suspended = toplevel.with_pending_state(|pending| {
+                let had = pending.states.contains(xdg_toplevel::State::Suspended);
+                pending.states.unset(xdg_toplevel::State::Suspended);
+                had
+            });
+            if was_suspended {
+                toplevel.send_configure();
+            }
+        }
+    }
+
     /// Sends a graceful close request to window `id`. Returns `true` if the window exists.
     pub fn close_window(&mut self, id: WindowId) -> bool {
+        if !self.windows.contains_key(&id) {
+            return false;
+        }
+        self.record_overview_close_request(id, Instant::now());
+        self.wake_stashed_toplevel_before_close(id);
         let Some(window) = self.windows.get(&id) else {
             return false;
         };
@@ -3790,12 +4777,19 @@ impl KylverState {
         self.decorations_dirty = false;
     }
 
-    /// Returns the reconciled visual [`WindowPose`] for `id`, falling back to its desired pose.
+    /// Returns the reconciled visual [`WindowPose`] for `id`, falling back to its desired pose
+    /// (with live overview scroll offset applied when overview mode is active).
     #[must_use]
     pub fn visual_pose(&self, id: WindowId) -> Option<WindowPose> {
-        self.reconciler
-            .visual_pose(id)
-            .or_else(|| self.core.window(id).map(|w| w.desired_pose.clone()))
+        self.reconciler.visual_pose(id).or_else(|| {
+            let mut pose = self.core.window(id)?.desired_pose.clone();
+            if self.core.is_overview_active() {
+                let (sx, sy) = self.reconciler.overview_scroll_offset();
+                pose.rect.x -= sx;
+                pose.rect.y -= sy;
+            }
+            Some(pose)
+        })
     }
 
     fn window_at_visual(&self, px: f32, py: f32) -> Option<(WindowId, f32, f32)> {
@@ -3973,7 +4967,7 @@ impl KylverState {
             let parent_z = self
                 .reconciler
                 .visual_pose_ref(parent_id)
-                .map_or(parent_win.desired_pose.z_index, |(pose, _)| pose.z_index);
+                .map_or(parent_win.desired_pose.z_index, |(pose, _, _)| pose.z_index);
             chain[len] = (parent_id, parent_z);
             len += 1;
             cursor = parent_id;
@@ -4279,7 +5273,7 @@ impl KylverState {
                     .or_else(|| {
                         self.reconciler
                             .visual_pose_ref(pid)
-                            .map(|(pose, _)| pose.rect)
+                            .map(|(pose, _, _)| pose.rect)
                             .filter(|r| r.width >= 1.0 && r.height >= 1.0)
                     })
             })
@@ -4710,7 +5704,33 @@ impl KylverState {
 
         // Check command chords first before printable text fallback.
         if modifiers.mod_key && key == "o" {
-            return OverviewKeyOutcome::Actions(vec![Action::CloseOverview { confirm: true }]);
+            return OverviewKeyOutcome::Actions(vec![Action::CloseOverview {
+                mode: CloseOverviewMode::Cancel,
+            }]);
+        }
+
+        if modifiers.mod_key && !modifiers.ctrl && !modifiers.shift && key == "s" {
+            return OverviewKeyOutcome::Actions(vec![Action::ToggleStashSelectedInOverview]);
+        }
+
+        if modifiers.mod_key && !modifiers.ctrl {
+            match key.as_str() {
+                "page_up" | "prior" | "u" => {
+                    return if !overview.is_filtered() {
+                        OverviewKeyOutcome::Actions(vec![Action::OverviewJumpSection(-1)])
+                    } else {
+                        OverviewKeyOutcome::Swallow
+                    };
+                }
+                "page_down" | "next" | "i" => {
+                    return if !overview.is_filtered() {
+                        OverviewKeyOutcome::Actions(vec![Action::OverviewJumpSection(1)])
+                    } else {
+                        OverviewKeyOutcome::Swallow
+                    };
+                }
+                _ => {}
+            }
         }
 
         if modifiers.mod_key && !modifiers.ctrl && key.len() == 1 {
@@ -4739,27 +5759,66 @@ impl KylverState {
                 let delta = if modifiers.shift { -1 } else { 1 };
                 return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(delta)]);
             }
-            "left" => return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(-1)]),
-            "right" => return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(1)]),
-            "home" => return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectIndex(0)]),
-            "end" => {
-                return if overview.items.is_empty() {
-                    OverviewKeyOutcome::Swallow
+            "left" => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewMoveSelection(
+                    OverviewDirection::Left,
+                )]);
+            }
+            "right" => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewMoveSelection(
+                    OverviewDirection::Right,
+                )]);
+            }
+            "up" => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewMoveSelection(
+                    OverviewDirection::Up,
+                )]);
+            }
+            "down" => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewMoveSelection(
+                    OverviewDirection::Down,
+                )]);
+            }
+            "prior" | "page_up" => {
+                return if !overview.is_filtered() {
+                    OverviewKeyOutcome::Actions(vec![Action::OverviewJumpSection(-1)])
                 } else {
-                    OverviewKeyOutcome::Actions(vec![Action::OverviewSelectIndex(
-                        overview.items.len() - 1,
+                    OverviewKeyOutcome::Actions(vec![Action::OverviewMoveSelection(
+                        OverviewDirection::Left,
                     )])
                 };
             }
-            "up" | "prior" | "page_up" => {
-                return OverviewKeyOutcome::Actions(vec![Action::OverviewSwitchWorkspaceDelta(-1)]);
+            "next" | "page_down" => {
+                return if !overview.is_filtered() {
+                    OverviewKeyOutcome::Actions(vec![Action::OverviewJumpSection(1)])
+                } else {
+                    OverviewKeyOutcome::Actions(vec![Action::OverviewMoveSelection(
+                        OverviewDirection::Right,
+                    )])
+                };
             }
-            "down" | "next" | "page_down" => {
-                return OverviewKeyOutcome::Actions(vec![Action::OverviewSwitchWorkspaceDelta(1)]);
+            "home" => {
+                return if let Some(first) = overview.filtered_items.first().cloned() {
+                    OverviewKeyOutcome::Actions(vec![Action::OverviewSelectItem(first)])
+                } else {
+                    OverviewKeyOutcome::Swallow
+                };
+            }
+            "end" => {
+                return if let Some(last) = overview.filtered_items.last().cloned() {
+                    OverviewKeyOutcome::Actions(vec![Action::OverviewSelectItem(last)])
+                } else {
+                    OverviewKeyOutcome::Swallow
+                };
             }
             "return" | "enter" | "kp_enter" => {
-                return if overview.selected.is_some() {
-                    OverviewKeyOutcome::Actions(vec![Action::CloseOverview { confirm: true }])
+                return if overview.selected_item.is_some() {
+                    let mode = if modifiers.shift {
+                        CloseOverviewMode::PullToCurrent
+                    } else {
+                        CloseOverviewMode::Confirm
+                    };
+                    OverviewKeyOutcome::Actions(vec![Action::CloseOverview { mode }])
                 } else {
                     OverviewKeyOutcome::Swallow
                 };
@@ -4768,7 +5827,9 @@ impl KylverState {
                 return if !overview.filter_query.is_empty() {
                     OverviewKeyOutcome::Actions(vec![Action::OverviewFilterClear])
                 } else {
-                    OverviewKeyOutcome::Actions(vec![Action::CloseOverview { confirm: false }])
+                    OverviewKeyOutcome::Actions(vec![Action::CloseOverview {
+                        mode: CloseOverviewMode::Cancel,
+                    }])
                 };
             }
             "backspace" => {
@@ -4781,21 +5842,25 @@ impl KylverState {
                 };
             }
             "delete" => {
-                return if let Some(sel) = overview.selected {
+                return if overview.filter_query.is_empty()
+                    && let Some(OverviewItemId::Window(sel)) = overview.selected_item
+                {
                     OverviewKeyOutcome::CloseWindow(sel)
                 } else {
                     OverviewKeyOutcome::Swallow
                 };
             }
             "kp_delete" if typed_char.is_none() => {
-                return if let Some(sel) = overview.selected {
+                return if overview.filter_query.is_empty()
+                    && let Some(OverviewItemId::Window(sel)) = overview.selected_item
+                {
                     OverviewKeyOutcome::CloseWindow(sel)
                 } else {
                     OverviewKeyOutcome::Swallow
                 };
             }
             "w" if modifiers.mod_key && !modifiers.ctrl => {
-                return if let Some(sel) = overview.selected {
+                return if let Some(OverviewItemId::Window(sel)) = overview.selected_item {
                     OverviewKeyOutcome::CloseWindow(sel)
                 } else {
                     OverviewKeyOutcome::Swallow
@@ -4807,17 +5872,31 @@ impl KylverState {
             "u" if modifiers.ctrl && !modifiers.mod_key => {
                 return OverviewKeyOutcome::Actions(vec![Action::OverviewFilterClear]);
             }
-            "h" | "p" if modifiers.ctrl && !modifiers.mod_key => {
-                return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(-1)]);
+            "h" if modifiers.ctrl && !modifiers.mod_key => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewMoveSelection(
+                    OverviewDirection::Left,
+                )]);
             }
-            "l" | "n" if modifiers.ctrl && !modifiers.mod_key => {
-                return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(1)]);
+            "l" if modifiers.ctrl && !modifiers.mod_key => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewMoveSelection(
+                    OverviewDirection::Right,
+                )]);
             }
             "k" if modifiers.ctrl && !modifiers.mod_key => {
-                return OverviewKeyOutcome::Actions(vec![Action::OverviewSwitchWorkspaceDelta(-1)]);
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewMoveSelection(
+                    OverviewDirection::Up,
+                )]);
             }
             "j" if modifiers.ctrl && !modifiers.mod_key => {
-                return OverviewKeyOutcome::Actions(vec![Action::OverviewSwitchWorkspaceDelta(1)]);
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewMoveSelection(
+                    OverviewDirection::Down,
+                )]);
+            }
+            "p" if modifiers.ctrl && !modifiers.mod_key => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(-1)]);
+            }
+            "n" if modifiers.ctrl && !modifiers.mod_key => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(1)]);
             }
             "space" | "spacebar" | "kp_space" => {
                 return if !modifiers.ctrl && !modifiers.mod_key && !overview.filter_query.is_empty()
@@ -4844,53 +5923,132 @@ impl KylverState {
         OverviewKeyOutcome::Swallow
     }
 
-    /// Hit-tests currently matched active-workspace overview window cards and their underneath
-    /// label pills front-to-back using live spring-reconciled visual poses, strictly ignoring
-    /// outgoing workspace windows, filtered-out cards, and hidden/faded windows.
+    /// Hit-tests currently matched global overview items (uniform square card frames and aligned
+    /// underneath label pills, for both window and ghost cards) against global logical `(px, py)`
+    /// using the live spring-reconciled overview scroll offset `(scroll_x, scroll_y)` and
+    /// respecting the overview viewport top clip boundary.
     #[must_use]
-    pub fn overview_window_at(&self, px: f32, py: f32) -> Option<WindowId> {
+    pub fn overview_item_at(&self, px: f32, py: f32) -> Option<OverviewItemId> {
         if !self.core.is_overview_active() {
             return None;
         }
-        let overview_items = &self.core.overview().items;
-        if overview_items.is_empty() {
+        let overview = self.core.overview();
+        if overview.filtered_items.is_empty() {
             return None;
         }
 
-        for entry in self
-            .reconciler
-            .visible_windows(&self.core)
-            .into_iter()
-            .rev()
+        let (origin_x, origin_y, out_w, out_h, top_inset) =
+            match self.core.output(self.core.focused_output()) {
+                Some(o) => (
+                    o.logical_rect.x,
+                    o.logical_rect.y,
+                    o.logical_rect.width,
+                    o.logical_rect.height,
+                    o.insets.top.max(0) as f32,
+                ),
+                None => {
+                    let sz = self.core.output_size();
+                    (
+                        0.0,
+                        0.0,
+                        sz.width.max(1) as f32,
+                        sz.height.max(1) as f32,
+                        self.core.top_inset().max(0) as f32,
+                    )
+                }
+            };
+        let top_hud_inset = if overview.filter_query.is_empty() {
+            0.0
+        } else {
+            OVERVIEW_FILTER_HUD_INSET
+        };
+        if !px.is_finite()
+            || !py.is_finite()
+            || px < origin_x
+            || px >= origin_x + out_w
+            || py < origin_y + top_inset + top_hud_inset
+            || py >= origin_y + out_h
         {
-            if entry.outgoing || entry.pose.hidden || entry.pose.opacity <= 0.01 {
-                continue;
-            }
-            if !overview_items.contains(&entry.id) {
-                continue;
-            }
-            let pose = &entry.pose;
-            let vis_w_f = (pose.rect.width * pose.scale).max(1.0);
-            let vis_h_f = (pose.rect.height * pose.scale).max(1.0);
-            let vis_x_f = pose.rect.x + (pose.rect.width - vis_w_f) * pose.anchor.x;
-            let vis_y_f = pose.rect.y + (pose.rect.height - vis_h_f) * pose.anchor.y;
+            return None;
+        }
 
-            let card_rect = Rect::new(vis_x_f, vis_y_f, vis_w_f, vis_h_f);
-            if card_rect.contains(px, py) {
-                return Some(entry.id);
-            }
+        let (scroll_x, scroll_y) = self.reconciler.overview_scroll_offset();
+        if let Some(hit) =
+            hit_test_card_or_label_scrolled(&overview.cards, scroll_x, scroll_y, px, py)
+            && overview.filtered_items.contains(&hit)
+        {
+            return Some(hit);
+        }
 
-            let vis_w_u32 = vis_w_f.round().max(1.0) as u32;
-            let label_w = quantize_label_width(vis_w_u32) as f32;
-            let label_h = DEFAULT_LABEL_HEIGHT as f32;
-            let label_x = vis_x_f + (vis_w_f - label_w) * 0.5;
-            let label_y = vis_y_f + vis_h_f + DEFAULT_OVERVIEW_LABEL_GAP;
-            let label_rect = Rect::new(label_x, label_y, label_w, label_h);
-            if label_rect.contains(px, py) {
-                return Some(entry.id);
+        // Fall back to live spring-reconciled preview rects only if `overview.cards` is empty.
+        if overview.cards.is_empty() {
+            for entry in self
+                .reconciler
+                .visible_windows(&self.core)
+                .into_iter()
+                .rev()
+            {
+                if entry.outgoing || entry.pose.hidden || entry.pose.opacity <= 0.01 {
+                    continue;
+                }
+                if !overview.items.contains(&entry.id) {
+                    continue;
+                }
+                let pose = &entry.pose;
+                let vis_w_f = (pose.rect.width * pose.scale).max(1.0);
+                let vis_h_f = (pose.rect.height * pose.scale).max(1.0);
+                let vis_x_f = pose.rect.x + (pose.rect.width - vis_w_f) * pose.anchor.x;
+                let vis_y_f = pose.rect.y + (pose.rect.height - vis_h_f) * pose.anchor.y;
+
+                let card_rect = Rect::new(vis_x_f, vis_y_f, vis_w_f, vis_h_f);
+                if card_rect.contains(px, py) {
+                    return Some(OverviewItemId::Window(entry.id));
+                }
+
+                let vis_w_u32 = vis_w_f.round().max(1.0) as u32;
+                let label_w = quantize_label_width(vis_w_u32) as f32;
+                let label_h = DEFAULT_LABEL_HEIGHT as f32;
+                let label_x = vis_x_f + (vis_w_f - label_w) * 0.5;
+                let label_y = vis_y_f + vis_h_f + DEFAULT_OVERVIEW_LABEL_GAP;
+                let label_rect = Rect::new(label_x, label_y, label_w, label_h);
+                if label_rect.contains(px, py) {
+                    return Some(OverviewItemId::Window(entry.id));
+                }
             }
         }
         None
+    }
+
+    /// Hit-tests currently matched global overview window cards and their underneath label pills
+    /// front-to-back using live spring-reconciled scroll offsets, strictly ignoring outgoing
+    /// workspace windows, filtered-out cards, ghost items, and hidden/faded windows.
+    #[must_use]
+    pub fn overview_window_at(&self, px: f32, py: f32) -> Option<WindowId> {
+        self.overview_item_at(px, py)
+            .and_then(|item| item.window_id())
+    }
+
+    /// Dispatches a mouse wheel / 2-finger scroll axis delta while overview mode is active:
+    /// vertical scroll in the unfiltered multi-workspace grid (`OverviewScrollY`), or horizontal
+    /// camera pan in the filtered single centered row (`OverviewPanCamera`).
+    pub(crate) fn handle_overview_scroll_axis(&mut self, horizontal: f64, vertical: f64) {
+        if self.core.is_locked() || !self.core.is_overview_active() {
+            return;
+        }
+        if !self.core.overview().is_filtered() {
+            if vertical != 0.0 && vertical.is_finite() {
+                self.dispatch(Action::OverviewScrollY(vertical as f32 * 2.5));
+            }
+        } else {
+            let delta = if horizontal.abs() > vertical.abs() {
+                horizontal
+            } else {
+                vertical
+            };
+            if delta != 0.0 && delta.is_finite() {
+                self.dispatch(Action::OverviewPanCamera(delta as f32 * 2.5));
+            }
+        }
     }
 
     fn tab_indicator_window_at(&self, px: f32, py: f32) -> Option<WindowId> {
@@ -4960,7 +6118,24 @@ impl KylverState {
         self.modifiers.alt || self.modifiers.logo
     }
 
-    fn execute_effect(&mut self, effect: Effect) {
+    fn execute_effects(&mut self, effects: Vec<Effect>) {
+        let configured_ids: Vec<WindowId> = effects
+            .iter()
+            .filter_map(|fx| match fx {
+                Effect::ConfigureWindow { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        for effect in effects {
+            let defer_resume_configure = matches!(
+                &effect,
+                Effect::ResumeStashedWindow { id } if configured_ids.contains(id)
+            );
+            self.execute_effect(effect, defer_resume_configure);
+        }
+    }
+
+    fn execute_effect(&mut self, effect: Effect, defer_resume_configure: bool) {
         match effect {
             Effect::ConfigureWindow {
                 id,
@@ -4969,6 +6144,7 @@ impl KylverState {
                 tiled,
                 fullscreen,
                 maximized,
+                suspended,
             } => {
                 let insets = crate::ssd_input::desired_window_content_insets(
                     self,
@@ -4997,6 +6173,11 @@ impl KylverState {
                                 } else {
                                     pending.states.unset(xdg_toplevel::State::Maximized);
                                 }
+                                if suspended {
+                                    pending.states.set(xdg_toplevel::State::Suspended);
+                                } else {
+                                    pending.states.unset(xdg_toplevel::State::Suspended);
+                                }
                                 for edge in [
                                     xdg_toplevel::State::TiledLeft,
                                     xdg_toplevel::State::TiledRight,
@@ -5018,6 +6199,93 @@ impl KylverState {
                             let _ = x11.set_activated(activated);
                         }
                     }
+                }
+            }
+            Effect::EvaluateWindowStashSuspend { id } => {
+                self.evaluate_stash_suspend_for_window(id, Instant::now());
+            }
+            Effect::ResumeStashedWindow { id } => {
+                let _ = self.stash.resume_window(id);
+                if let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&id) {
+                    let was_suspended = toplevel.with_pending_state(|pending| {
+                        let had = pending.states.contains(xdg_toplevel::State::Suspended);
+                        pending.states.unset(xdg_toplevel::State::Suspended);
+                        had
+                    });
+                    if was_suspended && !defer_resume_configure {
+                        toplevel.send_configure();
+                    }
+                }
+                let _ = kylver_core::reduce_with_layout(
+                    &mut self.core,
+                    Action::WindowSuspendStateChanged {
+                        id,
+                        state: StashSuspendState::Active,
+                    },
+                    None,
+                );
+            }
+            Effect::LaunchDesktopApp {
+                desktop_id,
+                target_workspace,
+                target_output,
+            } => {
+                self.record_ghost_launch_affinity(
+                    &desktop_id,
+                    target_workspace,
+                    target_output,
+                    Instant::now(),
+                );
+                if self
+                    .shell
+                    .send_launch_desktop_app(&desktop_id, target_workspace)
+                {
+                    info!(
+                        %desktop_id,
+                        target_workspace,
+                        target_output = ?target_output,
+                        "dispatched overview ghost launch to kylver-shell via kylver_shell_v1 v6"
+                    );
+                } else if let Some(meta) = self.app_catalog_cache.get(&desktop_id).cloned()
+                    && let Some((program, args)) = meta.exec_argv.split_first()
+                    && !program.trim().is_empty()
+                {
+                    if meta.terminal {
+                        let term = self.terminal_cmd.trim();
+                        let term_bin = if term.is_empty() {
+                            "foot".to_owned()
+                        } else {
+                            term.to_owned()
+                        };
+                        let mut wrapped_args = Vec::with_capacity(meta.exec_argv.len() + 1);
+                        wrapped_args.push("-e".to_owned());
+                        wrapped_args.extend(meta.exec_argv.iter().cloned());
+                        info!(
+                            %desktop_id,
+                            target_workspace,
+                            target_output = ?target_output,
+                            terminal = %term_bin,
+                            program = %program,
+                            "kylver-shell disconnected; launching Terminal=true ghost app via configured terminal fallback"
+                        );
+                        self.spawn_process_effect(&term_bin, &wrapped_args);
+                    } else {
+                        info!(
+                            %desktop_id,
+                            target_workspace,
+                            target_output = ?target_output,
+                            program = %program,
+                            "kylver-shell disconnected; launching ghost app via cached exec_argv fallback"
+                        );
+                        self.spawn_process_effect(program, args);
+                    }
+                } else {
+                    warn!(
+                        %desktop_id,
+                        target_workspace,
+                        target_output = ?target_output,
+                        "cannot launch overview ghost app: kylver-shell v6 disconnected and no fallback exec_argv cached"
+                    );
                 }
             }
             Effect::SetKeyboardFocus { id } => {
@@ -5059,6 +6327,8 @@ impl KylverState {
                 keyboard.set_focus(self, target, serial);
             }
             Effect::CloseWindow { id } => {
+                self.record_overview_close_request(id, Instant::now());
+                self.wake_stashed_toplevel_before_close(id);
                 if let Some(window) = self.windows.get(&id) {
                     match window {
                         ManagedWindow::Wayland(toplevel) => toplevel.send_close(),
@@ -5069,42 +6339,7 @@ impl KylverState {
                 }
             }
             Effect::SpawnProcess { program, args } => {
-                #[cfg(test)]
-                self.spawned_commands.push((program.clone(), args.clone()));
-                info!(
-                    cmd = %program,
-                    ?args,
-                    wayland_display = %self.socket_name,
-                    xwayland_display = ?self.xwayland_display,
-                    "executing SpawnProcess effect"
-                );
-                let activation_token = self.mint_external_activation_token(None);
-                let (xcursor_theme, cursor_size_px) = self.effective_cursor_config();
-                let xcursor_size = cursor_size_px.to_string();
-                let mut cmd = crate::rlimit::command(&program);
-                cmd.args(&args)
-                    .env("WAYLAND_DISPLAY", &self.socket_name)
-                    .env("XDG_SESSION_TYPE", "wayland")
-                    .env("XDG_ACTIVATION_TOKEN", &activation_token)
-                    .env("XCURSOR_SIZE", xcursor_size)
-                    .env("XCURSOR_THEME", xcursor_theme)
-                    .env_remove("WAYLAND_SOCKET");
-                if std::env::var("RUST_LOG")
-                    .ok()
-                    .is_some_and(|v| v.starts_with("kylver="))
-                {
-                    cmd.env_remove("RUST_LOG");
-                }
-                if let Some(ref xdisp) = self.xwayland_display {
-                    cmd.env("DISPLAY", xdisp);
-                } else {
-                    cmd.env_remove("DISPLAY");
-                }
-                if let Err(err) = cmd.spawn() {
-                    self.xdg_activation_state
-                        .remove_token(&XdgActivationToken::from(activation_token));
-                    warn!(cmd = %program, error = %err, "failed to spawn process");
-                }
+                self.spawn_process_effect(&program, &args);
             }
             Effect::QuitCompositor => {
                 info!("executing QuitCompositor effect");
@@ -6940,7 +8175,11 @@ impl KylverState {
         self.needs_redraw = true;
         if self.overview_pan_drag {
             self.sync_cursor_output_membership();
-            if delta.x != 0.0 {
+            if !self.core.overview().is_filtered() {
+                if delta.y != 0.0 {
+                    self.dispatch(Action::OverviewScrollY(-delta.y as f32));
+                }
+            } else if delta.x != 0.0 {
                 self.dispatch(Action::OverviewPanCamera(-delta.x as f32));
             }
             return;
@@ -6965,8 +8204,8 @@ impl KylverState {
             );
             pointer.frame(self);
             self.sync_cursor_output_membership();
-            if self.core.overview().hovered.is_some() {
-                self.dispatch(Action::OverviewHoverWindow(None));
+            if self.core.overview().hovered_item.is_some() {
+                self.dispatch(Action::OverviewHoverItem(None));
             }
             return;
         }
@@ -6988,9 +8227,9 @@ impl KylverState {
         }
         self.sync_cursor_output_membership();
 
-        let hovered = self.overview_window_at(next.x as f32, next.y as f32);
-        if hovered != self.core.overview().hovered {
-            self.dispatch(Action::OverviewHoverWindow(hovered));
+        let hovered = self.overview_item_at(next.x as f32, next.y as f32);
+        if hovered != self.core.overview().hovered_item {
+            self.dispatch(Action::OverviewHoverItem(hovered));
         }
     }
 
@@ -7373,6 +8612,17 @@ impl KylverState {
             if self.should_pace_window_actively(win_id) {
                 continue;
             }
+            // Throttle frame callbacks for suspended/frozen stashed windows so we do not flood
+            // suspended/frozen client sockets while keeping `StashedExempt` windows live.
+            if let Some(win) = self.core.window(win_id)
+                && win.stashed
+                && matches!(
+                    win.stash_suspend_state,
+                    StashSuspendState::WaylandSuspended | StashSuspendState::ProcessFrozen
+                )
+            {
+                continue;
+            }
             if let Some(wl) = window.wl_surface() {
                 send_frames_surface_tree(&wl, time_ms);
                 if window.as_wayland().is_some() {
@@ -7587,16 +8837,24 @@ impl KylverState {
             if state == ButtonState::Pressed {
                 match button {
                     BTN_LEFT => {
-                        if let Some(win_id) = self.overview_window_at(px, py) {
-                            self.dispatch(Action::OverviewSelectWindow(win_id));
-                            self.dispatch(Action::CloseOverview { confirm: true });
+                        if let Some(item) = self.overview_item_at(px, py) {
+                            let mode = if self.modifiers.shift {
+                                CloseOverviewMode::PullToCurrent
+                            } else {
+                                CloseOverviewMode::Confirm
+                            };
+                            self.dispatch(Action::OverviewSelectItem(item));
+                            self.dispatch(Action::CloseOverview { mode });
                         } else {
-                            self.dispatch(Action::CloseOverview { confirm: false });
+                            self.dispatch(Action::CloseOverview {
+                                mode: CloseOverviewMode::Cancel,
+                            });
                         }
                         self.sync_pointer_focus_if_changed(time_msec);
                     }
                     BTN_MIDDLE => {
-                        if let Some(win_id) = self.overview_window_at(px, py) {
+                        if let Some(OverviewItemId::Window(win_id)) = self.overview_item_at(px, py)
+                        {
                             let _ = self.close_window(win_id);
                         }
                     }
@@ -8574,11 +9832,15 @@ impl KylverState {
                 return;
             }
 
-            if let Some(win_id) = self.overview_window_at(pos.x as f32, pos.y as f32) {
-                self.dispatch(Action::OverviewSelectWindow(win_id));
-                self.dispatch(Action::CloseOverview { confirm: true });
+            if let Some(item) = self.overview_item_at(pos.x as f32, pos.y as f32) {
+                self.dispatch(Action::OverviewSelectItem(item));
+                self.dispatch(Action::CloseOverview {
+                    mode: CloseOverviewMode::Confirm,
+                });
             } else {
-                self.dispatch(Action::CloseOverview { confirm: false });
+                self.dispatch(Action::CloseOverview {
+                    mode: CloseOverviewMode::Cancel,
+                });
             }
             self.sync_pointer_focus_if_changed(time_msec);
             return;
@@ -8999,14 +10261,7 @@ impl KylverState {
                     .unwrap_or(0.0);
 
                 if !self.core.is_locked() && self.core.is_overview_active() {
-                    let delta = if horizontal.abs() > vertical.abs() {
-                        horizontal
-                    } else {
-                        vertical
-                    };
-                    if delta != 0.0 {
-                        self.dispatch(Action::OverviewPanCamera(delta as f32 * 2.5));
-                    }
+                    self.handle_overview_scroll_axis(horizontal, vertical);
                     return;
                 }
 
@@ -9237,7 +10492,10 @@ impl KylverState {
                         let vy = swipe.vy;
                         if owner == ActiveGestureOwner::CompositorWorkspace {
                             if overview_active {
-                                if locked_axis == Some(SwipeAxis::Horizontal) && delta.x != 0.0 {
+                                if self.core.overview().is_filtered()
+                                    && locked_axis == Some(SwipeAxis::Horizontal)
+                                    && delta.x != 0.0
+                                {
                                     self.dispatch(Action::OverviewPanCamera(cam_dx as f32));
                                 }
                             } else {
@@ -9297,11 +10555,12 @@ impl KylverState {
                                 vy: swipe.vy as f32,
                             });
                         } else if !cancelled
+                            && !self.core.overview().is_filtered()
                             && swipe.locked_axis == Some(SwipeAxis::Vertical)
                             && swipe.accum_dy.abs() > 40.0
                         {
                             let delta = if swipe.accum_dy < 0.0 { 1 } else { -1 };
-                            self.dispatch(Action::OverviewSwitchWorkspaceDelta(delta));
+                            self.dispatch(Action::OverviewJumpSection(delta));
                         }
                     }
                     Some(ActiveGestureOwner::CompositorOverview) => {
@@ -9313,7 +10572,9 @@ impl KylverState {
                             if swipe.accum_dy < -40.0 && !overview_active {
                                 self.dispatch(Action::OpenOverview);
                             } else if swipe.accum_dy > 40.0 && overview_active {
-                                self.dispatch(Action::CloseOverview { confirm: true });
+                                self.dispatch(Action::CloseOverview {
+                                    mode: CloseOverviewMode::Confirm,
+                                });
                             }
                         }
                     }
@@ -9609,11 +10870,14 @@ impl KylverState {
         &'a self,
         w: &'a kylver_core::WindowState,
         sliding: bool,
-    ) -> Option<(&'a WindowPose, f32)> {
+    ) -> Option<(&'a WindowPose, f32, f32)> {
         if let Some(visual) = self.reconciler.visual_pose_ref(w.id) {
             Some(visual)
+        } else if self.core.is_overview_active() {
+            let (sx, sy) = self.reconciler.overview_scroll_offset();
+            Some((&w.desired_pose, -sx, -sy))
         } else if !sliding || w.workspace != self.core.active_workspace() {
-            Some((&w.desired_pose, 0.0))
+            Some((&w.desired_pose, 0.0, 0.0))
         } else {
             None
         }
@@ -9719,7 +10983,8 @@ impl KylverState {
             if !self.core.is_workspace_visible(w.workspace) {
                 continue;
             }
-            let Some((pose, offset_y)) = self.active_window_visual_pose_ref(w, sliding) else {
+            let Some((pose, offset_x, offset_y)) = self.active_window_visual_pose_ref(w, sliding)
+            else {
                 continue;
             };
             if pose.hidden || (pose.opacity <= 0.01 && w.desired_pose.opacity <= 0.01) {
@@ -9733,7 +10998,7 @@ impl KylverState {
             }
             let vis_w = (pose.rect.width * pose.scale).max(1.0);
             let vis_h = (pose.rect.height * pose.scale).max(1.0);
-            let vis_x = pose.rect.x + (pose.rect.width - vis_w) * pose.anchor.x;
+            let vis_x = (pose.rect.x + offset_x) + (pose.rect.width - vis_w) * pose.anchor.x;
             let vis_y = (pose.rect.y + offset_y) + (pose.rect.height - vis_h) * pose.anchor.y;
             if px < f64::from(vis_x)
                 || py < f64::from(vis_y)
@@ -9865,13 +11130,19 @@ impl KylverState {
             {
                 continue;
             }
-            let Some((pose, offset_y)) = self.active_window_visual_pose_ref(w, sliding) else {
+            let Some((pose, offset_x, offset_y)) = self.active_window_visual_pose_ref(w, sliding)
+            else {
                 continue;
             };
             if pose.hidden || (pose.opacity <= 0.01 && w.desired_pose.opacity <= 0.01) {
                 continue;
             }
-            popup_parents.push((pose.z_index, win_id, pose.rect.x, pose.rect.y + offset_y));
+            popup_parents.push((
+                pose.z_index,
+                win_id,
+                pose.rect.x + offset_x,
+                pose.rect.y + offset_y,
+            ));
         }
 
         if popup_parents.len() > 1 {
@@ -10432,6 +11703,12 @@ impl CompositorHandler for KylverState {
 
         self.sync_window_metadata(win_id);
 
+        // If a newly mapped transient child window has `xdg_toplevel::set_parent` pointing at a
+        // window that recently received an overview close request, rescue it immediately.
+        if self.core.is_overview_active() && !self.recent_overview_close_requests.is_empty() {
+            let _ = self.maybe_rescue_overview_close_modal_for_child(win_id);
+        }
+
         // Resolve logical committed size honoring `xdg_surface::set_window_geometry` and
         // `wp_viewporter` destination size so Chromium delegated overlays (which may attach a 1x1
         // `wp_single_pixel_buffer_v1` stretched via `wp_viewport` to the root surface) do not
@@ -10691,12 +11968,34 @@ impl XdgShellHandler for KylverState {
             .register::<Self>(&mut self.foreign_toplevel_list, id, title, app_id);
         self.sync_window_output_membership(id);
         let _ = self.sync_window_metadata(id);
+        // Capture `pidfd` on toplevel creation to eliminate connect-to-stash PID reuse races.
+        self.capture_wayland_window_pidfd(id);
+        // Multi-window scope isolation guard: only resolve systemd unit on map when at least one
+        // stashed window is already frozen or awaiting freeze (zero D-Bus overhead otherwise).
+        if (!self.stash.frozen_units().is_empty() || self.stash.has_pending_freeze_deadlines())
+            && let Some(unit) = self.resolve_wayland_window_systemd_unit(id)
+        {
+            let downgraded = self.stash.thaw_unit_if_frozen(&unit);
+            for win_id in downgraded {
+                self.mirror_window_suspend_state(win_id, StashSuspendState::WaylandSuspended);
+            }
+        }
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let wl_id = surface.wl_surface().id();
         self.prune_touch_points_for_surface(&wl_id);
         if let Some(id) = self.surface_to_window.get(&wl_id).copied() {
+            let _ = self.stash.resume_window(id);
+            self.recent_overview_close_requests.remove(&id);
+            if let Some((pid, _)) = self.wayland_window_pidfds.remove(&id)
+                && !self
+                    .wayland_window_pidfds
+                    .values()
+                    .any(|(other_pid, _)| *other_pid == pid)
+            {
+                self.stash.invalidate_pid_cache(pid);
+            }
             let was_focused = self.core.focused_window() == Some(id);
             let was_modal = self.modal_windows.remove(&id);
             let modal_parent = if was_modal {
@@ -10996,6 +12295,9 @@ impl XdgShellHandler for KylverState {
         let Some(&id) = self.surface_to_window.get(&surface.wl_surface().id()) else {
             return;
         };
+        if self.maybe_rescue_overview_close_modal_for_child(id) {
+            return;
+        }
         let relocated = self.relocate_unmapped_child_to_parent_workspace(id);
         if !relocated && self.modal_windows.contains(&id) {
             self.apply_modal_presentation(id, &surface);
@@ -11012,6 +12314,9 @@ impl XdgDialogHandler for KylverState {
             let was_focused = self.core.focused_window() == Some(id);
             self.modal_windows.insert(id);
             self.sync_core_modal_parents();
+            if self.maybe_rescue_overview_close_modal_for_child(id) {
+                return;
+            }
             let restored_maximized = was_focused && self.restore_pending_maximized_for_modal(id);
             self.apply_modal_presentation_with_focus_hint(id, &toplevel, restored_maximized);
         } else {
@@ -11245,6 +12550,18 @@ impl XdgActivationHandler for KylverState {
             return;
         };
 
+        // Always thaw a frozen stashed window immediately when targeted by `xdg_activation_v1`.
+        if self.stash.thaw_window(id) {
+            self.mirror_window_suspend_state(id, StashSuspendState::WaylandSuspended);
+        }
+
+        // Close-triggered `"Save changes?"` rescue: if an overview close request was recently sent
+        // to this window (or its parent), unstash/exit overview directly onto it even without a
+        // user input serial inside the client.
+        if self.maybe_rescue_overview_close_activation(id) {
+            return;
+        }
+
         let age = token_data.timestamp.elapsed();
         let fresh = age <= MAX_ACTIVATION_TOKEN_AGE;
         let verdict_trusted = token_data
@@ -11254,13 +12571,24 @@ impl XdgActivationHandler for KylverState {
         let is_external = token_data.client_id.is_none();
 
         if fresh && (is_external || verdict_trusted) {
-            if let Some(win) = self.core.window(id) {
-                let ws = win.workspace;
-                if ws != self.core.active_workspace() {
-                    self.dispatch(Action::SwitchWorkspace(ws));
+            self.unrouted_new_windows.remove(&id);
+            if let Some(win) = self.core.window(id).cloned() {
+                if win.stashed {
+                    let target_workspace = self.core.active_workspace();
+                    self.dispatch(Action::UnstashWindow {
+                        id,
+                        target_workspace,
+                    });
+                } else {
+                    let ws = win.workspace;
+                    if ws != self.core.active_workspace() {
+                        self.dispatch(Action::SwitchWorkspace(ws));
+                    }
+                    self.dispatch(Action::FocusWindow { id });
                 }
+            } else {
+                self.dispatch(Action::FocusWindow { id });
             }
-            self.dispatch(Action::FocusWindow { id });
         } else {
             let reason = if !fresh {
                 "stale-token"
@@ -11496,7 +12824,8 @@ delegate_xdg_system_bell!(KylverState);
 delegate_foreign_toplevel_list!(KylverState);
 delegate_seat!(KylverState);
 // `wl_data_device` and `zwp_primary_selection_v1` are delegated in `crate::data_control` so
-// `WlDataDevice` and `ZwpPrimarySelectionDeviceV1` can record exact owner & source liveness.
+// `WlDataDevice` and `ZwpPrimarySelectionDeviceV1` can record exact owner & source liveness
+// as well as `(ClientId, ObjectId)` selection ownership for stash freeze exemption.
 delegate_viewporter!(KylverState);
 delegate_single_pixel_buffer!(KylverState);
 delegate_fractional_scale!(KylverState);
@@ -11991,10 +13320,27 @@ mod tests {
             OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewFilterClear]
         ));
 
-        // Ctrl+H/J/K/L, Ctrl+P/N, Mod+1..9, and Ctrl+1..9.
+        // 2D arrows, Ctrl+H/J/K/L, Ctrl+P/N, Mod+PageUp/PageDown/U/I, Home/End, Tab/Shift+Tab,
+        // Mod+1..9, and Ctrl+1..9.
+        assert!(matches!(
+            state.overview_key_outcome("Left", none, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewMoveSelection(OverviewDirection::Left)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Right", none, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewMoveSelection(OverviewDirection::Right)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Up", none, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewMoveSelection(OverviewDirection::Up)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Down", none, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewMoveSelection(OverviewDirection::Down)]
+        ));
         assert!(matches!(
             state.overview_key_outcome("h", ctrl, None),
-            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectDelta(-1)]
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewMoveSelection(OverviewDirection::Left)]
         ));
         assert!(matches!(
             state.overview_key_outcome("p", ctrl, None),
@@ -12002,7 +13348,7 @@ mod tests {
         ));
         assert!(matches!(
             state.overview_key_outcome("l", ctrl, None),
-            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectDelta(1)]
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewMoveSelection(OverviewDirection::Right)]
         ));
         assert!(matches!(
             state.overview_key_outcome("n", ctrl, None),
@@ -12010,11 +13356,47 @@ mod tests {
         ));
         assert!(matches!(
             state.overview_key_outcome("k", ctrl, None),
-            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSwitchWorkspaceDelta(-1)]
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewMoveSelection(OverviewDirection::Up)]
         ));
         assert!(matches!(
             state.overview_key_outcome("j", ctrl, None),
-            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSwitchWorkspaceDelta(1)]
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewMoveSelection(OverviewDirection::Down)]
+        ));
+        for up_key in ["Page_Up", "Prior", "u"] {
+            assert!(matches!(
+                state.overview_key_outcome(up_key, mod_key, None),
+                OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewJumpSection(-1)]
+            ));
+        }
+        for down_key in ["Page_Down", "Next", "i"] {
+            assert!(matches!(
+                state.overview_key_outcome(down_key, mod_key, None),
+                OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewJumpSection(1)]
+            ));
+        }
+        assert!(matches!(
+            state.overview_key_outcome("Page_Up", none, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewJumpSection(-1)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Page_Down", none, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewJumpSection(1)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Home", none, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectItem(OverviewItemId::Window(w1))]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("End", none, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectItem(OverviewItemId::Window(w2))]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Tab", none, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectDelta(1)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("ISO_Left_Tab", none, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectDelta(-1)]
         ));
         assert!(matches!(
             state.overview_key_outcome("3", mod_key, None),
@@ -12025,7 +13407,103 @@ mod tests {
             OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectIndex(1)]
         ));
 
-        // Non-empty filter: Space appends ' ', Escape clears filter first.
+        let shift = KeyModifiers {
+            shift: true,
+            ..KeyModifiers::default()
+        };
+        assert!(matches!(
+            state.overview_key_outcome("Tab", shift, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectDelta(-1)]
+        ));
+
+        // Mod+O cancels overview; Mod+S toggles stash on selected card;
+        // Return confirms in place while Shift+Return pulls into current workspace.
+        assert!(matches!(
+            state.overview_key_outcome("o", mod_key, None),
+            OverviewKeyOutcome::Actions(ref a)
+                if a == &[Action::CloseOverview { mode: CloseOverviewMode::Cancel }]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("s", mod_key, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::ToggleStashSelectedInOverview]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Return", none, None),
+            OverviewKeyOutcome::Actions(ref a)
+                if a == &[Action::CloseOverview { mode: CloseOverviewMode::Confirm }]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Return", shift, None),
+            OverviewKeyOutcome::Actions(ref a)
+                if a == &[Action::CloseOverview { mode: CloseOverviewMode::PullToCurrent }]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("KP_Enter", shift, None),
+            OverviewKeyOutcome::Actions(ref a)
+                if a == &[Action::CloseOverview { mode: CloseOverviewMode::PullToCurrent }]
+        ));
+
+        // While filtering (even with matches), Delete / KP_Delete are swallowed so reflex
+        // text-editing taps never close a window, whereas Mod+W still closes anytime.
+        state.dispatch(Action::OverviewSetFilter("code".to_owned()));
+        assert_eq!(state.core.overview().selected, Some(w2));
+        assert!(matches!(
+            state.overview_key_outcome("Delete", none, None),
+            OverviewKeyOutcome::Swallow
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("KP_Delete", none, None),
+            OverviewKeyOutcome::Swallow
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("w", mod_key, None),
+            OverviewKeyOutcome::CloseWindow(id) if id == w2
+        ));
+
+        // Ghost app items: Return/Shift+Return/Home/End operate on `filtered_items` /
+        // `selected_item` even when `selected` (window-only) is None, while Mod+W/Delete swallow.
+        state.dispatch(Action::SyncAppCatalog(vec![kylver_core::AppCatalogEntry {
+            desktop_id: "org.gimp.GIMP".to_owned(),
+            name: "GIMP".to_owned(),
+            exec_basename: "gimp".to_owned(),
+            ..kylver_core::AppCatalogEntry::default()
+        }]));
+        state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+        assert_eq!(
+            state.core.overview().selected_item,
+            Some(OverviewItemId::GhostApp("org.gimp.GIMP".to_owned()))
+        );
+        assert_eq!(state.core.overview().selected, None);
+        assert!(matches!(
+            state.overview_key_outcome("Return", none, None),
+            OverviewKeyOutcome::Actions(ref a)
+                if a == &[Action::CloseOverview { mode: CloseOverviewMode::Confirm }]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Return", shift, None),
+            OverviewKeyOutcome::Actions(ref a)
+                if a == &[Action::CloseOverview { mode: CloseOverviewMode::PullToCurrent }]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Home", none, None),
+            OverviewKeyOutcome::Actions(ref a)
+                if a == &[Action::OverviewSelectItem(OverviewItemId::GhostApp("org.gimp.GIMP".to_owned()))]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("End", none, None),
+            OverviewKeyOutcome::Actions(ref a)
+                if a == &[Action::OverviewSelectItem(OverviewItemId::GhostApp("org.gimp.GIMP".to_owned()))]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("w", mod_key, None),
+            OverviewKeyOutcome::Swallow
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Delete", none, None),
+            OverviewKeyOutcome::Swallow
+        ));
+
+        // Non-empty filter with 0 matches: Space appends ' ', Escape clears filter first.
         state.dispatch(Action::OverviewSetFilter("zzznomatch".to_owned()));
         assert!(state.core.overview().items.is_empty());
         assert_eq!(state.core.overview().selected, None);
@@ -12058,6 +13536,305 @@ mod tests {
             state.overview_key_outcome("Delete", none, None),
             OverviewKeyOutcome::Swallow
         ));
+
+        // Phase 1 host stash/resume stub mirrors WaylandSuspended on stash and Active on unstash.
+        state.dispatch(Action::CloseOverview {
+            mode: CloseOverviewMode::Cancel,
+        });
+        assert_eq!(state.core.focused_window(), Some(w2));
+        state.dispatch(Action::StashFocused);
+        assert!(state.core.is_window_stashed(w2));
+        assert_eq!(
+            state.core.window(w2).expect("w2").stash_suspend_state,
+            StashSuspendState::WaylandSuspended
+        );
+        assert!(state.core.window(w2).expect("w2").configured_suspended);
+
+        // `focus_window` must reject stashed windows without switching workspaces!
+        state.dispatch(Action::SwitchWorkspace(2));
+        assert_eq!(state.core.active_workspace(), 2);
+        assert!(
+            !state.focus_window(w2),
+            "focus_window must return false for a stashed window"
+        );
+        assert_eq!(
+            state.core.active_workspace(),
+            2,
+            "focus_window on a stashed window must not spuriously switch workspaces"
+        );
+        state.dispatch(Action::SwitchWorkspace(1));
+
+        state.dispatch(Action::UnstashWindow {
+            id: w2,
+            target_workspace: 1,
+        });
+        assert!(!state.core.is_window_stashed(w2));
+        assert_eq!(
+            state.core.window(w2).expect("w2").stash_suspend_state,
+            StashSuspendState::Active
+        );
+        assert!(!state.core.window(w2).expect("w2").configured_suspended);
+    }
+
+    #[test]
+    fn overview_pointer_scroll_hit_testing_shift_click_and_backdrop_cancel() {
+        const BTN_LEFT: u32 = 0x110;
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-overview-pointer-v2-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+        state.dispatch(Action::SetTopInset(32));
+
+        // Create windows across WS 1 and WS 2 so overview has multiple sections & vertical scroll.
+        let mut ws1_wins = Vec::new();
+        for i in 0..4 {
+            let id = state.core.allocate_window_id();
+            state.dispatch(Action::WindowAdded { id });
+            state.dispatch(Action::WindowMetadataChanged {
+                id,
+                app_id: "foot".to_owned(),
+                title: format!("Term {i}"),
+            });
+            ws1_wins.push(id);
+        }
+        state.dispatch(Action::SwitchWorkspace(2));
+        let mut ws2_wins = Vec::new();
+        for i in 0..4 {
+            let id = state.core.allocate_window_id();
+            state.dispatch(Action::WindowAdded { id });
+            state.dispatch(Action::WindowMetadataChanged {
+                id,
+                app_id: "firefox".to_owned(),
+                title: format!("Browser {i}"),
+            });
+            ws2_wins.push(id);
+        }
+        state.dispatch(Action::SwitchWorkspace(1));
+        state.dispatch(Action::OpenOverview);
+        let _ = state
+            .reconciler
+            .reconcile_with_animations(&state.core, 0.016, false);
+
+        // 1. Unfiltered mouse wheel scroll moves `camera_y` vertically (not `camera_x`).
+        let cam_y_before = state.core.overview().camera_y;
+        let cam_x_before = state.core.overview().camera_x;
+        state.handle_overview_scroll_axis(0.0, 120.0);
+        assert_eq!(state.core.overview().camera_x, cam_x_before);
+        assert!(
+            state.core.overview().camera_y > cam_y_before,
+            "unfiltered vertical wheel must scroll overview vertically"
+        );
+        let _ = state
+            .reconciler
+            .reconcile_with_animations(&state.core, 0.016, false);
+
+        // 2. Scrolled hit-testing hits square `cell_rect` and aligned `label_rect`, and rejects
+        //    points above the top viewport clip (`top_inset`).
+        let (sx, sy) = state.reconciler.overview_scroll_offset();
+        let target_win = ws2_wins[0];
+        let target_card = state
+            .core
+            .overview()
+            .cards
+            .iter()
+            .find(|c| c.window_id() == Some(target_win))
+            .expect("ws2 card present")
+            .clone();
+        let cell_cx = target_card.cell_rect.x - sx + target_card.cell_rect.width * 0.5;
+        let cell_cy = target_card.cell_rect.y - sy + target_card.cell_rect.height * 0.5;
+        let label_cx = target_card.label_rect.x - sx + target_card.label_rect.width * 0.5;
+        let label_cy = target_card.label_rect.y - sy + target_card.label_rect.height * 0.5;
+        assert_eq!(
+            state.overview_item_at(cell_cx, cell_cy),
+            Some(OverviewItemId::Window(target_win))
+        );
+        assert_eq!(
+            state.overview_item_at(label_cx, label_cy),
+            Some(OverviewItemId::Window(target_win))
+        );
+        assert_eq!(
+            state.overview_item_at(cell_cx, 10.0),
+            None,
+            "pointer over top status bar clip band must not hit scrolled overview cards"
+        );
+
+        // 3. Pointer hover updates `overview.hovered_item`.
+        state.handle_overview_pointer_motion(
+            Point::from((f64::from(cell_cx), f64::from(cell_cy))),
+            Point::from((0.0, 0.0)),
+            100,
+        );
+        assert_eq!(
+            state.core.overview().hovered_item,
+            Some(OverviewItemId::Window(target_win))
+        );
+
+        // 4. Filtered mouse wheel scroll pans `camera_x` horizontally (not `camera_y`).
+        state.dispatch(Action::OverviewSetFilter("e".to_owned()));
+        let _ = state
+            .reconciler
+            .reconcile_with_animations(&state.core, 0.016, false);
+        let f_cam_x_before = state.core.overview().camera_x;
+        let f_cam_y_before = state.core.overview().camera_y;
+        state.handle_overview_scroll_axis(0.0, 30.0);
+        assert_eq!(state.core.overview().camera_y, f_cam_y_before);
+        assert!(
+            state.core.overview().camera_x > f_cam_x_before,
+            "filtered wheel must pan centered single row horizontally"
+        );
+        state.dispatch(Action::OverviewFilterClear);
+        state.dispatch(Action::OverviewJumpSection(1));
+        let _ = state
+            .reconciler
+            .reconcile_with_animations(&state.core, 0.016, false);
+
+        // 5. Shift+Left-Click pulls `ws2_wins[0]` from WS 2 into origin WS 1 and closes overview.
+        let (sx2, sy2) = state.reconciler.overview_scroll_offset();
+        let pull_card = state
+            .core
+            .overview()
+            .cards
+            .iter()
+            .find(|c| c.window_id() == Some(target_win))
+            .expect("ws2 card after jump")
+            .clone();
+        let pull_x = pull_card.cell_rect.x - sx2 + pull_card.cell_rect.width * 0.5;
+        let pull_y = pull_card.cell_rect.y - sy2 + pull_card.cell_rect.height * 0.5;
+        state.pointer_location = Point::from((f64::from(pull_x), f64::from(pull_y)));
+        state.modifiers.shift = true;
+        state.apply_pointer_button(BTN_LEFT, ButtonState::Pressed, 200);
+        state.modifiers.shift = false;
+        assert!(!state.core.is_overview_active());
+        assert_eq!(state.core.active_workspace(), 1);
+        assert_eq!(
+            state.core.window(target_win).expect("pulled win").workspace,
+            1
+        );
+        assert_eq!(state.core.focused_window(), Some(target_win));
+
+        // 6. Re-open overview and left-click empty backdrop -> cancels back to origin.
+        state.dispatch(Action::OpenOverview);
+        let _ = state
+            .reconciler
+            .reconcile_with_animations(&state.core, 0.016, false);
+        state.pointer_location = Point::from((4.0, 40.0));
+        state.apply_pointer_button(BTN_LEFT, ButtonState::Pressed, 300);
+        assert!(!state.core.is_overview_active());
+        assert_eq!(state.core.active_workspace(), 1);
+        assert_eq!(state.core.focused_window(), Some(target_win));
+    }
+
+    #[test]
+    fn overview_item_at_rejects_points_outside_focused_output_on_adjacent_monitors() {
+        use kylver_core::OutputCoreState;
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-overview-bounds-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        // Add an adjacent monitor to the right (x = 1280..2560) and one below (y = 720..1440).
+        state.dispatch(Action::OutputAdded(OutputCoreState {
+            id: OutputId(2),
+            name: "DP-RIGHT".to_owned(),
+            logical_rect: Rect::new(1280.0, 0.0, 1280.0, 720.0),
+            scale_120: 120,
+            transform: 0,
+            insets: OutputInsets::default(),
+            active_workspace: 2,
+            prev_workspace: 2,
+            mirror_of: None,
+            enabled: true,
+        }));
+        state.dispatch(Action::OutputAdded(OutputCoreState {
+            id: OutputId(3),
+            name: "DP-BELOW".to_owned(),
+            logical_rect: Rect::new(0.0, 720.0, 1280.0, 720.0),
+            scale_120: 120,
+            transform: 0,
+            insets: OutputInsets::default(),
+            active_workspace: 3,
+            prev_workspace: 3,
+            mirror_of: None,
+            enabled: true,
+        }));
+        state.dispatch(Action::FocusOutput {
+            id: OutputId::DEFAULT,
+        });
+
+        // Populate enough windows on WS 1 (3 rows) that cards overflow vertically below y=720
+        // and horizontally beyond x=1280 when filtered.
+        for i in 0..12 {
+            let id = state.core.allocate_window_id();
+            state.dispatch(Action::WindowAdded { id });
+            state.dispatch(Action::WindowMetadataChanged {
+                id,
+                app_id: "foot".to_owned(),
+                title: format!("Terminal {i}"),
+            });
+        }
+        state.dispatch(Action::OpenOverview);
+        state.dispatch(Action::OverviewSelectIndex(0));
+        let _ = state
+            .reconciler
+            .reconcile_with_animations(&state.core, 0.016, false);
+
+        // Find a card whose scrolled rect extends beyond the focused output's bottom edge (y >= 720).
+        let (sx, sy) = state.reconciler.overview_scroll_offset();
+        let below_card = state
+            .core
+            .overview()
+            .cards
+            .iter()
+            .find(|c| c.cell_rect.y - sy + c.cell_rect.height * 0.5 >= 720.0)
+            .expect("expected card scrolled past focused output bottom edge");
+        let below_x = below_card.cell_rect.x - sx + below_card.cell_rect.width * 0.5;
+        let below_y = below_card.cell_rect.y - sy + below_card.cell_rect.height * 0.5;
+        assert!(below_y >= 720.0);
+        assert_eq!(
+            state.overview_item_at(below_x, below_y),
+            None,
+            "click on monitor below focused output must NOT hit clipped-off overview card"
+        );
+
+        // Filter to a single horizontal row overflowing beyond x >= 1280 on the right monitor.
+        state.dispatch(Action::OverviewSetFilter("terminal".to_owned()));
+        let _ = state
+            .reconciler
+            .reconcile_with_animations(&state.core, 0.016, false);
+        let (fsx, fsy) = state.reconciler.overview_scroll_offset();
+        let right_card = state
+            .core
+            .overview()
+            .cards
+            .iter()
+            .find(|c| c.cell_rect.x - fsx + c.cell_rect.width * 0.5 >= 1280.0)
+            .expect("expected filtered card overflowing past focused output right edge");
+        let right_x = right_card.cell_rect.x - fsx + right_card.cell_rect.width * 0.5;
+        let right_y = right_card.cell_rect.y - fsy + right_card.cell_rect.height * 0.5;
+        assert!(right_x >= 1280.0);
+        assert_eq!(
+            state.overview_item_at(right_x, right_y),
+            None,
+            "click on monitor right of focused output must NOT hit clipped-off filtered card"
+        );
+        // Also reject coordinates left of focused output.
+        assert_eq!(state.overview_item_at(-10.0, 360.0), None);
     }
 
     #[test]
@@ -12348,7 +14125,9 @@ mod tests {
             "settled overview must skip redundant decoration syncs"
         );
 
-        state.dispatch(Action::CloseOverview { confirm: false });
+        state.dispatch(Action::CloseOverview {
+            mode: CloseOverviewMode::Cancel,
+        });
         assert!(state.decorations_dirty);
         let mut synced_on_close_settle = false;
         for _ in 0..240 {
@@ -15950,6 +17729,982 @@ mod tests {
     }
 
     #[test]
+    fn wayland_toplevel_stash_suspend_single_resume_configure_and_wake_before_close() {
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-wayland-stash-suspend-test".to_owned(),
+            Size::new(1600, 900),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+
+        let (srv, cli) = UnixStream::pair().expect("pair");
+        let _server_client = display
+            .handle()
+            .insert_client(srv, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = wayland_client::Connection::from_socket(cli).expect("connect");
+        let mut queue = conn.new_event_queue::<DesktopProtoClient>();
+        let qh = queue.handle();
+        let mut client = DesktopProtoClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let compositor = client.compositor.clone().expect("wl_compositor");
+        let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+        let surf = compositor.create_surface(&qh, ());
+        let xdg_surf = wm_base.get_xdg_surface(&surf, &qh, ());
+        let _toplevel = xdg_surf.get_toplevel(&qh, ());
+        surf.commit();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let win_id = *state.windows.keys().next().expect("toplevel registered");
+        let suspended_code = u32::from(xdg_toplevel::State::Suspended);
+        let activated_code = u32::from(xdg_toplevel::State::Activated);
+        assert!(!client.last_states.contains(&suspended_code));
+        assert!(client.last_states.contains(&activated_code));
+
+        // 1. Stash sends xdg_toplevel::State::Suspended and clears Activated.
+        state.dispatch(Action::StashFocused);
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(state.core.is_window_stashed(win_id));
+        assert!(
+            client.last_states.contains(&suspended_code),
+            "stashing must advertise xdg_toplevel::State::Suspended"
+        );
+        assert!(
+            !client.last_states.contains(&activated_code),
+            "stashing must clear xdg_toplevel::State::Activated"
+        );
+
+        // 2. Unstash sends a SINGLE combined configure (clearing Suspended + restoring Activated),
+        //    never a redundant intermediate configure.
+        let cfg_before_unstash = client.configure_count;
+        state.dispatch(Action::UnstashWindow {
+            id: win_id,
+            target_workspace: 1,
+        });
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(
+            client.configure_count,
+            cfg_before_unstash + 1,
+            "unstashing must coalesce ResumeStashedWindow and ConfigureWindow into one configure"
+        );
+        assert!(!client.last_states.contains(&suspended_code));
+        assert!(client.last_states.contains(&activated_code));
+
+        // 3. Re-stash and close_window: clears State::Suspended before sending xdg_toplevel::close!
+        state.dispatch(Action::StashFocused);
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(client.last_states.contains(&suspended_code));
+
+        let cfg_before_close = client.configure_count;
+        assert!(state.close_window(win_id));
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(
+            client.configure_count > cfg_before_close,
+            "closing a stashed Wayland window must emit a wake configure clearing Suspended"
+        );
+        assert!(
+            !client.last_states.contains(&suspended_code),
+            "closing a stashed Wayland window must clear xdg_toplevel::State::Suspended first"
+        );
+    }
+
+    #[test]
+    fn overview_close_save_changes_modal_rescue_unstashes_parent_and_focuses_dialog_via_set_parent_and_activation()
+     {
+        use wayland_client::protocol::{wl_compositor, wl_registry, wl_surface};
+        use wayland_protocols::xdg::{
+            activation::v1::client::{
+                xdg_activation_token_v1::{self, XdgActivationTokenV1},
+                xdg_activation_v1::{self, XdgActivationV1},
+            },
+            shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
+        };
+
+        #[derive(Default)]
+        struct RescueClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            activation: Option<XdgActivationV1>,
+            tokens: Vec<String>,
+        }
+
+        impl wayland_client::Dispatch<wl_registry::WlRegistry, ()> for RescueClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                qh: &wayland_client::QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind(name, version.min(5), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        "xdg_activation_v1" => {
+                            state.activation = Some(registry.bind(name, 1, qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl wayland_client::Dispatch<wl_compositor::WlCompositor, ()> for RescueClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_compositor::WlCompositor,
+                _: wl_compositor::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl wayland_client::Dispatch<wl_surface::WlSurface, ()> for RescueClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_surface::WlSurface,
+                _: wl_surface::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl wayland_client::Dispatch<xdg_wm_base::XdgWmBase, ()> for RescueClient {
+            fn event(
+                _: &mut Self,
+                wm: &xdg_wm_base::XdgWmBase,
+                ev: xdg_wm_base::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = ev {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl wayland_client::Dispatch<xdg_surface::XdgSurface, ()> for RescueClient {
+            fn event(
+                _: &mut Self,
+                surf: &xdg_surface::XdgSurface,
+                ev: xdg_surface::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = ev {
+                    surf.ack_configure(serial);
+                }
+            }
+        }
+        impl wayland_client::Dispatch<xdg_toplevel::XdgToplevel, ()> for RescueClient {
+            fn event(
+                _: &mut Self,
+                _: &xdg_toplevel::XdgToplevel,
+                _: xdg_toplevel::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl wayland_client::Dispatch<XdgActivationV1, ()> for RescueClient {
+            fn event(
+                _: &mut Self,
+                _: &XdgActivationV1,
+                _: xdg_activation_v1::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl wayland_client::Dispatch<XdgActivationTokenV1, ()> for RescueClient {
+            fn event(
+                state: &mut Self,
+                _: &XdgActivationTokenV1,
+                ev: xdg_activation_token_v1::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+                if let xdg_activation_token_v1::Event::Done { token } = ev {
+                    state.tokens.push(token);
+                }
+            }
+        }
+
+        let pump_rescue = |display: &mut Display<KylverState>,
+                           state: &mut KylverState,
+                           conn: &wayland_client::Connection,
+                           queue: &mut wayland_client::EventQueue<RescueClient>,
+                           client: &mut RescueClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(guard) = conn.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = queue.dispatch_pending(client);
+            }
+        };
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-close-rescue-test".to_owned(),
+            Size::new(1600, 900),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let (srv, cli) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        display
+            .handle()
+            .insert_client(srv, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = wayland_client::Connection::from_socket(cli).expect("connect");
+        let mut queue = conn.new_event_queue::<RescueClient>();
+        let qh = queue.handle();
+        let mut client = RescueClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+        pump_rescue(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let compositor = client.compositor.clone().expect("wl_compositor");
+        let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+        let activation = client.activation.clone().expect("xdg_activation_v1");
+
+        // --- Scenario A: Stashed window responds to overview close with a `set_parent` modal ---
+        let parent_surf = compositor.create_surface(&qh, ());
+        let parent_xdg = wm_base.get_xdg_surface(&parent_surf, &qh, ());
+        let parent_tl = parent_xdg.get_toplevel(&qh, ());
+        parent_surf.commit();
+        pump_rescue(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let parent_id = *state.windows.keys().next().expect("parent window");
+        state.dispatch(Action::StashFocused);
+        assert!(state.core.is_window_stashed(parent_id));
+
+        state.dispatch(Action::OpenOverview);
+        assert!(state.core.is_overview_active());
+        assert!(state.close_window(parent_id));
+        pump_rescue(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        // Client opens a "Save changes?" transient child with `xdg_toplevel::set_parent`.
+        let modal_surf = compositor.create_surface(&qh, ());
+        let modal_xdg = wm_base.get_xdg_surface(&modal_surf, &qh, ());
+        let modal_tl = modal_xdg.get_toplevel(&qh, ());
+        modal_tl.set_parent(Some(&parent_tl));
+        modal_surf.commit();
+        pump_rescue(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let modal_id = state
+            .windows
+            .keys()
+            .copied()
+            .find(|&id| id != parent_id)
+            .expect("modal window");
+        assert!(
+            !state.core.is_overview_active(),
+            "close-triggered Save Changes modal must exit overview automatically"
+        );
+        assert!(
+            !state.core.is_window_stashed(parent_id),
+            "parent window must be unstashed automatically when rescuing its Save Changes modal"
+        );
+        assert_eq!(
+            state.core.focused_window(),
+            Some(modal_id),
+            "Save Changes modal dialog must receive focus immediately"
+        );
+
+        // --- Scenario B: Off-workspace window on WS 2 responds to overview close via xdg_activation_v1 ---
+        state.dispatch(Action::SwitchWorkspace(2));
+        let doc_surf = compositor.create_surface(&qh, ());
+        let doc_xdg = wm_base.get_xdg_surface(&doc_surf, &qh, ());
+        let _doc_tl = doc_xdg.get_toplevel(&qh, ());
+        doc_surf.commit();
+        pump_rescue(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let doc_id = state
+            .windows
+            .keys()
+            .copied()
+            .find(|&id| id != parent_id && id != modal_id)
+            .expect("doc window on WS 2");
+        assert_eq!(state.core.window(doc_id).expect("doc").workspace, 2);
+
+        // Switch back to WS 1, open overview, and close the off-workspace WS 2 window.
+        state.dispatch(Action::SwitchWorkspace(1));
+        state.dispatch(Action::OpenOverview);
+        assert!(state.core.is_overview_active());
+        assert!(state.close_window(doc_id));
+        pump_rescue(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        // Client fires an unserialed xdg_activation_v1 request on `doc_surf`.
+        let tok_obj = activation.get_activation_token(&qh, ());
+        tok_obj.commit();
+        pump_rescue(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let token_str = client.tokens.pop().expect("activation token");
+        activation.activate(token_str, &doc_surf);
+        pump_rescue(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        assert!(
+            !state.core.is_overview_active(),
+            "close-triggered xdg_activation_v1 rescue must exit overview"
+        );
+        assert_eq!(
+            state.core.active_workspace(),
+            2,
+            "overview rescue must land directly on the closed window's workspace"
+        );
+        assert_eq!(
+            state.core.focused_window(),
+            Some(doc_id),
+            "rescued off-workspace window must receive focus"
+        );
+    }
+
+    #[test]
+    fn stash_hybrid_freeze_sync_activity_snapshot_explicit_sync_and_second_window_thaw_e2e() {
+        use kylver_protocol::ipc::ActivitySnapshot;
+        use kylver_protocol::wayland::client::kylver_shell_manager_v1::{
+            self as ClientShellMgrMod, KylverShellManagerV1 as ClientShellMgr,
+        };
+        use std::os::fd::BorrowedFd;
+        use std::sync::Mutex as StdMutex;
+        use wayland_client::protocol::wl_registry;
+
+        struct RecordingFreezer {
+            unit_for_pid: HashMap<u32, String>,
+            frozen: Arc<StdMutex<Vec<String>>>,
+            thawed: Arc<StdMutex<Vec<String>>>,
+        }
+
+        impl crate::stash::UnitFreezer for RecordingFreezer {
+            fn resolve_unit_for_pidfd(&self, _pidfd: BorrowedFd<'_>, pid: u32) -> Option<String> {
+                self.unit_for_pid.get(&pid).cloned()
+            }
+            fn freeze_unit(&mut self, unit: &str) -> Result<(), String> {
+                self.frozen.lock().expect("lock").push(unit.to_owned());
+                Ok(())
+            }
+            fn thaw_unit(&mut self, unit: &str) -> Result<(), String> {
+                self.thawed.lock().expect("lock").push(unit.to_owned());
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct ShellV6Client {
+            manager: Option<ClientShellMgr>,
+        }
+
+        impl wayland_client::Dispatch<wl_registry::WlRegistry, ()> for ShellV6Client {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                ev: wl_registry::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                qh: &wayland_client::QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                    && interface == "kylver_shell_manager_v1"
+                {
+                    assert_eq!(version, 6, "compositor must advertise kylver_shell_v1 v6");
+                    state.manager = Some(registry.bind(name, 6, qh, ()));
+                }
+            }
+        }
+        impl wayland_client::Dispatch<ClientShellMgr, ()> for ShellV6Client {
+            fn event(
+                _: &mut Self,
+                _: &ClientShellMgr,
+                _: ClientShellMgrMod::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-stash-v6-e2e-test".to_owned(),
+            Size::new(1600, 900),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let frozen_log = Arc::new(StdMutex::new(Vec::new()));
+        let thawed_log = Arc::new(StdMutex::new(Vec::new()));
+        let my_pid = std::process::id();
+        let mut unit_for_pid = HashMap::new();
+        unit_for_pid.insert(my_pid, "app-editor-1.scope".to_owned());
+        state.stash.set_freezer(Box::new(RecordingFreezer {
+            unit_for_pid,
+            frozen: Arc::clone(&frozen_log),
+            thawed: Arc::clone(&thawed_log),
+        }));
+
+        // Connect trusted shell client (v6) and regular app client.
+        let (srv_sh, cli_sh) = std::os::unix::net::UnixStream::pair().expect("shell pair");
+        display
+            .handle()
+            .insert_client(srv_sh, Arc::new(ClientState::trusted_shell()))
+            .expect("insert shell");
+        let conn_sh = wayland_client::Connection::from_socket(cli_sh).expect("shell conn");
+        let mut q_sh = conn_sh.new_event_queue::<ShellV6Client>();
+        let qh_sh = q_sh.handle();
+        let mut shell_client = ShellV6Client::default();
+        let _reg_sh = conn_sh.display().get_registry(&qh_sh, ());
+
+        let (srv_app, cli_app) = std::os::unix::net::UnixStream::pair().expect("app pair");
+        display
+            .handle()
+            .insert_client(srv_app, Arc::new(ClientState::default()))
+            .expect("insert app");
+        let conn_app = wayland_client::Connection::from_socket(cli_app).expect("app conn");
+        let mut q_app = conn_app.new_event_queue::<DesktopProtoClient>();
+        let qh_app = q_app.handle();
+        let mut app_client = DesktopProtoClient::default();
+        let _reg_app = conn_app.display().get_registry(&qh_app, ());
+
+        let pump_both = |display: &mut Display<KylverState>,
+                         state: &mut KylverState,
+                         conn_sh: &wayland_client::Connection,
+                         q_sh: &mut wayland_client::EventQueue<ShellV6Client>,
+                         shell_client: &mut ShellV6Client,
+                         conn_app: &wayland_client::Connection,
+                         q_app: &mut wayland_client::EventQueue<DesktopProtoClient>,
+                         app_client: &mut DesktopProtoClient| {
+            for _ in 0..4 {
+                let _ = conn_sh.flush();
+                let _ = conn_app.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(g) = conn_sh.prepare_read() {
+                    let _ = g.read();
+                }
+                let _ = q_sh.dispatch_pending(shell_client);
+                if let Some(g) = conn_app.prepare_read() {
+                    let _ = g.read();
+                }
+                let _ = q_app.dispatch_pending(app_client);
+            }
+        };
+
+        pump_both(
+            &mut display,
+            &mut state,
+            &conn_sh,
+            &mut q_sh,
+            &mut shell_client,
+            &conn_app,
+            &mut q_app,
+            &mut app_client,
+        );
+
+        let shell_mgr = shell_client.manager.clone().expect("shell v6 manager");
+        let compositor = app_client.compositor.clone().expect("wl_compositor");
+        let wm_base = app_client.wm_base.clone().expect("xdg_wm_base");
+
+        // Map app window 1 with non-terminal app_id.
+        let s1 = compositor.create_surface(&qh_app, ());
+        let x1 = wm_base.get_xdg_surface(&s1, &qh_app, ());
+        let t1 = x1.get_toplevel(&qh_app, ());
+        t1.set_app_id("org.example.editor".to_owned());
+        s1.commit();
+        pump_both(
+            &mut display,
+            &mut state,
+            &conn_sh,
+            &mut q_sh,
+            &mut shell_client,
+            &conn_app,
+            &mut q_app,
+            &mut app_client,
+        );
+        let w1 = *state.windows.keys().next().expect("w1");
+
+        // 1. Before shell sends sync_activity_snapshot, fail-safe holds freeze!
+        assert!(!state.stash.is_activity_snapshot_fresh());
+        state.dispatch(Action::StashFocused);
+        assert!(state.core.is_window_stashed(w1));
+        assert!(!state.tick_stash_suspend(Instant::now() + Duration::from_secs(2)));
+        assert!(frozen_log.lock().expect("lock").is_empty());
+
+        // 2. Shell sends empty sync_activity_snapshot over kylver_shell_v1 v6, while explicit sync
+        //    acquire is unsignaled -> freeze defers until explicit sync signals!
+        state.test_unsignaled_sync_windows.insert(w1);
+        shell_mgr.sync_activity_snapshot(
+            serde_json::to_string(&ActivitySnapshot::default()).expect("json"),
+        );
+        pump_both(
+            &mut display,
+            &mut state,
+            &conn_sh,
+            &mut q_sh,
+            &mut shell_client,
+            &conn_app,
+            &mut q_app,
+            &mut app_client,
+        );
+        assert!(state.stash.is_activity_snapshot_fresh());
+        let t_due = Instant::now() + Duration::from_secs(2);
+        assert!(!state.tick_stash_suspend(t_due));
+        assert!(frozen_log.lock().expect("lock").is_empty());
+        assert!(
+            state
+                .next_stash_freeze_deadline(t_due)
+                .is_some_and(|d| d >= Duration::from_millis(crate::stash::FREEZE_DEFER_POLL_MS)),
+            "explicit-sync deferral must reschedule >= 50ms later to avoid 100% CPU spin"
+        );
+
+        // Explicit sync signals -> after 50ms defer poll window, tick freezes w1's isolated scope!
+        state.test_unsignaled_sync_windows.remove(&w1);
+        assert!(
+            state.tick_stash_suspend(
+                t_due + Duration::from_millis(crate::stash::FREEZE_DEFER_POLL_MS)
+            )
+        );
+        assert_eq!(
+            state.core.window(w1).expect("w1").stash_suspend_state,
+            StashSuspendState::ProcessFrozen
+        );
+        assert!(!state.should_ping_window(w1));
+        assert_eq!(
+            frozen_log.lock().expect("lock").as_slice(),
+            &["app-editor-1.scope".to_owned()]
+        );
+
+        // 3. Shell pushes active_media_pids containing client's kernel-verified PID ->
+        //    immediate ThawUnit + StashedExempt + clears State::Suspended!
+        shell_mgr.sync_activity_snapshot(
+            serde_json::to_string(&ActivitySnapshot {
+                active_media_pids: vec![my_pid],
+                active_media_app_names: Vec::new(),
+                dbus_service_pids: Vec::new(),
+            })
+            .expect("json"),
+        );
+        pump_both(
+            &mut display,
+            &mut state,
+            &conn_sh,
+            &mut q_sh,
+            &mut shell_client,
+            &conn_app,
+            &mut q_app,
+            &mut app_client,
+        );
+        assert_eq!(
+            state.core.window(w1).expect("w1").stash_suspend_state,
+            StashSuspendState::StashedExempt
+        );
+        assert_eq!(thawed_log.lock().expect("lock").len(), 1);
+        assert!(state.should_ping_window(w1));
+
+        // 4. Media stops -> re-freezes after grace; then mapping a 2nd window in the same scope
+        //    immediately calls ThawUnit and downgrades w1 to WaylandSuspended!
+        shell_mgr.sync_activity_snapshot(
+            serde_json::to_string(&ActivitySnapshot::default()).expect("json"),
+        );
+        pump_both(
+            &mut display,
+            &mut state,
+            &conn_sh,
+            &mut q_sh,
+            &mut shell_client,
+            &conn_app,
+            &mut q_app,
+            &mut app_client,
+        );
+        assert!(state.tick_stash_suspend(Instant::now() + Duration::from_secs(2)));
+        assert_eq!(
+            state.core.window(w1).expect("w1").stash_suspend_state,
+            StashSuspendState::ProcessFrozen
+        );
+
+        let s2 = compositor.create_surface(&qh_app, ());
+        let x2 = wm_base.get_xdg_surface(&s2, &qh_app, ());
+        let _t2 = x2.get_toplevel(&qh_app, ());
+        s2.commit();
+        pump_both(
+            &mut display,
+            &mut state,
+            &conn_sh,
+            &mut q_sh,
+            &mut shell_client,
+            &conn_app,
+            &mut q_app,
+            &mut app_client,
+        );
+        assert_eq!(
+            state.core.window(w1).expect("w1").stash_suspend_state,
+            StashSuspendState::WaylandSuspended,
+            "mapping a 2nd window in a frozen scope must immediately thaw & downgrade to WaylandSuspended"
+        );
+        assert_eq!(thawed_log.lock().expect("lock").len(), 2);
+
+        // 5. Shell destroys its manager -> activity snapshot immediately becomes stale (fail-safe).
+        shell_mgr.destroy();
+        pump_both(
+            &mut display,
+            &mut state,
+            &conn_sh,
+            &mut q_sh,
+            &mut shell_client,
+            &conn_app,
+            &mut q_app,
+            &mut app_client,
+        );
+        assert!(
+            !state.stash.is_activity_snapshot_fresh(),
+            "disconnecting kylver-shell must mark activity snapshot stale to hold new FreezeUnit calls"
+        );
+    }
+
+    #[test]
+    fn stash_per_client_flush_backpressure_and_exact_selection_owner_tracking_and_takeover() {
+        use kylver_protocol::ipc::ActivitySnapshot;
+        use std::os::fd::BorrowedFd;
+        use std::sync::Mutex as StdMutex;
+        use wayland_client::protocol::{
+            wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source,
+            wl_registry, wl_seat, wl_surface,
+        };
+        use wayland_protocols::wp::primary_selection::zv1::client::{
+            zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
+            zwp_primary_selection_device_v1::{self, ZwpPrimarySelectionDeviceV1},
+            zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1,
+            zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
+        };
+        use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+        struct RecordingFreezer {
+            unit_for_pid: HashMap<u32, String>,
+            frozen: Arc<StdMutex<Vec<String>>>,
+            thawed: Arc<StdMutex<Vec<String>>>,
+        }
+
+        impl crate::stash::UnitFreezer for RecordingFreezer {
+            fn resolve_unit_for_pidfd(&self, _pidfd: BorrowedFd<'_>, pid: u32) -> Option<String> {
+                self.unit_for_pid.get(&pid).cloned()
+            }
+            fn resolve_unit_for_activity_pid(&self, _pid: u32) -> Option<String> {
+                None
+            }
+            fn freeze_unit(&mut self, unit: &str) -> Result<(), String> {
+                self.frozen.lock().expect("lock").push(unit.to_owned());
+                Ok(())
+            }
+            fn thaw_unit(&mut self, unit: &str) -> Result<(), String> {
+                self.thawed.lock().expect("lock").push(unit.to_owned());
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct SelectionAppClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            seat: Option<wl_seat::WlSeat>,
+            data_mgr: Option<wl_data_device_manager::WlDataDeviceManager>,
+            primary_mgr: Option<ZwpPrimarySelectionDeviceManagerV1>,
+        }
+
+        impl wayland_client::Dispatch<wl_registry::WlRegistry, ()> for SelectionAppClient {
+            fn event(
+                state: &mut Self,
+                reg: &wl_registry::WlRegistry,
+                ev: wl_registry::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                qh: &wayland_client::QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(reg.bind(name, version.min(5), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(reg.bind(name, version.min(6), qh, ()));
+                        }
+                        "wl_seat" => {
+                            state.seat = Some(reg.bind(name, version.min(8), qh, ()));
+                        }
+                        "wl_data_device_manager" => {
+                            state.data_mgr = Some(reg.bind(name, version.min(3), qh, ()));
+                        }
+                        "zwp_primary_selection_device_manager_v1" => {
+                            state.primary_mgr = Some(reg.bind(name, 1, qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        macro_rules! noop_sel_dispatch {
+            ($($ty:ty),* $(,)?) => {
+                $(
+                    impl wayland_client::Dispatch<$ty, ()> for SelectionAppClient {
+                        fn event(
+                            _: &mut Self,
+                            _: &$ty,
+                            _: <$ty as wayland_client::Proxy>::Event,
+                            _: &(),
+                            _: &wayland_client::Connection,
+                            _: &wayland_client::QueueHandle<Self>,
+                        ) {
+                        }
+                    }
+                )*
+            };
+        }
+        noop_sel_dispatch!(
+            wl_compositor::WlCompositor,
+            wl_surface::WlSurface,
+            wl_seat::WlSeat,
+            wl_data_device_manager::WlDataDeviceManager,
+            wl_data_source::WlDataSource,
+            wl_data_offer::WlDataOffer,
+            ZwpPrimarySelectionDeviceManagerV1,
+            ZwpPrimarySelectionSourceV1,
+            ZwpPrimarySelectionOfferV1,
+            xdg_toplevel::XdgToplevel,
+        );
+        impl wayland_client::Dispatch<wl_data_device::WlDataDevice, ()> for SelectionAppClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_data_device::WlDataDevice,
+                _: wl_data_device::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+            }
+            wayland_client::event_created_child!(SelectionAppClient, wl_data_device::WlDataDevice, [
+                wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
+            ]);
+        }
+        impl wayland_client::Dispatch<ZwpPrimarySelectionDeviceV1, ()> for SelectionAppClient {
+            fn event(
+                _: &mut Self,
+                _: &ZwpPrimarySelectionDeviceV1,
+                _: zwp_primary_selection_device_v1::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+            }
+            wayland_client::event_created_child!(SelectionAppClient, ZwpPrimarySelectionDeviceV1, [
+                zwp_primary_selection_device_v1::EVT_DATA_OFFER_OPCODE => (ZwpPrimarySelectionOfferV1, ()),
+            ]);
+        }
+        impl wayland_client::Dispatch<xdg_wm_base::XdgWmBase, ()> for SelectionAppClient {
+            fn event(
+                _: &mut Self,
+                wm: &xdg_wm_base::XdgWmBase,
+                ev: xdg_wm_base::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = ev {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl wayland_client::Dispatch<xdg_surface::XdgSurface, ()> for SelectionAppClient {
+            fn event(
+                _: &mut Self,
+                surf: &xdg_surface::XdgSurface,
+                ev: xdg_surface::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = ev {
+                    surf.ack_configure(serial);
+                }
+            }
+        }
+
+        let pump_sel = |display: &mut Display<KylverState>,
+                        state: &mut KylverState,
+                        conn: &wayland_client::Connection,
+                        q: &mut wayland_client::EventQueue<SelectionAppClient>,
+                        c: &mut SelectionAppClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = state.flush_display_clients(display);
+                if let Some(g) = conn.prepare_read() {
+                    let _ = g.read();
+                }
+                let _ = q.dispatch_pending(c);
+            }
+        };
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-sel-backpressure-test".to_owned(),
+            Size::new(1600, 900),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let frozen_log = Arc::new(StdMutex::new(Vec::new()));
+        let thawed_log = Arc::new(StdMutex::new(Vec::new()));
+        let my_pid = std::process::id();
+        let mut unit_for_pid = HashMap::new();
+        unit_for_pid.insert(my_pid, "app-notes-1.scope".to_owned());
+        state.stash.set_freezer(Box::new(RecordingFreezer {
+            unit_for_pid,
+            frozen: Arc::clone(&frozen_log),
+            thawed: Arc::clone(&thawed_log),
+        }));
+        state.on_shell_activity_snapshot(ActivitySnapshot::default());
+
+        let (srv, cli) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let srv_client = display
+            .handle()
+            .insert_client(srv, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let client_id = srv_client.id();
+        let conn = wayland_client::Connection::from_socket(cli).expect("conn");
+        let mut q = conn.new_event_queue::<SelectionAppClient>();
+        let qh = q.handle();
+        let mut client = SelectionAppClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+        pump_sel(&mut display, &mut state, &conn, &mut q, &mut client);
+
+        let compositor = client.compositor.clone().expect("compositor");
+        let wm_base = client.wm_base.clone().expect("wm_base");
+        let seat = client.seat.clone().expect("seat");
+        let data_mgr = client.data_mgr.clone().expect("data_mgr");
+        let primary_mgr = client.primary_mgr.clone().expect("primary_mgr");
+
+        let surf = compositor.create_surface(&qh, ());
+        let xdg = wm_base.get_xdg_surface(&surf, &qh, ());
+        let tl = xdg.get_toplevel(&qh, ());
+        tl.set_app_id("org.example.notes".to_owned());
+        surf.commit();
+        pump_sel(&mut display, &mut state, &conn, &mut q, &mut client);
+        let w1 = *state.windows.keys().next().expect("w1");
+
+        // 1. Client sets BOTH clipboard and primary selection via native Wayland devices.
+        let data_dev = data_mgr.get_data_device(&seat, &qh, ());
+        let data_src = data_mgr.create_data_source(&qh, ());
+        data_src.offer("text/plain;charset=utf-8".to_owned());
+        data_dev.set_selection(Some(&data_src), 1);
+
+        let prim_dev = primary_mgr.get_device(&seat, &qh, ());
+        let prim_src = primary_mgr.create_source(&qh, ());
+        prim_src.offer("text/plain;charset=utf-8".to_owned());
+        prim_dev.set_selection(Some(&prim_src), 2);
+        pump_sel(&mut display, &mut state, &conn, &mut q, &mut client);
+
+        assert_eq!(state.clipboard_owner_client, Some(client_id.clone()));
+        assert_eq!(
+            state.primary_selection_owner_client,
+            Some(client_id.clone())
+        );
+
+        // Stash w1: selection ownership blocks FreezeUnit.
+        state.dispatch(Action::StashFocused);
+        assert!(!state.tick_stash_suspend(Instant::now() + Duration::from_secs(2)));
+        assert!(frozen_log.lock().expect("lock").is_empty());
+
+        // 2. Compositor takeover (`publish_compositor_clipboard`) clears `clipboard_owner_client`!
+        assert!(state.publish_compositor_clipboard(vec![(
+            "text/plain".to_owned(),
+            b"compositor-takeover".to_vec()
+        )]));
+        assert_eq!(state.clipboard_owner_client, None);
+        // Primary selection is still owned by client -> still holds freeze.
+        assert!(!state.tick_stash_suspend(Instant::now() + Duration::from_secs(2)));
+        assert!(frozen_log.lock().expect("lock").is_empty());
+
+        // Destroy primary selection source -> now w1 becomes freeze-eligible and freezes after grace!
+        prim_src.destroy();
+        pump_sel(&mut display, &mut state, &conn, &mut q, &mut client);
+        assert_eq!(state.primary_selection_owner_client, None);
+        assert!(state.tick_stash_suspend(Instant::now() + Duration::from_secs(2)));
+        assert_eq!(
+            state.core.window(w1).expect("w1").stash_suspend_state,
+            StashSuspendState::ProcessFrozen
+        );
+
+        // 3. Per-client `WouldBlock` backpressure thaw: 2 ticks (< threshold) stay frozen,
+        //    a clean `flush_display_clients` resets the counter, then 3 consecutive `WouldBlock`
+        //    ticks proactively thaw w1 to `WaylandSuspended`!
+        state.on_frozen_client_flush_would_block(&client_id);
+        state.on_frozen_client_flush_would_block(&client_id);
+        assert_eq!(
+            state.core.window(w1).expect("w1").stash_suspend_state,
+            StashSuspendState::ProcessFrozen
+        );
+        state
+            .flush_display_clients(&mut display)
+            .expect("clean flush resets per-client backpressure streak");
+        state.on_frozen_client_flush_would_block(&client_id);
+        state.on_frozen_client_flush_would_block(&client_id);
+        assert_eq!(
+            state.core.window(w1).expect("w1").stash_suspend_state,
+            StashSuspendState::ProcessFrozen
+        );
+        state.on_frozen_client_flush_would_block(&client_id);
+        assert_eq!(
+            state.core.window(w1).expect("w1").stash_suspend_state,
+            StashSuspendState::WaylandSuspended,
+            "3 consecutive per-client WouldBlock flushes must proactively thaw frozen client"
+        );
+        assert_eq!(thawed_log.lock().expect("lock").len(), 1);
+    }
+
+    #[test]
     fn xdg_dialog_modal_floats_above_parent_intercepts_focus_and_restores_parent_focus() {
         let mut display: Display<KylverState> = Display::new().expect("display");
         let mut state = KylverState::new(
@@ -17559,6 +20314,52 @@ mod tests {
             !state.touch.is_grabbed(),
             "destroying touched toplevel must unset Smithay touch grab"
         );
+    }
+
+    #[test]
+    fn overview_visual_pose_fallback_and_pose_ref_apply_scroll_offsets() {
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-ov-visual-pose-fallback".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let w1 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w1 });
+        state.dispatch(Action::SwitchWorkspace(2));
+        let w2 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w2 });
+
+        // Open overview on WS 2 (non-zero `camera_y` / `overview_scroll_offset().1`), then add
+        // `w3` directly into `state.core` without reconciling so `reconciler.visual_pose(w3)` is
+        // `None` and exercises the `KylverState::visual_pose` and `active_window_visual_pose_ref`
+        // fallback paths!
+        state.dispatch(Action::OpenOverview);
+        let (sx, sy) = state.reconciler.overview_scroll_offset();
+        assert!(sy.abs() > 10.0);
+
+        let w3 = state.core.allocate_window_id();
+        let _ = kylver_core::reduce(&mut state.core, Action::WindowAdded { id: w3 });
+        assert!(state.reconciler.visual_pose(w3).is_none());
+
+        let w3_desired = state.core.window(w3).expect("w3").desired_pose.clone();
+        let w3_vis = state.visual_pose(w3).expect("fallback visual_pose");
+        assert!((w3_vis.rect.x - (w3_desired.rect.x - sx)).abs() < 1e-4);
+        assert!((w3_vis.rect.y - (w3_desired.rect.y - sy)).abs() < 1e-4);
+
+        let w3_state = state.core.window(w3).expect("w3 state");
+        let (pose_ref, ox, oy) = state
+            .active_window_visual_pose_ref(w3_state, false)
+            .expect("fallback pose ref");
+        assert_eq!((ox, oy), (-sx, -sy));
+        assert!((pose_ref.rect.x + ox - w3_vis.rect.x).abs() < 1e-4);
+        assert!((pose_ref.rect.y + oy - w3_vis.rect.y).abs() < 1e-4);
     }
 
     #[test]
@@ -21319,7 +24120,9 @@ mod tests {
             "opening overview must clear client pointer focus and reset hidden cursor"
         );
 
-        state.dispatch(Action::CloseOverview { confirm: false });
+        state.dispatch(Action::CloseOverview {
+            mode: CloseOverviewMode::Cancel,
+        });
         pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
         assert_eq!(cli.entered_surface, Some(surf_a.id()));
 

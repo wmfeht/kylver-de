@@ -70,6 +70,16 @@ pub enum DecorationSurfaceId {
     OverviewFilterBar,
     /// Singleton in-compositor overview empty-state HUD pill surface.
     OverviewEmptyState,
+    /// Cached in-compositor overview section divider header (or inline empty-workspace hint)
+    /// keyed by its deterministic 64-bit content cache key.
+    OverviewSectionHeader(u64),
+    /// Cached in-compositor uniform-square overview card frame backdrop keyed by its
+    /// deterministic 64-bit variant cache key so all cards with identical state reuse one GPU
+    /// texture.
+    OverviewCardFrame(u64),
+    /// Cached in-compositor overview ghost launcher card (or ghost card label) keyed by its
+    /// deterministic 64-bit cache key.
+    OverviewGhostCard(u64),
 }
 
 /// Internal lookup key for bucketed per-window and singleton overview HUD GPU surfaces.
@@ -81,6 +91,9 @@ enum WindowSurfaceKey {
     TabIndicator { window_id: WindowId },
     OverviewFilterBar,
     OverviewEmptyState,
+    OverviewSectionHeader(u64),
+    OverviewCardFrame(u64),
+    OverviewGhostCard(u64),
 }
 
 impl WindowSurfaceKey {
@@ -90,7 +103,11 @@ impl WindowSurfaceKey {
             | Self::FullFrame { window_id, .. }
             | Self::Label { window_id }
             | Self::TabIndicator { window_id } => Some(window_id),
-            Self::OverviewFilterBar | Self::OverviewEmptyState => None,
+            Self::OverviewFilterBar
+            | Self::OverviewEmptyState
+            | Self::OverviewSectionHeader(_)
+            | Self::OverviewCardFrame(_)
+            | Self::OverviewGhostCard(_) => None,
         }
     }
 
@@ -114,6 +131,9 @@ impl WindowSurfaceKey {
             Self::TabIndicator { window_id } => DecorationSurfaceId::TabIndicator { window_id },
             Self::OverviewFilterBar => DecorationSurfaceId::OverviewFilterBar,
             Self::OverviewEmptyState => DecorationSurfaceId::OverviewEmptyState,
+            Self::OverviewSectionHeader(key) => DecorationSurfaceId::OverviewSectionHeader(key),
+            Self::OverviewCardFrame(key) => DecorationSurfaceId::OverviewCardFrame(key),
+            Self::OverviewGhostCard(key) => DecorationSurfaceId::OverviewGhostCard(key),
         }
     }
 
@@ -124,7 +144,10 @@ impl WindowSurfaceKey {
             | Self::Label { .. }
             | Self::TabIndicator { .. }
             | Self::OverviewFilterBar
-            | Self::OverviewEmptyState => COMPACT_BUCKET_STEP_PX,
+            | Self::OverviewEmptyState
+            | Self::OverviewSectionHeader(_)
+            | Self::OverviewCardFrame(_)
+            | Self::OverviewGhostCard(_) => COMPACT_BUCKET_STEP_PX,
         }
     }
 }
@@ -584,9 +607,11 @@ impl DecorationRenderHost {
         removed
     }
 
-    /// Drops any allocated singleton overview HUD surfaces ([`DecorationSurfaceId::OverviewFilterBar`]
-    /// and [`DecorationSurfaceId::OverviewEmptyState`]) and returns their removed IDs so the
-    /// compositor scene can release their GPU backings cleanly when overview closes.
+    /// Drops any allocated overview GPU surfaces ([`DecorationSurfaceId::OverviewFilterBar`],
+    /// [`DecorationSurfaceId::OverviewEmptyState`], [`DecorationSurfaceId::OverviewSectionHeader`],
+    /// [`DecorationSurfaceId::OverviewCardFrame`], and [`DecorationSurfaceId::OverviewGhostCard`])
+    /// and returns their removed IDs so the compositor scene can release their GPU backings
+    /// cleanly when overview closes with zero VRAM leaks.
     pub fn clear_overview_huds(&mut self) -> Vec<DecorationSurfaceId> {
         let mut removed = Vec::new();
         for key in [
@@ -597,6 +622,57 @@ impl DecorationRenderHost {
                 removed.push(key.to_surface_id());
             }
         }
+        self.window_surfaces.retain(|&key, _| match key {
+            WindowSurfaceKey::OverviewSectionHeader(_)
+            | WindowSurfaceKey::OverviewCardFrame(_)
+            | WindowSurfaceKey::OverviewGhostCard(_) => {
+                removed.push(key.to_surface_id());
+                false
+            }
+            _ => true,
+        });
+        removed
+    }
+
+    /// Prunes cached [`DecorationSurfaceId::OverviewSectionHeader`],
+    /// [`DecorationSurfaceId::OverviewCardFrame`], and [`DecorationSurfaceId::OverviewGhostCard`]
+    /// GPU surfaces whose keys are not in `keep_headers` / `keep_cards` / `keep_ghosts`, returning
+    /// their removed IDs so stale overview variants never accumulate in VRAM while overview
+    /// remains open.
+    pub fn prune_overview_surfaces(
+        &mut self,
+        keep_headers: &HashSet<u64>,
+        keep_cards: &HashSet<u64>,
+        keep_ghosts: &HashSet<u64>,
+    ) -> Vec<DecorationSurfaceId> {
+        let mut removed = Vec::new();
+        self.window_surfaces.retain(|&key, _| match key {
+            WindowSurfaceKey::OverviewSectionHeader(k) => {
+                if keep_headers.contains(&k) {
+                    true
+                } else {
+                    removed.push(key.to_surface_id());
+                    false
+                }
+            }
+            WindowSurfaceKey::OverviewCardFrame(k) => {
+                if keep_cards.contains(&k) {
+                    true
+                } else {
+                    removed.push(key.to_surface_id());
+                    false
+                }
+            }
+            WindowSurfaceKey::OverviewGhostCard(k) => {
+                if keep_ghosts.contains(&k) {
+                    true
+                } else {
+                    removed.push(key.to_surface_id());
+                    false
+                }
+            }
+            _ => true,
+        });
         removed
     }
 
@@ -642,6 +718,18 @@ impl DecorationRenderHost {
             DecorationSurfaceId::OverviewEmptyState => self
                 .window_surfaces
                 .get(&WindowSurfaceKey::OverviewEmptyState)
+                .and_then(|s| s.output.as_ref()),
+            DecorationSurfaceId::OverviewSectionHeader(key) => self
+                .window_surfaces
+                .get(&WindowSurfaceKey::OverviewSectionHeader(key))
+                .and_then(|s| s.output.as_ref()),
+            DecorationSurfaceId::OverviewCardFrame(key) => self
+                .window_surfaces
+                .get(&WindowSurfaceKey::OverviewCardFrame(key))
+                .and_then(|s| s.output.as_ref()),
+            DecorationSurfaceId::OverviewGhostCard(key) => self
+                .window_surfaces
+                .get(&WindowSurfaceKey::OverviewGhostCard(key))
                 .and_then(|s| s.output.as_ref()),
         }
     }
@@ -691,6 +779,18 @@ impl DecorationRenderHost {
             DecorationSurfaceId::OverviewEmptyState => self
                 .window_surfaces
                 .get(&WindowSurfaceKey::OverviewEmptyState)
+                .and_then(|s| s.target.sampleable_view()),
+            DecorationSurfaceId::OverviewSectionHeader(key) => self
+                .window_surfaces
+                .get(&WindowSurfaceKey::OverviewSectionHeader(key))
+                .and_then(|s| s.target.sampleable_view()),
+            DecorationSurfaceId::OverviewCardFrame(key) => self
+                .window_surfaces
+                .get(&WindowSurfaceKey::OverviewCardFrame(key))
+                .and_then(|s| s.target.sampleable_view()),
+            DecorationSurfaceId::OverviewGhostCard(key) => self
+                .window_surfaces
+                .get(&WindowSurfaceKey::OverviewGhostCard(key))
                 .and_then(|s| s.target.sampleable_view()),
         }
     }
@@ -1000,10 +1100,92 @@ impl DecorationRenderHost {
         )
     }
 
+    /// Renders a cached overview section divider header (or inline empty-workspace hint) into a
+    /// bucketed GPU target keyed by `cache_key` using the shared [`rune::text::Atlas`] owned by
+    /// `kylver-ssd`, skipping all GPU work on cache hits.
+    ///
+    /// # Errors
+    /// Returns [`GpuError`] on device loss, invalid dimensions, or DMA-BUF export/poll failure.
+    pub fn render_overview_section_header(
+        &mut self,
+        ctx: &VulkanHostContext,
+        cache_key: u64,
+        width: u32,
+        height: u32,
+        instances: &[Instance],
+        atlas: &Atlas,
+    ) -> Result<DecorationDrawOutput, GpuError> {
+        self.render_window_surface_with_atlas(
+            ctx,
+            DecorationSurfaceId::OverviewSectionHeader(cache_key),
+            cache_key,
+            width,
+            height,
+            instances,
+            &[],
+            Some(atlas),
+        )
+    }
+
+    /// Renders a cached uniform-square overview card frame variant into a bucketed GPU target
+    /// keyed by `cache_key` using the shared [`rune::text::Atlas`] owned by `kylver-ssd`, skipping
+    /// all GPU work on cache hits so all cards with identical state share a single GPU texture.
+    ///
+    /// # Errors
+    /// Returns [`GpuError`] on device loss, invalid dimensions, or DMA-BUF export/poll failure.
+    pub fn render_overview_card_frame(
+        &mut self,
+        ctx: &VulkanHostContext,
+        cache_key: u64,
+        width: u32,
+        height: u32,
+        instances: &[Instance],
+        atlas: &Atlas,
+    ) -> Result<DecorationDrawOutput, GpuError> {
+        self.render_window_surface_with_atlas(
+            ctx,
+            DecorationSurfaceId::OverviewCardFrame(cache_key),
+            cache_key,
+            width,
+            height,
+            instances,
+            &[],
+            Some(atlas),
+        )
+    }
+
+    /// Renders a cached overview ghost launcher card (or ghost card label pill) into a bucketed
+    /// GPU target keyed by `cache_key` using the shared [`rune::text::Atlas`] owned by
+    /// `kylver-ssd`, skipping all GPU work on cache hits.
+    ///
+    /// # Errors
+    /// Returns [`GpuError`] on device loss, invalid dimensions, or DMA-BUF export/poll failure.
+    pub fn render_overview_ghost_card(
+        &mut self,
+        ctx: &VulkanHostContext,
+        cache_key: u64,
+        width: u32,
+        height: u32,
+        instances: &[Instance],
+        atlas: &Atlas,
+    ) -> Result<DecorationDrawOutput, GpuError> {
+        self.render_window_surface_with_atlas(
+            ctx,
+            DecorationSurfaceId::OverviewGhostCard(cache_key),
+            cache_key,
+            width,
+            height,
+            instances,
+            &[],
+            Some(atlas),
+        )
+    }
+
     /// Renders any [`DecorationSurfaceId`] (per-window transient 9-slice patch, full-frame pass,
-    /// overview label pill, tab indicator, overview HUD pill, or shared 9-slice patch) with
-    /// optional incremental synchronization from an external [`rune::text::Atlas`], skipping all
-    /// GPU work whenever `cache_key` and dimensions match the last rendered frame.
+    /// overview label pill, tab indicator, overview HUD pill, section header, square card frame,
+    /// or shared 9-slice patch) with optional incremental synchronization from an external
+    /// [`rune::text::Atlas`], skipping all GPU work whenever `cache_key` and dimensions match the
+    /// last rendered frame.
     ///
     /// # Errors
     /// Returns [`GpuError`] on device loss, invalid dimensions, or DMA-BUF export/poll failure.
@@ -1055,6 +1237,15 @@ impl DecorationRenderHost {
             }
             DecorationSurfaceId::OverviewFilterBar => WindowSurfaceKey::OverviewFilterBar,
             DecorationSurfaceId::OverviewEmptyState => WindowSurfaceKey::OverviewEmptyState,
+            DecorationSurfaceId::OverviewSectionHeader(hdr_key) => {
+                WindowSurfaceKey::OverviewSectionHeader(hdr_key)
+            }
+            DecorationSurfaceId::OverviewCardFrame(card_key) => {
+                WindowSurfaceKey::OverviewCardFrame(card_key)
+            }
+            DecorationSurfaceId::OverviewGhostCard(ghost_key) => {
+                WindowSurfaceKey::OverviewGhostCard(ghost_key)
+            }
         };
 
         if ctx.gpu_lost() {
@@ -2327,5 +2518,207 @@ mod tests {
             .expect("re-render patch after GPU reset");
         assert!(rebuilt_meta.rendered);
         assert!(host.sampleable_view(rebuilt_meta.surface_id).is_some());
+    }
+
+    #[test]
+    fn decoration_host_renders_caches_prunes_and_clears_overview_sections_and_card_frames() {
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut host = DecorationRenderHost::new_offscreen(&ctx).expect("decoration host");
+
+        let hdr_w = 480_u32;
+        let hdr_h = 28_u32;
+        let card_s = 260_u32;
+
+        let mut rt = Runtime::new(
+            LabelTestState {
+                text: "WORKSPACE 1".to_owned(),
+            },
+            label_test_view,
+            (hdr_w as f32, hdr_h as f32),
+            Env::new(true, 1.0),
+        );
+        rt.set_font_smoothing(FontSmoothing::Off);
+        let _ = rt.frame(0.0);
+        let hdr_instances = rt.instances.clone();
+
+        rt.set_viewport((card_s as f32, card_s as f32), 1.0);
+        let _ = rt.update_if(|s, tx| {
+            s.text = "FROZEN".to_owned();
+            tx.settle();
+            true
+        });
+        let _ = rt.frame(0.016);
+        let card_instances = rt.instances.clone();
+
+        // 1. Render section header + cache hit.
+        let hdr1 = host
+            .render_overview_section_header(
+                &ctx,
+                0x5EC1,
+                hdr_w,
+                hdr_h,
+                &hdr_instances,
+                &rt.text.atlas,
+            )
+            .expect("render section header");
+        assert!(hdr1.rendered);
+        assert_eq!(
+            hdr1.surface_id,
+            DecorationSurfaceId::OverviewSectionHeader(0x5EC1)
+        );
+        let hdr1_hit = host
+            .render_overview_section_header(
+                &ctx,
+                0x5EC1,
+                hdr_w,
+                hdr_h,
+                &hdr_instances,
+                &rt.text.atlas,
+            )
+            .expect("section header cache hit");
+        assert!(!hdr1_hit.rendered);
+        assert_eq!(host.render_count(), 1);
+
+        let _ = host
+            .render_overview_section_header(
+                &ctx,
+                0x5EC2,
+                hdr_w,
+                hdr_h,
+                &hdr_instances,
+                &rt.text.atlas,
+            )
+            .expect("render second section header");
+
+        // 2. Render uniform card frame + reuse same GPU surface across identical cards.
+        let card1 = host
+            .render_overview_card_frame(
+                &ctx,
+                0xCA01,
+                card_s,
+                card_s,
+                &card_instances,
+                &rt.text.atlas,
+            )
+            .expect("render card frame");
+        assert!(card1.rendered);
+        assert_eq!(
+            card1.surface_id,
+            DecorationSurfaceId::OverviewCardFrame(0xCA01)
+        );
+        let card1_reuse = host
+            .render_overview_card_frame(
+                &ctx,
+                0xCA01,
+                card_s,
+                card_s,
+                &card_instances,
+                &rt.text.atlas,
+            )
+            .expect("reuse card frame");
+        assert!(!card1_reuse.rendered);
+        assert_eq!(card1_reuse.target_generation, card1.target_generation);
+
+        let _ = host
+            .render_overview_card_frame(
+                &ctx,
+                0xCA02,
+                card_s,
+                card_s,
+                &card_instances,
+                &rt.text.atlas,
+            )
+            .expect("render second card frame");
+
+        // 2b. Render ghost launcher cards + verify cache hit and second variant.
+        let ghost1 = host
+            .render_overview_ghost_card(
+                &ctx,
+                0x6057_0001,
+                card_s,
+                card_s,
+                &card_instances,
+                &rt.text.atlas,
+            )
+            .expect("render ghost card");
+        assert!(ghost1.rendered);
+        assert_eq!(
+            ghost1.surface_id,
+            DecorationSurfaceId::OverviewGhostCard(0x6057_0001)
+        );
+        let ghost1_hit = host
+            .render_overview_ghost_card(
+                &ctx,
+                0x6057_0001,
+                card_s,
+                card_s,
+                &card_instances,
+                &rt.text.atlas,
+            )
+            .expect("reuse ghost card");
+        assert!(!ghost1_hit.rendered);
+        assert_eq!(ghost1_hit.target_generation, ghost1.target_generation);
+
+        let _ = host
+            .render_overview_ghost_card(
+                &ctx,
+                0x6057_0002,
+                card_s,
+                card_s,
+                &card_instances,
+                &rt.text.atlas,
+            )
+            .expect("render second ghost card");
+        assert_eq!(host.window_surface_count(), 6);
+
+        // 3. prune_overview_surfaces drops only unreferenced section headers, card frames, and
+        //    ghost cards.
+        let keep_headers: HashSet<u64> = [0x5EC1].into_iter().collect();
+        let keep_cards: HashSet<u64> = [0xCA01].into_iter().collect();
+        let keep_ghosts: HashSet<u64> = [0x6057_0001].into_iter().collect();
+        let pruned = host.prune_overview_surfaces(&keep_headers, &keep_cards, &keep_ghosts);
+        assert_eq!(pruned.len(), 3);
+        assert!(pruned.contains(&DecorationSurfaceId::OverviewSectionHeader(0x5EC2)));
+        assert!(pruned.contains(&DecorationSurfaceId::OverviewCardFrame(0xCA02)));
+        assert!(pruned.contains(&DecorationSurfaceId::OverviewGhostCard(0x6057_0002)));
+        assert_eq!(host.window_surface_count(), 3);
+        assert!(
+            host.output(DecorationSurfaceId::OverviewSectionHeader(0x5EC1))
+                .is_some()
+        );
+        assert!(
+            host.output(DecorationSurfaceId::OverviewCardFrame(0xCA01))
+                .is_some()
+        );
+        assert!(
+            host.output(DecorationSurfaceId::OverviewGhostCard(0x6057_0001))
+                .is_some()
+        );
+
+        // 4. clear_overview_huds drops ALL overview surfaces (headers, card frames, ghost cards,
+        //    filter/empty) so closing overview leaks zero VRAM while preserving normal per-window
+        //    surfaces.
+        let win = WindowId(99);
+        let _ = host
+            .render_window_label(
+                &ctx,
+                win,
+                0x9999,
+                hdr_w,
+                hdr_h,
+                &hdr_instances,
+                &rt.text.atlas,
+            )
+            .expect("render normal window label");
+        let cleared = host.clear_overview_huds();
+        assert_eq!(cleared.len(), 3);
+        assert!(cleared.contains(&DecorationSurfaceId::OverviewSectionHeader(0x5EC1)));
+        assert!(cleared.contains(&DecorationSurfaceId::OverviewCardFrame(0xCA01)));
+        assert!(cleared.contains(&DecorationSurfaceId::OverviewGhostCard(0x6057_0001)));
+        assert_eq!(host.window_surface_count(), 1);
+        assert!(
+            host.output(DecorationSurfaceId::WindowLabel { window_id: win })
+                .is_some()
+        );
     }
 }

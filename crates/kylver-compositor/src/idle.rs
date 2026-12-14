@@ -334,6 +334,27 @@ impl IdleTracker {
             .map(|(surface, _)| surface)
     }
 
+    /// Returns `true` when `surface` itself holds at least one active `zwp_idle_inhibitor_v1`.
+    #[must_use]
+    pub fn surface_has_inhibitor(&self, surface: &WlSurface) -> bool {
+        self.inhibiting_surfaces
+            .get(&surface.id())
+            .is_some_and(|(surf, count)| *count > 0 && surf.is_alive())
+    }
+
+    /// Returns `true` when any live surface owned by `client_id` holds an active
+    /// `zwp_idle_inhibitor_v1`.
+    #[must_use]
+    pub fn client_has_inhibitor(&self, display: &DisplayHandle, client_id: &ClientId) -> bool {
+        self.inhibiting_surfaces.values().any(|(surf, count)| {
+            *count > 0
+                && surf.is_alive()
+                && display
+                    .get_client(surf.id())
+                    .is_ok_and(|client| &client.id() == client_id)
+        })
+    }
+
     /// Allocates a new non-zero [`IdleNotificationId`] for Wayland resource initialization.
     pub fn allocate_notification_id(&mut self) -> IdleNotificationId {
         self.clock.allocate_id()
@@ -556,11 +577,13 @@ impl IdleInhibitHandler for KylverState {
     fn inhibit(&mut self, surface: WlSurface) {
         self.idle_tracker.add_inhibitor(surface);
         self.recompute_idle_inhibition(Instant::now());
+        self.reevaluate_stashed_windows();
     }
 
     fn uninhibit(&mut self, surface: WlSurface) {
         self.idle_tracker.remove_inhibitor(&surface);
         self.recompute_idle_inhibition(Instant::now());
+        self.reevaluate_stashed_windows();
     }
 }
 
@@ -1715,7 +1738,7 @@ mod tests {
         let mut shell = HeadlessShellClient::default();
         let _shell_reg = shell_conn.display().get_registry(&shell_qh, ());
         shell_queue.roundtrip(&mut shell).expect("shell roundtrip");
-        assert_eq!(shell.version, Some(5));
+        assert_eq!(shell.version, Some(6));
         let shell_mgr = shell.manager.clone().expect("v4 shell manager");
 
         // Map a toplevel window on workspace 1 and inhibit idle on its surface.

@@ -977,6 +977,9 @@ fn run_loop(
             if let Some(idle_wait) = data.state.next_idle_deadline(now) {
                 wait_timeout = wait_timeout.min(idle_wait);
             }
+            if let Some(stash_wait) = data.state.next_stash_freeze_deadline(now) {
+                wait_timeout = wait_timeout.min(stash_wait);
+            }
 
             event_loop
                 .dispatch(Some(wait_timeout), &mut data)
@@ -990,7 +993,9 @@ fn run_loop(
             let _ = data.state.poll_clipboard_persistence();
             let _ = data.state.poll_session_lock();
             register_pending_security_contexts(&event_loop.handle(), &mut data.state);
-            data.state.poll_idle_notifications(Instant::now());
+            let now = Instant::now();
+            data.state.poll_idle_notifications(now);
+            let _ = data.state.tick_stash_suspend(now);
             data.state.ack_headless_shell_frames();
             data.state.process_headless_captures();
             let _ = data.state.poll_capture_completions();
@@ -1005,8 +1010,8 @@ fn run_loop(
                 &session_env_pairs,
                 notify_systemd,
             );
-            data.display
-                .flush_clients()
+            data.state
+                .flush_display_clients(&mut data.display)
                 .context("Wayland client flush failed")?;
         }
         Ok(())

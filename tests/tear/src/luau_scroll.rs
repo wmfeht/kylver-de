@@ -285,7 +285,13 @@ impl Host for LuauLayoutHost {
             },
             LuauLayoutAction::EndGrab => Action::EndGrab,
             LuauLayoutAction::OpenOverview => Action::OpenOverview,
-            LuauLayoutAction::CloseOverview { confirm } => Action::CloseOverview { confirm },
+            LuauLayoutAction::CloseOverview { confirm } => Action::CloseOverview {
+                mode: if confirm {
+                    kylver_core::CloseOverviewMode::Confirm
+                } else {
+                    kylver_core::CloseOverviewMode::Cancel
+                },
+            },
             LuauLayoutAction::OverviewSelectDelta(d) => Action::OverviewSelectDelta(d),
             LuauLayoutAction::OverviewSwitchWorkspaceDelta(d) => {
                 Action::OverviewSwitchWorkspaceDelta(d)
@@ -765,20 +771,14 @@ impl Test for LuauScrollTest {
             }
         }
 
-        // 4. Overview consistency.
+        // 4. Overview consistency (global multi-workspace overview).
         let ov = s.overview();
         if ov.active {
             for &oid in &ov.items {
-                if s.window(oid)
-                    .is_none_or(|w| w.workspace != s.active_workspace())
-                {
+                if s.window(oid).is_none() {
                     return Err(Failure::assert(
                         "overview-item-valid",
-                        format!(
-                            "overview item {:?} not on active ws {}",
-                            oid,
-                            s.active_workspace()
-                        ),
+                        format!("overview item {:?} does not exist in state", oid),
                     ));
                 }
             }

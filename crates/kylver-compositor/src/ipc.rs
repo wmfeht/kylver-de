@@ -18,11 +18,11 @@ use std::{
 };
 
 use anyhow::Context;
-use kylver_core::{Action, DpmsMode, LayoutValue, WindowId};
+use kylver_core::{Action, CloseOverviewMode, DpmsMode, LayoutValue, OverviewDirection, WindowId};
 use kylver_protocol::ipc::{
-    CaptureAction, ControlRequest, ControlResponse, DecorationCommand, DpmsAction, InputCommand,
-    LockAction, MonitorCommand, NightLightCommand, OverviewAction, SyncCommand, ThemeCommand,
-    WallpaperCommand, bind_listener, socket_path_for_display,
+    CaptureAction, ControlRequest, ControlResponse, DecorationCommand, Direction, DpmsAction,
+    InputCommand, LockAction, MonitorCommand, NightLightCommand, OverviewAction, SyncCommand,
+    ThemeCommand, WallpaperCommand, bind_listener, socket_path_for_display,
 };
 use kylver_tokens::{
     CursorConfigOverride, KeyboardConfigOverride, MAX_ACCEL_SPEED, MAX_CURSOR_SIZE,
@@ -626,12 +626,66 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
                     "Overview opened"
                 }
                 OverviewAction::Close { confirm } => {
-                    state.dispatch(Action::CloseOverview { confirm });
+                    let mode = if confirm {
+                        CloseOverviewMode::Confirm
+                    } else {
+                        CloseOverviewMode::Cancel
+                    };
+                    state.dispatch(Action::CloseOverview { mode });
                     if confirm {
                         "Overview confirmed"
                     } else {
                         "Overview cancelled"
                     }
+                }
+                OverviewAction::ConfirmPull => {
+                    if !state.core.is_overview_active() {
+                        return DispatchOutcome::Immediate(ControlResponse::err(
+                            "Overview is not active",
+                        ));
+                    }
+                    state.dispatch(Action::CloseOverview {
+                        mode: CloseOverviewMode::PullToCurrent,
+                    });
+                    "Overview confirmed and pulled"
+                }
+                OverviewAction::MoveSelection { direction } => {
+                    if !state.core.is_overview_active() {
+                        return DispatchOutcome::Immediate(ControlResponse::err(
+                            "Overview is not active",
+                        ));
+                    }
+                    let core_dir = match direction {
+                        Direction::Left => OverviewDirection::Left,
+                        Direction::Right => OverviewDirection::Right,
+                        Direction::Up => OverviewDirection::Up,
+                        Direction::Down => OverviewDirection::Down,
+                    };
+                    state.dispatch(Action::OverviewMoveSelection(core_dir));
+                    "Overview selection moved"
+                }
+                OverviewAction::JumpSection { delta } => {
+                    if !state.core.is_overview_active() {
+                        return DispatchOutcome::Immediate(ControlResponse::err(
+                            "Overview is not active",
+                        ));
+                    }
+                    state.dispatch(Action::OverviewJumpSection(delta));
+                    "Overview section jumped"
+                }
+                OverviewAction::Scroll { delta_y } => {
+                    if !state.core.is_overview_active() {
+                        return DispatchOutcome::Immediate(ControlResponse::err(
+                            "Overview is not active",
+                        ));
+                    }
+                    if !delta_y.is_finite() {
+                        return DispatchOutcome::Immediate(ControlResponse::err(
+                            "scroll delta_y must be finite",
+                        ));
+                    }
+                    state.dispatch(Action::OverviewScrollY(delta_y));
+                    "Overview scrolled"
                 }
                 OverviewAction::SetFilter { query } => {
                     if !state.core.is_overview_active() {
@@ -648,15 +702,43 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
                 }
             };
             let ov = state.core.overview();
-            let (selected_window_id, window_ids, filter_query, total_window_count) = if ov.active {
+            let stashed_window_count = state.core.stash_len();
+            let (
+                selected_window_id,
+                window_ids,
+                filter_query,
+                total_window_count,
+                ghost_app_ids,
+                selected_ghost_app_id,
+                scroll_x,
+                scroll_y,
+            ) = if ov.active {
                 (
                     ov.selected.map(|id| id.0),
                     ov.items.iter().map(|id| id.0).collect::<Vec<u64>>(),
                     ov.filter_query.clone(),
                     ov.all_items.len(),
+                    ov.filtered_items
+                        .iter()
+                        .filter_map(|item| item.ghost_app_id().map(str::to_owned))
+                        .collect::<Vec<String>>(),
+                    ov.selected_item
+                        .as_ref()
+                        .and_then(|item| item.ghost_app_id().map(str::to_owned)),
+                    ov.camera_x,
+                    ov.camera_y,
                 )
             } else {
-                (None, Vec::new(), String::new(), 0)
+                (
+                    None,
+                    Vec::new(),
+                    String::new(),
+                    0,
+                    Vec::new(),
+                    None,
+                    0.0_f32,
+                    0.0_f32,
+                )
             };
             DispatchOutcome::Immediate(ControlResponse::ok_data(
                 msg,
@@ -667,6 +749,11 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
                     "window_ids": window_ids,
                     "filter_query": filter_query,
                     "total_window_count": total_window_count,
+                    "ghost_app_ids": ghost_app_ids,
+                    "selected_ghost_app_id": selected_ghost_app_id,
+                    "scroll_x": scroll_x,
+                    "scroll_y": scroll_y,
+                    "stashed_window_count": stashed_window_count,
                 }),
             ))
         }
@@ -715,6 +802,66 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
                 ))),
                 None => DispatchOutcome::Immediate(ControlResponse::err("no focused window")),
             }
+        }
+        ControlRequest::StashWindow { id } => match id {
+            None => match state.core.focused_window() {
+                Some(win_id) => {
+                    state.dispatch(Action::StashFocused);
+                    DispatchOutcome::Immediate(ControlResponse::ok(format!(
+                        "Stashed window {}",
+                        win_id.0
+                    )))
+                }
+                None => DispatchOutcome::Immediate(ControlResponse::err("no focused window")),
+            },
+            Some(raw_id) => {
+                let win_id = WindowId(raw_id);
+                if state.core.window(win_id).is_none() {
+                    DispatchOutcome::Immediate(ControlResponse::err(format!(
+                        "window {raw_id} not found"
+                    )))
+                } else {
+                    state.dispatch(Action::StashWindow(win_id));
+                    DispatchOutcome::Immediate(ControlResponse::ok(format!(
+                        "Stashed window {raw_id}"
+                    )))
+                }
+            }
+        },
+        ControlRequest::UnstashWindow { id } => {
+            let target = match id {
+                Some(raw_id) => {
+                    let win_id = WindowId(raw_id);
+                    if state.core.window(win_id).is_none() {
+                        return DispatchOutcome::Immediate(ControlResponse::err(format!(
+                            "window {raw_id} not found"
+                        )));
+                    }
+                    if !state.core.is_window_stashed(win_id) {
+                        return DispatchOutcome::Immediate(ControlResponse::err(format!(
+                            "window {raw_id} is not stashed"
+                        )));
+                    }
+                    win_id
+                }
+                None => match state.core.stashed_window_order().last().copied() {
+                    Some(win_id) => win_id,
+                    None => {
+                        return DispatchOutcome::Immediate(ControlResponse::err(
+                            "no stashed windows",
+                        ));
+                    }
+                },
+            };
+            let target_workspace = state.core.active_workspace();
+            state.dispatch(Action::UnstashWindow {
+                id: target,
+                target_workspace,
+            });
+            DispatchOutcome::Immediate(ControlResponse::ok(format!(
+                "Unstashed window {} to workspace {target_workspace}",
+                target.0
+            )))
         }
         ControlRequest::Theme { command } => {
             DispatchOutcome::Immediate(handle_theme_command(state, command))
@@ -772,7 +919,11 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
             action,
             args,
         } => relay_shell_command(state, &target, &action, &args),
-        ControlRequest::ShellReload => relay_shell_command(state, "shell", "reload", &[]),
+        ControlRequest::ShellReload => {
+            #[cfg(not(test))]
+            state.reload_shell_toml_config();
+            relay_shell_command(state, "shell", "reload", &[])
+        }
         ControlRequest::ShellRestart => match state.shell_ownership_mode {
             ShellOwnershipMode::CompositorOwned => {
                 state.pending_shell_restart = true;
@@ -1806,6 +1957,7 @@ mod tests {
         for ctx in [&scroll_ctx, &master_ctx] {
             assert_eq!(trigger("Mod+W", ctx), vec![Action::CloseFocused]);
             assert_eq!(trigger("Mod+O", ctx), vec![Action::ToggleOverview]);
+            assert_eq!(trigger("Mod+S", ctx), vec![Action::StashFocused]);
             assert_eq!(trigger("Mod+Shift+F", ctx), vec![Action::ToggleFullscreen]);
             assert_eq!(trigger("Mod+V", ctx), vec![Action::ToggleFocusedFloating]);
             assert_eq!(
@@ -2069,7 +2221,6 @@ mod tests {
     #[test]
     fn overview_and_layout_command_ipc_handlers_update_state_and_snapshot() {
         use kylver_core::Size;
-        use kylver_protocol::ipc::OverviewSnapshot;
         use smithay::reexports::wayland_server::Display;
 
         let display: Display<KylverState> = Display::new().expect("create Wayland display");
@@ -2130,17 +2281,16 @@ mod tests {
         assert_eq!(open_data["window_ids"], json!([w1.0, w2.0]));
         assert_eq!(open_data["filter_query"], json!(""));
         assert_eq!(open_data["total_window_count"], json!(2));
-        assert_eq!(
-            state.compositor_snapshot().overview,
-            Some(OverviewSnapshot {
-                active: true,
-                workspace: 1,
-                selected_window_id: Some(w2.0),
-                window_ids: vec![w1.0, w2.0],
-                filter_query: String::new(),
-                total_window_count: 2,
-            })
-        );
+        let open_ov = state.compositor_snapshot().overview.expect("open overview");
+        assert!(open_ov.active);
+        assert_eq!(open_ov.workspace, 1);
+        assert_eq!(open_ov.selected_window_id, Some(w2.0));
+        assert_eq!(open_ov.window_ids, vec![w1.0, w2.0]);
+        assert!(open_ov.filter_query.is_empty());
+        assert_eq!(open_ov.total_window_count, 2);
+        assert!(open_ov.ghost_app_ids.is_empty());
+        assert_eq!(open_ov.selected_ghost_app_id, None);
+        assert_eq!(open_ov.stashed_window_count, 0);
 
         // SetFilter narrows visible window_ids while preserving total_window_count.
         let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) = handle_request(
@@ -2160,17 +2310,18 @@ mod tests {
         assert_eq!(filtered_data["window_ids"], json!([w1.0]));
         assert_eq!(filtered_data["filter_query"], json!("firefox"));
         assert_eq!(filtered_data["total_window_count"], json!(2));
-        assert_eq!(
-            state.compositor_snapshot().overview,
-            Some(OverviewSnapshot {
-                active: true,
-                workspace: 1,
-                selected_window_id: Some(w1.0),
-                window_ids: vec![w1.0],
-                filter_query: "firefox".to_owned(),
-                total_window_count: 2,
-            })
-        );
+        let filt_ov = state
+            .compositor_snapshot()
+            .overview
+            .expect("filtered overview");
+        assert!(filt_ov.active);
+        assert_eq!(filt_ov.workspace, 1);
+        assert_eq!(filt_ov.selected_window_id, Some(w1.0));
+        assert_eq!(filt_ov.window_ids, vec![w1.0]);
+        assert_eq!(filt_ov.filter_query, "firefox");
+        assert_eq!(filt_ov.total_window_count, 2);
+        assert!(filt_ov.ghost_app_ids.is_empty());
+        assert_eq!(filt_ov.selected_ghost_app_id, None);
 
         // Clearing filter via empty/whitespace SetFilter restores all windows.
         let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) = handle_request(
@@ -3400,6 +3551,192 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn stash_unstash_and_overview_v2_ipc_actions_and_snapshot_roundtrip() {
+        use kylver_core::{Size, StashSuspendState};
+        use kylver_protocol::ipc::{AppCatalogWireEntry, OverviewSnapshot, WindowSummary};
+        use smithay::reexports::wayland_server::Display;
+
+        let display: Display<KylverState> = Display::new().expect("create display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-ipc-stash-v2-test".to_owned(),
+            Size::new(1920, 1080),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("create state");
+
+        let w1 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w1 });
+        state.dispatch(Action::WindowMetadataChanged {
+            id: w1,
+            app_id: "firefox".to_owned(),
+            title: "Firefox".to_owned(),
+        });
+        let w2 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w2 });
+        state.dispatch(Action::WindowMetadataChanged {
+            id: w2,
+            app_id: "foot".to_owned(),
+            title: "Terminal".to_owned(),
+        });
+        state.dispatch(Action::SwitchWorkspace(2));
+        let w3 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w3 });
+        state.dispatch(Action::WindowMetadataChanged {
+            id: w3,
+            app_id: "code".to_owned(),
+            title: "Editor".to_owned(),
+        });
+        state.dispatch(Action::SwitchWorkspace(1));
+        state.dispatch(Action::FocusWindow { id: w2 });
+
+        // 1. StashWindow { id: None } stashes the focused window (w2).
+        let DispatchOutcome::Immediate(ControlResponse::Ok { .. }) =
+            handle_request(&mut state, ControlRequest::StashWindow { id: None })
+        else {
+            panic!("expected Ok for StashWindow focused");
+        };
+        assert!(state.core.is_window_stashed(w2));
+        assert_eq!(state.core.stash_len(), 1);
+
+        // Reflect frozen suspend state and verify WindowList & CompositorSnapshot expose it.
+        state.dispatch(Action::WindowSuspendStateChanged {
+            id: w2,
+            state: StashSuspendState::ProcessFrozen,
+        });
+        let DispatchOutcome::Immediate(ControlResponse::Ok { data, .. }) =
+            handle_request(&mut state, ControlRequest::WindowList)
+        else {
+            panic!("expected Ok for WindowList");
+        };
+        let summaries: Vec<WindowSummary> =
+            serde_json::from_value(data.expect("window list data")).expect("parse WindowSummary");
+        let stashed_summary = summaries
+            .iter()
+            .find(|w| w.id == w2.0)
+            .expect("stashed window included in WindowList");
+        assert!(stashed_summary.stashed);
+        assert_eq!(stashed_summary.suspend_state, "process_frozen");
+
+        // 2. StashWindow { id: Some(w3) } stashes w3 as most recently stashed.
+        let DispatchOutcome::Immediate(ControlResponse::Ok { .. }) =
+            handle_request(&mut state, ControlRequest::StashWindow { id: Some(w3.0) })
+        else {
+            panic!("expected Ok for StashWindow explicit");
+        };
+        assert!(state.core.is_window_stashed(w3));
+        assert_eq!(state.core.stash_len(), 2);
+
+        // 3. UnstashWindow { id: None } unstashes the most recently stashed window (w3) into
+        //    active_workspace (1).
+        let DispatchOutcome::Immediate(ControlResponse::Ok { .. }) =
+            handle_request(&mut state, ControlRequest::UnstashWindow { id: None })
+        else {
+            panic!("expected Ok for UnstashWindow most-recent");
+        };
+        assert!(!state.core.is_window_stashed(w3));
+        assert_eq!(state.core.window(w3).expect("w3").workspace, 1);
+        assert_eq!(state.core.stash_len(), 1);
+
+        // 4. Overview v2 actions: MoveSelection, Scroll, SetFilter -> Ghost cards, ConfirmPull.
+        state.on_shell_app_catalog_sync(vec![AppCatalogWireEntry {
+            desktop_id: "org.gimp.GIMP".to_owned(),
+            name: "GIMP".to_owned(),
+            generic_name: "Image Editor".to_owned(),
+            app_id: "gimp".to_owned(),
+            keywords: vec!["photo".to_owned()],
+            exec_basename: "gimp".to_owned(),
+            icon_name: "gimp".to_owned(),
+            icon_path: None,
+            pinned: true,
+            recent_rank: 2,
+            exec_argv: vec!["/bin/true".to_owned()],
+            terminal: false,
+        }]);
+
+        let _ = handle_request(
+            &mut state,
+            ControlRequest::Overview {
+                action: OverviewAction::Open,
+            },
+        );
+        let DispatchOutcome::Immediate(ControlResponse::Ok { data, .. }) = handle_request(
+            &mut state,
+            ControlRequest::Overview {
+                action: OverviewAction::MoveSelection {
+                    direction: Direction::Down,
+                },
+            },
+        ) else {
+            panic!("expected Ok for OverviewAction::MoveSelection");
+        };
+        assert_eq!(data.expect("move data")["stashed_window_count"], json!(1));
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok { .. }) = handle_request(
+            &mut state,
+            ControlRequest::Overview {
+                action: OverviewAction::Scroll { delta_y: 80.0 },
+            },
+        ) else {
+            panic!("expected Ok for OverviewAction::Scroll");
+        };
+        assert!(state.core.overview().manual_scroll);
+
+        // Filter to "gimp" -> ghost card selected, reflected in OverviewSnapshot JSON round-trip!
+        let DispatchOutcome::Immediate(ControlResponse::Ok { data, .. }) = handle_request(
+            &mut state,
+            ControlRequest::Overview {
+                action: OverviewAction::SetFilter {
+                    query: "gimp".to_owned(),
+                },
+            },
+        ) else {
+            panic!("expected Ok for OverviewAction::SetFilter");
+        };
+        let ghost_ov: OverviewSnapshot =
+            serde_json::from_value(data.expect("ghost data")).expect("decode OverviewSnapshot");
+        assert_eq!(ghost_ov.ghost_app_ids, vec!["org.gimp.GIMP"]);
+        assert_eq!(
+            ghost_ov.selected_ghost_app_id.as_deref(),
+            Some("org.gimp.GIMP")
+        );
+        assert_eq!(ghost_ov.stashed_window_count, 1);
+
+        // Clear filter, move to w1, and ConfirmPull closes overview pulling/promoting cleanly.
+        let _ = handle_request(
+            &mut state,
+            ControlRequest::Overview {
+                action: OverviewAction::SetFilter {
+                    query: String::new(),
+                },
+            },
+        );
+        state.dispatch(Action::OverviewSelectWindow(w1));
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, .. }) = handle_request(
+            &mut state,
+            ControlRequest::Overview {
+                action: OverviewAction::ConfirmPull,
+            },
+        ) else {
+            panic!("expected Ok for OverviewAction::ConfirmPull");
+        };
+        assert_eq!(message.as_deref(), Some("Overview confirmed and pulled"));
+        assert!(!state.core.is_overview_active());
+        assert_eq!(state.core.focused_window(), Some(w1));
+
+        // 5. Explicit UnstashWindow on non-stashed window returns clean error.
+        let DispatchOutcome::Immediate(ControlResponse::Err { message }) =
+            handle_request(&mut state, ControlRequest::UnstashWindow { id: Some(w1.0) })
+        else {
+            panic!("expected Err when unstashing non-stashed window");
+        };
+        assert!(message.contains("not stashed"));
     }
 
     #[test]

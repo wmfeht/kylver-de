@@ -2628,7 +2628,10 @@ impl KylverSettingsHost for LiveSettingsHost {
 
     fn focus_settings_window(&self) -> Result<(), String> {
         if let Some(status) = self.query_compositor_status()
-            && let Some(win) = status.windows.iter().find(|w| w.app_id == crate::APP_ID)
+            && let Some(win) = status
+                .windows
+                .iter()
+                .find(|w| !w.stashed && w.app_id == crate::APP_ID)
         {
             let _ = self.send_ipc(&ControlRequest::WindowFocus { id: win.id });
         }
@@ -4365,6 +4368,7 @@ fn default_fixture_audio() -> PipeWireSnapshot {
                 name: "firefox-playback".to_owned(),
                 description: "YouTube — Kylver Demo".to_owned(),
                 app_name: Some("Firefox".to_owned()),
+                sec_pid: None,
                 direction: AudioStreamDirection::Playback,
                 volume: 1.0,
                 volume_pct: 100,
@@ -4376,6 +4380,7 @@ fn default_fixture_audio() -> PipeWireSnapshot {
                 name: "spotify-playback".to_owned(),
                 description: "Spotify".to_owned(),
                 app_name: Some("Spotify".to_owned()),
+                sec_pid: None,
                 direction: AudioStreamDirection::Playback,
                 volume: 0.70,
                 volume_pct: 70,
@@ -4387,6 +4392,7 @@ fn default_fixture_audio() -> PipeWireSnapshot {
                 name: "obs-mic-capture".to_owned(),
                 description: "OBS Studio — Mic/Aux".to_owned(),
                 app_name: Some("OBS Studio".to_owned()),
+                sec_pid: None,
                 direction: AudioStreamDirection::Record,
                 volume: 1.0,
                 volume_pct: 100,

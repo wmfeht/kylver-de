@@ -504,6 +504,8 @@ mod tests {
             bus_name: format!("org.mpris.MediaPlayer2.{key}"),
             key: key.to_owned(),
             identity: "Spotify".to_owned(),
+            desktop_entry: None,
+            owner_pid: None,
             playback_status,
             title: "Track".to_owned(),
             artist: "Artist".to_owned(),

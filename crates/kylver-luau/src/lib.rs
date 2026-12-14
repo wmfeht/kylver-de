@@ -1390,11 +1390,15 @@ return M
             }]
         );
 
-        // Fallback keybinds (empty registry) map Mod+O to ToggleOverview.
+        // Fallback keybinds (empty registry) map Mod+O to ToggleOverview and Mod+S to StashFocused.
         let empty_reg = WorkflowRegistry::discover(Vec::new());
         assert_eq!(
             empty_reg.dispatch_key(&KeyChord::parse("Mod+O").expect("parse"), &ctx),
             Some(vec![Action::ToggleOverview])
+        );
+        assert_eq!(
+            empty_reg.dispatch_key(&KeyChord::parse("Mod+S").expect("parse"), &ctx),
+            Some(vec![Action::StashFocused])
         );
     }
 
@@ -4063,8 +4067,10 @@ return M
     }
 
     #[test]
-    fn bundled_layouts_overview_confirm_promotes_primary_on_master_and_dwindle_only() {
-        use kylver_core::{Action, CompositorState, LayoutEngine, Size, reduce_with_layout};
+    fn bundled_layouts_overview_pull_promotes_primary_while_confirm_focuses_in_place() {
+        use kylver_core::{
+            Action, CloseOverviewMode, CompositorState, LayoutEngine, Size, reduce_with_layout,
+        };
 
         let layouts_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
         let mut reg = LayoutPluginRegistry::discover(vec![layouts_root], None);
@@ -4081,8 +4087,8 @@ return M
             );
         }
 
-        // 1. `kylver.master` and `kylver.dwindle` promote confirmed secondary tiled windows into
-        //    the primary (largest / left-most) slot computed by the real Luau layout scripts.
+        // 1. `kylver.master` and `kylver.dwindle`: Confirm focuses in place without rearranging
+        //    slot 0, while PullToCurrent promotes the secondary tiled window into slot 0.
         for layout_id in [DEFAULT_MASTER_LAYOUT_ID, DEFAULT_DWINDLE_LAYOUT_ID] {
             reg.drop_workspace_state(1);
             let mut state = CompositorState::new(Size::new(1280, 720));
@@ -4103,6 +4109,7 @@ return M
             let _ = reduce_with_layout(&mut state, Action::FocusWindow { id: w1 }, Some(&mut reg));
 
             let primary_rect = state.window(w1).expect("w1").desired_pose.rect;
+            let slot1_rect = state.window(w2).expect("w2").desired_pose.rect;
             let secondary_rect = state.window(w3).expect("w3").desired_pose.rect;
             assert!(
                 primary_rect.width * primary_rect.height
@@ -4110,21 +4117,43 @@ return M
                 "{layout_id}: primary slot must be strictly larger than 3rd tiled slot"
             );
 
-            // Confirming w3 from overview promotes w3 to primary slot and moves w1 to w3's slot.
+            // Confirming w3 from overview focuses w3 in place without rearranging slot 0.
             let _ = reduce_with_layout(&mut state, Action::OpenOverview, Some(&mut reg));
             let _ =
                 reduce_with_layout(&mut state, Action::OverviewSelectWindow(w3), Some(&mut reg));
             let _ = reduce_with_layout(
                 &mut state,
-                Action::CloseOverview { confirm: true },
+                Action::CloseOverview {
+                    mode: CloseOverviewMode::Confirm,
+                },
                 Some(&mut reg),
             );
             assert!(!state.is_overview_active(), "{layout_id}");
             assert_eq!(state.focused_window(), Some(w3), "{layout_id}");
             assert_eq!(
                 state.active_workspace_window_order(),
-                vec![w3, w2, w1],
-                "{layout_id}: w3 must be promoted to tiled[0]"
+                vec![w1, w2, w3],
+                "{layout_id}: Confirm must preserve tiled order"
+            );
+
+            // PullToCurrent on w3 promotes w3 to primary slot (0), shifting w1 -> 1, w2 -> 2.
+            let _ = reduce_with_layout(&mut state, Action::FocusWindow { id: w1 }, Some(&mut reg));
+            let _ = reduce_with_layout(&mut state, Action::OpenOverview, Some(&mut reg));
+            let _ =
+                reduce_with_layout(&mut state, Action::OverviewSelectWindow(w3), Some(&mut reg));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::CloseOverview {
+                    mode: CloseOverviewMode::PullToCurrent,
+                },
+                Some(&mut reg),
+            );
+            assert!(!state.is_overview_active(), "{layout_id}");
+            assert_eq!(state.focused_window(), Some(w3), "{layout_id}");
+            assert_eq!(
+                state.active_workspace_window_order(),
+                vec![w3, w1, w2],
+                "{layout_id}: w3 must be inserted at tiled[0]"
             );
             assert_eq!(
                 state.window(w3).expect("w3").desired_pose.rect,
@@ -4133,23 +4162,30 @@ return M
             );
             assert_eq!(
                 state.window(w1).expect("w1").desired_pose.rect,
+                slot1_rect,
+                "{layout_id}: former primary w1 must shift to slot 1 rect"
+            );
+            assert_eq!(
+                state.window(w2).expect("w2").desired_pose.rect,
                 secondary_rect,
-                "{layout_id}: former primary w1 must move to former w3 slot rect"
+                "{layout_id}: former slot 1 w2 must shift to slot 2 rect"
             );
 
-            // Confirming already-primary w3 is a no-op on slot order and rect.
+            // Pulling already-primary w3 is a no-op on slot order and rect.
             let _ = reduce_with_layout(&mut state, Action::OpenOverview, Some(&mut reg));
             let _ =
                 reduce_with_layout(&mut state, Action::OverviewSelectWindow(w3), Some(&mut reg));
             let _ = reduce_with_layout(
                 &mut state,
-                Action::CloseOverview { confirm: true },
+                Action::CloseOverview {
+                    mode: CloseOverviewMode::PullToCurrent,
+                },
                 Some(&mut reg),
             );
             assert_eq!(
                 state.active_workspace_window_order(),
-                vec![w3, w2, w1],
-                "{layout_id}: already-primary confirm must keep order"
+                vec![w3, w1, w2],
+                "{layout_id}: already-primary pull must keep order"
             );
             assert_eq!(
                 state.window(w3).expect("w3").desired_pose.rect,
@@ -4163,13 +4199,15 @@ return M
                 reduce_with_layout(&mut state, Action::OverviewSelectWindow(w1), Some(&mut reg));
             let _ = reduce_with_layout(
                 &mut state,
-                Action::CloseOverview { confirm: false },
+                Action::CloseOverview {
+                    mode: CloseOverviewMode::Cancel,
+                },
                 Some(&mut reg),
             );
             assert_eq!(state.focused_window(), Some(w3), "{layout_id}");
             assert_eq!(
                 state.active_workspace_window_order(),
-                vec![w3, w2, w1],
+                vec![w3, w1, w2],
                 "{layout_id}: cancel must preserve order"
             );
 
@@ -4187,7 +4225,9 @@ return M
                 reduce_with_layout(&mut state, Action::OverviewSelectWindow(f1), Some(&mut reg));
             let _ = reduce_with_layout(
                 &mut state,
-                Action::CloseOverview { confirm: true },
+                Action::CloseOverview {
+                    mode: CloseOverviewMode::Confirm,
+                },
                 Some(&mut reg),
             );
             assert_eq!(state.focused_window(), Some(f1), "{layout_id}");
@@ -4224,7 +4264,9 @@ return M
                 reduce_with_layout(&mut state, Action::OverviewSelectWindow(w3), Some(&mut reg));
             let _ = reduce_with_layout(
                 &mut state,
-                Action::CloseOverview { confirm: true },
+                Action::CloseOverview {
+                    mode: CloseOverviewMode::Confirm,
+                },
                 Some(&mut reg),
             );
             assert!(!state.is_overview_active(), "{layout_id}");

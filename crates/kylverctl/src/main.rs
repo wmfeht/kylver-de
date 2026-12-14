@@ -178,6 +178,7 @@ mod tests {
                 maximized: false,
                 urgent: false,
                 geometry: [12, 42, 1896, 1026],
+                ..WindowSummary::default()
             }],
             outputs: vec![OutputSummary {
                 name: "HDMI-A-1".to_owned(),

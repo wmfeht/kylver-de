@@ -1171,6 +1171,9 @@ impl XwmHandler for KylverState {
                 self.forward_wayland_clipboard_to_x11(mime_type, fd);
             }
             SelectionTarget::Primary => {
+                if let Some(owner) = self.primary_selection_owner_client.clone() {
+                    self.thaw_frozen_windows_for_client(&owner);
+                }
                 if let Err(err) = request_primary_client_selection(&self.seat, mime_type, fd) {
                     debug!(?selection, error = %err, "failed to forward Wayland primary selection to X11");
                 }
@@ -1188,6 +1191,8 @@ impl XwmHandler for KylverState {
         }
         match selection {
             SelectionTarget::Clipboard => {
+                self.clipboard_owner_client = None;
+                self.clipboard_owner_source = None;
                 self.clipboard_persistence.on_external_selection_taken_over(
                     crate::data_control::offers_sensitive_mime(&mime_types),
                 );
@@ -1199,6 +1204,8 @@ impl XwmHandler for KylverState {
                 );
             }
             SelectionTarget::Primary => {
+                self.primary_selection_owner_client = None;
+                self.primary_selection_owner_source = None;
                 self.clipboard_persistence
                     .on_external_primary_selection_taken_over();
                 set_primary_selection(
@@ -1209,6 +1216,7 @@ impl XwmHandler for KylverState {
                 );
             }
         }
+        self.reevaluate_stashed_windows();
     }
 
     fn cleared_selection(&mut self, xwm: XwmId, selection: SelectionTarget) {
@@ -1217,15 +1225,21 @@ impl XwmHandler for KylverState {
                 let owns = current_data_device_selection_userdata(&self.seat)
                     .is_some_and(|ud| *ud == SelectionOrigin::XWayland(xwm));
                 if owns {
+                    self.clipboard_owner_client = None;
+                    self.clipboard_owner_source = None;
                     clear_data_device_selection(&self.display_handle, &self.seat);
                     self.clipboard_persistence.on_external_selection_cleared();
+                    self.reevaluate_stashed_windows();
                 }
             }
             SelectionTarget::Primary => {
                 let owns = current_primary_selection_userdata(&self.seat)
                     .is_some_and(|ud| *ud == SelectionOrigin::XWayland(xwm));
                 if owns {
+                    self.primary_selection_owner_client = None;
+                    self.primary_selection_owner_source = None;
                     clear_primary_selection(&self.display_handle, &self.seat);
+                    self.reevaluate_stashed_windows();
                 }
             }
         }
@@ -1254,6 +1268,8 @@ impl XwmHandler for KylverState {
         let x11_ids: Vec<WindowId> = self.x11_to_window.values().copied().collect();
         self.x11_to_window.clear();
         for id in x11_ids {
+            self.stash.resume_window(id);
+            self.recent_overview_close_requests.remove(&id);
             self.modal_windows.remove(&id);
             self.foreign_toplevels
                 .remove(&mut self.foreign_toplevel_list, id);
@@ -1272,7 +1288,7 @@ impl KylverState {
     /// serving [`SelectionOrigin::CompositorPersisted`] payloads directly from
     /// [`Self::clipboard_persistence`] and falling back to [`request_data_device_client_selection`]
     /// for live Wayland client selections. Blocked unconditionally while the session is locked.
-    pub(crate) fn forward_wayland_clipboard_to_x11(&self, mime_type: String, fd: OwnedFd) {
+    pub(crate) fn forward_wayland_clipboard_to_x11(&mut self, mime_type: String, fd: OwnedFd) {
         if self.core.is_locked() {
             debug!(%mime_type, "blocked X11 clipboard read while session is locked");
             return;
@@ -1284,12 +1300,17 @@ impl KylverState {
             });
         if let Some(generation) = persisted_gen {
             self.on_send_persisted_selection(generation, &mime_type, fd);
-        } else if let Err(err) = request_data_device_client_selection(&self.seat, mime_type, fd) {
-            debug!(
-                selection = ?SelectionTarget::Clipboard,
-                error = %err,
-                "failed to forward Wayland clipboard to X11"
-            );
+        } else {
+            if let Some(owner) = self.clipboard_owner_client.clone() {
+                self.thaw_frozen_windows_for_client(&owner);
+            }
+            if let Err(err) = request_data_device_client_selection(&self.seat, mime_type, fd) {
+                debug!(
+                    selection = ?SelectionTarget::Clipboard,
+                    error = %err,
+                    "failed to forward Wayland clipboard to X11"
+                );
+            }
         }
     }
 
@@ -1546,6 +1567,9 @@ impl KylverState {
         }
 
         self.sync_x11_geometries();
+        if self.core.is_overview_active() && !self.recent_overview_close_requests.is_empty() {
+            let _ = self.maybe_rescue_overview_close_modal_for_child(id);
+        }
     }
 
     fn remove_x11_window(&mut self, window: &X11Surface) {
@@ -1563,6 +1587,8 @@ impl KylverState {
         }
 
         if let Some(id) = self.x11_to_window.remove(&x11_id) {
+            self.stash.resume_window(id);
+            self.recent_overview_close_requests.remove(&id);
             self.modal_windows.remove(&id);
             self.foreign_toplevels
                 .remove(&mut self.foreign_toplevel_list, id);

@@ -198,6 +198,15 @@ impl CaptureManager {
         self.active_recording.is_some()
     }
 
+    /// Returns `true` if an active screen recording explicitly targets `window_id`.
+    #[must_use]
+    pub fn is_recording_window(&self, window_id: WindowId) -> bool {
+        self.active_recording.as_ref().is_some_and(|rec| {
+            rec.only_window == Some(window_id)
+                || matches!(rec.target, CaptureTarget::Window { id } if id == window_id.0)
+        })
+    }
+
     /// Returns the isolated [`WindowId`] targeted by an active single-window screen recording,
     /// if any.
     #[must_use]
@@ -1370,6 +1379,9 @@ pub fn resolve_target_region(
                 .iter()
                 .find(|w| w.id == id)
                 .ok_or_else(|| format!("window {id} not found for capture"))?;
+            if win.stashed {
+                return Err(format!("window {id} is stashed"));
+            }
             if win.geometry[2] <= 0 || win.geometry[3] <= 0 {
                 return Err(format!("window {id} has no visible geometry to capture"));
             }
@@ -2307,12 +2319,36 @@ mod tests {
             maximized: false,
             urgent: false,
             geometry: [12, 48, 940, 1020],
+            ..WindowSummary::default()
         }];
         let (rect, win) =
             resolve_target_region(CaptureTarget::Window { id: 42 }, out, &windows, false)
                 .expect("window should resolve");
         assert_eq!(rect, [12, 48, 940, 1020]);
         assert_eq!(win, Some(WindowId(42)));
+
+        // Stashed windows must be rejected so capture never crops stale pre-stash coordinates.
+        let stashed_windows = vec![WindowSummary {
+            id: 99,
+            app_id: "firefox".to_owned(),
+            title: "Stashed".to_owned(),
+            workspace_id: 2,
+            geometry: [12, 48, 940, 1020],
+            stashed: true,
+            suspend_state: "process_frozen".to_owned(),
+            ..WindowSummary::default()
+        }];
+        let err = resolve_target_region(
+            CaptureTarget::Window { id: 99 },
+            out,
+            &stashed_windows,
+            false,
+        )
+        .expect_err("stashed window must be rejected by resolve_target_region");
+        assert!(
+            err.contains("stashed"),
+            "expected stashed rejection error, got: {err}"
+        );
     }
 
     fn assert_valid_crop(rect: [i32; 4], out: CoreSize) {
@@ -2342,6 +2378,7 @@ mod tests {
             maximized: false,
             urgent: false,
             geometry,
+            ..WindowSummary::default()
         }
     }
 

@@ -88,7 +88,12 @@ impl Host for SpringHost {
                 let _ = reduce(&mut app.state, Action::OpenOverview);
             }
             SpringAction::CloseOverview { confirm } => {
-                let _ = reduce(&mut app.state, Action::CloseOverview { confirm });
+                let mode = if confirm {
+                    kylver_core::CloseOverviewMode::Confirm
+                } else {
+                    kylver_core::CloseOverviewMode::Cancel
+                };
+                let _ = reduce(&mut app.state, Action::CloseOverview { mode });
             }
             SpringAction::OverviewSwitchWorkspaceDelta(d) => {
                 let _ = reduce(&mut app.state, Action::OverviewSwitchWorkspaceDelta(d));
@@ -327,14 +332,17 @@ impl Test for SpringReconcilerTest {
                     "outgoing windows remained after settling",
                 ));
             }
-            let expected_active: BTreeSet<WindowId> =
-                s.active_workspace_window_order().into_iter().collect();
+            let expected_active: BTreeSet<WindowId> = if s.is_overview_active() {
+                s.overview().all_items.iter().copied().collect()
+            } else {
+                s.active_workspace_window_order().into_iter().collect()
+            };
             let actual_visible: BTreeSet<WindowId> = visible.iter().map(|rw| rw.id).collect();
             if expected_active != actual_visible {
                 return Err(Failure::assert(
                     "settled-visible-matches-active",
                     format!(
-                        "expected active {:?} but visible {:?}",
+                        "expected visible {:?} but got {:?}",
                         expected_active, actual_visible
                     ),
                 ));

@@ -210,22 +210,68 @@ const fn default_true() -> bool {
     true
 }
 
-/// Global horizontal window overview control actions dispatched via IPC.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Cardinal navigation direction for overview selection movement IPC commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Direction {
+    /// Move left in reading order / filtered row.
+    Left,
+    /// Move right in reading order / filtered row.
+    Right,
+    /// Move up one row in unfiltered grid mode (or left in filtered row mode).
+    Up,
+    /// Move down one row in unfiltered grid mode (or right in filtered row mode).
+    Down,
+}
+
+impl Direction {
+    /// Returns the canonical lowercase string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Up => "up",
+            Self::Down => "down",
+        }
+    }
+}
+
+/// Global window overview control actions dispatched via IPC.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
 pub enum OverviewAction {
-    /// Toggle overview mode (confirms if active, opens if inactive).
+    /// Toggle overview mode (cancels if active, opens if inactive).
     Toggle,
     /// Open overview mode if currently inactive.
     Open,
-    /// Close overview mode, either confirming the selected window (`confirm: true`) or
+    /// Close overview mode, either confirming the selected item (`confirm: true`) or
     /// cancelling back to the pre-overview workspace and window (`confirm: false`).
     Close {
-        /// Whether to focus the selected window (`true`) or restore origin (`false`).
+        /// Whether to confirm the selected item (`true`) or restore origin (`false`).
         #[serde(default = "default_true")]
         confirm: bool,
     },
-    /// Replace the active overview snippet filter query (empty string clears the filter).
+    /// Close overview mode and pull the selected window into the origin workspace at primary
+    /// slot `0` (programmatic `Shift+Enter`; launches the selected ghost app if a ghost card is
+    /// selected).
+    ConfirmPull,
+    /// Move overview selection in a cardinal 2D grid / centered row direction.
+    MoveSelection {
+        /// Cardinal navigation direction (`left`, `right`, `up`, `down`).
+        direction: Direction,
+    },
+    /// Jump overview selection to an adjacent workspace or Stash section (`-1` up, `+1` down).
+    JumpSection {
+        /// Signed section delta (`-1` for previous section, `+1` for next section).
+        delta: i32,
+    },
+    /// Scroll the unfiltered overview grid vertically by `delta_y` logical pixels.
+    Scroll {
+        /// Signed vertical scroll offset delta in logical pixels.
+        delta_y: f32,
+    },
+    /// Replace the active overview filter query (empty string clears the filter).
     SetFilter {
         /// New filter query string.
         #[serde(default)]
@@ -233,8 +279,8 @@ pub enum OverviewAction {
     },
 }
 
-/// Live horizontal window overview state embedded in [`CompositorSnapshot`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Live global window overview state embedded in [`CompositorSnapshot`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct OverviewSnapshot {
     /// Whether overview mode is currently active.
     #[serde(default)]
@@ -245,15 +291,30 @@ pub struct OverviewSnapshot {
     /// Currently selected window ID in overview, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_window_id: Option<u64>,
-    /// Ordered list of window IDs presented horizontally in overview.
+    /// Ordered list of window IDs currently visible in overview.
     #[serde(default)]
     pub window_ids: Vec<u64>,
-    /// Active snippet filter query in overview mode (empty when unfiltered).
+    /// Active fuzzy filter query in overview mode (empty when unfiltered).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub filter_query: String,
-    /// Total number of windows on the previewed workspace before filtering.
+    /// Total number of windows across all workspaces and Stash before filtering.
     #[serde(default)]
     pub total_window_count: usize,
+    /// Ordered desktop entry IDs of active ghost launcher cards shown in overview.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ghost_app_ids: Vec<String>,
+    /// Currently selected ghost launcher card desktop entry ID, if a ghost card is selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_ghost_app_id: Option<String>,
+    /// Current horizontal overview camera offset in logical pixels.
+    #[serde(default)]
+    pub scroll_x: f32,
+    /// Current vertical overview camera offset in logical pixels.
+    #[serde(default)]
+    pub scroll_y: f32,
+    /// Number of stashed windows currently residing in the hidden Window Stash.
+    #[serde(default)]
+    pub stashed_window_count: usize,
 }
 
 /// Screen and video capture control actions dispatched via IPC or `kylver_shell_v1`.
@@ -1190,6 +1251,20 @@ pub enum ControlRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<u64>,
     },
+    /// Stash a specific window ID into the hidden Window Stash, or the focused window when `id` is
+    /// `None`.
+    StashWindow {
+        /// Optional window ID (`None` targets the currently focused window).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+    },
+    /// Unstash a specific window ID into the active workspace, or the most recently stashed window
+    /// when `id` is `None`.
+    UnstashWindow {
+        /// Optional window ID (`None` targets the most recently stashed window).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+    },
     /// Dispatch a launcher command to `kylver-shell`.
     Launcher {
         /// Launcher action to execute.
@@ -1381,7 +1456,7 @@ pub struct WorkspaceSnapshot {
 }
 
 /// Summary of an open top-level window in [`CompositorSnapshot`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowSummary {
     /// Stable compositor window identifier.
     pub id: u64,
@@ -1411,6 +1486,13 @@ pub struct WindowSummary {
     /// Current logical on-screen bounds `[x, y, width, height]` in output coordinates.
     #[serde(default)]
     pub geometry: [i32; 4],
+    /// Whether this window currently resides in the hidden Window Stash.
+    #[serde(default)]
+    pub stashed: bool,
+    /// Effective suspension state (`"active"`, `"stashed_exempt"`, `"wayland_suspended"`, or
+    /// `"process_frozen"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub suspend_state: String,
 }
 
 /// Single supported display mode reported for an output.
@@ -1727,7 +1809,7 @@ pub struct InputSnapshot {
 
 /// Live compositor state snapshot shared over `kylver_shell_v1.state_snapshot` and
 /// `kylverctl status`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CompositorSnapshot {
     /// Active Wayland display socket name (e.g. `"wayland-1"`).
     #[serde(default)]
@@ -1808,6 +1890,81 @@ pub struct CompositorSnapshot {
     /// Live Caps Lock and Num Lock keyboard modifier indicator state.
     #[serde(default)]
     pub keyboard_locks: KeyboardLockState,
+}
+
+/// Compact Start Menu application catalog entry pushed from `kylver-shell` to `kylver` over
+/// `kylver_shell_manager_v1.sync_app_catalog_fd` (protocol v6) for 0 ms ghost-card fuzzy matching
+/// and disconnected-shell fallback execution.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppCatalogWireEntry {
+    /// Canonical `.desktop` entry ID (file stem without `.desktop`, e.g. `"org.gimp.GIMP"`).
+    pub desktop_id: String,
+    /// Localized display name (e.g. `"GIMP"` or `"Firefox"`).
+    pub name: String,
+    /// Optional generic application description (e.g. `"Web Browser"`).
+    pub generic_name: String,
+    /// Wayland `app_id` / `StartupWMClass` when known.
+    pub app_id: String,
+    /// Searchable `.desktop` keywords.
+    pub keywords: Vec<String>,
+    /// Basename of the `.desktop` executable (e.g. `"gimp"`, `"firefox"`).
+    pub exec_basename: String,
+    /// Raw icon theme name from `.desktop` `Icon=`.
+    pub icon_name: String,
+    /// Pre-resolved absolute path to PNG/SVG icon file when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon_path: Option<String>,
+    /// Whether this application is pinned in the Start Menu.
+    pub pinned: bool,
+    /// Recency score (higher means more recently used; `0` means unused).
+    pub recent_rank: u32,
+    /// Parsed fallback command argv used when `kylver-shell` is disconnected.
+    pub exec_argv: Vec<String>,
+    /// Whether the `.desktop` entry specifies `Terminal=true` (must run inside a terminal emulator).
+    pub terminal: bool,
+}
+
+/// Live desktop media, audio/video stream, and D-Bus service owner snapshot pushed from
+/// `kylver-shell` to `kylver` over `kylver_shell_manager_v1.sync_activity_snapshot` (protocol v6)
+/// to drive Window Stash keep-active exemptions and `FreezeUnit` D-Bus owner protection.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActivitySnapshot {
+    /// Kernel-verified PipeWire `pipewire.sec.pid` values for running audio/video streams plus
+    /// D-Bus owner PIDs of actively `Playing` MPRIS2 players.
+    pub active_media_pids: Vec<u32>,
+    /// Normalized lowercase fallback application names and desktop entry IDs for active media or
+    /// PipeWire streams.
+    pub active_media_app_names: Vec<String>,
+    /// D-Bus owner PIDs of all live MPRIS2 players (`Playing`, `Paused`, `Stopped`) and all live
+    /// StatusNotifierItem (`tray`) icon owners so the compositor never freezes active D-Bus
+    /// servers.
+    pub dbus_service_pids: Vec<u32>,
+}
+
+impl ActivitySnapshot {
+    /// Normalizes all lists into deterministic sorted, deduplicated form (filtering out PID `0`
+    /// and empty app names, and lowercasing/trimming `active_media_app_names`).
+    pub fn normalize(&mut self) {
+        self.active_media_pids.retain(|&pid| pid > 0);
+        self.active_media_pids.sort_unstable();
+        self.active_media_pids.dedup();
+
+        let mut normalized_names: Vec<String> = self
+            .active_media_app_names
+            .drain(..)
+            .map(|name| name.trim().to_ascii_lowercase())
+            .filter(|name| !name.is_empty())
+            .collect();
+        normalized_names.sort();
+        normalized_names.dedup();
+        self.active_media_app_names = normalized_names;
+
+        self.dbus_service_pids.retain(|&pid| pid > 0);
+        self.dbus_service_pids.sort_unstable();
+        self.dbus_service_pids.dedup();
+    }
 }
 
 impl Default for CompositorSnapshot {
@@ -2603,6 +2760,8 @@ mod tests {
                 maximized: true,
                 urgent: true,
                 geometry: [12, 42, 1260, 1386],
+                stashed: true,
+                suspend_state: "wayland_suspended".to_owned(),
             }],
             outputs: vec![OutputSummary {
                 name: "DP-1".to_owned(),
@@ -2638,6 +2797,11 @@ mod tests {
                 window_ids: vec![1001, 1002],
                 filter_query: "term".to_owned(),
                 total_window_count: 5,
+                ghost_app_ids: vec!["org.gimp.GIMP".to_owned()],
+                selected_ghost_app_id: None,
+                scroll_x: -48.0,
+                scroll_y: 120.0,
+                stashed_window_count: 2,
             }),
             night_light: Some(NightLightSnapshot {
                 enabled: true,
@@ -2831,7 +2995,7 @@ mod tests {
             }
         );
 
-        // Legacy OverviewSnapshot JSON without filter_query or total_window_count must deserialize cleanly.
+        // Legacy OverviewSnapshot JSON without filter_query, total_window_count, or v2 fields must deserialize cleanly.
         let legacy_overview: OverviewSnapshot = serde_json::from_str(
             r#"{"active":true,"workspace":2,"selected_window_id":1001,"window_ids":[1001,1002]}"#,
         )
@@ -2845,8 +3009,71 @@ mod tests {
                 window_ids: vec![1001, 1002],
                 filter_query: String::new(),
                 total_window_count: 0,
+                ghost_app_ids: Vec::new(),
+                selected_ghost_app_id: None,
+                scroll_x: 0.0,
+                scroll_y: 0.0,
+                stashed_window_count: 0,
             }
         );
+
+        // New OverviewAction variants & StashWindow/UnstashWindow round-trip cleanly.
+        for req in [
+            ControlRequest::Overview {
+                action: OverviewAction::ConfirmPull,
+            },
+            ControlRequest::Overview {
+                action: OverviewAction::MoveSelection {
+                    direction: Direction::Down,
+                },
+            },
+            ControlRequest::Overview {
+                action: OverviewAction::JumpSection { delta: -1 },
+            },
+            ControlRequest::Overview {
+                action: OverviewAction::Scroll { delta_y: 120.5 },
+            },
+            ControlRequest::StashWindow { id: None },
+            ControlRequest::StashWindow { id: Some(42) },
+            ControlRequest::UnstashWindow { id: None },
+            ControlRequest::UnstashWindow { id: Some(42) },
+        ] {
+            let encoded = serde_json::to_string(&req).expect("serialize v2 request");
+            let decoded: ControlRequest =
+                serde_json::from_str(&encoded).expect("deserialize v2 request");
+            assert_eq!(decoded, req);
+        }
+
+        // AppCatalogWireEntry round-trip & partial-JSON defaults.
+        let wire_entry = AppCatalogWireEntry {
+            desktop_id: "org.gimp.GIMP".to_owned(),
+            name: "GIMP".to_owned(),
+            generic_name: "Image Editor".to_owned(),
+            app_id: "gimp".to_owned(),
+            keywords: vec!["photo".to_owned(), "draw".to_owned()],
+            exec_basename: "gimp".to_owned(),
+            icon_name: "gimp".to_owned(),
+            icon_path: Some("/usr/share/icons/hicolor/128x128/apps/gimp.png".to_owned()),
+            pinned: true,
+            recent_rank: 5,
+            exec_argv: vec!["gimp".to_owned(), "--new-instance".to_owned()],
+            terminal: false,
+        };
+        let encoded_entry = serde_json::to_string(&wire_entry).expect("serialize wire entry");
+        let decoded_entry: AppCatalogWireEntry =
+            serde_json::from_str(&encoded_entry).expect("deserialize wire entry");
+        assert_eq!(decoded_entry, wire_entry);
+
+        let partial_entry: AppCatalogWireEntry =
+            serde_json::from_str(r#"{"desktop_id":"foot","name":"Foot"}"#)
+                .expect("partial wire entry defaults");
+        assert_eq!(partial_entry.desktop_id, "foot");
+        assert_eq!(partial_entry.name, "Foot");
+        assert!(partial_entry.keywords.is_empty());
+        assert!(partial_entry.exec_argv.is_empty());
+        assert_eq!(partial_entry.icon_path, None);
+        assert!(!partial_entry.pinned);
+        assert_eq!(partial_entry.recent_rank, 0);
 
         // Empty filter_query must be omitted when serializing OverviewSnapshot.
         let unfiltered_json =

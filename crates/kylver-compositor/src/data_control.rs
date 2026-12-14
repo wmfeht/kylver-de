@@ -50,15 +50,17 @@ use smithay::{
             io::{Errno, read as rustix_read, write as rustix_write},
             pipe::{PipeFlags, pipe_with},
         },
-        wayland_protocols::ext::data_control::v1::server::{
-            ext_data_control_device_v1::{self, ExtDataControlDeviceV1},
-            ext_data_control_manager_v1::ExtDataControlManagerV1,
-            ext_data_control_source_v1::ExtDataControlSourceV1,
-        },
-        wayland_protocols::wp::primary_selection::zv1::server::{
-            zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
-            zwp_primary_selection_device_v1::{self, ZwpPrimarySelectionDeviceV1},
-            zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
+        wayland_protocols::{
+            ext::data_control::v1::server::{
+                ext_data_control_device_v1::{self, ExtDataControlDeviceV1},
+                ext_data_control_manager_v1::ExtDataControlManagerV1,
+                ext_data_control_source_v1::ExtDataControlSourceV1,
+            },
+            wp::primary_selection::zv1::server::{
+                zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
+                zwp_primary_selection_device_v1::{self, ZwpPrimarySelectionDeviceV1},
+                zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
+            },
         },
         wayland_protocols_wlr::data_control::v1::server::{
             zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
@@ -1302,19 +1304,51 @@ impl WlrDataControlHandler for KylverState {
     }
 }
 
-// Delegate `wl_data_device_manager` and `wl_data_source` directly to Smithay's `DataDeviceState`,
-// while wrapping `WlDataDevice` below so every `set_selection` records exact owning client and
-// `WlDataSource` liveness (fixing Smithay 0.7.0 leaving dead clipboard offers on source destroy or
-// client exit).
+// Delegate `wl_data_device_manager` directly to Smithay's `DataDeviceState`, while wrapping
+// `WlDataSource` and `WlDataDevice` below so every `set_selection` records exact owning client
+// and `WlDataSource` liveness (fixing Smithay 0.7.0 leaving dead clipboard offers on source
+// destroy or client exit) and exact `(ClientId, ObjectId)` ownership for stash freeze exemption.
 delegate_global_dispatch!(KylverState: [
     WlDataDeviceManager: ()
 ] => DataDeviceState);
 delegate_dispatch!(KylverState: [
     WlDataDeviceManager: ()
 ] => DataDeviceState);
-delegate_dispatch!(KylverState: [
-    WlDataSource: DataSourceUserData
-] => DataDeviceState);
+
+impl Dispatch<WlDataSource, DataSourceUserData> for KylverState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &WlDataSource,
+        request: smithay::reexports::wayland_server::protocol::wl_data_source::Request,
+        data: &DataSourceUserData,
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let is_destroy = matches!(
+            request,
+            smithay::reexports::wayland_server::protocol::wl_data_source::Request::Destroy
+        );
+        <DataDeviceState as Dispatch<WlDataSource, DataSourceUserData, Self>>::request(
+            state, client, resource, request, data, dh, data_init,
+        );
+        if is_destroy {
+            state.clear_selection_owner_for_source(&resource.id());
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        client: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &WlDataSource,
+        data: &DataSourceUserData,
+    ) {
+        <DataDeviceState as Dispatch<WlDataSource, DataSourceUserData, Self>>::destroyed(
+            state, client, resource, data,
+        );
+        state.clear_selection_owner_for_source(&resource.id());
+    }
+}
 
 impl Dispatch<WlDataDevice, DataDeviceUserData> for KylverState {
     fn request(
@@ -1337,6 +1371,13 @@ impl Dispatch<WlDataDevice, DataDeviceUserData> for KylverState {
                 state
                     .clipboard_persistence
                     .set_pending_selection_owner(Some(owner));
+                state.pending_selection_owner_client = source.as_ref().map(|src| {
+                    let cid = dh
+                        .get_client(src.id())
+                        .ok()
+                        .map_or_else(|| client.id(), |c| c.id());
+                    (cid, src.id())
+                });
                 true
             }
             _ => false,
@@ -1350,6 +1391,7 @@ impl Dispatch<WlDataDevice, DataDeviceUserData> for KylverState {
             state
                 .clipboard_persistence
                 .set_pending_selection_owner(None);
+            state.pending_selection_owner_client = None;
         }
     }
 
@@ -1360,23 +1402,64 @@ impl Dispatch<WlDataDevice, DataDeviceUserData> for KylverState {
         data: &DataDeviceUserData,
     ) {
         <DataDeviceState as Dispatch<WlDataDevice, DataDeviceUserData, Self>>::destroyed(
-            state, client, resource, data,
+            state,
+            client.clone(),
+            resource,
+            data,
         );
+        state.clear_selection_owners_for_disconnected_client(&client);
     }
 }
 
-// Delegate `zwp_primary_selection_device_manager_v1` and `zwp_primary_selection_source_v1` directly
-// to Smithay's `PrimarySelectionState`, while wrapping `ZwpPrimarySelectionDeviceV1` below so
-// every `set_selection` records exact owning client and primary source liveness.
+// Delegate `zwp_primary_selection_device_manager_v1` directly to Smithay's
+// `PrimarySelectionState`, while wrapping `ZwpPrimarySelectionSourceV1` and
+// `ZwpPrimarySelectionDeviceV1` below so every `set_selection` records exact owning client,
+// primary source liveness, and `(ClientId, ObjectId)` ownership for stash freeze exemption.
 delegate_global_dispatch!(KylverState: [
     ZwpPrimarySelectionDeviceManagerV1: PrimaryDeviceManagerGlobalData
 ] => PrimarySelectionState);
 delegate_dispatch!(KylverState: [
     ZwpPrimarySelectionDeviceManagerV1: ()
 ] => PrimarySelectionState);
-delegate_dispatch!(KylverState: [
-    ZwpPrimarySelectionSourceV1: PrimarySourceUserData
-] => PrimarySelectionState);
+
+impl Dispatch<ZwpPrimarySelectionSourceV1, PrimarySourceUserData> for KylverState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &ZwpPrimarySelectionSourceV1,
+        request: smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1::Request,
+        data: &PrimarySourceUserData,
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let is_destroy = matches!(
+            request,
+            smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1::Request::Destroy
+        );
+        <PrimarySelectionState as Dispatch<
+            ZwpPrimarySelectionSourceV1,
+            PrimarySourceUserData,
+            Self,
+        >>::request(state, client, resource, request, data, dh, data_init);
+        if is_destroy {
+            state.clear_selection_owner_for_source(&resource.id());
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        client: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &ZwpPrimarySelectionSourceV1,
+        data: &PrimarySourceUserData,
+    ) {
+        <PrimarySelectionState as Dispatch<
+            ZwpPrimarySelectionSourceV1,
+            PrimarySourceUserData,
+            Self,
+        >>::destroyed(state, client, resource, data);
+        state.clear_selection_owner_for_source(&resource.id());
+    }
+}
 
 impl Dispatch<ZwpPrimarySelectionDeviceV1, PrimaryDeviceUserData> for KylverState {
     fn request(
@@ -1399,6 +1482,13 @@ impl Dispatch<ZwpPrimarySelectionDeviceV1, PrimaryDeviceUserData> for KylverStat
                 state
                     .clipboard_persistence
                     .set_pending_primary_owner(Some(owner));
+                state.pending_selection_owner_client = source.as_ref().map(|src| {
+                    let cid = dh
+                        .get_client(src.id())
+                        .ok()
+                        .map_or_else(|| client.id(), |c| c.id());
+                    (cid, src.id())
+                });
                 true
             }
             _ => false,
@@ -1412,6 +1502,7 @@ impl Dispatch<ZwpPrimarySelectionDeviceV1, PrimaryDeviceUserData> for KylverStat
 
         if is_primary_set {
             state.clipboard_persistence.set_pending_primary_owner(None);
+            state.pending_selection_owner_client = None;
         }
     }
 
@@ -1425,7 +1516,8 @@ impl Dispatch<ZwpPrimarySelectionDeviceV1, PrimaryDeviceUserData> for KylverStat
             ZwpPrimarySelectionDeviceV1,
             PrimaryDeviceUserData,
             Self,
-        >>::destroyed(state, client, resource, data);
+        >>::destroyed(state, client.clone(), resource, data);
+        state.clear_selection_owners_for_disconnected_client(&client);
     }
 }
 
@@ -1490,6 +1582,13 @@ impl Dispatch<ExtDataControlDeviceV1, ExtDataControlDeviceUserData> for KylverSt
                 state
                     .clipboard_persistence
                     .set_pending_selection_owner(Some(owner));
+                state.pending_selection_owner_client = source.as_ref().map(|src| {
+                    let cid = dh
+                        .get_client(src.id())
+                        .ok()
+                        .map_or_else(|| client.id(), |c| c.id());
+                    (cid, src.id())
+                });
                 Some(SelectionTarget::Clipboard)
             }
             ext_data_control_device_v1::Request::SetPrimarySelection { source } => {
@@ -1502,6 +1601,13 @@ impl Dispatch<ExtDataControlDeviceV1, ExtDataControlDeviceUserData> for KylverSt
                 state
                     .clipboard_persistence
                     .set_pending_primary_owner(Some(owner));
+                state.pending_selection_owner_client = source.as_ref().map(|src| {
+                    let cid = dh
+                        .get_client(src.id())
+                        .ok()
+                        .map_or_else(|| client.id(), |c| c.id());
+                    (cid, src.id())
+                });
                 Some(SelectionTarget::Primary)
             }
             _ => None,
@@ -1514,11 +1620,15 @@ impl Dispatch<ExtDataControlDeviceV1, ExtDataControlDeviceUserData> for KylverSt
         >>::request(state, client, resource, request, data, dh, data_init);
 
         match pending_target {
-            Some(SelectionTarget::Clipboard) => state
-                .clipboard_persistence
-                .set_pending_selection_owner(None),
+            Some(SelectionTarget::Clipboard) => {
+                state
+                    .clipboard_persistence
+                    .set_pending_selection_owner(None);
+                state.pending_selection_owner_client = None;
+            }
             Some(SelectionTarget::Primary) => {
-                state.clipboard_persistence.set_pending_primary_owner(None)
+                state.clipboard_persistence.set_pending_primary_owner(None);
+                state.pending_selection_owner_client = None;
             }
             None => {}
         }
@@ -1534,7 +1644,8 @@ impl Dispatch<ExtDataControlDeviceV1, ExtDataControlDeviceUserData> for KylverSt
             ExtDataControlDeviceV1,
             ExtDataControlDeviceUserData,
             Self,
-        >>::destroyed(state, client, resource, data);
+        >>::destroyed(state, client.clone(), resource, data);
+        state.clear_selection_owners_for_disconnected_client(&client);
     }
 }
 
@@ -1599,6 +1710,13 @@ impl Dispatch<ZwlrDataControlDeviceV1, DataControlDeviceUserData> for KylverStat
                 state
                     .clipboard_persistence
                     .set_pending_selection_owner(Some(owner));
+                state.pending_selection_owner_client = source.as_ref().map(|src| {
+                    let cid = dh
+                        .get_client(src.id())
+                        .ok()
+                        .map_or_else(|| client.id(), |c| c.id());
+                    (cid, src.id())
+                });
                 Some(SelectionTarget::Clipboard)
             }
             zwlr_data_control_device_v1::Request::SetPrimarySelection { source } => {
@@ -1611,6 +1729,13 @@ impl Dispatch<ZwlrDataControlDeviceV1, DataControlDeviceUserData> for KylverStat
                 state
                     .clipboard_persistence
                     .set_pending_primary_owner(Some(owner));
+                state.pending_selection_owner_client = source.as_ref().map(|src| {
+                    let cid = dh
+                        .get_client(src.id())
+                        .ok()
+                        .map_or_else(|| client.id(), |c| c.id());
+                    (cid, src.id())
+                });
                 Some(SelectionTarget::Primary)
             }
             _ => None,
@@ -1623,11 +1748,15 @@ impl Dispatch<ZwlrDataControlDeviceV1, DataControlDeviceUserData> for KylverStat
         >>::request(state, client, resource, request, data, dh, data_init);
 
         match pending_target {
-            Some(SelectionTarget::Clipboard) => state
-                .clipboard_persistence
-                .set_pending_selection_owner(None),
+            Some(SelectionTarget::Clipboard) => {
+                state
+                    .clipboard_persistence
+                    .set_pending_selection_owner(None);
+                state.pending_selection_owner_client = None;
+            }
             Some(SelectionTarget::Primary) => {
-                state.clipboard_persistence.set_pending_primary_owner(None)
+                state.clipboard_persistence.set_pending_primary_owner(None);
+                state.pending_selection_owner_client = None;
             }
             None => {}
         }
@@ -1643,11 +1772,62 @@ impl Dispatch<ZwlrDataControlDeviceV1, DataControlDeviceUserData> for KylverStat
             ZwlrDataControlDeviceV1,
             DataControlDeviceUserData,
             Self,
-        >>::destroyed(state, client, resource, data);
+        >>::destroyed(state, client.clone(), resource, data);
+        state.clear_selection_owners_for_disconnected_client(&client);
     }
 }
 
 impl KylverState {
+    fn clear_selection_owner_for_source(
+        &mut self,
+        source_id: &smithay::reexports::wayland_server::backend::ObjectId,
+    ) {
+        let mut changed = false;
+        if self.clipboard_owner_source.as_ref() == Some(source_id) {
+            self.clipboard_owner_client = None;
+            self.clipboard_owner_source = None;
+            changed = true;
+        }
+        if self.primary_selection_owner_source.as_ref() == Some(source_id) {
+            self.primary_selection_owner_client = None;
+            self.primary_selection_owner_source = None;
+            changed = true;
+        }
+        if changed {
+            self.reevaluate_stashed_windows();
+        }
+    }
+
+    fn clear_selection_owners_for_disconnected_client(
+        &mut self,
+        client_id: &smithay::reexports::wayland_server::backend::ClientId,
+    ) {
+        let mut changed = false;
+        if self.clipboard_owner_client.as_ref() == Some(client_id) {
+            self.clipboard_owner_client = None;
+            self.clipboard_owner_source = None;
+            changed = true;
+        }
+        if self.primary_selection_owner_client.as_ref() == Some(client_id) {
+            self.primary_selection_owner_client = None;
+            self.primary_selection_owner_source = None;
+            changed = true;
+        }
+        if changed {
+            self.reevaluate_stashed_windows();
+        }
+    }
+
+    fn focused_keyboard_client_id(
+        &self,
+    ) -> Option<smithay::reexports::wayland_server::backend::ClientId> {
+        self.keyboard
+            .current_focus()
+            .and_then(|focus| focus.wl_surface().map(std::borrow::Cow::into_owned))
+            .and_then(|surface| self.display_handle.get_client(surface.id()).ok())
+            .map(|client| client.id())
+    }
+
     fn focused_keyboard_clipboard_owner(&self) -> ClipboardOwnerLiveness {
         let disconnected = self
             .keyboard
@@ -1679,6 +1859,7 @@ impl KylverState {
             SelectionTarget::Clipboard => self.clipboard_persistence.take_pending_selection_owner(),
             SelectionTarget::Primary => self.clipboard_persistence.take_pending_primary_owner(),
         };
+        let pending_client = self.pending_selection_owner_client.take();
 
         if self.core.is_locked() {
             if source.is_some() {
@@ -1692,14 +1873,26 @@ impl KylverState {
             return;
         }
 
+        let (owner_client, owner_source) = if source.is_some() {
+            match pending_client {
+                Some((cid, oid)) => (Some(cid), Some(oid)),
+                None => (self.focused_keyboard_client_id(), None),
+            }
+        } else {
+            (None, None)
+        };
         match ty {
             SelectionTarget::Clipboard => {
+                self.clipboard_owner_client = owner_client;
+                self.clipboard_owner_source = owner_source;
                 let owner =
                     pending_owner.unwrap_or_else(|| self.focused_keyboard_clipboard_owner());
                 self.clipboard_persistence
                     .on_client_clipboard_selection_with_owner(offered_mimes.as_deref(), owner);
             }
             SelectionTarget::Primary => {
+                self.primary_selection_owner_client = owner_client;
+                self.primary_selection_owner_source = owner_source;
                 if source.is_some() {
                     let owner =
                         pending_owner.unwrap_or_else(|| self.focused_keyboard_clipboard_owner());
@@ -1710,6 +1903,7 @@ impl KylverState {
                 }
             }
         }
+        self.reevaluate_stashed_windows();
 
         if let Some(xwm) = self.xwm.as_mut() {
             if let Some(mimes) = offered_mimes {
@@ -1746,6 +1940,10 @@ impl KylverState {
     /// newly attached `ext-data-control-v1` / `zwlr_data_control_v1` clients can read clipboard
     /// contents while the session is locked.
     pub(crate) fn suspend_selections_for_session_lock(&mut self) {
+        self.clipboard_owner_client = None;
+        self.clipboard_owner_source = None;
+        self.primary_selection_owner_client = None;
+        self.primary_selection_owner_source = None;
         self.clipboard_persistence.on_session_locked();
         clear_data_device_selection(&self.display_handle, &self.seat);
         clear_primary_selection(&self.display_handle, &self.seat);
@@ -1753,6 +1951,7 @@ impl KylverState {
             let _ = xwm.new_selection(SelectionTarget::Clipboard, None);
             let _ = xwm.new_selection(SelectionTarget::Primary, None);
         }
+        self.reevaluate_stashed_windows();
     }
 
     /// Publishes compositor-owned clipboard payloads directly (e.g. native screenshot `image/png`)
@@ -1957,6 +2156,8 @@ impl KylverState {
         if current_data_device_selection_userdata(&self.seat).is_some() {
             return;
         }
+        self.clipboard_owner_client = None;
+        self.clipboard_owner_source = None;
         clear_data_device_selection(&self.display_handle, &self.seat);
         if let Some(xwm) = self.xwm.as_mut()
             && let Err(err) = xwm.new_selection(SelectionTarget::Clipboard, None)
@@ -1966,12 +2167,15 @@ impl KylverState {
                 "failed to clear X11 clipboard after owning Wayland client disconnected"
             );
         }
+        self.reevaluate_stashed_windows();
     }
 
     fn clear_dead_client_primary_selection(&mut self) {
         if current_primary_selection_userdata(&self.seat).is_some() {
             return;
         }
+        self.primary_selection_owner_client = None;
+        self.primary_selection_owner_source = None;
         clear_primary_selection(&self.display_handle, &self.seat);
         if let Some(xwm) = self.xwm.as_mut()
             && let Err(err) = xwm.new_selection(SelectionTarget::Primary, None)
@@ -1981,9 +2185,13 @@ impl KylverState {
                 "failed to clear X11 primary selection after owning Wayland source died"
             );
         }
+        self.reevaluate_stashed_windows();
     }
 
     fn start_eager_snapshot(&mut self, pending: PendingSnapshotRequest) {
+        if let Some(owner_client) = self.clipboard_owner_client.clone() {
+            self.thaw_frozen_windows_for_client(&owner_client);
+        }
         if self.clipboard_persistence.active_source_sensitive
             || pending.generation != self.clipboard_persistence.generation
             || current_data_device_selection_userdata(&self.seat).is_some()
@@ -2044,6 +2252,8 @@ impl KylverState {
     }
 
     fn promote_persisted_selection(&mut self, generation: u64, mimes: Vec<String>) {
+        self.clipboard_owner_client = None;
+        self.clipboard_owner_source = None;
         set_data_device_selection(
             &self.display_handle,
             &self.seat,
@@ -2059,6 +2269,7 @@ impl KylverState {
                 "failed to bridge persisted clipboard selection to X11"
             );
         }
+        self.reevaluate_stashed_windows();
         debug!(
             generation,
             "promoted compositor-persisted clipboard selection"

@@ -35,10 +35,13 @@ pub const OVERVIEW_HUD_WIDTH_BUCKET_PX: u32 = 16;
 pub struct OverviewFilterBarSpec {
     /// Current user-typed snippet filter query string.
     pub query: String,
-    /// Number of windows on the active workspace matching [`Self::query`].
+    /// Number of windows matching [`Self::query`].
     pub matched_count: usize,
-    /// Total number of windows on the active workspace before filtering.
+    /// Total number of open windows before filtering.
     pub total_count: usize,
+    /// Number of ghost launcher app cards currently active when no strong window matches (`0`
+    /// when normal windows are shown).
+    pub ghost_count: usize,
     /// Active 1-based workspace number being filtered.
     pub workspace: u32,
     /// Available logical width in pixels (clamped to
@@ -53,6 +56,7 @@ impl Default for OverviewFilterBarSpec {
             query: String::new(),
             matched_count: 0,
             total_count: 0,
+            ghost_count: 0,
             workspace: 1,
             max_width: OVERVIEW_FILTER_BAR_MAX_WIDTH,
         }
@@ -65,7 +69,7 @@ pub struct OverviewEmptyStateSpec {
     /// Active filter query string.
     ///
     /// An empty string renders `"Workspace N — Empty"`; a non-empty string renders
-    /// `"No windows matching \"<query>\""` with a `"Press Esc to clear filter"` subtitle.
+    /// `"No windows or apps matching \"<query>\""` with a `"Press Esc to clear filter"` subtitle.
     pub query: String,
     /// Active 1-based workspace number shown when the workspace has no windows.
     pub workspace: u32,
@@ -145,6 +149,7 @@ pub fn overview_filter_bar_cache_key(spec: &OverviewFilterBarSpec, theme_revisio
     hasher.mix_str(&spec.query);
     hasher.mix_u64(spec.matched_count as u64);
     hasher.mix_u64(spec.total_count as u64);
+    hasher.mix_u64(spec.ghost_count as u64);
     hasher.mix_u32(spec.workspace);
     hasher.mix_u32(width);
     hasher.mix_u32(OVERVIEW_FILTER_BAR_HEIGHT);
@@ -172,6 +177,7 @@ pub(crate) fn build_filter_bar_el(
     query: &str,
     matched_count: usize,
     total_count: usize,
+    ghost_count: usize,
     height: u32,
 ) -> El {
     let kit = &look.kit;
@@ -209,7 +215,7 @@ pub(crate) fn build_filter_bar_el(
         )
         .child(caret);
 
-    let count_badge = build_match_count_badge(look, matched_count, total_count);
+    let count_badge = build_match_count_badge(look, matched_count, total_count, ghost_count);
 
     row()
         .w_full()
@@ -225,16 +231,30 @@ pub(crate) fn build_filter_bar_el(
         .child(count_badge)
 }
 
-fn build_match_count_badge(look: &KylverLook, matched_count: usize, total_count: usize) -> El {
+fn build_match_count_badge(
+    look: &KylverLook,
+    matched_count: usize,
+    total_count: usize,
+    ghost_count: usize,
+) -> El {
     let kit = &look.kit;
-    let (fill, border, fg) = if matched_count == 0 {
+    let (label_text, fill, border, fg) = if ghost_count > 0 {
         (
+            format!("Launch · {ghost_count}"),
+            kit.alpha(look.accent, 0.18),
+            kit.alpha(look.border_accent, 0.45),
+            look.text_accent,
+        )
+    } else if matched_count == 0 {
+        (
+            format!("{matched_count} / {total_count}"),
             kit.alpha(look.border_danger, 0.16),
             kit.alpha(look.border_danger, 0.45),
             look.text_danger,
         )
     } else {
         (
+            format!("{matched_count} / {total_count}"),
             panel_translucent(look.bg_raised, 0.85),
             look.border_subtle.alpha(0.75),
             look.text_muted,
@@ -250,7 +270,7 @@ fn build_match_count_badge(look: &KylverLook, matched_count: usize, total_count:
         .border(1.0, border)
         .a11y_hidden()
         .child(
-            text(format!("{matched_count} / {total_count}"))
+            text(label_text)
                 .font(TextStyle {
                     size: 11.0,
                     weight: 600.0,
@@ -280,7 +300,7 @@ pub(crate) fn build_empty_state_el(
         )
     } else {
         (
-            format!("No windows matching \"{trimmed}\""),
+            format!("No windows or apps matching \"{trimmed}\""),
             "Press Esc to clear filter".to_owned(),
         )
     };

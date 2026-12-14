@@ -405,13 +405,14 @@ fn find_window_by_app_id<'a>(
 ) -> Option<&'a WindowSummary> {
     windows
         .iter()
-        .find(|w| w.app_id.eq_ignore_ascii_case(needle_lower))
+        .find(|w| !w.stashed && w.app_id.eq_ignore_ascii_case(needle_lower))
         .or_else(|| {
             windows.iter().find(|w| {
-                w.app_id
-                    .rsplit('.')
-                    .next()
-                    .is_some_and(|seg| seg.eq_ignore_ascii_case(needle_lower))
+                !w.stashed
+                    && w.app_id
+                        .rsplit('.')
+                        .next()
+                        .is_some_and(|seg| seg.eq_ignore_ascii_case(needle_lower))
             })
         })
 }
@@ -1421,6 +1422,7 @@ mod tests {
             maximized: false,
             urgent: false,
             geometry: [0, 0, 800, 600],
+            ..WindowSummary::default()
         }];
         assert_eq!(
             match_notification_window_id(&windows, Some("org.mozilla.firefox.desktop"), "Browser"),

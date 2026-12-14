@@ -177,6 +177,15 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         repeatable: false,
     },
     KeybindSpec {
+        id: "window_stash_toggle",
+        category: KeybindCategory::WindowsLayout,
+        label: "Stash Window",
+        description: "Hide the focused window into the Stash (accessible via Overview).",
+        default_chord: "Mod+S",
+        allow_when_locked: false,
+        repeatable: false,
+    },
+    KeybindSpec {
         id: "window_toggle_float",
         category: KeybindCategory::WindowsLayout,
         label: "Toggle Floating",

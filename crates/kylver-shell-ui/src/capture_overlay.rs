@@ -136,8 +136,8 @@ impl CaptureOverlayState {
         self.active_windows = ctx
             .snapshot
             .compositor
-            .open_windows()
-            .iter()
+            .visible_windows()
+            .into_iter()
             .filter(|win| {
                 win.workspace_id == active_ws && win.geometry[2] > 0 && win.geometry[3] > 0
             })
@@ -1352,6 +1352,7 @@ mod tests {
                     maximized: false,
                     urgent: false,
                     geometry: [12, 42, 900, 1000],
+                    ..WindowSummary::default()
                 },
                 WindowSummary {
                     id: 20,
@@ -1364,6 +1365,7 @@ mod tests {
                     maximized: false,
                     urgent: false,
                     geometry: [930, 42, 978, 1000],
+                    ..WindowSummary::default()
                 },
             ],
             ..CaptureOverlayState::default()
@@ -1374,5 +1376,51 @@ mod tests {
 
         st.on_canvas_pointer_move(1100.0, 200.0);
         assert_eq!(st.resolved_target(), CaptureTarget::Window { id: 20 });
+    }
+
+    #[test]
+    fn capture_overlay_sync_context_excludes_stashed_windows() {
+        let hub = kylver_services::ServiceHub::offline();
+        hub.update_compositor_snapshot(kylver_protocol::ipc::CompositorSnapshot {
+            wayland_display: "wayland-capture-stash-test".to_owned(),
+            active_workspace: 1,
+            windows: vec![
+                WindowSummary {
+                    id: 10,
+                    app_id: "foot".to_owned(),
+                    title: "Visible".to_owned(),
+                    workspace_id: 1,
+                    focused: true,
+                    geometry: [12, 42, 900, 1000],
+                    ..WindowSummary::default()
+                },
+                WindowSummary {
+                    id: 20,
+                    app_id: "firefox".to_owned(),
+                    title: "Stashed".to_owned(),
+                    workspace_id: 1,
+                    stashed: true,
+                    suspend_state: "process_frozen".to_owned(),
+                    geometry: [930, 42, 978, 1000],
+                    ..WindowSummary::default()
+                },
+            ],
+            ..kylver_protocol::ipc::CompositorSnapshot::default()
+        });
+        let ctx = SurfaceContext::new(
+            CAPTURE_OVERLAY_SURFACE_ID,
+            Arc::new(hub.snapshot()),
+            None,
+            (1920.0, 1080.0),
+            1.0,
+            true,
+        );
+        let mut st = CaptureOverlayState::default();
+        st.apply_context(&ctx);
+        assert_eq!(
+            st.active_windows.iter().map(|w| w.id).collect::<Vec<_>>(),
+            vec![10],
+            "CaptureOverlayState::apply_context must exclude stashed windows"
+        );
     }
 }

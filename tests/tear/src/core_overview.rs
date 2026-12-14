@@ -214,7 +214,12 @@ impl Host for OverviewHost {
                 let _ = reduce(&mut app.comp, Action::OverviewSetFilter(s));
             }
             OverviewModelAction::CompCloseOverview(confirm) => {
-                let _ = reduce(&mut app.comp, Action::CloseOverview { confirm });
+                let mode = if confirm {
+                    kylver_core::CloseOverviewMode::Confirm
+                } else {
+                    kylver_core::CloseOverviewMode::Cancel
+                };
+                let _ = reduce(&mut app.comp, Action::CloseOverview { mode });
             }
         }
         Ok(())
@@ -448,14 +453,20 @@ impl Test for CoreOverviewTest {
 
         let mut baseline_y: Option<f32> = None;
         for (i, card) in layout.cards.iter().enumerate() {
-            let pose = layout.poses.get(&card.id).ok_or_else(|| {
+            let wid = card.window_id().ok_or_else(|| {
+                Failure::assert(
+                    "overview-card-window-id",
+                    format!("expected window card, got {:?}", card.item),
+                )
+            })?;
+            let pose = layout.poses.get(&wid).ok_or_else(|| {
                 Failure::assert(
                     "overview-pose-present",
-                    format!("missing pose for {:?}", card.id),
+                    format!("missing pose for {:?}", wid),
                 )
             })?;
             // Zero-reflow check
-            if let Some(&(rw, rh)) = app.sizes.get(&card.id) {
+            if let Some(&(rw, rh)) = app.sizes.get(&wid) {
                 let exp_w = rw.max(1.0);
                 let exp_h = rh.max(1.0);
                 if (pose.rect.width - exp_w).abs() > 1e-4 || (pose.rect.height - exp_h).abs() > 1e-4
@@ -464,7 +475,7 @@ impl Test for CoreOverviewTest {
                         "overview-zero-reflow",
                         format!(
                             "logical size changed for {:?}: ({}, {}) != ({exp_w}, {exp_h})",
-                            card.id, pose.rect.width, pose.rect.height
+                            wid, pose.rect.width, pose.rect.height
                         ),
                     ));
                 }
@@ -485,7 +496,7 @@ impl Test for CoreOverviewTest {
                     "overview-geometry-finite",
                     format!(
                         "non-finite or non-positive geometry for {:?}: pose={pose:?}, card={card:?}",
-                        card.id
+                        wid
                     ),
                 ));
             }
@@ -528,12 +539,12 @@ impl Test for CoreOverviewTest {
             let cx = card.visual_rect.x + card.visual_rect.width * 0.5;
             let cy = card.visual_rect.y + card.visual_rect.height * 0.5;
             let hit = layout.hit_test_card_or_label(cx, cy);
-            if hit != Some(card.id) {
+            if hit != Some(wid) {
                 return Err(Failure::assert(
                     "overview-hit-test-center",
                     format!(
                         "hit_test({cx}, {cy}) = {hit:?}, expected Some({:?})",
-                        card.id
+                        wid
                     ),
                 ));
             }
@@ -548,7 +559,7 @@ impl Test for CoreOverviewTest {
             ));
         }
         for (d, c) in derived.iter().zip(layout.cards.iter()) {
-            if d.id != c.id
+            if d.item != c.item
                 || d.selected != c.selected
                 || d.hovered != c.hovered
                 || (d.visual_rect.x - c.visual_rect.x).abs() > 1e-2

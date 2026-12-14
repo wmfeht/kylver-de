@@ -43,6 +43,7 @@ type KylverActions = {
 	move_to_workspace: (workspace: number) -> ActionSpec,
 	spawn: (program: string, args: { string }?) -> ActionSpec,
 	toggle_overview: () -> ActionSpec,
+	stash_focused: () -> ActionSpec,
 	focus_direction: (dir: Direction) -> ActionSpec,
 	move_direction: (dir: Direction) -> ActionSpec,
 	toggle_fullscreen: () -> ActionSpec,
@@ -110,6 +111,9 @@ function Keybinds.setup(kylver: KylverApi)
 	end)
 	kylver.bind(kylver.chord("overview_toggle", "Mod+O"), function(_ctx)
 		return { kylver.action.toggle_overview() }
+	end)
+	kylver.bind(kylver.chord("window_stash_toggle", "Mod+S"), function(_ctx)
+		return { kylver.action.stash_focused() }
 	end)
 
 	-- Application launcher (Rune Start Menu)

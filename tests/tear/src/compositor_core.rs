@@ -202,7 +202,13 @@ impl Host for CoreHost {
             },
             CoreAction::EndGrab => Action::EndGrab,
             CoreAction::OpenOverview => Action::OpenOverview,
-            CoreAction::CloseOverview { confirm } => Action::CloseOverview { confirm },
+            CoreAction::CloseOverview { confirm } => Action::CloseOverview {
+                mode: if confirm {
+                    kylver_core::CloseOverviewMode::Confirm
+                } else {
+                    kylver_core::CloseOverviewMode::Cancel
+                },
+            },
             CoreAction::OverviewSelectDelta(d) => Action::OverviewSelectDelta(d),
             CoreAction::OverviewSwitchWorkspaceDelta(d) => Action::OverviewSwitchWorkspaceDelta(d),
             CoreAction::OverviewFilterAppend(s) => Action::OverviewFilterAppend(s),

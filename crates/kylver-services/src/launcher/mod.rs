@@ -151,8 +151,11 @@ impl LauncherSnapshot {
         theme_names: &[S],
     ) -> Self {
         let apps = load_desktop_apps_from(app_dirs, icon_cache);
-        let open_windows: Vec<OpenWindowEntry> =
-            windows.iter().map(OpenWindowEntry::from).collect();
+        let open_windows: Vec<OpenWindowEntry> = windows
+            .iter()
+            .filter(|w| !w.stashed)
+            .map(OpenWindowEntry::from)
+            .collect();
         let recent_files = recent_xbel_path
             .map(|p| load_recent_files(p, max_recent))
             .unwrap_or_default();

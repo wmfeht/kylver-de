@@ -1760,7 +1760,7 @@ impl ExplicitSyncPool {
     /// back into the idle pool.
     ///
     /// Also drives one non-blocking `wgpu::Device::poll(wgpu::PollType::Poll)` whenever
-    /// `!ctx.gpu_lost()` — even when no [`BatchCompletion::WgpuSubmission`] batches are currently
+    /// `!ctx.gpu_lost()` — even when no `BatchCompletion::WgpuSubmission` batches are currently
     /// tracked (for example when `VulkanFence` / `ExportedFencePair` is active or after surfaces
     /// and panels close with 0 in-flight explicit-sync batches) — so `wgpu-core` continuously
     /// retires completed submissions and frees deferred GPU resource drops without stalling VSync.

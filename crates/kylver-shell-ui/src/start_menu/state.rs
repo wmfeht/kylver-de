@@ -586,11 +586,10 @@ impl StartMenuState {
             let mut next_launcher = snap.launcher.clone();
             // Ensure open_windows always mirrors the live compositor snapshot even when a caller
             // constructed a synthetic snapshot manually.
-            if next_launcher.open_windows.is_empty() && !snap.compositor.open_windows().is_empty() {
-                next_launcher.open_windows = snap
-                    .compositor
-                    .open_windows()
-                    .iter()
+            let visible_windows = snap.compositor.visible_windows();
+            if next_launcher.open_windows.is_empty() && !visible_windows.is_empty() {
+                next_launcher.open_windows = visible_windows
+                    .into_iter()
                     .map(OpenWindowEntry::from)
                     .collect();
             }
