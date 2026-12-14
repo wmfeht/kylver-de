@@ -2959,11 +2959,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 initial_logical_size.height as f32,
             )
         });
-    state.pointer_location = (
-        f64::from(primary_rect.x) + f64::from(primary_rect.width) * 0.5,
-        f64::from(primary_rect.y) + f64::from(primary_rect.height) * 0.5,
-    )
-        .into();
+    state.place_initial_pointer_at_rect_center(primary_rect);
 
     let control_socket_path =
         resolve_control_socket_path(config.control_socket.as_deref(), &socket_name);

@@ -15137,7 +15137,10 @@ mod tests {
                 Some(&target_tex),
                 wgpu::TextureFormat::Rgba8Unorm,
                 (320, 200),
-                StageBRenderOptions::display(),
+                StageBRenderOptions {
+                    include_cursor: false,
+                    ..StageBRenderOptions::display()
+                },
             )
             .expect("render frame");
 

@@ -1133,6 +1133,10 @@ pub struct KylverState {
     pub override_redirect_windows: Vec<X11Surface>,
     /// Current logical pointer position.
     pub pointer_location: Point<f64, Logical>,
+    /// Tracks the compositor-assigned initial pointer position while no input/warp/direct mutation
+    /// has moved the cursor yet, so initial output setup can center on the first independent or
+    /// primary output without overriding explicit pointer motion or test overrides.
+    auto_centered_pointer: Option<Point<f64, Logical>>,
     /// Surface-local pointer coordinates last delivered to `self.pointer`'s current focus, used
     /// by [`Self::sync_pointer_focus_if_changed`] to avoid redundant `wl_pointer.motion` events
     /// when neither the surface under the cursor nor its surface-local coordinates changed.
@@ -1553,6 +1557,11 @@ impl KylverState {
         let gamma_control = GammaControlState::new();
         let color_arbiter = ColorControlArbiter;
         let night_light = NightLightManager::load_default();
+        let initial_pointer = outputs.get(primary_id).map_or_else(
+            || (0.0, 0.0).into(),
+            |out| Self::output_center(out.logical_rect),
+        );
+        pointer.set_location(initial_pointer);
         Ok(Self {
             core,
             reconciler: SpringReconciler::new(spring_config),
@@ -1719,7 +1728,8 @@ impl KylverState {
             surface_to_window: HashMap::new(),
             x11_to_window: HashMap::new(),
             override_redirect_windows: Vec::new(),
-            pointer_location: (0.0, 0.0).into(),
+            pointer_location: initial_pointer,
+            auto_centered_pointer: Some(initial_pointer),
             last_pointer_surface_local: None,
             start_time: now,
             should_quit: false,
@@ -3772,7 +3782,10 @@ impl KylverState {
             .env("XDG_ACTIVATION_TOKEN", &activation_token)
             .env("XCURSOR_SIZE", xcursor_size)
             .env("XCURSOR_THEME", xcursor_theme)
-            .env_remove("WAYLAND_SOCKET");
+            .env_remove("WAYLAND_SOCKET")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
         if std::env::var("RUST_LOG")
             .ok()
             .is_some_and(|v| v.starts_with("kylver="))
@@ -7238,9 +7251,39 @@ impl KylverState {
             .ordered_summaries(self.core.focused_output(), &self.core)
     }
 
+    #[must_use]
+    fn output_center(rect: Rect) -> Point<f64, Logical> {
+        (
+            f64::from(rect.x) + f64::from(rect.width) * 0.5,
+            f64::from(rect.y) + f64::from(rect.height) * 0.5,
+        )
+            .into()
+    }
+
+    #[must_use]
+    fn pointer_is_untouched(&self) -> bool {
+        self.auto_centered_pointer == Some(self.pointer_location)
+    }
+
+    /// Places the initial pointer at the logical center of `rect` and synchronizes Smithay's
+    /// `PointerHandle` position, pointer focus, cursor output membership, and image-copy cursor
+    /// metadata.
+    pub(crate) fn place_initial_pointer_at_rect_center(&mut self, rect: Rect) {
+        let center = Self::output_center(rect);
+        self.pointer_location = center;
+        self.auto_centered_pointer = Some(center);
+        self.pointer.set_location(center);
+        self.sync_pointer_output_focus(center);
+        let time_ms = self.elapsed_ms();
+        self.refresh_pointer_focus(time_ms);
+        self.sync_cursor_output_membership();
+        self.sync_image_copy_cursors();
+    }
+
     /// Registers a new output (e.g. DRM hotplug or headless virtual output), synchronizes it into
     /// [`Self::core`] via [`Action::OutputAdded`], and refreshes snapshots and surface membership.
     pub fn add_output(&mut self, info: OutputSummary) -> OutputId {
+        let had_independent = self.outputs.iter().any(ManagedOutput::is_independent);
         let id = self.outputs.register_output(&self.display_handle, info);
         if let Some(managed) = self.outputs.get(id) {
             let core_spec = managed.to_core_state(1, 1, OutputInsets::default());
@@ -7252,6 +7295,18 @@ impl KylverState {
         self.sync_xwayland_scale();
         if self.core.is_locked() {
             self.on_output_added_for_session_lock(id);
+        }
+        if !had_independent
+            && self.pointer_is_untouched()
+            && let Some(rect) = self
+                .outputs
+                .get(id)
+                .filter(|out| out.is_independent())
+                .map(|out| out.logical_rect)
+        {
+            self.place_initial_pointer_at_rect_center(rect);
+        } else {
+            self.pointer_location = self.clamp_pointer(self.pointer_location);
         }
         self.push_shell_state_snapshot();
         self.needs_redraw = true;
@@ -7411,7 +7466,17 @@ impl KylverState {
         }
         self.recompute_idle_inhibition(Instant::now());
 
-        self.pointer_location = self.clamp_pointer(self.pointer_location);
+        let recentered_initial = is_independent
+            && self.pointer_is_untouched()
+            && self.primary_output().is_some_and(|p| p.id == id);
+        if recentered_initial && let Some(rect) = self.outputs.get(id).map(|out| out.logical_rect) {
+            let center = Self::output_center(rect);
+            self.pointer_location = center;
+            self.auto_centered_pointer = Some(center);
+            self.pointer.set_location(center);
+        } else {
+            self.pointer_location = self.clamp_pointer(self.pointer_location);
+        }
         self.sync_output_management();
         self.sync_all_window_output_memberships();
         self.sync_xwayland_scale();
@@ -7425,6 +7490,7 @@ impl KylverState {
         }
         let time_ms = self.elapsed_ms();
         self.refresh_pointer_focus(time_ms);
+        self.sync_cursor_output_membership();
         if is_independent && !self.core.is_locked() {
             self.image_capture.mark_output_dirty(&updated_summary.name);
             self.sync_image_copy_constraints();
@@ -8745,6 +8811,7 @@ impl KylverState {
         delta: Point<f64, Logical>,
         time_msec: u32,
     ) {
+        self.auto_centered_pointer = None;
         self.pointer_location = next;
         self.sync_image_copy_cursors();
         self.needs_redraw = true;
@@ -8823,6 +8890,7 @@ impl KylverState {
         utime: u64,
     ) -> bool {
         self.notify_user_activity(Instant::now());
+        self.auto_centered_pointer = None;
         if self.core.is_overview_active() {
             let next = self.clamp_pointer(self.pointer_location + delta);
             self.handle_overview_pointer_motion(next, delta, time_msec);
@@ -8980,6 +9048,7 @@ impl KylverState {
     /// Applies a clamped pointer position to either an active grab or Wayland client pointer focus.
     pub fn apply_pointer_motion(&mut self, pos: Point<f64, Logical>, time_msec: u32) {
         self.notify_user_activity(Instant::now());
+        self.auto_centered_pointer = None;
         let prev = self.pointer_location;
         let pos = self.clamp_pointer(pos);
         let delta = pos - prev;
@@ -11272,6 +11341,7 @@ impl KylverState {
                     ProximityState::In => {
                         self.track_active_tablet_tool(&tool_desc);
                         self.tablet_tool_nonzero_pressure.remove(&tool_desc);
+                        self.auto_centered_pointer = None;
                         self.pointer_location = pos;
                         self.needs_redraw = true;
                         if self.core.is_overview_active() || self.tablet_fallback_tip_down {
@@ -11327,6 +11397,7 @@ impl KylverState {
                 let tool = tablet_seat.add_tool::<Self>(self, &dh, &tool_desc);
                 self.track_active_tablet_tool(&tool_desc);
 
+                self.auto_centered_pointer = None;
                 self.pointer_location = pos;
                 self.needs_redraw = true;
                 if self.core.is_overview_active() || self.tablet_fallback_tip_down {
@@ -11371,6 +11442,7 @@ impl KylverState {
                 let tool = tablet_seat.add_tool::<Self>(self, &dh, &tool_desc);
                 self.track_active_tablet_tool(&tool_desc);
 
+                self.auto_centered_pointer = None;
                 self.pointer_location = pos;
                 self.needs_redraw = true;
 
@@ -13413,6 +13485,7 @@ impl PointerConstraintsHandler for KylverState {
             let local_x = location.x.clamp(0.0, (bounds.size.w - 1.0).max(0.0));
             let local_y = location.y.clamp(0.0, (bounds.size.h - 1.0).max(0.0));
             let next = self.clamp_pointer((bounds.loc.x + local_x, bounds.loc.y + local_y).into());
+            self.auto_centered_pointer = None;
             self.pointer_location = next;
             pointer.set_location(next);
             self.sync_cursor_output_membership();
@@ -26880,5 +26953,631 @@ mod tests {
             CursorImageStatus::default_named(),
             "releasing button over empty desktop must reset custom cursor status to default"
         );
+    }
+
+    #[test]
+    fn initial_pointer_centers_on_first_output_and_preserves_explicit_motion() {
+        use wayland_client::{
+            Connection, Dispatch, QueueHandle,
+            protocol::{wl_compositor, wl_pointer, wl_registry, wl_seat, wl_surface},
+        };
+        use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+        // 1. Fresh KylverState::new centers pointer_location and PointerHandle on the initial
+        //    output (1600x900 at (0, 0) -> (800.0, 450.0)).
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-initial-pointer-test".to_owned(),
+            Size::new(1600, 900),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        assert_eq!(state.pointer_location, Point::from((800.0, 450.0)));
+        assert_eq!(
+            state.pointer.current_location(),
+            Point::from((800.0, 450.0))
+        );
+
+        // 2. Removing the initial output so zero independent outputs remain, adding a disabled
+        //    output (must NOT center on it), then adding the first independent output at (0, 0)
+        //    1600x900 centers on (800.0, 450.0).
+        let primary_id = state.primary_output().expect("primary").id;
+        assert!(state.remove_output(primary_id).is_some());
+        let disabled_id = state.add_output(OutputSummary {
+            name: "DP-disabled".to_owned(),
+            width: 800,
+            height: 600,
+            x: 5000,
+            y: 5000,
+            enabled: false,
+            scale_120: 120,
+            refresh_mhz: 60_000,
+            ..OutputSummary::default()
+        });
+        assert_eq!(
+            state.pointer_location,
+            Point::from((800.0, 450.0)),
+            "disabled output must not move initial pointer"
+        );
+        let first_id = state.add_output(OutputSummary {
+            name: "DP-1".to_owned(),
+            width: 1600,
+            height: 900,
+            x: 0,
+            y: 0,
+            enabled: true,
+            scale_120: 120,
+            refresh_mhz: 60_000,
+            ..OutputSummary::default()
+        });
+        assert_eq!(state.pointer_location, Point::from((800.0, 450.0)));
+        assert_eq!(
+            state.pointer.current_location(),
+            Point::from((800.0, 450.0))
+        );
+
+        // 3. Removing DP-1 and adding a non-origin independent output at (1920, 100) 1000x800
+        //    centers the pointer at (2420.0, 500.0) and syncs pointer focus to a surface there.
+        assert!(state.remove_output(disabled_id).is_some());
+        assert!(state.remove_output(first_id).is_some());
+
+        #[derive(Default)]
+        struct FocusClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            seat: Option<wl_seat::WlSeat>,
+            pointer: Option<wl_pointer::WlPointer>,
+            entered_coords: Vec<(f64, f64)>,
+        }
+        impl Dispatch<wl_registry::WlRegistry, ()> for FocusClient {
+            fn event(
+                state: &mut Self,
+                reg: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(reg.bind(name, version.min(6), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(reg.bind(name, version.min(6), qh, ()));
+                        }
+                        "wl_seat" => {
+                            let seat: wl_seat::WlSeat = reg.bind(name, version.min(7), qh, ());
+                            state.pointer = Some(seat.get_pointer(qh, ()));
+                            state.seat = Some(seat);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<wl_compositor::WlCompositor, ()> for FocusClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_compositor::WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_surface::WlSurface, ()> for FocusClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_surface::WlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<xdg_wm_base::XdgWmBase, ()> for FocusClient {
+            fn event(
+                _: &mut Self,
+                wm: &xdg_wm_base::XdgWmBase,
+                event: xdg_wm_base::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = event {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_surface::XdgSurface, ()> for FocusClient {
+            fn event(
+                _: &mut Self,
+                surf: &xdg_surface::XdgSurface,
+                event: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = event {
+                    surf.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_toplevel::XdgToplevel, ()> for FocusClient {
+            fn event(
+                _: &mut Self,
+                _: &xdg_toplevel::XdgToplevel,
+                _: xdg_toplevel::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_seat::WlSeat, ()> for FocusClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_seat::WlSeat,
+                _: wl_seat::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_pointer::WlPointer, ()> for FocusClient {
+            fn event(
+                state: &mut Self,
+                _: &wl_pointer::WlPointer,
+                event: wl_pointer::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let wl_pointer::Event::Enter {
+                    surface_x,
+                    surface_y,
+                    ..
+                } = event
+                {
+                    state.entered_coords.push((surface_x, surface_y));
+                }
+            }
+        }
+
+        let (srv, cli) = UnixStream::pair().expect("pair");
+        let _server_client = display
+            .handle()
+            .insert_client(srv, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = Connection::from_socket(cli).expect("connect");
+        let mut queue = conn.new_event_queue::<FocusClient>();
+        let qh = queue.handle();
+        let mut client = FocusClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<FocusClient>,
+                    client: &mut FocusClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(guard) = conn.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = queue.dispatch_pending(client);
+            }
+        };
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let offset_id = state.add_output(OutputSummary {
+            name: "DP-offset".to_owned(),
+            width: 1000,
+            height: 800,
+            x: 1920,
+            y: 100,
+            enabled: true,
+            scale_120: 120,
+            refresh_mhz: 60_000,
+            ..OutputSummary::default()
+        });
+        assert_eq!(state.pointer_location, Point::from((2420.0, 500.0)));
+        assert_eq!(
+            state.pointer.current_location(),
+            Point::from((2420.0, 500.0))
+        );
+
+        // Map a window covering the offset output and reconfigure primary output while pointer is
+        // still untouched -> pointer centers on updated primary output and enters the surface.
+        let comp = client.compositor.clone().expect("wl_compositor");
+        let wm = client.wm_base.clone().expect("xdg_wm_base");
+        let surf = comp.create_surface(&qh, ());
+        let xdg_surf = wm.get_xdg_surface(&surf, &qh, ());
+        let _toplevel = xdg_surf.get_toplevel(&qh, ());
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        state.configure_primary_output(OutputSummary {
+            name: "DP-offset".to_owned(),
+            width: 1200,
+            height: 800,
+            x: 1920,
+            y: 100,
+            enabled: true,
+            scale_120: 120,
+            refresh_mhz: 60_000,
+            ..OutputSummary::default()
+        });
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(state.pointer_location, Point::from((2520.0, 500.0)));
+        assert_eq!(
+            state.pointer.current_location(),
+            Point::from((2520.0, 500.0))
+        );
+        assert!(
+            state.pointer.current_focus().is_some(),
+            "initial pointer placement must synchronize pointer focus on the surface at center"
+        );
+        assert!(
+            !client.entered_coords.is_empty(),
+            "client must receive wl_pointer.enter at centered pointer position"
+        );
+
+        // 4. Adding a second independent output while untouched must NOT jump the pointer away
+        //    from the primary output.
+        let _second_id = state.add_output(OutputSummary {
+            name: "HDMI-A-1".to_owned(),
+            width: 1920,
+            height: 1080,
+            x: 3120,
+            y: 100,
+            enabled: true,
+            scale_120: 120,
+            refresh_mhz: 60_000,
+            ..OutputSummary::default()
+        });
+        assert_eq!(
+            state.pointer_location,
+            Point::from((2520.0, 500.0)),
+            "adding a second output must not jump pointer away from first output"
+        );
+
+        // 5. Once user moves the pointer, subsequent add_output and reconfigure_output must NOT
+        //    recenter it.
+        state.apply_pointer_motion(Point::from((2050.0, 220.0)), 10);
+        assert_eq!(state.pointer_location, Point::from((2050.0, 220.0)));
+        let _third_id = state.add_output(OutputSummary {
+            name: "DP-3".to_owned(),
+            width: 1600,
+            height: 900,
+            x: 5040,
+            y: 100,
+            enabled: true,
+            scale_120: 120,
+            refresh_mhz: 60_000,
+            ..OutputSummary::default()
+        });
+        assert_eq!(state.pointer_location, Point::from((2050.0, 220.0)));
+        state
+            .reconfigure_output(
+                offset_id,
+                OutputSummary {
+                    name: "DP-offset".to_owned(),
+                    width: 1400,
+                    height: 800,
+                    x: 1920,
+                    y: 100,
+                    enabled: true,
+                    scale_120: 120,
+                    refresh_mhz: 60_000,
+                    ..OutputSummary::default()
+                },
+            )
+            .expect("reconfigure primary");
+        assert_eq!(
+            state.pointer_location,
+            Point::from((2050.0, 220.0)),
+            "reconfiguring primary output after explicit pointer motion must preserve position"
+        );
+    }
+
+    #[test]
+    fn spawn_process_effect_redirects_stdio_to_dev_null() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let out_path = tmp.path().join("child_fds.txt");
+        let tmp_path = tmp.path().join("child_fds.txt.tmp");
+
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-spawn-stdio-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+
+        let script = format!(
+            "fd0=$(readlink /proc/$$/fd/0); fd1=$(readlink /proc/$$/fd/1); fd2=$(readlink /proc/$$/fd/2); printf '%s\\n%s\\n%s\\n' \"$fd0\" \"$fd1\" \"$fd2\" > '{}' && mv '{}' '{}'",
+            tmp_path.display(),
+            tmp_path.display(),
+            out_path.display()
+        );
+        state.dispatch(Action::Spawn {
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), script],
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !out_path.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let contents = std::fs::read_to_string(&out_path)
+            .expect("spawned child must record /proc/$$/fd/{0,1,2}");
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(
+            lines,
+            vec!["/dev/null", "/dev/null", "/dev/null"],
+            "Effect::SpawnProcess child must have /dev/null for stdin, stdout, and stderr"
+        );
+    }
+
+    #[test]
+    fn fullscreen_mod_drag_and_xdg_toplevel_move_request_are_refused() {
+        use wayland_client::{
+            Connection, Dispatch, QueueHandle,
+            protocol::{wl_compositor, wl_registry, wl_seat, wl_surface},
+        };
+        use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+        #[derive(Default)]
+        struct FsMoveClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            seat: Option<wl_seat::WlSeat>,
+        }
+        impl Dispatch<wl_registry::WlRegistry, ()> for FsMoveClient {
+            fn event(
+                state: &mut Self,
+                reg: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(reg.bind(name, version.min(6), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(reg.bind(name, version.min(6), qh, ()));
+                        }
+                        "wl_seat" => {
+                            state.seat = Some(reg.bind(name, version.min(7), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<wl_compositor::WlCompositor, ()> for FsMoveClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_compositor::WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_surface::WlSurface, ()> for FsMoveClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_surface::WlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<xdg_wm_base::XdgWmBase, ()> for FsMoveClient {
+            fn event(
+                _: &mut Self,
+                wm: &xdg_wm_base::XdgWmBase,
+                event: xdg_wm_base::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = event {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_surface::XdgSurface, ()> for FsMoveClient {
+            fn event(
+                _: &mut Self,
+                surf: &xdg_surface::XdgSurface,
+                event: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = event {
+                    surf.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_toplevel::XdgToplevel, ()> for FsMoveClient {
+            fn event(
+                _: &mut Self,
+                _: &xdg_toplevel::XdgToplevel,
+                _: xdg_toplevel::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_seat::WlSeat, ()> for FsMoveClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_seat::WlSeat,
+                _: wl_seat::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-fs-move-test".to_owned(),
+            Size::new(1600, 900),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        let full_rect = Rect::new(0.0, 0.0, 1600.0, 900.0);
+
+        let (srv, cli) = UnixStream::pair().expect("pair");
+        let _server_client = display
+            .handle()
+            .insert_client(srv, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = Connection::from_socket(cli).expect("connect");
+        let mut queue = conn.new_event_queue::<FsMoveClient>();
+        let qh = queue.handle();
+        let mut client = FsMoveClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<FsMoveClient>,
+                    client: &mut FsMoveClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(guard) = conn.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = queue.dispatch_pending(client);
+            }
+        };
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let comp = client.compositor.clone().expect("wl_compositor");
+        let wm = client.wm_base.clone().expect("xdg_wm_base");
+        let seat = client.seat.clone().expect("wl_seat");
+        let surf = comp.create_surface(&qh, ());
+        let xdg_surf = wm.get_xdg_surface(&surf, &qh, ());
+        let toplevel = xdg_surf.get_toplevel(&qh, ());
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let win_id = *state.windows.keys().next().expect("window created");
+
+        for is_floating in [true, false] {
+            if is_floating {
+                state.dispatch(Action::SetFloatingRect {
+                    id: win_id,
+                    rect: Rect::new(200.0, 100.0, 640.0, 480.0),
+                });
+            } else if state.core.window(win_id).expect("win").floating {
+                state.dispatch(Action::ToggleFloating { id: win_id });
+            }
+            state.dispatch(Action::FocusWindow { id: win_id });
+            state.dispatch(Action::SetFullscreen {
+                id: win_id,
+                fullscreen: true,
+            });
+            for _ in 0..120 {
+                state.last_tick = state
+                    .last_tick
+                    .checked_sub(Duration::from_millis(16))
+                    .unwrap_or(state.last_tick);
+                if !state.tick_animations() {
+                    break;
+                }
+            }
+            assert!(state.core.window(win_id).expect("win").fullscreen);
+            assert_eq!(
+                state.core.window(win_id).expect("win").desired_pose.rect,
+                full_rect
+            );
+
+            // A. Mod+left-drag must be refused and leave the fullscreen window untouched.
+            state.apply_pointer_motion(Point::from((1100.0, 700.0)), 100);
+            state.modifiers.logo = true;
+            state.apply_pointer_button(0x110, ButtonState::Pressed, 101);
+            assert!(
+                state.core.active_grab().is_none(),
+                "Mod+left-press on fullscreen window (floating={is_floating}) must not start grab"
+            );
+            state.apply_pointer_motion(Point::from((1250.0, 500.0)), 102);
+            let win_mid = state.core.window(win_id).expect("win");
+            assert!(win_mid.fullscreen);
+            assert_eq!(win_mid.desired_pose.rect, full_rect);
+            assert!((win_mid.desired_pose.opacity - 1.0).abs() < f32::EPSILON);
+            state.apply_pointer_button(0x110, ButtonState::Released, 103);
+            state.modifiers.logo = false;
+            assert_eq!(
+                state.core.window(win_id).expect("win").desired_pose.rect,
+                full_rect
+            );
+
+            // B. Client `xdg_toplevel.move` and `xdg_toplevel.resize` requests must also be
+            //    refused while fullscreen.
+            toplevel._move(&seat, 1);
+            pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+            assert!(
+                state.core.active_grab().is_none(),
+                "xdg_toplevel.move on fullscreen window (floating={is_floating}) must not start grab"
+            );
+            state.apply_pointer_motion(Point::from((900.0, 400.0)), 104);
+            let win_after_move = state.core.window(win_id).expect("win");
+            assert!(win_after_move.fullscreen);
+            assert_eq!(win_after_move.desired_pose.rect, full_rect);
+            assert!((win_after_move.desired_pose.opacity - 1.0).abs() < f32::EPSILON);
+
+            toplevel.resize(&seat, 2, xdg_toplevel::ResizeEdge::BottomRight);
+            pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+            assert!(
+                state.core.active_grab().is_none(),
+                "xdg_toplevel.resize on fullscreen window (floating={is_floating}) must not start grab"
+            );
+
+            state.dispatch(Action::SetFullscreen {
+                id: win_id,
+                fullscreen: false,
+            });
+        }
     }
 }
