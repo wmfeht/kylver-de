@@ -10,7 +10,7 @@ use std::{
 use kylver_core::{Action, Size};
 use kylver_gpu::PanelId;
 use kylver_protocol::{
-    shm_ring::{FrameCommitMeta, PanelGlassSpec, RingLayout, ShmRingReader},
+    shm_ring::{FrameCommitMeta, PanelGlassSpec, RING_SLOTS, RingLayout, ShmRingReader},
     wayland::server::{
         kylver_rune_surface_manager_v1::{self, KylverRuneSurfaceManagerV1},
         kylver_rune_surface_v1::{self, KylverRuneSurfaceV1},
@@ -112,6 +112,58 @@ impl RuneSurfaceRecord {
         let cloned = fd.try_clone().ok()?;
         ShmRingReader::from_fd(cloned, *byte_size).ok()
     }
+}
+
+/// Replaces `pending_commit` with `meta`, preserving any superseded commit carrying dirty `R8`
+/// glyph atlas rows in a distinct valid ring slot when `has_ring` is `true` (strictly capped at
+/// `RING_SLOTS - 1`).
+///
+/// Returns every commit that is no longer retained (evicted because its slot was overwritten,
+/// evicted by the `RING_SLOTS - 1` capacity bound, or carrying no retainable dirty atlas rows) so
+/// the caller immediately emits `frame_done` for those commits while deferring `frame_done` for
+/// retained commits until `MemfdPanelHost` reads their ring slots.
+pub(crate) fn coalesce_pending_commit(
+    pending_commit: &mut Option<FrameCommitMeta>,
+    superseded_atlas_commits: &mut Vec<FrameCommitMeta>,
+    meta: FrameCommitMeta,
+    has_ring: bool,
+) -> Vec<FrameCommitMeta> {
+    let mut ready_for_frame_done = Vec::new();
+    superseded_atlas_commits.retain(|old| {
+        if old.slot_idx == meta.slot_idx {
+            ready_for_frame_done.push(*old);
+            false
+        } else {
+            true
+        }
+    });
+
+    if let Some(prev) = pending_commit.replace(meta) {
+        let max_retained = RING_SLOTS.saturating_sub(1);
+        let can_retain = has_ring
+            && max_retained > 0
+            && prev.atlas_dirty_y_start < prev.atlas_dirty_y_end
+            && prev.slot_idx != meta.slot_idx
+            && usize::try_from(prev.slot_idx).is_ok_and(|idx| idx < RING_SLOTS);
+        if can_retain {
+            superseded_atlas_commits.retain(|old| {
+                if old.slot_idx == prev.slot_idx {
+                    ready_for_frame_done.push(*old);
+                    false
+                } else {
+                    true
+                }
+            });
+            while superseded_atlas_commits.len() >= max_retained {
+                ready_for_frame_done.push(superseded_atlas_commits.remove(0));
+            }
+            superseded_atlas_commits.push(prev);
+        } else {
+            ready_for_frame_done.push(prev);
+        }
+    }
+
+    ready_for_frame_done
 }
 
 /// Compositor-side state for the unprivileged `kylver_rune_surface_v1` protocol.
@@ -471,7 +523,11 @@ impl Dispatch<KylverRuneSurfaceV1, RuneSurfaceResourceData> for KylverState {
                             record.ring_layout = Some(layout);
                             record.ring_fd = retained_fd.map(|fd| (fd, byte_size_usize));
                             record.pending_ring = Some(reader);
-                            record.superseded_atlas_commits.clear();
+                            for old in record.superseded_atlas_commits.drain(..) {
+                                if resource.is_alive() {
+                                    resource.frame_done(old.slot_idx, old.frame_seq);
+                                }
+                            }
                             state.needs_redraw = true;
                             debug!(
                                 panel = %data.panel_id,
@@ -574,7 +630,11 @@ impl Dispatch<KylverRuneSurfaceV1, RuneSurfaceResourceData> for KylverState {
                     committed_sync = Some((record.surface.clone(), record.logical_size()));
 
                     if headless_ack {
-                        record.superseded_atlas_commits.clear();
+                        for old in record.superseded_atlas_commits.drain(..) {
+                            if resource.is_alive() {
+                                resource.frame_done(old.slot_idx, old.frame_seq);
+                            }
+                        }
                         if let Some(prev) = record.pending_commit.take()
                             && resource.is_alive()
                         {
@@ -585,24 +645,19 @@ impl Dispatch<KylverRuneSurfaceV1, RuneSurfaceResourceData> for KylverState {
                             resource.frame_done(slot_idx, frame_seq);
                         }
                     } else {
-                        // Drop any older superseded commit whose ring slot was just overwritten by
-                        // `meta`, and retain `prev` when it carries dirty glyph atlas rows in a
-                        // distinct ring slot so `MemfdPanelHost` syncs those rows before encoding
-                        // `meta`.
-                        record
-                            .superseded_atlas_commits
-                            .retain(|old| old.slot_idx != meta.slot_idx);
-                        if let Some(prev) = record.pending_commit.replace(meta) {
-                            if prev.atlas_dirty_y_start < prev.atlas_dirty_y_end
-                                && prev.slot_idx != meta.slot_idx
-                            {
-                                record
-                                    .superseded_atlas_commits
-                                    .retain(|old| old.slot_idx != prev.slot_idx);
-                                record.superseded_atlas_commits.push(prev);
-                            }
-                            if resource.is_alive() {
-                                resource.frame_done(prev.slot_idx, prev.frame_seq);
+                        // Only emit `frame_done` immediately for commits not retained in
+                        // `superseded_atlas_commits`; retained commits hold their ring slot until
+                        // `MemfdPanelHost` reads their dirty glyph atlas rows (or they are
+                        // explicitly evicted).
+                        let evicted = coalesce_pending_commit(
+                            &mut record.pending_commit,
+                            &mut record.superseded_atlas_commits,
+                            meta,
+                            record.ring_layout.is_some(),
+                        );
+                        if resource.is_alive() {
+                            for old in evicted {
+                                resource.frame_done(old.slot_idx, old.frame_seq);
                             }
                         }
                         state.needs_redraw = true;

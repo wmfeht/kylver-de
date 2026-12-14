@@ -5872,6 +5872,7 @@ fn try_direct_scanout_frame_for_slot(
                 .panel_mut(panel_id)
                 .map(|rec| std::mem::take(&mut rec.superseded_atlas_commits))
                 .unwrap_or_default();
+            let mut synced_superseded = Vec::with_capacity(superseded_commits.len());
             for superseded in superseded_commits {
                 if let Err(err) = rt.panel_host.queue_commit(panel_id, superseded) {
                     debug!(
@@ -5880,6 +5881,14 @@ fn try_direct_scanout_frame_for_slot(
                         error = %err,
                         "skipping faulty superseded overlay panel atlas commit"
                     );
+                    if let Some(rec) = rt.state.shell.panel(panel_id)
+                        && rec.resource.is_alive()
+                    {
+                        rec.resource
+                            .frame_done(superseded.slot_idx, superseded.frame_seq);
+                    }
+                } else {
+                    synced_superseded.push(superseded);
                 }
             }
             if let Err(err) = rt.panel_host.ingest_commit(panel_id, &commit) {
@@ -5888,6 +5897,14 @@ fn try_direct_scanout_frame_for_slot(
                     error = %err,
                     "promoted overlay panel commit ingest failed; falling back to compositing"
                 );
+                if let Some(rec) = rt.state.shell.panel(panel_id)
+                    && rec.resource.is_alive()
+                {
+                    for superseded in synced_superseded {
+                        rec.resource
+                            .frame_done(superseded.slot_idx, superseded.frame_seq);
+                    }
+                }
                 return Err(DirectScanoutFallbackReason::ObstructedByOverlay(
                     OverlayBlockerKind::HudOrOsd,
                 ));
@@ -5895,6 +5912,9 @@ fn try_direct_scanout_frame_for_slot(
             if let Some(rec) = rt.state.shell.panel_mut(panel_id) {
                 rec.pending_commit = None;
                 rec.last_frame_seq = Some(commit.frame_seq);
+            }
+            for superseded in synced_superseded {
+                queued_overlay_dones.push((panel_id, superseded.slot_idx, superseded.frame_seq));
             }
             queued_overlay_dones.push((panel_id, commit.slot_idx, commit.frame_seq));
         }

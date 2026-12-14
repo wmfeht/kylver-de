@@ -571,6 +571,7 @@ struct LockerClient {
     locked: bool,
     finished: bool,
     last_configure: Option<(u32, u32, u32)>,
+    frame_dones: Vec<(u32, u32)>,
     key_events: usize,
     pointer_events: usize,
 }
@@ -785,13 +786,20 @@ impl Dispatch<KylverRuneSurfaceManagerV1, ()> for LockerClient {
 }
 impl Dispatch<KylverRuneSurfaceV1, ()> for LockerClient {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &KylverRuneSurfaceV1,
-        _: kylver_rune_surface_v1::Event,
+        event: kylver_rune_surface_v1::Event,
         (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let kylver_rune_surface_v1::Event::FrameDone {
+            slot_idx,
+            frame_seq,
+        } = event
+        {
+            state.frame_dones.push((slot_idx, frame_seq));
+        }
     }
 }
 
@@ -2684,7 +2692,9 @@ fn coalesced_rune_surface_commits_preserve_dirty_glyph_atlas_rows_on_recycled_re
     pump(&mut display, &mut state, &conn, &mut queue, &mut locker);
     assert!(state.is_session_lock_secure());
 
-    // Compositor must hold Commit 2 as pending AND Commit 1 in `superseded_atlas_commits`.
+    // Compositor must hold Commit 2 as pending AND Commit 1 in `superseded_atlas_commits`,
+    // without prematurely releasing Commit 1's ring slot via `frame_done` before `MemfdPanelHost`
+    // reads it!
     let rec = state
         .rune_surfaces
         .surfaces()
@@ -2693,6 +2703,11 @@ fn coalesced_rune_surface_commits_preserve_dirty_glyph_atlas_rows_on_recycled_re
     assert_eq!(rec.pending_commit.map(|c| c.frame_seq), Some(2));
     assert_eq!(rec.superseded_atlas_commits.len(), 1);
     assert_eq!(rec.superseded_atlas_commits[0].frame_seq, 1);
+    assert!(
+        locker.frame_dones.is_empty(),
+        "compositor must not prematurely emit frame_done for retained superseded commit before reading its ring slot, got {:?}",
+        locker.frame_dones
+    );
 
     let actual_rgba = render_and_readback(
         &mut scene,
@@ -2706,6 +2721,16 @@ fn coalesced_rune_surface_commits_preserve_dirty_glyph_atlas_rows_on_recycled_re
     assert_eq!(
         actual_rgba, reference_rgba,
         "coalesced commits between VSyncs must preserve Commit 1 dirty atlas rows with zero stale glyph bleed"
+    );
+
+    // Once rendered and flushed, both Commit 1 (superseded) and Commit 2 (rendered) must receive
+    // `frame_done` in ascending sequence order.
+    state.rune_surfaces.flush_frame_dones();
+    pump(&mut display, &mut state, &conn, &mut queue, &mut locker);
+    assert_eq!(
+        locker.frame_dones,
+        vec![(0, 1), (1, 2)],
+        "both retained superseded commit and latest commit must be acknowledged after render"
     );
 
     lock.unlock_and_destroy();
