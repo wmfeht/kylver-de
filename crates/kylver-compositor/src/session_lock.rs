@@ -1184,6 +1184,7 @@ impl KylverState {
 
         // 1. Cancel any active drag-and-drop session without re-entering desktop surfaces.
         if self.dnd_active {
+            self.last_pointer_surface_local = None;
             let pointer = self.pointer.clone();
             pointer.motion(
                 self,
@@ -1257,6 +1258,7 @@ impl KylverState {
         }
         keyboard.set_focus(self, None, serial);
 
+        self.last_pointer_surface_local = None;
         let pointer = self.pointer.clone();
         pointer.motion(
             self,

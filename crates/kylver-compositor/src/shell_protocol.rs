@@ -1597,6 +1597,7 @@ impl Dispatch<KylverShellPanelV1, PanelId> for KylverState {
                 }
                 if changed {
                     state.sync_shell_exclusive_zone();
+                    state.sync_pointer_focus_if_changed(state.elapsed_ms());
                     state.push_shell_state_snapshot();
                     state.needs_redraw = true;
                 }

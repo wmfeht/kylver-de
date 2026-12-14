@@ -130,6 +130,10 @@ struct TestClient {
     data_device: Option<wl_data_device::WlDataDevice>,
     last_button_press_serial: Option<u32>,
     pointer_motion_count: usize,
+    pointer_entered_surface: Option<ObjectId>,
+    pointer_enter_count: usize,
+    pointer_leave_count: usize,
+    last_pointer_local: Option<(f64, f64)>,
     dnd_offers: Vec<String>,
     active_offer: Option<wl_data_offer::WlDataOffer>,
     dnd_entered: bool,
@@ -466,8 +470,20 @@ impl Dispatch<wl_pointer::WlPointer, ()> for TestClient {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            wl_pointer::Event::Enter { serial, .. } => {
+            wl_pointer::Event::Enter {
+                serial,
+                surface,
+                surface_x,
+                surface_y,
+            } => {
                 state.last_pointer_enter_serial = Some(serial);
+                state.pointer_entered_surface = Some(surface.id());
+                state.pointer_enter_count += 1;
+                state.last_pointer_local = Some((surface_x, surface_y));
+            }
+            wl_pointer::Event::Leave { .. } => {
+                state.pointer_entered_surface = None;
+                state.pointer_leave_count += 1;
             }
             wl_pointer::Event::Button {
                 serial,
@@ -480,8 +496,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for TestClient {
                     state.last_button_press_serial = Some(serial);
                 }
             }
-            wl_pointer::Event::Motion { .. } => {
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
                 state.pointer_motion_count += 1;
+                state.last_pointer_local = Some((surface_x, surface_y));
             }
             _ => {}
         }
@@ -3513,7 +3534,18 @@ fn stalled_client_survives_pointer_motion_burst_without_disconnect() {
     win.ack_and_attach(&mut state);
     queue.roundtrip(&mut state).expect("initial map roundtrip");
 
-    let poses = harness.handle.window_poses().expect("window poses");
+    // Wait for the initial spawn scale spring (`0.94 -> 1.0`) to settle so continuous pointer
+    // focus refresh does not emit additional surface-motion updates during the exact-count burst.
+    let poses = wait_for_poses(
+        &harness.handle,
+        &mut queue,
+        &mut state,
+        Duration::from_secs(2),
+        |ps| {
+            ps.first()
+                .is_some_and(|p| (p.visual.scale - p.desired.scale).abs() < 1e-3)
+        },
+    );
     let pose = poses
         .first()
         .expect("mapped window must have a visible pose");
@@ -4540,6 +4572,422 @@ fn confined_pointer_over_overlapping_floating_window_keeps_focus_and_confinement
     );
     assert!(client_a.pointer_buttons.is_empty());
 
+    win_b.destroy();
+    win_a.destroy();
+    let _ = w1_cleanup_noop(&mut queue_b, &mut client_b);
+    let _ = w1_cleanup_noop(&mut queue_a, &mut client_a);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+#[test]
+fn pointer_focus_leaves_on_workspace_switch_and_reenters_on_switch_back_without_motion() {
+    let harness = TestHarness::start(Size::new(1280, 720));
+    let (_conn, mut queue, mut client) = harness.connect();
+    let qh = queue.handle();
+
+    client.pointer = Some(
+        client
+            .seat
+            .as_ref()
+            .expect("wl_seat bound")
+            .get_pointer(&qh, ()),
+    );
+
+    let win = ManagedTestWindow::create(1, &mut client, &qh);
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win.ack_and_attach(&mut client);
+    queue.roundtrip(&mut client).expect("initial map roundtrip");
+
+    // Wait briefly for initial spawn animation to settle so the window sits at its final rect.
+    std::thread::sleep(Duration::from_millis(260));
+    let poses = harness.handle.window_poses().expect("window poses");
+    let pose = poses
+        .first()
+        .expect("mapped window must have a visible pose");
+    let cx = f64::from(pose.visual.rect.x + pose.visual.rect.width * 0.5);
+    let cy = f64::from(pose.visual.rect.y + pose.visual.rect.height * 0.5);
+
+    harness
+        .handle
+        .send_pointer_motion(cx, cy)
+        .expect("move pointer over window");
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pointer_entered_surface.as_ref() == Some(&win.surface.id())
+    });
+
+    // Switch to empty workspace 2 via keyboard without moving the mouse.
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+Next").expect("parse Mod+Next"))
+        .expect("switch to workspace 2");
+    let snap = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snapshot on workspace 2");
+    assert_eq!(snap.active_workspace, 2);
+    assert_eq!(
+        harness
+            .handle
+            .pointer_target_window()
+            .expect("pointer target on empty workspace"),
+        None
+    );
+
+    // Hidden window on workspace 1 must immediately lose wl_pointer focus without any motion.
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pointer_entered_surface.is_none() && c.pointer_leave_count >= 1
+    });
+
+    // Switch back to workspace 1 via keyboard without moving the mouse: window must re-enter.
+    let enters_before_return = client.pointer_enter_count;
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+Prior").expect("parse Mod+Prior"))
+        .expect("switch back to workspace 1");
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pointer_entered_surface.as_ref() == Some(&win.surface.id())
+            && c.pointer_enter_count > enters_before_return
+    });
+
+    // Once the workspace slide animation settles, idle ticks must NOT spam redundant wl_pointer.motion.
+    std::thread::sleep(Duration::from_millis(350));
+    queue
+        .roundtrip(&mut client)
+        .expect("roundtrip after slide settle");
+    let settled_motions = client.pointer_motion_count;
+    std::thread::sleep(Duration::from_millis(80));
+    queue
+        .roundtrip(&mut client)
+        .expect("roundtrip after idle wait");
+    assert_eq!(
+        client.pointer_motion_count, settled_motions,
+        "idle animation ticks must not emit redundant wl_pointer.motion events"
+    );
+
+    win.destroy();
+    let _ = w1_cleanup_noop(&mut queue, &mut client);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+#[test]
+fn pointer_focus_updates_on_window_map_and_close_under_still_cursor() {
+    let harness = TestHarness::start(Size::new(1280, 720));
+    let (_conn, mut queue, mut client) = harness.connect();
+    let qh = queue.handle();
+
+    client.pointer = Some(
+        client
+            .seat
+            .as_ref()
+            .expect("wl_seat bound")
+            .get_pointer(&qh, ()),
+    );
+
+    // Park the pointer in the center of empty workspace 1.
+    harness
+        .handle
+        .send_pointer_motion(640.0, 360.0)
+        .expect("park pointer on empty workspace");
+    queue
+        .roundtrip(&mut client)
+        .expect("roundtrip after parking pointer");
+    assert_eq!(client.pointer_entered_surface, None);
+
+    // Map Window 1 directly under the still cursor: it must receive wl_pointer.enter without motion.
+    let win1 = ManagedTestWindow::create(1, &mut client, &qh);
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win1.ack_and_attach(&mut client);
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pointer_entered_surface.as_ref() == Some(&win1.surface.id())
+    });
+
+    // Destroy Window 1 under the still cursor: it must immediately receive wl_pointer.leave.
+    let leaves_before_close = client.pointer_leave_count;
+    win1.destroy();
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pointer_entered_surface.is_none() && c.pointer_leave_count > leaves_before_close
+    });
+
+    let _ = w1_cleanup_noop(&mut queue, &mut client);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+#[test]
+fn pointer_focus_updates_when_scroll_camera_moves_window_away_from_still_cursor() {
+    let harness = TestHarness::start_with_layout(Size::new(1000, 600), Some("kylver.scroll"));
+    let (_conn, mut queue, mut client) = harness.connect();
+    let qh = queue.handle();
+
+    client.pointer = Some(
+        client
+            .seat
+            .as_ref()
+            .expect("wl_seat bound")
+            .get_pointer(&qh, ()),
+    );
+
+    let win1 = ManagedTestWindow::create(1, &mut client, &qh);
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win1.ack_and_attach(&mut client);
+
+    let win2 = ManagedTestWindow::create(2, &mut client, &qh);
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.windows.get(&2).is_some_and(|w| w.last_size.is_some())
+    });
+    win2.ack_and_attach(&mut client);
+
+    let win3 = ManagedTestWindow::create(3, &mut client, &qh);
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.windows.get(&3).is_some_and(|w| w.last_size.is_some())
+    });
+    win3.ack_and_attach(&mut client);
+    queue.roundtrip(&mut client).expect("roundtrip 3 windows");
+
+    // Focus back to Window 1 via keyboard so Window 1 is on-screen at the left edge.
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+Left").expect("parse Mod+Left"))
+        .expect("focus win2");
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+Left").expect("parse Mod+Left"))
+        .expect("focus win1");
+
+    let poses = wait_for_poses(
+        &harness.handle,
+        &mut queue,
+        &mut client,
+        Duration::from_secs(2),
+        |ps| {
+            ps.iter().find(|p| p.id == WindowId(1)).is_some_and(|p| {
+                (p.visual.rect.x - p.desired.rect.x).abs() < 1.0
+                    && (p.visual.scale - 1.0).abs() < 1e-3
+                    && p.visual.rect.x >= 0.0
+                    && p.visual.rect.x + p.visual.rect.width <= 1000.0
+            })
+        },
+    );
+    let p1 = poses
+        .iter()
+        .find(|p| p.id == WindowId(1))
+        .expect("win1 pose");
+    let px = f64::from(p1.visual.rect.x + p1.visual.rect.width * 0.5);
+    let py = f64::from(p1.visual.rect.y + p1.visual.rect.height * 0.5);
+
+    // Move pointer over Window 1 and verify it enters Window 1.
+    harness
+        .handle
+        .send_pointer_motion(px, py)
+        .expect("move pointer over win1");
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pointer_entered_surface.as_ref() == Some(&win1.surface.id())
+    });
+
+    // Focus Window 3 via keyboard without moving the mouse: scroll camera slides Window 1 offscreen
+    // to the left and brings another column under the still cursor.
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+Right").expect("parse Mod+Right"))
+        .expect("focus win2");
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+Right").expect("parse Mod+Right"))
+        .expect("focus win3");
+
+    // Wait for scroll camera to settle with Window 1 scrolled away from (px, py).
+    let settled = wait_for_poses(
+        &harness.handle,
+        &mut queue,
+        &mut client,
+        Duration::from_secs(2),
+        |ps| {
+            let p1 = ps.iter().find(|p| p.id == WindowId(1));
+            let p3 = ps.iter().find(|p| p.id == WindowId(3));
+            matches!(
+                (p1, p3),
+                (Some(p1), Some(p3))
+                    if (p1.visual.rect.x - p1.desired.rect.x).abs() < 1.0
+                        && (p3.visual.rect.x - p3.desired.rect.x).abs() < 1.0
+                        && f64::from(p1.visual.rect.x + p1.visual.rect.width) < px
+            )
+        },
+    );
+    let _ = settled;
+
+    let expected_target = harness
+        .handle
+        .pointer_target_window()
+        .expect("pointer target after scroll")
+        .expect("another column must now sit under the still cursor");
+    assert_ne!(
+        expected_target,
+        WindowId(1),
+        "Window 1 must have scrolled away from under the cursor"
+    );
+    let expected_surface_id = match expected_target.0 {
+        2 => win2.surface.id(),
+        3 => win3.surface.id(),
+        other => panic!("unexpected window id {other} under cursor"),
+    };
+
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pointer_entered_surface.as_ref() == Some(&expected_surface_id)
+    });
+
+    // Continuous pointer focus refresh must NOT trigger hover-focus stealing away from Window 3.
+    let snap = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snapshot after scroll");
+    assert_eq!(
+        snap.focused_window_id,
+        Some(3),
+        "keyboard scroll focus must stay on Window 3 without hover-focus stealing"
+    );
+
+    win3.destroy();
+    win2.destroy();
+    win1.destroy();
+    let _ = w1_cleanup_noop(&mut queue, &mut client);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+#[test]
+fn pointer_focus_refresh_preserves_active_pointer_constraint() {
+    let harness = TestHarness::start_with_layout(Size::new(1280, 720), Some("kylver.tiling"));
+    let (_conn_a, mut queue_a, mut client_a) = harness.connect();
+    let qh_a = queue_a.handle();
+    let (_conn_b, mut queue_b, mut client_b) = harness.connect();
+    let qh_b = queue_b.handle();
+
+    client_a.pointer = Some(
+        client_a
+            .seat
+            .as_ref()
+            .expect("wl_seat bound for A")
+            .get_pointer(&qh_a, ()),
+    );
+    client_b.pointer = Some(
+        client_b
+            .seat
+            .as_ref()
+            .expect("wl_seat bound for B")
+            .get_pointer(&qh_b, ()),
+    );
+
+    let win_a = ManagedTestWindow::create(1, &mut client_a, &qh_a);
+    pump_until(&mut queue_a, &mut client_a, Duration::from_secs(2), |c| {
+        c.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win_a.ack_and_attach(&mut client_a);
+    queue_a.roundtrip(&mut client_a).expect("map A");
+
+    let win_b = ManagedTestWindow::create(2, &mut client_b, &qh_b);
+    pump_until(&mut queue_b, &mut client_b, Duration::from_secs(2), |c| {
+        c.windows.get(&2).is_some_and(|w| w.last_size.is_some())
+    });
+    win_b.ack_and_attach(&mut client_b);
+    queue_b.roundtrip(&mut client_b).expect("map B");
+
+    // Float B so it overlaps tiled A, then focus A and lock the pointer on A.
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+V").expect("parse Mod+V"))
+        .expect("float B");
+    let poses = wait_for_poses(
+        &harness.handle,
+        &mut queue_a,
+        &mut client_a,
+        Duration::from_secs(2),
+        |ps| {
+            ps.len() == 2
+                && ps.iter().all(|p| (p.visual.scale - 1.0).abs() < 1e-3)
+                && ps
+                    .iter()
+                    .any(|p| p.id == WindowId(2) && p.desired.z_index > 0)
+        },
+    );
+    let pose_a = poses.iter().find(|p| p.id == WindowId(1)).expect("pose A");
+    let pose_b = poses.iter().find(|p| p.id == WindowId(2)).expect("pose B");
+
+    // Pick a point inside A that is outside floating B to enter & lock A.
+    let ax = f64::from(pose_a.visual.rect.x + 24.0);
+    let ay = f64::from(pose_a.visual.rect.y + 48.0);
+    harness
+        .handle
+        .send_pointer_motion(ax, ay)
+        .expect("move pointer into A");
+    harness
+        .handle
+        .send_pointer_button(0x110, true)
+        .expect("click A press");
+    harness
+        .handle
+        .send_pointer_button(0x110, false)
+        .expect("click A release");
+    pump_until(&mut queue_a, &mut client_a, Duration::from_secs(2), |c| {
+        c.pointer_entered_surface.as_ref() == Some(&win_a.surface.id())
+            && c.windows.get(&1).is_some_and(|w| w.activated)
+    });
+
+    let locked_pointer = client_a
+        .pointer_constraints
+        .as_ref()
+        .expect("pointer constraints global")
+        .lock_pointer(
+            &win_a.surface,
+            client_a.pointer.as_ref().expect("pointer A"),
+            None,
+            zwp_pointer_constraints_v1::Lifetime::Persistent,
+            &qh_a,
+            (),
+        );
+    win_a.surface.commit();
+    pump_until(&mut queue_a, &mut client_a, Duration::from_secs(2), |c| {
+        c.pointer_locked
+    });
+
+    // Move pointer_location inside overlapping floating B via cursor_position_hint while locked.
+    let hint_x = f64::from(pose_b.visual.rect.x + pose_b.visual.rect.width * 0.5)
+        - f64::from(pose_a.visual.rect.x);
+    let hint_y = f64::from(pose_b.visual.rect.y + pose_b.visual.rect.height * 0.5)
+        - f64::from(pose_a.visual.rect.y);
+    locked_pointer.set_cursor_position_hint(hint_x, hint_y);
+    win_a.surface.commit();
+    queue_a.roundtrip(&mut client_a).expect("commit hint");
+    queue_b.roundtrip(&mut client_b).expect("drain B");
+    client_b.pointer_enter_count = 0;
+    client_b.pointer_motion_count = 0;
+
+    // Trigger layout dispatch + animation ticks while A stays focused and locked.
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+R").expect("parse Mod+R"))
+        .expect("dispatch resize action while locked");
+    std::thread::sleep(Duration::from_millis(80));
+    queue_a.roundtrip(&mut client_a).expect("roundtrip A");
+    queue_b.roundtrip(&mut client_b).expect("roundtrip B");
+
+    assert!(
+        client_a.pointer_locked && client_a.pointer_unlock_count == 0,
+        "continuous pointer focus refresh must NOT break an active pointer lock"
+    );
+    assert_eq!(
+        client_b.pointer_entered_surface, None,
+        "overlapping window B must NOT receive wl_pointer.enter while A holds an active pointer lock"
+    );
+    assert_eq!(
+        client_b.pointer_enter_count, 0,
+        "overlapping window B must receive zero enter events while A is locked"
+    );
+
+    locked_pointer.destroy();
     win_b.destroy();
     win_a.destroy();
     let _ = w1_cleanup_noop(&mut queue_b, &mut client_b);
