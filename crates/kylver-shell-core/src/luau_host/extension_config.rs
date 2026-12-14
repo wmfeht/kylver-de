@@ -1,0 +1,156 @@
+//! Synchronize enabled extensions before delivering their settings.
+
+use kylver_luau::{ExtensionManager, ExtensionStatus};
+use kylver_services::{ExtensionsConfig, ShellConfig};
+use serde_json::Value;
+
+use super::LOG_TARGET;
+
+#[derive(Clone, Copy)]
+enum Source {
+    Startup,
+    Reload,
+}
+
+fn sync_enabled(mgr: &mut ExtensionManager, config: &ExtensionsConfig, source: Source) -> bool {
+    let mut changed = false;
+    for ext in &mgr.list_extensions() {
+        let enable = !config.is_disabled(&ext.id);
+        if enable == matches!(ext.status, ExtensionStatus::Disabled) {
+            changed |= set_enabled(mgr, &ext.id, enable, source);
+        }
+    }
+    changed
+}
+
+fn set_enabled(mgr: &mut ExtensionManager, id: &str, enable: bool, source: Source) -> bool {
+    let Err(err) = mgr.set_enabled(id, enable) else {
+        return true;
+    };
+    match (source, enable) {
+        (Source::Startup, true) => {
+            tracing::warn!(target: LOG_TARGET, ext_id = %id, error = %err, "failed to re-enable extension from shell.toml")
+        }
+        (Source::Startup, false) => {
+            tracing::warn!(target: LOG_TARGET, ext_id = %id, error = %err, "failed to disable extension from shell.toml")
+        }
+        (Source::Reload, true) => {
+            tracing::warn!(target: LOG_TARGET, ext_id = %id, error = %err, "failed to enable extension on shell.toml reload")
+        }
+        (Source::Reload, false) => {
+            tracing::warn!(target: LOG_TARGET, ext_id = %id, error = %err, "failed to disable extension on shell.toml reload")
+        }
+    }
+    false
+}
+
+fn notify_settings(mgr: &mut ExtensionManager, id: &str, settings: Value, source: Source) -> bool {
+    let Err(err) = mgr.on_config_changed(id, settings) else {
+        return true;
+    };
+    match source {
+        Source::Startup => {
+            tracing::warn!(target: LOG_TARGET, ext_id = %id, error = %err, "failed to apply persisted extension settings")
+        }
+        Source::Reload => {
+            tracing::warn!(target: LOG_TARGET, ext_id = %id, error = %err, "failed to notify extension of shell.toml setting update")
+        }
+    }
+    false
+}
+
+/// Applies persisted `shell.toml` `[extensions]` enable/disable state and per-extension setting
+/// overrides to `mgr` (used on startup and full shell reload).
+///
+/// Returns `true` if any extension state or config changed.
+pub fn sync_extensions_config(mgr: &mut ExtensionManager, ext_cfg: &ExtensionsConfig) -> bool {
+    let mut changed = sync_enabled(mgr, ext_cfg, Source::Startup);
+
+    for ext in mgr.list_extensions() {
+        if !matches!(ext.status, ExtensionStatus::Active) {
+            continue;
+        }
+        let settings_json = ext_cfg.extension_settings_json(&ext.id);
+        if settings_json.as_object().is_some_and(|map| !map.is_empty()) {
+            changed |= notify_settings(mgr, &ext.id, settings_json, Source::Startup);
+        }
+    }
+    changed
+}
+
+/// Extension ID of the bundled native workspace strip widget.
+pub const WORKSPACES_EXTENSION_ID: &str = "kylver.workspaces";
+
+/// Builds the effective JSON config payload delivered to extension `ext_id` on startup, reload,
+/// or `shell.toml` updates.
+///
+/// For [`WORKSPACES_EXTENSION_ID`], injects top-level `workspace_count` from [`ShellConfig`] so
+/// the unified workspace count setting drives the bar strip live alongside extension-local
+/// preferences (such as `show_layout_badge`).
+#[must_use]
+pub fn extension_effective_config_json(shell_cfg: &ShellConfig, ext_id: &str) -> Value {
+    let mut val = shell_cfg.extensions.extension_settings_json(ext_id);
+    if ext_id == WORKSPACES_EXTENSION_ID
+        && let Value::Object(ref mut map) = val
+    {
+        map.insert(
+            "workspace_count".to_owned(),
+            Value::from(kylver_services::clamp_workspace_count(
+                shell_cfg.workspace_count,
+            )),
+        );
+    }
+    val
+}
+
+/// Applies full [`ShellConfig`] extension enablement, per-extension overrides, and top-level
+/// `workspace_count` synchronization to `mgr`.
+pub fn sync_shell_config_to_extensions(
+    mgr: &mut ExtensionManager,
+    shell_cfg: &ShellConfig,
+) -> bool {
+    let mut changed = sync_extensions_config(mgr, &shell_cfg.extensions);
+    if mgr.list_extensions().iter().any(|ext| {
+        ext.id == WORKSPACES_EXTENSION_ID && matches!(ext.status, ExtensionStatus::Active)
+    }) {
+        let ws_cfg = extension_effective_config_json(shell_cfg, WORKSPACES_EXTENSION_ID);
+        if let Err(err) = mgr.on_config_changed(WORKSPACES_EXTENSION_ID, ws_cfg) {
+            tracing::warn!(target: LOG_TARGET,
+                ext_id = WORKSPACES_EXTENSION_ID,
+                error = %err,
+                "failed to sync workspace_count into kylver.workspaces"
+            );
+        } else {
+            changed = true;
+        }
+    }
+    changed
+}
+
+pub(super) fn sync_extensions_config_diff(
+    mgr: &mut ExtensionManager,
+    prev_cfg: &ShellConfig,
+    next_cfg: &ShellConfig,
+) -> bool {
+    let prev = &prev_cfg.extensions;
+    let next = &next_cfg.extensions;
+    let ws_count_changed = kylver_services::clamp_workspace_count(prev_cfg.workspace_count)
+        != kylver_services::clamp_workspace_count(next_cfg.workspace_count);
+    if prev == next && !ws_count_changed {
+        return false;
+    }
+
+    let mut changed = sync_enabled(mgr, next, Source::Reload);
+
+    for ext in mgr.list_extensions() {
+        if !matches!(ext.status, ExtensionStatus::Active) {
+            continue;
+        }
+        let prev_val = extension_effective_config_json(prev_cfg, &ext.id);
+        let next_val = extension_effective_config_json(next_cfg, &ext.id);
+        if prev_val != next_val {
+            changed |= notify_settings(mgr, &ext.id, next_val, Source::Reload);
+        }
+    }
+    changed
+}

@@ -1,0 +1,112 @@
+//! Notification actions, filtering and sender focus.
+
+use kylver_luau::{HostBridge, HostError, HostResult, ServiceDomain};
+use kylver_services::notifications::InvokeTarget;
+use serde_json::{Value, json};
+
+use super::arguments::{
+    extract_bool, extract_bool_at, extract_str_at, extract_u64, extract_u64_at,
+};
+use super::{RealHostBridge, snapshot_domain_to_json};
+use crate::surface::ShellAction;
+
+impl RealHostBridge {
+    pub(super) fn handle_notifications_call(
+        &self,
+        ext_id: &str,
+        method: &str,
+        params: Value,
+    ) -> HostResult<Value> {
+        match method {
+            "snapshot" | "read" => {
+                let snap = self.hub.snapshot();
+                snapshot_domain_to_json(&snap, ServiceDomain::Notifications)
+            }
+            "status" => self.notifications_status(ext_id),
+            "list_active" => self.notifications_list_active(ext_id),
+            "list_history" => {
+                let limit = extract_u64(&params, &["limit"]).map(|v| v as usize);
+                self.notifications_list_history(ext_id, limit)
+            }
+            "is_dnd" => Ok(json!(self.notifications_is_dnd(ext_id)?)),
+            "set_dnd" => {
+                let enabled =
+                    extract_bool(&params, &["enabled", "dnd", "value"]).ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "notifications.set_dnd requires boolean".to_owned(),
+                        )
+                    })?;
+                Ok(json!(self.notifications_set_dnd(ext_id, enabled)?))
+            }
+            "toggle_dnd" => Ok(json!(self.notifications_toggle_dnd(ext_id)?)),
+            "dismiss" => {
+                let id = extract_u64(&params, &["id"]).and_then(|v| u32::try_from(v).ok());
+                Ok(json!(self.notifications_dismiss(ext_id, id)?))
+            }
+            "dismiss_all" => Ok(json!(self.notifications_dismiss_all(ext_id)?)),
+            "invoke" => {
+                let id = extract_u64(&params, &["id"]).and_then(|v| u32::try_from(v).ok());
+                Ok(json!(self.notifications_invoke(ext_id, id)?))
+            }
+            "invoke_action" => self.invoke_action(ext_id, &params),
+            "mark_all_read" => {
+                self.notifications_mark_all_read(ext_id)?;
+                Ok(json!({ "ok": true }))
+            }
+            "remove_history" => self.remove_history(ext_id, &params),
+            "clear_history" => {
+                self.notifications_clear_history(ext_id)?;
+                Ok(json!({ "ok": true }))
+            }
+            "set_app_muted" => self.mute_app(ext_id, &params),
+            "send_test" => Ok(json!(self.notifications_send_test(ext_id)?)),
+            other => Err(HostError::Unsupported(format!(
+                "service.notifications.{other}"
+            ))),
+        }
+    }
+
+    fn invoke_action(&self, ext_id: &str, params: &Value) -> HostResult<Value> {
+        let id = extract_u64_at(params, &["id"], 0)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| {
+                HostError::InvalidArgument("notifications.invoke_action requires id".to_owned())
+            })?;
+        let key = extract_str_at(params, &["key", "action", "action_key"], 1).ok_or_else(|| {
+            HostError::InvalidArgument("notifications.invoke_action requires action key".to_owned())
+        })?;
+        Ok(json!(self.notifications_invoke_action(ext_id, id, key)?))
+    }
+
+    fn remove_history(&self, ext_id: &str, params: &Value) -> HostResult<Value> {
+        let id = extract_u64(params, &["id"])
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| {
+                HostError::InvalidArgument("notifications.remove_history requires id".to_owned())
+            })?;
+        Ok(json!(self.notifications_remove_history(ext_id, id)?))
+    }
+
+    fn mute_app(&self, ext_id: &str, params: &Value) -> HostResult<Value> {
+        let app_name = extract_str_at(params, &["app_name", "app"], 0).ok_or_else(|| {
+            HostError::InvalidArgument("notifications.set_app_muted requires app_name".to_owned())
+        })?;
+        let muted = extract_bool_at(params, &["muted", "value"], 1).ok_or_else(|| {
+            HostError::InvalidArgument("notifications.set_app_muted requires muted".to_owned())
+        })?;
+        self.notifications_set_app_muted(ext_id, app_name, muted)?;
+        Ok(json!({ "ok": true }))
+    }
+
+    pub(super) fn focus_notification_sender(&self, target: &InvokeTarget) {
+        let snap = self.hub.snapshot();
+        if let Some(window_id) = kylver_services::notifications::match_notification_window_id(
+            snap.compositor.open_windows(),
+            target.desktop_entry.as_deref(),
+            &target.app_name,
+        ) {
+            self.dispatcher
+                .dispatch(ShellAction::FocusWindow(window_id));
+        }
+    }
+}
