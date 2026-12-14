@@ -246,6 +246,13 @@ const MAX_MODAL_CHAIN_DEPTH: usize = 32;
 /// Maximum number of active per-client entries retained in the system bell rate-limit map.
 const MAX_BELL_RATE_LIMIT_CLIENTS: usize = 256;
 
+/// Throttled cadence for `wl_surface.frame` callbacks on inactive workspaces so hidden windows do
+/// not spin at display refresh rate while still avoiding swapchain stalls in background apps.
+///
+/// Windows being actively captured as a toplevel screencast (or isolated single-window recording)
+/// are exempted from this throttle and receive frame callbacks at normal active cadence.
+pub const INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Classification of the `wl_surface::attach` buffer assignment pending on the current commit,
 /// recorded in a pre-commit hook before `pending` merges into `current`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -3464,6 +3471,13 @@ impl KylverState {
         std::mem::replace(&mut self.needs_redraw, false)
     }
 
+    /// Returns `true` if an inactive-workspace surface has a pending explicit-sync commit waiting
+    /// to be signaled.
+    #[must_use]
+    pub const fn has_inactive_sync_commit(&self) -> bool {
+        self.inactive_sync_commit
+    }
+
     /// Consumes the pending inactive-workspace explicit-sync commit flag.
     #[must_use]
     pub fn take_inactive_sync_commit(&mut self) -> bool {
@@ -3480,6 +3494,36 @@ impl KylverState {
         self.core
             .window(win_id)
             .is_some_and(|w| self.core.is_workspace_visible(w.workspace))
+    }
+
+    /// Returns `true` if at least one window is currently targeted by an active toplevel capture
+    /// session (`ext-image-copy-capture-v1` content session or native single-window screen
+    /// recording) while the session is unlocked.
+    #[must_use]
+    pub fn has_active_toplevel_captures(&self) -> bool {
+        !self.core.is_locked()
+            && (self.image_capture.has_active_toplevel_captures()
+                || self.capture.active_recording_window().is_some())
+    }
+
+    /// Returns `true` if `win_id` is currently targeted by an active toplevel capture session
+    /// (`ext-image-copy-capture-v1` content session or native single-window screen recording)
+    /// while the session is unlocked.
+    #[must_use]
+    pub fn is_window_actively_captured(&self, win_id: WindowId) -> bool {
+        !self.core.is_locked()
+            && (self.image_capture.is_window_actively_captured(win_id)
+                || self.capture.active_recording_window() == Some(win_id))
+    }
+
+    /// Returns `true` if `win_id` should receive `wl_surface.frame` callbacks at full active
+    /// display cadence rather than the throttled [`INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL`].
+    ///
+    /// True whenever `win_id` is visible on an active output OR is actively being captured as a
+    /// toplevel screencast / single-window recording while unlocked.
+    #[must_use]
+    pub fn should_pace_window_actively(&self, win_id: WindowId) -> bool {
+        self.is_window_visible(win_id) || self.is_window_actively_captured(win_id)
     }
 
     /// Maximum parent-chain traversal depth when resolving a surface's root across alternating
@@ -7076,9 +7120,9 @@ impl KylverState {
         }
     }
 
-    /// Returns `true` if any **visible** window, popup, override-redirect surface, cursor, or DnD
-    /// icon (or live lock surface while locked) currently has pending `wl_surface.frame` callbacks
-    /// waiting to be signaled.
+    /// Returns `true` if any **visible** or **actively captured** window, popup, override-redirect
+    /// surface, cursor, or DnD icon (or live lock surface while locked) currently has pending
+    /// `wl_surface.frame` callbacks waiting to be signaled at active display cadence.
     #[must_use]
     pub fn has_visible_pending_frame_callbacks(&self) -> bool {
         if self.core.is_locked() {
@@ -7099,7 +7143,7 @@ impl KylverState {
             return false;
         }
         for (&win_id, window) in &self.windows {
-            if !self.is_window_visible(win_id) {
+            if !self.should_pace_window_actively(win_id) {
                 continue;
             }
             if let Some(wl) = window.wl_surface() {
@@ -7135,12 +7179,12 @@ impl KylverState {
         false
     }
 
-    /// Returns `true` if any **inactive-workspace** window or popup currently has pending
-    /// `wl_surface.frame` callbacks waiting to be signaled.
+    /// Returns `true` if any uncaptured **inactive-workspace** window or popup currently has
+    /// pending `wl_surface.frame` callbacks waiting to be signaled at the throttled cadence.
     #[must_use]
     pub fn has_inactive_pending_frame_callbacks(&self) -> bool {
         for (&win_id, window) in &self.windows {
-            if self.is_window_visible(win_id) {
+            if self.should_pace_window_actively(win_id) {
                 continue;
             }
             if let Some(wl) = window.wl_surface() {
@@ -7166,9 +7210,9 @@ impl KylverState {
         self.has_visible_pending_frame_callbacks() || self.has_inactive_pending_frame_callbacks()
     }
 
-    /// Sends Wayland frame-done callbacks to every **visible** mapped toplevel, X11 surface,
-    /// override-redirect window, active popup surface tree, cursor, and DnD icon (or exclusively
-    /// live lock surfaces while locked).
+    /// Sends Wayland frame-done callbacks to every **visible** or **actively captured** mapped
+    /// toplevel, X11 surface, override-redirect window, active popup surface tree, cursor, and DnD
+    /// icon (or exclusively live lock surfaces while locked).
     pub fn send_visible_frame_callbacks(&self) {
         let time_ms = u32::try_from(self.start_time.elapsed().as_millis()).unwrap_or(u32::MAX);
         if self.core.is_locked() {
@@ -7186,7 +7230,7 @@ impl KylverState {
             return;
         }
         for (&win_id, window) in &self.windows {
-            if !self.is_window_visible(win_id) {
+            if !self.should_pace_window_actively(win_id) {
                 continue;
             }
             if let Some(wl) = window.wl_surface() {
@@ -7211,13 +7255,13 @@ impl KylverState {
         }
     }
 
-    /// Sends Wayland frame-done callbacks to **inactive-workspace** windows and their popups
-    /// (called at a throttled cadence on DRM so hidden apps do not render at 144 Hz while still
-    /// avoiding swapchain stalls).
+    /// Sends Wayland frame-done callbacks to uncaptured **inactive-workspace** windows and their
+    /// popups (called at [`INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL`] so hidden apps do not
+    /// render at display refresh rate while still avoiding swapchain stalls).
     pub fn send_inactive_frame_callbacks(&self) {
         let time_ms = u32::try_from(self.start_time.elapsed().as_millis()).unwrap_or(u32::MAX);
         for (&win_id, window) in &self.windows {
-            if self.is_window_visible(win_id) {
+            if self.should_pace_window_actively(win_id) {
                 continue;
             }
             if let Some(wl) = window.wl_surface() {
@@ -13244,6 +13288,734 @@ mod tests {
         pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
         assert_eq!(cstate.frame_done_count, 2);
         assert!(!state.has_inactive_pending_frame_callbacks());
+    }
+
+    #[test]
+    fn inactive_workspace_toplevel_capture_exempts_frame_callback_throttling() {
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+
+        use rustix::fs::{MemfdFlags, memfd_create};
+        use smithay::reexports::wayland_protocols::{
+            ext::{
+                foreign_toplevel_list::v1::client::{
+                    ext_foreign_toplevel_handle_v1::{self, ExtForeignToplevelHandleV1},
+                    ext_foreign_toplevel_list_v1::{self, ExtForeignToplevelListV1},
+                },
+                image_capture_source::v1::client::{
+                    ext_foreign_toplevel_image_capture_source_manager_v1::{
+                        self, ExtForeignToplevelImageCaptureSourceManagerV1,
+                    },
+                    ext_image_capture_source_v1,
+                },
+                image_copy_capture::v1::client::{
+                    ext_image_copy_capture_cursor_session_v1,
+                    ext_image_copy_capture_manager_v1::{self, ExtImageCopyCaptureManagerV1},
+                    ext_image_copy_capture_session_v1,
+                },
+            },
+            xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
+        };
+        use smithay::reexports::wayland_server::Display;
+        use wayland_client::{
+            Connection, Dispatch, QueueHandle,
+            protocol::{
+                wl_buffer, wl_callback, wl_compositor, wl_pointer, wl_registry, wl_seat,
+                wl_shm::{self, Format as ShmFormat},
+                wl_shm_pool, wl_surface,
+            },
+        };
+
+        #[derive(Default)]
+        struct TestClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            shm: Option<wl_shm::WlShm>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            seat: Option<wl_seat::WlSeat>,
+            pointer: Option<wl_pointer::WlPointer>,
+            foreign_list: Option<ExtForeignToplevelListV1>,
+            toplevel_source_mgr: Option<ExtForeignToplevelImageCaptureSourceManagerV1>,
+            copy_mgr: Option<ExtImageCopyCaptureManagerV1>,
+            handles: Vec<(Option<ExtForeignToplevelHandleV1>, String)>,
+            frame_done_counts: [usize; 2],
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for TestClient {
+            fn event(
+                state: &mut Self,
+                reg: &wl_registry::WlRegistry,
+                ev: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(reg.bind(name, version.min(6), qh, ()));
+                        }
+                        "wl_shm" => {
+                            state.shm = Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(reg.bind(name, version.min(5), qh, ()));
+                        }
+                        "wl_seat" => {
+                            let seat: wl_seat::WlSeat = reg.bind(name, version.min(7), qh, ());
+                            state.pointer = Some(seat.get_pointer(qh, ()));
+                            state.seat = Some(seat);
+                        }
+                        "ext_foreign_toplevel_list_v1" => {
+                            state.foreign_list = Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        "ext_foreign_toplevel_image_capture_source_manager_v1" => {
+                            state.toplevel_source_mgr =
+                                Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        "ext_image_copy_capture_manager_v1" => {
+                            state.copy_mgr = Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<wl_compositor::WlCompositor, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_compositor::WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_surface::WlSurface, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_surface::WlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_callback::WlCallback, usize> for TestClient {
+            fn event(
+                state: &mut Self,
+                _: &wl_callback::WlCallback,
+                ev: wl_callback::Event,
+                slot: &usize,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if matches!(ev, wl_callback::Event::Done { .. }) {
+                    state.frame_done_counts[*slot] += 1;
+                }
+            }
+        }
+        impl Dispatch<wl_shm::WlShm, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_shm::WlShm,
+                _: wl_shm::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_shm_pool::WlShmPool, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_shm_pool::WlShmPool,
+                _: wl_shm_pool::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_buffer::WlBuffer, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_buffer::WlBuffer,
+                _: wl_buffer::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_seat::WlSeat, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_seat::WlSeat,
+                _: wl_seat::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_pointer::WlPointer, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_pointer::WlPointer,
+                _: wl_pointer::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<xdg_wm_base::XdgWmBase, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                wm: &xdg_wm_base::XdgWmBase,
+                ev: xdg_wm_base::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = ev {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_surface::XdgSurface, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                surf: &xdg_surface::XdgSurface,
+                ev: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = ev {
+                    surf.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_toplevel::XdgToplevel, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                _: &xdg_toplevel::XdgToplevel,
+                _: xdg_toplevel::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ExtForeignToplevelListV1, ()> for TestClient {
+            fn event(
+                state: &mut Self,
+                _: &ExtForeignToplevelListV1,
+                ev: ext_foreign_toplevel_list_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let ext_foreign_toplevel_list_v1::Event::Toplevel { toplevel } = ev {
+                    state.handles.push((Some(toplevel), String::new()));
+                }
+            }
+
+            wayland_client::event_created_child!(TestClient, ExtForeignToplevelListV1, [
+                ext_foreign_toplevel_list_v1::EVT_TOPLEVEL_OPCODE => (ExtForeignToplevelHandleV1, ()),
+            ]);
+        }
+        impl Dispatch<ExtForeignToplevelHandleV1, ()> for TestClient {
+            fn event(
+                state: &mut Self,
+                proxy: &ExtForeignToplevelHandleV1,
+                ev: ext_foreign_toplevel_handle_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let ext_foreign_toplevel_handle_v1::Event::Title { title } = ev
+                    && let Some(entry) = state
+                        .handles
+                        .iter_mut()
+                        .find(|(h, _)| h.as_ref() == Some(proxy))
+                {
+                    entry.1 = title;
+                }
+            }
+        }
+        impl Dispatch<ExtForeignToplevelImageCaptureSourceManagerV1, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                _: &ExtForeignToplevelImageCaptureSourceManagerV1,
+                _: ext_foreign_toplevel_image_capture_source_manager_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ext_image_capture_source_v1::ExtImageCaptureSourceV1, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                _: &ext_image_capture_source_v1::ExtImageCaptureSourceV1,
+                _: ext_image_capture_source_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                _: &ExtImageCopyCaptureManagerV1,
+                _: ext_image_copy_capture_manager_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                _: &ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1,
+                _: ext_image_copy_capture_session_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl
+            Dispatch<
+                ext_image_copy_capture_cursor_session_v1::ExtImageCopyCaptureCursorSessionV1,
+                (),
+            > for TestClient
+        {
+            fn event(
+                _: &mut Self,
+                _: &ext_image_copy_capture_cursor_session_v1::ExtImageCopyCaptureCursorSessionV1,
+                _: ext_image_copy_capture_cursor_session_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-capture-pacing-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        state.headless_mode = true;
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    eq: &mut wayland_client::EventQueue<TestClient>,
+                    cstate: &mut TestClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(guard) = eq.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = eq.dispatch_pending(cstate);
+            }
+        };
+
+        // Connect app client with two toplevel windows on workspace 1.
+        let (app_server_sock, app_client_sock) = UnixStream::pair().expect("socketpair");
+        let _app_server_client = display
+            .handle()
+            .insert_client(app_server_sock, Arc::new(ClientState::default()))
+            .expect("insert app client");
+        let app_conn = Connection::from_socket(app_client_sock).expect("app conn");
+        let mut app_eq = app_conn.new_event_queue::<TestClient>();
+        let app_qh = app_eq.handle();
+        let _app_reg = app_conn.display().get_registry(&app_qh, ());
+        let mut app_state = TestClient::default();
+        pump(
+            &mut display,
+            &mut state,
+            &app_conn,
+            &mut app_eq,
+            &mut app_state,
+        );
+
+        let compositor = app_state.compositor.clone().expect("wl_compositor");
+        let shm = app_state.shm.clone().expect("wl_shm");
+        let wm_base = app_state.wm_base.clone().expect("xdg_wm_base");
+
+        let memfd =
+            memfd_create(c"kylver-cap-pace-test", MemfdFlags::CLOEXEC).expect("memfd_create");
+        let file = std::fs::File::from(memfd);
+        file.set_len(128 * 128 * 4).expect("set_len");
+        let pool = shm.create_pool(file.as_fd(), 128 * 128 * 4, &app_qh, ());
+        let buf = pool.create_buffer(0, 128, 128, 128 * 4, ShmFormat::Argb8888, &app_qh, ());
+
+        let surf_a = compositor.create_surface(&app_qh, ());
+        let xdg_a = wm_base.get_xdg_surface(&surf_a, &app_qh, ());
+        let tl_a = xdg_a.get_toplevel(&app_qh, ());
+        tl_a.set_title("captured-win".to_owned());
+        surf_a.attach(Some(&buf), 0, 0);
+        surf_a.damage_buffer(0, 0, 128, 128);
+        surf_a.commit();
+
+        let surf_b = compositor.create_surface(&app_qh, ());
+        let xdg_b = wm_base.get_xdg_surface(&surf_b, &app_qh, ());
+        let tl_b = xdg_b.get_toplevel(&app_qh, ());
+        tl_b.set_title("uncaptured-win".to_owned());
+        surf_b.attach(Some(&buf), 0, 0);
+        surf_b.damage_buffer(0, 0, 128, 128);
+        surf_b.commit();
+        pump(
+            &mut display,
+            &mut state,
+            &app_conn,
+            &mut app_eq,
+            &mut app_state,
+        );
+
+        let win_a = *state
+            .windows
+            .keys()
+            .find(|&&id| {
+                state
+                    .core
+                    .window(id)
+                    .is_some_and(|w| w.title == "captured-win")
+            })
+            .expect("win_a");
+        let win_b = *state
+            .windows
+            .keys()
+            .find(|&&id| {
+                state
+                    .core
+                    .window(id)
+                    .is_some_and(|w| w.title == "uncaptured-win")
+            })
+            .expect("win_b");
+
+        // Switch to workspace 2 so both windows are on inactive workspace 1.
+        state.dispatch(Action::SwitchWorkspace(2));
+        let _ = state
+            .reconciler
+            .reconcile_with_animations(&state.core, 1.0, false);
+        assert!(!state.is_window_visible(win_a));
+        assert!(!state.is_window_visible(win_b));
+
+        // Connect capture client.
+        let (cap_server_sock, cap_client_sock) = UnixStream::pair().expect("socketpair");
+        let _cap_server_client = display
+            .handle()
+            .insert_client(cap_server_sock, Arc::new(ClientState::default()))
+            .expect("insert cap client");
+        let cap_conn = Connection::from_socket(cap_client_sock).expect("cap conn");
+        let mut cap_eq = cap_conn.new_event_queue::<TestClient>();
+        let cap_qh = cap_eq.handle();
+        let _cap_reg = cap_conn.display().get_registry(&cap_qh, ());
+        let mut cap_state = TestClient::default();
+        pump(
+            &mut display,
+            &mut state,
+            &cap_conn,
+            &mut cap_eq,
+            &mut cap_state,
+        );
+
+        let handle_a = cap_state
+            .handles
+            .iter()
+            .find(|(_, title)| title == "captured-win")
+            .and_then(|(h, _)| h.clone())
+            .expect("foreign handle for win_a");
+        let src_a = cap_state
+            .toplevel_source_mgr
+            .clone()
+            .expect("toplevel_source_mgr")
+            .create_source(&handle_a, &cap_qh, ());
+        let copy_mgr = cap_state.copy_mgr.clone().expect("copy_mgr");
+        let pointer = cap_state.pointer.clone().expect("pointer");
+
+        // 1. Without a content capture session, both inactive windows are throttled.
+        let _cb_a0 = surf_a.frame(&app_qh, 0);
+        surf_a.commit();
+        let _cb_b0 = surf_b.frame(&app_qh, 1);
+        surf_b.commit();
+        pump(
+            &mut display,
+            &mut state,
+            &app_conn,
+            &mut app_eq,
+            &mut app_state,
+        );
+        assert!(!state.is_window_actively_captured(win_a));
+        assert!(!state.has_visible_pending_frame_callbacks());
+        assert!(state.has_inactive_pending_frame_callbacks());
+
+        // 2. A pointer-cursor-only capture session must NOT exempt the toplevel from throttling.
+        let cur_sess = copy_mgr.create_pointer_cursor_session(&src_a, &pointer, &cap_qh, ());
+        let cur_inner = cur_sess.get_capture_session(&cap_qh, ());
+        pump(
+            &mut display,
+            &mut state,
+            &cap_conn,
+            &mut cap_eq,
+            &mut cap_state,
+        );
+        assert!(
+            !state.is_window_actively_captured(win_a),
+            "cursor-only capture session must not unthrottle toplevel frame callbacks"
+        );
+        assert!(!state.has_visible_pending_frame_callbacks());
+        cur_inner.destroy();
+        cur_sess.destroy();
+        pump(
+            &mut display,
+            &mut state,
+            &cap_conn,
+            &mut cap_eq,
+            &mut cap_state,
+        );
+
+        // 3. Starting an active content toplevel capture session on win_a immediately exempts
+        //    win_a while keeping sibling uncaptured win_b throttled.
+        let sess_a = copy_mgr.create_session(
+            &src_a,
+            ext_image_copy_capture_manager_v1::Options::empty(),
+            &cap_qh,
+            (),
+        );
+        pump(
+            &mut display,
+            &mut state,
+            &cap_conn,
+            &mut cap_eq,
+            &mut cap_state,
+        );
+        assert!(state.is_window_actively_captured(win_a));
+        assert!(!state.is_window_actively_captured(win_b));
+        assert!(state.has_visible_pending_frame_callbacks());
+        assert!(state.has_inactive_pending_frame_callbacks());
+
+        state.send_visible_frame_callbacks();
+        pump(
+            &mut display,
+            &mut state,
+            &app_conn,
+            &mut app_eq,
+            &mut app_state,
+        );
+        assert_eq!(
+            app_state.frame_done_counts[0], 1,
+            "captured inactive window must receive active-cadence frame callback"
+        );
+        assert_eq!(
+            app_state.frame_done_counts[1], 0,
+            "uncaptured sibling on inactive workspace must remain throttled"
+        );
+        assert!(!state.has_visible_pending_frame_callbacks());
+        assert!(state.has_inactive_pending_frame_callbacks());
+
+        // 4. Locking the session suppresses active pacing of captured inactive windows; unlocking
+        //    restores it while the capture session remains alive.
+        let _cb_a_lock = surf_a.frame(&app_qh, 0);
+        surf_a.commit();
+        pump(
+            &mut display,
+            &mut state,
+            &app_conn,
+            &mut app_eq,
+            &mut app_state,
+        );
+        state.dispatch(Action::LockSession);
+        assert!(!state.is_window_actively_captured(win_a));
+        assert!(!state.has_visible_pending_frame_callbacks());
+        state.send_visible_frame_callbacks();
+        pump(
+            &mut display,
+            &mut state,
+            &app_conn,
+            &mut app_eq,
+            &mut app_state,
+        );
+        assert_eq!(app_state.frame_done_counts[0], 1);
+        state.dispatch(Action::SessionUnlocked);
+        assert!(state.is_window_actively_captured(win_a));
+        assert!(state.has_visible_pending_frame_callbacks());
+        state.send_visible_frame_callbacks();
+        pump(
+            &mut display,
+            &mut state,
+            &app_conn,
+            &mut app_eq,
+            &mut app_state,
+        );
+        assert_eq!(app_state.frame_done_counts[0], 2);
+
+        // 5. Destroying the capture session immediately resumes 1 FPS throttling for win_a.
+        sess_a.destroy();
+        pump(
+            &mut display,
+            &mut state,
+            &cap_conn,
+            &mut cap_eq,
+            &mut cap_state,
+        );
+        assert!(!state.is_window_actively_captured(win_a));
+        let _cb_a_after_destroy = surf_a.frame(&app_qh, 0);
+        surf_a.commit();
+        pump(
+            &mut display,
+            &mut state,
+            &app_conn,
+            &mut app_eq,
+            &mut app_state,
+        );
+        assert!(!state.has_visible_pending_frame_callbacks());
+        assert!(state.has_inactive_pending_frame_callbacks());
+        state.send_inactive_frame_callbacks();
+        pump(
+            &mut display,
+            &mut state,
+            &app_conn,
+            &mut app_eq,
+            &mut app_state,
+        );
+        assert_eq!(app_state.frame_done_counts[0], 3);
+        assert_eq!(app_state.frame_done_counts[1], 1);
+
+        // 6. Client disconnect without explicit destroy() also immediately resumes throttling.
+        {
+            let (dc_server_sock, dc_client_sock) = UnixStream::pair().expect("socketpair");
+            let _dc_server_client = display
+                .handle()
+                .insert_client(dc_server_sock, Arc::new(ClientState::default()))
+                .expect("insert dc client");
+            let dc_conn = Connection::from_socket(dc_client_sock).expect("dc conn");
+            let mut dc_eq = dc_conn.new_event_queue::<TestClient>();
+            let dc_qh = dc_eq.handle();
+            let _dc_reg = dc_conn.display().get_registry(&dc_qh, ());
+            let mut dc_state = TestClient::default();
+            pump(
+                &mut display,
+                &mut state,
+                &dc_conn,
+                &mut dc_eq,
+                &mut dc_state,
+            );
+            let dc_handle_a = dc_state
+                .handles
+                .iter()
+                .find(|(_, title)| title == "captured-win")
+                .and_then(|(h, _)| h.clone())
+                .expect("dc foreign handle for win_a");
+            let dc_src = dc_state
+                .toplevel_source_mgr
+                .clone()
+                .expect("dc toplevel_source_mgr")
+                .create_source(&dc_handle_a, &dc_qh, ());
+            let _dc_sess = dc_state
+                .copy_mgr
+                .clone()
+                .expect("dc copy_mgr")
+                .create_session(
+                    &dc_src,
+                    ext_image_copy_capture_manager_v1::Options::empty(),
+                    &dc_qh,
+                    (),
+                );
+            pump(
+                &mut display,
+                &mut state,
+                &dc_conn,
+                &mut dc_eq,
+                &mut dc_state,
+            );
+            assert!(state.is_window_actively_captured(win_a));
+        }
+        for _ in 0..4 {
+            let _ = display.dispatch_clients(&mut state);
+            let _ = display.flush_clients();
+        }
+        assert!(
+            !state.is_window_actively_captured(win_a),
+            "disconnecting capture client must immediately resume inactive-workspace throttling"
+        );
+
+        // 7. Native single-window recording also exempts the targeted inactive window until stop.
+        let tmp_dir = tempfile::tempdir().expect("tempdir");
+        let rec_path = tmp_dir
+            .path()
+            .join("win-rec.mp4")
+            .to_string_lossy()
+            .into_owned();
+        state
+            .execute_capture_action(CaptureAction::RecordStart {
+                target: CaptureTarget::Window { id: win_a.0 },
+                include_cursor: false,
+                audio: CaptureAudioMode::None,
+                fps: 30,
+                save_path: Some(rec_path),
+            })
+            .expect("start single-window recording");
+        assert!(state.is_window_actively_captured(win_a));
+        assert!(!state.is_window_actively_captured(win_b));
+        let _cb_a_rec = surf_a.frame(&app_qh, 0);
+        surf_a.commit();
+        pump(
+            &mut display,
+            &mut state,
+            &app_conn,
+            &mut app_eq,
+            &mut app_state,
+        );
+        assert!(state.has_visible_pending_frame_callbacks());
+        state.send_visible_frame_callbacks();
+        pump(
+            &mut display,
+            &mut state,
+            &app_conn,
+            &mut app_eq,
+            &mut app_state,
+        );
+        assert_eq!(app_state.frame_done_counts[0], 4);
+
+        state
+            .execute_capture_action(CaptureAction::RecordStop)
+            .expect("stop single-window recording");
+        assert!(!state.is_window_actively_captured(win_a));
+        let _cb_a_post_rec = surf_a.frame(&app_qh, 0);
+        surf_a.commit();
+        pump(
+            &mut display,
+            &mut state,
+            &app_conn,
+            &mut app_eq,
+            &mut app_state,
+        );
+        assert!(!state.has_visible_pending_frame_callbacks());
+        assert!(state.has_inactive_pending_frame_callbacks());
     }
 
     #[test]
