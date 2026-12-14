@@ -260,6 +260,7 @@ enum PendingBufferCommitKind {
 struct PendingCommitInfo {
     kind: PendingBufferCommitKind,
     visual_dirty: bool,
+    input_region_changed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -3390,7 +3391,7 @@ impl KylverState {
             }
             let local_px = px - out_x;
             let local_py = py - out_y;
-            if panel.geometry.contains(local_px, local_py) {
+            if shell_panel_contains_input_point(panel, local_px, local_py) {
                 let origin: Point<f64, Logical> = (
                     out_x + f64::from(panel.geometry.x),
                     out_y + f64::from(panel.geometry.y),
@@ -9615,6 +9616,35 @@ fn send_frames_surface_tree(surface: &WlSurface, time: u32) {
     );
 }
 
+/// Returns `true` when output-local logical point `(local_px, local_py)` lies inside both
+/// `panel.geometry` and the panel `wl_surface`'s committed `input_region`.
+///
+/// Per the Wayland specification, `SurfaceAttributes::input_region == None` means the entire
+/// surface accepts input, whereas `Some(region)` restricts input to points inside `region`
+/// (in surface-local logical coordinates), so an empty `wl_region` makes the panel click-through.
+#[must_use]
+pub(crate) fn shell_panel_contains_input_point(
+    panel: &ShellPanelRecord,
+    local_px: f64,
+    local_py: f64,
+) -> bool {
+    if !panel.geometry.contains(local_px, local_py) {
+        return false;
+    }
+    let surf_x = local_px - f64::from(panel.geometry.x);
+    let surf_y = local_py - f64::from(panel.geometry.y);
+    let surf_pt: Point<i32, Logical> = (surf_x.floor() as i32, surf_y.floor() as i32).into();
+    with_states(&panel.surface, |states| {
+        states
+            .cached_state
+            .get::<SurfaceAttributes>()
+            .current()
+            .input_region
+            .as_ref()
+            .is_none_or(|region| region.contains(surf_pt))
+    })
+}
+
 impl CompositorHandler for KylverState {
     fn compositor_state(&mut self) -> &mut CompositorState {
         &mut self.compositor_state
@@ -9635,13 +9665,18 @@ impl CompositorHandler for KylverState {
             let syncobj_enabled = state.drm_syncobj_state.is_some();
             let is_subsurface = get_parent(surface).is_some();
             let maybe_acquire = with_states(surface, |states| {
-                let (kind, mut visual_dirty) = {
+                let (kind, mut visual_dirty, input_region_changed) = {
                     let mut cached = states.cached_state.get::<SurfaceAttributes>();
                     let cur_scale = cached.current().buffer_scale;
                     let cur_transform = cached.current().buffer_transform;
                     let cur_opaque_rects = cached
                         .current()
                         .opaque_region
+                        .as_ref()
+                        .map(|r| r.rects.clone());
+                    let cur_input_rects = cached
+                        .current()
+                        .input_region
                         .as_ref()
                         .map(|r| r.rects.clone());
                     let pending = cached.pending();
@@ -9661,13 +9696,24 @@ impl CompositorHandler for KylverState {
                         }
                         _ => true,
                     };
+                    let input_region_changed = match (&pending.input_region, &cur_input_rects) {
+                        (None, None) => false,
+                        (Some(p), Some(c)) => {
+                            p.rects.len() != c.len()
+                                || p.rects.iter().zip(c.iter()).any(|((pk, pr), (ck, cr))| {
+                                    std::mem::discriminant(pk) != std::mem::discriminant(ck)
+                                        || pr != cr
+                                })
+                        }
+                        _ => true,
+                    };
                     let dirty = kind != PendingBufferCommitKind::None
                         || !pending.damage.is_empty()
                         || pending.buffer_delta.is_some()
                         || pending.buffer_scale != cur_scale
                         || pending.buffer_transform != cur_transform
                         || opaque_changed;
-                    (kind, dirty)
+                    (kind, dirty, input_region_changed)
                 };
                 if !visual_dirty {
                     let mut vp = states.cached_state.get::<ViewportCachedState>();
@@ -9708,7 +9754,11 @@ impl CompositorHandler for KylverState {
                         .commits
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.push_back(PendingCommitInfo { kind, visual_dirty });
+                    guard.push_back(PendingCommitInfo {
+                        kind,
+                        visual_dirty,
+                        input_region_changed,
+                    });
                 }
                 if !syncobj_enabled || kind != PendingBufferCommitKind::NewBuffer {
                     return None;
@@ -9758,6 +9808,7 @@ impl CompositorHandler for KylverState {
                     .unwrap_or(PendingCommitInfo {
                         kind: PendingBufferCommitKind::None,
                         visual_dirty: true,
+                        input_region_changed: false,
                     });
 
                 let mut guard = states.cached_state.get::<SurfaceAttributes>();
@@ -9870,7 +9921,10 @@ impl CompositorHandler for KylverState {
         {
             warn!(error = %err, "failed to send initial xdg_popup configure on commit");
         }
-        if is_popup_surface || commit_buffer_kind == PendingBufferCommitKind::Removed {
+        if is_popup_surface
+            || commit_buffer_kind == PendingBufferCommitKind::Removed
+            || commit_info.input_region_changed
+        {
             self.sync_pointer_focus_if_changed(self.elapsed_ms());
         }
 

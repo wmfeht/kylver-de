@@ -1081,6 +1081,13 @@ pub trait PanelDriver: 'static {
             self.spec().exclusive_zone
         }
     }
+
+    /// Returns this panel's explicit `wl_surface` input region in surface-local logical
+    /// coordinates (`None` = entire panel geometry accepts input; `Some(vec![])` = full
+    /// click-through; `Some(rects)` = union of interactive rectangles).
+    fn input_region(&self) -> Option<Vec<LogicalRect>> {
+        None
+    }
 }
 
 /// Rune state container hosted inside [`crate::ComponentPanelDriver`] for [`ShellComponent`]
@@ -1166,6 +1173,26 @@ pub trait ShellComponent: 'static {
             "panel `{}` does not handle command `{action}`",
             self.spec().panel_id
         ))
+    }
+
+    /// Returns `true` when this component supplies an explicit `wl_surface` input region via
+    /// [`Self::input_region`]. Defaults to `false` so standard panels skip element-tree inspection
+    /// on frame commits.
+    fn has_custom_input_region(&self) -> bool {
+        false
+    }
+
+    /// Computes an explicit `wl_surface` input region in surface-local logical coordinates from
+    /// the latest laid-out Rune `elements`.
+    ///
+    /// Return `None` to accept input across the full panel geometry (Wayland default),
+    /// `Some(vec![])` for complete pass-through, or `Some(rects)` for bounded interactive regions.
+    fn input_region(
+        &self,
+        _ctx: &SurfaceContext,
+        _elements: &[rune::ElementInfo],
+    ) -> Option<Vec<LogicalRect>> {
+        None
     }
 }
 

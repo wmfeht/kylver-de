@@ -739,8 +739,9 @@ fn resolve_window_hit_geometry(
 }
 
 /// Returns `true` if a visible, interactive above-window shell panel (`Overlay` / `Top` / `Bar`,
-/// excluding click-through `Hud` panels) contains logical point `(px, py)` in its owning
-/// output-local coordinate space, with zero heap allocations.
+/// excluding click-through `Hud` panels) accepts input at logical point `(px, py)` in its owning
+/// output-local coordinate space (honoring both `panel.geometry` and the panel `wl_surface`'s
+/// committed `input_region`), with zero heap allocations.
 #[must_use]
 pub(crate) fn has_obstructing_panel_at(state: &KylverState, px: f64, py: f64) -> bool {
     for panel in state.shell.panels() {
@@ -765,7 +766,7 @@ pub(crate) fn has_obstructing_panel_at(state: &KylverState, px: f64, py: f64) ->
         if has_fullscreen && panel.layer != PanelLayer::Overlay {
             continue;
         }
-        if panel.geometry.contains(px - out_x, py - out_y) {
+        if crate::state::shell_panel_contains_input_point(panel, px - out_x, py - out_y) {
             return true;
         }
     }
@@ -2218,5 +2219,209 @@ mod tests {
         assert!(has_obstructing_panel_at(&state, 360.0, 200.0));
         let (_changed, path) = hover.update_from_pointer_traced(&state, 360.0, 200.0, policy);
         assert_eq!(path, HoverUpdatePath::FullHitTest);
+    }
+
+    #[test]
+    fn has_obstructing_panel_at_honors_wl_surface_input_region() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+
+        use kylver_protocol::wayland::client::{
+            kylver_shell_manager_v1::{
+                self, KylverShellManagerV1, PanelLayer as ClientLayer, PanelRole as ClientRole,
+            },
+            kylver_shell_panel_v1::{self, KylverShellPanelV1},
+        };
+        use wayland_client::protocol::{
+            wl_compositor::{self, WlCompositor},
+            wl_region::{self, WlRegion},
+            wl_registry,
+            wl_surface::{self, WlSurface as ClientWlSurface},
+        };
+        use wayland_client::{Connection, Dispatch, QueueHandle};
+
+        #[derive(Default)]
+        struct ToastPanelClient {
+            compositor: Option<WlCompositor>,
+            manager: Option<KylverShellManagerV1>,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for ToastPanelClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind::<WlCompositor, _, _>(
+                                name,
+                                version.min(6),
+                                qh,
+                                (),
+                            ));
+                        }
+                        "kylver_shell_manager_v1" => {
+                            state.manager = Some(registry.bind::<KylverShellManagerV1, _, _>(
+                                name,
+                                version.min(5),
+                                qh,
+                                (),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<WlCompositor, ()> for ToastPanelClient {
+            fn event(
+                _: &mut Self,
+                _: &WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ClientWlSurface, ()> for ToastPanelClient {
+            fn event(
+                _: &mut Self,
+                _: &ClientWlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlRegion, ()> for ToastPanelClient {
+            fn event(
+                _: &mut Self,
+                _: &WlRegion,
+                _: wl_region::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<KylverShellManagerV1, ()> for ToastPanelClient {
+            fn event(
+                _: &mut Self,
+                _: &KylverShellManagerV1,
+                _: kylver_shell_manager_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<KylverShellPanelV1, ()> for ToastPanelClient {
+            fn event(
+                _: &mut Self,
+                _: &KylverShellPanelV1,
+                _: kylver_shell_panel_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let (mut display, mut state) = create_test_state(Size::new(1280, 720));
+        let (server_stream, client_stream) = UnixStream::pair().expect("unix stream pair");
+        let _server_client = display
+            .handle()
+            .insert_client(
+                server_stream,
+                Arc::new(crate::state::ClientState::trusted_shell()),
+            )
+            .expect("insert trusted shell client");
+        let conn = Connection::from_socket(client_stream).expect("client connection");
+        let mut queue = conn.new_event_queue::<ToastPanelClient>();
+        let qh = queue.handle();
+        let mut client = ToastPanelClient::default();
+        let _registry = conn.display().get_registry(&qh, ());
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<ToastPanelClient>,
+                    client: &mut ToastPanelClient| {
+            for _ in 0..6 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                let _ = queue.dispatch_pending(client);
+                if let Some(guard) = conn.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = queue.dispatch_pending(client);
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let compositor = client.compositor.clone().expect("wl_compositor");
+        let manager = client.manager.clone().expect("kylver_shell_manager_v1");
+
+        // Full-screen Overlay notification toast surface with input restricted to `(886, 52, 380, 90)`.
+        let toast_surface = compositor.create_surface(&qh, ());
+        let toast_panel = manager.create_panel(
+            &toast_surface,
+            None,
+            ClientRole::Notification,
+            ClientLayer::Overlay,
+            "notifications-toast".to_owned(),
+            &qh,
+            (),
+        );
+        toast_panel.set_geometry(0, 0, 1280, 720);
+        let region = compositor.create_region(&qh, ());
+        region.add(886, 52, 380, 90);
+        toast_surface.set_input_region(Some(&region));
+        toast_surface.commit();
+        region.destroy();
+        toast_panel.set_visible(1);
+
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let rect = Rect::new(100.0, 60.0, 960.0, 500.0);
+        let win_id = add_floating_window(&mut state, rect);
+        let policy = SsdNegotiationPolicy::default();
+        let mut hover = SsdHoverState::new();
+
+        // Point inside window client area (outside toast card) must NOT be obstructed by toast overlay.
+        assert!(!has_obstructing_panel_at(&state, 300.0, 200.0));
+        let (changed, path) = hover.update_from_pointer_traced(&state, 300.0, 200.0, policy);
+        assert!(changed);
+        assert_eq!(path, HoverUpdatePath::FastClientArea);
+        assert_eq!(
+            hover.hovered(),
+            (Some(win_id), Some(SsdHitZone::ClientArea))
+        );
+
+        // Point inside toast card MUST obstruct SSD hover/fast-path.
+        assert!(has_obstructing_panel_at(&state, 920.0, 100.0));
+        let (_changed, path) = hover.update_from_pointer_traced(&state, 920.0, 100.0, policy);
+        assert_eq!(path, HoverUpdatePath::FullHitTest);
+
+        // Clearing toast input region to empty makes `(920, 100)` pass through cleanly too.
+        let empty = compositor.create_region(&qh, ());
+        toast_surface.set_input_region(Some(&empty));
+        toast_surface.commit();
+        empty.destroy();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(!has_obstructing_panel_at(&state, 920.0, 100.0));
     }
 }
