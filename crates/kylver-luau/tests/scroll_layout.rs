@@ -1877,6 +1877,340 @@ fn only_floating_window_on_workspace_rejects_column_commands_and_allows_resize()
 }
 
 #[test]
+fn floating_focus_direction_navigates_floating_windows_without_touching_tiled_strip_or_switching_workspace()
+ {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    add_win(&mut state, &mut reg, 1);
+    add_win(&mut state, &mut reg, 2);
+    add_win(&mut state, &mut reg, 3);
+    add_win(&mut state, &mut reg, 4);
+
+    // Float windows 3 (left) and 4 (right) above tiled columns [1] and [2], with window 3 focused.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::SetFloatingRect {
+            id: WindowId(3),
+            rect: Rect::new(100.0, 100.0, 400.0, 300.0),
+        },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::SetFloatingRect {
+            id: WindowId(4),
+            rect: Rect::new(700.0, 100.0, 400.0, 300.0),
+        },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(3) },
+        Some(&mut reg),
+    );
+
+    assert!(!win(&state, 1).floating);
+    assert!(!win(&state, 2).floating);
+    assert!(win(&state, 3).floating);
+    assert!(win(&state, 4).floating);
+    assert_eq!(state.focused_window(), Some(WindowId(3)));
+    assert_eq!(state.active_workspace(), 1);
+
+    let w1_before = pose(&state, 1).clone();
+    let w2_before = pose(&state, 2).clone();
+    let order_before = ws_order(&state, &mut reg, 1);
+    assert_eq!(order_before, vec![WindowId(1), WindowId(2)]);
+
+    // Scroll layout must decline `FocusDirection` (`handled = false`) in all four directions
+    // whenever a floating window is focused so `kylver-core`'s directional fallback runs.
+    for dir in [
+        Direction::Left,
+        Direction::Right,
+        Direction::Up,
+        Direction::Down,
+    ] {
+        let fx = reg
+            .on_event(
+                1,
+                &LayoutEvent::FocusDirection { dir },
+                &state.layout_input_for_workspace(1),
+            )
+            .expect("focus_direction must not error");
+        assert!(
+            !fx.handled,
+            "scroll layout must return handled = false for FocusDirection({dir:?}) while floating window 3 is focused"
+        );
+        assert_eq!(fx.focus, None);
+        assert_eq!(fx.switch_workspace, None);
+    }
+
+    // `Mod+Scroll` (without Ctrl) must also decline while a floating window is focused and must
+    // not jump focus into the background tiled strip.
+    let scroll_fx = reg
+        .on_event(
+            1,
+            &LayoutEvent::ScrollAxis {
+                dx: 0.0,
+                dy: -1.0,
+                modifiers: KeyModifiers {
+                    mod_key: true,
+                    shift: false,
+                    ctrl: false,
+                },
+            },
+            &state.layout_input_for_workspace(1),
+        )
+        .expect("scroll_axis must not error");
+    assert!(!scroll_fx.handled);
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::LayoutScrollAxis {
+            dx: 0.0,
+            dy: -1.0,
+            modifiers: KeyModifiers {
+                mod_key: true,
+                shift: false,
+                ctrl: false,
+            },
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(3)));
+    assert_eq!(pose(&state, 1), &w1_before);
+    assert_eq!(pose(&state, 2), &w2_before);
+
+    // Repro bullet 1: Right from floating window 3 (x=100) focuses floating window 4 (x=700).
+    let right_fx = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Right),
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(4)));
+    assert_eq!(state.active_workspace(), 1);
+    assert!(
+        pose(&state, 4).z_index > pose(&state, 3).z_index,
+        "newly focused floating window 4 must be raised above floating window 3"
+    );
+    assert!(right_fx.contains(&Effect::SetKeyboardFocus {
+        id: Some(WindowId(4))
+    }));
+    assert_eq!(pose(&state, 1), &w1_before);
+    assert_eq!(pose(&state, 2), &w2_before);
+
+    // Right again from rightmost floating window 4 stays on 4 (never jumps into tiled strip).
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Right),
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(4)));
+    assert_eq!(state.active_workspace(), 1);
+
+    // Left from floating window 4 returns focus to floating window 3.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Left),
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(3)));
+    assert_eq!(state.active_workspace(), 1);
+
+    // Repro bullet 2: Left from leftmost floating window 3 must NOT jump to tiled window 1 or 2.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Left),
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(3)));
+    assert_eq!(state.active_workspace(), 1);
+    assert_eq!(pose(&state, 1), &w1_before);
+    assert_eq!(pose(&state, 2), &w2_before);
+
+    // Repro bullet 3: Down / Up from floating window 3 must NOT switch workspaces or clear focus.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Down),
+        Some(&mut reg),
+    );
+    assert_eq!(state.active_workspace(), 1);
+    assert_eq!(state.focused_window(), Some(WindowId(3)));
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Up),
+        Some(&mut reg),
+    );
+    assert_eq!(state.active_workspace(), 1);
+    assert_eq!(state.focused_window(), Some(WindowId(3)));
+    assert_eq!(pose(&state, 1), &w1_before);
+    assert_eq!(pose(&state, 2), &w2_before);
+    assert_eq!(ws_order(&state, &mut reg, 1), order_before);
+
+    // Vertical floating-to-floating navigation: add floating window 5 directly below window 3.
+    add_win(&mut state, &mut reg, 5);
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::SetFloatingRect {
+            id: WindowId(5),
+            rect: Rect::new(100.0, 500.0, 400.0, 300.0),
+        },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(3) },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Down),
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(5)));
+    assert_eq!(state.active_workspace(), 1);
+    // Down from bottommost floating window 5 stays on 5 without switching workspace.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Down),
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(5)));
+    assert_eq!(state.active_workspace(), 1);
+    // Up returns to floating window 3.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Up),
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(3)));
+
+    // Once focus returns to the tiled strip, normal scroll directional focus and workspace-edge
+    // switching still work as before.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(2) },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Left),
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(1)));
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Right),
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(2)));
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Down),
+        Some(&mut reg),
+    );
+    assert_eq!(state.active_workspace(), 2);
+}
+
+#[test]
+fn only_floating_windows_on_workspace_focus_direction_navigates_between_them() {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    add_win(&mut state, &mut reg, 1);
+    add_win(&mut state, &mut reg, 2);
+
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::SetFloatingRect {
+            id: WindowId(1),
+            rect: Rect::new(100.0, 100.0, 400.0, 300.0),
+        },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::SetFloatingRect {
+            id: WindowId(2),
+            rect: Rect::new(700.0, 100.0, 400.0, 300.0),
+        },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut reg),
+    );
+
+    assert!(win(&state, 1).floating);
+    assert!(win(&state, 2).floating);
+    assert!(ws_order(&state, &mut reg, 1).is_empty());
+    assert_eq!(state.focused_window(), Some(WindowId(1)));
+
+    // Scroll layout declines FocusDirection even when `#state.columns == 0` because a floating
+    // window is focused.
+    for dir in [
+        Direction::Left,
+        Direction::Right,
+        Direction::Up,
+        Direction::Down,
+    ] {
+        let fx = reg
+            .on_event(
+                1,
+                &LayoutEvent::FocusDirection { dir },
+                &state.layout_input_for_workspace(1),
+            )
+            .expect("focus_direction must not error");
+        assert!(
+            !fx.handled,
+            "scroll layout must return handled = false for FocusDirection({dir:?}) on floating-only workspace"
+        );
+        assert_eq!(fx.switch_workspace, None);
+    }
+
+    // Repro bullet 4: Right moves focus from floating window 1 to floating window 2.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Right),
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(2)));
+    assert_eq!(state.active_workspace(), 1);
+
+    // Left moves focus back from floating window 2 to floating window 1.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Left),
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(1)));
+    assert_eq!(state.active_workspace(), 1);
+
+    // Down / Up do not switch workspaces while floating windows are focused.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Down),
+        Some(&mut reg),
+    );
+    assert_eq!(state.active_workspace(), 1);
+    assert_eq!(state.focused_window(), Some(WindowId(1)));
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Up),
+        Some(&mut reg),
+    );
+    assert_eq!(state.active_workspace(), 1);
+    assert_eq!(state.focused_window(), Some(WindowId(1)));
+
+    // On a genuinely empty workspace (no tiled or floating windows), Down still switches workspace.
+    let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut reg));
+    assert_eq!(state.active_workspace(), 2);
+    assert_eq!(state.focused_window(), None);
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusDirection(Direction::Down),
+        Some(&mut reg),
+    );
+    assert_eq!(state.active_workspace(), 3);
+}
+
+#[test]
 fn odd_viewport_two_half_columns_stay_visible_without_camera_shift() {
     let outer = 12.0_f32;
     let inner = 10.0_f32;

@@ -1335,16 +1335,19 @@ local function step_focus_direction(
 	ctx: LayoutContext,
 	cfg: ScrollConfig
 ): LayoutEffects
-	if #state.columns == 0 then
-		if (dir == "up" or dir == "down") and cfg.focus_window_or_workspace_edge then
-			return { handled = true, switch_workspace = dir }
-		end
-		return { handled = true }
-	end
-
-	local col_idx, win_idx = resolve_focused_location(state, ctx)
+	local fid = get_ctx_focused_id(ctx)
+	local col_idx, win_idx = resolve_focused_tiled_location(state, ctx)
 	if col_idx == nil or win_idx == nil then
-		return { handled = true }
+		if fid ~= nil then
+			return { handled = false }
+		end
+		if #state.columns == 0 and #ctx.windows == 0 then
+			if (dir == "up" or dir == "down") and cfg.focus_window_or_workspace_edge then
+				return { handled = true, switch_workspace = dir }
+			end
+			return { handled = true }
+		end
+		return { handled = false }
 	end
 
 	if dir == "left" then
@@ -2487,9 +2490,6 @@ function ScrollLayout.on_event(
 			return state, { handled = false }
 		end
 		local win_map = reconcile_windows(state, ctx, cfg, nil)
-		if #state.columns == 0 then
-			return state, { handled = true }
-		end
 		local delta = if math.abs(event.dx) > math.abs(event.dy) then event.dx else event.dy
 		if delta == 0 then
 			return state, { handled = true }

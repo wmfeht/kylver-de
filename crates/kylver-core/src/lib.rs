@@ -2497,10 +2497,7 @@ pub fn reduce_with_layout(
                 &mut layout_dirty,
             );
             if !handled {
-                match dir {
-                    Direction::Left | Direction::Up => focus_cycle(state, false),
-                    Direction::Right | Direction::Down => focus_cycle(state, true),
-                }
+                focus_direction_fallback(state, dir);
             }
         }
         Action::MoveDirection(dir) => {
@@ -3809,6 +3806,127 @@ fn focus_cycle(state: &mut CompositorState, forward: bool) {
             }
         });
     state.focused = Some(visible[idx]);
+}
+
+fn rect_center(rect: Rect) -> Option<(f32, f32)> {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+    {
+        return None;
+    }
+    Some((rect.x + rect.width * 0.5, rect.y + rect.height * 0.5))
+}
+
+fn find_window_in_direction(state: &CompositorState, dir: Direction) -> Option<WindowId> {
+    let ws = state.active_workspace;
+    let cur_id = state.focused?;
+    let cur = state.windows.get(&cur_id)?;
+    if cur.workspace != ws {
+        return None;
+    }
+    let cur_rect = cur.desired_pose.rect;
+    let (cx, cy) = rect_center(cur_rect)?;
+    let floating_ws = state.is_workspace_floating_layout(ws);
+
+    let mut best: Option<(bool, f32, f32, WindowId)> = None;
+
+    for other in state.windows.values() {
+        if other.id == cur_id || other.workspace != ws || other.desired_pose.hidden {
+            continue;
+        }
+        // Keep directional navigation within the focused window's layer (floating vs tiled) on
+        // mixed workspaces so floating focus never jumps into the background tiled strip.
+        if !floating_ws && other.floating != cur.floating {
+            continue;
+        }
+        let other_rect = other.desired_pose.rect;
+        let Some((ox, oy)) = rect_center(other_rect) else {
+            continue;
+        };
+        let (primary, cross, primary_sep, cross_sep) = match dir {
+            Direction::Left => (
+                cx - ox,
+                (oy - cy).abs(),
+                cur_rect.x - (other_rect.x + other_rect.width),
+                (other_rect.y - (cur_rect.y + cur_rect.height))
+                    .max(cur_rect.y - (other_rect.y + other_rect.height))
+                    .max(0.0),
+            ),
+            Direction::Right => (
+                ox - cx,
+                (oy - cy).abs(),
+                other_rect.x - (cur_rect.x + cur_rect.width),
+                (other_rect.y - (cur_rect.y + cur_rect.height))
+                    .max(cur_rect.y - (other_rect.y + other_rect.height))
+                    .max(0.0),
+            ),
+            Direction::Up => (
+                cy - oy,
+                (ox - cx).abs(),
+                cur_rect.y - (other_rect.y + other_rect.height),
+                (other_rect.x - (cur_rect.x + cur_rect.width))
+                    .max(cur_rect.x - (other_rect.x + other_rect.width))
+                    .max(0.0),
+            ),
+            Direction::Down => (
+                oy - cy,
+                (ox - cx).abs(),
+                other_rect.y - (cur_rect.y + cur_rect.height),
+                (other_rect.x - (cur_rect.x + cur_rect.width))
+                    .max(cur_rect.x - (other_rect.x + other_rect.width))
+                    .max(0.0),
+            ),
+        };
+        if primary <= 0.0 {
+            continue;
+        }
+        // Accept candidates past the focused window's facing edge in `dir`, or overlapping
+        // windows whose center displacement is predominantly along `dir`.
+        if primary_sep < -1.0 && (cross_sep > 0.0 || primary < cross) {
+            continue;
+        }
+
+        let off_axis = cross_sep > 0.0;
+        let primary_score = primary_sep.max(0.0) + cross * 2.0;
+        let center_score = primary + cross * 2.0;
+        let is_better = match best {
+            None => true,
+            Some((best_off_axis, best_primary, best_center, best_id)) => {
+                (off_axis != best_off_axis && !off_axis)
+                    || (off_axis == best_off_axis
+                        && (primary_score < best_primary - f32::EPSILON
+                            || ((primary_score - best_primary).abs() <= f32::EPSILON
+                                && (center_score < best_center - f32::EPSILON
+                                    || ((center_score - best_center).abs() <= f32::EPSILON
+                                        && other.id < best_id)))))
+            }
+        };
+        if is_better {
+            best = Some((off_axis, primary_score, center_score, other.id));
+        }
+    }
+
+    best.map(|(_, _, _, id)| id)
+}
+
+fn focus_direction_fallback(state: &mut CompositorState, dir: Direction) {
+    let ws = state.active_workspace;
+    let has_focused_on_ws = state
+        .focused
+        .and_then(|id| state.windows.get(&id))
+        .is_some_and(|w| w.workspace == ws);
+    if has_focused_on_ws {
+        if let Some(target) = find_window_in_direction(state, dir) {
+            state.focused = Some(target);
+        }
+        return;
+    }
+    match dir {
+        Direction::Left | Direction::Up => focus_cycle(state, false),
+        Direction::Right | Direction::Down => focus_cycle(state, true),
+    }
 }
 
 fn dispatch_layout_event(
@@ -9549,5 +9667,123 @@ mod tests {
         assert_eq!(ws3_events.len(), 2);
         assert!(matches!(ws3_events[0], LayoutEvent::WindowAdded { id, .. } if *id == w3));
         assert!(matches!(ws3_events[1], LayoutEvent::WindowAdded { id, .. } if *id == w4));
+    }
+
+    #[test]
+    fn focus_direction_fallback_navigates_spatially_within_layer() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let w1 = WindowId(1);
+        let w2 = WindowId(2);
+        let w3 = WindowId(3);
+        let w4 = WindowId(4);
+        let w5 = WindowId(5);
+
+        for id in [w1, w2, w3, w4, w5] {
+            let _ = reduce(&mut state, Action::WindowAdded { id });
+        }
+
+        // w1 and w2 stay tiled. Float w3 (right), w4 (left, created AFTER w3 to verify spatial
+        // order beats creation order), and w5 (below w4). Give w3 a taller height than w4 so
+        // pressing Down from w4 must NOT jump sideways to w3.
+        let _ = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: w3,
+                rect: Rect::new(700.0, 100.0, 400.0, 420.0),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: w4,
+                rect: Rect::new(100.0, 100.0, 400.0, 300.0),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: w5,
+                rect: Rect::new(100.0, 500.0, 400.0, 300.0),
+            },
+        );
+        let _ = reduce(&mut state, Action::FocusWindow { id: w4 });
+        assert_eq!(state.focused_window(), Some(w4));
+
+        // Right from w4 (x=100) goes to w3 (x=700), even though w3 has lower WindowId.
+        let _ = reduce(&mut state, Action::FocusDirection(Direction::Right));
+        assert_eq!(state.focused_window(), Some(w3));
+
+        // Right from rightmost floating window w3 stays on w3 (never jumps to tiled w1/w2).
+        let _ = reduce(&mut state, Action::FocusDirection(Direction::Right));
+        assert_eq!(state.focused_window(), Some(w3));
+
+        // Left from w3 returns to w4.
+        let _ = reduce(&mut state, Action::FocusDirection(Direction::Left));
+        assert_eq!(state.focused_window(), Some(w4));
+
+        // Left from leftmost floating window w4 stays on w4 (never jumps to tiled w1/w2).
+        let _ = reduce(&mut state, Action::FocusDirection(Direction::Left));
+        assert_eq!(state.focused_window(), Some(w4));
+
+        // Down from w4 picks w5 (directly below), not w3 (sideways + taller).
+        let _ = reduce(&mut state, Action::FocusDirection(Direction::Down));
+        assert_eq!(state.focused_window(), Some(w5));
+
+        // Up from w5 returns to w4.
+        let _ = reduce(&mut state, Action::FocusDirection(Direction::Up));
+        assert_eq!(state.focused_window(), Some(w4));
+
+        // Removing w5 leaves only w4 (y:100..400) and taller w3 (y:100..520) side by side:
+        // Down from w4 must NOT jump sideways to w3.
+        let _ = reduce(&mut state, Action::WindowRemoved { id: w5 });
+        let _ = reduce(&mut state, Action::FocusWindow { id: w4 });
+        let _ = reduce(&mut state, Action::FocusDirection(Direction::Down));
+        assert_eq!(state.focused_window(), Some(w4));
+
+        // Tiled focus stays in the tiled layer and never jumps into floating w3/w4.
+        let _ = reduce(&mut state, Action::FocusWindow { id: w1 });
+        let _ = reduce(&mut state, Action::FocusDirection(Direction::Right));
+        assert_eq!(state.focused_window(), Some(w2));
+        let _ = reduce(&mut state, Action::FocusDirection(Direction::Right));
+        assert_eq!(state.focused_window(), Some(w2));
+        let _ = reduce(&mut state, Action::FocusDirection(Direction::Left));
+        assert_eq!(state.focused_window(), Some(w1));
+    }
+
+    #[test]
+    fn focus_direction_fallback_handles_floating_layout_and_skips_hidden() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let _ = reduce(
+            &mut state,
+            Action::SetAvailableLayouts {
+                layouts: vec!["kylver.floating".to_owned()],
+                default_layout: "kylver.floating".to_owned(),
+            },
+        );
+        let w1 = WindowId(1);
+        let w2 = WindowId(2);
+        let w3 = WindowId(3);
+        for id in [w1, w2, w3] {
+            let _ = reduce(&mut state, Action::WindowAdded { id });
+        }
+        // Cascaded overlapping windows on a floating-layout workspace (only w2 has pinned
+        // `floating = true`, while w1/w3 are unpinned floating-layout windows).
+        state.windows.get_mut(&w1).expect("w1").desired_pose.rect =
+            Rect::new(100.0, 100.0, 600.0, 400.0);
+        state.windows.get_mut(&w2).expect("w2").floating = true;
+        state.windows.get_mut(&w2).expect("w2").desired_pose.rect =
+            Rect::new(140.0, 140.0, 600.0, 400.0);
+        state.windows.get_mut(&w3).expect("w3").desired_pose.rect =
+            Rect::new(180.0, 180.0, 600.0, 400.0);
+        state.windows.get_mut(&w2).expect("w2").desired_pose.hidden = true;
+        state.focused = Some(w1);
+
+        // Hidden w2 is skipped; Right from w1 focuses w3.
+        let _ = reduce(&mut state, Action::FocusDirection(Direction::Right));
+        assert_eq!(state.focused_window(), Some(w3));
+
+        // Left from w3 returns to w1.
+        let _ = reduce(&mut state, Action::FocusDirection(Direction::Left));
+        assert_eq!(state.focused_window(), Some(w1));
     }
 }
