@@ -3413,3 +3413,595 @@ fn text_input_v3_emits_done_with_matching_serial_after_client_commit() {
         "commit #7 after preedit cleared must emit bare done(7) without stale preedit"
     );
 }
+
+// ===========================================================================
+// Scenario 5: Virtual Keyboard Compositor Keybinds & Custom Keymaps (#65)
+// ===========================================================================
+
+fn connect_raw_virtual_keyboard_client(
+    display: &mut Display<KylverState>,
+    state: &mut KylverState,
+    keymap_text: &str,
+) -> UnixStream {
+    let mut dh = display.handle();
+    let (srv, mut cli) = UnixStream::pair().expect("vk unix pair");
+    let _client = dh
+        .insert_client(srv, Arc::new(ClientState::default()))
+        .expect("insert privileged vk client");
+
+    // Get registry (2) and enumerate globals.
+    raw_send_and_dispatch(&mut cli, &wl_msg_u32s(1, 1, &[2]), display, state);
+    let events = drain_raw_events(&mut cli);
+    let globals = parse_registry_globals(&events, 2);
+    let (seat_name, _) = *globals.get("wl_seat").expect("wl_seat global");
+    let (vk_mgr_name, _) = *globals
+        .get("zwp_virtual_keyboard_manager_v1")
+        .expect("zwp_virtual_keyboard_manager_v1 global");
+
+    // Bind wl_seat (3), zwp_virtual_keyboard_manager_v1 (4), create_virtual_keyboard(seat=3, id=5).
+    let mut setup = Vec::new();
+    setup.extend_from_slice(&wl_bind_msg(2, seat_name, "wl_seat", 7, 3));
+    setup.extend_from_slice(&wl_bind_msg(
+        2,
+        vk_mgr_name,
+        "zwp_virtual_keyboard_manager_v1",
+        1,
+        4,
+    ));
+    setup.extend_from_slice(&wl_msg_u32s(4, 0, &[3, 5])); // create_virtual_keyboard(seat=3, id=5)
+    raw_send_and_dispatch(&mut cli, &setup, display, state);
+    let _ = drain_raw_events(&mut cli);
+
+    // Upload keymap via memfd (NUL-terminated, intentionally NOT rewound to offset 0).
+    let mut bytes = keymap_text.as_bytes().to_vec();
+    bytes.push(0);
+    let fd = memfd_create(c"kylver-e2e-vk-keymap", MemfdFlags::CLOEXEC).expect("vk memfd");
+    let mut file = File::from(fd);
+    file.write_all(&bytes).expect("write vk keymap");
+    let keymap_msg = wl_msg_u32s(
+        5,
+        0,
+        &[
+            1, // KeymapFormat::XkbV1
+            u32::try_from(bytes.len()).expect("keymap len fits u32"),
+        ],
+    );
+    raw_send_with_fd_and_dispatch(&mut cli, &keymap_msg, file.as_fd(), display, state);
+    let post_keymap_events = drain_raw_events(&mut cli);
+    assert!(
+        !post_keymap_events
+            .iter()
+            .any(|(id, op, _)| *id == 1 && *op == 0),
+        "virtual keyboard setup/keymap produced wl_display.error: {post_keymap_events:?}"
+    );
+    assert!(
+        state.virtual_keyboards.active_count() > 0,
+        "virtual keyboard instance must be registered; post_keymap_events={post_keymap_events:?}, vks={:?}",
+        state.virtual_keyboards
+    );
+    cli
+}
+
+#[test]
+fn virtual_keyboard_triggers_compositor_keybinds_and_supports_custom_keymaps() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (mut display, mut state) = create_isolated_state(
+        &tmp,
+        "kylver-e2e-vk-keybinds",
+        Size::new(1280, 720),
+        None,
+        None,
+    );
+
+    // 1. Connect trusted shell client to observe `Effect::ToggleLauncher` (`Super+Space`).
+    let (shell_srv, shell_cli) = UnixStream::pair().expect("shell pair");
+    let _shell_server_client = display
+        .handle()
+        .insert_client(shell_srv, Arc::new(ClientState::trusted_shell()))
+        .expect("insert trusted shell client");
+    let shell_conn = Connection::from_socket(shell_cli).expect("shell conn");
+    let mut shell_q = shell_conn.new_event_queue::<TrustedShellClient>();
+    let shell_qh = shell_q.handle();
+    let _shell_reg = shell_conn.display().get_registry(&shell_qh, ());
+    let mut shell_client = TrustedShellClient::default();
+    pump_client(
+        &mut display,
+        &mut state,
+        &shell_conn,
+        &mut shell_q,
+        &mut shell_client,
+    );
+    assert!(
+        shell_client.shell_mgr.is_some(),
+        "trusted shell must bind kylver_shell_manager_v1"
+    );
+
+    // 2. Connect Client A, map window, and give it keyboard focus.
+    let (app_conn, mut app_q, mut app_client) =
+        connect_full_client(&mut display, &mut state, ClientState::default());
+    let _win = map_window(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+        640,
+        480,
+    );
+    let win_id = *state.windows.keys().next().expect("app window");
+    let server_surf = state
+        .windows
+        .get(&win_id)
+        .and_then(ManagedWindow::wl_surface)
+        .expect("server wl_surface");
+    let kbd = state.keyboard.clone();
+    kbd.set_focus(
+        &mut state,
+        Some(FocusTarget::Wayland(server_surf)),
+        SERIAL_COUNTER.next_serial(),
+    );
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+
+    // 3. Connect virtual keyboard with standard `us` keymap.
+    let xkb_ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let us_keymap = xkb::Keymap::new_from_names(
+        &xkb_ctx,
+        "",
+        "",
+        "us",
+        "",
+        None,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .expect("compile us keymap");
+    let us_keymap_text = us_keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+    let mut vk_cli = connect_raw_virtual_keyboard_client(&mut display, &mut state, &us_keymap_text);
+
+    // 4. Case A (#65): Virtual keyboard sends Super+Space via `key(LEFTMETA)` + `key(SPACE)`.
+    //    Launcher MUST toggle AND focused Client A MUST NOT receive SPACE!
+    shell_client.launcher_commands.clear();
+    app_client.keys.clear();
+    let mut chord_a = Vec::new();
+    chord_a.extend_from_slice(&wl_msg_u32s(5, 1, &[100, EVDEV_KEY_LEFTMETA, 1]));
+    chord_a.extend_from_slice(&wl_msg_u32s(5, 1, &[110, EVDEV_KEY_SPACE, 1]));
+    chord_a.extend_from_slice(&wl_msg_u32s(5, 1, &[120, EVDEV_KEY_SPACE, 0]));
+    chord_a.extend_from_slice(&wl_msg_u32s(5, 1, &[130, EVDEV_KEY_LEFTMETA, 0]));
+    raw_send_and_dispatch(&mut vk_cli, &chord_a, &mut display, &mut state);
+    pump_client(
+        &mut display,
+        &mut state,
+        &shell_conn,
+        &mut shell_q,
+        &mut shell_client,
+    );
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+
+    assert!(
+        shell_client
+            .launcher_commands
+            .iter()
+            .any(|(action, _)| action == "toggle"),
+        "virtual keyboard Super+Space (via key LEFTMETA + key SPACE) must trigger Effect::ToggleLauncher; got {:?}",
+        shell_client.launcher_commands
+    );
+    assert!(
+        !app_client.keys.iter().any(|k| k.key == EVDEV_KEY_SPACE),
+        "intercepted virtual keyboard Super+Space must NOT leak SPACE to focused client; got {:?}",
+        app_client.keys
+    );
+    assert!(
+        !state.modifiers.logo,
+        "Super modifier must be released after key(LEFTMETA, 0)"
+    );
+
+    // 5. Case B (#65): Virtual keyboard sends Super+Space via `modifiers(Super=0x40)` + `key(SPACE)`
+    //    WITHOUT pressing LEFTMETA (just like `wtype -M logo -k space -m logo`).
+    shell_client.launcher_commands.clear();
+    app_client.keys.clear();
+    let mut chord_b = Vec::new();
+    chord_b.extend_from_slice(&wl_msg_u32s(5, 2, &[0x40, 0, 0, 0])); // modifiers(Super)
+    chord_b.extend_from_slice(&wl_msg_u32s(5, 1, &[200, EVDEV_KEY_SPACE, 1]));
+    chord_b.extend_from_slice(&wl_msg_u32s(5, 1, &[210, EVDEV_KEY_SPACE, 0]));
+    chord_b.extend_from_slice(&wl_msg_u32s(5, 2, &[0, 0, 0, 0])); // modifiers(clear)
+    raw_send_and_dispatch(&mut vk_cli, &chord_b, &mut display, &mut state);
+    pump_client(
+        &mut display,
+        &mut state,
+        &shell_conn,
+        &mut shell_q,
+        &mut shell_client,
+    );
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+
+    assert!(
+        shell_client
+            .launcher_commands
+            .iter()
+            .any(|(action, _)| action == "toggle"),
+        "virtual keyboard Super+Space (via modifiers(0x40) + key SPACE) must trigger Effect::ToggleLauncher; got {:?}",
+        shell_client.launcher_commands
+    );
+    assert!(
+        !app_client.keys.iter().any(|k| k.key == EVDEV_KEY_SPACE),
+        "intercepted virtual keyboard modifiers(Super)+Space must NOT leak SPACE to focused client; got {:?}",
+        app_client.keys
+    );
+    assert_eq!(
+        state.modifiers.serialized.depressed, 0,
+        "modifiers(0) must clear depressed Super modifier"
+    );
+
+    // 6. Case C: Normal non-keybind typing (`KEY_A`) still reaches the focused client.
+    app_client.keys.clear();
+    let mut type_a = Vec::new();
+    type_a.extend_from_slice(&wl_msg_u32s(5, 1, &[300, EVDEV_KEY_A, 1]));
+    type_a.extend_from_slice(&wl_msg_u32s(5, 1, &[310, EVDEV_KEY_A, 0]));
+    raw_send_and_dispatch(&mut vk_cli, &type_a, &mut display, &mut state);
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert!(
+        app_client.keys.iter().any(|k| {
+            k.key == EVDEV_KEY_A && k.pressed && k.keysym_raw == Some(xkb::keysyms::KEY_a)
+        }),
+        "normal virtual keyboard typing must reach focused client; got {:?}",
+        app_client.keys
+    );
+
+    // 7. Case D: Custom `wtype`-style keymap (German layout where EVDEV_KEY_Y produces 'z')
+    //    delivers the custom keysym to Client A, and destroying the VK restores the physical `us`
+    //    keymap so subsequent physical EVDEV_KEY_Y produces 'y' again.
+    let de_keymap = xkb::Keymap::new_from_names(
+        &xkb_ctx,
+        "",
+        "",
+        "de",
+        "",
+        None,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .expect("compile de keymap");
+    let de_keymap_text = de_keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+    let mut vk_custom =
+        connect_raw_virtual_keyboard_client(&mut display, &mut state, &de_keymap_text);
+    app_client.keys.clear();
+    let mut type_y = Vec::new();
+    type_y.extend_from_slice(&wl_msg_u32s(5, 1, &[400, EVDEV_KEY_Y, 1]));
+    type_y.extend_from_slice(&wl_msg_u32s(5, 1, &[410, EVDEV_KEY_Y, 0]));
+    raw_send_and_dispatch(&mut vk_custom, &type_y, &mut display, &mut state);
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert!(
+        app_client.keys.iter().any(|k| {
+            k.key == EVDEV_KEY_Y && k.pressed && k.keysym_raw == Some(xkb::keysyms::KEY_z)
+        }),
+        "custom virtual keyboard keymap must deliver 'z' for EVDEV_KEY_Y; got {:?}",
+        app_client.keys
+    );
+
+    // Destroy custom VK -> physical `us` keymap must be restored!
+    raw_send_and_dispatch(
+        &mut vk_custom,
+        &wl_msg_u32s(5, 3, &[]),
+        &mut display,
+        &mut state,
+    );
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    app_client.keys.clear();
+    state.handle_key_event(xkb_keycode(EVDEV_KEY_Y), KeyState::Pressed, 500);
+    state.handle_key_event(xkb_keycode(EVDEV_KEY_Y), KeyState::Released, 510);
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert!(
+        app_client.keys.iter().any(|k| {
+            k.key == EVDEV_KEY_Y && k.pressed && k.keysym_raw == Some(xkb::keysyms::KEY_y)
+        }),
+        "physical keymap must be restored to 'us' ('y') after custom VK destroy; got {:?}",
+        app_client.keys
+    );
+}
+
+// ===========================================================================
+// Scenario 6: Virtual Keyboard Destroy & Disconnect Cleanup (#66)
+// ===========================================================================
+
+#[test]
+fn virtual_keyboard_destroy_and_disconnect_release_keys_and_reset_modifiers() {
+    const EVDEV_KEY_LEFTSHIFT: u32 = 42;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (mut display, mut state) = create_isolated_state(
+        &tmp,
+        "kylver-e2e-vk-cleanup",
+        Size::new(1280, 720),
+        None,
+        None,
+    );
+
+    // Connect Client A, map window, and focus it.
+    let (app_conn, mut app_q, mut app_client) =
+        connect_full_client(&mut display, &mut state, ClientState::default());
+    let _win = map_window(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+        640,
+        480,
+    );
+    let win_id = *state.windows.keys().next().expect("app window");
+    let server_surf = state
+        .windows
+        .get(&win_id)
+        .and_then(ManagedWindow::wl_surface)
+        .expect("server wl_surface");
+    let kbd = state.keyboard.clone();
+    kbd.set_focus(
+        &mut state,
+        Some(FocusTarget::Wayland(server_surf)),
+        SERIAL_COUNTER.next_serial(),
+    );
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+
+    let xkb_ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let us_keymap = xkb::Keymap::new_from_names(
+        &xkb_ctx,
+        "",
+        "",
+        "us",
+        "",
+        None,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .expect("compile us keymap");
+    let us_keymap_text = us_keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+
+    // 1. Explicit `destroy` mid-press: press LEFTCTRL + modifiers(Ctrl=0x04), then destroy().
+    let mut vk1 = connect_raw_virtual_keyboard_client(&mut display, &mut state, &us_keymap_text);
+    app_client.keys.clear();
+    app_client.modifiers_log.clear();
+    let mut hold_ctrl = Vec::new();
+    hold_ctrl.extend_from_slice(&wl_msg_u32s(5, 1, &[100, EVDEV_KEY_LEFTCTRL, 1]));
+    hold_ctrl.extend_from_slice(&wl_msg_u32s(5, 2, &[0x04, 0, 0, 0]));
+    raw_send_and_dispatch(&mut vk1, &hold_ctrl, &mut display, &mut state);
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert!(
+        state.modifiers.ctrl && state.modifiers.serialized.depressed == 0x04,
+        "Ctrl must be depressed while VK holds LEFTCTRL; got {:?}",
+        state.modifiers
+    );
+    assert!(
+        app_client
+            .modifiers_log
+            .last()
+            .is_some_and(|m| m.depressed == 0x04),
+        "Client A must observe depressed=4 while VK holds Ctrl; got {:?}",
+        app_client.modifiers_log
+    );
+
+    app_client.keys.clear();
+    app_client.modifiers_log.clear();
+    raw_send_and_dispatch(&mut vk1, &wl_msg_u32s(5, 3, &[]), &mut display, &mut state); // destroy
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert!(
+        !state.modifiers.ctrl && state.modifiers.serialized.depressed == 0,
+        "explicit destroy must clear stuck Ctrl modifier; got {:?}",
+        state.modifiers
+    );
+    assert!(
+        app_client
+            .keys
+            .iter()
+            .any(|k| k.key == EVDEV_KEY_LEFTCTRL && !k.pressed),
+        "explicit destroy must emit LEFTCTRL release to focused client; got {:?}",
+        app_client.keys
+    );
+    assert!(
+        app_client
+            .modifiers_log
+            .last()
+            .is_some_and(|m| m.depressed == 0),
+        "explicit destroy must reset client modifiers to depressed=0; got {:?}",
+        app_client.modifiers_log
+    );
+
+    // 2. Abrupt client disconnect mid-press (no `destroy` request): press LEFTCTRL + modifiers(Ctrl),
+    //    then drop the socket.
+    let mut vk2 = connect_raw_virtual_keyboard_client(&mut display, &mut state, &us_keymap_text);
+    raw_send_and_dispatch(&mut vk2, &hold_ctrl, &mut display, &mut state);
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert!(state.modifiers.ctrl);
+
+    app_client.keys.clear();
+    app_client.modifiers_log.clear();
+    drop(vk2);
+    for _ in 0..4 {
+        let _ = display.dispatch_clients(&mut state);
+        let _ = display.flush_clients();
+    }
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert!(
+        !state.modifiers.ctrl && state.modifiers.serialized.depressed == 0,
+        "client disconnect must clear stuck Ctrl modifier; got {:?}",
+        state.modifiers
+    );
+    assert!(
+        app_client
+            .keys
+            .iter()
+            .any(|k| k.key == EVDEV_KEY_LEFTCTRL && !k.pressed),
+        "client disconnect must emit LEFTCTRL release to focused client; got {:?}",
+        app_client.keys
+    );
+    assert!(
+        app_client
+            .modifiers_log
+            .last()
+            .is_some_and(|m| m.depressed == 0),
+        "client disconnect must reset client modifiers to depressed=0; got {:?}",
+        app_client.modifiers_log
+    );
+
+    // 3. Modifiers-only virtual keyboard (never pressed a key) disconnecting MUST also clear mods.
+    let mut vk3 = connect_raw_virtual_keyboard_client(&mut display, &mut state, &us_keymap_text);
+    raw_send_and_dispatch(
+        &mut vk3,
+        &wl_msg_u32s(5, 2, &[0x04, 0, 0, 0]),
+        &mut display,
+        &mut state,
+    );
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert!(state.modifiers.ctrl);
+    app_client.modifiers_log.clear();
+    drop(vk3);
+    for _ in 0..4 {
+        let _ = display.dispatch_clients(&mut state);
+        let _ = display.flush_clients();
+    }
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert!(
+        !state.modifiers.ctrl && state.modifiers.serialized.depressed == 0,
+        "disconnect of modifiers-only VK must clear Ctrl; got {:?}",
+        state.modifiers
+    );
+    assert!(
+        app_client
+            .modifiers_log
+            .last()
+            .is_some_and(|m| m.depressed == 0),
+        "disconnect of modifiers-only VK must broadcast depressed=0; got {:?}",
+        app_client.modifiers_log
+    );
+
+    // 4. Multi-VK + physical modifier preservation:
+    //    Physical Shift held + vk_a holds Ctrl + vk_b holds Alt.
+    //    Disconnecting vk_a clears Ctrl while preserving physical Shift AND vk_b's Alt;
+    //    destroying vk_b clears Alt while still preserving physical Shift!
+    state.handle_key_event(xkb_keycode(EVDEV_KEY_LEFTSHIFT), KeyState::Pressed, 200);
+    assert!(state.modifiers.shift);
+
+    let mut vk_a = connect_raw_virtual_keyboard_client(&mut display, &mut state, &us_keymap_text);
+    let mut vk_b = connect_raw_virtual_keyboard_client(&mut display, &mut state, &us_keymap_text);
+    raw_send_and_dispatch(&mut vk_a, &hold_ctrl, &mut display, &mut state);
+    let mut hold_alt = Vec::new();
+    hold_alt.extend_from_slice(&wl_msg_u32s(5, 1, &[210, EVDEV_KEY_LEFTALT, 1]));
+    hold_alt.extend_from_slice(&wl_msg_u32s(5, 2, &[0x08, 0, 0, 0]));
+    raw_send_and_dispatch(&mut vk_b, &hold_alt, &mut display, &mut state);
+    assert!(
+        state.modifiers.shift && state.modifiers.ctrl && state.modifiers.alt,
+        "physical Shift + vk_a Ctrl + vk_b Alt must all be active; got {:?}",
+        state.modifiers
+    );
+
+    drop(vk_a);
+    for _ in 0..4 {
+        let _ = display.dispatch_clients(&mut state);
+        let _ = display.flush_clients();
+    }
+    assert!(
+        state.modifiers.shift && !state.modifiers.ctrl && state.modifiers.alt,
+        "disconnecting vk_a must clear only Ctrl and preserve physical Shift + vk_b Alt; got {:?}",
+        state.modifiers
+    );
+
+    raw_send_and_dispatch(&mut vk_b, &wl_msg_u32s(5, 3, &[]), &mut display, &mut state);
+    assert!(
+        state.modifiers.shift && !state.modifiers.ctrl && !state.modifiers.alt,
+        "destroying vk_b must clear Alt and still preserve physical Shift; got {:?}",
+        state.modifiers
+    );
+
+    state.handle_key_event(xkb_keycode(EVDEV_KEY_LEFTSHIFT), KeyState::Released, 220);
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert_eq!(
+        state.modifiers.serialized.depressed, 0,
+        "releasing physical Shift must return depressed modifiers to 0"
+    );
+}

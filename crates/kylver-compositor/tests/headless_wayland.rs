@@ -24,8 +24,8 @@ use wayland_client::{
     backend::ObjectId,
     protocol::{
         wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
-        wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
+        wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry, wl_seat,
+        wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
     },
 };
 use wayland_protocols::{
@@ -430,6 +430,7 @@ impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, u32> for Te
 }
 
 wayland_client::delegate_noop!(TestClient: ignore wl_compositor::WlCompositor);
+wayland_client::delegate_noop!(TestClient: ignore wl_region::WlRegion);
 wayland_client::delegate_noop!(TestClient: ignore wl_surface::WlSurface);
 wayland_client::delegate_noop!(TestClient: ignore wl_shm::WlShm);
 wayland_client::delegate_noop!(TestClient: ignore wl_shm_pool::WlShmPool);
@@ -6670,5 +6671,60 @@ fn pointer_focus_moves_to_surface_under_cursor_after_button_release() {
     win_a.destroy();
     let _ = w1_cleanup_noop(&mut queue_a, &mut state_a);
     let _ = w1_cleanup_noop(&mut queue_b, &mut state_b);
+    harness.handle.stop().expect("clean shutdown");
+}
+
+#[test]
+fn negative_and_zero_size_wl_region_does_not_panic_compositor() {
+    let harness = TestHarness::start(Size::new(1000, 600));
+    let (_conn, mut queue, mut state) = harness.connect();
+    let qh = queue.handle();
+
+    let win = ManagedTestWindow::create(1, &mut state, &qh);
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win.ack_and_attach(&mut state);
+    queue.roundtrip(&mut state).expect("initial map roundtrip");
+
+    let compositor = state.compositor.clone().expect("wl_compositor");
+
+    // 1. Negative width/height on both `add` and `subtract` (LibreOffice sends (-1, -1)) MUST
+    //    NOT panic the compositor in debug builds, and roundtrip MUST succeed cleanly.
+    let neg_region = compositor.create_region(&qh, ());
+    neg_region.add(0, 0, -1, -1);
+    neg_region.subtract(0, 0, -5, -5);
+    neg_region.add(10, 10, -2, 50);
+    neg_region.subtract(10, 10, 50, -3);
+    neg_region.add(0, 0, 0, 100);
+    neg_region.add(0, 0, 100, 0);
+    win.surface.set_input_region(Some(&neg_region));
+    win.surface.set_opaque_region(Some(&neg_region));
+    win.surface.commit();
+    queue
+        .roundtrip(&mut state)
+        .expect("roundtrip after negative-size wl_region must succeed");
+    neg_region.destroy();
+
+    // 2. Valid positive rectangles mixed with negative/zero rectangles MUST keep working normally.
+    let mixed_region = compositor.create_region(&qh, ());
+    mixed_region.add(0, 0, 400, 300);
+    mixed_region.add(0, 0, -1, -1);
+    mixed_region.subtract(10, 10, 40, 40);
+    mixed_region.subtract(0, 0, -8, -8);
+    win.surface.set_input_region(Some(&mixed_region));
+    win.surface.set_opaque_region(Some(&mixed_region));
+    win.surface.commit();
+    queue
+        .roundtrip(&mut state)
+        .expect("roundtrip after mixed valid + negative wl_region must succeed");
+    mixed_region.destroy();
+
+    // Verify compositor is still alive and responsive to queries.
+    let poses = harness.handle.window_poses().expect("compositor alive");
+    assert_eq!(poses.len(), 1, "mapped window must remain tracked");
+
+    win.destroy();
+    let _ = w1_cleanup_noop(&mut queue, &mut state);
     harness.handle.stop().expect("clean shutdown");
 }

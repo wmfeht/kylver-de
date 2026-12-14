@@ -41,6 +41,7 @@ pub mod stash;
 pub mod state;
 pub mod syncobj;
 pub mod theme_watch;
+pub mod virtual_keyboard;
 pub mod wallpaper;
 pub mod xkb_state;
 pub mod xwayland;
