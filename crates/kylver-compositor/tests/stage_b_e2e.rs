@@ -97,6 +97,7 @@ struct MockShellClient {
     manager: Option<KylverShellManagerV1>,
     gpu_reset_count: u32,
     frame_done_count: u32,
+    capture_commands: Vec<(String, String)>,
 }
 
 impl Dispatch<WlRegistry, ()> for MockShellClient {
@@ -158,8 +159,14 @@ impl Dispatch<KylverShellManagerV1, ()> for MockShellClient {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if matches!(event, kylver_shell_manager_v1::Event::GpuReset) {
-            state.gpu_reset_count += 1;
+        match event {
+            kylver_shell_manager_v1::Event::GpuReset => {
+                state.gpu_reset_count += 1;
+            }
+            kylver_shell_manager_v1::Event::CaptureCommand { action, args_json } => {
+                state.capture_commands.push((action, args_json));
+            }
+            _ => {}
         }
     }
 }
@@ -2251,5 +2258,402 @@ fn stage_b_commit_then_destroy_wl_buffer_reuses_retired_id_without_leaking() {
     assert!(
         scene_host.shm_cache.is_empty(),
         "unmapping a surface holding a retired buffer must evict its GPU texture cleanly"
+    );
+}
+
+#[test]
+fn stage_b_frozen_screenshot_preserves_dismissed_popover_and_releases_on_completion() {
+    use kylver_protocol::ipc::CaptureOverlayMode;
+
+    let out_w = 320_u32;
+    let out_h = 200_u32;
+    let mut display: Display<KylverState> = Display::new().expect("Wayland display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "kylver-stage-b-frozen-screenshot-e2e".to_owned(),
+        Size::new(out_w as i32, out_h as i32),
+        true,
+        None,
+        None,
+        None,
+    )
+    .expect("init KylverState");
+
+    let (shell_conn, mut shell_queue, mut shell_client, _shell_sc) =
+        connect_mock_shell(&mut display, &mut state);
+
+    // Mount hidden `capture-overlay` (translucent dark scrim so frozen content shows through)
+    // and a visible bright magenta popover panel that will be dismissed right after freeze.
+    let capture_overlay = mount_mock_panel(
+        &mut display,
+        &mut state,
+        &shell_conn,
+        &mut shell_queue,
+        &mut shell_client,
+        MockPanelSpec {
+            panel_key: CAPTURE_OVERLAY_PANEL_KEY,
+            layer: PanelLayer::Overlay,
+            role: PanelRole::Modal,
+            geom: (0, 0, out_w, out_h),
+            bg: Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.25,
+            },
+            label: "CAPTURE",
+            glass: PanelGlassSpec {
+                blur_px: 0,
+                opacity_u8: 255,
+            },
+            visible: false,
+        },
+    );
+    let popover = mount_mock_panel(
+        &mut display,
+        &mut state,
+        &shell_conn,
+        &mut shell_queue,
+        &mut shell_client,
+        MockPanelSpec {
+            panel_key: "luau-panel",
+            layer: PanelLayer::Top,
+            role: PanelRole::Panel,
+            geom: (60, 40, 200, 120),
+            bg: Color {
+                r: 0.94,
+                g: 0.08,
+                b: 0.88,
+                a: 1.0,
+            },
+            label: "POPOVER",
+            glass: PanelGlassSpec {
+                blur_px: 0,
+                opacity_u8: 255,
+            },
+            visible: true,
+        },
+    );
+
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+    let mut scene_host = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+    let (out_tex, out_view) = create_offscreen_target(panel_host.context(), out_w, out_h);
+
+    // 1. Trigger screenshot overlay (`Print` / `Mod+Shift+S` path). Because `headless_mode` is
+    //    `false`, the compositor must queue a freeze BEFORE notifying `kylver-shell` so focus
+    //    changes cannot dismiss the popover prior to snapshotting.
+    let _ = state
+        .execute_capture_action(CaptureAction::Overlay {
+            mode: Some(CaptureOverlayMode::Screenshot),
+        })
+        .expect("queue frozen capture overlay");
+    pump(
+        &mut display,
+        &mut state,
+        &shell_conn,
+        &mut shell_queue,
+        &mut shell_client,
+    );
+    assert!(
+        state.capture.has_pending_freeze(),
+        "Screenshot overlay must arm PendingFreeze before opening overlay"
+    );
+    assert!(
+        shell_client.capture_commands.is_empty(),
+        "capture_command(overlay) must wait until the frozen snapshot has been captured"
+    );
+
+    // 2. Run `process_wgpu_captures`: snapshots the live popover into frozen GPU texture and THEN
+    //    emits `capture_command("overlay", {"mode":"screenshot"})`.
+    state.process_wgpu_captures(&mut scene_host, &mut panel_host, None, false);
+    pump(
+        &mut display,
+        &mut state,
+        &shell_conn,
+        &mut shell_queue,
+        &mut shell_client,
+    );
+    assert!(state.capture.is_frozen());
+    assert_eq!(
+        shell_client.capture_commands,
+        vec![("overlay".to_owned(), r#"{"mode":"screenshot"}"#.to_owned())]
+    );
+
+    // 3. Simulate client popover self-dismissing on focus loss while `capture-overlay` appears!
+    popover.panel.set_visible(0);
+    capture_overlay.panel.set_visible(1);
+    pump(
+        &mut display,
+        &mut state,
+        &shell_conn,
+        &mut shell_queue,
+        &mut shell_client,
+    );
+
+    // Display frame MUST STILL show the frozen magenta popover beneath the translucent overlay!
+    scene_host
+        .render_frame_into_view(
+            &mut state,
+            &mut panel_host,
+            &out_view,
+            Some(&out_tex),
+            wgpu::TextureFormat::Rgba8Unorm,
+            (out_w, out_h),
+            StageBRenderOptions::display(),
+        )
+        .expect("render frozen display frame");
+    let frozen_display = readback_texture_rgba(panel_host.context(), &out_tex, out_w, out_h)
+        .expect("readback frozen display");
+    let frozen_center = pixel_at(&frozen_display, out_w, 160, 100);
+    assert!(
+        frozen_center[0] > 140 && frozen_center[2] > 130 && frozen_center[1] < 80,
+        "frozen display must keep dismissed magenta popover visible beneath overlay, got {frozen_center:?}"
+    );
+
+    // 4. Confirm screenshot (`SetVisible(0)` followed by `CaptureAction::Screenshot` in the same
+    //    batch): PNG must crop the frozen magenta popover (without the dark overlay scrim!) and
+    //    release the frozen backdrop immediately afterward.
+    capture_overlay.panel.set_visible(0);
+    pump(
+        &mut display,
+        &mut state,
+        &shell_conn,
+        &mut shell_queue,
+        &mut shell_client,
+    );
+    let dir = tempfile::tempdir().expect("frozen capture tempdir");
+    let png_path = dir.path().join("frozen-popover.png");
+    let _ = state
+        .execute_capture_action(CaptureAction::Screenshot {
+            target: CaptureTarget::Region {
+                x: 60,
+                y: 40,
+                width: 200,
+                height: 120,
+            },
+            include_cursor: false,
+            copy_to_clipboard: false,
+            save_path: Some(png_path.to_string_lossy().into_owned()),
+        })
+        .expect("queue region screenshot against frozen frame");
+
+    state.process_wgpu_captures(&mut scene_host, &mut panel_host, None, false);
+    assert!(
+        !state.capture.is_frozen(),
+        "frozen state must release immediately after screenshot drains and overlay is hidden"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saved = false;
+    while Instant::now() < deadline {
+        if state.capture.poll_completions().into_iter().any(|ev| {
+            matches!(
+                ev,
+                CaptureEventPayload::ScreenshotSaved {
+                    width: 200,
+                    height: 120,
+                    ..
+                }
+            )
+        }) {
+            saved = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saved, "ScreenshotSaved completion event did not arrive");
+
+    let img = image::open(&png_path)
+        .expect("decode frozen popover PNG")
+        .to_rgba8();
+    assert_eq!(img.dimensions(), (200, 120));
+    let px = img.get_pixel(20, 20).0;
+    assert!(
+        px[0] > 230 && px[2] > 220 && px[1] < 100,
+        "saved PNG must capture full-brightness frozen magenta popover without overlay scrim, got {px:?}"
+    );
+
+    // 5. Next live display frame must render the unfrozen post-dismissal background (no magenta).
+    scene_host
+        .render_frame_into_view(
+            &mut state,
+            &mut panel_host,
+            &out_view,
+            Some(&out_tex),
+            wgpu::TextureFormat::Rgba8Unorm,
+            (out_w, out_h),
+            StageBRenderOptions::display(),
+        )
+        .expect("render unfrozen live frame");
+    let live_after = readback_texture_rgba(panel_host.context(), &out_tex, out_w, out_h)
+        .expect("readback live frame after unfreeze");
+    let live_center = pixel_at(&live_after, out_w, 160, 100);
+    assert!(
+        live_center[0] < 100 && live_center[2] < 100,
+        "live display after screenshot completion must be unfrozen (no dismissed magenta popover), got {live_center:?}"
+    );
+}
+
+#[test]
+fn stage_b_frozen_screenshot_unfreezes_on_video_switch_and_session_lock() {
+    use kylver_core::Action;
+    use kylver_protocol::ipc::CaptureOverlayMode;
+
+    let out_w = 240_u32;
+    let out_h = 160_u32;
+    let mut display: Display<KylverState> = Display::new().expect("Wayland display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "kylver-stage-b-frozen-unfreeze-e2e".to_owned(),
+        Size::new(out_w as i32, out_h as i32),
+        true,
+        None,
+        None,
+        None,
+    )
+    .expect("init KylverState");
+
+    let (shell_conn, mut shell_queue, mut shell_client, _shell_sc) =
+        connect_mock_shell(&mut display, &mut state);
+
+    let capture_overlay = mount_mock_panel(
+        &mut display,
+        &mut state,
+        &shell_conn,
+        &mut shell_queue,
+        &mut shell_client,
+        MockPanelSpec {
+            panel_key: CAPTURE_OVERLAY_PANEL_KEY,
+            layer: PanelLayer::Overlay,
+            role: PanelRole::Modal,
+            geom: (0, 0, out_w, out_h),
+            bg: Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            },
+            label: "",
+            glass: PanelGlassSpec {
+                blur_px: 0,
+                opacity_u8: 255,
+            },
+            visible: false,
+        },
+    );
+    let popover = mount_mock_panel(
+        &mut display,
+        &mut state,
+        &shell_conn,
+        &mut shell_queue,
+        &mut shell_client,
+        MockPanelSpec {
+            panel_key: "luau-panel",
+            layer: PanelLayer::Top,
+            role: PanelRole::Panel,
+            geom: (40, 30, 160, 100),
+            bg: Color {
+                r: 0.08,
+                g: 0.92,
+                b: 0.14,
+                a: 1.0,
+            },
+            label: "GREEN",
+            glass: PanelGlassSpec {
+                blur_px: 0,
+                opacity_u8: 255,
+            },
+            visible: true,
+        },
+    );
+
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+    let mut scene_host = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+    let (out_tex, out_view) = create_offscreen_target(panel_host.context(), out_w, out_h);
+
+    // Freeze and dismiss green popover while showing overlay.
+    let _ = state
+        .execute_capture_action(CaptureAction::Overlay {
+            mode: Some(CaptureOverlayMode::Screenshot),
+        })
+        .expect("queue frozen screenshot");
+    state.process_wgpu_captures(&mut scene_host, &mut panel_host, None, false);
+    popover.panel.set_visible(0);
+    capture_overlay.panel.set_visible(1);
+    pump(
+        &mut display,
+        &mut state,
+        &shell_conn,
+        &mut shell_queue,
+        &mut shell_client,
+    );
+    assert!(state.capture.is_frozen());
+
+    // 1. Switching toolbar mode from Screenshot -> Video must immediately unfreeze!
+    state.execute_capture_wire_request("overlay-mode", r#"{"mode":"video"}"#);
+    state.process_wgpu_captures(&mut scene_host, &mut panel_host, None, false);
+    assert!(
+        !state.capture.is_frozen(),
+        "switching capture-overlay to Video mode must immediately release frozen backdrop"
+    );
+
+    scene_host
+        .render_frame_into_view(
+            &mut state,
+            &mut panel_host,
+            &out_view,
+            Some(&out_tex),
+            wgpu::TextureFormat::Rgba8Unorm,
+            (out_w, out_h),
+            StageBRenderOptions::display(),
+        )
+        .expect("render live video-mode frame");
+    let video_rgba = readback_texture_rgba(panel_host.context(), &out_tex, out_w, out_h)
+        .expect("readback video frame");
+    let video_center = pixel_at(&video_rgba, out_w, 120, 80);
+    assert!(
+        video_center[1] < 100,
+        "video mode must show live desktop without dismissed green popover, got {video_center:?}"
+    );
+
+    // 2. Re-show popover, re-freeze via `overlay-mode("screenshot")`, then lock session: locked
+    //    frame MUST drop frozen textures immediately and render solid black (zero leak).
+    popover.panel.set_visible(1);
+    pump(
+        &mut display,
+        &mut state,
+        &shell_conn,
+        &mut shell_queue,
+        &mut shell_client,
+    );
+    state.execute_capture_wire_request("overlay-mode", r#"{"mode":"screenshot"}"#);
+    state.process_wgpu_captures(&mut scene_host, &mut panel_host, None, false);
+    assert!(state.capture.is_frozen());
+
+    state.dispatch(Action::LockSession);
+    assert!(
+        !state.capture.is_frozen(),
+        "locking the session must immediately abort frozen screenshot mode"
+    );
+    scene_host
+        .render_frame_into_view(
+            &mut state,
+            &mut panel_host,
+            &out_view,
+            Some(&out_tex),
+            wgpu::TextureFormat::Rgba8Unorm,
+            (out_w, out_h),
+            StageBRenderOptions::display(),
+        )
+        .expect("render locked frame");
+    let locked_rgba = readback_texture_rgba(panel_host.context(), &out_tex, out_w, out_h)
+        .expect("readback locked frame");
+    let locked_center = pixel_at(&locked_rgba, out_w, 120, 80);
+    assert_eq!(
+        locked_center,
+        [0, 0, 0, 255],
+        "locked frame must never leak frozen pre-lock pixels"
     );
 }

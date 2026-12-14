@@ -37,7 +37,9 @@ use wayland_client::{
         wl_compositor, wl_keyboard, wl_pointer, wl_region, wl_registry, wl_seat, wl_surface,
     },
 };
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::xdg::shell::client::{
+    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+};
 
 struct Harness {
     _tmp: TempDir,
@@ -86,8 +88,11 @@ struct UntrustedClient {
     pointer_entered_surface_ids: Vec<wayland_client::backend::ObjectId>,
     current_pointer_surface: Option<wayland_client::backend::ObjectId>,
     pointer_button_count: usize,
+    last_pointer_button_serial: Option<u32>,
     keyboard_entered_count: usize,
     keyboard_focused: bool,
+    popup_configured_count: usize,
+    popup_done_count: usize,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for UntrustedClient {
@@ -220,16 +225,40 @@ impl Dispatch<wl_pointer::WlPointer, ()> for UntrustedClient {
                 state.current_pointer_surface = None;
             }
             wl_pointer::Event::Button {
+                serial,
                 state: WEnum::Value(wl_pointer::ButtonState::Pressed),
                 ..
             } => {
                 state.pointer_button_count += 1;
+                state.last_pointer_button_serial = Some(serial);
             }
             _ => {}
         }
     }
 }
 
+impl Dispatch<xdg_popup::XdgPopup, ()> for UntrustedClient {
+    fn event(
+        state: &mut Self,
+        _: &xdg_popup::XdgPopup,
+        event: xdg_popup::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_popup::Event::Configure { .. } => {
+                state.popup_configured_count += 1;
+            }
+            xdg_popup::Event::PopupDone => {
+                state.popup_done_count += 1;
+            }
+            _ => {}
+        }
+    }
+}
+
+wayland_client::delegate_noop!(UntrustedClient: ignore xdg_positioner::XdgPositioner);
 wayland_client::delegate_noop!(UntrustedClient: ignore wl_compositor::WlCompositor);
 wayland_client::delegate_noop!(UntrustedClient: ignore wl_surface::WlSurface);
 wayland_client::delegate_noop!(UntrustedClient: ignore wl_seat::WlSeat);
@@ -246,6 +275,7 @@ struct TrustedShellClient {
     theme_payloads: Vec<String>,
     launcher_commands: Vec<(String, String)>,
     bar_commands: Vec<String>,
+    capture_commands: Vec<(String, String)>,
     shell_commands: Vec<(u32, String, String, String)>,
     panel_configures: Vec<(u32, u32, u32, u32, String)>,
     frame_dones: Vec<(u32, u32, u32)>,
@@ -256,6 +286,7 @@ struct TrustedShellClient {
     pointer_button_surfaces: Vec<Option<wayland_client::backend::ObjectId>>,
     keyboard_entered_surface_ids: Vec<wayland_client::backend::ObjectId>,
     current_keyboard_surface: Option<wayland_client::backend::ObjectId>,
+    keyboard_pressed_keys: Vec<u32>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for TrustedShellClient {
@@ -344,6 +375,9 @@ impl Dispatch<KylverShellManagerV1, ()> for TrustedShellClient {
             }
             kylver_shell_manager_v1::Event::BarCommand { action } => {
                 state.bar_commands.push(action);
+            }
+            kylver_shell_manager_v1::Event::CaptureCommand { action, args_json } => {
+                state.capture_commands.push((action, args_json));
             }
             kylver_shell_manager_v1::Event::ShellCommand {
                 seq,
@@ -448,6 +482,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for TrustedShellClient {
                 if state.current_keyboard_surface.as_ref() == Some(&surface.id()) =>
             {
                 state.current_keyboard_surface = None;
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                ..
+            } => {
+                state.keyboard_pressed_keys.push(key);
             }
             _ => {}
         }
@@ -2317,6 +2358,337 @@ fn luau_panel_empty_input_region_passes_clicks_and_dismiss_restores_window_and_b
     bar_panel.destroy();
     popup_surface.destroy();
     bar_surface.destroy();
+    win_toplevel.destroy();
+    win_xdg.destroy();
+    win_surface.destroy();
+    harness.handle.stop().expect("clean shutdown");
+}
+
+#[test]
+fn capture_overlay_works_over_overview_and_grabbed_xdg_popup() {
+    use kylver_protocol::ipc::OverviewAction;
+
+    let harness = Harness::start(Size::new(1280, 720));
+    let sock = harness.control_socket();
+
+    // Connect an untrusted Wayland client with pointer + keyboard so we can open a grabbed
+    // `xdg_popup` popover in Part 2.
+    let untrusted_stream =
+        UnixStream::connect(harness.handle.socket_path()).expect("connect untrusted");
+    let untrusted_conn = Connection::from_socket(untrusted_stream).expect("untrusted conn");
+    let mut untrusted_queue = untrusted_conn.new_event_queue::<UntrustedClient>();
+    let u_qh = untrusted_queue.handle();
+    let _u_reg = untrusted_conn.display().get_registry(&u_qh, ());
+    let mut untrusted = UntrustedClient::default();
+    untrusted_queue
+        .roundtrip(&mut untrusted)
+        .expect("untrusted roundtrip");
+    let u_seat = untrusted.seat.as_ref().expect("seat").clone();
+    untrusted.pointer = Some(u_seat.get_pointer(&u_qh, ()));
+    untrusted.keyboard = Some(u_seat.get_keyboard(&u_qh, ()));
+    let win_surface = untrusted
+        .compositor
+        .as_ref()
+        .expect("compositor")
+        .create_surface(&u_qh, ());
+    let win_xdg = untrusted
+        .wm_base
+        .as_ref()
+        .expect("wm_base")
+        .get_xdg_surface(&win_surface, &u_qh, ());
+    let win_toplevel = win_xdg.get_toplevel(&u_qh, ());
+    win_surface.commit();
+    pump_until(
+        &mut untrusted_queue,
+        &mut untrusted,
+        Duration::from_secs(2),
+        |u| u.last_configure_size.is_some() && u.keyboard_focused,
+    );
+
+    // Connect trusted shell and mount `capture-overlay` (hidden initially).
+    let trusted_stream = harness
+        .handle
+        .connect_trusted_shell()
+        .expect("connect trusted shell");
+    let trusted_conn = Connection::from_socket(trusted_stream).expect("trusted conn");
+    let mut trusted_queue = trusted_conn.new_event_queue::<TrustedShellClient>();
+    let t_qh = trusted_queue.handle();
+    let _t_reg = trusted_conn.display().get_registry(&t_qh, ());
+    let mut shell = TrustedShellClient::default();
+    trusted_queue
+        .roundtrip(&mut shell)
+        .expect("trusted roundtrip");
+    shell.pointer = Some(shell.seat.as_ref().expect("seat").get_pointer(&t_qh, ()));
+    shell.keyboard = Some(shell.seat.as_ref().expect("seat").get_keyboard(&t_qh, ()));
+    let manager = shell
+        .manager
+        .as_ref()
+        .expect("kylver_shell_manager_v1")
+        .clone();
+    let compositor = shell.compositor.as_ref().expect("wl_compositor").clone();
+
+    let capture_surface = compositor.create_surface(&t_qh, ());
+    let capture_panel = manager.create_panel(
+        &capture_surface,
+        None,
+        PanelRole::Modal,
+        PanelLayer::Overlay,
+        "capture-overlay".to_owned(),
+        &t_qh,
+        200,
+    );
+    capture_panel.set_geometry(0, 0, 1280, 720);
+    capture_panel.set_keyboard_interactivity(KeyboardInteractivity::None);
+    capture_panel.set_visible(0);
+    trusted_queue
+        .roundtrip(&mut shell)
+        .expect("flush capture-overlay setup");
+
+    // -------------------------------------------------------------------------
+    // Part 1: Global Overview is active.
+    // -------------------------------------------------------------------------
+    let resp = send_request(
+        sock,
+        &ControlRequest::Overview {
+            action: OverviewAction::Open,
+        },
+    )
+    .expect("open overview via IPC");
+    assert!(matches!(resp, ControlResponse::Ok { .. }));
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| {
+            s.snapshots
+                .last()
+                .is_some_and(|snap| snap.overview.is_some())
+        },
+    );
+
+    // Pressing hardware `Print` (evdev 99) while Overview is active MUST dispatch
+    // `OpenCaptureOverlay` (not get swallowed by Overview).
+    shell.capture_commands.clear();
+    harness
+        .handle
+        .send_key(99, true)
+        .expect("press Print in overview");
+    harness
+        .handle
+        .send_key(99, false)
+        .expect("release Print in overview");
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| {
+            s.capture_commands
+                .iter()
+                .any(|(action, _)| action == "overlay")
+        },
+    );
+
+    // Show `capture-overlay` while Overview remains open underneath.
+    capture_panel.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+    capture_panel.set_visible(1);
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| s.current_keyboard_surface.as_ref() == Some(&capture_surface.id()),
+    );
+
+    // Pressing `Escape` (evdev 1) and `Enter` (evdev 28) while `capture-overlay` is visible over
+    // Overview MUST reach `capture-overlay` rather than closing or confirming Overview!
+    shell.keyboard_pressed_keys.clear();
+    harness
+        .handle
+        .send_key(1, true)
+        .expect("press Escape on capture-overlay");
+    harness
+        .handle
+        .send_key(1, false)
+        .expect("release Escape on capture-overlay");
+    harness
+        .handle
+        .send_key(28, true)
+        .expect("press Enter on capture-overlay");
+    harness
+        .handle
+        .send_key(28, false)
+        .expect("release Enter on capture-overlay");
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| s.keyboard_pressed_keys.contains(&1) && s.keyboard_pressed_keys.contains(&28),
+    );
+
+    // Verify Overview is STILL active underneath (not closed by Escape/Enter).
+    let status_resp = send_request(sock, &ControlRequest::Status).expect("status in overview");
+    let ControlResponse::Ok {
+        data: Some(status_val),
+        ..
+    } = status_resp
+    else {
+        panic!("unexpected status response: {status_resp:?}");
+    };
+    let snapshot: CompositorSnapshot =
+        serde_json::from_value(status_val).expect("parse CompositorSnapshot");
+    assert!(
+        snapshot.overview.is_some(),
+        "Escape/Enter on capture-overlay must not close Overview underneath"
+    );
+
+    // Pointer clicks on `capture-overlay` over Overview must hit `capture-overlay` without
+    // closing Overview.
+    shell.pointer_button_surfaces.clear();
+    harness
+        .handle
+        .send_pointer_motion(320.0, 240.0)
+        .expect("move pointer on capture-overlay");
+    harness
+        .handle
+        .send_pointer_button(0x110, true)
+        .expect("click capture-overlay over overview");
+    harness
+        .handle
+        .send_pointer_button(0x110, false)
+        .expect("release capture-overlay over overview");
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| !s.pointer_button_surfaces.is_empty(),
+    );
+    assert_eq!(
+        shell.pointer_button_surfaces,
+        vec![Some(capture_surface.id())]
+    );
+
+    // Hide `capture-overlay` and close Overview before Part 2.
+    capture_panel.set_keyboard_interactivity(KeyboardInteractivity::None);
+    capture_panel.set_visible(0);
+    trusted_queue
+        .roundtrip(&mut shell)
+        .expect("hide capture-overlay");
+    let _ = send_request(
+        sock,
+        &ControlRequest::Overview {
+            action: OverviewAction::Close { confirm: false },
+        },
+    )
+    .expect("close overview");
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| {
+            s.snapshots
+                .last()
+                .is_some_and(|snap| snap.overview.is_none())
+        },
+    );
+
+    // -------------------------------------------------------------------------
+    // Part 2: Client `xdg_popup` holds explicit `PopupPointerGrab` + `PopupKeyboardGrab`.
+    // -------------------------------------------------------------------------
+    harness
+        .handle
+        .send_pointer_motion(400.0, 300.0)
+        .expect("move pointer over client window");
+    harness
+        .handle
+        .send_pointer_button(0x110, true)
+        .expect("click client window for grab serial");
+    harness
+        .handle
+        .send_pointer_button(0x110, false)
+        .expect("release click on client window");
+    pump_until(
+        &mut untrusted_queue,
+        &mut untrusted,
+        Duration::from_secs(2),
+        |u| u.last_pointer_button_serial.is_some(),
+    );
+    let grab_serial = untrusted
+        .last_pointer_button_serial
+        .expect("pointer button serial");
+
+    let wm_base = untrusted.wm_base.as_ref().expect("wm_base").clone();
+    let positioner = wm_base.create_positioner(&u_qh, ());
+    positioner.set_size(200, 140);
+    positioner.set_anchor_rect(100, 100, 40, 24);
+    let popup_surface = untrusted
+        .compositor
+        .as_ref()
+        .expect("compositor")
+        .create_surface(&u_qh, ());
+    let popup_xdg = wm_base.get_xdg_surface(&popup_surface, &u_qh, ());
+    let popup = popup_xdg.get_popup(Some(&win_xdg), &positioner, &u_qh, ());
+    popup.grab(&u_seat, grab_serial);
+    popup_surface.commit();
+    pump_until(
+        &mut untrusted_queue,
+        &mut untrusted,
+        Duration::from_secs(2),
+        |u| u.popup_configured_count > 0,
+    );
+
+    // Show `capture-overlay` while the `xdg_popup` holds both pointer and keyboard grabs.
+    // The compositor must release the popup grab cleanly (`PopupDone`), move both keyboard and
+    // pointer focus to `capture-overlay`, and deliver the VERY FIRST click directly to
+    // `capture-overlay`!
+    capture_panel.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+    capture_panel.set_visible(1);
+    trusted_conn.flush().expect("flush capture-overlay show");
+    pump_until(
+        &mut untrusted_queue,
+        &mut untrusted,
+        Duration::from_secs(2),
+        |u| u.popup_done_count > 0,
+    );
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| {
+            s.current_keyboard_surface.as_ref() == Some(&capture_surface.id())
+                && s.current_pointer_surface.as_ref() == Some(&capture_surface.id())
+        },
+    );
+
+    shell.pointer_button_surfaces.clear();
+    harness
+        .handle
+        .send_pointer_motion(520.0, 360.0)
+        .expect("move pointer on capture-overlay after popup grab release");
+    harness
+        .handle
+        .send_pointer_button(0x110, true)
+        .expect("first click on capture-overlay after popup grab release");
+    harness
+        .handle
+        .send_pointer_button(0x110, false)
+        .expect("release first click on capture-overlay");
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| !s.pointer_button_surfaces.is_empty(),
+    );
+    assert_eq!(
+        shell.pointer_button_surfaces,
+        vec![Some(capture_surface.id())],
+        "very first click on capture-overlay must be delivered after preempting xdg_popup grab"
+    );
+
+    popup.destroy();
+    popup_xdg.destroy();
+    popup_surface.destroy();
+    positioner.destroy();
+    capture_panel.destroy();
+    capture_surface.destroy();
     win_toplevel.destroy();
     win_xdg.destroy();
     win_surface.destroy();

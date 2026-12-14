@@ -371,6 +371,15 @@ impl ShellProtocolState {
         })
     }
 
+    /// Returns `true` if the interactive screen/video capture overlay (`capture-overlay`) is
+    /// currently visible.
+    #[must_use]
+    pub fn is_capture_overlay_visible(&self) -> bool {
+        self.panels.values().any(|panel| {
+            panel.visible && panel.panel_key == crate::capture::CAPTURE_OVERLAY_PANEL_KEY
+        })
+    }
+
     /// Allocates the next monotonic [`PanelId`].
     pub fn allocate_panel_id(&mut self) -> PanelId {
         let id = PanelId(self.next_panel_id);
@@ -1764,23 +1773,33 @@ impl Dispatch<KylverShellPanelV1, PanelId> for KylverState {
             kylver_shell_panel_v1::Request::SetVisible { visible } => {
                 let visible = visible != 0;
                 let mut changed = false;
+                let mut is_capture_overlay = false;
                 let mut dirty_panel_output: Option<(Option<OutputId>, Option<String>, bool)> = None;
                 if let Some(panel) = state.shell.panel_mut(*panel_id)
                     && panel.visible != visible
                 {
                     panel.visible = visible;
                     changed = true;
-                    let is_capture_ui = panel.panel_key
-                        == crate::capture::CAPTURE_OVERLAY_PANEL_KEY
+                    is_capture_overlay =
+                        panel.panel_key == crate::capture::CAPTURE_OVERLAY_PANEL_KEY;
+                    let is_capture_ui = is_capture_overlay
                         || panel.panel_key == crate::capture::CAPTURE_HUD_PANEL_KEY;
                     dirty_panel_output =
                         Some((panel.output_id, panel.output_name.clone(), is_capture_ui));
                 }
                 if changed {
-                    state.sync_shell_exclusive_zone();
-                    state.sync_shell_keyboard_focus();
                     let time_ms =
                         u32::try_from(state.start_time.elapsed().as_millis()).unwrap_or(u32::MAX);
+                    if is_capture_overlay {
+                        if visible {
+                            state.prepare_seat_for_capture_overlay(time_ms);
+                            state.capture.on_capture_overlay_shown();
+                        } else {
+                            state.capture.request_unfreeze();
+                        }
+                    }
+                    state.sync_shell_exclusive_zone();
+                    state.sync_shell_keyboard_focus();
                     state.refresh_pointer_focus(time_ms);
                     state.recompute_idle_inhibition(Instant::now());
                     if !state.core.is_locked()

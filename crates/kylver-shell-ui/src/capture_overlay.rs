@@ -89,6 +89,8 @@ pub struct CaptureOverlayState {
     pub toolbar_rect: Option<[f32; 4]>,
     /// Currently active workspace ID from the latest compositor snapshot.
     pub active_workspace: u32,
+    /// Whether global compositor overview is currently active behind the overlay.
+    pub overview_active: bool,
     /// Open windows on the active workspace (with live compositor geometries).
     pub active_windows: Vec<WindowSummary>,
     /// Currently hovered window ID when in [`CaptureTargetKind::Window`] mode.
@@ -115,6 +117,7 @@ impl Default for CaptureOverlayState {
             viewport: (DEFAULT_OUTPUT_WIDTH, DEFAULT_OUTPUT_HEIGHT),
             toolbar_rect: None,
             active_workspace: 1,
+            overview_active: false,
             active_windows: Vec::new(),
             hovered_window_id: None,
             look: KylverLook::default(),
@@ -133,6 +136,10 @@ impl CaptureOverlayState {
         }
         let active_ws = ctx.snapshot.compositor.active_workspace_id();
         self.active_workspace = active_ws;
+        self.overview_active = ctx.snapshot.compositor.raw().overview.is_some();
+        if self.overview_active && self.target_kind == CaptureTargetKind::Window {
+            self.target_kind = CaptureTargetKind::Region;
+        }
         self.active_windows = ctx
             .snapshot
             .compositor
@@ -151,22 +158,35 @@ impl CaptureOverlayState {
     pub fn open_with_mode(&mut self, mode: CaptureOverlayMode) {
         self.mode = mode;
         self.include_cursor = matches!(mode, CaptureOverlayMode::Video);
+        if self.overview_active && self.target_kind == CaptureTargetKind::Window {
+            self.target_kind = CaptureTargetKind::Region;
+        }
         self.selection = None;
         self.drag_start = None;
         self.move_offset = None;
         self.refresh_hovered_window();
+        self.push_overlay_mode(mode);
     }
 
     /// Switches between Screenshot and Video capture modes.
     pub fn set_mode(&mut self, mode: CaptureOverlayMode) {
+        let changed = self.mode != mode;
         self.mode = mode;
         if matches!(mode, CaptureOverlayMode::Video) {
             self.include_cursor = true;
+        }
+        if changed {
+            self.push_overlay_mode(mode);
         }
     }
 
     /// Switches target selection mode (`Region`, `Window`, `FullScreen`).
     pub fn set_target_kind(&mut self, kind: CaptureTargetKind) {
+        let kind = if self.overview_active && kind == CaptureTargetKind::Window {
+            CaptureTargetKind::Region
+        } else {
+            kind
+        };
         self.target_kind = kind;
         self.drag_start = None;
         self.move_offset = None;
@@ -174,6 +194,14 @@ impl CaptureOverlayState {
             self.selection = None;
         }
         self.refresh_hovered_window();
+    }
+
+    fn push_overlay_mode(&self, mode: CaptureOverlayMode) {
+        let args_json = serde_json::json!({ "mode": mode.as_str() }).to_string();
+        self.push_action(ShellAction::CaptureRequest {
+            action: "overlay-mode".to_owned(),
+            args_json,
+        });
     }
 
     /// Cycles audio mode (`None` -> `System` -> `Mic` -> `Both` -> `None`).
@@ -575,6 +603,7 @@ impl CaptureOverlay {
                         _ => CaptureOverlayMode::Screenshot,
                     };
                     state.open_with_mode(mode);
+                    state.drain_actions(disp);
                     Ok(serde_json::json!({ "ok": true, "mode": mode.as_str() }))
                 }
                 "close" | "hide" => {
@@ -1074,19 +1103,19 @@ fn render_toolbar(
         ))
         .child(toolbar_divider(look));
 
-    // Target group: Region | Window | Screen
-    bar = bar
-        .child(toolbar_pill_button(
-            "cap-target-region",
-            IconName::Crop,
-            "Region",
-            state.target_kind == CaptureTargetKind::Region,
-            accent,
-            btn_r,
-            look,
-            |s| s.set_target_kind(CaptureTargetKind::Region),
-        ))
-        .child(toolbar_pill_button(
+    // Target group: Region | Window (hidden in overview) | Screen
+    bar = bar.child(toolbar_pill_button(
+        "cap-target-region",
+        IconName::Crop,
+        "Region",
+        state.target_kind == CaptureTargetKind::Region,
+        accent,
+        btn_r,
+        look,
+        |s| s.set_target_kind(CaptureTargetKind::Region),
+    ));
+    if !state.overview_active {
+        bar = bar.child(toolbar_pill_button(
             "cap-target-window",
             IconName::AppWindow,
             "Window",
@@ -1095,7 +1124,9 @@ fn render_toolbar(
             btn_r,
             look,
             |s| s.set_target_kind(CaptureTargetKind::Window),
-        ))
+        ));
+    }
+    bar = bar
         .child(toolbar_pill_button(
             "cap-target-screen",
             IconName::Monitor,
@@ -1421,6 +1452,69 @@ mod tests {
             st.active_windows.iter().map(|w| w.id).collect::<Vec<_>>(),
             vec![10],
             "CaptureOverlayState::apply_context must exclude stashed windows"
+        );
+    }
+
+    #[test]
+    fn capture_overlay_overview_disables_window_target_and_mode_switch_emits_overlay_mode() {
+        let hub = kylver_services::ServiceHub::offline();
+        hub.update_compositor_snapshot(kylver_protocol::ipc::CompositorSnapshot {
+            wayland_display: "wayland-capture-overview-test".to_owned(),
+            active_workspace: 1,
+            overview: Some(kylver_protocol::ipc::OverviewSnapshot::default()),
+            ..kylver_protocol::ipc::CompositorSnapshot::default()
+        });
+        let ctx = SurfaceContext::new(
+            CAPTURE_OVERLAY_SURFACE_ID,
+            Arc::new(hub.snapshot()),
+            None,
+            (1920.0, 1080.0),
+            1.0,
+            true,
+        );
+
+        let mut st = CaptureOverlayState::default();
+        st.set_target_kind(CaptureTargetKind::Window);
+        assert_eq!(st.target_kind, CaptureTargetKind::Window);
+
+        st.apply_context(&ctx);
+        assert!(st.overview_active);
+        assert_eq!(
+            st.target_kind,
+            CaptureTargetKind::Region,
+            "overview snapshot must fall back from Window target mode to Region"
+        );
+        st.set_target_kind(CaptureTargetKind::Window);
+        assert_eq!(
+            st.target_kind,
+            CaptureTargetKind::Region,
+            "selecting Window target mode while overview is active must clamp to Region"
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let disp = ShellDispatcher::from_mpsc(tx);
+        st.open_with_mode(CaptureOverlayMode::Screenshot);
+        st.set_mode(CaptureOverlayMode::Video);
+        st.set_mode(CaptureOverlayMode::Screenshot);
+        st.drain_actions(&disp);
+
+        let actions: Vec<ShellAction> = rx.try_iter().collect();
+        assert_eq!(
+            actions,
+            vec![
+                ShellAction::CaptureRequest {
+                    action: "overlay-mode".to_owned(),
+                    args_json: r#"{"mode":"screenshot"}"#.to_owned(),
+                },
+                ShellAction::CaptureRequest {
+                    action: "overlay-mode".to_owned(),
+                    args_json: r#"{"mode":"video"}"#.to_owned(),
+                },
+                ShellAction::CaptureRequest {
+                    action: "overlay-mode".to_owned(),
+                    args_json: r#"{"mode":"screenshot"}"#.to_owned(),
+                },
+            ]
         );
     }
 }

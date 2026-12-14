@@ -211,6 +211,7 @@ function M.init(ctx: any): WallpaperPickerState
 		diffuse_backdrop = resolve_diffuse_backdrop(if type(ctx) == "table" then ctx.config else nil),
 		allow_direct_fallback = {},
 		fallback_timer_id = nil,
+		opened = false,
 	}
 end
 
@@ -229,6 +230,7 @@ function M.on_open(state: WallpaperPickerState, args: any, _modal_ctx: any): any
 		end
 	end
 	cancel_fallback_timer(state)
+	state.opened = true
 	state.allow_direct_fallback = {}
 	state.query_opts = opts
 	state.wallpapers = fetch_wallpapers(opts)
@@ -240,12 +242,14 @@ function M.on_open(state: WallpaperPickerState, args: any, _modal_ctx: any): any
 end
 
 function M.on_close(state: WallpaperPickerState, _reason: string)
+	state.opened = false
 	cancel_fallback_timer(state)
 	state.allow_direct_fallback = {}
 	state.drag_start_index = nil
 end
 
 function M.destroy(state: WallpaperPickerState)
+	state.opened = false
 	cancel_fallback_timer(state)
 end
 
@@ -381,6 +385,9 @@ function M.on_action(state: WallpaperPickerState, action_id: string, payload: an
 end
 
 function M.on_event(state: WallpaperPickerState, topic: string, payload: any)
+	if not state.opened then
+		return
+	end
 	if topic == "background.changed" or topic == "theme.changed" then
 		local cur = current_entry(state)
 		state.wallpapers = fetch_wallpapers(state.query_opts)

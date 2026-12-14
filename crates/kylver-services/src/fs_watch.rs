@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 
@@ -488,7 +489,12 @@ fn nearest_existing_dir(start: &Path) -> Option<PathBuf> {
 fn is_actionable_event_kind(kind: &EventKind) -> bool {
     matches!(
         kind,
-        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) | EventKind::Any
+        EventKind::Create(_)
+            | EventKind::Modify(
+                ModifyKind::Data(_) | ModifyKind::Name(_) | ModifyKind::Any | ModifyKind::Other
+            )
+            | EventKind::Remove(_)
+            | EventKind::Any
     )
 }
 
@@ -548,6 +554,79 @@ mod tests {
         assert!(
             hits.load(Ordering::Acquire) >= 1,
             "watcher must detect atomic rename creation"
+        );
+    }
+
+    #[test]
+    fn metadata_only_events_are_not_actionable() {
+        use notify::event::{DataChange, MetadataKind, RenameMode};
+
+        assert!(!is_actionable_event_kind(&EventKind::Modify(
+            ModifyKind::Metadata(MetadataKind::Any)
+        )));
+        assert!(!is_actionable_event_kind(&EventKind::Modify(
+            ModifyKind::Metadata(MetadataKind::Permissions)
+        )));
+        assert!(is_actionable_event_kind(&EventKind::Modify(
+            ModifyKind::Data(DataChange::Any)
+        )));
+        assert!(is_actionable_event_kind(&EventKind::Modify(
+            ModifyKind::Name(RenameMode::To)
+        )));
+    }
+
+    #[test]
+    fn sibling_private_atomic_write_does_not_trigger_file_watcher() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let watched_file = dir.path().join("wallpapers.toml");
+        let sibling_file = dir.path().join("sync-state.json");
+        std::fs::write(&watched_file, "").expect("seed watched file");
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&hits);
+        let running = Arc::new(AtomicBool::new(true));
+        let guard = spawn_debounced_watcher(
+            rt.handle(),
+            vec![WatchTarget::file(&watched_file)],
+            Duration::from_millis(20),
+            Arc::clone(&running),
+            move || {
+                hits_cb.fetch_add(1, Ordering::AcqRel);
+            },
+        )
+        .expect("spawn watcher");
+
+        // Writing a sibling file with `write_file_atomic_private` (including parent chmod) and
+        // explicit metadata changes on the parent directory must never trigger the file watcher.
+        for i in 0..3 {
+            crate::config::write_file_atomic_private(
+                &sibling_file,
+                format!("{{\"iter\":{i}}}\n").as_bytes(),
+            )
+            .expect("private atomic write");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod parent");
+        }
+
+        std::thread::sleep(Duration::from_millis(120));
+
+        running.store(false, Ordering::Release);
+        drop(guard);
+        rt.shutdown_background();
+
+        assert_eq!(
+            hits.load(Ordering::Acquire),
+            0,
+            "sibling private atomic writes and parent chmod must not trigger wallpapers.toml watcher"
         );
     }
 }

@@ -1322,7 +1322,12 @@ fn write_file_atomic_inner(path: &Path, bytes: &[u8], private: bool) -> Result<(
         #[cfg(unix)]
         if private {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            let needs_chmod = fs::metadata(parent)
+                .map(|m| (m.permissions().mode() & 0o777) != 0o700)
+                .unwrap_or(true);
+            if needs_chmod {
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
         }
     }
 
@@ -1360,7 +1365,12 @@ fn write_file_atomic_inner(path: &Path, bytes: &[u8], private: bool) -> Result<(
     #[cfg(unix)]
     if private {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        let needs_chmod = fs::metadata(path)
+            .map(|m| (m.permissions().mode() & 0o777) != 0o600)
+            .unwrap_or(true);
+        if needs_chmod {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
     }
     Ok(())
 }

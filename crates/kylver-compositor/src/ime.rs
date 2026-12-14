@@ -479,7 +479,8 @@ pub const fn should_bypass_ime_grab(
     }
     if matches!(
         raw,
-        xkb::keysyms::KEY_XF86AudioRaiseVolume
+        xkb::keysyms::KEY_Print
+            | xkb::keysyms::KEY_XF86AudioRaiseVolume
             | xkb::keysyms::KEY_XF86AudioLowerVolume
             | xkb::keysyms::KEY_XF86AudioMute
             | xkb::keysyms::KEY_XF86AudioMicMute
@@ -659,6 +660,7 @@ where
 
     let keyboard = state.keyboard.clone();
     let ime_grab_active = !state.core.is_locked()
+        && !state.shell.is_capture_overlay_visible()
         && !state.ime.is_virtual_keyboard_dispatching()
         && has_ime_keyboard_grab(state);
 
@@ -1736,8 +1738,9 @@ mod tests {
             false,
         ));
 
-        // 4. Hardware lock and power/sleep/suspend/hibernate keys ALWAYS bypass.
+        // 4. Hardware Print, lock, and power/sleep/suspend/hibernate keys ALWAYS bypass.
         for raw_key in [
+            xkb::keysyms::KEY_Print,
             xkb::keysyms::KEY_XF86ScreenSaver,
             xkb::keysyms::KEY_XF86PowerOff,
             xkb::keysyms::KEY_XF86Sleep,
