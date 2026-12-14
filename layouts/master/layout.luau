@@ -42,6 +42,10 @@ type LayoutWindow = {
 	floating: boolean,
 	fullscreen: boolean,
 	floating_rect: Rect?,
+	min_width: number?,
+	min_height: number?,
+	max_width: number?,
+	max_height: number?,
 }
 
 type LayoutContext = {
@@ -125,6 +129,28 @@ function MasterLayout.compute(ctx: LayoutContext): { [number]: WindowPose }
 		local ratio = clamp(ctx.master_ratio, min_ratio, max_ratio)
 		local avail_w = math.max(2, usable_w - inner)
 		local master_w = clamp(round(avail_w * ratio), 1, avail_w - 1)
+		local master_min_w = if type(tiled[1].min_width) == "number" and tiled[1].min_width > 0
+			then round(tiled[1].min_width)
+			else 0
+		local stack_min_w = 0
+		for i = 2, count do
+			local mw = tiled[i].min_width
+			if type(mw) == "number" and mw > 0 then
+				local rounded = round(mw)
+				if rounded > stack_min_w then
+					stack_min_w = rounded
+				end
+			end
+		end
+		if master_min_w > 0 or stack_min_w > 0 then
+			local ratio_lo_w = clamp(round(avail_w * min_ratio), 1, avail_w - 1)
+			local ratio_hi_w = clamp(round(avail_w * max_ratio), ratio_lo_w, avail_w - 1)
+			local lo_w = clamp(math.max(ratio_lo_w, master_min_w), ratio_lo_w, ratio_hi_w)
+			local hi_w = clamp(math.min(ratio_hi_w, avail_w - stack_min_w), ratio_lo_w, ratio_hi_w)
+			if lo_w <= hi_w then
+				master_w = clamp(master_w, lo_w, hi_w)
+			end
+		end
 		local stack_w = math.max(1, avail_w - master_w)
 		local stack_x = outer + master_w + inner
 

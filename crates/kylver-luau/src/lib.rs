@@ -112,6 +112,10 @@ mod tests {
                 floating: false,
                 fullscreen: false,
                 floating_rect: None,
+                min_width: 0,
+                min_height: 0,
+                max_width: 0,
+                max_height: 0,
             })
             .collect();
         LayoutInput {

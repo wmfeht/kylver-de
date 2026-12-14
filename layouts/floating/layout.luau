@@ -42,6 +42,10 @@ type LayoutWindow = {
 	floating: boolean,
 	fullscreen: boolean,
 	floating_rect: Rect?,
+	min_width: number?,
+	min_height: number?,
+	max_width: number?,
+	max_height: number?,
 }
 
 type LayoutContext = {
@@ -309,14 +313,50 @@ function FloatingLayout.compute(
 				height = math.max(1, win.floating_rect.height),
 			}
 		else
+			local w = win_w
+			local h = win_h
+			local min_w = if type(win.min_width) == "number" and win.min_width > 0
+				then round(win.min_width)
+				else 0
+			local max_w = if type(win.max_width) == "number" and win.max_width > 0
+				then round(win.max_width)
+				else 0
+			if max_w > 0 and min_w > max_w then
+				max_w = min_w
+			end
+			if min_w > 0 then
+				w = math.max(w, math.min(min_w, usable_w))
+			end
+			if max_w > 0 then
+				w = math.min(w, math.max(1, math.min(max_w, usable_w)))
+			end
+
+			local min_h = if type(win.min_height) == "number" and win.min_height > 0
+				then round(win.min_height)
+				else 0
+			local max_h = if type(win.max_height) == "number" and win.max_height > 0
+				then round(win.max_height)
+				else 0
+			if max_h > 0 and min_h > max_h then
+				max_h = min_h
+			end
+			if min_h > 0 then
+				h = math.max(h, math.min(min_h, usable_h))
+			end
+			if max_h > 0 then
+				h = math.min(h, math.max(1, math.min(max_h, usable_h)))
+			end
+
 			local offset_idx = (i - 1) % 6
-			local x = clamp(base_x + offset_idx * step, origin_x, origin_x + slack_x)
-			local y = clamp(base_y + offset_idx * step, origin_y, origin_y + slack_y)
+			local win_slack_x = math.max(0, usable_w - w)
+			local win_slack_y = math.max(0, usable_h - h)
+			local x = clamp(base_x + offset_idx * step, origin_x, origin_x + win_slack_x)
+			local y = clamp(base_y + offset_idx * step, origin_y, origin_y + win_slack_y)
 			rect = {
 				x = x,
 				y = y,
-				width = win_w,
-				height = win_h,
+				width = w,
+				height = h,
 			}
 		end
 

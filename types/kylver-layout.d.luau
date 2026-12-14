@@ -62,6 +62,10 @@ export type LayoutWindow = {
 	floating: boolean,
 	fullscreen: boolean,
 	floating_rect: Rect?,
+	min_width: number?,
+	min_height: number?,
+	max_width: number?,
+	max_height: number?,
 }
 
 export type LayoutContext = {

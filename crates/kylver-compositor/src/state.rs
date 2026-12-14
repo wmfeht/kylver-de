@@ -18,7 +18,7 @@ use kylver_core::{
     KeyChord, KeyModifiers, MediaAction, NotificationAction, OVERVIEW_FILTER_HUD_INSET, OutputId,
     OutputInsets, OverviewDirection, OverviewItemId, Rect, ResizeEdges, Size, SpringConfig,
     SpringReconciler, StashSuspendState, WindowDecorationContext, WindowId, WindowPose,
-    hit_test_card_or_label_scrolled,
+    WindowSizeHints, hit_test_card_or_label_scrolled,
 };
 use kylver_gpu::{
     CaptureDmabufFormat, ClientBufferId, DrmFormatModifier, PanelId, ScanoutFormatModifier,
@@ -2284,6 +2284,7 @@ impl KylverState {
             Action::FocusWindow { .. }
                 | Action::UpdateGrab { .. }
                 | Action::WindowCommittedSize { .. }
+                | Action::SetWindowSizeHints { .. }
                 | Action::OverviewHoverItem(_)
                 | Action::OverviewHoverWindow(_)
                 | Action::OverviewPanCamera(_)
@@ -2302,6 +2303,7 @@ impl KylverState {
             action,
             Action::UpdateGrab { .. }
                 | Action::WindowCommittedSize { .. }
+                | Action::SetWindowSizeHints { .. }
                 | Action::OverviewHoverItem(_)
                 | Action::OverviewHoverWindow(_)
                 | Action::OverviewPanCamera(_)
@@ -2315,6 +2317,41 @@ impl KylverState {
             action,
             Action::CycleWorkspaceLayout | Action::SetWorkspaceLayout(_)
         );
+        let post_sync_size_hints = matches!(
+            action,
+            Action::CycleWorkspaceLayout
+                | Action::SetWorkspaceLayout(_)
+                | Action::ToggleFloating { .. }
+                | Action::ToggleFocusedFloating
+                | Action::SetFullscreen { .. }
+                | Action::ToggleFullscreen
+                | Action::EndGrab
+                | Action::FocusWindow { .. }
+                | Action::FocusNext
+                | Action::FocusPrev
+                | Action::FocusDirection(_)
+        );
+        match &action {
+            Action::BeginResize { window, .. } => {
+                if let Some(ws) = self.core.window(*window).map(|w| w.workspace) {
+                    self.sync_workspace_size_hints_into_core(ws, Some(*window));
+                }
+            }
+            Action::UpdateGrab { .. } => {
+                if let Some(grabbed) = self.core.grabbed_window()
+                    && let Some(ws) = self.core.window(grabbed).map(|w| w.workspace)
+                {
+                    self.sync_workspace_size_hints_into_core(ws, None);
+                }
+            }
+            Action::ResizeFocused { .. }
+            | Action::ResizeMaster { .. }
+            | Action::LayoutCommand { .. } => {
+                let ws = self.core.active_workspace();
+                self.sync_workspace_size_hints_into_core(ws, None);
+            }
+            _ => {}
+        }
         let prev_workspace_layouts =
             persist_layout_change.then(|| self.core.workspace_layouts().clone());
         let added_window_id = match action {
@@ -2342,6 +2379,18 @@ impl KylverState {
             self.persist_workspace_layouts();
         }
         self.execute_effects(effects);
+        if post_sync_size_hints {
+            let ws = self.core.active_workspace();
+            if self.sync_workspace_size_hints_into_core(ws, None) && !self.core.is_overview_active()
+            {
+                let relayout_effects = kylver_core::reduce_with_layout(
+                    &mut self.core,
+                    Action::Relayout,
+                    Some(&mut self.layout_registry),
+                );
+                self.execute_effects(relayout_effects);
+            }
+        }
         if let Some(added_id) = added_window_id {
             self.unrouted_new_windows.insert(added_id);
         }
@@ -2512,6 +2561,73 @@ impl KylverState {
         } else {
             false
         }
+    }
+
+    /// Computes outer-frame [`WindowSizeHints`] for `id` by expanding its client-declared content
+    /// `min_size` / `max_size` with the active SSD chrome insets.
+    fn compute_window_size_hints(
+        &self,
+        id: WindowId,
+        resize_override: Option<bool>,
+    ) -> WindowSizeHints {
+        let Some(managed) = self.windows.get(&id) else {
+            return WindowSizeHints::UNCONSTRAINED;
+        };
+        let raw = raw_managed_window_size_hints(managed);
+        if raw == WindowSizeHints::UNCONSTRAINED {
+            return WindowSizeHints::UNCONSTRAINED;
+        }
+        let policy = kylver_ssd::SsdNegotiationPolicy::default();
+        let insets = if let Some(as_floating) = resize_override {
+            crate::ssd_input::resize_window_content_insets(self, id, as_floating, policy)
+        } else if self.core.grabbed_window() == Some(id)
+            && self
+                .core
+                .window(id)
+                .is_some_and(|w| w.floating || self.core.is_workspace_floating_layout(w.workspace))
+        {
+            crate::ssd_input::floating_window_ssd_insets(self, id, policy)
+        } else {
+            crate::ssd_input::desired_window_content_insets(self, id, policy)
+        };
+        expand_size_hints_with_insets(raw, insets)
+    }
+
+    /// Synchronizes client `min_size` / `max_size` (expanded by active SSD insets) into
+    /// [`Self::core`] via [`Action::SetWindowSizeHints`] whenever they differ from cached hints.
+    pub(crate) fn sync_window_size_hints(&mut self, id: WindowId) -> bool {
+        let hints = self.compute_window_size_hints(id, None);
+        let changed = self.core.window(id).is_some_and(|w| w.size_hints != hints);
+        if changed {
+            self.dispatch(Action::SetWindowSizeHints { id, hints });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Refreshes outer-frame [`WindowSizeHints`] directly in [`Self::core`] for all non-stashed
+    /// windows on `workspace` before or after layout/resize actions. Returns `true` if any window's
+    /// hints changed.
+    fn sync_workspace_size_hints_into_core(
+        &mut self,
+        workspace: u32,
+        resize_begin_target: Option<WindowId>,
+    ) -> bool {
+        let ids: Vec<WindowId> = self.core.workspace_window_order(workspace);
+        let mut any_changed = false;
+        for wid in ids {
+            let resize_override = (resize_begin_target == Some(wid)).then(|| {
+                self.core.window(wid).is_some_and(|w| {
+                    w.floating || self.core.is_workspace_floating_layout(w.workspace)
+                })
+            });
+            let hints = self.compute_window_size_hints(wid, resize_override);
+            if self.core.set_window_size_hints(wid, hints) {
+                any_changed = true;
+            }
+        }
+        any_changed
     }
 
     /// Builds a structured [`CompositorSnapshot`] reflecting live workspaces, layouts, open
@@ -11731,6 +11847,7 @@ impl CompositorHandler for KylverState {
         }
 
         self.sync_window_metadata(win_id);
+        self.sync_window_size_hints(win_id);
 
         // If a newly mapped transient child window has `xdg_toplevel::set_parent` pointing at a
         // window that recently received an overview close request, rescue it immediately.
@@ -13084,6 +13201,65 @@ pub(crate) fn managed_window_metadata(window: &ManagedWindow) -> (String, String
         }),
         ManagedWindow::X11(x11) => (x11.class(), x11.title()),
     }
+}
+
+pub(crate) fn raw_managed_window_size_hints(window: &ManagedWindow) -> WindowSizeHints {
+    match window {
+        ManagedWindow::Wayland(toplevel) => with_states(toplevel.wl_surface(), |states| {
+            let mut guard = states.cached_state.get::<SurfaceCachedState>();
+            let cur = guard.current();
+            WindowSizeHints {
+                min_width: cur.min_size.w.max(0),
+                min_height: cur.min_size.h.max(0),
+                max_width: cur.max_size.w.max(0),
+                max_height: cur.max_size.h.max(0),
+            }
+            .normalized()
+        }),
+        ManagedWindow::X11(x11) => {
+            let min = x11.min_size().unwrap_or_default();
+            let max = x11.max_size().unwrap_or_default();
+            WindowSizeHints {
+                min_width: min.w.max(0),
+                min_height: min.h.max(0),
+                max_width: max.w.max(0),
+                max_height: max.h.max(0),
+            }
+            .normalized()
+        }
+    }
+}
+
+pub(crate) fn expand_size_hints_with_insets(
+    raw: WindowSizeHints,
+    insets: kylver_ssd::SsdInsets,
+) -> WindowSizeHints {
+    let raw = raw.normalized();
+    let extra_w = (insets.left + insets.right).round().max(0.0) as i32;
+    let extra_h = (insets.top + insets.bottom).round().max(0.0) as i32;
+    WindowSizeHints {
+        min_width: if raw.min_width > 0 {
+            raw.min_width.saturating_add(extra_w)
+        } else {
+            0
+        },
+        min_height: if raw.min_height > 0 {
+            raw.min_height.saturating_add(extra_h)
+        } else {
+            0
+        },
+        max_width: if raw.max_width > 0 {
+            raw.max_width.saturating_add(extra_w)
+        } else {
+            0
+        },
+        max_height: if raw.max_height > 0 {
+            raw.max_height.saturating_add(extra_h)
+        } else {
+            0
+        },
+    }
+    .normalized()
 }
 
 #[cfg(test)]

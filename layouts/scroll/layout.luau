@@ -66,6 +66,10 @@ type LayoutWindow = {
 	floating: boolean,
 	fullscreen: boolean,
 	floating_rect: Rect?,
+	min_width: number?,
+	min_height: number?,
+	max_width: number?,
+	max_height: number?,
 }
 
 type LayoutContext = {
@@ -715,6 +719,56 @@ local function resolve_width_spec(
 	end
 end
 
+local function column_width_bounds(
+	col: ScrollColumn,
+	vp: Viewport,
+	win_map: { [number]: LayoutWindow }
+): (number, number)
+	local base_min_w = math.min(MIN_COL_WIDTH_PX, vp.w)
+	local hint_min_w = 0
+	local hint_max_w: number? = nil
+	for i = 1, #col.windows do
+		local lw = win_map[col.windows[i].id]
+		if lw ~= nil then
+			local w_min = if type(lw.min_width) == "number" and lw.min_width > 0
+				then round(lw.min_width)
+				else 0
+			local w_max = if type(lw.max_width) == "number" and lw.max_width > 0
+				then round(lw.max_width)
+				else 0
+			if w_max > 0 and w_min > w_max then
+				w_max = w_min
+			end
+			if w_min > hint_min_w then
+				hint_min_w = w_min
+			end
+			if w_max > 0 then
+				if hint_max_w == nil or w_max < (hint_max_w :: number) then
+					hint_max_w = w_max
+				end
+			end
+		end
+	end
+
+	local min_w = base_min_w
+	if hint_min_w > 0 then
+		if hint_max_w ~= nil and (hint_max_w :: number) < base_min_w then
+			min_w = clamp(hint_min_w, 1, vp.w)
+		else
+			min_w = clamp(math.max(base_min_w, hint_min_w), 1, vp.w)
+		end
+	elseif hint_max_w ~= nil and (hint_max_w :: number) < base_min_w then
+		min_w = clamp(hint_max_w :: number, 1, vp.w)
+	end
+
+	local max_w = vp.w
+	if hint_max_w ~= nil then
+		max_w = clamp(hint_max_w :: number, min_w, vp.w)
+	end
+
+	return min_w, max_w
+end
+
 local function resolve_column_width(
 	col: ScrollColumn,
 	vp: Viewport,
@@ -731,18 +785,93 @@ local function resolve_column_width(
 			committed_w = lw.committed.width
 		end
 	end
-	return resolve_width_spec(col.width, vp, committed_w)
+	local min_w, max_w = column_width_bounds(col, vp, win_map)
+	return clamp(resolve_width_spec(col.width, vp, committed_w), min_w, max_w)
 end
 
-local function column_height_bounds(win_count: number, vp: Viewport): (number, number)
-	local n = math.max(1, win_count)
-	local avail_h = math.max(n, vp.h - vp.inner * (n - 1))
-	local min_h = math.min(MIN_WIN_HEIGHT_PX, math.max(1, math.floor(avail_h / n)))
-	local max_h = math.max(min_h, avail_h - (n - 1) * min_h)
+local function window_min_heights(
+	col: ScrollColumn,
+	vp: Viewport,
+	win_map: { [number]: LayoutWindow }
+): ({ number }, number)
+	local n = math.max(1, #col.windows)
+	local total_inner = vp.inner * (n - 1)
+	local avail_h = math.max(n, vp.h - total_inner)
+	local base_min_h = math.min(MIN_WIN_HEIGHT_PX, math.max(1, math.floor(avail_h / n)))
+	local raw_mins: { number } = {}
+	local sum_min = 0
+	for i = 1, #col.windows do
+		local lw = win_map[col.windows[i].id]
+		local hint_min = if lw ~= nil and type(lw.min_height) == "number" and lw.min_height > 0
+			then round(lw.min_height)
+			else 0
+		local hint_max = if lw ~= nil and type(lw.max_height) == "number" and lw.max_height > 0
+			then round(lw.max_height)
+			else 0
+		if hint_max > 0 and hint_min > hint_max then
+			hint_max = hint_min
+		end
+		local mh = base_min_h
+		if hint_min > 0 then
+			if hint_max > 0 and hint_max < base_min_h then
+				mh = math.max(1, hint_min)
+			else
+				mh = math.max(base_min_h, hint_min)
+			end
+		elseif hint_max > 0 and hint_max < base_min_h then
+			mh = math.max(1, hint_max)
+		end
+		raw_mins[i] = mh
+		sum_min += mh
+	end
+	if sum_min <= avail_h then
+		return raw_mins, avail_h
+	end
+	local scaled: { number } = {}
+	local used = 0
+	for i = 1, #col.windows do
+		if i == #col.windows then
+			scaled[i] = math.max(1, avail_h - used)
+		else
+			local rem_after = #col.windows - i
+			local max_i = math.max(1, avail_h - used - rem_after)
+			local v = clamp(math.floor(raw_mins[i] * (avail_h / sum_min)), 1, max_i)
+			scaled[i] = v
+			used += v
+		end
+	end
+	return scaled, avail_h
+end
+
+local function window_height_bounds_for_idx(
+	col: ScrollColumn,
+	win_idx: number,
+	vp: Viewport,
+	win_map: { [number]: LayoutWindow }
+): (number, number)
+	local mins, avail_h = window_min_heights(col, vp, win_map)
+	local min_h = mins[win_idx] or 1
+	local other_min_sum = 0
+	for i = 1, #mins do
+		if i ~= win_idx then
+			other_min_sum += mins[i]
+		end
+	end
+	local max_h = math.max(min_h, avail_h - other_min_sum)
+	local sw = col.windows[win_idx]
+	local lw = if sw ~= nil then win_map[sw.id] else nil
+	if lw ~= nil and type(lw.max_height) == "number" and lw.max_height > 0 then
+		local hint_max = round(lw.max_height)
+		max_h = clamp(hint_max, min_h, max_h)
+	end
 	return min_h, max_h
 end
 
-local function resolve_column_heights(col: ScrollColumn, vp: Viewport): { number }
+local function resolve_column_heights(
+	col: ScrollColumn,
+	vp: Viewport,
+	win_map: { [number]: LayoutWindow }
+): { number }
 	local n = #col.windows
 	local heights: { number } = {}
 	if n == 0 then
@@ -753,87 +882,96 @@ local function resolve_column_heights(col: ScrollColumn, vp: Viewport): { number
 		return heights
 	end
 
-	local total_inner = vp.inner * (n - 1)
-	local avail_h = math.max(n, vp.h - total_inner)
-	local min_h, _ = column_height_bounds(n, vp)
+	local mins, avail_h = window_min_heights(col, vp, win_map)
 
 	local explicit_h: { [number]: number } = {}
 	local explicit_indices: { number } = {}
 	local explicit_sum = 0
+	local explicit_min_sum = 0
 	local auto_indices: { number } = {}
 	local auto_weight_sum = 0.0
+	local reserved_for_auto = 0
 
 	for i = 1, n do
+		local min_i = mins[i] or 1
 		local h = col.windows[i].height
 		if h.kind == "proportion" then
 			local p = clamp(h.value, 0.05, 1.0)
-			local desired = math.max(min_h, round((vp.h + vp.inner) * p - vp.inner))
+			local desired = math.max(min_i, round((vp.h + vp.inner) * p - vp.inner))
 			explicit_h[i] = desired
 			table.insert(explicit_indices, i)
 			explicit_sum += desired
+			explicit_min_sum += min_i
 		elseif h.kind == "fixed" then
-			local desired = math.max(min_h, round(h.px))
+			local desired = math.max(min_i, round(h.px))
 			explicit_h[i] = desired
 			table.insert(explicit_indices, i)
 			explicit_sum += desired
+			explicit_min_sum += min_i
 		else
 			table.insert(auto_indices, i)
 			auto_weight_sum += math.max(0.1, h.weight)
+			reserved_for_auto += min_i
 		end
 	end
 
 	local auto_count = #auto_indices
 	local explicit_count = #explicit_indices
 	if auto_count > 0 then
-		local reserved_for_auto = auto_count * min_h
 		if explicit_sum + reserved_for_auto <= avail_h then
 			for i, val in pairs(explicit_h) do
 				heights[i] = val
 			end
 			local rem = avail_h - explicit_sum
 			local used = 0
+			local rem_min = reserved_for_auto
 			for k = 1, auto_count do
 				local idx = auto_indices[k]
+				local min_i = mins[idx] or 1
+				rem_min -= min_i
 				if k == auto_count then
-					heights[idx] = math.max(min_h, rem - used)
+					heights[idx] = math.max(min_i, rem - used)
 				else
 					local hw = col.windows[idx].height
 					local w_val = if hw.kind == "auto" then math.max(0.1, hw.weight) else 1.0
-					local rem_after = auto_count - k
-					local max_share = math.max(min_h, rem - used - rem_after * min_h)
-					local share = clamp(round(rem * (w_val / auto_weight_sum)), min_h, max_share)
+					local max_share = math.max(min_i, rem - used - rem_min)
+					local share = clamp(round(rem * (w_val / auto_weight_sum)), min_i, max_share)
 					heights[idx] = share
 					used += share
 				end
 			end
 		else
-			-- Scale explicit heights down cleanly while guaranteeing >= min_h for every window.
-			local budget_explicit = math.max(explicit_count * min_h, avail_h - reserved_for_auto)
+			-- Scale explicit heights down cleanly while guaranteeing >= mins[i] for every window.
+			local budget_explicit = math.max(explicit_min_sum, avail_h - reserved_for_auto)
 			local scale = if explicit_sum > 0 then budget_explicit / explicit_sum else 1.0
 			local used = 0
+			local rem_exp_min = explicit_min_sum
 			for k = 1, explicit_count do
 				local idx = explicit_indices[k]
+				local min_i = mins[idx] or 1
+				rem_exp_min -= min_i
 				if k == explicit_count then
-					heights[idx] = math.max(min_h, budget_explicit - used)
+					heights[idx] = math.max(min_i, budget_explicit - used)
 					used += heights[idx]
 				else
-					local rem_after = explicit_count - k
-					local max_scaled = math.max(min_h, budget_explicit - used - rem_after * min_h)
-					local scaled = clamp(round((explicit_h[idx] or min_h) * scale), min_h, max_scaled)
+					local max_scaled = math.max(min_i, budget_explicit - used - rem_exp_min)
+					local scaled = clamp(round((explicit_h[idx] or min_i) * scale), min_i, max_scaled)
 					heights[idx] = scaled
 					used += scaled
 				end
 			end
-			local rem = math.max(auto_count * min_h, avail_h - used)
+			local rem = math.max(reserved_for_auto, avail_h - used)
 			local auto_used = 0
+			local rem_auto_min = reserved_for_auto
 			for k = 1, auto_count do
 				local idx = auto_indices[k]
+				local min_i = mins[idx] or 1
+				rem_auto_min -= min_i
 				if k == auto_count then
-					heights[idx] = math.max(min_h, rem - auto_used)
+					heights[idx] = math.max(min_i, rem - auto_used)
 				else
-					local rem_after = auto_count - k
-					local max_share = math.max(min_h, rem - auto_used - rem_after * min_h)
-					local share = clamp(round(rem / auto_count), min_h, max_share)
+					local max_share = math.max(min_i, rem - auto_used - rem_auto_min)
+					local share = clamp(round(rem / auto_count), min_i, max_share)
 					heights[idx] = share
 					auto_used += share
 				end
@@ -843,13 +981,15 @@ local function resolve_column_heights(col: ScrollColumn, vp: Viewport): { number
 		-- Every window has an explicit height; normalize proportionally without starving any window.
 		local scale = if explicit_sum > 0 then avail_h / explicit_sum else 1.0
 		local used = 0
+		local rem_min = explicit_min_sum
 		for i = 1, n do
+			local min_i = mins[i] or 1
+			rem_min -= min_i
 			if i == n then
-				heights[i] = math.max(min_h, avail_h - used)
+				heights[i] = math.max(min_i, avail_h - used)
 			else
-				local rem_after = n - i
-				local max_val = math.max(min_h, avail_h - used - rem_after * min_h)
-				local val = clamp(round((explicit_h[i] or min_h) * scale), min_h, max_val)
+				local max_val = math.max(min_i, avail_h - used - rem_min)
+				local val = clamp(round((explicit_h[i] or min_i) * scale), min_i, max_val)
 				heights[i] = val
 				used += val
 			end
@@ -1544,7 +1684,7 @@ local function apply_column_width_spec(
 	end
 
 	local cur_w = resolve_column_width(col, vp, win_map)
-	local min_w = math.min(MIN_COL_WIDTH_PX, vp.w)
+	local min_w, max_w = column_width_bounds(col, vp, win_map)
 
 	if s == "auto" then
 		col.width = { kind = "auto" }
@@ -1560,8 +1700,11 @@ local function apply_column_width_spec(
 		local delta = tonumber(val_pct)
 		if is_finite(delta) then
 			local dir = if sign_pct == "-" then -1.0 else 1.0
-			local cur_p = (cur_w + vp.inner) / math.max(1, vp.w + vp.inner)
-			local next_p = clamp(cur_p + dir * ((delta :: number) / 100.0), 0.05, 1.0)
+			local denom = math.max(1, vp.w + vp.inner)
+			local cur_p = (cur_w + vp.inner) / denom
+			local lo_p = clamp((min_w + vp.inner) / denom, 0.05, 1.0)
+			local hi_p = clamp((max_w + vp.inner) / denom, lo_p, 1.0)
+			local next_p = clamp(cur_p + dir * ((delta :: number) / 100.0), lo_p, hi_p)
 			col.width = { kind = "proportion", value = next_p }
 			col.maximized = false
 			col.saved_width = nil
@@ -1579,7 +1722,7 @@ local function apply_column_width_spec(
 		local delta = tonumber(val_px)
 		if is_finite(delta) then
 			local dir = if sign_px == "-" then -1.0 else 1.0
-			local next_px = clamp(round(cur_w + dir * (delta :: number)), min_w, vp.w)
+			local next_px = clamp(round(cur_w + dir * (delta :: number)), min_w, max_w)
 			col.width = { kind = "fixed", px = next_px }
 			col.maximized = false
 			col.saved_width = nil
@@ -1592,7 +1735,7 @@ local function apply_column_width_spec(
 	local parsed = parse_column_width_token(s)
 	if parsed ~= nil then
 		if parsed.kind == "fixed" then
-			col.width = { kind = "fixed", px = clamp(parsed.px, min_w, vp.w) }
+			col.width = { kind = "fixed", px = clamp(parsed.px, min_w, max_w) }
 		else
 			col.width = parsed
 		end
@@ -1606,18 +1749,23 @@ local function apply_column_width_spec(
 end
 
 local function apply_window_height_spec(
-	win: ScrollWindow,
+	col: ScrollColumn,
+	win_idx: number,
 	cur_h: number,
 	spec_raw: string,
 	vp: Viewport,
-	win_count: number
+	win_map: { [number]: LayoutWindow }
 ): boolean
+	local win = col.windows[win_idx]
+	if win == nil then
+		return false
+	end
 	local s = string.lower(trim(spec_raw))
 	if s == "" then
 		return false
 	end
 
-	local min_h, max_h = column_height_bounds(win_count, vp)
+	local min_h, max_h = window_height_bounds_for_idx(col, win_idx, vp, win_map)
 
 	if s == "auto" then
 		win.height = { kind = "auto", weight = 1.0 }
@@ -1630,8 +1778,11 @@ local function apply_window_height_spec(
 		local delta = tonumber(val_pct)
 		if is_finite(delta) then
 			local dir = if sign_pct == "-" then -1.0 else 1.0
-			local cur_p = (cur_h + vp.inner) / math.max(1, vp.h + vp.inner)
-			local next_p = clamp(cur_p + dir * ((delta :: number) / 100.0), 0.05, 1.0)
+			local denom = math.max(1, vp.h + vp.inner)
+			local cur_p = (cur_h + vp.inner) / denom
+			local lo_p = clamp((min_h + vp.inner) / denom, 0.05, 1.0)
+			local hi_p = clamp((max_h + vp.inner) / denom, lo_p, 1.0)
+			local next_p = clamp(cur_p + dir * ((delta :: number) / 100.0), lo_p, hi_p)
 			win.height = { kind = "proportion", value = next_p }
 			win.preset_height_idx = nil
 			return true
@@ -2230,21 +2381,25 @@ function ScrollLayout.on_event(
 		local col = state.columns[col_idx]
 		if event.dx ~= 0 then
 			local cur_w = resolve_column_width(col, vp, win_map)
-			local min_w = math.min(MIN_COL_WIDTH_PX, vp.w)
-			local next_w = clamp(round(cur_w + event.dx), min_w, vp.w)
-			col.width = { kind = "fixed", px = next_w }
-			col.maximized = false
-			col.saved_width = nil
-			col.preset_width_idx = nil
+			local min_w, max_w = column_width_bounds(col, vp, win_map)
+			local next_w = clamp(round(cur_w + event.dx), min_w, max_w)
+			if next_w ~= cur_w then
+				col.width = { kind = "fixed", px = next_w }
+				col.maximized = false
+				col.saved_width = nil
+				col.preset_width_idx = nil
+			end
 		end
 
 		if event.dy ~= 0 and #col.windows > 1 then
-			local heights = resolve_column_heights(col, vp)
+			local heights = resolve_column_heights(col, vp, win_map)
 			local cur_h = heights[win_idx] or vp.h
-			local min_h, max_h = column_height_bounds(#col.windows, vp)
+			local min_h, max_h = window_height_bounds_for_idx(col, win_idx, vp, win_map)
 			local next_h = clamp(round(cur_h + event.dy), min_h, max_h)
-			col.windows[win_idx].height = { kind = "fixed", px = next_h }
-			col.windows[win_idx].preset_height_idx = nil
+			if next_h ~= cur_h then
+				col.windows[win_idx].height = { kind = "fixed", px = next_h }
+				col.windows[win_idx].preset_height_idx = nil
+			end
 		end
 
 		state.manual_camera = false
@@ -2287,7 +2442,7 @@ function ScrollLayout.on_event(
 			}
 			return state, { handled = true, drop_preview = preview }
 		else
-			local heights = resolve_column_heights(col, vp)
+			local heights = resolve_column_heights(col, vp, win_map)
 			state.active_drag = {
 				kind = "resize",
 				window = event.window,
@@ -2348,9 +2503,9 @@ function ScrollLayout.on_event(
 
 			if edges == nil or edges.left or edges.right then
 				local sign_x = if edges ~= nil and edges.left and not edges.right then -1.0 else 1.0
-				local min_w = math.min(MIN_COL_WIDTH_PX, vp.w)
+				local min_w, max_w = column_width_bounds(col, vp, win_map)
 				local base_w = drag.start_col_w or spans[col_idx].width
-				local next_w = clamp(round(base_w + dx * sign_x), min_w, vp.w)
+				local next_w = clamp(round(base_w + dx * sign_x), min_w, max_w)
 				col.width = { kind = "fixed", px = next_w }
 				col.maximized = false
 				col.saved_width = nil
@@ -2359,7 +2514,7 @@ function ScrollLayout.on_event(
 
 			if #col.windows > 1 and col.display == "tiled" and edges ~= nil and (edges.top or edges.bottom) then
 				local sign_y = if edges.top and not edges.bottom then -1.0 else 1.0
-				local min_h, max_h = column_height_bounds(#col.windows, vp)
+				local min_h, max_h = window_height_bounds_for_idx(col, win_idx, vp, win_map)
 				local base_h = drag.start_win_h or round(vp.h / #col.windows)
 				local next_h = clamp(round(base_h + dy * sign_y), min_h, max_h)
 				col.windows[win_idx].height = { kind = "fixed", px = next_h }
@@ -2741,9 +2896,9 @@ function ScrollLayout.on_command(
 
 	elseif command == "set_window_height" then
 		if type(args.spec) == "string" then
-			local heights = resolve_column_heights(col, vp)
+			local heights = resolve_column_heights(col, vp, win_map)
 			local cur_h = heights[win_idx] or vp.h
-			if apply_window_height_spec(sw, cur_h, args.spec, vp, #col.windows) then
+			if apply_window_height_spec(col, win_idx, cur_h, args.spec, vp, win_map) then
 				return state, { handled = true }
 			end
 		end
@@ -3124,7 +3279,7 @@ function ScrollLayout.compute(ctx: LayoutContext, state_opt: ScrollWorkspaceStat
 				end
 			end
 		else
-			local heights = resolve_column_heights(col, vp)
+			local heights = resolve_column_heights(col, vp, win_map)
 			local cur_y = vp.y0
 			for j = 1, #col.windows do
 				local sw = col.windows[j]
