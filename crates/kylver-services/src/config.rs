@@ -7,7 +7,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub use kylver_core::{LidCloseAction, PowerButtonAction};
+pub use kylver_core::{
+    DEFAULT_WORKSPACE_COUNT, LidCloseAction, MAX_WORKSPACE_COUNT, MIN_WORKSPACE_COUNT,
+    PowerButtonAction, clamp_workspace_count,
+};
 use kylver_tokens::{XdgEnv, kylver_data_file_candidates};
 use serde::{Deserialize, Serialize};
 
@@ -1101,10 +1104,20 @@ fn clamp_finite(value: f32, default: f32, min: f32, max: f32) -> f32 {
     }
 }
 
+const fn default_workspace_count() -> u32 {
+    DEFAULT_WORKSPACE_COUNT
+}
+
 /// Top-level Kylver shell configuration loaded from `~/.config/kylver/shell.toml`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShellConfig {
+    /// Configured minimum number of workspace slots (`1..=10`, default `5`).
+    ///
+    /// Synchronized across the compositor, overview, built-in status bar, and
+    /// `kylver.workspaces` bar widget.
+    #[serde(default = "default_workspace_count")]
+    pub workspace_count: u32,
     /// General shell preferences (such as preferred text editor).
     pub general: GeneralConfig,
     /// Status bar behavior and visual configuration.
@@ -1125,6 +1138,24 @@ pub struct ShellConfig {
     pub audio: AudioPreferencesConfig,
     /// Luau shell extension enablement and per-extension setting overrides.
     pub extensions: ExtensionsConfig,
+}
+
+impl Default for ShellConfig {
+    fn default() -> Self {
+        Self {
+            workspace_count: DEFAULT_WORKSPACE_COUNT,
+            general: GeneralConfig::default(),
+            bar: BarConfig::default(),
+            launcher: LauncherConfig::default(),
+            scrollbars: ScrollbarsConfig::default(),
+            notifications: NotificationsConfig::default(),
+            idle: IdleConfig::default(),
+            power: PowerPolicyConfig::default(),
+            lock: LockConfig::default(),
+            audio: AudioPreferencesConfig::default(),
+            extensions: ExtensionsConfig::default(),
+        }
+    }
 }
 
 impl ShellConfig {
@@ -1274,6 +1305,7 @@ impl ShellConfig {
     #[must_use]
     pub fn normalized(self) -> Self {
         Self {
+            workspace_count: clamp_workspace_count(self.workspace_count),
             general: self.general.normalized(),
             bar: self.bar.normalized(),
             launcher: self.launcher.normalized(),
@@ -2401,5 +2433,50 @@ lock_before_suspend = false
         assert!(!merged.lock.show_media());
         assert!(!merged.lock.lock_on_sleep);
         assert!(!merged.lock.lock_before_suspend());
+    }
+
+    #[test]
+    fn workspace_count_serde_roundtrip_default_clamping_and_layered_override() {
+        // 1. Backwards-compatible default when omitted from shell.toml.
+        let empty = ShellConfig::from_toml_str("").expect("parse empty shell.toml");
+        assert_eq!(empty.workspace_count, DEFAULT_WORKSPACE_COUNT);
+        assert_eq!(ShellConfig::default().workspace_count, 5);
+
+        // 2. Range clamping on parse and normalize (0 -> 1, 99 -> 10).
+        let low = ShellConfig::from_toml_str("workspace_count = 0\n").expect("parse low count");
+        assert_eq!(low.workspace_count, MIN_WORKSPACE_COUNT);
+        let high = ShellConfig::from_toml_str("workspace_count = 99\n").expect("parse high count");
+        assert_eq!(high.workspace_count, MAX_WORKSPACE_COUNT);
+
+        // 3. Pretty TOML round-trip + atomic persistence.
+        let custom = ShellConfig {
+            workspace_count: 8,
+            ..ShellConfig::default()
+        };
+        let toml_text = custom
+            .to_toml_string_pretty()
+            .expect("serialize shell.toml with workspace_count");
+        assert!(
+            toml_text.contains("workspace_count = 8"),
+            "expected top-level workspace_count = 8 in:\n{toml_text}"
+        );
+        let reparsed = ShellConfig::from_toml_str(&toml_text).expect("reparse workspace_count");
+        assert_eq!(reparsed.workspace_count, 8);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("shell.toml");
+        custom.save_atomic(&path).expect("save atomic");
+        let loaded = ShellConfig::load_from_path(&path).expect("load saved shell.toml");
+        assert_eq!(loaded.workspace_count, 8);
+
+        // 4. Layered merge: user shell.toml overrides system shell.toml.
+        let sys_path = dir.path().join("system/shell.toml");
+        let user_path = dir.path().join("user/shell.toml");
+        fs::create_dir_all(sys_path.parent().expect("sys parent")).expect("mkdir sys");
+        fs::create_dir_all(user_path.parent().expect("user parent")).expect("mkdir user");
+        fs::write(&sys_path, "workspace_count = 6\n").expect("write sys");
+        fs::write(&user_path, "workspace_count = 10\n").expect("write user");
+        let merged = ShellConfig::load_layered(&[sys_path, user_path]).expect("load layered");
+        assert_eq!(merged.workspace_count, 10);
     }
 }

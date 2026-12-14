@@ -26,8 +26,9 @@ use std::{
 };
 
 use kylver_core::{
-    DEFAULT_MAX_GHOST_CARDS, DEFAULT_OVERVIEW_CELL_SIZE, MAX_GHOST_CARDS_HARD_CAP,
-    MAX_OVERVIEW_CELL_SIZE, MIN_OVERVIEW_CELL_SIZE, StashSuspendState, WindowId,
+    DEFAULT_MAX_GHOST_CARDS, DEFAULT_OVERVIEW_CELL_SIZE, DEFAULT_WORKSPACE_COUNT,
+    MAX_GHOST_CARDS_HARD_CAP, MAX_OVERVIEW_CELL_SIZE, MIN_OVERVIEW_CELL_SIZE, StashSuspendState,
+    WindowId, clamp_workspace_count,
 };
 use kylver_protocol::ipc::ActivitySnapshot;
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
@@ -345,6 +346,95 @@ impl OverviewConfig {
     }
 
     /// Loads layered `[overview]` configuration from `/usr/share/kylver/shell.toml`,
+    /// `$XDG_CONFIG_HOME/kylver/shell.toml` (falling back to `~/.config/kylver/shell.toml`), and
+    /// optional fallback `kylver.toml`.
+    #[must_use]
+    pub fn load_default() -> Self {
+        let mut layers = vec![PathBuf::from(SYSTEM_SHELL_CONFIG_PATH)];
+        if let Some(cfg_dir) = user_config_root() {
+            layers.push(cfg_dir.join(USER_SHELL_CONFIG_REL));
+            layers.push(cfg_dir.join(FALLBACK_COMPOSITOR_CONFIG_REL));
+        }
+        Self::load_layered(&layers)
+    }
+}
+
+/// Top-level workspace count configuration parsed from `shell.toml` / `kylver.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceConfig {
+    /// Configured minimum number of workspace slots (`1..=10`, default `5`).
+    pub workspace_count: u32,
+}
+
+impl Default for WorkspaceConfig {
+    fn default() -> Self {
+        Self {
+            workspace_count: DEFAULT_WORKSPACE_COUNT,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct WorkspaceConfigEnvelope {
+    workspace_count: Option<u32>,
+}
+
+impl WorkspaceConfig {
+    /// Returns a copy with `workspace_count` clamped to `1..=10`.
+    #[must_use]
+    pub const fn sanitized(self) -> Self {
+        Self {
+            workspace_count: clamp_workspace_count(self.workspace_count),
+        }
+    }
+
+    /// Parses top-level `workspace_count` from a full TOML configuration document.
+    ///
+    /// Missing keys fall back to [`WorkspaceConfig::default`] (`5`); out-of-range values are
+    /// clamped into `1..=10`.
+    ///
+    /// # Errors
+    /// Returns [`toml::de::Error`] if `raw` is not valid TOML or has a mistyped
+    /// `workspace_count` field.
+    pub fn from_toml_str(raw: &str) -> Result<Self, toml::de::Error> {
+        let env: WorkspaceConfigEnvelope = toml::from_str(raw)?;
+        let mut cfg = Self::default();
+        if let Some(count) = env.workspace_count {
+            cfg.workspace_count = clamp_workspace_count(count);
+        }
+        Ok(cfg.sanitized())
+    }
+
+    /// Loads workspace count configuration by merging each existing TOML layer in ascending
+    /// precedence order (later layers override earlier layers).
+    #[must_use]
+    pub fn load_layered(paths: &[PathBuf]) -> Self {
+        let mut cfg = Self::default();
+        for path in paths {
+            let Ok(raw) = fs::read_to_string(path) else {
+                continue;
+            };
+            match toml::from_str::<WorkspaceConfigEnvelope>(&raw) {
+                Ok(env) => {
+                    if let Some(count) = env.workspace_count {
+                        cfg.workspace_count = clamp_workspace_count(count);
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed to parse workspace_count config layer; skipping"
+                    );
+                }
+            }
+        }
+        cfg.sanitized()
+    }
+
+    /// Loads layered workspace count configuration from `/usr/share/kylver/shell.toml`,
     /// `$XDG_CONFIG_HOME/kylver/shell.toml` (falling back to `~/.config/kylver/shell.toml`), and
     /// optional fallback `kylver.toml`.
     #[must_use]
@@ -2151,5 +2241,51 @@ mod tests {
             vec![(WindowId(4), StashSuspendState::ProcessFrozen)]
         );
         assert_eq!(log.lock().expect("lock").frozen.len(), 2);
+    }
+
+    #[test]
+    fn workspace_config_toml_defaults_clamping_and_layered_merge() {
+        assert_eq!(WorkspaceConfig::default().workspace_count, 5);
+        assert_eq!(
+            WorkspaceConfig::from_toml_str("")
+                .expect("empty toml")
+                .workspace_count,
+            5
+        );
+        assert_eq!(
+            WorkspaceConfig::from_toml_str("workspace_count = 0\n")
+                .expect("low clamp")
+                .workspace_count,
+            1
+        );
+        assert_eq!(
+            WorkspaceConfig::from_toml_str("workspace_count = 42\n")
+                .expect("high clamp")
+                .workspace_count,
+            10
+        );
+        assert_eq!(
+            WorkspaceConfig::from_toml_str("workspace_count = 8\n[bar]\nfloating = true\n")
+                .expect("full shell.toml")
+                .workspace_count,
+            8
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sys = dir.path().join("sys-shell.toml");
+        let user = dir.path().join("user-shell.toml");
+        fs::write(&sys, "workspace_count = 4\n").expect("write sys");
+        fs::write(&user, "workspace_count = 9\n").expect("write user");
+        assert_eq!(
+            WorkspaceConfig::load_layered(&[sys.clone(), user.clone()]).workspace_count,
+            9
+        );
+
+        fs::write(&user, "workspace_count = \"bad\"\n").expect("write invalid user");
+        assert_eq!(
+            WorkspaceConfig::load_layered(&[sys, user]).workspace_count,
+            4,
+            "malformed user layer must preserve valid earlier layer"
+        );
     }
 }

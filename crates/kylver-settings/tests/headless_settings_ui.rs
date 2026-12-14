@@ -3382,3 +3382,95 @@ fn appearance_window_spacing_controls_update_persist_search_and_render_cleanly()
     assert_eq!(reloaded.snapshot().tokens.space.inner_gap_px(), 0);
     assert_eq!(reloaded.snapshot().tokens.space.outer_gap_px(), 22);
 }
+
+#[test]
+fn bar_workspace_count_stepper_persists_clamps_clears_legacy_min_slots_and_searches_cleanly() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    // Seed a legacy extension-local `min_slots` override so we verify the unified Settings
+    // control clears it when updated.
+    {
+        let mut cfg = host.shell_config();
+        let _ = cfg.extensions.set_extension_setting(
+            "kylver.workspaces",
+            "min_slots",
+            serde_json::json!(7),
+        );
+        host.save_shell_config(&cfg).expect("seed legacy min_slots");
+    }
+
+    let state = SettingsState::new(
+        Arc::clone(&host) as Arc<dyn KylverSettingsHost>,
+        SettingsPage::Bar,
+    );
+    assert_eq!(state.shell_config.workspace_count, 5);
+
+    // Search keywords ("workspaces", "count", "slots") must match the Bar page.
+    for query in ["workspaces", "count", "slots"] {
+        assert!(
+            kylver_settings::pages::bar::matches_search(&state, query),
+            "Bar page search must match `{query}`"
+        );
+    }
+
+    let mut rt = CpuPanelRuntime::new(
+        kylver_settings::APP_ID,
+        state,
+        view,
+        (SETTINGS_WIDTH, 2400.0),
+        1.0,
+    )
+    .expect("settings runtime");
+    let _ = step_expect_frame(&mut rt, "bar workspace count initial");
+
+    // Clicking `+` increments workspace_count from 5 -> 6 and clears legacy min_slots.
+    let (inc_x, inc_y) = rt
+        .runtime()
+        .find("bar-workspace-count-inc")
+        .expect("workspace count + button");
+    dispatch_pointer_button(&mut rt, inc_x, inc_y, PointerButton::Primary, true);
+    let _ = step_expect_frame(&mut rt, "ws count inc down");
+    dispatch_pointer_button(&mut rt, inc_x, inc_y, PointerButton::Primary, false);
+    let _ = step_expect_frame(&mut rt, "ws count inc up");
+
+    assert_eq!(host.shell_config().workspace_count, 6);
+    assert!(
+        host.shell_config()
+            .extensions
+            .extension_settings_json("kylver.workspaces")
+            .get("min_slots")
+            .is_none(),
+        "updating unified workspace_count must clear legacy kylver.workspaces.min_slots override"
+    );
+
+    // Clicking `-` decrements workspace_count from 6 -> 5.
+    let (dec_x, dec_y) = rt
+        .runtime()
+        .find("bar-workspace-count-dec")
+        .expect("workspace count - button");
+    dispatch_pointer_button(&mut rt, dec_x, dec_y, PointerButton::Primary, true);
+    let _ = step_expect_frame(&mut rt, "ws count dec down");
+    dispatch_pointer_button(&mut rt, dec_x, dec_y, PointerButton::Primary, false);
+    let _ = step_expect_frame(&mut rt, "ws count dec up");
+    assert_eq!(host.shell_config().workspace_count, 5);
+
+    // Clamping bounds via SettingsState::set_workspace_count (0 -> 1, 99 -> 10).
+    rt.update_state(|s, _| {
+        s.set_workspace_count(99);
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "ws count max");
+    assert_eq!(host.shell_config().workspace_count, 10);
+
+    rt.update_state(|s, _| {
+        s.set_workspace_count(0);
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "ws count min");
+    assert_eq!(host.shell_config().workspace_count, 1);
+
+    assert!(
+        rt.runtime().live_only_warnings().is_empty(),
+        "Bar page workspace count stepper must produce zero live_only_warnings: {:?}",
+        rt.runtime().live_only_warnings()
+    );
+}

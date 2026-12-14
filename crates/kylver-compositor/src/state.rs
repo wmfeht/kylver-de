@@ -245,7 +245,7 @@ use crate::{
     shell_supervisor::{ShellOwnershipMode, SupervisorStatus},
     stash::{
         OverviewConfig, StashConfig, StashEvalDecision, StashSuspendManager, StashWindowContext,
-        open_pidfd,
+        WorkspaceConfig, open_pidfd,
     },
     syncobj::{
         SyncobjInitStatus, build_vulkan_dmabuf_feedback, clear_surface_sync_points,
@@ -291,9 +291,6 @@ impl XdgOutputManager {
 pub struct KylverXdgOutputUserData;
 
 pub use crate::syncobj::{SurfaceSyncPoints, vulkan_dmabuf_formats};
-
-/// Minimum number of workspace slots included in [`CompositorSnapshot`] broadcasts.
-const MIN_WORKSPACE_SLOTS: u32 = 5;
 
 /// Minimum elapsed time between accepted `xdg_system_bell_v1::ring` requests per client (or for
 /// unattributed / global visual bell pulses) to prevent bell storms from misbehaving clients.
@@ -1702,6 +1699,12 @@ impl KylverState {
         core.set_overview_config(overview_cfg.cell_size, overview_cfg.max_ghost_cards);
 
         #[cfg(test)]
+        let workspace_cfg = WorkspaceConfig::default();
+        #[cfg(not(test))]
+        let workspace_cfg = WorkspaceConfig::load_default();
+        let _ = core.set_workspace_count(workspace_cfg.workspace_count);
+
+        #[cfg(test)]
         let frame_scheduling = FrameSchedulingConfig::default();
         #[cfg(not(test))]
         let frame_scheduling = FrameSchedulingConfig::load_default();
@@ -2980,7 +2983,7 @@ impl KylverState {
 
         let workspaces = self
             .core
-            .workspace_summaries(MIN_WORKSPACE_SLOTS)
+            .configured_workspace_summaries()
             .into_iter()
             .map(|ws| WorkspaceSnapshot {
                 id: ws.id,
@@ -3032,6 +3035,7 @@ impl KylverState {
             shell_connected: self.shell.is_connected(),
             theme_name: theme.tokens.name.clone(),
             roundness_percent,
+            workspace_count: self.core.workspace_count(),
             workspaces,
             windows: self.window_summaries(),
             outputs,
@@ -3925,6 +3929,23 @@ impl KylverState {
         self.metadata_revision = self.metadata_revision.wrapping_add(1);
     }
 
+    /// Returns the configured minimum number of persistent workspace slots (`1..=10`).
+    #[must_use]
+    pub const fn workspace_count(&self) -> u32 {
+        self.core.workspace_count()
+    }
+
+    /// Updates the configured minimum number of persistent workspace slots (`1..=10`) live,
+    /// broadcasting an updated [`CompositorSnapshot`] to `kylver-shell` whenever the count
+    /// changes.
+    pub fn set_workspace_count(&mut self, count: u32) {
+        if self.core.set_workspace_count(count) {
+            self.metadata_revision = self.metadata_revision.wrapping_add(1);
+            self.needs_redraw = true;
+            self.push_shell_state_snapshot();
+        }
+    }
+
     /// Returns the active DRM late-latching [`FrameSchedulingConfig`].
     #[must_use]
     pub const fn frame_scheduling_config(&self) -> FrameSchedulingConfig {
@@ -3937,19 +3958,21 @@ impl KylverState {
         self.frame_scheduling = config.sanitized();
     }
 
-    /// Reloads layered `[stash]`, `[overview]`, and `[compositor]` sections from `shell.toml` /
-    /// `kylver.toml` default paths and applies them live.
+    /// Reloads layered `workspace_count`, `[stash]`, `[overview]`, and `[compositor]` settings
+    /// from `shell.toml` / `kylver.toml` default paths and applies them live.
     pub fn reload_shell_toml_config(&mut self) {
         self.set_stash_config(StashConfig::load_default());
         self.set_overview_config(OverviewConfig::load_default());
+        self.set_workspace_count(WorkspaceConfig::load_default().workspace_count);
         self.set_frame_scheduling_config(FrameSchedulingConfig::load_default());
     }
 
-    /// Reloads layered `[stash]`, `[overview]`, and `[compositor]` sections from explicit `paths`
-    /// in ascending precedence order and applies them live.
+    /// Reloads layered `workspace_count`, `[stash]`, `[overview]`, and `[compositor]` settings
+    /// from explicit `paths` in ascending precedence order and applies them live.
     pub fn reload_shell_toml_from_paths(&mut self, paths: &[PathBuf]) {
         self.set_stash_config(StashConfig::load_layered(paths));
         self.set_overview_config(OverviewConfig::load_layered(paths));
+        self.set_workspace_count(WorkspaceConfig::load_layered(paths).workspace_count);
         self.set_frame_scheduling_config(FrameSchedulingConfig::load_layered(paths));
     }
 
@@ -6621,6 +6644,9 @@ impl KylverState {
                     b - b'0',
                 ))]);
             }
+            if b == b'0' {
+                return OverviewKeyOutcome::Actions(vec![Action::SwitchWorkspace(10)]);
+            }
         }
 
         if modifiers.ctrl && !modifiers.mod_key && key.len() == 1 {
@@ -6629,6 +6655,9 @@ impl KylverState {
                 return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectIndex(
                     usize::from(b - b'1'),
                 )]);
+            }
+            if b == b'0' {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectIndex(9)]);
             }
         }
 
@@ -15257,8 +15286,16 @@ mod tests {
             OverviewKeyOutcome::Actions(ref a) if a == &[Action::SwitchWorkspace(3)]
         ));
         assert!(matches!(
+            state.overview_key_outcome("0", mod_key, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::SwitchWorkspace(10)]
+        ));
+        assert!(matches!(
             state.overview_key_outcome("2", ctrl, None),
             OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectIndex(1)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("0", ctrl, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectIndex(9)]
         ));
 
         let shift = KeyModifiers {
@@ -29076,5 +29113,90 @@ mod tests {
                 fullscreen: false,
             });
         }
+    }
+
+    #[test]
+    fn workspace_count_hot_reload_updates_snapshot_and_preserves_occupied_workspaces() {
+        let display = Display::<KylverState>::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "wayland-ws-count".to_owned(),
+            Size::new(1920, 1080),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("state");
+
+        // Default is 5 workspaces.
+        assert_eq!(state.workspace_count(), 5);
+        let initial = state.compositor_snapshot();
+        assert_eq!(initial.workspace_count, 5);
+        assert_eq!(
+            initial
+                .workspaces
+                .iter()
+                .map(|ws| ws.id)
+                .collect::<Vec<u32>>(),
+            vec![1, 2, 3, 4, 5]
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shell_toml = dir.path().join("shell.toml");
+
+        // Reloading shell.toml with workspace_count = 10 updates snapshot live.
+        std::fs::write(&shell_toml, "workspace_count = 10\n").expect("write 10");
+        state.reload_shell_toml_from_paths(std::slice::from_ref(&shell_toml));
+        assert_eq!(state.workspace_count(), 10);
+        let snap10 = state.compositor_snapshot();
+        assert_eq!(snap10.workspace_count, 10);
+        assert_eq!(
+            snap10
+                .workspaces
+                .iter()
+                .map(|ws| ws.id)
+                .collect::<Vec<u32>>(),
+            (1..=10).collect::<Vec<u32>>()
+        );
+
+        // Open a window on workspace 9, return to workspace 1, then lower workspace_count to 4.
+        state.dispatch(Action::SwitchWorkspace(9));
+        let win_id = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: win_id });
+        state.dispatch(Action::SwitchWorkspace(1));
+
+        std::fs::write(&shell_toml, "workspace_count = 4\n").expect("write 4");
+        state.reload_shell_toml_from_paths(std::slice::from_ref(&shell_toml));
+        assert_eq!(state.workspace_count(), 4);
+        let snap4 = state.compositor_snapshot();
+        assert_eq!(snap4.workspace_count, 4);
+        assert_eq!(
+            snap4
+                .workspaces
+                .iter()
+                .map(|ws| ws.id)
+                .collect::<Vec<u32>>(),
+            vec![1, 2, 3, 4, 9],
+            "occupied workspace 9 must remain visible when workspace_count is lowered"
+        );
+        assert_eq!(
+            snap4
+                .workspaces
+                .iter()
+                .find(|ws| ws.id == 9)
+                .expect("ws 9")
+                .window_count,
+            1
+        );
+
+        // Out-of-range values clamp to 1..=10.
+        std::fs::write(&shell_toml, "workspace_count = 0\n").expect("write 0");
+        state.reload_shell_toml_from_paths(std::slice::from_ref(&shell_toml));
+        assert_eq!(state.workspace_count(), 1);
+
+        std::fs::write(&shell_toml, "workspace_count = 25\n").expect("write 25");
+        state.reload_shell_toml_from_paths(&[shell_toml]);
+        assert_eq!(state.workspace_count(), 10);
     }
 }

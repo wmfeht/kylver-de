@@ -593,6 +593,7 @@ fn fallback_keybind(chord: &KeyChord, ctx: &WorkflowContext) -> Option<Vec<Actio
         (false, "7") => Some(vec![Action::SwitchWorkspace(7)]),
         (false, "8") => Some(vec![Action::SwitchWorkspace(8)]),
         (false, "9") => Some(vec![Action::SwitchWorkspace(9)]),
+        (false, "0") => Some(vec![Action::SwitchWorkspace(10)]),
         (true, "1") => Some(vec![Action::MoveFocusedToWorkspace(1)]),
         (true, "2") => Some(vec![Action::MoveFocusedToWorkspace(2)]),
         (true, "3") => Some(vec![Action::MoveFocusedToWorkspace(3)]),
@@ -602,6 +603,7 @@ fn fallback_keybind(chord: &KeyChord, ctx: &WorkflowContext) -> Option<Vec<Actio
         (true, "7") => Some(vec![Action::MoveFocusedToWorkspace(7)]),
         (true, "8") => Some(vec![Action::MoveFocusedToWorkspace(8)]),
         (true, "9") => Some(vec![Action::MoveFocusedToWorkspace(9)]),
+        (true, "0") => Some(vec![Action::MoveFocusedToWorkspace(10)]),
         (false, "space") => Some(vec![Action::ToggleLauncher]),
         (false, "comma") => Some(vec![Action::OpenSettings { page: None }]),
         (false, "o") => Some(vec![Action::ToggleOverview]),
@@ -1965,31 +1967,32 @@ return M
         let bundled = WorkflowRegistry::discover(vec![workflows_root]);
         let fallback = WorkflowRegistry::discover(Vec::new());
 
-        // 1. Both bundled Luau workflow and fallback cover Mod+1..9 and Mod+Shift+1..9.
-        for ws in 1..=9_u32 {
+        // 1. Both bundled Luau workflow and fallback cover Mod+1..9, Mod+0 (ws 10) and Shift variants.
+        for ws in 1..=10_u32 {
+            let key_digit = if ws == 10 { 0 } else { ws };
             let switch_chord =
-                KeyChord::parse(&format!("Mod+{ws}")).expect("parse workspace switch chord");
-            let move_chord =
-                KeyChord::parse(&format!("Mod+Shift+{ws}")).expect("parse workspace move chord");
+                KeyChord::parse(&format!("Mod+{key_digit}")).expect("parse workspace switch chord");
+            let move_chord = KeyChord::parse(&format!("Mod+Shift+{key_digit}"))
+                .expect("parse workspace move chord");
             assert_eq!(
                 bundled.dispatch_key(&switch_chord, &ctx),
                 Some(vec![Action::SwitchWorkspace(ws)]),
-                "bundled Mod+{ws}"
+                "bundled Mod+{key_digit}"
             );
             assert_eq!(
                 fallback.dispatch_key(&switch_chord, &ctx),
                 Some(vec![Action::SwitchWorkspace(ws)]),
-                "fallback Mod+{ws}"
+                "fallback Mod+{key_digit}"
             );
             assert_eq!(
                 bundled.dispatch_key(&move_chord, &ctx),
                 Some(vec![Action::MoveFocusedToWorkspace(ws)]),
-                "bundled Mod+Shift+{ws}"
+                "bundled Mod+Shift+{key_digit}"
             );
             assert_eq!(
                 fallback.dispatch_key(&move_chord, &ctx),
                 Some(vec![Action::MoveFocusedToWorkspace(ws)]),
-                "fallback Mod+Shift+{ws}"
+                "fallback Mod+Shift+{key_digit}"
             );
         }
 

@@ -141,6 +141,13 @@ impl KylverCompositorSnapshot {
         })
     }
 
+    /// Returns the configured minimum number of workspace slots reported by the compositor
+    /// (`1..=10`, default `5`).
+    #[must_use]
+    pub const fn workspace_count(&self) -> u32 {
+        crate::clamp_workspace_count(self.raw.workspace_count)
+    }
+
     /// Returns all known workspaces.
     #[must_use]
     pub fn workspaces(&self) -> &[WorkspaceSnapshot] {

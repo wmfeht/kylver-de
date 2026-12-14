@@ -35,8 +35,8 @@ use kylver_services::io_host::{
 use kylver_services::notifications::{IncomingNotification, InvokeTarget, NotificationUrgency};
 use kylver_services::polkit::SubmitOutcome;
 use kylver_services::{
-    ExtensionsConfig, ServiceError, ServiceHub, ServiceSlice, SessionPowerAction, ShellSnapshot,
-    SliceRevisions, ThemeService, tz,
+    ExtensionsConfig, ServiceError, ServiceHub, ServiceSlice, SessionPowerAction, ShellConfig,
+    ShellSnapshot, SliceRevisions, ThemeService, tz,
 };
 use serde_json::{Value, json};
 use tokio::task::JoinHandle as TokioJoinHandle;
@@ -3378,6 +3378,12 @@ impl HostBridge for RealHostBridge {
         if let Ok(Value::Object(shell_cfg)) = serde_json::to_value(&cfg) {
             merged.insert("shell".to_owned(), Value::Object(shell_cfg));
         }
+        if ext_id == "kylver.workspaces" {
+            merged.insert(
+                "workspace_count".to_owned(),
+                Value::from(kylver_services::clamp_workspace_count(cfg.workspace_count)),
+            );
+        }
         if let Value::Object(persisted) = cfg.extensions.extension_settings_json(ext_id) {
             for (k, v) in persisted {
                 merged.insert(k, v);
@@ -4291,12 +4297,65 @@ pub fn sync_extensions_config(mgr: &mut ExtensionManager, ext_cfg: &ExtensionsCo
     changed
 }
 
+/// Extension ID of the bundled native workspace strip widget.
+pub const WORKSPACES_EXTENSION_ID: &str = "kylver.workspaces";
+
+/// Builds the effective JSON config payload delivered to extension `ext_id` on startup, reload,
+/// or `shell.toml` updates.
+///
+/// For [`WORKSPACES_EXTENSION_ID`], injects top-level `workspace_count` from [`ShellConfig`] so
+/// the unified workspace count setting drives the bar strip live alongside extension-local
+/// preferences (such as `show_layout_badge`).
+#[must_use]
+pub fn extension_effective_config_json(shell_cfg: &ShellConfig, ext_id: &str) -> Value {
+    let mut val = shell_cfg.extensions.extension_settings_json(ext_id);
+    if ext_id == WORKSPACES_EXTENSION_ID
+        && let Value::Object(ref mut map) = val
+    {
+        map.insert(
+            "workspace_count".to_owned(),
+            Value::from(kylver_services::clamp_workspace_count(
+                shell_cfg.workspace_count,
+            )),
+        );
+    }
+    val
+}
+
+/// Applies full [`ShellConfig`] extension enablement, per-extension overrides, and top-level
+/// `workspace_count` synchronization to `mgr`.
+pub fn sync_shell_config_to_extensions(
+    mgr: &mut ExtensionManager,
+    shell_cfg: &ShellConfig,
+) -> bool {
+    let mut changed = sync_extensions_config(mgr, &shell_cfg.extensions);
+    if mgr.list_extensions().iter().any(|ext| {
+        ext.id == WORKSPACES_EXTENSION_ID && matches!(ext.status, ExtensionStatus::Active)
+    }) {
+        let ws_cfg = extension_effective_config_json(shell_cfg, WORKSPACES_EXTENSION_ID);
+        if let Err(err) = mgr.on_config_changed(WORKSPACES_EXTENSION_ID, ws_cfg) {
+            tracing::warn!(
+                ext_id = WORKSPACES_EXTENSION_ID,
+                error = %err,
+                "failed to sync workspace_count into kylver.workspaces"
+            );
+        } else {
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn sync_extensions_config_diff(
     mgr: &mut ExtensionManager,
-    prev: &ExtensionsConfig,
-    next: &ExtensionsConfig,
+    prev_cfg: &ShellConfig,
+    next_cfg: &ShellConfig,
 ) -> bool {
-    if prev == next {
+    let prev = &prev_cfg.extensions;
+    let next = &next_cfg.extensions;
+    let ws_count_changed = kylver_services::clamp_workspace_count(prev_cfg.workspace_count)
+        != kylver_services::clamp_workspace_count(next_cfg.workspace_count);
+    if prev == next && !ws_count_changed {
         return false;
     }
     let mut changed = false;
@@ -4331,8 +4390,8 @@ fn sync_extensions_config_diff(
         if !matches!(ext.status, ExtensionStatus::Active) {
             continue;
         }
-        let prev_val = prev.extension_settings_json(&ext.id);
-        let next_val = next.extension_settings_json(&ext.id);
+        let prev_val = extension_effective_config_json(prev_cfg, &ext.id);
+        let next_val = extension_effective_config_json(next_cfg, &ext.id);
         if prev_val != next_val {
             if let Err(err) = mgr.on_config_changed(&ext.id, next_val) {
                 tracing::warn!(
@@ -4367,7 +4426,7 @@ pub fn wire_service_events_to_extensions(
     let initial_slices = initial_snap.slices;
     let initial_wallpaper = initial_snap.theme.tokens.wallpaper;
     let initial_keyboard_layout = initial_snap.compositor.raw().input.keyboard.clone();
-    let initial_ext_cfg = initial_snap.config.extensions;
+    let initial_shell_cfg = initial_snap.config;
     let weak_ext = Arc::downgrade(&extensions);
     let (tx, rx) = mpsc::channel::<Option<ShellSnapshot>>();
     let sub_tx = tx.clone();
@@ -4378,7 +4437,7 @@ pub fn wire_service_events_to_extensions(
             let mut prev_slices = initial_slices;
             let mut prev_wallpaper = initial_wallpaper;
             let mut prev_keyboard_layout = initial_keyboard_layout;
-            let mut prev_ext_cfg = initial_ext_cfg;
+            let mut prev_shell_cfg = initial_shell_cfg;
             while let Ok(Some(snap)) = rx.recv() {
                 if !active_worker.load(Ordering::Relaxed) {
                     break;
@@ -4398,15 +4457,15 @@ pub fn wire_service_events_to_extensions(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     for slice in changed {
-                        if slice == ServiceSlice::Config && snap.config.extensions != prev_ext_cfg {
-                            if sync_extensions_config_diff(
-                                &mut mgr,
-                                &prev_ext_cfg,
-                                &snap.config.extensions,
-                            ) {
+                        if slice == ServiceSlice::Config
+                            && (snap.config.extensions != prev_shell_cfg.extensions
+                                || snap.config.workspace_count != prev_shell_cfg.workspace_count)
+                        {
+                            if sync_extensions_config_diff(&mut mgr, &prev_shell_cfg, &snap.config)
+                            {
                                 delivered = true;
                             }
-                            prev_ext_cfg = snap.config.extensions.clone();
+                            prev_shell_cfg = snap.config.clone();
                         }
                         let domain = slice_to_domain(slice);
                         let topic = service_event_topic(slice);
@@ -4703,6 +4762,11 @@ pub fn snapshot_domain_to_json(snap: &ShellSnapshot, domain: ServiceDomain) -> H
         ServiceDomain::Compositor => Ok(json!({
             "connected": snap.compositor.is_connected(),
             "wayland_display": snap.compositor.wayland_display(),
+            "workspace_count": if snap.compositor.is_connected() {
+                snap.compositor.workspace_count()
+            } else {
+                kylver_services::clamp_workspace_count(snap.config.workspace_count)
+            },
             "workspaces": snap.compositor.workspaces(),
             "active_workspace": snap.compositor.active_workspace(),
             "outputs": snap.compositor.outputs(),
@@ -9407,6 +9471,171 @@ Layout=
             Some("kylver.audio")
         );
         assert!(rx.try_recv().is_err());
+
+        hub.stop();
+    }
+
+    #[test]
+    fn wire_service_events_syncs_workspace_count_to_kylver_workspaces_live() {
+        let bundled_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions");
+        assert!(
+            bundled_dir.join("kylver.workspaces/init.luau").is_file(),
+            "bundled kylver.workspaces must exist"
+        );
+
+        let hub = ServiceHub::offline();
+        let (tx, _rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let bridge = Arc::new(RealHostBridge::new(hub.clone(), dispatcher.clone(), popups));
+        let ext_mgr = Arc::new(Mutex::new(ExtensionManager::with_dirs(
+            Arc::clone(&bridge) as Arc<dyn HostBridge>,
+            Some(bundled_dir),
+            None,
+        )));
+
+        {
+            let mut mgr = ext_mgr.lock().expect("mgr lock");
+            let errs = mgr.discover_and_load();
+            assert!(errs.is_empty(), "load errors: {errs:?}");
+            let _ = sync_shell_config_to_extensions(&mut mgr, &hub.snapshot().config);
+        }
+
+        let _guard = wire_service_events_to_extensions(&hub, Arc::clone(&ext_mgr), dispatcher);
+        let monitor_ctx = kylver_luau::MonitorCtx {
+            monitor_name: "DP-1".to_owned(),
+            bar_thickness: 30.0,
+            vertical: false,
+            ..kylver_luau::MonitorCtx::default()
+        };
+
+        let ws_slot_count = |mgr: &mut ExtensionManager| -> usize {
+            let node = mgr
+                .render_bar(WORKSPACES_EXTENSION_ID, &monitor_ctx)
+                .expect("render kylver.workspaces");
+            fn count_ws(node: &kylver_luau::ViewNode) -> usize {
+                match node {
+                    kylver_luau::ViewNode::Row { children, .. }
+                    | kylver_luau::ViewNode::Col { children, .. }
+                    | kylver_luau::ViewNode::Scroll { children, .. } => {
+                        children.iter().map(count_ws).sum()
+                    }
+                    kylver_luau::ViewNode::BarIconButton { props, .. } => usize::from(
+                        props
+                            .events
+                            .key
+                            .as_deref()
+                            .is_some_and(|k| k.starts_with("ws-") && k != "ws-layout-badge"),
+                    ),
+                    _ => 0,
+                }
+            }
+            count_ws(&node)
+        };
+
+        assert_eq!(
+            ws_slot_count(&mut ext_mgr.lock().expect("mgr lock")),
+            5,
+            "default workspace_count must render 5 slots"
+        );
+
+        // 1. Connected compositor snapshot whose workspace_count (9) differs from ShellConfig (5)
+        //    (e.g. higher-precedence kylver.toml or runtime Action::SetWorkspaceCount) must NOT be
+        //    shadowed by RealHostBridge's injected ShellConfig.workspace_count.
+        hub.update_compositor_snapshot(kylver_protocol::ipc::CompositorSnapshot {
+            wayland_display: "wayland-test".to_owned(),
+            active_workspace: 1,
+            active_layout: "master".to_owned(),
+            workspace_count: 9,
+            ..kylver_protocol::ipc::CompositorSnapshot::default()
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if ws_slot_count(&mut ext_mgr.lock().expect("mgr lock")) == 9 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            ws_slot_count(&mut ext_mgr.lock().expect("mgr lock")),
+            9,
+            "connected CompositorSnapshot workspace_count = 9 must take effect over ShellConfig default 5"
+        );
+
+        // 2. Updating an unrelated extension setting (show_layout_badge = false) while
+        //    ShellConfig.workspace_count is unchanged (5) must NOT clobber the live compositor
+        //    snapshot count (9).
+        let mut cfg_badge = hub.snapshot().config;
+        let _ = cfg_badge.extensions.set_extension_setting(
+            WORKSPACES_EXTENSION_ID,
+            "show_layout_badge",
+            json!(false),
+        );
+        hub.set_config(cfg_badge);
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            ws_slot_count(&mut ext_mgr.lock().expect("mgr lock")),
+            9,
+            "unrelated extension config change must not revert connected compositor workspace_count"
+        );
+
+        // 3. Subsequent connected compositor snapshot update (9 -> 7) takes effect live.
+        hub.update_compositor_snapshot(kylver_protocol::ipc::CompositorSnapshot {
+            wayland_display: "wayland-test".to_owned(),
+            active_workspace: 1,
+            active_layout: "master".to_owned(),
+            workspace_count: 7,
+            ..kylver_protocol::ipc::CompositorSnapshot::default()
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if ws_slot_count(&mut ext_mgr.lock().expect("mgr lock")) == 7 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            ws_slot_count(&mut ext_mgr.lock().expect("mgr lock")),
+            7,
+            "connected CompositorSnapshot update 9 -> 7 must update kylver.workspaces live"
+        );
+
+        // 4. Unified ShellConfig.workspace_count change (5 -> 8) via Settings updates live.
+        let mut cfg8 = hub.snapshot().config;
+        cfg8.workspace_count = 8;
+        hub.set_config(cfg8);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if ws_slot_count(&mut ext_mgr.lock().expect("mgr lock")) == 8 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            ws_slot_count(&mut ext_mgr.lock().expect("mgr lock")),
+            8,
+            "ServiceSlice::Config workspace_count = 8 must live-update kylver.workspaces to 8 slots"
+        );
+
+        // 5. Lowering ShellConfig.workspace_count (8 -> 3) updates live.
+        let mut cfg3 = hub.snapshot().config;
+        cfg3.workspace_count = 3;
+        hub.set_config(cfg3);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if ws_slot_count(&mut ext_mgr.lock().expect("mgr lock")) == 3 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            ws_slot_count(&mut ext_mgr.lock().expect("mgr lock")),
+            3,
+            "ServiceSlice::Config workspace_count = 3 must live-update kylver.workspaces to 3 slots"
+        );
 
         hub.stop();
     }

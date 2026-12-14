@@ -156,19 +156,21 @@ fn category_section(
     }
 
     if category == KeybindCategory::WorkspacesSession
-        && matches("workspaces numbered switch move mod+1 mod+9 mod+shift+1")
+        && matches(
+            "workspaces numbered switch move mod+1 mod+9 mod+0 mod+10 mod+shift+1 mod+shift+0",
+        )
     {
         let summary = row()
             .gap(6.0)
             .items_center()
-            .child(keycap_pill(look, "Mod + 1..9"))
-            .child(keycap_pill(look, "Mod + Shift + 1..9"));
+            .child(keycap_pill(look, "Mod + 1..9, 0"))
+            .child(keycap_pill(look, "Mod + Shift + 1..9, 0"));
         rows.push(Some(option_row(
             look,
             RowSpec::new(
                 "keybinds-numbered-workspaces",
-                "Numbered workspaces (1–9)",
-                "Switch to workspace 1–9 or move the focused window with Shift. Customize in keybinds.luau.",
+                "Numbered workspaces (1–10)",
+                "Switch to workspace 1–10 (Mod+0 for 10) or move the focused window with Shift. Customize in keybinds.luau.",
             ),
             summary,
         )));
