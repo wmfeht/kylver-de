@@ -1,14 +1,16 @@
-//! Zero-`unsafe` double-buffered Linux `memfd` ring for streaming CPU-rasterized Rune instances
-//! and incremental `R8` glyph atlas strips from `kylver-shell` to `kylver`.
+//! Zero-`unsafe` double-buffered Linux `memfd` ring for streaming CPU-rasterized Rune instances,
+//! incremental `R8` glyph atlas strips, and incremental RGBA8 [`rune::render::ImageAtlas`] page
+//! updates from `kylver-shell` / `kylver-settings` to `kylver`.
 //!
 //! # Binary Layout
 //!
 //! ```text
 //! [0 .. 64)                   RingHeader (64 bytes, little-endian)
 //! [64 + s * slot_stride ..)   Slot s (s in 0..RING_SLOTS):
-//!     [0 .. instances_bytes)              max_instances * 128 bytes
-//!     [instances_bytes .. +atlas_bytes)   atlas_width * atlas_max_height bytes (R8)
-//!     [.. slot_stride)                    64-byte alignment padding
+//!     [0 .. instances_bytes)                        max_instances * 128 bytes
+//!     [instances_bytes .. +atlas_bytes)             atlas_width * atlas_max_height bytes (R8)
+//!     [instances_bytes + atlas_bytes .. +img_bytes) optional RGBA8 image atlas delta (v2 only)
+//!     [.. slot_stride)                              64-byte alignment padding
 //! ```
 //!
 //! All reads and writes go through [`std::os::unix::fs::FileExt::read_exact_at`] and
@@ -42,11 +44,30 @@ pub const DEFAULT_MAX_INSTANCES: u32 = 4096;
 /// Magic header prefix identifying a `kylver_shell_v1` `memfd` ring (`b"KYLVSHM1"`).
 pub const RING_MAGIC: [u8; 8] = *b"KYLVSHM1";
 
-/// Current binary ring header format version.
+/// Legacy binary ring header format version (instances + `R8` glyph atlas only).
 pub const RING_VERSION: u32 = 1;
+
+/// Extended binary ring header format version adding an optional per-slot RGBA8 image atlas region.
+pub const RING_VERSION_IMAGES: u32 = 2;
 
 /// Fixed size in bytes of the little-endian [`RingHeader`] at offset `0`.
 pub const RING_HEADER_SIZE: usize = 64;
+
+/// Fixed size in bytes of the per-slot RGBA8 image delta header (`payload_len`, `flags`,
+/// `page_count`, `record_count`).
+pub const IMAGE_PAYLOAD_HEADER_SIZE: usize = 16;
+
+/// Fixed size in bytes of each per-page update record header inside a slot's image delta payload.
+pub const IMAGE_PAGE_RECORD_HEADER_SIZE: usize = 32;
+
+/// Image delta header flag bit indicating a full snapshot of pages `0..page_count`.
+pub const IMAGE_FLAG_FULL_RESYNC: u32 = 1 << 0;
+
+/// Maximum per-slot RGBA8 image delta region size in bytes (`64 MiB`).
+pub const MAX_IMAGE_REGION_BYTES: u32 = 64 * 1024 * 1024;
+
+/// Maximum number of image atlas pages accepted in a single image delta payload.
+pub const MAX_IMAGE_ATLAS_PAGES: u32 = 64;
 
 const SLOT_ALIGNMENT: usize = 64;
 
@@ -132,12 +153,148 @@ pub enum ShmRingError {
         /// Actual destination slice length.
         actual: usize,
     },
+    /// Image atlas delta payload exceeds the slot's configured `image_region_bytes` capacity.
+    #[error(
+        "image atlas payload {required} bytes exceeds slot image region capacity {capacity} bytes"
+    )]
+    ImagePayloadTooLarge {
+        /// Encoded payload length required in bytes.
+        required: usize,
+        /// Configured per-slot image region capacity in bytes.
+        capacity: usize,
+    },
+    /// Encoded image atlas delta payload in the ring failed structural validation.
+    #[error("invalid image atlas payload: {reason}")]
+    InvalidImagePayload {
+        /// Human-readable validation failure description.
+        reason: String,
+    },
     /// Creating the Linux `memfd` failed.
     #[error("failed to create memfd: {0}")]
     MemfdCreate(#[source] std::io::Error),
     /// Underlying file I/O error.
     #[error("shm ring I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Borrowed per-page RGBA8 image atlas update passed to [`ShmRingWriter::write_slot_image_delta`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImagePageUpdate<'a> {
+    /// Zero-based page index in Rune's [`rune::render::ImageAtlas`].
+    pub page_idx: u32,
+    /// `true` if the page is active (`width > 0 && height > 0`); `false` if emptied/inactive.
+    pub active: bool,
+    /// Page width in texels (`0` when inactive).
+    pub width: u32,
+    /// Page height in texels (`0` when inactive).
+    pub height: u32,
+    /// Inclusive first dirty row in texels (`0` when inactive).
+    pub dirty_y_start: u32,
+    /// Exclusive last dirty row in texels (`0` when inactive).
+    pub dirty_y_end: u32,
+    /// Tightly packed straight-alpha RGBA8 bytes for rows `dirty_y_start..dirty_y_end`.
+    pub rgba: &'a [u8],
+}
+
+/// Owned per-page RGBA8 image atlas update decoded by [`ShmRingReader::read_slot_image_delta`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedImagePageUpdate {
+    /// Zero-based page index in Rune's [`rune::render::ImageAtlas`].
+    pub page_idx: u32,
+    /// `true` if the page is active; `false` if emptied/inactive.
+    pub active: bool,
+    /// Page width in texels (`0` when inactive).
+    pub width: u32,
+    /// Page height in texels (`0` when inactive).
+    pub height: u32,
+    /// Inclusive first dirty row in texels (`0` when inactive).
+    pub dirty_y_start: u32,
+    /// Exclusive last dirty row in texels (`0` when inactive).
+    pub dirty_y_end: u32,
+    /// Tightly packed straight-alpha RGBA8 bytes for rows `dirty_y_start..dirty_y_end`.
+    pub rgba: Vec<u8>,
+}
+
+/// Decoded per-frame RGBA8 image atlas delta read from a ring slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageAtlasDelta {
+    /// `true` when this payload carries a full snapshot of pages `0..page_count`.
+    pub full_resync: bool,
+    /// Total number of pages in the client's `ImageAtlas` (`0` when all images were cleared).
+    pub page_count: u32,
+    /// Per-page activation, resize, or dirty-row updates for this frame.
+    pub updates: Vec<OwnedImagePageUpdate>,
+}
+
+/// Computes the exact encoded byte size required to store `updates` in a ring slot's image region,
+/// validating every record's dimensions and byte length.
+///
+/// # Errors
+/// Returns [`ShmRingError::InvalidImagePayload`] if any record has inconsistent bounds or
+/// [`ShmRingError::Overflow`] if byte-size arithmetic overflows.
+pub fn encoded_image_delta_size(updates: &[ImagePageUpdate<'_>]) -> Result<usize, ShmRingError> {
+    let mut total = IMAGE_PAYLOAD_HEADER_SIZE;
+    for rec in updates {
+        validate_image_update_record(rec)?;
+        total = total
+            .checked_add(IMAGE_PAGE_RECORD_HEADER_SIZE)
+            .and_then(|v| v.checked_add(rec.rgba.len()))
+            .ok_or(ShmRingError::Overflow)?;
+    }
+    Ok(total)
+}
+
+fn validate_image_update_record(rec: &ImagePageUpdate<'_>) -> Result<(), ShmRingError> {
+    if !rec.active {
+        if rec.width != 0
+            || rec.height != 0
+            || rec.dirty_y_start != 0
+            || rec.dirty_y_end != 0
+            || !rec.rgba.is_empty()
+        {
+            return Err(ShmRingError::InvalidImagePayload {
+                reason: format!(
+                    "inactive image page {} must have zero dimensions, zero dirty range, and empty rgba",
+                    rec.page_idx
+                ),
+            });
+        }
+        return Ok(());
+    }
+    if rec.width == 0 || rec.height == 0 {
+        return Err(ShmRingError::InvalidImagePayload {
+            reason: format!(
+                "active image page {} must have non-zero dimensions, got {}x{}",
+                rec.page_idx, rec.width, rec.height
+            ),
+        });
+    }
+    if rec.dirty_y_start > rec.dirty_y_end || rec.dirty_y_end > rec.height {
+        return Err(ShmRingError::InvalidImagePayload {
+            reason: format!(
+                "image page {} dirty rows {}..{} out of bounds for height {}",
+                rec.page_idx, rec.dirty_y_start, rec.dirty_y_end, rec.height
+            ),
+        });
+    }
+    let dirty_rows =
+        usize::try_from(rec.dirty_y_end - rec.dirty_y_start).map_err(|_| ShmRingError::Overflow)?;
+    let width_usize = usize::try_from(rec.width).map_err(|_| ShmRingError::Overflow)?;
+    let expected_bytes = dirty_rows
+        .checked_mul(width_usize)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or(ShmRingError::Overflow)?;
+    if rec.rgba.len() != expected_bytes {
+        return Err(ShmRingError::InvalidImagePayload {
+            reason: format!(
+                "image page {} rgba byte length {} does not match expected {}",
+                rec.page_idx,
+                rec.rgba.len(),
+                expected_bytes
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Frosted-glass backdrop blur and opacity metadata associated with a panel frame.
@@ -186,7 +343,7 @@ pub struct FrameCommitMeta {
 pub struct RingHeader {
     /// Magic signature ([`RING_MAGIC`]).
     pub magic: [u8; 8],
-    /// Header format version ([`RING_VERSION`]).
+    /// Header format version ([`RING_VERSION`] or [`RING_VERSION_IMAGES`]).
     pub version: u32,
     /// Number of ring slots ([`RING_SLOTS`]).
     pub slots: u32,
@@ -202,6 +359,8 @@ pub struct RingHeader {
     pub slot_stride_bytes: u64,
     /// Total byte length of the ring backing file.
     pub total_byte_size: u64,
+    /// Per-slot RGBA8 image atlas delta region capacity in bytes (`0` for v1 rings).
+    pub image_region_bytes: u32,
 }
 
 impl RingHeader {
@@ -218,6 +377,9 @@ impl RingHeader {
         buf[28..32].copy_from_slice(&self.atlas_max_height.to_le_bytes());
         buf[32..40].copy_from_slice(&self.slot_stride_bytes.to_le_bytes());
         buf[40..48].copy_from_slice(&self.total_byte_size.to_le_bytes());
+        if self.version == RING_VERSION_IMAGES {
+            buf[48..52].copy_from_slice(&self.image_region_bytes.to_le_bytes());
+        }
         buf
     }
 
@@ -236,9 +398,11 @@ impl RingHeader {
         }
 
         let version = read_u32_le(buf, 8);
-        if version != RING_VERSION {
+        if version != RING_VERSION && version != RING_VERSION_IMAGES {
             return Err(ShmRingError::InvalidHeader {
-                reason: format!("unsupported ring version {version}, expected {RING_VERSION}"),
+                reason: format!(
+                    "unsupported ring version {version}, expected {RING_VERSION} or {RING_VERSION_IMAGES}"
+                ),
             });
         }
 
@@ -258,11 +422,29 @@ impl RingHeader {
             });
         }
 
-        if buf[48..RING_HEADER_SIZE].iter().any(|&b| b != 0) {
-            return Err(ShmRingError::InvalidHeader {
-                reason: "non-zero reserved header bytes".to_owned(),
-            });
-        }
+        let image_region_bytes = if version == RING_VERSION_IMAGES {
+            let bytes = read_u32_le(buf, 48);
+            if bytes == 0 || bytes > MAX_IMAGE_REGION_BYTES {
+                return Err(ShmRingError::InvalidHeader {
+                    reason: format!(
+                        "v2 ring image_region_bytes {bytes} must be in 1..={MAX_IMAGE_REGION_BYTES}"
+                    ),
+                });
+            }
+            if buf[52..RING_HEADER_SIZE].iter().any(|&b| b != 0) {
+                return Err(ShmRingError::InvalidHeader {
+                    reason: "non-zero reserved header bytes".to_owned(),
+                });
+            }
+            bytes
+        } else {
+            if buf[48..RING_HEADER_SIZE].iter().any(|&b| b != 0) {
+                return Err(ShmRingError::InvalidHeader {
+                    reason: "non-zero reserved header bytes".to_owned(),
+                });
+            }
+            0
+        };
 
         Ok(Self {
             magic,
@@ -274,6 +456,7 @@ impl RingHeader {
             atlas_max_height: read_u32_le(buf, 28),
             slot_stride_bytes: read_u64_le(buf, 32),
             total_byte_size: read_u64_le(buf, 40),
+            image_region_bytes,
         })
     }
 }
@@ -286,6 +469,7 @@ pub struct RingLayout {
     atlas_max_height: u32,
     instances_region_bytes: usize,
     atlas_region_bytes: usize,
+    image_region_bytes: usize,
     slot_stride_bytes: usize,
     total_byte_size: usize,
 }
@@ -298,7 +482,7 @@ impl Default for RingLayout {
 
 impl RingLayout {
     /// Computes an overflow-checked ring layout for the given per-slot instance capacity and
-    /// `R8` glyph atlas bounds.
+    /// `R8` glyph atlas bounds (v1 layout without an RGBA8 image atlas region).
     ///
     /// # Errors
     /// Returns [`ShmRingError::InvalidDimensions`] if any dimension is zero, or
@@ -307,6 +491,25 @@ impl RingLayout {
         max_instances: u32,
         atlas_width: u32,
         atlas_max_height: u32,
+    ) -> Result<Self, ShmRingError> {
+        Self::with_image_region(max_instances, atlas_width, atlas_max_height, 0)
+    }
+
+    /// Computes an overflow-checked ring layout with an optional per-slot RGBA8 image atlas delta
+    /// region (`image_region_bytes`).
+    ///
+    /// When `image_region_bytes == 0`, produces a standard v1 header ([`RING_VERSION`]); when
+    /// `image_region_bytes > 0`, produces a v2 header ([`RING_VERSION_IMAGES`]).
+    ///
+    /// # Errors
+    /// Returns [`ShmRingError::InvalidDimensions`] if any atlas/instance dimension is zero or
+    /// `image_region_bytes` exceeds [`MAX_IMAGE_REGION_BYTES`], or [`ShmRingError::Overflow`] if
+    /// byte sizes overflow `usize` or Wayland's `u32` `byte_size`.
+    pub fn with_image_region(
+        max_instances: u32,
+        atlas_width: u32,
+        atlas_max_height: u32,
+        image_region_bytes: u32,
     ) -> Result<Self, ShmRingError> {
         if max_instances == 0 {
             return Err(ShmRingError::InvalidDimensions {
@@ -323,12 +526,19 @@ impl RingLayout {
                 reason: "atlas_max_height must be greater than zero",
             });
         }
+        if image_region_bytes > MAX_IMAGE_REGION_BYTES {
+            return Err(ShmRingError::InvalidDimensions {
+                reason: "image_region_bytes exceeds MAX_IMAGE_REGION_BYTES",
+            });
+        }
 
         let max_instances_usize =
             usize::try_from(max_instances).map_err(|_| ShmRingError::Overflow)?;
         let atlas_width_usize = usize::try_from(atlas_width).map_err(|_| ShmRingError::Overflow)?;
         let atlas_max_height_usize =
             usize::try_from(atlas_max_height).map_err(|_| ShmRingError::Overflow)?;
+        let image_region_usize =
+            usize::try_from(image_region_bytes).map_err(|_| ShmRingError::Overflow)?;
 
         let instances_region_bytes = max_instances_usize
             .checked_mul(INSTANCE_BYTE_SIZE)
@@ -338,6 +548,7 @@ impl RingLayout {
             .ok_or(ShmRingError::Overflow)?;
         let raw_slot_bytes = instances_region_bytes
             .checked_add(atlas_region_bytes)
+            .and_then(|v| v.checked_add(image_region_usize))
             .ok_or(ShmRingError::Overflow)?;
         let slot_stride_bytes = align_up(raw_slot_bytes, SLOT_ALIGNMENT)?;
         let slots_total = slot_stride_bytes
@@ -356,6 +567,7 @@ impl RingLayout {
             atlas_max_height,
             instances_region_bytes,
             atlas_region_bytes,
+            image_region_bytes: image_region_usize,
             slot_stride_bytes,
             total_byte_size,
         })
@@ -377,6 +589,7 @@ impl RingLayout {
             atlas_max_height: DEFAULT_ATLAS_MAX_HEIGHT,
             instances_region_bytes,
             atlas_region_bytes,
+            image_region_bytes: 0,
             slot_stride_bytes,
             total_byte_size,
         }
@@ -388,10 +601,11 @@ impl RingLayout {
     /// Returns an error if the header dimensions are invalid or its precomputed stride/total sizes
     /// disagree with the recomputed layout.
     pub fn from_header(header: &RingHeader) -> Result<Self, ShmRingError> {
-        let layout = Self::new(
+        let layout = Self::with_image_region(
             header.max_instances,
             header.atlas_width,
             header.atlas_max_height,
+            header.image_region_bytes,
         )?;
         if header.slot_stride_bytes != layout.slot_stride_bytes as u64 {
             return Err(ShmRingError::InvalidHeader {
@@ -415,9 +629,14 @@ impl RingLayout {
     /// Builds the [`RingHeader`] describing this layout.
     #[must_use]
     pub const fn to_header(&self) -> RingHeader {
+        let version = if self.image_region_bytes > 0 {
+            RING_VERSION_IMAGES
+        } else {
+            RING_VERSION
+        };
         RingHeader {
             magic: RING_MAGIC,
-            version: RING_VERSION,
+            version,
             slots: RING_SLOTS as u32,
             instance_byte_size: INSTANCE_BYTE_SIZE as u32,
             max_instances: self.max_instances,
@@ -425,6 +644,7 @@ impl RingLayout {
             atlas_max_height: self.atlas_max_height,
             slot_stride_bytes: self.slot_stride_bytes as u64,
             total_byte_size: self.total_byte_size as u64,
+            image_region_bytes: self.image_region_bytes as u32,
         }
     }
 
@@ -462,6 +682,12 @@ impl RingLayout {
     #[must_use]
     pub const fn atlas_region_bytes(&self) -> usize {
         self.atlas_region_bytes
+    }
+
+    /// Returns the per-slot RGBA8 image atlas delta region size in bytes (`0` for v1 rings).
+    #[must_use]
+    pub const fn image_region_bytes(&self) -> usize {
+        self.image_region_bytes
     }
 
     /// Returns the aligned byte stride between consecutive ring slots.
@@ -510,6 +736,19 @@ impl RingLayout {
             u64::try_from(self.instances_region_bytes).map_err(|_| ShmRingError::Overflow)?;
         instances_offset
             .checked_add(region_bytes)
+            .ok_or(ShmRingError::Overflow)
+    }
+
+    /// Computes the byte offset of the optional RGBA8 image atlas delta region for `slot_idx`.
+    ///
+    /// # Errors
+    /// Returns [`ShmRingError::SlotOutOfBounds`] if `slot_idx >= RING_SLOTS`.
+    pub fn slot_image_offset(&self, slot_idx: usize) -> Result<u64, ShmRingError> {
+        let atlas_offset = self.slot_atlas_offset(slot_idx)?;
+        let atlas_bytes =
+            u64::try_from(self.atlas_region_bytes).map_err(|_| ShmRingError::Overflow)?;
+        atlas_offset
+            .checked_add(atlas_bytes)
             .ok_or(ShmRingError::Overflow)
     }
 
@@ -717,6 +956,95 @@ impl ShmRingWriter {
         }
         Ok(())
     }
+
+    /// Encodes and writes an RGBA8 image atlas delta payload into `slot_idx`'s image region.
+    ///
+    /// Always writes at least the 16-byte image delta header when the ring has an image region so
+    /// stale payloads from earlier frames in the same ring slot are never re-read.
+    ///
+    /// # Errors
+    /// Returns an error if `slot_idx` is out of bounds, any update record is invalid, the encoded
+    /// payload exceeds `layout().image_region_bytes()`, or writing fails.
+    pub fn write_slot_image_delta(
+        &self,
+        slot_idx: usize,
+        full_resync: bool,
+        page_count: u32,
+        updates: &[ImagePageUpdate<'_>],
+    ) -> Result<usize, ShmRingError> {
+        let base_offset = self.layout.slot_image_offset(slot_idx)?;
+        if page_count > MAX_IMAGE_ATLAS_PAGES {
+            return Err(ShmRingError::InvalidImagePayload {
+                reason: format!("page_count {page_count} exceeds maximum {MAX_IMAGE_ATLAS_PAGES}"),
+            });
+        }
+        for rec in updates {
+            if rec.page_idx >= page_count {
+                return Err(ShmRingError::InvalidImagePayload {
+                    reason: format!(
+                        "image page index {} out of bounds for page_count {page_count}",
+                        rec.page_idx
+                    ),
+                });
+            }
+        }
+        let required = encoded_image_delta_size(updates)?;
+        let capacity = self.layout.image_region_bytes();
+        if capacity == 0 {
+            if updates.is_empty() && !full_resync && page_count == 0 {
+                return Ok(0);
+            }
+            return Err(ShmRingError::ImagePayloadTooLarge { required, capacity });
+        }
+        if required > capacity {
+            return Err(ShmRingError::ImagePayloadTooLarge { required, capacity });
+        }
+
+        let payload_len_u32 = u32::try_from(required).map_err(|_| ShmRingError::Overflow)?;
+        let record_count_u32 = u32::try_from(updates.len()).map_err(|_| ShmRingError::Overflow)?;
+        let flags = if full_resync {
+            IMAGE_FLAG_FULL_RESYNC
+        } else {
+            0
+        };
+
+        let mut header = [0_u8; IMAGE_PAYLOAD_HEADER_SIZE];
+        header[0..4].copy_from_slice(&payload_len_u32.to_le_bytes());
+        header[4..8].copy_from_slice(&flags.to_le_bytes());
+        header[8..12].copy_from_slice(&page_count.to_le_bytes());
+        header[12..16].copy_from_slice(&record_count_u32.to_le_bytes());
+
+        let mut cursor = base_offset;
+        self.file.write_all_at(&header, cursor)?;
+        cursor = cursor
+            .checked_add(IMAGE_PAYLOAD_HEADER_SIZE as u64)
+            .ok_or(ShmRingError::Overflow)?;
+
+        for rec in updates {
+            let rgba_len_u32 = u32::try_from(rec.rgba.len()).map_err(|_| ShmRingError::Overflow)?;
+            let mut rec_hdr = [0_u8; IMAGE_PAGE_RECORD_HEADER_SIZE];
+            rec_hdr[0..4].copy_from_slice(&rec.page_idx.to_le_bytes());
+            rec_hdr[4..8].copy_from_slice(&u32::from(rec.active).to_le_bytes());
+            rec_hdr[8..12].copy_from_slice(&rec.width.to_le_bytes());
+            rec_hdr[12..16].copy_from_slice(&rec.height.to_le_bytes());
+            rec_hdr[16..20].copy_from_slice(&rec.dirty_y_start.to_le_bytes());
+            rec_hdr[20..24].copy_from_slice(&rec.dirty_y_end.to_le_bytes());
+            rec_hdr[24..28].copy_from_slice(&rgba_len_u32.to_le_bytes());
+            // bytes 28..32 reserved = 0
+            self.file.write_all_at(&rec_hdr, cursor)?;
+            cursor = cursor
+                .checked_add(IMAGE_PAGE_RECORD_HEADER_SIZE as u64)
+                .ok_or(ShmRingError::Overflow)?;
+            if !rec.rgba.is_empty() {
+                self.file.write_all_at(rec.rgba, cursor)?;
+                cursor = cursor
+                    .checked_add(u64::from(rgba_len_u32))
+                    .ok_or(ShmRingError::Overflow)?;
+            }
+        }
+
+        Ok(required)
+    }
 }
 
 impl AsFd for ShmRingWriter {
@@ -885,6 +1213,161 @@ impl ShmRingReader {
         Ok(())
     }
 
+    /// Reads and validates the optional per-slot RGBA8 image atlas delta from `slot_idx`.
+    ///
+    /// Returns `Ok(None)` for v1 rings (no image region) or when the slot has `payload_len == 0`.
+    ///
+    /// # Errors
+    /// Returns an error if `slot_idx` is out of bounds, the encoded header or any page record
+    /// fails bounds/consistency validation, or reading from `memfd` fails.
+    pub fn read_slot_image_delta(
+        &self,
+        slot_idx: usize,
+    ) -> Result<Option<ImageAtlasDelta>, ShmRingError> {
+        let capacity = self.layout.image_region_bytes();
+        if capacity == 0 {
+            return Ok(None);
+        }
+        let base_offset = self.layout.slot_image_offset(slot_idx)?;
+        let mut header = [0_u8; IMAGE_PAYLOAD_HEADER_SIZE];
+        self.file.read_exact_at(&mut header, base_offset)?;
+
+        let payload_len = read_u32_le_slice(&header, 0) as usize;
+        if payload_len == 0 {
+            return Ok(None);
+        }
+        if payload_len < IMAGE_PAYLOAD_HEADER_SIZE || payload_len > capacity {
+            return Err(ShmRingError::InvalidImagePayload {
+                reason: format!(
+                    "image payload_len {payload_len} out of bounds for capacity {capacity}"
+                ),
+            });
+        }
+
+        let flags = read_u32_le_slice(&header, 4);
+        if (flags & !IMAGE_FLAG_FULL_RESYNC) != 0 {
+            return Err(ShmRingError::InvalidImagePayload {
+                reason: format!("unsupported image delta flags {flags:#x}"),
+            });
+        }
+        let full_resync = (flags & IMAGE_FLAG_FULL_RESYNC) != 0;
+        let page_count = read_u32_le_slice(&header, 8);
+        if page_count > MAX_IMAGE_ATLAS_PAGES {
+            return Err(ShmRingError::InvalidImagePayload {
+                reason: format!(
+                    "image page_count {page_count} exceeds maximum {MAX_IMAGE_ATLAS_PAGES}"
+                ),
+            });
+        }
+        let record_count = read_u32_le_slice(&header, 12);
+        let body_len = payload_len - IMAGE_PAYLOAD_HEADER_SIZE;
+        let min_body_len = (record_count as usize)
+            .checked_mul(IMAGE_PAGE_RECORD_HEADER_SIZE)
+            .ok_or(ShmRingError::Overflow)?;
+        if body_len < min_body_len {
+            return Err(ShmRingError::InvalidImagePayload {
+                reason: format!(
+                    "image payload body {body_len} bytes too small for {record_count} records"
+                ),
+            });
+        }
+
+        let mut body = vec![0_u8; body_len];
+        if !body.is_empty() {
+            let body_offset = base_offset
+                .checked_add(IMAGE_PAYLOAD_HEADER_SIZE as u64)
+                .ok_or(ShmRingError::Overflow)?;
+            self.file.read_exact_at(&mut body, body_offset)?;
+        }
+
+        let mut updates = Vec::with_capacity(record_count as usize);
+        let mut pos = 0_usize;
+        for _ in 0..record_count {
+            let hdr_end = pos
+                .checked_add(IMAGE_PAGE_RECORD_HEADER_SIZE)
+                .ok_or(ShmRingError::Overflow)?;
+            if hdr_end > body.len() {
+                return Err(ShmRingError::InvalidImagePayload {
+                    reason: "truncated image page record header".to_owned(),
+                });
+            }
+            let hdr = &body[pos..hdr_end];
+            pos = hdr_end;
+
+            let page_idx = read_u32_le_slice(hdr, 0);
+            let active_raw = read_u32_le_slice(hdr, 4);
+            let width = read_u32_le_slice(hdr, 8);
+            let height = read_u32_le_slice(hdr, 12);
+            let dirty_y_start = read_u32_le_slice(hdr, 16);
+            let dirty_y_end = read_u32_le_slice(hdr, 20);
+            let rgba_len = read_u32_le_slice(hdr, 24) as usize;
+            let reserved = read_u32_le_slice(hdr, 28);
+
+            if reserved != 0 {
+                return Err(ShmRingError::InvalidImagePayload {
+                    reason: format!("non-zero reserved field {reserved} in image page record"),
+                });
+            }
+            if active_raw > 1 {
+                return Err(ShmRingError::InvalidImagePayload {
+                    reason: format!("invalid image page active flag {active_raw}"),
+                });
+            }
+            let active = active_raw == 1;
+            if page_idx >= page_count {
+                return Err(ShmRingError::InvalidImagePayload {
+                    reason: format!(
+                        "image page index {page_idx} out of bounds for page_count {page_count}"
+                    ),
+                });
+            }
+            let data_end = pos.checked_add(rgba_len).ok_or(ShmRingError::Overflow)?;
+            if data_end > body.len() {
+                return Err(ShmRingError::InvalidImagePayload {
+                    reason: "truncated image page rgba payload".to_owned(),
+                });
+            }
+            let rgba_slice = &body[pos..data_end];
+            pos = data_end;
+
+            let borrowed = ImagePageUpdate {
+                page_idx,
+                active,
+                width,
+                height,
+                dirty_y_start,
+                dirty_y_end,
+                rgba: rgba_slice,
+            };
+            validate_image_update_record(&borrowed)?;
+
+            updates.push(OwnedImagePageUpdate {
+                page_idx,
+                active,
+                width,
+                height,
+                dirty_y_start,
+                dirty_y_end,
+                rgba: rgba_slice.to_vec(),
+            });
+        }
+
+        if pos != body.len() {
+            return Err(ShmRingError::InvalidImagePayload {
+                reason: format!(
+                    "image payload has {} trailing unparsed bytes",
+                    body.len() - pos
+                ),
+            });
+        }
+
+        Ok(Some(ImageAtlasDelta {
+            full_resync,
+            page_count,
+            updates,
+        }))
+    }
+
     fn checked_instance_byte_len(&self, instance_count: u32) -> Result<usize, ShmRingError> {
         let count = usize::try_from(instance_count).map_err(|_| ShmRingError::Overflow)?;
         if instance_count > self.layout.max_instances {
@@ -914,13 +1397,17 @@ fn align_up(value: usize, align: usize) -> Result<usize, ShmRingError> {
     }
 }
 
-fn read_u32_le(buf: &[u8; RING_HEADER_SIZE], offset: usize) -> u32 {
+fn read_u32_le_slice(buf: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes([
         buf[offset],
         buf[offset + 1],
         buf[offset + 2],
         buf[offset + 3],
     ])
+}
+
+fn read_u32_le(buf: &[u8; RING_HEADER_SIZE], offset: usize) -> u32 {
+    read_u32_le_slice(buf, offset)
 }
 
 fn read_u64_le(buf: &[u8; RING_HEADER_SIZE], offset: usize) -> u64 {
@@ -1254,6 +1741,146 @@ mod tests {
         assert!(matches!(
             RingLayout::from_header(&bad_stride),
             Err(ShmRingError::InvalidHeader { .. })
+        ));
+    }
+
+    #[test]
+    fn v2_image_delta_round_trips_full_incremental_and_empty_updates() {
+        let layout = RingLayout::with_image_region(32, 64, 128, 65_536).expect("v2 layout");
+        let header = layout.to_header();
+        assert_eq!(header.version, RING_VERSION_IMAGES);
+        assert_eq!(header.image_region_bytes, 65_536);
+
+        let decoded_hdr = RingHeader::from_bytes(&header.to_bytes()).expect("decode v2 header");
+        assert_eq!(decoded_hdr, header);
+        assert_eq!(
+            RingLayout::from_header(&decoded_hdr).expect("layout from v2 header"),
+            layout
+        );
+
+        let writer = ShmRingWriter::create("kylver-v2-img-test", layout).expect("create v2 ring");
+        let reader =
+            ShmRingReader::from_fd(writer.try_clone_fd().expect("clone fd"), writer.byte_size())
+                .expect("open v2 reader");
+
+        // Fresh slot has zeroed header -> None.
+        assert_eq!(reader.read_slot_image_delta(0).expect("empty slot"), None);
+
+        let page0_rgba = make_pattern_bytes(16 * 8 * 4, 0x33);
+        let page1_rgba = make_pattern_bytes(8 * 4 * 4, 0x99);
+        let updates = [
+            ImagePageUpdate {
+                page_idx: 0,
+                active: true,
+                width: 16,
+                height: 8,
+                dirty_y_start: 0,
+                dirty_y_end: 8,
+                rgba: &page0_rgba,
+            },
+            ImagePageUpdate {
+                page_idx: 1,
+                active: true,
+                width: 8,
+                height: 4,
+                dirty_y_start: 0,
+                dirty_y_end: 4,
+                rgba: &page1_rgba,
+            },
+        ];
+        let written = writer
+            .write_slot_image_delta(0, true, 2, &updates)
+            .expect("write full resync delta");
+        assert_eq!(
+            written,
+            encoded_image_delta_size(&updates).expect("encoded size")
+        );
+
+        let delta = reader
+            .read_slot_image_delta(0)
+            .expect("read slot 0")
+            .expect("some delta");
+        assert!(delta.full_resync);
+        assert_eq!(delta.page_count, 2);
+        assert_eq!(delta.updates.len(), 2);
+        assert_eq!(delta.updates[0].rgba, page0_rgba);
+        assert_eq!(delta.updates[1].rgba, page1_rgba);
+
+        // Overwriting slot 0 with an empty delta (0 records) clears stale data cleanly.
+        writer
+            .write_slot_image_delta(0, false, 2, &[])
+            .expect("write empty incremental delta");
+        let empty_delta = reader
+            .read_slot_image_delta(0)
+            .expect("read cleared slot 0")
+            .expect("header present");
+        assert!(!empty_delta.full_resync);
+        assert_eq!(empty_delta.page_count, 2);
+        assert!(empty_delta.updates.is_empty());
+
+        // Inactive page update + partial dirty rows on slot 1.
+        let partial_rows = make_pattern_bytes(16 * 2 * 4, 0x77);
+        let inc = [
+            ImagePageUpdate {
+                page_idx: 0,
+                active: true,
+                width: 16,
+                height: 8,
+                dirty_y_start: 2,
+                dirty_y_end: 4,
+                rgba: &partial_rows,
+            },
+            ImagePageUpdate {
+                page_idx: 1,
+                active: false,
+                width: 0,
+                height: 0,
+                dirty_y_start: 0,
+                dirty_y_end: 0,
+                rgba: &[],
+            },
+        ];
+        writer
+            .write_slot_image_delta(1, false, 2, &inc)
+            .expect("write incremental delta");
+        let read_inc = reader
+            .read_slot_image_delta(1)
+            .expect("read slot 1")
+            .expect("some inc delta");
+        assert!(!read_inc.full_resync);
+        assert_eq!(read_inc.updates.len(), 2);
+        assert_eq!(read_inc.updates[0].dirty_y_start, 2);
+        assert_eq!(read_inc.updates[0].dirty_y_end, 4);
+        assert_eq!(read_inc.updates[0].rgba, partial_rows);
+        assert!(!read_inc.updates[1].active);
+        assert!(read_inc.updates[1].rgba.is_empty());
+    }
+
+    #[test]
+    fn v1_ring_returns_none_for_image_delta_and_rejects_oversized_writes() {
+        let v1 = RingLayout::new(16, 64, 64).expect("v1 layout");
+        assert_eq!(v1.image_region_bytes(), 0);
+        assert_eq!(v1.to_header().version, RING_VERSION);
+
+        let writer = ShmRingWriter::create("kylver-v1-img-test", v1).expect("create v1");
+        let reader =
+            ShmRingReader::from_fd(writer.try_clone_fd().expect("clone fd"), writer.byte_size())
+                .expect("open v1 reader");
+        assert_eq!(reader.read_slot_image_delta(0).expect("v1 read"), None);
+
+        let px = [255_u8; 4 * 4 * 4];
+        let rec = [ImagePageUpdate {
+            page_idx: 0,
+            active: true,
+            width: 4,
+            height: 4,
+            dirty_y_start: 0,
+            dirty_y_end: 4,
+            rgba: &px,
+        }];
+        assert!(matches!(
+            writer.write_slot_image_delta(0, true, 1, &rec),
+            Err(ShmRingError::ImagePayloadTooLarge { capacity: 0, .. })
         ));
     }
 }

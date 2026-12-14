@@ -31,6 +31,8 @@ local function schedule_fallback_timer(state: WallpaperPickerState)
 	local ok, tid = pcall(shell.timer.after_ms, THUMB_FALLBACK_DELAY_MS, THUMB_FALLBACK_TOPIC)
 	if ok and type(tid) == "string" and tid ~= "" then
 		state.fallback_timer_id = tid
+	else
+		mark_visible_direct_fallback(state)
 	end
 end
 

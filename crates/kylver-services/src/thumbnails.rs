@@ -34,9 +34,9 @@ pub const MAX_IMAGE_THUMBNAIL_PX: u32 = 960;
 /// Maximum permitted source image width or height (in pixels) enforced via [`image::Limits`]
 /// during pure-Rust thumbnail decoding to guard against decompression bombs.
 pub const MAX_SOURCE_IMAGE_DIMENSION: u32 = 8192;
-/// Maximum permitted allocation budget in bytes (64 MiB) enforced via [`image::Limits`] during
-/// pure-Rust thumbnail decoding.
-pub const MAX_SOURCE_IMAGE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum permitted allocation budget in bytes (256 MiB) enforced via [`image::Limits`] during
+/// pure-Rust thumbnail decoding (accommodates 8K RGBA8 images up to `8192×8192`).
+pub const MAX_SOURCE_IMAGE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 
 const MIN_THUMBNAIL_MAX_PX: u32 = 128;
 const MAX_THUMBNAIL_MAX_PX: u32 = 1536;
@@ -53,7 +53,7 @@ pub const SUPPORTED_IMAGE_EXTENSIONS: &[&str] =
 pub const SUPPORTED_VIDEO_EXTENSIONS: &[&str] = &["mp4", "webm", "mkv", "mov", "m4v", "avi"];
 
 /// Returns the strict [`image::Limits`] applied to pure-Rust thumbnail decoding
-/// (`<= 8192×8192`, `<= 64 MiB` allocation).
+/// (`<= 8192×8192`, `<= 256 MiB` allocation).
 #[must_use]
 pub fn thumbnail_image_limits() -> Limits {
     let mut limits = Limits::default();
@@ -1119,7 +1119,7 @@ fn generate_vips_image_thumbnail(
             "--size",
             &size_spec,
             "--smartcrop=attention",
-            "--path",
+            "-o",
             &out_spec,
         ])
         .arg(&safe_source)

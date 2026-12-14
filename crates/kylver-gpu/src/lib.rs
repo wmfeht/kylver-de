@@ -14,6 +14,7 @@ pub mod error;
 pub mod explicit_sync;
 pub mod format_table;
 pub mod gradient_ring;
+pub mod image_atlas_mirror;
 pub mod panel_host;
 pub mod scanout_target;
 
@@ -73,6 +74,7 @@ pub use format_table::{
     vk_format_to_client_format, wgpu_format_to_client_format, wgpu_format_to_fourcc,
 };
 pub use gradient_ring::GradientRingDraw;
+pub use image_atlas_mirror::MirrorImageAtlas;
 pub use panel_host::{
     DEFAULT_MAX_IDLE_RENDERERS, MemfdPanelHost, MemfdPanelSurface, PanelHostMemoryStats, PanelId,
     PanelTargetMode,
