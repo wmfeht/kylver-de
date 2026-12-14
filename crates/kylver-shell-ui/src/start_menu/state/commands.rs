@@ -1,0 +1,171 @@
+//! Relayed launcher commands and their JSON replies.
+
+use kylver_services::launcher::ResolvedRoute;
+use kylver_shell_core::{ShellAction, ShellDispatcher};
+use serde_json::{Value, json};
+
+use super::routes::{canonical_key_for_resolved, canonical_key_for_route};
+use super::{START_MENU_ID, StartMenuState, ViewMode};
+
+impl StartMenuState {
+    /// Handles a relayed `launcher_command` (`toggle`, `show`, `summon`, `close`, `hide`,
+    /// `refresh`, `pin`, `unpin`, `status`).
+    ///
+    /// # Errors
+    /// Returns an error string when `action` is unrecognized or required arguments are missing.
+    pub fn handle_command(
+        &mut self,
+        action: &str,
+        args: &[String],
+        dispatcher: &ShellDispatcher,
+    ) -> Result<serde_json::Value, String> {
+        let normalized = action.trim().to_ascii_lowercase();
+        let route_arg = args.first().map(String::as_str);
+
+        let result = match normalized.as_str() {
+            "toggle" | "show" | "summon" => {
+                Ok(self.show_command(route_arg, normalized == "toggle"))
+            }
+            "close" | "hide" => {
+                self.hide_panel();
+                Ok(json!({ "panel_id": START_MENU_ID, "visible": false }))
+            }
+            "refresh" => Ok(self.refresh_command()),
+            // Invalid pin arguments return before draining already queued actions.
+            "pin" | "unpin" => Ok(self.pin_command(&normalized, route_arg)?),
+            "status" => Ok(self.status_json()),
+            other => Err(format!("unknown launcher command `{other}`")),
+        };
+
+        self.drain_actions(dispatcher);
+        result
+    }
+
+    fn show_command(&mut self, route: Option<&str>, toggle: bool) -> Value {
+        let resolved = self.launcher.resolve_route(route.unwrap_or("root"));
+        if let ResolvedRoute::ModalRedirect { modal_id, args } = resolved {
+            return self.redirect_to_modal(modal_id, args);
+        }
+        if toggle && self.visible {
+            let target_key = canonical_key_for_resolved(&resolved);
+            if route.is_none() || self.matches_route(&target_key) {
+                self.hide_panel();
+                return json!({
+                    "panel_id": START_MENU_ID,
+                    "visible": false,
+                    "action": "closed",
+                    "route_key": target_key,
+                });
+            }
+        }
+
+        let was_visible = self.visible;
+        self.apply_resolved_route(resolved, None);
+        self.visible = true;
+        if !was_visible {
+            self.queue_action(ShellAction::ShowPanel(START_MENU_ID.to_owned()));
+        }
+        self.show_reply(toggle, was_visible)
+    }
+
+    fn show_reply(&self, toggle: bool, was_visible: bool) -> Value {
+        if toggle {
+            let action = if was_visible { "switched" } else { "opened" };
+            return json!({
+                "panel_id": START_MENU_ID,
+                "visible": true,
+                "action": action,
+                "route": self.active_menu,
+                "route_key": self.active_route_key,
+            });
+        }
+        json!({
+            "panel_id": START_MENU_ID,
+            "visible": true,
+            "route": self.active_menu,
+            "route_key": self.active_route_key,
+        })
+    }
+
+    fn matches_route(&self, key: &str) -> bool {
+        self.active_route_key.as_deref() == Some(key) || self.current_route_key() == key
+    }
+
+    fn hide_panel(&mut self) {
+        let was_visible = self.visible;
+        self.on_hide();
+        if was_visible {
+            self.queue_action(ShellAction::HidePanel(START_MENU_ID.to_owned()));
+        }
+    }
+
+    fn redirect_to_modal(&mut self, modal_id: String, args: Value) -> Value {
+        let target_key = format!("modal:{modal_id}");
+        if self.visible {
+            self.hide_panel();
+        }
+        self.select_root();
+        self.active_route_key = Some(canonical_key_for_route("root"));
+        self.queue_action(ShellAction::open_modal_with_args(modal_id.clone(), args));
+        json!({
+            "panel_id": START_MENU_ID,
+            "visible": false,
+            "action": "modal_redirect",
+            "modal_id": modal_id,
+            "route_key": target_key,
+        })
+    }
+
+    fn refresh_command(&mut self) -> Value {
+        self.status_hint = None;
+        self.rebuild_all();
+        json!({
+            "panel_id": START_MENU_ID,
+            "refreshed": true,
+            "apps": self.launcher.apps.len(),
+            "windows": self.launcher.open_windows.len(),
+            "recent": self.launcher.recent_files.len(),
+        })
+    }
+
+    fn pin_command(&mut self, action: &str, arg: Option<&str>) -> Result<Value, String> {
+        let Some(item_id) = arg.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(format!("launcher `{action}` requires an item_id argument"));
+        };
+        let pinned = action == "pin";
+        let changed = if pinned {
+            self.pin_item(item_id)
+        } else {
+            self.unpin_item(item_id)
+        };
+        Ok(json!({
+            "panel_id": START_MENU_ID,
+            "item_id": item_id,
+            "pinned": pinned,
+            "changed": changed,
+        }))
+    }
+
+    /// Returns a JSON summary of the launcher's current visibility, route, query, and counts.
+    #[must_use]
+    pub fn status_json(&self) -> serde_json::Value {
+        let mode_label = if self.is_searching() {
+            "search"
+        } else {
+            match self.mode {
+                ViewMode::Home => "home",
+                ViewMode::Browse { .. } => "browse",
+            }
+        };
+        json!({
+            "panel_id": START_MENU_ID,
+            "visible": self.visible,
+            "mode": mode_label,
+            "route": self.active_menu,
+            "route_key": self.active_route_key,
+            "query": self.query.text,
+            "pinned_count": self.pinned_tiles.len(),
+            "match_count": self.current_item_count(),
+        })
+    }
+}
