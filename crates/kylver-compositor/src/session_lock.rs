@@ -757,9 +757,15 @@ impl Dispatch<ExtSessionLockV1, SessionLockUserData> for KylverState {
                 }
 
                 // Resolve output and enforce per-output uniqueness strictly against live surfaces.
-                let Some(managed) = state.outputs.output_by_resource(&output) else {
+                let Some(managed) = state
+                    .outputs
+                    .output_by_resource(&output)
+                    .filter(|out| out.is_independent())
+                else {
                     let _ = data_init.init(id, LockSurfaceUserData::inert(surface.downgrade()));
-                    warn!("ignoring ext_session_lock_surface_v1 for unknown wl_output resource");
+                    warn!(
+                        "ignoring ext_session_lock_surface_v1 for unknown or non-independent wl_output resource"
+                    );
                     return;
                 };
                 let output_id = managed.id;
@@ -1689,7 +1695,7 @@ impl KylverState {
                 let Some(managed) = self.outputs.get(output_id) else {
                     return false;
                 };
-                if !managed.enabled {
+                if !managed.is_independent() {
                     return false;
                 }
                 let logical = managed.logical_size();

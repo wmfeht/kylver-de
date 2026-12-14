@@ -4592,9 +4592,11 @@ impl KylverState {
 
         self.shell.panel_for_surface(&root).is_some_and(|panel| {
             panel.visible
-                && panel
-                    .output_id
-                    .is_none_or(|oid| self.outputs.get(oid).is_some_and(|out| out.enabled))
+                && panel.output_id.is_none_or(|oid| {
+                    self.outputs
+                        .get(oid)
+                        .is_some_and(ManagedOutput::is_independent)
+                })
         })
     }
 
@@ -6765,10 +6767,22 @@ impl KylverState {
         info: OutputSummary,
     ) -> Result<OutputSummary, String> {
         let was_enabled = self.outputs.get(id).is_some_and(|out| out.enabled);
+        let was_independent = self
+            .outputs
+            .get(id)
+            .is_some_and(ManagedOutput::is_independent);
         let old_wl_output = self.outputs.get(id).map(|out| out.wl_output.clone());
         let old_name = self.outputs.get(id).map(|out| out.info.name.clone());
 
-        let (updated_summary, logical, scale_120, enabled, name_changed, unmirrored) = {
+        let (
+            updated_summary,
+            logical,
+            scale_120,
+            enabled,
+            is_independent,
+            name_changed,
+            unmirrored,
+        ) = {
             let (managed, unmirrored) =
                 self.outputs.update_output(&self.display_handle, id, info)?;
             let name_changed = old_name.as_deref() != Some(managed.info.name.as_str());
@@ -6777,27 +6791,30 @@ impl KylverState {
                 managed.logical_size(),
                 managed.info.scale_120.max(60),
                 managed.enabled,
+                managed.is_independent(),
                 name_changed,
                 unmirrored,
             )
         };
 
         if !enabled {
-            let _ = self.gamma_control.handle_output_disabled(id);
             self.session_lock.handle_output_removed(id);
+        }
+        if !is_independent {
+            let _ = self.gamma_control.handle_output_disabled(id);
             if let Some(ref prev_name) = old_name {
                 self.image_capture.handle_output_removed(prev_name);
             }
         } else if name_changed && let Some(ref prev_name) = old_name {
             self.image_capture.handle_output_removed(prev_name);
         }
-        let gamma_active = enabled && self.gamma_control.has_active_lut(id);
+        let gamma_active = is_independent && self.gamma_control.has_active_lut(id);
         if let Some(managed) = self.outputs.get_mut(id) {
             managed.info.gamma_controlled = gamma_active;
         }
 
         if let Some(old_out) = old_wl_output
-            && ((was_enabled && !enabled) || name_changed)
+            && ((was_independent && !is_independent) || (was_enabled && !enabled) || name_changed)
         {
             self.leave_all_surfaces_on_output(id, &old_out);
         }
@@ -6813,7 +6830,7 @@ impl KylverState {
             if let Some((other_logical, other_scale, other_name)) = self
                 .outputs
                 .get(other_id)
-                .filter(|out| out.enabled)
+                .filter(|out| out.is_independent())
                 .map(|out| {
                     (
                         out.logical_size(),
@@ -6834,7 +6851,7 @@ impl KylverState {
             }
         }
 
-        if !enabled {
+        if !is_independent {
             let _ = self.shell.close_panels_for_output(id);
             let new_focused = self.core.focused_output();
             self.reanchor_unpinned_panels_to(new_focused);
@@ -6865,7 +6882,7 @@ impl KylverState {
         }
         let time_ms = self.elapsed_ms();
         self.refresh_pointer_focus(time_ms);
-        if enabled && !self.core.is_locked() {
+        if is_independent && !self.core.is_locked() {
             self.image_capture.mark_output_dirty(&updated_summary.name);
             self.sync_image_copy_constraints();
         }

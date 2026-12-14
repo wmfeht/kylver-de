@@ -703,7 +703,7 @@ impl Dispatch<ZwlrGammaControlManagerV1, ()> for KylverState {
                 let target = state
                     .outputs
                     .output_by_resource(&output)
-                    .filter(|managed| managed.enabled)
+                    .filter(|managed| managed.is_independent())
                     .map(|managed| managed.id);
 
                 let Some(output_id) = target else {

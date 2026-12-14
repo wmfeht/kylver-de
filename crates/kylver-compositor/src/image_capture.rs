@@ -1744,7 +1744,7 @@ impl Dispatch<ExtOutputImageCaptureSourceManagerV1, ()> for KylverState {
             let target = state
                 .outputs
                 .output_by_resource(&output)
-                .filter(|out| out.enabled)
+                .filter(|out| out.is_independent())
                 .map_or(CaptureSourceTarget::Invalid, |out| {
                     CaptureSourceTarget::Output(out.info.name.clone())
                 });

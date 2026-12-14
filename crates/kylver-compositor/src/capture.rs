@@ -2124,7 +2124,7 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for KylverState {
         let Some(managed) = state
             .outputs
             .output_by_resource(&output)
-            .filter(|out| out.enabled)
+            .filter(|out| out.is_independent())
         else {
             debug!("rejecting zwlr_screencopy_v1 request: wl_output is inactive or unknown");
             frame_res.failed();
