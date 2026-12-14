@@ -147,6 +147,7 @@ use crate::{
         logical_output_size,
     },
     night_light::apply_output_color_plan,
+    output_registry::ManagedOutput,
     poll_shell_supervisor,
     presentation::{
         DrmAsyncFlipCaps, DrmContentTypeController, DrmPrimaryPlaneAsyncProps, LastVBlankSample,
@@ -163,7 +164,10 @@ use crate::{
         SsdCursorIcon, SsdPointerOutcome, build_ssd_window_spec_with_policy,
         route_ssd_button_press_with_policy,
     },
-    state::{ClientState, InputDeviceContext, KylverState, resolve_committed_surface_size},
+    state::{
+        ClientState, INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL, InputDeviceContext, KylverState,
+        resolve_committed_surface_size,
+    },
     syncobj::{
         PendingReleaseSyncQueue, SurfaceSyncPoints, surface_sync_points, take_surface_sync_points,
         take_surface_sync_points_from_states,
@@ -179,10 +183,6 @@ const CPU_DUMB_SLOT_COUNT: usize = 3;
 
 /// Number of rendered frames before an idle panel's Rune `Renderer` is returned to the shared pool.
 const PANEL_RENDERER_IDLE_RECLAIM_FRAMES: u64 = 120;
-
-/// Throttled cadence for `wl_surface.frame` callbacks on inactive workspaces so hidden windows do
-/// not spin at 144 Hz while still avoiding swapchain stalls in background apps.
-const INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Short backoff before retrying a DRM commit after a transient kernel `EBUSY` response (for
 /// example while an earlier non-blocking cursor-plane-only commit is finishing on the CRTC).
@@ -3739,9 +3739,6 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 register_pending_syncobj_sources(&mut rt);
                 register_pending_security_contexts(&mut rt);
             }
-            if rt.state.take_inactive_sync_commit() {
-                signal_inactive_workspace_explicit_sync_points(&rt.state);
-            }
 
             let poll_now = Instant::now();
             if let Some(ref mut xw) = xwayland
@@ -3936,8 +3933,16 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     }
                 }
 
-                // Pace empty-damage visible Wayland client `wl_surface.frame` callbacks per output
-                // at each output's native refresh rate so mixed-refresh monitors never stall.
+                // Signal explicit-sync release points for inactive-workspace commits AFTER any
+                // offscreen toplevel captures have sampled the committed buffer so captured Vulkan
+                // clients neither race with capture nor stall on `vkAcquireNextImageKHR`.
+                if rt.state.take_inactive_sync_commit() {
+                    signal_inactive_workspace_explicit_sync_points(&rt.state);
+                }
+
+                // Pace empty-damage visible (and actively captured off-workspace) Wayland client
+                // `wl_surface.frame` callbacks per output at each output's native refresh rate so
+                // mixed-refresh monitors and off-workspace toplevel screencasts never stall.
                 let any_vblank_still_pending = rt
                     .outputs
                     .values()
@@ -3987,6 +3992,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 // While switched away to another VT, while all physical outputs are sleeping in
                 // DPMS off, or while unplugged (e.g. KVM switch), never leave `kylver-shell` or
                 // explicit-sync Wayland clients blocked on pending commits or release timeline points.
+                let _ = rt.state.take_inactive_sync_commit();
                 signal_all_surface_explicit_sync_points(&rt.state);
                 rt.state.ack_headless_shell_frames();
                 rt.state.shell.flush_frame_dones();
@@ -6124,8 +6130,40 @@ fn pointer_belongs_to_output(state: &KylverState, output_id: OutputId) -> bool {
     }
 }
 
-/// Returns `true` if any visible Wayland surface associated with `output_id` currently has
-/// pending `wl_surface.frame` callbacks waiting to be signaled.
+/// Returns `true` if `win_id` is currently targeted by an active toplevel capture session, is NOT
+/// already on `output_id`'s active workspace, and belongs to `output_id` (falling back to the
+/// primary output when its owning output is disabled or mirrored).
+fn captured_off_workspace_window_belongs_to_output(
+    state: &KylverState,
+    win_id: WindowId,
+    output_id: OutputId,
+) -> bool {
+    if !state.is_window_actively_captured(win_id) {
+        return false;
+    }
+    if let Some(win) = state.core.window(win_id)
+        && state
+            .core
+            .output(output_id)
+            .is_some_and(|out| out.is_independent() && out.active_workspace == win.workspace)
+    {
+        return false;
+    }
+    let target_output = state
+        .core
+        .output_for_window(win_id)
+        .filter(|&oid| {
+            state
+                .outputs
+                .get(oid)
+                .is_some_and(ManagedOutput::is_independent)
+        })
+        .or_else(|| state.primary_output().map(|out| out.id));
+    target_output == Some(output_id)
+}
+
+/// Returns `true` if any visible or actively captured Wayland surface associated with `output_id`
+/// currently has pending `wl_surface.frame` callbacks waiting to be signaled.
 fn has_visible_pending_frame_callbacks_for_output(
     state: &KylverState,
     output_id: OutputId,
@@ -6141,6 +6179,25 @@ fn has_visible_pending_frame_callbacks_for_output(
                 for (popup, _loc) in PopupManager::popups_for_surface(&wl) {
                     if surface_tree_has_frame_callbacks(popup.wl_surface()) {
                         return true;
+                    }
+                }
+            }
+        }
+    }
+    if state.has_active_toplevel_captures() {
+        for (&win_id, window) in &state.windows {
+            if !captured_off_workspace_window_belongs_to_output(state, win_id, output_id) {
+                continue;
+            }
+            if let Some(wl) = window.wl_surface() {
+                if surface_tree_has_frame_callbacks(&wl) {
+                    return true;
+                }
+                if window.as_wayland().is_some() {
+                    for (popup, _loc) in PopupManager::popups_for_surface(&wl) {
+                        if surface_tree_has_frame_callbacks(popup.wl_surface()) {
+                            return true;
+                        }
                     }
                 }
             }
@@ -6181,9 +6238,10 @@ fn has_visible_pending_frame_callbacks_for_output(
     false
 }
 
-/// Sends `wl_surface.frame` callbacks strictly for surfaces visible on `output_id`, allowing
+/// Sends `wl_surface.frame` callbacks strictly for surfaces visible on `output_id` (plus any
+/// off-workspace toplevels assigned to `output_id` that are actively being captured), allowing
 /// mixed-refresh outputs (e.g. `144 Hz` + `60 Hz`) to pace clients independently on each CRTC's
-/// own VBlank.
+/// own VBlank without throttling active toplevel screencasts.
 fn send_visible_frame_callbacks_for_output(
     state: &KylverState,
     output_id: OutputId,
@@ -6206,6 +6264,21 @@ fn send_visible_frame_callbacks_for_output(
             if window.as_wayland().is_some() {
                 for (popup, _loc) in PopupManager::popups_for_surface(&wl) {
                     send_frames_surface_tree(popup.wl_surface(), time_ms);
+                }
+            }
+        }
+    }
+    if state.has_active_toplevel_captures() {
+        for (&win_id, window) in &state.windows {
+            if !captured_off_workspace_window_belongs_to_output(state, win_id, output_id) {
+                continue;
+            }
+            if let Some(wl) = window.wl_surface() {
+                send_frames_surface_tree(&wl, time_ms);
+                if window.as_wayland().is_some() {
+                    for (popup, _loc) in PopupManager::popups_for_surface(&wl) {
+                        send_frames_surface_tree(popup.wl_surface(), time_ms);
+                    }
                 }
             }
         }
@@ -13766,6 +13839,546 @@ mod tests {
             surface_tree_has_frame_callbacks(popup_surface.wl_surface()),
             "locked send_visible_frame_callbacks_for_output must NOT signal IME popup frame callbacks"
         );
+    }
+
+    #[test]
+    fn drm_frame_callbacks_pace_captured_inactive_toplevel_on_owning_output() {
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+
+        use kylver_core::{Action, Size};
+        use kylver_protocol::ipc::OutputSummary;
+        use rustix::fs::{MemfdFlags, memfd_create};
+        use smithay::reexports::wayland_protocols::{
+            ext::{
+                foreign_toplevel_list::v1::client::{
+                    ext_foreign_toplevel_handle_v1::{self, ExtForeignToplevelHandleV1},
+                    ext_foreign_toplevel_list_v1::{self, ExtForeignToplevelListV1},
+                },
+                image_capture_source::v1::client::{
+                    ext_foreign_toplevel_image_capture_source_manager_v1::{
+                        self, ExtForeignToplevelImageCaptureSourceManagerV1,
+                    },
+                    ext_image_capture_source_v1,
+                },
+                image_copy_capture::v1::client::{
+                    ext_image_copy_capture_manager_v1::{self, ExtImageCopyCaptureManagerV1},
+                    ext_image_copy_capture_session_v1,
+                },
+            },
+            xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
+        };
+        use smithay::reexports::wayland_server::Display;
+        use wayland_client::{
+            Connection, Dispatch, QueueHandle,
+            protocol::{
+                wl_buffer, wl_callback, wl_compositor, wl_registry,
+                wl_shm::{self, Format as ShmFormat},
+                wl_shm_pool, wl_surface,
+            },
+        };
+
+        use super::{
+            has_visible_pending_frame_callbacks_for_output, send_visible_frame_callbacks_for_output,
+        };
+        use crate::state::{ClientState, KylverState};
+
+        #[derive(Default)]
+        struct DrmCapClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            shm: Option<wl_shm::WlShm>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            foreign_list: Option<ExtForeignToplevelListV1>,
+            toplevel_source_mgr: Option<ExtForeignToplevelImageCaptureSourceManagerV1>,
+            copy_mgr: Option<ExtImageCopyCaptureManagerV1>,
+            handles: Vec<(Option<ExtForeignToplevelHandleV1>, String)>,
+            frame_done_counts: [usize; 2],
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for DrmCapClient {
+            fn event(
+                state: &mut Self,
+                reg: &wl_registry::WlRegistry,
+                ev: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(reg.bind(name, version.min(6), qh, ()));
+                        }
+                        "wl_shm" => {
+                            state.shm = Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(reg.bind(name, version.min(5), qh, ()));
+                        }
+                        "ext_foreign_toplevel_list_v1" => {
+                            state.foreign_list = Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        "ext_foreign_toplevel_image_capture_source_manager_v1" => {
+                            state.toplevel_source_mgr =
+                                Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        "ext_image_copy_capture_manager_v1" => {
+                            state.copy_mgr = Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<wl_compositor::WlCompositor, ()> for DrmCapClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_compositor::WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_surface::WlSurface, ()> for DrmCapClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_surface::WlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_callback::WlCallback, usize> for DrmCapClient {
+            fn event(
+                state: &mut Self,
+                _: &wl_callback::WlCallback,
+                ev: wl_callback::Event,
+                slot: &usize,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if matches!(ev, wl_callback::Event::Done { .. }) {
+                    state.frame_done_counts[*slot] += 1;
+                }
+            }
+        }
+        impl Dispatch<wl_shm::WlShm, ()> for DrmCapClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_shm::WlShm,
+                _: wl_shm::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_shm_pool::WlShmPool, ()> for DrmCapClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_shm_pool::WlShmPool,
+                _: wl_shm_pool::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_buffer::WlBuffer, ()> for DrmCapClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_buffer::WlBuffer,
+                _: wl_buffer::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<xdg_wm_base::XdgWmBase, ()> for DrmCapClient {
+            fn event(
+                _: &mut Self,
+                wm: &xdg_wm_base::XdgWmBase,
+                ev: xdg_wm_base::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = ev {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_surface::XdgSurface, ()> for DrmCapClient {
+            fn event(
+                _: &mut Self,
+                surf: &xdg_surface::XdgSurface,
+                ev: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = ev {
+                    surf.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_toplevel::XdgToplevel, ()> for DrmCapClient {
+            fn event(
+                _: &mut Self,
+                _: &xdg_toplevel::XdgToplevel,
+                _: xdg_toplevel::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ExtForeignToplevelListV1, ()> for DrmCapClient {
+            fn event(
+                state: &mut Self,
+                _: &ExtForeignToplevelListV1,
+                ev: ext_foreign_toplevel_list_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let ext_foreign_toplevel_list_v1::Event::Toplevel { toplevel } = ev {
+                    state.handles.push((Some(toplevel), String::new()));
+                }
+            }
+
+            wayland_client::event_created_child!(DrmCapClient, ExtForeignToplevelListV1, [
+                ext_foreign_toplevel_list_v1::EVT_TOPLEVEL_OPCODE => (ExtForeignToplevelHandleV1, ()),
+            ]);
+        }
+        impl Dispatch<ExtForeignToplevelHandleV1, ()> for DrmCapClient {
+            fn event(
+                state: &mut Self,
+                proxy: &ExtForeignToplevelHandleV1,
+                ev: ext_foreign_toplevel_handle_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let ext_foreign_toplevel_handle_v1::Event::Title { title } = ev
+                    && let Some(entry) = state
+                        .handles
+                        .iter_mut()
+                        .find(|(h, _)| h.as_ref() == Some(proxy))
+                {
+                    entry.1 = title;
+                }
+            }
+        }
+        impl Dispatch<ExtForeignToplevelImageCaptureSourceManagerV1, ()> for DrmCapClient {
+            fn event(
+                _: &mut Self,
+                _: &ExtForeignToplevelImageCaptureSourceManagerV1,
+                _: ext_foreign_toplevel_image_capture_source_manager_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ext_image_capture_source_v1::ExtImageCaptureSourceV1, ()> for DrmCapClient {
+            fn event(
+                _: &mut Self,
+                _: &ext_image_capture_source_v1::ExtImageCaptureSourceV1,
+                _: ext_image_capture_source_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for DrmCapClient {
+            fn event(
+                _: &mut Self,
+                _: &ExtImageCopyCaptureManagerV1,
+                _: ext_image_copy_capture_manager_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1, ()>
+            for DrmCapClient
+        {
+            fn event(
+                _: &mut Self,
+                _: &ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1,
+                _: ext_image_copy_capture_session_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-drm-cap-pace-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        let out1 = state.primary_output().expect("primary output").id;
+        let out2 = state.add_output(OutputSummary {
+            name: "HDMI-A-1".to_owned(),
+            x: 1280,
+            y: 0,
+            width: 1280,
+            height: 720,
+            refresh_mhz: 60_000,
+            scale_120: 120,
+            transform: 0,
+            enabled: true,
+            focused: false,
+            active_workspace: 3,
+            make: "Test".to_owned(),
+            model: "Second".to_owned(),
+            serial: "2".to_owned(),
+            ..OutputSummary::default()
+        });
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    eq: &mut wayland_client::EventQueue<DrmCapClient>,
+                    cstate: &mut DrmCapClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(guard) = eq.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = eq.dispatch_pending(cstate);
+            }
+        };
+
+        let (app_srv, app_cli) = UnixStream::pair().expect("socketpair");
+        let _app_client = display
+            .handle()
+            .insert_client(app_srv, Arc::new(ClientState::default()))
+            .expect("insert app");
+        let app_conn = Connection::from_socket(app_cli).expect("app conn");
+        let mut app_eq = app_conn.new_event_queue::<DrmCapClient>();
+        let app_qh = app_eq.handle();
+        let _app_reg = app_conn.display().get_registry(&app_qh, ());
+        let mut app_state = DrmCapClient::default();
+        pump(
+            &mut display,
+            &mut state,
+            &app_conn,
+            &mut app_eq,
+            &mut app_state,
+        );
+
+        let comp = app_state.compositor.clone().expect("comp");
+        let shm = app_state.shm.clone().expect("shm");
+        let wm = app_state.wm_base.clone().expect("wm");
+        let memfd = memfd_create(c"kylver-drm-cap-pace", MemfdFlags::CLOEXEC).expect("memfd");
+        let file = std::fs::File::from(memfd);
+        file.set_len(64 * 64 * 4).expect("set_len");
+        let pool = shm.create_pool(file.as_fd(), 64 * 64 * 4, &app_qh, ());
+        let buf = pool.create_buffer(0, 64, 64, 64 * 4, ShmFormat::Argb8888, &app_qh, ());
+
+        let surf_a = comp.create_surface(&app_qh, ());
+        let xdg_a = wm.get_xdg_surface(&surf_a, &app_qh, ());
+        let tl_a = xdg_a.get_toplevel(&app_qh, ());
+        tl_a.set_title("drm-captured".to_owned());
+        surf_a.attach(Some(&buf), 0, 0);
+        surf_a.damage_buffer(0, 0, 64, 64);
+        surf_a.commit();
+
+        let surf_b = comp.create_surface(&app_qh, ());
+        let xdg_b = wm.get_xdg_surface(&surf_b, &app_qh, ());
+        let tl_b = xdg_b.get_toplevel(&app_qh, ());
+        tl_b.set_title("drm-uncaptured".to_owned());
+        surf_b.attach(Some(&buf), 0, 0);
+        surf_b.damage_buffer(0, 0, 64, 64);
+        surf_b.commit();
+        pump(
+            &mut display,
+            &mut state,
+            &app_conn,
+            &mut app_eq,
+            &mut app_state,
+        );
+
+        // `out2` takes workspace 2 on creation, so switch `out1` to workspace 3 so both windows
+        // remain on inactive workspace 1 owned by `out1`.
+        state.dispatch(Action::SwitchWorkspace(3));
+        let _ = state
+            .reconciler
+            .reconcile_with_animations(&state.core, 1.0, false);
+        assert_eq!(state.core.output(out1).map(|o| o.active_workspace), Some(3));
+        assert!(!state.core.is_workspace_visible(1));
+
+        let (cap_srv, cap_cli) = UnixStream::pair().expect("socketpair");
+        let _cap_client = display
+            .handle()
+            .insert_client(cap_srv, Arc::new(ClientState::default()))
+            .expect("insert cap");
+        let cap_conn = Connection::from_socket(cap_cli).expect("cap conn");
+        let mut cap_eq = cap_conn.new_event_queue::<DrmCapClient>();
+        let cap_qh = cap_eq.handle();
+        let _cap_reg = cap_conn.display().get_registry(&cap_qh, ());
+        let mut cap_state = DrmCapClient::default();
+        pump(
+            &mut display,
+            &mut state,
+            &cap_conn,
+            &mut cap_eq,
+            &mut cap_state,
+        );
+
+        let handle_a = cap_state
+            .handles
+            .iter()
+            .find(|(_, title)| title == "drm-captured")
+            .and_then(|(h, _)| h.clone())
+            .expect("handle_a");
+        let src_a = cap_state
+            .toplevel_source_mgr
+            .clone()
+            .expect("src_mgr")
+            .create_source(&handle_a, &cap_qh, ());
+        let copy_mgr = cap_state.copy_mgr.clone().expect("copy_mgr");
+
+        // Uncaptured inactive windows are skipped by per-output active DRM frame callbacks.
+        let _cb_a0 = surf_a.frame(&app_qh, 0);
+        surf_a.commit();
+        let _cb_b0 = surf_b.frame(&app_qh, 1);
+        surf_b.commit();
+        pump(
+            &mut display,
+            &mut state,
+            &app_conn,
+            &mut app_eq,
+            &mut app_state,
+        );
+        assert!(!has_visible_pending_frame_callbacks_for_output(
+            &state, out1
+        ));
+        assert!(!has_visible_pending_frame_callbacks_for_output(
+            &state, out2
+        ));
+        assert!(state.has_inactive_pending_frame_callbacks());
+
+        // Start toplevel capture on surf_a: out1 (its owning output) now paces surf_a, while out2
+        // stays unaffected and uncaptured sibling surf_b stays throttled.
+        let sess_a = copy_mgr.create_session(
+            &src_a,
+            ext_image_copy_capture_manager_v1::Options::empty(),
+            &cap_qh,
+            (),
+        );
+        pump(
+            &mut display,
+            &mut state,
+            &cap_conn,
+            &mut cap_eq,
+            &mut cap_state,
+        );
+        assert!(has_visible_pending_frame_callbacks_for_output(&state, out1));
+        assert!(
+            !has_visible_pending_frame_callbacks_for_output(&state, out2),
+            "captured inactive window owned by out1 must only be paced on out1"
+        );
+
+        send_visible_frame_callbacks_for_output(&state, out1, None);
+        pump(
+            &mut display,
+            &mut state,
+            &app_conn,
+            &mut app_eq,
+            &mut app_state,
+        );
+        assert_eq!(app_state.frame_done_counts[0], 1);
+        assert_eq!(app_state.frame_done_counts[1], 0);
+        assert!(!has_visible_pending_frame_callbacks_for_output(
+            &state, out1
+        ));
+        assert!(state.has_inactive_pending_frame_callbacks());
+
+        // Locking suppresses active per-output pacing of captured inactive windows.
+        let _cb_a1 = surf_a.frame(&app_qh, 0);
+        surf_a.commit();
+        pump(
+            &mut display,
+            &mut state,
+            &app_conn,
+            &mut app_eq,
+            &mut app_state,
+        );
+        state.dispatch(Action::LockSession);
+        assert!(!has_visible_pending_frame_callbacks_for_output(
+            &state, out1
+        ));
+        send_visible_frame_callbacks_for_output(&state, out1, None);
+        pump(
+            &mut display,
+            &mut state,
+            &app_conn,
+            &mut app_eq,
+            &mut app_state,
+        );
+        assert_eq!(app_state.frame_done_counts[0], 1);
+
+        // Unlocking resumes active per-output pacing; destroying the session immediately restores
+        // 1 FPS inactive-workspace throttling.
+        state.dispatch(Action::SessionUnlocked);
+        assert!(has_visible_pending_frame_callbacks_for_output(&state, out1));
+        send_visible_frame_callbacks_for_output(&state, out1, None);
+        pump(
+            &mut display,
+            &mut state,
+            &app_conn,
+            &mut app_eq,
+            &mut app_state,
+        );
+        assert_eq!(app_state.frame_done_counts[0], 2);
+
+        sess_a.destroy();
+        pump(
+            &mut display,
+            &mut state,
+            &cap_conn,
+            &mut cap_eq,
+            &mut cap_state,
+        );
+        let _cb_a2 = surf_a.frame(&app_qh, 0);
+        surf_a.commit();
+        pump(
+            &mut display,
+            &mut state,
+            &app_conn,
+            &mut app_eq,
+            &mut app_state,
+        );
+        assert!(!has_visible_pending_frame_callbacks_for_output(
+            &state, out1
+        ));
+        assert!(state.has_inactive_pending_frame_callbacks());
     }
 
     fn mode_cand(

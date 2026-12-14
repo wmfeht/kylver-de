@@ -374,6 +374,31 @@ impl ImageCopyCaptureManager {
         self.sessions.values().any(ImageCopySession::is_active)
     }
 
+    /// Returns `true` if at least one active (non-stopped, non-destroyed) content capture session
+    /// targets a toplevel window (`CaptureSourceTarget::Toplevel`).
+    #[must_use]
+    pub fn has_active_toplevel_captures(&self) -> bool {
+        self.sessions.values().any(|session| {
+            session.is_active()
+                && !session.is_cursor()
+                && matches!(session.target, CaptureSourceTarget::Toplevel(_))
+        })
+    }
+
+    /// Returns `true` if `window_id` is currently targeted by at least one active (non-stopped,
+    /// non-destroyed) content `ext_image_copy_capture_session_v1` session.
+    ///
+    /// Pointer-cursor-only sessions (`SessionKind::Cursor`) are excluded because they do not
+    /// capture the toplevel's surface frames.
+    #[must_use]
+    pub fn is_window_actively_captured(&self, window_id: WindowId) -> bool {
+        self.sessions.values().any(|session| {
+            session.is_active()
+                && !session.is_cursor()
+                && session.target == CaptureSourceTarget::Toplevel(window_id)
+        })
+    }
+
     /// Returns `true` if any live or detached-with-in-flight-frame session is tracking damage.
     #[must_use]
     pub fn has_damage_tracking_sessions(&self) -> bool {

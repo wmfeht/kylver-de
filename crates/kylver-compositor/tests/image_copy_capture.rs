@@ -50,8 +50,8 @@ use wayland_client::{
         protocol::{Argument, Message},
     },
     protocol::{
-        wl_buffer, wl_compositor, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
-        wl_surface,
+        wl_buffer, wl_callback, wl_compositor, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
+        wl_shm_pool, wl_surface,
     },
 };
 use wayland_protocols::{
@@ -129,9 +129,16 @@ struct CaptureClient {
     frames: Vec<FrameRecord>,
     cursors: Vec<CursorRecord>,
     sc_global: Option<(u32, u32)>,
+    frame_done_counts: Vec<usize>,
 }
 
 impl CaptureClient {
+    fn alloc_frame_callback_slot(&mut self) -> usize {
+        let idx = self.frame_done_counts.len();
+        self.frame_done_counts.push(0);
+        idx
+    }
+
     fn alloc_session(&mut self) -> usize {
         let idx = self.sessions.len();
         self.sessions.push(SessionRecord::default());
@@ -148,6 +155,21 @@ impl CaptureClient {
         let idx = self.cursors.len();
         self.cursors.push(CursorRecord::default());
         idx
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, usize> for CaptureClient {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        ev: wl_callback::Event,
+        slot: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(ev, wl_callback::Event::Done { .. }) {
+            state.frame_done_counts[*slot] += 1;
+        }
     }
 }
 
@@ -1597,4 +1619,263 @@ fn upgraded_zwlr_screencopy_v1_resolves_wl_output_and_fails_on_stale_or_invalid_
             .failed,
         "capture_output targeting a removed/stale wl_output must emit failed() immediately"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 6. Inactive-workspace toplevel screencast exempts frame callback throttling
+// ---------------------------------------------------------------------------
+
+#[test]
+fn inactive_workspace_toplevel_screencast_receives_active_frame_callbacks_and_continuous_frames() {
+    let (mut display, mut state) = init_compositor(240, 180);
+
+    // Connect an app client with two toplevel windows on workspace 1.
+    let mut app =
+        ConnectedPeer::connect(&mut display, &mut state, Arc::new(ClientState::default()));
+    let app_qh = app.queue.handle();
+    let app_comp = app.state.compositor.clone().expect("wl_compositor");
+    let app_shm = app.state.shm.clone().expect("wl_shm");
+    let app_wm = app.state.wm_base.clone().expect("xdg_wm_base");
+
+    // Solid GREEN buffer (BGRA = [0, 255, 0, 255]) and solid BLUE buffer (BGRA = [255, 0, 0, 255]).
+    let (_fa_green, _pa_green, buf_green) = create_shm_buffer(
+        &app_shm,
+        &app_qh,
+        100,
+        80,
+        wl_shm::Format::Argb8888,
+        [0, 255, 0, 255],
+    );
+    let (_fa_blue, _pa_blue, buf_blue) = create_shm_buffer(
+        &app_shm,
+        &app_qh,
+        100,
+        80,
+        wl_shm::Format::Argb8888,
+        [255, 0, 0, 255],
+    );
+    let (_fb_red, _pb_red, buf_red) = create_shm_buffer(
+        &app_shm,
+        &app_qh,
+        100,
+        80,
+        wl_shm::Format::Argb8888,
+        [0, 0, 255, 255],
+    );
+
+    let surf_a = app_comp.create_surface(&app_qh, ());
+    let xdg_a = app_wm.get_xdg_surface(&surf_a, &app_qh, ());
+    let tl_a = xdg_a.get_toplevel(&app_qh, ());
+    tl_a.set_title("inactive-cast-target".to_owned());
+    surf_a.attach(Some(&buf_green), 0, 0);
+    surf_a.damage_buffer(0, 0, 100, 80);
+    surf_a.commit();
+
+    let surf_b = app_comp.create_surface(&app_qh, ());
+    let xdg_b = app_wm.get_xdg_surface(&surf_b, &app_qh, ());
+    let tl_b = xdg_b.get_toplevel(&app_qh, ());
+    tl_b.set_title("inactive-uncaptured-sibling".to_owned());
+    surf_b.attach(Some(&buf_red), 0, 0);
+    surf_b.damage_buffer(0, 0, 100, 80);
+    surf_b.commit();
+    app.pump(&mut display, &mut state);
+
+    let win_a = *state
+        .windows
+        .keys()
+        .find(|&&id| {
+            state
+                .core
+                .window(id)
+                .is_some_and(|w| w.title == "inactive-cast-target")
+        })
+        .expect("win_a");
+    let win_b = *state
+        .windows
+        .keys()
+        .find(|&&id| {
+            state
+                .core
+                .window(id)
+                .is_some_and(|w| w.title == "inactive-uncaptured-sibling")
+        })
+        .expect("win_b");
+    state.dispatch(Action::SetFloatingRect {
+        id: win_a,
+        rect: Rect::new(20.0, 20.0, 100.0, 80.0),
+    });
+    state.dispatch(Action::SetFloatingRect {
+        id: win_b,
+        rect: Rect::new(130.0, 20.0, 100.0, 80.0),
+    });
+
+    // Switch to workspace 2 and settle animations so workspace 1 is genuinely inactive.
+    state.dispatch(Action::SwitchWorkspace(2));
+    let _ = state
+        .reconciler
+        .reconcile_with_animations(&state.core, 1.0, false);
+    assert!(!state.is_window_visible(win_a));
+    assert!(!state.is_window_visible(win_b));
+    let _ = state.take_needs_redraw();
+
+    let slot_a = app.state.alloc_frame_callback_slot();
+    let slot_b = app.state.alloc_frame_callback_slot();
+
+    // 1. Before screencast starts, BOTH inactive-workspace windows are throttled to 1 FPS.
+    let _cb_a0 = surf_a.frame(&app_qh, slot_a);
+    surf_a.commit();
+    let _cb_b0 = surf_b.frame(&app_qh, slot_b);
+    surf_b.commit();
+    app.pump(&mut display, &mut state);
+    assert!(!state.has_visible_pending_frame_callbacks());
+    assert!(state.has_inactive_pending_frame_callbacks());
+    state.send_visible_frame_callbacks();
+    app.pump(&mut display, &mut state);
+    assert_eq!(app.state.frame_done_counts[slot_a], 0);
+    assert_eq!(app.state.frame_done_counts[slot_b], 0);
+
+    // 2. Connect a capture client and start an `ext-image-copy-capture-v1` toplevel session on A.
+    let mut cap =
+        ConnectedPeer::connect(&mut display, &mut state, Arc::new(ClientState::default()));
+    let cap_qh = cap.queue.handle();
+    let handle_a = cap
+        .state
+        .foreign_handles
+        .iter()
+        .find(|r| r.title == "inactive-cast-target")
+        .and_then(|r| r.handle.clone())
+        .expect("foreign handle for win_a");
+    let src_a = cap
+        .state
+        .toplevel_source_mgr
+        .clone()
+        .expect("toplevel_source_mgr")
+        .create_source(&handle_a, &cap_qh, ());
+    let sess_slot = cap.state.alloc_session();
+    let session = cap
+        .state
+        .copy_mgr
+        .clone()
+        .expect("copy_mgr")
+        .create_session(
+            &src_a,
+            ext_image_copy_capture_manager_v1::Options::empty(),
+            &cap_qh,
+            sess_slot,
+        );
+    cap.pump(&mut display, &mut state);
+    assert_eq!(cap.state.sessions[sess_slot].sizes, vec![(100, 80)]);
+
+    // Window A is now immediately exempted from 1 FPS throttling while sibling B stays throttled!
+    assert!(state.is_window_actively_captured(win_a));
+    assert!(!state.is_window_actively_captured(win_b));
+    assert!(state.has_visible_pending_frame_callbacks());
+    assert!(state.has_inactive_pending_frame_callbacks());
+
+    state.send_visible_frame_callbacks();
+    app.pump(&mut display, &mut state);
+    assert_eq!(
+        app.state.frame_done_counts[slot_a], 1,
+        "captured inactive window must receive active-rate frame callback"
+    );
+    assert_eq!(
+        app.state.frame_done_counts[slot_b], 0,
+        "uncaptured inactive sibling must remain throttled"
+    );
+
+    // 3. Deliver continuous frames through Stage B wgpu offscreen capture while on workspace 2.
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext (llvmpipe)");
+    let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+    let mut scene_host = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+    let cap_shm = cap.state.shm.clone().expect("cap shm");
+    let (mut cap_file, _cap_pool, cap_buf) =
+        create_shm_buffer(&cap_shm, &cap_qh, 100, 80, wl_shm::Format::Argb8888, [0; 4]);
+
+    // Frame 1: captures initial GREEN content of window A.
+    let f1_slot = cap.state.alloc_frame();
+    let f1 = session.create_frame(&cap_qh, f1_slot);
+    f1.attach_buffer(&cap_buf);
+    f1.capture();
+    cap.pump(&mut display, &mut state);
+    assert!(state.has_due_image_copy_captures());
+    state.process_wgpu_captures(&mut scene_host, &mut panel_host, None, false);
+    cap.pump(&mut display, &mut state);
+    assert!(cap.state.frames[f1_slot].ready);
+    let p1 = read_shm_pixel(&mut cap_file, 100, 50, 40);
+    assert!(
+        p1[1] > 200 && p1[0] < 40 && p1[2] < 40 && p1[3] == 255,
+        "frame 1 must capture GREEN pixels from inactive-workspace window A; got BGRA={p1:?}"
+    );
+    f1.destroy();
+    cap.pump(&mut display, &mut state);
+
+    // Frame 2: parked waiting for damage on window A.
+    let f2_slot = cap.state.alloc_frame();
+    let f2 = session.create_frame(&cap_qh, f2_slot);
+    f2.attach_buffer(&cap_buf);
+    f2.capture();
+    cap.pump(&mut display, &mut state);
+    assert!(!state.has_due_image_copy_captures());
+    let _ = state.take_needs_redraw();
+
+    // Window A commits a fresh BLUE frame + frame callback on inactive workspace 1.
+    let _cb_a1 = surf_a.frame(&app_qh, slot_a);
+    surf_a.attach(Some(&buf_blue), 0, 0);
+    surf_a.damage_buffer(0, 0, 100, 80);
+    surf_a.commit();
+    app.pump(&mut display, &mut state);
+    assert!(
+        !state.take_needs_redraw(),
+        "committing on an inactive captured window must not force an unnecessary active-workspace scanout redraw"
+    );
+    assert!(
+        state.has_due_image_copy_captures(),
+        "committing on captured inactive window must wake due toplevel capture immediately"
+    );
+    assert!(state.has_visible_pending_frame_callbacks());
+
+    state.process_wgpu_captures(&mut scene_host, &mut panel_host, None, false);
+    state.send_visible_frame_callbacks();
+    cap.pump(&mut display, &mut state);
+    app.pump(&mut display, &mut state);
+    assert!(cap.state.frames[f2_slot].ready);
+    let p2 = read_shm_pixel(&mut cap_file, 100, 50, 40);
+    assert!(
+        p2[0] > 200 && p2[1] < 40 && p2[2] < 40 && p2[3] == 255,
+        "frame 2 must capture updated BLUE pixels from inactive-workspace window A; got BGRA={p2:?}"
+    );
+    assert_eq!(
+        app.state.frame_done_counts[slot_a], 2,
+        "captured inactive window must continue receiving active-rate frame callbacks"
+    );
+    assert_eq!(
+        app.state.frame_done_counts[slot_b], 0,
+        "uncaptured sibling on inactive workspace must remain throttled"
+    );
+    f2.destroy();
+    cap.pump(&mut display, &mut state);
+
+    // 4. Destroying the toplevel capture session immediately resumes 1 FPS throttling for window A.
+    session.destroy();
+    src_a.destroy();
+    cap.pump(&mut display, &mut state);
+    assert!(!state.is_window_actively_captured(win_a));
+
+    let _cb_a2 = surf_a.frame(&app_qh, slot_a);
+    surf_a.commit();
+    app.pump(&mut display, &mut state);
+    assert!(!state.has_visible_pending_frame_callbacks());
+    assert!(state.has_inactive_pending_frame_callbacks());
+    state.send_visible_frame_callbacks();
+    app.pump(&mut display, &mut state);
+    assert_eq!(
+        app.state.frame_done_counts[slot_a], 2,
+        "destroying toplevel capture session must immediately resume inactive-workspace throttling"
+    );
+
+    // Only the throttled inactive pass delivers callbacks to A and B now.
+    state.send_inactive_frame_callbacks();
+    app.pump(&mut display, &mut state);
+    assert_eq!(app.state.frame_done_counts[slot_a], 3);
+    assert_eq!(app.state.frame_done_counts[slot_b], 1);
 }
