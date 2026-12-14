@@ -1,0 +1,359 @@
+use kylver_core::{
+    AudioAction, BrightnessAction, BrightnessTarget, MediaAction, NotificationAction,
+};
+
+use super::*;
+use crate::keybinds::LockscreenKeybindPolicy;
+
+#[test]
+fn lock_session_action_binds_mod_escape_and_xf86screensaver_and_enforces_capability() {
+    let ctx = test_ctx();
+
+    // 1. Default bundled `workflows/keybinds` plugin binds Mod+Escape and XF86ScreenSaver.
+    let workspace_workflows =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workflows/keybinds");
+    let plugin = LuauWorkflowPlugin::load_dir(&workspace_workflows)
+        .expect("load bundled workflows/keybinds");
+
+    let mod_escape = KeyChord::parse("Mod+Escape").expect("parse Mod+Escape");
+    let screensaver = KeyChord::parse("XF86ScreenSaver").expect("parse XF86ScreenSaver");
+    assert_eq!(
+        plugin
+            .trigger(&mod_escape, &ctx)
+            .expect("trigger Mod+Escape"),
+        Some(vec![Action::LockSession])
+    );
+    assert_eq!(
+        plugin
+            .trigger(&screensaver, &ctx)
+            .expect("trigger XF86ScreenSaver"),
+        Some(vec![Action::LockSession])
+    );
+
+    assert_lock_override(&workspace_workflows, &mod_escape, &ctx);
+
+    // 3. Fallback keybinds without plugins also map Mod+Escape and XF86ScreenSaver.
+    let empty_registry = WorkflowRegistry::discover(Vec::new());
+    assert_eq!(
+        empty_registry.dispatch_key(&mod_escape, &ctx),
+        Some(vec![Action::LockSession])
+    );
+    assert_eq!(
+        empty_registry.dispatch_key(&screensaver, &ctx),
+        Some(vec![Action::LockSession])
+    );
+
+    assert_lock_requires_capability(&mod_escape, &ctx);
+}
+
+fn assert_lock_override(workspace_workflows: &Path, mod_escape: &KeyChord, ctx: &WorkflowContext) {
+    // 2. `session_lock` is overridable via `KeybindOverrides` (`keybinds.toml`).
+    let overrides = KeybindOverrides {
+        resize_step_px: None,
+        bindings: BTreeMap::from([("session_lock".to_owned(), "Mod+Ctrl+X".to_owned())]),
+        ..KeybindOverrides::default()
+    };
+    let rebound = LuauWorkflowPlugin::load_dir_with_overrides(workspace_workflows, &overrides)
+        .expect("load bundled workflows/keybinds with override");
+    let custom_chord = KeyChord::parse("Mod+Ctrl+X").expect("parse Mod+Ctrl+X");
+    assert_eq!(
+        rebound.trigger(mod_escape, ctx).expect("old chord unbound"),
+        None
+    );
+    assert_eq!(
+        rebound
+            .trigger(&custom_chord, ctx)
+            .expect("trigger overridden lock chord"),
+        Some(vec![Action::LockSession])
+    );
+}
+
+fn assert_lock_requires_capability(mod_escape: &KeyChord, ctx: &WorkflowContext) {
+    // 4. A workflow without `session.control` capability is denied `kylver.action.lock_session()`.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_init_plugin(
+        tmp.path(),
+        r#"
+id = "test.unprivileged_lock"
+name = "Unprivileged Lock"
+version = "0.1.0"
+kind = "workflow"
+entry = "init.luau"
+capabilities = ["window.manage"]
+"#,
+        LOCK_SCRIPT,
+    );
+    let unpriv = LuauWorkflowPlugin::load_dir(tmp.path()).expect("load unprivileged plugin");
+    let err = unpriv
+        .trigger(mod_escape, ctx)
+        .expect_err("lock_session must require session.control capability");
+    assert!(
+        matches!(
+            err,
+            LuauError::CapabilityDenied {
+                capability: "session.control",
+                ..
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+}
+
+const LOCK_SCRIPT: &str = r#"
+local M = {}
+function M.setup(kylver)
+    kylver.bind("Mod+Escape", function(_ctx)
+        return { kylver.action.lock_session() }
+    end)
+end
+return M
+"#;
+
+#[test]
+fn bundled_workflow_and_fallback_cover_workspaces_1_to_9_and_hardware_keys() {
+    let ctx = test_ctx();
+    let workflows_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
+    let bundled = WorkflowRegistry::discover(vec![workflows_root]);
+    let fallback = WorkflowRegistry::discover(Vec::new());
+
+    assert_workspace_bindings(&bundled, &fallback, &ctx);
+    assert_hardware_bindings(&bundled, &fallback, &ctx);
+    assert_overlay_bindings(&bundled, &ctx);
+    assert_direct_quit(&ctx);
+}
+
+fn assert_workspace_bindings(
+    bundled: &WorkflowRegistry,
+    fallback: &WorkflowRegistry,
+    ctx: &WorkflowContext,
+) {
+    // 1. Both bundled Luau workflow and fallback cover Mod+1..9, Mod+0 (ws 10) and Shift variants.
+    for ws in 1..=10_u32 {
+        let key_digit = if ws == 10 { 0 } else { ws };
+        let switch_chord =
+            KeyChord::parse(&format!("Mod+{key_digit}")).expect("parse workspace switch chord");
+        let move_chord =
+            KeyChord::parse(&format!("Mod+Shift+{key_digit}")).expect("parse workspace move chord");
+        for (chord, spec, expected) in [
+            (
+                switch_chord,
+                format!("Mod+{key_digit}"),
+                Action::SwitchWorkspace(ws),
+            ),
+            (
+                move_chord,
+                format!("Mod+Shift+{key_digit}"),
+                Action::MoveFocusedToWorkspace(ws),
+            ),
+        ] {
+            assert_eq!(
+                bundled.dispatch_key(&chord, ctx),
+                Some(vec![expected.clone()]),
+                "bundled {spec}"
+            );
+            assert_eq!(
+                fallback.dispatch_key(&chord, ctx),
+                Some(vec![expected]),
+                "fallback {spec}"
+            );
+        }
+    }
+}
+
+fn assert_hardware_bindings(
+    bundled: &WorkflowRegistry,
+    fallback: &WorkflowRegistry,
+    ctx: &WorkflowContext,
+) {
+    // 2. Hardware XF86 audio, media, brightness, and lock keys match in both bundled & fallback.
+    let expected_hw = [
+        (
+            "XF86AudioRaiseVolume",
+            Action::Audio(AudioAction::VolumeStep { delta_pct: 5 }),
+        ),
+        (
+            "XF86AudioLowerVolume",
+            Action::Audio(AudioAction::VolumeStep { delta_pct: -5 }),
+        ),
+        ("XF86AudioMute", Action::Audio(AudioAction::ToggleMute)),
+        (
+            "XF86AudioMicMute",
+            Action::Audio(AudioAction::ToggleMicMute),
+        ),
+        ("XF86AudioPlay", Action::Media(MediaAction::PlayPause)),
+        ("XF86AudioPause", Action::Media(MediaAction::Pause)),
+        ("XF86AudioNext", Action::Media(MediaAction::Next)),
+        ("XF86AudioPrev", Action::Media(MediaAction::Previous)),
+        ("XF86AudioStop", Action::Media(MediaAction::Stop)),
+        (
+            "XF86MonBrightnessUp",
+            brightness(BrightnessTarget::Display, 5),
+        ),
+        (
+            "XF86MonBrightnessDown",
+            brightness(BrightnessTarget::Display, -5),
+        ),
+        (
+            "XF86KbdBrightnessUp",
+            brightness(BrightnessTarget::Keyboard, 5),
+        ),
+        (
+            "XF86KbdBrightnessDown",
+            brightness(BrightnessTarget::Keyboard, -5),
+        ),
+        ("XF86ScreenSaver", Action::LockSession),
+    ];
+    for (chord_str, expected_action) in expected_hw {
+        let chord = KeyChord::parse(chord_str).expect("parse hardware chord");
+        assert_eq!(
+            bundled.dispatch_key(&chord, ctx),
+            Some(vec![expected_action.clone()]),
+            "bundled {chord_str}"
+        );
+        assert_eq!(
+            fallback.dispatch_key(&chord, ctx),
+            Some(vec![expected_action]),
+            "fallback {chord_str}"
+        );
+    }
+}
+
+fn assert_overlay_bindings(bundled: &WorkflowRegistry, ctx: &WorkflowContext) {
+    let modal = |id: &str| Action::OpenShellModal {
+        modal_id: id.to_owned(),
+        args_json: None,
+    };
+    // 3. System overlay & utility modal bindings + Mod+Ctrl+V conflict resolution.
+    let expected_overlays = [
+        ("Mod+Ctrl+V", Action::SwitchFocusBetweenFloatingAndTiling),
+        ("Mod+Shift+V", modal("kylver.clipboard")),
+        ("Mod+Period", modal("kylver.emoji")),
+        ("Mod+Shift+T", modal("kylver.theme-picker")),
+        (
+            "Mod+Shift+N",
+            Action::Notifications(NotificationAction::ToggleDnd),
+        ),
+        (
+            "Mod+Ctrl+N",
+            Action::Notifications(NotificationAction::DismissLatest),
+        ),
+        ("Mod+Shift+P", Action::OpenPowerMenu),
+        ("Mod+Shift+B", Action::ToggleBar),
+        ("Mod+Slash", modal("menu.keybindings")),
+        (
+            "Mod+Shift+E",
+            Action::OpenShellModal {
+                modal_id: "menu.confirm".to_owned(),
+                args_json: Some(r#"{"action":"logout"}"#.to_owned()),
+            },
+        ),
+    ];
+    for (chord_str, expected_action) in expected_overlays {
+        let chord = KeyChord::parse(chord_str).expect("parse overlay chord");
+        assert_eq!(
+            bundled.dispatch_key(&chord, ctx),
+            Some(vec![expected_action]),
+            "bundled {chord_str}"
+        );
+    }
+}
+
+fn assert_direct_quit(ctx: &WorkflowContext) {
+    // 4. Setting `confirm_session_quit = false` in a custom manifest routes Mod+Shift+E to Quit.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workflows/keybinds");
+    let raw_manifest =
+        std::fs::read_to_string(src_dir.join("manifest.toml")).expect("read manifest");
+    let raw_luau =
+        std::fs::read_to_string(src_dir.join("keybinds.luau")).expect("read keybinds.luau");
+    std::fs::write(
+        tmp.path().join("manifest.toml"),
+        raw_manifest.replace(
+            "confirm_session_quit = true",
+            "confirm_session_quit = false",
+        ),
+    )
+    .expect("write modified manifest");
+    std::fs::write(tmp.path().join("keybinds.luau"), raw_luau).expect("write keybinds.luau");
+    let direct_quit_plugin = LuauWorkflowPlugin::load_dir(tmp.path()).expect("load plugin");
+    let quit_chord = KeyChord::parse("Mod+Shift+E").expect("parse Mod+Shift+E");
+    assert_eq!(
+        direct_quit_plugin
+            .trigger(&quit_chord, ctx)
+            .expect("trigger Mod+Shift+E"),
+        Some(vec![Action::Quit])
+    );
+}
+
+#[test]
+fn dispatch_key_with_policy_enforces_lockscreen_allowlist_and_repeat_filtering() {
+    let ctx = test_ctx();
+    let workflows_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
+    let mut registry = WorkflowRegistry::discover(vec![workflows_root]);
+
+    let vol_up = KeyChord::parse("XF86AudioRaiseVolume").expect("parse vol up");
+    let mute = KeyChord::parse("XF86AudioMute").expect("parse mute");
+    let play = KeyChord::parse("XF86AudioPlay").expect("parse play");
+    let bright_up = KeyChord::parse("XF86MonBrightnessUp").expect("parse bright up");
+    let kbd_up = KeyChord::parse("XF86KbdBrightnessUp").expect("parse kbd up");
+    let terminal = KeyChord::parse("Mod+Return").expect("parse terminal");
+    let clipboard = KeyChord::parse("Mod+Shift+V").expect("parse clipboard");
+    let power = KeyChord::parse("Mod+Shift+P").expect("parse power");
+    let resize = KeyChord::parse("Mod+Shift+H").expect("parse resize");
+    let lock = KeyChord::parse("Mod+Escape").expect("parse lock");
+
+    let locked = |key| registry.dispatch_key_with_policy(key, &ctx, true, false);
+    let volume = Action::Audio(AudioAction::VolumeStep { delta_pct: 5 });
+    let display = brightness(BrightnessTarget::Display, 5);
+    // Locked with default policy: only hardware actions pass.
+    for (key, expected) in [
+        (&vol_up, volume.clone()),
+        (&mute, Action::Audio(AudioAction::ToggleMute)),
+        (&play, Action::Media(MediaAction::PlayPause)),
+        (&bright_up, display.clone()),
+        (&kbd_up, brightness(BrightnessTarget::Keyboard, 5)),
+    ] {
+        assert_eq!(locked(key), Some(vec![expected]), "{key:?}");
+    }
+    for key in [&terminal, &clipboard, &power, &lock] {
+        assert_eq!(locked(key), None, "{key:?}");
+    }
+
+    // Continuous steps repeat, discrete toggles do not.
+    let repeat = |key, locked| registry.dispatch_key_with_policy(key, &ctx, locked, true);
+    for (key, locked, expected) in [
+        (&vol_up, false, vec![volume]),
+        (&bright_up, true, vec![display]),
+        (
+            &resize,
+            false,
+            vec![Action::ResizeFocused { dx: -64.0, dy: 0.0 }],
+        ),
+        (&mute, false, vec![]),
+        (&mute, true, vec![]),
+        (&play, false, vec![]),
+        (&clipboard, false, vec![]),
+        (&lock, false, vec![]),
+    ] {
+        assert_eq!(repeat(key, locked), Some(expected), "{key:?}");
+    }
+
+    // Disabling `allow_audio_keys` blocks audio while keeping media & brightness allowed.
+    registry.set_overrides(KeybindOverrides {
+        lockscreen: LockscreenKeybindPolicy {
+            allow_audio_keys: false,
+            allow_media_keys: true,
+            allow_brightness_keys: true,
+        },
+        ..KeybindOverrides::default()
+    });
+    let locked = |key| registry.dispatch_key_with_policy(key, &ctx, true, false);
+    assert_eq!(locked(&vol_up), None);
+    assert_eq!(locked(&mute), None);
+    assert!(locked(&play).is_some());
+    assert!(locked(&bright_up).is_some());
+}
+
+fn brightness(target: BrightnessTarget, delta_pct: i8) -> Action {
+    Action::Brightness(BrightnessAction::Step { target, delta_pct })
+}
