@@ -147,6 +147,7 @@ trait PanelTransport {
     fn set_exclusive_zone(&self, zone: Option<(BarEdge, u32)>);
     fn set_keyboard_interactivity(&self, mode: KeyboardMode);
     fn set_visible(&self, visible: bool);
+    fn set_input_region(&self, rects: Option<&[(i32, i32, i32, i32)]>);
     fn commit_frame(&self, meta: &FrameCommitMeta);
 }
 
@@ -173,6 +174,10 @@ impl PanelTransport for WaylandPanelHandle {
 
     fn set_visible(&self, visible: bool) {
         WaylandPanelHandle::set_visible(self, visible);
+    }
+
+    fn set_input_region(&self, rects: Option<&[(i32, i32, i32, i32)]>) {
+        WaylandPanelHandle::set_input_region(self, rects);
     }
 
     fn commit_frame(&self, meta: &FrameCommitMeta) {
@@ -379,6 +384,7 @@ struct MountedPanel {
     last_exclusive_zone: Option<(BarEdge, u32)>,
     last_keyboard_mode: Option<KeyboardMode>,
     last_visible: Option<bool>,
+    last_input_region: Option<Vec<(i32, i32, i32, i32)>>,
     last_frame_time: Instant,
     in_flight_seq: Option<u32>,
     wayland: Box<dyn PanelTransport>,
@@ -1338,6 +1344,7 @@ impl<T: HostTransport> HostRuntime<T> {
             last_exclusive_zone: None,
             last_keyboard_mode: None,
             last_visible: None,
+            last_input_region: None,
             last_frame_time: Instant::now(),
             in_flight_seq: None,
             wayland: wayland_panel,
@@ -1447,6 +1454,8 @@ impl<T: HostTransport> HostRuntime<T> {
             panel.wayland.set_keyboard_interactivity(kb_mode);
             panel.last_keyboard_mode = Some(kb_mode);
         }
+
+        sync_panel_input_region(panel);
 
         if panel.last_visible != Some(visible) {
             panel.wayland.set_visible(visible);
@@ -4668,6 +4677,7 @@ impl<T: HostTransport> HostRuntime<T> {
                             .wayland
                             .attach_ring(panel.driver.ring_fd(), panel.driver.ring_byte_size());
                     }
+                    sync_panel_input_region(panel);
                     panel.wayland.commit_frame(&meta);
                     panel.in_flight_seq = Some(meta.frame_seq);
                 }
@@ -5131,6 +5141,24 @@ fn guard_panel_call<R>(panel_id: &str, op: &str, f: impl FnOnce() -> R) -> Optio
     }
 }
 
+fn sync_panel_input_region(panel: &mut MountedPanel) {
+    let Some(raw) = guard_panel_call(&panel.panel_id, "input_region", || {
+        panel.driver.input_region()
+    }) else {
+        return;
+    };
+    let next = raw.map(|rects| {
+        rects
+            .into_iter()
+            .filter_map(LogicalRect::to_protocol_input_rect)
+            .collect::<Vec<_>>()
+    });
+    if panel.last_input_region != next {
+        panel.wayland.set_input_region(next.as_deref());
+        panel.last_input_region = next;
+    }
+}
+
 fn parse_command_args(args_json: &str) -> Vec<String> {
     let trimmed = args_json.trim();
     if trimmed.is_empty() {
@@ -5272,6 +5300,8 @@ mod tests {
     use crate::panel_runtime::RunePanelComponent;
     use crate::surface::SurfaceSpec;
 
+    type RecordedInputRegion = (String, Option<Vec<(i32, i32, i32, i32)>>);
+
     #[derive(Default)]
     struct MockRecords {
         created_panels: Vec<String>,
@@ -5282,6 +5312,7 @@ mod tests {
         geometries: Vec<(String, (i32, i32, u32, u32))>,
         keyboard_modes: Vec<(String, KeyboardMode)>,
         visibilities: Vec<(String, bool)>,
+        input_regions: Vec<RecordedInputRegion>,
         shell_replies: Vec<(u32, bool, String)>,
         capture_requests: Vec<(String, String)>,
         quit_session_calls: usize,
@@ -5338,6 +5369,17 @@ mod tests {
                 .expect("records lock")
                 .visibilities
                 .push((self.panel_id.clone(), visible));
+        }
+
+        fn set_input_region(&self, rects: Option<&[(i32, i32, i32, i32)]>) {
+            self.records
+                .lock()
+                .expect("records lock")
+                .input_regions
+                .push((
+                    self.panel_id.clone(),
+                    rects.map(<[(i32, i32, i32, i32)]>::to_vec),
+                ));
         }
 
         fn commit_frame(&self, meta: &FrameCommitMeta) {
@@ -9716,6 +9758,136 @@ return Sync
             !runtime.panels[DEFAULT_LAUNCHER_PANEL_ID]
                 .driver
                 .is_visible()
+        );
+    }
+
+    #[test]
+    fn host_syncs_and_deduplicates_custom_panel_input_region() {
+        let (mut runtime, records) = new_test_host(DisplayCutouts::empty());
+
+        // 1. Standard panel without custom input region must never emit `set_input_region`.
+        let standard_driver = RunePanelComponent::new(
+            SurfaceSpec::launcher(DEFAULT_LAUNCHER_PANEL_ID),
+            MockPanelState::default(),
+            mock_panel_view,
+        )
+        .expect("launcher driver");
+        runtime
+            .mount_panel(Box::new(standard_driver), None)
+            .expect("mount standard panel");
+        assert!(
+            records.lock().expect("records").input_regions.is_empty(),
+            "panels using default full-surface input must not emit redundant set_input_region"
+        );
+
+        // 2. Full-screen notification panel with custom input region emits empty region on mount
+        //    (click-through before layout), exact card rect after step_frame, deduplicates
+        //    unchanged frames, and resets to empty when hidden.
+        #[derive(Default)]
+        struct ToastLikeState {
+            visible: bool,
+            card_count: usize,
+        }
+
+        fn toast_like_view(state: &ToastLikeState, _cx: &mut Cx<ToastLikeState>) -> El {
+            let mut root = el().key("toast-root").w_full().h_full();
+            for idx in 0..state.card_count {
+                let y = 52.0 + (idx as f32) * 100.0;
+                root = root.child(
+                    el().key(format!("toast-card-{idx}"))
+                        .absolute(1046.0, y)
+                        .size(380.0, 90.0)
+                        .fill(Color::WHITE),
+                );
+            }
+            root
+        }
+
+        let spec = SurfaceSpec {
+            panel_id: "notifications-toast".to_owned(),
+            role: PanelRole::Notification,
+            layer: SurfaceLayer::Overlay,
+            placement: crate::surface::SurfacePlacement::FullScreen,
+            exclusive_zone: None,
+            keyboard_mode: KeyboardMode::None,
+            initially_visible: false,
+            glass_blur_px: 14,
+            glass_opacity_u8: 236,
+        };
+        let toast_driver = RunePanelComponent::new(
+            spec,
+            ToastLikeState {
+                visible: false,
+                card_count: 1,
+            },
+            toast_like_view,
+        )
+        .expect("toast driver")
+        .with_on_show(|s| s.visible = true)
+        .with_on_hide(|s| s.visible = false)
+        .with_input_region_fn(|state, _spec, elements| {
+            if !state.visible {
+                return Some(Vec::new());
+            }
+            let rects = elements
+                .iter()
+                .filter(|e| {
+                    !e.exiting
+                        && e.key
+                            .as_deref()
+                            .is_some_and(|k| k.starts_with("toast-card-"))
+                })
+                .map(|e| LogicalRect::from_array(e.rect))
+                .collect();
+            Some(rects)
+        });
+
+        runtime
+            .mount_panel(Box::new(toast_driver), None)
+            .expect("mount toast panel");
+        assert_eq!(
+            records.lock().expect("records").input_regions,
+            vec![("notifications-toast".to_owned(), Some(Vec::new()))],
+            "custom-input panel must install an empty click-through region on mount"
+        );
+
+        // Show & commit frame -> input region updates to exact laid-out toast card rect.
+        runtime.set_panel_visibility("notifications-toast", true);
+        runtime.commit_pending_frames();
+        {
+            let rec = records.lock().expect("records");
+            assert_eq!(
+                rec.input_regions,
+                vec![
+                    ("notifications-toast".to_owned(), Some(Vec::new())),
+                    (
+                        "notifications-toast".to_owned(),
+                        Some(vec![(1046, 52, 380, 90)])
+                    ),
+                ],
+                "committing a frame must sync the exact laid-out card rect to wl_surface input region"
+            );
+        }
+
+        // Complete frame_done and re-commit with identical layout -> deduplicated (no extra call).
+        if let Some(panel) = runtime.panels.get_mut("notifications-toast") {
+            let seq = panel.in_flight_seq.take().expect("in-flight frame");
+            panel.driver.on_frame_done(0, seq);
+            panel.driver.on_pointer_move(1100.0, 80.0);
+        }
+        runtime.commit_pending_frames();
+        assert_eq!(
+            records.lock().expect("records").input_regions.len(),
+            2,
+            "unchanged card layout must not emit duplicate set_input_region calls"
+        );
+
+        // Hiding resets input region back to empty click-through.
+        runtime.set_panel_visibility("notifications-toast", false);
+        assert_eq!(
+            records.lock().expect("records").input_regions.last(),
+            Some(&("notifications-toast".to_owned(), Some(Vec::new()))),
+            "hiding panel must clear its wl_surface input region back to empty"
         );
     }
 }

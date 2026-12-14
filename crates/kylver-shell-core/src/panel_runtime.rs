@@ -865,6 +865,9 @@ type GeometryHook<S> =
     Box<dyn Fn(&S, &SurfaceSpec, (f32, f32), bool) -> crate::overlay_host::LogicalRect>;
 type ExclusiveZoneHook<S> =
     Box<dyn Fn(&S, &SurfaceSpec, bool, bool) -> Option<(crate::surface::BarEdge, u32)>>;
+type InputRegionHook<S> = Box<
+    dyn Fn(&S, &SurfaceSpec, &[rune::ElementInfo]) -> Option<Vec<crate::overlay_host::LogicalRect>>,
+>;
 
 /// Generic [`PanelDriver`] wrapper hosting any concrete Rune state type `S` inside a CPU-only
 /// [`CpuPanelRuntime<S>`] without requiring components to touch Wayland or `memfd` plumbing.
@@ -882,6 +885,7 @@ pub struct RunePanelComponent<S: 'static> {
     keyboard_mode_fn: Option<KeyboardModeHook<S>>,
     geometry_fn: Option<GeometryHook<S>>,
     exclusive_zone_fn: Option<ExclusiveZoneHook<S>>,
+    input_region_fn: Option<InputRegionHook<S>>,
 }
 
 impl<S: 'static> RunePanelComponent<S> {
@@ -924,6 +928,7 @@ impl<S: 'static> RunePanelComponent<S> {
             keyboard_mode_fn: None,
             geometry_fn: None,
             exclusive_zone_fn: None,
+            input_region_fn: None,
         })
     }
 
@@ -1028,6 +1033,22 @@ impl<S: 'static> RunePanelComponent<S> {
         hook: impl Fn(&S, &SurfaceSpec, bool, bool) -> Option<(crate::surface::BarEdge, u32)> + 'static,
     ) -> Self {
         self.exclusive_zone_fn = Some(Box::new(hook));
+        self
+    }
+
+    /// Installs a dynamic `wl_surface` input region resolver `(state, spec, elements)` reading
+    /// live state `S` and laid-out Rune elements.
+    #[must_use]
+    pub fn with_input_region_fn(
+        mut self,
+        hook: impl Fn(
+            &S,
+            &SurfaceSpec,
+            &[rune::ElementInfo],
+        ) -> Option<Vec<crate::overlay_host::LogicalRect>>
+        + 'static,
+    ) -> Self {
+        self.input_region_fn = Some(Box::new(hook));
         self
     }
 
@@ -1264,6 +1285,12 @@ impl<S: 'static> PanelDriver for RunePanelComponent<S> {
             }
         }
     }
+
+    fn input_region(&self) -> Option<Vec<crate::overlay_host::LogicalRect>> {
+        let hook = self.input_region_fn.as_ref()?;
+        let elements = self.runtime.runtime().elements();
+        hook(&self.runtime.runtime().state, &self.spec, &elements)
+    }
 }
 
 fn component_host_view(host: &ComponentHost, cx: &mut Cx<ComponentHost>) -> El {
@@ -1468,6 +1495,15 @@ impl PanelDriver for ComponentPanelDriver {
         _dispatcher: &ShellDispatcher,
     ) -> Result<Option<FrameCommitMeta>, PanelRuntimeError> {
         self.runtime.step_frame(dt, self.spec.glass_spec())
+    }
+
+    fn input_region(&self) -> Option<Vec<crate::overlay_host::LogicalRect>> {
+        let host = &self.runtime.runtime().state;
+        if !host.component.has_custom_input_region() {
+            return None;
+        }
+        let elements = self.runtime.runtime().elements();
+        host.component.input_region(&host.ctx, &elements)
     }
 }
 

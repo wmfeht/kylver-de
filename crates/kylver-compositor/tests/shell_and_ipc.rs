@@ -33,7 +33,9 @@ use kylver_tokens::SemanticTokens;
 use tempfile::TempDir;
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
-    protocol::{wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_surface},
+    protocol::{
+        wl_compositor, wl_keyboard, wl_pointer, wl_region, wl_registry, wl_seat, wl_surface,
+    },
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
@@ -82,6 +84,8 @@ struct UntrustedClient {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     last_configure_size: Option<(i32, i32)>,
     pointer_entered_surface_ids: Vec<wayland_client::backend::ObjectId>,
+    current_pointer_surface: Option<wayland_client::backend::ObjectId>,
+    pointer_button_count: usize,
     keyboard_entered_count: usize,
     keyboard_focused: bool,
 }
@@ -205,8 +209,23 @@ impl Dispatch<wl_pointer::WlPointer, ()> for UntrustedClient {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_pointer::Event::Enter { surface, .. } = event {
-            state.pointer_entered_surface_ids.push(surface.id());
+        match event {
+            wl_pointer::Event::Enter { surface, .. } => {
+                state.current_pointer_surface = Some(surface.id());
+                state.pointer_entered_surface_ids.push(surface.id());
+            }
+            wl_pointer::Event::Leave { surface, .. }
+                if state.current_pointer_surface.as_ref() == Some(&surface.id()) =>
+            {
+                state.current_pointer_surface = None;
+            }
+            wl_pointer::Event::Button {
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } => {
+                state.pointer_button_count += 1;
+            }
+            _ => {}
         }
     }
 }
@@ -437,8 +456,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for TrustedShellClient {
 
 wayland_client::delegate_noop!(TrustedShellClient: ignore wl_compositor::WlCompositor);
 wayland_client::delegate_noop!(TrustedShellClient: ignore wl_surface::WlSurface);
+wayland_client::delegate_noop!(TrustedShellClient: ignore wl_region::WlRegion);
 wayland_client::delegate_noop!(TrustedShellClient: ignore wl_seat::WlSeat);
 
+#[track_caller]
 fn pump_until<T>(
     queue: &mut EventQueue<T>,
     state: &mut T,
@@ -1774,6 +1795,270 @@ fn capture_overlay_focus_and_pointer_above_open_start_menu() {
     launcher_panel.destroy();
     capture_surface.destroy();
     launcher_surface.destroy();
+    win_toplevel.destroy();
+    win_xdg.destroy();
+    win_surface.destroy();
+    harness.handle.stop().expect("clean shutdown");
+}
+
+#[test]
+fn notification_toast_input_region_passes_pointer_through_to_windows_and_bar() {
+    let harness = Harness::start(Size::new(1280, 720));
+
+    // 1. Open a normal tiled application window with pointer bound.
+    let untrusted_stream =
+        UnixStream::connect(harness.handle.socket_path()).expect("connect untrusted");
+    let untrusted_conn = Connection::from_socket(untrusted_stream).expect("untrusted conn");
+    let mut untrusted_queue = untrusted_conn.new_event_queue::<UntrustedClient>();
+    let u_qh = untrusted_queue.handle();
+    let _u_reg = untrusted_conn.display().get_registry(&u_qh, ());
+    let mut untrusted = UntrustedClient::default();
+    untrusted_queue
+        .roundtrip(&mut untrusted)
+        .expect("untrusted roundtrip");
+    untrusted.pointer = Some(
+        untrusted
+            .seat
+            .as_ref()
+            .expect("seat")
+            .get_pointer(&u_qh, ()),
+    );
+    untrusted.keyboard = Some(
+        untrusted
+            .seat
+            .as_ref()
+            .expect("seat")
+            .get_keyboard(&u_qh, ()),
+    );
+    let win_surface = untrusted
+        .compositor
+        .as_ref()
+        .expect("compositor")
+        .create_surface(&u_qh, ());
+    let win_xdg = untrusted
+        .wm_base
+        .as_ref()
+        .expect("wm_base")
+        .get_xdg_surface(&win_surface, &u_qh, ());
+    let win_toplevel = win_xdg.get_toplevel(&u_qh, ());
+    win_surface.commit();
+    pump_until(
+        &mut untrusted_queue,
+        &mut untrusted,
+        Duration::from_secs(2),
+        |u| u.last_configure_size.is_some() && u.keyboard_focused,
+    );
+
+    // 2. Connect trusted shell with pointer bound and mount both a top bar and a full-screen
+    //    Overlay `notifications-toast` panel with a bounded 2-card `wl_surface` input region.
+    let trusted_stream = harness
+        .handle
+        .connect_trusted_shell()
+        .expect("connect trusted shell");
+    let trusted_conn = Connection::from_socket(trusted_stream).expect("trusted conn");
+    let mut trusted_queue = trusted_conn.new_event_queue::<TrustedShellClient>();
+    let t_qh = trusted_queue.handle();
+    let _t_reg = trusted_conn.display().get_registry(&t_qh, ());
+    let mut shell = TrustedShellClient::default();
+    trusted_queue
+        .roundtrip(&mut shell)
+        .expect("trusted roundtrip");
+    shell.pointer = Some(shell.seat.as_ref().expect("seat").get_pointer(&t_qh, ()));
+    let manager = shell
+        .manager
+        .as_ref()
+        .expect("kylver_shell_manager_v1")
+        .clone();
+    let compositor = shell.compositor.as_ref().expect("wl_compositor").clone();
+
+    let bar_surface = compositor.create_surface(&t_qh, ());
+    let bar_panel = manager.create_panel(
+        &bar_surface,
+        None,
+        PanelRole::Bar,
+        PanelLayer::Bar,
+        "bar:HEADLESS-1".to_owned(),
+        &t_qh,
+        200,
+    );
+    bar_panel.set_geometry(0, 0, 1280, 32);
+    bar_panel.set_exclusive_zone(Edge::Top, 32);
+    bar_panel.set_visible(1);
+
+    let toast_surface = compositor.create_surface(&t_qh, ());
+    let toast_panel = manager.create_panel(
+        &toast_surface,
+        None,
+        PanelRole::Notification,
+        PanelLayer::Overlay,
+        "notifications-toast".to_owned(),
+        &t_qh,
+        201,
+    );
+    toast_panel.set_geometry(0, 0, 1280, 720);
+    toast_panel.set_keyboard_interactivity(KeyboardInteractivity::None);
+    let cards = compositor.create_region(&t_qh, ());
+    cards.add(886, 52, 380, 90);
+    cards.add(886, 152, 380, 90);
+    toast_surface.set_input_region(Some(&cards));
+    toast_surface.commit();
+    cards.destroy();
+    toast_panel.set_visible(1);
+    trusted_queue
+        .roundtrip(&mut shell)
+        .expect("flush bar + toast setup");
+
+    // 3. Moving and clicking outside the toast cards reaches the underlying application window!
+    harness
+        .handle
+        .send_pointer_motion(400.0, 360.0)
+        .expect("move pointer over app window");
+    pump_until(
+        &mut untrusted_queue,
+        &mut untrusted,
+        Duration::from_secs(2),
+        |u| u.current_pointer_surface.as_ref() == Some(&win_surface.id()),
+    );
+    trusted_queue
+        .roundtrip(&mut shell)
+        .expect("check shell pointer idle");
+    assert_eq!(
+        shell.current_pointer_surface, None,
+        "full-screen notification overlay must not steal pointer focus outside toast cards"
+    );
+
+    let clicks_before = untrusted.pointer_button_count;
+    harness
+        .handle
+        .send_pointer_button(0x110, true)
+        .expect("press over app window");
+    harness
+        .handle
+        .send_pointer_button(0x110, false)
+        .expect("release over app window");
+    pump_until(
+        &mut untrusted_queue,
+        &mut untrusted,
+        Duration::from_secs(2),
+        |u| u.pointer_button_count > clicks_before,
+    );
+
+    // 4. Moving and clicking on the top bar reaches the bar surface through the toast overlay!
+    harness
+        .handle
+        .send_pointer_motion(200.0, 16.0)
+        .expect("move pointer over bar");
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| s.current_pointer_surface.as_ref() == Some(&bar_surface.id()),
+    );
+    shell.pointer_button_surfaces.clear();
+    harness
+        .handle
+        .send_pointer_button(0x110, true)
+        .expect("press over bar");
+    harness
+        .handle
+        .send_pointer_button(0x110, false)
+        .expect("release over bar");
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| !s.pointer_button_surfaces.is_empty(),
+    );
+    assert_eq!(
+        shell.pointer_button_surfaces,
+        vec![Some(bar_surface.id())],
+        "clicking bar while toast is visible must deliver click to bar"
+    );
+
+    // 5. Moving into the 10px gap between stacked toast cards passes through to the app window!
+    harness
+        .handle
+        .send_pointer_motion(950.0, 146.0)
+        .expect("move pointer into gap between toast cards");
+    pump_until(
+        &mut untrusted_queue,
+        &mut untrusted,
+        Duration::from_secs(2),
+        |u| u.current_pointer_surface.as_ref() == Some(&win_surface.id()),
+    );
+
+    // 6. Moving and clicking inside toast card 1 hits `notifications-toast`!
+    harness
+        .handle
+        .send_pointer_motion(950.0, 90.0)
+        .expect("move pointer onto toast card 1");
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| s.current_pointer_surface.as_ref() == Some(&toast_surface.id()),
+    );
+    shell.pointer_button_surfaces.clear();
+    harness
+        .handle
+        .send_pointer_button(0x110, true)
+        .expect("press on toast card 1");
+    harness
+        .handle
+        .send_pointer_button(0x110, false)
+        .expect("release on toast card 1");
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| !s.pointer_button_surfaces.is_empty(),
+    );
+    assert_eq!(
+        shell.pointer_button_surfaces,
+        vec![Some(toast_surface.id())],
+        "clicking inside a toast card must hit notifications-toast"
+    );
+
+    // 7. While the pointer stays stationary at `(950, 90)`, dismissing card 1 (shrinking the
+    //    input region to card 2 only) immediately returns pointer focus to the app window!
+    let card2_only = compositor.create_region(&t_qh, ());
+    card2_only.add(886, 152, 380, 90);
+    toast_surface.set_input_region(Some(&card2_only));
+    toast_surface.commit();
+    card2_only.destroy();
+    trusted_queue
+        .roundtrip(&mut shell)
+        .expect("commit shrunken toast input region");
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| s.current_pointer_surface.is_none(),
+    );
+    pump_until(
+        &mut untrusted_queue,
+        &mut untrusted,
+        Duration::from_secs(2),
+        |u| u.current_pointer_surface.as_ref() == Some(&win_surface.id()),
+    );
+
+    // 8. Re-adding card 1 under the stationary cursor immediately returns focus to the toast!
+    let card1_back = compositor.create_region(&t_qh, ());
+    card1_back.add(886, 52, 380, 90);
+    toast_surface.set_input_region(Some(&card1_back));
+    toast_surface.commit();
+    card1_back.destroy();
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| s.current_pointer_surface.as_ref() == Some(&toast_surface.id()),
+    );
+
+    toast_panel.destroy();
+    bar_panel.destroy();
+    toast_surface.destroy();
+    bar_surface.destroy();
     win_toplevel.destroy();
     win_xdg.destroy();
     win_surface.destroy();

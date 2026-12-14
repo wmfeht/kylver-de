@@ -119,6 +119,34 @@ impl LogicalRect {
         };
         (x, y, w, h)
     }
+
+    /// Converts this rectangle into an integer `(x, y, width, height)` box suitable for
+    /// `wl_region.add`, rounding outward (`floor` on origin, `ceil` on far edges) so fractional
+    /// layout coordinates never clip interactive borders. Returns `None` for non-finite or empty
+    /// rectangles.
+    #[must_use]
+    pub fn to_protocol_input_rect(self) -> Option<(i32, i32, i32, i32)> {
+        if !self.x.is_finite()
+            || !self.y.is_finite()
+            || !self.width.is_finite()
+            || !self.height.is_finite()
+            || self.width <= 0.0
+            || self.height <= 0.0
+        {
+            return None;
+        }
+        let x0 = self.x.floor() as i32;
+        let y0 = self.y.floor() as i32;
+        let x1 = (self.x + self.width).ceil() as i32;
+        let y1 = (self.y + self.height).ceil() as i32;
+        let width = x1.saturating_sub(x0);
+        let height = y1.saturating_sub(y0);
+        if width > 0 && height > 0 {
+            Some((x0, y0, width, height))
+        } else {
+            None
+        }
+    }
 }
 
 /// Outward shadow/glow bleed padding (in logical pixels) around a bar strip.
@@ -2965,5 +2993,49 @@ mod tests {
         huge_tokens.typography.base_size = 96.0;
         let huge_style = TooltipStyle::from_tokens(&huge_tokens);
         assert!((huge_style.font_scale - 2.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn logical_rect_to_protocol_input_rect_rounds_outward_and_rejects_empty() {
+        assert_eq!(
+            LogicalRect {
+                x: 100.0,
+                y: 52.0,
+                width: 380.0,
+                height: 92.0,
+            }
+            .to_protocol_input_rect(),
+            Some((100, 52, 380, 92))
+        );
+        assert_eq!(
+            LogicalRect {
+                x: 1046.4,
+                y: 52.2,
+                width: 380.0,
+                height: 92.6,
+            }
+            .to_protocol_input_rect(),
+            Some((1046, 52, 381, 93))
+        );
+        assert_eq!(
+            LogicalRect {
+                x: 10.0,
+                y: 20.0,
+                width: 0.0,
+                height: 40.0,
+            }
+            .to_protocol_input_rect(),
+            None
+        );
+        assert_eq!(
+            LogicalRect {
+                x: f32::NAN,
+                y: 20.0,
+                width: 100.0,
+                height: 40.0,
+            }
+            .to_protocol_input_rect(),
+            None
+        );
     }
 }
