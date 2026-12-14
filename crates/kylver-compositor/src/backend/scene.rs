@@ -4062,7 +4062,7 @@ impl StageBSceneHost {
         }
 
         let mut dirty_encoded = 0_usize;
-        let mut deferred_done: Option<(PanelId, u32, u32)> = None;
+        let mut deferred_dones: Vec<(PanelId, u32, u32)> = Vec::new();
         let mut device_lost = false;
         let mut resolved_panel_id: Option<PanelId> = None;
 
@@ -4079,6 +4079,11 @@ impl StageBSceneHost {
                 if let Err(err) =
                     panel_host.register_panel(record.id, &record.panel_key, width, height)
                 {
+                    for old in record.superseded_atlas_commits.drain(..) {
+                        if record.resource.is_alive() {
+                            record.resource.frame_done(old.slot_idx, old.frame_seq);
+                        }
+                    }
                     if let Some(commit) = record.pending_commit.take()
                         && record.resource.is_alive()
                     {
@@ -4104,6 +4109,11 @@ impl StageBSceneHost {
                 && let Err(err) = panel_host.resize(record.id, width, height)
             {
                 if matches!(err, GpuError::DeviceLost) {
+                    for old in record.superseded_atlas_commits.drain(..) {
+                        if record.resource.is_alive() {
+                            record.resource.frame_done(old.slot_idx, old.frame_seq);
+                        }
+                    }
                     if let Some(commit) = record.pending_commit.take()
                         && record.resource.is_alive()
                     {
@@ -4139,16 +4149,47 @@ impl StageBSceneHost {
                 && resolved_panel_id.is_some()
                 && let Some(commit) = record.pending_commit.take()
             {
+                let mut synced_superseded =
+                    Vec::with_capacity(record.superseded_atlas_commits.len());
+                for superseded in record.superseded_atlas_commits.drain(..) {
+                    if let Err(err) = panel_host.queue_commit(record.id, superseded) {
+                        warn!(
+                            panel = %record.id,
+                            frame_seq = superseded.frame_seq,
+                            error = %err,
+                            "skipping faulty superseded lock kylver_rune_surface_v1 atlas commit"
+                        );
+                        if record.resource.is_alive() {
+                            record
+                                .resource
+                                .frame_done(superseded.slot_idx, superseded.frame_seq);
+                        }
+                    } else {
+                        synced_superseded.push(superseded);
+                    }
+                }
                 match panel_host.ingest_commit_into_encoder(record.id, &commit, encoder) {
                     Ok(encoded) => {
                         if encoded {
                             dirty_encoded += 1;
                         }
                         record.last_frame_seq = Some(commit.frame_seq);
-                        deferred_done = Some((record.id, commit.slot_idx, commit.frame_seq));
+                        for superseded in synced_superseded {
+                            deferred_dones.push((
+                                record.id,
+                                superseded.slot_idx,
+                                superseded.frame_seq,
+                            ));
+                        }
+                        deferred_dones.push((record.id, commit.slot_idx, commit.frame_seq));
                     }
                     Err(GpuError::DeviceLost) => {
                         if record.resource.is_alive() {
+                            for superseded in synced_superseded {
+                                record
+                                    .resource
+                                    .frame_done(superseded.slot_idx, superseded.frame_seq);
+                            }
                             record
                                 .resource
                                 .frame_done(commit.slot_idx, commit.frame_seq);
@@ -4163,6 +4204,11 @@ impl StageBSceneHost {
                             "skipping faulty lock kylver_rune_surface_v1 commit"
                         );
                         if record.resource.is_alive() {
+                            for superseded in synced_superseded {
+                                record
+                                    .resource
+                                    .frame_done(superseded.slot_idx, superseded.frame_seq);
+                            }
                             record
                                 .resource
                                 .frame_done(commit.slot_idx, commit.frame_seq);
@@ -4172,7 +4218,7 @@ impl StageBSceneHost {
             }
         }
 
-        if let Some((panel_id, slot_idx, frame_seq)) = deferred_done {
+        for (panel_id, slot_idx, frame_seq) in deferred_dones {
             state
                 .rune_surfaces
                 .queue_frame_done(panel_id, slot_idx, frame_seq);
@@ -4731,6 +4777,11 @@ impl StageBSceneHost {
                 if let Err(err) =
                     panel_host.register_panel(panel.id, &panel.panel_key, width, height)
                 {
+                    for old in panel.superseded_atlas_commits.drain(..) {
+                        if panel.resource.is_alive() {
+                            panel.resource.frame_done(old.slot_idx, old.frame_seq);
+                        }
+                    }
                     if let Some(commit) = panel.pending_commit.take()
                         && panel.resource.is_alive()
                     {
@@ -4754,6 +4805,11 @@ impl StageBSceneHost {
                 && let Err(err) = panel_host.resize(panel.id, width, height)
             {
                 if matches!(err, GpuError::DeviceLost) {
+                    for old in panel.superseded_atlas_commits.drain(..) {
+                        if panel.resource.is_alive() {
+                            panel.resource.frame_done(old.slot_idx, old.frame_seq);
+                        }
+                    }
                     if let Some(commit) = panel.pending_commit.take()
                         && panel.resource.is_alive()
                     {
@@ -4772,6 +4828,25 @@ impl StageBSceneHost {
             }
 
             if let Some(commit) = panel.pending_commit.take() {
+                let mut synced_superseded =
+                    Vec::with_capacity(panel.superseded_atlas_commits.len());
+                for superseded in panel.superseded_atlas_commits.drain(..) {
+                    if let Err(err) = panel_host.queue_commit(panel.id, superseded) {
+                        warn!(
+                            panel = %panel.id,
+                            frame_seq = superseded.frame_seq,
+                            error = %err,
+                            "skipping faulty superseded shell panel atlas commit"
+                        );
+                        if panel.resource.is_alive() {
+                            panel
+                                .resource
+                                .frame_done(superseded.slot_idx, superseded.frame_seq);
+                        }
+                    } else {
+                        synced_superseded.push(superseded);
+                    }
+                }
                 match panel_host.ingest_commit_into_encoder(panel.id, &commit, encoder) {
                     Ok(encoded) => {
                         if encoded {
@@ -4779,17 +4854,34 @@ impl StageBSceneHost {
                         }
                         panel.last_frame_seq = Some(commit.frame_seq);
                         if panel.visible {
+                            for superseded in synced_superseded {
+                                deferred_frame_dones.push((
+                                    panel.id,
+                                    superseded.slot_idx,
+                                    superseded.frame_seq,
+                                ));
+                            }
                             deferred_frame_dones.push((
                                 panel.id,
                                 commit.slot_idx,
                                 commit.frame_seq,
                             ));
                         } else if panel.resource.is_alive() {
+                            for superseded in synced_superseded {
+                                panel
+                                    .resource
+                                    .frame_done(superseded.slot_idx, superseded.frame_seq);
+                            }
                             panel.resource.frame_done(commit.slot_idx, commit.frame_seq);
                         }
                     }
                     Err(GpuError::DeviceLost) => {
                         if panel.resource.is_alive() {
+                            for superseded in synced_superseded {
+                                panel
+                                    .resource
+                                    .frame_done(superseded.slot_idx, superseded.frame_seq);
+                            }
                             panel.resource.frame_done(commit.slot_idx, commit.frame_seq);
                         }
                         device_lost = true;
@@ -4805,6 +4897,11 @@ impl StageBSceneHost {
                             "skipping faulty shell panel commit on Stage B MemfdPanelHost"
                         );
                         if panel.resource.is_alive() {
+                            for superseded in synced_superseded {
+                                panel
+                                    .resource
+                                    .frame_done(superseded.slot_idx, superseded.frame_seq);
+                            }
                             panel.resource.frame_done(commit.slot_idx, commit.frame_seq);
                         }
                     }
@@ -4827,6 +4924,11 @@ impl StageBSceneHost {
                     if let Err(err) =
                         panel_host.register_panel(record.id, &record.panel_key, width, height)
                     {
+                        for old in record.superseded_atlas_commits.drain(..) {
+                            if record.resource.is_alive() {
+                                record.resource.frame_done(old.slot_idx, old.frame_seq);
+                            }
+                        }
                         if let Some(commit) = record.pending_commit.take()
                             && record.resource.is_alive()
                         {
@@ -4851,6 +4953,11 @@ impl StageBSceneHost {
                 }) && let Err(err) = panel_host.resize(record.id, width, height)
                 {
                     if matches!(err, GpuError::DeviceLost) {
+                        for old in record.superseded_atlas_commits.drain(..) {
+                            if record.resource.is_alive() {
+                                record.resource.frame_done(old.slot_idx, old.frame_seq);
+                            }
+                        }
                         if let Some(commit) = record.pending_commit.take()
                             && record.resource.is_alive()
                         {
@@ -4881,12 +4988,38 @@ impl StageBSceneHost {
                 }
 
                 if let Some(commit) = record.pending_commit.take() {
+                    let mut synced_superseded =
+                        Vec::with_capacity(record.superseded_atlas_commits.len());
+                    for superseded in record.superseded_atlas_commits.drain(..) {
+                        if let Err(err) = panel_host.queue_commit(record.id, superseded) {
+                            warn!(
+                                panel = %record.id,
+                                frame_seq = superseded.frame_seq,
+                                error = %err,
+                                "skipping faulty superseded kylver_rune_surface_v1 atlas commit"
+                            );
+                            if record.resource.is_alive() {
+                                record
+                                    .resource
+                                    .frame_done(superseded.slot_idx, superseded.frame_seq);
+                            }
+                        } else {
+                            synced_superseded.push(superseded);
+                        }
+                    }
                     match panel_host.ingest_commit_into_encoder(record.id, &commit, encoder) {
                         Ok(encoded) => {
                             if encoded {
                                 dirty_encoded += 1;
                             }
                             record.last_frame_seq = Some(commit.frame_seq);
+                            for superseded in synced_superseded {
+                                deferred_rune_frame_dones.push((
+                                    record.id,
+                                    superseded.slot_idx,
+                                    superseded.frame_seq,
+                                ));
+                            }
                             deferred_rune_frame_dones.push((
                                 record.id,
                                 commit.slot_idx,
@@ -4895,6 +5028,11 @@ impl StageBSceneHost {
                         }
                         Err(GpuError::DeviceLost) => {
                             if record.resource.is_alive() {
+                                for superseded in synced_superseded {
+                                    record
+                                        .resource
+                                        .frame_done(superseded.slot_idx, superseded.frame_seq);
+                                }
                                 record
                                     .resource
                                     .frame_done(commit.slot_idx, commit.frame_seq);
@@ -4910,6 +5048,11 @@ impl StageBSceneHost {
                                 "skipping faulty kylver_rune_surface_v1 commit on Stage B MemfdPanelHost"
                             );
                             if record.resource.is_alive() {
+                                for superseded in synced_superseded {
+                                    record
+                                        .resource
+                                        .frame_done(superseded.slot_idx, superseded.frame_seq);
+                                }
                                 record
                                     .resource
                                     .frame_done(commit.slot_idx, commit.frame_seq);

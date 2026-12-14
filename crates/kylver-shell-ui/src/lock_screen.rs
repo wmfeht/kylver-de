@@ -1446,4 +1446,110 @@ mod tests {
             vec![LockUiAction::DismissPowerConfirm]
         );
     }
+
+    #[test]
+    fn lock_screen_glyphs_rasterize_into_cpu_r8_atlas_for_primary_and_secondary_outputs() {
+        use kylver_protocol::shm_ring::ShmRingReader;
+        use rune::FontSmoothing;
+        use rune::render::Kind;
+        use rune::text::ATLAS_SIZE;
+
+        let font_setup = lock_screen_font_setup();
+
+        for is_primary in [true, false] {
+            let mut state = sample_state(SemanticTokens::dark_default(), is_primary);
+            state.caps_lock = true;
+            state.error_message = Some("Authentication failed".to_owned());
+            state.failed_attempts = 2;
+            state.pending_power_confirm = Some(LockPowerAction::Shutdown);
+
+            let mut rt = CpuPanelRuntime::new(
+                if is_primary {
+                    "test-lock-glyphs-primary"
+                } else {
+                    "test-lock-glyphs-secondary"
+                },
+                state,
+                lock_screen_view,
+                (1280.0, 720.0),
+                1.0,
+            )
+            .expect("create lock runtime");
+            font_setup(rt.runtime_mut(), &SemanticTokens::dark_default());
+            assert_eq!(rt.font_smoothing(), FontSmoothing::Off);
+
+            let meta = rt
+                .step_frame(0.0, PanelGlassSpec::default())
+                .expect("step initial lock frame")
+                .expect("initial frame committed");
+
+            assert!(
+                meta.atlas_dirty_y_end > meta.atlas_dirty_y_start,
+                "initial lock frame (is_primary={is_primary}) must upload dirty R8 glyph atlas rows"
+            );
+            assert!(
+                rt.has_frame_in_flight(),
+                "step_frame must mark frame in flight until frame_done arrives"
+            );
+
+            let glyph_instances: Vec<_> = rt
+                .instances()
+                .iter()
+                .filter(|inst| inst.kind() == Some(Kind::Glyph))
+                .collect();
+            assert!(
+                glyph_instances.len() >= if is_primary { 40 } else { 10 },
+                "expected lock screen glyph instances (is_primary={is_primary}), got {}",
+                glyph_instances.len()
+            );
+
+            // Read back the uploaded R8 atlas band directly from the memfd ring slot and verify
+            // every glyph instance uses page-0 CPU bitmap masks within the uploaded row range.
+            let reader = ShmRingReader::from_fd(
+                rt.try_clone_ring_fd().expect("clone ring fd"),
+                rt.ring_byte_size() as usize,
+            )
+            .expect("open ShmRingReader");
+            let mut atlas_band = Vec::new();
+            reader
+                .read_slot_atlas_rows(
+                    meta.slot_idx as usize,
+                    meta.atlas_dirty_y_start,
+                    meta.atlas_dirty_y_end,
+                    &mut atlas_band,
+                )
+                .expect("read uploaded R8 atlas rows");
+            let non_zero_texels = atlas_band.iter().filter(|&&b| b > 0).count();
+            assert!(
+                non_zero_texels > 500,
+                "uploaded lock screen R8 glyph atlas must contain substantial glyph coverage (got {non_zero_texels} non-zero texels)"
+            );
+
+            for glyph in &glyph_instances {
+                assert_eq!(
+                    glyph.radii[3], 0.0,
+                    "FontSmoothing::Off lock glyphs must not emit GPU outline-only records"
+                );
+                assert_eq!(
+                    glyph.params[2], 0.0,
+                    "lock screen glyphs must reside on page 0 of the transported R8 atlas"
+                );
+                let uv_y = glyph.uv[1].max(0.0) as u32;
+                let span_h = if glyph.uv[3] > 0.0 {
+                    glyph.uv[3]
+                } else {
+                    glyph.rect[3]
+                }
+                .ceil() as u32;
+                assert!(
+                    uv_y >= meta.atlas_dirty_y_start
+                        && uv_y.saturating_add(span_h) <= meta.atlas_dirty_y_end.min(ATLAS_SIZE),
+                    "glyph UV rows {uv_y}..{} fall outside uploaded dirty band {}..{}",
+                    uv_y.saturating_add(span_h),
+                    meta.atlas_dirty_y_start,
+                    meta.atlas_dirty_y_end
+                );
+            }
+        }
+    }
 }

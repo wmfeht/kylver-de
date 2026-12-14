@@ -2705,9 +2705,6 @@ impl WaylandLockState {
             .map_or(1.0, |o| (o.scale.max(1)) as f32);
         let xkb_layout = self.xkb_layout_name.clone();
 
-        let dt = now_inst.duration_since(self.last_frame_at).as_secs_f64();
-        self.last_frame_at = now_inst;
-
         let mut drained_actions = Vec::new();
         let mut committed = false;
 
@@ -2736,36 +2733,51 @@ impl WaylandLockState {
                         true
                     });
 
-                    let glass = PanelGlassSpec::default();
-                    match runtime.step_frame(dt, glass) {
-                        Ok(Some(meta)) => {
-                            drained_actions =
-                                runtime.inspect_state(LockSurfaceState::drain_actions);
-                            if runtime.take_ring_reattach() {
-                                rune_surface
-                                    .attach_ring(runtime.ring_fd(), runtime.ring_byte_size());
+                    // Respect `kylver_rune_surface_v1.frame_done` backpressure (matching
+                    // `ShellHost` and `kylver-settings`): stepping a second frame before the
+                    // compositor ingests the first consumes Rune's incremental `atlas.dirty` band
+                    // and risks overwriting the in-flight ring slot or dropping newly rasterized
+                    // glyph rows. Leaving `runtime.dirty == true` causes `Event::FrameDone` to
+                    // step and commit the updated state immediately on acknowledgement.
+                    if !runtime.has_frame_in_flight() {
+                        let dt = now_inst.duration_since(self.last_frame_at).as_secs_f64();
+                        self.last_frame_at = now_inst;
+                        let glass = PanelGlassSpec::default();
+                        match runtime.step_frame(dt, glass) {
+                            Ok(Some(meta)) => {
+                                drained_actions =
+                                    runtime.inspect_state(LockSurfaceState::drain_actions);
+                                if runtime.take_ring_reattach() {
+                                    rune_surface
+                                        .attach_ring(runtime.ring_fd(), runtime.ring_byte_size());
+                                }
+                                let wants_next =
+                                    meta.wants_next_frame || (is_primary && shake_active);
+                                rune_surface.commit_frame(
+                                    meta.slot_idx,
+                                    meta.frame_seq,
+                                    meta.instance_count,
+                                    meta.atlas_dirty_y_start,
+                                    meta.atlas_dirty_y_end,
+                                    meta.atlas_width,
+                                    meta.atlas_height,
+                                    width.max(1),
+                                    height.max(1),
+                                    meta.glass.blur_px,
+                                    u32::from(meta.glass.opacity_u8),
+                                    u32::from(wants_next),
+                                );
+                                slot.surface.commit();
+                                committed = true;
                             }
-                            let wants_next = meta.wants_next_frame || (is_primary && shake_active);
-                            rune_surface.commit_frame(
-                                meta.slot_idx,
-                                meta.frame_seq,
-                                meta.instance_count,
-                                meta.atlas_dirty_y_start,
-                                meta.atlas_dirty_y_end,
-                                meta.atlas_width,
-                                meta.atlas_height,
-                                width.max(1),
-                                height.max(1),
-                                meta.glass.blur_px,
-                                u32::from(meta.glass.opacity_u8),
-                                u32::from(wants_next),
-                            );
-                            slot.surface.commit();
-                            committed = true;
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            tracing::error!(output_id, error = %err, "failed to step Rune lock frame");
+                            Ok(None) => {}
+                            Err(err) => {
+                                tracing::error!(
+                                    output_id,
+                                    error = %err,
+                                    "failed to step Rune lock frame"
+                                );
+                            }
                         }
                     }
                 }
