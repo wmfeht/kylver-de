@@ -1148,6 +1148,26 @@ pub trait ShellComponent: 'static {
     /// [`SurfaceContext`] to this component (even while hidden).
     fn on_context(&mut self, _ctx: &SurfaceContext) {}
 
+    /// Optional lifecycle hook invoked with [`rune::Tx`] whenever the host pushes an updated
+    /// [`SurfaceContext`] to this component. Defaults to calling [`Self::on_context`].
+    fn on_context_with_tx(&mut self, ctx: &SurfaceContext, _tx: &mut Tx) {
+        self.on_context(ctx);
+    }
+
+    /// Returns this component's dynamic [`PanelGlassSpec`] for `ctx`.
+    ///
+    /// Defaults to [`Self::spec`]'s static glass metadata; components inheriting theme
+    /// transparency and frosted-glass tokens should override this method.
+    fn glass_spec(&self, _ctx: &SurfaceContext) -> PanelGlassSpec {
+        self.spec().glass_spec()
+    }
+
+    /// Optional `(sans, mono)` CSS font-family stack applied to the component's [`rune::Runtime`]
+    /// on initialization and whenever theme typography updates.
+    fn font_families(&self, _ctx: &SurfaceContext) -> Option<(String, String)> {
+        None
+    }
+
     /// Optional keyboard handler for focusable panels (`KeyboardMode::OnDemand` / `Exclusive`).
     fn on_key(
         &mut self,

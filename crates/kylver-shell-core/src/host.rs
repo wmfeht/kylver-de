@@ -2025,7 +2025,9 @@ impl<T: HostTransport> HostRuntime<T> {
                 self.recover_from_panel_panic(&id);
                 continue;
             }
-            if config_changed && let Some(mut panel) = self.panels.remove(&id) {
+            if (config_changed || theme_changed)
+                && let Some(mut panel) = self.panels.remove(&id)
+            {
                 let rect = self.compute_panel_rect(
                     &*panel.driver,
                     panel.output.as_ref(),

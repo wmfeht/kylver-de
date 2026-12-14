@@ -659,20 +659,7 @@ impl StartMenuState {
     /// defaults.
     #[must_use]
     pub fn glass_spec(&self, _fallback: &SurfaceSpec) -> PanelGlassSpec {
-        let t = &self.look.transparency;
-        if !t.enabled {
-            return PanelGlassSpec::default();
-        }
-        let blur_px = if t.frosted_glass && t.backdrop_blur.is_finite() && t.backdrop_blur > 0.0 {
-            t.backdrop_blur.round().clamp(0.0, 64.0) as u32
-        } else {
-            0
-        };
-        let opacity_u8 = (t.overlay_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
-        PanelGlassSpec {
-            blur_px,
-            opacity_u8,
-        }
+        crate::panel_glass_spec_from_look(&self.look)
     }
 
     /// Returns `true` when the live search query is non-empty (activating full-width ranked search).

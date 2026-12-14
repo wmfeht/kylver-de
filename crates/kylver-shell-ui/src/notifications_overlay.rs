@@ -18,6 +18,7 @@ use kylver_kit::look::KylverLook;
 use kylver_kit::panel_ui::{
     PanelStyle, resolve_panel_radius, resolve_pill_radius, scale_text_style,
 };
+use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::notifications::{
     ActiveToast, MarkupSpan, NotificationAnchor, NotificationUrgency, match_notification_window_id,
 };
@@ -136,7 +137,7 @@ impl NotificationToastSurface {
             content_col = content_col.child(
                 text(&rec.summary)
                     .font(scale_text_style(
-                        TextStyle::new(look.base_font_size + 0.5, 600.0),
+                        TextStyle::new(12.5, 600.0),
                         panel_style.font_scale,
                     ))
                     .color(look.text_strong)
@@ -351,6 +352,16 @@ impl ShellComponent for NotificationToastSurface {
 
     fn interested_slices(&self) -> &'static [ServiceSlice] {
         &NOTIFICATION_TOAST_SLICES
+    }
+
+    fn glass_spec(&self, ctx: &SurfaceContext) -> PanelGlassSpec {
+        let look = crate::look_from_snapshot(&ctx.snapshot);
+        crate::panel_glass_spec_from_look(&look)
+    }
+
+    fn font_families(&self, ctx: &SurfaceContext) -> Option<(String, String)> {
+        let look = crate::look_from_snapshot(&ctx.snapshot);
+        Some(crate::shell_font_families_for_look(&look, None))
     }
 
     fn on_hide(&mut self) {
@@ -806,5 +817,73 @@ mod tests {
             Some(Vec::new()),
             "input region must return to empty once all toasts are dismissed"
         );
+    }
+
+    #[test]
+    fn notification_toast_dynamically_inherits_transparency_glass_and_live_fonts() {
+        let hub = ServiceHub::offline();
+        let surface = NotificationToastSurface::new(hub.clone());
+        let dispatcher = ShellDispatcher::noop();
+
+        let mut disabled_snap = hub.snapshot();
+        disabled_snap.theme.tokens.transparency.surface_opacity = 1.0;
+        disabled_snap.theme.tokens.transparency.raised_opacity = 1.0;
+        disabled_snap.theme.tokens.transparency.frosted_glass = false;
+        disabled_snap.theme.tokens.typography.sans = "IBM Plex Sans".to_owned();
+        disabled_snap.theme.tokens.typography.mono = "Fira Code".to_owned();
+        disabled_snap.theme.revision = 1;
+        let disabled_ctx = SurfaceContext::new(
+            NOTIFICATION_TOAST_SURFACE_ID,
+            Arc::new(disabled_snap.clone()),
+            None,
+            (1440.0, 900.0),
+            1.0,
+            true,
+        );
+        let mut driver =
+            ComponentPanelDriver::new(Box::new(surface), disabled_ctx, dispatcher.clone())
+                .expect("mount NotificationToastSurface");
+        let meta_disabled = driver
+            .step_frame(0.0, &dispatcher)
+            .expect("step toast disabled")
+            .expect("commit toast disabled");
+        assert_eq!(meta_disabled.glass, PanelGlassSpec::default());
+
+        let mut glass_snap = disabled_snap;
+        glass_snap.theme.tokens.transparency.surface_opacity = 0.65;
+        glass_snap.theme.tokens.transparency.frosted_glass = true;
+        glass_snap.theme.tokens.transparency.backdrop_blur = 16.0;
+        glass_snap.theme.tokens.typography.sans = "Cantarell".to_owned();
+        glass_snap.theme.tokens.typography.mono = "DejaVu Sans Mono".to_owned();
+        glass_snap.theme.revision = 2;
+        let glass_ctx = SurfaceContext::new(
+            NOTIFICATION_TOAST_SURFACE_ID,
+            Arc::new(glass_snap),
+            None,
+            (1440.0, 900.0),
+            1.0,
+            true,
+        );
+        driver.on_context(&glass_ctx);
+        let meta_glass = driver
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("step toast glass")
+            .expect("commit toast glass");
+        assert_eq!(
+            meta_glass.glass,
+            PanelGlassSpec {
+                blur_px: 16,
+                opacity_u8: 166,
+            }
+        );
+        let (sans, mono) = driver
+            .cpu_runtime()
+            .runtime()
+            .state
+            .component
+            .font_families(&glass_ctx)
+            .expect("NotificationToastSurface font_families");
+        assert!(sans.contains("Cantarell"));
+        assert!(mono.contains("DejaVu Sans Mono"));
     }
 }

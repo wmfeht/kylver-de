@@ -28,6 +28,46 @@ pub(crate) fn look_from_snapshot(
         .with_scrollbar_hover_width(hover_width)
 }
 
+/// Computes the dynamic compositor [`kylver_protocol::shm_ring::PanelGlassSpec`] for floating
+/// panels, modals, toasts, tooltips, and HUD/OSD overlays from `look.transparency`.
+///
+/// - When `look.transparency.enabled == false`, returns opaque zero-blur metadata
+///   (`blur_px = 0`, `opacity_u8 = 255`).
+/// - When `look.transparency.enabled == true`, emits `backdrop_blur` when `frosted_glass` is
+///   enabled (`0` otherwise) and maps `overlay_opacity` into `opacity_u8`.
+#[must_use]
+pub(crate) fn panel_glass_spec_from_look(
+    look: &kylver_kit::look::KylverLook,
+) -> kylver_protocol::shm_ring::PanelGlassSpec {
+    let t = &look.transparency;
+    if !t.enabled {
+        return kylver_protocol::shm_ring::PanelGlassSpec::default();
+    }
+    let blur_px = if t.frosted_glass && t.backdrop_blur.is_finite() && t.backdrop_blur > 0.0 {
+        t.backdrop_blur.round().clamp(0.0, 64.0) as u32
+    } else {
+        0
+    };
+    let opacity_u8 = (t.overlay_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+    kylver_protocol::shm_ring::PanelGlassSpec {
+        blur_px,
+        opacity_u8,
+    }
+}
+
+/// Resolves the `(sans, mono)` CSS font-family stacks for a shell panel runtime from `look`,
+/// preserving discovered Nerd Font PUA fallback and any explicit [`kylver_kit::fonts::ShellFonts`].
+#[must_use]
+pub(crate) fn shell_font_families_for_look(
+    look: &kylver_kit::look::KylverLook,
+    explicit_fonts: Option<&kylver_kit::fonts::ShellFonts>,
+) -> (String, String) {
+    match explicit_fonts {
+        Some(fonts) => fonts.families_for_look(&look.families),
+        None => kylver_kit::fonts::shell_fonts().families_for_look(&look.families),
+    }
+}
+
 pub use bar::{
     BAR_HEIGHT, BarBackgroundMode, BarChromePalette, BarGlyph, BarIconButtonSpec, BarMetrics,
     BarSlotKind, DEFAULT_MIN_WORKSPACES, FiveZoneBarOptions, FiveZoneGeometry, FiveZoneSizes,

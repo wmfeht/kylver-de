@@ -80,7 +80,7 @@ pub fn bar_glass_spec(mode: BarBackgroundMode, look: &KylverLook) -> PanelGlassS
         }
         BarBackgroundMode::Transparent => PanelGlassSpec {
             blur_px: 0,
-            opacity_u8: 0,
+            opacity_u8: u8::MAX,
         },
     }
 }
@@ -829,12 +829,14 @@ pub fn compose_five_zone_bar(
         };
     }
 
-    if let Some(fx) = options.effects {
-        if fx.glow_on || fx.shadow_on {
-            bar = fx.apply_to(bar);
+    if options.background != BarBackgroundMode::Transparent {
+        if let Some(fx) = options.effects {
+            if fx.glow_on || fx.shadow_on {
+                bar = fx.apply_to(bar);
+            }
+        } else if options.floating && look.effects.glow_on {
+            bar = look.effects.apply_to(bar);
         }
-    } else if options.floating && look.effects.glow_on {
-        bar = look.effects.apply_to(bar);
     }
 
     let inward = finite_non_neg(options.shadow_bleed);
@@ -1544,7 +1546,12 @@ mod tests {
 
         let transparent = bar_glass_spec(BarBackgroundMode::Transparent, &look);
         assert_eq!(transparent.blur_px, 0);
-        assert_eq!(transparent.opacity_u8, 0);
+        assert_eq!(transparent.opacity_u8, u8::MAX);
+        let transparent_palette =
+            BarChromePalette::from_look(&look, BarBackgroundMode::Transparent);
+        assert_eq!(transparent_palette.bg.a, 0.0);
+        assert_eq!(transparent_palette.border.a, 0.0);
+        assert!((transparent_palette.fg.a - 1.0).abs() < f32::EPSILON);
     }
 
     #[test]

@@ -1320,6 +1320,7 @@ pub struct ComponentPanelDriver {
     interested_slices: &'static [ServiceSlice],
     runtime: CpuPanelRuntime<ComponentHost>,
     visible: bool,
+    last_font_families: Option<(String, String)>,
 }
 
 impl ComponentPanelDriver {
@@ -1338,6 +1339,7 @@ impl ComponentPanelDriver {
         let logical_size = initial_ctx.logical_size;
         let scale = initial_ctx.scale;
         component.on_context(&initial_ctx);
+        let initial_fonts = component.font_families(&initial_ctx);
         let host = ComponentHost::new(component, initial_ctx, dispatcher);
         let mut runtime = CpuPanelRuntime::new(
             spec.panel_id.clone(),
@@ -1346,13 +1348,29 @@ impl ComponentPanelDriver {
             logical_size,
             scale,
         )?;
+        if let Some((sans, mono)) = &initial_fonts {
+            runtime.runtime_mut().set_font_families(sans, mono);
+        }
         runtime.runtime_mut().on_key = Some(component_host_on_key);
         Ok(Self {
             spec,
             interested_slices,
             runtime,
             visible,
+            last_font_families: initial_fonts,
         })
+    }
+
+    /// Returns a shared reference to the underlying [`CpuPanelRuntime<ComponentHost>`].
+    #[must_use]
+    pub const fn cpu_runtime(&self) -> &CpuPanelRuntime<ComponentHost> {
+        &self.runtime
+    }
+
+    /// Returns a mutable reference to the underlying [`CpuPanelRuntime<ComponentHost>`].
+    #[must_use]
+    pub const fn cpu_runtime_mut(&mut self) -> &mut CpuPanelRuntime<ComponentHost> {
+        &mut self.runtime
     }
 }
 
@@ -1403,9 +1421,16 @@ impl PanelDriver for ComponentPanelDriver {
 
     fn on_context(&mut self, ctx: &SurfaceContext) {
         let next = ctx.clone();
-        let _ = self.runtime.update_state(|host, _tx| {
+        let last_fonts = &mut self.last_font_families;
+        let _ = self.runtime.update_state(|host, tx| {
             host.ctx = next;
-            host.component.on_context(&host.ctx);
+            host.component.on_context_with_tx(&host.ctx, tx);
+            if let Some(families) = host.component.font_families(&host.ctx)
+                && last_fonts.as_ref() != Some(&families)
+            {
+                tx.set_font_families(families.0.clone(), families.1.clone());
+                *last_fonts = Some(families);
+            }
             true
         });
     }
@@ -1506,7 +1531,13 @@ impl PanelDriver for ComponentPanelDriver {
         dt: f64,
         _dispatcher: &ShellDispatcher,
     ) -> Result<Option<FrameCommitMeta>, PanelRuntimeError> {
-        self.runtime.step_frame(dt, self.spec.glass_spec())
+        let glass = self.glass_spec();
+        self.runtime.step_frame(dt, glass)
+    }
+
+    fn glass_spec(&self) -> PanelGlassSpec {
+        let host = &self.runtime.runtime().state;
+        host.component.glass_spec(&host.ctx)
     }
 
     fn input_region(&self) -> Option<Vec<crate::overlay_host::LogicalRect>> {
