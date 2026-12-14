@@ -451,4 +451,47 @@ mod tests {
         );
         assert_eq!(primary_output_summary(&[]), None);
     }
+
+    #[test]
+    fn compositor_snapshot_exposes_output_vrr_capability_and_mode() {
+        use kylver_protocol::ipc::VrrMode;
+
+        let raw = CompositorSnapshot {
+            outputs: vec![
+                OutputSummary {
+                    name: "eDP-1".to_owned(),
+                    width: 2560,
+                    height: 1600,
+                    refresh_mhz: 120_000,
+                    vrr: VrrMode::Off,
+                    vrr_capable: false,
+                    vrr_active: false,
+                    ..OutputSummary::default()
+                },
+                OutputSummary {
+                    name: "DP-1".to_owned(),
+                    width: 3840,
+                    height: 2160,
+                    refresh_mhz: 240_000,
+                    vrr: VrrMode::FullscreenOnly,
+                    vrr_capable: true,
+                    vrr_active: true,
+                    ..OutputSummary::default()
+                },
+            ],
+            ..CompositorSnapshot::default()
+        };
+        let encoded = serde_json::to_string(&raw).expect("serialize snapshot");
+        let decoded: CompositorSnapshot =
+            serde_json::from_str(&encoded).expect("deserialize snapshot");
+        let snap = KylverCompositorSnapshot::from_protocol(decoded);
+
+        assert_eq!(snap.outputs().len(), 2);
+        assert_eq!(snap.outputs()[0].vrr, VrrMode::Off);
+        assert!(!snap.outputs()[0].vrr_capable);
+        assert!(!snap.outputs()[0].vrr_active);
+        assert_eq!(snap.outputs()[1].vrr, VrrMode::FullscreenOnly);
+        assert!(snap.outputs()[1].vrr_capable);
+        assert!(snap.outputs()[1].vrr_active);
+    }
 }

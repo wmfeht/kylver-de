@@ -41,7 +41,7 @@ use kylver_gpu::{
     fourcc_to_client_format,
 };
 use kylver_protocol::{
-    ipc::{OutputModeSummary, OutputSummary},
+    ipc::{OutputModeSummary, OutputSummary, VrrMode},
     wayland::server::kylver_shell_manager_v1::{PanelLayer, PanelRole},
 };
 use smithay::{
@@ -53,7 +53,7 @@ use smithay::{
         },
         drm::{
             DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, DrmSurface, NodeType, PlaneConfig,
-            PlaneInfo, PlaneState,
+            PlaneInfo, PlaneState, VrrSupport,
             exporter::{ExportBuffer, ExportFramebuffer, gbm::GbmFramebufferExporter},
             gbm::{GbmFramebuffer, framebuffer_from_dmabuf},
         },
@@ -227,6 +227,7 @@ struct DiscoveredConnector {
     model: String,
     serial: String,
     description: String,
+    vrr_capable: bool,
 }
 
 impl DiscoveredConnector {
@@ -2246,7 +2247,219 @@ impl PresentedFrame {
     }
 }
 
-/// Per-output DRM/KMS presentation slot owning an independent CRTC, KMS surface, swapchain,
+/// Pure evaluation inputs determining whether KMS `VRR_ENABLED` should be active for a frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct VrrEvaluationContext {
+    mode: VrrMode,
+    vrr_capable: bool,
+    has_vrr_prop: bool,
+    output_active: bool,
+    has_fullscreen_surface: bool,
+    session_locked: bool,
+    overview_active: bool,
+    obscured_by_modal: bool,
+    workspace_sliding: bool,
+    has_active_grab: bool,
+}
+
+/// Pure, deterministic VRR activation resolver.
+///
+/// - `VrrMode::Off` -> always `false`.
+/// - `VrrMode::On` -> `true` whenever the output is active, the connector advertises
+///   `vrr_capable`, and the CRTC exposes a writable `VRR_ENABLED` property.
+/// - `VrrMode::FullscreenOnly` -> `true` only when capable, active, and presenting an eligible
+///   fullscreen surface not obscured by session lock, overview, modal panels, workspace slide, or
+///   interactive pointer grab.
+#[must_use]
+const fn resolve_desired_vrr(ctx: VrrEvaluationContext) -> bool {
+    if !ctx.output_active || !ctx.vrr_capable || !ctx.has_vrr_prop {
+        return false;
+    }
+    match ctx.mode {
+        VrrMode::Off => false,
+        VrrMode::On => true,
+        VrrMode::FullscreenOnly => {
+            ctx.has_fullscreen_surface
+                && !ctx.session_locked
+                && !ctx.overview_active
+                && !ctx.obscured_by_modal
+                && !ctx.workspace_sliding
+                && !ctx.has_active_grab
+        }
+    }
+}
+
+/// Planned atomic KMS VRR transition for the upcoming frame submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VrrCommitPlan {
+    /// Committed CRTC `VRR_ENABLED` state already matches desired state; no toggle needed.
+    Unchanged { active: bool },
+    /// Desired `VRR_ENABLED` state differs from committed state (or requires resync after reset).
+    Toggle { target: bool, require_modeset: bool },
+}
+
+/// Prepared VRR state passed into plane submission so seamless flips and `ALLOW_MODESET` fallback
+/// retries keep `DrmVrrController` strictly synchronized with committed KMS state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PreparedVrrCommit {
+    target_enabled: bool,
+    toggled: bool,
+    require_modeset: bool,
+}
+
+/// Per-output KMS Variable Refresh Rate (`vrr_capable` / `VRR_ENABLED`) state controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DrmVrrController {
+    mode: VrrMode,
+    connector_capable: bool,
+    vrr_prop: Option<property::Handle>,
+    requires_modeset: bool,
+    committed_enabled: Option<bool>,
+    runtime_disabled_on_error: bool,
+    post_flip_idle_cb_ready: bool,
+}
+
+impl DrmVrrController {
+    fn from_parts(
+        mode: VrrMode,
+        connector_capable: bool,
+        vrr_prop: Option<property::Handle>,
+        requires_modeset: bool,
+    ) -> Self {
+        Self {
+            mode,
+            connector_capable,
+            vrr_prop,
+            requires_modeset,
+            committed_enabled: None,
+            runtime_disabled_on_error: false,
+            post_flip_idle_cb_ready: false,
+        }
+    }
+
+    fn probe(
+        drm: &impl ControlDevice,
+        drm_surface: &DrmSurface,
+        connector: connector::Handle,
+        crtc: crtc::Handle,
+        connector_vrr_capable: bool,
+        mode: VrrMode,
+    ) -> Self {
+        if drm_surface.is_legacy() {
+            return Self::from_parts(mode, false, None, false);
+        }
+        let vrr_prop = probe_crtc_vrr_enabled_prop(drm, crtc);
+        let (surface_capable, requires_modeset) = match drm_surface.vrr_supported(connector) {
+            Ok(VrrSupport::Supported) => (true, false),
+            Ok(VrrSupport::RequiresModeset) => (true, true),
+            Ok(VrrSupport::NotSupported) => (false, false),
+            Err(err) => {
+                debug!(
+                    ?connector,
+                    ?crtc,
+                    error = %err,
+                    "failed to query DrmSurface VRR support; defaulting to unsupported"
+                );
+                (false, false)
+            }
+        };
+        let connector_capable = connector_vrr_capable && surface_capable;
+        Self::from_parts(mode, connector_capable, vrr_prop, requires_modeset)
+    }
+
+    const fn mode(&self) -> VrrMode {
+        self.mode
+    }
+
+    const fn is_capable(&self) -> bool {
+        self.connector_capable && self.vrr_prop.is_some()
+    }
+
+    const fn is_active(&self) -> bool {
+        self.is_capable() && matches!(self.committed_enabled, Some(true))
+    }
+
+    const fn post_flip_idle_cb_ready(&self) -> bool {
+        self.is_active() && self.post_flip_idle_cb_ready
+    }
+
+    fn on_vblank(&mut self) {
+        self.post_flip_idle_cb_ready = self.is_active();
+    }
+
+    fn consume_post_flip_idle_cb(&mut self) {
+        self.post_flip_idle_cb_ready = false;
+    }
+
+    fn set_mode(&mut self, mode: VrrMode) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.runtime_disabled_on_error = false;
+        }
+    }
+
+    fn refresh_connector_capable(&mut self, capable: bool, requires_modeset: bool) {
+        let was_capable = self.connector_capable;
+        self.connector_capable = capable;
+        if capable {
+            self.requires_modeset |= requires_modeset;
+            if !was_capable {
+                self.runtime_disabled_on_error = false;
+            }
+        } else {
+            self.post_flip_idle_cb_ready = false;
+        }
+    }
+
+    const fn desired_enabled(&self, ctx: VrrEvaluationContext) -> bool {
+        if self.runtime_disabled_on_error {
+            return false;
+        }
+        resolve_desired_vrr(ctx)
+    }
+
+    const fn plan_commit(&self, desired: bool) -> VrrCommitPlan {
+        let effective_desired = desired && self.is_capable() && !self.runtime_disabled_on_error;
+        if !self.is_capable() && !matches!(self.committed_enabled, Some(true)) {
+            return VrrCommitPlan::Unchanged { active: false };
+        }
+        match self.committed_enabled {
+            Some(current) if current == effective_desired => VrrCommitPlan::Unchanged {
+                active: effective_desired,
+            },
+            _ => VrrCommitPlan::Toggle {
+                target: effective_desired,
+                require_modeset: self.requires_modeset,
+            },
+        }
+    }
+
+    fn mark_committed(&mut self, enabled: bool) {
+        let active = enabled && self.is_capable();
+        self.committed_enabled = Some(active);
+        if !active {
+            self.post_flip_idle_cb_ready = false;
+        }
+    }
+
+    fn mark_requires_modeset(&mut self) {
+        self.requires_modeset = true;
+    }
+
+    fn mark_enable_failed(&mut self) {
+        self.runtime_disabled_on_error = true;
+        self.committed_enabled = Some(false);
+        self.post_flip_idle_cb_ready = false;
+    }
+
+    fn reset_committed_state(&mut self) {
+        self.committed_enabled = None;
+        self.runtime_disabled_on_error = false;
+        self.post_flip_idle_cb_ready = false;
+    }
+}
+
+/// Per-output DRM/KMS runtime state owning its dedicated CRTC, `DrmSurface`, swapchains,
 /// hardware cursor, CTM/gamma/content-type controllers, backdrop blur cache, and VBlank pacing state.
 struct DrmOutputSlot {
     output_id: OutputId,
@@ -2273,6 +2486,7 @@ struct DrmOutputSlot {
     gamma: DrmGammaController,
     content_type: DrmContentTypeController,
     dpms_prop: DrmConnectorDpms,
+    vrr: DrmVrrController,
     supports_in_fence: bool,
     tearing_policy: TearingPolicy,
     scanout_config: ScanoutFormatSelection,
@@ -2347,6 +2561,37 @@ impl DrmOutputSlot {
                 let logical = logical_output_size(pw, ph, self.scale_120, self.transform);
                 Rect::new(0.0, 0.0, logical.width as f32, logical.height as f32)
             })
+    }
+
+    fn vrr_evaluation_context(&self, state: &KylverState) -> VrrEvaluationContext {
+        let scene_output = self.mirror_of.unwrap_or(self.output_id);
+        let has_fullscreen_surface = state.core.has_fullscreen_on_output(scene_output);
+        let obscured_by_modal =
+            state
+                .shell
+                .visible_panels_front_to_back()
+                .into_iter()
+                .any(|panel| {
+                    panel.visible
+                        && panel.role == PanelRole::Modal
+                        && panel_belongs_to_output_drm(panel, state, scene_output)
+                });
+        VrrEvaluationContext {
+            mode: self.vrr.mode(),
+            vrr_capable: self.vrr.connector_capable,
+            has_vrr_prop: self.vrr.vrr_prop.is_some(),
+            output_active: self.is_active(),
+            has_fullscreen_surface,
+            session_locked: state.core.is_locked(),
+            overview_active: state.core.is_overview_active(),
+            obscured_by_modal,
+            workspace_sliding: state.reconciler.is_workspace_sliding(),
+            has_active_grab: state.core.active_grab().is_some(),
+        }
+    }
+
+    fn desired_vrr(&self, state: &KylverState) -> bool {
+        self.vrr.desired_enabled(self.vrr_evaluation_context(state))
     }
 }
 
@@ -2815,9 +3060,10 @@ fn slot_bypass_late_latch(
         candidate_wants_async,
         slot.last_frame_direct_scanout && slot.last_frame_async_flip,
     );
+    let vrr_active_or_entering = slot.vrr.is_active() || slot.desired_vrr(state);
     LateLatchBypassContext {
         first_frame: slot.first_frame,
-        vrr_enabled: slot.drm_surface.vrr_enabled(),
+        vrr_enabled: vrr_active_or_entering,
         direct_scanout_tearing_active,
         session_lock_pending: state.session_lock.is_output_pending_locked(slot.output_id),
     }
@@ -2983,6 +3229,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         };
         let mirror_name = saved_cfg.as_ref().and_then(|c| c.mirror_of.clone());
         let tearing_policy = saved_cfg.as_ref().map_or(TearingPolicy::Off, |c| c.tearing);
+        let vrr_mode = saved_cfg.as_ref().map_or(VrrMode::Off, |c| c.vrr);
 
         if let Some(&crtc_handle) = allocated_map.get(&disc.connector) {
             let summary = build_output_summary_for_connector(
@@ -2995,6 +3242,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 true,
                 !first_configured,
                 mirror_name,
+                vrr_mode,
             );
             let output_id = if !first_configured {
                 state.configure_primary_output(summary);
@@ -3019,9 +3267,15 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 transform,
                 state.outputs.get(output_id).and_then(|m| m.mirror_of),
                 tearing_policy,
+                vrr_mode,
             ) {
                 Ok(slot) => {
                     state.set_output_gamma_size(output_id, slot.gamma.gamma_size());
+                    let _ = state.set_output_vrr_state(
+                        output_id,
+                        slot.vrr.is_capable(),
+                        slot.vrr.is_active(),
+                    );
                     info!(
                         ?output_id,
                         connector = %slot.name,
@@ -3038,6 +3292,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         hw_ctm = slot.ctm.supported(),
                         hw_content_type = slot.content_type.supported(),
                         tearing = ?slot.tearing_policy,
+                        vrr_mode = ?slot.vrr.mode(),
+                        vrr_capable = slot.vrr.is_capable(),
                         gamma_size = slot.gamma.gamma_size(),
                         edid_make = %disc.make,
                         edid_model = %disc.model,
@@ -3056,6 +3312,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     );
                     if let Some(mut info) = state.outputs.get(output_id).map(|m| m.info.clone()) {
                         info.enabled = false;
+                        info.vrr_active = false;
                         let _ = state.reconfigure_output(output_id, info);
                     }
                     state.set_output_gamma_size(output_id, 0);
@@ -3082,6 +3339,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 false,
                 false,
                 mirror_name,
+                vrr_mode,
             );
             let output_id = state.add_output(summary);
             state.set_output_gamma_size(output_id, 0);
@@ -3212,11 +3470,14 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.state.reset_input_state_for_session_pause();
                 rt.locked_frame_submitted = false;
                 let mut pending_overlay_dones = Vec::new();
-                for slot in rt.outputs.values_mut() {
+                let mut paused_vrr_ids: Vec<(OutputId, bool)> = Vec::new();
+                for (&output_id, slot) in &mut rt.outputs {
                     slot.hw_cursor.release();
                     slot.ctm.reset(&rt.drm, slot.crtc);
                     slot.gamma.reset(&rt.drm, slot.crtc);
                     slot.content_type.reset(&rt.drm, slot.connector);
+                    slot.vrr.reset_committed_state();
+                    paused_vrr_ids.push((output_id, slot.vrr.is_capable()));
                     slot.shader_ctm = None;
                     slot.has_ctm_color_override = false;
                     slot.last_night_light_sync = None;
@@ -3232,6 +3493,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     slot.pending_frame = None;
                     slot.current_frame = None;
                     pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
+                }
+                for (output_id, capable) in paused_vrr_ids {
+                    let _ = rt.state.set_output_vrr_state(output_id, capable, false);
                 }
                 rt.late_latch_timer.disarm(&rt.loop_handle);
                 flush_overlay_frame_dones(&rt.state, pending_overlay_dones);
@@ -3329,6 +3593,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     // re-programs hardware cleanly.
                     slot.ctm.reset(&rt.drm, slot.crtc);
                     slot.content_type.reset(&rt.drm, slot.connector);
+                    slot.vrr.reset_committed_state();
                     slot.shader_ctm = None;
                     slot.has_ctm_color_override = false;
                     slot.pending_frame = None;
@@ -3377,6 +3642,14 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         }
                     }
                 }
+                let resumed_vrr_caps: Vec<(OutputId, bool)> = rt
+                    .outputs
+                    .iter()
+                    .map(|(&id, s)| (id, s.vrr.is_capable()))
+                    .collect();
+                for (output_id, capable) in resumed_vrr_caps {
+                    let _ = rt.state.set_output_vrr_state(output_id, capable, false);
+                }
                 for (output_id, powered) in resumed_output_power {
                     let _ = rt.state.set_output_powered_for_lock(output_id, powered);
                 }
@@ -3414,6 +3687,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     }
                     let vblank_now = Instant::now();
                     slot.last_client_frame_cb = vblank_now;
+                    slot.vrr.on_vblank();
                     let clk_id = rt.state.presentation_clock_id();
                     let (vblank_ts, vblank_seq, has_hw_metadata) =
                         drm_event_metadata_to_timestamp(*meta, clk_id);
@@ -3443,10 +3717,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                             "DRM late-latch detected missed VBlank; bumped render safety headroom"
                         );
                     }
-                    let refresh = compute_presentation_refresh(
-                        frame_interval,
-                        slot.drm_surface.vrr_enabled(),
-                    );
+                    let refresh =
+                        compute_presentation_refresh(frame_interval, slot.vrr.is_active());
                     let overlay_dones = std::mem::take(&mut slot.pending_overlay_frame_dones);
                     let mirror_source = slot.mirror_of;
                     rt.state.record_presented_frame();
@@ -3885,9 +4157,12 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                             .outputs
                             .get(output_id)
                             .map_or(60_000, |o| o.info.refresh_mhz);
-                        let interval = drm_frame_interval(refresh_mhz);
-                        let remaining =
-                            interval.saturating_sub(slot.last_client_frame_cb.elapsed());
+                        let remaining = drm_client_frame_callback_wait(
+                            refresh_mhz,
+                            slot.vrr.is_active(),
+                            slot.vrr.post_flip_idle_cb_ready(),
+                            slot.last_client_frame_cb.elapsed(),
+                        );
                         wait_timeout = wait_timeout.min(remaining);
                     }
                 }
@@ -4219,12 +4494,23 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         .outputs
                         .get(output_id)
                         .map_or(60_000, |o| o.info.refresh_mhz);
-                    let elapsed = rt
-                        .outputs
-                        .get(&output_id)
-                        .map_or(Duration::ZERO, |s| s.last_client_frame_cb.elapsed());
+                    let (vrr_active, post_flip_ready, elapsed) =
+                        rt.outputs
+                            .get(&output_id)
+                            .map_or((false, false, Duration::ZERO), |s| {
+                                (
+                                    s.vrr.is_active(),
+                                    s.vrr.post_flip_idle_cb_ready(),
+                                    s.last_client_frame_cb.elapsed(),
+                                )
+                            });
                     if has_visible_pending_frame_callbacks_for_output(&rt.state, output_id)
-                        && elapsed >= drm_frame_interval(refresh_mhz)
+                        && should_send_idle_client_frame_callbacks(
+                            refresh_mhz,
+                            vrr_active,
+                            post_flip_ready,
+                            elapsed,
+                        )
                     {
                         send_visible_frame_callbacks_for_output(
                             &rt.state,
@@ -4232,6 +4518,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                             mirror_source,
                         );
                         if let Some(slot) = rt.outputs.get_mut(&output_id) {
+                            slot.vrr.consume_post_flip_idle_cb();
                             slot.last_client_frame_cb = Instant::now();
                         }
                     }
@@ -4366,7 +4653,7 @@ fn resolve_connector_mode_and_scale(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "constructs OutputSummary from discovered DRM connector metadata and resolved placement/mode parameters"
+    reason = "constructs OutputSummary from discovered DRM connector metadata and resolved placement/mode/VRR parameters"
 )]
 fn build_output_summary_for_connector(
     disc: &DiscoveredConnector,
@@ -4378,6 +4665,7 @@ fn build_output_summary_for_connector(
     enabled: bool,
     focused: bool,
     mirror_of: Option<String>,
+    vrr: VrrMode,
 ) -> OutputSummary {
     let (mode_w, mode_h) = mode.size();
     let refresh_mhz = u32::try_from(mode_refresh_mhz(&mode).max(1_000)).unwrap_or(60_000);
@@ -4401,6 +4689,9 @@ fn build_output_summary_for_connector(
         mirror_of,
         enabled,
         available_modes: disc.mode_summaries(),
+        vrr,
+        vrr_capable: disc.vrr_capable,
+        vrr_active: false,
         ..OutputSummary::default()
     }
 }
@@ -4422,6 +4713,7 @@ fn create_drm_output_slot(
     transform: u8,
     mirror_of: Option<OutputId>,
     tearing_policy: TearingPolicy,
+    vrr_mode: VrrMode,
 ) -> anyhow::Result<DrmOutputSlot> {
     let (mode_w, mode_h) = mode.size();
     let physical_size = Size::new(i32::from(mode_w), i32::from(mode_h));
@@ -4476,6 +4768,14 @@ fn create_drm_output_slot(
     let gamma = DrmGammaController::probe(drm, crtc_handle);
     let content_type = DrmContentTypeController::probe(drm, disc.connector);
     let dpms_prop = DrmConnectorDpms::probe(drm, disc.connector);
+    let vrr = DrmVrrController::probe(
+        drm,
+        &drm_surface,
+        disc.connector,
+        crtc_handle,
+        disc.vrr_capable,
+        vrr_mode,
+    );
     let supports_in_fence = query_primary_plane_in_fence_support(&drm_surface);
     let scanout_config = negotiate_scanout_format(
         &primary_plane_formats,
@@ -4519,6 +4819,7 @@ fn create_drm_output_slot(
         gamma,
         content_type,
         dpms_prop,
+        vrr,
         supports_in_fence,
         tearing_policy,
         scanout_config,
@@ -4685,8 +4986,26 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
         let Some(&disc) = connected_by_handle.get(&connector_handle) else {
             continue;
         };
+        let (effective_connector_capable, requires_modeset) =
+            rt.outputs.get(&output_id).map_or((false, false), |slot| {
+                if slot.drm_surface.is_legacy() {
+                    (false, false)
+                } else {
+                    match slot.drm_surface.vrr_supported(disc.connector) {
+                        Ok(VrrSupport::Supported) => (disc.vrr_capable, false),
+                        Ok(VrrSupport::RequiresModeset) => (disc.vrr_capable, true),
+                        Ok(VrrSupport::NotSupported) | Err(_) => (false, false),
+                    }
+                }
+            });
+        let vrr_capable_changed = rt
+            .outputs
+            .get(&output_id)
+            .is_some_and(|slot| slot.vrr.connector_capable != effective_connector_capable);
         let needs_mode_refresh = rt.outputs.get(&output_id).is_some_and(|slot| {
-            slot.available_modes != disc.available_modes || slot.name != disc.name
+            slot.available_modes != disc.available_modes
+                || slot.name != disc.name
+                || vrr_capable_changed
         });
         let metadata_changed = rt.state.outputs.get(output_id).is_some_and(|managed| {
             managed.info.make != disc.make
@@ -4702,8 +5021,15 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
 
         let mut switched_mode: Option<Mode> = None;
         let mut mode_switch_overlay_dones = Vec::new();
+        let mut updated_vrr_state: Option<(bool, bool)> = None;
         if let Some(slot) = rt.outputs.get_mut(&output_id) {
             slot.available_modes = disc.available_modes.clone();
+            let was_capable = slot.vrr.is_capable();
+            slot.vrr
+                .refresh_connector_capable(effective_connector_capable, requires_modeset);
+            if slot.vrr.is_capable() != was_capable && slot.is_active() {
+                slot.needs_redraw = true;
+            }
             if slot.enabled && !slot.available_modes.contains(&slot.current_mode) {
                 let saved = rt
                     .state
@@ -4726,6 +5052,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                         mode_switch_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
                         slot.vblank_pending = false;
                         slot.scheduler.reset_vblank_phase();
+                        slot.vrr.reset_committed_state();
                         slot.last_frame_async_flip = false;
                         slot.session_lock_frame_pending = false;
                         slot.busy_retry_at = None;
@@ -4743,6 +5070,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                     }
                 }
             }
+            updated_vrr_state = Some((slot.vrr.is_capable(), slot.vrr.is_active()));
         }
         flush_overlay_frame_dones(&rt.state, mode_switch_overlay_dones);
 
@@ -4754,6 +5082,10 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
             summary.description = disc.description.clone();
             summary.physical_width_mm = disc.physical_width_mm;
             summary.physical_height_mm = disc.physical_height_mm;
+            if let Some((capable, active)) = updated_vrr_state {
+                summary.vrr_capable = capable;
+                summary.vrr_active = active;
+            }
             if let Some(mode) = switched_mode {
                 let (w, h) = mode.size();
                 summary.width = u32::from(w);
@@ -4824,6 +5156,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
             slot.pending_frame = None;
             slot.vblank_pending = false;
             slot.scheduler.reset_vblank_phase();
+            slot.vrr.reset_committed_state();
             slot.last_frame_async_flip = false;
             slot.busy_retry_at = None;
             slot.last_night_light_sync = None;
@@ -4842,6 +5175,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
             && !summary.enabled
         {
             summary.enabled = true;
+            summary.vrr_active = false;
             if let Err(err) = rt.state.reconfigure_output(slot_id, summary) {
                 warn!(
                     output_id = ?slot_id,
@@ -4877,6 +5211,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
             .unwrap_or_else(|| rt.state.outputs.auto_place_origin());
         let mirror_name = saved_cfg.as_ref().and_then(|c| c.mirror_of.clone());
         let tearing_policy = saved_cfg.as_ref().map_or(TearingPolicy::Off, |c| c.tearing);
+        let vrr_mode = saved_cfg.as_ref().map_or(VrrMode::Off, |c| c.vrr);
         let summary = build_output_summary_for_connector(
             &disc,
             mode,
@@ -4887,6 +5222,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
             true,
             false,
             mirror_name,
+            vrr_mode,
         );
         match create_drm_output_slot(
             &mut rt.drm,
@@ -4901,6 +5237,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
             transform,
             None,
             tearing_policy,
+            vrr_mode,
         ) {
             Ok(mut slot) => {
                 rt.overflow_connectors.remove(&output_id);
@@ -4910,6 +5247,11 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                 slot.mirror_of = rt.state.outputs.get(output_id).and_then(|m| m.mirror_of);
                 rt.state
                     .set_output_gamma_size(output_id, slot.gamma.gamma_size());
+                let _ = rt.state.set_output_vrr_state(
+                    output_id,
+                    slot.vrr.is_capable(),
+                    slot.vrr.is_active(),
+                );
                 let _ = rt.state.set_output_powered_for_lock(output_id, true);
                 rt.crtc_to_output.insert(crtc_handle, output_id);
                 rt.outputs.insert(output_id, slot);
@@ -4957,6 +5299,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
             .unwrap_or_else(|| rt.state.outputs.auto_place_origin());
         let mirror_name = saved_cfg.as_ref().and_then(|c| c.mirror_of.clone());
         let tearing_policy = saved_cfg.as_ref().map_or(TearingPolicy::Off, |c| c.tearing);
+        let vrr_mode = saved_cfg.as_ref().map_or(VrrMode::Off, |c| c.vrr);
 
         if let Some(&crtc_handle) = allocated_map.get(&disc.connector) {
             let summary = build_output_summary_for_connector(
@@ -4969,6 +5312,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                 true,
                 rt.outputs.is_empty(),
                 mirror_name,
+                vrr_mode,
             );
             let output_id = rt.state.add_output(summary);
             match create_drm_output_slot(
@@ -4984,10 +5328,16 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                 transform,
                 rt.state.outputs.get(output_id).and_then(|m| m.mirror_of),
                 tearing_policy,
+                vrr_mode,
             ) {
                 Ok(slot) => {
                     rt.state
                         .set_output_gamma_size(output_id, slot.gamma.gamma_size());
+                    let _ = rt.state.set_output_vrr_state(
+                        output_id,
+                        slot.vrr.is_capable(),
+                        slot.vrr.is_active(),
+                    );
                     info!(
                         ?output_id,
                         connector = %slot.name,
@@ -4997,6 +5347,8 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                         x,
                         y,
                         scale = f64::from(slot.scale_120) / 120.0,
+                        vrr_mode = ?slot.vrr.mode(),
+                        vrr_capable = slot.vrr.is_capable(),
                         gamma_size = slot.gamma.gamma_size(),
                         "hotplugged new DRM output slot"
                     );
@@ -5014,6 +5366,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                     if let Some(mut info) = rt.state.outputs.get(output_id).map(|m| m.info.clone())
                     {
                         info.enabled = false;
+                        info.vrr_active = false;
                         let _ = rt.state.reconfigure_output(output_id, info);
                     }
                     rt.state.set_output_gamma_size(output_id, 0);
@@ -5040,6 +5393,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                 false,
                 false,
                 mirror_name,
+                vrr_mode,
             );
             let output_id = rt.state.add_output(summary);
             rt.state.set_output_gamma_size(output_id, 0);
@@ -5356,6 +5710,7 @@ fn power_off_drm_slots(
         slot.dpms_off = true;
         slot.vblank_pending = false;
         slot.scheduler.reset_vblank_phase();
+        slot.vrr.reset_committed_state();
         slot.last_frame_async_flip = false;
         slot.busy_retry_at = None;
         slot.locked_frame_pending = false;
@@ -5378,6 +5733,9 @@ fn power_off_drm_slots(
     if powered_off_any {
         let mut confirmed_lock = false;
         for output_id in powered_off_ids {
+            if let Some(capable) = rt.outputs.get(&output_id).map(|s| s.vrr.is_capable()) {
+                let _ = rt.state.set_output_vrr_state(output_id, capable, false);
+            }
             if rt.state.set_output_powered_for_lock(output_id, false) {
                 confirmed_lock = true;
             }
@@ -5470,6 +5828,7 @@ fn wake_drm_slots(
         slot.dpms_off = false;
         slot.vblank_pending = false;
         slot.scheduler.reset_vblank_phase();
+        slot.vrr.reset_committed_state();
         slot.busy_retry_at = None;
         slot.locked_frame_pending = false;
         slot.locked_frame_presented = false;
@@ -6210,6 +6569,53 @@ fn drm_frame_interval(refresh_mhz: u32) -> Duration {
     Duration::from_micros((1_000_000_000 / hz_milli).max(1_000))
 }
 
+/// Returns the minimum wait interval before delivering idle/empty-damage `wl_surface.frame`
+/// callbacks on an output with no in-flight page flip (`!vblank_pending`).
+///
+/// Damaged frames always deliver `wl_surface.frame` callbacks immediately upon flip completion in
+/// `DrmEvent::VBlank`. When VRR is active, the first post-flip idle callback is also permitted
+/// immediately (`post_flip_immediate_available == true`), while repeated empty-damage-only loops
+/// without an intervening flip are rate-limited to `drm_frame_interval(refresh_mhz)` so idle
+/// `requestAnimationFrame` loops (GTK/Qt/Chromium/Electron) never busy-spin at 100% CPU.
+#[must_use]
+fn drm_client_frame_callback_interval(
+    refresh_mhz: u32,
+    vrr_active: bool,
+    post_flip_immediate_available: bool,
+) -> Duration {
+    if vrr_active && post_flip_immediate_available {
+        Duration::ZERO
+    } else {
+        drm_frame_interval(refresh_mhz)
+    }
+}
+
+/// Computes the remaining sleep duration before idle `wl_surface.frame` callbacks are due on an
+/// output with no in-flight page flip (`!vblank_pending`).
+#[must_use]
+fn drm_client_frame_callback_wait(
+    refresh_mhz: u32,
+    vrr_active: bool,
+    post_flip_immediate_available: bool,
+    elapsed_since_last_cb: Duration,
+) -> Duration {
+    drm_client_frame_callback_interval(refresh_mhz, vrr_active, post_flip_immediate_available)
+        .saturating_sub(elapsed_since_last_cb)
+}
+
+/// Returns `true` when idle `wl_surface.frame` callbacks should be delivered on an output with
+/// no in-flight page flip (`!vblank_pending`).
+#[must_use]
+fn should_send_idle_client_frame_callbacks(
+    refresh_mhz: u32,
+    vrr_active: bool,
+    post_flip_immediate_available: bool,
+    elapsed_since_last_cb: Duration,
+) -> bool {
+    (vrr_active && post_flip_immediate_available)
+        || elapsed_since_last_cb >= drm_frame_interval(refresh_mhz)
+}
+
 fn register_pending_syncobj_sources(rt: &mut DrmRuntime) {
     let sources = rt.state.take_pending_syncobj_sources();
     for (client, source) in sources {
@@ -6714,7 +7120,11 @@ fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
         );
     }
 
-    // 1. Evaluate zero-copy Direct Scanout & multi-plane KMS overlay eligibility (independent
+    // 1. Evaluate desired KMS VRR state for this output (deduplicated across frames; cleanly
+    //    toggles VRR_ENABLED on atomic commits for both Direct Scanout and composited flips).
+    let desired_vrr = slot.desired_vrr(&rt.state);
+
+    // 2. Evaluate zero-copy Direct Scanout & multi-plane KMS overlay eligibility (independent
     //    non-mirrored outputs only). NEVER engage direct scanout while the session is locked.
     let decision = if rt.state.core.is_locked() {
         MultiPlaneScanoutDecision::Composite {
@@ -6754,7 +7164,7 @@ fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
     slot.scanout_stats.record_multi_plane(&decision);
     rt.scene.scanout_stats.record_multi_plane(&decision);
 
-    // 2. Direct Scanout Fast Path (0 wgpu composite passes, 0 blur passes).
+    // 3. Direct Scanout Fast Path (0 wgpu composite passes, 0 blur passes).
     if !rt.state.core.is_locked()
         && let MultiPlaneScanoutDecision::DirectScanout {
             window_id,
@@ -6772,12 +7182,17 @@ fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
             format,
             &overlays,
             allow_async_flip,
+            desired_vrr,
             pointer_on_this_output,
             render_started_at,
         ) {
             Ok(()) => {
                 slot.last_frame_direct_scanout = true;
+                let (vrr_capable, vrr_active) = (slot.vrr.is_capable(), slot.vrr.is_active());
                 rt.outputs.insert(output_id, slot);
+                let _ = rt
+                    .state
+                    .set_output_vrr_state(output_id, vrr_capable, vrr_active);
                 return;
             }
             Err(fallback_reason) => {
@@ -6792,7 +7207,7 @@ fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
     slot.last_frame_direct_scanout = false;
     slot.last_frame_async_flip = false;
 
-    // 3. Composited Path: single-pass Vulkan/wgpu render into pre-imported GBM ScanoutSlot (with
+    // 4. Composited Path: single-pass Vulkan/wgpu render into pre-imported GBM ScanoutSlot (with
     //    transparent CPU dumb-buffer fallback on software Vulkan).
     let mut need_gpu_lost_recovery = false;
     let mut handled = false;
@@ -6803,6 +7218,7 @@ fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
             &mut slot,
             logical_rect,
             pointer_on_this_output,
+            desired_vrr,
             render_started_at,
         ) {
             Ok(()) => {
@@ -6849,6 +7265,7 @@ fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
             &mut slot,
             logical_rect,
             pointer_on_this_output,
+            desired_vrr,
             render_started_at,
         )
     {
@@ -6865,7 +7282,11 @@ fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
         }
     }
 
+    let (vrr_capable, vrr_active) = (slot.vrr.is_capable(), slot.vrr.is_active());
     rt.outputs.insert(output_id, slot);
+    let _ = rt
+        .state
+        .set_output_vrr_state(output_id, vrr_capable, vrr_active);
     if need_gpu_lost_recovery {
         recover_drm_gpu_lost(rt);
     }
@@ -6911,7 +7332,7 @@ const fn can_attempt_drm_async_flip(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Direct Scanout submission forwards runtime, output slot, candidate buffer, overlays, async-flip flag, and pointer membership"
+    reason = "Direct Scanout submission forwards runtime, output slot, candidate buffer, overlays, async-flip/VRR flags, pointer membership, and render timestamp"
 )]
 fn try_direct_scanout_frame_for_slot(
     rt: &mut DrmRuntime,
@@ -6921,6 +7342,7 @@ fn try_direct_scanout_frame_for_slot(
     format: ScanoutFormatModifier,
     overlays: &[OverlayPlaneAssignment],
     allow_async_flip: bool,
+    desired_vrr: bool,
     pointer_on_this_output: bool,
     render_started_at: Instant,
 ) -> Result<(), DirectScanoutFallbackReason> {
@@ -7224,12 +7646,13 @@ fn try_direct_scanout_frame_for_slot(
 
     let fb_handle: framebuffer::Handle = *fb.as_ref().as_ref();
     let cursor_was_active = slot.hw_cursor.is_active();
+    let vrr_commit = prepare_slot_vrr_for_commit(slot, desired_vrr);
     let can_attempt_async_flip = can_attempt_drm_async_flip(
         allow_async_flip,
         slot.first_frame,
-        slot.drm_surface.commit_pending(),
+        slot.drm_surface.commit_pending() || vrr_commit.toggled,
         slot.drm_surface.is_active(),
-        slot.drm_surface.vrr_enabled(),
+        slot.vrr.is_active() || vrr_commit.target_enabled,
         primary_transform_plan.kms_transform,
         !overlays.is_empty(),
         !slot.active_overlay_planes.is_empty(),
@@ -7261,31 +7684,39 @@ fn try_direct_scanout_frame_for_slot(
                     error = %err,
                     "DRM async page flip rejected; retrying synchronized page flip on same frame"
                 );
+                let output_size = slot.physical_size_u32();
+                let cursor_state = slot.hw_cursor.atomic_plane_state();
                 queue_direct_scanout_planes(
                     &slot.drm_surface,
-                    slot.physical_size_u32(),
+                    &mut slot.vrr,
+                    vrr_commit,
+                    output_size,
                     fb_handle,
                     primary_transform_plan.kms_transform,
                     acquire_fence.as_ref().map(AsFd::as_fd),
                     overlay_plane_configs,
                     &slot.active_overlay_planes,
                     &assigned_overlay_handles,
-                    slot.hw_cursor.atomic_plane_state(),
+                    cursor_state,
                     slot.first_frame,
                 )
             }
         }
     } else {
+        let output_size = slot.physical_size_u32();
+        let cursor_state = slot.hw_cursor.atomic_plane_state();
         queue_direct_scanout_planes(
             &slot.drm_surface,
-            slot.physical_size_u32(),
+            &mut slot.vrr,
+            vrr_commit,
+            output_size,
             fb_handle,
             primary_transform_plan.kms_transform,
             acquire_fence.as_ref().map(AsFd::as_fd),
             overlay_plane_configs,
             &slot.active_overlay_planes,
             &assigned_overlay_handles,
-            slot.hw_cursor.atomic_plane_state(),
+            cursor_state,
             slot.first_frame,
         )
     };
@@ -7376,7 +7807,7 @@ fn try_direct_scanout_frame_for_slot(
         Instant::now(),
         frame_interval,
         sched_cfg,
-        was_async_flip || slot.drm_surface.vrr_enabled(),
+        was_async_flip || slot.vrr.is_active(),
         true,
     );
     slot.busy_retry_at = None;
@@ -7392,6 +7823,7 @@ fn render_composited_dmabuf_frame_for_slot(
     slot: &mut DrmOutputSlot,
     logical_rect: Rect,
     pointer_on_this_output: bool,
+    desired_vrr: bool,
     render_started_at: Instant,
 ) -> Result<(), CompositedFrameError> {
     let gbm_slot = slot
@@ -7728,6 +8160,9 @@ fn render_composited_dmabuf_frame_for_slot(
     );
     let cursor_failed = queue_composited_planes(
         &slot.drm_surface,
+        &slot.name,
+        &mut slot.vrr,
+        desired_vrr,
         output_u32,
         fb_handle,
         primary_plan.kms_transform,
@@ -7761,7 +8196,7 @@ fn render_composited_dmabuf_frame_for_slot(
         Instant::now(),
         frame_interval,
         sched_cfg,
-        slot.drm_surface.vrr_enabled(),
+        slot.vrr.is_active(),
         false,
     );
     slot.busy_retry_at = None;
@@ -7777,6 +8212,7 @@ fn render_composited_cpu_fallback_frame_for_slot(
     slot: &mut DrmOutputSlot,
     logical_rect: Rect,
     pointer_on_this_output: bool,
+    desired_vrr: bool,
     render_started_at: Instant,
 ) -> Result<(), GpuError> {
     let (out_w, out_h) = slot.physical_size_u32();
@@ -7970,6 +8406,9 @@ fn render_composited_cpu_fallback_frame_for_slot(
     );
     let cursor_failed = match queue_composited_planes(
         &slot.drm_surface,
+        &slot.name,
+        &mut slot.vrr,
+        desired_vrr,
         (out_w, out_h),
         fb_handle,
         primary_plan.kms_transform,
@@ -8009,7 +8448,7 @@ fn render_composited_cpu_fallback_frame_for_slot(
         Instant::now(),
         frame_interval,
         sched_cfg,
-        slot.drm_surface.vrr_enabled(),
+        slot.vrr.is_active(),
         false,
     );
     slot.busy_retry_at = None;
@@ -8033,7 +8472,8 @@ fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
     rt.explicit_sync.reset_for_gpu_lost();
     rt.client_fb_cache.clear();
     rt.overlay_fb_cache.clear();
-    for slot in rt.outputs.values_mut() {
+    let mut reset_vrr_ids: Vec<(OutputId, bool)> = Vec::new();
+    for (&output_id, slot) in &mut rt.outputs {
         slot.discard_pending_feedbacks();
         slot.scanout_swapchain.clear();
         slot.cpu_fallback.clear();
@@ -8044,6 +8484,11 @@ fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
         slot.last_frame_direct_scanout = false;
         slot.last_frame_async_flip = false;
         slot.scheduler.reset_vblank_phase();
+        slot.vrr.reset_committed_state();
+        reset_vrr_ids.push((output_id, slot.vrr.is_capable()));
+    }
+    for (output_id, capable) in reset_vrr_ids {
+        let _ = rt.state.set_output_vrr_state(output_id, capable, false);
     }
 
     if let Err(err) = rt.scene.reset_for_gpu_lost(&mut rt.panel_host) {
@@ -8655,12 +9100,181 @@ fn restore_color_attachment_layout(ctx: &VulkanHostContext, view: &wgpu::Texture
     let _ = ctx.queue().submit([encoder.finish()]);
 }
 
+/// Minimal surface commit/VRR abstraction enabling deterministic unit tests of
+/// [`prepare_vrr_for_commit`], [`submit_planes_with_vrr_fallback`], and cursor-retry VRR
+/// re-preparation without physical DRM hardware.
+trait DrmVrrSurfaceOps<'a> {
+    type Error: std::fmt::Display;
+
+    fn commit_pending(&self) -> bool;
+    fn use_vrr(&self, enabled: bool) -> Result<(), Self::Error>;
+    fn commit_planes(&self, planes: Vec<PlaneState<'a>>) -> Result<(), Self::Error>;
+    fn page_flip_planes(&self, planes: Vec<PlaneState<'a>>) -> Result<(), Self::Error>;
+    fn is_busy(err: &Self::Error) -> bool;
+}
+
+impl<'a> DrmVrrSurfaceOps<'a> for DrmSurface {
+    type Error = smithay::backend::drm::DrmError;
+
+    fn commit_pending(&self) -> bool {
+        Self::commit_pending(self)
+    }
+
+    fn use_vrr(&self, enabled: bool) -> Result<(), Self::Error> {
+        Self::use_vrr(self, enabled)
+    }
+
+    fn commit_planes(&self, planes: Vec<PlaneState<'a>>) -> Result<(), Self::Error> {
+        self.commit(planes, true)
+    }
+
+    fn page_flip_planes(&self, planes: Vec<PlaneState<'a>>) -> Result<(), Self::Error> {
+        self.page_flip(planes, true)
+    }
+
+    fn is_busy(err: &Self::Error) -> bool {
+        is_drm_error_busy(err)
+    }
+}
+
+/// Stages any pending `VRR_ENABLED` transition on `surface` ahead of an atomic KMS flip/commit
+/// without breaking presentation if the driver rejects VRR.
+fn prepare_vrr_for_commit<'a, S: DrmVrrSurfaceOps<'a>>(
+    surface: &S,
+    connector_name: &str,
+    vrr: &mut DrmVrrController,
+    desired: bool,
+) -> PreparedVrrCommit {
+    match vrr.plan_commit(desired) {
+        VrrCommitPlan::Unchanged { active } => PreparedVrrCommit {
+            target_enabled: active,
+            toggled: false,
+            require_modeset: false,
+        },
+        VrrCommitPlan::Toggle {
+            target,
+            require_modeset,
+        } => match surface.use_vrr(target) {
+            Ok(()) => PreparedVrrCommit {
+                target_enabled: target,
+                toggled: true,
+                require_modeset: require_modeset || surface.commit_pending(),
+            },
+            Err(err) => {
+                debug!(
+                    connector = %connector_name,
+                    target_vrr = target,
+                    error = %err,
+                    "DRM surface rejected VRR_ENABLED staging; keeping VRR disabled on this mode"
+                );
+                if target {
+                    vrr.mark_enable_failed();
+                }
+                PreparedVrrCommit {
+                    target_enabled: false,
+                    toggled: false,
+                    require_modeset: false,
+                }
+            }
+        },
+    }
+}
+
+fn prepare_slot_vrr_for_commit(slot: &mut DrmOutputSlot, desired: bool) -> PreparedVrrCommit {
+    prepare_vrr_for_commit(&slot.drm_surface, &slot.name, &mut slot.vrr, desired)
+}
+
+/// Submits an atomic KMS plane update with clean VRR fallback:
+/// - Uses seamless `page_flip` when no modeset is required.
+/// - If a driver rejects a seamless `VRR_ENABLED` toggle without `ALLOW_MODESET`, retries with
+///   `commit` (`ALLOW_MODESET`) and remembers `requires_modeset` for future toggles on this CRTC.
+/// - If enabling `VRR_ENABLED` fails even with `ALLOW_MODESET`, temporarily disables VRR and
+///   retries presentation. Only marks VRR failed (`mark_enable_failed`) when the `VRR_ENABLED=0`
+///   fallback succeeds — when it ALSO fails (e.g., cursor/overlay/modifier rejection unrelated to
+///   VRR), `runtime_disabled_on_error` is left untouched so subsequent cursor or composited retries
+///   cleanly re-stage VRR.
+fn submit_planes_with_vrr_fallback<'a, S: DrmVrrSurfaceOps<'a>>(
+    surface: &S,
+    vrr: &mut DrmVrrController,
+    vrr_commit: PreparedVrrCommit,
+    first_frame: bool,
+    build_planes: impl Fn() -> Vec<PlaneState<'a>>,
+) -> Result<(), S::Error> {
+    let use_modeset = first_frame || vrr_commit.require_modeset || surface.commit_pending();
+    if use_modeset {
+        match surface.commit_planes(build_planes()) {
+            Ok(()) => {
+                vrr.mark_committed(vrr_commit.target_enabled);
+                return Ok(());
+            }
+            Err(err) if vrr_commit.toggled && vrr_commit.target_enabled && !S::is_busy(&err) => {
+                debug!(
+                    error = %err,
+                    "DRM atomic commit with VRR_ENABLED=1 failed even with ALLOW_MODESET; testing VRR_ENABLED=0 fallback"
+                );
+                let _ = surface.use_vrr(false);
+                let fallback_res = if first_frame || surface.commit_pending() {
+                    surface.commit_planes(build_planes())
+                } else {
+                    surface.page_flip_planes(build_planes())
+                };
+                if fallback_res.is_ok() {
+                    vrr.mark_enable_failed();
+                }
+                return fallback_res;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    match surface.page_flip_planes(build_planes()) {
+        Ok(()) => {
+            vrr.mark_committed(vrr_commit.target_enabled);
+            Ok(())
+        }
+        Err(err) if vrr_commit.toggled && !S::is_busy(&err) => {
+            debug!(
+                target_vrr = vrr_commit.target_enabled,
+                error = %err,
+                "DRM non-modeset page_flip rejected VRR_ENABLED toggle; retrying with ALLOW_MODESET"
+            );
+            match surface.commit_planes(build_planes()) {
+                Ok(()) => {
+                    vrr.mark_requires_modeset();
+                    vrr.mark_committed(vrr_commit.target_enabled);
+                    Ok(())
+                }
+                Err(modeset_err) if vrr_commit.target_enabled && !S::is_busy(&modeset_err) => {
+                    debug!(
+                        error = %modeset_err,
+                        "DRM ALLOW_MODESET retry for VRR_ENABLED=1 failed; testing VRR_ENABLED=0 fallback"
+                    );
+                    let _ = surface.use_vrr(false);
+                    let fallback_res = if surface.commit_pending() {
+                        surface.commit_planes(build_planes())
+                    } else {
+                        surface.page_flip_planes(build_planes())
+                    };
+                    if fallback_res.is_ok() {
+                        vrr.mark_enable_failed();
+                    }
+                    fallback_res
+                }
+                Err(modeset_err) => Err(modeset_err),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "atomic KMS multi-plane commit needs primary FB/transform/fence, overlay plane configs, previously active overlay planes to disable, cursor plane state, and modeset flag"
+    reason = "atomic KMS multi-plane commit needs primary FB/transform/fence, VRR state, overlay plane configs, previously active overlay planes to disable, cursor plane state, and modeset flag"
 )]
 fn queue_direct_scanout_planes(
     drm_surface: &DrmSurface,
+    vrr: &mut DrmVrrController,
+    vrr_commit: PreparedVrrCommit,
     output_size: (u32, u32),
     primary_fb: framebuffer::Handle,
     primary_transform: Transform,
@@ -8675,59 +9289,65 @@ fn queue_direct_scanout_planes(
         i32::try_from(output_size.0).unwrap_or(1),
         i32::try_from(output_size.1).unwrap_or(1),
     );
-    let mut planes: Vec<PlaneState<'_>> =
-        Vec::with_capacity(1 + overlay_plane_configs.len() + previously_active_overlays.len() + 1);
-    planes.push(PlaneState {
-        handle: drm_surface.plane(),
-        config: Some(PlaneConfig {
-            src: Rectangle::from_size(size_i32.into()).to_f64(),
-            dst: Rectangle::from_size(size_i32.into()),
-            transform: primary_transform,
-            alpha: 1.0,
-            damage_clips: None,
-            fb: primary_fb,
-            fence: primary_fence,
-        }),
-    });
+    let build_planes = || {
+        let mut planes: Vec<PlaneState<'_>> = Vec::with_capacity(
+            1 + overlay_plane_configs.len() + previously_active_overlays.len() + 1,
+        );
+        planes.push(PlaneState {
+            handle: drm_surface.plane(),
+            config: Some(PlaneConfig {
+                src: Rectangle::from_size(size_i32.into()).to_f64(),
+                dst: Rectangle::from_size(size_i32.into()),
+                transform: primary_transform,
+                alpha: 1.0,
+                damage_clips: None,
+                fb: primary_fb,
+                fence: primary_fence,
+            }),
+        });
 
-    if !drm_surface.is_legacy() {
-        for (handle, config) in overlay_plane_configs {
-            planes.push(PlaneState {
-                handle,
-                config: Some(config),
-            });
-        }
-        for &prev_handle in previously_active_overlays {
-            if !assigned_overlay_handles.contains(&prev_handle) {
+        if !drm_surface.is_legacy() {
+            for (handle, config) in &overlay_plane_configs {
                 planes.push(PlaneState {
-                    handle: prev_handle,
-                    config: None,
+                    handle: *handle,
+                    config: Some(config.clone()),
                 });
             }
+            for &prev_handle in previously_active_overlays {
+                if !assigned_overlay_handles.contains(&prev_handle) {
+                    planes.push(PlaneState {
+                        handle: prev_handle,
+                        config: None,
+                    });
+                }
+            }
+            if let Some(ref cursor_state) = cursor_plane_state {
+                planes.push(cursor_state.clone());
+            }
         }
-        if let Some(cursor_state) = cursor_plane_state {
-            planes.push(cursor_state);
-        }
-    }
+        planes
+    };
 
-    if first_frame || drm_surface.commit_pending() {
-        drm_surface.commit(planes, true)
-    } else {
-        drm_surface.page_flip(planes, true)
-    }
+    submit_planes_with_vrr_fallback(drm_surface, vrr, vrr_commit, first_frame, build_planes)
 }
 
 /// Queues a composited primary plane framebuffer together with atomic disables for any previously
 /// active overlay planes and the current hardware cursor plane state.
 ///
+/// Re-prepares VRR from `desired_vrr` prior to any cursor-disabled retry so an unrelated cursor
+/// atomic-commit rejection never reuses a stale `PreparedVrrCommit` or loses `VRR_ENABLED`.
+///
 /// Returns `Ok(true)` if the atomic cursor plane rejected the commit and was disabled (caller
 /// should schedule a redraw so the software cursor appears immediately on the next frame).
 #[expect(
     clippy::too_many_arguments,
-    reason = "composited plane submission forwards primary surface, size, FB, transform, fence, active overlays, cursor, and modeset flag"
+    reason = "composited plane submission forwards primary surface, connector name, VRR controller, desired VRR, size, FB, transform, fence, active overlays, cursor, and modeset flag"
 )]
 fn queue_composited_planes(
     drm_surface: &DrmSurface,
+    connector_name: &str,
+    vrr: &mut DrmVrrController,
+    desired_vrr: bool,
     output_size: (u32, u32),
     primary_fb: framebuffer::Handle,
     primary_transform: Transform,
@@ -8737,8 +9357,11 @@ fn queue_composited_planes(
     first_frame: bool,
 ) -> Result<bool, smithay::backend::drm::DrmError> {
     let cursor_active = hw_cursor.is_active();
+    let vrr_commit = prepare_vrr_for_commit(drm_surface, connector_name, vrr, desired_vrr);
     let res = queue_direct_scanout_planes(
         drm_surface,
+        vrr,
+        vrr_commit,
         output_size,
         primary_fb,
         primary_transform,
@@ -8768,8 +9391,12 @@ fn queue_composited_planes(
                 );
             }
             let disable_cursor = hw_cursor.atomic_plane_state();
+            let retry_vrr_commit =
+                prepare_vrr_for_commit(drm_surface, connector_name, vrr, desired_vrr);
             queue_direct_scanout_planes(
                 drm_surface,
+                vrr,
+                retry_vrr_commit,
                 output_size,
                 primary_fb,
                 primary_transform,
@@ -10202,6 +10829,48 @@ fn connector_is_non_desktop(drm: &impl ControlDevice, connector: connector::Hand
     })
 }
 
+/// Returns `true` if a connector's `(property_name, raw_value)` pairs include the DRM
+/// `"vrr_capable"` property with a non-zero value.
+fn is_vrr_capable_connector_props<'a>(props: impl IntoIterator<Item = (&'a [u8], u64)>) -> bool {
+    props
+        .into_iter()
+        .any(|(name, value)| name == b"vrr_capable" && value != 0)
+}
+
+/// Probes `connector` for the read-only DRM `"vrr_capable"` property, returning `false` cleanly
+/// when the driver or connector does not expose it.
+fn connector_is_vrr_capable(drm: &impl ControlDevice, connector: connector::Handle) -> bool {
+    let Ok(props) = drm.get_properties(connector) else {
+        return false;
+    };
+    props.iter().any(|(&prop_handle, &raw_value)| {
+        let Ok(info) = drm.get_property(prop_handle) else {
+            return false;
+        };
+        is_vrr_capable_connector_props([(info.name().to_bytes(), raw_value)])
+    })
+}
+
+/// Probes `crtc` for a mutable `"VRR_ENABLED"` KMS property handle, returning `None` cleanly on
+/// drivers or CRTCs that do not expose it.
+fn probe_crtc_vrr_enabled_prop(
+    drm: &impl ControlDevice,
+    crtc: crtc::Handle,
+) -> Option<property::Handle> {
+    let Ok(props) = drm.get_properties(crtc) else {
+        return None;
+    };
+    for (&prop_handle, _) in props.iter() {
+        let Ok(info) = drm.get_property(prop_handle) else {
+            continue;
+        };
+        if info.name().to_bytes() == b"VRR_ENABLED" && info.mutable() {
+            return Some(prop_handle);
+        }
+    }
+    None
+}
+
 /// Discovers all currently connected desktop DRM connectors with at least one valid mode,
 /// skipping `"non-desktop"` connectors (e.g. VR headsets), decoding EDID metadata, and
 /// enumerating each connector's eligible CRTC handles.
@@ -10257,6 +10926,7 @@ fn discover_connected_outputs(
             }
             None => (String::new(), String::new(), String::new(), name.clone()),
         };
+        let vrr_capable = connector_is_vrr_capable(drm, conn_handle);
 
         discovered.push(DiscoveredConnector {
             connector: conn_handle,
@@ -10270,6 +10940,7 @@ fn discover_connected_outputs(
             model,
             serial,
             description,
+            vrr_capable,
         });
     }
 
@@ -10725,6 +11396,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
     let mut actual_mode_info: Option<(u32, u32, u32)> = None;
     let mut clear_overlay_cache = false;
     let mut pending_overlay_dones = Vec::new();
+    let mut disabled_vrr_capable: Option<bool> = None;
 
     if let Some(slot) = rt.outputs.get_mut(&target_id) {
         if disable_crtc {
@@ -10732,6 +11404,10 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
             slot.ctm.reset(&rt.drm, slot.crtc);
             slot.gamma.reset(&rt.drm, slot.crtc);
             slot.content_type.reset(&rt.drm, slot.connector);
+            let _ = slot.drm_surface.use_vrr(false);
+            slot.vrr.set_mode(change.vrr);
+            slot.vrr.reset_committed_state();
+            disabled_vrr_capable = Some(slot.vrr.is_capable());
             slot.current_frame = None;
             slot.pending_frame = None;
             slot.vblank_pending = false;
@@ -10778,6 +11454,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
                 slot.first_frame = true;
                 slot.vblank_pending = false;
                 slot.scheduler.reset_vblank_phase();
+                slot.vrr.reset_committed_state();
                 slot.last_frame_async_flip = false;
                 slot.busy_retry_at = None;
                 slot.current_frame = None;
@@ -10836,6 +11513,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
             slot.scale_120 = target_scale_120;
             slot.transform = target_transform;
             slot.mirror_of = target_mirror;
+            slot.vrr.set_mode(change.vrr);
             slot.last_frame_direct_scanout = false;
             slot.last_frame_async_flip = false;
 
@@ -10852,6 +11530,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
                 pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
                 slot.vblank_pending = false;
                 slot.scheduler.reset_vblank_phase();
+                slot.vrr.reset_committed_state();
                 slot.session_lock_frame_pending = false;
                 slot.busy_retry_at = None;
                 slot.first_frame = true;
@@ -10865,6 +11544,10 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
                 slot.needs_redraw = true;
             }
         }
+    }
+
+    if let Some(capable) = disabled_vrr_capable {
+        let _ = rt.state.set_output_vrr_state(target_id, capable, false);
     }
 
     flush_overlay_frame_dones(&rt.state, pending_overlay_dones);
@@ -10927,13 +11610,17 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
 
 #[cfg(test)]
 mod tests {
-    use std::{num::NonZeroU32, time::Duration};
+    use std::{
+        num::NonZeroU32,
+        time::{Duration, Instant},
+    };
 
     use kylver_gpu::{
         ClientBufferId, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID,
         DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888, DrmFormatModifier,
         DrmNodeId, HardwareCursorCaps, OverlayPlaneCaps, ScanoutFormatModifier,
     };
+    use kylver_protocol::ipc::VrrMode;
     use smithay::{
         backend::allocator::{Fourcc, Modifier},
         input::{
@@ -10941,7 +11628,7 @@ mod tests {
             pointer::{CursorIcon, CursorImageStatus},
         },
         reexports::{
-            drm::control::{framebuffer, plane},
+            drm::control::{framebuffer, plane, property},
             input::Led as LibinputLed,
             rustix::fs::makedev,
         },
@@ -12522,6 +13209,7 @@ mod tests {
             y: 0,
             enabled: false,
             mirror_of: Some("DP-1".to_owned()),
+            vrr: VrrMode::Off,
         };
         assert_eq!(
             plan_drm_output_change_dispatch(&slots, &disable_hdmi),
@@ -12564,6 +13252,7 @@ mod tests {
             y: 0,
             enabled: true,
             mirror_of: None,
+            vrr: VrrMode::Off,
         };
         assert_eq!(
             plan_drm_output_change_dispatch(&slots, &enable_overflow),
@@ -12599,6 +13288,7 @@ mod tests {
             y: 0,
             enabled,
             mirror_of: None,
+            vrr: VrrMode::Off,
         };
 
         let mut batch = vec![
@@ -16710,5 +17400,491 @@ mod tests {
                 render_margin_us: Some(crate::frame_scheduling::MIN_RENDER_MARGIN_US),
             }
         );
+    }
+
+    #[test]
+    fn vrr_connector_props_detection_handles_present_absent_and_zero_values() {
+        use super::is_vrr_capable_connector_props;
+
+        assert!(!is_vrr_capable_connector_props([]));
+        assert!(!is_vrr_capable_connector_props([
+            (b"DPMS".as_slice(), 0),
+            (b"vrr_capable".as_slice(), 0),
+        ]));
+        assert!(is_vrr_capable_connector_props([
+            (b"DPMS".as_slice(), 0),
+            (b"vrr_capable".as_slice(), 1),
+        ]));
+        assert!(!is_vrr_capable_connector_props([
+            (b"non-desktop".as_slice(), 1),
+            (b"content type".as_slice(), 4),
+        ]));
+    }
+
+    #[test]
+    fn vrr_desired_state_resolution_covers_modes_capability_fullscreen_and_blockers() {
+        use super::{VrrEvaluationContext, resolve_desired_vrr};
+
+        let base_capable = VrrEvaluationContext {
+            mode: VrrMode::FullscreenOnly,
+            vrr_capable: true,
+            has_vrr_prop: true,
+            output_active: true,
+            has_fullscreen_surface: true,
+            session_locked: false,
+            overview_active: false,
+            obscured_by_modal: false,
+            workspace_sliding: false,
+            has_active_grab: false,
+        };
+
+        // Off -> always false, even when capable and fullscreen.
+        assert!(!resolve_desired_vrr(VrrEvaluationContext {
+            mode: VrrMode::Off,
+            ..base_capable
+        }));
+
+        // On -> true whenever capable + active, even without fullscreen.
+        assert!(resolve_desired_vrr(VrrEvaluationContext {
+            mode: VrrMode::On,
+            has_fullscreen_surface: false,
+            ..base_capable
+        }));
+
+        // Missing connector capability, CRTC property, or inactive/DPMS-off output -> always false.
+        assert!(!resolve_desired_vrr(VrrEvaluationContext {
+            mode: VrrMode::On,
+            vrr_capable: false,
+            ..base_capable
+        }));
+        assert!(!resolve_desired_vrr(VrrEvaluationContext {
+            mode: VrrMode::On,
+            has_vrr_prop: false,
+            ..base_capable
+        }));
+        assert!(!resolve_desired_vrr(VrrEvaluationContext {
+            mode: VrrMode::On,
+            output_active: false,
+            ..base_capable
+        }));
+
+        // FullscreenOnly -> true on unobstructed fullscreen, false on leave or any obscuring overlay.
+        assert!(resolve_desired_vrr(base_capable));
+        assert!(!resolve_desired_vrr(VrrEvaluationContext {
+            has_fullscreen_surface: false,
+            ..base_capable
+        }));
+        assert!(!resolve_desired_vrr(VrrEvaluationContext {
+            session_locked: true,
+            ..base_capable
+        }));
+        assert!(!resolve_desired_vrr(VrrEvaluationContext {
+            overview_active: true,
+            ..base_capable
+        }));
+        assert!(!resolve_desired_vrr(VrrEvaluationContext {
+            obscured_by_modal: true,
+            ..base_capable
+        }));
+        assert!(!resolve_desired_vrr(VrrEvaluationContext {
+            workspace_sliding: true,
+            ..base_capable
+        }));
+        assert!(!resolve_desired_vrr(VrrEvaluationContext {
+            has_active_grab: true,
+            ..base_capable
+        }));
+    }
+
+    #[test]
+    fn drm_vrr_controller_tracks_commit_plans_modeset_fallback_and_lifecycle_resets() {
+        use std::num::NonZeroU32;
+
+        use super::{DrmVrrController, VrrCommitPlan, VrrEvaluationContext};
+
+        let fake_prop: property::Handle =
+            property::Handle::from(NonZeroU32::new(77).expect("non-zero"));
+
+        // Non-capable controller never requests VRR toggles and stays inactive.
+        let non_capable = DrmVrrController::from_parts(VrrMode::On, false, Some(fake_prop), false);
+        assert!(!non_capable.is_capable());
+        assert!(!non_capable.is_active());
+        assert_eq!(
+            non_capable.plan_commit(true),
+            VrrCommitPlan::Unchanged { active: false }
+        );
+
+        // Capable FullscreenOnly controller starts uncommitted -> first frame toggles cleanly.
+        let mut ctrl =
+            DrmVrrController::from_parts(VrrMode::FullscreenOnly, true, Some(fake_prop), false);
+        assert!(ctrl.is_capable());
+        assert!(!ctrl.is_active());
+
+        let fs_ctx = VrrEvaluationContext {
+            mode: ctrl.mode(),
+            vrr_capable: true,
+            has_vrr_prop: true,
+            output_active: true,
+            has_fullscreen_surface: true,
+            ..VrrEvaluationContext::default()
+        };
+        assert!(ctrl.desired_enabled(fs_ctx));
+        assert_eq!(
+            ctrl.plan_commit(true),
+            VrrCommitPlan::Toggle {
+                target: true,
+                require_modeset: false,
+            }
+        );
+
+        // Once committed, repeated identical desired state is a zero-toggle no-op.
+        ctrl.mark_committed(true);
+        assert!(ctrl.is_active());
+        assert_eq!(
+            ctrl.plan_commit(true),
+            VrrCommitPlan::Unchanged { active: true }
+        );
+
+        // Leaving fullscreen toggles back to false.
+        assert_eq!(
+            ctrl.plan_commit(false),
+            VrrCommitPlan::Toggle {
+                target: false,
+                require_modeset: false,
+            }
+        );
+        ctrl.mark_committed(false);
+        assert!(!ctrl.is_active());
+
+        // Driver needing ALLOW_MODESET is remembered across subsequent toggles.
+        ctrl.mark_requires_modeset();
+        assert_eq!(
+            ctrl.plan_commit(true),
+            VrrCommitPlan::Toggle {
+                target: true,
+                require_modeset: true,
+            }
+        );
+        ctrl.mark_committed(true);
+        assert!(ctrl.is_active());
+
+        // Modeset / DPMS / VT pause-resume / GPU_LOST reset forces resync on the next commit.
+        ctrl.reset_committed_state();
+        assert!(!ctrl.is_active());
+        assert_eq!(
+            ctrl.plan_commit(true),
+            VrrCommitPlan::Toggle {
+                target: true,
+                require_modeset: true,
+            }
+        );
+
+        // If driver rejects enabling VRR, controller disables cleanly without breaking presentation,
+        // and recovers on mode change or lifecycle reset.
+        ctrl.mark_enable_failed();
+        assert!(!ctrl.is_active());
+        assert!(!ctrl.desired_enabled(fs_ctx));
+        assert_eq!(
+            ctrl.plan_commit(true),
+            VrrCommitPlan::Unchanged { active: false }
+        );
+
+        ctrl.set_mode(VrrMode::On);
+        let on_ctx = VrrEvaluationContext {
+            mode: ctrl.mode(),
+            ..fs_ctx
+        };
+        assert!(ctrl.desired_enabled(on_ctx));
+    }
+
+    #[test]
+    fn vrr_client_frame_callback_pacing_avoids_busy_spin_on_repeated_empty_damage_loops() {
+        use super::{
+            DrmVrrController, drm_client_frame_callback_interval, drm_client_frame_callback_wait,
+            drm_frame_interval, should_send_idle_client_frame_callbacks,
+        };
+
+        let refresh_144 = 144_000;
+        let fixed_interval = drm_frame_interval(refresh_144);
+        assert!(fixed_interval > Duration::from_millis(6));
+
+        // With VRR off: fixed interval pacing applies regardless of post-flip flag.
+        assert_eq!(
+            drm_client_frame_callback_interval(refresh_144, false, true),
+            fixed_interval
+        );
+        assert_eq!(
+            drm_client_frame_callback_wait(refresh_144, false, false, Duration::from_millis(2)),
+            fixed_interval - Duration::from_millis(2)
+        );
+        assert!(!should_send_idle_client_frame_callbacks(
+            refresh_144,
+            false,
+            true,
+            Duration::from_millis(2)
+        ));
+        assert!(should_send_idle_client_frame_callbacks(
+            refresh_144,
+            false,
+            false,
+            fixed_interval
+        ));
+
+        // With VRR active: the first post-flip idle callback is immediate (after VBlank flip
+        // completion), while repeated empty-damage-only loops without an intervening flip
+        // rate-limit to `drm_frame_interval(refresh_mhz)` so idle RAF loops never busy-spin.
+        let fake_prop: property::Handle =
+            property::Handle::from(NonZeroU32::new(77).expect("non-zero"));
+        let mut ctrl = DrmVrrController::from_parts(VrrMode::On, true, Some(fake_prop), false);
+        ctrl.mark_committed(true);
+        ctrl.on_vblank();
+        assert!(ctrl.post_flip_idle_cb_ready());
+
+        assert_eq!(
+            drm_client_frame_callback_interval(
+                refresh_144,
+                ctrl.is_active(),
+                ctrl.post_flip_idle_cb_ready()
+            ),
+            Duration::ZERO
+        );
+        assert_eq!(
+            drm_client_frame_callback_wait(
+                refresh_144,
+                ctrl.is_active(),
+                ctrl.post_flip_idle_cb_ready(),
+                Duration::ZERO
+            ),
+            Duration::ZERO
+        );
+        assert!(should_send_idle_client_frame_callbacks(
+            refresh_144,
+            ctrl.is_active(),
+            ctrl.post_flip_idle_cb_ready(),
+            Duration::ZERO
+        ));
+
+        // Consuming the post-flip idle callback rate-limits subsequent empty-damage callbacks.
+        ctrl.consume_post_flip_idle_cb();
+        assert!(!ctrl.post_flip_idle_cb_ready());
+        assert_eq!(
+            drm_client_frame_callback_interval(
+                refresh_144,
+                ctrl.is_active(),
+                ctrl.post_flip_idle_cb_ready()
+            ),
+            fixed_interval
+        );
+        assert_eq!(
+            drm_client_frame_callback_wait(
+                refresh_144,
+                ctrl.is_active(),
+                ctrl.post_flip_idle_cb_ready(),
+                Duration::from_millis(2)
+            ),
+            fixed_interval - Duration::from_millis(2)
+        );
+        assert!(!should_send_idle_client_frame_callbacks(
+            refresh_144,
+            ctrl.is_active(),
+            ctrl.post_flip_idle_cb_ready(),
+            Duration::from_millis(2)
+        ));
+        assert!(should_send_idle_client_frame_callbacks(
+            refresh_144,
+            ctrl.is_active(),
+            ctrl.post_flip_idle_cb_ready(),
+            fixed_interval
+        ));
+    }
+
+    #[test]
+    fn vrr_fallback_only_disables_vrr_when_vrr_off_succeeds_and_cursor_retry_restages_vrr() {
+        use std::cell::{Cell, RefCell};
+
+        use smithay::backend::drm::PlaneState;
+
+        use super::{
+            DrmVrrController, DrmVrrSurfaceOps, prepare_vrr_for_commit,
+            submit_planes_with_vrr_fallback,
+        };
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum FakeSurfaceError {
+            InvalidArg,
+        }
+
+        impl std::fmt::Display for FakeSurfaceError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("EINVAL")
+            }
+        }
+
+        struct FakeVrrSurface {
+            staged_vrr: Cell<bool>,
+            fail_all_with_cursor: Cell<bool>,
+            fail_vrr_enable: Cell<bool>,
+            fail_non_modeset_toggle: Cell<bool>,
+            vrr_calls: RefCell<Vec<bool>>,
+            commits: RefCell<Vec<(bool, bool)>>, // (allow_modeset, staged_vrr)
+        }
+
+        impl FakeVrrSurface {
+            fn new() -> Self {
+                Self {
+                    staged_vrr: Cell::new(false),
+                    fail_all_with_cursor: Cell::new(false),
+                    fail_vrr_enable: Cell::new(false),
+                    fail_non_modeset_toggle: Cell::new(false),
+                    vrr_calls: RefCell::new(Vec::new()),
+                    commits: RefCell::new(Vec::new()),
+                }
+            }
+        }
+
+        impl<'a> DrmVrrSurfaceOps<'a> for FakeVrrSurface {
+            type Error = FakeSurfaceError;
+
+            fn commit_pending(&self) -> bool {
+                false
+            }
+
+            fn use_vrr(&self, enabled: bool) -> Result<(), Self::Error> {
+                self.staged_vrr.set(enabled);
+                self.vrr_calls.borrow_mut().push(enabled);
+                Ok(())
+            }
+
+            fn commit_planes(&self, _planes: Vec<PlaneState<'a>>) -> Result<(), Self::Error> {
+                let vrr = self.staged_vrr.get();
+                self.commits.borrow_mut().push((true, vrr));
+                if self.fail_all_with_cursor.get() || (self.fail_vrr_enable.get() && vrr) {
+                    return Err(FakeSurfaceError::InvalidArg);
+                }
+                Ok(())
+            }
+
+            fn page_flip_planes(&self, _planes: Vec<PlaneState<'a>>) -> Result<(), Self::Error> {
+                let vrr = self.staged_vrr.get();
+                self.commits.borrow_mut().push((false, vrr));
+                if self.fail_all_with_cursor.get()
+                    || (self.fail_vrr_enable.get() && vrr)
+                    || (self.fail_non_modeset_toggle.get() && vrr)
+                {
+                    return Err(FakeSurfaceError::InvalidArg);
+                }
+                Ok(())
+            }
+
+            fn is_busy(_err: &Self::Error) -> bool {
+                false
+            }
+        }
+
+        let fake_prop: property::Handle =
+            property::Handle::from(NonZeroU32::new(91).expect("non-zero"));
+
+        // Case 1: Unrelated plane error (e.g. rotated hardware cursor) fails BOTH VRR=1 and VRR=0
+        // fallback commits. `runtime_disabled_on_error` MUST remain false so the subsequent
+        // cursor-disabled retry cleanly re-prepares VRR=1 and succeeds with VRR active.
+        let surf = FakeVrrSurface::new();
+        surf.fail_all_with_cursor.set(true);
+        let mut ctrl = DrmVrrController::from_parts(VrrMode::On, true, Some(fake_prop), false);
+        let first_commit = prepare_vrr_for_commit(&surf, "DP-1", &mut ctrl, true);
+        let first_err =
+            submit_planes_with_vrr_fallback(&surf, &mut ctrl, first_commit, true, Vec::new);
+        assert_eq!(first_err, Err(FakeSurfaceError::InvalidArg));
+        assert!(
+            !ctrl.runtime_disabled_on_error,
+            "unrelated failure when VRR=0 fallback also failed must not permanently disable VRR"
+        );
+        assert_eq!(ctrl.committed_enabled, None);
+        assert!(!surf.staged_vrr.get());
+
+        // Cursor is disabled and retry re-prepares VRR from `desired_vrr = true` -> VRR=1 succeeds.
+        surf.fail_all_with_cursor.set(false);
+        let retry_commit = prepare_vrr_for_commit(&surf, "DP-1", &mut ctrl, true);
+        assert!(retry_commit.toggled);
+        assert!(retry_commit.target_enabled);
+        assert!(surf.staged_vrr.get());
+        submit_planes_with_vrr_fallback(&surf, &mut ctrl, retry_commit, true, Vec::new)
+            .expect("cursor-disabled retry with re-staged VRR=1 must succeed");
+        assert!(ctrl.is_active());
+        assert!(!ctrl.runtime_disabled_on_error);
+
+        // Case 2: Driver genuinely rejects VRR_ENABLED=1 while VRR_ENABLED=0 succeeds ->
+        // fallback presents the frame and marks VRR disabled on this mode.
+        let surf2 = FakeVrrSurface::new();
+        surf2.fail_vrr_enable.set(true);
+        let mut ctrl2 = DrmVrrController::from_parts(VrrMode::On, true, Some(fake_prop), false);
+        let prep2 = prepare_vrr_for_commit(&surf2, "DP-1", &mut ctrl2, true);
+        submit_planes_with_vrr_fallback(&surf2, &mut ctrl2, prep2, false, Vec::new)
+            .expect("VRR=0 fallback must succeed when only VRR=1 is rejected");
+        assert!(!ctrl2.is_active());
+        assert!(ctrl2.runtime_disabled_on_error);
+        assert_eq!(ctrl2.committed_enabled, Some(false));
+
+        // Case 3: Seamless page_flip rejects VRR toggle without ALLOW_MODESET -> ALLOW_MODESET
+        // retry succeeds, marks `requires_modeset`, and keeps VRR active.
+        let surf3 = FakeVrrSurface::new();
+        surf3.fail_non_modeset_toggle.set(true);
+        let mut ctrl3 = DrmVrrController::from_parts(VrrMode::On, true, Some(fake_prop), false);
+        let prep3 = prepare_vrr_for_commit(&surf3, "HDMI-A-1", &mut ctrl3, true);
+        submit_planes_with_vrr_fallback(&surf3, &mut ctrl3, prep3, false, Vec::new)
+            .expect("ALLOW_MODESET retry must succeed");
+        assert!(ctrl3.is_active());
+        assert!(ctrl3.requires_modeset);
+        assert!(!ctrl3.runtime_disabled_on_error);
+    }
+
+    #[test]
+    fn vrr_active_bypasses_late_latch_and_avoids_missed_vblank_headroom_bumps() {
+        use crate::frame_scheduling::{
+            DEFAULT_SAFETY_HEADROOM_US, FrameSchedulingConfig, LateLatchBypassContext,
+            OutputFrameScheduler, RenderScheduleDecision,
+        };
+
+        let cfg = FrameSchedulingConfig::default();
+        let interval_144hz = drm_frame_interval(144_000);
+        let t0 = Instant::now();
+
+        let mut scheduler = OutputFrameScheduler::new();
+        // Anchor VBlank phase so fixed-refresh Adaptive mode would normally defer.
+        let _ = scheduler.on_vblank(t0, interval_144hz);
+        let early_in_period = t0 + Duration::from_micros(500);
+        assert!(matches!(
+            scheduler.plan_render(early_in_period, interval_144hz, cfg, false),
+            RenderScheduleDecision::WaitUntil(_)
+        ));
+
+        // When VRR is active, LateLatchBypassContext bypasses deferral immediately.
+        let bypass = LateLatchBypassContext {
+            first_frame: false,
+            vrr_enabled: true,
+            direct_scanout_tearing_active: false,
+            session_lock_pending: false,
+        }
+        .should_bypass();
+        assert!(bypass);
+        assert_eq!(
+            scheduler.plan_render(early_in_period, interval_144hz, cfg, bypass),
+            RenderScheduleDecision::Immediate
+        );
+
+        // Submitting a VRR frame (non_vsync_or_vrr = true) that presents at 48 FPS (~20.8 ms on a
+        // 144 Hz panel) MUST NOT trigger missed-VBlank detection or bump safety headroom.
+        scheduler.record_frame_submitted(
+            early_in_period,
+            early_in_period + Duration::from_micros(900),
+            interval_144hz,
+            cfg,
+            true,
+            false,
+        );
+        let slow_vrr_vblank = t0 + Duration::from_micros(20_833);
+        let missed = scheduler.on_vblank(slow_vrr_vblank, interval_144hz);
+        assert!(!missed);
+        assert_eq!(scheduler.missed_vblanks(), 0);
+        assert_eq!(scheduler.safety_headroom_us(), DEFAULT_SAFETY_HEADROOM_US);
     }
 }

@@ -2659,11 +2659,23 @@ impl SettingsState {
             .or_else(|| self.displays.outputs.first())
     }
 
-    /// Returns `true` when [`Self::display_draft_outputs`] differs from live
-    /// [`Self::displays`]` outputs`.
+    /// Returns `true` when editable fields of [`Self::display_draft_outputs`] differ from live
+    /// [`Self::displays`]` outputs` (ignoring runtime-only `vrr_active` telemetry).
     #[must_use]
     pub fn display_draft_has_changes(&self) -> bool {
-        self.display_draft_outputs != self.displays.outputs
+        if self.display_draft_outputs.len() != self.displays.outputs.len() {
+            return true;
+        }
+        self.display_draft_outputs
+            .iter()
+            .zip(&self.displays.outputs)
+            .any(|(draft, live)| {
+                let mut d = draft.clone();
+                let mut l = live.clone();
+                d.vrr_active = false;
+                l.vrr_active = false;
+                d != l
+            })
     }
 
     /// Discards unapplied display draft edits, resetting [`Self::display_draft_outputs`] back to

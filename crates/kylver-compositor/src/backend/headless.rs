@@ -1609,6 +1609,7 @@ mod tests {
                     y: None,
                     mirror_of: None,
                     enabled: Some(false),
+                    vrr: None,
                 },
             },
         )
@@ -1636,6 +1637,7 @@ mod tests {
                     y: None,
                     mirror_of: None,
                     enabled: Some(false),
+                    vrr: None,
                 },
             },
         )

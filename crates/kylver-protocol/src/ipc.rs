@@ -544,6 +544,62 @@ pub enum WallpaperCommand {
     Picker,
 }
 
+/// Per-output Variable Refresh Rate (VRR / Adaptive Sync) policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VrrMode {
+    /// Adaptive Sync disabled (fixed refresh rate; default).
+    #[default]
+    Off,
+    /// Enable VRR automatically when an unobstructed fullscreen surface is active on this output.
+    FullscreenOnly,
+    /// Keep VRR continuously enabled on this output whenever supported by the hardware.
+    On,
+}
+
+impl VrrMode {
+    /// Returns the canonical snake_case configuration string (`"off"`, `"fullscreen_only"`, or
+    /// `"on"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::FullscreenOnly => "fullscreen_only",
+            Self::On => "on",
+        }
+    }
+
+    /// Returns a human-readable label suitable for UI controls.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::FullscreenOnly => "Fullscreen only",
+            Self::On => "Always on",
+        }
+    }
+
+    /// Parses a user-facing VRR mode string (case-insensitive, accepting `"off"`,
+    /// `"fullscreen_only"`, `"fullscreen-only"`, `"fullscreen"`, or `"on"`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "disabled" | "false" => Some(Self::Off),
+            "fullscreen_only" | "fullscreen-only" | "fullscreen" | "auto" => {
+                Some(Self::FullscreenOnly)
+            }
+            "on" | "always" | "enabled" | "true" => Some(Self::On),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for VrrMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Display monitor inspection and live reconfiguration subcommands.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
@@ -556,7 +612,7 @@ pub enum MonitorCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
-    /// Apply and persist display mode, fractional scale, rotation, position, or mirroring.
+    /// Apply and persist display mode, fractional scale, rotation, position, mirroring, or VRR.
     Set {
         /// Target connector name (e.g. `"DP-1"`, `"eDP-1"`).
         name: String,
@@ -587,6 +643,10 @@ pub enum MonitorCommand {
         /// Optional enabled flag (`Some(false)` disables the head without physically unplugging it).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         enabled: Option<bool>,
+        /// Optional Variable Refresh Rate (VRR / Adaptive Sync) mode (`"off"`, `"fullscreen_only"`,
+        /// or `"on"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vrr: Option<VrrMode>,
     },
 }
 
@@ -1570,6 +1630,15 @@ pub struct OutputSummary {
     /// Whether an external `zwlr_gamma_control_v1` client currently owns this output's gamma LUT.
     #[serde(default)]
     pub gamma_controlled: bool,
+    /// Configured Variable Refresh Rate (VRR / Adaptive Sync) mode for this output.
+    #[serde(default)]
+    pub vrr: VrrMode,
+    /// Whether this output's connector and CRTC advertise hardware VRR capability (`vrr_capable`).
+    #[serde(default)]
+    pub vrr_capable: bool,
+    /// Whether hardware `VRR_ENABLED` is currently active on this output's CRTC.
+    #[serde(default)]
+    pub vrr_active: bool,
 }
 
 impl Default for OutputSummary {
@@ -1596,6 +1665,9 @@ impl Default for OutputSummary {
             enabled: true,
             active_workspace: 0,
             gamma_controlled: false,
+            vrr: VrrMode::Off,
+            vrr_capable: false,
+            vrr_active: false,
         }
     }
 }
@@ -2551,6 +2623,7 @@ mod tests {
                     y: Some(0),
                     mirror_of: None,
                     enabled: Some(true),
+                    vrr: Some(VrrMode::FullscreenOnly),
                 },
             },
             ControlRequest::NightLight {
@@ -2940,6 +3013,38 @@ mod tests {
         assert_eq!(legacy.outputs[0].serial, "");
         assert_eq!(legacy.outputs[0].active_workspace, 0);
         assert!(!legacy.outputs[0].gamma_controlled);
+        assert_eq!(legacy.outputs[0].vrr, VrrMode::Off);
+        assert!(!legacy.outputs[0].vrr_capable);
+        assert!(!legacy.outputs[0].vrr_active);
+    }
+
+    #[test]
+    fn vrr_mode_serde_and_parse_round_trip() {
+        for (mode, expected_json) in [
+            (VrrMode::Off, "\"off\""),
+            (VrrMode::FullscreenOnly, "\"fullscreen_only\""),
+            (VrrMode::On, "\"on\""),
+        ] {
+            let encoded = serde_json::to_string(&mode).expect("serialize VrrMode");
+            assert_eq!(encoded, expected_json);
+            let decoded: VrrMode = serde_json::from_str(&encoded).expect("deserialize VrrMode");
+            assert_eq!(decoded, mode);
+            assert_eq!(VrrMode::parse(mode.as_str()), Some(mode));
+            assert_eq!(mode.to_string(), mode.as_str());
+        }
+        assert_eq!(
+            VrrMode::parse("fullscreen-only"),
+            Some(VrrMode::FullscreenOnly)
+        );
+        assert_eq!(VrrMode::parse("fullscreen"), Some(VrrMode::FullscreenOnly));
+        assert_eq!(VrrMode::parse("always"), Some(VrrMode::On));
+        assert_eq!(VrrMode::parse("invalid"), None);
+
+        // Legacy MonitorCommand::Set payload omitting `vrr` must deserialize with `vrr: None`.
+        let legacy_set: MonitorCommand =
+            serde_json::from_str(r#"{"op":"set","name":"DP-1","width":2560,"height":1440}"#)
+                .expect("deserialize legacy MonitorCommand::Set");
+        assert!(matches!(legacy_set, MonitorCommand::Set { vrr: None, .. }));
     }
 
     #[test]

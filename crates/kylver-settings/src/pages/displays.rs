@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use kylver_kit::{IconName, KylverLook};
-use kylver_protocol::ipc::{OutputModeSummary, OutputSummary};
+use kylver_protocol::ipc::{OutputModeSummary, OutputSummary, VrrMode};
 use rune::{Color, El, Tx, col, el, row, text};
 
 use crate::controls::{
@@ -22,7 +22,7 @@ use crate::host::NightLightSettings;
 use crate::state::{DisplayRevertPending, SettingsState};
 
 /// Searchable keywords for global settings search across the Displays & Color page.
-pub const SEARCH_KEYWORDS: &str = "displays display monitors monitor arrangement position align snap left right top center resolution refresh rate hz high refresh 120hz 144hz 240hz scale scaling rotation transform orientation mirror duplicate brightness backlight ddc internal external night light color temperature kelvin warm amber schedule sunset sunrise custom manual ctm";
+pub const SEARCH_KEYWORDS: &str = "displays display monitors monitor arrangement position align snap left right top center resolution refresh rate hz high refresh 120hz 144hz 240hz vrr variable refresh rate adaptive sync freesync gsync scale scaling rotation transform orientation mirror duplicate brightness backlight ddc internal external night light color temperature kelvin warm amber schedule sunset sunrise custom manual ctm";
 
 /// Quick-pick fractional scale presets (`scale_120`, label) shown above the fine-grained scale
 /// slider.
@@ -882,6 +882,9 @@ fn selected_display_section(
                 hz_tone,
             ));
         }
+        if selected.enabled && selected.vrr_capable && selected.vrr_active {
+            badges = badges.child(badge_pill(look, "VRR Active", BadgeTone::Accent));
+        }
         if !selected.enabled {
             badges = badges.child(badge_pill(look, "Disabled", BadgeTone::Danger));
         } else if let Some(target) = selected
@@ -1135,6 +1138,54 @@ fn selected_display_section(
                 refresh_control,
             )));
         }
+    }
+
+    if matches("displays display monitor vrr variable refresh rate adaptive sync freesync gsync") {
+        let vrr_modes = [VrrMode::Off, VrrMode::FullscreenOnly, VrrMode::On];
+        let vrr_labels = [
+            VrrMode::Off.label(),
+            VrrMode::FullscreenOnly.label(),
+            VrrMode::On.label(),
+        ];
+        let disabled = !selected.enabled || !selected.vrr_capable;
+        let desc = if !selected.vrr_capable {
+            "This display or graphics driver does not report Variable Refresh Rate (VRR) capability."
+        } else if !selected.enabled {
+            "Enable this display to configure Adaptive Sync (VRR)."
+        } else if selected.vrr_active {
+            "Synchronize panel refresh rate dynamically with frame delivery (VRR currently active)."
+        } else {
+            "Synchronize panel refresh rate dynamically with frame delivery to eliminate judder without tearing."
+        };
+        let control = if !selected.vrr_capable {
+            badge_pill(look, "Unsupported", BadgeTone::Muted)
+        } else if disabled {
+            let active_idx = vrr_modes.iter().position(|&m| m == selected.vrr);
+            disabled_segmented_preview(look, &vrr_labels, active_idx)
+        } else {
+            let conn = selected.name.clone();
+            let choices: Vec<OwnedSegmentChoice> = vrr_modes
+                .iter()
+                .zip(vrr_labels)
+                .map(|(&mode, label)| {
+                    let target_conn = conn.clone();
+                    (
+                        label.to_owned(),
+                        selected.vrr == mode,
+                        Rc::new(move |s: &mut SettingsState, _: &mut Tx| {
+                            s.update_display_draft(&target_conn, |out| out.vrr = mode);
+                        }) as PickHandler,
+                    )
+                })
+                .collect();
+            segmented_toggles_owned(look, &format!("displays-vrr-{}", selected.name), choices)
+        };
+
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new("displays-vrr", "Adaptive Sync (VRR)", desc).disabled(disabled),
+            control,
+        )));
     }
 
     if matches("displays display monitor scale scaling hidpi dpi fractional percent") {
@@ -1928,6 +1979,9 @@ mod tests {
             enabled: true,
             active_workspace: 1,
             gamma_controlled: false,
+            vrr: VrrMode::Off,
+            vrr_capable: false,
+            vrr_active: false,
         }
     }
 

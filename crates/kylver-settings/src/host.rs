@@ -22,7 +22,8 @@ use kylver_protocol::ipc::{
     NightLightCommand, NightLightSnapshot, OutputModeSummary, OutputSummary, SyncCommand,
     SyncFileDiff, SyncPreviewReport, SyncRunReport, SyncStatusSnapshot, SyncTargetMode,
     SyncTargetPreview, SyncTargetRunOutcome, SyncTargetState, SyncTargetSummary, SyncToneOverride,
-    ThemeCommand, WallpaperCommand, default_socket_path as compositor_socket_path, send_request,
+    ThemeCommand, VrrMode, WallpaperCommand, default_socket_path as compositor_socket_path,
+    send_request,
 };
 use kylver_services::bluetooth::validate_bluetooth_address;
 use kylver_services::network::VpnConnection;
@@ -1456,6 +1457,7 @@ pub(crate) fn order_display_layout_commands(
                 y: Some(output.y),
                 mirror_of: Some(mirror),
                 enabled: Some(output.enabled),
+                vrr: Some(output.vrr),
             }
         })
         .collect())
@@ -4066,6 +4068,9 @@ fn default_fixture_displays() -> DisplaysSnapshot {
         enabled: true,
         active_workspace: 1,
         gamma_controlled: false,
+        vrr: VrrMode::Off,
+        vrr_capable: false,
+        vrr_active: false,
     };
     let dp = OutputSummary {
         name: "DP-1".to_owned(),
@@ -4120,6 +4125,9 @@ fn default_fixture_displays() -> DisplaysSnapshot {
         enabled: true,
         active_workspace: 2,
         gamma_controlled: false,
+        vrr: VrrMode::Off,
+        vrr_capable: true,
+        vrr_active: false,
     };
     let mut ddc_brightness = BTreeMap::new();
     ddc_brightness.insert("DP-1".to_owned(), 80);
@@ -5480,6 +5488,7 @@ impl KylverSettingsHost for InMemorySettingsHost {
                 y,
                 mirror_of,
                 enabled,
+                vrr,
             } => {
                 let target = name.trim();
                 let enabled_count = g.displays.outputs.iter().filter(|o| o.enabled).count();
@@ -5517,6 +5526,10 @@ impl KylverSettingsHost for InMemorySettingsHost {
                 if let Some(en) = enabled {
                     out.enabled = en;
                 }
+                if let Some(v) = vrr {
+                    out.vrr = v;
+                }
+                out.vrr_active = out.enabled && out.vrr_capable && matches!(out.vrr, VrrMode::On);
                 Ok(out.clone())
             }
         }
@@ -5528,7 +5541,11 @@ impl KylverSettingsHost for InMemorySettingsHost {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.displays.outputs = outputs.to_vec();
+        let mut normalized = outputs.to_vec();
+        for out in &mut normalized {
+            out.vrr_active = out.enabled && out.vrr_capable && matches!(out.vrr, VrrMode::On);
+        }
+        g.displays.outputs = normalized;
         Ok(())
     }
 
@@ -6858,10 +6875,12 @@ mod tests {
                 y: Some(0),
                 mirror_of: None,
                 enabled: None,
+                vrr: Some(VrrMode::FullscreenOnly),
             })
             .expect("apply monitor set");
         assert_eq!(updated_dp.scale_120, 150);
         assert_eq!(updated_dp.transform, 1);
+        assert_eq!(updated_dp.vrr, VrrMode::FullscreenOnly);
 
         let bl = host.set_backlight_percent(55).expect("set backlight");
         assert_eq!(bl.percent, 55);
@@ -7225,6 +7244,9 @@ mod tests {
             available_modes: Vec::new(),
             active_workspace: 1,
             gamma_controlled: false,
+            vrr: VrrMode::Off,
+            vrr_capable: false,
+            vrr_active: false,
         };
 
         // Swapping the active output: DP-1 (enabled independent) must be sent before eDP-1 (disabled).

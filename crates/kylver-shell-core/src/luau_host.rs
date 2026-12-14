@@ -1109,6 +1109,10 @@ impl RealHostBridge {
                     .and_then(Value::as_str)
                     .map(str::to_owned);
                 let enabled = params.get("enabled").and_then(Value::as_bool);
+                let vrr = params
+                    .get("vrr")
+                    .and_then(Value::as_str)
+                    .and_then(kylver_protocol::ipc::VrrMode::parse);
 
                 let req = ControlRequest::Monitor {
                     command: MonitorCommand::Set {
@@ -1122,6 +1126,7 @@ impl RealHostBridge {
                         y,
                         mirror_of,
                         enabled,
+                        vrr,
                     },
                 };
                 let sock = resolve_compositor_control_socket(&snap);

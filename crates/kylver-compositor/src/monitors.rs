@@ -8,6 +8,7 @@ use std::{
 };
 
 pub use kylver_gpu::TearingPolicy;
+pub use kylver_protocol::ipc::VrrMode;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -54,6 +55,10 @@ pub struct SavedMonitorConfig {
     /// `"always"`; defaults to `"off"`).
     #[serde(default)]
     pub tearing: TearingPolicy,
+    /// Variable Refresh Rate (VRR / Adaptive Sync) mode for this output (`"off"`,
+    /// `"fullscreen_only"`, or `"on"`; defaults to `"off"`).
+    #[serde(default)]
+    pub vrr: VrrMode,
 }
 
 /// Live output reconfiguration request queued on [`crate::state::KylverState`] for the active
@@ -80,6 +85,8 @@ pub struct PendingOutputChange {
     pub enabled: bool,
     /// Optional mirrored target connector name (`None` clears mirroring).
     pub mirror_of: Option<String>,
+    /// Target Variable Refresh Rate (VRR / Adaptive Sync) mode.
+    pub vrr: VrrMode,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -317,6 +324,7 @@ mod tests {
             enabled: Some(true),
             serial: Some("CN0X92K4".to_owned()),
             tearing: TearingPolicy::Fullscreen,
+            vrr: VrrMode::FullscreenOnly,
         };
         store.upsert_and_save(cfg.clone()).expect("save monitors");
 
@@ -375,6 +383,59 @@ tearing = "off"
         assert_eq!(
             store.get("HDMI-A-1").expect("HDMI-A-1").tearing,
             TearingPolicy::Off
+        );
+    }
+
+    #[test]
+    fn vrr_mode_toml_defaults_to_off_and_round_trips_snake_case_variants() {
+        let tmp = TempDir::new().expect("tempdir");
+        let path = tmp.path().join("monitors.toml");
+        fs::write(
+            &path,
+            r#"
+[[monitors]]
+name = "eDP-1"
+width = 1920
+height = 1080
+
+[[monitors]]
+name = "DP-1"
+vrr = "fullscreen_only"
+
+[[monitors]]
+name = "DP-2"
+vrr = "on"
+
+[[monitors]]
+name = "HDMI-A-1"
+vrr = "off"
+"#,
+        )
+        .expect("write monitors.toml");
+
+        let mut store = MonitorConfigStore::load_from_path(&path);
+        assert_eq!(store.get("eDP-1").expect("eDP-1").vrr, VrrMode::Off);
+        assert_eq!(
+            store.get("DP-1").expect("DP-1").vrr,
+            VrrMode::FullscreenOnly
+        );
+        assert_eq!(store.get("DP-2").expect("DP-2").vrr, VrrMode::On);
+        assert_eq!(store.get("HDMI-A-1").expect("HDMI-A-1").vrr, VrrMode::Off);
+
+        // Saving and reloading preserves all VRR modes and serializes canonical snake_case strings.
+        let mut dp1 = store.get("DP-1").expect("DP-1").clone();
+        dp1.vrr = VrrMode::On;
+        store.upsert_and_save(dp1).expect("save updated DP-1 vrr");
+
+        let raw = fs::read_to_string(&path).expect("read saved monitors.toml");
+        assert!(
+            raw.contains(r#"vrr = "on""#),
+            "expected snake_case vrr in {raw}"
+        );
+        let reloaded = MonitorConfigStore::load_from_path(&path);
+        assert_eq!(
+            reloaded.get("DP-1").expect("reloaded DP-1").vrr,
+            VrrMode::On
         );
     }
 
