@@ -1257,6 +1257,12 @@ impl CompositorState {
         self.windows.get(&id)
     }
 
+    /// Returns the last focused fullscreen window recorded for `workspace`, if any.
+    #[must_use]
+    pub fn last_fullscreen_focus(&self, workspace: u32) -> Option<WindowId> {
+        self.last_fullscreen_focus.get(&workspace).copied()
+    }
+
     /// Returns all currently visible windows across all independent outputs ordered by ascending
     /// `z_index` (back-to-front for rendering).
     #[must_use]
@@ -1836,6 +1842,37 @@ pub enum Action {
         /// Target 1-based workspace ID.
         workspace: u32,
     },
+    /// Add a newly created window directly onto a specific workspace (e.g. an XWayland transient
+    /// dialog targeting its parent window's workspace).
+    ///
+    /// Unlike [`Action::WindowAdded`], focus is only assigned to `id` when `workspace` is the
+    /// currently active workspace and the session is unlocked, so background child windows never
+    /// steal keyboard focus on another workspace or output.
+    WindowAddedOnWorkspace {
+        /// Newly allocated window ID.
+        id: WindowId,
+        /// Target 1-based workspace ID.
+        workspace: u32,
+    },
+    /// Relocate newly created unmapped child window(s) onto their parent's workspace while
+    /// optionally restoring the previously focused window on the active workspace.
+    ///
+    /// Permitted while session-locked (without granting focus) so background dialogs created
+    /// during lock still land on their parent's workspace.
+    RelocateWindowToWorkspace {
+        /// Window IDs to relocate.
+        windows: Vec<WindowId>,
+        /// Target 1-based workspace ID.
+        workspace: u32,
+        /// Previously focused window to restore on the active workspace when relocation removes
+        /// the currently focused unmapped child from the active workspace.
+        restore_focus: Option<WindowId>,
+        /// Fullscreen windows on the active workspace that were exited when the unmapped child was
+        /// temporarily added to the active workspace before `set_parent` arrived.
+        restore_fullscreen: Vec<WindowId>,
+        /// Previously recorded `last_fullscreen_focus` entry on the active workspace, if any.
+        restore_last_fullscreen_focus: Option<WindowId>,
+    },
     /// Toggle the global `Mod+O` zoomed-out horizontal window overview (confirms if active, opens
     /// if inactive).
     ToggleOverview,
@@ -2145,6 +2182,8 @@ const fn is_blocked_while_locked(action: &Action) -> bool {
         | Action::SetWorkspaceLayouts(_)
         | Action::Relayout
         | Action::WindowAdded { .. }
+        | Action::WindowAddedOnWorkspace { .. }
+        | Action::RelocateWindowToWorkspace { .. }
         | Action::WindowRemoved { .. }
         | Action::WindowCommittedSize { .. }
         | Action::WindowMetadataChanged { .. }
@@ -2418,57 +2457,77 @@ pub fn reduce_with_layout(
                 &mut layout_dirty,
             );
         }
-        Action::WindowAdded { id } => {
-            if !state.windows.contains_key(&id) {
-                let ws = state.active_workspace;
-                state.order.push(id);
-                state.windows.insert(
-                    id,
-                    WindowState {
-                        id,
-                        workspace: ws,
-                        configured_size: Size::default(),
-                        committed_size: Size::default(),
-                        desired_pose: WindowPose::default(),
-                        tiled_rect: Rect::default(),
-                        floating: false,
-                        fullscreen: false,
-                        maximized: false,
-                        floating_rect: None,
-                        pre_maximize_floating_rect: None,
-                        weight: 1.0,
-                        activated: false,
-                        configured_tiled: false,
-                        configured_fullscreen: false,
-                        configured_maximized: false,
-                        urgent: false,
-                        app_id: String::new(),
-                        title: String::new(),
-                    },
-                );
-                if !state.is_locked() {
-                    state.focused = Some(id);
-                    if !state.overview.active && exit_obstructing_fullscreen_for_focus(state, id) {
-                        layout_dirty = true;
+        Action::RelocateWindowToWorkspace {
+            windows,
+            workspace,
+            restore_focus,
+            restore_fullscreen,
+            restore_last_fullscreen_focus,
+        } => {
+            let target_ws = workspace.max(1);
+            let moved_held_focus = prev_focus.is_some_and(|fid| windows.contains(&fid));
+            move_windows_to_workspace_internal(
+                state,
+                &windows,
+                target_ws,
+                None,
+                &mut layout,
+                &mut effects,
+                &mut layout_dirty,
+            );
+            if moved_held_focus && target_ws != state.active_workspace && !state.is_locked() {
+                let active_ws = state.active_workspace;
+                if !state.overview.active && !restore_fullscreen.is_empty() {
+                    for fs_id in restore_fullscreen {
+                        if let Some(win) = state.windows.get_mut(&fs_id)
+                            && win.workspace == active_ws
+                            && !win.fullscreen
+                        {
+                            win.fullscreen = true;
+                            layout_dirty = true;
+                        }
+                    }
+                    if let Some(lff) = restore_last_fullscreen_focus
+                        && state
+                            .windows
+                            .get(&lff)
+                            .is_some_and(|w| w.workspace == active_ws && w.fullscreen)
+                    {
+                        state.last_fullscreen_focus.insert(active_ws, lff);
                     }
                 }
-                let _ = dispatch_layout_event(
-                    state,
-                    &mut layout,
-                    ws,
-                    &LayoutEvent::WindowAdded {
-                        id,
-                        app_id: String::new(),
-                        title: String::new(),
-                    },
-                    &mut effects,
-                    &mut layout_dirty,
-                );
-                if state.overview.active && state.overview.workspace == ws {
-                    refresh_overview_items(state, &mut layout);
+                if let Some(restore_id) = restore_focus
+                    && state
+                        .windows
+                        .get(&restore_id)
+                        .is_some_and(|w| w.workspace == active_ws)
+                {
+                    state.focused = Some(restore_id);
+                } else if let Some(fs_id) = preferred_fullscreen_on_workspace(state, active_ws) {
+                    state.focused = Some(fs_id);
                 }
-                layout_dirty = true;
             }
+        }
+        Action::WindowAdded { id } => {
+            let ws = state.active_workspace;
+            add_window_on_workspace_internal(
+                state,
+                id,
+                ws,
+                &mut layout,
+                &mut effects,
+                &mut layout_dirty,
+            );
+        }
+        Action::WindowAddedOnWorkspace { id, workspace } => {
+            add_window_on_workspace_internal(
+                state,
+                id,
+                workspace.max(1),
+                &mut layout,
+                &mut effects,
+                &mut layout_dirty,
+            );
         }
         Action::WindowRemoved { id } => {
             if let Some(removed) = state.windows.remove(&id) {
@@ -5108,6 +5167,69 @@ fn switch_workspace_on_output_internal(
     }
 }
 
+fn add_window_on_workspace_internal(
+    state: &mut CompositorState,
+    id: WindowId,
+    workspace: u32,
+    layout: &mut Option<&mut dyn LayoutEngine>,
+    effects: &mut Vec<Effect>,
+    layout_dirty: &mut bool,
+) {
+    if state.windows.contains_key(&id) {
+        return;
+    }
+    let ws = workspace.max(1);
+    state.order.push(id);
+    state.windows.insert(
+        id,
+        WindowState {
+            id,
+            workspace: ws,
+            configured_size: Size::default(),
+            committed_size: Size::default(),
+            desired_pose: WindowPose::default(),
+            tiled_rect: Rect::default(),
+            floating: false,
+            fullscreen: false,
+            maximized: false,
+            floating_rect: None,
+            pre_maximize_floating_rect: None,
+            weight: 1.0,
+            activated: false,
+            configured_tiled: false,
+            configured_fullscreen: false,
+            configured_maximized: false,
+            urgent: false,
+            app_id: String::new(),
+            title: String::new(),
+        },
+    );
+    if ws == state.active_workspace && !state.is_locked() {
+        state.focused = Some(id);
+        if !state.overview.active && exit_obstructing_fullscreen_for_focus(state, id) {
+            *layout_dirty = true;
+        }
+    }
+    let _ = dispatch_layout_event(
+        state,
+        layout,
+        ws,
+        &LayoutEvent::WindowAdded {
+            id,
+            app_id: String::new(),
+            title: String::new(),
+        },
+        effects,
+        layout_dirty,
+    );
+    if state.overview.active && state.overview.workspace == ws {
+        refresh_overview_items(state, layout);
+    }
+    if state.is_workspace_visible(ws) {
+        *layout_dirty = true;
+    }
+}
+
 fn move_windows_to_workspace_internal(
     state: &mut CompositorState,
     win_ids: &[WindowId],
@@ -5168,6 +5290,15 @@ fn move_windows_to_workspace_internal(
             }
         }
         prune_window_from_focus_history(state, id);
+        if state.last_tiled_focus.get(&old_ws) == Some(&id) {
+            state.last_tiled_focus.remove(&old_ws);
+        }
+        if state.last_floating_focus.get(&old_ws) == Some(&id) {
+            state.last_floating_focus.remove(&old_ws);
+        }
+        if state.last_fullscreen_focus.get(&old_ws) == Some(&id) {
+            state.last_fullscreen_focus.remove(&old_ws);
+        }
         if state.grabbed_window() == Some(id) {
             state.active_grab = None;
             state.drag_plugin_handled = false;
@@ -11919,5 +12050,162 @@ mod tests {
         let _ = reduce(&mut state, Action::WindowRemoved { id: w5 });
         let _ = reduce(&mut state, Action::SessionUnlocked);
         assert_eq!(state.focused_window(), Some(w2));
+    }
+
+    #[test]
+    fn window_added_on_inactive_workspace_preserves_active_focus() {
+        let mut state = CompositorState::new(Size::new(1600, 900));
+        let p = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let child = state.allocate_window_id();
+
+        let _ = reduce(&mut state, Action::WindowAdded { id: p });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        assert_eq!(state.focused_window(), Some(w2));
+
+        let effects = reduce(
+            &mut state,
+            Action::WindowAddedOnWorkspace {
+                id: child,
+                workspace: 1,
+            },
+        );
+        assert_eq!(state.window(child).expect("child").workspace, 1);
+        assert!(!state.window(child).expect("child").activated);
+        assert_eq!(state.focused_window(), Some(w2));
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::SetKeyboardFocus { .. })),
+            "adding to inactive workspace must not change keyboard focus: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn relocate_window_to_workspace_restores_exact_previous_focus_fullscreen_and_works_when_locked()
+    {
+        let mut state = CompositorState::new(Size::new(1600, 900));
+        let p = state.allocate_window_id();
+        let w2a = state.allocate_window_id();
+        let w2b = state.allocate_window_id();
+        let child = state.allocate_window_id();
+
+        let _ = reduce(&mut state, Action::WindowAdded { id: p });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2a });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2b });
+        let _ = reduce(&mut state, Action::FocusWindow { id: w2a });
+        assert_eq!(state.focused_window(), Some(w2a));
+
+        // Simulate new_toplevel adding child to active ws 2, then relocating to ws 1.
+        let _ = reduce(&mut state, Action::WindowAdded { id: child });
+        assert_eq!(state.focused_window(), Some(child));
+
+        let effects = reduce(
+            &mut state,
+            Action::RelocateWindowToWorkspace {
+                windows: vec![child],
+                workspace: 1,
+                restore_focus: Some(w2a),
+                restore_fullscreen: Vec::new(),
+                restore_last_fullscreen_focus: None,
+            },
+        );
+        assert_eq!(state.window(child).expect("child").workspace, 1);
+        assert!(!state.window(child).expect("child").activated);
+        assert_eq!(
+            state.focused_window(),
+            Some(w2a),
+            "relocating child must restore exact previously focused window w2a, not last window w2b"
+        );
+        assert!(effects.contains(&Effect::SetKeyboardFocus { id: Some(w2a) }));
+
+        // SetFloatingRect on inactive workspace 1 updates floating state silently without
+        // emitting active-workspace effects, then configures cleanly on SwitchWorkspace(1).
+        let float_effects = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: child,
+                rect: Rect::new(200.0, 150.0, 480.0, 320.0),
+            },
+        );
+        assert!(float_effects.is_empty());
+        assert!(state.window(child).expect("child").floating);
+        assert_eq!(
+            state.window(child).expect("child").floating_rect,
+            Some(Rect::new(200.0, 150.0, 480.0, 320.0))
+        );
+        assert_eq!(state.focused_window(), Some(w2a));
+
+        // If w2a was fullscreen on ws 2 and a transient child temporarily exited its fullscreen,
+        // RelocateWindowToWorkspace must restore w2a's fullscreen state and last_fullscreen_focus.
+        let _ = reduce(
+            &mut state,
+            Action::SetFullscreen {
+                id: w2a,
+                fullscreen: true,
+            },
+        );
+        assert!(state.window(w2a).expect("w2a").fullscreen);
+        assert_eq!(state.last_fullscreen_focus(2), Some(w2a));
+
+        let fs_child = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: fs_child });
+        assert!(
+            !state.window(w2a).expect("w2a").fullscreen,
+            "temporary WindowAdded exits obstructing fullscreen"
+        );
+        let _ = reduce(
+            &mut state,
+            Action::RelocateWindowToWorkspace {
+                windows: vec![fs_child],
+                workspace: 1,
+                restore_focus: Some(w2a),
+                restore_fullscreen: vec![w2a],
+                restore_last_fullscreen_focus: Some(w2a),
+            },
+        );
+        assert_eq!(state.window(fs_child).expect("fs_child").workspace, 1);
+        assert_eq!(state.focused_window(), Some(w2a));
+        assert!(
+            state.window(w2a).expect("w2a").fullscreen,
+            "relocating child must restore w2a fullscreen state"
+        );
+        assert_eq!(state.last_fullscreen_focus(2), Some(w2a));
+        assert_eq!(
+            state.window(w2a).expect("w2a").desired_pose.z_index,
+            FULLSCREEN_Z
+        );
+
+        // Moving a fullscreen window off ws 2 clears stale last_fullscreen_focus[2].
+        let _ = reduce(
+            &mut state,
+            Action::MoveWindowsToWorkspace {
+                windows: vec![w2a],
+                workspace: 3,
+            },
+        );
+        assert_eq!(state.last_fullscreen_focus(2), None);
+
+        // Relocation also succeeds while session-locked without granting focus.
+        let _ = reduce(&mut state, Action::LockSession);
+        let locked_child = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: locked_child });
+        let _ = reduce(
+            &mut state,
+            Action::RelocateWindowToWorkspace {
+                windows: vec![locked_child],
+                workspace: 1,
+                restore_focus: Some(w2b),
+                restore_fullscreen: Vec::new(),
+                restore_last_fullscreen_focus: None,
+            },
+        );
+        assert_eq!(
+            state.window(locked_child).expect("locked_child").workspace,
+            1
+        );
+        assert_eq!(state.focused_window(), None);
     }
 }
