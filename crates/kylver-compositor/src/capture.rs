@@ -895,12 +895,17 @@ impl KylverState {
                 self.shell.send_capture_event(&ev);
             }
             self.image_capture.abort_all_for_session_lock();
+            self.sync_x11_hidden_states();
             return;
         }
+        let prev_rec = self.capture.active_recording_window();
         let mut capture = std::mem::take(&mut self.capture);
         capture.process_headless_captures_with_outputs(Some(&self.outputs));
         self.capture = capture;
         self.process_headless_image_copy_captures();
+        if self.capture.active_recording_window() != prev_rec {
+            self.sync_x11_hidden_states();
+        }
     }
 
     /// Executes any due Stage B `wgpu` captures (screenshots, `zwlr_screencopy_v1`,

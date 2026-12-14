@@ -135,6 +135,180 @@ impl ManagedWindow {
     }
 }
 
+/// Returns `true` when a managed X11/XWayland window should be marked with `_NET_WM_STATE_HIDDEN`
+/// (via [`X11Surface::set_suspended`]) so off-workspace X11 clients such as Chromium/CEF
+/// (`steamwebhelper`) stop rendering at display cadence while hidden.
+///
+/// An X11 window is hidden only when all of the following hold:
+/// 1. It is not visible on any active workspace (including multi-monitor secondary workspaces and
+///    workspace slide transitions),
+/// 2. Overview mode is not active (so overview thumbnails render live frames), and
+/// 3. It is not actively captured via `ext-image-copy-capture-v1` or native single-window screen
+///    recording.
+#[must_use]
+pub const fn should_hide_x11_window(
+    window_visible: bool,
+    overview_active: bool,
+    actively_captured: bool,
+) -> bool {
+    !window_visible && !overview_active && !actively_captured
+}
+
+/// Returns `Some(desired_hidden)` when `_NET_WM_STATE_HIDDEN` needs to transition from
+/// `currently_hidden` to `desired_hidden`, or `None` when the window already matches the desired
+/// state (preventing redundant X11 `_NET_WM_STATE` property writes).
+#[must_use]
+pub const fn x11_hidden_transition(currently_hidden: bool, desired_hidden: bool) -> Option<bool> {
+    if currently_hidden == desired_hidden {
+        None
+    } else {
+        Some(desired_hidden)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TrackedWaylandSelection {
+    mimes: Option<Vec<String>>,
+    advertised_while_xwayland_focused: bool,
+}
+
+/// Tracks the latest Wayland-side (live Wayland client or compositor-persisted) clipboard and
+/// primary selection MIME types so that when keyboard focus transitions to an XWayland surface,
+/// selections originally copied while a non-XWayland surface was focused can be re-advertised to
+/// `X11Wm::new_selection` while `allow_selection_access` permits reading.
+///
+/// Guards against X11 ping-pong loops by clearing tracked MIME types whenever XWayland itself owns
+/// a selection and deduplicating re-advertisements once already sent while XWayland holds focus.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct XWaylandSelectionBridge {
+    clipboard: TrackedWaylandSelection,
+    primary: TrackedWaylandSelection,
+}
+
+impl XWaylandSelectionBridge {
+    /// Creates an empty [`XWaylandSelectionBridge`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    const fn slot(&self, target: SelectionTarget) -> &TrackedWaylandSelection {
+        match target {
+            SelectionTarget::Clipboard => &self.clipboard,
+            SelectionTarget::Primary => &self.primary,
+        }
+    }
+
+    const fn slot_mut(&mut self, target: SelectionTarget) -> &mut TrackedWaylandSelection {
+        match target {
+            SelectionTarget::Clipboard => &mut self.clipboard,
+            SelectionTarget::Primary => &mut self.primary,
+        }
+    }
+
+    /// Records a Wayland-owned or compositor-persisted selection update for `target`.
+    ///
+    /// Empty or `None` MIME lists clear the slot so cleared selections are never re-advertised.
+    /// `advertised_while_xwayland_focused` should be `true` only if `X11Wm::new_selection` already
+    /// succeeded while keyboard focus belonged to the XWayland client.
+    pub fn record_wayland_selection(
+        &mut self,
+        target: SelectionTarget,
+        mimes: Option<Vec<String>>,
+        advertised_while_xwayland_focused: bool,
+    ) {
+        let slot = self.slot_mut(target);
+        match mimes {
+            Some(list) if !list.is_empty() => {
+                slot.mimes = Some(list);
+                slot.advertised_while_xwayland_focused = advertised_while_xwayland_focused;
+            }
+            _ => {
+                slot.mimes = None;
+                slot.advertised_while_xwayland_focused = false;
+            }
+        }
+    }
+
+    /// Clears tracked Wayland MIME types for `target` because an X11 client now owns `target`,
+    /// preventing any re-advertisement ping-pong loop back into XWayland.
+    pub fn record_x11_selection(&mut self, target: SelectionTarget) {
+        self.clear_selection(target);
+    }
+
+    /// Clears tracked Wayland MIME types for `target`.
+    pub fn clear_selection(&mut self, target: SelectionTarget) {
+        let slot = self.slot_mut(target);
+        slot.mimes = None;
+        slot.advertised_while_xwayland_focused = false;
+    }
+
+    /// Clears both clipboard and primary tracked selections (e.g. on session lock).
+    pub fn clear_all(&mut self) {
+        self.clear_selection(SelectionTarget::Clipboard);
+        self.clear_selection(SelectionTarget::Primary);
+    }
+
+    /// Resets the `advertised_while_xwayland_focused` flags when `Xwayland` disconnects while
+    /// preserving any surviving Wayland-side MIME lists so a respawned `Xwayland` receives them on
+    /// focus.
+    pub fn on_xwayland_disconnected(&mut self) {
+        self.clipboard.advertised_while_xwayland_focused = false;
+        self.primary.advertised_while_xwayland_focused = false;
+    }
+
+    /// Returns the currently tracked non-empty Wayland MIME list for `target`, if any.
+    #[must_use]
+    pub fn tracked_mimes(&self, target: SelectionTarget) -> Option<&[String]> {
+        self.slot(target).mimes.as_deref()
+    }
+
+    /// Returns `true` if `target`'s current tracked Wayland selection has already been advertised
+    /// while keyboard focus belonged to XWayland.
+    #[must_use]
+    pub const fn is_advertised_while_xwayland_focused(&self, target: SelectionTarget) -> bool {
+        self.slot(target).advertised_while_xwayland_focused
+    }
+
+    /// Returns all `(SelectionTarget, Vec<String>)` pairs that must be re-advertised to XWayland
+    /// when keyboard focus enters an XWayland surface.
+    #[must_use]
+    pub fn pending_readvertisements(
+        &self,
+        x11_owns_clipboard: bool,
+        x11_owns_primary: bool,
+    ) -> Vec<(SelectionTarget, Vec<String>)> {
+        let mut out = Vec::new();
+        for (target, x11_owns) in [
+            (SelectionTarget::Clipboard, x11_owns_clipboard),
+            (SelectionTarget::Primary, x11_owns_primary),
+        ] {
+            if x11_owns {
+                continue;
+            }
+            let slot = self.slot(target);
+            if slot.advertised_while_xwayland_focused {
+                continue;
+            }
+            if let Some(ref mimes) = slot.mimes
+                && !mimes.is_empty()
+            {
+                out.push((target, mimes.clone()));
+            }
+        }
+        out
+    }
+
+    /// Marks `target` as having been successfully advertised to XWayland while XWayland holds
+    /// keyboard focus.
+    pub fn mark_advertised_while_xwayland_focused(&mut self, target: SelectionTarget) {
+        let slot = self.slot_mut(target);
+        if slot.mimes.is_some() {
+            slot.advertised_while_xwayland_focused = true;
+        }
+    }
+}
+
 /// Bounded exponential-backoff and sliding-window circuit-breaker policy governing automatic
 /// `Xwayland` crash recovery in [`XWaylandSupervisor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1137,19 +1311,7 @@ impl XwmHandler for KylverState {
     }
 
     fn allow_selection_access(&mut self, _xwm: XwmId, _selection: SelectionTarget) -> bool {
-        let Some(ref xwayland_client) = self.xwayland_client else {
-            return false;
-        };
-        let Some(focused) = self.keyboard.current_focus() else {
-            return false;
-        };
-        let Some(wl) = focused.wl_surface() else {
-            return false;
-        };
-        self.display_handle
-            .get_client(wl.id())
-            .ok()
-            .is_some_and(|client| client == *xwayland_client)
+        self.is_keyboard_focused_on_xwayland()
     }
 
     fn send_selection(
@@ -1189,6 +1351,8 @@ impl XwmHandler for KylverState {
             );
             return;
         }
+        self.xwayland_selection_bridge
+            .record_x11_selection(selection);
         match selection {
             SelectionTarget::Clipboard => {
                 self.clipboard_owner_client = None;
@@ -1229,6 +1393,8 @@ impl XwmHandler for KylverState {
                     self.clipboard_owner_source = None;
                     clear_data_device_selection(&self.display_handle, &self.seat);
                     self.clipboard_persistence.on_external_selection_cleared();
+                    self.xwayland_selection_bridge
+                        .clear_selection(SelectionTarget::Clipboard);
                     self.reevaluate_stashed_windows();
                 }
             }
@@ -1239,6 +1405,8 @@ impl XwmHandler for KylverState {
                     self.primary_selection_owner_client = None;
                     self.primary_selection_owner_source = None;
                     clear_primary_selection(&self.display_handle, &self.seat);
+                    self.xwayland_selection_bridge
+                        .clear_selection(SelectionTarget::Primary);
                     self.reevaluate_stashed_windows();
                 }
             }
@@ -1252,12 +1420,17 @@ impl XwmHandler for KylverState {
         {
             clear_data_device_selection(&self.display_handle, &self.seat);
             self.clipboard_persistence.on_external_selection_cleared();
+            self.xwayland_selection_bridge
+                .clear_selection(SelectionTarget::Clipboard);
         }
         if current_primary_selection_userdata(&self.seat)
             .is_some_and(|ud| *ud == SelectionOrigin::XWayland(xwm))
         {
             clear_primary_selection(&self.display_handle, &self.seat);
+            self.xwayland_selection_bridge
+                .clear_selection(SelectionTarget::Primary);
         }
+        self.xwayland_selection_bridge.on_xwayland_disconnected();
         self.xwm = None;
         self.xwayland_display = None;
         self.xwayland_client = None;
@@ -1310,6 +1483,98 @@ impl KylverState {
                     error = %err,
                     "failed to forward Wayland clipboard to X11"
                 );
+            }
+        }
+    }
+
+    /// Returns `true` when `focused` resolves to a `wl_surface` owned by the live `Xwayland`
+    /// client (covering both managed X11 windows and X11 override-redirect surfaces).
+    #[must_use]
+    pub(crate) fn focus_belongs_to_xwayland(&self, focused: Option<&FocusTarget>) -> bool {
+        let Some(ref xwayland_client) = self.xwayland_client else {
+            return false;
+        };
+        let Some(focused) = focused else {
+            return false;
+        };
+        let Some(wl) = focused.wl_surface() else {
+            return false;
+        };
+        self.display_handle
+            .get_client(wl.id())
+            .ok()
+            .is_some_and(|client| client == *xwayland_client)
+    }
+
+    /// Returns `true` when the primary seat's current keyboard focus belongs to the live
+    /// `Xwayland` client.
+    #[must_use]
+    pub(crate) fn is_keyboard_focused_on_xwayland(&self) -> bool {
+        let focused = self.keyboard.current_focus();
+        self.focus_belongs_to_xwayland(focused.as_ref())
+    }
+
+    /// Computes any Wayland/compositor-persisted clipboard or primary selections that must be
+    /// re-advertised to XWayland when keyboard focus transitions to `focused`.
+    #[must_use]
+    pub(crate) fn collect_xwayland_selection_readvertisements(
+        &mut self,
+        focused: Option<&FocusTarget>,
+    ) -> Vec<(SelectionTarget, Vec<String>)> {
+        if self.core.is_locked() || !self.focus_belongs_to_xwayland(focused) {
+            return Vec::new();
+        }
+        let x11_owns_clipboard = current_data_device_selection_userdata(&self.seat)
+            .is_some_and(|ud| matches!(*ud, SelectionOrigin::XWayland(_)));
+        if x11_owns_clipboard {
+            self.xwayland_selection_bridge
+                .record_x11_selection(SelectionTarget::Clipboard);
+        }
+        let x11_owns_primary = current_primary_selection_userdata(&self.seat)
+            .is_some_and(|ud| matches!(*ud, SelectionOrigin::XWayland(_)));
+        if x11_owns_primary {
+            self.xwayland_selection_bridge
+                .record_x11_selection(SelectionTarget::Primary);
+        }
+        self.xwayland_selection_bridge
+            .pending_readvertisements(x11_owns_clipboard, x11_owns_primary)
+    }
+
+    /// Re-advertises pending non-X11 clipboard and primary selections to `X11Wm::new_selection`
+    /// when keyboard focus enters an XWayland surface so X11 clients that eagerly import on
+    /// `XFixesSelectionNotify` (such as Wine/Proton and WPS Office) can read while
+    /// `allow_selection_access` permits access.
+    pub(crate) fn sync_xwayland_selections_on_focus_change(
+        &mut self,
+        focused: Option<&FocusTarget>,
+    ) {
+        let pending = self.collect_xwayland_selection_readvertisements(focused);
+        if pending.is_empty() {
+            return;
+        }
+        for (target, mimes) in pending {
+            if let Some(xwm) = self.xwm.as_mut() {
+                match xwm.new_selection(target, Some(mimes)) {
+                    Ok(()) => {
+                        self.xwayland_selection_bridge
+                            .mark_advertised_while_xwayland_focused(target);
+                    }
+                    Err(err) => {
+                        debug!(
+                            ?target,
+                            error = %err,
+                            "failed to re-advertise Wayland selection to X11 on focus change"
+                        );
+                    }
+                }
+            } else {
+                #[cfg(test)]
+                if self.test_record_xwm_readvertisements {
+                    self.test_xwm_selection_readvertisements
+                        .push((target, mimes));
+                    self.xwayland_selection_bridge
+                        .mark_advertised_while_xwayland_focused(target);
+                }
             }
         }
     }
@@ -1603,9 +1868,47 @@ impl KylverState {
         }
     }
 
+    /// Evaluates whether managed X11 window `win_id` should currently carry `_NET_WM_STATE_HIDDEN`
+    /// based on workspace visibility, window stash state, overview mode, and active toplevel
+    /// capture state.
+    #[must_use]
+    pub fn should_hide_x11_window(&self, win_id: WindowId) -> bool {
+        let window_visible = self.is_window_visible(win_id) && !self.core.is_window_stashed(win_id);
+        should_hide_x11_window(
+            window_visible,
+            self.core.is_overview_active(),
+            self.is_window_actively_captured(win_id),
+        )
+    }
+
+    /// Synchronizes `_NET_WM_STATE_HIDDEN` (`X11Surface::set_suspended`) on every managed X11
+    /// window according to workspace visibility, overview mode, and active toplevel capture state.
+    ///
+    /// Deduplicates against [`X11Surface::is_minimized`] so X11 `_NET_WM_STATE` property updates
+    /// are only sent on actual transitions.
+    pub fn sync_x11_hidden_states(&self) {
+        for (&win_id, managed) in &self.windows {
+            let ManagedWindow::X11(x11) = managed else {
+                continue;
+            };
+            let desired_hidden = self.should_hide_x11_window(win_id);
+            if let Some(next_hidden) = x11_hidden_transition(x11.is_minimized(), desired_hidden)
+                && let Err(err) = x11.set_suspended(next_hidden)
+            {
+                debug!(
+                    ?win_id,
+                    x11_id = x11.window_id(),
+                    hidden = next_hidden,
+                    error = %err,
+                    "failed to update X11 _NET_WM_STATE_HIDDEN state"
+                );
+            }
+        }
+    }
+
     /// Synchronizes every active-workspace X11 window's authoritative `(x, y, w, h)` geometry and
     /// activation state with XWayland so Steam/X11 override-redirect menus spawn at the exact right
-    /// screen coordinates.
+    /// screen coordinates, and updates `_NET_WM_STATE_HIDDEN` across all managed X11 windows.
     pub fn sync_x11_geometries(&self) {
         self.sync_x11_geometries_force(false);
     }
@@ -1637,6 +1940,7 @@ impl KylverState {
                 let _ = x11.configure(rect);
                 let _ = x11.set_activated(focused == Some(win_id));
             }
+            self.sync_x11_hidden_states();
             return;
         }
 
@@ -1663,6 +1967,7 @@ impl KylverState {
             }
             let _ = x11.set_activated(focused == Some(win.id));
         }
+        self.sync_x11_hidden_states();
     }
 }
 
@@ -2093,5 +2398,709 @@ mod tests {
             xft_dpi_for_scale(f64::INFINITY),
             (98_304, 1, XSETTINGS_UNSCALED_DPI)
         );
+    }
+
+    #[test]
+    fn should_hide_x11_window_truth_table_and_transition_dedup() {
+        use super::{should_hide_x11_window, x11_hidden_transition};
+
+        // Only hidden when NOT visible, overview NOT active, AND NOT actively captured.
+        assert!(should_hide_x11_window(false, false, false));
+        assert!(!should_hide_x11_window(true, false, false));
+        assert!(!should_hide_x11_window(false, true, false));
+        assert!(!should_hide_x11_window(false, false, true));
+        assert!(!should_hide_x11_window(true, true, false));
+        assert!(!should_hide_x11_window(true, false, true));
+        assert!(!should_hide_x11_window(false, true, true));
+        assert!(!should_hide_x11_window(true, true, true));
+
+        // Transition deduplication: only emits Some(next) on actual state flips.
+        assert_eq!(x11_hidden_transition(false, false), None);
+        assert_eq!(x11_hidden_transition(true, true), None);
+        assert_eq!(x11_hidden_transition(false, true), Some(true));
+        assert_eq!(x11_hidden_transition(true, false), Some(false));
+    }
+
+    #[test]
+    fn x11_hidden_policy_tracks_workspace_overview_capture_and_multimonitor() {
+        use kylver_core::{Action, Size};
+        use kylver_protocol::ipc::{CaptureAction, CaptureAudioMode, CaptureTarget, OutputSummary};
+        use kylver_tokens::ThemeStore;
+        use smithay::reexports::wayland_server::Display;
+
+        use crate::state::KylverState;
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-x11-hidden-policy-test".to_owned(),
+            Size::new(1920, 1080),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+        state.headless_mode = true;
+
+        // Disable animations so workspace switches settle immediately for the first assertions.
+        {
+            let mut tokens = state.theme_store.snapshot().tokens.clone();
+            tokens.motion.animations_enabled = false;
+            state.theme_store = ThemeStore::new(tokens);
+        }
+
+        let win_ws1 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAddedOnWorkspace {
+            id: win_ws1,
+            workspace: 1,
+        });
+        let win_ws2 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAddedOnWorkspace {
+            id: win_ws2,
+            workspace: 2,
+        });
+        let win_ws3 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAddedOnWorkspace {
+            id: win_ws3,
+            workspace: 3,
+        });
+
+        // 1. Single monitor on WS 1: WS 1 visible (unhidden), WS 2 & WS 3 inactive (hidden).
+        assert!(!state.should_hide_x11_window(win_ws1));
+        assert!(state.should_hide_x11_window(win_ws2));
+        assert!(state.should_hide_x11_window(win_ws3));
+
+        // 2. Switching to WS 2 hides WS 1 and immediately unhides WS 2.
+        state.dispatch(Action::SwitchWorkspace(2));
+        assert!(state.should_hide_x11_window(win_ws1));
+        assert!(!state.should_hide_x11_window(win_ws2));
+        assert!(state.should_hide_x11_window(win_ws3));
+
+        // 3. Returning to WS 1 immediately unhides WS 1 and hides WS 2.
+        state.dispatch(Action::SwitchWorkspace(1));
+        assert!(!state.should_hide_x11_window(win_ws1));
+        assert!(state.should_hide_x11_window(win_ws2));
+
+        // 4. Opening Overview immediately unhides off-workspace windows so thumbnails render.
+        state.dispatch(Action::ToggleOverview);
+        assert!(state.core.is_overview_active());
+        assert!(!state.should_hide_x11_window(win_ws1));
+        assert!(!state.should_hide_x11_window(win_ws2));
+        assert!(!state.should_hide_x11_window(win_ws3));
+
+        // Exiting Overview re-hides off-workspace windows.
+        state.dispatch(Action::ToggleOverview);
+        assert!(!state.core.is_overview_active());
+        assert!(!state.should_hide_x11_window(win_ws1));
+        assert!(state.should_hide_x11_window(win_ws2));
+        assert!(state.should_hide_x11_window(win_ws3));
+
+        // 5. Actively captured off-workspace window (native single-window recording) MUST stay
+        //    unhidden while sibling uncaptured off-workspace windows remain hidden.
+        state
+            .execute_capture_action(CaptureAction::RecordStart {
+                target: CaptureTarget::Window { id: win_ws2.0 },
+                audio: CaptureAudioMode::None,
+                include_cursor: false,
+                fps: 30,
+                save_path: None,
+            })
+            .expect("start single-window recording");
+        assert!(state.is_window_actively_captured(win_ws2));
+        assert!(!state.should_hide_x11_window(win_ws2));
+        assert!(state.should_hide_x11_window(win_ws3));
+
+        state
+            .execute_capture_action(CaptureAction::RecordStop)
+            .expect("stop single-window recording");
+        assert!(!state.is_window_actively_captured(win_ws2));
+        assert!(state.should_hide_x11_window(win_ws2));
+
+        // 6. Multi-monitor: adding a second monitor displaying WS 2 keeps WS 2 unhidden while
+        //    WS 3 (not displayed on any output) remains hidden.
+        let out2 = state.add_output(OutputSummary {
+            name: "DP-2".to_owned(),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            scale_120: 120,
+            x: 1920,
+            y: 0,
+            enabled: true,
+            ..OutputSummary::default()
+        });
+        state.dispatch(Action::FocusOutput { id: out2 });
+        state.dispatch(Action::SwitchWorkspace(2));
+        assert!(
+            !state.should_hide_x11_window(win_ws1),
+            "primary output workspace 1 window must remain unhidden"
+        );
+        assert!(
+            !state.should_hide_x11_window(win_ws2),
+            "secondary output workspace 2 window must remain unhidden"
+        );
+        assert!(
+            state.should_hide_x11_window(win_ws3),
+            "unshown workspace 3 window must remain hidden"
+        );
+
+        // 7. Re-enable animations: during an active workspace slide, windows stay unhidden until
+        //    the slide completes.
+        {
+            let mut tokens = state.theme_store.snapshot().tokens.clone();
+            tokens.motion.animations_enabled = true;
+            state.theme_store = ThemeStore::new(tokens);
+        }
+        state.dispatch(Action::SwitchWorkspace(3));
+        assert!(state.reconciler.is_workspace_sliding());
+        assert!(
+            !state.should_hide_x11_window(win_ws2),
+            "outgoing window stays unhidden during workspace slide animation"
+        );
+        assert!(
+            !state.should_hide_x11_window(win_ws3),
+            "incoming window immediately unhides on switch"
+        );
+        for _ in 0..120 {
+            let _ = state
+                .reconciler
+                .reconcile_with_animations(&state.core, 1.0 / 60.0, true);
+        }
+        assert!(!state.reconciler.is_workspace_sliding());
+        assert!(
+            state.should_hide_x11_window(win_ws2),
+            "outgoing window transitions to hidden once slide finishes"
+        );
+        assert!(!state.should_hide_x11_window(win_ws3));
+
+        // 8. Window Stash integration: stashing a visible window hides it while desktop is active,
+        //    opening Overview unhides it for live card previews, and unstashing unhides it.
+        state.dispatch(Action::StashWindow(win_ws1));
+        assert!(state.core.is_window_stashed(win_ws1));
+        assert!(
+            state.should_hide_x11_window(win_ws1),
+            "stashed window must be marked hidden outside overview"
+        );
+        state.dispatch(Action::ToggleOverview);
+        assert!(state.core.is_overview_active());
+        assert!(
+            !state.should_hide_x11_window(win_ws1),
+            "stashed window must unhide when overview opens"
+        );
+        state.dispatch(Action::ToggleOverview);
+        assert!(state.should_hide_x11_window(win_ws1));
+        state.dispatch(Action::UnstashWindow {
+            id: win_ws1,
+            target_workspace: 1,
+        });
+        assert!(!state.core.is_window_stashed(win_ws1));
+        assert!(
+            !state.should_hide_x11_window(win_ws1),
+            "unstashed window on active workspace must immediately unhide"
+        );
+    }
+
+    #[test]
+    fn xwayland_selection_bridge_state_machine_covers_copy_focus_x11_clear_and_disconnect() {
+        use smithay::wayland::selection::SelectionTarget;
+
+        use super::XWaylandSelectionBridge;
+
+        let mut bridge = XWaylandSelectionBridge::new();
+        assert!(bridge.pending_readvertisements(false, false).is_empty());
+
+        let clip_mimes = vec![
+            "text/plain;charset=utf-8".to_owned(),
+            "UTF8_STRING".to_owned(),
+        ];
+        let prim_mimes = vec!["text/plain".to_owned()];
+
+        // 1. Wayland copy while non-XWayland focused queues both Clipboard and Primary.
+        bridge.record_wayland_selection(
+            SelectionTarget::Clipboard,
+            Some(clip_mimes.clone()),
+            false,
+        );
+        bridge.record_wayland_selection(SelectionTarget::Primary, Some(prim_mimes.clone()), false);
+        assert_eq!(
+            bridge.tracked_mimes(SelectionTarget::Clipboard),
+            Some(clip_mimes.as_slice())
+        );
+        assert_eq!(
+            bridge.tracked_mimes(SelectionTarget::Primary),
+            Some(prim_mimes.as_slice())
+        );
+        assert!(!bridge.is_advertised_while_xwayland_focused(SelectionTarget::Clipboard));
+        assert_eq!(
+            bridge.pending_readvertisements(false, false),
+            vec![
+                (SelectionTarget::Clipboard, clip_mimes.clone()),
+                (SelectionTarget::Primary, prim_mimes.clone()),
+            ]
+        );
+
+        // 2. Marking advertised deduplicates subsequent X11 -> X11 focus changes.
+        bridge.mark_advertised_while_xwayland_focused(SelectionTarget::Clipboard);
+        assert!(bridge.is_advertised_while_xwayland_focused(SelectionTarget::Clipboard));
+        assert_eq!(
+            bridge.pending_readvertisements(false, false),
+            vec![(SelectionTarget::Primary, prim_mimes.clone())]
+        );
+        bridge.mark_advertised_while_xwayland_focused(SelectionTarget::Primary);
+        assert!(bridge.pending_readvertisements(false, false).is_empty());
+
+        // 3. XWayland disconnect resets advertised flags while retaining surviving Wayland MIMEs.
+        bridge.on_xwayland_disconnected();
+        assert_eq!(
+            bridge.pending_readvertisements(false, false),
+            vec![
+                (SelectionTarget::Clipboard, clip_mimes.clone()),
+                (SelectionTarget::Primary, prim_mimes.clone()),
+            ]
+        );
+
+        // 4. X11-owned selection guard prevents ping-pong loop both via explicit flag and via
+        //    `record_x11_selection`.
+        assert_eq!(
+            bridge.pending_readvertisements(true, false),
+            vec![(SelectionTarget::Primary, prim_mimes.clone())]
+        );
+        bridge.record_x11_selection(SelectionTarget::Clipboard);
+        assert_eq!(bridge.tracked_mimes(SelectionTarget::Clipboard), None);
+        assert_eq!(
+            bridge.pending_readvertisements(false, false),
+            vec![(SelectionTarget::Primary, prim_mimes)]
+        );
+
+        // 5. Clearing selection (`None` or empty `Vec`) never re-advertises.
+        bridge.record_wayland_selection(SelectionTarget::Primary, Some(Vec::new()), false);
+        assert_eq!(bridge.tracked_mimes(SelectionTarget::Primary), None);
+        assert!(bridge.pending_readvertisements(false, false).is_empty());
+
+        bridge.record_wayland_selection(SelectionTarget::Clipboard, Some(clip_mimes), true);
+        assert!(bridge.is_advertised_while_xwayland_focused(SelectionTarget::Clipboard));
+        assert!(bridge.pending_readvertisements(false, false).is_empty());
+
+        bridge.clear_all();
+        assert_eq!(bridge.tracked_mimes(SelectionTarget::Clipboard), None);
+        assert_eq!(bridge.tracked_mimes(SelectionTarget::Primary), None);
+    }
+
+    #[test]
+    fn focus_change_to_xwayland_readvertises_wayland_and_persisted_selections_without_x11_loop() {
+        use std::{os::unix::net::UnixStream, sync::Arc};
+
+        use kylver_core::{Action, Size};
+        use smithay::{
+            reexports::wayland_server::Display, utils::SERIAL_COUNTER,
+            wayland::selection::SelectionTarget,
+        };
+        use wayland_client::{
+            Connection, Dispatch, Proxy, QueueHandle,
+            protocol::{
+                wl_compositor::WlCompositor,
+                wl_registry::{self, WlRegistry},
+                wl_seat::WlSeat,
+                wl_surface::WlSurface as ClientWlSurface,
+            },
+        };
+        use wayland_protocols::ext::data_control::v1::client::{
+            ext_data_control_device_v1::{self, ExtDataControlDeviceV1},
+            ext_data_control_manager_v1::ExtDataControlManagerV1,
+            ext_data_control_offer_v1::{self, ExtDataControlOfferV1},
+            ext_data_control_source_v1::{self, ExtDataControlSourceV1},
+        };
+
+        use crate::{
+            focus::FocusTarget,
+            state::{ClientState, KylverState},
+        };
+
+        #[derive(Default)]
+        struct TestApp {
+            compositor: Option<WlCompositor>,
+            seat: Option<WlSeat>,
+            dc_mgr: Option<ExtDataControlManagerV1>,
+            dc_dev: Option<ExtDataControlDeviceV1>,
+        }
+
+        impl Dispatch<WlRegistry, ()> for TestApp {
+            fn event(
+                state: &mut Self,
+                reg: &WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor =
+                                Some(reg.bind::<WlCompositor, _, _>(name, version.min(6), qh, ()));
+                        }
+                        "wl_seat" => {
+                            state.seat =
+                                Some(reg.bind::<WlSeat, _, _>(name, version.min(9), qh, ()));
+                        }
+                        "ext_data_control_manager_v1" => {
+                            state.dc_mgr = Some(reg.bind::<ExtDataControlManagerV1, _, _>(
+                                name,
+                                version.min(1),
+                                qh,
+                                (),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<WlCompositor, ()> for TestApp {
+            fn event(
+                _: &mut Self,
+                _: &WlCompositor,
+                _: wayland_client::protocol::wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ClientWlSurface, ()> for TestApp {
+            fn event(
+                _: &mut Self,
+                _: &ClientWlSurface,
+                _: wayland_client::protocol::wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSeat, ()> for TestApp {
+            fn event(
+                _: &mut Self,
+                _: &WlSeat,
+                _: wayland_client::protocol::wl_seat::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ExtDataControlManagerV1, ()> for TestApp {
+            fn event(
+                _: &mut Self,
+                _: &ExtDataControlManagerV1,
+                _: wayland_protocols::ext::data_control::v1::client::ext_data_control_manager_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ExtDataControlDeviceV1, ()> for TestApp {
+            fn event(
+                _: &mut Self,
+                _: &ExtDataControlDeviceV1,
+                _: ext_data_control_device_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+            wayland_client::event_created_child!(TestApp, ExtDataControlDeviceV1, [
+                ext_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ExtDataControlOfferV1, ()),
+            ]);
+        }
+        impl Dispatch<ExtDataControlOfferV1, ()> for TestApp {
+            fn event(
+                _: &mut Self,
+                _: &ExtDataControlOfferV1,
+                _: ext_data_control_offer_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ExtDataControlSourceV1, ()> for TestApp {
+            fn event(
+                _: &mut Self,
+                _: &ExtDataControlSourceV1,
+                _: ext_data_control_source_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        fn pump(
+            display: &mut Display<KylverState>,
+            state: &mut KylverState,
+            conn: &Connection,
+            eq: &mut wayland_client::EventQueue<TestApp>,
+            app: &mut TestApp,
+        ) {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                let _ = eq.dispatch_pending(app);
+                if let Some(guard) = conn.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = eq.dispatch_pending(app);
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-x11-clipboard-readvertise-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+        state.headless_mode = true;
+        state.test_record_xwm_readvertisements = true;
+
+        // Client 1: native Wayland app with two surfaces and a data-control device.
+        let (wl_srv_sock, wl_cli_sock) = UnixStream::pair().expect("wl socketpair");
+        let wl_server_client = display
+            .handle()
+            .insert_client(wl_srv_sock, Arc::new(ClientState::default()))
+            .expect("insert wl client");
+        let wl_conn = Connection::from_socket(wl_cli_sock).expect("wl conn");
+        let mut wl_eq = wl_conn.new_event_queue::<TestApp>();
+        let wl_qh = wl_eq.handle();
+        let _wl_reg = wl_conn.display().get_registry(&wl_qh, ());
+        let mut wl_app = TestApp::default();
+        pump(&mut display, &mut state, &wl_conn, &mut wl_eq, &mut wl_app);
+
+        let wl_comp = wl_app.compositor.clone().expect("wl_compositor");
+        let wl_s1 = wl_comp.create_surface(&wl_qh, ());
+        let wl_s2 = wl_comp.create_surface(&wl_qh, ());
+        wl_s1.commit();
+        wl_s2.commit();
+        let dc_mgr = wl_app.dc_mgr.clone().expect("ext_data_control_manager_v1");
+        let dc_seat = wl_app.seat.clone().expect("wl_seat");
+        wl_app.dc_dev = Some(dc_mgr.get_data_device(&dc_seat, &wl_qh, ()));
+        pump(&mut display, &mut state, &wl_conn, &mut wl_eq, &mut wl_app);
+
+        let wl_srv_s1 = wl_server_client
+            .object_from_protocol_id::<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>(
+                &display.handle(),
+                wl_s1.id().protocol_id(),
+            )
+            .expect("server wl_s1");
+        let wl_srv_s2 = wl_server_client
+            .object_from_protocol_id::<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>(
+                &display.handle(),
+                wl_s2.id().protocol_id(),
+            )
+            .expect("server wl_s2");
+
+        // Client 2: simulated Xwayland client with two X11 surfaces.
+        let (xw_srv_sock, xw_cli_sock) = UnixStream::pair().expect("xw socketpair");
+        let xw_server_client = display
+            .handle()
+            .insert_client(xw_srv_sock, Arc::new(ClientState::default()))
+            .expect("insert xw client");
+        state.xwayland_client = Some(xw_server_client.clone());
+        let xw_conn = Connection::from_socket(xw_cli_sock).expect("xw conn");
+        let mut xw_eq = xw_conn.new_event_queue::<TestApp>();
+        let xw_qh = xw_eq.handle();
+        let _xw_reg = xw_conn.display().get_registry(&xw_qh, ());
+        let mut xw_app = TestApp::default();
+        pump(&mut display, &mut state, &xw_conn, &mut xw_eq, &mut xw_app);
+
+        let xw_comp = xw_app.compositor.clone().expect("xw compositor");
+        let xw_s1 = xw_comp.create_surface(&xw_qh, ());
+        let xw_s2 = xw_comp.create_surface(&xw_qh, ());
+        xw_s1.commit();
+        xw_s2.commit();
+        pump(&mut display, &mut state, &xw_conn, &mut xw_eq, &mut xw_app);
+
+        let xw_srv_s1 = xw_server_client
+            .object_from_protocol_id::<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>(
+                &display.handle(),
+                xw_s1.id().protocol_id(),
+            )
+            .expect("server xw_s1");
+        let xw_srv_s2 = xw_server_client
+            .object_from_protocol_id::<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>(
+                &display.handle(),
+                xw_s2.id().protocol_id(),
+            )
+            .expect("server xw_s2");
+
+        let keyboard = state.keyboard.clone();
+
+        // 1. Focus Wayland window 1, then copy Clipboard + Primary from Wayland app.
+        keyboard.set_focus(
+            &mut state,
+            Some(FocusTarget::Wayland(wl_srv_s1.clone())),
+            SERIAL_COUNTER.next_serial(),
+        );
+        let clip_src = dc_mgr.create_data_source(&wl_qh, ());
+        clip_src.offer("text/plain;charset=utf-8".to_owned());
+        clip_src.offer("UTF8_STRING".to_owned());
+        let prim_src = dc_mgr.create_data_source(&wl_qh, ());
+        prim_src.offer("text/plain".to_owned());
+        let dc_dev = wl_app.dc_dev.as_ref().expect("dc_dev");
+        dc_dev.set_selection(Some(&clip_src));
+        dc_dev.set_primary_selection(Some(&prim_src));
+        pump(&mut display, &mut state, &wl_conn, &mut wl_eq, &mut wl_app);
+        assert!(state.test_xwm_selection_readvertisements.is_empty());
+
+        // 2. Focus moves to another native Wayland window -> MUST NOT re-advertise to X11.
+        keyboard.set_focus(
+            &mut state,
+            Some(FocusTarget::Wayland(wl_srv_s2.clone())),
+            SERIAL_COUNTER.next_serial(),
+        );
+        assert!(
+            state.test_xwm_selection_readvertisements.is_empty(),
+            "Wayland -> Wayland focus change must not re-advertise to X11"
+        );
+
+        // 3. Focus moves to XWayland window 1 -> MUST re-advertise BOTH Clipboard and Primary with
+        //    exact MIME types.
+        keyboard.set_focus(
+            &mut state,
+            Some(FocusTarget::Wayland(xw_srv_s1.clone())),
+            SERIAL_COUNTER.next_serial(),
+        );
+        assert_eq!(
+            state.test_xwm_selection_readvertisements,
+            vec![
+                (
+                    SelectionTarget::Clipboard,
+                    vec![
+                        "text/plain;charset=utf-8".to_owned(),
+                        "UTF8_STRING".to_owned()
+                    ]
+                ),
+                (SelectionTarget::Primary, vec!["text/plain".to_owned()]),
+            ]
+        );
+        state.test_xwm_selection_readvertisements.clear();
+
+        // 4. Focus moves between two XWayland windows -> already advertised while XWayland had
+        //    focus, so MUST NOT redundantly re-advertise.
+        keyboard.set_focus(
+            &mut state,
+            Some(FocusTarget::Wayland(xw_srv_s2.clone())),
+            SERIAL_COUNTER.next_serial(),
+        );
+        assert!(
+            state.test_xwm_selection_readvertisements.is_empty(),
+            "X11 -> X11 focus change must not redundantly re-advertise"
+        );
+
+        // 5. Compositor-persisted clipboard published while Wayland focused -> focus moves to
+        //    XWayland -> MUST re-advertise persisted Clipboard MIME types.
+        keyboard.set_focus(
+            &mut state,
+            Some(FocusTarget::Wayland(wl_srv_s1.clone())),
+            SERIAL_COUNTER.next_serial(),
+        );
+        assert!(state.publish_compositor_clipboard(vec![(
+            "image/png".to_owned(),
+            vec![0x89, b'P', b'N', b'G'],
+        )]));
+        keyboard.set_focus(
+            &mut state,
+            Some(FocusTarget::Wayland(xw_srv_s1.clone())),
+            SERIAL_COUNTER.next_serial(),
+        );
+        assert_eq!(
+            state.test_xwm_selection_readvertisements,
+            vec![(SelectionTarget::Clipboard, vec!["image/png".to_owned()])]
+        );
+        state.test_xwm_selection_readvertisements.clear();
+
+        // 6. X11-owned selection (`record_x11_selection`) MUST NOT re-advertise back to X11
+        //    (prevents ping-pong loop).
+        state
+            .xwayland_selection_bridge
+            .record_x11_selection(SelectionTarget::Clipboard);
+        state
+            .xwayland_selection_bridge
+            .record_x11_selection(SelectionTarget::Primary);
+        keyboard.set_focus(
+            &mut state,
+            Some(FocusTarget::Wayland(wl_srv_s1.clone())),
+            SERIAL_COUNTER.next_serial(),
+        );
+        keyboard.set_focus(
+            &mut state,
+            Some(FocusTarget::Wayland(xw_srv_s1.clone())),
+            SERIAL_COUNTER.next_serial(),
+        );
+        assert!(
+            state.test_xwm_selection_readvertisements.is_empty(),
+            "X11-owned selections must never re-advertise back to XWayland"
+        );
+
+        // 7. Cleared selection (`None`) MUST NOT re-advertise on focus move to XWayland.
+        keyboard.set_focus(
+            &mut state,
+            Some(FocusTarget::Wayland(wl_srv_s1.clone())),
+            SERIAL_COUNTER.next_serial(),
+        );
+        let clip_src2 = dc_mgr.create_data_source(&wl_qh, ());
+        clip_src2.offer("text/plain".to_owned());
+        let dc_dev = wl_app.dc_dev.clone().expect("dc_dev");
+        dc_dev.set_selection(Some(&clip_src2));
+        pump(&mut display, &mut state, &wl_conn, &mut wl_eq, &mut wl_app);
+        dc_dev.set_selection(None);
+        dc_dev.set_primary_selection(None);
+        pump(&mut display, &mut state, &wl_conn, &mut wl_eq, &mut wl_app);
+        keyboard.set_focus(
+            &mut state,
+            Some(FocusTarget::Wayland(xw_srv_s1.clone())),
+            SERIAL_COUNTER.next_serial(),
+        );
+        assert!(
+            state.test_xwm_selection_readvertisements.is_empty(),
+            "cleared selection must not re-advertise"
+        );
+
+        // 8. Session lock clears bridge and suppresses re-advertisement while locked.
+        keyboard.set_focus(
+            &mut state,
+            Some(FocusTarget::Wayland(wl_srv_s1)),
+            SERIAL_COUNTER.next_serial(),
+        );
+        assert!(state.publish_compositor_clipboard(vec![(
+            "text/plain".to_owned(),
+            b"before-lock".to_vec(),
+        )]));
+        state.dispatch(Action::LockSession);
+        assert!(
+            state
+                .xwayland_selection_bridge
+                .tracked_mimes(SelectionTarget::Clipboard)
+                .is_none()
+        );
+        keyboard.set_focus(
+            &mut state,
+            Some(FocusTarget::Wayland(xw_srv_s1)),
+            SERIAL_COUNTER.next_serial(),
+        );
+        assert!(state.test_xwm_selection_readvertisements.is_empty());
     }
 }

@@ -1904,6 +1904,7 @@ impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for KylverState {
                 );
                 if is_toplevel {
                     state.reevaluate_stashed_windows();
+                    state.sync_x11_hidden_states();
                 }
             }
             ext_image_copy_capture_manager_v1::Request::CreatePointerCursorSession {
@@ -2105,6 +2106,7 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ImageCopySessionData> for KylverStat
                     .image_capture
                     .handle_session_destroyed(session_data.id);
                 state.reevaluate_stashed_windows();
+                state.sync_x11_hidden_states();
             }
             _ => {}
         }
@@ -2120,6 +2122,7 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ImageCopySessionData> for KylverStat
             .image_capture
             .handle_session_destroyed(session_data.id);
         state.reevaluate_stashed_windows();
+        state.sync_x11_hidden_states();
     }
 }
 

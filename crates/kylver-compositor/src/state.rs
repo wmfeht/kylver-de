@@ -235,7 +235,7 @@ use crate::{
     },
     theme_watch::ThemeWatcher,
     xkb_state::XkbRuntimeState,
-    xwayland::{ManagedWindow, XWaylandScaleMode},
+    xwayland::{ManagedWindow, XWaylandScaleMode, XWaylandSelectionBridge},
 };
 
 pub use crate::syncobj::{SurfaceSyncPoints, vulkan_dmabuf_formats};
@@ -1050,6 +1050,17 @@ pub struct KylverState {
     /// Most recent `Xft.dpi` integer pushed to X11 `RESOURCE_MANAGER` via `xrdb -merge`, used to
     /// avoid redundant child spawns across unrelated output changes.
     pub(crate) last_xwayland_xft_dpi: Option<i32>,
+    /// Tracks Wayland/compositor-persisted clipboard & primary selection MIME types for
+    /// focus-triggered re-advertisement to XWayland (`X11Wm::new_selection`).
+    pub(crate) xwayland_selection_bridge: XWaylandSelectionBridge,
+    /// When `true` in unit tests (without a live `Xwayland` binary), records focus-triggered
+    /// selection re-advertisements into [`Self::test_xwm_selection_readvertisements`].
+    #[cfg(test)]
+    pub(crate) test_record_xwm_readvertisements: bool,
+    /// Recorded `(SelectionTarget, mimes)` re-advertisements triggered by `SeatHandler::focus_changed`
+    /// when `test_record_xwm_readvertisements` is enabled.
+    #[cfg(test)]
+    pub(crate) test_xwm_selection_readvertisements: Vec<(SelectionTarget, Vec<String>)>,
     /// Smithay `xdg_popup` tracker, geometry unconstrainer, and grab manager.
     pub popups: PopupManager,
     /// Primary Wayland seat.
@@ -1666,6 +1677,11 @@ impl KylverState {
             xwayland_needs_restart: false,
             xwayland_scale_mode: XWaylandScaleMode::Auto,
             last_xwayland_xft_dpi: None,
+            xwayland_selection_bridge: XWaylandSelectionBridge::new(),
+            #[cfg(test)]
+            test_record_xwm_readvertisements: false,
+            #[cfg(test)]
+            test_xwm_selection_readvertisements: Vec::new(),
             popups,
             seat,
             keyboard,
@@ -4210,15 +4226,21 @@ impl KylverState {
         if self.stash.thaw_window(id) {
             self.mirror_window_suspend_state(id, StashSuspendState::WaylandSuspended);
         }
-        if let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&id) {
-            let was_suspended = toplevel.with_pending_state(|pending| {
-                let had = pending.states.contains(xdg_toplevel::State::Suspended);
-                pending.states.unset(xdg_toplevel::State::Suspended);
-                had
-            });
-            if was_suspended {
-                toplevel.send_configure();
+        match self.windows.get(&id) {
+            Some(ManagedWindow::Wayland(toplevel)) => {
+                let was_suspended = toplevel.with_pending_state(|pending| {
+                    let had = pending.states.contains(xdg_toplevel::State::Suspended);
+                    pending.states.unset(xdg_toplevel::State::Suspended);
+                    had
+                });
+                if was_suspended {
+                    toplevel.send_configure();
+                }
             }
+            Some(ManagedWindow::X11(x11)) if x11.is_minimized() => {
+                let _ = x11.set_suspended(false);
+            }
+            Some(ManagedWindow::X11(_)) | None => {}
         }
     }
 
@@ -4686,12 +4708,16 @@ impl KylverState {
             dt,
             snap.tokens.motion.animations_enabled,
         );
+        let slide_state_changed = slide_was_active != self.reconciler.is_workspace_sliding();
         if self.decorations_dirty
             || scale_was_animating
             || self.reconciler.is_scale_animating()
-            || slide_was_active != self.reconciler.is_workspace_sliding()
+            || slide_state_changed
         {
             self.sync_window_decorations_state(&snap);
+        }
+        if slide_state_changed {
+            self.sync_x11_hidden_states();
         }
         let ssd_anim = self
             .ssd_engine
@@ -6593,6 +6619,7 @@ impl KylverState {
                 if let Some(ev) = event {
                     self.shell.send_capture_event(&ev);
                 }
+                self.sync_x11_hidden_states();
                 self.push_shell_state_snapshot();
                 self.needs_redraw = true;
                 Ok(message)
@@ -6650,6 +6677,7 @@ impl KylverState {
         for ev in &events {
             self.shell.send_capture_event(ev);
         }
+        self.sync_x11_hidden_states();
         self.push_shell_state_snapshot();
         true
     }
@@ -6856,6 +6884,7 @@ impl KylverState {
         self.sync_output_management();
         self.sync_all_window_output_memberships();
         self.sync_xwayland_scale();
+        self.sync_x11_hidden_states();
         self.sync_shell_exclusive_zone();
         if self.core.is_locked() {
             if !was_enabled && enabled {
@@ -12387,6 +12416,7 @@ impl SeatHandler for KylverState {
         set_data_device_focus(&self.display_handle, seat, client.clone());
         set_primary_focus(&self.display_handle, seat, client);
         crate::ime::sync_text_input_focus(self, focused);
+        self.sync_xwayland_selections_on_focus_change(focused);
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
@@ -15831,6 +15861,8 @@ mod tests {
         );
         assert!(state.is_window_actively_captured(win_a));
         assert!(!state.is_window_actively_captured(win_b));
+        assert!(!state.should_hide_x11_window(win_a));
+        assert!(state.should_hide_x11_window(win_b));
         assert!(state.has_visible_pending_frame_callbacks());
         assert!(state.has_inactive_pending_frame_callbacks());
 
@@ -15899,6 +15931,7 @@ mod tests {
             &mut cap_state,
         );
         assert!(!state.is_window_actively_captured(win_a));
+        assert!(state.should_hide_x11_window(win_a));
         let _cb_a_after_destroy = surf_a.frame(&app_qh, 0);
         surf_a.commit();
         pump(
