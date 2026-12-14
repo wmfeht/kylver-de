@@ -645,14 +645,16 @@ struct ActiveKeyRepeat {
 
 /// Tracks an unmapped Wayland `xdg_toplevel` until its first buffer commit or explicit user move
 /// so a subsequent `xdg_toplevel::set_parent` can relocate the child onto its parent's workspace
-/// and output while cleanly restoring focus and any temporarily exited fullscreen state on the
-/// previously active workspace.
+/// and output while cleanly restoring focus and any temporarily exited fullscreen/maximized state
+/// on the previously active workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingToplevelPlacement {
     initial_workspace: u32,
     prev_focus: Option<WindowId>,
     exited_fullscreen: Vec<WindowId>,
     prev_last_fullscreen_focus: Option<WindowId>,
+    exited_maximized: Vec<WindowId>,
+    prev_last_maximized_focus: Option<WindowId>,
 }
 
 /// Unified Smithay + [`kylver_core`] compositor state shared by nested and headless backends.
@@ -4075,6 +4077,33 @@ impl KylverState {
                         .window(fs_id)
                         .is_some_and(|w| w.workspace == win_ws)
             });
+        let restore_maximized: Vec<WindowId> = focused_moved_entry
+            .as_ref()
+            .map(|entry| {
+                entry
+                    .exited_maximized
+                    .iter()
+                    .copied()
+                    .filter(|&max_id| {
+                        !to_move.contains(&max_id)
+                            && self
+                                .core
+                                .window(max_id)
+                                .is_some_and(|w| w.workspace == win_ws)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let restore_last_maximized_focus = focused_moved_entry
+            .as_ref()
+            .and_then(|entry| entry.prev_last_maximized_focus)
+            .filter(|&max_id| {
+                !to_move.contains(&max_id)
+                    && self
+                        .core
+                        .window(max_id)
+                        .is_some_and(|w| w.workspace == win_ws)
+            });
 
         self.dispatch(Action::RelocateWindowToWorkspace {
             windows: to_move.clone(),
@@ -4082,6 +4111,8 @@ impl KylverState {
             restore_focus,
             restore_fullscreen,
             restore_last_fullscreen_focus,
+            restore_maximized,
+            restore_last_maximized_focus,
         });
 
         for &wid in &to_move {
@@ -4090,6 +4121,8 @@ impl KylverState {
                 entry.prev_focus = None;
                 entry.exited_fullscreen.clear();
                 entry.prev_last_fullscreen_focus = None;
+                entry.exited_maximized.clear();
+                entry.prev_last_maximized_focus = None;
             }
         }
         for entry in self.pending_toplevel_placement.values_mut() {
@@ -4108,7 +4141,69 @@ impl KylverState {
         true
     }
 
+    fn restore_pending_maximized_for_modal(&mut self, id: WindowId) -> bool {
+        let Some(win_ws) = self.core.window(id).map(|w| w.workspace) else {
+            return false;
+        };
+        let Some((exited_maximized, prev_last_maximized_focus)) = self
+            .pending_toplevel_placement
+            .get_mut(&id)
+            .filter(|entry| entry.initial_workspace == win_ws && !entry.exited_maximized.is_empty())
+            .map(|entry| {
+                (
+                    std::mem::take(&mut entry.exited_maximized),
+                    entry.prev_last_maximized_focus.take(),
+                )
+            })
+        else {
+            return false;
+        };
+
+        let mut restored_any = false;
+        for &mid in &exited_maximized {
+            if Some(mid) == prev_last_maximized_focus {
+                continue;
+            }
+            if mid != id
+                && self
+                    .core
+                    .window(mid)
+                    .is_some_and(|w| w.workspace == win_ws && !w.maximized)
+            {
+                self.dispatch(Action::SetMaximized {
+                    id: mid,
+                    maximized: true,
+                });
+                restored_any = true;
+            }
+        }
+        if let Some(lmf) = prev_last_maximized_focus
+            && lmf != id
+            && exited_maximized.contains(&lmf)
+            && self
+                .core
+                .window(lmf)
+                .is_some_and(|w| w.workspace == win_ws && !w.maximized)
+        {
+            self.dispatch(Action::SetMaximized {
+                id: lmf,
+                maximized: true,
+            });
+            restored_any = true;
+        }
+        restored_any
+    }
+
     fn apply_modal_presentation(&mut self, id: WindowId, toplevel: &ToplevelSurface) {
+        self.apply_modal_presentation_with_focus_hint(id, toplevel, false);
+    }
+
+    fn apply_modal_presentation_with_focus_hint(
+        &mut self,
+        id: WindowId,
+        toplevel: &ToplevelSurface,
+        was_focused_before_restore: bool,
+    ) {
         let Some(win) = self.core.window(id) else {
             return;
         };
@@ -4191,7 +4286,8 @@ impl KylverState {
         let can_focus = !self.core.is_locked()
             && !self.core.is_overview_active()
             && self.core.is_workspace_visible(win_ws)
-            && (focused == Some(id)
+            && (was_focused_before_restore
+                || focused == Some(id)
                 || same_ws_parent.is_some_and(|pid| focused == Some(pid))
                 || (focused.is_none() && win_ws == self.core.active_workspace()));
         if can_focus {
@@ -10327,13 +10423,15 @@ impl XdgShellHandler for KylverState {
         let initial_workspace = self.core.active_workspace();
         let raw_prev_focus = self.core.focused_window();
         let prev_focus = self.resolve_pending_prev_focus(initial_workspace, raw_prev_focus);
-        let inherited_fullscreen = raw_prev_focus
+        let inherited_placement = raw_prev_focus
             .and_then(|pf| self.pending_toplevel_placement.get(&pf))
             .filter(|entry| entry.initial_workspace == initial_workspace)
             .map(|entry| {
                 (
                     entry.exited_fullscreen.clone(),
                     entry.prev_last_fullscreen_focus,
+                    entry.exited_maximized.clone(),
+                    entry.prev_last_maximized_focus,
                 )
             });
         let pre_fullscreen: Vec<WindowId> = self
@@ -10348,6 +10446,18 @@ impl XdgShellHandler for KylverState {
             })
             .collect();
         let pre_last_fullscreen_focus = self.core.last_fullscreen_focus(initial_workspace);
+        let pre_maximized: Vec<WindowId> = self
+            .core
+            .window_order()
+            .iter()
+            .copied()
+            .filter(|&wid| {
+                self.core
+                    .window(wid)
+                    .is_some_and(|w| w.workspace == initial_workspace && w.maximized)
+            })
+            .collect();
+        let pre_last_maximized_focus = self.core.last_maximized_focus(initial_workspace);
         self.enter_surface_on_focused_output(&wl_surface);
         self.windows.insert(id, ManagedWindow::Wayland(surface));
         self.surface_to_window.insert(wl_id, id);
@@ -10369,7 +10479,20 @@ impl XdgShellHandler for KylverState {
         let mut prev_last_fullscreen_focus = (!exited_fullscreen.is_empty())
             .then_some(pre_last_fullscreen_focus)
             .flatten();
-        if let Some((inherited_fs, inherited_lff)) = inherited_fullscreen {
+        let mut exited_maximized: Vec<WindowId> = pre_maximized
+            .into_iter()
+            .filter(|&wid| {
+                self.core
+                    .window(wid)
+                    .is_some_and(|w| w.workspace == initial_workspace && !w.maximized)
+            })
+            .collect();
+        let mut prev_last_maximized_focus = (!exited_maximized.is_empty())
+            .then_some(pre_last_maximized_focus)
+            .flatten();
+        if let Some((inherited_fs, inherited_lff, inherited_max, inherited_lmf)) =
+            inherited_placement
+        {
             for wid in inherited_fs {
                 if !exited_fullscreen.contains(&wid) {
                     exited_fullscreen.push(wid);
@@ -10377,6 +10500,14 @@ impl XdgShellHandler for KylverState {
             }
             if prev_last_fullscreen_focus.is_none() {
                 prev_last_fullscreen_focus = inherited_lff;
+            }
+            for wid in inherited_max {
+                if !exited_maximized.contains(&wid) {
+                    exited_maximized.push(wid);
+                }
+            }
+            if prev_last_maximized_focus.is_none() {
+                prev_last_maximized_focus = inherited_lmf;
             }
         }
         self.pending_toplevel_placement.insert(
@@ -10386,6 +10517,8 @@ impl XdgShellHandler for KylverState {
                 prev_focus,
                 exited_fullscreen,
                 prev_last_fullscreen_focus,
+                exited_maximized,
+                prev_last_maximized_focus,
             },
         );
         self.foreign_toplevels
@@ -10710,9 +10843,11 @@ impl XdgDialogHandler for KylverState {
             return;
         };
         if is_modal {
+            let was_focused = self.core.focused_window() == Some(id);
             self.modal_windows.insert(id);
             self.sync_core_modal_parents();
-            self.apply_modal_presentation(id, &toplevel);
+            let restored_maximized = was_focused && self.restore_pending_maximized_for_modal(id);
+            self.apply_modal_presentation_with_focus_hint(id, &toplevel, restored_maximized);
         } else {
             let was_focused = self.core.focused_window() == Some(id);
             let parent_id = self.modal_parent_window(id);
