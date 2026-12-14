@@ -813,11 +813,11 @@ pub(crate) fn has_override_redirect_at(state: &KylverState, px: f64, py: f64) ->
         if !or_win.alive() || or_win.wl_surface().is_none() {
             continue;
         }
-        let geo = or_win.geometry();
-        if px >= f64::from(geo.loc.x)
-            && py >= f64::from(geo.loc.y)
-            && px < f64::from(geo.loc.x + geo.size.w.max(1))
-            && py < f64::from(geo.loc.y + geo.size.h.max(1))
+        let geo = state.x11_surface_logical_rect(or_win);
+        if px >= f64::from(geo.x)
+            && py >= f64::from(geo.y)
+            && px < f64::from(geo.x + geo.width.max(1.0))
+            && py < f64::from(geo.y + geo.height.max(1.0))
         {
             return true;
         }

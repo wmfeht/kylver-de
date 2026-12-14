@@ -10,11 +10,11 @@ use std::{
 };
 
 use anyhow::Context;
-use kylver_core::{Action, Rect, ResizeEdges, WindowId};
+use kylver_core::{Action, OutputId, Rect, ResizeEdges, WindowId};
 use smithay::{
     reexports::{
         calloop::{EventLoop, RegistrationToken},
-        wayland_server::{Resource, protocol::wl_surface::WlSurface},
+        wayland_server::{Client, Resource, protocol::wl_surface::WlSurface},
     },
     utils::{Logical, Rectangle, SERIAL_COUNTER},
     wayland::{
@@ -54,23 +54,44 @@ use crate::{
 /// Standard XSETTINGS unscaled DPI value (`96 DPI * 1024 = 98_304`).
 pub const XSETTINGS_UNSCALED_DPI: i32 = 98_304;
 
-/// Policy controlling how the compositor derives the XWayland client buffer scale factor and
-/// XSETTINGS DPI hints from active Wayland output scales.
+/// Policy controlling how the compositor maps XWayland output dimensions, window coordinates,
+/// pointer coordinates, and XSETTINGS DPI hints from active Wayland outputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum XWaylandScaleMode {
-    /// Rounds the maximum active output scale up to the next integer (`ceil(max_scale_120 / 120.0)`
-    /// clamped to `1.0..=4.0`) so X11 applications render crisp HiDPI assets on 1.25x-4.0x outputs.
+    /// Gives every independent output its exact native oriented physical pixel resolution in
+    /// XWayland (`zxdg_output_v1`) with per-output non-overlapping X11 pixel coordinates and 1:1
+    /// per-output X11 ↔ logical mapping for windows, override-redirect popups, pointer input, and
+    /// scene rendering (matching Hyprland's `force_zero_scaling`).
+    ///
+    /// On a mixed-scale setup (e.g. `1600×900 @ 1.0×` + `3840×2160 @ 1.5×`), X11 fullscreen games
+    /// see `1600×900` on the first display and `3840×2160` on the second display — never inflated
+    /// (`5120×2880`) and never downscaled (`2560×1440`).
     #[default]
-    Auto,
-    /// Passes the exact fractional maximum output scale (`max_scale_120 / 120.0`, clamped to
-    /// `1.0..=4.0`) directly to XWayland.
     Native,
-    /// Forces legacy `1.0x` unscaled XWayland rendering.
+    /// Legacy uniform integer-ceil client scale (`ceil(max_scale_120 / 120.0)` clamped to
+    /// `1.0..=4.0`) applied uniformly across all outputs via Smithay's `client_scale`.
+    Auto,
+    /// Forces legacy `1.0x` unscaled logical XWayland coordinates (outputs report logical size).
     Unscaled,
 }
 
-/// Computes the effective XWayland client scale factor from the maximum active output
-/// `max_scale_120` (in 1/120th units) and the configured [`XWaylandScaleMode`].
+impl XWaylandScaleMode {
+    /// Returns `true` when this mode exposes each independent output at its exact native physical
+    /// pixel dimensions in a dedicated per-output [`XWaylandOutputSpace`] (keeping Smithay's
+    /// uniform `client_scale` at `1.0`).
+    #[must_use]
+    pub const fn uses_per_output_native_space(self) -> bool {
+        matches!(self, Self::Native)
+    }
+}
+
+/// Computes the scalar XWayland scale factor from the maximum active output `max_scale_120`
+/// (in 1/120th units) and the configured [`XWaylandScaleMode`].
+///
+/// Under [`XWaylandScaleMode::Auto`] and [`XWaylandScaleMode::Unscaled`], this value is applied
+/// as Smithay's uniform `client_scale`. Under [`XWaylandScaleMode::Native`], per-output scaling is
+/// handled by [`XWaylandOutputSpace`] while this helper still computes the exact fractional scale
+/// (`max_scale_120 / 120.0`, clamped to `1.0..=4.0`) for fallback XSETTINGS DPI hints.
 #[must_use]
 pub fn compute_xwayland_scale(max_scale_120: u32, mode: XWaylandScaleMode) -> f64 {
     match mode {
@@ -79,6 +100,495 @@ pub fn compute_xwayland_scale(max_scale_120: u32, mode: XWaylandScaleMode) -> f6
             .ceil()
             .clamp(1.0, 4.0),
         XWaylandScaleMode::Native => (f64::from(max_scale_120.max(120)) / 120.0).clamp(1.0, 4.0),
+    }
+}
+
+/// Pure specification of one independent output for [`XWaylandOutputSpace`] construction.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct XWaylandOutputSpec {
+    /// Stable compositor output identifier.
+    pub output_id: OutputId,
+    /// Global logical bounding rectangle `(x, y, logical_w, logical_h)` in compositor space.
+    pub logical_rect: Rect,
+    /// Native physical oriented pixel dimensions `(phys_w, phys_h)` (already reflecting
+    /// 90°/270° rotation transforms).
+    pub physical_size: (i32, i32),
+    /// Output scale factor in 1/120th units (`>= 60`, e.g. `180` for `1.5×`).
+    pub scale_120: u32,
+}
+
+/// One independent output's bidirectional mapping between compositor logical coordinates and
+/// XWayland native physical pixel coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct XWaylandOutputEntry {
+    /// Stable compositor output identifier.
+    pub output_id: OutputId,
+    /// Global logical bounding rectangle `(x, y, logical_w, logical_h)` in compositor space.
+    pub logical_rect: Rect,
+    /// Non-overlapping native physical oriented rectangle `(x, y, phys_w, phys_h)` in X11 root
+    /// pixel coordinates (advertised via `zxdg_output_v1` to XWayland).
+    pub x11_rect: Rectangle<i32, Logical>,
+    /// Exact horizontal X11-pixels-per-logical-unit ratio (`x11_w / logical_w`).
+    pub scale_x: f64,
+    /// Exact vertical X11-pixels-per-logical-unit ratio (`x11_h / logical_h`).
+    pub scale_y: f64,
+    /// Nominal output scale factor (`scale_120 / 120.0`).
+    pub scale: f64,
+}
+
+/// Per-output physical X11 coordinate space laying out all independent outputs without overlap at
+/// their exact native oriented pixel resolutions and providing exact bidirectional logical ↔ X11
+/// coordinate conversion.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct XWaylandOutputSpace {
+    entries: Vec<XWaylandOutputEntry>,
+}
+
+const fn x11_rects_overlap(ax: i32, ay: i32, aw: i32, ah: i32, b: Rectangle<i32, Logical>) -> bool {
+    ax < b.loc.x + b.size.w && b.loc.x < ax + aw && ay < b.loc.y + b.size.h && b.loc.y < ay + ah
+}
+
+fn point_to_rect_dist_sq(px: f64, py: f64, rx: f64, ry: f64, rw: f64, rh: f64) -> f64 {
+    let cx = px.clamp(rx, rx + rw);
+    let cy = py.clamp(ry, ry + rh);
+    let dx = px - cx;
+    let dy = py - cy;
+    dx * dx + dy * dy
+}
+
+fn rect_intersection_area(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> f64 {
+    let (ax, ay, aw, ah) = a;
+    let (bx, by, bw, bh) = b;
+    let x0 = ax.max(bx);
+    let y0 = ay.max(by);
+    let x1 = (ax + aw).min(bx + bw);
+    let y1 = (ay + ah).min(by + bh);
+    if x1 > x0 && y1 > y0 {
+        (x1 - x0) * (y1 - y0)
+    } else {
+        0.0
+    }
+}
+
+impl XWaylandOutputSpace {
+    /// Builds an [`XWaylandOutputSpace`] from all independent enabled outputs in `outputs`.
+    #[must_use]
+    pub fn from_registry(outputs: &crate::output_registry::OutputRegistry) -> Self {
+        let specs: Vec<XWaylandOutputSpec> = outputs
+            .iter()
+            .filter(|out| out.is_independent())
+            .map(|out| {
+                let raw_w = i32::try_from(out.info.width.max(1)).unwrap_or(1);
+                let raw_h = i32::try_from(out.info.height.max(1)).unwrap_or(1);
+                let physical_size = if out.info.transform % 2 == 1 {
+                    (raw_h, raw_w)
+                } else {
+                    (raw_w, raw_h)
+                };
+                XWaylandOutputSpec {
+                    output_id: out.id,
+                    logical_rect: out.logical_rect,
+                    physical_size,
+                    scale_120: out.info.scale_120.max(60),
+                }
+            })
+            .collect();
+        Self::from_specs(&specs)
+    }
+
+    /// Builds a deterministic, non-overlapping, non-negative X11 physical output layout from pure
+    /// [`XWaylandOutputSpec`] entries, preserving left-to-right and top-to-bottom adjacency.
+    #[must_use]
+    pub fn from_specs(specs: &[XWaylandOutputSpec]) -> Self {
+        if specs.is_empty() {
+            return Self::default();
+        }
+
+        let mut sorted: Vec<XWaylandOutputSpec> = specs.to_vec();
+        sorted.sort_by_key(|s| {
+            (
+                s.logical_rect.x.round() as i32,
+                s.logical_rect.y.round() as i32,
+                s.output_id.0,
+            )
+        });
+
+        let min_lx = sorted
+            .iter()
+            .map(|s| s.logical_rect.x.round() as i32)
+            .min()
+            .unwrap_or(0);
+        let min_ly = sorted
+            .iter()
+            .map(|s| s.logical_rect.y.round() as i32)
+            .min()
+            .unwrap_or(0);
+
+        let mut placed: Vec<XWaylandOutputEntry> = Vec::with_capacity(sorted.len());
+        for spec in sorted {
+            let pw = spec.physical_size.0.max(1);
+            let ph = spec.physical_size.1.max(1);
+            let lx = spec.logical_rect.x.round() as i32;
+            let ly = spec.logical_rect.y.round() as i32;
+            let lw = (spec.logical_rect.width.round() as i32).max(1);
+            let lh = (spec.logical_rect.height.round() as i32).max(1);
+
+            let mut left_bound: Option<i32> = None;
+            let mut top_bound: Option<i32> = None;
+            for prev in &placed {
+                let prev_lx = prev.logical_rect.x.round() as i32;
+                let prev_ly = prev.logical_rect.y.round() as i32;
+                let prev_lw = (prev.logical_rect.width.round() as i32).max(1);
+                let prev_lh = (prev.logical_rect.height.round() as i32).max(1);
+                let v_overlap = ly < prev_ly + prev_lh && prev_ly < ly + lh;
+                let h_overlap = lx < prev_lx + prev_lw && prev_lx < lx + lw;
+                if prev_lx + prev_lw <= lx + 1 && v_overlap {
+                    let gap = (lx - (prev_lx + prev_lw)).max(0);
+                    let req_x = prev
+                        .x11_rect
+                        .loc
+                        .x
+                        .saturating_add(prev.x11_rect.size.w)
+                        .saturating_add(gap);
+                    left_bound = Some(left_bound.map_or(req_x, |cur| cur.max(req_x)));
+                }
+                if prev_ly + prev_lh <= ly + 1 && h_overlap {
+                    let gap = (ly - (prev_ly + prev_lh)).max(0);
+                    let req_y = prev
+                        .x11_rect
+                        .loc
+                        .y
+                        .saturating_add(prev.x11_rect.size.h)
+                        .saturating_add(gap);
+                    top_bound = Some(top_bound.map_or(req_y, |cur| cur.max(req_y)));
+                }
+            }
+
+            let mut cand_x = left_bound.unwrap_or(lx.saturating_sub(min_lx));
+            let mut cand_y = top_bound.unwrap_or(ly.saturating_sub(min_ly));
+
+            // Strictly eliminate any residual overlap against previously placed outputs.
+            while let Some(collider) = placed
+                .iter()
+                .find(|p| x11_rects_overlap(cand_x, cand_y, pw, ph, p.x11_rect))
+            {
+                let dx = (f64::from(spec.logical_rect.x)
+                    + f64::from(spec.logical_rect.width) * 0.5)
+                    - (f64::from(collider.logical_rect.x)
+                        + f64::from(collider.logical_rect.width) * 0.5);
+                let dy = (f64::from(spec.logical_rect.y)
+                    + f64::from(spec.logical_rect.height) * 0.5)
+                    - (f64::from(collider.logical_rect.y)
+                        + f64::from(collider.logical_rect.height) * 0.5);
+                if dx.abs() >= dy.abs() {
+                    cand_x = collider
+                        .x11_rect
+                        .loc
+                        .x
+                        .saturating_add(collider.x11_rect.size.w);
+                } else {
+                    cand_y = collider
+                        .x11_rect
+                        .loc
+                        .y
+                        .saturating_add(collider.x11_rect.size.h);
+                }
+            }
+
+            let logical_w = f64::from(spec.logical_rect.width.max(1.0));
+            let logical_h = f64::from(spec.logical_rect.height.max(1.0));
+            let scale_x = f64::from(pw) / logical_w;
+            let scale_y = f64::from(ph) / logical_h;
+            let scale = f64::from(spec.scale_120.max(60)) / 120.0;
+
+            placed.push(XWaylandOutputEntry {
+                output_id: spec.output_id,
+                logical_rect: spec.logical_rect,
+                x11_rect: Rectangle::new((cand_x, cand_y).into(), (pw, ph).into()),
+                scale_x,
+                scale_y,
+                scale,
+            });
+        }
+
+        // Normalize bounding origin to `(0, 0)` so all X11 CRTC positions are non-negative.
+        let min_xx = placed.iter().map(|e| e.x11_rect.loc.x).min().unwrap_or(0);
+        let min_xy = placed.iter().map(|e| e.x11_rect.loc.y).min().unwrap_or(0);
+        if min_xx != 0 || min_xy != 0 {
+            for entry in &mut placed {
+                entry.x11_rect.loc.x = entry.x11_rect.loc.x.saturating_sub(min_xx);
+                entry.x11_rect.loc.y = entry.x11_rect.loc.y.saturating_sub(min_xy);
+            }
+        }
+
+        Self { entries: placed }
+    }
+
+    /// Returns all mapped independent outputs in XWayland pixel space.
+    #[must_use]
+    pub fn entries(&self) -> &[XWaylandOutputEntry] {
+        &self.entries
+    }
+
+    /// Looks up the XWayland output entry for `output_id`.
+    #[must_use]
+    pub fn entry_for_output(&self, output_id: OutputId) -> Option<&XWaylandOutputEntry> {
+        self.entries.iter().find(|e| e.output_id == output_id)
+    }
+
+    /// Finds the output entry containing logical point `(px, py)`, falling back to the nearest
+    /// output entry when outside all output rectangles.
+    #[must_use]
+    pub fn entry_for_logical_point(&self, px: f64, py: f64) -> Option<&XWaylandOutputEntry> {
+        if let Some(hit) = self.entries.iter().find(|e| {
+            let rx = f64::from(e.logical_rect.x);
+            let ry = f64::from(e.logical_rect.y);
+            let rw = f64::from(e.logical_rect.width.max(1.0));
+            let rh = f64::from(e.logical_rect.height.max(1.0));
+            px >= rx && py >= ry && px < rx + rw && py < ry + rh
+        }) {
+            return Some(hit);
+        }
+        self.entries.iter().min_by(|a, b| {
+            let da = point_to_rect_dist_sq(
+                px,
+                py,
+                f64::from(a.logical_rect.x),
+                f64::from(a.logical_rect.y),
+                f64::from(a.logical_rect.width.max(1.0)),
+                f64::from(a.logical_rect.height.max(1.0)),
+            );
+            let db = point_to_rect_dist_sq(
+                px,
+                py,
+                f64::from(b.logical_rect.x),
+                f64::from(b.logical_rect.y),
+                f64::from(b.logical_rect.width.max(1.0)),
+                f64::from(b.logical_rect.height.max(1.0)),
+            );
+            da.total_cmp(&db)
+        })
+    }
+
+    /// Finds the output entry with the largest overlap against logical `rect`, falling back to
+    /// the entry nearest its center.
+    #[must_use]
+    pub fn entry_for_logical_rect(&self, rect: Rect) -> Option<&XWaylandOutputEntry> {
+        let rx = f64::from(rect.x);
+        let ry = f64::from(rect.y);
+        let rw = f64::from(rect.width.max(1.0));
+        let rh = f64::from(rect.height.max(1.0));
+        let mut best: Option<(&XWaylandOutputEntry, f64)> = None;
+        for entry in &self.entries {
+            let area = rect_intersection_area(
+                (rx, ry, rw, rh),
+                (
+                    f64::from(entry.logical_rect.x),
+                    f64::from(entry.logical_rect.y),
+                    f64::from(entry.logical_rect.width.max(1.0)),
+                    f64::from(entry.logical_rect.height.max(1.0)),
+                ),
+            );
+            if area > 0.0 && best.is_none_or(|(_, best_area)| area > best_area) {
+                best = Some((entry, area));
+            }
+        }
+        best.map(|(e, _)| e)
+            .or_else(|| self.entry_for_logical_point(rx + rw * 0.5, ry + rh * 0.5))
+    }
+
+    /// Finds the output entry containing X11 pixel point `(x, y)`, falling back to the nearest
+    /// output entry when outside all X11 output rectangles.
+    #[must_use]
+    pub fn entry_for_x11_point(&self, x: f64, y: f64) -> Option<&XWaylandOutputEntry> {
+        if let Some(hit) = self.entries.iter().find(|e| {
+            let rx = f64::from(e.x11_rect.loc.x);
+            let ry = f64::from(e.x11_rect.loc.y);
+            let rw = f64::from(e.x11_rect.size.w.max(1));
+            let rh = f64::from(e.x11_rect.size.h.max(1));
+            x >= rx && y >= ry && x < rx + rw && y < ry + rh
+        }) {
+            return Some(hit);
+        }
+        self.entries.iter().min_by(|a, b| {
+            let da = point_to_rect_dist_sq(
+                x,
+                y,
+                f64::from(a.x11_rect.loc.x),
+                f64::from(a.x11_rect.loc.y),
+                f64::from(a.x11_rect.size.w.max(1)),
+                f64::from(a.x11_rect.size.h.max(1)),
+            );
+            let db = point_to_rect_dist_sq(
+                x,
+                y,
+                f64::from(b.x11_rect.loc.x),
+                f64::from(b.x11_rect.loc.y),
+                f64::from(b.x11_rect.size.w.max(1)),
+                f64::from(b.x11_rect.size.h.max(1)),
+            );
+            da.total_cmp(&db)
+        })
+    }
+
+    /// Finds the output entry with the largest overlap against X11 pixel `rect`, falling back to
+    /// the entry nearest its center.
+    #[must_use]
+    pub fn entry_for_x11_rect(
+        &self,
+        rect: Rectangle<i32, Logical>,
+    ) -> Option<&XWaylandOutputEntry> {
+        let rx = f64::from(rect.loc.x);
+        let ry = f64::from(rect.loc.y);
+        let rw = f64::from(rect.size.w.max(1));
+        let rh = f64::from(rect.size.h.max(1));
+        let mut best: Option<(&XWaylandOutputEntry, f64)> = None;
+        for entry in &self.entries {
+            let area = rect_intersection_area(
+                (rx, ry, rw, rh),
+                (
+                    f64::from(entry.x11_rect.loc.x),
+                    f64::from(entry.x11_rect.loc.y),
+                    f64::from(entry.x11_rect.size.w.max(1)),
+                    f64::from(entry.x11_rect.size.h.max(1)),
+                ),
+            );
+            if area > 0.0 && best.is_none_or(|(_, best_area)| area > best_area) {
+                best = Some((entry, area));
+            }
+        }
+        best.map(|(e, _)| e)
+            .or_else(|| self.entry_for_x11_point(rx + rw * 0.5, ry + rh * 0.5))
+    }
+
+    /// Maps a compositor logical rectangle `rect` into X11 physical pixel coordinates on
+    /// `preferred_output` (falling back to the output overlapping `rect`).
+    ///
+    /// Edge-based rounding (`round(x1) - round(x0)`) guarantees that fullscreen and adjacent tiled
+    /// windows align exactly with native output boundaries without 1px gaps or overflows.
+    #[must_use]
+    pub fn logical_rect_to_x11(
+        &self,
+        rect: Rect,
+        preferred_output: Option<OutputId>,
+    ) -> Rectangle<i32, Logical> {
+        let Some(entry) = preferred_output
+            .and_then(|oid| self.entry_for_output(oid))
+            .or_else(|| self.entry_for_logical_rect(rect))
+        else {
+            return Rectangle::new(
+                (rect.x.round() as i32, rect.y.round() as i32).into(),
+                (
+                    (rect.width.round() as i32).max(1),
+                    (rect.height.round() as i32).max(1),
+                )
+                    .into(),
+            );
+        };
+        let x0 = f64::from(entry.x11_rect.loc.x)
+            + (f64::from(rect.x) - f64::from(entry.logical_rect.x)) * entry.scale_x;
+        let y0 = f64::from(entry.x11_rect.loc.y)
+            + (f64::from(rect.y) - f64::from(entry.logical_rect.y)) * entry.scale_y;
+        let x1 = f64::from(entry.x11_rect.loc.x)
+            + (f64::from(rect.x + rect.width.max(1.0)) - f64::from(entry.logical_rect.x))
+                * entry.scale_x;
+        let y1 = f64::from(entry.x11_rect.loc.y)
+            + (f64::from(rect.y + rect.height.max(1.0)) - f64::from(entry.logical_rect.y))
+                * entry.scale_y;
+        let ix0 = x0.round() as i32;
+        let iy0 = y0.round() as i32;
+        let iw = (x1.round() as i32 - ix0).max(1);
+        let ih = (y1.round() as i32 - iy0).max(1);
+        Rectangle::new((ix0, iy0).into(), (iw, ih).into())
+    }
+
+    /// Maps an X11 physical pixel rectangle `rect` back into compositor logical coordinates.
+    ///
+    /// Selects the output containing `rect` in X11 space (preferring `preferred_output` only when
+    /// `rect` does not intersect any other output or when `preferred_output` itself contains
+    /// `rect`), ensuring menus and floating requests map accurately on their actual output.
+    #[must_use]
+    pub fn x11_rect_to_logical(
+        &self,
+        rect: Rectangle<i32, Logical>,
+        preferred_output: Option<OutputId>,
+    ) -> Rect {
+        let hit_entry = self.entry_for_x11_rect(rect);
+        let entry = match (
+            preferred_output.and_then(|oid| self.entry_for_output(oid)),
+            hit_entry,
+        ) {
+            (Some(pref), Some(hit)) => {
+                // Keep `preferred_output` when `rect` overlaps it, or when `rect` is outside all
+                // X11 outputs; switch to `hit` when the X11 rect genuinely lives on another output.
+                let pref_area = rect_intersection_area(
+                    (
+                        f64::from(rect.loc.x),
+                        f64::from(rect.loc.y),
+                        f64::from(rect.size.w.max(1)),
+                        f64::from(rect.size.h.max(1)),
+                    ),
+                    (
+                        f64::from(pref.x11_rect.loc.x),
+                        f64::from(pref.x11_rect.loc.y),
+                        f64::from(pref.x11_rect.size.w.max(1)),
+                        f64::from(pref.x11_rect.size.h.max(1)),
+                    ),
+                );
+                if pref_area > 0.0 {
+                    Some(pref)
+                } else {
+                    Some(hit)
+                }
+            }
+            (Some(pref), None) => Some(pref),
+            (None, hit) => hit,
+        };
+
+        let Some(entry) = entry else {
+            return Rect::new(
+                rect.loc.x as f32,
+                rect.loc.y as f32,
+                rect.size.w.max(1) as f32,
+                rect.size.h.max(1) as f32,
+            );
+        };
+        let lx = f64::from(entry.logical_rect.x)
+            + f64::from(rect.loc.x - entry.x11_rect.loc.x) / entry.scale_x;
+        let ly = f64::from(entry.logical_rect.y)
+            + f64::from(rect.loc.y - entry.x11_rect.loc.y) / entry.scale_y;
+        let lw = (f64::from(rect.size.w.max(1)) / entry.scale_x).max(1.0);
+        let lh = (f64::from(rect.size.h.max(1)) / entry.scale_y).max(1.0);
+        Rect::new(lx as f32, ly as f32, lw as f32, lh as f32)
+    }
+
+    /// Converts an X11 physical pixel `(width, height)` size on `preferred_output` into rounded
+    /// logical dimensions (preserving `0` for unconstrained hints when `preserve_zero` is `true`).
+    #[must_use]
+    pub fn x11_size_to_logical(
+        &self,
+        width: i32,
+        height: i32,
+        preferred_output: Option<OutputId>,
+        preserve_zero: bool,
+    ) -> (i32, i32) {
+        let Some(entry) = preferred_output
+            .and_then(|oid| self.entry_for_output(oid))
+            .or_else(|| self.entries.first())
+        else {
+            return (width, height);
+        };
+        let map_dim = |v: i32, s: f64| -> i32 {
+            if preserve_zero && v <= 0 {
+                0
+            } else {
+                (f64::from(v.max(1)) / s).round().max(1.0) as i32
+            }
+        };
+        (
+            map_dim(width, entry.scale_x),
+            map_dim(height, entry.scale_y),
+        )
     }
 }
 
@@ -896,6 +1406,25 @@ fn target_xwayland_scale(state: &KylverState) -> f64 {
     compute_xwayland_scale(max_scale_120, state.xwayland_scale_mode)
 }
 
+fn target_xwayland_client_scale(state: &KylverState) -> f64 {
+    if state.xwayland_uses_per_output_native_space() {
+        1.0
+    } else {
+        target_xwayland_scale(state)
+    }
+}
+
+fn target_xwayland_dpi_scale(state: &KylverState) -> f64 {
+    if state.xwayland_uses_per_output_native_space() {
+        state
+            .primary_output()
+            .map(|out| (f64::from(out.info.scale_120.max(120)) / 120.0).clamp(1.0, 4.0))
+            .unwrap_or_else(|| target_xwayland_scale(state))
+    } else {
+        target_xwayland_scale(state)
+    }
+}
+
 fn x11_surface_bounds(surface: &X11Surface) -> Rect {
     let geo = surface.geometry();
     Rect::new(
@@ -929,7 +1458,7 @@ fn spawn_xwayland_source(
     )
     .context("failed to spawn Xwayland (is xorg-xwayland installed?)")?;
 
-    let initial_scale = target_xwayland_scale(state);
+    let initial_scale = target_xwayland_client_scale(state);
     if let Some(data) = client.get_data::<XWaylandClientData>() {
         data.compositor_state.set_client_scale(initial_scale);
     }
@@ -1012,7 +1541,7 @@ impl XWaylandShellHandler for KylverState {
                 }
             }
         } else if surface.is_override_redirect() {
-            let bounds = x11_surface_bounds(&surface);
+            let bounds = self.x11_surface_logical_rect(&surface);
             self.update_surface_outputs(&wl_surface, bounds);
         }
         self.needs_redraw = true;
@@ -1074,7 +1603,7 @@ impl XwmHandler for KylverState {
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
         let x11_id = window.window_id();
         if let Some(wl) = window.wl_surface() {
-            let bounds = x11_surface_bounds(&window);
+            let bounds = self.x11_surface_logical_rect(&window);
             self.update_surface_outputs(&wl, bounds);
         }
         if !self
@@ -1121,13 +1650,13 @@ impl XwmHandler for KylverState {
             .unwrap_or(current.size.h)
             .max(1);
 
+        let req_raw = Rectangle::new((req_x, req_y).into(), (req_w, req_h).into());
+
         if window.is_override_redirect() {
-            let _ = window.configure(Rectangle::new((req_x, req_y).into(), (req_w, req_h).into()));
+            let _ = window.configure(req_raw);
             if let Some(wl) = window.wl_surface() {
-                self.update_surface_outputs(
-                    &wl,
-                    Rect::new(req_x as f32, req_y as f32, req_w as f32, req_h as f32),
-                );
+                let bounds = self.x11_rect_to_logical(req_raw, None);
+                self.update_surface_outputs(&wl, bounds);
             }
             self.sync_pointer_focus_if_changed(self.elapsed_ms());
             self.needs_redraw = true;
@@ -1135,23 +1664,25 @@ impl XwmHandler for KylverState {
         }
 
         if let Some(&win_id) = self.x11_to_window.get(&window.window_id()) {
+            let preferred_output = self.core.output_for_window(win_id);
             let allow_client_rect = self.core.is_floating_layout()
                 || self.core.window(win_id).is_some_and(|w| w.floating);
             if allow_client_rect {
+                let req_logical = self.x11_rect_to_logical(req_raw, preferred_output);
                 let insets = crate::ssd_input::floating_window_ssd_insets(
                     self,
                     win_id,
                     kylver_ssd::SsdNegotiationPolicy::default(),
                 );
-                let out = self.core.output_size();
-                let top = self.core.top_inset();
-                let max_w = (out.width as f32).max(1.0);
-                let max_h = ((out.height - top).max(1)) as f32;
-                let outer_w = (req_w as f32 + insets.left + insets.right).min(max_w);
-                let outer_h = (req_h as f32 + insets.top + insets.bottom).min(max_h);
-                let outer_x = (req_x as f32 - insets.left).clamp(0.0, (max_w - outer_w).max(0.0));
-                let outer_y = (req_y as f32 - insets.top)
-                    .clamp(top as f32, (out.height as f32 - outer_h).max(top as f32));
+                let usable = self.usable_rect_for_window(win_id);
+                let max_w = usable.width.max(1.0);
+                let max_h = usable.height.max(1.0);
+                let outer_w = (req_logical.width + insets.left + insets.right).min(max_w);
+                let outer_h = (req_logical.height + insets.top + insets.bottom).min(max_h);
+                let outer_x = (req_logical.x - insets.left)
+                    .clamp(usable.x, (usable.x + max_w - outer_w).max(usable.x));
+                let outer_y = (req_logical.y - insets.top)
+                    .clamp(usable.y, (usable.y + max_h - outer_h).max(usable.y));
                 let outer_rect = Rect::new(outer_x, outer_y, outer_w, outer_h);
                 self.dispatch(Action::SetFloatingRect {
                     id: win_id,
@@ -1164,9 +1695,9 @@ impl XwmHandler for KylverState {
                     id: win_id,
                     size: kylver_core::Size::new(content_w, content_h),
                 });
-                let x11_rect = Rectangle::new(
-                    (content_rect.x.round() as i32, content_rect.y.round() as i32).into(),
-                    (content_w, content_h).into(),
+                let x11_rect = self.logical_rect_to_x11(
+                    content_rect,
+                    self.core.output_for_window(win_id).or(preferred_output),
                 );
                 let _ = window.configure(x11_rect);
             } else if let Some(pose) = self.core.window(win_id).map(|w| w.desired_pose.clone()) {
@@ -1177,18 +1708,11 @@ impl XwmHandler for KylverState {
                     kylver_ssd::SsdNegotiationPolicy::default(),
                 );
                 let content_rect = insets.content_rect(pose.rect);
-                let rect = Rectangle::new(
-                    (content_rect.x.round() as i32, content_rect.y.round() as i32).into(),
-                    (
-                        (content_rect.width.round() as i32).max(1),
-                        (content_rect.height.round() as i32).max(1),
-                    )
-                        .into(),
-                );
+                let rect = self.logical_rect_to_x11(content_rect, preferred_output);
                 let _ = window.configure(rect);
             }
         } else {
-            let _ = window.configure(Rectangle::new((req_x, req_y).into(), (req_w, req_h).into()));
+            let _ = window.configure(req_raw);
         }
         self.needs_redraw = true;
     }
@@ -1203,15 +1727,8 @@ impl XwmHandler for KylverState {
         if window.is_override_redirect()
             && let Some(wl) = window.wl_surface()
         {
-            self.update_surface_outputs(
-                &wl,
-                Rect::new(
-                    geometry.loc.x as f32,
-                    geometry.loc.y as f32,
-                    geometry.size.w.max(1) as f32,
-                    geometry.size.h.max(1) as f32,
-                ),
-            );
+            let bounds = self.x11_rect_to_logical(geometry, None);
+            self.update_surface_outputs(&wl, bounds);
         }
         self.needs_redraw = true;
     }
@@ -1584,23 +2101,209 @@ impl KylverState {
         }
     }
 
-    /// Synchronizes XWayland client scaling (`CompositorClientState::set_client_scale`), XRandR
-    /// primary output, `XSETTINGS` (`Xft/DPI`, `Gdk/WindowScalingFactor`, `Gdk/UnscaledDPI`),
-    /// scaled X11 root cursor, and (when non-headless) X11 `RESOURCE_MANAGER` `Xft.dpi` from the
-    /// active non-mirrored enabled outputs and [`Self::xwayland_scale_mode`].
+    /// Returns `true` when [`Self::xwayland_scale_mode`] uses per-output native physical geometry
+    /// via [`XWaylandOutputSpace`].
+    #[must_use]
+    pub const fn xwayland_uses_per_output_native_space(&self) -> bool {
+        self.xwayland_scale_mode.uses_per_output_native_space()
+    }
+
+    /// Returns `true` when `client` is the XWayland Wayland client (matched either via Smithay's
+    /// [`XWaylandClientData`] attachment or via [`Self::xwayland_client`]).
+    #[must_use]
+    pub fn is_xwayland_client(&self, client: &Client) -> bool {
+        client.get_data::<XWaylandClientData>().is_some()
+            || self.xwayland_client.as_ref().is_some_and(|xw| xw == client)
+    }
+
+    /// Returns the active per-output XWayland physical pixel coordinate space.
+    #[must_use]
+    pub const fn xwayland_output_space(&self) -> &XWaylandOutputSpace {
+        &self.xwayland_output_space
+    }
+
+    /// Returns the `(scale_x, scale_y)` X11-pixels-per-logical-unit factors for `output_id` in
+    /// per-output native mode (or `(1.0, 1.0)` when unavailable or in uniform mode).
+    #[must_use]
+    pub fn xwayland_scale_for_output(&self, output_id: OutputId) -> (f64, f64) {
+        if !self.xwayland_uses_per_output_native_space() {
+            return (1.0, 1.0);
+        }
+        self.xwayland_output_space
+            .entry_for_output(output_id)
+            .or_else(|| self.xwayland_output_space.entries().first())
+            .map_or((1.0, 1.0), |e| (e.scale_x, e.scale_y))
+    }
+
+    /// Returns the `(scale_x, scale_y)` X11-pixels-per-logical-unit factors for managed window
+    /// `win_id` in per-output native mode.
+    #[must_use]
+    pub fn xwayland_scale_for_window(&self, win_id: WindowId) -> (f64, f64) {
+        if !self.xwayland_uses_per_output_native_space() {
+            return (1.0, 1.0);
+        }
+        let oid = self
+            .core
+            .output_for_window(win_id)
+            .or_else(|| self.primary_output().map(|o| o.id));
+        oid.map_or((1.0, 1.0), |id| self.xwayland_scale_for_output(id))
+    }
+
+    /// Returns the `(scale_x, scale_y)` X11-pixels-per-logical-unit factors for an `X11Surface`
+    /// (managed or override-redirect) in per-output native mode.
+    #[must_use]
+    pub fn xwayland_scale_for_x11_surface(&self, surface: &X11Surface) -> (f64, f64) {
+        if !self.xwayland_uses_per_output_native_space() {
+            return (1.0, 1.0);
+        }
+        if let Some(&win_id) = self.x11_to_window.get(&surface.window_id()) {
+            return self.xwayland_scale_for_window(win_id);
+        }
+        self.xwayland_output_space
+            .entry_for_x11_rect(surface.geometry())
+            .or_else(|| {
+                self.primary_output()
+                    .and_then(|o| self.xwayland_output_space.entry_for_output(o.id))
+            })
+            .or_else(|| self.xwayland_output_space.entries().first())
+            .map_or((1.0, 1.0), |e| (e.scale_x, e.scale_y))
+    }
+
+    /// Returns `Some((scale_x, scale_y))` when `surface` belongs to an XWayland managed or
+    /// override-redirect window under per-output native XWayland scaling so rendering and
+    /// committed-size tracking divide its raw X11 pixel buffer size into logical compositor units.
+    #[must_use]
+    pub fn xwayland_surface_scale(&self, surface: &WlSurface) -> Option<(f64, f64)> {
+        if !self.xwayland_uses_per_output_native_space() {
+            return None;
+        }
+        if let Some(&win_id) = self.surface_to_window.get(&surface.id())
+            && (matches!(self.windows.get(&win_id), Some(ManagedWindow::X11(_)))
+                || surface
+                    .client()
+                    .as_ref()
+                    .is_some_and(|c| self.is_xwayland_client(c)))
+        {
+            return Some(self.xwayland_scale_for_window(win_id));
+        }
+        if let Some(or_win) = self
+            .override_redirect_windows
+            .iter()
+            .rev()
+            .find(|w| w.wl_surface().as_ref() == Some(surface))
+        {
+            return Some(self.xwayland_scale_for_x11_surface(or_win));
+        }
+        None
+    }
+
+    /// Returns `Some((scale_x, scale_y))` when pointer/touch coordinates delivered to `surface`
+    /// must be multiplied from compositor logical units into X11 pixel coordinates.
+    #[must_use]
+    pub fn xwayland_pointer_scale_for_x11(&self, surface: &X11Surface) -> Option<(f64, f64)> {
+        if !self.xwayland_uses_per_output_native_space() {
+            return None;
+        }
+        Some(self.xwayland_scale_for_x11_surface(surface))
+    }
+
+    /// Converts a compositor logical rectangle into the `Rectangle<i32, Logical>` passed to
+    /// [`X11Surface::configure`].
+    ///
+    /// Under [`XWaylandScaleMode::Native`], maps through [`Self::xwayland_output_space`] into
+    /// exact per-output X11 physical pixel coordinates (with Smithay's `client_scale == 1.0`).
+    /// Under uniform modes (`Auto`, `Unscaled`), passes rounded logical coordinates directly so
+    /// Smithay's `client_scale` performs the uniform scaling.
+    #[must_use]
+    pub fn logical_rect_to_x11(
+        &self,
+        rect: Rect,
+        preferred_output: Option<OutputId>,
+    ) -> Rectangle<i32, Logical> {
+        if self.xwayland_uses_per_output_native_space() {
+            self.xwayland_output_space
+                .logical_rect_to_x11(rect, preferred_output)
+        } else {
+            Rectangle::new(
+                (rect.x.round() as i32, rect.y.round() as i32).into(),
+                (
+                    (rect.width.round() as i32).max(1),
+                    (rect.height.round() as i32).max(1),
+                )
+                    .into(),
+            )
+        }
+    }
+
+    /// Converts an incoming [`X11Surface`] geometry rectangle (in X11 physical pixel space under
+    /// [`XWaylandScaleMode::Native`], or already logical under uniform modes) into compositor
+    /// logical coordinates.
+    #[must_use]
+    pub fn x11_rect_to_logical(
+        &self,
+        rect: Rectangle<i32, Logical>,
+        preferred_output: Option<OutputId>,
+    ) -> Rect {
+        if self.xwayland_uses_per_output_native_space() {
+            self.xwayland_output_space
+                .x11_rect_to_logical(rect, preferred_output)
+        } else {
+            Rect::new(
+                rect.loc.x as f32,
+                rect.loc.y as f32,
+                rect.size.w.max(1) as f32,
+                rect.size.h.max(1) as f32,
+            )
+        }
+    }
+
+    /// Returns the compositor logical bounding rectangle of `surface` (converting from per-output
+    /// X11 pixel coordinates under [`XWaylandScaleMode::Native`]).
+    #[must_use]
+    pub fn x11_surface_logical_rect(&self, surface: &X11Surface) -> Rect {
+        if !self.xwayland_uses_per_output_native_space() {
+            return x11_surface_bounds(surface);
+        }
+        let preferred_output = self
+            .x11_to_window
+            .get(&surface.window_id())
+            .and_then(|&win_id| self.core.output_for_window(win_id));
+        self.x11_rect_to_logical(surface.geometry(), preferred_output)
+    }
+
+    /// Synchronizes XWayland per-output native coordinate space ([`XWaylandOutputSpace`]),
+    /// `zxdg_output_v1` geometry, Smithay client scaling (`CompositorClientState::set_client_scale`),
+    /// XRandR primary output, `XSETTINGS` (`Xft/DPI`, `Gdk/WindowScalingFactor`,
+    /// `Gdk/UnscaledDPI`), scaled X11 root cursor, and (when non-headless) X11 `RESOURCE_MANAGER`
+    /// `Xft.dpi` from the active non-mirrored enabled outputs and [`Self::xwayland_scale_mode`].
     pub fn sync_xwayland_scale(&mut self) {
-        let scale = target_xwayland_scale(self);
-        let (xft_dpi, gdk_scale, gdk_unscaled_dpi) = xft_dpi_for_scale(scale);
-        let scale_120_for_cursor = (scale * 120.0).round().clamp(120.0, 480.0) as u32;
+        let new_space = XWaylandOutputSpace::from_registry(&self.outputs);
+        let space_changed = new_space != self.xwayland_output_space;
+        self.xwayland_output_space = new_space;
+
+        let mode_changed = self.last_xwayland_scale_mode != Some(self.xwayland_scale_mode);
+        self.last_xwayland_scale_mode = Some(self.xwayland_scale_mode);
+
+        let client_scale = target_xwayland_client_scale(self);
+        let dpi_scale = target_xwayland_dpi_scale(self);
+        let (xft_dpi, gdk_scale, gdk_unscaled_dpi) = xft_dpi_for_scale(dpi_scale);
+        let scale_120_for_cursor = (client_scale * 120.0).round().clamp(120.0, 480.0) as u32;
 
         let mut client_scale_changed = false;
-        if let Some(ref client) = self.xwayland_client
-            && let Some(data) = client.get_data::<XWaylandClientData>()
-        {
-            let prev_scale = data.compositor_state.client_scale();
-            if (prev_scale - scale).abs() > f64::EPSILON {
-                data.compositor_state.set_client_scale(scale);
-                client_scale_changed = true;
+        if let Some(ref client) = self.xwayland_client {
+            let comp_state = if let Some(data) = client.get_data::<XWaylandClientData>() {
+                Some(&data.compositor_state)
+            } else {
+                client
+                    .get_data::<crate::state::ClientState>()
+                    .map(|data| &data.compositor_state)
+            };
+            if let Some(comp_state) = comp_state {
+                let prev_scale = comp_state.client_scale();
+                if (prev_scale - client_scale).abs() > f64::EPSILON {
+                    comp_state.set_client_scale(client_scale);
+                    client_scale_changed = true;
+                }
             }
         }
 
@@ -1608,7 +2311,16 @@ impl KylverState {
             for out in self.outputs.iter() {
                 out.wl_output.change_current_state(None, None, None, None);
             }
+        }
+
+        self.sync_xdg_outputs();
+
+        if client_scale_changed || space_changed || mode_changed {
             self.sync_x11_geometries_force(true);
+            let x11_win_ids: Vec<WindowId> = self.x11_to_window.values().copied().collect();
+            for wid in x11_win_ids {
+                let _ = self.sync_window_size_hints(wid);
+            }
         }
 
         let (cursor_theme, cursor_size) = self.effective_cursor_config();
@@ -1636,7 +2348,7 @@ impl KylverState {
             apply_scaled_x11_cursor(xwm, scale_120_for_cursor, &cursor_theme, cursor_size);
         }
 
-        let resource_dpi = (96.0 * scale).round() as i32;
+        let resource_dpi = (96.0 * dpi_scale).round() as i32;
         if !self.headless_mode
             && let Some(display) = self.xwayland_display.clone()
             && self.last_xwayland_xft_dpi != Some(resource_dpi)
@@ -1647,15 +2359,14 @@ impl KylverState {
     }
 
     /// Updates the live XWayland root cursor bitmap using the active `(cursor_theme, cursor_size)`
-    /// at the primary output's effective scale.
+    /// matched to XWayland's active Wayland `client_scale`.
     pub fn sync_xwayland_cursor(&mut self) {
-        let scale_120 = self
-            .primary_output()
-            .map(|out| out.info.scale_120.max(60))
-            .unwrap_or_else(|| {
-                let scale = target_xwayland_scale(self);
-                (scale * 120.0).round().clamp(120.0, 480.0) as u32
-            });
+        let scale_120 = if self.xwayland_uses_per_output_native_space() {
+            120
+        } else {
+            let client_scale = target_xwayland_client_scale(self);
+            (client_scale * 120.0).round().clamp(120.0, 480.0) as u32
+        };
         let (cursor_theme, cursor_size) = self.effective_cursor_config();
         if let Some(xwm) = self.xwm.as_mut() {
             apply_scaled_x11_cursor(xwm, scale_120, &cursor_theme, cursor_size);
@@ -1670,7 +2381,7 @@ impl KylverState {
 
         let id = self.core.allocate_window_id();
         let auto_float = should_auto_float_x11(&window);
-        let initial_geo = window.geometry();
+        let initial_raw_geo = window.geometry();
         let title = window.title();
         let class = window.class();
         let transient_parent = window
@@ -1679,6 +2390,32 @@ impl KylverState {
             .filter(|&pid| pid != id && self.core.window(pid).is_some());
         let target_workspace =
             transient_parent.and_then(|pid| self.core.window(pid).map(|w| w.workspace));
+        let predicted_output = transient_parent
+            .and_then(|pid| self.core.output_for_window(pid))
+            .or_else(|| Some(self.core.focused_output()));
+        let initial_geo = if self.xwayland_uses_per_output_native_space() {
+            if initial_raw_geo.loc.x == 0 && initial_raw_geo.loc.y == 0 {
+                let (lw, lh) = self.xwayland_output_space.x11_size_to_logical(
+                    initial_raw_geo.size.w,
+                    initial_raw_geo.size.h,
+                    predicted_output,
+                    false,
+                );
+                Rectangle::new((0, 0).into(), (lw, lh).into())
+            } else {
+                let r = self.x11_rect_to_logical(initial_raw_geo, predicted_output);
+                Rectangle::new(
+                    (r.x.round() as i32, r.y.round() as i32).into(),
+                    (
+                        (r.width.round() as i32).max(1),
+                        (r.height.round() as i32).max(1),
+                    )
+                        .into(),
+                )
+            }
+        } else {
+            initial_raw_geo
+        };
 
         if let Some(wl) = window.wl_surface() {
             self.surface_to_window.insert(wl.id(), id);
@@ -1928,14 +2665,8 @@ impl KylverState {
                     kylver_ssd::SsdNegotiationPolicy::default(),
                 );
                 let content_rect = insets.content_rect(win.desired_pose.rect);
-                let rect = Rectangle::new(
-                    (content_rect.x.round() as i32, content_rect.y.round() as i32).into(),
-                    (
-                        (content_rect.width.round() as i32).max(1),
-                        (content_rect.height.round() as i32).max(1),
-                    )
-                        .into(),
-                );
+                let rect =
+                    self.logical_rect_to_x11(content_rect, self.core.output_for_window(win_id));
                 let _ = x11.configure(rect);
                 let _ = x11.set_activated(focused == Some(win_id));
             }
@@ -1953,14 +2684,7 @@ impl KylverState {
                 kylver_ssd::SsdNegotiationPolicy::default(),
             );
             let content_rect = insets.content_rect(win.desired_pose.rect);
-            let rect = Rectangle::new(
-                (content_rect.x.round() as i32, content_rect.y.round() as i32).into(),
-                (
-                    (content_rect.width.round() as i32).max(1),
-                    (content_rect.height.round() as i32).max(1),
-                )
-                    .into(),
-            );
+            let rect = self.logical_rect_to_x11(content_rect, self.core.output_for_window(win.id));
             if x11.geometry() != rect {
                 let _ = x11.configure(rect);
             }
@@ -3101,5 +3825,275 @@ mod tests {
             SERIAL_COUNTER.next_serial(),
         );
         assert!(state.test_xwm_selection_readvertisements.is_empty());
+    }
+
+    #[test]
+    fn xwayland_scale_mode_defaults_to_native_per_output_space() {
+        use super::XWaylandScaleMode;
+
+        assert_eq!(XWaylandScaleMode::default(), XWaylandScaleMode::Native);
+        assert!(XWaylandScaleMode::Native.uses_per_output_native_space());
+        assert!(!XWaylandScaleMode::Auto.uses_per_output_native_space());
+        assert!(!XWaylandScaleMode::Unscaled.uses_per_output_native_space());
+    }
+
+    #[test]
+    fn xwayland_output_space_single_4k_fractional_rotated_and_non_integer_divisible() {
+        use kylver_core::{OutputId, Rect};
+        use smithay::utils::{Logical, Rectangle};
+
+        use super::{XWaylandOutputSpace, XWaylandOutputSpec};
+
+        // 1. Single 4K output at 1.5x (logical 2560x1440): X11 sees exact 3840x2160.
+        let space = XWaylandOutputSpace::from_specs(&[XWaylandOutputSpec {
+            output_id: OutputId(1),
+            logical_rect: Rect::new(0.0, 0.0, 2560.0, 1440.0),
+            physical_size: (3840, 2160),
+            scale_120: 180,
+        }]);
+        let entry = space.entry_for_output(OutputId(1)).expect("output 1");
+        assert_eq!(
+            entry.x11_rect,
+            Rectangle::new((0, 0).into(), (3840, 2160).into())
+        );
+        assert!((entry.scale_x - 1.5).abs() < 1e-9);
+        assert!((entry.scale_y - 1.5).abs() < 1e-9);
+        assert_eq!(
+            space.logical_rect_to_x11(Rect::new(0.0, 0.0, 2560.0, 1440.0), Some(OutputId(1))),
+            Rectangle::new((0, 0).into(), (3840, 2160).into()),
+        );
+        assert_eq!(
+            space.x11_rect_to_logical(
+                Rectangle::<i32, Logical>::new((0, 0).into(), (3840, 2160).into()),
+                Some(OutputId(1)),
+            ),
+            Rect::new(0.0, 0.0, 2560.0, 1440.0),
+        );
+
+        // 2. Rotated 4K portrait (Transform::_90: oriented physical 2160x3840, logical 1440x2560).
+        let portrait = XWaylandOutputSpace::from_specs(&[XWaylandOutputSpec {
+            output_id: OutputId(1),
+            logical_rect: Rect::new(0.0, 0.0, 1440.0, 2560.0),
+            physical_size: (2160, 3840),
+            scale_120: 180,
+        }]);
+        let p_entry = portrait
+            .entry_for_output(OutputId(1))
+            .expect("portrait output");
+        assert_eq!(
+            p_entry.x11_rect,
+            Rectangle::new((0, 0).into(), (2160, 3840).into())
+        );
+        assert_eq!(
+            portrait.logical_rect_to_x11(Rect::new(0.0, 0.0, 1440.0, 2560.0), Some(OutputId(1))),
+            Rectangle::new((0, 0).into(), (2160, 3840).into()),
+        );
+
+        // 3. Non-integer-divisible 2560x1440 @ 1.5x (logical 1707x960): fullscreen maps to exact
+        //    2560x1440 (not 2561x1440) and split halves tile seamlessly with zero gap/overlap.
+        let qhd = XWaylandOutputSpace::from_specs(&[XWaylandOutputSpec {
+            output_id: OutputId(1),
+            logical_rect: Rect::new(0.0, 0.0, 1707.0, 960.0),
+            physical_size: (2560, 1440),
+            scale_120: 180,
+        }]);
+        assert_eq!(
+            qhd.logical_rect_to_x11(Rect::new(0.0, 0.0, 1707.0, 960.0), Some(OutputId(1))),
+            Rectangle::new((0, 0).into(), (2560, 1440).into()),
+        );
+        let left = qhd.logical_rect_to_x11(Rect::new(0.0, 0.0, 853.0, 960.0), Some(OutputId(1)));
+        let right = qhd.logical_rect_to_x11(Rect::new(853.0, 0.0, 854.0, 960.0), Some(OutputId(1)));
+        assert_eq!(left.loc.x, 0);
+        assert_eq!(left.loc.x + left.size.w, right.loc.x);
+        assert_eq!(right.loc.x + right.size.w, 2560);
+    }
+
+    #[test]
+    fn xwayland_output_space_mixed_scale_multi_output_non_overlapping_and_roundtrip() {
+        use kylver_core::{OutputId, Rect};
+        use smithay::utils::{Logical, Rectangle};
+
+        use super::{XWaylandOutputSpace, XWaylandOutputSpec, x11_rects_overlap};
+
+        let assert_no_overlaps_and_non_negative = |space: &XWaylandOutputSpace| {
+            let entries = space.entries();
+            for (i, a) in entries.iter().enumerate() {
+                assert!(
+                    a.x11_rect.loc.x >= 0 && a.x11_rect.loc.y >= 0,
+                    "X11 origin must be non-negative: {:?}",
+                    a.x11_rect
+                );
+                for b in &entries[(i + 1)..] {
+                    assert!(
+                        !x11_rects_overlap(
+                            a.x11_rect.loc.x,
+                            a.x11_rect.loc.y,
+                            a.x11_rect.size.w,
+                            a.x11_rect.size.h,
+                            b.x11_rect,
+                        ),
+                        "X11 output rects must never overlap: {:?} vs {:?}",
+                        a.x11_rect,
+                        b.x11_rect
+                    );
+                }
+            }
+        };
+
+        // Case 1 (Issue #169 repro): A = 1600x900 @ 1.0x at (0,0), B = 3840x2160 @ 1.5x at (1600,0).
+        let space = XWaylandOutputSpace::from_specs(&[
+            XWaylandOutputSpec {
+                output_id: OutputId(1),
+                logical_rect: Rect::new(0.0, 0.0, 1600.0, 900.0),
+                physical_size: (1600, 900),
+                scale_120: 120,
+            },
+            XWaylandOutputSpec {
+                output_id: OutputId(2),
+                logical_rect: Rect::new(1600.0, 0.0, 2560.0, 1440.0),
+                physical_size: (3840, 2160),
+                scale_120: 180,
+            },
+        ]);
+        assert_no_overlaps_and_non_negative(&space);
+        assert_eq!(
+            space.entry_for_output(OutputId(1)).expect("A").x11_rect,
+            Rectangle::new((0, 0).into(), (1600, 900).into())
+        );
+        assert_eq!(
+            space.entry_for_output(OutputId(2)).expect("B").x11_rect,
+            Rectangle::new((1600, 0).into(), (3840, 2160).into())
+        );
+
+        // Fullscreen & floating configure round-trip on both outputs.
+        assert_eq!(
+            space.logical_rect_to_x11(Rect::new(0.0, 0.0, 1600.0, 900.0), Some(OutputId(1))),
+            Rectangle::new((0, 0).into(), (1600, 900).into()),
+        );
+        assert_eq!(
+            space.logical_rect_to_x11(Rect::new(1600.0, 0.0, 2560.0, 1440.0), Some(OutputId(2))),
+            Rectangle::new((1600, 0).into(), (3840, 2160).into()),
+        );
+        let float_x11 =
+            space.logical_rect_to_x11(Rect::new(1700.0, 100.0, 1000.0, 800.0), Some(OutputId(2)));
+        assert_eq!(
+            float_x11,
+            Rectangle::new((1750, 150).into(), (1500, 1200).into())
+        );
+        assert_eq!(
+            space.x11_rect_to_logical(float_x11, Some(OutputId(2))),
+            Rect::new(1700.0, 100.0, 1000.0, 800.0),
+        );
+
+        // Override-redirect popups on B and A map to exact parent-aligned logical coords.
+        let or_on_b = space.x11_rect_to_logical(
+            Rectangle::<i32, Logical>::new((2050, 210).into(), (300, 450).into()),
+            None,
+        );
+        assert_eq!(or_on_b, Rect::new(1900.0, 140.0, 200.0, 300.0));
+        let or_on_a = space.x11_rect_to_logical(
+            Rectangle::<i32, Logical>::new((200, 100).into(), (200, 300).into()),
+            None,
+        );
+        assert_eq!(or_on_a, Rect::new(200.0, 100.0, 200.0, 300.0));
+
+        // Case 2 (Reversed): B (4K @ 1.5x) on left at (0,0), A (1600x900 @ 1.0x) on right at (2560,0).
+        // A must be shifted to x=3840 so it does not overlap B [0..3840].
+        let reversed = XWaylandOutputSpace::from_specs(&[
+            XWaylandOutputSpec {
+                output_id: OutputId(2),
+                logical_rect: Rect::new(0.0, 0.0, 2560.0, 1440.0),
+                physical_size: (3840, 2160),
+                scale_120: 180,
+            },
+            XWaylandOutputSpec {
+                output_id: OutputId(1),
+                logical_rect: Rect::new(2560.0, 0.0, 1600.0, 900.0),
+                physical_size: (1600, 900),
+                scale_120: 120,
+            },
+        ]);
+        assert_no_overlaps_and_non_negative(&reversed);
+        assert_eq!(
+            reversed.entry_for_output(OutputId(2)).expect("B").x11_rect,
+            Rectangle::new((0, 0).into(), (3840, 2160).into())
+        );
+        assert_eq!(
+            reversed.entry_for_output(OutputId(1)).expect("A").x11_rect,
+            Rectangle::new((3840, 0).into(), (1600, 900).into())
+        );
+        let a_fs_x11 =
+            reversed.logical_rect_to_x11(Rect::new(2560.0, 0.0, 1600.0, 900.0), Some(OutputId(1)));
+        assert_eq!(
+            a_fs_x11,
+            Rectangle::new((3840, 0).into(), (1600, 900).into())
+        );
+        assert_eq!(
+            reversed.x11_rect_to_logical(a_fs_x11, Some(OutputId(1))),
+            Rect::new(2560.0, 0.0, 1600.0, 900.0),
+        );
+
+        // Case 3 (Vertical stack): B on top, A below B.
+        let vertical = XWaylandOutputSpace::from_specs(&[
+            XWaylandOutputSpec {
+                output_id: OutputId(2),
+                logical_rect: Rect::new(0.0, 0.0, 2560.0, 1440.0),
+                physical_size: (3840, 2160),
+                scale_120: 180,
+            },
+            XWaylandOutputSpec {
+                output_id: OutputId(1),
+                logical_rect: Rect::new(0.0, 1440.0, 1600.0, 900.0),
+                physical_size: (1600, 900),
+                scale_120: 120,
+            },
+        ]);
+        assert_no_overlaps_and_non_negative(&vertical);
+        assert_eq!(
+            vertical.entry_for_output(OutputId(2)).expect("B").x11_rect,
+            Rectangle::new((0, 0).into(), (3840, 2160).into())
+        );
+        assert_eq!(
+            vertical.entry_for_output(OutputId(1)).expect("A").x11_rect,
+            Rectangle::new((0, 2160).into(), (1600, 900).into())
+        );
+
+        // Case 4 (Negative logical origin + 3 mixed-scale outputs).
+        let triple = XWaylandOutputSpace::from_specs(&[
+            XWaylandOutputSpec {
+                output_id: OutputId(1),
+                logical_rect: Rect::new(-1920.0, 0.0, 1920.0, 1080.0),
+                physical_size: (1920, 1080),
+                scale_120: 120,
+            },
+            XWaylandOutputSpec {
+                output_id: OutputId(2),
+                logical_rect: Rect::new(0.0, 0.0, 2560.0, 1440.0),
+                physical_size: (3840, 2160),
+                scale_120: 180,
+            },
+            XWaylandOutputSpec {
+                output_id: OutputId(3),
+                logical_rect: Rect::new(2560.0, 0.0, 2048.0, 1152.0),
+                physical_size: (2560, 1440),
+                scale_120: 150,
+            },
+        ]);
+        assert_no_overlaps_and_non_negative(&triple);
+        assert_eq!(
+            triple.entry_for_output(OutputId(1)).expect("left").x11_rect,
+            Rectangle::new((0, 0).into(), (1920, 1080).into())
+        );
+        assert_eq!(
+            triple.entry_for_output(OutputId(2)).expect("mid").x11_rect,
+            Rectangle::new((1920, 0).into(), (3840, 2160).into())
+        );
+        assert_eq!(
+            triple
+                .entry_for_output(OutputId(3))
+                .expect("right")
+                .x11_rect,
+            Rectangle::new((5760, 0).into(), (2560, 1440).into())
+        );
     }
 }

@@ -2878,14 +2878,10 @@ impl StageBSceneHost {
             if !or_win.alive() {
                 continue;
             }
-            let geo = or_win.geometry();
-            if geo.size.w > 0 && geo.size.h > 0 {
-                let local_rect = Rect::new(
-                    geo.loc.x as f32 - origin_x,
-                    geo.loc.y as f32 - origin_y,
-                    geo.size.w as f32,
-                    geo.size.h as f32,
-                );
+            let geo = state.x11_surface_logical_rect(or_win);
+            if geo.width > 0.0 && geo.height > 0.0 {
+                let local_rect =
+                    Rect::new(geo.x - origin_x, geo.y - origin_y, geo.width, geo.height);
                 self.scanout_blockers_scratch.push(OverlayBlocker {
                     kind: OverlayBlockerKind::ShellPanel,
                     rect: logical_to_physical_scanout_rect(local_rect, caps),
@@ -4487,9 +4483,7 @@ impl StageBSceneHost {
         }
 
         // Layer 6: XWayland override-redirect windows (menus, tooltips, dropdowns; translated into
-        // output-local logical coordinates and suppressed in overview).
-        let origin_ix = src_origin_x.round() as i32;
-        let origin_iy = src_origin_y.round() as i32;
+        // output-local logical coordinates, snapped to physical pixels, and suppressed in overview).
         if !isolating_window && !overview_active {
             for or_win in &state.override_redirect_windows {
                 if !or_win.alive() {
@@ -4498,16 +4492,12 @@ impl StageBSceneHost {
                 let Some(wl_surface) = or_win.wl_surface() else {
                     continue;
                 };
-                let geo = or_win.geometry();
-                let local_x = geo.loc.x - origin_ix;
-                let local_y = geo.loc.y - origin_iy;
+                let geo = state.x11_surface_logical_rect(or_win);
+                let local_x = snap_coord_to_physical_grid(geo.x - src_origin_x, px_per_logical.0);
+                let local_y = snap_coord_to_physical_grid(geo.y - src_origin_y, px_per_logical.1);
                 if multi_output {
-                    let or_rect = Rect::new(
-                        local_x as f32,
-                        local_y as f32,
-                        geo.size.w.max(1) as f32,
-                        geo.size.h.max(1) as f32,
-                    );
+                    let or_rect =
+                        Rect::new(local_x, local_y, geo.width.max(1.0), geo.height.max(1.0));
                     if or_rect.x >= src_logical_w
                         || or_rect.x + or_rect.width <= 0.0
                         || or_rect.y >= src_logical_h
@@ -4516,13 +4506,27 @@ impl StageBSceneHost {
                         continue;
                     }
                 }
-                push_surface_tree_items(
-                    &mut pending_items,
-                    &wl_surface,
-                    (local_x, local_y),
-                    1.0,
-                    &synced,
-                );
+                for (surf, sub_offset) in collect_surface_tree_back_to_front(&wl_surface, (0, 0)) {
+                    let Some(resolved) = synced.get(&surf) else {
+                        continue;
+                    };
+                    let (eff_w, eff_h, _, _) =
+                        resolve_surface_logical_draw_size(resolved, px_per_logical, true);
+                    let mut quad = SceneQuad::new(screen_pose(
+                        Rect::new(
+                            local_x + sub_offset.x as f32,
+                            local_y + sub_offset.y as f32,
+                            eff_w,
+                            eff_h,
+                        ),
+                        1.0,
+                    ));
+                    quad.uv_rect = resolved.src_uv;
+                    pending_items.push(SceneItem::TexturedQuad {
+                        texture: resolved.texture_key,
+                        quad,
+                    });
+                }
             }
         }
 
@@ -6729,7 +6733,8 @@ impl StageBSceneHost {
     ) -> Option<ResolvedSurfaceBuffer> {
         let surface_id = surface.id();
 
-        let extracted = match extract_surface_buffer_state(surface) {
+        let xw_scale = state.xwayland_surface_scale(surface);
+        let mut extracted = match extract_surface_buffer_state(surface) {
             SurfaceBufferExtract::Renderer(buf) => {
                 self.fallback_surfaces.remove(&surface_id);
                 buf
@@ -6743,7 +6748,26 @@ impl StageBSceneHost {
                 return None;
             }
             SurfaceBufferExtract::FallbackUnchanged => {
-                return self.fallback_surfaces.get(&surface_id).cloned();
+                return self
+                    .fallback_surfaces
+                    .get(&surface_id)
+                    .cloned()
+                    .map(|mut cached| {
+                        if let Some((sx, sy)) = xw_scale
+                            && !matches!(cached.texture_key, SceneTextureKey::SinglePixel(_))
+                        {
+                            let (bw, bh) = if cached.buffer_transform.swaps_axes() {
+                                (cached.buffer_size.1, cached.buffer_size.0)
+                            } else {
+                                (cached.buffer_size.0, cached.buffer_size.1)
+                            };
+                            cached.surface_size = (
+                                (f64::from(bw.max(1)) / sx).round().max(1.0) as i32,
+                                (f64::from(bh.max(1)) / sy).round().max(1.0) as i32,
+                            );
+                        }
+                        cached
+                    });
             }
             SurfaceBufferExtract::None => {
                 if let Some((_, prev_retired)) = self.retired_surface_buffers.remove(&surface_id) {
@@ -6752,6 +6776,17 @@ impl StageBSceneHost {
                 return None;
             }
         };
+
+        if let Some((sx, sy)) = xw_scale {
+            extracted.surface_size = (
+                (f64::from(extracted.surface_size.0.max(1)) / sx)
+                    .round()
+                    .max(1.0) as i32,
+                (f64::from(extracted.surface_size.1.max(1)) / sy)
+                    .round()
+                    .max(1.0) as i32,
+            );
+        }
 
         let is_fallback = extracted.commit.is_none();
 
@@ -16768,5 +16803,69 @@ mod tests {
             Rect::new(0.0, 0.0, 1920.0, 30.0)
         );
         assert_eq!(fallback_spec.blur_region.corner_radius_px, 0.0);
+    }
+
+    #[test]
+    fn xwayland_native_buffers_draw_one_to_one_on_scaled_and_unscaled_outputs() {
+        // Output B: 3840x2160 @ 1.5x (logical 2560x1440). Under XWaylandScaleMode::Native, the
+        // fullscreen X11 buffer is 3840x2160 physical pixels and sync_single_surface divides
+        // surface_size by (1.5, 1.5) -> (2560, 1440).
+        let buf_b = ResolvedSurfaceBuffer {
+            texture_key: SceneTextureKey::ShmBuffer(ClientBufferId(1)),
+            buffer_id: Some(ClientBufferId(1)),
+            buffer_size: (3840, 2160),
+            surface_size: (2560, 1440),
+            src_uv: Rect::new(0.0, 0.0, 1.0, 1.0),
+            commit: None,
+            is_dmabuf: false,
+            dmabuf_format: None,
+            buffer_transform: OutputTransform::Normal,
+            is_opaque: true,
+            held_buffer: None,
+        };
+        let (eff_w_b, eff_h_b, native_x_b, native_y_b) =
+            resolve_surface_logical_draw_size(&buf_b, (1.5, 1.5), true);
+        assert!(native_x_b && native_y_b);
+        assert!((eff_w_b - 2560.0).abs() < 1e-3);
+        assert!((eff_h_b - 1440.0).abs() < 1e-3);
+
+        let content_b = Rect::new(0.0, 0.0, 2560.0, 1440.0);
+        let pose_b = screen_pose(content_b, 1.0);
+        let quad_b = build_root_surface_quad(
+            &pose_b,
+            content_b,
+            content_b,
+            0.0,
+            &buf_b,
+            (0, 0).into(),
+            (0.0, 0.0),
+            (1.5, 1.5),
+            true,
+        )
+        .expect("4K XWayland quad");
+        assert!((quad_b.pose.rect.width - 2560.0).abs() < 1e-3);
+        assert!((quad_b.pose.rect.height - 1440.0).abs() < 1e-3);
+        assert!((quad_b.uv_rect.width - 1.0).abs() < 1e-5);
+        assert!((quad_b.uv_rect.height - 1.0).abs() < 1e-5);
+
+        // Output A: 1600x900 @ 1.0x (logical 1600x900).
+        let buf_a = ResolvedSurfaceBuffer {
+            texture_key: SceneTextureKey::ShmBuffer(ClientBufferId(2)),
+            buffer_id: Some(ClientBufferId(2)),
+            buffer_size: (1600, 900),
+            surface_size: (1600, 900),
+            src_uv: Rect::new(0.0, 0.0, 1.0, 1.0),
+            commit: None,
+            is_dmabuf: false,
+            dmabuf_format: None,
+            buffer_transform: OutputTransform::Normal,
+            is_opaque: true,
+            held_buffer: None,
+        };
+        let (eff_w_a, eff_h_a, native_x_a, native_y_a) =
+            resolve_surface_logical_draw_size(&buf_a, (1.0, 1.0), true);
+        assert!(native_x_a && native_y_a);
+        assert!((eff_w_a - 1600.0).abs() < 1e-3);
+        assert!((eff_h_a - 900.0).abs() < 1e-3);
     }
 }

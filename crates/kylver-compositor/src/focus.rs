@@ -183,7 +183,15 @@ impl PointerTarget<KylverState> for FocusTarget {
             Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
                 PointerTarget::enter(s, seat, data, event);
             }
-            Self::X11(x) => PointerTarget::enter(x, seat, data, event),
+            Self::X11(x) => {
+                if let Some((sx, sy)) = data.xwayland_pointer_scale_for_x11(x) {
+                    let mut scaled = event.clone();
+                    scaled.location = (event.location.x * sx, event.location.y * sy).into();
+                    PointerTarget::enter(x, seat, data, &scaled);
+                } else {
+                    PointerTarget::enter(x, seat, data, event);
+                }
+            }
         }
     }
 
@@ -192,7 +200,15 @@ impl PointerTarget<KylverState> for FocusTarget {
             Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
                 PointerTarget::motion(s, seat, data, event);
             }
-            Self::X11(x) => PointerTarget::motion(x, seat, data, event),
+            Self::X11(x) => {
+                if let Some((sx, sy)) = data.xwayland_pointer_scale_for_x11(x) {
+                    let mut scaled = event.clone();
+                    scaled.location = (event.location.x * sx, event.location.y * sy).into();
+                    PointerTarget::motion(x, seat, data, &scaled);
+                } else {
+                    PointerTarget::motion(x, seat, data, event);
+                }
+            }
         }
     }
 
@@ -206,7 +222,17 @@ impl PointerTarget<KylverState> for FocusTarget {
             Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
                 PointerTarget::relative_motion(s, seat, data, event);
             }
-            Self::X11(x) => PointerTarget::relative_motion(x, seat, data, event),
+            Self::X11(x) => {
+                if let Some((sx, sy)) = data.xwayland_pointer_scale_for_x11(x) {
+                    let mut scaled = event.clone();
+                    scaled.delta = (event.delta.x * sx, event.delta.y * sy).into();
+                    scaled.delta_unaccel =
+                        (event.delta_unaccel.x * sx, event.delta_unaccel.y * sy).into();
+                    PointerTarget::relative_motion(x, seat, data, &scaled);
+                } else {
+                    PointerTarget::relative_motion(x, seat, data, event);
+                }
+            }
         }
     }
 
@@ -219,12 +245,18 @@ impl PointerTarget<KylverState> for FocusTarget {
         }
     }
 
-    fn axis(&self, seat: &Seat<KylverState>, data: &mut KylverState, frame: AxisFrame) {
+    fn axis(&self, seat: &Seat<KylverState>, data: &mut KylverState, mut frame: AxisFrame) {
         match self {
             Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
                 PointerTarget::axis(s, seat, data, frame);
             }
-            Self::X11(x) => PointerTarget::axis(x, seat, data, frame),
+            Self::X11(x) => {
+                if let Some((sx, sy)) = data.xwayland_pointer_scale_for_x11(x) {
+                    frame.axis.0 *= sx;
+                    frame.axis.1 *= sy;
+                }
+                PointerTarget::axis(x, seat, data, frame);
+            }
         }
     }
 
@@ -261,7 +293,15 @@ impl PointerTarget<KylverState> for FocusTarget {
             Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
                 PointerTarget::gesture_swipe_update(s, seat, data, event);
             }
-            Self::X11(x) => PointerTarget::gesture_swipe_update(x, seat, data, event),
+            Self::X11(x) => {
+                if let Some((sx, sy)) = data.xwayland_pointer_scale_for_x11(x) {
+                    let mut scaled = event.clone();
+                    scaled.delta = (event.delta.x * sx, event.delta.y * sy).into();
+                    PointerTarget::gesture_swipe_update(x, seat, data, &scaled);
+                } else {
+                    PointerTarget::gesture_swipe_update(x, seat, data, event);
+                }
+            }
         }
     }
 
@@ -303,7 +343,15 @@ impl PointerTarget<KylverState> for FocusTarget {
             Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
                 PointerTarget::gesture_pinch_update(s, seat, data, event);
             }
-            Self::X11(x) => PointerTarget::gesture_pinch_update(x, seat, data, event),
+            Self::X11(x) => {
+                if let Some((sx, sy)) = data.xwayland_pointer_scale_for_x11(x) {
+                    let mut scaled = event.clone();
+                    scaled.delta = (event.delta.x * sx, event.delta.y * sy).into();
+                    PointerTarget::gesture_pinch_update(x, seat, data, &scaled);
+                } else {
+                    PointerTarget::gesture_pinch_update(x, seat, data, event);
+                }
+            }
         }
     }
 
@@ -371,7 +419,15 @@ impl TouchTarget<KylverState> for FocusTarget {
             Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
                 TouchTarget::down(s, seat, data, event, seq);
             }
-            Self::X11(x) => TouchTarget::down(x, seat, data, event, seq),
+            Self::X11(x) => {
+                if let Some((sx, sy)) = data.xwayland_pointer_scale_for_x11(x) {
+                    let mut scaled = event.clone();
+                    scaled.location = (event.location.x * sx, event.location.y * sy).into();
+                    TouchTarget::down(x, seat, data, &scaled, seq);
+                } else {
+                    TouchTarget::down(x, seat, data, event, seq);
+                }
+            }
         }
     }
 
@@ -395,7 +451,15 @@ impl TouchTarget<KylverState> for FocusTarget {
             Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
                 TouchTarget::motion(s, seat, data, event, seq);
             }
-            Self::X11(x) => TouchTarget::motion(x, seat, data, event, seq),
+            Self::X11(x) => {
+                if let Some((sx, sy)) = data.xwayland_pointer_scale_for_x11(x) {
+                    let mut scaled = event.clone();
+                    scaled.location = (event.location.x * sx, event.location.y * sy).into();
+                    TouchTarget::motion(x, seat, data, &scaled, seq);
+                } else {
+                    TouchTarget::motion(x, seat, data, event, seq);
+                }
+            }
         }
     }
 

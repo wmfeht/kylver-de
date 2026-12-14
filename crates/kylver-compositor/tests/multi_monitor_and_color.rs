@@ -3503,3 +3503,325 @@ fn offscreen_scroll_columns_and_overhanging_floating_windows_do_not_enter_neighb
 
     drop(handles);
 }
+
+// ============================================================================
+// Test 11: XWayland Per-Output Native `zxdg_output_v1` & Coordinate Mapping (#169)
+// ============================================================================
+
+#[test]
+fn xwayland_native_xdg_output_single_4k_fractional_and_mixed_scale_multi_output() {
+    use kylver_compositor::xwayland::XWaylandScaleMode;
+
+    let make_summary =
+        |name: &str, x: i32, y: i32, width: u32, height: u32, scale_120: u32| OutputSummary {
+            name: name.to_owned(),
+            width,
+            height,
+            refresh_mhz: 60_000,
+            scale_120,
+            x,
+            y,
+            enabled: true,
+            ..OutputSummary::default()
+        };
+
+    // ------------------------------------------------------------------------
+    // Part A: Single 4K output at 1.5x scale (and rotated 90° portrait)
+    // ------------------------------------------------------------------------
+    let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "kylver-xwayland-native-single-test".to_owned(),
+        Size::new(2560, 1440),
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("init KylverState");
+    state.headless_mode = true;
+    assert_eq!(
+        state.xwayland_scale_mode,
+        XWaylandScaleMode::Native,
+        "KylverState must default to XWaylandScaleMode::Native"
+    );
+
+    let out_b = state.outputs.primary_output().expect("initial output").id;
+    let b_summary = make_summary("DP-1", 0, 0, 3840, 2160, 180);
+    state
+        .reconfigure_output(out_b, b_summary.clone())
+        .expect("configure 4K @ 1.5x");
+
+    // Connect a regular Wayland client AND an XWayland client.
+    let (wl_srv, wl_cli) = UnixStream::pair().expect("wl socketpair");
+    let _wl_handle = display
+        .handle()
+        .insert_client(wl_srv, Arc::new(ClientState::default()))
+        .expect("insert regular wl client");
+    let wl_conn = Connection::from_socket(wl_cli).expect("wl conn");
+    let mut wl_queue: EventQueue<MirrorObserverClient> = wl_conn.new_event_queue();
+    let wl_qh = wl_queue.handle();
+    let mut wl_obs = MirrorObserverClient::default();
+    let _wl_reg = wl_conn.display().get_registry(&wl_qh, ());
+
+    let (xw_srv, xw_cli) = UnixStream::pair().expect("xw socketpair");
+    let xw_handle = display
+        .handle()
+        .insert_client(xw_srv, Arc::new(ClientState::default()))
+        .expect("insert mock xwayland client");
+    state.xwayland_client = Some(xw_handle);
+    state.sync_xwayland_scale();
+    let xw_conn = Connection::from_socket(xw_cli).expect("xw conn");
+    let mut xw_queue: EventQueue<MirrorObserverClient> = xw_conn.new_event_queue();
+    let xw_qh = xw_queue.handle();
+    let mut xw_obs = MirrorObserverClient::default();
+    let _xw_reg = xw_conn.display().get_registry(&xw_qh, ());
+
+    pump_client(
+        &mut display,
+        &mut state,
+        &wl_conn,
+        &mut wl_queue,
+        &mut wl_obs,
+        6,
+    );
+    pump_client(
+        &mut display,
+        &mut state,
+        &xw_conn,
+        &mut xw_queue,
+        &mut xw_obs,
+        6,
+    );
+
+    // Regular Wayland client sees logical 2560x1440; XWayland sees exact native 3840x2160
+    // (NOT inflated 5120x2880 and NOT downscaled 2560x1440!).
+    let (_, wl_dp1) = wl_obs.find_output("DP-1").expect("wl DP-1");
+    assert_eq!(wl_dp1.logical_pos, Some((0, 0)));
+    assert_eq!(wl_dp1.logical_size, Some((2560, 1440)));
+
+    let (_, xw_dp1) = xw_obs.find_output("DP-1").expect("xw DP-1");
+    assert_eq!(xw_dp1.logical_pos, Some((0, 0)));
+    assert_eq!(
+        xw_dp1.logical_size,
+        Some((3840, 2160)),
+        "single 4K @ 1.5x output must report native 3840x2160 to XWayland"
+    );
+
+    // Rotate 4K output 90° into portrait: Wayland sees 1440x2560, XWayland sees 2160x3840.
+    let mut b_portrait = b_summary.clone();
+    b_portrait.transform = 1;
+    state
+        .reconfigure_output(out_b, b_portrait)
+        .expect("rotate 4K output to portrait");
+    pump_client(
+        &mut display,
+        &mut state,
+        &wl_conn,
+        &mut wl_queue,
+        &mut wl_obs,
+        6,
+    );
+    pump_client(
+        &mut display,
+        &mut state,
+        &xw_conn,
+        &mut xw_queue,
+        &mut xw_obs,
+        6,
+    );
+
+    let (_, wl_dp1_rot) = wl_obs.find_output("DP-1").expect("wl DP-1 rotated");
+    assert_eq!(wl_dp1_rot.logical_size, Some((1440, 2560)));
+    let (_, xw_dp1_rot) = xw_obs.find_output("DP-1").expect("xw DP-1 rotated");
+    assert_eq!(
+        xw_dp1_rot.logical_size,
+        Some((2160, 3840)),
+        "rotated 4K @ 1.5x portrait output must report native 2160x3840 to XWayland"
+    );
+
+    // ------------------------------------------------------------------------
+    // Part B: Mixed-scale two-output setup (Issue #169 exact repro)
+    //   A (HDMI-A-1) = 1600x900 @ 1.0x at (0, 0)
+    //   B (DP-1)     = 3840x2160 @ 1.5x (logical 2560x1440) at (1600, 0)
+    // ------------------------------------------------------------------------
+    let mut a_summary = make_summary("HDMI-A-1", 0, 0, 1600, 900, 120);
+    let out_a = state.add_output(a_summary.clone());
+
+    let mut b_landscape = make_summary("DP-1", 1600, 0, 3840, 2160, 180);
+    state
+        .reconfigure_output(out_b, b_landscape.clone())
+        .expect("place B at (1600, 0)");
+
+    pump_client(
+        &mut display,
+        &mut state,
+        &wl_conn,
+        &mut wl_queue,
+        &mut wl_obs,
+        6,
+    );
+    pump_client(
+        &mut display,
+        &mut state,
+        &xw_conn,
+        &mut xw_queue,
+        &mut xw_obs,
+        6,
+    );
+
+    // Wayland client sees standard logical geometry on both outputs.
+    let (_, wl_a) = wl_obs.find_output("HDMI-A-1").expect("wl HDMI-A-1");
+    let (_, wl_b) = wl_obs.find_output("DP-1").expect("wl DP-1");
+    assert_eq!(wl_a.logical_pos, Some((0, 0)));
+    assert_eq!(wl_a.logical_size, Some((1600, 900)));
+    assert_eq!(wl_b.logical_pos, Some((1600, 0)));
+    assert_eq!(wl_b.logical_size, Some((2560, 1440)));
+
+    // XWayland client sees EACH output's exact native physical resolution, non-overlapping!
+    let (_, xw_a) = xw_obs.find_output("HDMI-A-1").expect("xw HDMI-A-1");
+    let (_, xw_b) = xw_obs.find_output("DP-1").expect("xw DP-1");
+    assert_eq!(xw_a.logical_pos, Some((0, 0)));
+    assert_eq!(
+        xw_a.logical_size,
+        Some((1600, 900)),
+        "unscaled output A must report native 1600x900 to XWayland"
+    );
+    assert_eq!(xw_b.logical_pos, Some((1600, 0)));
+    assert_eq!(
+        xw_b.logical_size,
+        Some((3840, 2160)),
+        "scaled 4K output B must report native 3840x2160 to XWayland"
+    );
+
+    // Verify per-output fullscreen configure & pointer/scene scale factors on BOTH outputs.
+    assert_eq!(
+        state.logical_rect_to_x11(Rect::new(0.0, 0.0, 1600.0, 900.0), Some(out_a)),
+        smithay::utils::Rectangle::new((0, 0).into(), (1600, 900).into())
+    );
+    assert_eq!(
+        state.logical_rect_to_x11(Rect::new(1600.0, 0.0, 2560.0, 1440.0), Some(out_b)),
+        smithay::utils::Rectangle::new((1600, 0).into(), (3840, 2160).into())
+    );
+    let (sx_a, sy_a) = state.xwayland_scale_for_output(out_a);
+    let (sx_b, sy_b) = state.xwayland_scale_for_output(out_b);
+    assert!((sx_a - 1.0).abs() < 1e-9 && (sy_a - 1.0).abs() < 1e-9);
+    assert!((sx_b - 1.5).abs() < 1e-9 && (sy_b - 1.5).abs() < 1e-9);
+
+    // Swap monitor layout so 4K B is on the left at (0,0) and A is on the right at (2560,0):
+    // XWayland must pack A at x=3840 (non-overlapping with B [0..3840]).
+    b_landscape.x = 0;
+    a_summary.x = 2560;
+    state
+        .reconfigure_output(out_b, b_landscape)
+        .expect("move B to (0,0)");
+    state
+        .reconfigure_output(out_a, a_summary)
+        .expect("move A to (2560,0)");
+    pump_client(
+        &mut display,
+        &mut state,
+        &xw_conn,
+        &mut xw_queue,
+        &mut xw_obs,
+        6,
+    );
+
+    let (_, xw_b_left) = xw_obs.find_output("DP-1").expect("xw DP-1 left");
+    let (_, xw_a_right) = xw_obs.find_output("HDMI-A-1").expect("xw HDMI-A-1 right");
+    assert_eq!(xw_b_left.logical_pos, Some((0, 0)));
+    assert_eq!(xw_b_left.logical_size, Some((3840, 2160)));
+    assert_eq!(xw_a_right.logical_pos, Some((3840, 0)));
+    assert_eq!(xw_a_right.logical_size, Some((1600, 900)));
+
+    // Explicitly opting into legacy Unscaled / Auto modes continues working dynamically.
+    state.xwayland_scale_mode = XWaylandScaleMode::Unscaled;
+    state.sync_xwayland_scale();
+    pump_client(
+        &mut display,
+        &mut state,
+        &xw_conn,
+        &mut xw_queue,
+        &mut xw_obs,
+        6,
+    );
+    assert_eq!(
+        xw_obs
+            .find_output("DP-1")
+            .expect("unscaled DP-1")
+            .1
+            .logical_size,
+        Some((2560, 1440))
+    );
+    assert_eq!(
+        xw_obs
+            .find_output("HDMI-A-1")
+            .expect("unscaled HDMI-A-1")
+            .1
+            .logical_size,
+        Some((1600, 900))
+    );
+
+    state.xwayland_scale_mode = XWaylandScaleMode::Auto;
+    state.sync_xwayland_scale();
+    pump_client(
+        &mut display,
+        &mut state,
+        &xw_conn,
+        &mut xw_queue,
+        &mut xw_obs,
+        6,
+    );
+    assert_eq!(
+        xw_obs
+            .find_output("DP-1")
+            .expect("auto DP-1")
+            .1
+            .logical_size,
+        Some((5120, 2880))
+    );
+    assert_eq!(
+        xw_obs
+            .find_output("HDMI-A-1")
+            .expect("auto HDMI-A-1")
+            .1
+            .logical_size,
+        Some((3200, 1800))
+    );
+
+    // Switching back to Native restores exact non-overlapping native physical sizes.
+    state.xwayland_scale_mode = XWaylandScaleMode::Native;
+    state.sync_xwayland_scale();
+    pump_client(
+        &mut display,
+        &mut state,
+        &xw_conn,
+        &mut xw_queue,
+        &mut xw_obs,
+        6,
+    );
+    assert_eq!(
+        xw_obs
+            .find_output("DP-1")
+            .expect("restored DP-1")
+            .1
+            .logical_size,
+        Some((3840, 2160))
+    );
+    assert_eq!(
+        xw_obs
+            .find_output("HDMI-A-1")
+            .expect("restored HDMI-A-1")
+            .1
+            .logical_pos,
+        Some((3840, 0))
+    );
+    assert_eq!(
+        xw_obs
+            .find_output("HDMI-A-1")
+            .expect("restored HDMI-A-1")
+            .1
+            .logical_size,
+        Some((1600, 900))
+    );
+}

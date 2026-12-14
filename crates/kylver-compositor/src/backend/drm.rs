@@ -6380,9 +6380,9 @@ fn override_redirect_belongs_to_output(
     if state.core.outputs().len() <= 1 {
         return true;
     }
-    let geo = or_win.geometry();
-    let cx = f64::from(geo.loc.x) + f64::from(geo.size.w.max(1)) * 0.5;
-    let cy = f64::from(geo.loc.y) + f64::from(geo.size.h.max(1)) * 0.5;
+    let geo = state.x11_surface_logical_rect(or_win);
+    let cx = f64::from(geo.x) + f64::from(geo.width.max(1.0)) * 0.5;
+    let cy = f64::from(geo.y) + f64::from(geo.height.max(1.0)) * 0.5;
     match state.output_at_point((cx, cy).into()) {
         Some(out) => out.id == output_id,
         None => state.primary_output().is_some_and(|p| p.id == output_id),
@@ -9285,14 +9285,9 @@ fn evaluate_drm_multi_plane_scanout(
         if !or_win.alive() || !override_redirect_belongs_to_output(state, or_win, output_id) {
             continue;
         }
-        let geo = or_win.geometry();
-        if geo.size.w > 0 && geo.size.h > 0 {
-            let local_rect = Rect::new(
-                geo.loc.x as f32 - origin_x,
-                geo.loc.y as f32 - origin_y,
-                geo.size.w as f32,
-                geo.size.h as f32,
-            );
+        let geo = state.x11_surface_logical_rect(or_win);
+        if geo.width > 0.0 && geo.height > 0.0 {
+            let local_rect = Rect::new(geo.x - origin_x, geo.y - origin_y, geo.width, geo.height);
             blockers.push(OverlayBlocker {
                 kind: OverlayBlockerKind::ShellPanel,
                 rect: logical_to_physical_scanout_rect(local_rect, caps),
