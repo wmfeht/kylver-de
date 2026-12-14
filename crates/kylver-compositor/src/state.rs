@@ -9953,10 +9953,10 @@ impl XdgShellHandler for KylverState {
             self.foreign_toplevels
                 .remove(&mut self.foreign_toplevel_list, id);
             info!(?id, "xdg_toplevel destroyed");
-            self.dispatch(Action::WindowRemoved { id });
             if was_modal {
                 self.restore_focus_after_modal(modal_parent, was_focused);
             }
+            self.dispatch(Action::WindowRemoved { id });
         }
         if !self.rune_surfaces.prune_dead_surfaces().is_empty() {
             self.needs_redraw = true;
@@ -14647,6 +14647,103 @@ mod tests {
         modal1_dlg.set_modal();
         pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
         assert_eq!(state.core.focused_window(), None);
+    }
+
+    #[test]
+    fn xdg_dialog_modal_destroy_preserves_fullscreen_parent_with_intervening_window() {
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-xdg-dialog-fs-destroy-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        let (server_sock, client_sock) = UnixStream::pair().expect("socketpair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+
+        let conn = wayland_client::Connection::from_socket(client_sock).expect("client connection");
+        let mut queue = conn.new_event_queue::<DesktopProtoClient>();
+        let qh = queue.handle();
+        let wl_display = conn.display();
+        let _registry = wl_display.get_registry(&qh, ());
+        let mut client = DesktopProtoClient::default();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let compositor = client.compositor.clone().expect("wl_compositor");
+        let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+        let wm_dialog = client.wm_dialog.clone().expect("xdg_wm_dialog_v1 bound");
+
+        // Create windows in order [P, U, M] where U is an intervening non-fullscreen window.
+        let p_surf = compositor.create_surface(&qh, ());
+        let p_xdg = wm_base.get_xdg_surface(&p_surf, &qh, ());
+        let p_tl = p_xdg.get_toplevel(&qh, ());
+        p_surf.commit();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let p_id = *state.windows.keys().next().expect("parent window");
+
+        let u_surf = compositor.create_surface(&qh, ());
+        let u_xdg = wm_base.get_xdg_surface(&u_surf, &qh, ());
+        let u_tl = u_xdg.get_toplevel(&qh, ());
+        u_surf.commit();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let u_id = state
+            .windows
+            .keys()
+            .copied()
+            .find(|&id| id != p_id)
+            .expect("unrelated window");
+
+        let m_surf = compositor.create_surface(&qh, ());
+        let m_xdg = wm_base.get_xdg_surface(&m_surf, &qh, ());
+        let m_tl = m_xdg.get_toplevel(&qh, ());
+        m_tl.set_parent(Some(&p_tl));
+        let m_dlg = wm_dialog.get_xdg_dialog(&m_tl, &qh, ());
+        m_surf.commit();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let m_id = state
+            .windows
+            .keys()
+            .copied()
+            .find(|&id| id != p_id && id != u_id)
+            .expect("modal window");
+        assert_eq!(state.core.window_order(), &[p_id, u_id, m_id]);
+
+        m_dlg.set_modal();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(state.core.focused_window(), Some(m_id));
+
+        // Fullscreen parent P -> focus redirects to modal M while P stays fullscreen.
+        state.dispatch(Action::SetFullscreen {
+            id: p_id,
+            fullscreen: true,
+        });
+        assert_eq!(state.core.focused_window(), Some(m_id));
+        assert!(state.core.window(p_id).expect("parent").fullscreen);
+        assert!(!state.core.window(u_id).expect("unrelated").fullscreen);
+
+        // Destroying focused modal M must restore focus directly to fullscreen parent P without
+        // transiently focusing U and kicking P out of fullscreen.
+        m_dlg.destroy();
+        m_tl.destroy();
+        m_xdg.destroy();
+        m_surf.destroy();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        assert!(!state.modal_windows.contains(&m_id));
+        assert_eq!(state.core.focused_window(), Some(p_id));
+        assert!(
+            state.core.window(p_id).expect("parent").fullscreen,
+            "closing modal child M must keep parent P fullscreen even when U follows P in order"
+        );
+        assert_eq!(state.visual_pose(p_id).expect("parent pose").z_index, 500);
+        let _ = (p_tl, p_xdg, p_surf, u_tl, u_xdg, u_surf);
     }
 
     #[test]
