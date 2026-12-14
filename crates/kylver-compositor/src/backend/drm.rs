@@ -2459,6 +2459,32 @@ impl DrmVrrController {
     }
 }
 
+/// Tracks the one-shot post-flip idle `wl_surface.frame` callback token for asynchronous tearing
+/// Direct Scanout flips so the first post-flip idle callback dispatches immediately without
+/// allowing repeated empty-damage loops to busy-spin at 100% CPU.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DrmAsyncFlipIdleCbState {
+    post_flip_idle_cb_ready: bool,
+}
+
+impl DrmAsyncFlipIdleCbState {
+    const fn is_ready(&self) -> bool {
+        self.post_flip_idle_cb_ready
+    }
+
+    fn on_vblank(&mut self, last_frame_direct_scanout: bool, last_frame_async_flip: bool) {
+        self.post_flip_idle_cb_ready = last_frame_direct_scanout && last_frame_async_flip;
+    }
+
+    fn consume(&mut self) {
+        self.post_flip_idle_cb_ready = false;
+    }
+
+    fn reset(&mut self) {
+        self.post_flip_idle_cb_ready = false;
+    }
+}
+
 /// Per-output DRM/KMS runtime state owning its dedicated CRTC, `DrmSurface`, swapchains,
 /// hardware cursor, CTM/gamma/content-type controllers, backdrop blur cache, and VBlank pacing state.
 struct DrmOutputSlot {
@@ -2512,6 +2538,7 @@ struct DrmOutputSlot {
     first_frame: bool,
     last_frame_direct_scanout: bool,
     last_frame_async_flip: bool,
+    async_flip_idle_cb: DrmAsyncFlipIdleCbState,
     last_direct_scanout_format: Option<ScanoutFormatModifier>,
     rejected_async_flip_formats: HashSet<ScanoutFormatModifier>,
     scanout_stats: DirectScanoutStats,
@@ -2528,6 +2555,13 @@ impl DrmOutputSlot {
     /// in DPMS off).
     const fn is_active(&self) -> bool {
         self.enabled && !self.dpms_off
+    }
+
+    /// Clears per-frame asynchronous tearing state and disarms any pending post-flip idle callback
+    /// token.
+    fn clear_async_flip_state(&mut self) {
+        self.last_frame_async_flip = false;
+        self.async_flip_idle_cb.reset();
     }
 
     /// Returns `true` when this DRM surface and primary plane can submit asynchronous tearing
@@ -3517,7 +3551,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     slot.locked_frame_presented = false;
                     slot.session_lock_frame_pending = false;
                     slot.last_frame_direct_scanout = false;
-                    slot.last_frame_async_flip = false;
+                    slot.clear_async_flip_state();
                     slot.last_direct_scanout_format = None;
                     slot.rejected_async_flip_formats.clear();
                     slot.active_overlay_planes.clear();
@@ -3630,7 +3664,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     slot.pending_frame = None;
                     slot.current_frame = None;
                     slot.last_frame_direct_scanout = false;
-                    slot.last_frame_async_flip = false;
+                    slot.clear_async_flip_state();
                     slot.last_direct_scanout_format = None;
                     slot.rejected_async_flip_formats.clear();
                     slot.active_overlay_planes.clear();
@@ -3725,6 +3759,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     let vblank_now = Instant::now();
                     slot.last_client_frame_cb = vblank_now;
                     slot.vrr.on_vblank();
+                    slot.async_flip_idle_cb
+                        .on_vblank(slot.last_frame_direct_scanout, slot.last_frame_async_flip);
                     let clk_id = rt.state.presentation_clock_id();
                     let (vblank_ts, vblank_seq, has_hw_metadata) =
                         drm_event_metadata_to_timestamp(*meta, clk_id);
@@ -4194,10 +4230,16 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                             .outputs
                             .get(output_id)
                             .map_or(60_000, |o| o.info.refresh_mhz);
-                        let remaining = drm_client_frame_callback_wait(
-                            refresh_mhz,
+                        let (unpaced_active, post_flip_ready) = combine_idle_client_frame_cb_pacing(
                             slot.vrr.is_active(),
                             slot.vrr.post_flip_idle_cb_ready(),
+                            slot_direct_scanout_tearing_active(&rt.state, slot, rt.async_flip_caps),
+                            slot.async_flip_idle_cb.is_ready(),
+                        );
+                        let remaining = drm_client_frame_callback_wait(
+                            refresh_mhz,
+                            unpaced_active,
+                            post_flip_ready,
                             slot.last_client_frame_cb.elapsed(),
                         );
                         wait_timeout = wait_timeout.min(remaining);
@@ -4531,20 +4573,31 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         .outputs
                         .get(output_id)
                         .map_or(60_000, |o| o.info.refresh_mhz);
-                    let (vrr_active, post_flip_ready, elapsed) =
-                        rt.outputs
-                            .get(&output_id)
-                            .map_or((false, false, Duration::ZERO), |s| {
-                                (
+                    let (unpaced_active, post_flip_ready, elapsed) = rt
+                        .outputs
+                        .get(&output_id)
+                        .map_or((false, false, Duration::ZERO), |s| {
+                            let (unpaced_active, post_flip_ready) =
+                                combine_idle_client_frame_cb_pacing(
                                     s.vrr.is_active(),
                                     s.vrr.post_flip_idle_cb_ready(),
-                                    s.last_client_frame_cb.elapsed(),
-                                )
-                            });
+                                    slot_direct_scanout_tearing_active(
+                                        &rt.state,
+                                        s,
+                                        rt.async_flip_caps,
+                                    ),
+                                    s.async_flip_idle_cb.is_ready(),
+                                );
+                            (
+                                unpaced_active,
+                                post_flip_ready,
+                                s.last_client_frame_cb.elapsed(),
+                            )
+                        });
                     if has_visible_pending_frame_callbacks_for_output(&rt.state, output_id)
                         && should_send_idle_client_frame_callbacks(
                             refresh_mhz,
-                            vrr_active,
+                            unpaced_active,
                             post_flip_ready,
                             elapsed,
                         )
@@ -4556,6 +4609,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         );
                         if let Some(slot) = rt.outputs.get_mut(&output_id) {
                             slot.vrr.consume_post_flip_idle_cb();
+                            slot.async_flip_idle_cb.consume();
                             slot.last_client_frame_cb = Instant::now();
                         }
                     }
@@ -4883,6 +4937,7 @@ fn create_drm_output_slot(
         first_frame: true,
         last_frame_direct_scanout: false,
         last_frame_async_flip: false,
+        async_flip_idle_cb: DrmAsyncFlipIdleCbState::default(),
         last_direct_scanout_format: None,
         rejected_async_flip_formats: HashSet::new(),
         scanout_stats: DirectScanoutStats::new(),
@@ -5105,7 +5160,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                         slot.scheduler.reset_vblank_phase();
                         slot.vrr.reset_committed_state();
                         slot.last_frame_direct_scanout = false;
-                        slot.last_frame_async_flip = false;
+                        slot.clear_async_flip_state();
                         slot.last_direct_scanout_format = None;
                         slot.rejected_async_flip_formats.clear();
                         slot.session_lock_frame_pending = false;
@@ -5212,7 +5267,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
             slot.scheduler.reset_vblank_phase();
             slot.vrr.reset_committed_state();
             slot.last_frame_direct_scanout = false;
-            slot.last_frame_async_flip = false;
+            slot.clear_async_flip_state();
             slot.last_direct_scanout_format = None;
             slot.rejected_async_flip_formats.clear();
             slot.busy_retry_at = None;
@@ -5784,7 +5839,7 @@ fn power_off_drm_slots(
         slot.vblank_pending = false;
         slot.scheduler.reset_vblank_phase();
         slot.vrr.reset_committed_state();
-        slot.last_frame_async_flip = false;
+        slot.clear_async_flip_state();
         slot.last_direct_scanout_format = None;
         slot.busy_retry_at = None;
         slot.locked_frame_pending = false;
@@ -5911,7 +5966,7 @@ fn wake_drm_slots(
         slot.pending_frame = None;
         slot.active_overlay_planes.clear();
         slot.last_frame_direct_scanout = false;
-        slot.last_frame_async_flip = false;
+        slot.clear_async_flip_state();
         slot.last_direct_scanout_format = None;
         slot.rejected_async_flip_formats.clear();
         slot.hw_cursor.reinitialize();
@@ -6645,21 +6700,37 @@ fn drm_frame_interval(refresh_mhz: u32) -> Duration {
     Duration::from_micros((1_000_000_000 / hz_milli).max(1_000))
 }
 
+/// Combines VRR and Direct Scanout asynchronous tearing state into `(unpaced_present_active,
+/// post_flip_immediate_available)` for idle `wl_surface.frame` callback pacing.
+#[must_use]
+const fn combine_idle_client_frame_cb_pacing(
+    vrr_active: bool,
+    vrr_post_flip_ready: bool,
+    direct_scanout_tearing_active: bool,
+    async_flip_post_flip_ready: bool,
+) -> (bool, bool) {
+    let unpaced_present_active = vrr_active || direct_scanout_tearing_active;
+    let post_flip_immediate_available = (vrr_active && vrr_post_flip_ready)
+        || (direct_scanout_tearing_active && async_flip_post_flip_ready);
+    (unpaced_present_active, post_flip_immediate_available)
+}
+
 /// Returns the minimum wait interval before delivering idle/empty-damage `wl_surface.frame`
 /// callbacks on an output with no in-flight page flip (`!vblank_pending`).
 ///
 /// Damaged frames always deliver `wl_surface.frame` callbacks immediately upon flip completion in
-/// `DrmEvent::VBlank`. When VRR is active, the first post-flip idle callback is also permitted
-/// immediately (`post_flip_immediate_available == true`), while repeated empty-damage-only loops
-/// without an intervening flip are rate-limited to `drm_frame_interval(refresh_mhz)` so idle
-/// `requestAnimationFrame` loops (GTK/Qt/Chromium/Electron) never busy-spin at 100% CPU.
+/// `DrmEvent::VBlank`. When VRR or Direct Scanout asynchronous tearing is active, the first
+/// post-flip idle callback is also permitted immediately (`post_flip_immediate_available == true`),
+/// while repeated empty-damage-only loops without an intervening flip are rate-limited to
+/// `drm_frame_interval(refresh_mhz)` so idle `requestAnimationFrame` loops (GTK/Qt/Chromium/
+/// Electron) never busy-spin at 100% CPU.
 #[must_use]
 fn drm_client_frame_callback_interval(
     refresh_mhz: u32,
-    vrr_active: bool,
+    unpaced_present_active: bool,
     post_flip_immediate_available: bool,
 ) -> Duration {
-    if vrr_active && post_flip_immediate_available {
+    if unpaced_present_active && post_flip_immediate_available {
         Duration::ZERO
     } else {
         drm_frame_interval(refresh_mhz)
@@ -6671,12 +6742,16 @@ fn drm_client_frame_callback_interval(
 #[must_use]
 fn drm_client_frame_callback_wait(
     refresh_mhz: u32,
-    vrr_active: bool,
+    unpaced_present_active: bool,
     post_flip_immediate_available: bool,
     elapsed_since_last_cb: Duration,
 ) -> Duration {
-    drm_client_frame_callback_interval(refresh_mhz, vrr_active, post_flip_immediate_available)
-        .saturating_sub(elapsed_since_last_cb)
+    drm_client_frame_callback_interval(
+        refresh_mhz,
+        unpaced_present_active,
+        post_flip_immediate_available,
+    )
+    .saturating_sub(elapsed_since_last_cb)
 }
 
 /// Returns `true` when idle `wl_surface.frame` callbacks should be delivered on an output with
@@ -6684,11 +6759,11 @@ fn drm_client_frame_callback_wait(
 #[must_use]
 fn should_send_idle_client_frame_callbacks(
     refresh_mhz: u32,
-    vrr_active: bool,
+    unpaced_present_active: bool,
     post_flip_immediate_available: bool,
     elapsed_since_last_cb: Duration,
 ) -> bool {
-    (vrr_active && post_flip_immediate_available)
+    (unpaced_present_active && post_flip_immediate_available)
         || elapsed_since_last_cb >= drm_frame_interval(refresh_mhz)
 }
 
@@ -7279,7 +7354,7 @@ fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
     // Either Direct Scanout was not eligible or the fast path fell back at runtime; ensure shell
     // panel updates are never suppressed on composited frames.
     slot.last_frame_direct_scanout = false;
-    slot.last_frame_async_flip = false;
+    slot.clear_async_flip_state();
     slot.last_direct_scanout_format = None;
 
     // 4. Composited Path: single-pass Vulkan/wgpu render into pre-imported GBM ScanoutSlot (with
@@ -7902,6 +7977,7 @@ fn try_direct_scanout_frame_for_slot(
     ));
     slot.vblank_pending = true;
     slot.last_frame_async_flip = was_async_flip;
+    slot.async_flip_idle_cb.reset();
     slot.last_direct_scanout_format = Some(format);
     let frame_interval = slot_frame_interval(slot);
     let sched_cfg = rt.effective_frame_scheduling_config();
@@ -8291,7 +8367,7 @@ fn render_composited_dmabuf_frame_for_slot(
         feedbacks,
     ));
     slot.vblank_pending = true;
-    slot.last_frame_async_flip = false;
+    slot.clear_async_flip_state();
     let frame_interval = slot_frame_interval(slot);
     let sched_cfg = rt.effective_frame_scheduling_config();
     slot.scheduler.record_frame_submitted(
@@ -8543,7 +8619,7 @@ fn render_composited_cpu_fallback_frame_for_slot(
         feedbacks,
     ));
     slot.vblank_pending = true;
-    slot.last_frame_async_flip = false;
+    slot.clear_async_flip_state();
     let frame_interval = slot_frame_interval(slot);
     let sched_cfg = rt.effective_frame_scheduling_config();
     slot.scheduler.record_frame_submitted(
@@ -8585,7 +8661,7 @@ fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
         // planes still active on the CRTC before clearing the tracked list.
         slot.gbm_swapchain.reset_buffers();
         slot.last_frame_direct_scanout = false;
-        slot.last_frame_async_flip = false;
+        slot.clear_async_flip_state();
         slot.last_direct_scanout_format = None;
         slot.rejected_async_flip_formats.clear();
         slot.scheduler.reset_vblank_phase();
@@ -11532,7 +11608,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
             slot.active_overlay_planes.clear();
             pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
             slot.last_frame_direct_scanout = false;
-            slot.last_frame_async_flip = false;
+            slot.clear_async_flip_state();
             slot.last_direct_scanout_format = None;
             slot.rejected_async_flip_formats.clear();
             slot.tearing_policy = target_tearing_policy;
@@ -11579,7 +11655,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
                 slot.vblank_pending = false;
                 slot.scheduler.reset_vblank_phase();
                 slot.vrr.reset_committed_state();
-                slot.last_frame_async_flip = false;
+                slot.clear_async_flip_state();
                 slot.busy_retry_at = None;
                 slot.current_frame = None;
                 slot.pending_frame = None;
@@ -11643,7 +11719,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
             slot.mirror_of = target_mirror;
             slot.vrr.set_mode(change.vrr);
             slot.last_frame_direct_scanout = false;
-            slot.last_frame_async_flip = false;
+            slot.clear_async_flip_state();
             slot.last_direct_scanout_format = None;
 
             if mode_switched || size_changed || enable_crtc {
@@ -17831,6 +17907,122 @@ mod tests {
             ctrl.post_flip_idle_cb_ready(),
             fixed_interval
         ));
+    }
+
+    #[test]
+    fn async_tearing_client_frame_callback_pacing_delivers_post_flip_immediately_and_avoids_busy_spin()
+     {
+        use super::{
+            DrmAsyncFlipIdleCbState, combine_idle_client_frame_cb_pacing,
+            drm_client_frame_callback_interval, drm_client_frame_callback_wait, drm_frame_interval,
+            should_send_idle_client_frame_callbacks,
+        };
+
+        let refresh_144 = 144_000_u32;
+        let fixed_interval = drm_frame_interval(refresh_144);
+        let mut async_cb = DrmAsyncFlipIdleCbState::default();
+        assert!(!async_cb.is_ready());
+
+        // Synchronized flips (composited or non-async Direct Scanout) must NOT arm the immediate
+        // post-flip idle callback token.
+        async_cb.on_vblank(false, false);
+        assert!(!async_cb.is_ready());
+        async_cb.on_vblank(true, false);
+        assert!(!async_cb.is_ready());
+        let (unpaced, post_flip_ready) =
+            combine_idle_client_frame_cb_pacing(false, false, true, async_cb.is_ready());
+        assert!(unpaced);
+        assert!(!post_flip_ready);
+        assert_eq!(
+            drm_client_frame_callback_interval(refresh_144, unpaced, post_flip_ready),
+            fixed_interval
+        );
+
+        // Completing an async Direct Scanout flip arms the one-shot token even when VRR is off,
+        // permitting immediate post-flip idle callback delivery without throttling to refresh.
+        async_cb.on_vblank(true, true);
+        assert!(async_cb.is_ready());
+        let (unpaced, post_flip_ready) =
+            combine_idle_client_frame_cb_pacing(false, false, true, async_cb.is_ready());
+        assert!(unpaced);
+        assert!(post_flip_ready);
+        assert_eq!(
+            drm_client_frame_callback_interval(refresh_144, unpaced, post_flip_ready),
+            Duration::ZERO
+        );
+        assert_eq!(
+            drm_client_frame_callback_wait(refresh_144, unpaced, post_flip_ready, Duration::ZERO),
+            Duration::ZERO
+        );
+        assert!(should_send_idle_client_frame_callbacks(
+            refresh_144,
+            unpaced,
+            post_flip_ready,
+            Duration::ZERO
+        ));
+
+        // If tearing stops being active (e.g. fullscreen exits or policy becomes Off) before the
+        // token is consumed, idle callbacks must immediately revert to fixed-interval pacing.
+        let (inactive_unpaced, inactive_ready) =
+            combine_idle_client_frame_cb_pacing(false, false, false, async_cb.is_ready());
+        assert!(!inactive_unpaced);
+        assert!(!inactive_ready);
+        assert_eq!(
+            drm_client_frame_callback_wait(
+                refresh_144,
+                inactive_unpaced,
+                inactive_ready,
+                Duration::from_millis(2)
+            ),
+            fixed_interval - Duration::from_millis(2)
+        );
+        assert!(!should_send_idle_client_frame_callbacks(
+            refresh_144,
+            inactive_unpaced,
+            inactive_ready,
+            Duration::from_millis(2)
+        ));
+
+        // Consuming the post-flip token after delivering the idle callback rate-limits repeated
+        // empty-damage loops to `drm_frame_interval(refresh_mhz)` so idle RAF loops never spin.
+        async_cb.consume();
+        assert!(!async_cb.is_ready());
+        let (unpaced, post_flip_ready) =
+            combine_idle_client_frame_cb_pacing(false, false, true, async_cb.is_ready());
+        assert!(unpaced);
+        assert!(!post_flip_ready);
+        assert_eq!(
+            drm_client_frame_callback_interval(refresh_144, unpaced, post_flip_ready),
+            fixed_interval
+        );
+        assert_eq!(
+            drm_client_frame_callback_wait(
+                refresh_144,
+                unpaced,
+                post_flip_ready,
+                Duration::from_millis(2)
+            ),
+            fixed_interval - Duration::from_millis(2)
+        );
+        assert!(!should_send_idle_client_frame_callbacks(
+            refresh_144,
+            unpaced,
+            post_flip_ready,
+            Duration::from_millis(2)
+        ));
+        assert!(should_send_idle_client_frame_callbacks(
+            refresh_144,
+            unpaced,
+            post_flip_ready,
+            fixed_interval
+        ));
+
+        // Reset paths (session pause/activate, DPMS, GPU_LOST, output reconfigure) clear any
+        // armed token cleanly.
+        async_cb.on_vblank(true, true);
+        assert!(async_cb.is_ready());
+        async_cb.reset();
+        assert!(!async_cb.is_ready());
     }
 
     #[test]
