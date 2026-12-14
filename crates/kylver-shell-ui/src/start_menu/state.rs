@@ -52,6 +52,8 @@ pub const MENU_VIEWPORT_KEY: &str = "startmenu-menu-list";
 pub const PINNED_VIEWPORT_KEY: &str = "startmenu-pinned-grid";
 /// Stable Rune element key for the Browse / Search full-width scrollable list viewport.
 pub const LIST_VIEWPORT_KEY: &str = "startmenu-list";
+/// Stable Rune element key for the footer Settings button.
+pub const SETTINGS_BUTTON_KEY: &str = "startmenu-settings-btn";
 
 /// Synthetic collapsible folder identifier for Recent Files in the Home left column.
 pub const RECENT_FOLDER_ID: &str = "__recent__";
@@ -2087,6 +2089,12 @@ impl StartMenuState {
         self.queue_action(ShellAction::ReloadTheme);
     }
 
+    /// Emits [`ShellAction::OpenSettings`] (`None`) and dismisses the launcher.
+    pub fn trigger_open_settings(&mut self, tx: Option<&mut Tx>) {
+        self.queue_action(ShellAction::OpenSettings(None));
+        self.dismiss(tx);
+    }
+
     /// Completes the highlighted `$PATH` executable or history item (or the top-ranked completion
     /// when the primary `cmd.run` row is highlighted) into [`Self::query`] as `"> <command> "`
     /// while in `>` command runner mode. Returns `true` when the query was updated.
@@ -2333,8 +2341,7 @@ impl StartMenuState {
                 }
                 Key::Text(ch) if ch == "," => {
                     if !tx.key_repeat() {
-                        self.queue_action(ShellAction::OpenSettings(None));
-                        self.dismiss(Some(tx));
+                        self.trigger_open_settings(Some(tx));
                     }
                     return true;
                 }
@@ -2351,8 +2358,7 @@ impl StartMenuState {
                     || tx.physical_key() == Some(PhysicalKeyCode::Comma) =>
                 {
                     if !tx.key_repeat() {
-                        self.queue_action(ShellAction::OpenSettings(None));
-                        self.dismiss(Some(tx));
+                        self.trigger_open_settings(Some(tx));
                     }
                     return true;
                 }
