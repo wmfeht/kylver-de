@@ -8548,8 +8548,65 @@ const fn fourcc_family_codes(fourcc: Fourcc) -> [u32; 2] {
     }
 }
 
+/// Linux DRM format modifier vendor prefix for Intel (`DRM_FORMAT_MOD_VENDOR_INTEL`).
+const DRM_FORMAT_MOD_VENDOR_INTEL: u64 = 0x01;
+
+/// Encodes an Intel DRM format modifier (`fourcc_mod_code(INTEL, val)` from `drm_fourcc.h`).
+const fn intel_drm_modifier(val: u64) -> u64 {
+    (DRM_FORMAT_MOD_VENDOR_INTEL << 56) | (val & 0x00ff_ffff_ffff_ffff)
+}
+
+const I915_FORMAT_MOD_Y_TILED_CCS: u64 = intel_drm_modifier(4);
+const I915_FORMAT_MOD_YF_TILED_CCS: u64 = intel_drm_modifier(5);
+const I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS: u64 = intel_drm_modifier(6);
+const I915_FORMAT_MOD_Y_TILED_GEN12_MC_CCS: u64 = intel_drm_modifier(7);
+const I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS_CC: u64 = intel_drm_modifier(8);
+const I915_FORMAT_MOD_4_TILED_DG2_RC_CCS: u64 = intel_drm_modifier(10);
+const I915_FORMAT_MOD_4_TILED_DG2_MC_CCS: u64 = intel_drm_modifier(11);
+const I915_FORMAT_MOD_4_TILED_DG2_RC_CCS_CC: u64 = intel_drm_modifier(12);
+const I915_FORMAT_MOD_4_TILED_MTL_RC_CCS: u64 = intel_drm_modifier(13);
+const I915_FORMAT_MOD_4_TILED_MTL_MC_CCS: u64 = intel_drm_modifier(14);
+const I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC: u64 = intel_drm_modifier(15);
+const I915_FORMAT_MOD_4_TILED_LNL_CCS: u64 = intel_drm_modifier(16);
+const I915_FORMAT_MOD_4_TILED_BMG_CCS: u64 = intel_drm_modifier(17);
+
+/// Returns `true` if `modifier` is an Intel i915/Xe Color Control Surface (CCS) compressed DRM
+/// format modifier.
+///
+/// Intel CCS modifiers consume extra display-engine bandwidth and DDB blocks; allocating
+/// compositor scanout swapchains with CCS can starve multi-monitor setups and leave a third
+/// monitor black on Intel iGPUs (matching upstream niri `e261b641`).
+///
+/// `drm-fourcc 2.2.0` only defines named `Modifier` variants for `I915_y_tiled_ccs`,
+/// `I915_y_tiled_gen12_rc_ccs`, and `I915_y_tiled_gen12_mc_ccs`, mapping newer Gen12+/DG2/MTL/
+/// LNL/BMG CCS codes to `Modifier::Unrecognized(u64)`. Matching the canonical `drm_fourcc.h`
+/// `u64` codes covers every Intel CCS modifier while preserving non-CCS Intel tiling modifiers
+/// (`X_TILED`, `Y_TILED`, `Yf_TILED`, `4_TILED`), other vendors (AMD/NVIDIA/etc.), and `LINEAR`.
+const fn is_intel_ccs_modifier(modifier: u64) -> bool {
+    matches!(
+        modifier,
+        I915_FORMAT_MOD_Y_TILED_CCS
+            | I915_FORMAT_MOD_YF_TILED_CCS
+            | I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS
+            | I915_FORMAT_MOD_Y_TILED_GEN12_MC_CCS
+            | I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS_CC
+            | I915_FORMAT_MOD_4_TILED_DG2_RC_CCS
+            | I915_FORMAT_MOD_4_TILED_DG2_MC_CCS
+            | I915_FORMAT_MOD_4_TILED_DG2_RC_CCS_CC
+            | I915_FORMAT_MOD_4_TILED_MTL_RC_CCS
+            | I915_FORMAT_MOD_4_TILED_MTL_MC_CCS
+            | I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC
+            | I915_FORMAT_MOD_4_TILED_LNL_CCS
+            | I915_FORMAT_MOD_4_TILED_BMG_CCS
+    )
+}
+
 /// Pure DRM/GBM scanout swapchain format and modifier negotiation across KMS primary plane
 /// capabilities and Vulkan renderable `(fourcc, modifier)` pairs.
+///
+/// Excludes Intel i915/Xe CCS compressed modifiers from the preferred scanout swapchain set so
+/// multi-monitor Intel iGPU setups do not exhaust display-engine bandwidth; falls back to CCS
+/// modifiers only in the degenerate case where no preferred FourCC shares any non-CCS modifier.
 fn negotiate_scanout_format(
     primary_plane_formats: &[ScanoutFormatModifier],
     vulkan_modifiers: &[DrmFormatModifier],
@@ -8577,6 +8634,8 @@ fn negotiate_scanout_format(
             use_opaque: false,
         };
     }
+
+    let mut ccs_only_fallback: Option<ScanoutFormatSelection> = None;
 
     for fourcc in PREFERRED_SCANOUT_FOURCCS {
         let code = fourcc as u32;
@@ -8635,8 +8694,30 @@ fn negotiate_scanout_format(
             continue;
         }
 
-        // Order explicit tiled/compressed modifiers first, LINEAR second, INVALID last.
-        intersected.sort_by_key(|&m| match m {
+        let mut non_ccs: Vec<u64> = intersected
+            .iter()
+            .copied()
+            .filter(|&m| !is_intel_ccs_modifier(m))
+            .collect();
+
+        if non_ccs.is_empty() {
+            if ccs_only_fallback.is_none() {
+                intersected.sort_by_key(|&m| match m {
+                    DRM_FORMAT_MOD_INVALID => 2_u8,
+                    DRM_FORMAT_MOD_LINEAR => 1_u8,
+                    _ => 0_u8,
+                });
+                ccs_only_fallback = Some(ScanoutFormatSelection {
+                    fourcc,
+                    modifiers: intersected.into_iter().map(Modifier::from).collect(),
+                    use_opaque: !exact_plane_supported,
+                });
+            }
+            continue;
+        }
+
+        // Order explicit non-CCS tiled/compressed modifiers first, LINEAR second, INVALID last.
+        non_ccs.sort_by_key(|&m| match m {
             DRM_FORMAT_MOD_INVALID => 2_u8,
             DRM_FORMAT_MOD_LINEAR => 1_u8,
             _ => 0_u8,
@@ -8644,9 +8725,18 @@ fn negotiate_scanout_format(
 
         return ScanoutFormatSelection {
             fourcc,
-            modifiers: intersected.into_iter().map(Modifier::from).collect(),
+            modifiers: non_ccs.into_iter().map(Modifier::from).collect(),
             use_opaque: !exact_plane_supported,
         };
+    }
+
+    if let Some(fallback) = ccs_only_fallback {
+        debug!(
+            fourcc = ?fallback.fourcc,
+            modifier_count = fallback.modifiers.len(),
+            "no non-CCS scanout modifier overlap found; falling back to Intel CCS modifiers"
+        );
+        return fallback;
     }
 
     ScanoutFormatSelection {
@@ -8772,8 +8862,32 @@ fn collect_connector_possible_crtcs(
     crtcs
 }
 
-/// Discovers all currently connected DRM connectors with at least one valid mode, decoding EDID
-/// metadata and enumerating each connector's eligible CRTC handles.
+/// Returns `true` if a connector's `(property_name, raw_value)` pairs include the DRM
+/// `"non-desktop"` property with a non-zero value (such as VR headsets intended for DRM leasing
+/// rather than desktop compositing).
+fn is_non_desktop_connector_props<'a>(props: impl IntoIterator<Item = (&'a [u8], u64)>) -> bool {
+    props
+        .into_iter()
+        .any(|(name, value)| name == b"non-desktop" && value != 0)
+}
+
+/// Probes `connector` for the DRM `"non-desktop"` property and returns `true` when its value is
+/// non-zero (e.g. VR headsets that must not be configured as desktop monitors).
+fn connector_is_non_desktop(drm: &impl ControlDevice, connector: connector::Handle) -> bool {
+    let Ok(props) = drm.get_properties(connector) else {
+        return false;
+    };
+    props.iter().any(|(&prop_handle, &raw_value)| {
+        let Ok(info) = drm.get_property(prop_handle) else {
+            return false;
+        };
+        is_non_desktop_connector_props([(info.name().to_bytes(), raw_value)])
+    })
+}
+
+/// Discovers all currently connected desktop DRM connectors with at least one valid mode,
+/// skipping `"non-desktop"` connectors (e.g. VR headsets), decoding EDID metadata, and
+/// enumerating each connector's eligible CRTC handles.
 fn discover_connected_outputs(
     drm: &DrmDevice,
     probe: bool,
@@ -8790,6 +8904,15 @@ fn discover_connected_outputs(
         if conn.state() != connector::State::Connected || conn.modes().is_empty() {
             continue;
         }
+        let name = format!("{}-{}", conn.interface().as_str(), conn.interface_id());
+        if connector_is_non_desktop(drm, conn_handle) {
+            debug!(
+                connector = ?conn_handle,
+                name = %name,
+                "skipping non-desktop DRM connector (e.g. VR headset)"
+            );
+            continue;
+        }
         let Some(preferred_mode) = select_best_mode(conn.modes()) else {
             continue;
         };
@@ -8797,12 +8920,12 @@ fn discover_connected_outputs(
         if possible_crtcs.is_empty() {
             warn!(
                 connector = ?conn_handle,
+                name = %name,
                 "connected DRM connector reports zero eligible CRTCs; skipping"
             );
             continue;
         }
 
-        let name = format!("{}-{}", conn.interface().as_str(), conn.interface_id());
         let edid = read_connector_edid(drm, conn_handle);
         let conn_mm = conn.size().unwrap_or((0, 0));
         let (physical_width_mm, physical_height_mm) = if conn_mm.0 > 0 && conn_mm.1 > 0 {
@@ -9490,10 +9613,18 @@ mod tests {
 
     use super::{
         AtomicCursorPlaneTracker, ClientFramebufferCache, HardwareCursorPlan, HardwareCursorSource,
-        ScanoutFormatSelection, build_atomic_cursor_plane_state, build_overlay_plane_caps,
-        classify_cursor_status, collect_composited_explicit_sync_points, cursor_plane_origin,
-        drm_frame_interval, drm_node_id_from_rdev, negotiate_scanout_format,
-        pack_rgba_to_argb8888_cursor, plan_hardware_cursor, select_free_dumb_slot_index,
+        I915_FORMAT_MOD_4_TILED_BMG_CCS, I915_FORMAT_MOD_4_TILED_DG2_MC_CCS,
+        I915_FORMAT_MOD_4_TILED_DG2_RC_CCS, I915_FORMAT_MOD_4_TILED_DG2_RC_CCS_CC,
+        I915_FORMAT_MOD_4_TILED_LNL_CCS, I915_FORMAT_MOD_4_TILED_MTL_MC_CCS,
+        I915_FORMAT_MOD_4_TILED_MTL_RC_CCS, I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC,
+        I915_FORMAT_MOD_Y_TILED_CCS, I915_FORMAT_MOD_Y_TILED_GEN12_MC_CCS,
+        I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS, I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS_CC,
+        I915_FORMAT_MOD_YF_TILED_CCS, ScanoutFormatSelection, build_atomic_cursor_plane_state,
+        build_overlay_plane_caps, classify_cursor_status, collect_composited_explicit_sync_points,
+        connector_is_non_desktop, cursor_plane_origin, drm_frame_interval, drm_node_id_from_rdev,
+        intel_drm_modifier, is_intel_ccs_modifier, is_non_desktop_connector_props,
+        negotiate_scanout_format, pack_rgba_to_argb8888_cursor, plan_hardware_cursor,
+        select_free_dumb_slot_index,
     };
     use crate::backend::scene::{CURSOR_HEIGHT, CURSOR_WIDTH, default_cursor_rgba};
 
@@ -9602,6 +9733,271 @@ mod tests {
                 use_opaque: false,
             }
         );
+    }
+
+    #[test]
+    fn is_intel_ccs_modifier_matches_all_intel_ccs_codes_and_preserves_others() {
+        // Named drm-fourcc 2.2.0 Intel CCS variants match our canonical u64 constants.
+        assert_eq!(
+            u64::from(Modifier::I915_y_tiled_ccs),
+            I915_FORMAT_MOD_Y_TILED_CCS
+        );
+        assert_eq!(
+            u64::from(Modifier::I915_y_tiled_gen12_rc_ccs),
+            I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS
+        );
+        assert_eq!(
+            u64::from(Modifier::I915_y_tiled_gen12_mc_ccs),
+            I915_FORMAT_MOD_Y_TILED_GEN12_MC_CCS
+        );
+
+        let all_intel_ccs = [
+            I915_FORMAT_MOD_Y_TILED_CCS,
+            I915_FORMAT_MOD_YF_TILED_CCS,
+            I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS,
+            I915_FORMAT_MOD_Y_TILED_GEN12_MC_CCS,
+            I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS_CC,
+            I915_FORMAT_MOD_4_TILED_DG2_RC_CCS,
+            I915_FORMAT_MOD_4_TILED_DG2_MC_CCS,
+            I915_FORMAT_MOD_4_TILED_DG2_RC_CCS_CC,
+            I915_FORMAT_MOD_4_TILED_MTL_RC_CCS,
+            I915_FORMAT_MOD_4_TILED_MTL_MC_CCS,
+            I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC,
+            I915_FORMAT_MOD_4_TILED_LNL_CCS,
+            I915_FORMAT_MOD_4_TILED_BMG_CCS,
+        ];
+        for modifier in all_intel_ccs {
+            assert!(
+                is_intel_ccs_modifier(modifier),
+                "expected Intel CCS modifier {modifier:#018x} to be filtered"
+            );
+        }
+
+        // Non-CCS Intel tiling modifiers, Linear/Invalid, and other vendors must be preserved.
+        let i915_yf_tiled = intel_drm_modifier(3);
+        let i915_4_tiled = intel_drm_modifier(9);
+        let amd_same_low_bits: u64 = 0x0200_0000_0000_0004;
+        let preserved = [
+            DRM_FORMAT_MOD_LINEAR,
+            DRM_FORMAT_MOD_INVALID,
+            u64::from(Modifier::I915_x_tiled),
+            u64::from(Modifier::I915_y_tiled),
+            i915_yf_tiled,
+            i915_4_tiled,
+            amd_same_low_bits,
+            u64::from(Modifier::Nvidia_16bx2_block_four_gob),
+            u64::from(Modifier::Nvidia_tegra_tiled),
+            u64::from(Modifier::Broadcom_uif),
+            u64::from(Modifier::Qcom_compressed),
+        ];
+        for modifier in preserved {
+            assert!(
+                !is_intel_ccs_modifier(modifier),
+                "expected non-Intel-CCS modifier {modifier:#018x} to be preserved"
+            );
+        }
+    }
+
+    #[test]
+    fn negotiate_scanout_format_filters_intel_ccs_modifiers_preserving_tiled_and_linear() {
+        let i915_4_tiled = intel_drm_modifier(9);
+        let shared_mods = [
+            DRM_FORMAT_MOD_LINEAR,
+            u64::from(Modifier::I915_y_tiled_ccs),
+            I915_FORMAT_MOD_YF_TILED_CCS,
+            u64::from(Modifier::I915_y_tiled_gen12_rc_ccs),
+            u64::from(Modifier::I915_y_tiled_gen12_mc_ccs),
+            I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS_CC,
+            I915_FORMAT_MOD_4_TILED_DG2_RC_CCS,
+            I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC,
+            I915_FORMAT_MOD_4_TILED_LNL_CCS,
+            I915_FORMAT_MOD_4_TILED_BMG_CCS,
+            u64::from(Modifier::I915_x_tiled),
+            u64::from(Modifier::I915_y_tiled),
+            i915_4_tiled,
+        ];
+
+        let plane_formats: Vec<ScanoutFormatModifier> = shared_mods
+            .iter()
+            .map(|&m| ScanoutFormatModifier::new(DRM_FORMAT_XRGB8888, m))
+            .collect();
+        let vulkan_mods: Vec<DrmFormatModifier> = shared_mods
+            .iter()
+            .map(|&m| DrmFormatModifier {
+                fourcc: DRM_FORMAT_XRGB8888,
+                modifier: m,
+                sampleable: true,
+                renderable: true,
+            })
+            .collect();
+
+        let selected = negotiate_scanout_format(&plane_formats, &vulkan_mods, true);
+        assert_eq!(
+            selected,
+            ScanoutFormatSelection {
+                fourcc: Fourcc::Xrgb8888,
+                modifiers: vec![
+                    Modifier::I915_x_tiled,
+                    Modifier::I915_y_tiled,
+                    Modifier::from(i915_4_tiled),
+                    Modifier::Linear,
+                ],
+                use_opaque: false,
+            }
+        );
+    }
+
+    #[test]
+    fn negotiate_scanout_format_prefers_non_ccs_fourcc_and_falls_back_when_only_ccs_exists() {
+        // When the first preferred FourCC (Xrgb8888) only intersects on CCS while a later
+        // preferred FourCC (Xbgr8888) has non-CCS overlap, prefer the non-CCS FourCC.
+        let plane_mixed = vec![
+            ScanoutFormatModifier::new(DRM_FORMAT_XRGB8888, I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS),
+            ScanoutFormatModifier::new(DRM_FORMAT_XBGR8888, u64::from(Modifier::I915_y_tiled)),
+            ScanoutFormatModifier::new(DRM_FORMAT_XBGR8888, DRM_FORMAT_MOD_LINEAR),
+        ];
+        let vk_mixed = vec![
+            DrmFormatModifier {
+                fourcc: DRM_FORMAT_XRGB8888,
+                modifier: I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS,
+                sampleable: true,
+                renderable: true,
+            },
+            DrmFormatModifier {
+                fourcc: DRM_FORMAT_XBGR8888,
+                modifier: u64::from(Modifier::I915_y_tiled),
+                sampleable: true,
+                renderable: true,
+            },
+            DrmFormatModifier {
+                fourcc: DRM_FORMAT_XBGR8888,
+                modifier: DRM_FORMAT_MOD_LINEAR,
+                sampleable: true,
+                renderable: true,
+            },
+        ];
+        let selected_non_ccs = negotiate_scanout_format(&plane_mixed, &vk_mixed, true);
+        assert_eq!(
+            selected_non_ccs,
+            ScanoutFormatSelection {
+                fourcc: Fourcc::Xbgr8888,
+                modifiers: vec![Modifier::I915_y_tiled, Modifier::Linear],
+                use_opaque: false,
+            }
+        );
+
+        // Degenerate edge case: if every preferred FourCC ONLY shares Intel CCS modifiers, fall
+        // back to the first preferred FourCC's CCS modifiers rather than leaving zero modifiers.
+        let plane_ccs_only = vec![ScanoutFormatModifier::new(
+            DRM_FORMAT_XRGB8888,
+            I915_FORMAT_MOD_4_TILED_MTL_RC_CCS,
+        )];
+        let vk_ccs_only = vec![DrmFormatModifier {
+            fourcc: DRM_FORMAT_XRGB8888,
+            modifier: I915_FORMAT_MOD_4_TILED_MTL_RC_CCS,
+            sampleable: true,
+            renderable: true,
+        }];
+        let selected_ccs_fallback = negotiate_scanout_format(&plane_ccs_only, &vk_ccs_only, true);
+        assert_eq!(
+            selected_ccs_fallback,
+            ScanoutFormatSelection {
+                fourcc: Fourcc::Xrgb8888,
+                modifiers: vec![Modifier::from(I915_FORMAT_MOD_4_TILED_MTL_RC_CCS)],
+                use_opaque: false,
+            }
+        );
+
+        // Non-Intel vendor modifiers (AMD/NVIDIA) are preserved unchanged.
+        let amd_tiled: u64 = 0x0200_0000_0000_0004;
+        let nv_tiled = u64::from(Modifier::Nvidia_16bx2_block_four_gob);
+        let plane_other_vendors = vec![
+            ScanoutFormatModifier::new(DRM_FORMAT_XRGB8888, amd_tiled),
+            ScanoutFormatModifier::new(DRM_FORMAT_XRGB8888, nv_tiled),
+            ScanoutFormatModifier::new(DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR),
+        ];
+        let vk_other_vendors = vec![
+            DrmFormatModifier {
+                fourcc: DRM_FORMAT_XRGB8888,
+                modifier: amd_tiled,
+                sampleable: true,
+                renderable: true,
+            },
+            DrmFormatModifier {
+                fourcc: DRM_FORMAT_XRGB8888,
+                modifier: nv_tiled,
+                sampleable: true,
+                renderable: true,
+            },
+            DrmFormatModifier {
+                fourcc: DRM_FORMAT_XRGB8888,
+                modifier: DRM_FORMAT_MOD_LINEAR,
+                sampleable: true,
+                renderable: true,
+            },
+        ];
+        let selected_vendors =
+            negotiate_scanout_format(&plane_other_vendors, &vk_other_vendors, true);
+        assert_eq!(
+            selected_vendors,
+            ScanoutFormatSelection {
+                fourcc: Fourcc::Xrgb8888,
+                modifiers: vec![
+                    Modifier::from(amd_tiled),
+                    Modifier::Nvidia_16bx2_block_four_gob,
+                    Modifier::Linear,
+                ],
+                use_opaque: false,
+            }
+        );
+    }
+
+    #[test]
+    fn is_non_desktop_connector_props_detects_non_zero_property_and_ignores_others() {
+        // Explicit non-desktop = 1 (VR headset / HMD) must be skipped.
+        assert!(is_non_desktop_connector_props([(
+            b"non-desktop".as_slice(),
+            1
+        )]));
+        // Any non-zero value is treated as non-desktop.
+        assert!(is_non_desktop_connector_props([
+            (b"DPMS".as_slice(), 0),
+            (b"non-desktop".as_slice(), 2),
+            (b"EDID".as_slice(), 42),
+        ]));
+
+        // Desktop display with non-desktop = 0 must NOT be skipped.
+        assert!(!is_non_desktop_connector_props([(
+            b"non-desktop".as_slice(),
+            0
+        )]));
+        assert!(!is_non_desktop_connector_props([
+            (b"DPMS".as_slice(), 3),
+            (b"non-desktop".as_slice(), 0),
+            (b"CRTC_ID".as_slice(), 51),
+        ]));
+
+        // Missing non-desktop property or empty list defaults to desktop display.
+        assert!(!is_non_desktop_connector_props([]));
+        assert!(!is_non_desktop_connector_props([
+            (b"DPMS".as_slice(), 1),
+            (b"EDID".as_slice(), 99),
+            (b"Content Type".as_slice(), 1),
+        ]));
+
+        // Exact property name match only (ignore casing / underscore / prefix variants).
+        assert!(!is_non_desktop_connector_props([
+            (b"NON-DESKTOP".as_slice(), 1),
+            (b"non_desktop".as_slice(), 1),
+            (b"non-desktop-extra".as_slice(), 1),
+        ]));
+
+        // Unreadable DRM connector properties fail closed to desktop (`false`) without panicking.
+        let fake_drm = FakeGammaDrmDevice::new();
+        let conn = smithay::reexports::drm::control::connector::Handle::from(
+            NonZeroU32::new(77).expect("non-zero connector handle"),
+        );
+        assert!(!connector_is_non_desktop(&fake_drm, conn));
     }
 
     #[test]
