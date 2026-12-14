@@ -1,0 +1,74 @@
+use crate::host::{
+    HostResult, KeybindEntry, KylverSettingsHost, LiveSettingsHost, resolve_keybind_entries,
+    trait_def,
+};
+use kylver_luau::{DEFAULT_RESIZE_STEP_PX, KeybindOverrides, LockscreenKeybindPolicy};
+use kylver_protocol::ipc::{ControlRequest, ControlResponse};
+
+pub(in crate::host) fn keybinds(host: &LiveSettingsHost) -> Vec<KeybindEntry> {
+    resolve_keybind_entries(&host.load_keybind_overrides())
+}
+
+pub(in crate::host) fn resize_step_px(host: &LiveSettingsHost) -> i32 {
+    host.load_keybind_overrides()
+        .resize_step_px
+        .unwrap_or(DEFAULT_RESIZE_STEP_PX)
+}
+
+pub(in crate::host) fn lockscreen_keybind_policy(
+    host: &LiveSettingsHost,
+) -> LockscreenKeybindPolicy {
+    host.load_keybind_overrides().lockscreen
+}
+
+pub(in crate::host) fn set_keybind(host: &LiveSettingsHost, id: &str, chord: &str) -> HostResult {
+    let canonical = trait_def::canonical_chord(chord)?;
+    update_keybinds(host, |overrides| {
+        overrides.bindings.insert(id.to_owned(), canonical);
+    })
+}
+
+pub(in crate::host) fn reset_keybind(host: &LiveSettingsHost, id: &str) -> HostResult {
+    update_keybinds(host, |overrides| {
+        overrides.bindings.remove(id);
+    })
+}
+
+pub(in crate::host) fn set_resize_step_px(host: &LiveSettingsHost, px: i32) -> HostResult {
+    update_keybinds(host, |overrides| {
+        overrides.resize_step_px = Some(px);
+    })
+}
+
+pub(in crate::host) fn set_lockscreen_keybind_policy(
+    host: &LiveSettingsHost,
+    policy: LockscreenKeybindPolicy,
+) -> HostResult {
+    update_keybinds(host, |overrides| {
+        overrides.lockscreen = policy;
+    })
+}
+
+pub(in crate::host) fn reset_all_keybinds(host: &LiveSettingsHost) -> HostResult {
+    host.save_keybind_overrides(&KeybindOverrides::default())?;
+    let _ = host.reload_workflows();
+    Ok(())
+}
+
+pub(in crate::host) fn reload_workflows(host: &LiveSettingsHost) -> HostResult {
+    match host.send_ipc(&ControlRequest::WorkflowReload)? {
+        ControlResponse::Ok { .. } => Ok(()),
+        ControlResponse::Err { message } => Err(message),
+    }
+}
+
+fn update_keybinds(
+    host: &LiveSettingsHost,
+    change: impl FnOnce(&mut KeybindOverrides),
+) -> HostResult {
+    let mut overrides = host.load_keybind_overrides();
+    change(&mut overrides);
+    host.save_keybind_overrides(&overrides)?;
+    let _ = host.reload_workflows();
+    Ok(())
+}
