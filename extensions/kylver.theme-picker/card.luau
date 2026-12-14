@@ -143,26 +143,34 @@ local function default_palette_color(key: string, is_light: boolean?): string
 	return defaults[key] or (if is_light == true then "#1f2937" else "#c0caf5")
 end
 
+local function sanitize_hex_color(raw: any): string?
+	if type(raw) ~= "string" then
+		return nil
+	end
+	local trimmed = string.match(raw, "^%s*(.-)%s*$")
+	if trimmed == nil then
+		return nil
+	end
+	local digits = string.match(trimmed, "^#([0-9a-fA-F]+)$")
+	if digits == nil then
+		return nil
+	end
+	local len = #digits
+	if len == 3 or len == 4 or len == 6 or len == 8 then
+		return "#" .. digits
+	end
+	return nil
+end
+
 function Card.palette_color(palette: ThemePalette?, key: string, is_light: boolean?): string
 	local pal_any: any = palette
 	if type(pal_any) == "table" then
-		local value = pal_any[key]
-		if type(value) == "string" and value ~= "" then
-			return value
+		local valid = sanitize_hex_color(pal_any[key])
+		if valid ~= nil then
+			return valid
 		end
 	end
 	return default_palette_color(key, is_light)
-end
-
-local function palette_color(palette: ThemePalette?, key: string, fallback: string): string
-	local pal_any: any = palette
-	if type(pal_any) == "table" then
-		local value = pal_any[key]
-		if type(value) == "string" and value ~= "" then
-			return value
-		end
-	end
-	return fallback
 end
 
 --- Strictly validates that an image source is a safe local absolute filesystem path
@@ -476,7 +484,7 @@ function Card.render(
 				fit = "cover",
 				decode_width = decode_w,
 				decode_height = decode_h,
-				placeholder_bg = palette_color(entry.palette, "background", "surface.raised"),
+				placeholder_bg = Card.palette_color(entry.palette, "background", entry.is_light == true),
 			})
 		)
 	else

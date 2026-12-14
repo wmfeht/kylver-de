@@ -1966,3 +1966,144 @@ fn theme_cards_and_bar_swatch_reflect_exact_dark_light_and_custom_palettes() {
         other => panic!("expected reverted bar swatch Row, got {other:?}"),
     }
 }
+
+#[test]
+fn malformed_and_missing_palette_strings_fall_back_cleanly_for_dark_and_light_themes() {
+    let themes = vec![
+        json!({
+            "slug": "bad-dark",
+            "name": "Bad Dark",
+            "dir": "",
+            "is_user": true,
+            "is_stock": false,
+            "deletable": true,
+            "is_active": true,
+            "is_light": false,
+            "preview_path": "/usr/share/kylver/themes/bad-dark/bg.png",
+            "preview_file_size": 100_000,
+            "thumbnail_path": "/cache/thumbs/bad-dark.jpg",
+            "background_count": 1,
+            "palette": {
+                "background": "   ",
+                "foreground": "not-a-hex",
+                "accent": "#zzzzzz",
+                "lighter_background": "#12345",
+                "red": "#€",
+                "yellow": "rgb(1,2,3)",
+                "green": "  #9ece6a  "
+            }
+        }),
+        json!({
+            "slug": "bad-light",
+            "name": "Bad Light",
+            "dir": "",
+            "is_user": true,
+            "is_stock": false,
+            "deletable": true,
+            "is_active": false,
+            "is_light": true,
+            "preview_path": null,
+            "preview_file_size": null,
+            "thumbnail_path": null,
+            "background_count": 0,
+            "palette": {
+                "background": "#😀",
+                "foreground": "   ",
+                "accent": "bad"
+            }
+        }),
+    ];
+
+    let bridge = Arc::new(ThemeMockBridge::new(themes));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+    let bar_ctx = MonitorCtx {
+        monitor_name: "DP-1".to_owned(),
+        vertical: false,
+        ..MonitorCtx::default()
+    };
+
+    open_theme_picker(&mut mgr, &ctx);
+    let tree = render_theme_modal(&mut mgr, &ctx);
+
+    // Dark theme malformed fields fall back to distinct dark defaults; trimmed valid hex is preserved.
+    match find_node_by_key(&tree, "theme-footer:bad-dark") {
+        Some(ViewNode::Col { props, .. }) => {
+            assert_eq!(props.style.bg.as_deref(), Some("#1a1b26"));
+        }
+        other => panic!("expected bad-dark footer Col, got {other:?}"),
+    }
+    match find_node_by_key(&tree, "theme-name:bad-dark") {
+        Some(ViewNode::Text { props, .. }) => {
+            assert_eq!(props.style.color.as_deref(), Some("#c0caf5"));
+        }
+        other => panic!("expected bad-dark name Text, got {other:?}"),
+    }
+    match find_node_by_key(&tree, "theme-img:bad-dark") {
+        Some(ViewNode::Image { placeholder_bg, .. }) => {
+            assert_eq!(placeholder_bg.as_deref(), Some("#1a1b26"));
+        }
+        other => panic!("expected bad-dark Image, got {other:?}"),
+    }
+    // Swatch 7 is `green` which had valid surrounding-whitespace hex "  #9ece6a  " -> trimmed "#9ece6a".
+    match find_node_by_key(&tree, "theme-swatch:bad-dark:7") {
+        Some(ViewNode::Box { props, .. }) => {
+            assert_eq!(props.style.bg.as_deref(), Some("#9ece6a"));
+        }
+        other => panic!("expected trimmed green swatch Box, got {other:?}"),
+    }
+
+    // Light theme malformed/missing fields fall back to distinct light defaults (never dark defaults).
+    match find_node_by_key(&tree, "theme-footer:bad-light") {
+        Some(ViewNode::Col { props, .. }) => {
+            assert_eq!(props.style.bg.as_deref(), Some("#f5f7fa"));
+        }
+        other => panic!("expected bad-light footer Col, got {other:?}"),
+    }
+    match find_node_by_key(&tree, "theme-name:bad-light") {
+        Some(ViewNode::Text { props, .. }) => {
+            assert_eq!(props.style.color.as_deref(), Some("#1f2937"));
+        }
+        other => panic!("expected bad-light name Text, got {other:?}"),
+    }
+    match find_node_by_key(&tree, "theme-swatch:bad-light:4") {
+        Some(ViewNode::Box { props, .. }) => {
+            assert_eq!(props.style.bg.as_deref(), Some("#2563eb"));
+        }
+        other => panic!("expected bad-light fallback accent swatch Box, got {other:?}"),
+    }
+
+    // Bar swatch falls back cleanly to distinct dark/light defaults too.
+    let bar_dark = mgr
+        .render_bar("kylver.theme-picker", &bar_ctx)
+        .expect("bar node for bad-dark");
+    match find_node_by_key(&bar_dark, "theme-picker-bar-swatch") {
+        Some(ViewNode::Row { props, .. }) => {
+            assert_eq!(props.style.bg.as_deref(), Some("#1a1b26"));
+        }
+        other => panic!("expected bad-dark bar swatch Row, got {other:?}"),
+    }
+    match find_node_by_key(&bar_dark, "theme-picker-bar-swatch-fg") {
+        Some(ViewNode::Box { props, .. }) => {
+            assert_eq!(props.style.bg.as_deref(), Some("#c0caf5"));
+        }
+        other => panic!("expected bad-dark bar fg Box, got {other:?}"),
+    }
+
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "ArrowRight" })));
+    let bar_light = mgr
+        .render_bar("kylver.theme-picker", &bar_ctx)
+        .expect("bar node for bad-light preview");
+    match find_node_by_key(&bar_light, "theme-picker-bar-swatch") {
+        Some(ViewNode::Row { props, .. }) => {
+            assert_eq!(props.style.bg.as_deref(), Some("#f5f7fa"));
+        }
+        other => panic!("expected bad-light bar swatch Row, got {other:?}"),
+    }
+    match find_node_by_key(&bar_light, "theme-picker-bar-swatch-fg") {
+        Some(ViewNode::Box { props, .. }) => {
+            assert_eq!(props.style.bg.as_deref(), Some("#1f2937"));
+        }
+        other => panic!("expected bad-light bar fg Box, got {other:?}"),
+    }
+}

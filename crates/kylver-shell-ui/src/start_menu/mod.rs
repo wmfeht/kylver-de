@@ -3655,5 +3655,81 @@ success = "#7bc47f"
                 .unwrap_or_else(|| panic!("palette for {slug}"));
             verify_palette_rendered(&tree_panel, slug, pal);
         }
+
+        // 4. Malformed / non-ASCII UTF-8 palette fields must fall back cleanly to KylverLook without panicking.
+        let mut bad_launcher = fixture_launcher();
+        bad_launcher.menu_tree = build_kylver_menu_tree(&bad_launcher.apps, &["broken-theme"]);
+        bad_launcher.theme_palettes.insert(
+            "broken-theme".to_owned(),
+            ThemePaletteSummary {
+                background: "#€".to_owned(),
+                dark_background: "#éa".to_owned(),
+                darker_background: "#😀".to_owned(),
+                lighter_background: "#ééé".to_owned(),
+                foreground: "#😀😀".to_owned(),
+                accent: "not-a-color".to_owned(),
+                selection: "   ".to_owned(),
+                muted: "#12345".to_owned(),
+                red: "#€".to_owned(),
+                orange: "#éa".to_owned(),
+                yellow: "#😀".to_owned(),
+                green: "#ééé".to_owned(),
+                cyan: "".to_owned(),
+                blue: "#zzzzzz".to_owned(),
+                magenta: "#".to_owned(),
+            },
+        );
+        let fallback_look = KylverLook::default();
+        let mut bad_state = StartMenuState::new(
+            fallback_look.clone(),
+            bad_launcher,
+            LauncherConfig::default(),
+        );
+        bad_state.open_route("appearance.themes", None);
+        let (tx3, _rx3) = mpsc::channel();
+        let disp3 = ShellDispatcher::from_mpsc(tx3);
+        let mut bad_panel = StartMenu::from_state(bad_state)
+            .into_rune_panel()
+            .expect("create panel with malformed palette");
+        bad_panel.set_viewport((1280.0, 900.0), 1.0);
+        bad_panel.set_visible(true);
+        bad_panel.cpu_runtime_mut().runtime_mut().settle_all();
+        let _ = bad_panel
+            .step_frame(1.0 / 60.0, &disp3)
+            .expect("render malformed palette without panicking");
+
+        let bad_srgb = bad_panel.cpu_runtime().runtime().srgb_blend();
+        let bad_base = state::theme_swatch_key("broken-theme");
+        let (bad_pill_rect, _) = bad_panel
+            .cpu_runtime()
+            .runtime()
+            .presented(&bad_base)
+            .expect("malformed theme swatch pill must still render");
+        let bad_pill_inst = find_rect_instance(bad_panel.cpu_runtime().instances(), bad_pill_rect)
+            .expect("malformed theme swatch pill rect");
+        assert!(
+            approx_rgba(
+                bad_pill_inst.fill,
+                expected_premul(fallback_look.bg_base, bad_srgb),
+                0.02
+            ),
+            "malformed background must fall back to look.bg_base"
+        );
+        let (bad_accent_rect, _) = bad_panel
+            .cpu_runtime()
+            .runtime()
+            .presented(&format!("{bad_base}-accent"))
+            .expect("malformed theme accent dot must still render");
+        let bad_accent_inst =
+            find_rect_instance(bad_panel.cpu_runtime().instances(), bad_accent_rect)
+                .expect("malformed theme accent dot rect");
+        assert!(
+            approx_rgba(
+                bad_accent_inst.fill,
+                expected_premul(fallback_look.accent, bad_srgb),
+                0.02
+            ),
+            "malformed accent must fall back to look.accent"
+        );
     }
 }
