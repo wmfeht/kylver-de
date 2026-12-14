@@ -48,6 +48,9 @@ pub const TOOLTIP_MAX_HEIGHT: f32 = 240.0;
 const TOOLTIP_WRAP_SLACK_PX: f32 = 2.0;
 /// Upper bound on distinct custom font-family names interned for `Family::Named`.
 const MAX_INTERNED_TOOLTIP_FONT_FAMILIES: usize = 64;
+/// Default UI sans family pinned on tooltip text styles so `measure_with` and `TooltipSurface`
+/// never diverge when thread-local `Family::Sans` changes.
+const DEFAULT_TOOLTIP_FONT_FAMILY: &str = "Inter";
 
 /// Duration for which a newly opened [`KeyboardPanelSpec`] primes keyboard focus with
 /// [`KeyboardMode::Exclusive`] before relaxing to [`KeyboardMode::OnDemand`].
@@ -751,15 +754,19 @@ fn intern_tooltip_font_family(family: &str) -> Option<&'static str> {
 }
 
 /// Builds the canonical Rune [`TextStyle`] used by both tooltip sizing and `TooltipSurface`.
+///
+/// Always specifies an explicit [`Family::Named`] (falling back to `"Inter"`) so
+/// `rune::text::measure_with` and `TooltipSurface`'s own `CpuPanelRuntime` resolve the exact same
+/// primary font even when thread-local `Family::Sans` was modified by another surface.
 #[must_use]
 pub fn tooltip_text_style(font_scale: f32, font_family: Option<&str>) -> TextStyle {
     let scale = clamp_tooltip_font_scale(font_scale);
-    let mut style =
-        TextStyle::new(TOOLTIP_FONT_SIZE * scale, 400.0).lh(TOOLTIP_LINE_HEIGHT * scale);
-    if let Some(custom) = font_family.and_then(intern_tooltip_font_family) {
-        style = style.family(Family::Named(custom));
-    }
-    style
+    let family = font_family
+        .and_then(intern_tooltip_font_family)
+        .unwrap_or(DEFAULT_TOOLTIP_FONT_FAMILY);
+    TextStyle::new(TOOLTIP_FONT_SIZE * scale, 400.0)
+        .lh(TOOLTIP_LINE_HEIGHT * scale)
+        .family(Family::Named(family))
 }
 
 /// Visual and typographic styling applied when sizing and rendering floating tooltips.
@@ -787,25 +794,22 @@ impl Default for TooltipStyle {
 }
 
 impl TooltipStyle {
-    /// Derives [`TooltipStyle`] from active [`SemanticTokens`].
+    /// Derives [`TooltipStyle`] from active [`SemanticTokens`], normalizing typography identically
+    /// to `KylverLook::from_tokens`.
     #[must_use]
     pub fn from_tokens(tokens: &SemanticTokens) -> Self {
+        let typography = tokens.typography.clone().normalized();
         let radius = if tokens.base_radius.is_finite() {
             (tokens.base_radius * 1.5).clamp(0.0, 12.0)
         } else {
             6.0
         };
-        let font_scale =
-            if tokens.typography.base_size.is_finite() && tokens.typography.base_size > 0.0 {
-                clamp_tooltip_font_scale(tokens.typography.base_size / 12.0)
-            } else {
-                1.0
-            };
+        let font_scale = clamp_tooltip_font_scale(typography.base_size / 12.0);
         Self {
             border_width: TOOLTIP_BORDER_WIDTH,
             corner_radius: radius,
             font_scale,
-            font_family: sanitize_tooltip_font_family(Some(tokens.typography.sans.as_str())),
+            font_family: sanitize_tooltip_font_family(Some(typography.sans.as_str())),
         }
     }
 }
@@ -2901,5 +2905,65 @@ mod tests {
             snap_1x.rect,
             snap_15x.rect
         );
+    }
+
+    #[test]
+    fn default_inter_tooltip_sizing_ignores_thread_local_family_overrides() {
+        let sample = "iiiiiiiiiiiiii";
+        let baseline = estimate_tooltip_size(sample);
+
+        let _families = rune::text::with_families("DejaVu Sans Mono", "DejaVu Sans Mono");
+        let under_override_default = estimate_tooltip_size(sample);
+        let under_override_explicit_inter = estimate_tooltip_size_with_style(
+            sample,
+            &TooltipStyle {
+                font_family: Some("Inter".to_owned()),
+                ..TooltipStyle::default()
+            },
+        );
+        let under_override_mono = estimate_tooltip_size_with_style(
+            sample,
+            &TooltipStyle {
+                font_family: Some("DejaVu Sans Mono".to_owned()),
+                ..TooltipStyle::default()
+            },
+        );
+
+        assert_eq!(
+            under_override_default, baseline,
+            "default Inter tooltip sizing must stay locked to Inter despite thread-local Family::Sans override"
+        );
+        assert_eq!(under_override_explicit_inter, baseline);
+        assert!(
+            under_override_mono.0 > baseline.0,
+            "explicit DejaVu Sans Mono must still measure wider than Inter: mono={under_override_mono:?}, inter={baseline:?}"
+        );
+    }
+
+    #[test]
+    fn tooltip_style_from_tokens_normalizes_unclamped_and_non_positive_base_sizes() {
+        let mut zero_tokens = SemanticTokens::dark_default();
+        zero_tokens.typography.base_size = 0.0;
+        let zero_style = TooltipStyle::from_tokens(&zero_tokens);
+        assert!(
+            (zero_style.font_scale - 0.5).abs() < 1e-6,
+            "finite base_size <= 0.0 must normalize to 6.0pt (font_scale = 0.5), got {}",
+            zero_style.font_scale
+        );
+
+        let mut neg_tokens = SemanticTokens::dark_default();
+        neg_tokens.typography.base_size = -12.0;
+        let neg_style = TooltipStyle::from_tokens(&neg_tokens);
+        assert!((neg_style.font_scale - 0.5).abs() < 1e-6);
+
+        let mut nan_tokens = SemanticTokens::dark_default();
+        nan_tokens.typography.base_size = f32::NAN;
+        let nan_style = TooltipStyle::from_tokens(&nan_tokens);
+        assert!((nan_style.font_scale - 1.0).abs() < 1e-6);
+
+        let mut huge_tokens = SemanticTokens::dark_default();
+        huge_tokens.typography.base_size = 96.0;
+        let huge_style = TooltipStyle::from_tokens(&huge_tokens);
+        assert!((huge_style.font_scale - 2.5).abs() < 1e-6);
     }
 }
