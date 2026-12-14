@@ -1892,6 +1892,156 @@ fn stage_b_wgpu_capture_excludes_capture_overlay_and_hud_preserving_scene_and_ss
 }
 
 #[test]
+fn stage_b_screenshot_captures_open_start_menu_beneath_excluded_capture_overlay() {
+    let out_w = 320_u32;
+    let out_h = 200_u32;
+    let mut display: Display<KylverState> = Display::new().expect("Wayland display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "kylver-stage-b-start-menu-capture-e2e".to_owned(),
+        Size::new(out_w as i32, out_h as i32),
+        true,
+        None,
+        None,
+        None,
+    )
+    .expect("init KylverState");
+
+    let (shell_conn, mut shell_queue, mut shell_client, _shell_sc) =
+        connect_mock_shell(&mut display, &mut state);
+
+    // Deliberately mount `capture-overlay` BEFORE `launcher` (both on `PanelLayer::Overlay`) so
+    // `launcher` gets a higher `PanelId`. `capture-overlay` must still composite ABOVE `launcher`
+    // in the live display frame while being excluded from the captured screenshot PNG so the open
+    // Start Menu is preserved in the screenshot!
+    let _capture_overlay = mount_mock_panel(
+        &mut display,
+        &mut state,
+        &shell_conn,
+        &mut shell_queue,
+        &mut shell_client,
+        MockPanelSpec {
+            panel_key: CAPTURE_OVERLAY_PANEL_KEY,
+            layer: PanelLayer::Overlay,
+            role: PanelRole::Modal,
+            geom: (0, 0, out_w, out_h),
+            bg: Color {
+                r: 0.95,
+                g: 0.06,
+                b: 0.06,
+                a: 1.0,
+            },
+            label: "CAPTURE",
+            glass: PanelGlassSpec {
+                blur_px: 0,
+                opacity_u8: 255,
+            },
+            visible: true,
+        },
+    );
+    let _start_menu = mount_mock_panel(
+        &mut display,
+        &mut state,
+        &shell_conn,
+        &mut shell_queue,
+        &mut shell_client,
+        MockPanelSpec {
+            panel_key: "launcher",
+            layer: PanelLayer::Overlay,
+            role: PanelRole::Launcher,
+            geom: (60, 40, 200, 120),
+            bg: Color {
+                r: 0.06,
+                g: 0.72,
+                b: 0.96,
+                a: 1.0,
+            },
+            label: "MENU",
+            glass: PanelGlassSpec {
+                blur_px: 0,
+                opacity_u8: 255,
+            },
+            visible: true,
+        },
+    );
+
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+    let mut scene_host = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+    let (out_tex, out_view) = create_offscreen_target(panel_host.context(), out_w, out_h);
+
+    // 1. Live display frame MUST show red `capture-overlay` ON TOP of cyan Start Menu.
+    scene_host
+        .render_frame_into_view(
+            &mut state,
+            &mut panel_host,
+            &out_view,
+            Some(&out_tex),
+            wgpu::TextureFormat::Rgba8Unorm,
+            (out_w, out_h),
+            StageBRenderOptions::display(),
+        )
+        .expect("render live display frame");
+    let display_rgba = readback_texture_rgba(panel_host.context(), &out_tex, out_w, out_h)
+        .expect("readback display frame");
+    let live_center = pixel_at(&display_rgba, out_w, 160, 100);
+    assert!(
+        live_center[0] > 220 && live_center[0] > live_center[2].saturating_add(140),
+        "live display must composite red capture-overlay above Start Menu, got {live_center:?}"
+    );
+
+    // 2. Captured screenshot PNG MUST exclude `capture-overlay` and capture cyan Start Menu cleanly!
+    let dir = tempfile::tempdir().expect("capture tempdir");
+    let png_path = dir.path().join("start-menu-screenshot.png");
+    let _ = state
+        .execute_capture_action(CaptureAction::Screenshot {
+            target: CaptureTarget::FullScreen,
+            include_cursor: false,
+            copy_to_clipboard: false,
+            save_path: Some(png_path.to_string_lossy().into_owned()),
+        })
+        .expect("queue screenshot");
+
+    state.process_wgpu_captures(
+        &mut scene_host,
+        &mut panel_host,
+        Some((&out_tex, wgpu::TextureFormat::Rgba8Unorm, (out_w, out_h))),
+        false,
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saved = false;
+    while Instant::now() < deadline {
+        if state.capture.poll_completions().into_iter().any(|ev| {
+            matches!(
+                ev,
+                CaptureEventPayload::ScreenshotSaved {
+                    width,
+                    height,
+                    ..
+                } if width == out_w && height == out_h
+            )
+        }) {
+            saved = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saved, "ScreenshotSaved completion event did not arrive");
+
+    let img = image::open(&png_path)
+        .expect("decode captured PNG")
+        .to_rgba8();
+    assert_eq!(img.dimensions(), (out_w, out_h));
+
+    let captured_menu_px = img.get_pixel(160, 100).0;
+    assert!(
+        captured_menu_px[2] > 210 && captured_menu_px[1] > 180 && captured_menu_px[0] < 90,
+        "captured PNG must preserve cyan Start Menu beneath excluded capture-overlay, got {captured_menu_px:?}"
+    );
+}
+
+#[test]
 fn stage_b_commit_then_destroy_wl_buffer_reuses_retired_id_without_leaking() {
     let out_w = 160_u32;
     let out_h = 120_u32;

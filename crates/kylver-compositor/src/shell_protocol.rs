@@ -456,17 +456,17 @@ impl ShellProtocolState {
             .filter(|panel| {
                 panel.visible && panel.keyboard_interactivity == KeyboardInteractivity::Exclusive
             })
-            .max_by_key(|panel| (panel_layer_rank(panel.layer), panel.id))
+            .max_by_key(|panel| panel_stacking_key(panel))
             .map(|panel| panel.surface.clone())
     }
 
-    /// Returns visible panels ordered front-to-back (highest [`PanelLayer`] first, then newest
-    /// [`PanelId`] first).
+    /// Returns visible panels ordered front-to-back (highest [`PanelLayer`] first, capture UI
+    /// above regular panels within the same layer, then newest [`PanelId`] first).
     #[must_use]
     pub fn visible_panels_front_to_back(&self) -> Vec<&ShellPanelRecord> {
         let mut list: Vec<&ShellPanelRecord> =
             self.panels.values().filter(|panel| panel.visible).collect();
-        list.sort_by_key(|panel| (panel_layer_rank(panel.layer), panel.id));
+        list.sort_by_key(|panel| panel_stacking_key(panel));
         list.reverse();
         list
     }
@@ -1204,6 +1204,25 @@ pub const fn panel_layer_rank(layer: PanelLayer) -> u8 {
         PanelLayer::Overlay => 4,
         _ => 3,
     }
+}
+
+/// Deterministic Z-order and exclusive keyboard focus key for a shell panel (higher sorts in
+/// front).
+///
+/// Within the same [`PanelLayer`], capture UI (`capture-overlay`, then `capture-hud`) always
+/// stacks strictly above regular shell panels (such as `launcher`, `luau-modal`, or
+/// `notification-toast`) regardless of creation order (`PanelId`). This guarantees that opening
+/// screenshot/video capture while the Start Menu, a bar popup, or a modal is visible renders
+/// `capture-overlay` on top and routes pointer hit-testing and exclusive keyboard focus cleanly
+/// to `capture-overlay`.
+#[must_use]
+fn panel_stacking_key(panel: &ShellPanelRecord) -> (u8, u8, PanelId) {
+    let capture_tier = match panel.panel_key.as_str() {
+        crate::capture::CAPTURE_OVERLAY_PANEL_KEY => 2,
+        crate::capture::CAPTURE_HUD_PANEL_KEY => 1,
+        _ => 0,
+    };
+    (panel_layer_rank(panel.layer), capture_tier, panel.id)
 }
 
 /// Wire string name for [`PanelRole`] used in [`PanelSummary`].
@@ -4287,5 +4306,279 @@ mod tests {
         let rec = state.shell.panels().next().expect("panel record");
         assert!(rec.superseded_atlas_commits.is_empty());
         assert_eq!(client.frame_dones, vec![(0, 12)]);
+    }
+
+    #[test]
+    fn capture_overlay_stacks_above_launcher_and_modal_regardless_of_creation_order() {
+        use kylver_core::Size;
+        use kylver_protocol::wayland::client::{
+            kylver_shell_manager_v1::{
+                KeyboardInteractivity as ClientKb, KylverShellManagerV1 as ClientMgr,
+                PanelLayer as ClientLayer, PanelRole as ClientRole,
+            },
+            kylver_shell_panel_v1::KylverShellPanelV1 as ClientPanel,
+        };
+        use smithay::reexports::wayland_server::Display;
+        use wayland_client::{
+            Connection, Dispatch as ClientDispatch, QueueHandle,
+            protocol::{wl_compositor::WlCompositor, wl_registry::WlRegistry, wl_surface},
+        };
+
+        #[derive(Default)]
+        struct StackingClient {
+            compositor: Option<WlCompositor>,
+            manager: Option<ClientMgr>,
+        }
+
+        impl ClientDispatch<WlRegistry, ()> for StackingClient {
+            fn event(
+                state: &mut Self,
+                registry: &WlRegistry,
+                event: wayland_client::protocol::wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wayland_client::protocol::wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind::<WlCompositor, _, _>(
+                                name,
+                                version.min(6),
+                                qh,
+                                (),
+                            ));
+                        }
+                        "kylver_shell_manager_v1" => {
+                            state.manager = Some(registry.bind::<ClientMgr, _, _>(
+                                name,
+                                version.min(4),
+                                qh,
+                                (),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        wayland_client::delegate_noop!(StackingClient: ignore WlCompositor);
+        wayland_client::delegate_noop!(StackingClient: ignore wl_surface::WlSurface);
+        wayland_client::delegate_noop!(StackingClient: ignore ClientMgr);
+        wayland_client::delegate_noop!(StackingClient: ignore ClientPanel);
+
+        fn pump(
+            display: &mut Display<KylverState>,
+            state: &mut KylverState,
+            conn: &Connection,
+            queue: &mut wayland_client::EventQueue<StackingClient>,
+            client: &mut StackingClient,
+        ) {
+            for _ in 0..8 {
+                let _ = conn.flush();
+                display.dispatch_clients(state).expect("server dispatch");
+                display.flush_clients().expect("server flush");
+                let _ = queue.dispatch_pending(client);
+                if let Some(guard) = conn.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = queue.dispatch_pending(client);
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-capture-stacking-test".to_owned(),
+            Size::new(1280, 720),
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::trusted_shell()))
+            .expect("insert trusted shell");
+
+        let conn = Connection::from_socket(client_sock).expect("connect shell");
+        let mut queue = conn.new_event_queue::<StackingClient>();
+        let qh = queue.handle();
+        let mut client = StackingClient::default();
+        let _registry = conn.display().get_registry(&qh, ());
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let compositor = client.compositor.clone().expect("wl_compositor");
+        let manager = client.manager.clone().expect("kylver_shell_manager_v1");
+
+        // Deliberately mount `capture-overlay` and `capture-hud` FIRST so they receive LOWER
+        // `PanelId`s than `launcher`, `luau-modal`, and `luau-panel`.
+        let cap_overlay_surf = compositor.create_surface(&qh, ());
+        let cap_overlay = manager.create_panel(
+            &cap_overlay_surf,
+            None,
+            ClientRole::Modal,
+            ClientLayer::Overlay,
+            crate::capture::CAPTURE_OVERLAY_PANEL_KEY.to_owned(),
+            &qh,
+            (),
+        );
+        cap_overlay.set_geometry(0, 0, 1280, 720);
+
+        let cap_hud_surf = compositor.create_surface(&qh, ());
+        let cap_hud = manager.create_panel(
+            &cap_hud_surf,
+            None,
+            ClientRole::Hud,
+            ClientLayer::Overlay,
+            crate::capture::CAPTURE_HUD_PANEL_KEY.to_owned(),
+            &qh,
+            (),
+        );
+        cap_hud.set_geometry(0, 0, 1280, 720);
+
+        let launcher_surf = compositor.create_surface(&qh, ());
+        let launcher = manager.create_panel(
+            &launcher_surf,
+            None,
+            ClientRole::Launcher,
+            ClientLayer::Overlay,
+            "launcher".to_owned(),
+            &qh,
+            (),
+        );
+        launcher.set_geometry(0, 0, 1280, 720);
+
+        let modal_surf = compositor.create_surface(&qh, ());
+        let modal = manager.create_panel(
+            &modal_surf,
+            None,
+            ClientRole::Modal,
+            ClientLayer::Overlay,
+            "luau-modal".to_owned(),
+            &qh,
+            (),
+        );
+        modal.set_geometry(0, 0, 1280, 720);
+
+        let popup_surf = compositor.create_surface(&qh, ());
+        let popup = manager.create_panel(
+            &popup_surf,
+            None,
+            ClientRole::Panel,
+            ClientLayer::Top,
+            "luau-panel".to_owned(),
+            &qh,
+            (),
+        );
+        popup.set_geometry(0, 0, 1280, 720);
+
+        // Open Start Menu + bar popup + modal + capture-hud + capture-overlay simultaneously.
+        launcher.set_keyboard_interactivity(ClientKb::Exclusive);
+        launcher.set_visible(1);
+        modal.set_keyboard_interactivity(ClientKb::Exclusive);
+        modal.set_visible(1);
+        popup.set_keyboard_interactivity(ClientKb::OnDemand);
+        popup.set_visible(1);
+        cap_hud.set_keyboard_interactivity(ClientKb::None);
+        cap_hud.set_visible(1);
+        cap_overlay.set_keyboard_interactivity(ClientKb::Exclusive);
+        cap_overlay.set_visible(1);
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let keys_front_to_back: Vec<&str> = state
+            .shell
+            .visible_panels_front_to_back()
+            .into_iter()
+            .map(|p| p.panel_key.as_str())
+            .collect();
+        assert_eq!(
+            keys_front_to_back,
+            vec![
+                crate::capture::CAPTURE_OVERLAY_PANEL_KEY,
+                crate::capture::CAPTURE_HUD_PANEL_KEY,
+                "luau-modal",
+                "launcher",
+                "luau-panel",
+            ],
+            "capture-overlay and capture-hud must stack strictly above launcher/modal/popup regardless of PanelId"
+        );
+
+        let cap_overlay_server_surf = state
+            .shell
+            .panels()
+            .find(|p| p.panel_key == crate::capture::CAPTURE_OVERLAY_PANEL_KEY)
+            .expect("capture-overlay record")
+            .surface
+            .clone();
+        let launcher_server_surf = state
+            .shell
+            .panels()
+            .find(|p| p.panel_key == "launcher")
+            .expect("launcher record")
+            .surface
+            .clone();
+
+        assert_eq!(
+            state.shell.exclusive_keyboard_surface(),
+            Some(cap_overlay_server_surf.clone()),
+            "capture-overlay must win exclusive_keyboard_surface over higher-ID launcher/modal"
+        );
+        assert_eq!(
+            state.keyboard.current_focus(),
+            Some(crate::focus::FocusTarget::ShellPanel(
+                cap_overlay_server_surf.clone()
+            )),
+            "seat keyboard focus must move onto capture-overlay"
+        );
+
+        state.pointer_location = (400.0, 300.0).into();
+        assert_eq!(
+            state.shell_panel_under_pointer().map(|(target, _)| target),
+            Some(crate::focus::FocusTarget::ShellPanel(
+                cap_overlay_server_surf
+            )),
+            "pointer hit-testing must hit capture-overlay above launcher and modal"
+        );
+
+        // Closing capture-overlay (and modal) restores keyboard & pointer focus cleanly to launcher.
+        cap_overlay.set_keyboard_interactivity(ClientKb::None);
+        cap_overlay.set_visible(0);
+        modal.set_keyboard_interactivity(ClientKb::None);
+        modal.set_visible(0);
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        assert_eq!(
+            state.shell.exclusive_keyboard_surface(),
+            Some(launcher_server_surf.clone()),
+            "exclusive keyboard focus must return cleanly to Start Menu after capture closes"
+        );
+        assert_eq!(
+            state.keyboard.current_focus(),
+            Some(crate::focus::FocusTarget::ShellPanel(
+                launcher_server_surf.clone()
+            )),
+            "seat keyboard focus must return cleanly to Start Menu after capture closes"
+        );
+        assert_eq!(
+            state.shell_panel_under_pointer().map(|(target, _)| target),
+            Some(crate::focus::FocusTarget::ShellPanel(launcher_server_surf)),
+            "pointer hit-testing must return to Start Menu after capture closes"
+        );
+
+        // Closing Start Menu leaves no stuck exclusive keyboard focus.
+        launcher.set_keyboard_interactivity(ClientKb::None);
+        launcher.set_visible(0);
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(state.shell.exclusive_keyboard_surface(), None);
+        assert_eq!(state.keyboard.current_focus(), None);
     }
 }
