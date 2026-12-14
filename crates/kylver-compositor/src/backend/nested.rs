@@ -2438,6 +2438,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             if dpms_on && dpms_black_presented {
                 dpms_black_presented = false;
                 dpms_force_black_repaint = false;
+                if let Some(primary_id) = state.primary_output().map(|out| out.id) {
+                    let _ = state.set_output_powered_for_lock(primary_id, true);
+                }
                 needs_redraw = true;
             }
 
@@ -2466,7 +2469,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         || state.shell.any_wants_next_frame()
                         || state.rune_surfaces.has_pending_commits()
                         || state.rune_surfaces.any_wants_next_frame()
-                        || scene.has_active_crossfades();
+                        || scene.has_active_crossfades()
+                        || state.session_lock.has_pending_locked_outputs();
                     (dirty, false)
                 }
                 NestedDpmsRenderAction::RenderBlackClear => (true, true),
@@ -2593,6 +2597,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                             dpms_black_presented = true;
                             dpms_force_black_repaint = false;
                             needs_redraw = false;
+                            if let Some(primary_id) = state.primary_output().map(|out| out.id) {
+                                let _ = state.set_output_powered_for_lock(primary_id, false);
+                            }
                             state.ack_headless_shell_frames();
                             state.shell.flush_frame_dones();
                             state.rune_surfaces.flush_frame_dones();
@@ -2608,6 +2615,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                             }
                         }
                     } else {
+                        let rendered_locked_frame = state.core.is_locked();
                         let target_spec =
                             build_nested_output_render_spec(&state, surface_host.size());
                         let presentation_feedbacks =
@@ -2660,6 +2668,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                                         mode_frame_interval(refresh_mhz),
                                         false,
                                     );
+                                    let mut confirmed_session_lock = false;
                                     if let Some(primary) = state.primary_output() {
                                         let output_id = primary.id;
                                         let wl_output = primary.wl_output.clone();
@@ -2671,6 +2680,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                                             wp_presentation_feedback::Kind::empty(),
                                         );
                                         state.record_output_vblank(output_id, present_time, 0);
+                                        if rendered_locked_frame {
+                                            confirmed_session_lock =
+                                                state.mark_output_locked_frame_presented(output_id);
+                                        }
                                     } else {
                                         let _ = presentation_feedbacks.discard();
                                     }
@@ -2703,7 +2716,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                                         surface_recovery.record_reconfigured();
                                         needs_redraw = true;
                                     } else {
-                                        needs_redraw = false;
+                                        needs_redraw = confirmed_session_lock;
                                     }
                                 }
                             }

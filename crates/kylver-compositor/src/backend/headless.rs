@@ -680,6 +680,9 @@ fn run_loop(
                     data.state.poll_plugin_reloads();
                     let _ = data.state.tick_animations();
                     data.state.send_frame_callbacks();
+                    if data.state.core.is_locked() {
+                        let _ = data.state.mark_all_outputs_locked_frame_presented();
+                    }
                     TimeoutAction::ToDuration(Duration::from_millis(16))
                 },
             )
@@ -985,6 +988,7 @@ fn run_loop(
                 .dispatch_clients(&mut data.state)
                 .context("Wayland client dispatch failed")?;
             let _ = data.state.poll_clipboard_persistence();
+            let _ = data.state.poll_session_lock();
             register_pending_security_contexts(&event_loop.handle(), &mut data.state);
             data.state.poll_idle_notifications(Instant::now());
             data.state.ack_headless_shell_frames();

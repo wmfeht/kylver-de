@@ -3134,6 +3134,21 @@ mod tests {
             &mut lock_queue,
             &mut locker,
         );
+        assert!(!locker.locked);
+        assert!(state.mark_all_outputs_locked_frame_presented());
+        pump_all(
+            &mut display,
+            &mut state,
+            &v3_conn,
+            &mut v3_queue,
+            &mut v3_client,
+            &v4_conn,
+            &mut v4_queue,
+            &mut v4_client,
+            &lock_conn,
+            &mut lock_queue,
+            &mut locker,
+        );
         assert!(locker.locked);
         let (_, w, h) = locker.configured.expect("lock surface configure");
 
@@ -3210,6 +3225,7 @@ mod tests {
             &mut lock_queue,
             &mut locker,
         );
+        assert!(state.mark_all_outputs_locked_frame_presented());
         lock2_surf_wl.attach(Some(&buf), 0, 0);
         lock2_surf_wl.commit();
         pump_all(

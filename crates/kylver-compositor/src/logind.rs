@@ -2212,6 +2212,10 @@ power_button_action = "lock"
         let out_res = l1.output.clone().expect("output");
         let lock_res = mgr.lock(&l1_qh, ());
         pump_locker(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+        assert_eq!(l1.locked_events, 0);
+        assert!(state.mark_all_outputs_locked_frame_presented());
+        pump_locker(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+        assert_eq!(l1.locked_events, 1);
         let surf = comp.create_surface(&l1_qh, ());
         let role = lock_res.get_lock_surface(&surf, &out_res, &l1_qh, ());
         pump_locker(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
