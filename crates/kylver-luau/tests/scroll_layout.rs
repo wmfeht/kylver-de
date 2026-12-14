@@ -3348,3 +3348,82 @@ fn move_column_to_workspace_edge_cases_same_ws_non_scroll_and_partial_close() {
     assert_eq!(strip.tabs[1].id, WindowId(30));
     assert!(!strip.tabs[1].active);
 }
+
+#[test]
+fn toggle_floating_on_scrolled_off_column_clamps_into_owning_output() {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    let _ = reduce_with_layout(&mut state, Action::SetTopInset(36), Some(&mut reg));
+    for id in 1..=4 {
+        add_win(&mut state, &mut reg, id);
+    }
+
+    // With 4 half-width columns focused on column 4, column 1 is scrolled completely off-screen left.
+    let col1_before = pose(&state, 1).rect;
+    assert!(
+        col1_before.x + col1_before.width <= 0.0,
+        "expected column 1 to be scrolled off-screen before ToggleFloating, got {col1_before:?}"
+    );
+
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ToggleFloating { id: WindowId(1) },
+        Some(&mut reg),
+    );
+    assert!(win(&state, 1).floating);
+    let floated1 = pose(&state, 1).rect;
+    assert_eq!(win(&state, 1).floating_rect, Some(floated1));
+    assert!(
+        floated1.x >= 0.0
+            && floated1.x + floated1.width <= 1920.0
+            && floated1.y >= 36.0
+            && floated1.y + floated1.height <= 1080.0,
+        "floating a scrolled-off column must land inside primary usable area [0..1920]x[36..1080], got {floated1:?}"
+    );
+
+    // Repeat on a non-origin secondary output at (1920, 0, 1920, 1080) with top inset=36.
+    let out2 = kylver_core::OutputCoreState {
+        id: kylver_core::OutputId(2),
+        name: "DP-2".to_owned(),
+        logical_rect: Rect::new(1920.0, 0.0, 1920.0, 1080.0),
+        scale_120: 120,
+        transform: 0,
+        insets: kylver_core::OutputInsets::new(36, 0, 0, 0),
+        active_workspace: 2,
+        prev_workspace: 2,
+        mirror_of: None,
+        enabled: true,
+    };
+    let _ = reduce_with_layout(&mut state, Action::OutputAdded(out2), Some(&mut reg));
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusOutput {
+            id: kylver_core::OutputId(2),
+        },
+        Some(&mut reg),
+    );
+    for id in 11..=14 {
+        add_win(&mut state, &mut reg, id);
+    }
+
+    let col11_before = pose(&state, 11).rect;
+    assert!(
+        col11_before.x + col11_before.width <= 1920.0,
+        "expected output 2 column 11 to be scrolled left of output 2, got {col11_before:?}"
+    );
+
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ToggleFloating { id: WindowId(11) },
+        Some(&mut reg),
+    );
+    assert!(win(&state, 11).floating);
+    let floated11 = pose(&state, 11).rect;
+    assert_eq!(win(&state, 11).floating_rect, Some(floated11));
+    assert!(
+        floated11.x >= 1920.0
+            && floated11.x + floated11.width <= 3840.0
+            && floated11.y >= 36.0
+            && floated11.y + floated11.height <= 1080.0,
+        "floating a scrolled-off column on output 2 must land inside output 2 [1920..3840]x[36..1080], got {floated11:?}"
+    );
+}

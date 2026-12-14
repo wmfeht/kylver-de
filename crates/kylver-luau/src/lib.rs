@@ -1062,6 +1062,177 @@ function M.init_workspace(ctx)"#,
     }
 
     #[test]
+    fn all_bundled_layouts_position_floating_windows_accurately_across_non_origin_scaled_and_inset_outputs()
+     {
+        use kylver_core::{
+            Action, CompositorState, OutputCoreState, OutputId, OutputInsets, Rect,
+            reduce_with_layout,
+        };
+
+        let layouts_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        for layout_id in [
+            DEFAULT_SCROLL_LAYOUT_ID,
+            DEFAULT_MASTER_LAYOUT_ID,
+            DEFAULT_DWINDLE_LAYOUT_ID,
+            DEFAULT_FLOATING_LAYOUT_ID,
+        ] {
+            let mut reg =
+                LayoutPluginRegistry::discover(vec![layouts_root.clone()], Some(layout_id));
+            let mut state = CompositorState::new(Size::new(1920, 1080));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetAvailableLayouts {
+                    layouts: reg.ordered_layout_ids(),
+                    default_layout: layout_id.to_owned(),
+                },
+                Some(&mut reg),
+            );
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetOutputInsets {
+                    output: OutputId(1),
+                    insets: OutputInsets::new(32, 0, 48, 0),
+                },
+                Some(&mut reg),
+            );
+
+            let mut out2 = OutputCoreState {
+                id: OutputId(2),
+                name: "DP-2".to_owned(),
+                logical_rect: Rect::new(1920.0, 0.0, 1920.0, 1080.0),
+                scale_120: 120,
+                transform: 0,
+                insets: OutputInsets::default(),
+                active_workspace: 2,
+                prev_workspace: 2,
+                mirror_of: None,
+                enabled: true,
+            };
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::OutputAdded(out2.clone()),
+                Some(&mut reg),
+            );
+
+            // Primary output with left inset=48: SetFloatingRect must not shift right by +48.
+            let w1 = state.allocate_window_id();
+            let _ = reduce_with_layout(&mut state, Action::WindowAdded { id: w1 }, Some(&mut reg));
+            let r1 = Rect::new(220.0, 120.0, 440.0, 320.0);
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetFloatingRect { id: w1, rect: r1 },
+                Some(&mut reg),
+            );
+            assert_eq!(
+                state.window(w1).expect("w1").desired_pose.rect,
+                r1,
+                "{layout_id} must not shift floating window by output 1 left inset"
+            );
+
+            // Secondary output at x=1920: SetFloatingRect must land at (2100, 100), not (4020, 100).
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::FocusOutput { id: OutputId(2) },
+                Some(&mut reg),
+            );
+            let w2 = state.allocate_window_id();
+            let w3 = state.allocate_window_id();
+            let _ = reduce_with_layout(&mut state, Action::WindowAdded { id: w2 }, Some(&mut reg));
+            let _ = reduce_with_layout(&mut state, Action::WindowAdded { id: w3 }, Some(&mut reg));
+
+            let r2 = Rect::new(2100.0, 100.0, 400.0, 300.0);
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetFloatingRect { id: w2, rect: r2 },
+                Some(&mut reg),
+            );
+            assert_eq!(
+                state.window(w2).expect("w2").desired_pose.rect,
+                r2,
+                "{layout_id} must not double-offset SetFloatingRect on output 2"
+            );
+
+            // ToggleFloating on tiled window w3 on output 2 must remain inside output 2.
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::ToggleFloating { id: w3 },
+                Some(&mut reg),
+            );
+            let p3 = state.window(w3).expect("w3").desired_pose.rect;
+            assert!(
+                p3.x >= 1920.0
+                    && p3.x + p3.width <= 3840.0
+                    && p3.y >= 0.0
+                    && p3.y + p3.height <= 1080.0,
+                "{layout_id} ToggleFloating on output 2 must land inside [1920..3840]x[0..1080], got {p3:?}"
+            );
+
+            // Scaled odd-offset output (1200x675 at (2300, 1457), scale 1.6x).
+            out2.logical_rect = Rect::new(2300.0, 1457.0, 1200.0, 675.0);
+            out2.scale_120 = 192;
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::OutputUpdated(out2.clone()),
+                Some(&mut reg),
+            );
+            let odd_rect = Rect::new(2420.0, 1520.0, 420.0, 300.0);
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetFloatingRect {
+                    id: w2,
+                    rect: odd_rect,
+                },
+                Some(&mut reg),
+            );
+            assert_eq!(
+                state.window(w2).expect("w2").desired_pose.rect,
+                odd_rect,
+                "{layout_id} must preserve exact global floating_rect on scaled odd-offset output"
+            );
+
+            // Shrink output 2 to scale 2 (960x540 at x=1920), then move to x=-960: floating window
+            // must clamp and translate cleanly inside output 2 on every layout.
+            out2.logical_rect = Rect::new(1920.0, 0.0, 1920.0, 1080.0);
+            out2.scale_120 = 120;
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::OutputUpdated(out2.clone()),
+                Some(&mut reg),
+            );
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetFloatingRect {
+                    id: w2,
+                    rect: Rect::new(3300.0, 600.0, 400.0, 300.0),
+                },
+                Some(&mut reg),
+            );
+            out2.logical_rect = Rect::new(1920.0, 0.0, 960.0, 540.0);
+            out2.scale_120 = 240;
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::OutputUpdated(out2.clone()),
+                Some(&mut reg),
+            );
+            let p2_shrunk = state.window(w2).expect("w2").desired_pose.rect;
+            assert_eq!(
+                p2_shrunk,
+                Rect::new(2480.0, 240.0, 400.0, 300.0),
+                "{layout_id} must clamp floating window inside shrunk output 2"
+            );
+
+            out2.logical_rect = Rect::new(-960.0, 0.0, 960.0, 540.0);
+            let _ = reduce_with_layout(&mut state, Action::OutputUpdated(out2), Some(&mut reg));
+            let p2_moved = state.window(w2).expect("w2").desired_pose.rect;
+            assert_eq!(
+                p2_moved,
+                Rect::new(-400.0, 240.0, 400.0, 300.0),
+                "{layout_id} must translate floating window when output 2 moves to x=-960"
+            );
+        }
+    }
+
+    #[test]
     fn workflow_new_generic_actions_context_fields_and_fallback_overview_bind() {
         use std::collections::BTreeMap;
 
