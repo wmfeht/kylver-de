@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     thread,
@@ -36,6 +36,31 @@ struct WallpaperRequest {
     width: u32,
     height: u32,
     bg_rgba: [u8; 4],
+}
+
+impl WallpaperRequest {
+    fn matches(
+        &self,
+        path: &Path,
+        fit: WallpaperFit,
+        width: u32,
+        height: u32,
+        bg_rgba: [u8; 4],
+    ) -> bool {
+        self.width == width
+            && self.height == height
+            && self.fit == fit
+            && self.bg_rgba == bg_rgba
+            && self.path.as_path() == path
+    }
+}
+
+struct WorkerGuard(Arc<AtomicUsize>);
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 struct DecodedWallpaper {
@@ -77,6 +102,7 @@ pub struct WallpaperRenderer {
     requested: Option<WallpaperRequest>,
     generation: Arc<AtomicU64>,
     in_flight_generation: Option<u64>,
+    active_workers: Arc<AtomicUsize>,
     tx: Sender<WallpaperDecodeResult>,
     rx: Receiver<WallpaperDecodeResult>,
     current: Option<WallpaperLayer>,
@@ -99,6 +125,7 @@ impl WallpaperRenderer {
             requested: None,
             generation: Arc::new(AtomicU64::new(0)),
             in_flight_generation: None,
+            active_workers: Arc::new(AtomicUsize::new(0)),
             tx,
             rx,
             current: None,
@@ -124,26 +151,30 @@ impl WallpaperRenderer {
         let out_w = output_width.clamp(1, MAX_OUTPUT_EDGE);
         let out_h = output_height.clamp(1, MAX_OUTPUT_EDGE);
 
-        let desired = path
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| WallpaperRequest {
-                path: PathBuf::from(s),
-                fit,
-                width: out_w,
-                height: out_h,
-                bg_rgba,
-            });
+        let desired_path = path.map(str::trim).filter(|s| !s.is_empty()).map(Path::new);
+        let unchanged = match (&self.requested, desired_path) {
+            (None, None) => true,
+            (Some(req), Some(p)) => req.matches(p, fit, out_w, out_h, bg_rgba),
+            _ => false,
+        };
 
-        if desired != self.requested {
-            self.requested = desired.clone();
+        if !unchanged {
             let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-            match desired {
-                Some(req) => {
+            match desired_path {
+                Some(p) => {
+                    let req = WallpaperRequest {
+                        path: p.to_path_buf(),
+                        fit,
+                        width: out_w,
+                        height: out_h,
+                        bg_rgba,
+                    };
+                    self.requested = Some(req.clone());
                     if spawn_decode_job(
                         req,
                         next_gen,
                         Arc::clone(&self.generation),
+                        Arc::clone(&self.active_workers),
                         self.tx.clone(),
                     ) {
                         self.in_flight_generation = Some(next_gen);
@@ -152,6 +183,7 @@ impl WallpaperRenderer {
                     }
                 }
                 None => {
+                    self.requested = None;
                     self.in_flight_generation = None;
                     if let Some(prev) = self.current.take() {
                         self.previous = Some(prev);
@@ -206,6 +238,13 @@ impl WallpaperRenderer {
         self.in_flight_generation.is_some() || self.crossfade_start.is_some()
     }
 
+    /// Returns `true` if a decode/crossfade animation is active or any background decode worker
+    /// thread is still running and might post a result to drain.
+    #[must_use]
+    pub fn has_pending_work(&self) -> bool {
+        self.is_animating() || self.active_workers.load(Ordering::Acquire) > 0
+    }
+
     /// Returns active decoded wallpaper layers in **back-to-front** compositing order (previous
     /// layer first during a crossfade, followed by the current layer) ready for Layer 0 upload in
     /// the Stage B `wgpu` scene compositor.
@@ -255,12 +294,16 @@ fn spawn_decode_job(
     req: WallpaperRequest,
     job_gen: u64,
     latest_gen: Arc<AtomicU64>,
+    active_workers: Arc<AtomicUsize>,
     tx: Sender<WallpaperDecodeResult>,
 ) -> bool {
     let path_for_err = req.path.clone();
+    active_workers.fetch_add(1, Ordering::AcqRel);
+    let guard = WorkerGuard(active_workers);
     match thread::Builder::new()
         .name("kylver-wallpaper-decode".to_owned())
         .spawn(move || {
+            let _guard = guard;
             if latest_gen.load(Ordering::Acquire) != job_gen {
                 return;
             }
@@ -538,5 +581,78 @@ mod tests {
             );
             assert!(renderer.active_layers().is_empty());
         }
+    }
+
+    #[test]
+    fn sync_steady_state_is_noop_and_detects_each_parameter_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let img_a = dir.path().join("wall_a.png");
+        let img_b = dir.path().join("wall_b.png");
+        let mut rgba_a = RgbaImage::new(4, 4);
+        for px in rgba_a.pixels_mut() {
+            *px = image::Rgba([0x10, 0x20, 0x30, 0xff]);
+        }
+        rgba_a.save(&img_a).expect("save wall_a.png");
+        let mut rgba_b = RgbaImage::new(4, 4);
+        for px in rgba_b.pixels_mut() {
+            *px = image::Rgba([0xaa, 0xbb, 0xcc, 0xff]);
+        }
+        rgba_b.save(&img_b).expect("save wall_b.png");
+
+        let path_a = img_a.to_string_lossy().into_owned();
+        let path_a_padded = format!("  {path_a}  ");
+        let path_b = img_b.to_string_lossy().into_owned();
+        let bg1 = [0x11, 0x22, 0x33, 0xff];
+        let bg2 = [0x44, 0x55, 0x66, 0xff];
+
+        let mut renderer = WallpaperRenderer::new();
+
+        // Repeated None / empty-string syncs are steady-state no-ops (generation stays 0).
+        assert!(!renderer.sync(None, WallpaperFit::Cover, 32, 32, bg1));
+        assert!(!renderer.sync(Some("   "), WallpaperFit::Cover, 32, 32, bg1));
+        assert_eq!(renderer.generation.load(Ordering::Acquire), 0);
+        assert!(!renderer.has_pending_work());
+
+        // Initial wallpaper triggers generation 1 and completes decode.
+        let _ = renderer.sync(Some(&path_a), WallpaperFit::Cover, 32, 32, bg1);
+        assert_eq!(renderer.generation.load(Ordering::Acquire), 1);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while renderer.in_flight_generation.is_some() && Instant::now() < deadline {
+            let _ = renderer.sync(Some(&path_a), WallpaperFit::Cover, 32, 32, bg1);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(renderer.in_flight_generation.is_none());
+        assert_eq!(renderer.active_layers().len(), 1);
+
+        // Steady-state calls with identical parameters (including trimmed whitespace) MUST NOT bump
+        // generation or respawn decode jobs.
+        for _ in 0..10 {
+            let _ = renderer.sync(Some(&path_a), WallpaperFit::Cover, 32, 32, bg1);
+            let _ = renderer.sync(Some(&path_a_padded), WallpaperFit::Cover, 32, 32, bg1);
+        }
+        assert_eq!(renderer.generation.load(Ordering::Acquire), 1);
+
+        // Changing fit triggers a new generation.
+        let _ = renderer.sync(Some(&path_a), WallpaperFit::Contain, 32, 32, bg1);
+        assert_eq!(renderer.generation.load(Ordering::Acquire), 2);
+
+        // Changing output dimensions triggers a new generation.
+        let _ = renderer.sync(Some(&path_a), WallpaperFit::Contain, 64, 32, bg1);
+        assert_eq!(renderer.generation.load(Ordering::Acquire), 3);
+
+        // Changing backdrop color triggers a new generation.
+        let _ = renderer.sync(Some(&path_a), WallpaperFit::Contain, 64, 32, bg2);
+        assert_eq!(renderer.generation.load(Ordering::Acquire), 4);
+
+        // Changing path triggers a new generation.
+        let _ = renderer.sync(Some(&path_b), WallpaperFit::Contain, 64, 32, bg2);
+        assert_eq!(renderer.generation.load(Ordering::Acquire), 5);
+
+        // Clearing wallpaper triggers generation 6 and starts fade-out from current layer.
+        assert!(renderer.sync(None, WallpaperFit::Contain, 64, 32, bg2));
+        assert_eq!(renderer.generation.load(Ordering::Acquire), 6);
+        // Subsequent None sync does NOT bump generation again.
+        let _ = renderer.sync(None, WallpaperFit::Contain, 64, 32, bg2);
+        assert_eq!(renderer.generation.load(Ordering::Acquire), 6);
     }
 }

@@ -159,8 +159,8 @@ use crate::{
     },
     state::{ClientState, InputDeviceContext, KylverState, resolve_committed_surface_size},
     syncobj::{
-        PendingReleaseSyncQueue, ReleaseSyncOutcome, SurfaceSyncPoints, surface_sync_points,
-        take_surface_sync_points, take_surface_sync_points_from_states,
+        PendingReleaseSyncQueue, SurfaceSyncPoints, surface_sync_points, take_surface_sync_points,
+        take_surface_sync_points_from_states,
     },
     xwayland::{ManagedWindow, XWaylandHost},
 };
@@ -2101,6 +2101,88 @@ impl DrmWgpuMaintenance {
     }
 }
 
+/// Per-source FD readiness flags populated by `calloop` callbacks during
+/// `EventLoop::dispatch()` so the Stage B DRM loop only dispatches subsystems
+/// whose file descriptors became readable (plus explicit state-driven fallbacks
+/// such as active IPC I/O or due XWayland restart timers).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DrmLoopReadiness {
+    listener: bool,
+    wayland: bool,
+    xwayland: bool,
+    ipc: bool,
+}
+
+impl DrmLoopReadiness {
+    /// Returns an initial readiness set with every source marked ready so the
+    /// first DRM event-loop iteration drains any startup connections/events.
+    const fn initial() -> Self {
+        Self {
+            listener: true,
+            wayland: true,
+            xwayland: true,
+            ipc: true,
+        }
+    }
+
+    /// Marks the Wayland listening socket FD as readable.
+    const fn mark_listener_ready(&mut self) {
+        self.listener = true;
+    }
+
+    /// Marks the Wayland display poll FD as readable (or a newly accepted client pending).
+    const fn mark_wayland_ready(&mut self) {
+        self.wayland = true;
+    }
+
+    /// Marks the XWayland `calloop` epoll FD as readable.
+    const fn mark_xwayland_ready(&mut self) {
+        self.xwayland = true;
+    }
+
+    /// Marks the control IPC listener FD as readable.
+    const fn mark_ipc_ready(&mut self) {
+        self.ipc = true;
+    }
+
+    /// Takes the accumulated readiness flags for the current turn and resets all
+    /// flags to `false` for the next `EventLoop::dispatch()`.
+    const fn take(&mut self) -> Self {
+        let taken = *self;
+        *self = Self {
+            listener: false,
+            wayland: false,
+            xwayland: false,
+            ipc: false,
+        };
+        taken
+    }
+
+    /// Returns `true` if the Wayland listening socket should be drained via `accept()`.
+    const fn should_accept_wayland(self) -> bool {
+        self.listener
+    }
+
+    /// Returns `true` if connected Wayland clients should be dispatched (either
+    /// because `wayland_poll_fd` fired or because new clients were accepted on
+    /// this turn).
+    const fn should_dispatch_wayland(self, accepted_new_clients: bool) -> bool {
+        self.wayland || accepted_new_clients
+    }
+
+    /// Returns `true` if `XWaylandHost::dispatch()` should run on this turn
+    /// (FD readable, pending crash restart flag, or scheduled restart timer due).
+    const fn should_dispatch_xwayland(self, needs_restart: bool, restart_due: bool) -> bool {
+        self.xwayland || needs_restart || restart_due
+    }
+
+    /// Returns `true` if `IpcServer::poll()` should run on this turn (listener
+    /// FD readable or in-flight non-blocking reader/reply/writer I/O active).
+    const fn should_poll_ipc(self, has_active_io: bool) -> bool {
+        self.ipc || has_active_io
+    }
+}
+
 struct DrmRuntime {
     state: KylverState,
     display_handle: DisplayHandle,
@@ -2122,6 +2204,7 @@ struct DrmRuntime {
     explicit_sync: ExplicitSyncPool,
     pending_release_syncs: PendingReleaseSyncQueue,
     wgpu_maintenance: DrmWgpuMaintenance,
+    loop_readiness: DrmLoopReadiness,
     scene: StageBSceneHost,
     panel_host: MemfdPanelHost,
     exporter: GbmFramebufferExporter<DrmDeviceFd>,
@@ -2795,7 +2878,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     handle
         .insert_source(
             Generic::new(listener_poll_fd, Interest::READ, TriggerMode::Level),
-            |_, _, _rt| Ok(PostAction::Continue),
+            |_, _, rt| {
+                rt.loop_readiness.mark_listener_ready();
+                Ok(PostAction::Continue)
+            },
         )
         .map_err(|err| anyhow::anyhow!("failed to register Wayland listener poll fd: {err}"))?;
 
@@ -2807,7 +2893,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     handle
         .insert_source(
             Generic::new(wayland_poll_fd, Interest::READ, TriggerMode::Level),
-            |_, _, _rt| Ok(PostAction::Continue),
+            |_, _, rt| {
+                rt.loop_readiness.mark_wayland_ready();
+                Ok(PostAction::Continue)
+            },
         )
         .map_err(|err| anyhow::anyhow!("failed to register Wayland poll fd: {err}"))?;
 
@@ -2816,7 +2905,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         handle
             .insert_source(
                 Generic::new(xwayland_poll_fd, Interest::READ, TriggerMode::Level),
-                |_, _, _rt| Ok(PostAction::Continue),
+                |_, _, rt| {
+                    rt.loop_readiness.mark_xwayland_ready();
+                    Ok(PostAction::Continue)
+                },
             )
             .map_err(|err| anyhow::anyhow!("failed to register XWayland poll fd: {err}"))?;
     }
@@ -2826,7 +2918,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         handle
             .insert_source(
                 Generic::new(ipc_poll_fd, Interest::READ, TriggerMode::Level),
-                |_, _, _rt| Ok(PostAction::Continue),
+                |_, _, rt| {
+                    rt.loop_readiness.mark_ipc_ready();
+                    Ok(PostAction::Continue)
+                },
             )
             .map_err(|err| anyhow::anyhow!("failed to register IPC poll fd: {err}"))?;
     }
@@ -2989,6 +3084,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         explicit_sync,
         pending_release_syncs: PendingReleaseSyncQueue::new(),
         wgpu_maintenance: DrmWgpuMaintenance::new(),
+        loop_readiness: DrmLoopReadiness::initial(),
         scene,
         panel_host,
         exporter,
@@ -3138,36 +3234,55 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 break;
             }
 
-            while let Some(stream) = listener.accept().context("Wayland socket accept failed")? {
-                let client_state = classify_accepted_client(
-                    &stream,
-                    config.shell_ownership,
-                    external_trust.as_ref(),
-                );
-                match display
-                    .handle()
-                    .insert_client(stream, Arc::new(client_state))
+            let readiness = rt.loop_readiness.take();
+
+            let mut accepted_new_clients = false;
+            if readiness.should_accept_wayland() {
+                while let Some(stream) =
+                    listener.accept().context("Wayland socket accept failed")?
                 {
-                    Ok(client) => clients.push(client),
-                    Err(err) => warn!(error = %err, "failed to insert Wayland client"),
+                    let client_state = classify_accepted_client(
+                        &stream,
+                        config.shell_ownership,
+                        external_trust.as_ref(),
+                    );
+                    match display
+                        .handle()
+                        .insert_client(stream, Arc::new(client_state))
+                    {
+                        Ok(client) => {
+                            clients.push(client);
+                            accepted_new_clients = true;
+                        }
+                        Err(err) => warn!(error = %err, "failed to insert Wayland client"),
+                    }
                 }
             }
 
-            display
-                .dispatch_clients(&mut rt.state)
-                .context("Wayland client dispatch failed")?;
-            register_pending_syncobj_sources(&mut rt);
-            register_pending_security_contexts(&mut rt);
+            if readiness.should_dispatch_wayland(accepted_new_clients) {
+                display
+                    .dispatch_clients(&mut rt.state)
+                    .context("Wayland client dispatch failed")?;
+                register_pending_syncobj_sources(&mut rt);
+                register_pending_security_contexts(&mut rt);
+            }
             if rt.state.take_inactive_sync_commit() {
                 signal_inactive_workspace_explicit_sync_points(&rt.state);
             }
 
-            if let Some(ref mut xw) = xwayland {
+            let poll_now = Instant::now();
+            if let Some(ref mut xw) = xwayland
+                && readiness.should_dispatch_xwayland(
+                    rt.state.xwayland_needs_restart,
+                    xw.supervisor().is_restart_due(poll_now),
+                )
+            {
                 xw.dispatch(&mut rt.state);
             }
             let _ = rt.state.poll_clipboard_persistence();
 
             if let Some(ref mut srv) = rt.ipc_server
+                && readiness.should_poll_ipc(srv.has_active_io())
                 && srv.poll(&mut rt.state)
             {
                 rt.mark_all_enabled_outputs_dirty();
@@ -3181,6 +3296,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 &session_env_pairs,
                 true,
             ) {
+                rt.loop_readiness.mark_wayland_ready();
                 rt.mark_all_enabled_outputs_dirty();
             }
 
@@ -3188,7 +3304,6 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.mark_all_enabled_outputs_dirty();
             }
 
-            let poll_now = Instant::now();
             if rt.state.poll_session_lock() {
                 rt.mark_all_enabled_outputs_dirty();
             }
@@ -5070,7 +5185,9 @@ fn register_pending_security_contexts(rt: &mut DrmRuntime) {
         let context = source.context().clone();
         let cb_context = context.clone();
         if let Err(err) = handle.insert_source(source, move |stream, &mut (), rt| {
-            let _ = accept_sandboxed_client(&rt.display_handle, stream, &cb_context);
+            if accept_sandboxed_client(&rt.display_handle, stream, &cb_context).is_some() {
+                rt.loop_readiness.mark_wayland_ready();
+            }
         }) {
             warn!(
                 sandbox_engine = ?context.sandbox_engine,
@@ -5405,7 +5522,9 @@ fn maintain_drm_wgpu_and_sync(rt: &mut DrmRuntime) -> ReclaimReport {
     let report = rt
         .wgpu_maintenance
         .run_poll(rt.panel_host.context(), &mut rt.explicit_sync);
-    let _ = rt.pending_release_syncs.poll_completed();
+    if !rt.pending_release_syncs.is_empty() {
+        let _ = rt.pending_release_syncs.poll_completed();
+    }
     report
 }
 
@@ -6959,9 +7078,9 @@ fn attach_release_sync_fd_to_clients(
     master_fd: &OwnedFd,
 ) {
     for points in client_syncs {
-        if points.release_point.is_none() {
+        let Some(release_point) = points.release_point.as_ref() else {
             continue;
-        }
+        };
         let dup_fd = match fcntl_dupfd_cloexec(master_fd, 0) {
             Ok(fd) => fd,
             Err(err) => {
@@ -6969,20 +7088,18 @@ fn attach_release_sync_fd_to_clients(
                     error = %err,
                     "failed to dup release SYNC_FD; signaling client release point directly"
                 );
-                let _ = points.signal_release();
+                let _ = release_point.signal();
                 continue;
             }
         };
-        match points.import_release_sync_file(dup_fd) {
-            Ok(ReleaseSyncOutcome::Pending(pending)) => pending_release_syncs.push(pending),
-            Ok(ReleaseSyncOutcome::SignaledImmediately | ReleaseSyncOutcome::NoReleasePoint) => {}
-            Err(err) => {
-                warn!(
-                    error = %err,
-                    "failed to attach release SYNC_FD to client timeline point; signaling directly"
-                );
-                let _ = points.signal_release();
-            }
+        if let Err(err) =
+            pending_release_syncs.enqueue_release_sync_file(release_point.clone(), dup_fd)
+        {
+            warn!(
+                error = %err,
+                "failed to attach release SYNC_FD to client timeline point; signaling directly"
+            );
+            let _ = release_point.signal();
         }
     }
 }
@@ -12812,5 +12929,186 @@ mod tests {
         staging.unmap();
         drop(staging);
         explicit_sync.destroy();
+    }
+
+    #[test]
+    fn drm_loop_readiness_dispatches_only_ready_subsystems_and_handles_fallbacks() {
+        use std::os::fd::AsFd;
+
+        use smithay::reexports::calloop::{
+            EventLoop, Interest, Mode as TriggerMode, PostAction, generic::Generic,
+        };
+        use smithay::reexports::rustix::{
+            io::{read as rustix_read, write as rustix_write},
+            pipe::pipe as rustix_pipe,
+        };
+
+        use super::DrmLoopReadiness;
+
+        // 1. Initial readiness drains all four FD sources on startup, and take() resets all flags.
+        let mut readiness = DrmLoopReadiness::initial();
+        let first = readiness.take();
+        assert!(first.should_accept_wayland());
+        assert!(first.should_dispatch_wayland(false));
+        assert!(first.should_dispatch_xwayland(false, false));
+        assert!(first.should_poll_ipc(false));
+
+        let second = readiness.take();
+        assert!(!second.should_accept_wayland());
+        assert!(!second.should_dispatch_wayland(false));
+        assert!(!second.should_dispatch_xwayland(false, false));
+        assert!(!second.should_poll_ipc(false));
+
+        // 2. Fallback predicates still trigger without FD readiness when state demands it.
+        assert!(second.should_dispatch_wayland(true)); // newly accepted Wayland client
+        assert!(second.should_dispatch_xwayland(true, false)); // xwayland_needs_restart
+        assert!(second.should_dispatch_xwayland(false, true)); // backoff restart_due
+        assert!(second.should_poll_ipc(true)); // active non-blocking IPC reader/reply/writer I/O
+
+        // 3. Real calloop EventLoop with 4 Level-triggered pipe FDs mirroring drm.rs:
+        //    only the signaled FD marks its subsystem ready, including with Duration::ZERO timeout.
+        let (listener_r, listener_w) = rustix_pipe().expect("listener pipe");
+        let (wayland_r, wayland_w) = rustix_pipe().expect("wayland pipe");
+        let (xwayland_r, xwayland_w) = rustix_pipe().expect("xwayland pipe");
+        let (ipc_r, ipc_w) = rustix_pipe().expect("ipc pipe");
+
+        let mut event_loop: EventLoop<'static, DrmLoopReadiness> =
+            EventLoop::try_new().expect("create calloop EventLoop");
+        let handle = event_loop.handle();
+        handle
+            .insert_source(
+                Generic::new(
+                    listener_r
+                        .as_fd()
+                        .try_clone_to_owned()
+                        .expect("clone listener fd"),
+                    Interest::READ,
+                    TriggerMode::Level,
+                ),
+                |_, _, r| {
+                    r.mark_listener_ready();
+                    Ok(PostAction::Continue)
+                },
+            )
+            .expect("insert listener source");
+        handle
+            .insert_source(
+                Generic::new(
+                    wayland_r
+                        .as_fd()
+                        .try_clone_to_owned()
+                        .expect("clone wayland fd"),
+                    Interest::READ,
+                    TriggerMode::Level,
+                ),
+                |_, _, r| {
+                    r.mark_wayland_ready();
+                    Ok(PostAction::Continue)
+                },
+            )
+            .expect("insert wayland source");
+        handle
+            .insert_source(
+                Generic::new(
+                    xwayland_r
+                        .as_fd()
+                        .try_clone_to_owned()
+                        .expect("clone xwayland fd"),
+                    Interest::READ,
+                    TriggerMode::Level,
+                ),
+                |_, _, r| {
+                    r.mark_xwayland_ready();
+                    Ok(PostAction::Continue)
+                },
+            )
+            .expect("insert xwayland source");
+        handle
+            .insert_source(
+                Generic::new(
+                    ipc_r.as_fd().try_clone_to_owned().expect("clone ipc fd"),
+                    Interest::READ,
+                    TriggerMode::Level,
+                ),
+                |_, _, r| {
+                    r.mark_ipc_ready();
+                    Ok(PostAction::Continue)
+                },
+            )
+            .expect("insert ipc source");
+
+        // Idle wakeup (e.g. VBlank/timer): no FD readable -> zero subsystems dispatched.
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut readiness)
+            .expect("idle dispatch");
+        let snap = readiness.take();
+        assert!(!snap.should_accept_wayland());
+        assert!(!snap.should_dispatch_wayland(false));
+        assert!(!snap.should_dispatch_xwayland(false, false));
+        assert!(!snap.should_poll_ipc(false));
+
+        // Signal only Wayland pipe -> ONLY wayland_ready fires (even with Duration::ZERO timeout).
+        assert_eq!(rustix_write(&wayland_w, &[1_u8]).expect("write wayland"), 1);
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut readiness)
+            .expect("wayland dispatch");
+        let snap = readiness.take();
+        assert!(!snap.should_accept_wayland());
+        assert!(snap.should_dispatch_wayland(false));
+        assert!(!snap.should_dispatch_xwayland(false, false));
+        assert!(!snap.should_poll_ipc(false));
+        // Level-triggered semantics: until drained, next dispatch fires wayland_ready again.
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut readiness)
+            .expect("level-triggered re-dispatch");
+        assert!(readiness.take().should_dispatch_wayland(false));
+        let mut buf = [0_u8; 4];
+        assert_eq!(rustix_read(&wayland_r, &mut buf).expect("drain wayland"), 1);
+
+        // Signal listener + IPC simultaneously -> only listener and IPC fire.
+        assert_eq!(
+            rustix_write(&listener_w, &[1_u8]).expect("write listener"),
+            1
+        );
+        assert_eq!(rustix_write(&ipc_w, &[1_u8]).expect("write ipc"), 1);
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut readiness)
+            .expect("listener+ipc dispatch");
+        let snap = readiness.take();
+        assert!(snap.should_accept_wayland());
+        assert!(!snap.should_dispatch_wayland(false));
+        assert!(snap.should_dispatch_wayland(true));
+        assert!(!snap.should_dispatch_xwayland(false, false));
+        assert!(snap.should_poll_ipc(false));
+        assert_eq!(
+            rustix_read(&listener_r, &mut buf).expect("drain listener"),
+            1
+        );
+        assert_eq!(rustix_read(&ipc_r, &mut buf).expect("drain ipc"), 1);
+
+        // Signal only XWayland pipe -> only XWayland fires.
+        assert_eq!(
+            rustix_write(&xwayland_w, &[1_u8]).expect("write xwayland"),
+            1
+        );
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut readiness)
+            .expect("xwayland dispatch");
+        let snap = readiness.take();
+        assert!(!snap.should_accept_wayland());
+        assert!(!snap.should_dispatch_wayland(false));
+        assert!(snap.should_dispatch_xwayland(false, false));
+        assert!(!snap.should_poll_ipc(false));
+        assert_eq!(
+            rustix_read(&xwayland_r, &mut buf).expect("drain xwayland"),
+            1
+        );
+
+        // After draining all pipes, next dispatch is completely quiet again.
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut readiness)
+            .expect("post-drain idle dispatch");
+        let snap = readiness.take();
+        assert_eq!(snap, DrmLoopReadiness::default());
     }
 }
