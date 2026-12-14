@@ -166,6 +166,21 @@ impl SurfaceRecoveryState {
 }
 
 /// Classifies a [`SurfaceAcquireIssue`] into its deterministic nested-backend recovery action.
+///
+/// A lost surface can be recreated unless the device itself was lost.
+///
+/// ```
+/// use kylver_compositor::backend::nested::{
+///     SurfaceAcquireAction, SurfaceAcquireIssue, classify_surface_issue,
+/// };
+///
+/// const ACTION: SurfaceAcquireAction = classify_surface_issue(SurfaceAcquireIssue::Lost, false);
+/// assert_eq!(ACTION, SurfaceAcquireAction::RecreateSurface);
+/// assert_eq!(
+///     classify_surface_issue(SurfaceAcquireIssue::Lost, true),
+///     SurfaceAcquireAction::TriggerGpuLost,
+/// );
+/// ```
 #[must_use]
 pub const fn classify_surface_issue(
     issue: SurfaceAcquireIssue,

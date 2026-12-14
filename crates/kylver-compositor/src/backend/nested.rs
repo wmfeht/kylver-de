@@ -30,6 +30,7 @@ pub use pointer::*;
 pub use ssd::SsdButtonTracker;
 pub use surface::{
     SurfaceAcquireAction, SurfaceAcquireIssue, SurfaceRecoveryState, build_nested_surface_config,
+    classify_surface_issue,
 };
 pub use touch::*;
 
