@@ -14,7 +14,7 @@ use kylver_services::ServiceSlice;
 use rune::render::Instance;
 use rune::text::ATLAS_SIZE;
 use rune::{
-    Cx, El, Env, FontSmoothing, Ime, KeyEvent, KeyModifierState, Mods, Picked, PointerButton,
+    Cx, El, Env, FontSmoothing, Ime, KeyEvent, KeyModifierState, Mods, Pick, Picked, PointerButton,
     Runtime, TouchPhase, Tx,
 };
 use thiserror::Error;
@@ -287,7 +287,12 @@ impl<S: 'static> CpuPanelRuntime<S> {
     /// Forwards a panel-local pointer motion event into Rune.
     pub fn pointer_move(&mut self, x: f32, y: f32) {
         self.runtime.pointer_move(x, y);
-        let next_hover = self.runtime.element_at(x, y);
+        // Query live interactive hit targets first so `.inert()` decorative overlays (such as
+        // `startmenu-panel-border`) never shadow hover transitions between buttons underneath.
+        let next_hover = self
+            .runtime
+            .element_at_with(x, y, Pick::new().interactive(true))
+            .or_else(|| self.runtime.element_at(x, y));
         if next_hover != self.last_hover
             || self.runtime.pressing()
             || self.runtime.has_pending_input()
@@ -1885,6 +1890,84 @@ mod tests {
         assert!(
             after_row0_y < before_row0_y,
             "vertical touch pan must scroll list content upward (before={before_row0_y}, after={after_row0_y})"
+        );
+    }
+
+    #[test]
+    fn pointer_move_under_inert_overlay_marks_dirty_between_interactive_buttons() {
+        use rune::row;
+
+        fn overlay_view(_state: &TestState, _cx: &mut Cx<TestState>) -> El {
+            let btn_a = el()
+                .key("btn-a")
+                .w(40.0)
+                .h(40.0)
+                .fill(Color::TRANSPARENT)
+                .hover_fill(Color {
+                    r: 0.2,
+                    g: 0.5,
+                    b: 0.9,
+                    a: 0.4,
+                })
+                .on_press(|s: &mut TestState| s.clicks += 1);
+            let btn_b = el()
+                .key("btn-b")
+                .w(40.0)
+                .h(40.0)
+                .fill(Color::TRANSPARENT)
+                .hover_fill(Color {
+                    r: 0.9,
+                    g: 0.2,
+                    b: 0.2,
+                    a: 0.4,
+                })
+                .on_press(|s: &mut TestState| s.clicks += 1);
+            let inert_border = el()
+                .key("inert-panel-border")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .border(1.0, Color::WHITE.alpha(0.2))
+                .inert();
+            row()
+                .key("panel")
+                .w_full()
+                .h_full()
+                .gap(8.0)
+                .child(btn_a)
+                .child(btn_b)
+                .child(inert_border)
+        }
+
+        let mut rt = CpuPanelRuntime::new(
+            "inert-hover-test",
+            TestState::default(),
+            overlay_view,
+            (160.0, 60.0),
+            1.0,
+        )
+        .expect("create runtime");
+        let _ = rt
+            .step_frame(0.0, PanelGlassSpec::default())
+            .expect("initial frame");
+        assert!(!rt.needs_frame());
+
+        let (ax, ay) = rt.runtime().find("btn-a").expect("btn-a");
+        let (bx, by) = rt.runtime().find("btn-b").expect("btn-b");
+
+        rt.pointer_move(ax, ay);
+        assert!(rt.needs_frame(), "hovering btn-a must mark runtime dirty");
+        let _ = rt
+            .step_frame(0.1, PanelGlassSpec::default())
+            .expect("hover btn-a");
+        rt.runtime_mut().settle_all();
+        let _ = rt
+            .step_frame(0.1, PanelGlassSpec::default())
+            .expect("settle btn-a");
+
+        // Moving directly to btn-b underneath the `.inert()` border overlay must still mark dirty.
+        rt.pointer_move(bx, by);
+        assert!(
+            rt.needs_frame(),
+            "moving from btn-a to btn-b beneath an inert overlay must mark runtime dirty"
         );
     }
 }

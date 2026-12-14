@@ -18,9 +18,9 @@ use rune_kit::{MenuItem as KitMenuItem, TableStyle, context_menu, root};
 use crate::readable_accent_ink;
 use crate::start_menu::state::{
     ContextMenuOrigin, FOOTER_POWER_ACTIONS, HomeFocus, LIST_VIEWPORT_KEY, MENU_VIEWPORT_KEY,
-    PINNED_VIEWPORT_KEY, PinnedTile, QUERY_FIELD_KEY, SearchRow, SearchSection, StartMenuState,
-    TreeRow, TreeRowKind, ViewMode, monogram_for, panel_size, pinned_tile_key, row_element_key,
-    session_power_action_for, tree_row_key,
+    PINNED_VIEWPORT_KEY, PinnedTile, QUERY_FIELD_KEY, SETTINGS_BUTTON_KEY, SearchRow,
+    SearchSection, StartMenuState, TreeRow, TreeRowKind, ViewMode, monogram_for, panel_size,
+    pinned_tile_key, row_element_key, session_power_action_for, tree_row_key,
 };
 
 const MENU_COL_WIDTH: f32 = 347.0;
@@ -589,92 +589,50 @@ fn component_search_body(state: &StartMenuState, look: &KylverLook) -> El {
 }
 
 fn component_footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
-    let kit = &look.kit;
-    let is_omacast = state.config.layout == LauncherLayout::Omacast;
-    let action_size = if is_omacast { 28.0 } else { 30.0 };
-    let footer_h = if is_omacast {
-        OMACAST_FOOTER_HEIGHT
-    } else {
-        FOOTER_HEIGHT
-    };
+    let action_size = footer_action_size(state.config.layout);
 
-    let left_block = footer_left_block(state, look);
-
-    let reload_btn = row()
-        .key("startmenu-reload-theme-btn")
-        .role("button")
-        .label("Reload Theme (Ctrl+R)")
-        .w(action_size)
-        .h(action_size)
-        .center()
-        .radius(look.round(4.0))
-        .hover(kit.c.hover)
-        .cursor(Cursor::Pointer)
-        .on_press(|host: &mut ComponentHost| {
-            host.dispatch(ShellAction::ReloadTheme);
-        })
-        .child(look.icon_el(IconName::Refresh, 15.0, kit.c.icon_muted));
+    let settings_btn = footer_action_button(
+        SETTINGS_BUTTON_KEY,
+        "Settings (Ctrl+,)",
+        FOOTER_SETTINGS_ICON,
+        action_size,
+        false,
+        look,
+    )
+    .on_press(|host: &mut ComponentHost| {
+        host.dispatch(ShellAction::OpenSettings(None));
+        host.dispatch(ShellAction::HideLauncher);
+    });
 
     let mut actions_row = row()
         .gap(4.0)
         .items_center()
-        .child(reload_btn)
+        .child(settings_btn)
         .child(el().w(1.0).h(16.0).mx(4.0).fill(look.border_subtle));
 
     for (idx, action) in FOOTER_POWER_ACTIONS.iter().enumerate() {
-        let icon_name = match action.kind {
-            PowerActionKind::Lock => IconName::Lock,
-            PowerActionKind::Suspend => IconName::Moon,
-            PowerActionKind::Logout => IconName::LogOut,
-            PowerActionKind::Reboot => IconName::Refresh,
-            PowerActionKind::Shutdown => IconName::Power,
-        };
-        let (icon_color, hover_bg) = if action.danger {
-            (kit.c.danger.icon, kit.c.danger.bg)
-        } else {
-            (kit.c.icon_muted, kit.c.hover)
-        };
         let session_action = session_power_action_for(action.kind);
         let default_skip =
             matches!(action.kind, PowerActionKind::Lock) || !state.config.confirm_power_actions;
-        let btn = row()
-            .key(format!("startmenu-power-{idx}"))
-            .role("button")
-            .label(action.label)
-            .w(action_size)
-            .h(action_size)
-            .center()
-            .radius(look.round(4.0))
-            .hover(hover_bg)
-            .cursor(Cursor::Pointer)
-            .on_press_tx(move |host: &mut ComponentHost, tx: &mut Tx| {
-                host.dispatch(ShellAction::HideLauncher);
-                host.dispatch(ShellAction::RequestSessionAction {
-                    action: session_action,
-                    skip_confirm: default_skip || tx.mods().shift,
-                });
-            })
-            .child(look.icon_el(icon_name, 15.0, icon_color));
+        let btn = footer_action_button(
+            format!("startmenu-power-{idx}"),
+            action.label,
+            footer_power_icon(action.kind),
+            action_size,
+            action.danger,
+            look,
+        )
+        .on_press_tx(move |host: &mut ComponentHost, tx: &mut Tx| {
+            host.dispatch(ShellAction::HideLauncher);
+            host.dispatch(ShellAction::RequestSessionAction {
+                action: session_action,
+                skip_confirm: default_skip || tx.mods().shift,
+            });
+        });
         actions_row = actions_row.child(btn);
     }
 
-    let mut bar = row()
-        .key("startmenu-footer")
-        .w_full()
-        .h(footer_h)
-        .px(16.0)
-        .gap(12.0)
-        .items_center()
-        .child(left_block)
-        .child(spacer())
-        .child(actions_row);
-
-    if is_omacast {
-        let r = look.round(PANEL_RADIUS_BASE);
-        bar = bar.fill(kit.c.layer_01).corners([0.0, 0.0, r, r]);
-    }
-
-    bar
+    footer_bar_shell(state, look, actions_row)
 }
 
 fn solid_panel_border(radius: f32, width: f32, color: Color) -> El {
@@ -2461,70 +2419,102 @@ fn footer_left_block(state: &StartMenuState, look: &KylverLook) -> El {
         )
 }
 
-fn footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
+pub(crate) const FOOTER_SETTINGS_ICON: IconName = IconName::Settings;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FooterButtonStyle {
+    pub(crate) hover_fill: Color,
+    pub(crate) hover_border: Color,
+    pub(crate) press_fill: Color,
+    pub(crate) press_border: Color,
+    pub(crate) rest_icon: Color,
+    pub(crate) hover_icon: Color,
+}
+
+pub(crate) fn footer_button_style(look: &KylverLook, danger: bool) -> FooterButtonStyle {
+    let kit = &look.kit;
+    if danger {
+        FooterButtonStyle {
+            hover_fill: kit.alpha(kit.c.danger.fg, if kit.dark { 0.24 } else { 0.20 }),
+            hover_border: look.border_danger,
+            press_fill: kit.alpha(kit.c.danger.fg, if kit.dark { 0.32 } else { 0.28 }),
+            press_border: look.border_danger,
+            rest_icon: kit.c.danger.icon,
+            hover_icon: kit.c.danger.fg,
+        }
+    } else {
+        FooterButtonStyle {
+            hover_fill: TableStyle::from_kit(kit).selected,
+            hover_border: kit.c.border_focus,
+            press_fill: kit.c.pressed,
+            press_border: kit.c.border_focus,
+            rest_icon: kit.c.icon_muted,
+            hover_icon: kit.c.icon_accent,
+        }
+    }
+}
+
+pub(crate) const fn footer_power_icon(kind: PowerActionKind) -> IconName {
+    match kind {
+        PowerActionKind::Lock => IconName::Lock,
+        PowerActionKind::Suspend => IconName::Moon,
+        PowerActionKind::Logout => IconName::LogOut,
+        PowerActionKind::Reboot => IconName::Refresh,
+        PowerActionKind::Shutdown => IconName::Power,
+    }
+}
+
+const fn footer_action_size(layout: LauncherLayout) -> f32 {
+    match layout {
+        LauncherLayout::Omacast => 28.0,
+        LauncherLayout::StartMenu => 30.0,
+    }
+}
+
+fn footer_action_button(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    icon: IconName,
+    action_size: f32,
+    danger: bool,
+    look: &KylverLook,
+) -> El {
+    let style = footer_button_style(look, danger);
+    let label = label.into();
+    row()
+        .key(key.into())
+        .role("button")
+        .label(label.clone())
+        .help(label)
+        .w(action_size)
+        .h(action_size)
+        .center()
+        .radius(look.round(4.0))
+        .fill(Color::TRANSPARENT)
+        .border(1.0, Color::TRANSPARENT)
+        .hover_group()
+        .hover_fill(style.hover_fill)
+        .hover_border(style.hover_border)
+        .press_fill(style.press_fill)
+        .press_border(style.press_border)
+        .press_scale(0.96)
+        .focus_fill(style.hover_fill)
+        .focus_border(style.hover_border)
+        .cursor(Cursor::Pointer)
+        .child(
+            look.icon_el(icon, 15.0, style.rest_icon)
+                .group_color(style.hover_icon),
+        )
+}
+
+fn footer_bar_shell(state: &StartMenuState, look: &KylverLook, actions_row: El) -> El {
     let kit = &look.kit;
     let is_omacast = state.config.layout == LauncherLayout::Omacast;
-    let action_size = if is_omacast { 28.0 } else { 30.0 };
     let footer_h = if is_omacast {
         OMACAST_FOOTER_HEIGHT
     } else {
         FOOTER_HEIGHT
     };
-
-    let left_block = footer_left_block(state, look);
-
-    let reload_btn = row()
-        .key("startmenu-reload-theme-btn")
-        .role("button")
-        .label("Reload Theme (Ctrl+R)")
-        .help("Reload Theme (Ctrl+R)")
-        .w(action_size)
-        .h(action_size)
-        .center()
-        .radius(look.round(4.0))
-        .hover(kit.c.hover)
-        .cursor(Cursor::Pointer)
-        .on_press(|s: &mut StartMenuState| s.trigger_reload_theme())
-        .child(look.icon_el(IconName::Refresh, 15.0, kit.c.icon_muted));
-
-    let mut actions_row = row()
-        .gap(4.0)
-        .items_center()
-        .child(reload_btn)
-        .child(el().w(1.0).h(16.0).mx(4.0).fill(look.border_subtle));
-
-    for (idx, action) in FOOTER_POWER_ACTIONS.iter().enumerate() {
-        let icon_name = match action.kind {
-            PowerActionKind::Lock => IconName::Lock,
-            PowerActionKind::Suspend => IconName::Moon,
-            PowerActionKind::Logout => IconName::LogOut,
-            PowerActionKind::Reboot => IconName::Refresh,
-            PowerActionKind::Shutdown => IconName::Power,
-        };
-        let (icon_color, hover_bg) = if action.danger {
-            (kit.c.danger.icon, kit.c.danger.bg)
-        } else {
-            (kit.c.icon_muted, kit.c.hover)
-        };
-        let kind = action.kind;
-        let btn = row()
-            .key(format!("startmenu-power-{idx}"))
-            .role("button")
-            .label(action.label)
-            .help(action.label)
-            .w(action_size)
-            .h(action_size)
-            .center()
-            .radius(look.round(4.0))
-            .hover(hover_bg)
-            .cursor(Cursor::Pointer)
-            .on_press_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
-                let skip_confirm = tx.mods().shift;
-                s.trigger_power_action_with_confirm(kind, skip_confirm, Some(tx));
-            })
-            .child(look.icon_el(icon_name, 15.0, icon_color));
-        actions_row = actions_row.child(btn);
-    }
 
     let mut bar = row()
         .key("startmenu-footer")
@@ -2533,7 +2523,7 @@ fn footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
         .px(16.0)
         .gap(12.0)
         .items_center()
-        .child(left_block)
+        .child(footer_left_block(state, look))
         .child(spacer())
         .child(actions_row);
 
@@ -2543,6 +2533,47 @@ fn footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
     }
 
     bar
+}
+
+fn footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
+    let action_size = footer_action_size(state.config.layout);
+
+    let settings_btn = footer_action_button(
+        SETTINGS_BUTTON_KEY,
+        "Settings (Ctrl+,)",
+        FOOTER_SETTINGS_ICON,
+        action_size,
+        false,
+        look,
+    )
+    .on_press_tx(|s: &mut StartMenuState, tx: &mut Tx| {
+        s.trigger_open_settings(Some(tx));
+    });
+
+    let mut actions_row = row()
+        .gap(4.0)
+        .items_center()
+        .child(settings_btn)
+        .child(el().w(1.0).h(16.0).mx(4.0).fill(look.border_subtle));
+
+    for (idx, action) in FOOTER_POWER_ACTIONS.iter().enumerate() {
+        let kind = action.kind;
+        let btn = footer_action_button(
+            format!("startmenu-power-{idx}"),
+            action.label,
+            footer_power_icon(action.kind),
+            action_size,
+            action.danger,
+            look,
+        )
+        .on_press_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+            let skip_confirm = tx.mods().shift;
+            s.trigger_power_action_with_confirm(kind, skip_confirm, Some(tx));
+        });
+        actions_row = actions_row.child(btn);
+    }
+
+    footer_bar_shell(state, look, actions_row)
 }
 
 fn app_icon_tile(look: &KylverLook, spec: AppIconSpec, label: &str, selected: bool) -> El {
