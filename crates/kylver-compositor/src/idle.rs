@@ -23,6 +23,7 @@ use smithay::{
             protocol::wl_surface::WlSurface,
         },
     },
+    utils::IsAlive,
     wayland::idle_inhibit::IdleInhibitHandler,
 };
 use tracing::{debug, warn};
@@ -339,7 +340,7 @@ impl IdleTracker {
     pub fn surface_has_inhibitor(&self, surface: &WlSurface) -> bool {
         self.inhibiting_surfaces
             .get(&surface.id())
-            .is_some_and(|(surf, count)| *count > 0 && surf.is_alive())
+            .is_some_and(|(surf, count)| *count > 0 && surf.is_alive() && surf.alive())
     }
 
     /// Returns `true` when any live surface owned by `client_id` holds an active
@@ -349,6 +350,7 @@ impl IdleTracker {
         self.inhibiting_surfaces.values().any(|(surf, count)| {
             *count > 0
                 && surf.is_alive()
+                && surf.alive()
                 && display
                     .get_client(surf.id())
                     .is_ok_and(|client| &client.id() == client_id)
@@ -417,11 +419,17 @@ impl IdleTracker {
         }
     }
 
+    /// Removes all inhibitor entries associated with a destroyed `wl_surface`, returning `true`
+    /// if the surface had any active inhibitors.
+    pub fn remove_surface(&mut self, surface: &WlSurface) -> bool {
+        self.inhibiting_surfaces.remove(&surface.id()).is_some()
+    }
+
     /// Prunes any inhibiting surfaces whose underlying `wl_surface` is no longer alive.
     pub fn prune_dead_inhibitors(&mut self) -> usize {
         let before = self.inhibiting_surfaces.len();
         self.inhibiting_surfaces
-            .retain(|_, (surface, count)| *count > 0 && surface.is_alive());
+            .retain(|_, (surface, count)| *count > 0 && surface.is_alive() && surface.alive());
         before.saturating_sub(self.inhibiting_surfaces.len())
     }
 
@@ -1823,5 +1831,434 @@ mod tests {
         assert_eq!(shell.lock_events, vec![(true, false)]);
 
         handle.stop().expect("stop headless compositor");
+    }
+
+    #[test]
+    fn roleless_surface_inhibits_idle_when_unlocked_and_respects_lock_and_unmapped_toplevels() {
+        use std::os::fd::AsFd;
+
+        use rustix::fs::{MemfdFlags, memfd_create};
+        use wayland_client::protocol::{wl_buffer, wl_shm, wl_shm_pool};
+        use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::{
+            self, ExtSessionLockSurfaceV1,
+        };
+
+        #[derive(Default)]
+        struct RolelessInhibitClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            shm: Option<wl_shm::WlShm>,
+            output: Option<wl_output::WlOutput>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            inhibit_mgr: Option<ZwpIdleInhibitManagerV1>,
+            lock_mgr: Option<ExtSessionLockManagerV1>,
+            lock_configured: Option<(u32, u32)>,
+            xdg_configure_count: usize,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for RolelessInhibitClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        "wl_shm" => {
+                            state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+                        }
+                        "wl_output" => {
+                            state.output = Some(registry.bind(name, version.min(4), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(registry.bind(name, version.min(5), qh, ()));
+                        }
+                        "zwp_idle_inhibit_manager_v1" => {
+                            state.inhibit_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                        }
+                        "ext_session_lock_manager_v1" => {
+                            state.lock_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<wl_compositor::WlCompositor, ()> for RolelessInhibitClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_compositor::WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_surface::WlSurface, ()> for RolelessInhibitClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_surface::WlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_shm::WlShm, ()> for RolelessInhibitClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_shm::WlShm,
+                _: wl_shm::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_shm_pool::WlShmPool, ()> for RolelessInhibitClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_shm_pool::WlShmPool,
+                _: wl_shm_pool::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_buffer::WlBuffer, ()> for RolelessInhibitClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_buffer::WlBuffer,
+                _: wl_buffer::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_output::WlOutput, ()> for RolelessInhibitClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_output::WlOutput,
+                _: wl_output::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<xdg_wm_base::XdgWmBase, ()> for RolelessInhibitClient {
+            fn event(
+                _: &mut Self,
+                wm: &xdg_wm_base::XdgWmBase,
+                event: xdg_wm_base::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = event {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_surface::XdgSurface, ()> for RolelessInhibitClient {
+            fn event(
+                state: &mut Self,
+                surf: &xdg_surface::XdgSurface,
+                event: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = event {
+                    state.xdg_configure_count += 1;
+                    surf.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_toplevel::XdgToplevel, ()> for RolelessInhibitClient {
+            fn event(
+                _: &mut Self,
+                _: &xdg_toplevel::XdgToplevel,
+                _: xdg_toplevel::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ZwpIdleInhibitManagerV1, ()> for RolelessInhibitClient {
+            fn event(
+                _: &mut Self,
+                _: &ZwpIdleInhibitManagerV1,
+                _: zwp_idle_inhibit_manager_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ZwpIdleInhibitorV1, ()> for RolelessInhibitClient {
+            fn event(
+                _: &mut Self,
+                _: &ZwpIdleInhibitorV1,
+                _: zwp_idle_inhibitor_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ExtSessionLockManagerV1, ()> for RolelessInhibitClient {
+            fn event(
+                _: &mut Self,
+                _: &ExtSessionLockManagerV1,
+                _: ext_session_lock_manager_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ExtSessionLockV1, ()> for RolelessInhibitClient {
+            fn event(
+                _: &mut Self,
+                _: &ExtSessionLockV1,
+                _: ext_session_lock_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ExtSessionLockSurfaceV1, ()> for RolelessInhibitClient {
+            fn event(
+                state: &mut Self,
+                surf: &ExtSessionLockSurfaceV1,
+                event: ext_session_lock_surface_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let ext_session_lock_surface_v1::Event::Configure {
+                    serial,
+                    width,
+                    height,
+                } = event
+                {
+                    surf.ack_configure(serial);
+                    state.lock_configured = Some((width, height));
+                }
+            }
+        }
+
+        let attach_shm = |shm: &wl_shm::WlShm,
+                          qh: &QueueHandle<RolelessInhibitClient>,
+                          surf: &wl_surface::WlSurface,
+                          w: u32,
+                          h: u32| {
+            let stride = (w * 4) as i32;
+            let byte_len = (w * h * 4) as usize;
+            let fd =
+                memfd_create(c"kylver-roleless-inhibit-test", MemfdFlags::CLOEXEC).expect("memfd");
+            let file = std::fs::File::from(fd);
+            file.set_len(byte_len as u64).expect("set_len");
+            let pool = shm.create_pool(file.as_fd(), byte_len as i32, qh, ());
+            let buf = pool.create_buffer(
+                0,
+                w as i32,
+                h as i32,
+                stride,
+                wl_shm::Format::Argb8888,
+                qh,
+                (),
+            );
+            surf.attach(Some(&buf), 0, 0);
+            surf.commit();
+            (file, pool, buf)
+        };
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-idle-roleless-test".to_owned(),
+            Size::new(640, 480),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let (srv, cli) = UnixStream::pair().expect("socket pair");
+        let _srv_client = display
+            .handle()
+            .insert_client(srv, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = Connection::from_socket(cli).expect("connect");
+        let mut queue = conn.new_event_queue::<RolelessInhibitClient>();
+        let qh = queue.handle();
+        let mut client = RolelessInhibitClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+
+        let pump_cli = |display: &mut Display<KylverState>,
+                        state: &mut KylverState,
+                        conn: &Connection,
+                        queue: &mut wayland_client::EventQueue<RolelessInhibitClient>,
+                        client: &mut RolelessInhibitClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                display.dispatch_clients(state).expect("dispatch server");
+                display.flush_clients().expect("flush server");
+                if let Some(guard) = queue.prepare_read() {
+                    let _ = guard.read();
+                }
+                queue.dispatch_pending(client).expect("dispatch client");
+            }
+        };
+
+        pump_cli(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let compositor = client.compositor.clone().expect("compositor");
+        let shm = client.shm.clone().expect("shm");
+        let output = client.output.clone().expect("output");
+        let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+        let inhibit_mgr = client.inhibit_mgr.clone().expect("inhibit_mgr");
+        let lock_mgr = client.lock_mgr.clone().expect("lock_mgr");
+
+        // 1. Plain role-less wl_surface with inhibitor (never committed): MUST inhibit idle.
+        let roleless_surf = compositor.create_surface(&qh, ());
+        let roleless_inh = inhibit_mgr.create_inhibitor(&roleless_surf, &qh, ());
+        pump_cli(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(state.idle_tracker.total_inhibitor_count(), 1);
+        assert!(
+            state.idle_tracker.is_inhibited(),
+            "role-less wl_surface inhibitor (never committed) must inhibit idle while unlocked"
+        );
+
+        // 2. Empty commit on role-less wl_surface: MUST remain inhibited.
+        roleless_surf.commit();
+        pump_cli(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(state.idle_tracker.total_inhibitor_count(), 1);
+        assert!(
+            state.idle_tracker.is_inhibited(),
+            "role-less wl_surface inhibitor must remain active after empty commit"
+        );
+
+        // 3. Locking session MUST suppress role-less inhibitor; only committed lock-surface
+        //    inhibitors remain active while locked.
+        let lock = lock_mgr.lock(&qh, ());
+        let lock_wl = compositor.create_surface(&qh, ());
+        let _lock_surf = lock.get_lock_surface(&lock_wl, &output, &qh, ());
+        pump_cli(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(state.mark_all_outputs_locked_frame_presented());
+        pump_cli(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(state.core.is_locked());
+        assert!(
+            !state.idle_tracker.is_inhibited(),
+            "role-less wl_surface inhibitor must NOT inhibit idle while session is locked"
+        );
+
+        // Committing a lock surface with its own inhibitor still inhibits while locked.
+        let lock_inh = inhibit_mgr.create_inhibitor(&lock_wl, &qh, ());
+        let (lw, lh) = client.lock_configured.expect("lock surface configure");
+        let _lock_buf = attach_shm(&shm, &qh, &lock_wl, lw, lh);
+        pump_cli(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(state.idle_tracker.is_inhibited());
+
+        // Destroying lock-surface inhibitor drops inhibition again while locked.
+        lock_inh.destroy();
+        pump_cli(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(!state.idle_tracker.is_inhibited());
+
+        // 4. Unlocking restores role-less inhibition automatically while still alive.
+        lock.unlock_and_destroy();
+        pump_cli(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(!state.core.is_locked());
+        assert!(
+            state.idle_tracker.is_inhibited(),
+            "unlocking session must restore active role-less inhibitor"
+        );
+
+        // 5. Destroying the inhibitor clears inhibition cleanly.
+        roleless_inh.destroy();
+        pump_cli(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(!state.idle_tracker.is_inhibited());
+        assert_eq!(state.idle_tracker.total_inhibitor_count(), 0);
+
+        // 6. Destroying the role-less wl_surface directly (without destroying the inhibitor first)
+        //    must also immediately clear inhibition.
+        let roleless_surf2 = compositor.create_surface(&qh, ());
+        let _roleless_inh2 = inhibit_mgr.create_inhibitor(&roleless_surf2, &qh, ());
+        pump_cli(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(state.idle_tracker.is_inhibited());
+        roleless_surf2.destroy();
+        pump_cli(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(
+            !state.idle_tracker.is_inhibited(),
+            "destroying a role-less wl_surface must immediately clear idle inhibition"
+        );
+
+        // 7. Hidden-workspace and null-buffer-unmapped xdg_toplevels retain the `xdg_toplevel`
+        //    role and MUST NOT be treated as role-less inhibitors (#147 + #152 interaction).
+        let tl_surf = compositor.create_surface(&qh, ());
+        let tl_xdg = wm_base.get_xdg_surface(&tl_surf, &qh, ());
+        let _tl = tl_xdg.get_toplevel(&qh, ());
+        tl_surf.commit();
+        pump_cli(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let _tl_buf1 = attach_shm(&shm, &qh, &tl_surf, 320, 240);
+        let _tl_inh = inhibit_mgr.create_inhibitor(&tl_surf, &qh, ());
+        pump_cli(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(state.windows.len(), 1);
+        assert!(state.idle_tracker.is_inhibited());
+
+        // Hidden workspace -> NOT inhibited.
+        state.dispatch(Action::SwitchWorkspace(2));
+        assert!(!state.idle_tracker.is_inhibited());
+        state.dispatch(Action::SwitchWorkspace(1));
+        assert!(state.idle_tracker.is_inhibited());
+
+        // Null-buffer unmap -> unmanaged AND NOT inhibited (role is still "xdg_toplevel").
+        tl_surf.attach(None, 0, 0);
+        tl_surf.commit();
+        pump_cli(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(state.windows.is_empty());
+        assert!(
+            !state.idle_tracker.is_inhibited(),
+            "unmapped xdg_toplevel retains its role and must NOT inhibit idle"
+        );
+
+        // Remap via initial empty commit + new buffer -> re-mapped AND inhibits again.
+        let cfg_before = client.xdg_configure_count;
+        tl_surf.commit();
+        pump_cli(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(
+            client.xdg_configure_count > cfg_before,
+            "remapping unmapped toplevel must receive a fresh configure"
+        );
+        assert!(
+            !state.idle_tracker.is_inhibited(),
+            "empty remap commit before buffer attach must still not inhibit idle"
+        );
+        let _tl_buf2 = attach_shm(&shm, &qh, &tl_surf, 320, 240);
+        pump_cli(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(state.windows.len(), 1);
+        assert!(
+            state.idle_tracker.is_inhibited(),
+            "remapped xdg_toplevel on visible workspace must inhibit idle again"
+        );
     }
 }

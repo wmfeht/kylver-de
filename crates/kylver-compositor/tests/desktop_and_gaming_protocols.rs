@@ -2934,3 +2934,559 @@ fn keyboard_resize_enforces_xdg_toplevel_min_size_across_tiled_layouts() {
         let _ = (w1_tl, w2_tl);
     }
 }
+
+#[test]
+fn xdg_toplevel_null_buffer_unmap_reflows_layout_moves_focus_and_cleanly_remaps() {
+    use kylver_compositor::ssd_input::build_ssd_window_spec;
+    use smithay::wayland::seat::WaylandFocus;
+
+    for layout_id in ["kylver.dwindle", "kylver.master", "kylver.scroll"] {
+        let (mut display, mut state, conn, mut queue, mut client) =
+            setup_inproc_client(Size::new(1600, 900));
+        state.dispatch(Action::SetWorkspaceLayout(layout_id.to_owned()));
+
+        let qh = queue.handle();
+        let comp = client.compositor.clone().expect("wl_compositor");
+        let wm = client.wm_base.clone().expect("xdg_wm_base");
+        let shm = client.shm.clone().expect("wl_shm");
+
+        // Map W1.
+        let w1_surf = comp.create_surface(&qh, ());
+        let w1_xdg = wm.get_xdg_surface(&w1_surf, &qh, ());
+        let w1_tl = w1_xdg.get_toplevel(&qh, ());
+        w1_tl.set_title("unmap-w1".to_owned());
+        w1_tl.set_app_id("org.kylver.unmap.w1".to_owned());
+        w1_surf.commit();
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        let _w1_buf = attach_solid_shm(&shm, &qh, &w1_surf, 700, 800);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+
+        // Map W2 with metadata & min_size hints; W2 receives focus.
+        let w2_surf = comp.create_surface(&qh, ());
+        let w2_xdg = wm.get_xdg_surface(&w2_surf, &qh, ());
+        let w2_tl = w2_xdg.get_toplevel(&qh, ());
+        w2_tl.set_title("unmap-w2".to_owned());
+        w2_tl.set_app_id("org.kylver.unmap.w2".to_owned());
+        w2_tl.set_min_size(320, 240);
+        w2_surf.commit();
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        let _w2_buf1 = attach_solid_shm(&shm, &qh, &w2_surf, 700, 800);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        for _ in 0..180 {
+            if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+                break;
+            }
+        }
+
+        let w1_id = find_window_by_title(&state, "unmap-w1");
+        let w2_id = find_window_by_title(&state, "unmap-w2");
+        let w1_wl = state
+            .windows
+            .get(&w1_id)
+            .and_then(|w| w.wl_surface())
+            .expect("w1 wl_surface");
+        let w2_wl = state
+            .windows
+            .get(&w2_id)
+            .and_then(|w| w.wl_surface())
+            .expect("w2 wl_surface");
+
+        assert_eq!(state.windows.len(), 2, "{layout_id}: both W1 and W2 mapped");
+        assert_eq!(
+            state.core.focused_window(),
+            Some(w2_id),
+            "{layout_id}: W2 must be focused before unmap"
+        );
+        assert_eq!(
+            state
+                .keyboard
+                .current_focus()
+                .and_then(|f| f.wl_surface().map(|s| s.into_owned())),
+            Some(w2_wl.clone()),
+            "{layout_id}: keyboard focus must be on W2 before unmap"
+        );
+        assert!(
+            build_ssd_window_spec(&state, w2_id, None).is_some(),
+            "{layout_id}: W2 must have an SSD spec before unmap"
+        );
+        assert!(state.foreign_toplevels.contains(w2_id));
+        let w1_rect_before = state.core.window(w1_id).expect("w1").desired_pose.rect;
+
+        // Unmap W2 by attaching a null buffer and committing (without destroying role object).
+        w2_surf.attach(None, 0, 0);
+        w2_surf.commit();
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        for _ in 0..180 {
+            if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+                break;
+            }
+        }
+
+        assert_eq!(
+            state.windows.len(),
+            1,
+            "{layout_id}: W2 must be unmanaged after null-buffer commit"
+        );
+        assert!(!state.windows.contains_key(&w2_id));
+        assert!(state.core.window(w2_id).is_none());
+        assert!(
+            !state.foreign_toplevels.contains(w2_id),
+            "{layout_id}: foreign toplevel handle for unmapped W2 must be removed"
+        );
+        assert_eq!(
+            state.core.focused_window(),
+            Some(w1_id),
+            "{layout_id}: focus must move to W1 after W2 unmaps"
+        );
+        assert_eq!(
+            state
+                .keyboard
+                .current_focus()
+                .and_then(|f| f.wl_surface().map(|s| s.into_owned())),
+            Some(w1_wl.clone()),
+            "{layout_id}: keyboard focus must move to W1 after W2 unmaps"
+        );
+        let visible_ids: Vec<_> = state
+            .reconciler
+            .visible_windows(&state.core)
+            .into_iter()
+            .map(|w| w.id)
+            .collect();
+        assert_eq!(
+            visible_ids,
+            vec![w1_id],
+            "{layout_id}: reconciler visible list must contain only W1"
+        );
+        assert!(
+            build_ssd_window_spec(&state, w2_id, None).is_none(),
+            "{layout_id}: unmapped W2 must have no SSD spec"
+        );
+        let w1_rect_after = state.core.window(w1_id).expect("w1").desired_pose.rect;
+        if layout_id != "kylver.scroll" {
+            assert!(
+                w1_rect_after.width > w1_rect_before.width + 100.0,
+                "{layout_id}: W1 must reflow to fill space freed by W2 (before={}, after={})",
+                w1_rect_before.width,
+                w1_rect_after.width
+            );
+        }
+
+        // A redundant null-buffer commit while already unmapped must be a harmless no-op.
+        w2_surf.attach(None, 0, 0);
+        w2_surf.commit();
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        assert_eq!(state.windows.len(), 1);
+        assert_eq!(state.core.focused_window(), Some(w1_id));
+
+        // Remap W2 via the standard xdg-shell sequence:
+        // 1) Initial empty commit -> fresh configure (auto-acked by DesktopClient)
+        let configures_before_remap = client.configure_count;
+        w2_surf.commit();
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        assert!(
+            client.configure_count > configures_before_remap,
+            "{layout_id}: remapping W2 via initial commit must deliver a fresh configure"
+        );
+        assert_eq!(
+            state.windows.len(),
+            1,
+            "{layout_id}: W2 must stay out of layout until it commits a non-null buffer"
+        );
+        assert_eq!(state.core.focused_window(), Some(w1_id));
+
+        // 2) Attach a new non-null buffer and commit -> W2 cleanly remaps into the layout.
+        let _w2_buf2 = attach_solid_shm(&shm, &qh, &w2_surf, 700, 800);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        for _ in 0..180 {
+            if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+                break;
+            }
+        }
+
+        assert_eq!(
+            state.windows.len(),
+            2,
+            "{layout_id}: W2 must remap cleanly after attaching a new buffer"
+        );
+        let w2_remapped_id = find_window_by_title(&state, "unmap-w2");
+        let remapped_win = state.core.window(w2_remapped_id).expect("remapped w2");
+        assert_eq!(remapped_win.title, "unmap-w2");
+        assert_eq!(remapped_win.app_id, "org.kylver.unmap.w2");
+        assert_eq!(remapped_win.size_hints.min_width, 320);
+        assert_eq!(remapped_win.size_hints.min_height, 240);
+        assert_eq!(
+            state.core.focused_window(),
+            Some(w2_remapped_id),
+            "{layout_id}: remapped W2 must regain focus"
+        );
+        assert_eq!(
+            state
+                .keyboard
+                .current_focus()
+                .and_then(|f| f.wl_surface().map(|s| s.into_owned())),
+            Some(w2_wl.clone()),
+            "{layout_id}: remapped W2 must regain keyboard focus"
+        );
+        assert!(state.foreign_toplevels.contains(w2_remapped_id));
+        assert!(build_ssd_window_spec(&state, w2_remapped_id, None).is_some());
+        if layout_id != "kylver.scroll" {
+            let w1_rect_remapped = state.core.window(w1_id).expect("w1").desired_pose.rect;
+            assert!(
+                w1_rect_remapped.width < w1_rect_after.width - 100.0,
+                "{layout_id}: W1 must re-tile when W2 remaps (alone={}, remapped={})",
+                w1_rect_after.width,
+                w1_rect_remapped.width
+            );
+        }
+
+        // Unmap W2 again, then destroy the already-unmapped toplevel -> clean no-op, no panic.
+        w2_surf.attach(None, 0, 0);
+        w2_surf.commit();
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        assert_eq!(state.windows.len(), 1);
+        w2_tl.destroy();
+        w2_xdg.destroy();
+        w2_surf.destroy();
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        assert_eq!(state.windows.len(), 1);
+        assert_eq!(state.core.focused_window(), Some(w1_id));
+        assert_eq!(
+            state
+                .keyboard
+                .current_focus()
+                .and_then(|f| f.wl_surface().map(|s| s.into_owned())),
+            Some(w1_wl)
+        );
+
+        let _ = (w1_tl, w1_xdg, w1_surf);
+    }
+}
+
+#[test]
+fn xdg_toplevel_initial_empty_commit_and_renderer_buffer_unmap_remap_preserve_modal_parent() {
+    let mut display: Display<KylverState> = Display::new().expect("display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "wayland-unmap-renderer-buffers".to_owned(),
+        Size::new(1600, 900),
+        true,
+        None,
+        None,
+        None,
+    )
+    .expect("KylverState");
+    state.headless_mode = true;
+
+    let (srv, cli) = UnixStream::pair().expect("socketpair");
+    display
+        .handle()
+        .insert_client(srv, Arc::new(ClientState::default()))
+        .expect("insert client");
+    let conn = Connection::from_socket(cli).expect("client conn");
+    let mut queue = conn.new_event_queue::<DesktopClient>();
+    let qh = queue.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut client = DesktopClient::default();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+
+    let comp = client.compositor.clone().expect("wl_compositor");
+    let wm = client.wm_base.clone().expect("xdg_wm_base");
+    let shm = client.shm.clone().expect("wl_shm");
+    let wm_dialog = client.wm_dialog.clone().expect("xdg_wm_dialog_v1");
+
+    // 1. Initial empty commit before buffer attach must NOT trigger spurious unmap.
+    let p_surf = comp.create_surface(&qh, ());
+    let p_xdg = wm.get_xdg_surface(&p_surf, &qh, ());
+    let p_tl = p_xdg.get_toplevel(&qh, ());
+    p_tl.set_title("parent-win".to_owned());
+    let cfgs_before_initial = client.configure_count;
+    p_surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert_eq!(
+        state.windows.len(),
+        1,
+        "initial empty commit must not unmap a newly created toplevel"
+    );
+    assert!(client.configure_count > cfgs_before_initial);
+    let _p_buf = attach_solid_shm(&shm, &qh, &p_surf, 800, 600);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let parent_id = find_window_by_title(&state, "parent-win");
+
+    // 2. Create modal child M with `set_parent(P)` + `set_modal()`, map a single buffer frame.
+    let m_surf = comp.create_surface(&qh, ());
+    let m_xdg = wm.get_xdg_surface(&m_surf, &qh, ());
+    let m_tl = m_xdg.get_toplevel(&qh, ());
+    m_tl.set_title("modal-child".to_owned());
+    m_tl.set_parent(Some(&p_tl));
+    let m_dlg = wm_dialog.get_xdg_dialog(&m_tl, &qh, ());
+    m_dlg.set_modal();
+    m_surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let _m_buf1 = attach_solid_shm(&shm, &qh, &m_surf, 360, 220);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let m_id = find_window_by_title(&state, "modal-child");
+    assert!(state.modal_windows.contains(&m_id));
+    assert_eq!(state.core.focused_window(), Some(m_id));
+
+    // 3. Unmap M after a single buffer commit with `track_renderer_buffers = true` -> M is
+    //    unmanaged, removed from modal_windows, and focus returns to parent P.
+    m_surf.attach(None, 0, 0);
+    m_surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert_eq!(state.windows.len(), 1);
+    assert!(!state.modal_windows.contains(&m_id));
+    assert_eq!(state.core.focused_window(), Some(parent_id));
+
+    // 4. Remap M (empty commit -> fresh configure -> buffer attach) -> M regains modal + parent!
+    let cfgs_before_remap = client.configure_count;
+    m_surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert!(
+        client.configure_count > cfgs_before_remap,
+        "remap initial commit with track_renderer_buffers=true must send a fresh configure"
+    );
+    let _m_buf2 = attach_solid_shm(&shm, &qh, &m_surf, 360, 220);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let m_remapped = find_window_by_title(&state, "modal-child");
+    assert_eq!(state.windows.len(), 2);
+    assert!(
+        state.modal_windows.contains(&m_remapped),
+        "remapped modal dialog must preserve xdg_dialog_v1 modal state"
+    );
+    assert_eq!(state.core.focused_window(), Some(m_remapped));
+    assert!(
+        state
+            .core
+            .window(m_remapped)
+            .expect("remapped modal")
+            .floating,
+        "remapped modal dialog must stay floating"
+    );
+
+    let _ = (p_tl, m_tl, m_dlg);
+}
+
+#[test]
+fn xdg_toplevel_unmapped_maximize_and_fullscreen_advertise_state_and_send_configure() {
+    let (mut display, mut state, conn, mut queue, mut client) =
+        setup_inproc_client(Size::new(1600, 900));
+    let qh = queue.handle();
+    let comp = client.compositor.clone().expect("wl_compositor");
+    let wm = client.wm_base.clone().expect("xdg_wm_base");
+    let shm = client.shm.clone().expect("wl_shm");
+
+    // Map then unmap a toplevel via null-buffer commit.
+    let surf = comp.create_surface(&qh, ());
+    let xdg = wm.get_xdg_surface(&surf, &qh, ());
+    let tl = xdg.get_toplevel(&qh, ());
+    tl.set_title("remap-state-win".to_owned());
+    surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let _buf1 = attach_solid_shm(&shm, &qh, &surf, 640, 480);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert_eq!(state.windows.len(), 1);
+
+    surf.attach(None, 0, 0);
+    surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert!(state.windows.is_empty());
+
+    let maximized_state = xdg_toplevel::State::Maximized as u32;
+    let fullscreen_state = xdg_toplevel::State::Fullscreen as u32;
+
+    // 1. Requesting set_maximized BEFORE the remap initial commit must NOT send a premature
+    //    configure, and the initial remap commit MUST advertise Maximized immediately.
+    let cfgs_before = client.configure_count;
+    tl.set_maximized();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert_eq!(
+        client.configure_count, cfgs_before,
+        "set_maximized while unmapped before initial commit must not emit a premature configure"
+    );
+
+    surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert_eq!(
+        client.configure_count,
+        cfgs_before + 1,
+        "initial remap commit must emit exactly one configure"
+    );
+    assert!(
+        client.last_states.contains(&maximized_state),
+        "initial remap configure must immediately advertise Maximized, got {:?}",
+        client.last_states
+    );
+
+    // 2. Requesting fullscreen / unfullscreen / unset_maximized BETWEEN initial remap commit
+    //    and buffer attach must each emit a configure reply reflecting the updated state.
+    let cfgs_after_initial = client.configure_count;
+    tl.set_fullscreen(None);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert_eq!(
+        client.configure_count,
+        cfgs_after_initial + 1,
+        "set_fullscreen after initial remap commit must emit a configure reply"
+    );
+    assert!(
+        client.last_states.contains(&fullscreen_state),
+        "configure reply must advertise Fullscreen, got {:?}",
+        client.last_states
+    );
+
+    let cfgs_after_fs = client.configure_count;
+    tl.unset_fullscreen();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert_eq!(
+        client.configure_count,
+        cfgs_after_fs + 1,
+        "unset_fullscreen after initial remap commit must emit a configure reply"
+    );
+    assert!(
+        !client.last_states.contains(&fullscreen_state)
+            && client.last_states.contains(&maximized_state),
+        "configure reply after unset_fullscreen must clear Fullscreen while keeping Maximized, got {:?}",
+        client.last_states
+    );
+
+    let cfgs_after_unfs = client.configure_count;
+    tl.unset_maximized();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert_eq!(client.configure_count, cfgs_after_unfs + 1);
+    assert!(
+        !client.last_states.contains(&maximized_state),
+        "configure reply after unset_maximized must clear Maximized, got {:?}",
+        client.last_states
+    );
+
+    // Request fullscreen again before buffer attach and verify the remapped window is fullscreen.
+    let cfgs_before_final_fs = client.configure_count;
+    tl.set_fullscreen(None);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert_eq!(client.configure_count, cfgs_before_final_fs + 1);
+    assert!(client.last_states.contains(&fullscreen_state));
+
+    let _buf2 = attach_solid_shm(&shm, &qh, &surf, 1600, 900);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let remapped_id = find_window_by_title(&state, "remap-state-win");
+    let win = state.core.window(remapped_id).expect("remapped window");
+    assert!(
+        win.fullscreen,
+        "remapped window must honor pre-remap set_fullscreen request"
+    );
+    assert!(
+        !win.maximized,
+        "remapped window must honor pre-remap unset_maximized request"
+    );
+}

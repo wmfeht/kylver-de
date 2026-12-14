@@ -133,13 +133,13 @@ use smithay::{
             },
         },
     },
-    utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Transform},
+    utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Transform},
     wayland::{
         buffer::BufferHandler,
         compositor::{
             BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
             SubsurfaceCachedState, SurfaceAttributes, SurfaceData, TraversalAction, add_blocker,
-            add_pre_commit_hook, get_parent, with_states, with_surface_tree_downward,
+            add_pre_commit_hook, get_parent, get_role, with_states, with_surface_tree_downward,
         },
         content_type::{ContentTypeState, ContentTypeSurfaceCachedState},
         cursor_shape::CursorShapeManagerState,
@@ -289,6 +289,14 @@ struct PendingCommitInfo {
 #[derive(Debug, Default)]
 struct PendingCommitBufferFlag {
     commits: Mutex<VecDeque<PendingCommitInfo>>,
+}
+
+/// Native Wayland `xdg_toplevel` that was unmapped via a null-buffer commit (`wl_surface.attach(NULL)`
+/// + `commit`) while keeping its role object alive so the client can later remap it.
+struct UnmappedWaylandToplevel {
+    surface: ToplevelSurface,
+    requested_maximized: Option<bool>,
+    requested_fullscreen: Option<bool>,
 }
 
 /// Per-surface tracked output membership and last-emitted scale/transform preferences stored in
@@ -895,6 +903,9 @@ pub struct KylverState {
     /// Newly created unmapped Wayland toplevels eligible for parent-workspace placement on
     /// `xdg_toplevel::set_parent`.
     pending_toplevel_placement: HashMap<WindowId, PendingToplevelPlacement>,
+    /// Native Wayland `xdg_toplevel` surfaces unmapped by committing a null buffer, retained so
+    /// the client can perform a fresh initial commit + buffer attach to remap the same role object.
+    unmapped_wayland_toplevels: HashMap<ObjectId, UnmappedWaylandToplevel>,
     /// Timestamp of the most recent visual bell pulse (for scene flash and shell hooks).
     pub last_visual_bell: Option<Instant>,
     /// Cumulative number of accepted `xdg_system_bell_v1::ring` requests.
@@ -1612,6 +1623,7 @@ impl KylverState {
             foreign_toplevels,
             modal_windows: HashSet::new(),
             pending_toplevel_placement: HashMap::new(),
+            unmapped_wayland_toplevels: HashMap::new(),
             last_visual_bell: None,
             system_bell_count: 0,
             pending_bell_event: None,
@@ -4740,17 +4752,25 @@ impl KylverState {
     /// Evaluates whether `surface` is currently visible on an active output for
     /// `zwp_idle_inhibit_manager_v1` purposes.
     ///
-    /// While the session is locked, background windows and desktop shell panels are censored and
-    /// never inhibit idle; only a committed, live `ext_session_lock_surface_v1` that explicitly
-    /// created an inhibitor counts as visible.
+    /// While the session is locked, background windows, desktop shell panels, and role-less
+    /// surfaces are censored and never inhibit idle; only a committed, live
+    /// `ext_session_lock_surface_v1` that explicitly created an inhibitor counts as visible.
+    ///
+    /// While unlocked, plain role-less `wl_surface`s (with no window, panel, lock surface,
+    /// subsurface, popup, or other Wayland role — e.g. `sway-audio-idle-inhibit`) are treated as
+    /// visible, matching Sway and Hyprland. Unmapped `xdg_toplevel` surfaces retain the
+    /// `"xdg_toplevel"` role and therefore do not inhibit idle while unmapped.
     #[must_use]
     pub fn is_surface_visible_for_idle_inhibit(&self, surface: &WlSurface) -> bool {
-        if !surface.is_alive() {
+        if !surface.is_alive() || !surface.alive() {
             return false;
         }
         let Some(root) = self.resolve_surface_root(surface) else {
             return false;
         };
+        if !root.is_alive() || !root.alive() {
+            return false;
+        }
 
         if self.core.is_locked() {
             return self.session_lock.live_surfaces().any(|entry| {
@@ -4766,14 +4786,27 @@ impl KylverState {
             });
         }
 
-        self.shell.panel_for_surface(&root).is_some_and(|panel| {
-            panel.visible
+        if let Some(panel) = self.shell.panel_for_surface(&root) {
+            return panel.visible
                 && panel.output_id.is_none_or(|oid| {
                     self.outputs
                         .get(oid)
                         .is_some_and(ManagedOutput::is_independent)
-                })
-        })
+                });
+        }
+
+        if self.session_lock.contains_surface(&root.id())
+            || self.unmapped_wayland_toplevels.contains_key(&root.id())
+            || self.override_redirect_windows.iter().any(|w| {
+                w.wl_surface()
+                    .as_ref()
+                    .is_some_and(|wl| wl.id() == root.id())
+            })
+        {
+            return false;
+        }
+
+        get_role(surface).is_none() && get_role(&root).is_none()
     }
 
     /// Prunes dead `zwp_idle_inhibit_manager_v1` surfaces, recomputes effective visibility across
@@ -5422,6 +5455,295 @@ impl KylverState {
             restored_any = true;
         }
         restored_any
+    }
+
+    /// Registers a native Wayland `xdg_toplevel` as a managed window in `core`, `self.windows`,
+    /// `self.surface_to_window`, and `self.foreign_toplevels`.
+    ///
+    /// Shared by `XdgShellHandler::new_toplevel` and the null-buffer remap path so remapped
+    /// toplevels preserve their `title`, `app_id`, `parent`, `min_size`/`max_size`, modal state,
+    /// and any pre-remap maximize/fullscreen requests.
+    fn register_wayland_toplevel(
+        &mut self,
+        surface: ToplevelSurface,
+        requested_maximized: Option<bool>,
+        requested_fullscreen: Option<bool>,
+    ) -> WindowId {
+        let id = self.core.allocate_window_id();
+        let wl_surface = surface.wl_surface().clone();
+        let wl_id = wl_surface.id();
+        let toplevel_handle = surface.clone();
+        let is_modal = with_states(&wl_surface, |states| {
+            states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .is_some_and(|data| data.lock().map(|guard| guard.modal).unwrap_or(false))
+        });
+        let initial_workspace = self.core.active_workspace();
+        let raw_prev_focus = self.core.focused_window();
+        let prev_focus = self.resolve_pending_prev_focus(initial_workspace, raw_prev_focus);
+        let inherited_placement = raw_prev_focus
+            .and_then(|pf| self.pending_toplevel_placement.get(&pf))
+            .filter(|entry| entry.initial_workspace == initial_workspace)
+            .map(|entry| {
+                (
+                    entry.exited_fullscreen.clone(),
+                    entry.prev_last_fullscreen_focus,
+                    entry.exited_maximized.clone(),
+                    entry.prev_last_maximized_focus,
+                )
+            });
+        let pre_fullscreen: Vec<WindowId> = self
+            .core
+            .window_order()
+            .iter()
+            .copied()
+            .filter(|&wid| {
+                self.core
+                    .window(wid)
+                    .is_some_and(|w| w.workspace == initial_workspace && w.fullscreen)
+            })
+            .collect();
+        let pre_last_fullscreen_focus = self.core.last_fullscreen_focus(initial_workspace);
+        let pre_maximized: Vec<WindowId> = self
+            .core
+            .window_order()
+            .iter()
+            .copied()
+            .filter(|&wid| {
+                self.core
+                    .window(wid)
+                    .is_some_and(|w| w.workspace == initial_workspace && w.maximized)
+            })
+            .collect();
+        let pre_last_maximized_focus = self.core.last_maximized_focus(initial_workspace);
+        self.enter_surface_on_focused_output(&wl_surface);
+        self.windows.insert(id, ManagedWindow::Wayland(surface));
+        self.surface_to_window.insert(wl_id, id);
+        let (app_id, title) = self
+            .windows
+            .get(&id)
+            .map(managed_window_metadata)
+            .unwrap_or_default();
+        info!(?id, "new xdg_toplevel");
+        self.dispatch(Action::WindowAdded { id });
+        let mut exited_fullscreen: Vec<WindowId> = pre_fullscreen
+            .into_iter()
+            .filter(|&wid| {
+                self.core
+                    .window(wid)
+                    .is_some_and(|w| w.workspace == initial_workspace && !w.fullscreen)
+            })
+            .collect();
+        let mut prev_last_fullscreen_focus = (!exited_fullscreen.is_empty())
+            .then_some(pre_last_fullscreen_focus)
+            .flatten();
+        let mut exited_maximized: Vec<WindowId> = pre_maximized
+            .into_iter()
+            .filter(|&wid| {
+                self.core
+                    .window(wid)
+                    .is_some_and(|w| w.workspace == initial_workspace && !w.maximized)
+            })
+            .collect();
+        let mut prev_last_maximized_focus = (!exited_maximized.is_empty())
+            .then_some(pre_last_maximized_focus)
+            .flatten();
+        if let Some((inherited_fs, inherited_lff, inherited_max, inherited_lmf)) =
+            inherited_placement
+        {
+            for wid in inherited_fs {
+                if !exited_fullscreen.contains(&wid) {
+                    exited_fullscreen.push(wid);
+                }
+            }
+            if prev_last_fullscreen_focus.is_none() {
+                prev_last_fullscreen_focus = inherited_lff;
+            }
+            for wid in inherited_max {
+                if !exited_maximized.contains(&wid) {
+                    exited_maximized.push(wid);
+                }
+            }
+            if prev_last_maximized_focus.is_none() {
+                prev_last_maximized_focus = inherited_lmf;
+            }
+        }
+        self.pending_toplevel_placement.insert(
+            id,
+            PendingToplevelPlacement {
+                initial_workspace,
+                prev_focus,
+                exited_fullscreen,
+                prev_last_fullscreen_focus,
+                exited_maximized,
+                prev_last_maximized_focus,
+            },
+        );
+        self.foreign_toplevels
+            .register::<Self>(&mut self.foreign_toplevel_list, id, title, app_id);
+        self.sync_window_output_membership(id);
+        let _ = self.sync_window_metadata(id);
+        self.sync_window_size_hints(id);
+        // Capture `pidfd` on toplevel creation to eliminate connect-to-stash PID reuse races.
+        self.capture_wayland_window_pidfd(id);
+        // Multi-window scope isolation guard: only resolve systemd unit on map when at least one
+        // stashed window is already frozen or awaiting freeze (zero D-Bus overhead otherwise).
+        if (!self.stash.frozen_units().is_empty() || self.stash.has_pending_freeze_deadlines())
+            && let Some(unit) = self.resolve_wayland_window_systemd_unit(id)
+        {
+            let downgraded = self.stash.thaw_unit_if_frozen(&unit);
+            for win_id in downgraded {
+                self.mirror_window_suspend_state(win_id, StashSuspendState::WaylandSuspended);
+            }
+        }
+
+        if is_modal {
+            let was_focused = self.core.focused_window() == Some(id);
+            self.modal_windows.insert(id);
+            self.sync_core_modal_parents();
+            if !self.maybe_rescue_overview_close_modal_for_child(id) {
+                let relocated = self.relocate_unmapped_child_to_parent_workspace(id);
+                if !relocated {
+                    let restored_maximized =
+                        was_focused && self.restore_pending_maximized_for_modal(id);
+                    self.apply_modal_presentation_with_focus_hint(
+                        id,
+                        &toplevel_handle,
+                        restored_maximized,
+                    );
+                }
+            }
+        } else {
+            if !self.modal_windows.is_empty() {
+                self.sync_core_modal_parents();
+            }
+            if toplevel_handle.parent().is_some()
+                && !self.maybe_rescue_overview_close_modal_for_child(id)
+            {
+                let _ = self.relocate_unmapped_child_to_parent_workspace(id);
+            }
+        }
+
+        if requested_maximized == Some(true) {
+            self.dispatch(Action::SetMaximized {
+                id,
+                maximized: true,
+            });
+        }
+        if requested_fullscreen == Some(true) {
+            self.dispatch(Action::SetFullscreen {
+                id,
+                fullscreen: true,
+            });
+        }
+
+        id
+    }
+
+    /// Removes a managed Wayland `xdg_toplevel` from `core`, `self.windows`,
+    /// `self.surface_to_window`, foreign toplevel tracking, modal tracking, active popups, pointer
+    /// constraints, stash state, and focus.
+    ///
+    /// Shared by `toplevel_destroyed` and [`Self::unmap_wayland_toplevel`]; returns the removed
+    /// [`ToplevelSurface`] if `wl_id` was currently managed as a Wayland window, or `None` if it
+    /// was already unmanaged.
+    fn unmanage_wayland_toplevel(
+        &mut self,
+        wl_id: &ObjectId,
+        reason: &str,
+    ) -> Option<ToplevelSurface> {
+        self.prune_touch_points_for_surface(wl_id);
+        let id = self.surface_to_window.get(wl_id).copied()?;
+        if self.pointer.current_focus().is_some_and(|focus| {
+            focus
+                .wl_surface()
+                .is_some_and(|wl| self.window_id_for_surface(&wl) == Some(id))
+        }) {
+            self.deactivate_pointer_constraint();
+        }
+        if let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&id).cloned() {
+            let root = toplevel.wl_surface();
+            let popups: Vec<_> = PopupManager::popups_for_surface(root)
+                .map(|(popup, _)| popup)
+                .collect();
+            if !popups.is_empty() {
+                for popup in popups {
+                    let _ = PopupManager::dismiss_popup(root, &popup);
+                }
+                self.popups.cleanup();
+            }
+        }
+        let _ = self.stash.resume_window(id);
+        self.recent_overview_close_requests.remove(&id);
+        if let Some((pid, _)) = self.wayland_window_pidfds.remove(&id)
+            && !self
+                .wayland_window_pidfds
+                .values()
+                .any(|(other_pid, _)| *other_pid == pid)
+        {
+            self.stash.invalidate_pid_cache(pid);
+        }
+        let was_focused = self.core.focused_window() == Some(id);
+        let was_modal = self.modal_windows.remove(&id);
+        let modal_parent = if was_modal {
+            self.modal_parent_window(id)
+        } else {
+            None
+        };
+        self.pending_toplevel_placement.remove(&id);
+        self.surface_to_window.remove(wl_id);
+        let removed_window = self.windows.remove(&id);
+        if was_modal || !self.modal_windows.is_empty() {
+            self.sync_core_modal_parents();
+        }
+        self.foreign_toplevels
+            .remove(&mut self.foreign_toplevel_list, id);
+        info!(?id, "{reason}");
+        if was_modal {
+            self.restore_focus_after_modal(modal_parent, was_focused);
+        }
+        self.dispatch(Action::WindowRemoved { id });
+        match removed_window {
+            Some(ManagedWindow::Wayland(toplevel)) => Some(toplevel),
+            _ => None,
+        }
+    }
+
+    /// Unmanages a mapped Wayland `xdg_toplevel` after a null-buffer commit
+    /// (`wl_surface.attach(NULL)` + `commit`) while retaining its role object in
+    /// [`Self::unmapped_wayland_toplevels`] for a future `xdg-shell` remap sequence.
+    fn unmap_wayland_toplevel(&mut self, surface: &WlSurface) {
+        let Some(toplevel) =
+            self.unmanage_wayland_toplevel(&surface.id(), "xdg_toplevel unmapped via null buffer")
+        else {
+            return;
+        };
+        toplevel.with_pending_state(|pending| {
+            pending.size = None;
+            pending.states.unset(xdg_toplevel::State::Activated);
+            pending.states.unset(xdg_toplevel::State::Fullscreen);
+            pending.states.unset(xdg_toplevel::State::Maximized);
+            pending.states.unset(xdg_toplevel::State::Suspended);
+            for edge in [
+                xdg_toplevel::State::TiledLeft,
+                xdg_toplevel::State::TiledRight,
+                xdg_toplevel::State::TiledTop,
+                xdg_toplevel::State::TiledBottom,
+            ] {
+                pending.states.unset(edge);
+            }
+        });
+        toplevel.reset_initial_configure_sent();
+        self.leave_surface_tree_all_outputs(surface);
+        self.unmapped_wayland_toplevels.insert(
+            surface.id(),
+            UnmappedWaylandToplevel {
+                surface: toplevel,
+                requested_maximized: None,
+                requested_fullscreen: None,
+            },
+        );
     }
 
     fn apply_modal_presentation(&mut self, id: WindowId, toplevel: &ToplevelSurface) {
@@ -12012,6 +12334,49 @@ impl CompositorHandler for KylverState {
             self.sync_surface_outputs_exact(surface, &[panel_target_id]);
         }
 
+        if commit_buffer_kind == PendingBufferCommitKind::Removed {
+            if self
+                .surface_to_window
+                .get(&surface.id())
+                .is_some_and(|id| matches!(self.windows.get(id), Some(ManagedWindow::Wayland(_))))
+            {
+                self.unmap_wayland_toplevel(surface);
+                return;
+            }
+            if let Some(unmapped) = self.unmapped_wayland_toplevels.get(&surface.id()) {
+                unmapped.surface.reset_initial_configure_sent();
+                return;
+            }
+        } else if self.unmapped_wayland_toplevels.contains_key(&surface.id()) {
+            let has_live_buffer = (commit_buffer_kind == PendingBufferCommitKind::NewBuffer
+                && (committed_buffer.as_ref().is_some_and(Resource::is_alive)
+                    || fallback_size.is_some()
+                    || (self.track_renderer_buffers
+                        && with_renderer_surface_state(surface, |s| s.buffer().is_some())
+                            .unwrap_or(false))))
+                || self
+                    .rune_surfaces
+                    .surface(&surface.id())
+                    .and_then(RuneSurfaceRecord::logical_size)
+                    .is_some();
+            if has_live_buffer {
+                if let Some(unmapped) = self.unmapped_wayland_toplevels.remove(&surface.id()) {
+                    let _ = self.register_wayland_toplevel(
+                        unmapped.surface,
+                        unmapped.requested_maximized,
+                        unmapped.requested_fullscreen,
+                    );
+                }
+            } else {
+                if let Some(unmapped) = self.unmapped_wayland_toplevels.get(&surface.id())
+                    && !unmapped.surface.is_initial_configure_sent()
+                {
+                    unmapped.surface.send_configure();
+                }
+                return;
+            }
+        }
+
         let Some(&win_id) = self.surface_to_window.get(&surface.id()) else {
             return;
         };
@@ -12121,6 +12486,14 @@ impl CompositorHandler for KylverState {
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
+        self.unmapped_wayland_toplevels.remove(&surface.id());
+        let removed_inhibitor = self.idle_tracker.remove_surface(surface);
+        if removed_inhibitor || self.idle_tracker.inhibitor_surface_count() > 0 {
+            self.recompute_idle_inhibition(Instant::now());
+        }
+        if removed_inhibitor {
+            self.reevaluate_stashed_windows();
+        }
         if matches!(&self.cursor_status, CursorImageStatus::Surface(cs) if cs == surface) {
             self.set_cursor_status(CursorImageStatus::default_named());
             self.sync_image_copy_cursors();
@@ -12183,163 +12556,15 @@ impl XdgShellHandler for KylverState {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
-        let id = self.core.allocate_window_id();
-        let wl_surface = surface.wl_surface().clone();
-        let wl_id = wl_surface.id();
-        let initial_workspace = self.core.active_workspace();
-        let raw_prev_focus = self.core.focused_window();
-        let prev_focus = self.resolve_pending_prev_focus(initial_workspace, raw_prev_focus);
-        let inherited_placement = raw_prev_focus
-            .and_then(|pf| self.pending_toplevel_placement.get(&pf))
-            .filter(|entry| entry.initial_workspace == initial_workspace)
-            .map(|entry| {
-                (
-                    entry.exited_fullscreen.clone(),
-                    entry.prev_last_fullscreen_focus,
-                    entry.exited_maximized.clone(),
-                    entry.prev_last_maximized_focus,
-                )
-            });
-        let pre_fullscreen: Vec<WindowId> = self
-            .core
-            .window_order()
-            .iter()
-            .copied()
-            .filter(|&wid| {
-                self.core
-                    .window(wid)
-                    .is_some_and(|w| w.workspace == initial_workspace && w.fullscreen)
-            })
-            .collect();
-        let pre_last_fullscreen_focus = self.core.last_fullscreen_focus(initial_workspace);
-        let pre_maximized: Vec<WindowId> = self
-            .core
-            .window_order()
-            .iter()
-            .copied()
-            .filter(|&wid| {
-                self.core
-                    .window(wid)
-                    .is_some_and(|w| w.workspace == initial_workspace && w.maximized)
-            })
-            .collect();
-        let pre_last_maximized_focus = self.core.last_maximized_focus(initial_workspace);
-        self.enter_surface_on_focused_output(&wl_surface);
-        self.windows.insert(id, ManagedWindow::Wayland(surface));
-        self.surface_to_window.insert(wl_id, id);
-        let (app_id, title) = self
-            .windows
-            .get(&id)
-            .map(managed_window_metadata)
-            .unwrap_or_default();
-        info!(?id, "new xdg_toplevel");
-        self.dispatch(Action::WindowAdded { id });
-        let mut exited_fullscreen: Vec<WindowId> = pre_fullscreen
-            .into_iter()
-            .filter(|&wid| {
-                self.core
-                    .window(wid)
-                    .is_some_and(|w| w.workspace == initial_workspace && !w.fullscreen)
-            })
-            .collect();
-        let mut prev_last_fullscreen_focus = (!exited_fullscreen.is_empty())
-            .then_some(pre_last_fullscreen_focus)
-            .flatten();
-        let mut exited_maximized: Vec<WindowId> = pre_maximized
-            .into_iter()
-            .filter(|&wid| {
-                self.core
-                    .window(wid)
-                    .is_some_and(|w| w.workspace == initial_workspace && !w.maximized)
-            })
-            .collect();
-        let mut prev_last_maximized_focus = (!exited_maximized.is_empty())
-            .then_some(pre_last_maximized_focus)
-            .flatten();
-        if let Some((inherited_fs, inherited_lff, inherited_max, inherited_lmf)) =
-            inherited_placement
-        {
-            for wid in inherited_fs {
-                if !exited_fullscreen.contains(&wid) {
-                    exited_fullscreen.push(wid);
-                }
-            }
-            if prev_last_fullscreen_focus.is_none() {
-                prev_last_fullscreen_focus = inherited_lff;
-            }
-            for wid in inherited_max {
-                if !exited_maximized.contains(&wid) {
-                    exited_maximized.push(wid);
-                }
-            }
-            if prev_last_maximized_focus.is_none() {
-                prev_last_maximized_focus = inherited_lmf;
-            }
-        }
-        self.pending_toplevel_placement.insert(
-            id,
-            PendingToplevelPlacement {
-                initial_workspace,
-                prev_focus,
-                exited_fullscreen,
-                prev_last_fullscreen_focus,
-                exited_maximized,
-                prev_last_maximized_focus,
-            },
-        );
-        self.foreign_toplevels
-            .register::<Self>(&mut self.foreign_toplevel_list, id, title, app_id);
-        self.sync_window_output_membership(id);
-        let _ = self.sync_window_metadata(id);
-        // Capture `pidfd` on toplevel creation to eliminate connect-to-stash PID reuse races.
-        self.capture_wayland_window_pidfd(id);
-        // Multi-window scope isolation guard: only resolve systemd unit on map when at least one
-        // stashed window is already frozen or awaiting freeze (zero D-Bus overhead otherwise).
-        if (!self.stash.frozen_units().is_empty() || self.stash.has_pending_freeze_deadlines())
-            && let Some(unit) = self.resolve_wayland_window_systemd_unit(id)
-        {
-            let downgraded = self.stash.thaw_unit_if_frozen(&unit);
-            for win_id in downgraded {
-                self.mirror_window_suspend_state(win_id, StashSuspendState::WaylandSuspended);
-            }
-        }
+        self.unmapped_wayland_toplevels
+            .remove(&surface.wl_surface().id());
+        let _ = self.register_wayland_toplevel(surface, None, None);
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let wl_id = surface.wl_surface().id();
-        self.prune_touch_points_for_surface(&wl_id);
-        if let Some(id) = self.surface_to_window.get(&wl_id).copied() {
-            let _ = self.stash.resume_window(id);
-            self.recent_overview_close_requests.remove(&id);
-            if let Some((pid, _)) = self.wayland_window_pidfds.remove(&id)
-                && !self
-                    .wayland_window_pidfds
-                    .values()
-                    .any(|(other_pid, _)| *other_pid == pid)
-            {
-                self.stash.invalidate_pid_cache(pid);
-            }
-            let was_focused = self.core.focused_window() == Some(id);
-            let was_modal = self.modal_windows.remove(&id);
-            let modal_parent = if was_modal {
-                self.modal_parent_window(id)
-            } else {
-                None
-            };
-            self.pending_toplevel_placement.remove(&id);
-            self.surface_to_window.remove(&wl_id);
-            self.windows.remove(&id);
-            if was_modal || !self.modal_windows.is_empty() {
-                self.sync_core_modal_parents();
-            }
-            self.foreign_toplevels
-                .remove(&mut self.foreign_toplevel_list, id);
-            info!(?id, "xdg_toplevel destroyed");
-            if was_modal {
-                self.restore_focus_after_modal(modal_parent, was_focused);
-            }
-            self.dispatch(Action::WindowRemoved { id });
-        }
+        self.unmapped_wayland_toplevels.remove(&wl_id);
+        let _ = self.unmanage_wayland_toplevel(&wl_id, "xdg_toplevel destroyed");
         if !self.rune_surfaces.prune_dead_surfaces().is_empty() {
             self.needs_redraw = true;
         }
@@ -12505,7 +12730,18 @@ impl XdgShellHandler for KylverState {
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
-        let configured = if let Some(&id) = self.surface_to_window.get(&surface.wl_surface().id()) {
+        let wl_id = surface.wl_surface().id();
+        if let Some(unmapped) = self.unmapped_wayland_toplevels.get_mut(&wl_id) {
+            unmapped.requested_maximized = Some(true);
+            surface.with_pending_state(|pending| {
+                pending.states.set(xdg_toplevel::State::Maximized);
+            });
+            if surface.is_initial_configure_sent() {
+                surface.send_configure();
+            }
+            return;
+        }
+        let configured = if let Some(&id) = self.surface_to_window.get(&wl_id) {
             let before = self.core.window(id).map(|w| {
                 (
                     w.configured_size,
@@ -12538,7 +12774,18 @@ impl XdgShellHandler for KylverState {
     }
 
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
-        let configured = if let Some(&id) = self.surface_to_window.get(&surface.wl_surface().id()) {
+        let wl_id = surface.wl_surface().id();
+        if let Some(unmapped) = self.unmapped_wayland_toplevels.get_mut(&wl_id) {
+            unmapped.requested_maximized = Some(false);
+            surface.with_pending_state(|pending| {
+                pending.states.unset(xdg_toplevel::State::Maximized);
+            });
+            if surface.is_initial_configure_sent() {
+                surface.send_configure();
+            }
+            return;
+        }
+        let configured = if let Some(&id) = self.surface_to_window.get(&wl_id) {
             let before = self.core.window(id).map(|w| {
                 (
                     w.configured_size,
@@ -12575,7 +12822,18 @@ impl XdgShellHandler for KylverState {
         surface: ToplevelSurface,
         _output: Option<wl_output::WlOutput>,
     ) {
-        if let Some(&id) = self.surface_to_window.get(&surface.wl_surface().id()) {
+        let wl_id = surface.wl_surface().id();
+        if let Some(unmapped) = self.unmapped_wayland_toplevels.get_mut(&wl_id) {
+            unmapped.requested_fullscreen = Some(true);
+            surface.with_pending_state(|pending| {
+                pending.states.set(xdg_toplevel::State::Fullscreen);
+            });
+            if surface.is_initial_configure_sent() {
+                surface.send_configure();
+            }
+            return;
+        }
+        if let Some(&id) = self.surface_to_window.get(&wl_id) {
             self.dispatch(Action::SetFullscreen {
                 id,
                 fullscreen: true,
@@ -12584,7 +12842,18 @@ impl XdgShellHandler for KylverState {
     }
 
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
-        if let Some(&id) = self.surface_to_window.get(&surface.wl_surface().id()) {
+        let wl_id = surface.wl_surface().id();
+        if let Some(unmapped) = self.unmapped_wayland_toplevels.get_mut(&wl_id) {
+            unmapped.requested_fullscreen = Some(false);
+            surface.with_pending_state(|pending| {
+                pending.states.unset(xdg_toplevel::State::Fullscreen);
+            });
+            if surface.is_initial_configure_sent() {
+                surface.send_configure();
+            }
+            return;
+        }
+        if let Some(&id) = self.surface_to_window.get(&wl_id) {
             self.dispatch(Action::SetFullscreen {
                 id,
                 fullscreen: false,
@@ -12669,21 +12938,39 @@ impl XdgDecorationHandler for KylverState {
         toplevel.with_pending_state(|state| {
             state.decoration_mode = Some(DecorationMode::ServerSide);
         });
-        toplevel.send_configure();
+        if !self
+            .unmapped_wayland_toplevels
+            .contains_key(&toplevel.wl_surface().id())
+            || toplevel.is_initial_configure_sent()
+        {
+            toplevel.send_configure();
+        }
     }
 
     fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: DecorationMode) {
         toplevel.with_pending_state(|state| {
             state.decoration_mode = Some(DecorationMode::ServerSide);
         });
-        toplevel.send_configure();
+        if !self
+            .unmapped_wayland_toplevels
+            .contains_key(&toplevel.wl_surface().id())
+            || toplevel.is_initial_configure_sent()
+        {
+            toplevel.send_configure();
+        }
     }
 
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
         toplevel.with_pending_state(|state| {
             state.decoration_mode = Some(DecorationMode::ServerSide);
         });
-        toplevel.send_configure();
+        if !self
+            .unmapped_wayland_toplevels
+            .contains_key(&toplevel.wl_surface().id())
+            || toplevel.is_initial_configure_sent()
+        {
+            toplevel.send_configure();
+        }
     }
 }
 
