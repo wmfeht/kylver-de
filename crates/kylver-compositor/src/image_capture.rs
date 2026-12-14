@@ -374,6 +374,15 @@ impl ImageCopyCaptureManager {
         self.sessions.values().any(ImageCopySession::is_active)
     }
 
+    /// Returns `true` if any active `ext_image_copy_capture_session_v1` session targets
+    /// `window_id`.
+    #[must_use]
+    pub fn is_window_captured(&self, window_id: WindowId) -> bool {
+        self.sessions
+            .values()
+            .any(|s| s.is_active() && s.target == CaptureSourceTarget::Toplevel(window_id))
+    }
+
     /// Returns `true` if any live or detached-with-in-flight-frame session is tracking damage.
     #[must_use]
     pub fn has_damage_tracking_sessions(&self) -> bool {
@@ -1855,6 +1864,7 @@ impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for KylverState {
                 let size = (geom.crop.width, geom.crop.height);
                 emit_session_constraints(state, &session_res, size, true);
 
+                let is_toplevel = matches!(target, CaptureSourceTarget::Toplevel(_));
                 state.image_capture.sessions.insert(
                     session_id,
                     ImageCopySession {
@@ -1869,6 +1879,9 @@ impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for KylverState {
                         resource_destroyed: false,
                     },
                 );
+                if is_toplevel {
+                    state.reevaluate_stashed_windows();
+                }
             }
             ext_image_copy_capture_manager_v1::Request::CreatePointerCursorSession {
                 session,
@@ -2068,6 +2081,7 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ImageCopySessionData> for KylverStat
                 state
                     .image_capture
                     .handle_session_destroyed(session_data.id);
+                state.reevaluate_stashed_windows();
             }
             _ => {}
         }
@@ -2082,6 +2096,7 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ImageCopySessionData> for KylverStat
         state
             .image_capture
             .handle_session_destroyed(session_data.id);
+        state.reevaluate_stashed_windows();
     }
 }
 

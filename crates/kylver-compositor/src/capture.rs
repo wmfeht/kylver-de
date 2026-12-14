@@ -198,6 +198,15 @@ impl CaptureManager {
         self.active_recording.is_some()
     }
 
+    /// Returns `true` if an active screen recording explicitly targets `window_id`.
+    #[must_use]
+    pub fn is_recording_window(&self, window_id: WindowId) -> bool {
+        self.active_recording.as_ref().is_some_and(|rec| {
+            rec.only_window == Some(window_id)
+                || matches!(rec.target, CaptureTarget::Window { id } if id == window_id.0)
+        })
+    }
+
     /// Returns `true` if any screenshot or `zwlr_screencopy` frame is queued for the next pass.
     #[must_use]
     pub fn has_pending_one_shot(&self) -> bool {

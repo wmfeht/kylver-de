@@ -36,6 +36,7 @@ pub mod shell_protocol;
 pub mod shell_supervisor;
 pub mod signals;
 pub mod ssd_input;
+pub mod stash;
 pub mod state;
 pub mod syncobj;
 pub mod theme_watch;
@@ -64,6 +65,7 @@ pub use locker_supervisor::{
 pub use shell_supervisor::{
     ShellOwnershipMode, ShellSupervisor, SupervisorPolicy, SupervisorPollOutcome, SupervisorStatus,
 };
+pub use stash::{StashConfig, StashSuspendManager, StashWindowContext, UnitFreezer};
 
 /// Compositor execution backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

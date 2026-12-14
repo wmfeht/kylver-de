@@ -15,7 +15,7 @@
     (`wl_output`), clipboard (`wl_data_device`), and IME (`text-input-v3`).
   </description>
 
-  <interface name="kylver_shell_manager_v1" version="5">
+  <interface name="kylver_shell_manager_v1" version="6">
     <description summary="privileged manager global for Kylver shell panels and control">
       Bound exclusively by the trusted `kylver-shell` process to register shell
       panels, issue compositor workspace/layout/window actions, receive live
@@ -227,6 +227,27 @@
       <arg name="index" type="uint" summary="zero-based XKB layout group index"/>
     </request>
 
+    <request name="sync_app_catalog_fd" since="6">
+      <description summary="sync Start Menu desktop application catalog via memfd">
+        Pushes the shell's compact Start Menu desktop application catalog
+        (UTF-8 JSON array of `AppCatalogEntry`) into the compositor via a Linux
+        `memfd` backing store on connect and whenever `.desktop` directories change.
+      </description>
+      <arg name="memfd" type="fd" summary="memfd containing UTF-8 JSON array of AppCatalogEntry"/>
+      <arg name="byte_size" type="uint" summary="exact byte length of the UTF-8 JSON payload"/>
+    </request>
+
+    <request name="sync_activity_snapshot" since="6">
+      <description summary="sync live media, audio/video stream, and D-Bus owner activity">
+        Pushes a JSON-encoded `ActivitySnapshot` containing kernel-verified
+        PipeWire `pipewire.sec.pid` values for active audio/video streams,
+        `Playing` MPRIS2 player PIDs and fallback app names, and D-Bus owner
+        PIDs of all live MPRIS2 players and StatusNotifierItem tray owners for
+        Window Stash suspend safety.
+      </description>
+      <arg name="json_payload" type="string" summary="JSON-encoded ActivitySnapshot"/>
+    </request>
+
     <event name="state_snapshot">
       <description summary="push updated compositor state snapshot to the shell">
         Delivers a JSON-encoded `CompositorSnapshot` whenever workspace, layout,
@@ -326,6 +347,16 @@
       </description>
       <arg name="locked" type="uint" summary="non-zero when the session is locked"/>
       <arg name="secure" type="uint" summary="non-zero when lock surfaces are committed on all outputs"/>
+    </event>
+
+    <event name="launch_desktop_app" since="6">
+      <description summary="request the shell to launch a desktop application">
+        Instructs `kylver-shell` to launch the `.desktop` entry identified by
+        `desktop_id` targeting `target_workspace` (1-based) using its native
+        Exec parser and activation token flow.
+      </description>
+      <arg name="desktop_id" type="string" summary="Desktop entry ID from AppCatalogEntry"/>
+      <arg name="target_workspace" type="uint" summary="1-based workspace where the newly mapped window should open"/>
     </event>
   </interface>
 

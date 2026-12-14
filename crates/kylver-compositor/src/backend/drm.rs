@@ -159,7 +159,8 @@ use crate::{
     state::{ClientState, InputDeviceContext, KylverState, resolve_committed_surface_size},
     syncobj::{
         PendingReleaseSyncQueue, ReleaseSyncOutcome, SurfaceSyncPoints, surface_sync_points,
-        take_surface_sync_points, take_surface_sync_points_from_states,
+        take_release_point_preserving_acquire_from_states, take_surface_sync_points,
+        take_surface_sync_points_from_states,
     },
     xwayland::{ManagedWindow, XWaylandHost},
 };
@@ -3047,6 +3048,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     xwayland.as_ref().and_then(|xw| xw.next_wakeup(now)),
                     rt.state.night_light.next_wakeup(now),
                     rt.state.next_idle_deadline(now),
+                    rt.state.next_stash_freeze_deadline(now),
                     rt.state.next_key_repeat_deadline(now),
                     rt.logind.next_deadline(now),
                     locker_supervisor.next_deadline(now),
@@ -3145,6 +3147,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 sync_drm_device_registry(&mut rt);
             }
             let _ = rt.state.poll_capture_completions();
+            if rt.state.tick_stash_suspend(Instant::now()) {
+                rt.mark_all_enabled_outputs_dirty();
+            }
             if rt.state.tick_night_light() {
                 rt.mark_all_enabled_outputs_dirty();
             }
@@ -3311,8 +3316,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.state.rune_surfaces.flush_frame_dones();
             }
 
-            display
-                .flush_clients()
+            rt.state
+                .flush_display_clients(&mut display)
                 .context("Wayland client flush failed")?;
         }
         Ok(())
@@ -6566,21 +6571,60 @@ fn collect_sync_points_from_roots(
 /// `wl_surface.frame` callbacks and present Vulkan swapchain images), preventing off-screen
 /// Vulkan/GPUI clients from stalling or timing out on `vkAcquireNextImageKHR`.
 fn signal_inactive_workspace_explicit_sync_points(state: &KylverState) {
-    let mut inactive_roots: Vec<WlSurface> = Vec::new();
+    let mut regular_roots: Vec<WlSurface> = Vec::new();
+    let mut stashed_roots: Vec<WlSurface> = Vec::new();
     for (&win_id, managed) in &state.windows {
         if state.is_window_visible(win_id) {
             continue;
         }
+        let target = if state.core.is_window_stashed(win_id) {
+            &mut stashed_roots
+        } else {
+            &mut regular_roots
+        };
         if let Some(surface) = managed.wl_surface() {
-            inactive_roots.push(surface);
+            target.push(surface);
         }
         if let ManagedWindow::Wayland(toplevel) = managed {
             for (popup, _) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
-                inactive_roots.push(popup.wl_surface().clone());
+                target.push(popup.wl_surface().clone());
             }
         }
     }
-    signal_surface_tree_explicit_sync_points(&inactive_roots);
+    signal_surface_tree_explicit_sync_points(&regular_roots);
+    signal_surface_tree_release_points_preserving_acquire(&stashed_roots);
+}
+
+fn signal_surface_tree_release_points_preserving_acquire(roots: &[WlSurface]) {
+    if roots.is_empty() {
+        return;
+    }
+    let mut visited: HashSet<ObjectId> = HashSet::new();
+    let mut release_points = Vec::new();
+    for root in roots {
+        with_surface_tree_downward(
+            root,
+            (),
+            |_, _, ()| TraversalAction::DoChildren(()),
+            |surf, states, ()| {
+                if visited.insert(surf.id())
+                    && let Some(release_point) =
+                        take_release_point_preserving_acquire_from_states(states)
+                {
+                    release_points.push(release_point);
+                }
+            },
+            |_, _, ()| true,
+        );
+    }
+    for release_point in release_points {
+        if let Err(err) = release_point.signal() {
+            warn!(
+                error = %err,
+                "failed to signal stashed-window explicit-sync release timeline point"
+            );
+        }
+    }
 }
 
 /// Immediately drains and signals all committed explicit-sync release points across all windows

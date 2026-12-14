@@ -3,7 +3,10 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::{BufRead, BufReader, Write},
-    os::unix::{io::OwnedFd, net::UnixStream},
+    os::unix::{
+        io::{AsFd, OwnedFd},
+        net::UnixStream,
+    },
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
@@ -63,12 +66,11 @@ use smithay::{
             utils::{on_commit_buffer_handler, with_renderer_surface_state},
         },
     },
-    delegate_compositor, delegate_content_type, delegate_cursor_shape, delegate_data_device,
-    delegate_dmabuf, delegate_drm_syncobj, delegate_foreign_toplevel_list,
-    delegate_fractional_scale, delegate_idle_inhibit, delegate_output,
-    delegate_pointer_constraints, delegate_pointer_gestures, delegate_presentation,
-    delegate_primary_selection, delegate_relative_pointer, delegate_seat, delegate_shm,
-    delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_activation,
+    delegate_compositor, delegate_content_type, delegate_cursor_shape, delegate_dmabuf,
+    delegate_drm_syncobj, delegate_foreign_toplevel_list, delegate_fractional_scale,
+    delegate_idle_inhibit, delegate_output, delegate_pointer_constraints,
+    delegate_pointer_gestures, delegate_presentation, delegate_relative_pointer, delegate_seat,
+    delegate_shm, delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_activation,
     delegate_xdg_decoration, delegate_xdg_dialog, delegate_xdg_shell, delegate_xdg_system_bell,
     delegate_xwayland_keyboard_grab, delegate_xwayland_shell,
     desktop::{
@@ -219,9 +221,11 @@ use crate::{
     session_lock::SessionLockRuntime,
     shell_protocol::{ShellPanelRecord, ShellProtocolState, panel_layer_rank},
     shell_supervisor::{ShellOwnershipMode, SupervisorStatus},
+    stash::{StashConfig, StashEvalDecision, StashSuspendManager, StashWindowContext, open_pidfd},
     syncobj::{
         SyncobjInitStatus, build_vulkan_dmabuf_feedback, clear_surface_sync_points,
         evaluate_syncobj_readiness, snapshot_surface_sync_points,
+        surface_has_unsignaled_acquire_point,
     },
     theme_watch::ThemeWatcher,
     xkb_state::XkbRuntimeState,
@@ -236,6 +240,11 @@ const MIN_WORKSPACE_SLOTS: u32 = 5;
 /// Minimum elapsed time between accepted `xdg_system_bell_v1::ring` requests per client (or for
 /// unattributed / global visual bell pulses) to prevent bell storms from misbehaving clients.
 pub const BELL_MIN_INTERVAL: Duration = Duration::from_millis(150);
+
+/// Maximum window after an overview `xdg_toplevel::close` request during which a transient modal
+/// dialog (`xdg_toplevel::set_parent`) or `xdg_activation_v1` request triggers automatic
+/// `"Save changes?"` modal rescue out of overview/Stash.
+const OVERVIEW_CLOSE_RESCUE_WINDOW: Duration = Duration::from_secs(10);
 
 /// Visual decay duration for a compositor visual bell pulse.
 pub const VISUAL_BELL_DURATION: Duration = Duration::from_millis(180);
@@ -825,6 +834,34 @@ pub struct KylverState {
     /// Bounded compositor-side clipboard persistence store with `x-kde-passwordManagerHint`
     /// zero-leak protection.
     pub clipboard_persistence: ClipboardPersistenceStore,
+    /// Hybrid Window Stash suspension manager (`WaylandSuspended` + `systemd --user`
+    /// `FreezeUnit`/`ThawUnit`).
+    pub stash: StashSuspendManager,
+    /// Captured `(pid, pidfd)` per native Wayland toplevel window (recorded on `new_toplevel` to
+    /// prevent PID-reuse TOCTOU windows between window creation and stashing).
+    wayland_window_pidfds: HashMap<WindowId, (u32, OwnedFd)>,
+    /// Wayland client currently owning the clipboard (`wl_data_source` / data-control), if any.
+    pub(crate) clipboard_owner_client: Option<ClientId>,
+    /// Exact Wayland source `ObjectId` backing `clipboard_owner_client`, if known.
+    pub(crate) clipboard_owner_source:
+        Option<smithay::reexports::wayland_server::backend::ObjectId>,
+    /// Wayland client currently owning the primary selection (`zwp_primary_selection_source_v1`),
+    /// if any.
+    pub(crate) primary_selection_owner_client: Option<ClientId>,
+    /// Exact Wayland source `ObjectId` backing `primary_selection_owner_client`, if known.
+    pub(crate) primary_selection_owner_source:
+        Option<smithay::reexports::wayland_server::backend::ObjectId>,
+    /// Transient selection-owner `(ClientId, ObjectId)` captured from the exact Wayland selection
+    /// source resource during `SetSelection` / `SetPrimarySelection`.
+    pub(crate) pending_selection_owner_client: Option<(
+        ClientId,
+        smithay::reexports::wayland_server::backend::ObjectId,
+    )>,
+    /// Recent overview `xdg_toplevel::close` requests tracked for `"Save changes?"` modal rescue.
+    pub(crate) recent_overview_close_requests: HashMap<WindowId, Instant>,
+    /// Test-only set of windows simulated to have unsignaled `linux-drm-syncobj-v1` acquire points.
+    #[cfg(test)]
+    pub test_unsignaled_sync_windows: HashSet<WindowId>,
     /// `wp_viewporter` global state (critical for Chromium video/canvas/HiDPI scaling).
     pub viewporter_state: ViewporterState,
     /// `wp_single_pixel_buffer_v1` global state (used heavily by Chromium Ozone solid quads).
@@ -1193,7 +1230,7 @@ impl KylverState {
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&display_handle);
         let xwayland_keyboard_grab_state = XWaylandKeyboardGrabState::new::<Self>(&display_handle);
         let _shell_manager_global =
-            display_handle.create_global::<Self, KylverShellManagerV1, ()>(5, ());
+            display_handle.create_global::<Self, KylverShellManagerV1, ()>(6, ());
         let _rune_surface_manager_global =
             display_handle.create_global::<Self, KylverRuneSurfaceManagerV1, ()>(1, ());
         let _screencopy_global =
@@ -1208,6 +1245,11 @@ impl KylverState {
         let rune_surfaces = RuneSurfaceState::new();
         let capture = CaptureManager::new();
         let image_capture = ImageCopyCaptureManager::new();
+
+        #[cfg(test)]
+        let stash = StashSuspendManager::offline(StashConfig::default());
+        #[cfg(not(test))]
+        let stash = StashSuspendManager::with_systemd(StashConfig::load_default());
 
         #[cfg(test)]
         let input_store = InputConfigStore::in_memory(InputConfig::default());
@@ -1445,6 +1487,16 @@ impl KylverState {
             ext_data_control_state,
             wlr_data_control_state,
             clipboard_persistence,
+            stash,
+            wayland_window_pidfds: HashMap::new(),
+            clipboard_owner_client: None,
+            clipboard_owner_source: None,
+            primary_selection_owner_client: None,
+            primary_selection_owner_source: None,
+            pending_selection_owner_client: None,
+            recent_overview_close_requests: HashMap::new(),
+            #[cfg(test)]
+            test_unsignaled_sync_windows: HashSet::new(),
             viewporter_state,
             single_pixel_buffer_state,
             fractional_scale_state,
@@ -3138,11 +3190,575 @@ impl KylverState {
         SettingsLaunchOutcome::Spawned { program, args }
     }
 
-    /// Clears `xdg_toplevel::State::Suspended` before closing a stashed Wayland toplevel so the
-    /// client wakes promptly to process `xdg_toplevel::close` (e.g. "Save changes?" dialogs).
-    fn wake_stashed_toplevel_before_close(&self, id: WindowId) {
+    /// Updates the compositor's `[stash]` configuration and immediately re-evaluates all stashed
+    /// windows.
+    pub fn set_stash_config(&mut self, config: StashConfig) {
+        self.stash.set_config(config);
+        self.reevaluate_stashed_windows();
+    }
+
+    /// Returns `true` if `xdg_wm_base::ping` hung-client checks should be sent for `id`.
+    ///
+    /// Always returns `false` for `ProcessFrozen` stashed windows so frozen clients are never
+    /// falsely flagged as unresponsive.
+    #[must_use]
+    pub fn should_ping_window(&self, id: WindowId) -> bool {
+        !self.stash.is_window_frozen(id)
+    }
+
+    /// Returns the shortest remaining duration until any stashed window's 250 ms freeze grace timer
+    /// expires at `now`.
+    #[must_use]
+    pub fn next_stash_freeze_deadline(&self, now: Instant) -> Option<Duration> {
+        self.stash.next_deadline(now)
+    }
+
+    /// Ingests an [`kylver_protocol::ipc::ActivitySnapshot`] pushed from `kylver-shell` over
+    /// `kylver_shell_v1` v6 and re-evaluates all stashed windows.
+    pub fn on_shell_activity_snapshot(&mut self, snapshot: kylver_protocol::ipc::ActivitySnapshot) {
+        self.stash.on_activity_snapshot(snapshot);
+        self.reevaluate_stashed_windows();
+    }
+
+    /// Shell-restart fail-safe: marks the shell activity snapshot stale so all new `FreezeUnit`
+    /// transitions hold at `WaylandSuspended` until a fresh `sync_activity_snapshot` arrives.
+    pub fn on_shell_activity_disconnected(&mut self) {
+        self.stash.on_shell_disconnected();
+    }
+
+    /// Flushes outgoing Wayland events to all clients, explicitly probing per-client flush status
+    /// for any `ClientId` currently owning a `ProcessFrozen` stashed window so sustained
+    /// `WouldBlock` (`EAGAIN`) backpressure proactively thaws that client instead of letting
+    /// `wayland-server` disconnect it.
+    ///
+    /// # Errors
+    /// Returns any non-`WouldBlock` I/O error returned by `display.flush_clients()`.
+    pub fn flush_display_clients(
+        &mut self,
+        display: &mut smithay::reexports::wayland_server::Display<Self>,
+    ) -> std::io::Result<()> {
+        let frozen_clients = self.frozen_window_client_ids();
+        for client_id in frozen_clients {
+            match display.backend().flush(Some(client_id.clone())) {
+                Ok(()) => self.stash.clear_client_backpressure(&client_id),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    self.on_frozen_client_flush_would_block(&client_id);
+                }
+                Err(_) => {}
+            }
+        }
+        match display.flush_clients() {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Returns distinct Wayland [`ClientId`]s that currently own at least one `ProcessFrozen`
+    /// window.
+    fn frozen_window_client_ids(&self) -> Vec<ClientId> {
+        let mut seen: HashSet<ClientId> = HashSet::new();
+        let mut out = Vec::new();
+        for win_id in self.stash.frozen_window_ids() {
+            if let Some(ManagedWindow::Wayland(tl)) = self.windows.get(&win_id)
+                && let Ok(client) = self.display_handle.get_client(tl.wl_surface().id())
+            {
+                let cid = client.id();
+                if seen.insert(cid.clone()) {
+                    out.push(cid);
+                }
+            }
+        }
+        out
+    }
+
+    /// Records a per-client `WouldBlock` (`EAGAIN`) flush event for `client_id` and proactively
+    /// thaws its `ProcessFrozen` windows once backpressure becomes sustained.
+    pub fn on_frozen_client_flush_would_block(&mut self, client_id: &ClientId) {
+        let windows_for_client: Vec<WindowId> = self
+            .stash
+            .frozen_window_ids()
+            .into_iter()
+            .filter(|&win_id| {
+                self.windows
+                    .get(&win_id)
+                    .and_then(|managed| match managed {
+                        ManagedWindow::Wayland(tl) => self
+                            .display_handle
+                            .get_client(tl.wl_surface().id())
+                            .ok()
+                            .map(|c| c.id()),
+                        ManagedWindow::X11(_) => None,
+                    })
+                    .as_ref()
+                    == Some(client_id)
+            })
+            .collect();
+        let transitions = self
+            .stash
+            .on_client_flush_backpressure(client_id.clone(), &windows_for_client);
+        for (win_id, state) in transitions {
+            self.mirror_window_suspend_state(win_id, state);
+        }
+    }
+
+    /// Immediately thaws any `ProcessFrozen` windows owned by `client_id` (e.g. before reading a
+    /// clipboard or primary-selection paste pipe from that client).
+    pub(crate) fn thaw_frozen_windows_for_client(&mut self, client_id: &ClientId) {
+        let matching_ids: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter_map(|(&win_id, managed)| {
+                let ManagedWindow::Wayland(tl) = managed else {
+                    return None;
+                };
+                let cid = self
+                    .display_handle
+                    .get_client(tl.wl_surface().id())
+                    .ok()?
+                    .id();
+                (&cid == client_id && self.stash.is_window_frozen(win_id)).then_some(win_id)
+            })
+            .collect();
+        for win_id in matching_ids {
+            if self.stash.thaw_window(win_id) {
+                self.mirror_window_suspend_state(win_id, StashSuspendState::WaylandSuspended);
+            }
+        }
+    }
+
+    /// Resolves the native Wayland client ID and OS peer PID for `id` (never XWayland), preferring
+    /// the PID captured at toplevel creation when available.
+    fn wayland_client_and_pid(&self, id: WindowId) -> Option<(ClientId, Option<u32>)> {
+        let ManagedWindow::Wayland(toplevel) = self.windows.get(&id)? else {
+            return None;
+        };
+        let client = self
+            .display_handle
+            .get_client(toplevel.wl_surface().id())
+            .ok()?;
+        let pid = self
+            .wayland_window_pidfds
+            .get(&id)
+            .map(|(captured_pid, _)| *captured_pid)
+            .or_else(|| {
+                client
+                    .get_credentials(&self.display_handle)
+                    .ok()
+                    .and_then(|creds| u32::try_from(creds.pid).ok())
+                    .filter(|&p| p > 0)
+            });
+        Some((client.id(), pid))
+    }
+
+    /// Captures the native Wayland client's `(pid, pidfd)` at toplevel creation so later systemd
+    /// unit resolution is immune to connect-to-stash PID reuse.
+    fn capture_wayland_window_pidfd(&mut self, id: WindowId) {
+        let Some((_, Some(pid))) = self.wayland_client_and_pid(id) else {
+            return;
+        };
+        if let Some(pidfd) = open_pidfd(pid) {
+            self.wayland_window_pidfds.insert(id, (pid, pidfd));
+        }
+    }
+
+    /// Resolves (with PID-level caching) the systemd user unit name for a native Wayland window
+    /// `id` via its captured `pidfd` (never XWayland).
+    fn resolve_wayland_window_systemd_unit(&mut self, id: WindowId) -> Option<String> {
+        if let Some((pid, pidfd)) = self.wayland_window_pidfds.get(&id) {
+            let pid = *pid;
+            let borrowed = pidfd.as_fd();
+            return self.stash.resolve_unit_for_pidfd_cached(borrowed, pid);
+        }
+        let (_, Some(pid)) = self.wayland_client_and_pid(id)? else {
+            return None;
+        };
+        if let Some(pidfd) = open_pidfd(pid) {
+            let resolved = self.stash.resolve_unit_for_pidfd_cached(pidfd.as_fd(), pid);
+            self.wayland_window_pidfds.insert(id, (pid, pidfd));
+            return resolved;
+        }
+        None
+    }
+
+    /// Builds the full safety evaluation context for a managed or core-only stashed window `id`.
+    fn build_stash_window_context(&mut self, id: WindowId) -> Option<StashWindowContext> {
+        let app_id = self.core.window(id)?.app_id.clone();
+
+        enum WinKind {
+            X11,
+            Wayland(WlSurface),
+            CoreOnly,
+        }
+        let kind = match self.windows.get(&id) {
+            Some(ManagedWindow::X11(_)) => WinKind::X11,
+            Some(ManagedWindow::Wayland(tl)) => WinKind::Wayland(tl.wl_surface().clone()),
+            None => WinKind::CoreOnly,
+        };
+
+        match kind {
+            WinKind::X11 => Some(StashWindowContext {
+                id,
+                app_id,
+                is_wayland: false,
+                client_pid: None,
+                systemd_unit: None,
+                live_windows_in_unit: 0,
+                has_idle_inhibitor: false,
+                is_being_captured: self.image_capture.is_window_captured(id)
+                    || self.capture.is_recording_window(id),
+                owns_selection: false,
+                has_unsignaled_explicit_sync: false,
+                has_active_child_workload: false,
+            }),
+            WinKind::Wayland(surface) => {
+                let (client_id, client_pid) = match self.wayland_client_and_pid(id) {
+                    Some((cid, pid)) => (Some(cid), pid),
+                    None => (None, None),
+                };
+                let systemd_unit = self.resolve_wayland_window_systemd_unit(id);
+
+                // Count all live managed Wayland windows sharing the resolved systemd unit (uses
+                // cached per-PID resolution so zero redundant D-Bus RPCs occur).
+                let live_windows_in_unit = if let Some(ref target_unit) = systemd_unit {
+                    let other_wayland_ids: Vec<WindowId> = self
+                        .windows
+                        .iter()
+                        .filter_map(|(&other_id, managed)| {
+                            (other_id != id && matches!(managed, ManagedWindow::Wayland(_)))
+                                .then_some(other_id)
+                        })
+                        .collect();
+                    let mut count = 1_usize;
+                    for other_id in other_wayland_ids {
+                        if self
+                            .resolve_wayland_window_systemd_unit(other_id)
+                            .as_deref()
+                            == Some(target_unit.as_str())
+                        {
+                            count += 1;
+                        }
+                    }
+                    count
+                } else {
+                    0
+                };
+
+                let has_idle_inhibitor = self.idle_tracker.surface_has_inhibitor(&surface)
+                    || client_id.as_ref().is_some_and(|cid| {
+                        self.idle_tracker
+                            .client_has_inhibitor(&self.display_handle, cid)
+                    });
+                let is_being_captured = self.image_capture.is_window_captured(id)
+                    || self.capture.is_recording_window(id);
+                let owns_selection = client_id.as_ref().is_some_and(|cid| {
+                    self.clipboard_owner_client.as_ref() == Some(cid)
+                        || self.primary_selection_owner_client.as_ref() == Some(cid)
+                });
+                let has_unsignaled_explicit_sync = {
+                    #[cfg(test)]
+                    let test_flag = self.test_unsignaled_sync_windows.contains(&id);
+                    #[cfg(not(test))]
+                    let test_flag = false;
+                    test_flag || surface_has_unsignaled_acquire_point(&surface)
+                };
+                let has_active_child_workload = {
+                    #[cfg(test)]
+                    let active = false;
+                    #[cfg(not(test))]
+                    let active = client_pid
+                        .is_some_and(crate::stash::process_has_active_pty_or_child_workload);
+                    active
+                };
+
+                Some(StashWindowContext {
+                    id,
+                    app_id,
+                    is_wayland: true,
+                    client_pid,
+                    systemd_unit,
+                    live_windows_in_unit,
+                    has_idle_inhibitor,
+                    is_being_captured,
+                    owns_selection,
+                    has_unsignaled_explicit_sync,
+                    has_active_child_workload,
+                })
+            }
+            WinKind::CoreOnly => Some(StashWindowContext {
+                id,
+                app_id,
+                is_wayland: true,
+                client_pid: None,
+                systemd_unit: None,
+                live_windows_in_unit: 0,
+                has_idle_inhibitor: false,
+                is_being_captured: self.image_capture.is_window_captured(id)
+                    || self.capture.is_recording_window(id),
+                owns_selection: false,
+                has_unsignaled_explicit_sync: false,
+                has_active_child_workload: false,
+            }),
+        }
+    }
+
+    fn mirror_window_suspend_state(&mut self, id: WindowId, state: StashSuspendState) {
+        let _ = kylver_core::reduce_with_layout(
+            &mut self.core,
+            Action::WindowSuspendStateChanged { id, state },
+            None,
+        );
+        self.needs_redraw = true;
+        self.decorations_dirty = true;
+    }
+
+    fn apply_stash_eval_decision(&mut self, id: WindowId, decision: StashEvalDecision) {
+        match self.windows.get(&id) {
+            Some(ManagedWindow::Wayland(toplevel)) => {
+                let needs_configure = toplevel.with_pending_state(|pending| {
+                    let had_suspended = pending.states.contains(xdg_toplevel::State::Suspended);
+                    let had_activated = pending.states.contains(xdg_toplevel::State::Activated);
+                    let had_fullscreen = pending.states.contains(xdg_toplevel::State::Fullscreen);
+                    pending.states.unset(xdg_toplevel::State::Activated);
+                    pending.states.unset(xdg_toplevel::State::Fullscreen);
+                    if decision.set_wayland_suspended {
+                        pending.states.set(xdg_toplevel::State::Suspended);
+                    } else {
+                        pending.states.unset(xdg_toplevel::State::Suspended);
+                    }
+                    had_activated
+                        || had_fullscreen
+                        || (had_suspended != decision.set_wayland_suspended)
+                });
+                if needs_configure {
+                    toplevel.send_configure();
+                }
+            }
+            Some(ManagedWindow::X11(x11)) => {
+                let _ = x11.set_fullscreen(false);
+                let _ = x11.set_activated(false);
+            }
+            None => {}
+        }
+        self.mirror_window_suspend_state(id, decision.state);
+    }
+
+    /// Evaluates keep-active exemptions and freeze eligibility for a single stashed window `id`.
+    pub fn evaluate_stash_suspend_for_window(&mut self, id: WindowId, now: Instant) {
         if !self.core.is_window_stashed(id) {
             return;
+        }
+        let Some(ctx) = self.build_stash_window_context(id) else {
+            return;
+        };
+        let decision = self.stash.evaluate_window(&ctx, now);
+        self.apply_stash_eval_decision(id, decision);
+    }
+
+    /// Re-evaluates all currently stashed windows (called when `ActivitySnapshot`, idle
+    /// inhibitors, toplevel captures, selection ownership, or `[stash]` config changes).
+    pub fn reevaluate_stashed_windows(&mut self) {
+        let stashed_ids = self.core.stashed_window_order();
+        if stashed_ids.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        for id in stashed_ids {
+            self.evaluate_stash_suspend_for_window(id, now);
+        }
+    }
+
+    /// Advances stashed-window 250 ms freeze grace timers at `now` and mirrors any resulting
+    /// [`StashSuspendState`] transitions into `kylver-core`.
+    ///
+    /// Performs an O(1) early return when no freeze deadline is currently due (zero per-frame
+    /// D-Bus/proc overhead). Returns `true` if any stashed window transitioned state.
+    pub fn tick_stash_suspend(&mut self, now: Instant) -> bool {
+        if !self.stash.has_due_freeze(now) {
+            return false;
+        }
+        let due_ids = self.stash.due_freeze_window_ids(now);
+        let mut contexts = Vec::with_capacity(due_ids.len());
+        for id in due_ids {
+            if self.core.is_window_stashed(id)
+                && let Some(ctx) = self.build_stash_window_context(id)
+            {
+                contexts.push(ctx);
+            }
+        }
+        if contexts.is_empty() {
+            return false;
+        }
+        let transitions = self.stash.tick(now, &contexts);
+        if transitions.is_empty() {
+            return false;
+        }
+        for (id, next_state) in transitions {
+            if next_state == StashSuspendState::StashedExempt
+                && let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&id)
+            {
+                let was_suspended = toplevel.with_pending_state(|pending| {
+                    let had = pending.states.contains(xdg_toplevel::State::Suspended);
+                    pending.states.unset(xdg_toplevel::State::Suspended);
+                    had
+                });
+                if was_suspended {
+                    toplevel.send_configure();
+                }
+            }
+            self.mirror_window_suspend_state(id, next_state);
+        }
+        self.push_shell_state_snapshot();
+        true
+    }
+
+    /// Records a close request sent while overview is active for `"Save changes?"` modal rescue.
+    fn record_overview_close_request(&mut self, id: WindowId, now: Instant) {
+        self.recent_overview_close_requests
+            .retain(|_, &mut at| now.saturating_duration_since(at) <= OVERVIEW_CLOSE_RESCUE_WINDOW);
+        if self.core.is_overview_active() {
+            self.recent_overview_close_requests.insert(id, now);
+        }
+    }
+
+    fn has_fresh_overview_close_request(&mut self, id: WindowId, now: Instant) -> bool {
+        self.recent_overview_close_requests
+            .retain(|_, &mut at| now.saturating_duration_since(at) <= OVERVIEW_CLOSE_RESCUE_WINDOW);
+        self.recent_overview_close_requests.contains_key(&id)
+    }
+
+    /// Rescues a close-triggered `"Save changes?"` modal dialog (or activation) so a stashed or
+    /// off-workspace window prompting the user is never stranded behind overview or hidden in
+    /// Stash: unstashes the parent (if stashed), exits overview directly onto that
+    /// workspace/monitor, and focuses the modal dialog.
+    fn rescue_overview_close_modal(
+        &mut self,
+        parent_id: WindowId,
+        modal_child_id: Option<WindowId>,
+    ) {
+        self.recent_overview_close_requests.remove(&parent_id);
+        let Some(parent_win) = self.core.window(parent_id).cloned() else {
+            return;
+        };
+
+        let target_workspace = if parent_win.stashed {
+            if self.core.is_overview_active() {
+                self.dispatch(Action::CloseOverview {
+                    mode: CloseOverviewMode::Cancel,
+                });
+            }
+            let dest_ws = self.core.active_workspace();
+            self.dispatch(Action::UnstashWindow {
+                id: parent_id,
+                target_workspace: dest_ws,
+            });
+            dest_ws
+        } else {
+            let parent_ws = parent_win.workspace;
+            let parent_output = self.core.output_for_window(parent_id);
+            if self.core.is_overview_active() {
+                self.dispatch(Action::CloseOverview {
+                    mode: CloseOverviewMode::Cancel,
+                });
+            }
+            if let Some(out_id) = parent_output
+                && out_id != self.core.focused_output()
+            {
+                self.dispatch(Action::FocusOutput { id: out_id });
+            }
+            if self.core.active_workspace() != parent_ws {
+                self.dispatch(Action::SwitchWorkspace(parent_ws));
+            }
+            parent_ws
+        };
+
+        if let Some(child_id) = modal_child_id {
+            if self
+                .core
+                .window(child_id)
+                .is_some_and(|w| w.workspace != target_workspace)
+            {
+                self.dispatch(Action::MoveWindowsToWorkspace {
+                    windows: vec![child_id],
+                    workspace: target_workspace,
+                });
+            }
+            if self.modal_windows.contains(&child_id)
+                && let Some(ManagedWindow::Wayland(tl)) = self.windows.get(&child_id).cloned()
+            {
+                self.apply_modal_presentation(child_id, &tl);
+            }
+            self.dispatch(Action::FocusWindow { id: child_id });
+        } else {
+            self.dispatch(Action::FocusWindow { id: parent_id });
+        }
+
+        info!(
+            parent_id = parent_id.0,
+            modal_child_id = ?modal_child_id.map(|w| w.0),
+            target_workspace,
+            "rescued close-triggered modal dialog out of overview/stash"
+        );
+    }
+
+    /// Resolves the immediate transient/modal parent window for either a Wayland `xdg_toplevel`
+    /// (`xdg_toplevel::set_parent`) or an XWayland `X11Surface` (`WM_TRANSIENT_FOR`).
+    fn transient_parent_window(&self, window_id: WindowId) -> Option<WindowId> {
+        match self.windows.get(&window_id)? {
+            ManagedWindow::Wayland(_) => self.modal_parent_window(window_id),
+            ManagedWindow::X11(x11) => {
+                let parent_x11_id = x11.is_transient_for()?;
+                let parent_id = *self.x11_to_window.get(&parent_x11_id)?;
+                (parent_id != window_id && self.core.window(parent_id).is_some())
+                    .then_some(parent_id)
+            }
+        }
+    }
+
+    pub(crate) fn maybe_rescue_overview_close_modal_for_child(
+        &mut self,
+        child_id: WindowId,
+    ) -> bool {
+        if !self.core.is_overview_active() || self.core.is_locked() {
+            return false;
+        }
+        let Some(parent_id) = self.transient_parent_window(child_id) else {
+            return false;
+        };
+        if !self.has_fresh_overview_close_request(parent_id, Instant::now()) {
+            return false;
+        }
+        self.rescue_overview_close_modal(parent_id, Some(child_id));
+        true
+    }
+
+    fn maybe_rescue_overview_close_activation(&mut self, target_id: WindowId) -> bool {
+        if !self.core.is_overview_active() || self.core.is_locked() {
+            return false;
+        }
+        let now = Instant::now();
+        if self.has_fresh_overview_close_request(target_id, now) {
+            self.rescue_overview_close_modal(target_id, None);
+            return true;
+        }
+        if let Some(parent_id) = self.transient_parent_window(target_id)
+            && self.has_fresh_overview_close_request(parent_id, now)
+        {
+            self.rescue_overview_close_modal(parent_id, Some(target_id));
+            return true;
+        }
+        false
+    }
+
+    /// Synchronously thaws any frozen systemd unit and clears `xdg_toplevel::State::Suspended`
+    /// before closing a stashed Wayland toplevel so the client wakes promptly to process
+    /// `xdg_toplevel::close` (e.g. `"Save changes?"` dialogs).
+    fn wake_stashed_toplevel_before_close(&mut self, id: WindowId) {
+        if !self.core.is_window_stashed(id) {
+            return;
+        }
+        if self.stash.thaw_window(id) {
+            self.mirror_window_suspend_state(id, StashSuspendState::WaylandSuspended);
         }
         if let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&id) {
             let was_suspended = toplevel.with_pending_state(|pending| {
@@ -3161,6 +3777,7 @@ impl KylverState {
         if !self.windows.contains_key(&id) {
             return false;
         }
+        self.record_overview_close_request(id, Instant::now());
         self.wake_stashed_toplevel_before_close(id);
         let Some(window) = self.windows.get(&id) else {
             return false;
@@ -4820,38 +5437,10 @@ impl KylverState {
                 }
             }
             Effect::EvaluateWindowStashSuspend { id } => {
-                // Phase 1 stub: mark Wayland `xdg_toplevel::State::Suspended` (and clear
-                // `Activated`/`Fullscreen`) and mirror `WaylandSuspended` into `kylver-core`.
-                // X11 windows lack `xdg_toplevel::State::Suspended`, so mirror `StashedExempt`
-                // until Phase 4 plugs in the full `StashSuspendManager` (keep-active exemptions +
-                // `systemd --user` `FreezeUnit`/`ThawUnit` controlled by `stash.enable_freeze`).
-                let next_state = match self.windows.get(&id) {
-                    Some(ManagedWindow::Wayland(toplevel)) => {
-                        toplevel.with_pending_state(|pending| {
-                            pending.states.unset(xdg_toplevel::State::Activated);
-                            pending.states.unset(xdg_toplevel::State::Fullscreen);
-                            pending.states.set(xdg_toplevel::State::Suspended);
-                        });
-                        toplevel.send_configure();
-                        StashSuspendState::WaylandSuspended
-                    }
-                    Some(ManagedWindow::X11(x11)) => {
-                        let _ = x11.set_fullscreen(false);
-                        let _ = x11.set_activated(false);
-                        StashSuspendState::StashedExempt
-                    }
-                    None => StashSuspendState::WaylandSuspended,
-                };
-                let _ = kylver_core::reduce_with_layout(
-                    &mut self.core,
-                    Action::WindowSuspendStateChanged {
-                        id,
-                        state: next_state,
-                    },
-                    None,
-                );
+                self.evaluate_stash_suspend_for_window(id, Instant::now());
             }
             Effect::ResumeStashedWindow { id } => {
+                let _ = self.stash.resume_window(id);
                 if let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&id) {
                     let was_suspended = toplevel.with_pending_state(|pending| {
                         let had = pending.states.contains(xdg_toplevel::State::Suspended);
@@ -4922,6 +5511,7 @@ impl KylverState {
                 keyboard.set_focus(self, target, serial);
             }
             Effect::CloseWindow { id } => {
+                self.record_overview_close_request(id, Instant::now());
                 self.wake_stashed_toplevel_before_close(id);
                 if let Some(window) = self.windows.get(&id) {
                     match window {
@@ -7118,6 +7708,17 @@ impl KylverState {
         let time_ms = u32::try_from(self.start_time.elapsed().as_millis()).unwrap_or(u32::MAX);
         for (&win_id, window) in &self.windows {
             if self.is_window_visible(win_id) {
+                continue;
+            }
+            // Throttle frame callbacks for suspended/frozen stashed windows so we do not flood
+            // suspended/frozen client sockets while keeping `StashedExempt` windows live.
+            if let Some(win) = self.core.window(win_id)
+                && win.stashed
+                && matches!(
+                    win.stash_suspend_state,
+                    StashSuspendState::WaylandSuspended | StashSuspendState::ProcessFrozen
+                )
+            {
                 continue;
             }
             if let Some(wl) = window.wl_surface() {
@@ -9831,6 +10432,12 @@ impl CompositorHandler for KylverState {
 
         self.sync_window_metadata(win_id);
 
+        // If a newly mapped transient child window has `xdg_toplevel::set_parent` pointing at a
+        // window that recently received an overview close request, rescue it immediately.
+        if self.core.is_overview_active() && !self.recent_overview_close_requests.is_empty() {
+            let _ = self.maybe_rescue_overview_close_modal_for_child(win_id);
+        }
+
         // Resolve logical committed size honoring `xdg_surface::set_window_geometry` and
         // `wp_viewporter` destination size so Chromium delegated overlays (which may attach a 1x1
         // `wp_single_pixel_buffer_v1` stretched via `wp_viewport` to the root surface) do not
@@ -9978,12 +10585,34 @@ impl XdgShellHandler for KylverState {
             .register::<Self>(&mut self.foreign_toplevel_list, id, title, app_id);
         self.sync_window_output_membership(id);
         let _ = self.sync_window_metadata(id);
+        // Capture `pidfd` on toplevel creation to eliminate connect-to-stash PID reuse races.
+        self.capture_wayland_window_pidfd(id);
+        // Multi-window scope isolation guard: only resolve systemd unit on map when at least one
+        // stashed window is already frozen or awaiting freeze (zero D-Bus overhead otherwise).
+        if (!self.stash.frozen_units().is_empty() || self.stash.has_pending_freeze_deadlines())
+            && let Some(unit) = self.resolve_wayland_window_systemd_unit(id)
+        {
+            let downgraded = self.stash.thaw_unit_if_frozen(&unit);
+            for win_id in downgraded {
+                self.mirror_window_suspend_state(win_id, StashSuspendState::WaylandSuspended);
+            }
+        }
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let wl_id = surface.wl_surface().id();
         self.prune_touch_points_for_surface(&wl_id);
         if let Some(id) = self.surface_to_window.get(&wl_id).copied() {
+            let _ = self.stash.resume_window(id);
+            self.recent_overview_close_requests.remove(&id);
+            if let Some((pid, _)) = self.wayland_window_pidfds.remove(&id)
+                && !self
+                    .wayland_window_pidfds
+                    .values()
+                    .any(|(other_pid, _)| *other_pid == pid)
+            {
+                self.stash.invalidate_pid_cache(pid);
+            }
             let was_focused = self.core.focused_window() == Some(id);
             let was_modal = self.modal_windows.remove(&id);
             let modal_parent = if was_modal {
@@ -10257,10 +10886,13 @@ impl XdgShellHandler for KylverState {
     }
 
     fn parent_changed(&mut self, surface: ToplevelSurface) {
-        if let Some(&id) = self.surface_to_window.get(&surface.wl_surface().id())
-            && self.modal_windows.contains(&id)
-        {
-            self.apply_modal_presentation(id, &surface);
+        if let Some(&id) = self.surface_to_window.get(&surface.wl_surface().id()) {
+            if self.maybe_rescue_overview_close_modal_for_child(id) {
+                return;
+            }
+            if self.modal_windows.contains(&id) {
+                self.apply_modal_presentation(id, &surface);
+            }
         }
     }
 }
@@ -10272,6 +10904,9 @@ impl XdgDialogHandler for KylverState {
         };
         if is_modal {
             self.modal_windows.insert(id);
+            if self.maybe_rescue_overview_close_modal_for_child(id) {
+                return;
+            }
             self.apply_modal_presentation(id, &toplevel);
         } else {
             let was_focused = self.core.focused_window() == Some(id);
@@ -10498,6 +11133,18 @@ impl XdgActivationHandler for KylverState {
             return;
         };
 
+        // Always thaw a frozen stashed window immediately when targeted by `xdg_activation_v1`.
+        if self.stash.thaw_window(id) {
+            self.mirror_window_suspend_state(id, StashSuspendState::WaylandSuspended);
+        }
+
+        // Close-triggered `"Save changes?"` rescue: if an overview close request was recently sent
+        // to this window (or its parent), unstash/exit overview directly onto it even without a
+        // user input serial inside the client.
+        if self.maybe_rescue_overview_close_activation(id) {
+            return;
+        }
+
         let age = token_data.timestamp.elapsed();
         let fresh = age <= MAX_ACTIVATION_TOKEN_AGE;
         let verdict_trusted = token_data
@@ -10507,13 +11154,23 @@ impl XdgActivationHandler for KylverState {
         let is_external = token_data.client_id.is_none();
 
         if fresh && (is_external || verdict_trusted) {
-            if let Some(win) = self.core.window(id) {
-                let ws = win.workspace;
-                if ws != self.core.active_workspace() {
-                    self.dispatch(Action::SwitchWorkspace(ws));
+            if let Some(win) = self.core.window(id).cloned() {
+                if win.stashed {
+                    let target_workspace = self.core.active_workspace();
+                    self.dispatch(Action::UnstashWindow {
+                        id,
+                        target_workspace,
+                    });
+                } else {
+                    let ws = win.workspace;
+                    if ws != self.core.active_workspace() {
+                        self.dispatch(Action::SwitchWorkspace(ws));
+                    }
+                    self.dispatch(Action::FocusWindow { id });
                 }
+            } else {
+                self.dispatch(Action::FocusWindow { id });
             }
-            self.dispatch(Action::FocusWindow { id });
         } else {
             let reason = if !fresh {
                 "stale-token"
@@ -10725,8 +11382,6 @@ delegate_xdg_dialog!(KylverState);
 delegate_xdg_system_bell!(KylverState);
 delegate_foreign_toplevel_list!(KylverState);
 delegate_seat!(KylverState);
-delegate_data_device!(KylverState);
-delegate_primary_selection!(KylverState);
 delegate_viewporter!(KylverState);
 delegate_single_pixel_buffer!(KylverState);
 delegate_fractional_scale!(KylverState);
@@ -15010,6 +15665,895 @@ mod tests {
             !client.last_states.contains(&suspended_code),
             "closing a stashed Wayland window must clear xdg_toplevel::State::Suspended first"
         );
+    }
+
+    #[test]
+    fn overview_close_save_changes_modal_rescue_unstashes_parent_and_focuses_dialog_via_set_parent_and_activation()
+     {
+        use wayland_client::protocol::{wl_compositor, wl_registry, wl_surface};
+        use wayland_protocols::xdg::{
+            activation::v1::client::{
+                xdg_activation_token_v1::{self, XdgActivationTokenV1},
+                xdg_activation_v1::{self, XdgActivationV1},
+            },
+            shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
+        };
+
+        #[derive(Default)]
+        struct RescueClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            activation: Option<XdgActivationV1>,
+            tokens: Vec<String>,
+        }
+
+        impl wayland_client::Dispatch<wl_registry::WlRegistry, ()> for RescueClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                qh: &wayland_client::QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind(name, version.min(5), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        "xdg_activation_v1" => {
+                            state.activation = Some(registry.bind(name, 1, qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl wayland_client::Dispatch<wl_compositor::WlCompositor, ()> for RescueClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_compositor::WlCompositor,
+                _: wl_compositor::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl wayland_client::Dispatch<wl_surface::WlSurface, ()> for RescueClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_surface::WlSurface,
+                _: wl_surface::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl wayland_client::Dispatch<xdg_wm_base::XdgWmBase, ()> for RescueClient {
+            fn event(
+                _: &mut Self,
+                wm: &xdg_wm_base::XdgWmBase,
+                ev: xdg_wm_base::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = ev {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl wayland_client::Dispatch<xdg_surface::XdgSurface, ()> for RescueClient {
+            fn event(
+                _: &mut Self,
+                surf: &xdg_surface::XdgSurface,
+                ev: xdg_surface::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = ev {
+                    surf.ack_configure(serial);
+                }
+            }
+        }
+        impl wayland_client::Dispatch<xdg_toplevel::XdgToplevel, ()> for RescueClient {
+            fn event(
+                _: &mut Self,
+                _: &xdg_toplevel::XdgToplevel,
+                _: xdg_toplevel::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl wayland_client::Dispatch<XdgActivationV1, ()> for RescueClient {
+            fn event(
+                _: &mut Self,
+                _: &XdgActivationV1,
+                _: xdg_activation_v1::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl wayland_client::Dispatch<XdgActivationTokenV1, ()> for RescueClient {
+            fn event(
+                state: &mut Self,
+                _: &XdgActivationTokenV1,
+                ev: xdg_activation_token_v1::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+                if let xdg_activation_token_v1::Event::Done { token } = ev {
+                    state.tokens.push(token);
+                }
+            }
+        }
+
+        let pump_rescue = |display: &mut Display<KylverState>,
+                           state: &mut KylverState,
+                           conn: &wayland_client::Connection,
+                           queue: &mut wayland_client::EventQueue<RescueClient>,
+                           client: &mut RescueClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(guard) = conn.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = queue.dispatch_pending(client);
+            }
+        };
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-close-rescue-test".to_owned(),
+            Size::new(1600, 900),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let (srv, cli) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        display
+            .handle()
+            .insert_client(srv, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = wayland_client::Connection::from_socket(cli).expect("connect");
+        let mut queue = conn.new_event_queue::<RescueClient>();
+        let qh = queue.handle();
+        let mut client = RescueClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+        pump_rescue(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let compositor = client.compositor.clone().expect("wl_compositor");
+        let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+        let activation = client.activation.clone().expect("xdg_activation_v1");
+
+        // --- Scenario A: Stashed window responds to overview close with a `set_parent` modal ---
+        let parent_surf = compositor.create_surface(&qh, ());
+        let parent_xdg = wm_base.get_xdg_surface(&parent_surf, &qh, ());
+        let parent_tl = parent_xdg.get_toplevel(&qh, ());
+        parent_surf.commit();
+        pump_rescue(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let parent_id = *state.windows.keys().next().expect("parent window");
+        state.dispatch(Action::StashFocused);
+        assert!(state.core.is_window_stashed(parent_id));
+
+        state.dispatch(Action::OpenOverview);
+        assert!(state.core.is_overview_active());
+        assert!(state.close_window(parent_id));
+        pump_rescue(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        // Client opens a "Save changes?" transient child with `xdg_toplevel::set_parent`.
+        let modal_surf = compositor.create_surface(&qh, ());
+        let modal_xdg = wm_base.get_xdg_surface(&modal_surf, &qh, ());
+        let modal_tl = modal_xdg.get_toplevel(&qh, ());
+        modal_tl.set_parent(Some(&parent_tl));
+        modal_surf.commit();
+        pump_rescue(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let modal_id = state
+            .windows
+            .keys()
+            .copied()
+            .find(|&id| id != parent_id)
+            .expect("modal window");
+        assert!(
+            !state.core.is_overview_active(),
+            "close-triggered Save Changes modal must exit overview automatically"
+        );
+        assert!(
+            !state.core.is_window_stashed(parent_id),
+            "parent window must be unstashed automatically when rescuing its Save Changes modal"
+        );
+        assert_eq!(
+            state.core.focused_window(),
+            Some(modal_id),
+            "Save Changes modal dialog must receive focus immediately"
+        );
+
+        // --- Scenario B: Off-workspace window on WS 2 responds to overview close via xdg_activation_v1 ---
+        state.dispatch(Action::SwitchWorkspace(2));
+        let doc_surf = compositor.create_surface(&qh, ());
+        let doc_xdg = wm_base.get_xdg_surface(&doc_surf, &qh, ());
+        let _doc_tl = doc_xdg.get_toplevel(&qh, ());
+        doc_surf.commit();
+        pump_rescue(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let doc_id = state
+            .windows
+            .keys()
+            .copied()
+            .find(|&id| id != parent_id && id != modal_id)
+            .expect("doc window on WS 2");
+        assert_eq!(state.core.window(doc_id).expect("doc").workspace, 2);
+
+        // Switch back to WS 1, open overview, and close the off-workspace WS 2 window.
+        state.dispatch(Action::SwitchWorkspace(1));
+        state.dispatch(Action::OpenOverview);
+        assert!(state.core.is_overview_active());
+        assert!(state.close_window(doc_id));
+        pump_rescue(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        // Client fires an unserialed xdg_activation_v1 request on `doc_surf`.
+        let tok_obj = activation.get_activation_token(&qh, ());
+        tok_obj.commit();
+        pump_rescue(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let token_str = client.tokens.pop().expect("activation token");
+        activation.activate(token_str, &doc_surf);
+        pump_rescue(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        assert!(
+            !state.core.is_overview_active(),
+            "close-triggered xdg_activation_v1 rescue must exit overview"
+        );
+        assert_eq!(
+            state.core.active_workspace(),
+            2,
+            "overview rescue must land directly on the closed window's workspace"
+        );
+        assert_eq!(
+            state.core.focused_window(),
+            Some(doc_id),
+            "rescued off-workspace window must receive focus"
+        );
+    }
+
+    #[test]
+    fn stash_hybrid_freeze_sync_activity_snapshot_explicit_sync_and_second_window_thaw_e2e() {
+        use kylver_protocol::ipc::ActivitySnapshot;
+        use kylver_protocol::wayland::client::kylver_shell_manager_v1::{
+            self as ClientShellMgrMod, KylverShellManagerV1 as ClientShellMgr,
+        };
+        use std::os::fd::BorrowedFd;
+        use std::sync::Mutex as StdMutex;
+        use wayland_client::protocol::wl_registry;
+
+        struct RecordingFreezer {
+            unit_for_pid: HashMap<u32, String>,
+            frozen: Arc<StdMutex<Vec<String>>>,
+            thawed: Arc<StdMutex<Vec<String>>>,
+        }
+
+        impl crate::stash::UnitFreezer for RecordingFreezer {
+            fn resolve_unit_for_pidfd(&self, _pidfd: BorrowedFd<'_>, pid: u32) -> Option<String> {
+                self.unit_for_pid.get(&pid).cloned()
+            }
+            fn freeze_unit(&mut self, unit: &str) -> Result<(), String> {
+                self.frozen.lock().expect("lock").push(unit.to_owned());
+                Ok(())
+            }
+            fn thaw_unit(&mut self, unit: &str) -> Result<(), String> {
+                self.thawed.lock().expect("lock").push(unit.to_owned());
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct ShellV6Client {
+            manager: Option<ClientShellMgr>,
+        }
+
+        impl wayland_client::Dispatch<wl_registry::WlRegistry, ()> for ShellV6Client {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                ev: wl_registry::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                qh: &wayland_client::QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                    && interface == "kylver_shell_manager_v1"
+                {
+                    assert_eq!(version, 6, "compositor must advertise kylver_shell_v1 v6");
+                    state.manager = Some(registry.bind(name, 6, qh, ()));
+                }
+            }
+        }
+        impl wayland_client::Dispatch<ClientShellMgr, ()> for ShellV6Client {
+            fn event(
+                _: &mut Self,
+                _: &ClientShellMgr,
+                _: ClientShellMgrMod::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-stash-v6-e2e-test".to_owned(),
+            Size::new(1600, 900),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let frozen_log = Arc::new(StdMutex::new(Vec::new()));
+        let thawed_log = Arc::new(StdMutex::new(Vec::new()));
+        let my_pid = std::process::id();
+        let mut unit_for_pid = HashMap::new();
+        unit_for_pid.insert(my_pid, "app-editor-1.scope".to_owned());
+        state.stash.set_freezer(Box::new(RecordingFreezer {
+            unit_for_pid,
+            frozen: Arc::clone(&frozen_log),
+            thawed: Arc::clone(&thawed_log),
+        }));
+
+        // Connect trusted shell client (v6) and regular app client.
+        let (srv_sh, cli_sh) = std::os::unix::net::UnixStream::pair().expect("shell pair");
+        display
+            .handle()
+            .insert_client(srv_sh, Arc::new(ClientState::trusted_shell()))
+            .expect("insert shell");
+        let conn_sh = wayland_client::Connection::from_socket(cli_sh).expect("shell conn");
+        let mut q_sh = conn_sh.new_event_queue::<ShellV6Client>();
+        let qh_sh = q_sh.handle();
+        let mut shell_client = ShellV6Client::default();
+        let _reg_sh = conn_sh.display().get_registry(&qh_sh, ());
+
+        let (srv_app, cli_app) = std::os::unix::net::UnixStream::pair().expect("app pair");
+        display
+            .handle()
+            .insert_client(srv_app, Arc::new(ClientState::default()))
+            .expect("insert app");
+        let conn_app = wayland_client::Connection::from_socket(cli_app).expect("app conn");
+        let mut q_app = conn_app.new_event_queue::<DesktopProtoClient>();
+        let qh_app = q_app.handle();
+        let mut app_client = DesktopProtoClient::default();
+        let _reg_app = conn_app.display().get_registry(&qh_app, ());
+
+        let pump_both = |display: &mut Display<KylverState>,
+                         state: &mut KylverState,
+                         conn_sh: &wayland_client::Connection,
+                         q_sh: &mut wayland_client::EventQueue<ShellV6Client>,
+                         shell_client: &mut ShellV6Client,
+                         conn_app: &wayland_client::Connection,
+                         q_app: &mut wayland_client::EventQueue<DesktopProtoClient>,
+                         app_client: &mut DesktopProtoClient| {
+            for _ in 0..4 {
+                let _ = conn_sh.flush();
+                let _ = conn_app.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(g) = conn_sh.prepare_read() {
+                    let _ = g.read();
+                }
+                let _ = q_sh.dispatch_pending(shell_client);
+                if let Some(g) = conn_app.prepare_read() {
+                    let _ = g.read();
+                }
+                let _ = q_app.dispatch_pending(app_client);
+            }
+        };
+
+        pump_both(
+            &mut display,
+            &mut state,
+            &conn_sh,
+            &mut q_sh,
+            &mut shell_client,
+            &conn_app,
+            &mut q_app,
+            &mut app_client,
+        );
+
+        let shell_mgr = shell_client.manager.clone().expect("shell v6 manager");
+        let compositor = app_client.compositor.clone().expect("wl_compositor");
+        let wm_base = app_client.wm_base.clone().expect("xdg_wm_base");
+
+        // Map app window 1 with non-terminal app_id.
+        let s1 = compositor.create_surface(&qh_app, ());
+        let x1 = wm_base.get_xdg_surface(&s1, &qh_app, ());
+        let t1 = x1.get_toplevel(&qh_app, ());
+        t1.set_app_id("org.example.editor".to_owned());
+        s1.commit();
+        pump_both(
+            &mut display,
+            &mut state,
+            &conn_sh,
+            &mut q_sh,
+            &mut shell_client,
+            &conn_app,
+            &mut q_app,
+            &mut app_client,
+        );
+        let w1 = *state.windows.keys().next().expect("w1");
+
+        // 1. Before shell sends sync_activity_snapshot, fail-safe holds freeze!
+        assert!(!state.stash.is_activity_snapshot_fresh());
+        state.dispatch(Action::StashFocused);
+        assert!(state.core.is_window_stashed(w1));
+        assert!(!state.tick_stash_suspend(Instant::now() + Duration::from_secs(2)));
+        assert!(frozen_log.lock().expect("lock").is_empty());
+
+        // 2. Shell sends empty sync_activity_snapshot over kylver_shell_v1 v6, while explicit sync
+        //    acquire is unsignaled -> freeze defers until explicit sync signals!
+        state.test_unsignaled_sync_windows.insert(w1);
+        shell_mgr.sync_activity_snapshot(
+            serde_json::to_string(&ActivitySnapshot::default()).expect("json"),
+        );
+        pump_both(
+            &mut display,
+            &mut state,
+            &conn_sh,
+            &mut q_sh,
+            &mut shell_client,
+            &conn_app,
+            &mut q_app,
+            &mut app_client,
+        );
+        assert!(state.stash.is_activity_snapshot_fresh());
+        let t_due = Instant::now() + Duration::from_secs(2);
+        assert!(!state.tick_stash_suspend(t_due));
+        assert!(frozen_log.lock().expect("lock").is_empty());
+        assert!(
+            state
+                .next_stash_freeze_deadline(t_due)
+                .is_some_and(|d| d >= Duration::from_millis(crate::stash::FREEZE_DEFER_POLL_MS)),
+            "explicit-sync deferral must reschedule >= 50ms later to avoid 100% CPU spin"
+        );
+
+        // Explicit sync signals -> after 50ms defer poll window, tick freezes w1's isolated scope!
+        state.test_unsignaled_sync_windows.remove(&w1);
+        assert!(
+            state.tick_stash_suspend(
+                t_due + Duration::from_millis(crate::stash::FREEZE_DEFER_POLL_MS)
+            )
+        );
+        assert_eq!(
+            state.core.window(w1).expect("w1").stash_suspend_state,
+            StashSuspendState::ProcessFrozen
+        );
+        assert!(!state.should_ping_window(w1));
+        assert_eq!(
+            frozen_log.lock().expect("lock").as_slice(),
+            &["app-editor-1.scope".to_owned()]
+        );
+
+        // 3. Shell pushes active_media_pids containing client's kernel-verified PID ->
+        //    immediate ThawUnit + StashedExempt + clears State::Suspended!
+        shell_mgr.sync_activity_snapshot(
+            serde_json::to_string(&ActivitySnapshot {
+                active_media_pids: vec![my_pid],
+                active_media_app_names: Vec::new(),
+                dbus_service_pids: Vec::new(),
+            })
+            .expect("json"),
+        );
+        pump_both(
+            &mut display,
+            &mut state,
+            &conn_sh,
+            &mut q_sh,
+            &mut shell_client,
+            &conn_app,
+            &mut q_app,
+            &mut app_client,
+        );
+        assert_eq!(
+            state.core.window(w1).expect("w1").stash_suspend_state,
+            StashSuspendState::StashedExempt
+        );
+        assert_eq!(thawed_log.lock().expect("lock").len(), 1);
+        assert!(state.should_ping_window(w1));
+
+        // 4. Media stops -> re-freezes after grace; then mapping a 2nd window in the same scope
+        //    immediately calls ThawUnit and downgrades w1 to WaylandSuspended!
+        shell_mgr.sync_activity_snapshot(
+            serde_json::to_string(&ActivitySnapshot::default()).expect("json"),
+        );
+        pump_both(
+            &mut display,
+            &mut state,
+            &conn_sh,
+            &mut q_sh,
+            &mut shell_client,
+            &conn_app,
+            &mut q_app,
+            &mut app_client,
+        );
+        assert!(state.tick_stash_suspend(Instant::now() + Duration::from_secs(2)));
+        assert_eq!(
+            state.core.window(w1).expect("w1").stash_suspend_state,
+            StashSuspendState::ProcessFrozen
+        );
+
+        let s2 = compositor.create_surface(&qh_app, ());
+        let x2 = wm_base.get_xdg_surface(&s2, &qh_app, ());
+        let _t2 = x2.get_toplevel(&qh_app, ());
+        s2.commit();
+        pump_both(
+            &mut display,
+            &mut state,
+            &conn_sh,
+            &mut q_sh,
+            &mut shell_client,
+            &conn_app,
+            &mut q_app,
+            &mut app_client,
+        );
+        assert_eq!(
+            state.core.window(w1).expect("w1").stash_suspend_state,
+            StashSuspendState::WaylandSuspended,
+            "mapping a 2nd window in a frozen scope must immediately thaw & downgrade to WaylandSuspended"
+        );
+        assert_eq!(thawed_log.lock().expect("lock").len(), 2);
+
+        // 5. Shell destroys its manager -> activity snapshot immediately becomes stale (fail-safe).
+        shell_mgr.destroy();
+        pump_both(
+            &mut display,
+            &mut state,
+            &conn_sh,
+            &mut q_sh,
+            &mut shell_client,
+            &conn_app,
+            &mut q_app,
+            &mut app_client,
+        );
+        assert!(
+            !state.stash.is_activity_snapshot_fresh(),
+            "disconnecting kylver-shell must mark activity snapshot stale to hold new FreezeUnit calls"
+        );
+    }
+
+    #[test]
+    fn stash_per_client_flush_backpressure_and_exact_selection_owner_tracking_and_takeover() {
+        use kylver_protocol::ipc::ActivitySnapshot;
+        use std::os::fd::BorrowedFd;
+        use std::sync::Mutex as StdMutex;
+        use wayland_client::protocol::{
+            wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source,
+            wl_registry, wl_seat, wl_surface,
+        };
+        use wayland_protocols::wp::primary_selection::zv1::client::{
+            zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
+            zwp_primary_selection_device_v1::{self, ZwpPrimarySelectionDeviceV1},
+            zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1,
+            zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
+        };
+        use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+        struct RecordingFreezer {
+            unit_for_pid: HashMap<u32, String>,
+            frozen: Arc<StdMutex<Vec<String>>>,
+            thawed: Arc<StdMutex<Vec<String>>>,
+        }
+
+        impl crate::stash::UnitFreezer for RecordingFreezer {
+            fn resolve_unit_for_pidfd(&self, _pidfd: BorrowedFd<'_>, pid: u32) -> Option<String> {
+                self.unit_for_pid.get(&pid).cloned()
+            }
+            fn resolve_unit_for_activity_pid(&self, _pid: u32) -> Option<String> {
+                None
+            }
+            fn freeze_unit(&mut self, unit: &str) -> Result<(), String> {
+                self.frozen.lock().expect("lock").push(unit.to_owned());
+                Ok(())
+            }
+            fn thaw_unit(&mut self, unit: &str) -> Result<(), String> {
+                self.thawed.lock().expect("lock").push(unit.to_owned());
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct SelectionAppClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            seat: Option<wl_seat::WlSeat>,
+            data_mgr: Option<wl_data_device_manager::WlDataDeviceManager>,
+            primary_mgr: Option<ZwpPrimarySelectionDeviceManagerV1>,
+        }
+
+        impl wayland_client::Dispatch<wl_registry::WlRegistry, ()> for SelectionAppClient {
+            fn event(
+                state: &mut Self,
+                reg: &wl_registry::WlRegistry,
+                ev: wl_registry::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                qh: &wayland_client::QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(reg.bind(name, version.min(5), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(reg.bind(name, version.min(6), qh, ()));
+                        }
+                        "wl_seat" => {
+                            state.seat = Some(reg.bind(name, version.min(8), qh, ()));
+                        }
+                        "wl_data_device_manager" => {
+                            state.data_mgr = Some(reg.bind(name, version.min(3), qh, ()));
+                        }
+                        "zwp_primary_selection_device_manager_v1" => {
+                            state.primary_mgr = Some(reg.bind(name, 1, qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        macro_rules! noop_sel_dispatch {
+            ($($ty:ty),* $(,)?) => {
+                $(
+                    impl wayland_client::Dispatch<$ty, ()> for SelectionAppClient {
+                        fn event(
+                            _: &mut Self,
+                            _: &$ty,
+                            _: <$ty as wayland_client::Proxy>::Event,
+                            _: &(),
+                            _: &wayland_client::Connection,
+                            _: &wayland_client::QueueHandle<Self>,
+                        ) {
+                        }
+                    }
+                )*
+            };
+        }
+        noop_sel_dispatch!(
+            wl_compositor::WlCompositor,
+            wl_surface::WlSurface,
+            wl_seat::WlSeat,
+            wl_data_device_manager::WlDataDeviceManager,
+            wl_data_source::WlDataSource,
+            wl_data_offer::WlDataOffer,
+            ZwpPrimarySelectionDeviceManagerV1,
+            ZwpPrimarySelectionSourceV1,
+            ZwpPrimarySelectionOfferV1,
+            xdg_toplevel::XdgToplevel,
+        );
+        impl wayland_client::Dispatch<wl_data_device::WlDataDevice, ()> for SelectionAppClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_data_device::WlDataDevice,
+                _: wl_data_device::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+            }
+            wayland_client::event_created_child!(SelectionAppClient, wl_data_device::WlDataDevice, [
+                wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
+            ]);
+        }
+        impl wayland_client::Dispatch<ZwpPrimarySelectionDeviceV1, ()> for SelectionAppClient {
+            fn event(
+                _: &mut Self,
+                _: &ZwpPrimarySelectionDeviceV1,
+                _: zwp_primary_selection_device_v1::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+            }
+            wayland_client::event_created_child!(SelectionAppClient, ZwpPrimarySelectionDeviceV1, [
+                zwp_primary_selection_device_v1::EVT_DATA_OFFER_OPCODE => (ZwpPrimarySelectionOfferV1, ()),
+            ]);
+        }
+        impl wayland_client::Dispatch<xdg_wm_base::XdgWmBase, ()> for SelectionAppClient {
+            fn event(
+                _: &mut Self,
+                wm: &xdg_wm_base::XdgWmBase,
+                ev: xdg_wm_base::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = ev {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl wayland_client::Dispatch<xdg_surface::XdgSurface, ()> for SelectionAppClient {
+            fn event(
+                _: &mut Self,
+                surf: &xdg_surface::XdgSurface,
+                ev: xdg_surface::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = ev {
+                    surf.ack_configure(serial);
+                }
+            }
+        }
+
+        let pump_sel = |display: &mut Display<KylverState>,
+                        state: &mut KylverState,
+                        conn: &wayland_client::Connection,
+                        q: &mut wayland_client::EventQueue<SelectionAppClient>,
+                        c: &mut SelectionAppClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = state.flush_display_clients(display);
+                if let Some(g) = conn.prepare_read() {
+                    let _ = g.read();
+                }
+                let _ = q.dispatch_pending(c);
+            }
+        };
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-sel-backpressure-test".to_owned(),
+            Size::new(1600, 900),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let frozen_log = Arc::new(StdMutex::new(Vec::new()));
+        let thawed_log = Arc::new(StdMutex::new(Vec::new()));
+        let my_pid = std::process::id();
+        let mut unit_for_pid = HashMap::new();
+        unit_for_pid.insert(my_pid, "app-notes-1.scope".to_owned());
+        state.stash.set_freezer(Box::new(RecordingFreezer {
+            unit_for_pid,
+            frozen: Arc::clone(&frozen_log),
+            thawed: Arc::clone(&thawed_log),
+        }));
+        state.on_shell_activity_snapshot(ActivitySnapshot::default());
+
+        let (srv, cli) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let srv_client = display
+            .handle()
+            .insert_client(srv, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let client_id = srv_client.id();
+        let conn = wayland_client::Connection::from_socket(cli).expect("conn");
+        let mut q = conn.new_event_queue::<SelectionAppClient>();
+        let qh = q.handle();
+        let mut client = SelectionAppClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+        pump_sel(&mut display, &mut state, &conn, &mut q, &mut client);
+
+        let compositor = client.compositor.clone().expect("compositor");
+        let wm_base = client.wm_base.clone().expect("wm_base");
+        let seat = client.seat.clone().expect("seat");
+        let data_mgr = client.data_mgr.clone().expect("data_mgr");
+        let primary_mgr = client.primary_mgr.clone().expect("primary_mgr");
+
+        let surf = compositor.create_surface(&qh, ());
+        let xdg = wm_base.get_xdg_surface(&surf, &qh, ());
+        let tl = xdg.get_toplevel(&qh, ());
+        tl.set_app_id("org.example.notes".to_owned());
+        surf.commit();
+        pump_sel(&mut display, &mut state, &conn, &mut q, &mut client);
+        let w1 = *state.windows.keys().next().expect("w1");
+
+        // 1. Client sets BOTH clipboard and primary selection via native Wayland devices.
+        let data_dev = data_mgr.get_data_device(&seat, &qh, ());
+        let data_src = data_mgr.create_data_source(&qh, ());
+        data_src.offer("text/plain;charset=utf-8".to_owned());
+        data_dev.set_selection(Some(&data_src), 1);
+
+        let prim_dev = primary_mgr.get_device(&seat, &qh, ());
+        let prim_src = primary_mgr.create_source(&qh, ());
+        prim_src.offer("text/plain;charset=utf-8".to_owned());
+        prim_dev.set_selection(Some(&prim_src), 2);
+        pump_sel(&mut display, &mut state, &conn, &mut q, &mut client);
+
+        assert_eq!(state.clipboard_owner_client, Some(client_id.clone()));
+        assert_eq!(
+            state.primary_selection_owner_client,
+            Some(client_id.clone())
+        );
+
+        // Stash w1: selection ownership blocks FreezeUnit.
+        state.dispatch(Action::StashFocused);
+        assert!(!state.tick_stash_suspend(Instant::now() + Duration::from_secs(2)));
+        assert!(frozen_log.lock().expect("lock").is_empty());
+
+        // 2. Compositor takeover (`publish_compositor_clipboard`) clears `clipboard_owner_client`!
+        assert!(state.publish_compositor_clipboard(vec![(
+            "text/plain".to_owned(),
+            b"compositor-takeover".to_vec()
+        )]));
+        assert_eq!(state.clipboard_owner_client, None);
+        // Primary selection is still owned by client -> still holds freeze.
+        assert!(!state.tick_stash_suspend(Instant::now() + Duration::from_secs(2)));
+        assert!(frozen_log.lock().expect("lock").is_empty());
+
+        // Destroy primary selection source -> now w1 becomes freeze-eligible and freezes after grace!
+        prim_src.destroy();
+        pump_sel(&mut display, &mut state, &conn, &mut q, &mut client);
+        assert_eq!(state.primary_selection_owner_client, None);
+        assert!(state.tick_stash_suspend(Instant::now() + Duration::from_secs(2)));
+        assert_eq!(
+            state.core.window(w1).expect("w1").stash_suspend_state,
+            StashSuspendState::ProcessFrozen
+        );
+
+        // 3. Per-client `WouldBlock` backpressure thaw: 2 ticks (< threshold) stay frozen,
+        //    a clean `flush_display_clients` resets the counter, then 3 consecutive `WouldBlock`
+        //    ticks proactively thaw w1 to `WaylandSuspended`!
+        state.on_frozen_client_flush_would_block(&client_id);
+        state.on_frozen_client_flush_would_block(&client_id);
+        assert_eq!(
+            state.core.window(w1).expect("w1").stash_suspend_state,
+            StashSuspendState::ProcessFrozen
+        );
+        state
+            .flush_display_clients(&mut display)
+            .expect("clean flush resets per-client backpressure streak");
+        state.on_frozen_client_flush_would_block(&client_id);
+        state.on_frozen_client_flush_would_block(&client_id);
+        assert_eq!(
+            state.core.window(w1).expect("w1").stash_suspend_state,
+            StashSuspendState::ProcessFrozen
+        );
+        state.on_frozen_client_flush_would_block(&client_id);
+        assert_eq!(
+            state.core.window(w1).expect("w1").stash_suspend_state,
+            StashSuspendState::WaylandSuspended,
+            "3 consecutive per-client WouldBlock flushes must proactively thaw frozen client"
+        );
+        assert_eq!(thawed_log.lock().expect("lock").len(), 1);
     }
 
     #[test]

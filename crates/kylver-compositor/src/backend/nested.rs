@@ -2406,6 +2406,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 needs_redraw = true;
             }
 
+            if state.tick_stash_suspend(Instant::now()) {
+                needs_redraw = true;
+            }
             if state.tick_night_light() {
                 needs_redraw = true;
             }
@@ -2774,8 +2777,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             state.shell.flush_frame_dones();
             state.rune_surfaces.flush_frame_dones();
 
-            display
-                .flush_clients()
+            state
+                .flush_display_clients(&mut display)
                 .context("Wayland client flush failed")?;
 
             let now = Instant::now();
@@ -2792,6 +2795,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     xwayland.as_ref().and_then(|xw| xw.next_wakeup(now)),
                     state.night_light.next_wakeup(now),
                     state.next_idle_deadline(now),
+                    state.next_stash_freeze_deadline(now),
                     state.next_key_repeat_deadline(now),
                     logind.next_deadline(now),
                     locker_supervisor.next_deadline(now),

@@ -34,7 +34,7 @@ pub const VOLUME_MIN: f64 = 0.0;
 /// Maximum clamped linear audio volume (`150%`).
 pub const VOLUME_MAX: f64 = 1.5;
 
-/// Metadata for a single discovered PipeWire audio node.
+/// Metadata for a single discovered PipeWire audio/video node.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PipeWireNode {
     /// PipeWire numeric object ID.
@@ -48,12 +48,32 @@ pub struct PipeWireNode {
     /// Owning application name or process binary, if present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_name: Option<String>,
+    /// Kernel-verified process ID (`pipewire.sec.pid`) resolved from the owning
+    /// `PipeWire:Interface:Client` via `client.id` (never populated from client-supplied
+    /// `application.process.id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sec_pid: Option<u32>,
     /// PipeWire node state (`"running"`, `"idle"`, `"suspended"`, ...).
     pub state: String,
     /// `true` when this node is a running audio playback stream.
     pub is_active_playback: bool,
+    /// `true` when this node is a running audio capture/input stream (`Stream/Input/Audio`).
+    #[serde(default)]
+    pub is_active_audio_capture: bool,
+    /// `true` when this node is a running video playback or capture stream
+    /// (`Stream/Output/Video` or `Stream/Input/Video`).
+    #[serde(default)]
+    pub is_active_video_stream: bool,
     /// `true` when this node is a running microphone capture stream from a known screen recorder.
     pub is_recording_mic: bool,
+}
+
+impl PipeWireNode {
+    /// Returns `true` when this node is any running audio or video stream (playback or capture).
+    #[must_use]
+    pub const fn is_active_media_stream(&self) -> bool {
+        self.is_active_playback || self.is_active_audio_capture || self.is_active_video_stream
+    }
 }
 
 /// Direction of an active PipeWire audio stream.
@@ -105,6 +125,10 @@ pub struct AudioStream {
     /// Application name owning this stream.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_name: Option<String>,
+    /// Kernel-verified process ID (`pipewire.sec.pid`) resolved via the owning
+    /// `PipeWire:Interface:Client`, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sec_pid: Option<u32>,
     /// Stream direction (`Playback` or `Record`).
     pub direction: AudioStreamDirection,
     /// Linear perceptual volume in `0.0..=1.5` (`1.0` == `100%`).
@@ -316,12 +340,37 @@ pub fn parse_pw_dump_audio(raw: &str) -> Result<ParsedPwDump, ServiceError> {
     let mut default_source_name: Option<String> = None;
     let mut configured_source_name: Option<String> = None;
     let mut device_meta: HashMap<u32, DeviceRouteMeta> = HashMap::new();
+    let mut client_sec_pids: HashMap<u32, u32> = HashMap::new();
 
     for entry in &entries {
         let Some(kind) = entry.get("type").and_then(serde_json::Value::as_str) else {
             continue;
         };
-        if kind == "PipeWire:Interface:Metadata" {
+        if kind == "PipeWire:Interface:Client" {
+            let Some(client_id) = entry
+                .get("id")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+            else {
+                continue;
+            };
+            // Strictly trust kernel socket credentials (`pipewire.sec.pid`), never client-supplied
+            // `application.process.id`.
+            let sec_pid = entry
+                .get("info")
+                .and_then(|i| i.get("props"))
+                .or_else(|| entry.get("props"))
+                .and_then(|p| p.get("pipewire.sec.pid"))
+                .and_then(|v| {
+                    v.as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u32>().ok()))
+                })
+                .filter(|&pid| pid > 0);
+            if let Some(pid) = sec_pid {
+                client_sec_pids.insert(client_id, pid);
+            }
+        } else if kind == "PipeWire:Interface:Metadata" {
             let is_default_meta = entry
                 .get("props")
                 .and_then(|p| p.get("metadata.name"))
@@ -448,16 +497,22 @@ pub fn parse_pw_dump_audio(raw: &str) -> Result<ParsedPwDump, ServiceError> {
         let media_class = get_prop("media.class").unwrap_or_default();
         let app_name =
             get_prop("application.name").or_else(|| get_prop("application.process.binary"));
+        let sec_pid = get_prop_u32("client.id").and_then(|cid| client_sec_pids.get(&cid).copied());
 
         let is_running = state.eq_ignore_ascii_case("running");
         let is_playback_stream = media_class.eq_ignore_ascii_case("Stream/Output/Audio")
             || media_class.eq_ignore_ascii_case("Audio/Stream/Output");
         let is_record_stream = media_class.eq_ignore_ascii_case("Stream/Input/Audio")
             || media_class.eq_ignore_ascii_case("Audio/Stream/Input");
+        let is_video_stream = media_class.eq_ignore_ascii_case("Stream/Output/Video")
+            || media_class.eq_ignore_ascii_case("Stream/Input/Video")
+            || media_class.eq_ignore_ascii_case("Video/Stream/Output")
+            || media_class.eq_ignore_ascii_case("Video/Stream/Input");
         let is_active_playback = is_running && is_playback_stream;
-        let is_recording_mic = is_running
-            && is_record_stream
-            && app_name.as_deref().is_some_and(is_screen_recorder_app);
+        let is_active_audio_capture = is_running && is_record_stream;
+        let is_active_video_stream = is_running && is_video_stream;
+        let is_recording_mic =
+            is_active_audio_capture && app_name.as_deref().is_some_and(is_screen_recorder_app);
 
         nodes.push(PipeWireNode {
             id,
@@ -465,8 +520,11 @@ pub fn parse_pw_dump_audio(raw: &str) -> Result<ParsedPwDump, ServiceError> {
             description: description.clone(),
             media_class: media_class.clone(),
             app_name: app_name.clone(),
+            sec_pid,
             state: state.clone(),
             is_active_playback,
+            is_active_audio_capture,
+            is_active_video_stream,
             is_recording_mic,
         });
 
@@ -514,6 +572,7 @@ pub fn parse_pw_dump_audio(raw: &str) -> Result<ParsedPwDump, ServiceError> {
                 name,
                 description,
                 app_name,
+                sec_pid,
                 direction: AudioStreamDirection::Playback,
                 volume,
                 volume_pct,
@@ -526,6 +585,7 @@ pub fn parse_pw_dump_audio(raw: &str) -> Result<ParsedPwDump, ServiceError> {
                 name,
                 description,
                 app_name,
+                sec_pid,
                 direction: AudioStreamDirection::Record,
                 volume,
                 volume_pct,
@@ -778,6 +838,7 @@ pub fn parse_pactl_streams_json(
             name,
             description,
             app_name,
+            sec_pid: None,
             direction,
             volume,
             volume_pct,
@@ -1463,5 +1524,136 @@ mod tests {
         assert_eq!(snap.playback_streams().len(), 1);
         assert!(snap.default_sink().is_some());
         assert!(snap.default_source().is_some());
+    }
+
+    #[test]
+    fn resolves_kernel_sec_pid_via_client_id_ignoring_spoofed_application_pid_and_detects_video_streams()
+     {
+        let dump = r#"[
+            {
+                "id": 100,
+                "type": "PipeWire:Interface:Client",
+                "info": {
+                    "props": {
+                        "pipewire.sec.pid": 4242,
+                        "application.process.id": 9999
+                    }
+                }
+            },
+            {
+                "id": 101,
+                "type": "PipeWire:Interface:Client",
+                "info": {
+                    "props": {
+                        "pipewire.sec.pid": "5150"
+                    }
+                }
+            },
+            {
+                "id": 200,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "state": "running",
+                    "props": {
+                        "node.name": "spotify-audio",
+                        "media.class": "Stream/Output/Audio",
+                        "application.name": "Spotify",
+                        "client.id": 100,
+                        "application.process.id": 9999
+                    }
+                }
+            },
+            {
+                "id": 201,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "state": "running",
+                    "props": {
+                        "node.name": "obs-video-out",
+                        "media.class": "Stream/Output/Video",
+                        "application.name": "OBS",
+                        "client.id": 101
+                    }
+                }
+            },
+            {
+                "id": 202,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "state": "running",
+                    "props": {
+                        "node.name": "zoom-cam-in",
+                        "media.class": "Stream/Input/Video",
+                        "application.name": "Zoom",
+                        "client.id": 101
+                    }
+                }
+            },
+            {
+                "id": 203,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "state": "idle",
+                    "props": {
+                        "node.name": "idle-video",
+                        "media.class": "Stream/Input/Video",
+                        "application.name": "IdleCam",
+                        "client.id": 101
+                    }
+                }
+            },
+            {
+                "id": 204,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "state": "running",
+                    "props": {
+                        "node.name": "unverified-stream",
+                        "media.class": "Stream/Output/Audio",
+                        "application.name": "Spoofer",
+                        "application.process.id": 7777
+                    }
+                }
+            }
+        ]"#;
+
+        let parsed = parse_pw_dump_audio(dump).expect("parse pw-dump");
+        let n200 = parsed.nodes.iter().find(|n| n.id == 200).expect("node 200");
+        assert_eq!(n200.sec_pid, Some(4242));
+        assert!(n200.is_active_playback);
+        assert!(n200.is_active_media_stream());
+        assert!(!n200.is_active_video_stream);
+
+        let s200 = parsed
+            .streams
+            .iter()
+            .find(|s| s.id == 200)
+            .expect("stream 200");
+        assert_eq!(s200.sec_pid, Some(4242));
+
+        let n201 = parsed.nodes.iter().find(|n| n.id == 201).expect("node 201");
+        assert_eq!(n201.sec_pid, Some(5150));
+        assert!(n201.is_active_video_stream);
+        assert!(n201.is_active_media_stream());
+
+        let n202 = parsed.nodes.iter().find(|n| n.id == 202).expect("node 202");
+        assert_eq!(n202.sec_pid, Some(5150));
+        assert!(n202.is_active_video_stream);
+        assert!(n202.is_active_media_stream());
+
+        let n203 = parsed.nodes.iter().find(|n| n.id == 203).expect("node 203");
+        assert_eq!(n203.sec_pid, Some(5150));
+        assert!(!n203.is_active_video_stream);
+        assert!(!n203.is_active_media_stream());
+
+        // Never falls back to client-supplied application.process.id.
+        let n204 = parsed.nodes.iter().find(|n| n.id == 204).expect("node 204");
+        assert_eq!(n204.sec_pid, None);
+        let s204 = parsed
+            .streams
+            .iter()
+            .find(|s| s.id == 204)
+            .expect("stream 204");
+        assert_eq!(s204.sec_pid, None);
     }
 }

@@ -1065,6 +1065,8 @@ fn hardware_command_dispatch_drives_service_hub_osd_and_menu_dialog_modes_e2e() 
             bus_name: "org.mpris.MediaPlayer2.spotify".to_owned(),
             key: "spotify".to_owned(),
             identity: "Spotify".to_owned(),
+            desktop_entry: None,
+            owner_pid: None,
             playback_status: PlaybackStatus::Paused,
             title: "Track".to_owned(),
             artist: "Artist".to_owned(),

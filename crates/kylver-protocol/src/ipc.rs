@@ -1398,6 +1398,48 @@ pub struct CompositorSnapshot {
     pub keyboard_locks: KeyboardLockState,
 }
 
+/// Live desktop media, audio/video stream, and D-Bus service owner snapshot pushed from
+/// `kylver-shell` to `kylver` over `kylver_shell_manager_v1.sync_activity_snapshot` (protocol v6)
+/// to drive Window Stash keep-active exemptions and `FreezeUnit` D-Bus owner protection.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActivitySnapshot {
+    /// Kernel-verified PipeWire `pipewire.sec.pid` values for running audio/video streams plus
+    /// D-Bus owner PIDs of actively `Playing` MPRIS2 players.
+    pub active_media_pids: Vec<u32>,
+    /// Normalized lowercase fallback application names and desktop entry IDs for active media or
+    /// PipeWire streams.
+    pub active_media_app_names: Vec<String>,
+    /// D-Bus owner PIDs of all live MPRIS2 players (`Playing`, `Paused`, `Stopped`) and all live
+    /// StatusNotifierItem (`tray`) icon owners so the compositor never freezes active D-Bus
+    /// servers.
+    pub dbus_service_pids: Vec<u32>,
+}
+
+impl ActivitySnapshot {
+    /// Normalizes all lists into deterministic sorted, deduplicated form (filtering out PID `0`
+    /// and empty app names, and lowercasing/trimming `active_media_app_names`).
+    pub fn normalize(&mut self) {
+        self.active_media_pids.retain(|&pid| pid > 0);
+        self.active_media_pids.sort_unstable();
+        self.active_media_pids.dedup();
+
+        let mut normalized_names: Vec<String> = self
+            .active_media_app_names
+            .drain(..)
+            .map(|name| name.trim().to_ascii_lowercase())
+            .filter(|name| !name.is_empty())
+            .collect();
+        normalized_names.sort();
+        normalized_names.dedup();
+        self.active_media_app_names = normalized_names;
+
+        self.dbus_service_pids.retain(|&pid| pid > 0);
+        self.dbus_service_pids.sort_unstable();
+        self.dbus_service_pids.dedup();
+    }
+}
+
 impl Default for CompositorSnapshot {
     fn default() -> Self {
         Self {

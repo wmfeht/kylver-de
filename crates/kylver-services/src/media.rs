@@ -81,6 +81,12 @@ pub struct MprisPlayer {
     pub key: String,
     /// Human-readable `Identity` property (e.g. `"Spotify"`).
     pub identity: String,
+    /// Optional `.desktop` basename (`org.mpris.MediaPlayer2.DesktopEntry`, e.g. `"spotify"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_entry: Option<String>,
+    /// D-Bus connection owner Unix PID resolved via `org.freedesktop.DBus.GetConnectionUnixProcessID`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_pid: Option<u32>,
     /// Current playback state.
     pub playback_status: PlaybackStatus,
     /// Current track title (`xesam:title`).
@@ -1011,7 +1017,7 @@ impl MediaService {
                 for name in names {
                     let s = name.as_str();
                     if s.starts_with(MPRIS_PREFIX)
-                        && let Some(player) = fetch_mpris_player(&conn, s, true).await
+                        && let Some(player) = fetch_mpris_player(&conn, Some(&dbus), s, true).await
                     {
                         let owner = dbus
                             .get_name_owner(name.as_ref())
@@ -1095,7 +1101,9 @@ impl MediaService {
                                         .map(|o| o.as_str().to_owned())
                                         .filter(|o| !o.is_empty());
                                     if let Some(owner) = new_owner {
-                                        if let Some(player) = fetch_mpris_player(&conn, name, true).await {
+                                        if let Some(player) =
+                                            fetch_mpris_player(&conn, Some(&dbus), name, true).await
+                                        {
                                             let (updated, pending_art) = {
                                                 let mut guard = service
                                                     .inner
@@ -1182,7 +1190,9 @@ impl MediaService {
                                 };
                                 let mut refreshed = Vec::with_capacity(target_buses.len());
                                 for bus in target_buses {
-                                    let player = fetch_mpris_player(&conn, &bus, force_position).await;
+                                    let player =
+                                        fetch_mpris_player(&conn, Some(&dbus), &bus, force_position)
+                                            .await;
                                     refreshed.push((bus, player));
                                 }
                                 let (updated, pending_art) = {
@@ -1517,8 +1527,17 @@ async fn fetch_player_position_raw(
         .map_err(|e| ServiceError::Dbus(e.to_string()))
 }
 
+async fn resolve_dbus_owner_pid(dbus: &DBusProxy<'_>, bus_name: &str) -> Option<u32> {
+    let parsed = zbus::names::BusName::try_from(bus_name).ok()?;
+    dbus.get_connection_unix_process_id(parsed)
+        .await
+        .ok()
+        .filter(|&pid| pid > 0)
+}
+
 async fn fetch_mpris_player(
     conn: &Connection,
+    dbus: Option<&DBusProxy<'_>>,
     bus_name: &str,
     force_position_read: bool,
 ) -> Option<MprisPlayer> {
@@ -1543,13 +1562,23 @@ async fn fetch_mpris_player(
         None
     };
 
-    Some(parse_mpris_player_props(
+    let owner_pid = match dbus {
+        Some(proxy) => resolve_dbus_owner_pid(proxy, bus_name).await,
+        None => match DBusProxy::new(conn).await {
+            Ok(proxy) => resolve_dbus_owner_pid(&proxy, bus_name).await,
+            Err(_) => None,
+        },
+    };
+
+    let mut player = parse_mpris_player_props(
         bus_name,
         &root_props,
         &player_props,
         explicit_position.as_ref(),
         now_epoch_ms(),
-    ))
+    );
+    player.owner_pid = owner_pid;
+    Some(player)
 }
 
 fn parse_mpris_player_props(
@@ -1561,6 +1590,9 @@ fn parse_mpris_player_props(
 ) -> MprisPlayer {
     let key = player_key_from_bus_name(bus_name);
     let identity = owned_str(root_props, "Identity").unwrap_or_else(|| key.clone());
+    let desktop_entry = owned_str(root_props, "DesktopEntry")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
     let playback_status = owned_str(player_props, "PlaybackStatus")
         .map(|s| PlaybackStatus::parse(&s))
         .unwrap_or(PlaybackStatus::Stopped);
@@ -1607,6 +1639,8 @@ fn parse_mpris_player_props(
         bus_name: bus_name.to_owned(),
         key,
         identity,
+        desktop_entry,
+        owner_pid: None,
         playback_status,
         title,
         artist,
@@ -1708,6 +1742,8 @@ mod tests {
             bus_name: bus_name.to_owned(),
             key: player_key_from_bus_name(bus_name),
             identity: identity.to_owned(),
+            desktop_entry: None,
+            owner_pid: None,
             playback_status: status,
             title: title.to_owned(),
             artist: "Artist".to_owned(),

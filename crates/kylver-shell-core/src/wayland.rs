@@ -190,6 +190,13 @@ pub enum WaylandEvent {
         /// `true` when lock surfaces are committed on all outputs.
         secure: bool,
     },
+    /// Compositor requested launching a desktop app from an overview ghost card (`v6`).
+    LaunchDesktopApp {
+        /// `.desktop` entry identifier from the synced application catalog.
+        desktop_id: String,
+        /// 1-based target workspace where the launched application should open.
+        target_workspace: u32,
+    },
     /// `ext-idle-notify-v1` reported an idle or resumed transition for a registered stage.
     IdleChanged {
         /// Idle stage that fired.
@@ -1583,6 +1590,71 @@ impl WaylandShellState {
         }
     }
 
+    /// Pushes a JSON-encoded `ActivitySnapshot` to the compositor via
+    /// `kylver_shell_manager_v1.sync_activity_snapshot` (protocol v6).
+    ///
+    /// Returns `true` when the request was queued on a bound v6+ manager, or `false` when the
+    /// manager is unbound, negotiated below v6, or the payload exceeds the inline Wayland wire
+    /// ceiling.
+    #[must_use]
+    pub fn sync_activity_snapshot(&self, json_payload: &str) -> bool {
+        if json_payload.len() > MAX_INLINE_SHELL_REPLY_BYTES {
+            tracing::warn!(
+                bytes = json_payload.len(),
+                cap = MAX_INLINE_SHELL_REPLY_BYTES,
+                "activity_snapshot payload exceeds inline wire cap; dropping update"
+            );
+            return false;
+        }
+        match &self.manager {
+            Some(manager) if manager.version() >= 6 && self.manager_version >= 6 => {
+                manager.sync_activity_snapshot(json_payload.to_owned());
+                true
+            }
+            Some(manager) => {
+                tracing::debug!(
+                    version = manager.version(),
+                    "kylver_shell_manager_v1 bound below v6; cannot send sync_activity_snapshot"
+                );
+                false
+            }
+            None => {
+                tracing::debug!(
+                    "kylver_shell_manager_v1 is not bound; cannot send sync_activity_snapshot"
+                );
+                false
+            }
+        }
+    }
+
+    /// Pushes the Start Menu application catalog via `kylver_shell_manager_v1.sync_app_catalog_fd`
+    /// (protocol v6).
+    ///
+    /// Returns `true` when the request was queued on a bound v6+ manager, or `false` when the
+    /// manager is unbound or negotiated below v6.
+    #[must_use]
+    pub fn sync_app_catalog_fd(&self, memfd: BorrowedFd<'_>, byte_size: u32) -> bool {
+        match &self.manager {
+            Some(manager) if manager.version() >= 6 && self.manager_version >= 6 => {
+                manager.sync_app_catalog_fd(memfd, byte_size);
+                true
+            }
+            Some(manager) => {
+                tracing::debug!(
+                    version = manager.version(),
+                    "kylver_shell_manager_v1 bound below v6; cannot send sync_app_catalog_fd"
+                );
+                false
+            }
+            None => {
+                tracing::debug!(
+                    "kylver_shell_manager_v1 is not bound; cannot send sync_app_catalog_fd"
+                );
+                false
+            }
+        }
+    }
+
     /// Returns `true` when both `ext_idle_notifier_v1` and `wl_seat` are bound and ready to arm
     /// idle timeout notifications.
     #[must_use]
@@ -1762,6 +1834,20 @@ impl WaylandShellClient {
         self.state.set_keyboard_layout_index(index)
     }
 
+    /// Pushes a JSON-encoded `ActivitySnapshot` via
+    /// `kylver_shell_manager_v1.sync_activity_snapshot` (v6).
+    #[must_use]
+    pub fn sync_activity_snapshot(&self, json_payload: &str) -> bool {
+        self.state.sync_activity_snapshot(json_payload)
+    }
+
+    /// Pushes the Start Menu application catalog via
+    /// `kylver_shell_manager_v1.sync_app_catalog_fd` (v6).
+    #[must_use]
+    pub fn sync_app_catalog_fd(&self, memfd: BorrowedFd<'_>, byte_size: u32) -> bool {
+        self.state.sync_app_catalog_fd(memfd, byte_size)
+    }
+
     /// Splits this client into its `(Connection, EventQueue, WaylandShellState)` components so
     /// [`calloop_wayland_source::WaylandSource`] can be inserted into a `calloop::EventLoop`.
     #[must_use]
@@ -1805,7 +1891,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandShellState {
                     state.outputs.insert(name, OutputRecord::new(output, name));
                 }
                 "kylver_shell_manager_v1" if state.manager.is_none() => {
-                    let bound_version = version.min(5);
+                    let bound_version = version.min(6);
                     let manager =
                         registry.bind::<KylverShellManagerV1, _, _>(name, bound_version, qh, ());
                     state.manager_version = manager.version();
@@ -2442,6 +2528,15 @@ impl Dispatch<KylverShellManagerV1, ()> for WaylandShellState {
                     secure: secure != 0,
                 });
             }
+            kylver_shell_manager_v1::Event::LaunchDesktopApp {
+                desktop_id,
+                target_workspace,
+            } => {
+                state.events.push_back(WaylandEvent::LaunchDesktopApp {
+                    desktop_id,
+                    target_workspace,
+                });
+            }
             _ => {}
         }
     }
@@ -2763,6 +2858,10 @@ mod tests {
             !state.set_keyboard_layout_index(0),
             "set_keyboard_layout_index must return false when kylver_shell_manager_v1 is unbound"
         );
+        assert!(
+            !state.sync_activity_snapshot("{}"),
+            "sync_activity_snapshot must return false when kylver_shell_manager_v1 is unbound"
+        );
     }
 
     #[test]
@@ -2776,13 +2875,15 @@ mod tests {
             expected_night_light,
             expected_v4,
             expected_v5,
+            expected_v6,
         ) in [
-            (1_u32, 1_u32, false, false, false, false),
-            (2, 2, true, false, false, false),
-            (3, 3, true, true, false, false),
-            (4, 4, true, true, true, false),
-            (5, 5, true, true, true, true),
-            (6, 5, true, true, true, true),
+            (1_u32, 1_u32, false, false, false, false, false),
+            (2, 2, true, false, false, false, false),
+            (3, 3, true, true, false, false, false),
+            (4, 4, true, true, true, false, false),
+            (5, 5, true, true, true, true, false),
+            (6, 6, true, true, true, true, true),
+            (7, 6, true, true, true, true, true),
         ] {
             let (client_sock, _server_sock) = UnixStream::pair().expect("socketpair");
             let conn = Connection::from_socket(client_sock).expect("wayland connection");
@@ -2838,6 +2939,11 @@ mod tests {
                 state.set_keyboard_layout_index(1),
                 expected_v5,
                 "advertised version {advertised_version} should return set_keyboard_layout_index={expected_v5}"
+            );
+            assert_eq!(
+                state.sync_activity_snapshot("{}"),
+                expected_v6,
+                "advertised version {advertised_version} should return sync_activity_snapshot={expected_v6}"
             );
         }
     }

@@ -37,7 +37,7 @@ use smithay::{
     },
     utils::DeviceFd,
     wayland::{
-        compositor::{SurfaceData, with_states},
+        compositor::{SurfaceData, TraversalAction, with_states, with_surface_tree_downward},
         dmabuf::{DmabufFeedback, DmabufFeedbackBuilder},
         drm_syncobj::{DrmSyncPoint, DrmSyncobjCachedState, supports_syncobj_eventfd},
     },
@@ -715,6 +715,113 @@ pub fn surface_sync_points(surface: &WlSurface) -> SurfaceSyncPoints {
         }
         SurfaceSyncPoints::default()
     })
+}
+
+/// Returns `true` when `surface` or any descendant subsurface in its tree has a committed
+/// `linux-drm-syncobj-v1` explicit-sync acquire timeline point that has **not yet signaled** (or
+/// cannot be proven signaled).
+///
+/// Surfaces using implicit synchronization (no acquire timeline point) return `false`.
+#[must_use]
+pub fn surface_has_unsignaled_acquire_point(surface: &WlSurface) -> bool {
+    let unsignaled = std::cell::Cell::new(false);
+    with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, ()| {
+            if unsignaled.get() {
+                TraversalAction::SkipChildren
+            } else {
+                TraversalAction::DoChildren(())
+            }
+        },
+        |_, states, ()| {
+            if unsignaled.get() {
+                return;
+            }
+            let acquire_point = {
+                let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
+                cached.current().acquire_point.clone()
+            }
+            .or_else(|| {
+                states
+                    .data_map
+                    .get::<Mutex<StoredSurfaceSyncPoints>>()
+                    .and_then(|slot| {
+                        slot.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .points
+                            .acquire_point
+                            .clone()
+                    })
+            });
+
+            if let Some(acquire) = acquire_point {
+                let is_signaled = match acquire.export_sync_file() {
+                    Ok(fd) => poll_fd_ready(fd.as_fd(), Some(0)).unwrap_or(false),
+                    Err(_) => false,
+                };
+                if !is_signaled {
+                    unsignaled.set(true);
+                }
+            }
+        },
+        |_, _, ()| true,
+    );
+    unsignaled.get()
+}
+
+/// Takes only the committed explicit-sync release timeline point from an already-locked
+/// [`SurfaceData`] while **preserving** the committed `acquire_point` inside the surface's
+/// snapshotted sync-point slot.
+///
+/// Used when signaling release points for stashed windows on DRM so the hybrid stash freeze guard
+/// can still accurately detect an unsignaled explicit-sync acquire fence before calling
+/// `FreezeUnit`.
+#[must_use]
+pub fn take_release_point_preserving_acquire_from_states(
+    states: &SurfaceData,
+) -> Option<DrmSyncPoint> {
+    let from_cached = {
+        let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
+        let current = cached.current();
+        SurfaceSyncPoints {
+            acquire_point: current.acquire_point.take(),
+            release_point: current.release_point.take(),
+        }
+    };
+
+    states
+        .data_map
+        .insert_if_missing_threadsafe(|| Mutex::new(StoredSurfaceSyncPoints::default()));
+    let slot = states.data_map.get::<Mutex<StoredSurfaceSyncPoints>>()?;
+    let mut guard = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let (from_snapshot, snapshot_owned) = guard.take();
+
+    let preserved_acquire = from_cached.acquire_point.or(from_snapshot.acquire_point);
+    guard.points = SurfaceSyncPoints {
+        acquire_point: preserved_acquire,
+        release_point: None,
+    };
+    guard.owns_release = false;
+
+    if from_cached.release_point.is_some() {
+        if snapshot_owned
+            && let Some(superseded) = from_snapshot.release_point
+            && let Err(err) = superseded.signal()
+        {
+            warn!(
+                error = %err,
+                "failed to signal superseded explicit-sync release point while preserving acquire"
+            );
+        }
+        from_cached.release_point
+    } else {
+        from_snapshot.release_point
+    }
 }
 
 /// Takes and clears the committed [`SurfaceSyncPoints`] directly from an already-locked

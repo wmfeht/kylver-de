@@ -19,7 +19,7 @@ use anyhow::Context;
 use kylver_core::{Action, DpmsMode, OutputId, OutputInsets, WindowId};
 use kylver_gpu::PanelId;
 use kylver_protocol::{
-    ipc::{CaptureEventPayload, PanelSummary},
+    ipc::{ActivitySnapshot, CaptureEventPayload, PanelSummary},
     shm_ring::{FrameCommitMeta, PanelGlassSpec, RingLayout, ShmRingReader},
     wayland::{
         server::{
@@ -255,6 +255,7 @@ pub struct ShellProtocolState {
     pending_frame_dones: Vec<(PanelId, u32, u32)>,
     completed_replies: Vec<ShellCommandReply>,
     last_snapshot_json: Option<String>,
+    last_app_catalog_json: Option<String>,
 }
 
 impl Default for ShellProtocolState {
@@ -276,7 +277,19 @@ impl ShellProtocolState {
             pending_frame_dones: Vec::new(),
             completed_replies: Vec::new(),
             last_snapshot_json: None,
+            last_app_catalog_json: None,
         }
+    }
+
+    /// Returns the most recently synced Start Menu application catalog JSON payload received via
+    /// `kylver_shell_manager_v1.sync_app_catalog_fd` (protocol v6), if any.
+    #[must_use]
+    pub fn app_catalog_json(&self) -> Option<&str> {
+        self.last_app_catalog_json.as_deref()
+    }
+
+    fn set_app_catalog_json(&mut self, json: String) {
+        self.last_app_catalog_json = Some(json);
     }
 
     /// Returns `true` when at least one trusted `kylver-shell` manager is bound and alive.
@@ -589,6 +602,21 @@ impl ShellProtocolState {
                 manager.lock_state_changed(locked_u32, secure_u32);
             }
         }
+    }
+
+    /// Sends `kylver_shell_manager_v1.launch_desktop_app(desktop_id, target_workspace)` to all
+    /// live shell managers bound at protocol version `>= 6`. Returns `true` if delivered to at
+    /// least one manager.
+    pub fn send_launch_desktop_app(&mut self, desktop_id: &str, target_workspace: u32) -> bool {
+        self.managers.retain(|(_, mgr)| mgr.is_alive());
+        let mut sent = false;
+        for (_, manager) in &self.managers {
+            if manager.version() >= 6 {
+                manager.launch_desktop_app(desktop_id.to_owned(), target_workspace.max(1));
+                sent = true;
+            }
+        }
+        sent
     }
 
     /// Sends updated `configure(width, height, scale_120, output_name)` events to all panels
@@ -1501,8 +1529,52 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
                 );
                 state.dispatch(Action::SetKeyboardLayoutIndex(index));
             }
+            kylver_shell_manager_v1::Request::SyncAppCatalogFd { memfd, byte_size } => {
+                match read_shell_reply_memfd(memfd, byte_size) {
+                    Ok(json_payload) => {
+                        debug!(
+                            client_id = ?client.id(),
+                            bytes = json_payload.len(),
+                            "stored synced app catalog payload from kylver-shell (v6)"
+                        );
+                        state.shell.set_app_catalog_json(json_payload);
+                    }
+                    Err(err) => {
+                        warn!(
+                            client_id = ?client.id(),
+                            byte_size,
+                            error = %err,
+                            "failed to read kylver_shell_manager_v1.sync_app_catalog_fd payload"
+                        );
+                    }
+                }
+            }
+            kylver_shell_manager_v1::Request::SyncActivitySnapshot { json_payload } => {
+                match serde_json::from_str::<ActivitySnapshot>(&json_payload) {
+                    Ok(snapshot) => {
+                        debug!(
+                            client_id = ?client.id(),
+                            active_media_pids = snapshot.active_media_pids.len(),
+                            active_media_app_names = snapshot.active_media_app_names.len(),
+                            dbus_service_pids = snapshot.dbus_service_pids.len(),
+                            "received ActivitySnapshot via kylver_shell_manager_v1.sync_activity_snapshot"
+                        );
+                        state.on_shell_activity_snapshot(snapshot);
+                    }
+                    Err(err) => {
+                        warn!(
+                            client_id = ?client.id(),
+                            error = %err,
+                            "ignoring malformed kylver_shell_manager_v1.sync_activity_snapshot payload"
+                        );
+                    }
+                }
+            }
             kylver_shell_manager_v1::Request::Destroy => {
                 state.shell.remove_manager(resource);
+                if !state.shell.is_connected() {
+                    state.on_shell_activity_disconnected();
+                }
             }
             _ => {}
         }
@@ -1515,6 +1587,9 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
         _data: &(),
     ) {
         state.shell.remove_manager(resource);
+        if !state.shell.is_connected() {
+            state.on_shell_activity_disconnected();
+        }
         let pruned = state.shell.remove_panels_for_client(&client_id);
         if !pruned.is_empty() {
             for panel in &pruned {
@@ -2121,7 +2196,7 @@ mod tests {
 
         pump_shell_client(&mut display, &mut state, &conn, &mut queue, &mut client);
 
-        assert_eq!(client.advertised_manager_version, Some(5));
+        assert_eq!(client.advertised_manager_version, Some(6));
         let manager = client
             .manager
             .clone()
@@ -2944,8 +3019,8 @@ mod tests {
             &mut v4_client,
         );
 
-        assert_eq!(v3_client.advertised_version, Some(5));
-        assert_eq!(v4_client.advertised_version, Some(5));
+        assert_eq!(v3_client.advertised_version, Some(6));
+        assert_eq!(v4_client.advertised_version, Some(6));
         let v4_mgr = v4_client.manager.clone().expect("v4 manager bound");
 
         // 1. v4 set_dpms(Off, "DP-1") -> dispatches Action::SetDpms(Off), emits dpms_changed ONLY to v4.
@@ -3474,7 +3549,7 @@ mod tests {
         };
 
         pump(&mut display, &mut state, &conn, &mut queue, &mut client);
-        assert_eq!(client.advertised_version, Some(5));
+        assert_eq!(client.advertised_version, Some(6));
         let mgr = client.manager.clone().expect("v5 manager bound");
 
         let initial = client.snapshots.last().expect("initial snapshot");

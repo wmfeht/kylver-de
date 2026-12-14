@@ -24,7 +24,7 @@ use calloop_wayland_source::WaylandSource;
 use kylver_luau::{
     ExtensionKind, ExtensionManager, ExtensionStatus, ManifestSource, ModalCtx, ModalSpec,
 };
-use kylver_protocol::ipc::{PanelSummary, sd_notify_ready, sd_notify_stopping};
+use kylver_protocol::ipc::{ActivitySnapshot, PanelSummary, sd_notify_ready, sd_notify_stopping};
 use kylver_protocol::shm_ring::FrameCommitMeta;
 use kylver_services::bluetooth::validate_bluetooth_address;
 use kylver_services::idle::default_stay_awake_path;
@@ -37,8 +37,8 @@ use kylver_services::pipewire::{VOLUME_MAX, VOLUME_MIN, volume_to_percent};
 use kylver_services::polkit::PolkitPromptKind;
 use kylver_services::{
     BarLayoutConfig, BarZone, IdleAction, IdleNotificationKind, IncomingNotification,
-    MAX_CHARGE_LIMIT_PERCENT, MIN_CHARGE_LIMIT_PERCENT, NotificationUrgency, ServiceHub,
-    ServiceSlice, SessionPowerAction, ShellSnapshot, SliceRevisions,
+    MAX_CHARGE_LIMIT_PERCENT, MIN_CHARGE_LIMIT_PERCENT, NotificationUrgency, PlaybackStatus,
+    ServiceHub, ServiceSlice, SessionPowerAction, ShellSnapshot, SliceRevisions,
 };
 use rune::{KeyEvent, PointerButton};
 use thiserror::Error;
@@ -202,6 +202,7 @@ trait HostTransport {
     fn request_lock(&self) -> bool;
     fn switch_keyboard_layout(&mut self, delta: i32) -> bool;
     fn set_keyboard_layout_index(&mut self, index: u32) -> bool;
+    fn sync_activity_snapshot(&self, json_payload: &str) -> bool;
     fn register_idle_timeout(&mut self, kind: IdleNotificationKind, timeout_ms: u32) -> bool;
     fn clear_idle_timeout(&mut self, kind: IdleNotificationKind);
     fn sync_text_input(
@@ -342,6 +343,10 @@ impl HostTransport for WaylandShellState {
 
     fn set_keyboard_layout_index(&mut self, index: u32) -> bool {
         WaylandShellState::set_keyboard_layout_index(self, index)
+    }
+
+    fn sync_activity_snapshot(&self, json_payload: &str) -> bool {
+        WaylandShellState::sync_activity_snapshot(self, json_payload)
     }
 
     fn register_idle_timeout(&mut self, kind: IdleNotificationKind, timeout_ms: u32) -> bool {
@@ -681,6 +686,13 @@ impl ShellHost {
         self.tooltips
             .set_style(TOOLTIP_BORDER_WIDTH, tooltip_radius);
 
+        let (activity_pipewire_ready, activity_media_ready, activity_tray_ready) =
+            initial_activity_service_readiness(
+                self.hub.is_session_services_running(),
+                &initial_snapshot,
+                initial_slices,
+            );
+
         let mut runtime = HostRuntime {
             hub: self.hub.clone(),
             wayland: wayland_state,
@@ -698,6 +710,10 @@ impl ShellHost {
             panels: BTreeMap::new(),
             latest_snapshot: initial_snapshot,
             last_slices: initial_slices,
+            last_activity_snapshot: None,
+            activity_pipewire_ready,
+            activity_media_ready,
+            activity_tray_ready,
             bar_hidden: false,
             held_repeat: None,
             hovered_panel_id: None,
@@ -732,6 +748,7 @@ impl ShellHost {
         // initial roundtrip (e.g. initial state_snapshot or theme_changed) before entering the
         // steady-state loop.
         runtime.arm_idle_timers();
+        runtime.sync_activity_snapshot_if_changed(true);
         runtime.process_wayland_events();
         runtime.commit_pending_frames();
         let _ = connection.flush();
@@ -1131,6 +1148,10 @@ struct HostRuntime<T: HostTransport> {
     panels: BTreeMap<String, MountedPanel>,
     latest_snapshot: Arc<ShellSnapshot>,
     last_slices: SliceRevisions,
+    last_activity_snapshot: Option<ActivitySnapshot>,
+    activity_pipewire_ready: bool,
+    activity_media_ready: bool,
+    activity_tray_ready: bool,
     bar_hidden: bool,
     held_repeat: Option<HeldRepeatKey>,
     hovered_panel_id: Option<String>,
@@ -1146,7 +1167,106 @@ struct HostRuntime<T: HostTransport> {
     settings_bin_override: Option<String>,
 }
 
+/// Computes initial `(pipewire_ready, media_ready, tray_ready)` flags for gating the first
+/// `sync_activity_snapshot` push to the compositor.
+///
+/// Compares slice revisions against [`SliceRevisions::initial`] (which starts at `1`, not `0`) so
+/// live session services never push a premature empty snapshot before initial PipeWire, MPRIS2,
+/// and SNI tray discovery completes.
+fn initial_activity_service_readiness(
+    live_session_services: bool,
+    snapshot: &ShellSnapshot,
+    slices: SliceRevisions,
+) -> (bool, bool, bool) {
+    let base = SliceRevisions::initial();
+    let pipewire =
+        !live_session_services || snapshot.pipewire.available || slices.pipewire > base.pipewire;
+    let media = !live_session_services || snapshot.media.available || slices.media > base.media;
+    let tray = !live_session_services || snapshot.tray.available || slices.tray > base.tray;
+    (pipewire, media, tray)
+}
+
+/// Builds a normalized [`ActivitySnapshot`] from live PipeWire, MPRIS2, and StatusNotifierItem
+/// snapshots for `kylver_shell_manager_v1.sync_activity_snapshot` (protocol v6).
+#[must_use]
+pub fn build_activity_snapshot(snapshot: &ShellSnapshot) -> ActivitySnapshot {
+    let mut activity = ActivitySnapshot::default();
+
+    for node in &snapshot.pipewire.nodes {
+        if node.is_active_media_stream() {
+            if let Some(pid) = node.sec_pid {
+                activity.active_media_pids.push(pid);
+            }
+            if let Some(app) = node.app_name.as_deref() {
+                activity.active_media_app_names.push(app.to_owned());
+            }
+        }
+    }
+
+    for stream in &snapshot.pipewire.streams {
+        if stream.state.eq_ignore_ascii_case("running") {
+            if let Some(pid) = stream.sec_pid {
+                activity.active_media_pids.push(pid);
+            }
+            if let Some(app) = stream.app_name.as_deref() {
+                activity.active_media_app_names.push(app.to_owned());
+            }
+        }
+    }
+
+    for player in &snapshot.media.players {
+        if let Some(pid) = player.owner_pid {
+            activity.dbus_service_pids.push(pid);
+        }
+        if player.playback_status == PlaybackStatus::Playing {
+            if let Some(pid) = player.owner_pid {
+                activity.active_media_pids.push(pid);
+            }
+            if let Some(entry) = player.desktop_entry.as_deref() {
+                activity.active_media_app_names.push(entry.to_owned());
+            }
+            if !player.identity.trim().is_empty() {
+                activity
+                    .active_media_app_names
+                    .push(player.identity.clone());
+            }
+            if let Some(key_base) = player.key.split('.').next()
+                && !key_base.trim().is_empty()
+            {
+                activity.active_media_app_names.push(key_base.to_owned());
+            }
+        }
+    }
+
+    for item in &snapshot.tray.items {
+        if let Some(pid) = item.owner_pid {
+            activity.dbus_service_pids.push(pid);
+        }
+    }
+
+    activity.normalize();
+    activity
+}
+
 impl<T: HostTransport> HostRuntime<T> {
+    const fn is_activity_snapshot_ready(&self) -> bool {
+        self.activity_pipewire_ready && self.activity_media_ready && self.activity_tray_ready
+    }
+
+    fn sync_activity_snapshot_if_changed(&mut self, force: bool) {
+        if !self.is_activity_snapshot_ready() {
+            return;
+        }
+        let next = build_activity_snapshot(&self.latest_snapshot);
+        if !force && self.last_activity_snapshot.as_ref() == Some(&next) {
+            return;
+        }
+        if let Ok(json) = serde_json::to_string(&next) {
+            let _ = self.wayland.sync_activity_snapshot(&json);
+            self.last_activity_snapshot = Some(next);
+        }
+    }
+
     fn arm_idle_timers(&mut self) {
         let mut sink = TransportTimerSink(&mut self.wayland);
         self.idle_daemon.arm_timers(&mut sink);
@@ -1466,8 +1586,25 @@ impl<T: HostTransport> HostRuntime<T> {
         let notifications_changed = snapshot
             .slices
             .any_changed(&prev_slices, &[ServiceSlice::Notifications]);
+        let pipewire_changed = snapshot.slices.pipewire != prev_slices.pipewire;
+        let media_changed = snapshot.slices.media != prev_slices.media;
+        let tray_changed = snapshot.slices.tray != prev_slices.tray;
+        if pipewire_changed {
+            self.activity_pipewire_ready = true;
+        }
+        if media_changed {
+            self.activity_media_ready = true;
+        }
+        if tray_changed {
+            self.activity_tray_ready = true;
+        }
+        let activity_changed = pipewire_changed || media_changed || tray_changed;
         self.last_slices = snapshot.slices;
         self.latest_snapshot = Arc::clone(&snapshot);
+
+        if activity_changed {
+            self.sync_activity_snapshot_if_changed(false);
+        }
 
         if theme_changed {
             let radius = (self.latest_snapshot.theme.tokens.base_radius * 1.5).clamp(0.0, 12.0);
@@ -1661,6 +1798,16 @@ impl<T: HostTransport> HostRuntime<T> {
                 WaylandEvent::LockStateChanged { locked, secure } => {
                     let _ = self.idle_daemon.on_lock_state_changed(locked, secure);
                     self.idle_daemon.sync_to_service(self.hub.idle());
+                }
+                WaylandEvent::LaunchDesktopApp {
+                    desktop_id,
+                    target_workspace,
+                } => {
+                    tracing::info!(
+                        %desktop_id,
+                        target_workspace,
+                        "received launch_desktop_app event (full ghost launch wired in Phase 5)"
+                    );
                 }
                 WaylandEvent::IdleChanged { kind, idled } => {
                     let actions = self.idle_daemon.on_idle_notification(kind, idled);
@@ -5135,6 +5282,7 @@ mod tests {
         lock_calls: usize,
         keyboard_layout_switches: Vec<i32>,
         keyboard_layout_indices: Vec<u32>,
+        activity_snapshots: Vec<String>,
         idle_timeouts: Vec<(IdleNotificationKind, u32)>,
         cleared_idle_timeouts: Vec<IdleNotificationKind>,
         text_input_syncs: Vec<PanelImeState>,
@@ -5349,6 +5497,15 @@ mod tests {
             true
         }
 
+        fn sync_activity_snapshot(&self, json_payload: &str) -> bool {
+            self.records
+                .lock()
+                .expect("records lock")
+                .activity_snapshots
+                .push(json_payload.to_owned());
+            true
+        }
+
         fn register_idle_timeout(&mut self, kind: IdleNotificationKind, timeout_ms: u32) -> bool {
             self.records
                 .lock()
@@ -5461,6 +5618,10 @@ mod tests {
             panels: BTreeMap::new(),
             latest_snapshot: snap,
             last_slices: slices,
+            last_activity_snapshot: None,
+            activity_pipewire_ready: true,
+            activity_media_ready: true,
+            activity_tray_ready: true,
             bar_hidden: false,
             held_repeat: None,
             hovered_panel_id: None,
@@ -5894,6 +6055,10 @@ kinds = ["service"]
             panels: BTreeMap::new(),
             latest_snapshot: snap,
             last_slices: slices,
+            last_activity_snapshot: None,
+            activity_pipewire_ready: true,
+            activity_media_ready: true,
+            activity_tray_ready: true,
             bar_hidden: false,
             held_repeat: None,
             hovered_panel_id: None,
@@ -8480,6 +8645,7 @@ return M
                 name: "firefox".to_owned(),
                 description: "Firefox".to_owned(),
                 app_name: Some("Firefox".to_owned()),
+                sec_pid: None,
                 direction: AudioStreamDirection::Playback,
                 volume: 1.0,
                 volume_pct: 100,
@@ -8800,6 +8966,263 @@ return M
         assert_eq!(
             read_iface_mac_address(&tmp.path().join("sys_net"), "../etc"),
             None
+        );
+    }
+
+    #[test]
+    fn activity_snapshot_builds_from_pipewire_media_and_tray_and_deduplicates_syncs() {
+        use kylver_services::{
+            MprisPlayer, PipeWireNode, PipeWireSnapshot, TrayItem, TraySnapshot, TrayStatus,
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hub = ServiceHub::offline();
+        let (mut host, records) = new_test_host_with_hub(
+            hub.clone(),
+            DisplayCutouts::empty(),
+            tmp.path().join("stay-awake"),
+        );
+
+        // Initial connect push always sends once (even when empty).
+        host.sync_activity_snapshot_if_changed(true);
+        assert_eq!(
+            records.lock().expect("lock").activity_snapshots.len(),
+            1,
+            "initial sync_activity_snapshot must be pushed on connect"
+        );
+        let initial: ActivitySnapshot =
+            serde_json::from_str(&records.lock().expect("lock").activity_snapshots[0])
+                .expect("valid JSON");
+        assert_eq!(initial, ActivitySnapshot::default());
+
+        // Redundant non-forced check with unchanged data emits nothing.
+        host.sync_activity_snapshot_if_changed(false);
+        assert_eq!(records.lock().expect("lock").activity_snapshots.len(), 1);
+
+        // Populate PipeWire (running audio + running video + idle audio), MPRIS (Playing + Paused),
+        // and SNI tray item.
+        hub.pipewire().set_snapshot(PipeWireSnapshot {
+            available: true,
+            nodes: vec![
+                PipeWireNode {
+                    id: 1,
+                    name: "pw-audio".to_owned(),
+                    description: "Audio".to_owned(),
+                    media_class: "Stream/Output/Audio".to_owned(),
+                    app_name: Some("Firefox".to_owned()),
+                    sec_pid: Some(1111),
+                    state: "running".to_owned(),
+                    is_active_playback: true,
+                    is_active_audio_capture: false,
+                    is_active_video_stream: false,
+                    is_recording_mic: false,
+                },
+                PipeWireNode {
+                    id: 2,
+                    name: "pw-video".to_owned(),
+                    description: "Camera".to_owned(),
+                    media_class: "Stream/Input/Video".to_owned(),
+                    app_name: Some("OBS".to_owned()),
+                    sec_pid: Some(2222),
+                    state: "running".to_owned(),
+                    is_active_playback: false,
+                    is_active_audio_capture: false,
+                    is_active_video_stream: true,
+                    is_recording_mic: false,
+                },
+                PipeWireNode {
+                    id: 3,
+                    name: "pw-idle".to_owned(),
+                    description: "Idle".to_owned(),
+                    media_class: "Stream/Output/Audio".to_owned(),
+                    app_name: Some("IdleApp".to_owned()),
+                    sec_pid: Some(9999),
+                    state: "idle".to_owned(),
+                    is_active_playback: false,
+                    is_active_audio_capture: false,
+                    is_active_video_stream: false,
+                    is_recording_mic: false,
+                },
+            ],
+            ..PipeWireSnapshot::default()
+        });
+        let _ = hub.media().set_players(
+            vec![
+                MprisPlayer {
+                    bus_name: "org.mpris.MediaPlayer2.spotify".to_owned(),
+                    key: "spotify".to_owned(),
+                    identity: "Spotify".to_owned(),
+                    desktop_entry: Some("com.spotify.Client".to_owned()),
+                    owner_pid: Some(3333),
+                    playback_status: PlaybackStatus::Playing,
+                    title: "Track".to_owned(),
+                    artist: "Artist".to_owned(),
+                    album: String::new(),
+                    art_url: None,
+                    track_id: None,
+                    length_us: None,
+                    position_us: None,
+                    position_updated_at_ms: None,
+                    can_play: true,
+                    can_pause: true,
+                    can_go_next: true,
+                    can_go_previous: true,
+                    can_seek: false,
+                    can_control: true,
+                    is_proxy: false,
+                    has_active_audio_stream: false,
+                },
+                MprisPlayer {
+                    bus_name: "org.mpris.MediaPlayer2.vlc".to_owned(),
+                    key: "vlc".to_owned(),
+                    identity: "VLC".to_owned(),
+                    desktop_entry: Some("vlc".to_owned()),
+                    owner_pid: Some(4444),
+                    playback_status: PlaybackStatus::Paused,
+                    title: "Paused".to_owned(),
+                    artist: String::new(),
+                    album: String::new(),
+                    art_url: None,
+                    track_id: None,
+                    length_us: None,
+                    position_us: None,
+                    position_updated_at_ms: None,
+                    can_play: true,
+                    can_pause: true,
+                    can_go_next: false,
+                    can_go_previous: false,
+                    can_seek: false,
+                    can_control: true,
+                    is_proxy: false,
+                    has_active_audio_stream: false,
+                },
+            ],
+            true,
+        );
+        hub.tray().set_snapshot(TraySnapshot {
+            available: true,
+            watcher_hosted: true,
+            items: vec![TrayItem {
+                service_key: ":1.55/StatusNotifierItem".to_owned(),
+                bus_name: ":1.55".to_owned(),
+                owner_pid: Some(5555),
+                object_path: "/StatusNotifierItem".to_owned(),
+                id: "discord".to_owned(),
+                title: "Discord".to_owned(),
+                status: TrayStatus::Active,
+                icon_name: None,
+                icon_theme_path: None,
+                icon_path: None,
+                is_symbolic: false,
+                pixmap: None,
+                tooltip_title: None,
+                tooltip_description: None,
+                item_is_menu: false,
+                menu_path: None,
+            }],
+        });
+        hub.sync_service_snapshots();
+
+        host.apply_service_snapshot(Arc::new(hub.snapshot()));
+        assert_eq!(records.lock().expect("lock").activity_snapshots.len(), 2);
+        let latest: ActivitySnapshot =
+            serde_json::from_str(&records.lock().expect("lock").activity_snapshots[1])
+                .expect("valid JSON");
+        assert_eq!(latest.active_media_pids, vec![1111, 2222, 3333]);
+        assert!(
+            latest
+                .active_media_app_names
+                .contains(&"firefox".to_owned())
+        );
+        assert!(latest.active_media_app_names.contains(&"obs".to_owned()));
+        assert!(
+            latest
+                .active_media_app_names
+                .contains(&"com.spotify.client".to_owned())
+        );
+        assert!(
+            latest
+                .active_media_app_names
+                .contains(&"spotify".to_owned())
+        );
+        assert!(!latest.active_media_app_names.contains(&"vlc".to_owned()));
+        assert!(
+            !latest
+                .active_media_app_names
+                .contains(&"idleapp".to_owned())
+        );
+        // Both Playing AND Paused MPRIS players + SNI tray owners are in dbus_service_pids.
+        assert_eq!(latest.dbus_service_pids, vec![3333, 4444, 5555]);
+
+        // Re-applying same snapshot does not emit a duplicate message.
+        host.apply_service_snapshot(Arc::new(hub.snapshot()));
+        assert_eq!(records.lock().expect("lock").activity_snapshots.len(), 2);
+    }
+
+    #[test]
+    fn initial_activity_snapshot_waits_until_pipewire_media_and_tray_are_ready() {
+        use kylver_services::{PipeWireSnapshot, TraySnapshot};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hub = ServiceHub::offline();
+        let (mut host, records) = new_test_host_with_hub(
+            hub.clone(),
+            DisplayCutouts::empty(),
+            tmp.path().join("stay-awake"),
+        );
+
+        // Verify real startup readiness calculation against `SliceRevisions::initial()` (revs = 1):
+        // live session services must start `(false, false, false)` until discovery reports.
+        let (pw_ready, media_ready, tray_ready) =
+            initial_activity_service_readiness(true, &hub.snapshot(), SliceRevisions::initial());
+        assert!(
+            !pw_ready && !media_ready && !tray_ready,
+            "initial SliceRevisions (1) must NOT mark live services ready before discovery"
+        );
+        // Offline / non-live hubs are immediately ready.
+        assert_eq!(
+            initial_activity_service_readiness(false, &hub.snapshot(), SliceRevisions::initial()),
+            (true, true, true)
+        );
+
+        host.activity_pipewire_ready = pw_ready;
+        host.activity_media_ready = media_ready;
+        host.activity_tray_ready = tray_ready;
+
+        // Initial connect must NOT push a premature empty snapshot before services report!
+        host.sync_activity_snapshot_if_changed(true);
+        assert!(
+            records.lock().expect("lock").activity_snapshots.is_empty(),
+            "must hold initial sync_activity_snapshot until PipeWire, Media, and Tray are ready"
+        );
+
+        // 1. PipeWire reports -> still waiting on Media and Tray.
+        hub.pipewire().set_snapshot(PipeWireSnapshot {
+            available: true,
+            ..PipeWireSnapshot::default()
+        });
+        hub.sync_service_snapshots();
+        host.apply_service_snapshot(Arc::new(hub.snapshot()));
+        assert!(records.lock().expect("lock").activity_snapshots.is_empty());
+
+        // 2. Media reports -> still waiting on Tray.
+        let _ = hub.media().set_players(Vec::new(), true);
+        hub.sync_service_snapshots();
+        host.apply_service_snapshot(Arc::new(hub.snapshot()));
+        assert!(records.lock().expect("lock").activity_snapshots.is_empty());
+
+        // 3. Tray reports -> all three ready; initial ActivitySnapshot is pushed!
+        hub.tray().set_snapshot(TraySnapshot {
+            available: true,
+            watcher_hosted: true,
+            items: Vec::new(),
+        });
+        hub.sync_service_snapshots();
+        host.apply_service_snapshot(Arc::new(hub.snapshot()));
+        assert_eq!(
+            records.lock().expect("lock").activity_snapshots.len(),
+            1,
+            "once PipeWire, Media, and Tray have all reported, initial ActivitySnapshot must push"
         );
     }
 }
