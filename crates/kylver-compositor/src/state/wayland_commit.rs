@@ -230,8 +230,10 @@ impl KylverState {
         surface: &WlSurface,
         delta: Option<Point<i32, Logical>>,
     ) {
-        if let Some(delta) = delta
-            && let Some(ref mut dnd_icon) = self.dnd_icon
+        let Some(delta) = delta else {
+            return;
+        };
+        if let Some(ref mut dnd_icon) = self.dnd_icon
             && dnd_icon.surface == *surface
         {
             dnd_icon.offset += delta;
@@ -261,16 +263,24 @@ impl KylverState {
         }
     }
 
+    fn update_redraw_flag_for_commit(
+        &mut self,
+        surface_visible: bool,
+        commit_info: PendingCommitInfo,
+    ) {
+        if surface_visible {
+            if commit_info.visual_dirty {
+                self.needs_redraw = true;
+            }
+        } else if commit_info.kind == PendingBufferCommitKind::NewBuffer {
+            self.inactive_sync_commit = true;
+        }
+    }
+
     fn handle_commit_damage_and_sync(&mut self, surface: &WlSurface, snap: &SurfaceCommitSnapshot) {
         let owning_window = self.window_id_for_surface(surface);
         let surface_visible = owning_window.is_none_or(|id| self.is_window_visible(id));
-        if surface_visible {
-            if snap.commit_info.visual_dirty {
-                self.needs_redraw = true;
-            }
-        } else if snap.commit_info.kind == PendingBufferCommitKind::NewBuffer {
-            self.inactive_sync_commit = true;
-        }
+        self.update_redraw_flag_for_commit(surface_visible, snap.commit_info);
         let track_capture = snap.commit_info.visual_dirty
             && !self.core.is_locked()
             && self.image_capture.has_damage_tracking_sessions();
@@ -430,6 +440,30 @@ impl KylverState {
         true
     }
 
+    fn reconcile_pending_resize_anchor(
+        &mut self,
+        win_id: WindowId,
+        surface: &WlSurface,
+        committed_size: Option<Size>,
+    ) {
+        if self.core.grabbed_window() == Some(win_id) {
+            return;
+        }
+        let Some(anchor_entry) = self.pending_resize_anchors.get(&win_id).copied() else {
+            return;
+        };
+        let serial_still_pending = anchor_entry
+            .serial
+            .is_some_and(|req| toplevel_configure_serial_is_pending(surface, req));
+        let committed_matches_target = committed_size.is_some_and(|sz| {
+            (sz.width - anchor_entry.target_content_size.width).abs() <= 1
+                && (sz.height - anchor_entry.target_content_size.height).abs() <= 1
+        });
+        if !serial_still_pending || committed_matches_target {
+            self.pending_resize_anchors.remove(&win_id);
+        }
+    }
+
     fn reconcile_pending_resize_state(
         &mut self,
         win_id: WindowId,
@@ -446,21 +480,7 @@ impl KylverState {
             } else {
                 false
             };
-
-        if self.core.grabbed_window() != Some(win_id)
-            && let Some(anchor_entry) = self.pending_resize_anchors.get(&win_id).copied()
-        {
-            let serial_still_pending = anchor_entry
-                .serial
-                .is_some_and(|req| toplevel_configure_serial_is_pending(surface, req));
-            let committed_matches_target = committed_size.is_some_and(|sz| {
-                (sz.width - anchor_entry.target_content_size.width).abs() <= 1
-                    && (sz.height - anchor_entry.target_content_size.height).abs() <= 1
-            });
-            if !serial_still_pending || committed_matches_target {
-                self.pending_resize_anchors.remove(&win_id);
-            }
-        }
+        self.reconcile_pending_resize_anchor(win_id, surface, committed_size);
         has_pending_compositor_resize
     }
 
@@ -503,6 +523,39 @@ impl KylverState {
         size_changed.then_some((sz.width, sz.height))
     }
 
+    fn compute_floating_frame_rect(
+        &self,
+        win_id: WindowId,
+        cur_rect: Rect,
+        target_outer: (f32, f32),
+    ) -> Rect {
+        let usable = self.usable_rect_for_window(win_id);
+        let (target_outer_w, target_outer_h) = target_outer;
+        let max_x = (usable.x + usable.width.max(1.0) - target_outer_w).max(usable.x);
+        let max_y = (usable.y + usable.height.max(1.0) - target_outer_h).max(usable.y);
+        let (raw_x, raw_y) = if self.modal_windows.contains(&win_id) {
+            (
+                (cur_rect.x + (cur_rect.width - target_outer_w) * 0.5).round(),
+                (cur_rect.y + (cur_rect.height - target_outer_h) * 0.5).round(),
+            )
+        } else {
+            (cur_rect.x, cur_rect.y)
+        };
+        Rect::new(
+            raw_x.clamp(usable.x, max_x),
+            raw_y.clamp(usable.y, max_y),
+            target_outer_w,
+            target_outer_h,
+        )
+    }
+
+    fn dispatch_floating_rect_without_resize_serial(&mut self, win_id: WindowId, rect: Rect) {
+        let prev_suppress = self.suppress_compositor_resize_serial_for;
+        self.suppress_compositor_resize_serial_for = Some(win_id);
+        self.dispatch(Action::UpdateFloatingRect { id: win_id, rect });
+        self.suppress_compositor_resize_serial_for = prev_suppress;
+    }
+
     fn sync_floating_wayland_frame_for_commit(
         &mut self,
         win_id: WindowId,
@@ -517,36 +570,19 @@ impl KylverState {
             kylver_ssd::SsdNegotiationPolicy::default(),
         );
         let usable = self.usable_rect_for_window(win_id);
-        let max_w = usable.width.max(1.0);
-        let max_h = usable.height.max(1.0);
-        let target_outer_w = (client_size.0 as f32 + insets.left + insets.right).min(max_w);
-        let target_outer_h = (client_size.1 as f32 + insets.top + insets.bottom).min(max_h);
+        let target_outer_w =
+            (client_size.0 as f32 + insets.left + insets.right).min(usable.width.max(1.0));
+        let target_outer_h =
+            (client_size.1 as f32 + insets.top + insets.bottom).min(usable.height.max(1.0));
         let cur_rect = win.floating_rect.unwrap_or(win.desired_pose.rect);
         let unchanged = (cur_rect.width - target_outer_w).abs() <= 0.5
             && (cur_rect.height - target_outer_h).abs() <= 0.5;
         if unchanged {
             return;
         }
-        let max_x = (usable.x + max_w - target_outer_w).max(usable.x);
-        let max_y = (usable.y + max_h - target_outer_h).max(usable.y);
-        let (raw_x, raw_y) = if self.modal_windows.contains(&win_id) {
-            (
-                (cur_rect.x + (cur_rect.width - target_outer_w) * 0.5).round(),
-                (cur_rect.y + (cur_rect.height - target_outer_h) * 0.5).round(),
-            )
-        } else {
-            (cur_rect.x, cur_rect.y)
-        };
-        let rect = Rect::new(
-            raw_x.clamp(usable.x, max_x),
-            raw_y.clamp(usable.y, max_y),
-            target_outer_w,
-            target_outer_h,
-        );
-        let prev_suppress = self.suppress_compositor_resize_serial_for;
-        self.suppress_compositor_resize_serial_for = Some(win_id);
-        self.dispatch(Action::UpdateFloatingRect { id: win_id, rect });
-        self.suppress_compositor_resize_serial_for = prev_suppress;
+        let rect =
+            self.compute_floating_frame_rect(win_id, cur_rect, (target_outer_w, target_outer_h));
+        self.dispatch_floating_rect_without_resize_serial(win_id, rect);
     }
 
     fn resolve_window_committed_size(

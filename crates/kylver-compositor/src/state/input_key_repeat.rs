@@ -41,27 +41,37 @@ fn build_key_chord_from_xkb(
     )
 }
 
+fn push_unique_keysym(syms: &mut [Keysym; 3], len: &mut usize, sym: Keysym) {
+    if sym.raw() == xkb::keysyms::KEY_NoSymbol || syms[..*len].contains(&sym) {
+        return;
+    }
+    syms[*len] = sym;
+    *len += 1;
+}
+
 pub(super) fn keybind_candidate_syms(keysym_handle: &KeysymHandle<'_>) -> ([Keysym; 3], usize) {
     let mut syms = [Keysym::new(xkb::keysyms::KEY_NoSymbol); 3];
     let mut len = 0_usize;
-
-    let mut push_unique = |sym: Keysym| {
-        if sym.raw() == xkb::keysyms::KEY_NoSymbol || syms[..len].contains(&sym) {
-            return;
-        }
-        syms[len] = sym;
-        len += 1;
-    };
-
-    push_unique(keysym_handle.modified_sym());
+    push_unique_keysym(&mut syms, &mut len, keysym_handle.modified_sym());
     if let Some(raw_sym) = keysym_handle.raw_syms().first().copied() {
-        push_unique(raw_sym);
+        push_unique_keysym(&mut syms, &mut len, raw_sym);
     }
     if let Some(latin_sym) = keysym_handle.raw_latin_sym_or_raw_current_sym() {
-        push_unique(latin_sym);
+        push_unique_keysym(&mut syms, &mut len, latin_sym);
     }
-
     (syms, len)
+}
+
+fn repeat_schedule_from_kb(
+    kb: &kylver_protocol::ipc::KeyboardLayoutSnapshot,
+) -> Option<(Duration, Duration)> {
+    let rate = u32::try_from(kb.repeat_rate).ok().filter(|&r| r > 0)?;
+    let delay_ms = u64::try_from(kb.repeat_delay).unwrap_or(0);
+    let interval_us = (1_000_000_u64 / u64::from(rate)).max(1_000);
+    Some((
+        Duration::from_millis(delay_ms),
+        Duration::from_micros(interval_us),
+    ))
 }
 
 fn modifiers_satisfy_chord(mods: &ModifiersState, req: KeyModifiers) -> bool {
@@ -124,21 +134,15 @@ impl KylverState {
 
     pub(super) fn arm_key_repeat(&mut self, keycode: Keycode, chord: KeyChord, now: Instant) {
         let kb = self.xkb_runtime.snapshot();
-        let Ok(rate) = u32::try_from(kb.repeat_rate) else {
+        let Some((delay, interval)) = repeat_schedule_from_kb(kb) else {
             self.active_key_repeat = None;
             return;
         };
-        if rate == 0 {
-            self.active_key_repeat = None;
-            return;
-        }
-        let delay_ms = u64::try_from(kb.repeat_delay).unwrap_or(0);
-        let interval_us = (1_000_000_u64 / u64::from(rate)).max(1_000);
         self.active_key_repeat = Some(ActiveKeyRepeat {
             keycode,
             chord,
-            next_fire: now + Duration::from_millis(delay_ms),
-            interval: Duration::from_micros(interval_us),
+            next_fire: now + delay,
+            interval,
         });
     }
 
@@ -197,6 +201,14 @@ impl KylverState {
         true
     }
 
+    fn snap_stalled_key_repeat_deadline(&mut self, now: Instant) {
+        if let Some(active) = self.active_key_repeat.as_mut()
+            && active.next_fire <= now
+        {
+            active.next_fire = now + active.interval;
+        }
+    }
+
     /// Advances the compositor-side key-repeat timer at `now`, dispatching repeatable actions for
     /// any due ticks while re-evaluating live session-lock and workflow keybind policies on every
     /// tick. Returns `true` if at least one repeat tick fired.
@@ -205,12 +217,8 @@ impl KylverState {
         while ticks < MAX_KEY_REPEAT_TICKS_PER_POLL && self.poll_single_key_repeat_tick(now) {
             ticks += 1;
         }
-        if ticks == MAX_KEY_REPEAT_TICKS_PER_POLL
-            && let Some(active) = self.active_key_repeat.as_mut()
-        {
-            if active.next_fire <= now {
-                active.next_fire = now + active.interval;
-            }
+        if ticks == MAX_KEY_REPEAT_TICKS_PER_POLL {
+            self.snap_stalled_key_repeat_deadline(now);
         }
         ticks > 0
     }

@@ -217,13 +217,19 @@ impl KylverState {
             InputEvent::TouchCancel { event } => self.handle_touch_cancel(event.slot()),
             InputEvent::TouchFrame { .. } => self.handle_touch_frame(),
             InputEvent::GestureSwipeBegin { event } => {
-                self.handle_swipe_begin(event.fingers(), event.time_msec());
+                self.handle_swipe_begin(super::input_gestures::SwipeBeginInput {
+                    fingers: event.fingers(),
+                    time_ms: event.time_msec(),
+                });
             }
             InputEvent::GestureSwipeUpdate { event } => {
                 self.handle_swipe_update(event.delta(), event.time_msec());
             }
             InputEvent::GestureSwipeEnd { event } => {
-                self.handle_swipe_end(event.cancelled(), event.time_msec());
+                self.handle_swipe_end(super::input_gestures::SwipeEndInput {
+                    cancelled: event.cancelled(),
+                    time_ms: event.time_msec(),
+                });
             }
             InputEvent::GesturePinchBegin { event } => {
                 self.handle_pinch_begin(event.fingers(), event.time_msec());
@@ -267,10 +273,10 @@ impl KylverState {
             InputEvent::TabletToolButton { event } => {
                 self.handle_tablet_tool_button::<B>(event);
             }
-            InputEvent::SwitchToggle { event } => {
-                if event.switch() == Some(Switch::Lid) && event.state() == SwitchState::Off {
-                    self.notify_user_activity(Instant::now());
-                }
+            InputEvent::SwitchToggle { event }
+                if event.switch() == Some(Switch::Lid) && event.state() == SwitchState::Off =>
+            {
+                self.notify_user_activity(Instant::now());
             }
             _ => {}
         }

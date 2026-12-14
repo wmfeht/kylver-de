@@ -114,6 +114,16 @@ impl KylverState {
         }
     }
 
+    fn clear_active_repeat_on_release(&mut self, keycode: Keycode) {
+        if self
+            .active_key_repeat
+            .as_ref()
+            .is_some_and(|repeat| repeat.keycode == keycode)
+        {
+            self.active_key_repeat = None;
+        }
+    }
+
     fn update_active_repeat_for_transition(
         &mut self,
         keycode: Keycode,
@@ -121,17 +131,16 @@ impl KylverState {
         is_repeat: bool,
     ) {
         match key_state {
-            KeyState::Released => {
-                if self
-                    .active_key_repeat
-                    .as_ref()
-                    .is_some_and(|repeat| repeat.keycode == keycode)
-                {
-                    self.active_key_repeat = None;
-                }
-            }
+            KeyState::Released => self.clear_active_repeat_on_release(keycode),
             KeyState::Pressed if !is_repeat => self.active_key_repeat = None,
             KeyState::Pressed => {}
+        }
+    }
+
+    fn sync_lock_state_for_key_event(&mut self) {
+        if self.core.is_locked() {
+            let _ = self.poll_session_lock();
+            self.sync_lock_keyboard_focus();
         }
     }
 
@@ -145,11 +154,22 @@ impl KylverState {
         if !is_virtual {
             self.xkb_runtime.record_key_transition(keycode, key_state);
         }
-        if self.core.is_locked() {
-            let _ = self.poll_session_lock();
-            self.sync_lock_keyboard_focus();
-        }
+        self.sync_lock_state_for_key_event();
         (is_virtual, is_repeat)
+    }
+
+    fn record_locked_media_key_if_recognized(
+        &mut self,
+        matched_sym: Keysym,
+        raw_sym: Keysym,
+        mod_sym: Keysym,
+    ) {
+        let media_key = crate::session_lock::classify_locked_media_key(matched_sym.raw())
+            .or_else(|| crate::session_lock::classify_locked_media_key(raw_sym.raw()))
+            .or_else(|| crate::session_lock::classify_locked_media_key(mod_sym.raw()));
+        if let Some(key) = media_key {
+            self.session_lock.record_media_key(key);
+        }
     }
 
     fn evaluate_locked_key_press(
@@ -185,12 +205,7 @@ impl KylverState {
             return FilterResult::Forward;
         };
         if !actions.is_empty() {
-            let media_key = crate::session_lock::classify_locked_media_key(matched_sym.raw())
-                .or_else(|| crate::session_lock::classify_locked_media_key(raw_sym.raw()))
-                .or_else(|| crate::session_lock::classify_locked_media_key(mod_sym.raw()));
-            if let Some(key) = media_key {
-                self.session_lock.record_media_key(key);
-            }
+            self.record_locked_media_key_if_recognized(matched_sym, raw_sym, mod_sym);
         }
         outcome.matched_chord = Some(chord);
         FilterResult::Intercept(actions)
@@ -302,6 +317,47 @@ impl KylverState {
         FilterResult::Forward
     }
 
+    fn finalize_key_filter_suppression(
+        &mut self,
+        keycode: Keycode,
+        is_repeat: bool,
+        result: FilterResult<Vec<Action>>,
+    ) -> FilterResult<Vec<Action>> {
+        match result {
+            FilterResult::Intercept(actions) => {
+                self.suppressed_keys.insert(keycode);
+                FilterResult::Intercept(actions)
+            }
+            FilterResult::Forward => {
+                if is_repeat && self.suppressed_keys.contains(&keycode) {
+                    FilterResult::Intercept(Vec::new())
+                } else {
+                    self.suppressed_keys.remove(&keycode);
+                    FilterResult::Forward
+                }
+            }
+        }
+    }
+
+    fn first_raw_or_modified_sym(keysym_handle: &KeysymHandle<'_>) -> (Keysym, Keysym) {
+        let mod_sym = keysym_handle.modified_sym();
+        let raw_sym = keysym_handle.raw_syms().first().copied().unwrap_or(mod_sym);
+        (raw_sym, mod_sym)
+    }
+
+    fn evaluate_key_press(
+        &mut self,
+        input: &KeyFilterInput<'_>,
+        keysym_handle: &KeysymHandle<'_>,
+        outcome: &mut KeyFilterOutcome,
+    ) -> FilterResult<Vec<Action>> {
+        if self.is_session_locked() {
+            self.evaluate_locked_key_press(input, keysym_handle, outcome)
+        } else {
+            self.evaluate_unlocked_key_press(input, keysym_handle, outcome)
+        }
+    }
+
     fn filter_hardware_key_event(
         &mut self,
         input: &KeyFilterInput<'_>,
@@ -316,34 +372,12 @@ impl KylverState {
             }
             return FilterResult::Forward;
         }
-        let raw_sym = keysym_handle
-            .raw_syms()
-            .first()
-            .copied()
-            .unwrap_or_else(|| keysym_handle.modified_sym());
-        let mod_sym = keysym_handle.modified_sym();
+        let (raw_sym, mod_sym) = Self::first_raw_or_modified_sym(keysym_handle);
         if is_idle_wake_suppressed_key(input.keycode.raw(), raw_sym.raw(), mod_sym.raw()) {
             outcome.suppress_idle_wake = true;
         }
-        let result = if self.is_session_locked() {
-            self.evaluate_locked_key_press(input, keysym_handle, outcome)
-        } else {
-            self.evaluate_unlocked_key_press(input, keysym_handle, outcome)
-        };
-        match result {
-            FilterResult::Intercept(actions) => {
-                self.suppressed_keys.insert(input.keycode);
-                FilterResult::Intercept(actions)
-            }
-            FilterResult::Forward => {
-                if input.is_repeat && self.suppressed_keys.contains(&input.keycode) {
-                    FilterResult::Intercept(Vec::new())
-                } else {
-                    self.suppressed_keys.remove(&input.keycode);
-                    FilterResult::Forward
-                }
-            }
-        }
+        let result = self.evaluate_key_press(input, keysym_handle, outcome);
+        self.finalize_key_filter_suppression(input.keycode, input.is_repeat, result)
     }
 
     fn broadcast_suppressed_modifier_change(
@@ -364,25 +398,35 @@ impl KylverState {
         KeyboardTarget::modifiers(&focus, &seat, self, mod_state, sync.serial);
     }
 
-    fn sync_keyboard_locks_and_suppressed_mods(&mut self, sync: &KeyModSync) {
-        let mod_state = self.keyboard.modifier_state();
-        if !sync.is_virtual {
-            let xkb_runtime = &self.xkb_runtime;
-            self.virtual_keyboards
-                .sync_physical_mods_after_physical_key(
-                    mod_state,
-                    xkb_runtime.pressed_keycodes(),
-                    || xkb_runtime.compile_physical_keymap(),
-                );
+    fn sync_virtual_keyboard_physical_mods(&mut self, is_virtual: bool, mod_state: ModifiersState) {
+        if is_virtual {
+            return;
         }
+        let xkb_runtime = &self.xkb_runtime;
+        self.virtual_keyboards
+            .sync_physical_mods_after_physical_key(
+                mod_state,
+                xkb_runtime.pressed_keycodes(),
+                || xkb_runtime.compile_physical_keymap(),
+            );
+    }
+
+    fn update_cached_keyboard_locks(&mut self, mod_state: ModifiersState) -> bool {
         let next_locks = KeyboardLockState {
             caps_lock: mod_state.caps_lock,
             num_lock: mod_state.num_lock,
         };
-        let locks_changed = self.keyboard_locks != next_locks;
-        if locks_changed {
+        let changed = self.keyboard_locks != next_locks;
+        if changed {
             self.keyboard_locks = next_locks;
         }
+        changed
+    }
+
+    fn sync_keyboard_locks_and_suppressed_mods(&mut self, sync: &KeyModSync) {
+        let mod_state = self.keyboard.modifier_state();
+        self.sync_virtual_keyboard_physical_mods(sync.is_virtual, mod_state);
+        let locks_changed = self.update_cached_keyboard_locks(mod_state);
         if !self.virtual_keyboards.has_active_virtual_keymap() {
             let active_group = Layout(mod_state.serialized.layout_effective);
             if self.xkb_runtime.sync_active_layout_from_xkb(active_group) || locks_changed {

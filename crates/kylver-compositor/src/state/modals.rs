@@ -131,12 +131,11 @@ impl KylverState {
         let parent_ws = self.core.window(window_id)?.workspace;
         let mut visited = [WindowId(0); MAX_MODAL_CHAIN_DEPTH];
         visited[0] = window_id;
-        let mut visited_len = 1usize;
 
         let mut current = window_id;
         let mut deepest: Option<WindowId> = None;
 
-        for _ in 0..MAX_MODAL_CHAIN_DEPTH {
+        for visited_len in 1..=MAX_MODAL_CHAIN_DEPTH {
             let Some(child_id) =
                 self.highest_z_direct_modal_child(current, parent_ws, &visited[..visited_len])
             else {
@@ -147,7 +146,6 @@ impl KylverState {
                 break;
             }
             visited[visited_len] = child_id;
-            visited_len += 1;
             current = child_id;
         }
 

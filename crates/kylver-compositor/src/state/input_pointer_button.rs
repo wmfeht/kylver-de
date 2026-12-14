@@ -68,18 +68,24 @@ impl KylverState {
         }
     }
 
+    fn focus_lock_surface_on_press(&mut self, serial: Serial) {
+        let Some((FocusTarget::LockSurface(lock_surf), _)) = self.surface_under_pointer() else {
+            return;
+        };
+        let target = Some(FocusTarget::LockSurface(lock_surf));
+        if self.keyboard.current_focus() == target {
+            return;
+        }
+        let keyboard = self.keyboard.clone();
+        if keyboard.is_grabbed() {
+            keyboard.unset_grab(self);
+        }
+        keyboard.set_focus(self, target, serial);
+    }
+
     fn apply_locked_pointer_button(&mut self, input: PointerButtonInput) {
-        if input.state == ButtonState::Pressed
-            && let Some((FocusTarget::LockSurface(lock_surf), _)) = self.surface_under_pointer()
-        {
-            let target = Some(FocusTarget::LockSurface(lock_surf));
-            if self.keyboard.current_focus() != target {
-                let keyboard = self.keyboard.clone();
-                if keyboard.is_grabbed() {
-                    keyboard.unset_grab(self);
-                }
-                keyboard.set_focus(self, target, input.serial);
-            }
+        if input.state == ButtonState::Pressed {
+            self.focus_lock_surface_on_press(input.serial);
         }
         self.send_seat_pointer_button(input, input.serial);
         if input.state == ButtonState::Released {
@@ -87,26 +93,28 @@ impl KylverState {
         }
     }
 
+    fn handle_overview_left_click(&mut self, px: f32, py: f32, time_msec: u32) {
+        if let Some(item) = self.overview_item_at(px, py) {
+            let mode = if self.modifiers.shift {
+                CloseOverviewMode::PullToCurrent
+            } else {
+                CloseOverviewMode::Confirm
+            };
+            self.dispatch(Action::OverviewSelectItem(item));
+            self.dispatch(Action::CloseOverview { mode });
+        } else {
+            self.dispatch(Action::CloseOverview {
+                mode: CloseOverviewMode::Cancel,
+            });
+        }
+        self.sync_pointer_focus_if_changed(time_msec);
+    }
+
     fn apply_overview_button_press(&mut self, button: u32, time_msec: u32) {
         let px = self.pointer_location.x as f32;
         let py = self.pointer_location.y as f32;
         match button {
-            BTN_LEFT => {
-                if let Some(item) = self.overview_item_at(px, py) {
-                    let mode = if self.modifiers.shift {
-                        CloseOverviewMode::PullToCurrent
-                    } else {
-                        CloseOverviewMode::Confirm
-                    };
-                    self.dispatch(Action::OverviewSelectItem(item));
-                    self.dispatch(Action::CloseOverview { mode });
-                } else {
-                    self.dispatch(Action::CloseOverview {
-                        mode: CloseOverviewMode::Cancel,
-                    });
-                }
-                self.sync_pointer_focus_if_changed(time_msec);
-            }
+            BTN_LEFT => self.handle_overview_left_click(px, py, time_msec),
             BTN_MIDDLE => {
                 if let Some(OverviewItemId::Window(win_id)) = self.overview_item_at(px, py) {
                     let _ = self.close_window(win_id);
@@ -119,17 +127,34 @@ impl KylverState {
         }
     }
 
+    fn pointer_f32_coords(&self) -> (f32, f32) {
+        (
+            self.pointer_location.x as f32,
+            self.pointer_location.y as f32,
+        )
+    }
+
+    fn top_shell_panel_under_pointer(
+        &self,
+    ) -> Option<(
+        FocusTarget,
+        smithay::utils::Point<f64, smithay::utils::Logical>,
+    )> {
+        self.shell_panel_under_pointer_in_layers(
+            panel_layer_rank(PanelLayer::Bar),
+            panel_layer_rank(PanelLayer::Overlay),
+        )
+    }
+
     fn apply_overview_pointer_button(&mut self, input: PointerButtonInput) {
         let releasing_pan_drag = input.state == ButtonState::Released && input.button == BTN_RIGHT;
         if releasing_pan_drag && self.overview_pan_drag {
             self.overview_pan_drag = false;
             return;
         }
-        let top_panel = self.shell_panel_under_pointer_in_layers(
-            panel_layer_rank(PanelLayer::Bar),
-            panel_layer_rank(PanelLayer::Overlay),
-        );
-        if let Some((FocusTarget::ShellPanel(panel_surface), _)) = top_panel {
+        if let Some((FocusTarget::ShellPanel(panel_surface), _)) =
+            self.top_shell_panel_under_pointer()
+        {
             if input.state == ButtonState::Pressed {
                 self.focus_on_demand_panel_if_applicable(panel_surface, input.serial);
             }
@@ -145,23 +170,38 @@ impl KylverState {
         if button != BTN_LEFT || self.is_mod_held() {
             return false;
         }
-        let has_top_panel = self
-            .shell_panel_under_pointer_in_layers(
-                panel_layer_rank(PanelLayer::Bar),
-                panel_layer_rank(PanelLayer::Overlay),
-            )
-            .is_some();
-        if has_top_panel || self.popup_surface_under_pointer().is_some() {
+        if self.top_shell_panel_under_pointer().is_some()
+            || self.popup_surface_under_pointer().is_some()
+        {
             return false;
         }
-        let px = self.pointer_location.x as f32;
-        let py = self.pointer_location.y as f32;
+        let (px, py) = self.pointer_f32_coords();
         let Some(clicked_id) = self.tab_indicator_window_at(px, py) else {
             return false;
         };
         self.dispatch(Action::FocusWindow { id: clicked_id });
         self.sync_keyboard_focus_to_focused_window(serial);
         true
+    }
+
+    fn dispatch_mod_window_grab(
+        &mut self,
+        win_id: kylver_core::WindowId,
+        button: u32,
+        pos: (f32, f32),
+    ) {
+        if button == BTN_LEFT {
+            self.dispatch(Action::BeginMove {
+                window: win_id,
+                pointer: pos,
+            });
+        } else {
+            self.dispatch(Action::BeginResize {
+                window: win_id,
+                pointer: pos,
+                edges: None,
+            });
+        }
     }
 
     fn try_begin_mod_window_grab(&mut self, button: u32, serial: Serial) -> bool {
@@ -178,18 +218,7 @@ impl KylverState {
             self.redirect_focus_to_modal(modal_id, serial);
             return true;
         }
-        if button == BTN_LEFT {
-            self.dispatch(Action::BeginMove {
-                window: win_id,
-                pointer: (px, py),
-            });
-        } else {
-            self.dispatch(Action::BeginResize {
-                window: win_id,
-                pointer: (px, py),
-                edges: None,
-            });
-        }
+        self.dispatch_mod_window_grab(win_id, button, (px, py));
         true
     }
 

@@ -132,9 +132,9 @@ impl KylverState {
         }
     }
 
-    /// Drains completed async screenshot/recording events, publishes requested screenshot PNGs
-    /// directly to the compositor Wayland clipboard, emits `capture_event`, and refreshes the
-    /// compositor state snapshot if anything changed.
+    /// Drains completed async screenshot/recording events, publishes requested screenshot PNG
+    /// images directly to the compositor Wayland clipboard, emits `capture_event`, and refreshes
+    /// the compositor state snapshot if anything changed.
     pub fn poll_capture_completions(&mut self) -> bool {
         let _ = self.poll_session_lock();
         let events = self.drain_capture_completions();

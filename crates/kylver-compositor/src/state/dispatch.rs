@@ -403,9 +403,7 @@ impl KylverState {
             );
             self.execute_effects(step_effects);
             let cur = self.core.focused_window()?;
-            let Some(next_modal) = self.topmost_modal_descendant(cur) else {
-                return None;
-            };
+            let next_modal = self.topmost_modal_descendant(cur)?;
             if next_modal != modal_id {
                 return Some(next_modal);
             }

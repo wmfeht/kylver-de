@@ -24,6 +24,11 @@ fn visual_pose_rect(pose: &WindowPose) -> kylver_core::Rect {
     kylver_core::Rect::new(vis_x, vis_y, vis_w, vis_h)
 }
 
+struct ModalHit {
+    key: (i32, WindowId),
+    hit: (WindowId, f32, f32),
+}
+
 struct HitPoint {
     x: f32,
     y: f32,
@@ -205,11 +210,7 @@ impl KylverState {
         }
     }
 
-    fn modal_hit_candidate(
-        &self,
-        modal_id: WindowId,
-        pt: &HitPoint,
-    ) -> Option<((i32, WindowId), (WindowId, f32, f32))> {
+    fn modal_hit_candidate(&self, modal_id: WindowId, pt: &HitPoint) -> Option<ModalHit> {
         let win = self.core.window(modal_id)?;
         if !self.core.is_workspace_visible(win.workspace) {
             return None;
@@ -226,7 +227,10 @@ impl KylverState {
             self.effective_modal_z_index(modal_id, pose.z_index),
             modal_id,
         );
-        Some((key, (modal_id, rect.x, rect.y)))
+        Some(ModalHit {
+            key,
+            hit: (modal_id, rect.x, rect.y),
+        })
     }
 
     pub(super) fn window_at_visual(&self, px: f32, py: f32) -> Option<(WindowId, f32, f32)> {
@@ -242,12 +246,12 @@ impl KylverState {
             (z, id)
         });
         for &modal_id in &self.modal_windows {
-            let Some((key, hit)) = self.modal_hit_candidate(modal_id, &pt) else {
+            let Some(cand) = self.modal_hit_candidate(modal_id, &pt) else {
                 continue;
             };
-            if best_key.is_none_or(|cur| key > cur) {
-                best_key = Some(key);
-                best = Some(hit);
+            if best_key.is_none_or(|cur| cand.key > cur) {
+                best_key = Some(cand.key);
+                best = Some(cand.hit);
             }
         }
         best

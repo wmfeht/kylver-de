@@ -555,6 +555,40 @@ fn init_shell_config_and_stash() -> (
     }
 }
 
+struct RuntimeDerived {
+    reconciler: SpringReconciler,
+    output_management: OutputManagementState,
+    xwayland_output_space: XWaylandOutputSpace,
+    initial_pointer: smithay::utils::Point<f64, smithay::utils::Logical>,
+    terminal_cmd: String,
+    now: Instant,
+}
+
+fn build_runtime_derived(
+    outputs: &OutputRegistry,
+    primary_id: OutputId,
+    initial_theme: &ThemeSnapshot,
+    pointer: &PointerHandle<KylverState>,
+) -> RuntimeDerived {
+    let spring_config = SpringConfig {
+        workspace_slide_gap: initial_theme.tokens.motion.workspace_slide_gap,
+        ..SpringConfig::default()
+    };
+    let initial_pointer = outputs.get(primary_id).map_or_else(
+        || (0.0, 0.0).into(),
+        |out| KylverState::output_center(out.logical_rect),
+    );
+    pointer.set_location(initial_pointer);
+    RuntimeDerived {
+        reconciler: SpringReconciler::new(spring_config),
+        output_management: OutputManagementState::from_registry(outputs),
+        xwayland_output_space: XWaylandOutputSpace::from_registry(outputs),
+        initial_pointer,
+        terminal_cmd: std::env::var("KYLVER_DEV_TERMINAL").unwrap_or_else(|_| "foot".to_owned()),
+        now: Instant::now(),
+    }
+}
+
 pub(super) fn build_kylver_state(startup: StartupPaths<'_>) -> anyhow::Result<KylverState> {
     let initial_theme = startup.theme_store.snapshot();
     let plugins = init_plugin_bundle(&startup, &initial_theme);
@@ -562,26 +596,13 @@ pub(super) fn build_kylver_state(startup: StartupPaths<'_>) -> anyhow::Result<Ky
     let seat_bundle = init_seat_bundle(&startup.display_handle)?;
     let (outputs, primary_id, core) = init_outputs_and_core(&startup, &initial_theme, &plugins);
     let (stash, frame_scheduling, shell_config_watcher) = init_shell_config_and_stash();
-
-    let terminal_cmd = std::env::var("KYLVER_DEV_TERMINAL").unwrap_or_else(|_| "foot".to_owned());
-    let now = Instant::now();
-    let spring_config = SpringConfig {
-        workspace_slide_gap: initial_theme.tokens.motion.workspace_slide_gap,
-        ..SpringConfig::default()
-    };
-    let output_management = OutputManagementState::from_registry(&outputs);
-    let xwayland_output_space = XWaylandOutputSpace::from_registry(&outputs);
-    let initial_pointer = outputs.get(primary_id).map_or_else(
-        || (0.0, 0.0).into(),
-        |out| KylverState::output_center(out.logical_rect),
-    );
-    seat_bundle.pointer.set_location(initial_pointer);
+    let derived = build_runtime_derived(&outputs, primary_id, &initial_theme, &seat_bundle.pointer);
 
     Ok(KylverState {
         core,
-        reconciler: SpringReconciler::new(spring_config),
-        last_tick: now,
-        last_plugin_poll: now,
+        reconciler: derived.reconciler,
+        last_tick: derived.now,
+        last_plugin_poll: derived.now,
         layout_registry: plugins.layout_registry,
         workflow_registry: plugins.workflow_registry,
         decoration_registry: plugins.decoration_registry,
@@ -623,7 +644,7 @@ pub(super) fn build_kylver_state(startup: StartupPaths<'_>) -> anyhow::Result<Ky
         perf: PerfMonitor::new(),
         monitor_store: MonitorConfigStore::load_default(),
         outputs,
-        output_management,
+        output_management: derived.output_management,
         gamma_control: GammaControlState::new(),
         color_arbiter: ColorControlArbiter,
         night_light: NightLightManager::load_default(),
@@ -720,7 +741,7 @@ pub(super) fn build_kylver_state(startup: StartupPaths<'_>) -> anyhow::Result<Ky
         xwayland_needs_restart: false,
         xwayland_scale_mode: XWaylandScaleMode::default(),
         last_xwayland_scale_mode: Some(XWaylandScaleMode::default()),
-        xwayland_output_space,
+        xwayland_output_space: derived.xwayland_output_space,
         last_xwayland_xft_dpi: None,
         xwayland_selection_bridge: XWaylandSelectionBridge::new(),
         #[cfg(test)]
@@ -752,10 +773,10 @@ pub(super) fn build_kylver_state(startup: StartupPaths<'_>) -> anyhow::Result<Ky
         surface_to_window: HashMap::new(),
         x11_to_window: HashMap::new(),
         override_redirect_windows: Vec::new(),
-        pointer_location: initial_pointer,
-        auto_centered_pointer: Some(initial_pointer),
+        pointer_location: derived.initial_pointer,
+        auto_centered_pointer: Some(derived.initial_pointer),
         last_pointer_surface_local: None,
-        start_time: now,
+        start_time: derived.now,
         should_quit: false,
         needs_redraw: true,
         inactive_sync_commit: false,
@@ -764,7 +785,7 @@ pub(super) fn build_kylver_state(startup: StartupPaths<'_>) -> anyhow::Result<Ky
         next_client_buffer_id: 1,
         buffer_ids: HashMap::new(),
         evicted_client_buffers: Vec::new(),
-        terminal_cmd,
+        terminal_cmd: derived.terminal_cmd,
         overview_pan_drag: false,
         active_swipe: None,
         tab_badge_cache: HashMap::new(),

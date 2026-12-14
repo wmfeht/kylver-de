@@ -20,6 +20,16 @@ use smithay::{
 
 use super::{ActiveGestureOwner, ActiveSwipeGesture, KylverState, SwipeAxis};
 
+pub(super) struct SwipeBeginInput {
+    pub(super) fingers: u32,
+    pub(super) time_ms: u32,
+}
+
+pub(super) struct SwipeEndInput {
+    pub(super) cancelled: bool,
+    pub(super) time_ms: u32,
+}
+
 struct SwipeSample {
     delta: Point<f64, Logical>,
     time_ms: u32,
@@ -34,12 +44,42 @@ struct SwipeKinematics {
     vy: f64,
 }
 
-fn new_active_swipe(fingers: u32, time_ms: u32) -> ActiveSwipeGesture {
+#[derive(Clone, Copy)]
+enum ClientGestureKind {
+    Pinch,
+    Hold,
+}
+
+impl ClientGestureKind {
+    const fn owner(self) -> ActiveGestureOwner {
+        match self {
+            Self::Pinch => ActiveGestureOwner::ClientPinch,
+            Self::Hold => ActiveGestureOwner::ClientHold,
+        }
+    }
+}
+
+fn finish_swipe_phase(cancelled: bool) -> GesturePhase {
+    if cancelled {
+        GesturePhase::Cancel
+    } else {
+        GesturePhase::End
+    }
+}
+
+fn overview_vertical_jump_delta(swipe: &ActiveSwipeGesture) -> Option<i32> {
+    if swipe.locked_axis != Some(SwipeAxis::Vertical) || swipe.accum_dy.abs() <= 40.0 {
+        return None;
+    }
+    Some(if swipe.accum_dy < 0.0 { 1 } else { -1 })
+}
+
+fn new_active_swipe(input: &SwipeBeginInput) -> ActiveSwipeGesture {
     ActiveSwipeGesture {
-        fingers,
+        fingers: input.fingers,
         accum_dx: 0.0,
         accum_dy: 0.0,
-        last_time_ms: time_ms,
+        last_time_ms: input.time_ms,
         vx: 0.0,
         vy: 0.0,
         locked_axis: None,
@@ -91,30 +131,23 @@ fn advance_swipe_kinematics(
     }
 }
 
-fn layout_gesture_end_phase(cancelled: bool) -> GesturePhase {
-    if cancelled {
-        GesturePhase::Cancel
-    } else {
-        GesturePhase::End
-    }
-}
-
 impl KylverState {
-    fn select_swipe_gesture_owner(&self, fingers: u32) -> ActiveGestureOwner {
+    fn select_swipe_gesture_owner(&self, input: &SwipeBeginInput) -> ActiveGestureOwner {
         if self.is_pointer_locked() {
             return ActiveGestureOwner::ClientSwipe;
         }
         let gestures = self.input_store.snapshot().config.gestures;
-        if gestures.workspace_swipe_fingers > 0 && fingers == gestures.workspace_swipe_fingers {
+        if gestures.workspace_swipe_fingers > 0 && input.fingers == gestures.workspace_swipe_fingers
+        {
             return ActiveGestureOwner::CompositorWorkspace;
         }
-        if gestures.overview_swipe_fingers > 0 && fingers == gestures.overview_swipe_fingers {
+        if gestures.overview_swipe_fingers > 0 && input.fingers == gestures.overview_swipe_fingers {
             return ActiveGestureOwner::CompositorOverview;
         }
         ActiveGestureOwner::ClientSwipe
     }
 
-    pub(super) fn handle_swipe_begin(&mut self, fingers: u32, time_ms: u32) {
+    pub(super) fn handle_swipe_begin(&mut self, input: SwipeBeginInput) {
         self.notify_user_activity(Instant::now());
         if self.core.is_locked() || self.shell.is_capture_overlay_visible() {
             self.active_swipe = None;
@@ -122,24 +155,24 @@ impl KylverState {
             return;
         }
         if self.active_gesture_owner.is_some() {
-            self.cancel_active_gestures(SERIAL_COUNTER.next_serial(), time_ms);
+            self.cancel_active_gestures(SERIAL_COUNTER.next_serial(), input.time_ms);
         }
-        let owner = self.select_swipe_gesture_owner(fingers);
+        let owner = self.select_swipe_gesture_owner(&input);
         if owner == ActiveGestureOwner::ClientSwipe && self.core.is_overview_active() {
             return;
         }
         self.active_gesture_owner = Some(owner);
-        self.activate_swipe_owner(owner, fingers, time_ms);
+        self.activate_swipe_owner(owner, &input);
     }
 
-    fn activate_swipe_owner(&mut self, owner: ActiveGestureOwner, fingers: u32, time_ms: u32) {
+    fn activate_swipe_owner(&mut self, owner: ActiveGestureOwner, input: &SwipeBeginInput) {
         match owner {
             ActiveGestureOwner::CompositorWorkspace => {
-                self.active_swipe = Some(new_active_swipe(fingers, time_ms));
+                self.active_swipe = Some(new_active_swipe(input));
                 if !self.core.is_overview_active() {
                     self.dispatch(Action::LayoutGesture {
                         phase: GesturePhase::Begin,
-                        fingers,
+                        fingers: input.fingers,
                         dx: 0.0,
                         dy: 0.0,
                         vx: 0.0,
@@ -148,7 +181,7 @@ impl KylverState {
                 }
             }
             ActiveGestureOwner::CompositorOverview => {
-                self.active_swipe = Some(new_active_swipe(fingers, time_ms));
+                self.active_swipe = Some(new_active_swipe(input));
             }
             ActiveGestureOwner::ClientSwipe => {
                 self.active_swipe = None;
@@ -158,8 +191,8 @@ impl KylverState {
                     self,
                     &PointerGestureSwipeBeginEvent {
                         serial,
-                        time: time_ms,
-                        fingers,
+                        time: input.time_ms,
+                        fingers: input.fingers,
                     },
                 );
             }
@@ -167,7 +200,7 @@ impl KylverState {
         }
     }
 
-    fn dispatch_workspace_swipe_update(&mut self, kin: &SwipeKinematics, delta_x: f64) {
+    fn dispatch_workspace_swipe_update(&mut self, kin: &SwipeKinematics, sample: &SwipeSample) {
         if !self.core.is_overview_active() {
             self.dispatch(Action::LayoutGesture {
                 phase: GesturePhase::Update,
@@ -181,7 +214,7 @@ impl KylverState {
         }
         let horizontal_pan =
             self.core.overview().is_filtered() && kin.locked_axis == Some(SwipeAxis::Horizontal);
-        if horizontal_pan && delta_x != 0.0 {
+        if horizontal_pan && sample.delta.x != 0.0 {
             self.dispatch(Action::OverviewPanCamera(kin.cam_dx as f32));
         }
     }
@@ -201,7 +234,7 @@ impl KylverState {
         };
         let kin = advance_swipe_kinematics(swipe, sample, x_sign, lock_axis_enabled);
         if owner == ActiveGestureOwner::CompositorWorkspace {
-            self.dispatch_workspace_swipe_update(&kin, sample.delta.x);
+            self.dispatch_workspace_swipe_update(&kin, sample);
         }
     }
 
@@ -231,10 +264,10 @@ impl KylverState {
         }
     }
 
-    fn finish_workspace_swipe(&mut self, swipe: ActiveSwipeGesture, cancelled: bool) {
+    fn finish_workspace_swipe(&mut self, swipe: ActiveSwipeGesture, input: &SwipeEndInput) {
         if !self.core.is_overview_active() {
             self.dispatch(Action::LayoutGesture {
-                phase: layout_gesture_end_phase(cancelled),
+                phase: finish_swipe_phase(input.cancelled),
                 fingers: swipe.fingers,
                 dx: 0.0,
                 dy: 0.0,
@@ -243,17 +276,16 @@ impl KylverState {
             });
             return;
         }
-        if cancelled || self.core.overview().is_filtered() {
+        if input.cancelled || self.core.overview().is_filtered() {
             return;
         }
-        if swipe.locked_axis == Some(SwipeAxis::Vertical) && swipe.accum_dy.abs() > 40.0 {
-            let delta = if swipe.accum_dy < 0.0 { 1 } else { -1 };
+        if let Some(delta) = overview_vertical_jump_delta(&swipe) {
             self.dispatch(Action::OverviewJumpSection(delta));
         }
     }
 
-    fn finish_overview_swipe(&mut self, swipe: ActiveSwipeGesture, cancelled: bool) {
-        if cancelled {
+    fn finish_overview_swipe(&mut self, swipe: ActiveSwipeGesture, input: &SwipeEndInput) {
+        if input.cancelled {
             return;
         }
         let overview_active = self.core.is_overview_active();
@@ -266,7 +298,7 @@ impl KylverState {
         }
     }
 
-    pub(super) fn handle_swipe_end(&mut self, cancelled: bool, time_ms: u32) {
+    pub(super) fn handle_swipe_end(&mut self, input: SwipeEndInput) {
         self.notify_user_activity(Instant::now());
         if self.core.is_locked() {
             self.active_swipe = None;
@@ -282,19 +314,19 @@ impl KylverState {
                     self,
                     &PointerGestureSwipeEndEvent {
                         serial,
-                        time: time_ms,
-                        cancelled,
+                        time: input.time_ms,
+                        cancelled: input.cancelled,
                     },
                 );
             }
             Some(ActiveGestureOwner::CompositorWorkspace) => {
                 if let Some(swipe) = self.active_swipe.take() {
-                    self.finish_workspace_swipe(swipe, cancelled);
+                    self.finish_workspace_swipe(swipe, &input);
                 }
             }
             Some(ActiveGestureOwner::CompositorOverview) => {
                 if let Some(swipe) = self.active_swipe.take() {
-                    self.finish_overview_swipe(swipe, cancelled);
+                    self.finish_overview_swipe(swipe, &input);
                 }
             }
             _ => {
@@ -303,12 +335,61 @@ impl KylverState {
         }
     }
 
-    fn begin_client_gesture(
+    fn emit_client_gesture_begin(
         &mut self,
-        owner: ActiveGestureOwner,
-        time_msec: u32,
-        emit: impl FnOnce(&mut Self, Serial),
+        kind: ClientGestureKind,
+        input: &SwipeBeginInput,
+        serial: Serial,
     ) {
+        let pointer = self.pointer.clone();
+        match kind {
+            ClientGestureKind::Pinch => pointer.gesture_pinch_begin(
+                self,
+                &PointerGesturePinchBeginEvent {
+                    serial,
+                    time: input.time_ms,
+                    fingers: input.fingers,
+                },
+            ),
+            ClientGestureKind::Hold => pointer.gesture_hold_begin(
+                self,
+                &PointerGestureHoldBeginEvent {
+                    serial,
+                    time: input.time_ms,
+                    fingers: input.fingers,
+                },
+            ),
+        }
+    }
+
+    fn emit_client_gesture_end(
+        &mut self,
+        kind: ClientGestureKind,
+        input: &SwipeEndInput,
+        serial: Serial,
+    ) {
+        let pointer = self.pointer.clone();
+        match kind {
+            ClientGestureKind::Pinch => pointer.gesture_pinch_end(
+                self,
+                &PointerGesturePinchEndEvent {
+                    serial,
+                    time: input.time_ms,
+                    cancelled: input.cancelled,
+                },
+            ),
+            ClientGestureKind::Hold => pointer.gesture_hold_end(
+                self,
+                &PointerGestureHoldEndEvent {
+                    serial,
+                    time: input.time_ms,
+                    cancelled: input.cancelled,
+                },
+            ),
+        }
+    }
+
+    fn start_client_gesture(&mut self, kind: ClientGestureKind, input: SwipeBeginInput) {
         self.notify_user_activity(Instant::now());
         let allowed = !self.core.is_locked()
             && !self.core.is_overview_active()
@@ -317,20 +398,16 @@ impl KylverState {
             return;
         }
         if self.active_gesture_owner.is_some() {
-            self.cancel_active_gestures(SERIAL_COUNTER.next_serial(), time_msec);
+            self.cancel_active_gestures(SERIAL_COUNTER.next_serial(), input.time_ms);
         }
-        self.active_gesture_owner = Some(owner);
+        self.active_gesture_owner = Some(kind.owner());
         let serial = SERIAL_COUNTER.next_serial();
-        emit(self, serial);
+        self.emit_client_gesture_begin(kind, &input, serial);
     }
 
-    fn end_client_gesture(
-        &mut self,
-        owner: ActiveGestureOwner,
-        emit: impl FnOnce(&mut Self, Serial),
-    ) {
+    fn finish_client_gesture(&mut self, kind: ClientGestureKind, input: SwipeEndInput) {
         self.notify_user_activity(Instant::now());
-        if self.active_gesture_owner != Some(owner) {
+        if self.active_gesture_owner != Some(kind.owner()) {
             return;
         }
         self.active_gesture_owner = None;
@@ -338,25 +415,17 @@ impl KylverState {
             return;
         }
         let serial = SERIAL_COUNTER.next_serial();
-        emit(self, serial);
+        self.emit_client_gesture_end(kind, &input, serial);
     }
 
     /// Handles a touchpad pinch-begin event, forwarding to the focused Wayland client via
     /// `zwp_pointer_gestures_v1` when unlocked, outside overview, and `pinch_to_client` is enabled.
     pub fn handle_pinch_begin(&mut self, fingers: u32, time_msec: u32) {
-        self.begin_client_gesture(
-            ActiveGestureOwner::ClientPinch,
-            time_msec,
-            |state, serial| {
-                let pointer = state.pointer.clone();
-                pointer.gesture_pinch_begin(
-                    state,
-                    &PointerGesturePinchBeginEvent {
-                        serial,
-                        time: time_msec,
-                        fingers,
-                    },
-                );
+        self.start_client_gesture(
+            ClientGestureKind::Pinch,
+            SwipeBeginInput {
+                fingers,
+                time_ms: time_msec,
             },
         );
     }
@@ -389,51 +458,35 @@ impl KylverState {
 
     /// Handles a touchpad pinch-end event when a client-owned pinch is active.
     pub fn handle_pinch_end(&mut self, cancelled: bool, time_msec: u32) {
-        self.end_client_gesture(ActiveGestureOwner::ClientPinch, |state, serial| {
-            let pointer = state.pointer.clone();
-            pointer.gesture_pinch_end(
-                state,
-                &PointerGesturePinchEndEvent {
-                    serial,
-                    time: time_msec,
-                    cancelled,
-                },
-            );
-        });
+        self.finish_client_gesture(
+            ClientGestureKind::Pinch,
+            SwipeEndInput {
+                cancelled,
+                time_ms: time_msec,
+            },
+        );
     }
 
     /// Handles a touchpad hold-begin event, forwarding to the focused Wayland client via
     /// `zwp_pointer_gestures_v1` when unlocked, outside overview, and `pinch_to_client` is enabled.
     pub fn handle_hold_begin(&mut self, fingers: u32, time_msec: u32) {
-        self.begin_client_gesture(
-            ActiveGestureOwner::ClientHold,
-            time_msec,
-            |state, serial| {
-                let pointer = state.pointer.clone();
-                pointer.gesture_hold_begin(
-                    state,
-                    &PointerGestureHoldBeginEvent {
-                        serial,
-                        time: time_msec,
-                        fingers,
-                    },
-                );
+        self.start_client_gesture(
+            ClientGestureKind::Hold,
+            SwipeBeginInput {
+                fingers,
+                time_ms: time_msec,
             },
         );
     }
 
     /// Handles a touchpad hold-end event when a client-owned hold is active.
     pub fn handle_hold_end(&mut self, cancelled: bool, time_msec: u32) {
-        self.end_client_gesture(ActiveGestureOwner::ClientHold, |state, serial| {
-            let pointer = state.pointer.clone();
-            pointer.gesture_hold_end(
-                state,
-                &PointerGestureHoldEndEvent {
-                    serial,
-                    time: time_msec,
-                    cancelled,
-                },
-            );
-        });
+        self.finish_client_gesture(
+            ClientGestureKind::Hold,
+            SwipeEndInput {
+                cancelled,
+                time_ms: time_msec,
+            },
+        );
     }
 }
