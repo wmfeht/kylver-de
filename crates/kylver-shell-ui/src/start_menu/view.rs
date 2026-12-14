@@ -2,7 +2,8 @@
 //! [`kylver_kit::scrollbar::bounded_scroll_with_bar`], and `rune_kit::context_menu`.
 
 use kylver_kit::icons::{self, AppIconSpec, IconName};
-use kylver_kit::look::KylverLook;
+use kylver_kit::look::{BASE_RADIUS, KylverLook};
+use kylver_kit::panel_ui::scale_text_style;
 use kylver_kit::scrollbar::{ScrollBarLook, bounded_scroll_with_bar};
 use kylver_services::launcher::{
     AppBadge, DisplayRow, LauncherActionKind, MenuKind, PowerActionKind,
@@ -13,7 +14,7 @@ use rune::{
     Color, Cursor, Cx, El, Family, KeyEvent, PointerEvent, PointerPress, ScrollSpec, TextStyle, Tx,
     col, el, row, spacer, text, text_input,
 };
-use rune_kit::{MenuItem as KitMenuItem, TableStyle, context_menu, root};
+use rune_kit::{Kit, MenuItem as KitMenuItem, Radius, TableStyle, context_menu, root};
 
 use crate::luau_renderer::parse_hex_color;
 use crate::readable_accent_ink;
@@ -33,6 +34,105 @@ const PIN_TILE_WIDTH: f32 = 120.0;
 const PIN_TILE_HEIGHT: f32 = 118.0;
 const PIN_TILE_GAP: f32 = 10.0;
 
+#[must_use]
+fn scaled_font(look: &KylverLook, style: TextStyle) -> TextStyle {
+    scale_text_style(style, look.font_scale())
+}
+
+#[must_use]
+pub(crate) fn radius_px(look: &KylverLook, base_at_default_4px: f32) -> f32 {
+    let base_scale = if look.base_radius.is_finite() {
+        (look.base_radius.max(0.0) / 4.0).clamp(0.0, 4.0)
+    } else {
+        1.0
+    };
+    look.round(base_at_default_4px * base_scale)
+}
+
+#[must_use]
+pub(crate) fn control_surface_fill(look: &KylverLook) -> Color {
+    if !look.transparency.enabled {
+        return Color {
+            a: 1.0,
+            ..look.bg_raised
+        };
+    }
+    let alpha = (0.55 * look.transparency.overlay_opacity).clamp(0.0, 1.0);
+    look.kit.alpha(look.bg_raised, alpha)
+}
+
+#[must_use]
+pub(crate) fn muted_pill_fill(look: &KylverLook) -> Color {
+    if !look.transparency.enabled {
+        return Color {
+            a: 1.0,
+            ..look.fill.muted
+        };
+    }
+    let alpha = (0.55 * look.transparency.overlay_opacity).clamp(0.0, 1.0);
+    look.kit.alpha(look.bg_elevated, alpha)
+}
+
+#[must_use]
+pub(crate) fn omacast_footer_fill(look: &KylverLook) -> Color {
+    if !look.transparency.enabled {
+        return Color {
+            a: 1.0,
+            ..look.bg_raised
+        };
+    }
+    let alpha = (0.32 * look.transparency.overlay_opacity).clamp(0.0, 1.0);
+    look.kit.alpha(look.bg_raised, alpha)
+}
+
+#[must_use]
+fn context_menu_kit(look: &KylverLook) -> Kit {
+    let mut kit = look.kit.clone();
+    let scale = look.font_scale();
+    kit.ty.ui = scale_text_style(kit.ty.ui, scale);
+    kit.ty.ui_medium = scale_text_style(kit.ty.ui_medium, scale);
+    kit.ty.ui_compact = scale_text_style(kit.ty.ui_compact, scale);
+    kit.ty.small = scale_text_style(kit.ty.small, scale);
+    kit.ty.small_medium = scale_text_style(kit.ty.small_medium, scale);
+    kit.ty.mono = scale_text_style(kit.ty.mono, scale);
+    kit.radius = Radius {
+        xs: radius_px(look, BASE_RADIUS.xs),
+        sm: radius_px(look, BASE_RADIUS.sm),
+        md: radius_px(look, BASE_RADIUS.md),
+        lg: radius_px(look, BASE_RADIUS.lg),
+        xl: radius_px(look, BASE_RADIUS.xl),
+    };
+    if look.transparency.enabled {
+        let cap = look.transparency.overlay_opacity.clamp(0.0, 1.0);
+        for slot in [
+            &mut kit.c.page,
+            &mut kit.c.bg_base,
+            &mut kit.c.bg_deep,
+            &mut kit.c.surface_raised,
+            &mut kit.c.surface_raised_base,
+            &mut kit.c.surface_weak,
+            &mut kit.c.layer_01,
+            &mut kit.c.layer_02,
+        ] {
+            slot.a = slot.a.min(cap);
+        }
+    } else {
+        for slot in [
+            &mut kit.c.page,
+            &mut kit.c.bg_base,
+            &mut kit.c.bg_deep,
+            &mut kit.c.surface_raised,
+            &mut kit.c.surface_raised_base,
+            &mut kit.c.surface_weak,
+            &mut kit.c.layer_01,
+            &mut kit.c.layer_02,
+        ] {
+            slot.a = 1.0;
+        }
+    }
+    kit
+}
+
 /// Renders the interactive Kylver Start Menu view for a [`StartMenuState`] Rune runtime.
 pub fn view(state: &StartMenuState, _cx: &mut Cx<StartMenuState>) -> El {
     let look = &state.look;
@@ -48,7 +148,7 @@ pub fn view(state: &StartMenuState, _cx: &mut Cx<StartMenuState>) -> El {
     };
 
     let (panel_w, panel_h) = panel_size(state.config.layout);
-    let panel_radius = look.round(PANEL_RADIUS_BASE);
+    let panel_radius = radius_px(look, PANEL_RADIUS_BASE);
     let card_fill = look.transparency.panel_fill(look.bg_overlay);
     let border_color = look
         .transparency
@@ -120,7 +220,7 @@ pub fn component_view(
     ctx: &SurfaceContext,
     _cx: &mut Cx<ComponentHost>,
 ) -> El {
-    let dynamic_look = KylverLook::from_tokens(&ctx.snapshot.theme.tokens);
+    let dynamic_look = crate::look_from_snapshot(&ctx.snapshot);
     let look = if ctx.snapshot.theme.revision > 0 {
         &dynamic_look
     } else {
@@ -128,7 +228,7 @@ pub fn component_view(
     };
     let kit = &look.kit;
     let (panel_w, panel_h) = panel_size(state.config.layout);
-    let panel_radius = look.round(PANEL_RADIUS_BASE);
+    let panel_radius = radius_px(look, PANEL_RADIUS_BASE);
     let card_fill = look.transparency.panel_fill(look.bg_overlay);
     let border_color = look
         .transparency
@@ -222,15 +322,18 @@ fn component_header_bar(state: &StartMenuState, look: &KylverLook) -> El {
         kit.c.icon_accent,
     );
 
-    let input_font = if is_omacast {
-        TextStyle {
-            size: 15.0,
-            ..kit.ty.ui
-        }
-        .lh(22.0)
-    } else {
-        kit.ty.ui
-    };
+    let input_font = scaled_font(
+        look,
+        if is_omacast {
+            TextStyle {
+                size: 15.0,
+                ..kit.ty.ui
+            }
+            .lh(22.0)
+        } else {
+            kit.ty.ui
+        },
+    );
 
     let query_display = if state.query.text.is_empty() {
         text(placeholder)
@@ -257,12 +360,12 @@ fn component_header_bar(state: &StartMenuState, look: &KylverLook) -> El {
             .px(7.0)
             .py(3.0)
             .items_center()
-            .radius(look.round(4.0))
-            .fill(kit.c.layer_01)
+            .radius(radius_px(look, 4.0))
+            .fill(control_surface_fill(look))
             .border(1.0, kit.c.border_muted)
             .child(
                 text("Super Space")
-                    .font(kit.ty.small)
+                    .font(scaled_font(look, kit.ty.small))
                     .color(kit.c.text_weak),
             )
     };
@@ -271,7 +374,7 @@ fn component_header_bar(state: &StartMenuState, look: &KylverLook) -> El {
         return row()
             .key("startmenu-header")
             .w_full()
-            .h(56.0)
+            .min_h((56.0 * look.font_scale().max(1.0)).round())
             .px(20.0)
             .gap(12.0)
             .items_center()
@@ -283,12 +386,12 @@ fn component_header_bar(state: &StartMenuState, look: &KylverLook) -> El {
     let search_box = row()
         .key("startmenu-search-box")
         .w_full()
-        .h(42.0)
+        .min_h((42.0 * look.font_scale().max(1.0)).round())
         .px(12.0)
         .gap(10.0)
         .items_center()
-        .radius(look.round(6.0))
-        .fill(kit.c.layer_01)
+        .radius(radius_px(look, 6.0))
+        .fill(control_surface_fill(look))
         .border(1.0, kit.c.border_base)
         .child(search_icon)
         .child(query_display)
@@ -317,12 +420,12 @@ fn component_home_body(state: &StartMenuState, look: &KylverLook) -> El {
         .py(4.0)
         .gap(4.0)
         .items_center()
-        .radius(look.round(4.0))
-        .fill(kit.c.layer_01)
+        .radius(radius_px(look, 4.0))
+        .fill(control_surface_fill(look))
         .border(1.0, kit.c.border_base)
         .child(
             text("All apps")
-                .font(kit.ty.small_medium)
+                .font(scaled_font(look, kit.ty.small_medium))
                 .color(kit.c.text_base),
         )
         .child(look.icon_el(IconName::ChevronRight, 12.0, kit.c.icon_muted));
@@ -333,7 +436,11 @@ fn component_home_body(state: &StartMenuState, look: &KylverLook) -> El {
         .pt(14.0)
         .pb(10.0)
         .items_center()
-        .child(text("KYLVER").font(look.ty.heading).color(kit.c.text_weak))
+        .child(
+            text("KYLVER")
+                .font(scaled_font(look, look.ty.heading))
+                .color(kit.c.text_weak),
+        )
         .child(spacer())
         .child(all_apps_btn);
 
@@ -351,7 +458,7 @@ fn component_home_body(state: &StartMenuState, look: &KylverLook) -> El {
         menu_list = menu_list.child(
             row().px(10.0).py(12.0).child(
                 text("No menu items available")
-                    .font(kit.ty.small)
+                    .font(scaled_font(look, kit.ty.small))
                     .color(kit.c.text_weak),
             ),
         );
@@ -383,9 +490,17 @@ fn component_home_body(state: &StartMenuState, look: &KylverLook) -> El {
         .pt(14.0)
         .pb(10.0)
         .items_center()
-        .child(text("PINNED").font(look.ty.heading).color(kit.c.text_weak))
+        .child(
+            text("PINNED")
+                .font(scaled_font(look, look.ty.heading))
+                .color(kit.c.text_weak),
+        )
         .child(spacer())
-        .child(text(header_meta).font(kit.ty.small).color(kit.c.text_weak));
+        .child(
+            text(header_meta)
+                .font(scaled_font(look, kit.ty.small))
+                .color(kit.c.text_weak),
+        );
 
     let pin_body = if state.pinned_tiles.is_empty() {
         col()
@@ -402,18 +517,18 @@ fn component_home_body(state: &StartMenuState, look: &KylverLook) -> El {
                     .w(40.0)
                     .h(40.0)
                     .center()
-                    .radius(look.round(6.0))
+                    .radius(radius_px(look, 6.0))
                     .fill(look.fill.tile)
                     .child(look.icon_el(IconName::Pin, 18.0, kit.c.icon_muted)),
             )
             .child(
                 text("No pinned shortcuts yet")
-                    .font(kit.ty.ui_medium)
+                    .font(scaled_font(look, kit.ty.ui_medium))
                     .color(kit.c.text_muted),
             )
             .child(
                 text("Right-click any app or menu item to pin it here. Slots 1–9 map to Alt+1–9.")
-                    .font(kit.ty.small)
+                    .font(scaled_font(look, kit.ty.small))
                     .color(kit.c.text_weak),
             )
     } else {
@@ -473,30 +588,35 @@ fn component_browse_body(state: &StartMenuState, breadcrumbs: &[String], look: &
             .key("startmenu-crumb-home")
             .px(6.0)
             .py(2.0)
-            .radius(look.round(4.0))
-            .child(text("HOME").font(look.ty.heading).color(kit.c.text_weak)),
+            .radius(radius_px(look, 4.0))
+            .child(
+                text("HOME")
+                    .font(scaled_font(look, look.ty.heading))
+                    .color(kit.c.text_weak),
+            ),
     );
 
     let last_idx = breadcrumbs.len().saturating_sub(1);
     for (idx, crumb) in breadcrumbs.iter().enumerate() {
         let is_last = idx == last_idx;
-        trail =
-            trail
-                .child(look.icon_el(IconName::ChevronRight, 11.0, kit.c.icon_muted))
-                .child(
-                    row()
-                        .key(format!("startmenu-crumb-{idx}"))
-                        .px(6.0)
-                        .py(2.0)
-                        .radius(look.round(4.0))
-                        .child(text(crumb.to_uppercase()).font(look.ty.heading).color(
-                            if is_last {
+        trail = trail
+            .child(look.icon_el(IconName::ChevronRight, 11.0, kit.c.icon_muted))
+            .child(
+                row()
+                    .key(format!("startmenu-crumb-{idx}"))
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(radius_px(look, 4.0))
+                    .child(
+                        text(crumb.to_uppercase())
+                            .font(scaled_font(look, look.ty.heading))
+                            .color(if is_last {
                                 kit.c.text_base
                             } else {
                                 kit.c.text_weak
-                            },
-                        )),
-                );
+                            }),
+                    ),
+            );
     }
 
     let route_header = row()
@@ -510,7 +630,7 @@ fn component_browse_body(state: &StartMenuState, breadcrumbs: &[String], look: &
         .child(spacer())
         .child(
             text(format!("{} items", state.browse_rows.len()))
-                .font(kit.ty.small)
+                .font(scaled_font(look, kit.ty.small))
                 .color(kit.c.text_weak),
         );
 
@@ -657,7 +777,7 @@ fn attach_context_menu(
     trigger: El,
     layer: &mut Vec<El>,
 ) -> El {
-    let kit = &look.kit;
+    let kit = context_menu_kit(look);
     let active_ctx = state
         .context_menu
         .as_ref()
@@ -761,7 +881,7 @@ fn attach_context_menu(
         }
     }
 
-    menu.build(kit, layer)
+    menu.build(&kit, layer)
 }
 
 fn command_mode_pill(look: &KylverLook) -> El {
@@ -772,13 +892,13 @@ fn command_mode_pill(look: &KylverLook) -> El {
         .py(3.0)
         .gap(4.0)
         .items_center()
-        .radius(look.round(4.0))
+        .radius(radius_px(look, 4.0))
         .fill(kit.alpha(look.accent, 0.16))
         .border(1.0, kit.alpha(look.border_accent, 0.45))
         .child(look.icon_el(IconName::Terminal, 11.0, kit.c.icon_accent))
         .child(
             text("Run Command")
-                .font(kit.ty.small_medium)
+                .font(scaled_font(look, kit.ty.small_medium))
                 .color(kit.c.text_accent),
         )
 }
@@ -803,15 +923,18 @@ fn header_bar(state: &StartMenuState, look: &KylverLook) -> El {
         kit.c.icon_accent,
     );
 
-    let input_font = if is_omacast {
-        TextStyle {
-            size: 15.0,
-            ..kit.ty.ui
-        }
-        .lh(22.0)
-    } else {
-        kit.ty.ui
-    };
+    let input_font = scaled_font(
+        look,
+        if is_omacast {
+            TextStyle {
+                size: 15.0,
+                ..kit.ty.ui
+            }
+            .lh(22.0)
+        } else {
+            kit.ty.ui
+        },
+    );
 
     let field = text_input(&state.query, input_font)
         .single_line()
@@ -836,7 +959,7 @@ fn header_bar(state: &StartMenuState, look: &KylverLook) -> El {
             .px(6.0)
             .py(3.0)
             .items_center()
-            .radius(kit.radius.xs)
+            .radius(radius_px(look, 3.0))
             .hover(kit.c.hover)
             .cursor(Cursor::Pointer)
             .on_press_tx(|s: &mut StartMenuState, tx: &mut Tx| s.clear_query(Some(tx)))
@@ -859,8 +982,8 @@ fn header_bar(state: &StartMenuState, look: &KylverLook) -> El {
             .py(3.0)
             .gap(4.0)
             .items_center()
-            .radius(kit.radius.xs)
-            .fill(look.fill.muted)
+            .radius(radius_px(look, 3.0))
+            .fill(muted_pill_fill(look))
             .border(1.0, kit.c.border_muted)
             .hover(kit.c.hover)
             .cursor(Cursor::Pointer)
@@ -868,7 +991,7 @@ fn header_bar(state: &StartMenuState, look: &KylverLook) -> El {
             .child(look.icon_el(IconName::ChevronLeft, 12.0, kit.c.text_muted))
             .child(
                 text("Home")
-                    .font(kit.ty.small_medium)
+                    .font(scaled_font(look, kit.ty.small_medium))
                     .color(kit.c.text_muted),
             )
     } else {
@@ -876,12 +999,12 @@ fn header_bar(state: &StartMenuState, look: &KylverLook) -> El {
             .px(7.0)
             .py(3.0)
             .items_center()
-            .radius(look.round(4.0))
-            .fill(kit.c.layer_01)
+            .radius(radius_px(look, 4.0))
+            .fill(control_surface_fill(look))
             .border(1.0, kit.c.border_muted)
             .child(
                 text("Super Space")
-                    .font(kit.ty.small)
+                    .font(scaled_font(look, kit.ty.small))
                     .color(kit.c.text_weak),
             )
     };
@@ -890,7 +1013,7 @@ fn header_bar(state: &StartMenuState, look: &KylverLook) -> El {
         return row()
             .key("startmenu-header")
             .w_full()
-            .h(56.0)
+            .min_h((56.0 * look.font_scale().max(1.0)).round())
             .px(20.0)
             .gap(12.0)
             .items_center()
@@ -902,12 +1025,12 @@ fn header_bar(state: &StartMenuState, look: &KylverLook) -> El {
     let search_box = row()
         .key("startmenu-search-box")
         .w_full()
-        .h(42.0)
+        .min_h((42.0 * look.font_scale().max(1.0)).round())
         .px(12.0)
         .gap(10.0)
         .items_center()
-        .radius(look.round(6.0))
-        .fill(kit.c.layer_01)
+        .radius(radius_px(look, 6.0))
+        .fill(control_surface_fill(look))
         .border(1.0, kit.c.border_base)
         .child(search_icon)
         .child(field)
@@ -946,7 +1069,7 @@ fn menu_column(state: &StartMenuState, look: &KylverLook) -> El {
             .py(3.0)
             .gap(4.0)
             .items_center()
-            .radius(look.round(4.0))
+            .radius(radius_px(look, 4.0))
             .hover(kit.c.hover)
             .cursor(Cursor::Pointer)
             .shrink()
@@ -957,7 +1080,7 @@ fn menu_column(state: &StartMenuState, look: &KylverLook) -> El {
             .child(look.icon_el(IconName::ChevronLeft, 13.0, kit.c.icon_accent))
             .child(
                 text(title.to_uppercase())
-                    .font(look.ty.heading)
+                    .font(scaled_font(look, look.ty.heading))
                     .color(kit.c.text_base)
                     .truncate()
                     .min_w(0.0),
@@ -980,7 +1103,11 @@ fn menu_column(state: &StartMenuState, look: &KylverLook) -> El {
             .items_center()
             .child(back_btn)
             .child(spacer())
-            .child(text(count_label).font(kit.ty.small).color(kit.c.text_weak))
+            .child(
+                text(count_label)
+                    .font(scaled_font(look, kit.ty.small))
+                    .color(kit.c.text_weak),
+            )
     } else {
         let all_apps_btn = row()
             .key("startmenu-all-apps-btn")
@@ -990,15 +1117,15 @@ fn menu_column(state: &StartMenuState, look: &KylverLook) -> El {
             .py(4.0)
             .gap(4.0)
             .items_center()
-            .radius(look.round(4.0))
-            .fill(kit.c.layer_01)
+            .radius(radius_px(look, 4.0))
+            .fill(control_surface_fill(look))
             .border(1.0, kit.c.border_base)
             .hover(kit.c.hover)
             .cursor(Cursor::Pointer)
             .on_press_tx(|s: &mut StartMenuState, tx: &mut Tx| s.open_all_apps(Some(tx)))
             .child(
                 text("All apps")
-                    .font(kit.ty.small_medium)
+                    .font(scaled_font(look, kit.ty.small_medium))
                     .color(kit.c.text_base),
             )
             .child(look.icon_el(IconName::ChevronRight, 12.0, kit.c.icon_muted));
@@ -1009,7 +1136,11 @@ fn menu_column(state: &StartMenuState, look: &KylverLook) -> El {
             .pt(14.0)
             .pb(10.0)
             .items_center()
-            .child(text("KYLVER").font(look.ty.heading).color(kit.c.text_weak))
+            .child(
+                text("KYLVER")
+                    .font(scaled_font(look, look.ty.heading))
+                    .color(kit.c.text_weak),
+            )
             .child(spacer())
             .child(all_apps_btn)
     };
@@ -1025,7 +1156,7 @@ fn menu_column(state: &StartMenuState, look: &KylverLook) -> El {
         list_col = list_col.child(
             row().px(10.0).py(12.0).child(
                 text("No menu items available")
-                    .font(kit.ty.small)
+                    .font(scaled_font(look, kit.ty.small))
                     .color(kit.c.text_weak),
             ),
         );
@@ -1076,21 +1207,22 @@ fn menu_column(state: &StartMenuState, look: &KylverLook) -> El {
 fn tree_row_visual(item: &TreeRow, selected: bool, recent_expanded: bool, look: &KylverLook) -> El {
     let kit = &look.kit;
 
-    let row_height = match &item.row_kind {
+    let base_row_height = match &item.row_kind {
         TreeRowKind::RecentFile(_) => 42.0,
         TreeRowKind::Menu | TreeRowKind::RecentFolder => 38.0,
     };
+    let row_height = (base_row_height * look.font_scale().max(1.0)).round();
 
     let mut row_el = row()
         .key(tree_row_key(&item.item_id))
         .role("option")
         .label(item.label.clone())
         .w_full()
-        .h(row_height)
+        .min_h(row_height)
         .px(10.0)
         .gap(10.0)
         .items_center()
-        .radius(look.round(4.0));
+        .radius(radius_px(look, 4.0));
 
     match &item.row_kind {
         TreeRowKind::RecentFolder => {
@@ -1115,10 +1247,13 @@ fn tree_row_visual(item: &TreeRow, selected: bool, recent_expanded: bool, look: 
                 )
                 .child(
                     text(item.label.clone())
-                        .font(TextStyle {
-                            weight: kit.ty.ui_medium.weight,
-                            ..kit.ty.ui_compact
-                        })
+                        .font(scaled_font(
+                            look,
+                            TextStyle {
+                                weight: kit.ty.ui_medium.weight,
+                                ..kit.ty.ui_compact
+                            },
+                        ))
                         .color(kit.c.text_base)
                         .truncate()
                         .grow(1.0)
@@ -1126,7 +1261,7 @@ fn tree_row_visual(item: &TreeRow, selected: bool, recent_expanded: bool, look: 
                 )
                 .child(
                     text(item.child_count.to_string())
-                        .font(kit.ty.small)
+                        .font(scaled_font(look, kit.ty.small))
                         .color(kit.c.text_weak),
                 )
                 .child(look.icon_el(chevron, 12.0, chevron_color));
@@ -1137,7 +1272,7 @@ fn tree_row_visual(item: &TreeRow, selected: bool, recent_expanded: bool, look: 
                 .w(24.0)
                 .h(24.0)
                 .center()
-                .radius(look.round(4.0))
+                .radius(radius_px(look, 4.0))
                 .fill(look.fill.tile)
                 .a11y_hidden()
                 .child(look.icon_el(icon_name, 14.0, kit.c.icon_muted));
@@ -1149,20 +1284,23 @@ fn tree_row_visual(item: &TreeRow, selected: bool, recent_expanded: bool, look: 
                 .gap(1.0)
                 .child(
                     text(file.name.clone())
-                        .font(TextStyle {
-                            weight: if selected {
-                                kit.ty.ui_medium.weight
-                            } else {
-                                kit.ty.ui.weight
+                        .font(scaled_font(
+                            look,
+                            TextStyle {
+                                weight: if selected {
+                                    kit.ty.ui_medium.weight
+                                } else {
+                                    kit.ty.ui.weight
+                                },
+                                ..kit.ty.ui_compact
                             },
-                            ..kit.ty.ui_compact
-                        })
+                        ))
                         .color(kit.c.text_base)
                         .truncate(),
                 )
                 .child(
                     text(file.subtitle())
-                        .font(kit.ty.small)
+                        .font(scaled_font(look, kit.ty.small))
                         .color(kit.c.text_weak)
                         .truncate_middle(),
                 );
@@ -1202,10 +1340,13 @@ fn tree_row_visual(item: &TreeRow, selected: bool, recent_expanded: bool, look: 
                     )
                     .child(
                         text(item.label.clone())
-                            .font(TextStyle {
-                                weight: kit.ty.ui_medium.weight,
-                                ..kit.ty.ui_compact
-                            })
+                            .font(scaled_font(
+                                look,
+                                TextStyle {
+                                    weight: kit.ty.ui_medium.weight,
+                                    ..kit.ty.ui_compact
+                                },
+                            ))
                             .color(kit.c.text_base)
                             .truncate()
                             .grow(1.0)
@@ -1217,7 +1358,7 @@ fn tree_row_visual(item: &TreeRow, selected: bool, recent_expanded: bool, look: 
                 row_el = row_el
                     .child(
                         text(item.child_count.to_string())
-                            .font(kit.ty.small)
+                            .font(scaled_font(look, kit.ty.small))
                             .color(kit.c.text_weak),
                     )
                     .child(look.icon_el(IconName::ChevronRight, 12.0, chevron_color));
@@ -1227,14 +1368,17 @@ fn tree_row_visual(item: &TreeRow, selected: bool, recent_expanded: bool, look: 
 
                 row_el = row_el.child(icon_tile).child(
                     text(item.label.clone())
-                        .font(TextStyle {
-                            weight: if selected {
-                                kit.ty.ui_medium.weight
-                            } else {
-                                kit.ty.ui.weight
+                        .font(scaled_font(
+                            look,
+                            TextStyle {
+                                weight: if selected {
+                                    kit.ty.ui_medium.weight
+                                } else {
+                                    kit.ty.ui.weight
+                                },
+                                ..kit.ty.ui_compact
                             },
-                            ..kit.ty.ui_compact
-                        })
+                        ))
                         .color(kit.c.text_base)
                         .truncate()
                         .grow(1.0)
@@ -1333,9 +1477,17 @@ fn pinned_column(state: &StartMenuState, look: &KylverLook) -> El {
         .pt(14.0)
         .pb(10.0)
         .items_center()
-        .child(text("PINNED").font(look.ty.heading).color(kit.c.text_weak))
+        .child(
+            text("PINNED")
+                .font(scaled_font(look, look.ty.heading))
+                .color(kit.c.text_weak),
+        )
         .child(spacer())
-        .child(text(header_meta).font(kit.ty.small).color(kit.c.text_weak));
+        .child(
+            text(header_meta)
+                .font(scaled_font(look, kit.ty.small))
+                .color(kit.c.text_weak),
+        );
 
     let body_area = if state.pinned_tiles.is_empty() {
         col()
@@ -1352,18 +1504,18 @@ fn pinned_column(state: &StartMenuState, look: &KylverLook) -> El {
                     .w(40.0)
                     .h(40.0)
                     .center()
-                    .radius(look.round(6.0))
+                    .radius(radius_px(look, 6.0))
                     .fill(look.fill.tile)
                     .child(look.icon_el(IconName::Pin, 18.0, kit.c.icon_muted)),
             )
             .child(
                 text("No pinned shortcuts yet")
-                    .font(kit.ty.ui_medium)
+                    .font(scaled_font(look, kit.ty.ui_medium))
                     .color(kit.c.text_muted),
             )
             .child(
                 text("Right-click any app or menu item to pin it here. Slots 1–9 map to Alt+1–9.")
-                    .font(kit.ty.small)
+                    .font(scaled_font(look, kit.ty.small))
                     .color(kit.c.text_weak),
             )
     } else if state.config.pinned_layout == PinnedLayout::List {
@@ -1482,14 +1634,17 @@ fn pinned_list_row(tile: &PinnedTile, idx: usize, selected: bool, look: &KylverL
     let icon_tile = app_icon_tile(look, icon_spec, &tile.label, selected);
     let mut text_col = col().grow(1.0).shrink().min_w(0.0).gap(1.0).child(
         text(tile.label.clone())
-            .font(TextStyle {
-                weight: if selected {
-                    kit.ty.ui_medium.weight
-                } else {
-                    kit.ty.ui.weight
+            .font(scaled_font(
+                look,
+                TextStyle {
+                    weight: if selected {
+                        kit.ty.ui_medium.weight
+                    } else {
+                        kit.ty.ui.weight
+                    },
+                    ..kit.ty.ui_compact
                 },
-                ..kit.ty.ui_compact
-            })
+            ))
             .color(if selected {
                 kit.c.text_strong
             } else {
@@ -1500,7 +1655,7 @@ fn pinned_list_row(tile: &PinnedTile, idx: usize, selected: bool, look: &KylverL
     if !tile.detail.is_empty() {
         text_col = text_col.child(
             text(tile.detail.clone())
-                .font(kit.ty.small)
+                .font(scaled_font(look, kit.ty.small))
                 .color(kit.c.text_weak)
                 .truncate(),
         );
@@ -1512,12 +1667,12 @@ fn pinned_list_row(tile: &PinnedTile, idx: usize, selected: bool, look: &KylverL
         .label(tooltip.clone())
         .help(tooltip)
         .w_full()
-        .min_h(40.0)
+        .min_h((40.0 * look.font_scale().max(1.0)).round())
         .px(10.0)
         .py(6.0)
         .gap(10.0)
         .items_center()
-        .radius(look.round(6.0))
+        .radius(radius_px(look, 6.0))
         .child(icon_tile)
         .child(text_col);
 
@@ -1526,15 +1681,15 @@ fn pinned_list_row(tile: &PinnedTile, idx: usize, selected: bool, look: &KylverL
             row()
                 .px(6.0)
                 .py(2.0)
-                .radius(look.round(4.0))
+                .radius(radius_px(look, 4.0))
                 .fill(if selected {
                     kit.alpha(look.accent, 0.20)
                 } else {
-                    look.fill.muted
+                    muted_pill_fill(look)
                 })
                 .child(
                     text(format!("Alt+{digit}"))
-                        .font(kit.ty.small)
+                        .font(scaled_font(look, kit.ty.small))
                         .color(if selected {
                             kit.c.text_accent
                         } else {
@@ -1613,17 +1768,21 @@ fn pinned_tile_visual(tile: &PinnedTile, selected: bool, look: &KylverLook) -> E
         )
     };
 
-    let top_label = row().w_full().h(16.0).center().child(
+    let label_slot_h = (16.0 * look.font_scale().max(1.0)).ceil();
+    let top_label = row().w_full().min_h(label_slot_h).center().child(
         text(tile.label.clone())
-            .font(TextStyle {
-                size: 11.5,
-                weight: if selected {
-                    kit.ty.ui_medium.weight
-                } else {
-                    kit.ty.small_medium.weight
+            .font(scaled_font(
+                look,
+                TextStyle {
+                    size: 11.5,
+                    weight: if selected {
+                        kit.ty.ui_medium.weight
+                    } else {
+                        kit.ty.small_medium.weight
+                    },
+                    ..kit.ty.small_medium
                 },
-                ..kit.ty.small_medium
-            })
+            ))
             .color(title_color)
             .truncate()
             .min_w(0.0),
@@ -1634,7 +1793,7 @@ fn pinned_tile_visual(tile: &PinnedTile, selected: bool, look: &KylverLook) -> E
             .w(38.0)
             .h(38.0)
             .center()
-            .radius(look.round(6.0))
+            .radius(radius_px(look, 6.0))
             .fill(kit.c.text_base)
             .a11y_hidden()
             .child(icons::render_icon(icon_spec.art, 22.0, kit.c.bg_base))
@@ -1644,7 +1803,7 @@ fn pinned_tile_visual(tile: &PinnedTile, selected: bool, look: &KylverLook) -> E
             .w(38.0)
             .h(38.0)
             .center()
-            .radius(look.round(6.0))
+            .radius(radius_px(look, 6.0))
             .fill(kit.alpha(look.accent, if selected { 0.24 } else { 0.14 }))
             .border(
                 1.0,
@@ -1653,11 +1812,14 @@ fn pinned_tile_visual(tile: &PinnedTile, selected: bool, look: &KylverLook) -> E
             .a11y_hidden()
             .child(
                 text(monogram_for(&tile.label))
-                    .font(TextStyle {
-                        size: 13.0,
-                        weight: 700.0,
-                        ..kit.ty.ui
-                    })
+                    .font(scaled_font(
+                        look,
+                        TextStyle {
+                            size: 13.0,
+                            weight: 700.0,
+                            ..kit.ty.ui
+                        },
+                    ))
                     .color(if selected {
                         look.text_accent
                     } else {
@@ -1676,17 +1838,25 @@ fn pinned_tile_visual(tile: &PinnedTile, selected: bool, look: &KylverLook) -> E
         .child(center_icon);
 
     let bottom_hint = if let Some(digit) = tile.shortcut {
-        row().w_full().h(16.0).center().a11y_hidden().child(
-            text(format!("Alt+{digit}"))
-                .font(TextStyle {
-                    size: 10.5,
-                    weight: 600.0,
-                    ..kit.ty.small
-                })
-                .color(shortcut_color),
-        )
+        row()
+            .w_full()
+            .min_h(label_slot_h)
+            .center()
+            .a11y_hidden()
+            .child(
+                text(format!("Alt+{digit}"))
+                    .font(scaled_font(
+                        look,
+                        TextStyle {
+                            size: 10.5,
+                            weight: 600.0,
+                            ..kit.ty.small
+                        },
+                    ))
+                    .color(shortcut_color),
+            )
     } else {
-        row().w_full().h(16.0).a11y_hidden()
+        row().w_full().min_h(label_slot_h).a11y_hidden()
     };
 
     let mut cell = col()
@@ -1700,7 +1870,7 @@ fn pinned_tile_visual(tile: &PinnedTile, selected: bool, look: &KylverLook) -> E
         .py(9.0)
         .gap(4.0)
         .items_center()
-        .radius(look.round(6.0))
+        .radius(radius_px(look, 6.0))
         .fill(tile_fill)
         .child(top_label)
         .child(icon_slot)
@@ -1768,14 +1938,14 @@ fn pinned_preview_strip(state: &StartMenuState, look: &KylverLook) -> El {
     if let Some(tile) = state.previewed_pin() {
         strip = strip.child(
             text(tile.label.clone())
-                .font(kit.ty.small_medium)
+                .font(scaled_font(look, kit.ty.small_medium))
                 .color(kit.c.text_base)
                 .truncate(),
         );
         if !tile.detail.is_empty() {
             strip = strip.child(
                 text(format!("· {}", tile.detail))
-                    .font(kit.ty.small)
+                    .font(scaled_font(look, kit.ty.small))
                     .color(kit.c.text_weak)
                     .truncate()
                     .grow(1.0)
@@ -1787,14 +1957,14 @@ fn pinned_preview_strip(state: &StartMenuState, look: &KylverLook) -> El {
         if let Some(digit) = tile.shortcut {
             strip = strip.child(
                 text(format!("Alt+{digit}"))
-                    .font(kit.ty.small_medium)
+                    .font(scaled_font(look, kit.ty.small_medium))
                     .color(kit.c.text_accent),
             );
         }
     } else if !state.pinned_tiles.is_empty() {
         strip = strip.child(
             text("Right-click tiles to unpin · Tab switches columns")
-                .font(kit.ty.small)
+                .font(scaled_font(look, kit.ty.small))
                 .color(kit.c.text_weak),
         );
     }
@@ -1812,11 +1982,15 @@ fn browse_body(state: &StartMenuState, breadcrumbs: &[String], look: &KylverLook
             .label("Home")
             .px(6.0)
             .py(2.0)
-            .radius(look.round(4.0))
+            .radius(radius_px(look, 4.0))
             .hover(kit.c.hover)
             .cursor(Cursor::Pointer)
             .on_press_tx(|s: &mut StartMenuState, tx: &mut Tx| s.return_home(Some(tx)))
-            .child(text("HOME").font(look.ty.heading).color(kit.c.text_weak)),
+            .child(
+                text("HOME")
+                    .font(scaled_font(look, look.ty.heading))
+                    .color(kit.c.text_weak),
+            ),
     );
 
     let last_idx = breadcrumbs.len().saturating_sub(1);
@@ -1827,10 +2001,10 @@ fn browse_body(state: &StartMenuState, breadcrumbs: &[String], look: &KylverLook
             .key(format!("startmenu-crumb-{idx}"))
             .px(6.0)
             .py(2.0)
-            .radius(look.round(4.0))
+            .radius(radius_px(look, 4.0))
             .child(
                 text(crumb.to_uppercase())
-                    .font(look.ty.heading)
+                    .font(scaled_font(look, look.ty.heading))
                     .color(if is_last {
                         kit.c.text_base
                     } else {
@@ -1861,7 +2035,7 @@ fn browse_body(state: &StartMenuState, breadcrumbs: &[String], look: &KylverLook
         .child(spacer())
         .child(
             text(format!("{} items", state.browse_rows.len()))
-                .font(kit.ty.small)
+                .font(scaled_font(look, kit.ty.small))
                 .color(kit.c.text_weak),
         );
 
@@ -1869,7 +2043,7 @@ fn browse_body(state: &StartMenuState, breadcrumbs: &[String], look: &KylverLook
         return col().w_full().grow(1.0).child(route_header).child(
             col().w_full().grow(1.0).center().child(
                 text("No items in this view")
-                    .font(kit.ty.ui)
+                    .font(scaled_font(look, kit.ty.ui))
                     .color(kit.c.text_weak),
             ),
         );
@@ -1932,7 +2106,11 @@ fn search_empty_state(command_mode: bool, look: &KylverLook) -> El {
         .center()
         .gap(6.0)
         .child(look.icon_el(icon, 22.0, kit.c.icon_muted))
-        .child(text(message).font(kit.ty.ui).color(kit.c.text_weak))
+        .child(
+            text(message)
+                .font(scaled_font(look, kit.ty.ui))
+                .color(kit.c.text_weak),
+        )
 }
 
 fn search_body(state: &StartMenuState, look: &KylverLook) -> El {
@@ -2004,7 +2182,7 @@ fn scroll_viewport(
 fn section_label(label: &str, look: &KylverLook) -> El {
     row().w_full().px(10.0).pt(8.0).pb(4.0).child(
         text(label.to_owned())
-            .font(look.ty.heading)
+            .font(scaled_font(look, look.ty.heading))
             .color(look.kit.c.text_weak),
     )
 }
@@ -2027,7 +2205,7 @@ fn calculator_result_card_visual(
     let card_fill = if active {
         kit.alpha(c.bg_accent, 0.12)
     } else {
-        c.layer_01
+        control_surface_fill(look)
     };
     let card_border = if active {
         look.border_accent
@@ -2040,21 +2218,22 @@ fn calculator_result_card_visual(
         .w(40.0)
         .h(40.0)
         .center()
-        .radius(look.round(8.0))
+        .radius(radius_px(look, 8.0))
         .fill(c.bg_accent)
         .a11y_hidden()
         .child(look.icon_el(IconName::Calculator, 20.0, tile_ink));
 
     let mut center_col = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
         text(item.label.clone())
-            .font(
+            .font(scaled_font(
+                look,
                 TextStyle {
                     size: 20.0,
                     weight: 700.0,
                     ..kit.ty.ui
                 }
                 .lh(26.0),
-            )
+            ))
             .color(c.text_strong)
             .truncate(),
     );
@@ -2062,7 +2241,7 @@ fn calculator_result_card_visual(
     if !item.detail.is_empty() {
         center_col = center_col.child(
             text(item.detail.clone())
-                .font(kit.ty.small)
+                .font(scaled_font(look, kit.ty.small))
                 .color(c.text_muted)
                 .truncate(),
         );
@@ -2071,13 +2250,14 @@ fn calculator_result_card_visual(
     if !item.path.is_empty() {
         center_col = center_col.child(
             text(item.path.clone())
-                .font(
+                .font(scaled_font(
+                    look,
                     TextStyle {
                         size: 11.0,
                         ..kit.ty.small
                     }
                     .family(Family::Mono),
-                )
+                ))
                 .color(c.text_weak)
                 .truncate(),
         );
@@ -2089,11 +2269,11 @@ fn calculator_result_card_visual(
         .py(4.0)
         .gap(5.0)
         .items_center()
-        .radius(look.round(4.0))
+        .radius(radius_px(look, 4.0))
         .fill(if active {
             kit.alpha(c.bg_accent, 0.16)
         } else {
-            look.fill.muted
+            muted_pill_fill(look)
         })
         .border(
             1.0,
@@ -2109,11 +2289,11 @@ fn calculator_result_card_visual(
             12.0,
             if active { c.icon_accent } else { c.icon_muted },
         ))
-        .child(text("Enter to copy").font(kit.ty.small).color(if active {
-            c.text_accent
-        } else {
-            c.text_weak
-        }));
+        .child(
+            text("Enter to copy")
+                .font(scaled_font(look, kit.ty.small))
+                .color(if active { c.text_accent } else { c.text_weak }),
+        );
 
     let a11y_label = if item.detail.is_empty() {
         item.label.clone()
@@ -2131,7 +2311,7 @@ fn calculator_result_card_visual(
         .py(12.0)
         .gap(14.0)
         .items_center()
-        .radius(look.round(8.0))
+        .radius(radius_px(look, 8.0))
         .fill(card_fill)
         .border(1.0, card_border)
         .child(icon_tile)
@@ -2174,7 +2354,7 @@ fn theme_palette_swatch_el(
     } else {
         look.border_base
     };
-    let dot_radius = look.round(999.0).min(4.0);
+    let dot_radius = radius_px(look, 999.0).min(4.0);
     let base_key = theme_swatch_key(preset);
     let subtle_ring = kit.alpha(fg, 0.28);
 
@@ -2206,7 +2386,7 @@ fn theme_palette_swatch_el(
         .px(5.0)
         .gap(3.0)
         .items_center()
-        .radius(look.round(5.0))
+        .radius(radius_px(look, 5.0))
         .fill(bg)
         .border(if active_theme { 1.5 } else { 1.0 }, pill_border)
         .a11y_hidden()
@@ -2227,7 +2407,8 @@ fn display_list_row_visual(
 
     let kit = &look.kit;
     let has_detail = !item.detail.is_empty();
-    let height = if has_detail { 46.0 } else { 38.0 };
+    let base_height = if has_detail { 46.0 } else { 38.0 };
+    let height = (base_height * look.font_scale().max(1.0)).round();
     let is_container = matches!(item.kind, MenuKind::Menu | MenuKind::Link);
 
     let tile = if item.kind == MenuKind::Command {
@@ -2235,7 +2416,7 @@ fn display_list_row_visual(
             .w(26.0)
             .h(26.0)
             .center()
-            .radius(look.round(4.0))
+            .radius(radius_px(look, 4.0))
             .fill(look.fill.tile)
             .a11y_hidden()
             .child(look.icon_el(
@@ -2257,7 +2438,7 @@ fn display_list_row_visual(
             .w(26.0)
             .h(26.0)
             .center()
-            .radius(look.round(4.0))
+            .radius(radius_px(look, 4.0))
             .fill(look.fill.tile)
             .a11y_hidden()
             .child(look.icon_el(
@@ -2283,14 +2464,17 @@ fn display_list_row_visual(
 
     let mut text_col = col().grow(1.0).shrink().min_w(0.0).gap(1.0).child(
         text(item.label.clone())
-            .font(TextStyle {
-                weight: if active {
-                    kit.ty.ui_medium.weight
-                } else {
-                    kit.ty.ui.weight
+            .font(scaled_font(
+                look,
+                TextStyle {
+                    weight: if active {
+                        kit.ty.ui_medium.weight
+                    } else {
+                        kit.ty.ui.weight
+                    },
+                    ..kit.ty.ui_compact
                 },
-                ..kit.ty.ui_compact
-            })
+            ))
             .color(kit.c.text_base)
             .truncate(),
     );
@@ -2298,7 +2482,7 @@ fn display_list_row_visual(
     if has_detail {
         text_col = text_col.child(
             text(item.detail.clone())
-                .font(kit.ty.small)
+                .font(scaled_font(look, kit.ty.small))
                 .color(kit.c.text_weak)
                 .truncate(),
         );
@@ -2309,11 +2493,11 @@ fn display_list_row_visual(
         .role("option")
         .label(item.label.clone())
         .w_full()
-        .h(height)
+        .min_h(height)
         .px(10.0)
         .gap(10.0)
         .items_center()
-        .radius(look.round(4.0))
+        .radius(radius_px(look, 4.0))
         .child(tile)
         .child(text_col);
 
@@ -2437,7 +2621,7 @@ fn footer_left_block(state: &StartMenuState, look: &KylverLook) -> El {
         .w(28.0)
         .h(28.0)
         .center()
-        .radius(look.round(5.0))
+        .radius(radius_px(look, 5.0))
         .fill(kit.c.bg_accent)
         .a11y_hidden()
         .child(look.icon_el(IconName::KylverLogo, 15.0, kit.c.text_inverse));
@@ -2485,14 +2669,14 @@ fn footer_left_block(state: &StartMenuState, look: &KylverLook) -> El {
                         .items_center()
                         .child(
                             text("Kylver")
-                                .font(kit.ty.small_medium)
+                                .font(scaled_font(look, kit.ty.small_medium))
                                 .color(kit.c.text_strong),
                         )
                         .child(badge_pill(&count_text, look, false)),
                 )
                 .child(
                     text(legend)
-                        .font(kit.ty.small)
+                        .font(scaled_font(look, kit.ty.small))
                         .color(kit.c.text_weak)
                         .truncate(),
                 ),
@@ -2569,7 +2753,7 @@ fn footer_action_button(
         .w(action_size)
         .h(action_size)
         .center()
-        .radius(look.round(4.0))
+        .radius(radius_px(look, 4.0))
         .fill(Color::TRANSPARENT)
         .border(1.0, Color::TRANSPARENT)
         .hover_group()
@@ -2588,18 +2772,18 @@ fn footer_action_button(
 }
 
 fn footer_bar_shell(state: &StartMenuState, look: &KylverLook, actions_row: El) -> El {
-    let kit = &look.kit;
     let is_omacast = state.config.layout == LauncherLayout::Omacast;
-    let footer_h = if is_omacast {
+    let base_footer_h = if is_omacast {
         OMACAST_FOOTER_HEIGHT
     } else {
         FOOTER_HEIGHT
     };
+    let footer_h = (base_footer_h * look.font_scale().max(1.0)).round();
 
     let mut bar = row()
         .key("startmenu-footer")
         .w_full()
-        .h(footer_h)
+        .min_h(footer_h)
         .px(16.0)
         .gap(12.0)
         .items_center()
@@ -2608,8 +2792,10 @@ fn footer_bar_shell(state: &StartMenuState, look: &KylverLook, actions_row: El) 
         .child(actions_row);
 
     if is_omacast {
-        let r = look.round(PANEL_RADIUS_BASE);
-        bar = bar.fill(kit.c.layer_01).corners([0.0, 0.0, r, r]);
+        let r = radius_px(look, PANEL_RADIUS_BASE);
+        bar = bar
+            .fill(omacast_footer_fill(look))
+            .corners([0.0, 0.0, r, r]);
     }
 
     bar
@@ -2663,7 +2849,7 @@ fn app_icon_tile(look: &KylverLook, spec: AppIconSpec, label: &str, selected: bo
             .w(26.0)
             .h(26.0)
             .center()
-            .radius(look.round(4.0))
+            .radius(radius_px(look, 4.0))
             .fill(kit.c.text_base)
             .a11y_hidden()
             .child(icons::render_icon(spec.art, 16.0, kit.c.bg_base));
@@ -2674,16 +2860,19 @@ fn app_icon_tile(look: &KylverLook, spec: AppIconSpec, label: &str, selected: bo
             .w(26.0)
             .h(26.0)
             .center()
-            .radius(look.round(4.0))
+            .radius(radius_px(look, 4.0))
             .fill(kit.alpha(look.accent, if selected { 0.24 } else { 0.14 }))
             .a11y_hidden()
             .child(
                 text(monogram_for(label))
-                    .font(TextStyle {
-                        size: 10.5,
-                        weight: 700.0,
-                        ..kit.ty.small_medium
-                    })
+                    .font(scaled_font(
+                        look,
+                        TextStyle {
+                            size: 10.5,
+                            weight: 700.0,
+                            ..kit.ty.small_medium
+                        },
+                    ))
                     .color(if selected {
                         look.text_accent
                     } else {
@@ -2705,7 +2894,7 @@ fn app_icon_tile(look: &KylverLook, spec: AppIconSpec, label: &str, selected: bo
         .w(26.0)
         .h(26.0)
         .center()
-        .radius(look.round(4.0))
+        .radius(radius_px(look, 4.0))
         .fill(look.fill.tile)
         .a11y_hidden()
         .child(icons::render_icon(spec.art, 15.0, icon_color));
@@ -2724,23 +2913,26 @@ fn badge_pill(label: &str, look: &KylverLook, accent: bool) -> El {
             look.text_accent,
         )
     } else {
-        (look.fill.muted, look.border_subtle, look.text_muted)
+        (muted_pill_fill(look), look.border_subtle, look.text_muted)
     };
     row()
-        .h(18.0)
+        .min_h((18.0 * look.font_scale().max(1.0)).round())
         .px(6.0)
         .center()
-        .radius(look.round(3.0))
+        .radius(radius_px(look, 3.0))
         .fill(fill)
         .border(1.0, border)
         .a11y_hidden()
         .child(
             text(label.to_owned())
-                .font(TextStyle {
-                    size: 9.5,
-                    weight: 600.0,
-                    ..kit.ty.small_medium
-                })
+                .font(scaled_font(
+                    look,
+                    TextStyle {
+                        size: 9.5,
+                        weight: 600.0,
+                        ..kit.ty.small_medium
+                    },
+                ))
                 .color(fg),
         )
 }

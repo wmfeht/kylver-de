@@ -36,10 +36,7 @@ use kylver_gpu::{
     evaluate_direct_scanout, fourcc_to_client_format, is_identity_color_matrix,
     select_capture_blit_plan,
 };
-use kylver_protocol::{
-    shm_ring::PanelGlassSpec,
-    wayland::server::kylver_shell_manager_v1::{PanelLayer, PanelRole},
-};
+use kylver_protocol::wayland::server::kylver_shell_manager_v1::{PanelLayer, PanelRole};
 use kylver_ssd::{
     CompiledOverviewHud, CompiledPass, CompiledTabIndicator, CompiledWindowLabel,
     DEFAULT_LABEL_HEIGHT, DecorationPass, OverviewEmptyStateSpec, OverviewFilterBarSpec,
@@ -2880,10 +2877,13 @@ impl StageBSceneHost {
                             }
                         }
                     }
-                    let mut quad = SceneQuad::new(screen_pose(
-                        panel.rect,
-                        f32::from(panel.glass.opacity_u8) / 255.0,
-                    ));
+                    // Rune shell panels author per-element premultiplied alpha inside their
+                    // offscreen texture (background fills track user transparency while foreground
+                    // text and icons remain fully opaque). Keep the textured quad at `1.0` so
+                    // lowering panel transparency never double-attenuates background alpha or
+                    // fades foreground text; `panel.blur_region` carries `effective_glass` for
+                    // compositor backdrop blur, glass tint, and drop shadows.
+                    let mut quad = SceneQuad::new(screen_pose(panel.rect, 1.0));
                     quad.corner_radius_px = panel.blur_region.corner_radius_px;
                     pending_items.push(SceneItem::TexturedQuad {
                         texture: SceneTextureKey::ShellPanel(panel.panel_id),
@@ -5542,7 +5542,6 @@ struct PanelDrawSpec {
     panel_id: PanelId,
     layer: PanelLayer,
     rect: Rect,
-    glass: PanelGlassSpec,
     blur_region: BackdropBlurRegion,
 }
 
@@ -5687,7 +5686,6 @@ fn collect_visible_panel_draws_for_output(
             panel_id: panel.id,
             layer: panel.layer,
             rect,
-            glass: effective_glass,
             blur_region,
         });
     }
