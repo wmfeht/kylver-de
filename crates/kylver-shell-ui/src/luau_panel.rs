@@ -509,10 +509,10 @@ impl ShellComponent for LuauHudSurface {
         LUAU_OVERLAY_SLICES
     }
 
-    fn glass_spec(&self, ctx: &SurfaceContext) -> PanelGlassSpec {
-        let look = crate::look_from_snapshot(&ctx.snapshot);
-        crate::panel_glass_spec_from_look(&look)
-    }
+    // Intentionally inherits the default `PanelGlassSpec { blur_px: 0, opacity_u8: 255 }` from
+    // `spec()`: `LuauHudSurface` is a click-through fullscreen container hosting small floating
+    // OSD pills (which inherit per-element transparency via `resolve_color("popup.bg", &look)`),
+    // so full-surface blur/tint would blur the whole display and block KMS overlay promotion.
 
     fn font_families(&self, ctx: &SurfaceContext) -> Option<(String, String)> {
         let look = crate::look_from_snapshot(&ctx.snapshot);
@@ -1493,7 +1493,9 @@ return ext
             }
         );
 
-        // 2. LuauHudSurface mirrors transparency, frosted_glass, and live font updates identically.
+        // 2. LuauHudSurface keeps zero-blur full-surface alpha (`PanelGlassSpec::default()`) even
+        //    under frosted themes so fullscreen HUD containers never blur the entire display or
+        //    block KMS overlay promotion, while still live-propagating font families.
         let hud_surface = LuauHudSurface::new(Arc::clone(&mgr), dispatcher.clone());
         let hud_disabled = make_ctx(
             LUAU_HUD_SURFACE_ID,
@@ -1525,10 +1527,8 @@ return ext
             .expect("commit hud frosted");
         assert_eq!(
             hud_meta.glass,
-            PanelGlassSpec {
-                blur_px: 18,
-                opacity_u8: 128,
-            }
+            PanelGlassSpec::default(),
+            "fullscreen LuauHudSurface must keep blur_px=0, opacity_u8=255 even under frosted themes"
         );
         let (hud_sans, hud_mono) = hud_driver
             .cpu_runtime()
