@@ -640,8 +640,11 @@ pub struct StageBSceneHost {
     next_deco_view_id: u64,
     deco_ctx_generation: u64,
     last_deco_sync_key: Option<DecorationSyncKey>,
+    last_wallpaper_sync_key: Option<(u64, u32, u32)>,
     #[cfg(test)]
     pub(crate) deco_sync_full_runs: u64,
+    #[cfg(test)]
+    pub(crate) wallpaper_sync_runs: u64,
     intermediate_target: Option<PooledRenderTarget>,
     capture_target: Option<PooledRenderTarget>,
     next_target_generation: u64,
@@ -704,8 +707,11 @@ impl StageBSceneHost {
             next_deco_view_id: INTERMEDIATE_SCENE_VIEW_ID + 1,
             deco_ctx_generation: 0,
             last_deco_sync_key: None,
+            last_wallpaper_sync_key: None,
             #[cfg(test)]
             deco_sync_full_runs: 0,
+            #[cfg(test)]
+            wallpaper_sync_runs: 0,
             intermediate_target: None,
             capture_target: None,
             next_target_generation: 1,
@@ -749,7 +755,19 @@ impl StageBSceneHost {
     ///
     /// Returns `true` if a newly decoded wallpaper or crossfade step requires a redraw.
     pub fn sync_wallpaper(&mut self, state: &KylverState) -> bool {
+        let out = state.core.output_size();
+        let out_w = u32::try_from(out.width.max(1)).unwrap_or(1);
+        let out_h = u32::try_from(out.height.max(1)).unwrap_or(1);
         let snap = state.theme_store.snapshot();
+        let sync_key = (snap.revision, out_w, out_h);
+        if !self.wallpaper.has_pending_work() && self.last_wallpaper_sync_key == Some(sync_key) {
+            return false;
+        }
+        self.last_wallpaper_sync_key = Some(sync_key);
+        #[cfg(test)]
+        {
+            self.wallpaper_sync_runs = self.wallpaper_sync_runs.saturating_add(1);
+        }
         let bg = snap.tokens.surface.base;
         let bg_rgba = [
             (bg.r.clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -757,9 +775,6 @@ impl StageBSceneHost {
             (bg.b.clamp(0.0, 1.0) * 255.0).round() as u8,
             255,
         ];
-        let out = state.core.output_size();
-        let out_w = u32::try_from(out.width.max(1)).unwrap_or(1);
-        let out_h = u32::try_from(out.height.max(1)).unwrap_or(1);
         let changed = self.wallpaper.sync(
             snap.tokens.wallpaper.as_deref(),
             snap.tokens.wallpaper_fit,
@@ -11528,5 +11543,53 @@ mod tests {
         host.prune_expired_crossfades(Instant::now());
         assert!(!host.has_active_crossfades());
         assert!(host.crossfades.is_empty());
+    }
+
+    #[test]
+    fn stage_b_sync_wallpaper_skips_steady_state_and_detects_revision_or_size_changes() {
+        use std::path::Path;
+
+        use kylver_core::Action;
+        use kylver_tokens::ThemeStore;
+
+        let ctx = VulkanHostContext::new_headless_fallback().expect("headless fallback ctx");
+        let mut host = StageBSceneHost::new(&ctx).expect("init StageBSceneHost");
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-stage-b-wallpaper-fastpath".to_owned(),
+            Size::new(1280, 720),
+            false,
+            Some(&layouts_dir),
+            None,
+            Some("kylver.master"),
+            ThemeStore::load_from_paths(None, None),
+        )
+        .expect("init KylverState");
+
+        // First call syncs once.
+        assert!(!host.sync_wallpaper(&state));
+        assert_eq!(host.wallpaper_sync_runs, 1);
+
+        // Steady-state calls with unchanged theme revision and output size hit O(1) skip.
+        for _ in 0..10 {
+            assert!(!host.sync_wallpaper(&state));
+        }
+        assert_eq!(host.wallpaper_sync_runs, 1);
+
+        // Bumping theme revision invalidates the fast-path key and runs sync once more.
+        let _ = state.theme_store.reload();
+        assert!(!host.sync_wallpaper(&state));
+        assert_eq!(host.wallpaper_sync_runs, 2);
+        assert!(!host.sync_wallpaper(&state));
+        assert_eq!(host.wallpaper_sync_runs, 2);
+
+        // Changing output size invalidates the fast-path key and runs sync once more.
+        state.dispatch(Action::OutputResized(Size::new(1920, 1080)));
+        assert!(!host.sync_wallpaper(&state));
+        assert_eq!(host.wallpaper_sync_runs, 3);
+        assert!(!host.sync_wallpaper(&state));
+        assert_eq!(host.wallpaper_sync_runs, 3);
     }
 }
