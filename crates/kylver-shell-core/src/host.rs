@@ -52,9 +52,9 @@ use crate::luau_host::{
     sync_extensions_config,
 };
 use crate::overlay_host::{
-    BarAnchorRegistry, BarSection, LogicalRect, PopupCoordinator, TOOLTIP_BORDER_WIDTH,
-    TOOLTIP_OFFSET_PX, TooltipCommand, TooltipManager, TooltipRequest,
-    compute_request_tooltip_rect, estimate_tooltip_size, fallback_anchor_for_section,
+    BarAnchorRegistry, BarSection, LogicalRect, PopupCoordinator, TOOLTIP_OFFSET_PX,
+    TooltipCommand, TooltipManager, TooltipRequest, compute_request_tooltip_rect,
+    estimate_tooltip_size_with_style, fallback_anchor_for_section,
 };
 use crate::panel_runtime::PanelRuntimeError;
 use crate::signals::ShutdownSignalWatcher;
@@ -677,9 +677,8 @@ impl ShellHost {
             activity_dispatcher.dispatch(ShellAction::SimulateUserActivity);
         });
 
-        let tooltip_radius = (initial_snapshot.theme.tokens.base_radius * 1.5).clamp(0.0, 12.0);
         self.tooltips
-            .set_style(TOOLTIP_BORDER_WIDTH, tooltip_radius);
+            .set_style_from_tokens(&initial_snapshot.theme.tokens);
 
         let mut runtime = HostRuntime {
             hub: self.hub.clone(),
@@ -1470,8 +1469,11 @@ impl<T: HostTransport> HostRuntime<T> {
         self.latest_snapshot = Arc::clone(&snapshot);
 
         if theme_changed {
-            let radius = (self.latest_snapshot.theme.tokens.base_radius * 1.5).clamp(0.0, 12.0);
-            self.tooltips.set_style(TOOLTIP_BORDER_WIDTH, radius);
+            self.tooltips
+                .set_style_from_tokens(&self.latest_snapshot.theme.tokens);
+            if let Some(req) = self.tooltips.visible_request() {
+                self.apply_tooltip_command(TooltipCommand::Show(req));
+            }
         }
 
         if config_changed || idle_changed || power_changed {
@@ -2268,8 +2270,8 @@ impl<T: HostTransport> HostRuntime<T> {
                     .map(|o| format!("bar:{}", o.connector_name))
             });
 
-        let radius = (self.latest_snapshot.theme.tokens.base_radius * 1.5).clamp(0.0, 12.0);
-        self.tooltips.set_style(TOOLTIP_BORDER_WIDTH, radius);
+        self.tooltips
+            .set_style_from_tokens(&self.latest_snapshot.theme.tokens);
 
         let request = TooltipRequest {
             owner_id: owner,
@@ -2301,7 +2303,8 @@ impl<T: HostTransport> HostRuntime<T> {
         match cmd {
             TooltipCommand::Show(req) => {
                 let rect = self.tooltips.active_rect().unwrap_or_else(|| {
-                    let est = estimate_tooltip_size(&req.text);
+                    let style = self.tooltips.tooltip_style();
+                    let est = estimate_tooltip_size_with_style(&req.text, &style);
                     compute_request_tooltip_rect(&req, est, TOOLTIP_OFFSET_PX)
                 });
                 let target_output = req
@@ -5133,7 +5136,7 @@ mod tests {
     use crate::cutout::NotchSpec;
     use crate::overlay_host::{
         BarSection, BarWidgetAnchor, TOOLTIP_INITIAL_DELAY, TOOLTIP_WARM_WINDOW,
-        TOOLTIP_WATCHDOG_INTERVAL, TooltipRequest,
+        TOOLTIP_WATCHDOG_INTERVAL, TooltipRequest, estimate_tooltip_size,
     };
     use crate::panel_runtime::RunePanelComponent;
     use crate::surface::SurfaceSpec;
