@@ -133,14 +133,15 @@ use crate::{
     dbus::DbusBridge,
     dpms::{
         DpmsController, DrmConnectorDpms, DrmLockPowerPolicy, InputWakeKind, LidCloseOutcome,
-        OutputPowerState, classify_evdev_key_wake, evaluate_lid_close_policy,
-        has_external_connected_display,
+        LidStateSource, LidStateTransition, OutputPowerState, classify_evdev_key_wake,
+        evaluate_lid_close_policy, has_external_connected_display,
+        should_keep_internal_clamshell_off,
     },
     edid::{ParsedEdid, parse_edid},
     gamma_control::{GammaLut, MAX_GAMMA_LUT_SIZE, PendingGammaUpdate},
     input_config::DeviceRegistry,
     ipc::{IpcServer, resolve_control_socket_path},
-    logind::{LogindBridge, LogindConfig, SleepInhibitState},
+    logind::{LogindBridge, LogindConfig, LogindLidUpdate, SleepInhibitState},
     monitors::{
         MonitorConfigStore, PendingOutputChange, SavedMonitorConfig, is_internal_connector,
         logical_output_size,
@@ -3137,14 +3138,19 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.last_core_dpms_on = rt.state.core.is_dpms_on();
                 reconcile_drm_outputs(rt, true);
 
+                let _ = rt.logind.request_lid_state_refresh();
                 let now = Instant::now();
-                let keep_internal_clamshell_off = rt.dpms.is_lid_closed()
-                    && has_external_connected_display(
-                        rt.outputs
-                            .values()
-                            .filter(|s| s.enabled)
-                            .map(|s| s.name.as_str()),
-                    );
+                let has_external = has_external_connected_display(
+                    rt.outputs
+                        .values()
+                        .filter(|s| s.enabled)
+                        .map(|s| s.name.as_str()),
+                );
+                let keep_internal_clamshell_off = should_keep_internal_clamshell_off(
+                    rt.dpms.is_lid_closed(),
+                    rt.lock_policy.lid_close_action,
+                    has_external,
+                );
 
                 rt.consumed_ssd_buttons.clear();
                 rt.client_fb_cache.clear();
@@ -3282,7 +3288,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         SleepInhibitState::WaitingForLock { .. }
                     )
                 {
-                    let _ = rt.logind.poll(&mut rt.state, true, Instant::now());
+                    let _ = poll_drm_logind(rt, true, Instant::now());
                 }
             }
             DrmEvent::Error(err) => {
@@ -3533,6 +3539,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         last_inactive_frame_cb: Instant::now(),
     };
     drain_pending_libinput_events(&mut rt);
+    let _ = poll_drm_logind(&mut rt, false, Instant::now());
     flush_pending_drm_keyboard_leds(&mut rt);
     sync_all_hw_cursors(&mut rt);
     sync_drm_gamma_and_night_light(&mut rt);
@@ -3752,11 +3759,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.mark_all_enabled_outputs_dirty();
             }
             sync_drm_locked_frame_submitted(&mut rt);
-            if rt
-                .logind
-                .poll(&mut rt.state, rt.locked_frame_submitted, poll_now)
-                .handled_any
-            {
+            let locked_frame_submitted = rt.locked_frame_submitted;
+            if poll_drm_logind(&mut rt, locked_frame_submitted, poll_now) {
                 rt.mark_all_enabled_outputs_dirty();
             }
             if !matches!(
@@ -3877,7 +3881,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                                 SleepInhibitState::WaitingForLock { .. }
                             )
                         {
-                            let _ = rt.logind.poll(&mut rt.state, true, Instant::now());
+                            let _ = poll_drm_logind(&mut rt, true, Instant::now());
                         }
                     }
 
@@ -4759,6 +4763,21 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
             slot.last_night_light_sync = None;
         }
     }
+    if !force_probe && rt.session_active {
+        let has_external = has_external_connected_display(
+            rt.outputs
+                .values()
+                .filter(|s| s.enabled)
+                .map(|s| s.name.as_str()),
+        );
+        if should_keep_internal_clamshell_off(
+            rt.dpms.is_lid_closed(),
+            rt.lock_policy.lid_close_action,
+            has_external,
+        ) {
+            let _ = power_off_drm_slots(rt, true, None, Instant::now());
+        }
+    }
     rt.state.pointer_location = rt.state.clamp_pointer(rt.state.pointer_location);
     rt.state.sync_cursor_output_membership();
     rt.state.sync_output_management();
@@ -5074,13 +5093,17 @@ fn wake_drm_slots(
     target_output: Option<&str>,
     now: Instant,
 ) -> bool {
+    let has_external = has_external_connected_display(
+        rt.outputs
+            .values()
+            .filter(|s| s.enabled)
+            .map(|s| s.name.as_str()),
+    );
     let keep_internal_clamshell_off = target_output.is_none()
-        && rt.dpms.is_lid_closed()
-        && has_external_connected_display(
-            rt.outputs
-                .values()
-                .filter(|s| s.enabled)
-                .map(|s| s.name.as_str()),
+        && should_keep_internal_clamshell_off(
+            rt.dpms.is_lid_closed(),
+            rt.lock_policy.lid_close_action,
+            has_external,
         );
     let mut woke_any = false;
 
@@ -5191,66 +5214,155 @@ fn sync_drm_dpms_from_core(rt: &mut DrmRuntime) {
     }
 }
 
-/// Applies the configured laptop lid-switch policy on `Switch::Lid` (`On` = closed, `Off` = open).
-fn handle_lid_switch_toggle(rt: &mut DrmRuntime, lid_closed: bool, now: Instant) {
-    rt.dpms.set_lid_closed(lid_closed);
-    if !lid_closed {
-        info!("laptop lid opened; waking sleeping DRM outputs");
-        let _ = wake_drm_slots(rt, Some(InputWakeKind::LidOpen), None, now);
-        if !rt.state.core.is_dpms_on() {
-            rt.state.dispatch(Action::SetDpms(DpmsMode::On));
-            let _ = rt.state.take_pending_dpms_apply();
-            rt.last_core_dpms_on = rt.state.core.is_dpms_on();
+/// Polls [`LogindBridge`] and immediately reconciles any authoritative `LidClosed` updates
+/// delivered by `org.freedesktop.login1.Manager`.
+fn poll_drm_logind(rt: &mut DrmRuntime, frame_submitted_while_locked: bool, now: Instant) -> bool {
+    let outcome = rt
+        .logind
+        .poll(&mut rt.state, frame_submitted_while_locked, now);
+    if let Some(lid_update) = outcome.lid_update {
+        handle_logind_lid_update(rt, lid_update, now);
+    }
+    outcome.handled_any
+}
+
+/// Applies an authoritative `org.freedesktop.login1.Manager.LidClosed` update (or loss of
+/// `logind` monitoring) to [`DpmsController`] and the active DRM outputs.
+fn handle_logind_lid_update(rt: &mut DrmRuntime, update: LogindLidUpdate, now: Instant) {
+    let transition = match update {
+        LogindLidUpdate::Synced(closed) => {
+            rt.dpms.apply_lid_state(LidStateSource::LogindSync, closed)
         }
-        rt.mark_all_enabled_outputs_dirty();
+        LogindLidUpdate::Changed(closed) => rt
+            .dpms
+            .apply_lid_state(LidStateSource::LogindSignal, closed),
+        LogindLidUpdate::Unavailable => {
+            rt.dpms.clear_logind_lid_authority();
+            return;
+        }
+    };
+    if !rt.session_active {
+        debug!(
+            ?update,
+            ?transition,
+            "recorded logind lid-state update while DRM session is inactive"
+        );
         return;
     }
+    apply_lid_state_transition(rt, transition, now);
+}
 
-    let has_external = has_external_connected_display(
-        rt.outputs
-            .values()
-            .filter(|s| s.enabled)
-            .map(|s| s.name.as_str()),
-    );
-    let outcome = evaluate_lid_close_policy(rt.lock_policy.lid_close_action, has_external);
-    info!(
-        configured = rt.lock_policy.lid_close_action.as_str(),
-        has_external,
-        ?outcome,
-        "laptop lid closed; applying lid-close power policy"
-    );
+/// Applies a fallback `libinput` `Switch::Lid` toggle (`On` = closed, `Off` = open).
+///
+/// Ignored when `systemd-logind` `LidClosed` monitoring is authoritative, or when the reported
+/// state matches the currently recorded lid state.
+fn handle_lid_switch_toggle(rt: &mut DrmRuntime, lid_closed: bool, now: Instant) {
+    let transition = rt
+        .dpms
+        .apply_lid_state(LidStateSource::LibinputFallback, lid_closed);
+    if transition == LidStateTransition::Unchanged {
+        debug!(
+            lid_closed,
+            logind_authoritative = rt.dpms.is_logind_lid_authoritative(),
+            "ignoring libinput Switch::Lid toggle (superseded by logind or unchanged)"
+        );
+        return;
+    }
+    apply_lid_state_transition(rt, transition, now);
+}
 
-    match outcome {
-        LidCloseOutcome::DisableInternalPanel => {
-            let _ = power_off_drm_slots(rt, true, None, now);
-        }
-        LidCloseOutcome::LockOnly => {
-            if !rt.state.core.is_locked() {
-                rt.state.dispatch(Action::LockSession);
-            }
-            let _ = power_off_drm_slots(rt, true, None, now);
-            if !rt.outputs.values().any(DrmOutputSlot::is_active) && rt.state.core.is_dpms_on() {
-                rt.state.dispatch(Action::SetDpms(DpmsMode::Off));
+/// Executes DRM output DPMS and power-policy side effects for a reconciled [`LidStateTransition`].
+fn apply_lid_state_transition(rt: &mut DrmRuntime, transition: LidStateTransition, now: Instant) {
+    match transition {
+        LidStateTransition::Unchanged => {}
+        LidStateTransition::Opened => {
+            info!("laptop lid opened; waking sleeping DRM outputs");
+            let _ = wake_drm_slots(rt, Some(InputWakeKind::LidOpen), None, now);
+            if !rt.state.core.is_dpms_on() {
+                rt.state.dispatch(Action::SetDpms(DpmsMode::On));
                 let _ = rt.state.take_pending_dpms_apply();
                 rt.last_core_dpms_on = rt.state.core.is_dpms_on();
             }
             rt.mark_all_enabled_outputs_dirty();
         }
-        LidCloseOutcome::LockAndSuspend => {
-            if !rt.state.core.is_locked() {
-                rt.state.dispatch(Action::LockSession);
-            }
-            let _ = power_off_drm_slots(rt, false, None, now);
-            if rt.state.core.is_dpms_on() {
-                rt.state.dispatch(Action::SetDpms(DpmsMode::Off));
-                let _ = rt.state.take_pending_dpms_apply();
-                rt.last_core_dpms_on = rt.state.core.is_dpms_on();
-            }
-            if !rt.logind.suspend() {
-                debug!("lid-close LockAndSuspend requested while LogindBridge is offline");
+        LidStateTransition::SyncedClosed => {
+            let has_external = has_external_connected_display(
+                rt.outputs
+                    .values()
+                    .filter(|s| s.enabled)
+                    .map(|s| s.name.as_str()),
+            );
+            if should_keep_internal_clamshell_off(
+                true,
+                rt.lock_policy.lid_close_action,
+                has_external,
+            ) {
+                info!(
+                    configured = rt.lock_policy.lid_close_action.as_str(),
+                    has_external,
+                    "authoritative logind LidClosed=true synced; applying clamshell internal panel power-off"
+                );
+                if power_off_drm_slots(rt, true, None, now) {
+                    rt.mark_all_enabled_outputs_dirty();
+                }
+            } else {
+                debug!(
+                    configured = rt.lock_policy.lid_close_action.as_str(),
+                    has_external,
+                    "authoritative logind LidClosed=true synced without external clamshell target; preserving current power state"
+                );
             }
         }
-        LidCloseOutcome::Ignore => {}
+        LidStateTransition::Closed => {
+            let has_external = has_external_connected_display(
+                rt.outputs
+                    .values()
+                    .filter(|s| s.enabled)
+                    .map(|s| s.name.as_str()),
+            );
+            let outcome = evaluate_lid_close_policy(rt.lock_policy.lid_close_action, has_external);
+            info!(
+                configured = rt.lock_policy.lid_close_action.as_str(),
+                has_external,
+                ?outcome,
+                "laptop lid closed; applying lid-close power policy"
+            );
+
+            match outcome {
+                LidCloseOutcome::DisableInternalPanel => {
+                    let _ = power_off_drm_slots(rt, true, None, now);
+                }
+                LidCloseOutcome::LockOnly => {
+                    if !rt.state.core.is_locked() {
+                        rt.state.dispatch(Action::LockSession);
+                    }
+                    let _ = power_off_drm_slots(rt, true, None, now);
+                    if !rt.outputs.values().any(DrmOutputSlot::is_active)
+                        && rt.state.core.is_dpms_on()
+                    {
+                        rt.state.dispatch(Action::SetDpms(DpmsMode::Off));
+                        let _ = rt.state.take_pending_dpms_apply();
+                        rt.last_core_dpms_on = rt.state.core.is_dpms_on();
+                    }
+                    rt.mark_all_enabled_outputs_dirty();
+                }
+                LidCloseOutcome::LockAndSuspend => {
+                    if !rt.state.core.is_locked() {
+                        rt.state.dispatch(Action::LockSession);
+                    }
+                    let _ = power_off_drm_slots(rt, false, None, now);
+                    if rt.state.core.is_dpms_on() {
+                        rt.state.dispatch(Action::SetDpms(DpmsMode::Off));
+                        let _ = rt.state.take_pending_dpms_apply();
+                        rt.last_core_dpms_on = rt.state.core.is_dpms_on();
+                    }
+                    if !rt.logind.suspend() {
+                        debug!("lid-close LockAndSuspend requested while LogindBridge is offline");
+                    }
+                }
+                LidCloseOutcome::Ignore => {}
+            }
+        }
     }
 }
 
