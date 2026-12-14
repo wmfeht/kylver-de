@@ -6380,9 +6380,9 @@ fn override_redirect_belongs_to_output(
     if state.core.outputs().len() <= 1 {
         return true;
     }
-    let geo = or_win.geometry();
-    let cx = f64::from(geo.loc.x) + f64::from(geo.size.w.max(1)) * 0.5;
-    let cy = f64::from(geo.loc.y) + f64::from(geo.size.h.max(1)) * 0.5;
+    let geo = state.x11_surface_logical_rect(or_win);
+    let cx = f64::from(geo.x) + f64::from(geo.width.max(1.0)) * 0.5;
+    let cy = f64::from(geo.y) + f64::from(geo.height.max(1.0)) * 0.5;
     match state.output_at_point((cx, cy).into()) {
         Some(out) => out.id == output_id,
         None => state.primary_output().is_some_and(|p| p.id == output_id),

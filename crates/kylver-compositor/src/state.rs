@@ -70,11 +70,11 @@ use smithay::{
     },
     delegate_content_type, delegate_cursor_shape, delegate_dmabuf, delegate_drm_syncobj,
     delegate_foreign_toplevel_list, delegate_fractional_scale, delegate_idle_inhibit,
-    delegate_output, delegate_pointer_constraints, delegate_pointer_gestures,
-    delegate_presentation, delegate_relative_pointer, delegate_seat, delegate_shm,
-    delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_activation,
-    delegate_xdg_decoration, delegate_xdg_dialog, delegate_xdg_shell, delegate_xdg_system_bell,
-    delegate_xwayland_keyboard_grab, delegate_xwayland_shell,
+    delegate_pointer_constraints, delegate_pointer_gestures, delegate_presentation,
+    delegate_relative_pointer, delegate_seat, delegate_shm, delegate_single_pixel_buffer,
+    delegate_viewporter, delegate_xdg_activation, delegate_xdg_decoration, delegate_xdg_dialog,
+    delegate_xdg_shell, delegate_xdg_system_bell, delegate_xwayland_keyboard_grab,
+    delegate_xwayland_shell,
     desktop::{
         PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy,
         find_popup_root_surface, utils::under_from_surface_tree,
@@ -102,7 +102,7 @@ use smithay::{
             TouchTarget, UpEvent as TouchUpEventData,
         },
     },
-    output::Output,
+    output::{Output, WeakOutput},
     reexports::{
         calloop::LoopHandle,
         wayland_protocols::{
@@ -118,6 +118,10 @@ use smithay::{
             xdg::{
                 decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
                 shell::server::xdg_toplevel,
+                xdg_output::zv1::server::{
+                    zxdg_output_manager_v1::{self, ZxdgOutputManagerV1},
+                    zxdg_output_v1::{self, ZxdgOutputV1},
+                },
             },
         },
         wayland_protocols_wlr::{
@@ -126,8 +130,8 @@ use smithay::{
             screencopy::v1::server::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
         },
         wayland_server::{
-            Client, DataInit, Dispatch, DisplayHandle, Resource,
-            backend::{ClientData, ClientId, DisconnectReason, ObjectId},
+            Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, Weak,
+            backend::{ClientData, ClientId, DisconnectReason, GlobalId, ObjectId},
             delegate_dispatch, delegate_global_dispatch,
             protocol::{
                 wl_buffer,
@@ -135,7 +139,7 @@ use smithay::{
                 wl_compositor::WlCompositor,
                 wl_data_device_manager::DndAction,
                 wl_data_source::WlDataSource,
-                wl_output,
+                wl_output::{self, WlOutput},
                 wl_region::{self, WlRegion},
                 wl_seat,
                 wl_subcompositor::WlSubcompositor,
@@ -144,7 +148,9 @@ use smithay::{
             },
         },
     },
-    utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Transform},
+    utils::{
+        IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Size as SmithaySize, Transform,
+    },
     wayland::{
         buffer::BufferHandler,
         compositor::{
@@ -164,7 +170,7 @@ use smithay::{
             FractionalScaleHandler, FractionalScaleManagerState, with_fractional_scale,
         },
         idle_inhibit::IdleInhibitManagerState,
-        output::{OutputHandler, OutputManagerState},
+        output::{OutputHandler, OutputManagerState, OutputUserData, WlOutputData},
         pointer_constraints::{
             PointerConstraint, PointerConstraintsHandler, PointerConstraintsState,
             with_pointer_constraint,
@@ -249,8 +255,40 @@ use crate::{
     theme_watch::ThemeWatcher,
     virtual_keyboard::VirtualKeyboardRegistry,
     xkb_state::XkbRuntimeState,
-    xwayland::{ManagedWindow, XWaylandScaleMode, XWaylandSelectionBridge},
+    xwayland::{ManagedWindow, XWaylandOutputSpace, XWaylandScaleMode, XWaylandSelectionBridge},
 };
+
+/// Compositor-managed `zxdg_output_manager_v1` / `zxdg_output_v1` state allowing XWayland to
+/// observe each independent output's exact native oriented physical resolution and non-overlapping
+/// X11 position under [`XWaylandScaleMode::Native`] while regular Wayland clients receive standard
+/// logical output geometry.
+pub struct XdgOutputManager {
+    _global: GlobalId,
+    instances: Vec<XdgOutputInstance>,
+}
+
+struct XdgOutputInstance {
+    xdg_output: Weak<ZxdgOutputV1>,
+    wl_output: Weak<WlOutput>,
+    output: WeakOutput,
+    is_xwayland: bool,
+    last_logical_pos: Option<Point<i32, Logical>>,
+    last_logical_size: Option<SmithaySize<i32, Logical>>,
+}
+
+impl XdgOutputManager {
+    fn new(display: &DisplayHandle) -> Self {
+        let global = display.create_global::<KylverState, ZxdgOutputManagerV1, ()>(3, ());
+        Self {
+            _global: global,
+            instances: Vec::new(),
+        }
+    }
+}
+
+/// User data attached to compositor-managed `zxdg_output_v1` resources.
+#[derive(Debug, Default)]
+pub struct KylverXdgOutputUserData;
 
 pub use crate::syncobj::{SurfaceSyncPoints, vulkan_dmabuf_formats};
 
@@ -1032,8 +1070,10 @@ pub struct KylverState {
     pub drm_syncobj_state: Option<DrmSyncobjState>,
     /// Queued explicit-sync acquire-point `calloop` sources produced by surface pre-commit hooks.
     pending_syncobj_sources: Vec<(Client, DrmSyncPointSource)>,
-    /// `wl_output` / `xdg_output` global state.
+    /// `wl_output` global state.
     pub output_manager_state: OutputManagerState,
+    /// Compositor-managed `zxdg_output_manager_v1` / `zxdg_output_v1` global state.
+    pub xdg_output_manager: XdgOutputManager,
     /// `wl_seat` global state.
     pub seat_state: SeatState<Self>,
     /// `wl_data_device_manager` global state.
@@ -1158,6 +1198,11 @@ pub struct KylverState {
     pub xwayland_needs_restart: bool,
     /// Policy controlling how XWayland HiDPI client scaling is derived from active output scales.
     pub xwayland_scale_mode: XWaylandScaleMode,
+    /// Last synchronized [`XWaylandScaleMode`], used to detect runtime mode switches (including
+    /// between modes that share `client_scale == 1.0`).
+    pub(crate) last_xwayland_scale_mode: Option<XWaylandScaleMode>,
+    /// Per-output physical X11 coordinate space used under [`XWaylandScaleMode::Native`].
+    pub(crate) xwayland_output_space: XWaylandOutputSpace,
     /// Most recent `Xft.dpi` integer pushed to X11 `RESOURCE_MANAGER` via `xrdb -merge`, used to
     /// avoid redundant child spawns across unrelated output changes.
     pub(crate) last_xwayland_xft_dpi: Option<i32>,
@@ -1438,7 +1483,8 @@ impl KylverState {
             ],
         );
         let dmabuf_state = DmabufState::new();
-        let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&display_handle);
+        let output_manager_state = OutputManagerState::new();
+        let xdg_output_manager = XdgOutputManager::new(&display_handle);
         let mut seat_state = SeatState::new();
         let data_device_state = DataDeviceState::new::<Self>(&display_handle);
         let primary_selection_state = PrimarySelectionState::new::<Self>(&display_handle);
@@ -1679,6 +1725,7 @@ impl KylverState {
             ..SpringConfig::default()
         };
         let output_management = OutputManagementState::from_registry(&outputs);
+        let xwayland_output_space = XWaylandOutputSpace::from_registry(&outputs);
         let gamma_control = GammaControlState::new();
         let color_arbiter = ColorControlArbiter;
         let night_light = NightLightManager::load_default();
@@ -1776,6 +1823,7 @@ impl KylverState {
             drm_syncobj_state: None,
             pending_syncobj_sources: Vec::new(),
             output_manager_state,
+            xdg_output_manager,
             seat_state,
             data_device_state,
             primary_selection_state,
@@ -1827,7 +1875,9 @@ impl KylverState {
             xwayland_client: None,
             xwayland_loop_handle: None,
             xwayland_needs_restart: false,
-            xwayland_scale_mode: XWaylandScaleMode::Auto,
+            xwayland_scale_mode: XWaylandScaleMode::default(),
+            last_xwayland_scale_mode: Some(XWaylandScaleMode::default()),
+            xwayland_output_space,
             last_xwayland_xft_dpi: None,
             xwayland_selection_bridge: XWaylandSelectionBridge::new(),
             #[cfg(test)]
@@ -2834,9 +2884,32 @@ impl KylverState {
         let Some(managed) = self.windows.get(&id) else {
             return WindowSizeHints::UNCONSTRAINED;
         };
-        let raw = raw_managed_window_size_hints(managed);
+        let mut raw = raw_managed_window_size_hints(managed);
         if raw == WindowSizeHints::UNCONSTRAINED {
             return WindowSizeHints::UNCONSTRAINED;
+        }
+        if matches!(managed, ManagedWindow::X11(_)) && self.xwayland_uses_per_output_native_space()
+        {
+            let preferred_output = self.core.output_for_window(id);
+            let (min_w, min_h) = self.xwayland_output_space.x11_size_to_logical(
+                raw.min_width,
+                raw.min_height,
+                preferred_output,
+                true,
+            );
+            let (max_w, max_h) = self.xwayland_output_space.x11_size_to_logical(
+                raw.max_width,
+                raw.max_height,
+                preferred_output,
+                true,
+            );
+            raw = WindowSizeHints {
+                min_width: min_w,
+                min_height: min_h,
+                max_width: max_w,
+                max_height: max_h,
+            }
+            .normalized();
         }
         let policy = kylver_ssd::SsdNegotiationPolicy::default();
         let insets = if let Some(as_floating) = resize_override {
@@ -8435,13 +8508,7 @@ impl KylverState {
         }
         for or_win in &self.override_redirect_windows {
             if let Some(wl) = or_win.wl_surface() {
-                let geo = or_win.geometry();
-                let bounds = Rect::new(
-                    geo.loc.x as f32,
-                    geo.loc.y as f32,
-                    geo.size.w.max(1) as f32,
-                    geo.size.h.max(1) as f32,
-                );
+                let bounds = self.x11_surface_logical_rect(or_win);
                 self.sync_surface_outputs_by_bounds(&wl, bounds, None);
             }
         }
@@ -9041,10 +9108,14 @@ impl KylverState {
             .rev()
             .find(|w| w.wl_surface().as_ref() == Some(surface))
         {
-            let geo = or_win.geometry();
+            let geo = self.x11_surface_logical_rect(or_win);
             return Some(Rectangle::new(
-                (f64::from(geo.loc.x), f64::from(geo.loc.y)).into(),
-                (f64::from(geo.size.w.max(1)), f64::from(geo.size.h.max(1))).into(),
+                (f64::from(geo.x), f64::from(geo.y)).into(),
+                (
+                    f64::from(geo.width.max(1.0)),
+                    f64::from(geo.height.max(1.0)),
+                )
+                    .into(),
             ));
         }
         if let Some(panel) = self.shell.panel_for_surface(surface) {
@@ -9071,7 +9142,12 @@ impl KylverState {
         let Some(wl) = target.wl_surface() else {
             return;
         };
-        let local = self.pointer_location - origin;
+        let raw_local = self.pointer_location - origin;
+        let local = if let Some((sx, sy)) = self.xwayland_surface_scale(&wl) {
+            Point::<f64, Logical>::from((raw_local.x * sx, raw_local.y * sy))
+        } else {
+            raw_local
+        };
         with_pointer_constraint(&wl, &self.pointer, |constraint| {
             if let Some(c) = constraint
                 && !c.is_active()
@@ -9298,9 +9374,18 @@ impl KylverState {
                                 (p.x.clamp(min_x, max_x), p.y.clamp(min_y, max_y)).into(),
                             )
                         };
+                        let xw_scale = self.xwayland_surface_scale(&wl);
                         let in_region = |p: Point<f64, Logical>| -> bool {
                             region.as_ref().is_none_or(|r| {
-                                let local = p - bounds.loc;
+                                let raw_local = p - bounds.loc;
+                                let local = if let Some((sx, sy)) = xw_scale {
+                                    Point::<f64, Logical>::from((
+                                        raw_local.x * sx,
+                                        raw_local.y * sy,
+                                    ))
+                                } else {
+                                    raw_local
+                                };
                                 r.contains(local.to_i32_round())
                             })
                         };
@@ -12179,14 +12264,13 @@ impl KylverState {
             if or_win.wl_surface().is_none() {
                 continue;
             }
-            let geo = or_win.geometry();
-            if px >= f64::from(geo.loc.x)
-                && py >= f64::from(geo.loc.y)
-                && px < f64::from(geo.loc.x + geo.size.w.max(1))
-                && py < f64::from(geo.loc.y + geo.size.h.max(1))
+            let geo = self.x11_surface_logical_rect(or_win);
+            if px >= f64::from(geo.x)
+                && py >= f64::from(geo.y)
+                && px < f64::from(geo.x + geo.width.max(1.0))
+                && py < f64::from(geo.y + geo.height.max(1.0))
             {
-                let origin: Point<f64, Logical> =
-                    (f64::from(geo.loc.x), f64::from(geo.loc.y)).into();
+                let origin: Point<f64, Logical> = (f64::from(geo.x), f64::from(geo.y)).into();
                 return Some((FocusTarget::X11(or_win.clone()), origin));
             }
         }
@@ -12896,7 +12980,17 @@ impl CompositorHandler for KylverState {
             surface,
             self.track_renderer_buffers,
             root_fallback_size,
-        );
+        )
+        .map(|sz| {
+            if let Some((sx, sy)) = self.xwayland_surface_scale(surface) {
+                Size::new(
+                    (f64::from(sz.width.max(1)) / sx).round().max(1.0) as i32,
+                    (f64::from(sz.height.max(1)) / sy).round().max(1.0) as i32,
+                )
+            } else {
+                sz
+            }
+        });
         if let Some(size) = committed_size {
             // Once a toplevel commits its first mapped buffer/frame, its initial workspace
             // placement is settled so late `set_parent` calls never teleport mapped windows.
@@ -14043,7 +14137,202 @@ impl Dispatch<WlRegion, RegionUserData> for KylverState {
 delegate_shm!(KylverState);
 delegate_dmabuf!(KylverState);
 delegate_drm_syncobj!(KylverState);
-delegate_output!(KylverState);
+// `wl_output` is delegated to Smithay's `OutputManagerState`; `zxdg_output_manager_v1` /
+// `zxdg_output_v1` are dispatched by `KylverState` directly so XWayland receives per-output native
+// physical geometry under `XWaylandScaleMode::Native` while Wayland clients continue receiving
+// standard logical geometry.
+delegate_global_dispatch!(KylverState: [
+    WlOutput: WlOutputData
+] => OutputManagerState);
+delegate_dispatch!(KylverState: [
+    WlOutput: OutputUserData
+] => OutputManagerState);
+
+impl KylverState {
+    fn resolve_xdg_output_geometry(
+        &self,
+        smithay_output: &Output,
+        client: &Client,
+        is_xwayland: bool,
+    ) -> (Point<i32, Logical>, Option<SmithaySize<i32, Logical>>) {
+        if is_xwayland && self.xwayland_uses_per_output_native_space() {
+            let output_id = self
+                .outputs
+                .iter()
+                .find(|out| out.wl_output == *smithay_output)
+                .or_else(|| {
+                    let name = smithay_output.name();
+                    self.outputs.iter().find(|out| out.info.name == name)
+                })
+                .map(|out| out.id);
+            if let Some(entry) =
+                output_id.and_then(|id| self.xwayland_output_space.entry_for_output(id))
+            {
+                return (entry.x11_rect.loc, Some(entry.x11_rect.size));
+            }
+            let size = smithay_output.current_mode().map(|mode| {
+                smithay_output
+                    .current_transform()
+                    .transform_size(SmithaySize::from((mode.size.w.max(1), mode.size.h.max(1))))
+            });
+            return (smithay_output.current_location(), size);
+        }
+
+        let client_scale = self.client_compositor_state(client).client_scale();
+        let loc = smithay_output.current_location();
+        let logical_position = Point::<i32, Logical>::from((
+            (f64::from(loc.x) * client_scale).round() as i32,
+            (f64::from(loc.y) * client_scale).round() as i32,
+        ));
+        let logical_size = smithay_output.current_mode().map(|mode| {
+            let out_scale = smithay_output.current_scale().fractional_scale();
+            let scaled = SmithaySize::<i32, Logical>::from((
+                ((f64::from(mode.size.w) / out_scale) * client_scale).round() as i32,
+                ((f64::from(mode.size.h) / out_scale) * client_scale).round() as i32,
+            ));
+            smithay_output.current_transform().transform_size(scaled)
+        });
+        (logical_position, logical_size)
+    }
+
+    /// Synchronizes all live `zxdg_output_v1` resources with the latest output geometry and
+    /// XWayland scale mode, emitting updated `logical_size` / `logical_position` and terminating
+    /// `done` events only for instances whose reported geometry actually changed.
+    pub fn sync_xdg_outputs(&mut self) {
+        let mut instances = std::mem::take(&mut self.xdg_output_manager.instances);
+        instances.retain_mut(|inst| {
+            let Ok(xdg_output) = inst.xdg_output.upgrade() else {
+                return false;
+            };
+            let Ok(wl_output) = inst.wl_output.upgrade() else {
+                return false;
+            };
+            let Some(smithay_output) = inst.output.upgrade() else {
+                return false;
+            };
+            let still_active = self
+                .outputs
+                .iter()
+                .any(|out| out.global.is_some() && out.wl_output == smithay_output);
+            if !still_active {
+                return true;
+            }
+            let Some(client) = xdg_output.client() else {
+                return false;
+            };
+            let is_xwayland = inst.is_xwayland || self.is_xwayland_client(&client);
+            inst.is_xwayland = is_xwayland;
+            let (pos, size) =
+                self.resolve_xdg_output_geometry(&smithay_output, &client, is_xwayland);
+            let pos_changed = inst.last_logical_pos != Some(pos);
+            let size_changed = inst.last_logical_size != size;
+            if pos_changed || size_changed {
+                if size_changed && let Some(sz) = size {
+                    xdg_output.logical_size(sz.w, sz.h);
+                }
+                if pos_changed {
+                    xdg_output.logical_position(pos.x, pos.y);
+                }
+                if xdg_output.version() < 3 {
+                    xdg_output.done();
+                }
+                if wl_output.version() >= 2 {
+                    wl_output.done();
+                }
+                inst.last_logical_pos = Some(pos);
+                inst.last_logical_size = size;
+            }
+            true
+        });
+        self.xdg_output_manager.instances = instances;
+    }
+}
+
+impl GlobalDispatch<ZxdgOutputManagerV1, ()> for KylverState {
+    fn bind(
+        _state: &mut Self,
+        _handle: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZxdgOutputManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<ZxdgOutputManagerV1, ()> for KylverState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        _resource: &ZxdgOutputManagerV1,
+        request: zxdg_output_manager_v1::Request,
+        _data: &(),
+        _dhandle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let zxdg_output_manager_v1::Request::GetXdgOutput {
+            id,
+            output: wl_output,
+        } = request
+        {
+            let xdg_output = data_init.init(id, KylverXdgOutputUserData);
+            let Some(smithay_output) = Output::from_resource(&wl_output) else {
+                return;
+            };
+            let is_xwayland = state.is_xwayland_client(client);
+            let (pos, size) =
+                state.resolve_xdg_output_geometry(&smithay_output, client, is_xwayland);
+            xdg_output.logical_position(pos.x, pos.y);
+            if let Some(sz) = size {
+                xdg_output.logical_size(sz.w, sz.h);
+            }
+            if xdg_output.version() >= 2 {
+                xdg_output.name(smithay_output.name());
+                xdg_output.description(smithay_output.description());
+            }
+            if xdg_output.version() < 3 {
+                xdg_output.done();
+            }
+            if wl_output.version() >= 2 {
+                wl_output.done();
+            }
+            state.xdg_output_manager.instances.push(XdgOutputInstance {
+                xdg_output: xdg_output.downgrade(),
+                wl_output: wl_output.downgrade(),
+                output: smithay_output.downgrade(),
+                is_xwayland,
+                last_logical_pos: Some(pos),
+                last_logical_size: size,
+            });
+        }
+    }
+}
+
+impl Dispatch<ZxdgOutputV1, KylverXdgOutputUserData> for KylverState {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        _resource: &ZxdgOutputV1,
+        _request: zxdg_output_v1::Request,
+        _data: &KylverXdgOutputUserData,
+        _dhandle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client_id: ClientId,
+        resource: &ZxdgOutputV1,
+        _data: &KylverXdgOutputUserData,
+    ) {
+        state
+            .xdg_output_manager
+            .instances
+            .retain(|inst| inst.xdg_output.id() != resource.id());
+    }
+}
 delegate_xdg_shell!(KylverState);
 delegate_xdg_decoration!(KylverState);
 delegate_xdg_dialog!(KylverState);
