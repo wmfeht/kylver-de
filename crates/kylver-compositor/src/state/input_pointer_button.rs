@@ -1,0 +1,304 @@
+//! Pointer button press/release routing across lock screen, overview, interactive grabs, shell
+//! panels, tabbed windows, and Wayland seat delivery on [`KylverState`].
+
+use std::time::Instant;
+
+use kylver_core::{Action, CloseOverviewMode, OverviewItemId};
+use kylver_protocol::wayland::server::kylver_shell_manager_v1::{
+    KeyboardInteractivity, PanelLayer,
+};
+use smithay::{
+    backend::input::ButtonState,
+    input::pointer::{ButtonEvent, MotionEvent},
+    reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
+    utils::{SERIAL_COUNTER, Serial},
+    wayland::seat::WaylandFocus,
+};
+
+use crate::{focus::FocusTarget, shell_protocol::panel_layer_rank};
+
+use super::KylverState;
+
+const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
+const BTN_MIDDLE: u32 = 0x112;
+
+#[derive(Clone, Copy)]
+struct PointerButtonInput {
+    button: u32,
+    state: ButtonState,
+    time_msec: u32,
+    serial: Serial,
+}
+
+impl KylverState {
+    fn send_seat_pointer_button(&mut self, input: PointerButtonInput, serial: Serial) {
+        let pointer = self.pointer.clone();
+        pointer.button(
+            self,
+            &ButtonEvent {
+                button: input.button,
+                state: input.state,
+                serial,
+                time: input.time_msec,
+            },
+        );
+        pointer.frame(self);
+    }
+
+    fn pointer_focus_client_id(
+        &self,
+    ) -> Option<smithay::reexports::wayland_server::backend::ClientId> {
+        self.pointer
+            .current_focus()
+            .and_then(|f| f.wl_surface().and_then(|s| s.client()).map(|c| c.id()))
+    }
+
+    fn focus_on_demand_panel_if_applicable(&mut self, panel_surface: WlSurface, serial: Serial) {
+        if self.shell.exclusive_keyboard_surface().is_some() {
+            return;
+        }
+        let on_demand = self
+            .shell
+            .panel_for_surface(&panel_surface)
+            .is_some_and(|p| p.keyboard_interactivity == KeyboardInteractivity::OnDemand);
+        if on_demand {
+            let keyboard = self.keyboard.clone();
+            keyboard.set_focus(self, Some(FocusTarget::ShellPanel(panel_surface)), serial);
+        }
+    }
+
+    fn apply_locked_pointer_button(&mut self, input: PointerButtonInput) {
+        if input.state == ButtonState::Pressed
+            && let Some((FocusTarget::LockSurface(lock_surf), _)) = self.surface_under_pointer()
+        {
+            let target = Some(FocusTarget::LockSurface(lock_surf));
+            if self.keyboard.current_focus() != target {
+                let keyboard = self.keyboard.clone();
+                if keyboard.is_grabbed() {
+                    keyboard.unset_grab(self);
+                }
+                keyboard.set_focus(self, target, input.serial);
+            }
+        }
+        self.send_seat_pointer_button(input, input.serial);
+        if input.state == ButtonState::Released {
+            self.sync_pointer_focus_if_changed(input.time_msec);
+        }
+    }
+
+    fn apply_overview_button_press(&mut self, button: u32, time_msec: u32) {
+        let px = self.pointer_location.x as f32;
+        let py = self.pointer_location.y as f32;
+        match button {
+            BTN_LEFT => {
+                if let Some(item) = self.overview_item_at(px, py) {
+                    let mode = if self.modifiers.shift {
+                        CloseOverviewMode::PullToCurrent
+                    } else {
+                        CloseOverviewMode::Confirm
+                    };
+                    self.dispatch(Action::OverviewSelectItem(item));
+                    self.dispatch(Action::CloseOverview { mode });
+                } else {
+                    self.dispatch(Action::CloseOverview {
+                        mode: CloseOverviewMode::Cancel,
+                    });
+                }
+                self.sync_pointer_focus_if_changed(time_msec);
+            }
+            BTN_MIDDLE => {
+                if let Some(OverviewItemId::Window(win_id)) = self.overview_item_at(px, py) {
+                    let _ = self.close_window(win_id);
+                }
+            }
+            BTN_RIGHT => {
+                self.overview_pan_drag = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_overview_pointer_button(&mut self, input: PointerButtonInput) {
+        let releasing_pan_drag = input.state == ButtonState::Released && input.button == BTN_RIGHT;
+        if releasing_pan_drag && self.overview_pan_drag {
+            self.overview_pan_drag = false;
+            return;
+        }
+        let top_panel = self.shell_panel_under_pointer_in_layers(
+            panel_layer_rank(PanelLayer::Bar),
+            panel_layer_rank(PanelLayer::Overlay),
+        );
+        if let Some((FocusTarget::ShellPanel(panel_surface), _)) = top_panel {
+            if input.state == ButtonState::Pressed {
+                self.focus_on_demand_panel_if_applicable(panel_surface, input.serial);
+            }
+            self.send_seat_pointer_button(input, input.serial);
+            return;
+        }
+        if input.state == ButtonState::Pressed {
+            self.apply_overview_button_press(input.button, input.time_msec);
+        }
+    }
+
+    fn try_handle_tab_indicator_click(&mut self, button: u32, serial: Serial) -> bool {
+        if button != BTN_LEFT || self.is_mod_held() {
+            return false;
+        }
+        let has_top_panel = self
+            .shell_panel_under_pointer_in_layers(
+                panel_layer_rank(PanelLayer::Bar),
+                panel_layer_rank(PanelLayer::Overlay),
+            )
+            .is_some();
+        if has_top_panel || self.popup_surface_under_pointer().is_some() {
+            return false;
+        }
+        let px = self.pointer_location.x as f32;
+        let py = self.pointer_location.y as f32;
+        let Some(clicked_id) = self.tab_indicator_window_at(px, py) else {
+            return false;
+        };
+        self.dispatch(Action::FocusWindow { id: clicked_id });
+        self.sync_keyboard_focus_to_focused_window(serial);
+        true
+    }
+
+    fn try_begin_mod_window_grab(&mut self, button: u32, serial: Serial) -> bool {
+        let grab_button = button == BTN_LEFT || button == BTN_RIGHT;
+        if !self.is_mod_held() || !grab_button {
+            return false;
+        }
+        let px = self.pointer_location.x as f32;
+        let py = self.pointer_location.y as f32;
+        let Some((win_id, _, _)) = self.window_at_visual(px, py) else {
+            return false;
+        };
+        if let Some(modal_id) = self.topmost_modal_descendant(win_id) {
+            self.redirect_focus_to_modal(modal_id, serial);
+            return true;
+        }
+        if button == BTN_LEFT {
+            self.dispatch(Action::BeginMove {
+                window: win_id,
+                pointer: (px, py),
+            });
+        } else {
+            self.dispatch(Action::BeginResize {
+                window: win_id,
+                pointer: (px, py),
+                edges: None,
+            });
+        }
+        true
+    }
+
+    fn try_focus_clicked_window(&mut self, serial: Serial) -> bool {
+        if self.popup_surface_under_pointer().is_some() {
+            return false;
+        }
+        let px = self.pointer_location.x as f32;
+        let py = self.pointer_location.y as f32;
+        let Some((win_id, _, _)) = self.window_at_visual(px, py) else {
+            return false;
+        };
+        if let Some(modal_id) = self.topmost_modal_descendant(win_id) {
+            self.redirect_focus_to_modal(modal_id, serial);
+            return true;
+        }
+        self.dispatch(Action::FocusWindow { id: win_id });
+        self.sync_keyboard_focus_to_focused_window(serial);
+        false
+    }
+
+    fn sync_stale_pointer_focus_before_press(&mut self, time_msec: u32) {
+        let under = self.surface_under_pointer();
+        if self.pointer.current_focus().as_ref() == under.as_ref().map(|(target, _)| target) {
+            return;
+        }
+        let enter_serial = SERIAL_COUNTER.next_serial();
+        self.record_pointer_motion_target(under.as_ref(), self.pointer_location);
+        let pointer = self.pointer.clone();
+        pointer.motion(
+            self,
+            under,
+            &MotionEvent {
+                location: self.pointer_location,
+                serial: enter_serial,
+                time: time_msec,
+            },
+        );
+        pointer.frame(self);
+    }
+
+    fn prepare_ungrabbed_button_press(&mut self, input: PointerButtonInput) -> bool {
+        if input.state != ButtonState::Pressed {
+            return false;
+        }
+        if self.pointer.is_grabbed() || self.has_active_pointer_constraint() {
+            return false;
+        }
+        self.sync_pointer_output_focus(self.pointer_location);
+        if self.try_handle_tab_indicator_click(input.button, input.serial) {
+            return true;
+        }
+        if let Some((FocusTarget::ShellPanel(panel_surface), _)) = self.surface_under_pointer() {
+            self.focus_on_demand_panel_if_applicable(panel_surface, input.serial);
+        } else if self.try_begin_mod_window_grab(input.button, input.serial)
+            || self.try_focus_clicked_window(input.serial)
+        {
+            return true;
+        }
+        self.sync_stale_pointer_focus_before_press(input.time_msec);
+        false
+    }
+
+    fn deliver_pointer_button_to_seat(&mut self, input: PointerButtonInput) {
+        let target_client = (input.state == ButtonState::Pressed)
+            .then(|| self.pointer_focus_client_id())
+            .flatten();
+        let was_dnd = self.dnd_active;
+        let button_serial = SERIAL_COUNTER.next_serial();
+        self.send_seat_pointer_button(input, button_serial);
+        if let Some(client_id) = target_client {
+            self.record_input_serial(button_serial, client_id, Instant::now());
+        }
+
+        if was_dnd && !self.dnd_active {
+            self.focus_after_dnd_drop(self.pointer_location, button_serial);
+            self.refresh_pointer_focus(input.time_msec);
+        } else if input.state == ButtonState::Released {
+            self.sync_pointer_focus_if_changed(input.time_msec);
+        }
+    }
+
+    /// Handles a pointer button press/release (shared between live backends and headless tests).
+    pub fn apply_pointer_button(&mut self, button: u32, state: ButtonState, time_msec: u32) {
+        if state == ButtonState::Pressed {
+            self.notify_user_activity(Instant::now());
+        }
+        let input = PointerButtonInput {
+            button,
+            state,
+            time_msec,
+            serial: SERIAL_COUNTER.next_serial(),
+        };
+        if self.core.is_locked() {
+            self.apply_locked_pointer_button(input);
+            return;
+        }
+        if self.core.is_overview_active() {
+            self.apply_overview_pointer_button(input);
+            return;
+        }
+        if state == ButtonState::Released && self.core.active_grab().is_some() {
+            self.dispatch(Action::EndGrab);
+            self.sync_all_window_output_memberships();
+            return;
+        }
+        if self.prepare_ungrabbed_button_press(input) {
+            return;
+        }
+        self.deliver_pointer_button_to_seat(input);
+    }
+}

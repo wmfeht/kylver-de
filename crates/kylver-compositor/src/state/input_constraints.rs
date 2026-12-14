@@ -1,0 +1,355 @@
+//! Pointer clamping, `zwp_pointer_constraints_v1` lock/confinement management, surface bounds
+//! lookup, and interactive resize content anchoring on [`KylverState`].
+
+use kylver_core::{Rect, Size, WindowId};
+use smithay::{
+    input::pointer::{MotionEvent, PointerHandle},
+    reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
+    utils::{Logical, Point, Rectangle, SERIAL_COUNTER},
+    wayland::{
+        pointer_constraints::{
+            PointerConstraint, PointerConstraintsHandler, with_pointer_constraint,
+        },
+        seat::WaylandFocus,
+    },
+};
+
+use crate::{focus::FocusTarget, xwayland::ManagedWindow};
+
+use super::{
+    ContentResizeAnchor, KylverState, compute_resize_anchor_offset, window_geometry_offset,
+};
+
+fn is_finite_point(pt: Point<f64, Logical>) -> bool {
+    pt.x.is_finite() && pt.y.is_finite()
+}
+
+fn pointer_focus_matches_surface(
+    pointer: &PointerHandle<KylverState>,
+    surface: &WlSurface,
+) -> bool {
+    pointer
+        .current_focus()
+        .and_then(|f| f.wl_surface().map(std::borrow::Cow::into_owned))
+        .is_some_and(|wl| wl == *surface)
+}
+
+impl KylverState {
+    /// Clamps a global logical pointer position onto the union of non-mirrored enabled outputs,
+    /// sliding smoothly along monitor edges rather than teleporting across gaps.
+    #[must_use]
+    pub fn clamp_pointer(&self, pos: Point<f64, Logical>) -> Point<f64, Logical> {
+        if self.outputs.independent_output_count() > 0 {
+            return self
+                .outputs
+                .clamp_pointer_to_outputs(pos, self.pointer_location);
+        }
+        let out_size = self.core.output_size();
+        let max_x = f64::from((out_size.width - 1).max(0));
+        let max_y = f64::from((out_size.height - 1).max(0));
+        (pos.x.clamp(0.0, max_x), pos.y.clamp(0.0, max_y)).into()
+    }
+
+    /// Returns `true` while the focused surface holds an active `zwp_locked_pointer_v1` lock.
+    #[must_use]
+    pub fn is_pointer_locked(&self) -> bool {
+        let Some(focus) = self.pointer.current_focus() else {
+            return false;
+        };
+        let Some(wl) = focus.wl_surface() else {
+            return false;
+        };
+        with_pointer_constraint(&wl, &self.pointer, |constraint| {
+            matches!(
+                constraint.as_deref(),
+                Some(PointerConstraint::Locked(_)) if constraint.as_ref().is_some_and(|c| c.is_active())
+            )
+        })
+    }
+
+    /// Returns `true` while the focused surface holds an active pointer lock or confinement.
+    #[must_use]
+    pub fn has_active_pointer_constraint(&self) -> bool {
+        let Some(focus) = self.pointer.current_focus() else {
+            return false;
+        };
+        let Some(wl) = focus.wl_surface() else {
+            return false;
+        };
+        with_pointer_constraint(&wl, &self.pointer, |constraint| {
+            constraint.is_some_and(|c| c.is_active())
+        })
+    }
+
+    /// Deactivates any active pointer lock/confinement on the current pointer focus (e.g. when
+    /// opening the Start Menu or switching workspaces/windows).
+    pub fn deactivate_pointer_constraint(&mut self) {
+        let Some(focus) = self.pointer.current_focus() else {
+            return;
+        };
+        let Some(wl) = focus.wl_surface() else {
+            return;
+        };
+        with_pointer_constraint(&wl, &self.pointer, |constraint| {
+            if let Some(c) = constraint
+                && c.is_active()
+            {
+                c.deactivate();
+            }
+        });
+    }
+
+    /// Returns the active or post-grab pending [`ContentResizeAnchor`] for `win_id` so stale
+    /// buffers stay pinned to the fixed bottom/right edge(s) during top/left interactive resizes.
+    #[must_use]
+    pub fn content_resize_anchor(&self, win_id: WindowId) -> ContentResizeAnchor {
+        if let Some(kylver_core::ActiveGrab::Resize { window, edges, .. }) = self.core.active_grab()
+            && *window == win_id
+        {
+            return ContentResizeAnchor::from_edges(*edges);
+        }
+        self.pending_resize_anchors
+            .get(&win_id)
+            .map_or(ContentResizeAnchor::default(), |entry| entry.anchor)
+    }
+
+    /// Computes the logical `(dx, dy)` stale-content anchor shift for `win_id` inside
+    /// `content_rect` during top/left edge resizes.
+    #[must_use]
+    pub fn resize_anchor_offset_for_window(
+        &self,
+        win_id: WindowId,
+        content_rect: Rect,
+    ) -> (f32, f32) {
+        let anchor = self.content_resize_anchor(win_id);
+        if !anchor.is_anchored() {
+            return (0.0, 0.0);
+        }
+        let committed = self
+            .core
+            .window(win_id)
+            .map_or(Size::new(0, 0), |w| w.committed_size);
+        compute_resize_anchor_offset(content_rect, committed, anchor)
+    }
+
+    fn window_surface_bounds(
+        &self,
+        win_id: WindowId,
+        surface: &WlSurface,
+    ) -> Option<Rectangle<f64, Logical>> {
+        let win = self.core.window(win_id)?;
+        let pose = self
+            .visual_pose(win_id)
+            .unwrap_or_else(|| win.desired_pose.clone());
+        let vis_w = f64::from((pose.rect.width * pose.scale).max(1.0));
+        let vis_h = f64::from((pose.rect.height * pose.scale).max(1.0));
+        let vis_x = f64::from(pose.rect.x)
+            + (f64::from(pose.rect.width) - vis_w) * f64::from(pose.anchor.x);
+        let vis_y = f64::from(pose.rect.y)
+            + (f64::from(pose.rect.height) - vis_h) * f64::from(pose.anchor.y);
+        let geo_offset = if self
+            .windows
+            .get(&win_id)
+            .and_then(ManagedWindow::as_wayland)
+            .is_some()
+        {
+            window_geometry_offset(surface)
+        } else {
+            (0, 0).into()
+        };
+        let insets = crate::ssd_input::window_content_insets(
+            self,
+            win_id,
+            kylver_ssd::SsdNegotiationPolicy::default(),
+        );
+        let content_rect = insets.content_rect(pose.rect);
+        let (anchor_dx, anchor_dy) = self.resize_anchor_offset_for_window(win_id, content_rect);
+        let pose_scale = f64::from(pose.scale.clamp(0.05, 8.0));
+        Some(Rectangle::new(
+            (
+                f64::from(
+                    (vis_x + f64::from(anchor_dx) * pose_scale).round() as i32
+                        - (f64::from(geo_offset.x) * pose_scale).round() as i32,
+                ),
+                f64::from(
+                    (vis_y + f64::from(anchor_dy) * pose_scale).round() as i32
+                        - (f64::from(geo_offset.y) * pose_scale).round() as i32,
+                ),
+            )
+                .into(),
+            (vis_w, vis_h).into(),
+        ))
+    }
+
+    pub(super) fn surface_bounds_for_wl(
+        &self,
+        surface: &WlSurface,
+    ) -> Option<Rectangle<f64, Logical>> {
+        if let Some(&win_id) = self.surface_to_window.get(&surface.id()) {
+            return self.window_surface_bounds(win_id, surface);
+        }
+        if let Some(or_win) = self
+            .override_redirect_windows
+            .iter()
+            .rev()
+            .find(|w| w.wl_surface().as_ref() == Some(surface))
+        {
+            let geo = self.x11_surface_logical_rect(or_win);
+            return Some(Rectangle::new(
+                (f64::from(geo.x), f64::from(geo.y)).into(),
+                (
+                    f64::from(geo.width.max(1.0)),
+                    f64::from(geo.height.max(1.0)),
+                )
+                    .into(),
+            ));
+        }
+        let panel = self.shell.panel_for_surface(surface)?;
+        let (out_x, out_y) = self.panel_output(panel).map_or((0.0, 0.0), |out| {
+            (f64::from(out.logical_rect.x), f64::from(out.logical_rect.y))
+        });
+        Some(Rectangle::new(
+            (
+                out_x + f64::from(panel.geometry.x),
+                out_y + f64::from(panel.geometry.y),
+            )
+                .into(),
+            (
+                f64::from(panel.geometry.width.max(1)),
+                f64::from(panel.geometry.height.max(1)),
+            )
+                .into(),
+        ))
+    }
+
+    fn activate_surface_constraint_at_origin(
+        &self,
+        surface: &WlSurface,
+        pointer: &PointerHandle<Self>,
+        origin: Point<f64, Logical>,
+    ) {
+        let raw_local = self.pointer_location - origin;
+        let local = if let Some((sx, sy)) = self.xwayland_surface_scale(surface) {
+            Point::<f64, Logical>::from((raw_local.x * sx, raw_local.y * sy))
+        } else {
+            raw_local
+        };
+        with_pointer_constraint(surface, pointer, |constraint| {
+            let Some(c) = constraint else {
+                return;
+            };
+            if c.is_active() {
+                return;
+            }
+            if c.region()
+                .is_none_or(|region| region.contains(local.to_i32_round()))
+            {
+                c.activate();
+            }
+        });
+    }
+
+    pub(super) fn try_activate_pointer_constraint(
+        &self,
+        target: &FocusTarget,
+        origin: Point<f64, Logical>,
+    ) {
+        let Some(wl) = target.wl_surface() else {
+            return;
+        };
+        self.activate_surface_constraint_at_origin(&wl, &self.pointer, origin);
+    }
+
+    fn enter_pointer_for_new_constraint(&mut self, surface: &WlSurface) {
+        if self.has_active_pointer_constraint() {
+            return;
+        }
+        let Some((target, origin)) = self.surface_under_pointer() else {
+            return;
+        };
+        if !target.wl_surface().is_some_and(|wl| wl.as_ref() == surface) {
+            return;
+        }
+        let serial = SERIAL_COUNTER.next_serial();
+        self.last_pointer_surface_local = Some(self.pointer_location - origin);
+        let ptr = self.pointer.clone();
+        ptr.motion(
+            self,
+            Some((target, origin)),
+            &MotionEvent {
+                location: self.pointer_location,
+                serial,
+                time: self.elapsed_ms(),
+            },
+        );
+        ptr.frame(self);
+    }
+    fn apply_locked_cursor_position_hint(
+        &mut self,
+        surface: &WlSurface,
+        pointer: &PointerHandle<Self>,
+        location: Point<f64, Logical>,
+    ) {
+        let Some(bounds) = self.surface_bounds_for_wl(surface) else {
+            return;
+        };
+        let logical_hint = if let Some((sx, sy)) = self.xwayland_surface_scale(surface) {
+            Point::<f64, Logical>::from((location.x / sx, location.y / sy))
+        } else {
+            location
+        };
+        let local_x = logical_hint.x.clamp(0.0, (bounds.size.w - 1.0).max(0.0));
+        let local_y = logical_hint.y.clamp(0.0, (bounds.size.h - 1.0).max(0.0));
+        let next = self.clamp_pointer((bounds.loc.x + local_x, bounds.loc.y + local_y).into());
+        self.auto_centered_pointer = None;
+        self.pointer_location = next;
+        pointer.set_location(next);
+        self.sync_cursor_output_membership();
+        self.sync_image_copy_cursors();
+        self.needs_redraw = true;
+    }
+}
+
+impl PointerConstraintsHandler for KylverState {
+    fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
+        if self.core.is_locked() {
+            return;
+        }
+        if !pointer_focus_matches_surface(pointer, surface) {
+            self.enter_pointer_for_new_constraint(surface);
+        }
+        if !pointer_focus_matches_surface(pointer, surface) {
+            return;
+        }
+        let origin = self
+            .surface_bounds_for_wl(surface)
+            .map(|r| r.loc)
+            .unwrap_or_default();
+        self.activate_surface_constraint_at_origin(surface, pointer, origin);
+        self.needs_redraw = true;
+    }
+
+    fn cursor_position_hint(
+        &mut self,
+        surface: &WlSurface,
+        pointer: &PointerHandle<Self>,
+        location: Point<f64, Logical>,
+    ) {
+        if self.core.is_locked() || !is_finite_point(location) {
+            return;
+        }
+        if !pointer_focus_matches_surface(pointer, surface) {
+            return;
+        }
+        let active_lock = with_pointer_constraint(surface, pointer, |constraint| {
+            matches!(
+                constraint.as_deref(),
+                Some(PointerConstraint::Locked(_))
+                    if constraint.as_ref().is_some_and(|c| c.is_active())
+            )
+        });
+        if active_lock {
+            self.apply_locked_cursor_position_hint(surface, pointer, location);
+        }
+    }
+}
