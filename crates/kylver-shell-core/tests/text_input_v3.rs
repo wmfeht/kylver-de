@@ -7,15 +7,12 @@
 //! transitions for secure password fields (`has_secure_focus()`), and `wl_touch` tap/scroll/cancel
 //! forwarding into `CpuPanelRuntime` with zero extra crate dependencies and zero host env access.
 
-use std::{
-    io::{Read, Write},
-    os::unix::net::UnixStream,
-};
+use std::os::unix::net::UnixStream;
 
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_shell_core::{
-    CpuPanelRuntime, PanelRole, SurfaceLayer, WaylandEvent, WaylandPanelHandle, WaylandShellClient,
-    WaylandShellState,
+    CpuPanelRuntime, PanelImeState, PanelRole, SurfaceLayer, WaylandEvent, WaylandPanelHandle,
+    WaylandShellClient, WaylandShellState,
 };
 use rune::{Color, Cx, El, ScrollSpec, TextEdit, TextStyle, col, el, text_input};
 use wayland_client::{Connection, EventQueue};
@@ -23,371 +20,10 @@ use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
     ContentHint, ContentPurpose,
 };
 
-// ---------------------------------------------------------------------------
-// Lightweight in-process Wayland wire mock compositor (`wl_compositor`,
-// `wl_seat`, `wl_touch`, `zwp_text_input_manager_v3`, `zwp_text_input_v3`,
-// `kylver_shell_manager_v1`)
-// ---------------------------------------------------------------------------
+#[path = "text_input_v3/server.rs"]
+mod server;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum RecordedTextInputRequest {
-    Destroy,
-    Enable,
-    Disable,
-    SetContentType {
-        hint: u32,
-        purpose: u32,
-    },
-    SetCursorRectangle {
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-    },
-    Commit,
-}
-
-struct MockWaylandServer {
-    stream: UnixStream,
-    rx_buf: Vec<u8>,
-    registry_id: Option<u32>,
-    compositor_id: Option<u32>,
-    seat_id: Option<u32>,
-    touch_id: Option<u32>,
-    ti_mgr_id: Option<u32>,
-    text_input_id: Option<u32>,
-    surfaces: Vec<u32>,
-    text_input_requests: Vec<RecordedTextInputRequest>,
-    next_serial: u32,
-}
-
-impl MockWaylandServer {
-    fn new(stream: UnixStream) -> Self {
-        stream
-            .set_nonblocking(true)
-            .expect("set mock Wayland server socket non-blocking");
-        Self {
-            stream,
-            rx_buf: Vec::new(),
-            registry_id: None,
-            compositor_id: None,
-            seat_id: None,
-            touch_id: None,
-            ti_mgr_id: None,
-            text_input_id: None,
-            surfaces: Vec::new(),
-            text_input_requests: Vec::new(),
-            next_serial: 1,
-        }
-    }
-
-    fn next_serial(&mut self) -> u32 {
-        let s = self.next_serial;
-        self.next_serial = self.next_serial.wrapping_add(1);
-        s
-    }
-
-    fn write_msg(&mut self, obj_id: u32, opcode: u16, words: &[u32]) {
-        let byte_len = u16::try_from(8 + words.len() * 4).expect("wire message fits u16");
-        let mut buf = Vec::with_capacity(usize::from(byte_len));
-        buf.extend_from_slice(&obj_id.to_ne_bytes());
-        buf.extend_from_slice(&((u32::from(byte_len) << 16) | u32::from(opcode)).to_ne_bytes());
-        for &w in words {
-            buf.extend_from_slice(&w.to_ne_bytes());
-        }
-        self.stream
-            .set_nonblocking(false)
-            .expect("blocking server write");
-        self.stream.write_all(&buf).expect("write wire event");
-        self.stream.flush().expect("flush wire event");
-        self.stream
-            .set_nonblocking(true)
-            .expect("restore non-blocking server socket");
-    }
-
-    fn push_nullable_string(out: &mut Vec<u32>, text: Option<&str>) {
-        let Some(s) = text else {
-            out.push(0);
-            return;
-        };
-        let bytes = s.as_bytes();
-        let len_with_nul = u32::try_from(bytes.len() + 1).expect("wire string len fits u32");
-        out.push(len_with_nul);
-        let padded_words = (bytes.len() + 1).div_ceil(4);
-        let mut padded = vec![0_u8; padded_words * 4];
-        padded[..bytes.len()].copy_from_slice(bytes);
-        for &chunk in padded.as_chunks::<4>().0 {
-            out.push(u32::from_ne_bytes(chunk));
-        }
-    }
-
-    fn wl_fixed(val: f64) -> u32 {
-        let fixed = (val * 256.0).round() as i32;
-        fixed.cast_unsigned()
-    }
-
-    fn decode_u32(payload: &[u8], off: usize) -> u32 {
-        u32::from_ne_bytes([
-            payload[off],
-            payload[off + 1],
-            payload[off + 2],
-            payload[off + 3],
-        ])
-    }
-
-    fn decode_i32(payload: &[u8], off: usize) -> i32 {
-        Self::decode_u32(payload, off).cast_signed()
-    }
-
-    fn decode_string(payload: &[u8], off: usize) -> Option<(String, usize)> {
-        if off + 4 > payload.len() {
-            return None;
-        }
-        let len = Self::decode_u32(payload, off) as usize;
-        if len == 0 {
-            return Some((String::new(), off + 4));
-        }
-        let padded = len.div_ceil(4) * 4;
-        if off + 4 + padded > payload.len() {
-            return None;
-        }
-        let s = String::from_utf8_lossy(&payload[off + 4..off + 4 + len - 1]).into_owned();
-        Some((s, off + 4 + padded))
-    }
-
-    fn advertise_globals(&mut self, registry_id: u32) {
-        let globals: &[(u32, &str, u32)] = &[
-            (1, "wl_compositor", 6),
-            (2, "wl_seat", 7),
-            (3, "zwp_text_input_manager_v3", 1),
-            (4, "kylver_shell_manager_v1", 5),
-        ];
-        for &(name, iface, version) in globals {
-            let mut words = vec![name];
-            Self::push_nullable_string(&mut words, Some(iface));
-            words.push(version);
-            self.write_msg(registry_id, 0, &words); // wl_registry::global
-        }
-    }
-
-    fn dispatch_incoming(&mut self) -> bool {
-        let mut chunk = [0_u8; 4096];
-        let mut alive = true;
-        loop {
-            match self.stream.read(&mut chunk) {
-                Ok(0) => {
-                    alive = false;
-                    break;
-                }
-                Ok(n) => self.rx_buf.extend_from_slice(&chunk[..n]),
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(_) => {
-                    alive = false;
-                    break;
-                }
-            }
-        }
-
-        let mut messages = Vec::new();
-        let mut off = 0;
-        while off + 8 <= self.rx_buf.len() {
-            let obj_id = Self::decode_u32(&self.rx_buf, off);
-            let size_op = Self::decode_u32(&self.rx_buf, off + 4);
-            let size = (size_op >> 16) as usize;
-            let opcode = (size_op & 0xffff) as u16;
-            if size < 8 || off + size > self.rx_buf.len() {
-                break;
-            }
-            messages.push((obj_id, opcode, self.rx_buf[off + 8..off + size].to_vec()));
-            off += size;
-        }
-        if off > 0 {
-            self.rx_buf.drain(..off);
-        }
-
-        for (obj_id, opcode, payload) in messages {
-            // `wl_display` (object ID 1)
-            if obj_id == 1 {
-                match opcode {
-                    0 if payload.len() >= 4 => {
-                        // wl_display::sync(callback_id)
-                        let cb_id = Self::decode_u32(&payload, 0);
-                        self.write_msg(cb_id, 0, &[0]); // wl_callback::done(0)
-                        self.write_msg(1, 1, &[cb_id]); // wl_display::delete_id(cb_id)
-                    }
-                    1 if payload.len() >= 4 => {
-                        // wl_display::get_registry(registry_id)
-                        let reg_id = Self::decode_u32(&payload, 0);
-                        self.registry_id = Some(reg_id);
-                        self.advertise_globals(reg_id);
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-
-            // `wl_registry`
-            if Some(obj_id) == self.registry_id && opcode == 0 && payload.len() >= 12 {
-                let _name = Self::decode_u32(&payload, 0);
-                if let Some((iface, next_off)) = Self::decode_string(&payload, 4)
-                    && next_off + 8 <= payload.len()
-                {
-                    let _version = Self::decode_u32(&payload, next_off);
-                    let new_id = Self::decode_u32(&payload, next_off + 4);
-                    match iface.as_str() {
-                        "wl_compositor" => self.compositor_id = Some(new_id),
-                        "wl_seat" => {
-                            self.seat_id = Some(new_id);
-                            // Advertise Pointer (1) | Keyboard (2) | Touch (4) = 7.
-                            self.write_msg(new_id, 0, &[7]);
-                        }
-                        "zwp_text_input_manager_v3" => self.ti_mgr_id = Some(new_id),
-                        _ => {}
-                    }
-                }
-                continue;
-            }
-
-            // `wl_compositor::create_surface(new_id)`
-            if Some(obj_id) == self.compositor_id && opcode == 0 && payload.len() >= 4 {
-                self.surfaces.push(Self::decode_u32(&payload, 0));
-                continue;
-            }
-
-            // `wl_seat::get_touch(new_id)` (opcode 2)
-            if Some(obj_id) == self.seat_id && opcode == 2 && payload.len() >= 4 {
-                self.touch_id = Some(Self::decode_u32(&payload, 0));
-                continue;
-            }
-
-            // `zwp_text_input_manager_v3::get_text_input(new_id, seat)` (opcode 1)
-            if Some(obj_id) == self.ti_mgr_id && opcode == 1 && payload.len() >= 8 {
-                self.text_input_id = Some(Self::decode_u32(&payload, 0));
-                continue;
-            }
-
-            // `zwp_text_input_v3` requests
-            if Some(obj_id) == self.text_input_id {
-                match opcode {
-                    0 => self
-                        .text_input_requests
-                        .push(RecordedTextInputRequest::Destroy),
-                    1 => self
-                        .text_input_requests
-                        .push(RecordedTextInputRequest::Enable),
-                    2 => self
-                        .text_input_requests
-                        .push(RecordedTextInputRequest::Disable),
-                    5 if payload.len() >= 8 => {
-                        self.text_input_requests
-                            .push(RecordedTextInputRequest::SetContentType {
-                                hint: Self::decode_u32(&payload, 0),
-                                purpose: Self::decode_u32(&payload, 4),
-                            });
-                    }
-                    6 if payload.len() >= 16 => {
-                        self.text_input_requests.push(
-                            RecordedTextInputRequest::SetCursorRectangle {
-                                x: Self::decode_i32(&payload, 0),
-                                y: Self::decode_i32(&payload, 4),
-                                width: Self::decode_i32(&payload, 8),
-                                height: Self::decode_i32(&payload, 12),
-                            },
-                        );
-                    }
-                    7 => self
-                        .text_input_requests
-                        .push(RecordedTextInputRequest::Commit),
-                    _ => {}
-                }
-            }
-        }
-        alive
-    }
-
-    fn send_ti_enter(&mut self, surface_id: u32) {
-        let ti = self.text_input_id.expect("zwp_text_input_v3 bound");
-        self.write_msg(ti, 0, &[surface_id]);
-    }
-
-    fn send_ti_leave(&mut self, surface_id: u32) {
-        let ti = self.text_input_id.expect("zwp_text_input_v3 bound");
-        self.write_msg(ti, 1, &[surface_id]);
-    }
-
-    fn send_ti_preedit(&mut self, text: Option<&str>, cursor_begin: i32, cursor_end: i32) {
-        let ti = self.text_input_id.expect("zwp_text_input_v3 bound");
-        let mut words = Vec::new();
-        Self::push_nullable_string(&mut words, text);
-        words.push(cursor_begin.cast_unsigned());
-        words.push(cursor_end.cast_unsigned());
-        self.write_msg(ti, 2, &words);
-    }
-
-    fn send_ti_commit(&mut self, text: Option<&str>) {
-        let ti = self.text_input_id.expect("zwp_text_input_v3 bound");
-        let mut words = Vec::new();
-        Self::push_nullable_string(&mut words, text);
-        self.write_msg(ti, 3, &words);
-    }
-
-    fn send_ti_delete_surrounding(&mut self, before_length: u32, after_length: u32) {
-        let ti = self.text_input_id.expect("zwp_text_input_v3 bound");
-        self.write_msg(ti, 4, &[before_length, after_length]);
-    }
-
-    fn send_ti_done(&mut self, serial: u32) {
-        let ti = self.text_input_id.expect("zwp_text_input_v3 bound");
-        self.write_msg(ti, 5, &[serial]);
-    }
-
-    fn send_touch_down(&mut self, surface_id: u32, slot: i32, x: f64, y: f64, time_ms: u32) {
-        let touch = self.touch_id.expect("wl_touch bound");
-        let serial = self.next_serial();
-        self.write_msg(
-            touch,
-            0,
-            &[
-                serial,
-                time_ms,
-                surface_id,
-                slot.cast_unsigned(),
-                Self::wl_fixed(x),
-                Self::wl_fixed(y),
-            ],
-        );
-    }
-
-    fn send_touch_up(&mut self, slot: i32, time_ms: u32) {
-        let touch = self.touch_id.expect("wl_touch bound");
-        let serial = self.next_serial();
-        self.write_msg(touch, 1, &[serial, time_ms, slot.cast_unsigned()]);
-    }
-
-    fn send_touch_motion(&mut self, slot: i32, x: f64, y: f64, time_ms: u32) {
-        let touch = self.touch_id.expect("wl_touch bound");
-        self.write_msg(
-            touch,
-            2,
-            &[
-                time_ms,
-                slot.cast_unsigned(),
-                Self::wl_fixed(x),
-                Self::wl_fixed(y),
-            ],
-        );
-    }
-
-    fn send_touch_frame(&mut self) {
-        let touch = self.touch_id.expect("wl_touch bound");
-        self.write_msg(touch, 3, &[]);
-    }
-
-    fn send_touch_cancel(&mut self) {
-        let touch = self.touch_id.expect("wl_touch bound");
-        self.write_msg(touch, 4, &[]);
-    }
-}
+use server::{MockWaylandServer, RecordedTextInputRequest, TouchSample, WireId};
 
 struct ShellHarness {
     server: MockWaylandServer,
@@ -395,7 +31,7 @@ struct ShellHarness {
     queue: EventQueue<WaylandShellState>,
     wayland: WaylandShellState,
     _panel_handle: WaylandPanelHandle,
-    panel_surface_wire_id: u32,
+    panel_surface_wire_id: WireId,
 }
 
 impl ShellHarness {
@@ -455,7 +91,7 @@ impl ShellHarness {
             queue,
             wayland,
             _panel_handle: panel_handle,
-            panel_surface_wire_id: 0,
+            panel_surface_wire_id: WireId::default(),
         };
         harness.pump();
         harness.panel_surface_wire_id = *harness
@@ -478,11 +114,35 @@ impl ShellHarness {
                 .expect("dispatch WaylandShellState");
         }
     }
+
+    fn pump_events(&mut self) -> Vec<WaylandEvent> {
+        self.pump();
+        self.wayland.drain_events()
+    }
+
+    fn pump_into(&mut self, rt: &mut LauncherRuntime) {
+        route_wayland_events_to_runtime(self.pump_events(), rt);
+    }
+
+    fn touch_frame(&mut self, rt: &mut LauncherRuntime) {
+        self.server.send_touch_frame();
+        self.pump_into(rt);
+    }
+
+    fn sync_ime(&mut self, ime: PanelImeState) {
+        assert!(
+            self.wayland
+                .sync_text_input(ime.enabled, ime.secure, ime.cursor_rect)
+        );
+        self.pump();
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Realistic StartMenu-style search box + secure password + touch panel model
 // ---------------------------------------------------------------------------
+
+type LauncherRuntime = CpuPanelRuntime<LauncherInputState>;
 
 struct LauncherInputState {
     search_query: TextEdit,
@@ -618,26 +278,57 @@ fn wayland_text_input_v3_delivers_japanese_preedit_and_commit_into_search_box() 
     let mut harness = ShellHarness::connect();
     let mut rt = new_launcher_runtime(true);
 
+    enter_search_field(&mut harness, &mut rt);
+    check_buffered_preedit(&mut harness, &mut rt);
+
+    // 4. Mid-codepoint UTF-8 preedit cursor offsets (1..5 inside 3-byte Hiragana) must clamp
+    //    cleanly without panicking.
+    harness.server.send_ti_preedit(Some("にほん"), 1, 5);
+    harness.server.send_ti_done(1);
+    harness.pump_into(&mut rt);
+    assert!(rt.inspect_state(|s| s.search_query.is_composing()));
+
+    // 5. `commit_string("日本")` + `done` commits Japanese text cleanly and ends composition.
+    harness.server.send_ti_commit(Some("日本"));
+    harness.server.send_ti_done(1);
+    let commit_events = harness.pump_events();
+    assert!(
+        commit_events
+            .iter()
+            .any(|ev| matches!(ev, WaylandEvent::ImeCommit { text, .. } if text == "日本")),
+        "WaylandShellState must emit ImeCommit(\"日本\") on done; got {commit_events:?}"
+    );
+    route_wayland_events_to_runtime(commit_events, &mut rt);
+    assert_eq!(rt.inspect_state(|s| s.search_query.text.clone()), "日本");
+    assert!(!rt.inspect_state(|s| s.search_query.is_composing()));
+
+    // 6. Active preedit followed by `leave` finishes composition cleanly without losing text.
+    harness.server.send_ti_preedit(Some("語"), 0, 3);
+    harness.server.send_ti_done(1);
+    harness.pump_into(&mut rt);
+    assert!(rt.inspect_state(|s| s.search_query.is_composing()));
+
+    harness.server.send_ti_leave(harness.panel_surface_wire_id);
+    harness.pump_into(&mut rt);
+    assert!(!rt.inspect_state(|s| s.search_query.is_composing()));
+    assert_eq!(rt.inspect_state(|s| s.search_query.text.clone()), "日本語");
+}
+
+fn enter_search_field(harness: &mut ShellHarness, rt: &mut LauncherRuntime) {
     // 1. Compositor enters launcher surface -> shell syncs enabled normal search input + caret rect.
     harness.server.send_ti_enter(harness.panel_surface_wire_id);
-    harness.pump();
-    let enter_events = harness.wayland.drain_events();
+    let enter_events = harness.pump_events();
     assert!(
         enter_events
             .iter()
             .any(|ev| matches!(ev, WaylandEvent::ImeFocus { entered: true, .. })),
         "WaylandShellState must emit ImeFocus(true) on zwp_text_input_v3::enter"
     );
-    route_wayland_events_to_runtime(enter_events, &mut rt);
+    route_wayland_events_to_runtime(enter_events, rt);
 
     let ime_state = rt.ime_state();
     assert!(ime_state.enabled && !ime_state.secure && ime_state.cursor_rect.is_some());
-    assert!(harness.wayland.sync_text_input(
-        ime_state.enabled,
-        ime_state.secure,
-        ime_state.cursor_rect
-    ));
-    harness.pump();
+    harness.sync_ime(ime_state);
 
     assert!(
         harness
@@ -662,7 +353,9 @@ fn wayland_text_input_v3_delivers_japanese_preedit_and_commit_into_search_box() 
         "focusing normal search input must send enable + normal content type + cursor rect + commit; got {:?}",
         harness.server.text_input_requests
     );
+}
 
+fn check_buffered_preedit(harness: &mut ShellHarness, rt: &mut LauncherRuntime) {
     // 2. Double-buffering: `preedit_string` WITHOUT `done` MUST NOT emit yet.
     harness.server.send_ti_preedit(Some("にほん"), 0, 9);
     harness.pump();
@@ -674,8 +367,7 @@ fn wayland_text_input_v3_delivers_japanese_preedit_and_commit_into_search_box() 
 
     // 3. `done` flushes preedit into StartMenu's `TextEdit`.
     harness.server.send_ti_done(1);
-    harness.pump();
-    let preedit_events = harness.wayland.drain_events();
+    let preedit_events = harness.pump_events();
     assert!(preedit_events.iter().any(|ev| matches!(
         ev,
         WaylandEvent::ImePreedit {
@@ -685,50 +377,11 @@ fn wayland_text_input_v3_delivers_japanese_preedit_and_commit_into_search_box() 
             ..
         } if t == "にほん"
     )));
-    route_wayland_events_to_runtime(preedit_events, &mut rt);
+    route_wayland_events_to_runtime(preedit_events, rt);
     assert!(
         rt.inspect_state(|s| s.search_query.is_composing()),
         "search TextEdit must enter active composition on preedit + done"
     );
-
-    // 4. Mid-codepoint UTF-8 preedit cursor offsets (1..5 inside 3-byte Hiragana) must clamp
-    //    cleanly without panicking.
-    harness.server.send_ti_preedit(Some("にほん"), 1, 5);
-    harness.server.send_ti_done(1);
-    harness.pump();
-    let clamped_events = harness.wayland.drain_events();
-    route_wayland_events_to_runtime(clamped_events, &mut rt);
-    assert!(rt.inspect_state(|s| s.search_query.is_composing()));
-
-    // 5. `commit_string("日本")` + `done` commits Japanese text cleanly and ends composition.
-    harness.server.send_ti_commit(Some("日本"));
-    harness.server.send_ti_done(1);
-    harness.pump();
-    let commit_events = harness.wayland.drain_events();
-    assert!(
-        commit_events
-            .iter()
-            .any(|ev| matches!(ev, WaylandEvent::ImeCommit { text, .. } if text == "日本")),
-        "WaylandShellState must emit ImeCommit(\"日本\") on done; got {commit_events:?}"
-    );
-    route_wayland_events_to_runtime(commit_events, &mut rt);
-    assert_eq!(rt.inspect_state(|s| s.search_query.text.clone()), "日本");
-    assert!(!rt.inspect_state(|s| s.search_query.is_composing()));
-
-    // 6. Active preedit followed by `leave` finishes composition cleanly without losing text.
-    harness.server.send_ti_preedit(Some("語"), 0, 3);
-    harness.server.send_ti_done(1);
-    harness.pump();
-    let second_preedit = harness.wayland.drain_events();
-    route_wayland_events_to_runtime(second_preedit, &mut rt);
-    assert!(rt.inspect_state(|s| s.search_query.is_composing()));
-
-    harness.server.send_ti_leave(harness.panel_surface_wire_id);
-    harness.pump();
-    let leave_events = harness.wayland.drain_events();
-    route_wayland_events_to_runtime(leave_events, &mut rt);
-    assert!(!rt.inspect_state(|s| s.search_query.is_composing()));
-    assert_eq!(rt.inspect_state(|s| s.search_query.text.clone()), "日本語");
 }
 
 // ===========================================================================
@@ -751,27 +404,40 @@ fn wayland_text_input_v3_delete_surrounding_text_is_utf8_safe_and_preserves_pass
         .expect("seed search text");
 
     harness.server.send_ti_enter(harness.panel_surface_wire_id);
-    harness.pump();
-    let enter_events = harness.wayland.drain_events();
-    route_wayland_events_to_runtime(enter_events, &mut rt);
+    harness.pump_into(&mut rt);
 
     // Start an active preedit first.
     harness.server.send_ti_preedit(Some("かな"), 0, 6);
     harness.server.send_ti_done(0);
-    harness.pump();
-    let init_preedit = harness.wayland.drain_events();
-    route_wayland_events_to_runtime(init_preedit, &mut rt);
+    harness.pump_into(&mut rt);
     assert!(rt.inspect_state(|s| s.search_query.is_composing()));
 
+    check_scrambled_edits(&mut harness, &mut rt);
+
+    // Extreme byte lengths (`u32::MAX`) must clear active preedit cleanly without panicking.
+    harness
+        .server
+        .send_ti_delete_surrounding(u32::MAX, u32::MAX);
+    harness.server.send_ti_done(0);
+    harness.pump_into(&mut rt);
+    assert!(!rt.inspect_state(|s| s.search_query.is_composing()));
+    assert_eq!(
+        rt.inspect_state(|s| s.search_query.text.clone()),
+        "日本語テスト東京",
+        "clearing preedit via delete_surrounding_text must leave exact multibyte committed text intact"
+    );
+
+    check_password_delete(&mut harness, &mut rt);
+}
+
+fn check_scrambled_edits(harness: &mut ShellHarness, rt: &mut LauncherRuntime) {
     // Send `preedit`, `commit`, and `delete_surrounding_text` (with mid-UTF-8 byte lengths 1, 2)
     // in scrambled wire order -> `done` MUST apply strictly: delete -> commit -> preedit!
     harness.server.send_ti_preedit(Some("駅"), 0, 3);
     harness.server.send_ti_commit(Some("東京"));
     harness.server.send_ti_delete_surrounding(1, 2);
     harness.server.send_ti_done(0);
-    harness.pump();
-
-    let ordered_events = harness.wayland.drain_events();
+    let ordered_events = harness.pump_events();
     assert_eq!(
         ordered_events.len(),
         3,
@@ -793,29 +459,16 @@ fn wayland_text_input_v3_delete_surrounding_text_is_utf8_safe_and_preserves_pass
         &ordered_events[2],
         WaylandEvent::ImePreedit { text: Some(t), .. } if t == "駅"
     ));
-    route_wayland_events_to_runtime(ordered_events, &mut rt);
+    route_wayland_events_to_runtime(ordered_events, rt);
     assert!(rt.inspect_state(|s| s.search_query.is_composing()));
     let after_commit = rt.inspect_state(|s| s.search_query.text.clone());
     assert_eq!(
         after_commit, "日本語テスト東京",
         "multibyte surrounding text and committed text must remain intact while preedit is active"
     );
+}
 
-    // Extreme byte lengths (`u32::MAX`) must clear active preedit cleanly without panicking.
-    harness
-        .server
-        .send_ti_delete_surrounding(u32::MAX, u32::MAX);
-    harness.server.send_ti_done(0);
-    harness.pump();
-    let extreme_events = harness.wayland.drain_events();
-    route_wayland_events_to_runtime(extreme_events, &mut rt);
-    assert!(!rt.inspect_state(|s| s.search_query.is_composing()));
-    assert_eq!(
-        rt.inspect_state(|s| s.search_query.text.clone()),
-        "日本語テスト東京",
-        "clearing preedit via delete_surrounding_text must leave exact multibyte committed text intact"
-    );
-
+fn check_password_delete(harness: &mut ShellHarness, rt: &mut LauncherRuntime) {
     // Switch to secure password input -> `delete_surrounding_text` MUST be a strict no-op.
     let _ = rt.update_state(|s, _tx| {
         s.search_query.focused = false;
@@ -830,9 +483,7 @@ fn wayland_text_input_v3_delete_surrounding_text_is_utf8_safe_and_preserves_pass
 
     harness.server.send_ti_delete_surrounding(7, 0);
     harness.server.send_ti_done(0);
-    harness.pump();
-    let pw_del_events = harness.wayland.drain_events();
-    route_wayland_events_to_runtime(pw_del_events, &mut rt);
+    harness.pump_into(rt);
     assert_eq!(
         rt.inspect_state(|s| s.password.text.clone()),
         "hunter2",
@@ -852,20 +503,13 @@ fn wayland_text_input_v3_emits_password_content_type_when_secure_field_focused_a
     let mut rt = new_launcher_runtime(true);
 
     harness.server.send_ti_enter(harness.panel_surface_wire_id);
-    harness.pump();
-    let enter_events = harness.wayland.drain_events();
-    route_wayland_events_to_runtime(enter_events, &mut rt);
+    harness.pump_into(&mut rt);
 
     // 1. Normal search input focused -> `ContentHint::None` + `ContentPurpose::Normal`.
     assert!(!rt.runtime().has_secure_focus());
     let normal_ime = rt.ime_state();
     assert!(normal_ime.enabled && !normal_ime.secure);
-    assert!(harness.wayland.sync_text_input(
-        normal_ime.enabled,
-        normal_ime.secure,
-        normal_ime.cursor_rect
-    ));
-    harness.pump();
+    harness.sync_ime(normal_ime);
     assert_eq!(
         harness
             .server
@@ -878,6 +522,32 @@ fn wayland_text_input_v3_emits_password_content_type_when_secure_field_focused_a
         })
     );
 
+    check_secure_focus(&mut harness, &mut rt);
+    restore_search_focus(&mut harness, &mut rt);
+
+    // 4. Blurring all inputs disables `zwp_text_input_v3` cleanly.
+    harness.server.text_input_requests.clear();
+    let _ = rt.update_state(|s, _tx| {
+        s.password.focused = false;
+        s.search_query.focused = false;
+        true
+    });
+    let _ = rt
+        .step_frame(1.0 / 60.0, PanelGlassSpec::default())
+        .expect("blur inputs");
+    let blurred = rt.ime_state();
+    assert!(!blurred.enabled);
+    harness.sync_ime(blurred);
+    assert_eq!(
+        harness.server.text_input_requests,
+        vec![
+            RecordedTextInputRequest::Disable,
+            RecordedTextInputRequest::Commit,
+        ]
+    );
+}
+
+fn check_secure_focus(harness: &mut ShellHarness, rt: &mut LauncherRuntime) {
     // 2. Focus secure password field (`has_secure_focus() == true`) ->
     //    `set_content_type(ContentHint::SensitiveData, ContentPurpose::Password)` + `commit()`.
     harness.server.text_input_requests.clear();
@@ -895,12 +565,7 @@ fn wayland_text_input_v3_emits_password_content_type_when_secure_field_focused_a
     );
     let pw_ime = rt.ime_state();
     assert!(pw_ime.enabled && pw_ime.secure);
-    assert!(
-        harness
-            .wayland
-            .sync_text_input(pw_ime.enabled, pw_ime.secure, pw_ime.cursor_rect)
-    );
-    harness.pump();
+    harness.sync_ime(pw_ime);
 
     assert_eq!(
         harness.server.text_input_requests.first(),
@@ -923,7 +588,9 @@ fn wayland_text_input_v3_emits_password_content_type_when_secure_field_focused_a
         Some(&RecordedTextInputRequest::Commit),
         "sync_text_input must terminate batch with commit()"
     );
+}
 
+fn restore_search_focus(harness: &mut ShellHarness, rt: &mut LauncherRuntime) {
     // 3. Switch back to normal search input -> emits `ContentHint::None` + `ContentPurpose::Normal`.
     harness.server.text_input_requests.clear();
     let _ = rt.update_state(|s, _tx| {
@@ -937,12 +604,7 @@ fn wayland_text_input_v3_emits_password_content_type_when_secure_field_focused_a
     assert!(!rt.runtime().has_secure_focus());
     let back_to_normal = rt.ime_state();
     assert!(back_to_normal.enabled && !back_to_normal.secure);
-    assert!(harness.wayland.sync_text_input(
-        back_to_normal.enabled,
-        back_to_normal.secure,
-        back_to_normal.cursor_rect
-    ));
-    harness.pump();
+    harness.sync_ime(back_to_normal);
     assert!(
         harness
             .server
@@ -957,32 +619,6 @@ fn wayland_text_input_v3_emits_password_content_type_when_secure_field_focused_a
     assert_eq!(
         harness.server.text_input_requests.last(),
         Some(&RecordedTextInputRequest::Commit)
-    );
-
-    // 4. Blurring all inputs disables `zwp_text_input_v3` cleanly.
-    harness.server.text_input_requests.clear();
-    let _ = rt.update_state(|s, _tx| {
-        s.password.focused = false;
-        s.search_query.focused = false;
-        true
-    });
-    let _ = rt
-        .step_frame(1.0 / 60.0, PanelGlassSpec::default())
-        .expect("blur inputs");
-    let blurred = rt.ime_state();
-    assert!(!blurred.enabled);
-    assert!(
-        harness
-            .wayland
-            .sync_text_input(blurred.enabled, blurred.secure, blurred.cursor_rect)
-    );
-    harness.pump();
-    assert_eq!(
-        harness.server.text_input_requests,
-        vec![
-            RecordedTextInputRequest::Disable,
-            RecordedTextInputRequest::Commit,
-        ]
     );
 }
 
@@ -1014,48 +650,26 @@ fn wayland_wl_touch_tap_motion_and_cancel_forward_into_cpu_panel_runtime() {
     //    `Runtime::find` returns element center coordinates.
     let tap_x = f64::from(btn_x);
     let tap_y = f64::from(btn_y);
-    harness
-        .server
-        .send_touch_down(harness.panel_surface_wire_id, 0, tap_x, tap_y, 100);
-    harness.server.send_touch_frame();
-    harness.pump();
-    let down_ev = harness.wayland.drain_events();
-    route_wayland_events_to_runtime(down_ev, &mut rt);
+    harness.server.send_touch_down(
+        harness.panel_surface_wire_id,
+        TouchSample {
+            slot: 0,
+            x: tap_x,
+            y: tap_y,
+            time_ms: 100,
+        },
+    );
+    harness.touch_frame(&mut rt);
 
     harness.server.send_touch_up(0, 140);
-    harness.server.send_touch_frame();
-    harness.pump();
-    let up_ev = harness.wayland.drain_events();
-    route_wayland_events_to_runtime(up_ev, &mut rt);
+    harness.touch_frame(&mut rt);
     assert_eq!(
         rt.inspect_state(|s| s.taps),
         1,
         "wl_touch tap over wire must invoke Rune on_press"
     );
 
-    // 2. Multi-step vertical drag over `wl_touch::motion` scrolls the list upward.
-    let drag_x = f64::from(scroll_x);
-    let drag_start_y = f64::from(scroll_y + 30.0);
-    harness
-        .server
-        .send_touch_down(harness.panel_surface_wire_id, 1, drag_x, drag_start_y, 300);
-    harness.server.send_touch_frame();
-    harness.pump();
-    route_wayland_events_to_runtime(harness.wayland.drain_events(), &mut rt);
-
-    for step in 1..=6 {
-        let y = drag_start_y - f64::from(step) * 12.0;
-        harness
-            .server
-            .send_touch_motion(1, drag_x, y, 300 + step * 16);
-        harness.server.send_touch_frame();
-        harness.pump();
-        route_wayland_events_to_runtime(harness.wayland.drain_events(), &mut rt);
-    }
-    harness.server.send_touch_up(1, 420);
-    harness.server.send_touch_frame();
-    harness.pump();
-    route_wayland_events_to_runtime(harness.wayland.drain_events(), &mut rt);
+    drag_results(&mut harness, &mut rt, (scroll_x, scroll_y));
 
     let (_, row0_y_after) = rt
         .runtime()
@@ -1066,13 +680,59 @@ fn wayland_wl_touch_tap_motion_and_cancel_forward_into_cpu_panel_runtime() {
         "wl_touch vertical drag must pan scrollable list upward (before={row0_y_before}, after={row0_y_after})"
     );
 
+    check_cancelled_tap(&mut harness, &mut rt, (tap_x, tap_y));
+}
+
+fn drag_results(
+    harness: &mut ShellHarness,
+    rt: &mut LauncherRuntime,
+    (scroll_x, scroll_y): (f32, f32),
+) {
+    // 2. Multi-step vertical drag over `wl_touch::motion` scrolls the list upward.
+    let drag_x = f64::from(scroll_x);
+    let drag_start_y = f64::from(scroll_y + 30.0);
+    harness.server.send_touch_down(
+        harness.panel_surface_wire_id,
+        TouchSample {
+            slot: 1,
+            x: drag_x,
+            y: drag_start_y,
+            time_ms: 300,
+        },
+    );
+    harness.touch_frame(rt);
+
+    for step in 1..=6 {
+        let y = drag_start_y - f64::from(step) * 12.0;
+        harness.server.send_touch_motion(TouchSample {
+            slot: 1,
+            x: drag_x,
+            y,
+            time_ms: 300 + step * 16,
+        });
+        harness.touch_frame(rt);
+    }
+    harness.server.send_touch_up(1, 420);
+    harness.touch_frame(rt);
+}
+
+fn check_cancelled_tap(
+    harness: &mut ShellHarness,
+    rt: &mut LauncherRuntime,
+    (tap_x, tap_y): (f64, f64),
+) {
     // 3. `wl_touch::cancel` emits `TouchPhase::Cancelled` for active slot without panicking.
-    harness
-        .server
-        .send_touch_down(harness.panel_surface_wire_id, 2, tap_x, tap_y, 500);
+    harness.server.send_touch_down(
+        harness.panel_surface_wire_id,
+        TouchSample {
+            slot: 2,
+            x: tap_x,
+            y: tap_y,
+            time_ms: 500,
+        },
+    );
     harness.server.send_touch_cancel();
-    harness.pump();
-    let cancel_events = harness.wayland.drain_events();
+    let cancel_events = harness.pump_events();
     assert!(
         cancel_events.iter().any(|ev| matches!(
             ev,
@@ -1084,5 +744,5 @@ fn wayland_wl_touch_tap_motion_and_cancel_forward_into_cpu_panel_runtime() {
         )),
         "wl_touch::cancel must emit TouchPhase::Cancelled for active slot 2; got {cancel_events:?}"
     );
-    route_wayland_events_to_runtime(cancel_events, &mut rt);
+    route_wayland_events_to_runtime(cancel_events, rt);
 }
