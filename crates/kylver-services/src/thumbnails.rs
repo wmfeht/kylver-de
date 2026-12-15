@@ -100,81 +100,81 @@ pub fn default_thumbnail_cache_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("kylver-thumbnails"))
 }
 
+const MD5_ROTATIONS: [u32; 64] = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9,
+    14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15,
+    21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+];
+const MD5_CONSTANTS: [u32; 64] = [
+    0xd76a_a478,
+    0xe8c7_b756,
+    0x2420_70db,
+    0xc1bd_ceee,
+    0xf57c_0faf,
+    0x4787_c62a,
+    0xa830_4613,
+    0xfd46_9501,
+    0x6980_98d8,
+    0x8b44_f7af,
+    0xffff_5bb1,
+    0x895c_d7be,
+    0x6b90_1122,
+    0xfd98_7193,
+    0xa679_438e,
+    0x49b4_0821,
+    0xf61e_2562,
+    0xc040_b340,
+    0x265e_5a51,
+    0xe9b6_c7aa,
+    0xd62f_105d,
+    0x0244_1453,
+    0xd8a1_e681,
+    0xe7d3_fbc8,
+    0x21e1_cde6,
+    0xc337_07d6,
+    0xf4d5_0d87,
+    0x455a_14ed,
+    0xa9e3_e905,
+    0xfcef_a3f8,
+    0x676f_02d9,
+    0x8d2a_4c8a,
+    0xfffa_3942,
+    0x8771_f681,
+    0x6d9d_6122,
+    0xfde5_380c,
+    0xa4be_ea44,
+    0x4bde_cfa9,
+    0xf6bb_4b60,
+    0xbebf_bc70,
+    0x289b_7ec6,
+    0xeaa1_27fa,
+    0xd4ef_3085,
+    0x0488_1d05,
+    0xd9d4_d039,
+    0xe6db_99e5,
+    0x1fa2_7cf8,
+    0xc4ac_5665,
+    0xf429_2244,
+    0x432a_ff97,
+    0xab94_23a7,
+    0xfc93_a039,
+    0x655b_59c3,
+    0x8f0c_cc92,
+    0xffef_f47d,
+    0x8584_5dd1,
+    0x6fa8_7e4f,
+    0xfe2c_e6e0,
+    0xa301_4314,
+    0x4e08_11a1,
+    0xf753_7e82,
+    0xbd3a_f235,
+    0x2ad7_d2bb,
+    0xeb86_d391,
+];
+
 /// Computes the RFC 1321 MD5 digest of `input` as a 32-character lowercase hexadecimal string.
 #[must_use]
 pub fn md5_hex(input: &[u8]) -> String {
-    const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
-        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
-        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-    ];
-    const K: [u32; 64] = [
-        0xd76a_a478,
-        0xe8c7_b756,
-        0x2420_70db,
-        0xc1bd_ceee,
-        0xf57c_0faf,
-        0x4787_c62a,
-        0xa830_4613,
-        0xfd46_9501,
-        0x6980_98d8,
-        0x8b44_f7af,
-        0xffff_5bb1,
-        0x895c_d7be,
-        0x6b90_1122,
-        0xfd98_7193,
-        0xa679_438e,
-        0x49b4_0821,
-        0xf61e_2562,
-        0xc040_b340,
-        0x265e_5a51,
-        0xe9b6_c7aa,
-        0xd62f_105d,
-        0x0244_1453,
-        0xd8a1_e681,
-        0xe7d3_fbc8,
-        0x21e1_cde6,
-        0xc337_07d6,
-        0xf4d5_0d87,
-        0x455a_14ed,
-        0xa9e3_e905,
-        0xfcef_a3f8,
-        0x676f_02d9,
-        0x8d2a_4c8a,
-        0xfffa_3942,
-        0x8771_f681,
-        0x6d9d_6122,
-        0xfde5_380c,
-        0xa4be_ea44,
-        0x4bde_cfa9,
-        0xf6bb_4b60,
-        0xbebf_bc70,
-        0x289b_7ec6,
-        0xeaa1_27fa,
-        0xd4ef_3085,
-        0x0488_1d05,
-        0xd9d4_d039,
-        0xe6db_99e5,
-        0x1fa2_7cf8,
-        0xc4ac_5665,
-        0xf429_2244,
-        0x432a_ff97,
-        0xab94_23a7,
-        0xfc93_a039,
-        0x655b_59c3,
-        0x8f0c_cc92,
-        0xffef_f47d,
-        0x8584_5dd1,
-        0x6fa8_7e4f,
-        0xfe2c_e6e0,
-        0xa301_4314,
-        0x4e08_11a1,
-        0xf753_7e82,
-        0xbd3a_f235,
-        0x2ad7_d2bb,
-        0xeb86_d391,
-    ];
-
     let bit_len = (input.len() as u64).wrapping_mul(8);
     let mut padded = Vec::with_capacity(input.len() + 72);
     padded.extend_from_slice(input);
@@ -190,26 +190,7 @@ pub fn md5_hex(input: &[u8]) -> String {
     let mut d0: u32 = 0x1032_5476;
 
     for chunk in padded.as_chunks::<64>().0 {
-        let mut m = [0u32; 16];
-        for (idx, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
-            m[idx] = u32::from_le_bytes(*word);
-        }
-
-        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
-        for i in 0..64 {
-            let (f, g) = match i {
-                0..=15 => ((b & c) | ((!b) & d), i),
-                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
-                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | (!d)), (7 * i) % 16),
-            };
-            let next_f = f.wrapping_add(a).wrapping_add(K[i]).wrapping_add(m[g]);
-            a = d;
-            d = c;
-            c = b;
-            b = b.wrapping_add(next_f.rotate_left(S[i]));
-        }
-
+        let (a, b, c, d) = md5_rounds(chunk, (a0, b0, c0, d0));
         a0 = a0.wrapping_add(a);
         b0 = b0.wrapping_add(b);
         c0 = c0.wrapping_add(c);
@@ -228,6 +209,33 @@ pub fn md5_hex(input: &[u8]) -> String {
         let _ = write!(hex, "{byte:02x}");
     }
     hex
+}
+
+fn md5_rounds(chunk: &[u8; 64], state: (u32, u32, u32, u32)) -> (u32, u32, u32, u32) {
+    let mut m = [0u32; 16];
+    for (idx, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+        m[idx] = u32::from_le_bytes(*word);
+    }
+
+    let (mut a, mut b, mut c, mut d) = state;
+    for i in 0..64 {
+        let (f, g) = match i {
+            0..=15 => ((b & c) | ((!b) & d), i),
+            16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+            32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+            _ => (c ^ (b | (!d)), (7 * i) % 16),
+        };
+        let next_f = f
+            .wrapping_add(a)
+            .wrapping_add(MD5_CONSTANTS[i])
+            .wrapping_add(m[g]);
+        a = d;
+        d = c;
+        c = b;
+        b = b.wrapping_add(next_f.rotate_left(MD5_ROTATIONS[i]));
+    }
+
+    (a, b, c, d)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -305,7 +313,7 @@ pub fn read_image_dimensions(path: &Path) -> Option<(u32, u32)> {
     if let Some(dims) = parse_image_dimensions(slice) {
         return Some(dims);
     }
-    if slice.len() >= 2 && slice[0] == 0xff && slice[1] == 0xd8 && n == HEADER_READ_BYTES {
+    if slice.starts_with(&[0xff, 0xd8]) && n == HEADER_READ_BYTES {
         return read_jpeg_dimensions_seek(&mut file);
     }
     None
@@ -324,8 +332,13 @@ fn read_up_to(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
     Ok(total)
 }
 
+fn positive_dimensions(w: u32, h: u32) -> Option<(u32, u32)> {
+    (w > 0 && h > 0).then_some((w, h))
+}
+
 fn parse_png_dimensions(b: &[u8]) -> Option<(u32, u32)> {
-    if b.len() < 24 || &b[0..8] != b"\x89PNG\r\n\x1a\n" || &b[12..16] != b"IHDR" {
+    let b = b.get(..24)?;
+    if &b[0..8] != b"\x89PNG\r\n\x1a\n" || &b[12..16] != b"IHDR" {
         return None;
     }
     let chunk_len = u32::from_be_bytes([b[8], b[9], b[10], b[11]]);
@@ -334,16 +347,16 @@ fn parse_png_dimensions(b: &[u8]) -> Option<(u32, u32)> {
     }
     let w = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
     let h = u32::from_be_bytes([b[20], b[21], b[22], b[23]]);
-    (w > 0 && h > 0).then_some((w, h))
+    positive_dimensions(w, h)
 }
 
 fn parse_gif_dimensions(b: &[u8]) -> Option<(u32, u32)> {
-    if b.len() < 10 || (&b[0..6] != b"GIF87a" && &b[0..6] != b"GIF89a") {
+    if b.len() < 10 || !matches!(&b[0..6], b"GIF87a" | b"GIF89a") {
         return None;
     }
     let w = u32::from(u16::from_le_bytes([b[6], b[7]]));
     let h = u32::from(u16::from_le_bytes([b[8], b[9]]));
-    (w > 0 && h > 0).then_some((w, h))
+    positive_dimensions(w, h)
 }
 
 fn parse_bmp_dimensions(b: &[u8]) -> Option<(u32, u32)> {
@@ -354,9 +367,10 @@ fn parse_bmp_dimensions(b: &[u8]) -> Option<(u32, u32)> {
     if dib_size == 12 {
         let w = u32::from(u16::from_le_bytes([b[18], b[19]]));
         let h = u32::from(u16::from_le_bytes([b[20], b[21]]));
-        return (w > 0 && h > 0).then_some((w, h));
+        return positive_dimensions(w, h);
     }
-    if dib_size >= 40 && b.len() >= 26 {
+    if dib_size >= 40 {
+        let b = b.get(..26)?;
         let w = i32::from_le_bytes([b[18], b[19], b[20], b[21]]);
         let h = i32::from_le_bytes([b[22], b[23], b[24], b[25]]).unsigned_abs();
         if w > 0 && h > 0 {
@@ -367,37 +381,44 @@ fn parse_bmp_dimensions(b: &[u8]) -> Option<(u32, u32)> {
 }
 
 fn parse_webp_dimensions(b: &[u8]) -> Option<(u32, u32)> {
-    if b.len() < 16 || &b[0..4] != b"RIFF" || &b[8..12] != b"WEBP" {
+    let header = b.get(..16)?;
+    if &header[0..4] != b"RIFF" || &header[8..12] != b"WEBP" {
         return None;
     }
     match &b[12..16] {
-        b"VP8 " => {
-            if b.len() < 30 || b[23] != 0x9d || b[24] != 0x01 || b[25] != 0x2a {
-                return None;
-            }
-            let w = u32::from(u16::from_le_bytes([b[26], b[27]]) & 0x3fff);
-            let h = u32::from(u16::from_le_bytes([b[28], b[29]]) & 0x3fff);
-            (w > 0 && h > 0).then_some((w, h))
-        }
-        b"VP8L" => {
-            if b.len() < 25 || b[20] != 0x2f {
-                return None;
-            }
-            let bits = u32::from_le_bytes([b[21], b[22], b[23], b[24]]);
-            let w = (bits & 0x3fff) + 1;
-            let h = ((bits >> 14) & 0x3fff) + 1;
-            Some((w, h))
-        }
-        b"VP8X" => {
-            if b.len() < 30 {
-                return None;
-            }
-            let w = u32::from_le_bytes([b[24], b[25], b[26], 0]) + 1;
-            let h = u32::from_le_bytes([b[27], b[28], b[29], 0]) + 1;
-            Some((w, h))
-        }
+        b"VP8 " => parse_vp8_dimensions(b),
+        b"VP8L" => parse_vp8l_dimensions(b),
+        b"VP8X" => parse_vp8x_dimensions(b),
         _ => None,
     }
+}
+
+fn parse_vp8_dimensions(b: &[u8]) -> Option<(u32, u32)> {
+    if b.len() < 30 || b[23..26] != [0x9d, 0x01, 0x2a] {
+        return None;
+    }
+    let w = u32::from(u16::from_le_bytes([b[26], b[27]]) & 0x3fff);
+    let h = u32::from(u16::from_le_bytes([b[28], b[29]]) & 0x3fff);
+    positive_dimensions(w, h)
+}
+
+fn parse_vp8l_dimensions(b: &[u8]) -> Option<(u32, u32)> {
+    if b.len() < 25 || b[20] != 0x2f {
+        return None;
+    }
+    let bits = u32::from_le_bytes([b[21], b[22], b[23], b[24]]);
+    let w = (bits & 0x3fff) + 1;
+    let h = ((bits >> 14) & 0x3fff) + 1;
+    Some((w, h))
+}
+
+fn parse_vp8x_dimensions(b: &[u8]) -> Option<(u32, u32)> {
+    if b.len() < 30 {
+        return None;
+    }
+    let w = u32::from_le_bytes([b[24], b[25], b[26], 0]) + 1;
+    let h = u32::from_le_bytes([b[27], b[28], b[29], 0]) + 1;
+    Some((w, h))
 }
 
 const fn is_jpeg_sof_marker(marker: u8) -> bool {
@@ -408,116 +429,78 @@ const fn is_jpeg_sof_marker(marker: u8) -> bool {
 }
 
 fn parse_jpeg_dimensions(b: &[u8]) -> Option<(u32, u32)> {
-    if b.len() < 4 || b[0] != 0xff || b[1] != 0xd8 {
+    if b.len() < 4 || !b.starts_with(&[0xff, 0xd8]) {
         return None;
     }
-    let mut pos = 2usize;
-    for _ in 0..MAX_JPEG_SEGMENTS {
-        while pos < b.len() && b[pos] != 0xff {
-            pos += 1;
-        }
-        while pos < b.len() && b[pos] == 0xff {
-            pos += 1;
-        }
-        if pos >= b.len() {
-            return None;
-        }
-        let marker = b[pos];
-        pos += 1;
-
-        if marker == 0xd9 || marker == 0xda {
-            return None;
-        }
-        if marker == 0x00 || marker == 0x01 || (0xd0..=0xd8).contains(&marker) {
-            continue;
-        }
-        if pos.checked_add(2)? > b.len() {
-            return None;
-        }
-        let seg_len = usize::from(u16::from_be_bytes([b[pos], b[pos + 1]]));
-        if seg_len < 2 {
-            return None;
-        }
-        if is_jpeg_sof_marker(marker) {
-            if seg_len < 7 || pos.checked_add(7)? > b.len() {
-                return None;
-            }
-            let h = u32::from(u16::from_be_bytes([b[pos + 3], b[pos + 4]]));
-            let w = u32::from(u16::from_be_bytes([b[pos + 5], b[pos + 6]]));
-            return (w > 0 && h > 0).then_some((w, h));
-        }
-        pos = pos.checked_add(seg_len)?;
-        if pos > b.len() {
-            return None;
-        }
+    JpegScanner {
+        reader: std::io::Cursor::new(&b[2..]),
+        remaining: (b.len() - 2) as u64,
     }
-    None
+    .dimensions()
 }
 
 const MAX_JPEG_SEEK_SCAN_BYTES: u64 = 2 * 1024 * 1024;
 
 fn read_jpeg_dimensions_seek(file: &mut File) -> Option<(u32, u32)> {
     file.seek(SeekFrom::Start(2)).ok()?;
-    let mut reader = BufReader::new(file);
-    let mut scanned: u64 = 2;
-
-    let read_byte = |reader: &mut BufReader<&mut File>, scanned: &mut u64| -> Option<u8> {
-        if *scanned >= MAX_JPEG_SEEK_SCAN_BYTES {
-            return None;
-        }
-        let mut b = [0u8; 1];
-        reader.read_exact(&mut b).ok()?;
-        *scanned += 1;
-        Some(b[0])
-    };
-
-    for _ in 0..MAX_JPEG_SEGMENTS {
-        loop {
-            if read_byte(&mut reader, &mut scanned)? == 0xff {
-                break;
-            }
-        }
-        let marker = loop {
-            let b = read_byte(&mut reader, &mut scanned)?;
-            if b != 0xff {
-                break b;
-            }
-        };
-        if marker == 0xd9 || marker == 0xda {
-            return None;
-        }
-        if marker == 0x00 || marker == 0x01 || (0xd0..=0xd8).contains(&marker) {
-            continue;
-        }
-        if scanned.checked_add(2)? > MAX_JPEG_SEEK_SCAN_BYTES {
-            return None;
-        }
-        let mut len_bytes = [0u8; 2];
-        reader.read_exact(&mut len_bytes).ok()?;
-        scanned += 2;
-        let seg_len = u64::from(u16::from_be_bytes(len_bytes));
-        if seg_len < 2 {
-            return None;
-        }
-        if is_jpeg_sof_marker(marker) {
-            if seg_len < 7 || scanned.checked_add(5)? > MAX_JPEG_SEEK_SCAN_BYTES {
-                return None;
-            }
-            let mut sof = [0u8; 5];
-            reader.read_exact(&mut sof).ok()?;
-            let h = u32::from(u16::from_be_bytes([sof[1], sof[2]]));
-            let w = u32::from(u16::from_be_bytes([sof[3], sof[4]]));
-            return (w > 0 && h > 0).then_some((w, h));
-        }
-        let payload_len = seg_len - 2;
-        scanned = scanned.checked_add(payload_len)?;
-        if scanned > MAX_JPEG_SEEK_SCAN_BYTES {
-            return None;
-        }
-        let skip = i64::try_from(payload_len).ok()?;
-        reader.seek_relative(skip).ok()?;
+    JpegScanner {
+        reader: BufReader::new(file),
+        remaining: MAX_JPEG_SEEK_SCAN_BYTES - 2,
     }
-    None
+    .dimensions()
+}
+
+/// Both scans start after SOI. Count skipped payloads against the same budget as reads.
+struct JpegScanner<R> {
+    reader: R,
+    remaining: u64,
+}
+
+impl<R: Read + Seek> JpegScanner<R> {
+    fn read<const N: usize>(&mut self) -> Option<[u8; N]> {
+        self.remaining = self.remaining.checked_sub(N as u64)?;
+        let mut bytes = [0; N];
+        self.reader.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    }
+
+    fn marker(&mut self) -> Option<u8> {
+        while self.read::<1>()? != [0xff] {}
+        loop {
+            let [byte] = self.read()?;
+            if byte != 0xff {
+                return Some(byte);
+            }
+        }
+    }
+
+    fn dimensions(mut self) -> Option<(u32, u32)> {
+        for _ in 0..MAX_JPEG_SEGMENTS {
+            let marker = self.marker()?;
+            match marker {
+                0xd9 | 0xda => return None,
+                0x00 | 0x01 | 0xd0..=0xd8 => continue,
+                _ => {}
+            }
+            let payload = u16::from_be_bytes(self.read()?).checked_sub(2)?;
+            if is_jpeg_sof_marker(marker) {
+                return self.frame_dimensions(payload);
+            }
+            self.remaining = self.remaining.checked_sub(u64::from(payload))?;
+            self.reader.seek_relative(i64::from(payload)).ok()?;
+        }
+        None
+    }
+
+    fn frame_dimensions(&mut self, payload: u16) -> Option<(u32, u32)> {
+        if payload < 5 {
+            return None;
+        }
+        let [_, h1, h2, w1, w2] = self.read()?;
+        let h = u32::from(u16::from_be_bytes([h1, h2]));
+        let w = u32::from(u16::from_be_bytes([w1, w2]));
+        positive_dimensions(w, h)
+    }
 }
 
 /// Event payload emitted when a queued thumbnail finishes generating on disk.
@@ -559,11 +542,46 @@ struct ThumbnailJob {
     on_ready: ReadyCallback,
 }
 
+impl ThumbnailJob {
+    fn ready(&self, target: PathBuf) -> ThumbnailReady {
+        let (width, height) = read_image_dimensions(&target).unzip();
+        ThumbnailReady {
+            source_path: self.sig.path.clone(),
+            thumbnail_path: target,
+            width,
+            height,
+        }
+    }
+}
+
 struct QueueState {
     pending: VecDeque<ThumbnailJob>,
     in_flight: HashSet<FileSignature>,
     workers_started: bool,
     shutdown: bool,
+}
+
+impl QueueState {
+    fn enqueue(&mut self, prepared: Vec<ThumbnailJob>) -> bool {
+        let mut added = false;
+        for job in prepared.into_iter().rev() {
+            if !self.in_flight.insert(job.sig.clone()) {
+                continue;
+            }
+            self.pending.push_front(job);
+            added = true;
+        }
+        self.evict_overflow();
+        added
+    }
+
+    fn evict_overflow(&mut self) {
+        while self.pending.len() > MAX_QUEUE_LEN {
+            if let Some(evicted) = self.pending.pop_back() {
+                self.in_flight.remove(&evicted.sig);
+            }
+        }
+    }
 }
 
 struct ThumbnailManagerInner {
@@ -662,18 +680,10 @@ impl ThumbnailManagerInner {
             return None;
         }
         if target.is_file() {
-            let (width, height) = read_image_dimensions(&target).unzip();
-            return Some(ThumbnailReady {
-                source_path: job.sig.path.clone(),
-                thumbnail_path: target,
-                width,
-                height,
-            });
+            return Some(job.ready(target));
         }
 
-        if fs::create_dir_all(&self.cache_dir).is_err() {
-            return None;
-        }
+        fs::create_dir_all(&self.cache_dir).ok()?;
 
         let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
         let tmp = self
@@ -684,21 +694,11 @@ impl ThumbnailManagerInner {
         match outcome {
             GenerationOutcome::Generated => {
                 let valid = fs::metadata(&tmp).is_ok_and(|m| m.is_file() && m.len() > 0);
-                if !valid {
+                if !valid || fs::rename(&tmp, &target).is_err() {
                     let _ = fs::remove_file(&tmp);
                     return None;
                 }
-                if fs::rename(&tmp, &target).is_err() {
-                    let _ = fs::remove_file(&tmp);
-                    return None;
-                }
-                let (width, height) = read_image_dimensions(&target).unzip();
-                Some(ThumbnailReady {
-                    source_path: job.sig.path.clone(),
-                    thumbnail_path: target,
-                    width,
-                    height,
-                })
+                Some(job.ready(target))
             }
             GenerationOutcome::FailedPermanent => {
                 let _ = fs::remove_file(&tmp);
@@ -839,9 +839,39 @@ impl ThumbnailManager {
         if self.inner.cache_dir.as_os_str().is_empty() {
             return;
         }
+        let on_ready: ReadyCallback = Arc::new(on_ready);
+        let prepared = self.prepare_jobs(paths, max_px, &on_ready);
+        if prepared.is_empty() {
+            return;
+        }
+
+        let enqueued = {
+            let mut state = self
+                .inner
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.shutdown {
+                return;
+            }
+            state.enqueue(prepared)
+        };
+
+        if enqueued {
+            self.inner.ensure_workers_started();
+            self.inner.condvar.notify_all();
+        }
+    }
+
+    fn prepare_jobs(
+        &self,
+        paths: impl IntoIterator<Item = PathBuf>,
+        max_px: u32,
+        on_ready: &ReadyCallback,
+    ) -> Vec<ThumbnailJob> {
         let video_max_px = max_px.clamp(MIN_THUMBNAIL_MAX_PX, MAX_THUMBNAIL_MAX_PX);
         let image_max_px = max_px.clamp(MIN_THUMBNAIL_MAX_PX, MAX_IMAGE_THUMBNAIL_PX);
-        let on_ready: ReadyCallback = Arc::new(on_ready);
+
         let mut prepared = Vec::new();
         let mut seen_in_batch = HashSet::new();
 
@@ -868,43 +898,11 @@ impl ThumbnailManager {
                 sig,
                 hash,
                 max_px: job_max_px,
-                on_ready: Arc::clone(&on_ready),
+                on_ready: Arc::clone(on_ready),
             });
         }
 
-        if prepared.is_empty() {
-            return;
-        }
-
-        let enqueued = {
-            let mut state = self
-                .inner
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.shutdown {
-                return;
-            }
-            let mut added = false;
-            for job in prepared.into_iter().rev() {
-                if !state.in_flight.insert(job.sig.clone()) {
-                    continue;
-                }
-                state.pending.push_front(job);
-                added = true;
-            }
-            while state.pending.len() > MAX_QUEUE_LEN {
-                if let Some(evicted) = state.pending.pop_back() {
-                    state.in_flight.remove(&evicted.sig);
-                }
-            }
-            added
-        };
-
-        if enqueued {
-            self.inner.ensure_workers_started();
-            self.inner.condvar.notify_all();
-        }
+        prepared
     }
 
     /// Shuts down background thumbnail workers and clears pending jobs.
@@ -1082,23 +1080,31 @@ fn generate_video_thumbnail(source_path: &Path, tmp_path: &Path, max_px: u32) ->
             _ => GenerationOutcome::FailedPermanent,
         },
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            match Command::new("ffmpegthumbnailer")
-                .arg("-i")
-                .arg(&safe_source)
-                .arg("-o")
-                .arg(&safe_tmp)
-                .args(["-s", &size_arg, "-q", "8"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-            {
-                Ok(st) if st.success() => GenerationOutcome::Generated,
-                Ok(_) => GenerationOutcome::FailedPermanent,
-                Err(_) => GenerationOutcome::Skipped,
-            }
+            generate_video_without_timeout(&safe_source, &safe_tmp, &size_arg)
         }
         Err(_) => GenerationOutcome::FailedTransient,
+    }
+}
+
+fn generate_video_without_timeout(
+    safe_source: &Path,
+    safe_tmp: &Path,
+    size_arg: &str,
+) -> GenerationOutcome {
+    match Command::new("ffmpegthumbnailer")
+        .arg("-i")
+        .arg(safe_source)
+        .arg("-o")
+        .arg(safe_tmp)
+        .args(["-s", size_arg, "-q", "8"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(st) if st.success() => GenerationOutcome::Generated,
+        Ok(_) => GenerationOutcome::FailedPermanent,
+        Err(_) => GenerationOutcome::Skipped,
     }
 }
 
@@ -1115,7 +1121,7 @@ fn build_vips_output_spec(tmp_path: &Path) -> Option<String> {
         tmp_path.to_path_buf()
     };
     let abs_str = abs.to_str()?;
-    if abs_str.contains('%') || abs_str.contains('[') || abs_str.contains(']') {
+    if abs_str.contains(['%', '[', ']']) {
         return None;
     }
     Some(format!("{abs_str}[Q=82,strip]"))
@@ -1305,6 +1311,25 @@ mod tests {
         assert!(!cwd_jpg.exists());
         assert!(!cwd_failed.exists());
         mgr.shutdown();
+    }
+
+    #[test]
+    fn jpeg_scan_budget_includes_skipped_payload_and_frame_header() {
+        // APP1 payload contains a false EOI, followed by a restart marker and padded SOF.
+        let segments = [
+            0xff, 0xe1, 0, 4, 0xff, 0xd9, 0xff, 0xd0, 0xff, 0xff, 0xc0, 0, 7, 8, 0, 9, 0, 16,
+        ];
+        let scan = |remaining| {
+            JpegScanner {
+                reader: std::io::Cursor::new(segments),
+                remaining,
+            }
+            .dimensions()
+        };
+        let full = segments.len() as u64;
+        assert_eq!(scan(full), Some((16, 9)));
+        assert_eq!(scan(full - 1), None);
+        assert_eq!(scan(5), None);
     }
 
     #[test]

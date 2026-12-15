@@ -128,75 +128,72 @@ pub fn resolve_editor_command_with_env(
 
     // 1..3. Explicit override -> $VISUAL -> $EDITOR
     for candidate in [configured_editor, visual, editor].into_iter().flatten() {
-        let trimmed = candidate.trim();
-        if trimmed.is_empty() {
-            continue;
+        if let Some(mut command) = editor_candidate(candidate, terminal) {
+            command.args.push(target_str);
+            return Some(command);
         }
-        let argv = parse_exec_argv(trimmed);
-        let Some((program, rest)) = argv.split_first() else {
-            continue;
+    }
+
+    let fallback = path_var.and_then(gui_editor_on_path).unwrap_or("xdg-open");
+    Some(ResolvedEditor {
+        program: fallback.to_owned(),
+        args: vec![target_str],
+        display_name: fallback.to_owned(),
+        via_terminal: false,
+    })
+}
+
+fn gui_editor_on_path(paths: &OsStr) -> Option<&'static str> {
+    FALLBACK_GUI_EDITORS
+        .iter()
+        .copied()
+        .find(|bin| std::env::split_paths(paths).any(|dir| dir.join(bin).is_file()))
+}
+
+fn editor_candidate(
+    candidate: &str,
+    terminal: Option<(&str, &[String])>,
+) -> Option<ResolvedEditor> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let argv = parse_exec_argv(trimmed);
+    let (program, rest) = argv.split_first()?;
+    if program.trim().is_empty() {
+        return None;
+    }
+    let effective_bin = effective_editor_binary(program, rest);
+    if is_tui_editor(program, rest) {
+        let Some((term_bin, term_args)) = terminal else {
+            tracing::warn!(
+                editor = %effective_bin,
+                "skipping TUI editor candidate because no terminal emulator is available"
+            );
+            return None;
         };
-        if program.trim().is_empty() {
-            continue;
-        }
-
-        let effective_bin = effective_editor_binary(program, rest);
-        let is_tui = is_tui_editor(program, rest);
-        if is_tui {
-            let Some((term_bin, term_args)) = terminal else {
-                tracing::warn!(
-                    editor = %effective_bin,
-                    "skipping TUI editor candidate because no terminal emulator is available"
-                );
-                continue;
-            };
-            let mut args = Vec::with_capacity(term_args.len() + 1 + rest.len() + 1);
-            args.extend(term_args.iter().cloned());
-            args.push(program.clone());
-            args.extend(rest.iter().cloned());
-            args.push(target_str);
-            return Some(ResolvedEditor {
-                program: term_bin.to_owned(),
-                args,
-                display_name: format!(
-                    "{} ({})",
-                    binary_basename(effective_bin),
-                    binary_basename(term_bin)
-                ),
-                via_terminal: true,
-            });
-        }
-
-        let mut args = Vec::with_capacity(rest.len() + 1);
+        let mut args = Vec::with_capacity(term_args.len() + 1 + rest.len() + 1);
+        args.extend(term_args.iter().cloned());
+        args.push(program.clone());
         args.extend(rest.iter().cloned());
-        args.push(target_str);
         return Some(ResolvedEditor {
-            program: program.clone(),
+            program: term_bin.to_owned(),
             args,
-            display_name: binary_basename(effective_bin).to_owned(),
-            via_terminal: false,
+            display_name: format!(
+                "{} ({})",
+                binary_basename(effective_bin),
+                binary_basename(term_bin)
+            ),
+            via_terminal: true,
         });
     }
 
-    // 5. Fallback GUI editors on $PATH
-    if let Some(paths) = path_var {
-        for &gui_bin in FALLBACK_GUI_EDITORS {
-            if std::env::split_paths(paths).any(|dir| dir.join(gui_bin).is_file()) {
-                return Some(ResolvedEditor {
-                    program: gui_bin.to_owned(),
-                    args: vec![target_str],
-                    display_name: gui_bin.to_owned(),
-                    via_terminal: false,
-                });
-            }
-        }
-    }
-
-    // 6. Final fallback: xdg-open
+    let mut args = Vec::with_capacity(rest.len() + 1);
+    args.extend(rest.iter().cloned());
     Some(ResolvedEditor {
-        program: "xdg-open".to_owned(),
-        args: vec![target_str],
-        display_name: "xdg-open".to_owned(),
+        program: program.clone(),
+        args,
+        display_name: binary_basename(effective_bin).to_owned(),
         via_terminal: false,
     })
 }
@@ -250,45 +247,51 @@ pub fn prepare_editor_target(target: &EditorTarget) -> Result<(PathBuf, bool), S
             bundled_dir,
             user_dir,
             entry_file,
-        } => {
-            let rel_entry = validate_relative_entry_file(entry_file)?;
-            if user_dir.as_os_str().is_empty() {
-                return Err(ServiceError::InvalidArgs(
-                    "bundled plugin user_dir must not be empty".to_owned(),
-                ));
-            }
-            ensure_not_symlink_dir(user_dir)?;
-            if bundled_dir.is_dir() {
-                ensure_user_dir_outside_bundled(bundled_dir, user_dir)?;
-            }
-
-            let user_entry = user_dir.join(&rel_entry);
-            if user_entry
-                .symlink_metadata()
-                .is_ok_and(|meta| meta.file_type().is_file())
-            {
-                return Ok((user_entry, false));
-            }
-            if !bundled_dir.is_dir() {
-                return Err(ServiceError::Config(format!(
-                    "bundled plugin directory does not exist: {}",
-                    bundled_dir.display()
-                )));
-            }
-            copy_dir_non_destructive(bundled_dir, user_dir)?;
-            if !user_entry
-                .symlink_metadata()
-                .is_ok_and(|meta| meta.file_type().is_file())
-            {
-                return Err(ServiceError::Config(format!(
-                    "bundled plugin entry `{}` was not found under {}",
-                    rel_entry.display(),
-                    bundled_dir.display()
-                )));
-            }
-            Ok((user_entry, true))
-        }
+        } => prepare_plugin_entry(bundled_dir, user_dir, entry_file),
     }
+}
+
+fn prepare_plugin_entry(
+    bundled_dir: &Path,
+    user_dir: &Path,
+    entry_file: &str,
+) -> Result<(PathBuf, bool), ServiceError> {
+    let rel_entry = validate_relative_entry_file(entry_file)?;
+    if user_dir.as_os_str().is_empty() {
+        return Err(ServiceError::InvalidArgs(
+            "bundled plugin user_dir must not be empty".to_owned(),
+        ));
+    }
+    ensure_not_symlink_dir(user_dir)?;
+    if bundled_dir.is_dir() {
+        ensure_user_dir_outside_bundled(bundled_dir, user_dir)?;
+    }
+
+    let user_entry = user_dir.join(&rel_entry);
+    if user_entry
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_file())
+    {
+        return Ok((user_entry, false));
+    }
+    if !bundled_dir.is_dir() {
+        return Err(ServiceError::Config(format!(
+            "bundled plugin directory does not exist: {}",
+            bundled_dir.display()
+        )));
+    }
+    copy_dir_non_destructive(bundled_dir, user_dir)?;
+    if !user_entry
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_file())
+    {
+        return Err(ServiceError::Config(format!(
+            "bundled plugin entry `{}` was not found under {}",
+            rel_entry.display(),
+            bundled_dir.display()
+        )));
+    }
+    Ok((user_entry, true))
 }
 
 /// Prepares `target` (performing safe copy-on-edit when needed), resolves the native text editor
@@ -335,7 +338,7 @@ fn binary_basename(program: &str) -> &str {
 fn effective_editor_binary<'a>(program: &'a str, rest: &'a [String]) -> &'a str {
     if binary_basename(program).eq_ignore_ascii_case("env") {
         for arg in rest {
-            if arg == "--" || arg.starts_with('-') || arg.contains('=') {
+            if arg.starts_with('-') || arg.contains('=') {
                 continue;
             }
             return arg.as_str();
@@ -460,6 +463,14 @@ fn ensure_user_dir_outside_bundled(
 }
 
 fn copy_dir_non_destructive(src: &Path, dst: &Path) -> Result<(), ServiceError> {
+    ensure_copy_destination(dst)?;
+    for entry in fs::read_dir(src)? {
+        copy_plugin_entry(&entry?, dst)?;
+    }
+    Ok(())
+}
+
+fn ensure_copy_destination(dst: &Path) -> Result<(), ServiceError> {
     match dst.symlink_metadata() {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(ServiceError::InvalidArgs(format!(
@@ -480,31 +491,36 @@ fn copy_dir_non_destructive(src: &Path, dst: &Path) -> Result<(), ServiceError> 
         Err(err) => return Err(ServiceError::Io(err)),
     }
 
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            continue;
-        }
-        let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
-        if file_type.is_dir() {
-            match dst_path.symlink_metadata() {
-                Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
-                    continue;
-                }
-                Ok(_) => copy_dir_non_destructive(&src_path, &dst_path)?,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    copy_dir_non_destructive(&src_path, &dst_path)?;
-                }
-                Err(err) => return Err(ServiceError::Io(err)),
-            }
-        } else if file_type.is_file() && dst_path.symlink_metadata().is_err() {
-            let bytes = fs::read(&src_path)?;
-            write_file_atomic(&dst_path, &bytes)?;
-        }
+    Ok(())
+}
+
+fn copy_plugin_entry(entry: &fs::DirEntry, dst: &Path) -> Result<(), ServiceError> {
+    let file_type = entry.file_type()?;
+    if file_type.is_symlink() {
+        return Ok(());
+    }
+    let src_path = entry.path();
+    let dst_path = dst.join(entry.file_name());
+    if file_type.is_dir() {
+        return copy_plugin_subdirectory(&src_path, &dst_path);
+    }
+    if file_type.is_file() && dst_path.symlink_metadata().is_err() {
+        let bytes = fs::read(&src_path)?;
+        write_file_atomic(&dst_path, &bytes)?;
     }
     Ok(())
+}
+
+fn copy_plugin_subdirectory(src: &Path, dst: &Path) -> Result<(), ServiceError> {
+    match dst.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+            return Ok(());
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(ServiceError::Io(err)),
+    }
+    copy_dir_non_destructive(src, dst)
 }
 
 #[cfg(test)]
@@ -518,7 +534,17 @@ mod tests {
         let target = Path::new("/tmp/kylver/shell.toml");
         let foot_args: Vec<String> = Vec::new();
         let ghostty_args: Vec<String> = vec!["-e".to_owned()];
+        assert_editor_precedence(target, &foot_args);
+        assert_terminal_wrapping(target, &foot_args, &ghostty_args);
+        assert_editor_fallbacks(target, &foot_args);
+    }
 
+    fn assert_editor_label(editor: &ResolvedEditor, label: &str, via_terminal: bool) {
+        assert_eq!(editor.display_name, label);
+        assert_eq!(editor.via_terminal, via_terminal);
+    }
+
+    fn assert_editor_precedence(target: &Path, foot_args: &[String]) {
         // 1. Explicit configured editor takes top precedence (with parsed flags).
         let explicit = resolve_editor_command_with_env(
             Some(r#"code --wait --new-window"#),
@@ -526,7 +552,7 @@ mod tests {
             Some("nvim"),
             Some("nano"),
             None,
-            Some(("foot", &foot_args)),
+            Some(("foot", foot_args)),
         )
         .expect("explicit resolves");
         assert_eq!(explicit.program, "code");
@@ -534,8 +560,7 @@ mod tests {
             explicit.args,
             vec!["--wait", "--new-window", "/tmp/kylver/shell.toml"]
         );
-        assert_eq!(explicit.display_name, "code");
-        assert!(!explicit.via_terminal);
+        assert_editor_label(&explicit, "code", false);
 
         // 2. $VISUAL wins over $EDITOR when configured_editor is blank.
         let visual = resolve_editor_command_with_env(
@@ -544,14 +569,15 @@ mod tests {
             Some("/usr/bin/zed --wait"),
             Some("vim"),
             None,
-            Some(("foot", &foot_args)),
+            Some(("foot", foot_args)),
         )
         .expect("visual resolves");
         assert_eq!(visual.program, "/usr/bin/zed");
         assert_eq!(visual.args, vec!["--wait", "/tmp/kylver/shell.toml"]);
-        assert_eq!(visual.display_name, "zed");
-        assert!(!visual.via_terminal);
+        assert_editor_label(&visual, "zed", false);
+    }
 
+    fn assert_terminal_wrapping(target: &Path, foot_args: &[String], ghostty_args: &[String]) {
         // 3. $EDITOR TUI editor wraps in `foot` cleanly.
         let tui_foot = resolve_editor_command_with_env(
             None,
@@ -559,13 +585,12 @@ mod tests {
             None,
             Some("nvim"),
             None,
-            Some(("foot", &foot_args)),
+            Some(("foot", foot_args)),
         )
         .expect("tui foot resolves");
         assert_eq!(tui_foot.program, "foot");
         assert_eq!(tui_foot.args, vec!["nvim", "/tmp/kylver/shell.toml"]);
-        assert_eq!(tui_foot.display_name, "nvim (foot)");
-        assert!(tui_foot.via_terminal);
+        assert_editor_label(&tui_foot, "nvim (foot)", true);
 
         // 4. $EDITOR TUI editor wraps in `ghostty -e` cleanly (including emacs -nw).
         let tui_ghostty = resolve_editor_command_with_env(
@@ -574,7 +599,7 @@ mod tests {
             None,
             Some("emacs -nw"),
             None,
-            Some(("ghostty", &ghostty_args)),
+            Some(("ghostty", ghostty_args)),
         )
         .expect("tui ghostty resolves");
         assert_eq!(tui_ghostty.program, "ghostty");
@@ -582,8 +607,7 @@ mod tests {
             tui_ghostty.args,
             vec!["-e", "emacs", "-nw", "/tmp/kylver/shell.toml"]
         );
-        assert_eq!(tui_ghostty.display_name, "emacs (ghostty)");
-        assert!(tui_ghostty.via_terminal);
+        assert_editor_label(&tui_ghostty, "emacs (ghostty)", true);
 
         // GUI emacs without -nw is not wrapped in a terminal.
         let gui_emacs = resolve_editor_command_with_env(
@@ -592,12 +616,14 @@ mod tests {
             None,
             Some("emacs"),
             None,
-            Some(("ghostty", &ghostty_args)),
+            Some(("ghostty", ghostty_args)),
         )
         .expect("gui emacs resolves");
         assert_eq!(gui_emacs.program, "emacs");
         assert!(!gui_emacs.via_terminal);
+    }
 
+    fn assert_editor_fallbacks(target: &Path, foot_args: &[String]) {
         // 5. Fallback GUI editor detection on $PATH.
         let bin_dir = tempfile::tempdir().expect("tempdir");
         fs::write(bin_dir.path().join("kate"), b"#!/bin/sh\n").expect("write stub kate");
@@ -608,13 +634,12 @@ mod tests {
             None,
             None,
             Some(path_env.as_os_str()),
-            Some(("foot", &foot_args)),
+            Some(("foot", foot_args)),
         )
         .expect("gui fallback resolves");
         assert_eq!(gui_fallback.program, "kate");
         assert_eq!(gui_fallback.args, vec!["/tmp/kylver/shell.toml"]);
-        assert_eq!(gui_fallback.display_name, "kate");
-        assert!(!gui_fallback.via_terminal);
+        assert_editor_label(&gui_fallback, "kate", false);
 
         // 6. Final fallback: xdg-open when no editor or GUI binary is available.
         let empty_dir = tempfile::tempdir().expect("empty dir");
@@ -630,13 +655,40 @@ mod tests {
         .expect("xdg fallback resolves");
         assert_eq!(xdg.program, "xdg-open");
         assert_eq!(xdg.args, vec!["/tmp/kylver/shell.toml"]);
-        assert_eq!(xdg.display_name, "xdg-open");
-        assert!(!xdg.via_terminal);
+        assert_editor_label(&xdg, "xdg-open", false);
 
         // Empty target returns None.
         assert!(
             resolve_editor_command_with_env(None, Path::new(""), None, None, None, None).is_none()
         );
+    }
+
+    fn assert_copied_files(path1: &Path, user: &Path) {
+        assert_eq!(
+            fs::read_to_string(path1).expect("read copied entry"),
+            "-- bundled default\n"
+        );
+        assert_eq!(
+            fs::read_to_string(user.join("manifest.toml")).expect("read copied manifest"),
+            "id = \"kylver.keybinds\"\n"
+        );
+        assert_eq!(
+            fs::read_to_string(user.join("helpers/extra.luau")).expect("read copied helper"),
+            "-- helper\n"
+        );
+    }
+
+    fn assert_destination_links_preserved(user: &Path, outside: &Path) {
+        // Broken symlink in user_dir was NOT overwritten.
+        assert!(
+            user.join("broken.luau")
+                .symlink_metadata()
+                .expect("broken symlink still present")
+                .file_type()
+                .is_symlink()
+        );
+        // Symlinked destination subdir was NOT written through into `outside`.
+        assert!(!outside.join("helper.luau").exists());
     }
 
     #[test]
@@ -660,18 +712,7 @@ mod tests {
         let (path1, created1) = prepare_editor_target(&target).expect("first prepare");
         assert!(created1);
         assert_eq!(path1, user.join("keybinds.luau"));
-        assert_eq!(
-            fs::read_to_string(&path1).expect("read copied entry"),
-            "-- bundled default\n"
-        );
-        assert_eq!(
-            fs::read_to_string(user.join("manifest.toml")).expect("read copied manifest"),
-            "id = \"kylver.keybinds\"\n"
-        );
-        assert_eq!(
-            fs::read_to_string(user.join("helpers/extra.luau")).expect("read copied helper"),
-            "-- helper\n"
-        );
+        assert_copied_files(&path1, &user);
 
         // User customizes the entry file; bundled version changes later.
         fs::write(&path1, "-- user custom keybinds!\n").expect("write user edit");
@@ -822,16 +863,7 @@ mod tests {
             fs::read_to_string(user.join("keep.luau")).expect("read keep"),
             "-- user custom keep\n"
         );
-        // Broken symlink in user_dir was NOT overwritten.
-        assert!(
-            user.join("broken.luau")
-                .symlink_metadata()
-                .expect("broken symlink still present")
-                .file_type()
-                .is_symlink()
-        );
-        // Symlinked destination subdir was NOT written through into `outside`.
-        assert!(!outside.join("helper.luau").exists());
+        assert_destination_links_preserved(&user, &outside);
 
         // Symlinked root user_dir itself must be rejected.
         let symlink_root = tmp.path().join("user_link");
