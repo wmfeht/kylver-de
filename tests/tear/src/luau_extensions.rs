@@ -27,15 +27,9 @@ const EXT_IDS: [&str; 12] = [
 
 struct MockBridge;
 
-impl HostBridge for MockBridge {
-    fn service_call(
-        &self,
-        _ext_id: &str,
-        domain: ServiceDomain,
-        method: &str,
-        _params: Value,
-    ) -> HostResult<Value> {
-        let val = match (domain, method) {
+impl MockBridge {
+    fn response(domain: ServiceDomain, method: &str) -> Value {
+        match (domain, method) {
             (ServiceDomain::Compositor, _) => json!({
                 "active_workspace": 1,
                 "active_layout": "kylver.scroll",
@@ -85,8 +79,19 @@ impl HostBridge for MockBridge {
                 "active_preset": "kylver-dark", "wallpapers": [], "current_wallpaper": null
             }),
             _ => json!({}),
-        };
-        Ok(val)
+        }
+    }
+}
+
+impl HostBridge for MockBridge {
+    fn service_call(
+        &self,
+        _ext_id: &str,
+        domain: ServiceDomain,
+        method: &str,
+        _params: Value,
+    ) -> HostResult<Value> {
+        Ok(Self::response(domain, method))
     }
 
     fn ui_command(&self, _ext_id: &str, _command: UiCommand) -> HostResult<Value> {
@@ -125,6 +130,50 @@ pub struct ExtSnap {
 
 pub struct ExtHost;
 
+impl ExtApp {
+    fn disabled(&self, id: &str) -> bool {
+        matches!(
+            self.mgr.extension_status(id),
+            Some(ExtensionStatus::Disabled)
+        )
+    }
+
+    fn check_render<T>(
+        &mut self,
+        id: &str,
+        surface: &str,
+        render: impl FnOnce(&mut ExtensionManager) -> Option<T>,
+    ) {
+        let was_disabled = self.disabled(id);
+        let node = render(&mut self.mgr);
+        if was_disabled && node.is_some() {
+            self.err = Some((
+                format!("disabled-ext-renders-{surface}"),
+                format!("disabled extension {id} rendered {surface} node"),
+            ));
+        }
+    }
+
+    fn reload(&mut self, id: &str) -> Result<(), Failure> {
+        let was_disabled = self.disabled(id);
+        if let Err(e) = self.mgr.reload_extension(id) {
+            self.err = Some((
+                "reload-ext-error".to_owned(),
+                format!("reload_extension({id}) failed: {e}"),
+            ));
+        } else if was_disabled && !self.disabled(id) {
+            return Err(Failure::assert(
+                "reload-preserves-disabled",
+                format!(
+                    "reloading disabled extension {id:?} changed status to {:?}",
+                    self.mgr.extension_status(id)
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Host for ExtHost {
     type App = ExtApp;
     type Action = ExtAction;
@@ -160,30 +209,10 @@ impl Host for ExtHost {
 
         match action {
             ExtAction::RenderBar(id) => {
-                let was_disabled = matches!(
-                    app.mgr.extension_status(&id),
-                    Some(ExtensionStatus::Disabled)
-                );
-                let node = app.mgr.render_bar(&id, &mon_ctx);
-                if was_disabled && node.is_some() {
-                    app.err = Some((
-                        "disabled-ext-renders-bar".to_owned(),
-                        format!("disabled extension {id} rendered bar node"),
-                    ));
-                }
+                app.check_render(&id, "bar", |mgr| mgr.render_bar(&id, &mon_ctx));
             }
             ExtAction::RenderPanel(id) => {
-                let was_disabled = matches!(
-                    app.mgr.extension_status(&id),
-                    Some(ExtensionStatus::Disabled)
-                );
-                let node = app.mgr.render_panel(&id, &panel_ctx);
-                if was_disabled && node.is_some() {
-                    app.err = Some((
-                        "disabled-ext-renders-panel".to_owned(),
-                        format!("disabled extension {id} rendered panel node"),
-                    ));
-                }
+                app.check_render(&id, "panel", |mgr| mgr.render_panel(&id, &panel_ctx));
             }
             ExtAction::RenderHud(id) => {
                 let _ = app.mgr.render_hud(&id, &overlay_ctx);
@@ -192,17 +221,7 @@ impl Host for ExtHost {
                 let _ = app.mgr.on_modal_open(&id, json!({}), &modal_ctx);
             }
             ExtAction::RenderModal(id) => {
-                let was_disabled = matches!(
-                    app.mgr.extension_status(&id),
-                    Some(ExtensionStatus::Disabled)
-                );
-                let node = app.mgr.render_modal(&id, &modal_ctx);
-                if was_disabled && node.is_some() {
-                    app.err = Some((
-                        "disabled-ext-renders-modal".to_owned(),
-                        format!("disabled extension {id} rendered modal node"),
-                    ));
-                }
+                app.check_render(&id, "modal", |mgr| mgr.render_modal(&id, &modal_ctx));
             }
             ExtAction::KeyModal { id, key } => {
                 let _ = app
@@ -227,31 +246,7 @@ impl Host for ExtHost {
                     ));
                 }
             }
-            ExtAction::Reload(id) => {
-                let was_disabled = matches!(
-                    app.mgr.extension_status(&id),
-                    Some(ExtensionStatus::Disabled)
-                );
-                if let Err(e) = app.mgr.reload_extension(&id) {
-                    app.err = Some((
-                        "reload-ext-error".to_owned(),
-                        format!("reload_extension({id}) failed: {e}"),
-                    ));
-                } else if was_disabled
-                    && !matches!(
-                        app.mgr.extension_status(&id),
-                        Some(ExtensionStatus::Disabled)
-                    )
-                {
-                    return Err(Failure::assert(
-                        "reload-preserves-disabled",
-                        format!(
-                            "reloading disabled extension {id:?} changed status to {:?}",
-                            app.mgr.extension_status(&id)
-                        ),
-                    ));
-                }
-            }
+            ExtAction::Reload(id) => app.reload(&id)?,
             ExtAction::ConfigChanged(id) => {
                 let _ = app.mgr.on_config_changed(&id, json!({}));
             }
@@ -302,7 +297,7 @@ impl Test for LuauExtensionsTest {
         Hosts::new().host("ext", ExtHost)
     }
 
-    fn state(&self) -> () {}
+    fn state(&self) {}
 
     fn choices(&self, _w: &World<'_, ()>) -> Vec<Choice<ExtAction>> {
         let mut out = vec![
