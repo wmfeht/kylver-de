@@ -226,6 +226,7 @@ fn verify_damage_frame_sequence(
 
 #[test]
 fn stage_b_damage_hook_partial_compositing_matches_full_frame_for_client_damage_buffer() {
+    let _gpu = scene_gpu_guard();
     let (out_w, out_h) = (200_u32, 160_u32);
     let mut display: Display<KylverState> = Display::new().expect("display");
     let mut state = KylverState::new_with_theme_store(

@@ -172,6 +172,7 @@ fn render_bar_variant(
 
 #[test]
 fn stage_b_transparent_and_glassy_bar_keep_foreground_opaque_and_background_accurate() {
+    let _gpu = scene_gpu_guard();
     let fg = Color {
         r: 0.02,
         g: 0.90,

@@ -222,6 +222,7 @@ fn assert_overview_closed_cleanly(
 
 #[test]
 fn overview_v2_chrome_multi_output_gating_and_cleanup_on_close() {
+    let _gpu = scene_gpu_guard();
     let Some((mut panel_host, mut host)) = init_overview_host_pair() else {
         return;
     };
@@ -305,6 +306,7 @@ fn add_labeled_window(state: &mut KylverState, app_id: &str, title: &str) -> Win
 
 #[test]
 fn off_workspace_and_stashed_cards_receive_labels_on_frame_zero_fade_in() {
+    let _gpu = scene_gpu_guard();
     let Some((panel_host, mut host)) = init_overview_host_pair() else {
         return;
     };
@@ -422,6 +424,7 @@ fn setup_ghost_card_catalog(state: &mut KylverState, dir: &std::path::Path) {
 
 #[test]
 fn overview_ghost_cards_render_png_icon_vector_fallback_lru_cap_and_evict_on_close() {
+    let _gpu = scene_gpu_guard();
     let Some((mut panel_host, mut host)) = init_overview_host_pair() else {
         return;
     };
