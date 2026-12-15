@@ -77,13 +77,15 @@ impl ShellHarnessComponent {
     }
 
     fn install_notched_bar(&mut self) {
-        let mut bar = StatusBar::new().with_notch(Some(NotchSpec {
-            connector: "DP-1".to_owned(),
-            width: 220.0,
-            height: 32.0,
-            edge: BarEdge::Top,
-            notch_floor: None,
-        }));
+        let mut bar = StatusBar::new()
+            .with_output_local_layout(true)
+            .with_notch(Some(NotchSpec {
+                connector: "DP-1".to_owned(),
+                width: 220.0,
+                height: 32.0,
+                edge: BarEdge::Top,
+                notch_floor: None,
+            }));
         if let Some(ext_mgr) = self.extensions.as_ref() {
             let composer = LuauBarExtensions::new(
                 Arc::clone(ext_mgr),

@@ -47,6 +47,7 @@ pub struct StatusBar {
     zone_indicators: Option<ZoneIndicatorsHook>,
     bar_anchors: Option<Arc<BarAnchorRegistry>>,
     local_rects: LocalRects,
+    output_local_layout: bool,
     explicit_fonts: Option<ShellFonts>,
 }
 
@@ -91,6 +92,7 @@ impl StatusBar {
             zone_indicators: None,
             bar_anchors: None,
             local_rects: Arc::new(Mutex::new(HashMap::new())),
+            output_local_layout: false,
             explicit_fonts: None,
         }
     }
@@ -172,6 +174,14 @@ impl StatusBar {
     #[must_use]
     pub fn with_bar_anchors(mut self, anchors: Arc<BarAnchorRegistry>) -> Self {
         self.bar_anchors = Some(anchors);
+        self
+    }
+
+    /// Set when embedding the component in a full-output Rune tree, where
+    /// control bounds already include the bar's origin.
+    #[must_use]
+    pub const fn with_output_local_layout(mut self, output_local: bool) -> Self {
+        self.output_local_layout = output_local;
         self
     }
 
@@ -378,6 +388,7 @@ impl ShellComponent for StatusBar {
             zone_indicators: self.zone_indicators.as_ref(),
             bar_anchors: self.bar_anchors.as_ref(),
             local_rects: Some(&self.local_rects),
+            output_local_layout: self.output_local_layout,
         }
         .with_cutout(ctx);
         render_status_bar::<ComponentHost>(ctx, &look, &params)
