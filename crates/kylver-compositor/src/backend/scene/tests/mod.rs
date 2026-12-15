@@ -48,7 +48,7 @@ use smithay::{
     wayland::{compositor::with_states, shm::BufferData},
 };
 use wayland_client::{
-    Connection, Dispatch, EventQueue, QueueHandle, delegate_noop,
+    Connection, EventQueue, QueueHandle, delegate_dispatch, delegate_noop,
     protocol::{
         wl_buffer::WlBuffer as ClientWlBuffer,
         wl_compositor::WlCompositor,
@@ -88,6 +88,7 @@ use super::{
 use crate::{
     backend::damage::{OutputDamageTracker, OutputFrameDamagePlan},
     capture::CAPTURE_OVERLAY_PANEL_KEY,
+    shell_protocol::test_client::{HandleEvent, TestDispatch},
     state::{ClientState, ContentResizeAnchor, compute_resize_anchor_offset},
     xwayland::ManagedWindow,
 };
@@ -114,14 +115,14 @@ struct MockShellClient {
     manager: Option<KylverShellManagerV1>,
 }
 
-impl Dispatch<WlRegistry, ()> for MockShellClient {
-    fn event(
-        state: &mut Self,
-        registry: &WlRegistry,
+delegate_dispatch!(MockShellClient: [WlRegistry: ()] => TestDispatch);
+
+impl HandleEvent<WlRegistry> for MockShellClient {
+    fn handle(
+        &mut self,
         event: wl_registry::Event,
-        _data: &(),
-        _conn: &Connection,
-        qh: &QueueHandle<Self>,
+        (): &(),
+        (registry, qh): (&WlRegistry, &QueueHandle<Self>),
     ) {
         if let wl_registry::Event::Global {
             name,
@@ -129,11 +130,11 @@ impl Dispatch<WlRegistry, ()> for MockShellClient {
             version,
         } = event
         {
-            if interface == "wl_compositor" && state.compositor.is_none() {
-                state.compositor =
+            if interface == "wl_compositor" && self.compositor.is_none() {
+                self.compositor =
                     Some(registry.bind::<WlCompositor, _, _>(name, version.min(5), qh, ()));
-            } else if interface == "kylver_shell_manager_v1" && state.manager.is_none() {
-                state.manager =
+            } else if interface == "kylver_shell_manager_v1" && self.manager.is_none() {
+                self.manager =
                     Some(registry.bind::<KylverShellManagerV1, _, _>(name, version.min(1), qh, ()));
             }
         }
@@ -158,14 +159,16 @@ struct BasicXdgShmClient {
     configured: bool,
 }
 
-impl Dispatch<WlRegistry, ()> for BasicXdgShmClient {
-    fn event(
-        state: &mut Self,
-        reg: &WlRegistry,
+delegate_dispatch!(BasicXdgShmClient: [WlRegistry: ()] => TestDispatch);
+delegate_dispatch!(BasicXdgShmClient: [XdgWmBase: ()] => TestDispatch);
+delegate_dispatch!(BasicXdgShmClient: [XdgSurface: ()] => TestDispatch);
+
+impl HandleEvent<WlRegistry> for BasicXdgShmClient {
+    fn handle(
+        &mut self,
         ev: wl_registry::Event,
         (): &(),
-        _: &Connection,
-        qh: &QueueHandle<Self>,
+        (reg, qh): (&WlRegistry, &QueueHandle<Self>),
     ) {
         let wl_registry::Event::Global {
             name,
@@ -176,26 +179,35 @@ impl Dispatch<WlRegistry, ()> for BasicXdgShmClient {
             return;
         };
         match interface.as_str() {
-            "wl_compositor" => state.compositor = Some(reg.bind(name, version.min(6), qh, ())),
+            "wl_compositor" => self.compositor = Some(reg.bind(name, version.min(6), qh, ())),
             "wl_subcompositor" => {
-                state.subcompositor = Some(reg.bind(name, version.min(1), qh, ()));
+                self.subcompositor = Some(reg.bind(name, version.min(1), qh, ()));
             }
-            "wl_shm" => state.shm = Some(reg.bind(name, version.min(1), qh, ())),
-            "xdg_wm_base" => state.wm_base = Some(reg.bind(name, version.min(6), qh, ())),
-            "wp_viewporter" => state.viewporter = Some(reg.bind(name, version.min(1), qh, ())),
+            "wl_shm" => self.shm = Some(reg.bind(name, version.min(1), qh, ())),
+            "xdg_wm_base" => self.wm_base = Some(reg.bind(name, version.min(6), qh, ())),
+            "wp_viewporter" => self.viewporter = Some(reg.bind(name, version.min(1), qh, ())),
             _ => {}
         }
     }
 }
 
-impl Dispatch<XdgWmBase, ()> for BasicXdgShmClient {
-    fn event(
-        _: &mut Self,
-        wm: &XdgWmBase,
+/// All scene clients acknowledge XDG configuration; some also wait for it in setup.
+trait XdgSceneClient {
+    fn configured(&mut self) {}
+}
+
+impl XdgSceneClient for BasicXdgShmClient {
+    fn configured(&mut self) {
+        self.configured = true;
+    }
+}
+
+impl<C: XdgSceneClient> HandleEvent<XdgWmBase> for C {
+    fn handle(
+        &mut self,
         ev: xdg_wm_base::Event,
         (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
+        (wm, _): (&XdgWmBase, &QueueHandle<Self>),
     ) {
         if let xdg_wm_base::Event::Ping { serial } = ev {
             wm.pong(serial);
@@ -203,20 +215,18 @@ impl Dispatch<XdgWmBase, ()> for BasicXdgShmClient {
     }
 }
 
-impl Dispatch<XdgSurface, ()> for BasicXdgShmClient {
-    fn event(
-        state: &mut Self,
-        xdg: &XdgSurface,
+impl<C: XdgSceneClient> HandleEvent<XdgSurface> for C {
+    fn handle(
+        &mut self,
         ev: xdg_surface::Event,
         (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
+        (xdg, _): (&XdgSurface, &QueueHandle<Self>),
     ) {
         let xdg_surface::Event::Configure { serial } = ev else {
             return;
         };
         xdg.ack_configure(serial);
-        state.configured = true;
+        self.configured();
     }
 }
 

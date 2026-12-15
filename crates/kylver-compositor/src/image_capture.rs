@@ -73,7 +73,8 @@ use tracing::{debug, warn};
 
 use crate::{
     backend::scene::{
-        OutputRenderTargetSpec, StageBRenderOptions, StageBSceneHost, resolve_isolated_window_pose,
+        CaptureRequest, OutputRenderTargetSpec, SceneCaptureTarget, StageBRenderOptions,
+        StageBSceneHost, resolve_isolated_window_pose,
     },
     capture::{
         output_render_target_spec, screencopy_dmabuf_flags_supported, synthetic_rgba_frame,
@@ -1125,21 +1126,22 @@ impl KylverState {
                 };
                 let wl_transform = output_transform_to_wl(geom.target_spec.transform);
                 let ts = presentation_timestamp_for_output(self, geom.output_id);
+                let request = CaptureRequest {
+                    state: self,
+                    panel_host,
+                    rendered_output,
+                    rendered_output_id,
+                    rendered_has_cursor: include_software_cursor,
+                    target: SceneCaptureTarget {
+                        spec: geom.target_spec,
+                        crop: geom.crop,
+                        options: opts,
+                    },
+                };
 
                 match get_dmabuf(&buffer) {
                     Ok(dmabuf) => {
-                        let dmabuf_res = blit_dmabuf_for_image_copy(
-                            self,
-                            scene,
-                            panel_host,
-                            rendered_output,
-                            rendered_output_id,
-                            geom.target_spec,
-                            geom.crop,
-                            opts,
-                            include_software_cursor,
-                            dmabuf,
-                        );
+                        let dmabuf_res = blit_dmabuf_for_image_copy(scene, request, dmabuf);
                         match dmabuf_res {
                             Ok(()) => {
                                 emit_frame_ready(
@@ -1156,16 +1158,7 @@ impl KylverState {
                             }
                         }
                     }
-                    Err(_) => match scene.capture_region_sync_for_output(
-                        self,
-                        panel_host,
-                        rendered_output,
-                        rendered_output_id,
-                        geom.target_spec,
-                        geom.crop,
-                        opts,
-                        include_software_cursor,
-                    ) {
+                    Err(_) => match scene.capture_region_sync_for_output(request) {
                         Ok(result) => {
                             match write_rgba_to_shm_argb8888(
                                 &buffer,
@@ -1616,23 +1609,13 @@ fn validate_dmabuf_constraints(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "zero-copy DMA-BUF image-copy-capture blit threads state, scene, panel host, optional rendered output, target spec, crop, render options, cursor flag, and validated Dmabuf"
-)]
 fn blit_dmabuf_for_image_copy(
-    state: &mut KylverState,
     scene: &mut StageBSceneHost,
-    panel_host: &mut MemfdPanelHost,
-    rendered_output: Option<(&wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
-    rendered_output_id: Option<OutputId>,
-    target_spec: OutputRenderTargetSpec,
-    crop: CaptureCropRect,
-    opts: StageBRenderOptions,
-    include_software_cursor: bool,
+    request: CaptureRequest<'_>,
     dmabuf: &Dmabuf,
 ) -> Result<(), FailureReason> {
-    if validate_dmabuf_constraints(state, dmabuf, (crop.width, crop.height)).is_err() {
+    let crop = request.target.crop;
+    if validate_dmabuf_constraints(request.state, dmabuf, (crop.width, crop.height)).is_err() {
         return Err(FailureReason::BufferConstraints);
     }
 
@@ -1655,17 +1638,7 @@ fn blit_dmabuf_for_image_copy(
     };
 
     scene
-        .capture_dmabuf_for_output(
-            state,
-            panel_host,
-            rendered_output,
-            rendered_output_id,
-            target_spec,
-            crop,
-            opts,
-            include_software_cursor,
-            &dst_desc,
-        )
+        .capture_dmabuf_for_output(request, &dst_desc)
         .map(|_report| ())
         .map_err(|err| {
             warn!(error = %err, "ext-image-copy-capture zero-copy DMA-BUF blit failed");
