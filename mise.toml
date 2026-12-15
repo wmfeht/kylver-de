@@ -85,6 +85,17 @@ env -u DISPLAY -u WAYLAND_SOCKET -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK -u K
   cargo test -p kylver-compositor --test headless_wayland "$@"
 '''
 
+[tasks.bench-compositors]
+description = "Compare Kylver and Hyprland with an isolated nested Wayland probe"
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+cargo build --locked --release -p kylver
+cargo build --locked --release -p kylver-compositor --example wayland_probe
+exec python3 scripts/bench-compositors.py "$@"
+'''
+
 [tasks.test-tear]
 description = "Run Tear model-based test suite across core, protocol, tokens, layout, workflow, extension, and service state machines"
 raw_args = true
