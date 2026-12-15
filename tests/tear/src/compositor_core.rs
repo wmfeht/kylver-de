@@ -2,10 +2,21 @@ use std::collections::BTreeSet;
 
 use kylver_core::{
     Action, ActiveGrab, CompositorState, Direction, Effect, MAX_MASTER_RATIO, MIN_MASTER_RATIO,
-    Rect, ResizeEdges, Size, WindowId, reduce,
+    Rect, ResizeEdges, Size, WindowId, WindowPose, WindowState, reduce,
 };
 use serde::{Deserialize, Serialize};
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
+
+// Windows created during global overview start with a default pose. Closing it
+// restores that pose until their workspace is laid out on a visible output.
+pub(super) fn valid_pose_size(state: &CompositorState, win: &WindowState) -> bool {
+    let pose = &win.desired_pose;
+    if pose.hidden || (pose.rect.width > 0.0 && pose.rect.height > 0.0) {
+        return true;
+    }
+    let offscreen = !state.is_overview_active() && !state.is_workspace_visible(win.workspace);
+    offscreen && win.desired_pose == WindowPose::default()
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum CoreAction {
@@ -103,6 +114,45 @@ pub struct CoreApp {
     pub state: CompositorState,
     pub last_effects: Vec<Effect>,
     pub post_check_err: Option<(String, String)>,
+}
+
+fn check_activation(app: &CoreApp) -> Result<(), Failure> {
+    let s = &app.state;
+    // Move grabs, like overview, defer activation until configure resumes.
+    if matches!(s.active_grab(), Some(ActiveGrab::Move { .. })) {
+        if app
+            .last_effects
+            .iter()
+            .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        {
+            return Err(Failure::assert(
+                "move-no-configure",
+                "configured during move",
+            ));
+        }
+        return Ok(());
+    }
+    if s.is_overview_active() {
+        return Ok(());
+    }
+    for &id in s.window_order() {
+        let win = s.window(id).unwrap();
+        let expected_activated = s.focused_window() == Some(id);
+        if win.activated != expected_activated {
+            return Err(Failure::assert(
+                "activated-matches-focus",
+                format!(
+                    "window {:?} (ws {}) activated={} but focused={:?} (active ws {})",
+                    id,
+                    win.workspace,
+                    win.activated,
+                    s.focused_window(),
+                    s.active_workspace()
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -555,27 +605,8 @@ impl Test for CompositorCoreTest {
             ));
         }
 
-        // 5. Activated flag agrees with focused_window on every window (outside overview, which
-        // intentionally suppresses ConfigureWindow).
-        if !s.is_overview_active() {
-            for &id in s.window_order() {
-                let win = s.window(id).unwrap();
-                let expected_activated = s.focused_window() == Some(id);
-                if win.activated != expected_activated {
-                    return Err(Failure::assert(
-                        "activated-matches-focus",
-                        format!(
-                            "window {:?} (ws {}) activated={} but focused={:?} (active ws {})",
-                            id,
-                            win.workspace,
-                            win.activated,
-                            s.focused_window(),
-                            s.active_workspace()
-                        ),
-                    ));
-                }
-            }
-        }
+        // 5. Activation follows focus when configure is not deferred.
+        check_activation(app)?;
 
         // 6. Active grab references an existing window on the active workspace, and drop target is valid.
         if let Some(grab) = s.active_grab() {
@@ -636,7 +667,7 @@ impl Test for CompositorCoreTest {
                     format!("window {:?} has non-finite pose: {:?}", id, p),
                 ));
             }
-            if !p.hidden && (p.rect.width <= 0.0 || p.rect.height <= 0.0) {
+            if !valid_pose_size(s, win) {
                 return Err(Failure::assert(
                     "pose-positive-size",
                     format!("visible window {:?} has non-positive rect {:?}", id, p.rect),
@@ -672,27 +703,29 @@ impl Test for CompositorCoreTest {
                     ),
                 ));
             }
+            // Global overview covers the entire window order across workspaces.
+            let all: BTreeSet<_> = ov.all_items.iter().copied().collect();
+            if all != seen || all.len() != ov.all_items.len() {
+                return Err(Failure::assert(
+                    "overview-global-windows",
+                    format!("overview {:?} does not cover {seen:?} once", ov.all_items),
+                ));
+            }
             for &oid in &ov.items {
-                if s.window(oid)
-                    .is_none_or(|w| w.workspace != s.active_workspace())
-                {
+                if !all.contains(&oid) {
                     return Err(Failure::assert(
                         "overview-item-valid",
-                        format!(
-                            "overview item {:?} missing or not on active ws {}",
-                            oid,
-                            s.active_workspace()
-                        ),
+                        format!("overview item {oid:?} missing from global window order"),
                     ));
                 }
             }
-            if let Some(sel) = ov.selected {
-                if !ov.items.contains(&sel) {
-                    return Err(Failure::assert(
-                        "overview-selected-in-items",
-                        format!("overview selected {:?} not in items {:?}", sel, ov.items),
-                    ));
-                }
+            if let Some(sel) = ov.selected
+                && !ov.items.contains(&sel)
+            {
+                return Err(Failure::assert(
+                    "overview-selected-in-items",
+                    format!("overview selected {:?} not in items {:?}", sel, ov.items),
+                ));
             }
         }
 
