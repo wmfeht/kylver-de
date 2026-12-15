@@ -434,23 +434,20 @@ fn keyboard_led_tracker_adds_dedups_and_syncs_keyboards() {
 
     // Non-keyboard device (mouse/touchpad) is ignored without touching LEDs.
     let mouse = FakeLedDevice::new("event4", false);
-    assert_eq!(
-        (
-            tracker.is_empty(),
-            tracker.on_device_added(mouse.clone(), caps_only),
-            tracker.on_device_removed(&mouse)
-        ),
-        (true, false, false)
-    );
+    assert!(tracker.is_empty());
+    assert!(!tracker.on_device_added(mouse.clone(), caps_only));
+    assert!(tracker.is_empty());
+    assert!(!tracker.on_device_removed(&mouse));
 
     // Adding a keyboard applies LedState; duplicate sysname deduplicates without growing map.
     let added_ev3 = tracker.on_device_added(FakeLedDevice::new("event3", true), caps_only);
     assert_eq!(
         (
             added_ev3,
+            tracker.len(),
             tracker.get("event3").expect("event3").updates.clone()
         ),
-        (true, vec![LibinputLed::CAPSLOCK])
+        (true, 1, vec![LibinputLed::CAPSLOCK])
     );
 
     let dedup_ev3 = tracker.on_device_added(FakeLedDevice::new("event3", true), caps_and_num);
@@ -502,24 +499,23 @@ fn keyboard_led_tracker_flushes_reapplies_on_resume_and_removes_devices() {
     );
     assert_eq!(added, (true, true));
 
-    let results = (
-        tracker.flush_pending(None),
-        tracker.flush_pending(Some(all_on)),
-        tracker.reapply_on_resume(all_on),
-    );
-    let expected = vec![
-        LibinputLed::CAPSLOCK | LibinputLed::NUMLOCK,
-        all_leds,
-        all_leds,
-    ];
-    assert_eq!(
-        (
-            results,
-            &tracker.get("event3").expect("event3").updates,
-            &tracker.get("event9").expect("event9").updates
-        ),
-        ((None, Some(2), 2), &expected, &expected)
-    );
+    let initial = LibinputLed::CAPSLOCK | LibinputLed::NUMLOCK;
+    assert_eq!(tracker.flush_pending(None), None);
+    assert_eq!(tracker.flush_pending(Some(all_on)), Some(2));
+    for name in ["event3", "event9"] {
+        let device = tracker.get(name).expect("tracked keyboard");
+        assert_eq!(device.updates, [initial, all_leds], "flush {name}");
+    }
+
+    assert_eq!(tracker.reapply_on_resume(all_on), 2);
+    for name in ["event3", "event9"] {
+        let device = tracker.get(name).expect("tracked keyboard");
+        assert_eq!(
+            device.updates,
+            [initial, all_leds, all_leds],
+            "resume {name}"
+        );
+    }
 
     let removed_dev = FakeLedDevice::new("event3", true);
     let rm = (

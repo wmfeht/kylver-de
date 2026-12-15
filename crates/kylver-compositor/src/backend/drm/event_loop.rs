@@ -60,20 +60,16 @@ struct OutputScheduleSummary {
 }
 
 struct RenderPassFlags {
-    animating: bool,
-    deco_updated: bool,
-    wallpaper_updated: bool,
-    rune_pending: bool,
     shell_pending: bool,
-    has_crossfades: bool,
+    global_scene_work: bool,
 }
 
 fn has_global_scene_work(rt: &DrmRuntime, animating: bool) -> bool {
-    let scene_anim = animating
-        | rt.scene.has_active_crossfades()
-        | rt.scene.has_active_wallpaper_animation()
-        | rt.state.rune_surfaces.has_pending_commits();
-    scene_anim | has_post_render_capture_work(rt)
+    let animation_active =
+        animating || rt.scene.has_active_crossfades() || rt.scene.has_active_wallpaper_animation();
+    animation_active
+        || rt.state.rune_surfaces.has_pending_commits()
+        || has_post_render_capture_work(rt)
 }
 
 fn slot_has_panel_commit_work(slot: &DrmOutputSlot, shell_has_commits: bool) -> bool {
@@ -83,14 +79,12 @@ fn slot_has_panel_commit_work(slot: &DrmOutputSlot, shell_has_commits: bool) -> 
 fn slot_has_scheduled_work(
     rt_state: &crate::state::KylverState,
     slot: &DrmOutputSlot,
-    global_scene_work: bool,
-    shell_has_commits: bool,
+    flags: &RenderPassFlags,
 ) -> bool {
-    slot.needs_redraw
-        | slot.first_frame
-        | global_scene_work
-        | slot_has_panel_commit_work(slot, shell_has_commits)
-        | rt_state
+    let scene_work = slot.needs_redraw || slot.first_frame || flags.global_scene_work;
+    scene_work
+        || slot_has_panel_commit_work(slot, flags.shell_pending)
+        || rt_state
             .session_lock
             .is_output_pending_locked(slot.output_id)
 }
@@ -100,8 +94,7 @@ struct SlotScheduleScanCtx<'a> {
     async_flip_caps: crate::presentation::DrmAsyncFlipCaps,
     sched_cfg: FrameSchedulingConfig,
     loop_now: Instant,
-    global_scene_work: bool,
-    shell_has_commits: bool,
+    flags: RenderPassFlags,
 }
 
 enum SlotScheduleOutcome {
@@ -142,8 +135,10 @@ fn collect_output_schedule_summary(
         async_flip_caps: rt.async_flip_caps,
         sched_cfg: rt.effective_frame_scheduling_config(),
         loop_now,
-        global_scene_work: has_global_scene_work(rt, animating),
-        shell_has_commits: rt.state.shell.has_pending_commits(),
+        flags: RenderPassFlags {
+            global_scene_work: has_global_scene_work(rt, animating),
+            shell_pending: rt.state.shell.has_pending_commits(),
+        },
     };
     let mut any_active_output = false;
     let mut any_render_work = false;
@@ -157,12 +152,7 @@ fn collect_output_schedule_summary(
         }
         any_active_output = true;
         any_vblank_pending |= slot.vblank_pending;
-        if !slot_has_scheduled_work(
-            ctx.state,
-            slot,
-            ctx.global_scene_work,
-            ctx.shell_has_commits,
-        ) {
+        if !slot_has_scheduled_work(ctx.state, slot, &ctx.flags) {
             slot.scheduler.clear_deferred_target();
             continue;
         }
@@ -211,15 +201,17 @@ fn sync_late_latch_deadline(
     }
 }
 
+fn has_client_wait(rt: &DrmRuntime) -> bool {
+    rt.state.shell.any_wants_next_frame()
+        || rt.state.rune_surfaces.any_wants_next_frame()
+        || rt.ipc_server.as_ref().is_some_and(IpcServer::has_active_io)
+}
+
 fn has_async_background_wait(rt: &DrmRuntime, any_vblank_pending: bool) -> bool {
     let has_pending_wgpu_drain = !any_vblank_pending
         && (rt.explicit_sync.in_flight_batch_count() > 0 || rt.wgpu_maintenance.is_dirty());
-    rt.state.shell.any_wants_next_frame()
-        | rt.state.rune_surfaces.any_wants_next_frame()
-        | rt.ipc_server.as_ref().is_some_and(IpcServer::has_active_io)
-        | !rt.pending_release_syncs.is_empty()
-        | has_pending_wgpu_drain
-        | rt.state.clipboard_persistence.has_pending_async_work()
+    let pending_io = has_client_wait(rt) || !rt.pending_release_syncs.is_empty();
+    pending_io || has_pending_wgpu_drain || rt.state.clipboard_persistence.has_pending_async_work()
 }
 
 fn inactive_wait_timeout(has_async_wait: bool) -> Duration {
@@ -279,6 +271,10 @@ fn idle_pacing_for_slot(
     IdleFrameCallbackPacing::from_sources(refresh_mhz, sources)
 }
 
+fn slot_available_for_frame(slot: &DrmOutputSlot) -> bool {
+    slot.is_active() && !slot.vblank_pending
+}
+
 fn tighten_wait_for_frame_callbacks(
     rt: &DrmRuntime,
     summary: &OutputScheduleSummary,
@@ -288,7 +284,7 @@ fn tighten_wait_for_frame_callbacks(
         return wait_timeout;
     }
     for (&output_id, slot) in &rt.outputs {
-        if !slot.is_active() || slot.vblank_pending {
+        if !slot_available_for_frame(slot) {
             continue;
         }
         if has_visible_pending_frame_callbacks_for_output(&rt.state, output_id) {
@@ -483,8 +479,9 @@ fn poll_runtime_reloads_and_outputs(rt: &mut DrmRuntime) {
     rt.state.poll_plugin_reloads();
     reapply_pending_device_config(rt);
     let _ = rt.state.poll_capture_completions();
-    let timer_dirty = rt.state.tick_stash_suspend(Instant::now()) | rt.state.tick_night_light();
-    if timer_dirty {
+    let stash_changed = rt.state.tick_stash_suspend(Instant::now());
+    let night_light_changed = rt.state.tick_night_light();
+    if stash_changed || night_light_changed {
         rt.mark_all_enabled_outputs_dirty();
     }
     if rt.session_active {
@@ -501,7 +498,7 @@ fn poll_runtime_reloads_and_outputs(rt: &mut DrmRuntime) {
     }
 }
 
-fn prepare_scene_for_render(rt: &mut DrmRuntime, animating: &mut bool) -> RenderPassFlags {
+fn advance_scene_animations(rt: &mut DrmRuntime, animating: &mut bool) {
     let was_animating = *animating;
     *animating = rt.state.tick_animations();
     let state_needs_redraw = rt.state.take_needs_redraw();
@@ -509,6 +506,9 @@ fn prepare_scene_for_render(rt: &mut DrmRuntime, animating: &mut bool) -> Render
     if state_needs_redraw || animation_finished {
         rt.mark_all_enabled_outputs_dirty();
     }
+}
+
+fn sync_scene_assets(rt: &mut DrmRuntime) -> bool {
     let deco_updated = rt.scene.sync_window_decorations(
         rt.panel_host.context(),
         rt.panel_host.context_generation(),
@@ -518,42 +518,26 @@ fn prepare_scene_for_render(rt: &mut DrmRuntime, animating: &mut bool) -> Render
         rt.wgpu_maintenance.mark_dirty();
     }
     let wallpaper_updated = rt.scene.sync_wallpaper(&rt.state);
-    if deco_updated || wallpaper_updated {
+    let assets_changed = deco_updated || wallpaper_updated;
+    if assets_changed {
         // Persist one-shot dirty flags onto every active output slot so deferred late-latch
         // renders never drop decoration or wallpaper updates.
         rt.mark_all_enabled_outputs_dirty();
     }
+    assets_changed
+}
+
+fn prepare_scene_for_render(rt: &mut DrmRuntime, animating: &mut bool) -> RenderPassFlags {
+    advance_scene_animations(rt, animating);
+    let assets_changed = sync_scene_assets(rt);
+    let rune_pending = rt.state.rune_surfaces.has_pending_commits();
+    let shell_pending = rt.state.shell.has_pending_commits();
+    let has_crossfades = rt.scene.has_active_crossfades();
+    let scene_changed = assets_changed || rune_pending || has_crossfades;
     RenderPassFlags {
-        animating: *animating,
-        deco_updated,
-        wallpaper_updated,
-        rune_pending: rt.state.rune_surfaces.has_pending_commits(),
-        shell_pending: rt.state.shell.has_pending_commits(),
-        has_crossfades: rt.scene.has_active_crossfades(),
+        shell_pending,
+        global_scene_work: *animating || scene_changed,
     }
-}
-
-const fn has_global_render_pass_flags(flags: &RenderPassFlags) -> bool {
-    flags.animating
-        | flags.deco_updated
-        | flags.wallpaper_updated
-        | flags.rune_pending
-        | flags.has_crossfades
-}
-
-fn slot_has_render_pass_work(
-    rt: &DrmRuntime,
-    slot: &DrmOutputSlot,
-    flags: &RenderPassFlags,
-) -> bool {
-    let slot_local = slot.needs_redraw
-        | slot.first_frame
-        | slot_has_panel_commit_work(slot, flags.shell_pending);
-    slot_local
-        | has_global_render_pass_flags(flags)
-        | rt.state
-            .session_lock
-            .is_output_pending_locked(slot.output_id)
 }
 
 fn slot_is_ready_to_render(
@@ -563,7 +547,7 @@ fn slot_is_ready_to_render(
     sched: (Instant, FrameSchedulingConfig),
 ) -> bool {
     let (render_now, sched_cfg) = sched;
-    if !slot.is_active() || slot.vblank_pending {
+    if !slot_available_for_frame(slot) {
         return false;
     }
     if slot
@@ -572,7 +556,7 @@ fn slot_is_ready_to_render(
     {
         return false;
     }
-    if !slot_has_render_pass_work(rt, slot, flags) {
+    if !slot_has_scheduled_work(&rt.state, slot, flags) {
         return false;
     }
     let frame_interval = slot_frame_interval(slot);
@@ -606,8 +590,8 @@ fn render_ready_outputs(rt: &mut DrmRuntime, ready_output_ids: Vec<OutputId>) ->
 
 fn has_post_render_capture_work(rt: &DrmRuntime) -> bool {
     rt.state.capture.has_work_due()
-        | rt.state.has_due_image_copy_captures()
-        | (rt.scene.capture_readback.in_flight_count() > 0)
+        || rt.state.has_due_image_copy_captures()
+        || rt.scene.capture_readback.in_flight_count() > 0
 }
 
 fn run_post_render_captures_and_sync(rt: &mut DrmRuntime, rendered_any_output: bool) {
@@ -689,7 +673,7 @@ fn pace_idle_client_frame_callbacks(rt: &mut DrmRuntime) {
     let idle_output_ids: Vec<(OutputId, Option<OutputId>)> = rt
         .outputs
         .values()
-        .filter(|s| s.is_active() && !s.vblank_pending)
+        .filter(|slot| slot_available_for_frame(slot))
         .map(|s| (s.output_id, s.mirror_of))
         .collect();
     for (output_id, mirror_source) in idle_output_ids {
@@ -699,11 +683,7 @@ fn pace_idle_client_frame_callbacks(rt: &mut DrmRuntime) {
 }
 
 fn drive_active_outputs_frame_pass(rt: &mut DrmRuntime, animating: &mut bool) {
-    let any_slot_not_pending = rt
-        .outputs
-        .values()
-        .any(|s| s.is_active() && !s.vblank_pending);
-    if any_slot_not_pending {
+    if rt.outputs.values().any(slot_available_for_frame) {
         let flags = prepare_scene_for_render(rt, animating);
         let sched = (Instant::now(), rt.effective_frame_scheduling_config());
         let ready_output_ids: Vec<OutputId> = rt

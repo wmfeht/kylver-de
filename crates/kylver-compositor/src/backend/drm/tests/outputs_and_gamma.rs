@@ -1,6 +1,11 @@
 use std::{cell::RefCell, collections::HashSet, io};
 
-use super::super::gamma::{DrmGammaController, GammaDevice};
+use smithay::reexports::drm::{
+    Device,
+    control::{Device as ControlDevice, ResourceHandle},
+};
+
+use super::super::gamma::{DrmGammaController, GammaDevice, LegacySetGamma};
 use super::*;
 use crate::gamma_control::GammaLut;
 
@@ -11,18 +16,20 @@ struct FakeGammaDrmState {
     created_blobs: Vec<(u64, usize)>,
     destroyed_blobs: Vec<u64>,
     set_prop_calls: Vec<(u32, u32, u64)>,
-    legacy_set_gamma_calls: Vec<(u32, GammaLut)>,
+    legacy_set_gamma_calls: Vec<(u32, [Vec<u16>; 3])>,
     fail_set_property: bool,
     fail_legacy_set_gamma: bool,
 }
 
 struct FakeGammaDrmDevice {
+    device: UnsupportedDrmDevice,
     state: RefCell<FakeGammaDrmState>,
 }
 
 impl FakeGammaDrmDevice {
     fn new() -> Self {
         Self {
+            device: UnsupportedDrmDevice::new(),
             state: RefCell::new(FakeGammaDrmState {
                 next_blob_id: 200,
                 ..FakeGammaDrmState::default()
@@ -31,45 +38,56 @@ impl FakeGammaDrmDevice {
     }
 }
 
-impl GammaDevice for FakeGammaDrmDevice {
-    fn create_gamma_blob<const N: usize>(&self, _bytes: &[u8; N]) -> anyhow::Result<u64> {
+impl AsFd for FakeGammaDrmDevice {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.device.as_fd()
+    }
+}
+
+impl Device for FakeGammaDrmDevice {}
+
+impl ControlDevice for FakeGammaDrmDevice {
+    fn create_property_blob<T>(&self, data: &T) -> io::Result<property::Value<'static>> {
         let mut st = self.state.borrow_mut();
         let id = st.next_blob_id;
         st.next_blob_id += 1;
         st.live_blobs.insert(id);
-        st.created_blobs.push((id, N));
-        Ok(id)
+        st.created_blobs.push((id, std::mem::size_of_val(data)));
+        Ok(property::Value::Blob(id))
     }
 
-    fn set_gamma_blob(
+    fn set_property<T: ResourceHandle>(
         &self,
-        crtc: crtc::Handle,
+        handle: T,
         prop: property::Handle,
-        id: u64,
+        id: property::RawValue,
     ) -> io::Result<()> {
         let mut st = self.state.borrow_mut();
-        st.set_prop_calls.push((crtc.into(), prop.into(), id));
+        st.set_prop_calls.push((handle.into(), prop.into(), id));
         if st.fail_set_property {
             return Err(io::Error::other("simulated GAMMA_LUT set_property error"));
         }
         Ok(())
     }
 
-    fn destroy_gamma_blob(&self, id: u64) -> io::Result<()> {
+    fn destroy_property_blob(&self, id: u64) -> io::Result<()> {
         let mut st = self.state.borrow_mut();
         st.live_blobs.remove(&id);
         st.destroyed_blobs.push(id);
         Ok(())
     }
+}
 
-    fn set_legacy_gamma(&self, crtc: crtc::Handle, lut: &GammaLut) -> io::Result<()> {
-        let mut st = self.state.borrow_mut();
-        st.legacy_set_gamma_calls.push((crtc.into(), lut.clone()));
+impl GammaDevice for FakeGammaDrmDevice {
+    const SET_GAMMA: LegacySetGamma<Self> = |drm, crtc, red, green, blue| {
+        let mut st = drm.state.borrow_mut();
+        st.legacy_set_gamma_calls
+            .push((crtc.into(), [red.to_vec(), green.to_vec(), blue.to_vec()]));
         if st.fail_legacy_set_gamma {
             return Err(io::Error::other("simulated legacy set_gamma error"));
         }
         Ok(())
-    }
+    };
 }
 
 #[test]
@@ -95,14 +113,14 @@ fn drm_gamma_controller_blob_lifecycle_dedup_and_zero_leak_error_cleanup() {
     );
 
     // 2. Identical LUT is deduplicated with ZERO ioctls.
-    let calls_before = drm.state.borrow().set_prop_calls.len();
+    assert_eq!(drm.state.borrow().set_prop_calls, [(42, 88, 200)]);
     assert_eq!(
         (
             ctrl.apply_lut(&drm, crtc, &lut_a).expect("dedup lut_a"),
             drm.state.borrow().set_prop_calls.len(),
             drm.state.borrow().created_blobs.len(),
         ),
-        (true, calls_before, 1)
+        (true, 1, 1)
     );
 
     // 3. Replacing with a new LUT creates blob 201, commits it, and destroys old blob 200.
@@ -160,6 +178,9 @@ fn drm_gamma_controller_falls_back_to_legacy_set_gamma_and_resets_to_identity() 
 
     let mut warm = GammaLut::identity(256);
     warm.red[255] = 0xE000;
+    warm.green[255] = 0xC000;
+    warm.blue[255] = 0xA000;
+    let expected = [warm.red.clone(), warm.green.clone(), warm.blue.clone()];
     assert!(
         ctrl.apply_lut(&drm, crtc, &warm)
             .expect("apply legacy gamma")
@@ -167,7 +188,7 @@ fn drm_gamma_controller_falls_back_to_legacy_set_gamma_and_resets_to_identity() 
     assert!(drm.state.borrow().created_blobs.is_empty());
     assert_eq!(
         drm.state.borrow().legacy_set_gamma_calls,
-        vec![(43, warm.clone())]
+        [(43, expected.clone())]
     );
 
     // Deduplicated on repeat.
@@ -177,11 +198,15 @@ fn drm_gamma_controller_falls_back_to_legacy_set_gamma_and_resets_to_identity() 
     );
     assert_eq!(drm.state.borrow().legacy_set_gamma_calls.len(), 1);
 
-    // Reset restores identity ramp (`red[255] == 0xFFFF`).
+    // Reset restores the full identity ramp on every channel.
     ctrl.reset(&drm, crtc);
+    let identity = GammaLut::identity(256);
     assert_eq!(
         drm.state.borrow().legacy_set_gamma_calls,
-        vec![(43, warm), (43, GammaLut::identity(256))]
+        [
+            (43, expected),
+            (43, [identity.red, identity.green, identity.blue])
+        ]
     );
 }
 

@@ -360,7 +360,10 @@ fn submit_drm_cursor_plane_move_uses_nonblock_only_and_handles_ebusy_and_errors(
     ));
     submit_drm_cursor_plane_move(&drm, plane, props, (136, 114)).expect("move");
     last = moved;
-    let flags = drm.state.borrow().commits[0];
+    assert_eq!(
+        drm.state.borrow().commits.as_slice(),
+        &[AtomicCommitFlags::NONBLOCK.bits()]
+    );
     let disallowed = (AtomicCommitFlags::PAGE_FLIP_EVENT
         | AtomicCommitFlags::ALLOW_MODESET
         | AtomicCommitFlags::PAGE_FLIP_ASYNC)
@@ -368,10 +371,9 @@ fn submit_drm_cursor_plane_move_uses_nonblock_only_and_handles_ebusy_and_errors(
     assert_eq!(
         (
             atomic_cursor_has_pending_update(false, tracker, moved, last),
-            flags,
-            flags & disallowed,
+            drm.state.borrow().commits[0] & disallowed,
         ),
-        (false, AtomicCommitFlags::NONBLOCK.bits(), 0)
+        (false, 0)
     );
 
     submit_drm_cursor_plane_move(&drm, plane, props, (-4, -6)).expect("negative origin");

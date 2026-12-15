@@ -13,44 +13,19 @@ use crate::{
     night_light::apply_output_color_plan,
 };
 
-/// Write operations needed after probing a CRTC. Keep the three legacy channels together and
-/// the atomic payload sized: `create_property_blob` uses the size of its argument's type.
-pub(super) trait GammaDevice {
-    fn create_gamma_blob<const N: usize>(&self, bytes: &[u8; N]) -> anyhow::Result<u64>;
-    fn set_gamma_blob(&self, crtc: crtc::Handle, prop: property::Handle, id: u64)
-    -> io::Result<()>;
-    fn destroy_gamma_blob(&self, id: u64) -> io::Result<()>;
-    fn set_legacy_gamma(&self, crtc: crtc::Handle, lut: &GammaLut) -> io::Result<()>;
-}
+pub(super) type LegacySetGamma<D> = fn(&D, crtc::Handle, &[u16], &[u16], &[u16]) -> io::Result<()>;
 
-impl<D: ControlDevice> GammaDevice for D {
-    fn create_gamma_blob<const N: usize>(&self, bytes: &[u8; N]) -> anyhow::Result<u64> {
-        let value = self
-            .create_property_blob(bytes)
-            .context("failed to create DRM GAMMA_LUT property blob")?;
-        let Some(id) = value.as_blob() else {
-            bail!("DRM create_property_blob returned non-blob property value: {value:?}");
-        };
-        Ok(id)
-    }
-
-    fn set_gamma_blob(
-        &self,
-        crtc: crtc::Handle,
-        prop: property::Handle,
-        id: u64,
-    ) -> io::Result<()> {
-        self.set_property(crtc, prop, id)
-    }
-
-    fn destroy_gamma_blob(&self, id: u64) -> io::Result<()> {
-        self.destroy_property_blob(id)
-    }
+/// Select the unbound ioctl per device so tests can observe the exact channel order used
+/// by both LUT uploads and identity resets.
+pub(super) trait GammaDevice: ControlDevice + Sized {
+    const SET_GAMMA: LegacySetGamma<Self> = Self::set_gamma;
 
     fn set_legacy_gamma(&self, crtc: crtc::Handle, lut: &GammaLut) -> io::Result<()> {
-        self.set_gamma(crtc, &lut.red, &lut.green, &lut.blue)
+        (Self::SET_GAMMA)(self, crtc, &lut.red, &lut.green, &lut.blue)
     }
 }
+
+impl GammaDevice for smithay::backend::drm::DrmDevice {}
 
 /// Creates a DRM property blob for a serialized `struct drm_color_lut` slice (`8` bytes/entry)
 /// using exact heap-allocated fixed-size arrays (100% safe Rust, zero stack bloat).
@@ -58,7 +33,7 @@ impl<D: ControlDevice> GammaDevice for D {
 /// Returns `Ok(None)` if `blob_bytes.len()` does not match a standard kernel LUT entry count so
 /// [`DrmGammaController`] can fall back transparently to legacy `ControlDevice::set_gamma`.
 fn create_gamma_lut_property_blob(
-    drm: &impl GammaDevice,
+    drm: &impl ControlDevice,
     blob_bytes: &[u8],
 ) -> anyhow::Result<Option<u64>> {
     if !blob_bytes.len().is_multiple_of(8) {
@@ -83,7 +58,7 @@ fn create_gamma_lut_property_blob(
 }
 
 fn create_fixed_gamma_blob<const N: usize>(
-    drm: &impl GammaDevice,
+    drm: &impl ControlDevice,
     blob_bytes: &[u8],
     entries: usize,
 ) -> anyhow::Result<Option<u64>> {
@@ -94,7 +69,13 @@ fn create_fixed_gamma_blob<const N: usize>(
         .map_err(|_| {
             anyhow::anyhow!("gamma LUT blob byte length mismatch for {entries} entries")
         })?;
-    drm.create_gamma_blob(&boxed).map(Some)
+    let value = drm
+        .create_property_blob(&*boxed)
+        .context("failed to create DRM GAMMA_LUT property blob")?;
+    let Some(id) = value.as_blob() else {
+        bail!("DRM create_property_blob returned non-blob property value: {value:?}");
+    };
+    Ok(Some(id))
 }
 
 /// Safe controller managing a DRM/KMS CRTC's `"GAMMA_LUT"` blob property with zero-leak error
@@ -205,7 +186,7 @@ impl DrmGammaController {
 
     fn try_apply_atomic_lut(
         &mut self,
-        drm: &impl GammaDevice,
+        drm: &impl ControlDevice,
         crtc: crtc::Handle,
         lut: &GammaLut,
     ) -> anyhow::Result<bool> {
@@ -217,7 +198,7 @@ impl DrmGammaController {
             return Ok(false);
         };
 
-        if let Err(err) = drm.set_gamma_blob(crtc, prop, new_blob_id) {
+        if let Err(err) = drm.set_property(crtc, prop, new_blob_id) {
             // Kernel CRTC state is uncertain; invalidate dedup cache while preserving
             // `active_blob` so the previous owned blob is cleaned up on next commit/reset.
             self.applied_lut = None;
@@ -245,7 +226,7 @@ impl DrmGammaController {
 
     fn replace_active_blob(
         &mut self,
-        drm: &impl GammaDevice,
+        drm: &impl ControlDevice,
         crtc: crtc::Handle,
         new_blob_id: u64,
     ) {
@@ -300,11 +281,11 @@ impl DrmGammaController {
 
     fn reset_atomic_gamma(
         &mut self,
-        drm: &impl GammaDevice,
+        drm: &impl ControlDevice,
         crtc: crtc::Handle,
         prop: property::Handle,
     ) {
-        if let Err(err) = drm.set_gamma_blob(crtc, prop, 0) {
+        if let Err(err) = drm.set_property(crtc, prop, 0) {
             warn!(
                 ?crtc,
                 error = %err,
@@ -431,8 +412,13 @@ fn validate_lut_length(
     Ok(())
 }
 
-fn destroy_blob_with_warn(drm: &impl GammaDevice, crtc: crtc::Handle, blob_id: u64, message: &str) {
-    if let Err(err) = drm.destroy_gamma_blob(blob_id) {
+fn destroy_blob_with_warn(
+    drm: &impl ControlDevice,
+    crtc: crtc::Handle,
+    blob_id: u64,
+    message: &str,
+) {
+    if let Err(err) = drm.destroy_property_blob(blob_id) {
         warn!(?crtc, blob = blob_id, error = %err, "{message}");
     }
 }
@@ -518,7 +504,7 @@ struct NightLightSyncInput {
 }
 
 fn apply_slot_pending_gamma(
-    drm: &impl ControlDevice,
+    drm: &impl GammaDevice,
     slot: &mut super::runtime::DrmOutputSlot,
     output_id: OutputId,
     pending_gamma: Option<PendingGammaUpdate>,

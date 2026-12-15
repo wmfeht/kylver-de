@@ -51,6 +51,9 @@ fn drm_frame_callbacks_visit_visible_ime_popups_unlocked_and_skip_when_locked() 
     let mut req2 = raw_wl_msg(6, 3, &[10]);
     req2.extend_from_slice(&raw_wl_msg(6, 6, &[]));
     let _ = pump_raw_wl(&mut cli, &req2, &mut display, &mut state);
+    assert!(has_visible_pending_frame_callbacks_for_output(
+        &state, output_id
+    ));
     let (popup_surface, popup_origin) = {
         let entry = state.ime.visible_popups()[0];
         (entry.surface.clone(), entry.origin)
