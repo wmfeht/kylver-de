@@ -12,6 +12,8 @@
 //! All logic in this module is 100% safe, Smithay-free Rust (zero `unsafe`) so it can be
 //! exhaustively verified without physical DRM/KMS hardware.
 
+mod scene;
+
 use std::collections::{HashMap, VecDeque};
 
 use kylver_core::Rect;
@@ -106,7 +108,7 @@ pub fn project_logical_rect_to_physical(
     transform: OutputTransform,
     expand_px: u32,
 ) -> Option<PhysicalRect> {
-    if phys_size.0 == 0 || phys_size.1 == 0 {
+    if empty_size(phys_size) {
         return None;
     }
     let phys = logical_rect_to_physical_transformed(
@@ -116,16 +118,25 @@ pub fn project_logical_rect_to_physical(
         output_scale,
         transform,
     );
-    if !phys.x.is_finite()
-        || !phys.y.is_finite()
-        || !phys.width.is_finite()
-        || !phys.height.is_finite()
-        || phys.width <= 0.0
-        || phys.height <= 0.0
-    {
+    if !phys.x.is_finite() || !phys.y.is_finite() {
         return None;
     }
+    if !valid_extent(phys) {
+        return None;
+    }
+    let base = clipped_pixels(phys, phys_size)?;
+    if expand_px > 0 {
+        base.inflate(expand_px, phys_size.0, phys_size.1)
+    } else {
+        Some(base)
+    }
+}
 
+fn valid_extent(rect: Rect) -> bool {
+    rect.width.is_finite() && rect.height.is_finite() && rect.width > 0.0 && rect.height > 0.0
+}
+
+fn clipped_pixels(phys: Rect, phys_size: (u32, u32)) -> Option<PhysicalRect> {
     let pw = phys_size.0 as f32;
     let ph = phys_size.1 as f32;
     let x0_f = phys.x.floor();
@@ -133,7 +144,10 @@ pub fn project_logical_rect_to_physical(
     let x1_f = (phys.x + phys.width).ceil();
     let y1_f = (phys.y + phys.height).ceil();
 
-    if x1_f <= 0.0 || y1_f <= 0.0 || x0_f >= pw || y0_f >= ph {
+    if x1_f <= 0.0 || y1_f <= 0.0 {
+        return None;
+    }
+    if x0_f >= pw || y0_f >= ph {
         return None;
     }
 
@@ -146,12 +160,7 @@ pub fn project_logical_rect_to_physical(
     if w == 0 || h == 0 {
         return None;
     }
-    let base = PhysicalRect::new(x0, y0, w, h);
-    if expand_px > 0 {
-        base.inflate(expand_px, phys_size.0, phys_size.1)
-    } else {
-        Some(base)
-    }
+    Some(PhysicalRect::new(x0, y0, w, h))
 }
 
 /// Projects a buffer-coordinate client damage rectangle `(bx, by, bw, bh)` (as returned by
@@ -171,19 +180,10 @@ pub fn project_buffer_damage_to_logical(
 ) -> Option<Rect> {
     let (bx, by, bw, bh) = damage_rect;
     let (buf_w, buf_h) = buffer_size;
-    if bw == 0
-        || bh == 0
-        || buf_w == 0
-        || buf_h == 0
-        || !dst_rect.width.is_finite()
-        || !dst_rect.height.is_finite()
-        || dst_rect.width <= 0.0
-        || dst_rect.height <= 0.0
-        || !src_uv.width.is_finite()
-        || !src_uv.height.is_finite()
-        || src_uv.width <= 0.0
-        || src_uv.height <= 0.0
-    {
+    if empty_size((bw, bh)) || empty_size(buffer_size) {
+        return None;
+    }
+    if !valid_extent(dst_rect) || !valid_extent(src_uv) {
         return None;
     }
 
@@ -197,9 +197,21 @@ pub fn project_buffer_damage_to_logical(
         return None;
     }
 
-    // Transform normalized buffer coordinates into surface-local UV coordinates matching Wayland's
-    // counter-clockwise `wl_output::Transform` convention.
-    let (su0, su1, sv0, sv1) = match buffer_transform {
+    let uv = surface_uv(buffer_transform, (nx0, nx1), (ny0, ny1));
+    crop_to_viewport(uv, src_uv, dst_rect)
+}
+
+fn empty_size((w, h): (u32, u32)) -> bool {
+    w == 0 || h == 0
+}
+
+// Wayland's counter-clockwise transform from normalized buffer to surface UV coordinates.
+fn surface_uv(
+    buffer_transform: OutputTransform,
+    (nx0, nx1): (f32, f32),
+    (ny0, ny1): (f32, f32),
+) -> (f32, f32, f32, f32) {
+    match buffer_transform {
         OutputTransform::Normal => (nx0, nx1, ny0, ny1),
         OutputTransform::Rotate90 => (ny0, ny1, 1.0 - nx1, 1.0 - nx0),
         OutputTransform::Rotate180 => (1.0 - nx1, 1.0 - nx0, 1.0 - ny1, 1.0 - ny0),
@@ -208,8 +220,14 @@ pub fn project_buffer_damage_to_logical(
         OutputTransform::Flipped90 => (ny0, ny1, nx0, nx1),
         OutputTransform::Flipped180 => (nx0, nx1, 1.0 - ny1, 1.0 - ny0),
         OutputTransform::Flipped270 => (1.0 - ny1, 1.0 - ny0, 1.0 - nx1, 1.0 - nx0),
-    };
+    }
+}
 
+fn crop_to_viewport(
+    (su0, su1, sv0, sv1): (f32, f32, f32, f32),
+    src_uv: Rect,
+    dst_rect: Rect,
+) -> Option<Rect> {
     let uv_x0 = src_uv.x;
     let uv_y0 = src_uv.y;
     let uv_x1 = src_uv.x + src_uv.width;
@@ -289,97 +307,100 @@ pub fn coalesce_damage_rects(
     output_height: u32,
     max_clips: usize,
 ) -> FrameDamage {
-    if output_width == 0 || output_height == 0 {
+    if empty_size((output_width, output_height)) {
         return FrameDamage::Rects(Vec::new());
     }
     let cap = max_clips.max(1);
-    let mut work: Vec<PhysicalRect> = Vec::with_capacity(rects.len());
-    for rect in rects {
-        let Some(clamped) = rect.clamp_to(output_width, output_height) else {
-            continue;
-        };
-        if clamped.covers_output(output_width, output_height) {
-            return FrameDamage::Full;
-        }
-        work.push(clamped);
-    }
+    let Some(mut work) = clipped_damage(rects, output_width, output_height) else {
+        return FrameDamage::Full;
+    };
     if work.is_empty() {
         return FrameDamage::Rects(Vec::new());
     }
 
-    if merge_overlaps_in_place(&mut work, output_width, output_height) {
+    let size = (output_width, output_height);
+    if merge_overlaps_in_place(&mut work, size) {
         return FrameDamage::Full;
     }
 
-    while work.len() > cap {
-        let mut best_pair = (0_usize, 1_usize);
-        let mut best_overhead = u64::MAX;
-        for i in 0..work.len() {
-            for j in (i + 1)..work.len() {
-                let u = work[i].union(work[j]);
-                let overhead = u
-                    .area()
-                    .saturating_sub(work[i].area().saturating_add(work[j].area()));
-                if overhead < best_overhead {
-                    best_overhead = overhead;
-                    best_pair = (i, j);
-                }
-            }
-        }
-        let (i, j) = best_pair;
-        let combined = work[i].union(work[j]);
-        if combined.covers_output(output_width, output_height) {
-            return FrameDamage::Full;
-        }
-        work[i] = combined;
-        let _ = work.swap_remove(j);
-        if merge_overlaps_in_place(&mut work, output_width, output_height) {
-            return FrameDamage::Full;
-        }
+    if reduce_to_cap(&mut work, size, cap) {
+        return FrameDamage::Full;
     }
 
     // Deterministic canonical sort (top-to-bottom, left-to-right) for reproducible KMS blobs & tests.
     work.sort_by_key(|r| (r.y, r.x, r.width, r.height));
-    if work.len() == 1 && work[0].covers_output(output_width, output_height) {
+    if matches!(work.as_slice(), [only] if only.covers_output(output_width, output_height)) {
         FrameDamage::Full
     } else {
         FrameDamage::Rects(work)
     }
 }
 
-/// Merges overlapping or matching-edge adjacent rects in-place. Returns `true` if full output
-/// coverage was reached.
-fn merge_overlaps_in_place(
-    rects: &mut Vec<PhysicalRect>,
-    output_width: u32,
-    output_height: u32,
-) -> bool {
-    loop {
-        let mut merged_any = false;
-        'outer: for i in 0..rects.len() {
-            for j in (i + 1)..rects.len() {
-                let a = rects[i];
-                let b = rects[j];
-                let touching_x =
-                    (a.right() == b.x || b.right() == a.x) && a.y == b.y && a.height == b.height;
-                let touching_y =
-                    (a.bottom() == b.y || b.bottom() == a.y) && a.x == b.x && a.width == b.width;
-                if a.intersects(b) || touching_x || touching_y {
-                    let combined = a.union(b);
-                    if combined.covers_output(output_width, output_height) {
-                        return true;
-                    }
-                    rects[i] = combined;
-                    let _ = rects.swap_remove(j);
-                    merged_any = true;
-                    break 'outer;
-                }
-            }
-        }
-        if !merged_any {
-            return false;
+fn reduce_to_cap(work: &mut Vec<PhysicalRect>, size: (u32, u32), cap: usize) -> bool {
+    while work.len() > cap {
+        let pair = cheapest_pair(work);
+        if merge_pair(work, pair, size) || merge_overlaps_in_place(work, size) {
+            return true;
         }
     }
+    false
+}
+
+fn clipped_damage(rects: &[PhysicalRect], w: u32, h: u32) -> Option<Vec<PhysicalRect>> {
+    let mut work = Vec::with_capacity(rects.len());
+    for rect in rects.iter().filter_map(|r| r.clamp_to(w, h)) {
+        if rect.covers_output(w, h) {
+            return None;
+        }
+        work.push(rect);
+    }
+    Some(work)
+}
+
+fn pairs(len: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..len).flat_map(move |i| (i + 1..len).map(move |j| (i, j)))
+}
+
+fn cheapest_pair(rects: &[PhysicalRect]) -> (usize, usize) {
+    pairs(rects.len())
+        .min_by_key(|&(i, j)| {
+            let (a, b) = (rects[i], rects[j]);
+            a.union(b)
+                .area()
+                .saturating_sub(a.area().saturating_add(b.area()))
+        })
+        .expect("exceeding a positive clip cap requires at least two rectangles")
+}
+
+fn matching_edges(a: PhysicalRect, b: PhysicalRect) -> (bool, bool) {
+    let touching_x = (a.right() == b.x || b.right() == a.x) && a.y == b.y && a.height == b.height;
+    let touching_y = (a.bottom() == b.y || b.bottom() == a.y) && a.x == b.x && a.width == b.width;
+    (touching_x, touching_y)
+}
+
+fn mergeable(a: PhysicalRect, b: PhysicalRect) -> bool {
+    let (touching_x, touching_y) = matching_edges(a, b);
+    a.intersects(b) || touching_x || touching_y
+}
+
+/// Returns true instead of mutating the list when the union covers the output.
+fn merge_pair(rects: &mut Vec<PhysicalRect>, (i, j): (usize, usize), size: (u32, u32)) -> bool {
+    let combined = rects[i].union(rects[j]);
+    if combined.covers_output(size.0, size.1) {
+        return true;
+    }
+    rects[i] = combined;
+    let _ = rects.swap_remove(j);
+    false
+}
+
+fn merge_overlaps_in_place(rects: &mut Vec<PhysicalRect>, size: (u32, u32)) -> bool {
+    while let Some(pair) = pairs(rects.len()).find(|&(i, j)| mergeable(rects[i], rects[j])) {
+        if merge_pair(rects, pair, size) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Stable identifier distinguishing visual elements inside an [`OutputSceneSnapshot`].
@@ -609,8 +630,8 @@ impl OutputDamageTracker {
         slot_key: u64,
         snapshot: OutputSceneSnapshot,
     ) -> OutputFrameDamagePlan {
-        let (out_w, out_h) = snapshot.global.physical_size;
-        let current_frame_damage = self.diff_current_frame(&snapshot, out_w, out_h);
+        let size = snapshot.global.physical_size;
+        let current_frame_damage = self.diff_current_frame(&snapshot);
 
         // Scanout KMS `FB_DAMAGE_CLIPS`: current frame's damage relative to the frame currently
         // scanning out on screen. When unsynced, full-frame, or empty, pass `None` so KMS resets
@@ -628,8 +649,7 @@ impl OutputDamageTracker {
         // Render GPU damage: union of the last `buffer_age` frames (`age - 1` past frames plus
         // current frame) so every pixel stale in `slot_key` is re-rendered cleanly.
         let buffer_age = self.buffer_age(slot_key);
-        let mut render_damage =
-            self.compute_render_damage(buffer_age, &current_frame_damage, out_w, out_h);
+        let mut render_damage = self.compute_render_damage(buffer_age, &current_frame_damage, size);
 
         // Conservative frosted-glass guard: if render damage intersects any visible panel's blur
         // or shadow halo, fall back to a full-frame GPU pass so `BackdropBlurPipeline` never
@@ -684,13 +704,9 @@ impl OutputDamageTracker {
         self.scanout_synced = true;
     }
 
-    fn diff_current_frame(
-        &self,
-        current: &OutputSceneSnapshot,
-        out_w: u32,
-        out_h: u32,
-    ) -> FrameDamage {
-        if out_w == 0 || out_h == 0 || current.global.force_full_frame {
+    fn diff_current_frame(&self, current: &OutputSceneSnapshot) -> FrameDamage {
+        let size = current.global.physical_size;
+        if empty_size(size) || current.global.force_full_frame {
             return FrameDamage::Full;
         }
         let Some(prev) = self.prev_snapshot.as_ref() else {
@@ -700,146 +716,20 @@ impl OutputDamageTracker {
             return FrameDamage::Full;
         }
 
-        // Verify relative z-order of elements present in both snapshots; any restacking triggers a
-        // conservative full-output damage pass so occluded regions never show stale pixels.
-        let prev_index: HashMap<DamageElementKey, usize> = prev
-            .elements
-            .iter()
-            .enumerate()
-            .map(|(idx, e)| (e.key, idx))
-            .collect();
-        let mut last_prev_pos: Option<usize> = None;
-        for elem in &current.elements {
-            if let Some(&pos) = prev_index.get(&elem.key) {
-                if last_prev_pos.is_some_and(|prev_pos| pos < prev_pos) {
-                    return FrameDamage::Full;
-                }
-                last_prev_pos = Some(pos);
-            }
-        }
-
-        let cur_map: HashMap<DamageElementKey, &TrackedDamageElement> =
-            current.elements.iter().map(|e| (e.key, e)).collect();
-
-        let mut raw_rects: Vec<PhysicalRect> = Vec::new();
-
-        // Removed elements: damage their previous visual bounds.
-        for prev_elem in &prev.elements {
-            if !cur_map.contains_key(&prev_elem.key) {
-                if !prev_elem.visual_bounds.is_empty() {
-                    raw_rects.push(prev_elem.visual_bounds);
-                }
-                if let Some(halo) = prev_elem.blur_halo_bounds
-                    && !halo.is_empty()
-                {
-                    raw_rects.push(halo);
-                }
-            }
-        }
-
-        // Added or changed elements:
-        for cur_elem in &current.elements {
-            let Some(&prev_idx) = prev_index.get(&cur_elem.key) else {
-                // Newly added element.
-                if !cur_elem.visual_bounds.is_empty() {
-                    raw_rects.push(cur_elem.visual_bounds);
-                }
-                if let Some(halo) = cur_elem.blur_halo_bounds
-                    && !halo.is_empty()
-                {
-                    raw_rects.push(halo);
-                }
-                continue;
-            };
-            let prev_elem = &prev.elements[prev_idx];
-
-            let structure_changed = prev_elem.visual_bounds != cur_elem.visual_bounds
-                || prev_elem.content_bounds != cur_elem.content_bounds
-                || prev_elem.blur_halo_bounds != cur_elem.blur_halo_bounds
-                || prev_elem.state_hash != cur_elem.state_hash;
-
-            if structure_changed {
-                if !prev_elem.visual_bounds.is_empty() {
-                    raw_rects.push(prev_elem.visual_bounds);
-                }
-                if !cur_elem.visual_bounds.is_empty() {
-                    raw_rects.push(cur_elem.visual_bounds);
-                }
-                if let Some(halo) = prev_elem.blur_halo_bounds
-                    && !halo.is_empty()
-                {
-                    raw_rects.push(halo);
-                }
-                if let Some(halo) = cur_elem.blur_halo_bounds
-                    && !halo.is_empty()
-                {
-                    raw_rects.push(halo);
-                }
-            } else if prev_elem.surface_commit != cur_elem.surface_commit {
-                match cur_elem.committed_damage.as_ref() {
-                    Some(rects) => {
-                        for &rect in rects {
-                            if !rect.is_empty() {
-                                raw_rects.push(rect);
-                            }
-                        }
-                    }
-                    None => {
-                        let fallback = cur_elem.content_bounds.unwrap_or(cur_elem.visual_bounds);
-                        if !fallback.is_empty() {
-                            raw_rects.push(fallback);
-                        }
-                    }
-                }
-            }
-        }
-
-        if raw_rects.is_empty() {
+        let Some(rects) = scene::changed_regions(prev, current) else {
+            return FrameDamage::Full;
+        };
+        if rects.is_empty() {
             return FrameDamage::Rects(Vec::new());
         }
-
-        // Frosted-glass blur halo expansion: if any damaged region intersects a frosted panel's
-        // blur/shadow halo, expand damage to cover the entire panel + halo (fixed-point loop for
-        // stacked panels).
-        let blur_elements: Vec<(PhysicalRect, PhysicalRect)> = current
-            .elements
-            .iter()
-            .filter_map(|e| e.blur_halo_bounds.map(|halo| (e.visual_bounds, halo)))
-            .collect();
-        if !blur_elements.is_empty() {
-            let mut expanded = vec![false; blur_elements.len()];
-            loop {
-                let mut added_any = false;
-                for (idx, &(visual, halo)) in blur_elements.iter().enumerate() {
-                    if expanded[idx] {
-                        continue;
-                    }
-                    if raw_rects.iter().any(|r| r.intersects(halo)) {
-                        expanded[idx] = true;
-                        if !visual.is_empty() {
-                            raw_rects.push(visual);
-                        }
-                        if !halo.is_empty() {
-                            raw_rects.push(halo);
-                        }
-                        added_any = true;
-                    }
-                }
-                if !added_any {
-                    break;
-                }
-            }
-        }
-
-        coalesce_damage_rects(&raw_rects, out_w, out_h, self.max_clips)
+        coalesce_damage_rects(&rects, size.0, size.1, self.max_clips)
     }
 
     fn compute_render_damage(
         &self,
         buffer_age: u32,
         current_frame_damage: &FrameDamage,
-        out_w: u32,
-        out_h: u32,
+        size: (u32, u32),
     ) -> FrameDamage {
         if buffer_age == 0 || current_frame_damage.is_full() {
             return FrameDamage::Full;
@@ -855,6 +745,15 @@ impl OutputDamageTracker {
             return FrameDamage::Full;
         }
 
+        self.union_history(current_frame_damage, needed_past, size)
+    }
+
+    fn union_history(
+        &self,
+        current_frame_damage: &FrameDamage,
+        needed_past: usize,
+        size: (u32, u32),
+    ) -> FrameDamage {
         let mut combined: Vec<PhysicalRect> = Vec::new();
         if let FrameDamage::Rects(cur_rects) = current_frame_damage {
             combined.extend_from_slice(cur_rects);
@@ -865,7 +764,7 @@ impl OutputDamageTracker {
                 FrameDamage::Rects(past_rects) => combined.extend_from_slice(past_rects),
             }
         }
-        coalesce_damage_rects(&combined, out_w, out_h, self.max_clips)
+        coalesce_damage_rects(&combined, size.0, size.1, self.max_clips)
     }
 }
 
@@ -948,14 +847,12 @@ mod tests {
             let arr: [u8; 4] = bytes[off..off + 4].try_into().expect("4-byte slice");
             i32::from_ne_bytes(arr)
         };
-        assert_eq!(decode_i32(0), 10);
-        assert_eq!(decode_i32(4), 20);
-        assert_eq!(decode_i32(8), 110);
-        assert_eq!(decode_i32(12), 70);
-        assert_eq!(decode_i32(16), 300);
-        assert_eq!(decode_i32(20), 400);
-        assert_eq!(decode_i32(24), 364);
-        assert_eq!(decode_i32(28), 432);
+        for (index, expected) in [10, 20, 110, 70, 300, 400, 364, 432]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(decode_i32(index * 4), expected, "word {index}");
+        }
     }
 
     #[test]
@@ -986,77 +883,57 @@ mod tests {
                 project_logical_rect_to_physical(top_left, logical_size, phys, scale, transform, 0)
                     .expect("non-empty projected rect");
             assert!(proj.right() <= phys.0 && proj.bottom() <= phys.1);
-            if transform.swaps_axes() {
-                assert_eq!(
-                    (proj.width, proj.height),
-                    (90, 150),
-                    "transform={transform:?}"
-                );
+            let expected = if transform.swaps_axes() {
+                (90, 150)
             } else {
-                assert_eq!(
-                    (proj.width, proj.height),
-                    (150, 90),
-                    "transform={transform:?}"
-                );
-            }
+                (150, 90)
+            };
+            assert_eq!(
+                (proj.width, proj.height),
+                expected,
+                "transform={transform:?}"
+            );
         }
+        assert_projected_corners(top_left, phys, scale);
+    }
 
-        // Exact corner verification across key orientations:
-        assert_eq!(
-            project_logical_rect_to_physical(
-                top_left,
-                [1280.0, 720.0],
-                phys,
-                scale,
+    fn assert_projected_corners(top_left: Rect, phys: (u32, u32), scale: f32) {
+        // Exact corners, with logical dimensions independent of swaps_axes().
+        let landscape = [1280.0, 720.0];
+        let portrait = [720.0, 1280.0];
+        for (transform, logical, expected) in [
+            (
                 OutputTransform::Normal,
-                0
+                landscape,
+                PhysicalRect::new(0, 0, 150, 90),
             ),
-            Some(PhysicalRect::new(0, 0, 150, 90))
-        );
-        assert_eq!(
-            project_logical_rect_to_physical(
-                top_left,
-                [1280.0, 720.0],
-                phys,
-                scale,
+            (
                 OutputTransform::Rotate180,
-                0
+                landscape,
+                PhysicalRect::new(1920 - 150, 1080 - 90, 150, 90),
             ),
-            Some(PhysicalRect::new(1920 - 150, 1080 - 90, 150, 90))
-        );
-        assert_eq!(
-            project_logical_rect_to_physical(
-                top_left,
-                [720.0, 1280.0],
-                phys,
-                scale,
+            (
                 OutputTransform::Rotate90,
-                0
+                portrait,
+                PhysicalRect::new(0, 1080 - 150, 90, 150),
             ),
-            Some(PhysicalRect::new(0, 1080 - 150, 90, 150))
-        );
-        assert_eq!(
-            project_logical_rect_to_physical(
-                top_left,
-                [720.0, 1280.0],
-                phys,
-                scale,
+            (
                 OutputTransform::Rotate270,
-                0
+                portrait,
+                PhysicalRect::new(1920 - 90, 0, 90, 150),
             ),
-            Some(PhysicalRect::new(1920 - 90, 0, 90, 150))
-        );
-        assert_eq!(
-            project_logical_rect_to_physical(
-                top_left,
-                [1280.0, 720.0],
-                phys,
-                scale,
+            (
                 OutputTransform::Flipped,
-                0
+                landscape,
+                PhysicalRect::new(1920 - 150, 0, 150, 90),
             ),
-            Some(PhysicalRect::new(1920 - 150, 0, 150, 90))
-        );
+        ] {
+            assert_eq!(
+                project_logical_rect_to_physical(top_left, logical, phys, scale, transform, 0),
+                Some(expected),
+                "{transform:?}"
+            );
+        }
     }
 
     #[test]
@@ -1086,10 +963,7 @@ mod tests {
             dst,
         )
         .expect("visible cropped damage");
-        assert!((mapped.x - 100.0).abs() < 1e-3);
-        assert!((mapped.y - 70.0).abs() < 1e-3);
-        assert!((mapped.width - 100.0).abs() < 1e-3);
-        assert!((mapped.height - 20.0).abs() < 1e-3);
+        assert_projection(mapped, Rect::new(100.0, 70.0, 100.0, 20.0));
 
         // Rotate180 maps top-left (0, 0, 20, 10) of 200x100 buffer to bottom-right of dst.
         let rot180 = project_buffer_damage_to_logical(
@@ -1100,10 +974,18 @@ mod tests {
             Rect::new(0.0, 0.0, 200.0, 100.0),
         )
         .expect("rot180 damage");
-        assert!((rot180.x - 180.0).abs() < 1e-3);
-        assert!((rot180.y - 90.0).abs() < 1e-3);
-        assert!((rot180.width - 20.0).abs() < 1e-3);
-        assert!((rot180.height - 10.0).abs() < 1e-3);
+        assert_projection(rot180, Rect::new(180.0, 90.0, 20.0, 10.0));
+    }
+
+    fn assert_projection(actual: Rect, expected: Rect) {
+        for (value, target) in [
+            (actual.x, expected.x),
+            (actual.y, expected.y),
+            (actual.width, expected.width),
+            (actual.height, expected.height),
+        ] {
+            assert!((value - target).abs() < 1e-3, "{actual:?} vs {expected:?}");
+        }
     }
 
     #[test]
@@ -1228,22 +1110,12 @@ mod tests {
     #[test]
     fn full_damage_fallback_on_modeset_animation_overview_crossfade_and_direct_scanout() {
         let mut tracker = OutputDamageTracker::new();
-        let win_bounds = PhysicalRect::new(100, 100, 400, 300);
-
-        let make_snap =
-            |global: OutputSceneGlobalState, commit: u64, dmg: Option<Vec<PhysicalRect>>| {
-                OutputSceneSnapshot {
-                    global,
-                    elements: vec![window_elem(1, win_bounds, commit, dmg)],
-                }
-            };
-
         // Warm up 2-buffer swapchain so partial damage is active.
-        let p1 = tracker.plan_frame(1, make_snap(base_global(1920, 1080), 1, None));
+        let p1 = tracker.plan_frame(1, window_snapshot(base_global(1920, 1080), 1, None));
         tracker.commit(p1.pending_commit);
         let p2 = tracker.plan_frame(
             2,
-            make_snap(
+            window_snapshot(
                 base_global(1920, 1080),
                 2,
                 Some(vec![PhysicalRect::new(110, 110, 20, 20)]),
@@ -1252,7 +1124,7 @@ mod tests {
         tracker.commit(p2.pending_commit);
         let p3 = tracker.plan_frame(
             1,
-            make_snap(
+            window_snapshot(
                 base_global(1920, 1080),
                 3,
                 Some(vec![PhysicalRect::new(130, 130, 20, 20)]),
@@ -1266,7 +1138,7 @@ mod tests {
         //    and KMS `FB_DAMAGE_CLIPS` cleared to `None` (0).
         let mut anim_global = base_global(1920, 1080);
         anim_global.force_full_frame = true;
-        let p_anim = tracker.plan_frame(2, make_snap(anim_global, 4, None));
+        let p_anim = tracker.plan_frame(2, window_snapshot(anim_global, 4, None));
         assert_eq!(p_anim.scanout_damage_clips, None);
         assert_eq!(p_anim.render_damage_rects, None);
         tracker.commit(p_anim.pending_commit);
@@ -1274,7 +1146,7 @@ mod tests {
         // Next frame on slot 1 (age 2) sees `FrameDamage::Full` in history -> must also full-render!
         let p_post_anim = tracker.plan_frame(
             1,
-            make_snap(
+            window_snapshot(
                 base_global(1920, 1080),
                 5,
                 Some(vec![PhysicalRect::new(150, 150, 10, 10)]),
@@ -1287,19 +1159,20 @@ mod tests {
         // 2. Modeset / scale / transform change -> full damage.
         let mut scaled_global = base_global(1920, 1080);
         scaled_global.scale_120 = 180;
-        let p_scale = tracker.plan_frame(2, make_snap(scaled_global, 6, None));
+        let p_scale = tracker.plan_frame(2, window_snapshot(scaled_global, 6, None));
         assert_eq!(p_scale.scanout_damage_clips, None);
         assert_eq!(p_scale.render_damage_rects, None);
 
         // 3. Direct Scanout transition calls `invalidate_full()` -> resets scanout sync & ages.
         tracker.invalidate_full();
         assert!(!tracker.is_scanout_synced());
-        assert_eq!(tracker.buffer_age(1), 0);
-        assert_eq!(tracker.buffer_age(2), 0);
+        for slot in [1, 2] {
+            assert_eq!(tracker.buffer_age(slot), 0);
+        }
         assert_eq!(tracker.history_len(), 0);
         let p_after_ds = tracker.plan_frame(
             1,
-            make_snap(
+            window_snapshot(
                 base_global(1920, 1080),
                 7,
                 Some(vec![PhysicalRect::new(110, 110, 10, 10)]),
@@ -1307,6 +1180,18 @@ mod tests {
         );
         assert_eq!(p_after_ds.scanout_damage_clips, None);
         assert_eq!(p_after_ds.render_damage_rects, None);
+    }
+
+    fn window_snapshot(
+        global: OutputSceneGlobalState,
+        commit: u64,
+        dmg: Option<Vec<PhysicalRect>>,
+    ) -> OutputSceneSnapshot {
+        let win_bounds = PhysicalRect::new(100, 100, 400, 300);
+        OutputSceneSnapshot {
+            global,
+            elements: vec![window_elem(1, win_bounds, commit, dmg)],
+        }
     }
 
     #[test]
