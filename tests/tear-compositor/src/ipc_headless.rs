@@ -86,6 +86,11 @@ pub struct IpcSnap {
 
 pub struct IpcHost;
 
+struct RequestContext {
+    was_overview: bool,
+    had_focused: bool,
+}
+
 impl IpcHost {
     fn roundtrip_bytes(
         app: &mut IpcApp,
@@ -190,6 +195,23 @@ impl IpcHost {
         }
     }
 
+    fn valid_monitor(name: String) -> MonitorCommand {
+        MonitorCommand::Set {
+            name,
+            width: Some(1920),
+            height: Some(1080),
+            refresh_mhz: Some(120_000),
+            scale_120: Some(150),
+            transform: Some(0),
+            x: Some(0),
+            y: Some(0),
+            mirror_of: Some(String::new()),
+            enabled: None,
+            vrr: None,
+            tearing: None,
+        }
+    }
+
     fn act_inner(app: &mut IpcApp, action: IpcAction) -> Result<(), Failure> {
         app.err = None;
         match action {
@@ -206,214 +228,193 @@ impl IpcHost {
                 payload,
                 with_newline,
                 chunked,
-            } => {
-                let mut bytes = payload.into_bytes();
-                if with_newline {
-                    bytes.push(b'\n');
-                }
-                match Self::roundtrip_bytes(app, &bytes, !with_newline, chunked) {
-                    Ok(ControlResponse::Err { .. }) => {}
-                    Ok(other) => {
-                        app.err = Some((
-                            "malformed-returns-err".to_owned(),
-                            format!(
-                                "expected ControlResponse::Err for invalid payload, got {other:?}"
-                            ),
-                        ));
-                    }
-                    Err(e) => {
-                        app.err = Some(("raw-roundtrip".to_owned(), e));
-                    }
-                }
+            } => Self::send_raw(app, payload, with_newline, chunked),
+            IpcAction::SendRequest(kind) => return Self::send_request(app, kind),
+        }
+        Self::check_idle(app);
+        Ok(())
+    }
+
+    fn send_raw(app: &mut IpcApp, payload: String, with_newline: bool, chunked: bool) {
+        let mut bytes = payload.into_bytes();
+        if with_newline {
+            bytes.push(b'\n');
+        }
+        match Self::roundtrip_bytes(app, &bytes, !with_newline, chunked) {
+            Ok(ControlResponse::Err { .. }) => {}
+            Ok(other) => {
+                app.err = Some((
+                    "malformed-returns-err".to_owned(),
+                    format!("expected ControlResponse::Err for invalid payload, got {other:?}"),
+                ));
             }
-            IpcAction::SendRequest(kind) => {
-                let req = match kind.clone() {
-                    IpcReqKind::Ping => ControlRequest::Ping,
-                    IpcReqKind::Status => ControlRequest::Status,
-                    IpcReqKind::SwitchWorkspace(id) => ControlRequest::SwitchWorkspace { id },
-                    IpcReqKind::LayoutList => ControlRequest::LayoutList,
-                    IpcReqKind::LayoutGet => ControlRequest::LayoutGet,
-                    IpcReqKind::LayoutCycle => ControlRequest::LayoutCycle,
-                    IpcReqKind::LayoutSetInvalid => ControlRequest::LayoutSet {
-                        id: "no.such.layout".to_owned(),
-                    },
-                    IpcReqKind::LayoutCmdEmpty => ControlRequest::LayoutCommand {
-                        command: "   ".to_owned(),
-                        args: Default::default(),
-                    },
-                    IpcReqKind::LayoutCmdValid => ControlRequest::LayoutCommand {
-                        command: "noop".to_owned(),
-                        args: Default::default(),
-                    },
-                    IpcReqKind::OverviewOpen => ControlRequest::Overview {
-                        action: OverviewAction::Open,
-                    },
-                    IpcReqKind::OverviewToggle => ControlRequest::Overview {
-                        action: OverviewAction::Toggle,
-                    },
-                    IpcReqKind::OverviewCloseConfirm => ControlRequest::Overview {
-                        action: OverviewAction::Close { confirm: true },
-                    },
-                    IpcReqKind::OverviewCloseCancel => ControlRequest::Overview {
-                        action: OverviewAction::Close { confirm: false },
-                    },
-                    IpcReqKind::OverviewFilter(q) => ControlRequest::Overview {
-                        action: OverviewAction::SetFilter { query: q },
-                    },
-                    IpcReqKind::WindowList => ControlRequest::WindowList,
-                    IpcReqKind::WindowFocusMissing => ControlRequest::WindowFocus { id: 99_999 },
-                    IpcReqKind::WindowFocusFirst => {
-                        let id = app.state.core.window_order().first().map_or(1, |w| w.0);
-                        ControlRequest::WindowFocus { id }
-                    }
-                    IpcReqKind::WindowToggleFloatFocused => {
-                        ControlRequest::WindowToggleFloat { id: None }
-                    }
-                    IpcReqKind::WindowCloseFocused => ControlRequest::WindowClose { id: None },
-                    IpcReqKind::ThemeGet => ControlRequest::Theme {
-                        command: ThemeCommand::Get,
-                    },
-                    IpcReqKind::ThemeList => ControlRequest::Theme {
-                        command: ThemeCommand::List,
-                    },
-                    IpcReqKind::ThemeRoundness(p) => ControlRequest::Theme {
-                        command: ThemeCommand::Roundness { percent: p },
-                    },
-                    IpcReqKind::DecorationGet => ControlRequest::Decoration {
-                        command: DecorationCommand::Get,
-                    },
-                    IpcReqKind::DecorationList => ControlRequest::Decoration {
-                        command: DecorationCommand::List,
-                    },
-                    IpcReqKind::WallpaperGet => ControlRequest::Wallpaper {
-                        command: WallpaperCommand::Get,
-                    },
-                    IpcReqKind::WallpaperClear => ControlRequest::Wallpaper {
-                        command: WallpaperCommand::Clear,
-                    },
-                    IpcReqKind::WallpaperInvalidFit => ControlRequest::Wallpaper {
-                        command: WallpaperCommand::Set {
-                            path: "/tmp/nonexistent.png".to_owned(),
-                            fit: Some("bogus-fit".to_owned()),
-                        },
-                    },
-                    IpcReqKind::MonitorList => ControlRequest::Monitor {
-                        command: MonitorCommand::List,
-                    },
-                    IpcReqKind::MonitorGetConnected => ControlRequest::Monitor {
-                        command: MonitorCommand::Get {
-                            name: Some(Self::connected_name(app)?),
-                        },
-                    },
-                    IpcReqKind::MonitorGetUnknown => ControlRequest::Monitor {
-                        command: MonitorCommand::Get {
-                            name: Some("HDMI-NOPE-9".to_owned()),
-                        },
-                    },
-                    IpcReqKind::MonitorSetValid => ControlRequest::Monitor {
-                        command: MonitorCommand::Set {
-                            name: Self::connected_name(app)?,
-                            width: Some(1920),
-                            height: Some(1080),
-                            refresh_mhz: Some(120_000),
-                            scale_120: Some(150),
-                            transform: Some(0),
-                            x: Some(0),
-                            y: Some(0),
-                            mirror_of: Some(String::new()),
-                            enabled: None,
-                            vrr: None,
-                            tearing: None,
-                        },
-                    },
-                    IpcReqKind::MonitorSetSelfMirror => ControlRequest::Monitor {
-                        command: Self::self_mirror(Self::connected_name(app)?),
-                    },
-                    IpcReqKind::ShellList => ControlRequest::ShellList,
-                    IpcReqKind::ShellShowDisconnected => ControlRequest::ShellShow {
-                        id: "launcher".to_owned(),
-                    },
-                    IpcReqKind::CaptureStatus => ControlRequest::Capture {
-                        action: kylver_protocol::ipc::CaptureAction::Status,
-                    },
-                };
-
-                let was_overview = app.state.core.is_overview_active();
-                let had_focused = app.state.core.focused_window().is_some();
-                let mut line = serde_json::to_vec(&req)
-                    .map_err(|e| Failure::assert("serialize-req", format!("{e}")))?;
-                line.push(b'\n');
-
-                let resp = match Self::roundtrip_bytes(app, &line, false, false) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        app.err = Some(("ipc-roundtrip".to_owned(), e));
-                        return Ok(());
-                    }
-                };
-
-                // Check response invariants per request kind!
-                match kind {
-                    IpcReqKind::Ping => {
-                        if !matches!(resp, ControlResponse::Ok { ref message, .. } if message.as_deref() == Some("pong"))
-                        {
-                            app.err = Some(("ping-pong".to_owned(), format!("got {resp:?}")));
-                        }
-                    }
-                    IpcReqKind::SwitchWorkspace(id) => {
-                        let expected_ws = id.max(1);
-                        if !matches!(resp, ControlResponse::Ok { .. })
-                            || app.state.core.active_workspace() != expected_ws
-                        {
-                            app.err = Some((
-                                "switch-workspace".to_owned(),
-                                format!(
-                                    "resp={resp:?} active_ws={} expected={expected_ws}",
-                                    app.state.core.active_workspace()
-                                ),
-                            ));
-                        }
-                    }
-                    IpcReqKind::LayoutSetInvalid
-                    | IpcReqKind::LayoutCmdEmpty
-                    | IpcReqKind::WindowFocusMissing
-                    | IpcReqKind::WallpaperInvalidFit
-                    | IpcReqKind::MonitorGetUnknown
-                    | IpcReqKind::ShellShowDisconnected => {
-                        if !matches!(resp, ControlResponse::Err { .. }) {
-                            app.err = Some((
-                                "expected-err-response".to_owned(),
-                                format!("kind={kind:?} expected Err, got {resp:?}"),
-                            ));
-                        }
-                    }
-                    IpcReqKind::OverviewFilter(_) => {
-                        let is_ok = matches!(resp, ControlResponse::Ok { .. });
-                        if is_ok != was_overview {
-                            app.err = Some((
-                                "overview-filter-requires-active".to_owned(),
-                                format!("was_overview={was_overview} resp={resp:?}"),
-                            ));
-                        }
-                    }
-                    IpcReqKind::WindowToggleFloatFocused => {
-                        let is_ok = matches!(resp, ControlResponse::Ok { .. });
-                        if is_ok != had_focused {
-                            app.err = Some((
-                                "toggle-float-requires-focus".to_owned(),
-                                format!("had_focused={had_focused} resp={resp:?}"),
-                            ));
-                        }
-                    }
-                    IpcReqKind::Status => {
-                        if !matches!(resp, ControlResponse::Ok { data: Some(_), .. }) {
-                            app.err = Some(("status-ok".to_owned(), format!("got {resp:?}")));
-                        }
-                    }
-                    _ => {}
-                }
+            Err(e) => {
+                app.err = Some(("raw-roundtrip".to_owned(), e));
             }
         }
+    }
+
+    fn request(app: &IpcApp, kind: IpcReqKind) -> Result<ControlRequest, Failure> {
+        use IpcReqKind::*;
+        let overview = |action| ControlRequest::Overview { action };
+        let theme = |command| ControlRequest::Theme { command };
+        let decoration = |command| ControlRequest::Decoration { command };
+        let wallpaper = |command| ControlRequest::Wallpaper { command };
+        let monitor = |command| ControlRequest::Monitor { command };
+        Ok(match kind {
+            Ping => ControlRequest::Ping,
+            Status => ControlRequest::Status,
+            SwitchWorkspace(id) => ControlRequest::SwitchWorkspace { id },
+            LayoutList => ControlRequest::LayoutList,
+            LayoutGet => ControlRequest::LayoutGet,
+            LayoutCycle => ControlRequest::LayoutCycle,
+            LayoutSetInvalid => ControlRequest::LayoutSet {
+                id: "no.such.layout".to_owned(),
+            },
+            LayoutCmdEmpty => ControlRequest::LayoutCommand {
+                command: "   ".to_owned(),
+                args: Default::default(),
+            },
+            LayoutCmdValid => ControlRequest::LayoutCommand {
+                command: "noop".to_owned(),
+                args: Default::default(),
+            },
+            OverviewOpen => overview(OverviewAction::Open),
+            OverviewToggle => overview(OverviewAction::Toggle),
+            OverviewCloseConfirm => overview(OverviewAction::Close { confirm: true }),
+            OverviewCloseCancel => overview(OverviewAction::Close { confirm: false }),
+            OverviewFilter(query) => overview(OverviewAction::SetFilter { query }),
+            WindowList => ControlRequest::WindowList,
+            WindowFocusMissing => ControlRequest::WindowFocus { id: 99_999 },
+            WindowFocusFirst => {
+                let id = app.state.core.window_order().first().map_or(1, |w| w.0);
+                ControlRequest::WindowFocus { id }
+            }
+            WindowToggleFloatFocused => ControlRequest::WindowToggleFloat { id: None },
+            WindowCloseFocused => ControlRequest::WindowClose { id: None },
+            ThemeGet => theme(ThemeCommand::Get),
+            ThemeList => theme(ThemeCommand::List),
+            ThemeRoundness(percent) => theme(ThemeCommand::Roundness { percent }),
+            DecorationGet => decoration(DecorationCommand::Get),
+            DecorationList => decoration(DecorationCommand::List),
+            WallpaperGet => wallpaper(WallpaperCommand::Get),
+            WallpaperClear => wallpaper(WallpaperCommand::Clear),
+            WallpaperInvalidFit => wallpaper(WallpaperCommand::Set {
+                path: "/tmp/nonexistent.png".to_owned(),
+                fit: Some("bogus-fit".to_owned()),
+            }),
+            MonitorList => monitor(MonitorCommand::List),
+            MonitorGetConnected => monitor(MonitorCommand::Get {
+                name: Some(Self::connected_name(app)?),
+            }),
+            MonitorGetUnknown => monitor(MonitorCommand::Get {
+                name: Some("HDMI-NOPE-9".to_owned()),
+            }),
+            MonitorSetValid => monitor(Self::valid_monitor(Self::connected_name(app)?)),
+            MonitorSetSelfMirror => monitor(Self::self_mirror(Self::connected_name(app)?)),
+            ShellList => ControlRequest::ShellList,
+            ShellShowDisconnected => ControlRequest::ShellShow {
+                id: "launcher".to_owned(),
+            },
+            CaptureStatus => ControlRequest::Capture {
+                action: kylver_protocol::ipc::CaptureAction::Status,
+            },
+        })
+    }
+
+    fn send_request(app: &mut IpcApp, kind: IpcReqKind) -> Result<(), Failure> {
+        let req = Self::request(app, kind.clone())?;
+        let before = RequestContext {
+            was_overview: app.state.core.is_overview_active(),
+            had_focused: app.state.core.focused_window().is_some(),
+        };
+        let mut line = serde_json::to_vec(&req)
+            .map_err(|e| Failure::assert("serialize-req", format!("{e}")))?;
+        line.push(b'\n');
+
+        let resp = match Self::roundtrip_bytes(app, &line, false, false) {
+            Ok(r) => r,
+            Err(e) => {
+                app.err = Some(("ipc-roundtrip".to_owned(), e));
+                return Ok(());
+            }
+        };
+
+        Self::check_response(app, kind, resp, before);
+        Self::check_idle(app);
+        Ok(())
+    }
+
+    fn check_workspace(app: &mut IpcApp, resp: &ControlResponse, id: u32) {
+        let expected_ws = id.max(1);
+        if !matches!(resp, ControlResponse::Ok { .. })
+            || app.state.core.active_workspace() != expected_ws
+        {
+            app.err = Some((
+                "switch-workspace".to_owned(),
+                format!(
+                    "resp={resp:?} active_ws={} expected={expected_ws}",
+                    app.state.core.active_workspace()
+                ),
+            ));
+        }
+    }
+
+    fn check_response(
+        app: &mut IpcApp,
+        kind: IpcReqKind,
+        resp: ControlResponse,
+        before: RequestContext,
+    ) {
+        let RequestContext {
+            was_overview,
+            had_focused,
+        } = before;
+        match kind {
+            IpcReqKind::Ping if !matches!(resp, ControlResponse::Ok { ref message, .. } if message.as_deref() == Some("pong")) =>
+            {
+                app.err = Some(("ping-pong".to_owned(), format!("got {resp:?}")));
+            }
+            IpcReqKind::SwitchWorkspace(id) => Self::check_workspace(app, &resp, id),
+            IpcReqKind::LayoutSetInvalid
+            | IpcReqKind::LayoutCmdEmpty
+            | IpcReqKind::WindowFocusMissing
+            | IpcReqKind::WallpaperInvalidFit
+            | IpcReqKind::MonitorGetUnknown
+            | IpcReqKind::ShellShowDisconnected
+                if !matches!(resp, ControlResponse::Err { .. }) =>
+            {
+                app.err = Some((
+                    "expected-err-response".to_owned(),
+                    format!("kind={kind:?} expected Err, got {resp:?}"),
+                ));
+            }
+            IpcReqKind::OverviewFilter(_) => {
+                let is_ok = matches!(resp, ControlResponse::Ok { .. });
+                if is_ok != was_overview {
+                    app.err = Some((
+                        "overview-filter-requires-active".to_owned(),
+                        format!("was_overview={was_overview} resp={resp:?}"),
+                    ));
+                }
+            }
+            IpcReqKind::WindowToggleFloatFocused => {
+                let is_ok = matches!(resp, ControlResponse::Ok { .. });
+                if is_ok != had_focused {
+                    app.err = Some((
+                        "toggle-float-requires-focus".to_owned(),
+                        format!("had_focused={had_focused} resp={resp:?}"),
+                    ));
+                }
+            }
+            IpcReqKind::Status if !matches!(resp, ControlResponse::Ok { data: Some(_), .. }) => {
+                app.err = Some(("status-ok".to_owned(), format!("got {resp:?}")));
+            }
+            _ => {}
+        }
+    }
+
+    fn check_idle(app: &mut IpcApp) {
         // Server should never leak active IO after synchronous roundtrips.
         if app.server.has_active_io() {
             app.err = Some((
@@ -421,7 +422,6 @@ impl IpcHost {
                 "IpcServer still has active_io after request completion".to_owned(),
             ));
         }
-        Ok(())
     }
 
     fn observe_inner(app: &IpcApp) -> Option<IpcSnap> {

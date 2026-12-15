@@ -8,6 +8,7 @@ use kylver_compositor::monitors::{
 use kylver_compositor::output_registry::ManagedOutput;
 use kylver_compositor::state::KylverState;
 use kylver_core::Size;
+use kylver_protocol::ipc::OutputSummary;
 use serde::{Deserialize, Serialize};
 use smithay::reexports::wayland_server::Display;
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
@@ -142,19 +143,10 @@ impl MonitorHost {
                 x,
                 y,
                 mirror_of,
-            } => {
-                let trimmed_name = name.trim().to_owned();
-                let normalized_mirror = mirror_of
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|m| !m.is_empty())
-                    .map(str::to_owned);
-                let is_self_mirror = normalized_mirror
-                    .as_deref()
-                    .is_some_and(|m| m.eq_ignore_ascii_case(&trimmed_name));
-                let expect_err = trimmed_name.is_empty() || is_self_mirror;
-                let cfg = SavedMonitorConfig {
-                    name: name.clone(),
+            } => Self::upsert(
+                app,
+                SavedMonitorConfig {
+                    name,
                     width,
                     height,
                     refresh_mhz,
@@ -164,117 +156,16 @@ impl MonitorHost {
                     y,
                     mirror_of,
                     ..SavedMonitorConfig::default()
-                };
-                let normalized_cfg = SavedMonitorConfig {
-                    name: trimmed_name.clone(),
-                    mirror_of: normalized_mirror,
-                    ..cfg.clone()
-                };
-                match app.store.upsert_and_save(cfg) {
-                    Ok(()) => {
-                        if expect_err {
-                            app.err = Some((
-                                "upsert-rejects-invalid-config".to_owned(),
-                                format!(
-                                    "upsert_and_save unexpectedly accepted invalid config name={name:?} mirror_of={:?}",
-                                    normalized_cfg.mirror_of
-                                ),
-                            ));
-                            return Ok(());
-                        }
-                        if !app.saved_names.contains(&trimmed_name) {
-                            app.saved_names.push(trimmed_name.clone());
-                        }
-                        app.expected_entries
-                            .insert(trimmed_name.clone(), normalized_cfg.clone());
-                        // Immediately after upsert_and_save returns Ok, store.get(&name) should
-                        // agree with what ReloadAndCompare will see!
-                        let in_mem = app.store.get(&trimmed_name).cloned();
-                        if in_mem.as_ref() != Some(&normalized_cfg) {
-                            app.err = Some((
-                                "upsert-visible-immediately".to_owned(),
-                                format!(
-                                    "after Ok upsert_and_save({trimmed_name:?}), get returned {in_mem:?}"
-                                ),
-                            ));
-                        }
-                    }
-                    Err(e) => {
-                        if !expect_err {
-                            app.err = Some((
-                                "upsert-save-failed".to_owned(),
-                                format!("upsert_and_save({name:?}) failed: {e}"),
-                            ));
-                        }
-                    }
-                }
-            }
-            MonitorAction::ReloadAndCompare => {
-                let reloaded = MonitorConfigStore::load_from_path(&app.path);
-                for (name, expected) in &app.expected_entries {
-                    let in_mem = app.store.get(name);
-                    let on_disk = reloaded.get(name);
-                    if in_mem != on_disk {
-                        app.err = Some((
-                            "store-reload-roundtrip".to_owned(),
-                            format!(
-                                "connector {name:?}: in-memory store has {in_mem:?}, reloaded store has {on_disk:?}"
-                            ),
-                        ));
-                        return Ok(());
-                    }
-                    if on_disk != Some(expected) {
-                        app.err = Some((
-                            "store-reload-matches-expected".to_owned(),
-                            format!(
-                                "connector {name:?}: expected {expected:?}, reloaded {on_disk:?}"
-                            ),
-                        ));
-                        return Ok(());
-                    }
-                }
-            }
+                },
+            ),
+            MonitorAction::ReloadAndCompare => Self::reload_and_compare(app),
             MonitorAction::CheckLogicalSize {
                 width,
                 height,
                 scale_120,
                 transform,
             } => {
-                let sz = logical_output_size(width, height, scale_120, transform);
-                if sz.width < 1 || sz.height < 1 {
-                    app.err = Some((
-                        "logical-size-positive".to_owned(),
-                        format!(
-                            "logical_output_size({width}, {height}, {scale_120}, {transform}) returned non-positive {sz:?}"
-                        ),
-                    ));
-                    return Ok(());
-                }
-                // Check rotation symmetry: 0 and 2 give same size; 1 and 3 swap width/height vs 0.
-                let sz0 = logical_output_size(width, height, scale_120, 0);
-                let sz1 = logical_output_size(width, height, scale_120, 1);
-                let sz2 = logical_output_size(width, height, scale_120, 2);
-                let sz3 = logical_output_size(width, height, scale_120, 3);
-                if sz0 != sz2 || sz1 != sz3 || sz1.width != sz0.height || sz1.height != sz0.width {
-                    app.err = Some((
-                        "logical-size-rotation-symmetry".to_owned(),
-                        format!(
-                            "rotation symmetry violated for ({width},{height},{scale_120}): 0={sz0:?} 1={sz1:?} 2={sz2:?} 3={sz3:?}"
-                        ),
-                    ));
-                    return Ok(());
-                }
-                // Check transform_from_quarter_turns wraps mod 4 cleanly.
-                let t = transform_from_quarter_turns(transform);
-                let t_mod = transform_from_quarter_turns(transform % 4);
-                if t != t_mod {
-                    app.err = Some((
-                        "transform-mod4".to_owned(),
-                        format!("transform_from_quarter_turns({transform}) != mod 4"),
-                    ));
-                }
-                // Check internal connector classification is case-insensitive.
-                let _ = is_internal_connector("eDP-1");
+                app.err = Self::logical_size_error(width, height, scale_120, transform);
             }
             MonitorAction::ApplyMonitorSet {
                 name,
@@ -297,104 +188,242 @@ impl MonitorHost {
                     transform,
                     x,
                     y,
-                    mirror_of.clone(),
+                    mirror_of,
                     None,
                     None,
                     None,
                 );
-                match res {
-                    Ok(updated) => {
-                        // Invariant 1: monitor must never mirror itself!
-                        if updated.mirror_of.as_deref() == Some(updated.name.as_str()) {
-                            app.err = Some((
-                                "no-self-mirror".to_owned(),
-                                format!(
-                                    "apply_monitor_set allowed monitor `{}` to mirror itself",
-                                    updated.name
-                                ),
-                            ));
-                            return Ok(());
-                        }
-                        // Invariant 2: physical dimensions must fit in i32 (Wayland OutputMode uses i32)
-                        // and agree with the Wayland output mode size!
-                        app.err =
-                            Self::mode_error(Self::primary(app)?, updated.width, updated.height);
-                        if app.err.is_some() {
-                            return Ok(());
-                        }
-                        // Invariant 3: CoreState output_size matches logical_output_size.
-                        let expected_logical = logical_output_size(
-                            updated.width,
-                            updated.height,
-                            updated.scale_120,
-                            updated.transform,
-                        );
-                        if app.state.core.output_size() != expected_logical {
-                            app.err = Some((
-                                "core-logical-size-sync".to_owned(),
-                                format!(
-                                    "core.output_size()={:?} != logical_output_size={:?}",
-                                    app.state.core.output_size(),
-                                    expected_logical
-                                ),
-                            ));
-                            return Ok(());
-                        }
-                        // Invariant 4: remember expected pending output change to verify on TakePendingChange.
-                        app.expected_pending = Some((
-                            updated.width,
-                            updated.height,
-                            updated.scale_120,
-                            updated.transform,
-                        ));
-                    }
-                    Err(_) => {
-                        // On Err, output_info must remain unchanged!
-                        let after = &Self::primary(app)?.info;
-                        if after != &before {
-                            app.err = Some((
-                                "error-leaves-output-unchanged".to_owned(),
-                                format!(
-                                    "apply_monitor_set returned Err but mutated output_info from {before:?} to {after:?}"
-                                ),
-                            ));
-                        }
-                    }
-                }
+                Self::check_apply_result(app, &before, res)?;
             }
-            MonitorAction::TakePendingChange => {
-                let pending = app.state.take_pending_output_change();
-                match (app.expected_pending.take(), pending) {
-                    (Some((ew, eh, es, et)), Some(p)) => {
-                        if p.width != ew || p.height != eh || p.scale_120 != es || p.transform != et
-                        {
-                            app.err = Some((
-                                "pending-change-matches".to_owned(),
-                                format!("pending={p:?} != expected=({ew},{eh},{es},{et})"),
-                            ));
-                        }
-                    }
-                    (Some(exp), None) => {
-                        app.err = Some((
-                            "pending-change-queued".to_owned(),
-                            format!(
-                                "apply_monitor_set succeeded (expected {exp:?}) but take_pending_output_change returned None"
-                            ),
-                        ));
-                    }
-                    (None, Some(p)) => {
-                        app.err = Some((
-                            "unexpected-pending-change".to_owned(),
-                            format!(
-                                "take_pending_output_change returned {p:?} when no apply_monitor_set succeeded"
-                            ),
-                        ));
-                    }
-                    (None, None) => {}
-                }
-            }
+            MonitorAction::TakePendingChange => Self::take_pending_change(app),
         }
         Ok(())
+    }
+
+    fn upsert(app: &mut MonitorApp, cfg: SavedMonitorConfig) {
+        let name = cfg.name.clone();
+        let trimmed_name = name.trim().to_owned();
+        let normalized_mirror = cfg
+            .mirror_of
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned);
+        let is_self_mirror = normalized_mirror
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case(&trimmed_name));
+        let expect_err = trimmed_name.is_empty() || is_self_mirror;
+        let normalized_cfg = SavedMonitorConfig {
+            name: trimmed_name,
+            mirror_of: normalized_mirror,
+            ..cfg.clone()
+        };
+        match app.store.upsert_and_save(cfg) {
+            Ok(()) if expect_err => {
+                app.err = Some((
+                    "upsert-rejects-invalid-config".to_owned(),
+                    format!(
+                        "upsert_and_save unexpectedly accepted invalid config name={name:?} mirror_of={:?}",
+                        normalized_cfg.mirror_of
+                    ),
+                ));
+            }
+            Ok(()) => Self::record_upsert(app, normalized_cfg),
+            Err(e) if !expect_err => {
+                app.err = Some((
+                    "upsert-save-failed".to_owned(),
+                    format!("upsert_and_save({name:?}) failed: {e}"),
+                ));
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn record_upsert(app: &mut MonitorApp, normalized_cfg: SavedMonitorConfig) {
+        let trimmed_name = normalized_cfg.name.clone();
+        if !app.saved_names.contains(&trimmed_name) {
+            app.saved_names.push(trimmed_name.clone());
+        }
+        app.expected_entries
+            .insert(trimmed_name.clone(), normalized_cfg.clone());
+        // Immediately after upsert_and_save returns Ok, store.get(&name) should
+        // agree with what ReloadAndCompare will see!
+        let in_mem = app.store.get(&trimmed_name).cloned();
+        if in_mem.as_ref() != Some(&normalized_cfg) {
+            app.err = Some((
+                "upsert-visible-immediately".to_owned(),
+                format!("after Ok upsert_and_save({trimmed_name:?}), get returned {in_mem:?}"),
+            ));
+        }
+    }
+
+    fn reload_and_compare(app: &mut MonitorApp) {
+        let reloaded = MonitorConfigStore::load_from_path(&app.path);
+        for (name, expected) in &app.expected_entries {
+            let in_mem = app.store.get(name);
+            let on_disk = reloaded.get(name);
+            if in_mem != on_disk {
+                app.err = Some((
+                    "store-reload-roundtrip".to_owned(),
+                    format!(
+                        "connector {name:?}: in-memory store has {in_mem:?}, reloaded store has {on_disk:?}"
+                    ),
+                ));
+                return;
+            }
+            if on_disk != Some(expected) {
+                app.err = Some((
+                    "store-reload-matches-expected".to_owned(),
+                    format!("connector {name:?}: expected {expected:?}, reloaded {on_disk:?}"),
+                ));
+                return;
+            }
+        }
+    }
+
+    fn logical_size_error(
+        width: u32,
+        height: u32,
+        scale_120: u32,
+        transform: u8,
+    ) -> Option<(String, String)> {
+        let sz = logical_output_size(width, height, scale_120, transform);
+        if sz.width < 1 || sz.height < 1 {
+            return Some((
+                "logical-size-positive".to_owned(),
+                format!(
+                    "logical_output_size({width}, {height}, {scale_120}, {transform}) returned non-positive {sz:?}"
+                ),
+            ));
+        }
+        // Check rotation symmetry: 0 and 2 give same size; 1 and 3 swap width/height vs 0.
+        let sz0 = logical_output_size(width, height, scale_120, 0);
+        let sz1 = logical_output_size(width, height, scale_120, 1);
+        let sz2 = logical_output_size(width, height, scale_120, 2);
+        let sz3 = logical_output_size(width, height, scale_120, 3);
+        let opposite_sizes_differ = sz0 != sz2 || sz1 != sz3;
+        if opposite_sizes_differ || !Self::axes_swapped(sz0, sz1) {
+            return Some((
+                "logical-size-rotation-symmetry".to_owned(),
+                format!(
+                    "rotation symmetry violated for ({width},{height},{scale_120}): 0={sz0:?} 1={sz1:?} 2={sz2:?} 3={sz3:?}"
+                ),
+            ));
+        }
+        // Check transform_from_quarter_turns wraps mod 4 cleanly.
+        let t = transform_from_quarter_turns(transform);
+        let t_mod = transform_from_quarter_turns(transform % 4);
+        let error = (t != t_mod).then(|| {
+            (
+                "transform-mod4".to_owned(),
+                format!("transform_from_quarter_turns({transform}) != mod 4"),
+            )
+        });
+        // Check internal connector classification is case-insensitive.
+        let _ = is_internal_connector("eDP-1");
+        error
+    }
+
+    fn axes_swapped(original: Size, rotated: Size) -> bool {
+        rotated.width == original.height && rotated.height == original.width
+    }
+
+    fn check_update(app: &mut MonitorApp, updated: OutputSummary) -> Result<(), Failure> {
+        // Invariant 1: monitor must never mirror itself!
+        if updated.mirror_of.as_deref() == Some(updated.name.as_str()) {
+            app.err = Some((
+                "no-self-mirror".to_owned(),
+                format!(
+                    "apply_monitor_set allowed monitor `{}` to mirror itself",
+                    updated.name
+                ),
+            ));
+            return Ok(());
+        }
+        // Invariant 2: physical dimensions must fit in i32 (Wayland OutputMode uses i32)
+        // and agree with the Wayland output mode size!
+        app.err = Self::mode_error(Self::primary(app)?, updated.width, updated.height);
+        if app.err.is_some() {
+            return Ok(());
+        }
+        // Invariant 3: CoreState output_size matches logical_output_size.
+        let expected_logical = logical_output_size(
+            updated.width,
+            updated.height,
+            updated.scale_120,
+            updated.transform,
+        );
+        if app.state.core.output_size() != expected_logical {
+            app.err = Some((
+                "core-logical-size-sync".to_owned(),
+                format!(
+                    "core.output_size()={:?} != logical_output_size={:?}",
+                    app.state.core.output_size(),
+                    expected_logical
+                ),
+            ));
+            return Ok(());
+        }
+        // Invariant 4: remember expected pending output change to verify on TakePendingChange.
+        app.expected_pending = Some((
+            updated.width,
+            updated.height,
+            updated.scale_120,
+            updated.transform,
+        ));
+        Ok(())
+    }
+
+    fn check_apply_result(
+        app: &mut MonitorApp,
+        before: &OutputSummary,
+        result: Result<OutputSummary, String>,
+    ) -> Result<(), Failure> {
+        if let Ok(updated) = result {
+            return Self::check_update(app, updated);
+        }
+        // On Err, output_info must remain unchanged!
+        let after = &Self::primary(app)?.info;
+        if after != before {
+            app.err = Some((
+                "error-leaves-output-unchanged".to_owned(),
+                format!(
+                    "apply_monitor_set returned Err but mutated output_info from {before:?} to {after:?}"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn take_pending_change(app: &mut MonitorApp) {
+        let pending = app.state.take_pending_output_change();
+        match (app.expected_pending.take(), pending) {
+            (Some((ew, eh, es, et)), Some(p)) => {
+                if (p.width, p.height, p.scale_120, p.transform) != (ew, eh, es, et) {
+                    app.err = Some((
+                        "pending-change-matches".to_owned(),
+                        format!("pending={p:?} != expected=({ew},{eh},{es},{et})"),
+                    ));
+                }
+            }
+            (Some(exp), None) => {
+                app.err = Some((
+                    "pending-change-queued".to_owned(),
+                    format!(
+                        "apply_monitor_set succeeded (expected {exp:?}) but take_pending_output_change returned None"
+                    ),
+                ));
+            }
+            (None, Some(p)) => {
+                app.err = Some((
+                    "unexpected-pending-change".to_owned(),
+                    format!(
+                        "take_pending_output_change returned {p:?} when no apply_monitor_set succeeded"
+                    ),
+                ));
+            }
+            (None, None) => {}
+        }
     }
 
     fn observe_inner(app: &MonitorApp) -> Option<MonitorSnap> {
@@ -506,6 +535,29 @@ impl Test for MonitorsTest {
             }));
         }
 
+        Self::append_monitor_sets(&mut out);
+        out.push(Choice::exact(MonitorAction::TakePendingChange));
+        out
+    }
+
+    fn act(&self, w: &mut World<'_, ()>, action: MonitorAction) -> Result<(), Failure> {
+        w.send("mon", action);
+        Ok(())
+    }
+
+    fn check(&self, w: &World<'_, ()>) -> Result<(), Failure> {
+        let err = w
+            .app::<LocalBox<MonitorApp>>("mon")
+            .exec(|app| app.err.clone());
+        if let Some((name, msg)) = err {
+            return Err(Failure::assert(name, msg));
+        }
+        Ok(())
+    }
+}
+
+impl MonitorsTest {
+    fn append_monitor_sets(out: &mut Vec<Choice<MonitorAction>>) {
         // ApplyMonitorSet against live KylverState (connected output name is "kylver-0").
         for (name, w, h, hz, s, t, mirror) in [
             (
@@ -567,22 +619,5 @@ impl Test for MonitorsTest {
                 .weight(2),
             );
         }
-        out.push(Choice::exact(MonitorAction::TakePendingChange));
-        out
-    }
-
-    fn act(&self, w: &mut World<'_, ()>, action: MonitorAction) -> Result<(), Failure> {
-        w.send("mon", action);
-        Ok(())
-    }
-
-    fn check(&self, w: &World<'_, ()>) -> Result<(), Failure> {
-        let err = w
-            .app::<LocalBox<MonitorApp>>("mon")
-            .exec(|app| app.err.clone());
-        if let Some((name, msg)) = err {
-            return Err(Failure::assert(name, msg));
-        }
-        Ok(())
     }
 }
