@@ -29,6 +29,18 @@ use crate::error::GpuError;
 /// in parallel on software drivers such as Mesa `lavapipe`.
 static VULKAN_INIT_LOCK: Mutex<()> = Mutex::new(());
 
+#[cfg(test)]
+thread_local! {
+    // NVIDIA 620 can hang when vkDestroyDevice races pipeline creation on another
+    // device. Keep the whole GPU test exclusive, including local resource drops.
+    // A libtest thread can create multiple contexts (including during recovery),
+    // so acquire once per thread, before taking the shorter-lived init lock.
+    static GPU_TEST_GUARD: std::sync::MutexGuard<'static, ()> = {
+        static GPU_TEST: Mutex<()> = Mutex::new(());
+        GPU_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+}
+
 /// Maximum `max_non_sampler_bindings` requested on the Vulkan device (matches Rune's baseline).
 const MAX_VIEWS: u32 = 16_384;
 
@@ -325,6 +337,8 @@ impl VulkanHostContext {
     /// Returns [`GpuError::DeviceInit`] only if both the Vulkan interop path and the headless
     /// `wgpu` fallback fail to acquire any usable GPU adapter/device.
     pub fn new_for_drm_node(node: Option<DrmNodeId>) -> Result<Self, GpuError> {
+        #[cfg(test)]
+        GPU_TEST_GUARD.with(|_| ());
         let _serial = VULKAN_INIT_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -361,6 +375,8 @@ impl VulkanHostContext {
     /// # Errors
     /// Returns [`GpuError::DeviceInit`] if no headless `wgpu` adapter/device can be created.
     pub fn new_headless_fallback() -> Result<Self, GpuError> {
+        #[cfg(test)]
+        GPU_TEST_GUARD.with(|_| ());
         let _serial = VULKAN_INIT_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
