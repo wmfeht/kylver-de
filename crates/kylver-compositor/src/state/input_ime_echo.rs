@@ -113,41 +113,51 @@ impl KylverState {
         true
     }
 
-    /// Delivers a `zwp_virtual_keyboard_v1` key event that echoes a physically held key forwarded
-    /// through an active `zwp_input_method_keyboard_grab_v2` (e.g. `fcitx5` passing through an
-    /// unconsumed keystroke) directly to compositor keybind evaluation / the focused Wayland
-    /// client without mutating `state.keyboard`'s XKB state a second time.
-    pub(crate) fn handle_ime_echoed_virtual_key(
+    /// Evaluate shortcuts from the physical press, then forward unconsumed presses without
+    /// updating seat XKB twice. A held key can predate the grab and have no snapshot.
+    pub(crate) fn handle_ime_echoed_press(
         &mut self,
         keycode: Keycode,
-        key_state: KeyState,
         time: u32,
-        grabbed_snapshot: Option<crate::ime::ImeGrabbedKey>,
-        sync_modifiers_on_delivery: bool,
+        snapshot: Option<&crate::ime::ImeGrabbedKey>,
     ) {
         if self.core.is_locked() {
             return;
         }
         let delivery = EchoedKeyDelivery {
             keycode,
-            key_state,
+            key_state: KeyState::Pressed,
             time,
             serial: SERIAL_COUNTER.next_serial(),
-            sync_modifiers: sync_modifiers_on_delivery,
+            sync_modifiers: snapshot.is_some_and(|snap| snap.mods_changed),
         };
-        if key_state == KeyState::Released {
-            if !self.suppressed_keys.remove(&keycode) {
-                let _ = self.deliver_ime_echoed_key_to_focused_client(&delivery);
-            }
-            return;
-        }
-        if let Some(ref snap) = grabbed_snapshot
-            && self.try_intercept_ime_echoed_press(snap, &delivery)
-        {
+        if snapshot.is_some_and(|snap| self.try_intercept_ime_echoed_press(snap, &delivery)) {
             return;
         }
         if let Some(client_id) = self.deliver_ime_echoed_key_to_focused_client(&delivery) {
             self.record_input_serial(delivery.serial, client_id, Instant::now());
+        }
+    }
+
+    /// Pair an echo with its press even after the physical snapshot has been removed.
+    pub(crate) fn handle_ime_echoed_release(
+        &mut self,
+        keycode: Keycode,
+        time: u32,
+        mods_changed_on_press: bool,
+    ) {
+        if self.core.is_locked() {
+            return;
+        }
+        let delivery = EchoedKeyDelivery {
+            keycode,
+            key_state: KeyState::Released,
+            time,
+            serial: SERIAL_COUNTER.next_serial(),
+            sync_modifiers: mods_changed_on_press,
+        };
+        if !self.suppressed_keys.remove(&keycode) {
+            let _ = self.deliver_ime_echoed_key_to_focused_client(&delivery);
         }
     }
 }
