@@ -212,19 +212,24 @@ pub fn resolve_color_ref(color_ref: &ColorRef, look: &KylverLook) -> Color {
             alpha,
             lighten,
         } => {
-            let mut base = lookup_token_color(name, look);
-            if lighten.is_finite() && lighten.abs() > 1e-4 {
-                let [l, a, b, orig_a] = base.to_oklab();
-                if l.is_finite() && a.is_finite() && b.is_finite() {
-                    base = Color::from_oklab([(l + lighten).clamp(0.0, 1.0), a, b, orig_a]);
-                }
-            }
+            let mut base = shift_lightness(lookup_token_color(name, look), *lighten);
             if let Some(a) = alpha {
                 base = base.alpha(a.clamp(0.0, 1.0));
             }
             base
         }
     }
+}
+
+fn shift_lightness(base: Color, amount: f32) -> Color {
+    if !amount.is_finite() || amount.abs() <= 1e-4 {
+        return base;
+    }
+    let [l, a, b, alpha] = base.to_oklab();
+    if ![l, a, b].into_iter().all(f32::is_finite) {
+        return base;
+    }
+    Color::from_oklab([(l + amount).clamp(0.0, 1.0), a, b, alpha])
 }
 
 fn lookup_token_color(name: &str, look: &KylverLook) -> Color {
