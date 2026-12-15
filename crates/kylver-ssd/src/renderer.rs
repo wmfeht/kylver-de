@@ -18,7 +18,9 @@ use rune::render::Instance;
 use rune::text::{ATLAS_SIZE, Atlas};
 use rune::{Color, Cx, El, Env, FontSmoothing, Runtime, TextStyle, col, el, row, spacer, text};
 
-use crate::hit_test::{SsdHitZone, compute_tab_strip_layout, compute_titlebar_layout};
+use crate::hit_test::{
+    SsdHitZone, TabSlotLayout, TitlebarLayout, compute_tab_strip_layout, compute_titlebar_layout,
+};
 use crate::policy::{SsdMetrics, SsdTabItem, SsdWindowSpec, SsdWindowState};
 
 /// Borrowed compiled SSD draw instances and shared `R8` glyph atlas state for a single window.
@@ -45,68 +47,71 @@ impl fmt::Debug for SsdFrameOutput<'_> {
     }
 }
 
-/// Dirty-tracking cache signature for a single window's compiled SSD instance stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SsdCacheKey {
-    style: DecorationStyle,
-    state: SsdWindowState,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowSize {
     width_px: u32,
     height_px: u32,
-    title: String,
-    app_id: String,
+}
+
+impl WindowSize {
+    fn is_empty(self) -> bool {
+        self.width_px == 0 || self.height_px == 0
+    }
+}
+
+/// Cheap, copyable portion of the dirty signature, checked before comparing text or tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DecorationSignature {
+    style: DecorationStyle,
+    state: SsdWindowState,
+    size: WindowSize,
     is_floating: bool,
     is_maximized: bool,
     hovered_zone: Option<SsdHitZone>,
-    tabs: Vec<SsdTabItem>,
     theme_revision: u64,
     scale_bits: u32,
 }
 
+impl DecorationSignature {
+    fn new(spec: &SsdWindowSpec, theme_revision: u64, scale: f32) -> Self {
+        Self {
+            style: spec.style,
+            state: spec.state,
+            size: WindowSize {
+                width_px: quantize_px(spec.pose.rect.width),
+                height_px: quantize_px(spec.pose.rect.height),
+            },
+            is_floating: spec.is_floating,
+            is_maximized: spec.is_maximized,
+            hovered_zone: spec.hovered_zone,
+            theme_revision,
+            scale_bits: scale.to_bits(),
+        }
+    }
+}
+
+/// Dirty-tracking cache signature for a single window's compiled SSD instance stream.
+struct SsdCacheKey {
+    signature: DecorationSignature,
+    title: String,
+    app_id: String,
+    tabs: Vec<SsdTabItem>,
+}
+
 impl SsdCacheKey {
-    /// Zero-allocation dirty check against a live [`SsdWindowSpec`] so cache hits perform zero
-    /// `String` or `Vec` clones.
-    fn matches(
-        &self,
-        spec: &SsdWindowSpec,
-        width_px: u32,
-        height_px: u32,
-        theme_revision: u64,
-        scale: f32,
-    ) -> bool {
-        self.style == spec.style
-            && self.state == spec.state
-            && self.width_px == width_px
-            && self.height_px == height_px
-            && self.is_floating == spec.is_floating
-            && self.is_maximized == spec.is_maximized
-            && self.hovered_zone == spec.hovered_zone
-            && self.theme_revision == theme_revision
-            && self.scale_bits == scale.to_bits()
+    fn matches(&self, spec: &SsdWindowSpec, signature: DecorationSignature) -> bool {
+        self.signature == signature
             && self.title == spec.title
             && self.app_id == spec.app_id
             && self.tabs == spec.tabs
     }
 
-    fn from_spec(
-        spec: &SsdWindowSpec,
-        width_px: u32,
-        height_px: u32,
-        theme_revision: u64,
-        scale: f32,
-    ) -> Self {
+    fn from_spec(spec: &SsdWindowSpec, signature: DecorationSignature) -> Self {
         Self {
-            style: spec.style,
-            state: spec.state,
-            width_px,
-            height_px,
+            signature,
             title: spec.title.clone(),
             app_id: spec.app_id.clone(),
-            is_floating: spec.is_floating,
-            is_maximized: spec.is_maximized,
-            hovered_zone: spec.hovered_zone,
             tabs: spec.tabs.clone(),
-            theme_revision,
-            scale_bits: scale.to_bits(),
         }
     }
 }
@@ -353,26 +358,22 @@ impl SsdSceneBuilder {
             self.cache.clear();
         }
 
-        let width_px = quantize_px(spec.pose.rect.width);
-        let height_px = quantize_px(spec.pose.rect.height);
-
-        let is_hit = self.cache.get(&spec.window_id).is_some_and(|entry| {
-            entry
-                .key
-                .matches(spec, width_px, height_px, theme_revision, self.scale)
-        });
+        let signature = DecorationSignature::new(spec, theme_revision, self.scale);
+        let is_hit = self
+            .cache
+            .get(&spec.window_id)
+            .is_some_and(|entry| entry.key.matches(spec, signature));
 
         if is_hit {
             self.cache_hits = self.cache_hits.saturating_add(1);
         } else {
             self.cache_misses = self.cache_misses.saturating_add(1);
-            let instances =
-                if spec.style == DecorationStyle::None || width_px == 0 || height_px == 0 {
-                    Vec::new()
-                } else {
-                    self.render_window_instances(spec, tokens, width_px as f32, height_px as f32)
-                };
-            let key = SsdCacheKey::from_spec(spec, width_px, height_px, theme_revision, self.scale);
+            let instances = if spec.style == DecorationStyle::None || signature.size.is_empty() {
+                Vec::new()
+            } else {
+                self.render_window_instances(spec, tokens, signature.size)
+            };
+            let key = SsdCacheKey::from_spec(spec, signature);
             let revision = self.next_revision;
             self.next_revision = self.next_revision.wrapping_add(1).max(1);
             self.cache.insert(
@@ -433,9 +434,10 @@ impl SsdSceneBuilder {
         &mut self,
         spec: &SsdWindowSpec,
         tokens: &SemanticTokens,
-        width: f32,
-        height: f32,
+        size: WindowSize,
     ) -> Vec<Instance> {
+        let width = size.width_px as f32;
+        let height = size.height_px as f32;
         let metrics = SsdMetrics::from_tokens(tokens);
         let look = KylverLook::from_tokens_with_focus(tokens, spec.state.is_active());
 
@@ -533,34 +535,7 @@ fn build_floating_titlebar_view(state: &SsdViewState) -> El {
     } else {
         look.bg_raised
     };
-    let title_color = if state.state.is_active() {
-        look.text_strong
-    } else {
-        look.text_muted
-    };
-    let accent_dot_color = match state.state {
-        SsdWindowState::Normal => look.border_base,
-        SsdWindowState::Focused => look.accent,
-        SsdWindowState::Grabbed => look.text_warning,
-        SsdWindowState::DropTarget => look.text_success,
-    };
-
-    let display_title = resolve_window_title(&state.title, &state.app_id);
-    let app_icon = resolve_app_icon("", &state.app_id, display_title, false, false, false);
-    let title_font = scale_text_style(
-        TextStyle {
-            size: 12.0,
-            weight: if state.state.is_active() {
-                600.0
-            } else {
-                500.0
-            },
-            ..look.kit.ty.ui
-        }
-        .lh(16.0),
-        look.font_scale(),
-    );
-
+    let caption = TitleCaption::new(state);
     let header_row_h = (metrics.titlebar_height - 1.0).max(1.0);
     let left_bound = (bw + metrics.header_padding_x).min(state.width);
     let first_btn_x = layout
@@ -575,107 +550,24 @@ fn build_floating_titlebar_view(state: &SsdViewState) -> El {
         .px(metrics.header_padding_x)
         .items_center();
 
-    if layout.title_rect.width > 0.0 {
-        let title_w = layout.title_rect.width;
-        let mut title_row = row()
-            .w(title_w)
-            .h(header_row_h)
-            .min_w(0.0)
-            .gap(6.0)
-            .items_center()
-            .clip_rounded(0.0);
-
-        if title_w >= 10.0 {
-            title_row = title_row.child(el().size(6.0, 6.0).radius(3.0).fill(accent_dot_color));
-        }
-        if title_w >= 28.0 {
-            title_row = title_row.child(icon_el(
-                app_icon.name,
-                13.0,
-                if state.state.is_active() {
-                    look.text_accent
-                } else {
-                    look.text_muted
-                },
-            ));
-        }
-        if title_w >= 16.0 {
-            title_row = title_row.child(
-                text(display_title)
-                    .font(title_font)
-                    .color(title_color)
-                    .truncate(),
-            );
-        }
-        header_row = header_row.child(title_row);
-
-        if let Some(btn_x) = first_btn_x {
-            let gap_w = (btn_x - (left_bound + title_w)).max(0.0);
-            if gap_w > 0.0 {
-                header_row = header_row.child(el().w(gap_w).h(1.0));
-            }
-        }
-    } else if let Some(btn_x) = first_btn_x {
-        let lead_w = (btn_x - left_bound).max(0.0);
-        if lead_w > 0.0 {
-            header_row = header_row.child(el().w(lead_w).h(1.0));
-        }
+    let title_w = layout.title_rect.width;
+    if title_w > 0.0 {
+        header_row = header_row.child(caption.build(state, title_w, header_row_h));
     }
-
-    let mut buttons_row = row().gap(metrics.button_gap).items_center();
-    let mut has_any_button = false;
-
-    if let Some(rect) = layout.float_button {
-        has_any_button = true;
-        let hovered = state.hovered_zone == Some(SsdHitZone::ButtonFloat);
-        let icon_name = if state.is_floating {
-            IconName::Pin
+    if let Some(btn_x) = first_btn_x {
+        let title_end = if title_w > 0.0 {
+            left_bound + title_w
         } else {
-            IconName::LayoutFloating
+            left_bound
         };
-        buttons_row = buttons_row.child(build_titlebar_button(
-            rect.width,
-            metrics.button_radius,
-            icon_name,
-            hovered,
-            false,
-            look,
-        ));
+        let gap = (btn_x - title_end).max(0.0);
+        if gap > 0.0 {
+            header_row = header_row.child(el().w(gap).h(1.0));
+        }
     }
 
-    if let Some(rect) = layout.maximize_button {
-        has_any_button = true;
-        let hovered = state.hovered_zone == Some(SsdHitZone::ButtonMaximize);
-        let icon_name = if state.is_maximized {
-            IconName::Restore
-        } else {
-            IconName::Maximize
-        };
-        buttons_row = buttons_row.child(build_titlebar_button(
-            rect.width,
-            metrics.button_radius,
-            icon_name,
-            hovered,
-            false,
-            look,
-        ));
-    }
-
-    if let Some(rect) = layout.close_button {
-        has_any_button = true;
-        let hovered = state.hovered_zone == Some(SsdHitZone::ButtonClose);
-        buttons_row = buttons_row.child(build_titlebar_button(
-            rect.width,
-            metrics.button_radius,
-            IconName::Close,
-            hovered,
-            true,
-            look,
-        ));
-    }
-
-    if has_any_button {
-        header_row = header_row.child(buttons_row);
+    if let Some(buttons) = titlebar_buttons(state, &layout) {
+        header_row = header_row.child(buttons);
     }
 
     let header_block = col()
@@ -697,14 +589,157 @@ fn build_floating_titlebar_view(state: &SsdViewState) -> El {
         .child(spacer())
 }
 
+struct TitleCaption<'a> {
+    title_color: Color,
+    accent_dot_color: Color,
+    display_title: &'a str,
+    app_icon: IconName,
+    title_font: TextStyle,
+}
+
+impl<'a> TitleCaption<'a> {
+    fn new(state: &'a SsdViewState) -> Self {
+        let look = &state.look;
+        let title_color = if state.state.is_active() {
+            look.text_strong
+        } else {
+            look.text_muted
+        };
+        let accent_dot_color = match state.state {
+            SsdWindowState::Normal => look.border_base,
+            SsdWindowState::Focused => look.accent,
+            SsdWindowState::Grabbed => look.text_warning,
+            SsdWindowState::DropTarget => look.text_success,
+        };
+
+        let display_title = resolve_window_title(&state.title, &state.app_id);
+        let app_icon = resolve_app_icon("", &state.app_id, display_title, false, false, false).name;
+        let title_font = scale_text_style(
+            TextStyle {
+                size: 12.0,
+                weight: if state.state.is_active() {
+                    600.0
+                } else {
+                    500.0
+                },
+                ..look.kit.ty.ui
+            }
+            .lh(16.0),
+            look.font_scale(),
+        );
+
+        Self {
+            title_color,
+            accent_dot_color,
+            display_title,
+            app_icon,
+            title_font,
+        }
+    }
+
+    fn build(self, state: &SsdViewState, title_w: f32, header_row_h: f32) -> El {
+        let look = &state.look;
+        let Self {
+            title_color,
+            accent_dot_color,
+            display_title,
+            app_icon,
+            title_font,
+        } = self;
+        let mut title_row = row()
+            .w(title_w)
+            .h(header_row_h)
+            .min_w(0.0)
+            .gap(6.0)
+            .items_center()
+            .clip_rounded(0.0);
+
+        if title_w >= 10.0 {
+            title_row = title_row.child(el().size(6.0, 6.0).radius(3.0).fill(accent_dot_color));
+        }
+        if title_w >= 28.0 {
+            title_row = title_row.child(icon_el(
+                app_icon,
+                13.0,
+                if state.state.is_active() {
+                    look.text_accent
+                } else {
+                    look.text_muted
+                },
+            ));
+        }
+        if title_w >= 16.0 {
+            title_row = title_row.child(
+                text(display_title)
+                    .font(title_font)
+                    .color(title_color)
+                    .truncate(),
+            );
+        }
+        title_row
+    }
+}
+
+impl SsdViewState {
+    fn float_icon(&self) -> IconName {
+        if self.is_floating {
+            IconName::Pin
+        } else {
+            IconName::LayoutFloating
+        }
+    }
+
+    fn maximize_icon(&self) -> IconName {
+        if self.is_maximized {
+            IconName::Restore
+        } else {
+            IconName::Maximize
+        }
+    }
+}
+
+fn titlebar_buttons(state: &SsdViewState, layout: &TitlebarLayout) -> Option<El> {
+    let mut buttons = row().gap(state.metrics.button_gap).items_center();
+    let mut has_buttons = false;
+    if let Some(rect) = layout.float_button {
+        has_buttons = true;
+        buttons = buttons.child(build_titlebar_button(
+            state,
+            rect.width,
+            state.float_icon(),
+            SsdHitZone::ButtonFloat,
+        ));
+    }
+    if let Some(rect) = layout.maximize_button {
+        has_buttons = true;
+        buttons = buttons.child(build_titlebar_button(
+            state,
+            rect.width,
+            state.maximize_icon(),
+            SsdHitZone::ButtonMaximize,
+        ));
+    }
+    if let Some(rect) = layout.close_button {
+        has_buttons = true;
+        buttons = buttons.child(build_titlebar_button(
+            state,
+            rect.width,
+            IconName::Close,
+            SsdHitZone::ButtonClose,
+        ));
+    }
+    has_buttons.then_some(buttons)
+}
+
 fn build_titlebar_button(
+    state: &SsdViewState,
     size: f32,
-    radius: f32,
     icon_name: IconName,
-    hovered: bool,
-    danger: bool,
-    look: &KylverLook,
+    zone: SsdHitZone,
 ) -> El {
+    let look = &state.look;
+    let hovered = state.hovered_zone == Some(zone);
+    let danger = zone == SsdHitZone::ButtonClose;
     let (bg, icon_color, border) = if hovered {
         if danger {
             (
@@ -722,7 +757,7 @@ fn build_titlebar_button(
     let mut btn = el()
         .size(size, size)
         .center()
-        .radius(radius)
+        .radius(state.metrics.button_radius)
         .fill(bg)
         .child(icon_el(
             icon_name,
@@ -762,25 +797,7 @@ fn build_tab_strip_view(state: &SsdViewState) -> El {
     } else {
         0.0
     };
-    let tab_font_active = scale_text_style(
-        TextStyle {
-            size: 11.5,
-            weight: 600.0,
-            ..look.kit.ty.ui
-        }
-        .lh(15.0),
-        look.font_scale(),
-    );
-    let tab_font_inactive = scale_text_style(
-        TextStyle {
-            size: 11.5,
-            weight: 400.0,
-            ..look.kit.ty.ui
-        }
-        .lh(15.0),
-        look.font_scale(),
-    );
-
+    let fonts = TabFonts::new(look);
     let mut tabs_row = row()
         .w_full()
         .h((metrics.tab_strip_height - 1.0).max(1.0))
@@ -793,101 +810,7 @@ fn build_tab_strip_view(state: &SsdViewState) -> El {
             continue;
         }
 
-        let hovered_tab =
-            has_explicit_tabs && state.hovered_zone == Some(SsdHitZone::TabSelect(slot.index));
-        let hovered_close =
-            has_explicit_tabs && state.hovered_zone == Some(SsdHitZone::TabClose(slot.index));
-
-        let pill_bg = if tab.active {
-            look.bg_elevated
-        } else if hovered_tab {
-            look.kit.c.hover
-        } else {
-            Color::TRANSPARENT
-        };
-        let label_color = if tab.active {
-            look.text_strong
-        } else if hovered_tab {
-            look.text_base
-        } else {
-            look.text_muted
-        };
-        let indicator_color = if tab.active && (tab.focused || state.state.is_active()) {
-            look.accent
-        } else if tab.active {
-            look.border_base
-        } else {
-            Color::TRANSPARENT
-        };
-
-        let tab_label = resolve_window_title(&tab.title, &tab.app_id);
-        let tab_icon = resolve_app_icon("", &tab.app_id, tab_label, false, false, false);
-
-        let mut label_group = row().grow(1.0).min_w(0.0).gap(5.0).items_center();
-        if slot.rect.width >= 28.0 {
-            label_group = label_group.child(icon_el(
-                tab_icon.name,
-                12.0,
-                if tab.active {
-                    look.text_accent
-                } else {
-                    look.text_muted
-                },
-            ));
-        }
-        if slot.rect.width >= 16.0 {
-            label_group = label_group.child(
-                text(tab_label)
-                    .font(if tab.active {
-                        tab_font_active
-                    } else {
-                        tab_font_inactive
-                    })
-                    .color(label_color)
-                    .truncate(),
-            );
-        }
-
-        let mut pill_content = row()
-            .w_full()
-            .grow(1.0)
-            .min_w(0.0)
-            .px(4.0)
-            .gap(4.0)
-            .items_center()
-            .child(label_group);
-
-        // Only render tab close buttons for explicit tabs, matching `hit_test_window_local` which
-        // maps empty-tab strips exclusively to `TitlebarDrag`.
-        if has_explicit_tabs && let Some(close_rect) = slot.close_button {
-            let (close_bg, close_fg) = if hovered_close {
-                (look.kit.alpha(look.border_danger, 0.25), look.text_danger)
-            } else {
-                (Color::TRANSPARENT, look.text_muted)
-            };
-            pill_content = pill_content.child(
-                el().size(close_rect.width, close_rect.height)
-                    .center()
-                    .radius(metrics.button_radius)
-                    .fill(close_bg)
-                    .child(icon_el(IconName::Close, 10.0, close_fg)),
-            );
-        }
-
-        let mut pill = col()
-            .w(slot.rect.width)
-            .h(slot.rect.height)
-            .radius(metrics.button_radius)
-            .clip_rounded(metrics.button_radius)
-            .fill(pill_bg)
-            .child(el().w_full().h(2.0).fill(indicator_color))
-            .child(pill_content);
-
-        if tab.active {
-            pill = pill.border(1.0, look.border_subtle);
-        }
-
-        tabs_row = tabs_row.child(pill);
+        tabs_row = tabs_row.child(build_tab_pill(state, tab, slot, &fonts));
     }
 
     let strip_block = col()
@@ -907,6 +830,168 @@ fn build_tab_strip_view(state: &SsdViewState) -> El {
         .border(bw, border_color)
         .child(strip_block)
         .child(spacer())
+}
+
+struct TabFonts {
+    active: TextStyle,
+    inactive: TextStyle,
+}
+
+impl TabFonts {
+    fn new(look: &KylverLook) -> Self {
+        let font = |weight| {
+            scale_text_style(
+                TextStyle {
+                    size: 11.5,
+                    weight,
+                    ..look.kit.ty.ui
+                }
+                .lh(15.0),
+                look.font_scale(),
+            )
+        };
+        Self {
+            active: font(600.0),
+            inactive: font(400.0),
+        }
+    }
+    fn for_tab(&self, tab: &SsdTabItem) -> TextStyle {
+        if tab.active {
+            self.active
+        } else {
+            self.inactive
+        }
+    }
+
+    fn label_group(&self, look: &KylverLook, tab: &SsdTabItem, style: TabLabelStyle) -> El {
+        let tab_label = resolve_window_title(&tab.title, &tab.app_id);
+        let tab_icon = resolve_app_icon("", &tab.app_id, tab_label, false, false, false);
+
+        let mut label_group = row().grow(1.0).min_w(0.0).gap(5.0).items_center();
+        if style.width >= 28.0 {
+            label_group = label_group.child(icon_el(
+                tab_icon.name,
+                12.0,
+                if tab.active {
+                    look.text_accent
+                } else {
+                    look.text_muted
+                },
+            ));
+        }
+        if style.width >= 16.0 {
+            label_group = label_group.child(
+                text(tab_label)
+                    .font(self.for_tab(tab))
+                    .color(style.color)
+                    .truncate(),
+            );
+        }
+
+        label_group
+    }
+}
+
+fn build_tab_pill(
+    state: &SsdViewState,
+    tab: &SsdTabItem,
+    slot: &TabSlotLayout,
+    fonts: &TabFonts,
+) -> El {
+    let look = &state.look;
+    let metrics = &state.metrics;
+    let has_explicit_tabs = !state.tabs.is_empty();
+    let hovered_tab =
+        has_explicit_tabs && state.hovered_zone == Some(SsdHitZone::TabSelect(slot.index));
+    let hovered_close =
+        has_explicit_tabs && state.hovered_zone == Some(SsdHitZone::TabClose(slot.index));
+
+    let (pill_bg, label_color) = if tab.active {
+        (look.bg_elevated, look.text_strong)
+    } else if hovered_tab {
+        (look.kit.c.hover, look.text_base)
+    } else {
+        (Color::TRANSPARENT, look.text_muted)
+    };
+    let indicator_color = tab_indicator(state, tab);
+    let label_group = fonts.label_group(
+        look,
+        tab,
+        TabLabelStyle {
+            width: slot.rect.width,
+            color: label_color,
+        },
+    );
+    let pill_content = tab_content(state, slot, label_group, hovered_close);
+    let mut pill = col()
+        .w(slot.rect.width)
+        .h(slot.rect.height)
+        .radius(metrics.button_radius)
+        .clip_rounded(metrics.button_radius)
+        .fill(pill_bg)
+        .child(el().w_full().h(2.0).fill(indicator_color))
+        .child(pill_content);
+
+    if tab.active {
+        pill = pill.border(1.0, look.border_subtle);
+    }
+
+    pill
+}
+
+fn tab_content(
+    state: &SsdViewState,
+    slot: &TabSlotLayout,
+    label_group: El,
+    hovered_close: bool,
+) -> El {
+    let look = &state.look;
+    let metrics = &state.metrics;
+    let mut pill_content = row()
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .px(4.0)
+        .gap(4.0)
+        .items_center()
+        .child(label_group);
+
+    // Only render tab close buttons for explicit tabs, matching `hit_test_window_local` which
+    // maps empty-tab strips exclusively to `TitlebarDrag`.
+    if !state.tabs.is_empty()
+        && let Some(close_rect) = slot.close_button
+    {
+        let (close_bg, close_fg) = if hovered_close {
+            (look.kit.alpha(look.border_danger, 0.25), look.text_danger)
+        } else {
+            (Color::TRANSPARENT, look.text_muted)
+        };
+        pill_content = pill_content.child(
+            el().size(close_rect.width, close_rect.height)
+                .center()
+                .radius(metrics.button_radius)
+                .fill(close_bg)
+                .child(icon_el(IconName::Close, 10.0, close_fg)),
+        );
+    }
+
+    pill_content
+}
+
+fn tab_indicator(state: &SsdViewState, tab: &SsdTabItem) -> Color {
+    if !tab.active {
+        return Color::TRANSPARENT;
+    }
+    if tab.focused || state.state.is_active() {
+        state.look.accent
+    } else {
+        state.look.border_base
+    }
+}
+
+struct TabLabelStyle {
+    width: f32,
+    color: Color,
 }
 
 fn resolve_window_title<'a>(title: &'a str, app_id: &'a str) -> &'a str {
@@ -975,14 +1060,23 @@ mod tests {
         }
     }
 
+    fn assert_cache_counts(builder: &SsdSceneBuilder, misses: u64, hits: u64) {
+        assert_eq!(builder.cache_misses(), misses);
+        assert_eq!(builder.cache_hits(), hits);
+    }
+
+    fn assert_empty_cache(builder: &SsdSceneBuilder) {
+        assert_eq!(builder.cached_window_count(), 0);
+        assert_eq!(builder.cache_hits(), 0);
+        assert_eq!(builder.cache_misses(), 0);
+    }
+
     #[test]
     fn builder_enforces_cpu_only_font_smoothing_off() {
         let builder = SsdSceneBuilder::new();
         assert_eq!(builder.font_smoothing(), FontSmoothing::Off);
         assert_eq!(builder.scale(), 1.0);
-        assert_eq!(builder.cached_window_count(), 0);
-        assert_eq!(builder.cache_hits(), 0);
-        assert_eq!(builder.cache_misses(), 0);
+        assert_empty_cache(&builder);
     }
 
     #[test]
@@ -1018,23 +1112,7 @@ mod tests {
             );
         }
 
-        // FloatingTitlebar emits rich instances (frame, header, title glyphs, Lucide icons)
-        // and populates the shared R8 glyph/icon atlas.
-        let float_spec = floating_spec(20, "Kylver Editor");
-        let output = builder.build_frame_output(&float_spec, &tokens, 1);
-        assert!(
-            output.instances.len() >= 5,
-            "FloatingTitlebar should emit frame, header, text, and icon instances (got {})",
-            output.instances.len()
-        );
-        let dirty = output
-            .atlas_dirty
-            .expect("FloatingTitlebar text and SVG icons must dirty the R8 atlas");
-        assert!(dirty.1 > dirty.0);
-        assert!(
-            output.atlas.data.iter().any(|&px| px > 0),
-            "shared R8 glyph atlas must contain non-zero rasterized coverage"
-        );
+        let dirty = assert_floating_output(&mut builder, &tokens);
         assert_eq!(builder.take_atlas_dirty(), Some(dirty));
         assert_eq!(builder.take_atlas_dirty(), None);
 
@@ -1075,6 +1153,30 @@ mod tests {
         assert!(!fallback_inst.is_empty());
     }
 
+    fn assert_floating_output(
+        builder: &mut SsdSceneBuilder,
+        tokens: &SemanticTokens,
+    ) -> (u32, u32) {
+        // FloatingTitlebar emits rich instances (frame, header, title glyphs, Lucide icons)
+        // and populates the shared R8 glyph/icon atlas.
+        let float_spec = floating_spec(20, "Kylver Editor");
+        let output = builder.build_frame_output(&float_spec, tokens, 1);
+        assert!(
+            output.instances.len() >= 5,
+            "FloatingTitlebar should emit frame, header, text, and icon instances (got {})",
+            output.instances.len()
+        );
+        let dirty = output
+            .atlas_dirty
+            .expect("FloatingTitlebar text and SVG icons must dirty the R8 atlas");
+        assert!(dirty.1 > dirty.0);
+        assert!(
+            output.atlas.data.iter().any(|&px| px > 0),
+            "shared R8 glyph atlas must contain non-zero rasterized coverage"
+        );
+        dirty
+    }
+
     #[test]
     fn caches_unchanged_windows_and_ignores_pose_translation_rotation_scale() {
         let mut builder = SsdSceneBuilder::new();
@@ -1083,15 +1185,13 @@ mod tests {
 
         let first_len = builder.sync_window(&spec, &tokens, 1).len();
         assert!(first_len > 0);
-        assert_eq!(builder.cache_misses(), 1);
-        assert_eq!(builder.cache_hits(), 0);
+        assert_cache_counts(&builder, 1, 0);
         let _ = builder.take_atlas_dirty();
 
         // Identical spec hits cache with zero Rune relayout or atlas writes.
         let second_len = builder.sync_window(&spec, &tokens, 1).len();
         assert_eq!(second_len, first_len);
-        assert_eq!(builder.cache_misses(), 1);
-        assert_eq!(builder.cache_hits(), 1);
+        assert_cache_counts(&builder, 1, 1);
         assert_eq!(builder.take_atlas_dirty(), None);
 
         // Moving position, rotating, or scaling WindowPose keeps window-local SSD cached.
@@ -1101,8 +1201,7 @@ mod tests {
         spec.pose.scale = 1.25;
         let moved_len = builder.sync_window(&spec, &tokens, 1).len();
         assert_eq!(moved_len, first_len);
-        assert_eq!(builder.cache_misses(), 1);
-        assert_eq!(builder.cache_hits(), 2);
+        assert_cache_counts(&builder, 1, 2);
         assert_eq!(builder.take_atlas_dirty(), None);
     }
 
@@ -1218,6 +1317,48 @@ mod tests {
         assert_eq!(builder.cache_misses(), misses_before + 1);
     }
 
+    struct FrameBounds {
+        rect: Rect,
+        border: f32,
+    }
+
+    impl FrameBounds {
+        fn new(spec: &SsdWindowSpec, metrics: &SsdMetrics) -> Self {
+            Self {
+                rect: spec.pose.rect,
+                border: metrics.border_width(spec.state),
+            }
+        }
+
+        fn is_outer_border(&self, inst: &Instance) -> bool {
+            let [x, y, w, h] = inst.rect;
+            x < self.border - 0.5
+                || x + w > self.rect.width - self.border + 0.5
+                || y < self.border - 0.5
+                || y + h > self.rect.height - self.border + 0.5
+        }
+
+        fn is_visible_chrome(&self, inst: &Instance) -> bool {
+            let [_, _, w, h] = inst.rect;
+            assert!(inst.rect.into_iter().all(f32::is_finite));
+            !self.is_outer_border(inst) && w > 0.0 && h > 0.0
+        }
+
+        fn assert_clip(&self, inst: &Instance) {
+            // Outer clip_rounded constrains descendants to the frame rect.
+            assert!(inst.clip[0] >= -0.5 && inst.clip[2] <= self.rect.width + 0.5);
+            assert!(inst.clip[1] >= -0.5 && inst.clip[3] <= self.rect.height + 0.5);
+        }
+    }
+
+    fn matches_button(inst: &Instance, expected: Rect, position_tolerance: f32) -> bool {
+        let [x, y, w, h] = inst.rect;
+        (x - expected.x).abs() <= position_tolerance
+            && (y - expected.y).abs() <= position_tolerance
+            && (w - expected.width).abs() <= 1.0
+            && (h - expected.height).abs() <= 1.0
+    }
+
     #[test]
     fn emitted_instances_align_with_ssd_insets_and_titlebar_layout_including_narrow_windows() {
         let mut builder = SsdSceneBuilder::new();
@@ -1228,20 +1369,16 @@ mod tests {
             let mut spec = floating_spec(win_id, "Long Window Title That Should Clip Cleanly");
             spec.pose.rect = Rect::new(0.0, 0.0, width, 200.0);
             let insets = metrics.insets(spec.style, spec.state);
-            let bw = metrics.border_width(spec.state);
+            let frame = FrameBounds::new(&spec, &metrics);
+            let bw = frame.border;
             let layout = compute_titlebar_layout(width, spec.state, &metrics);
 
             // Inspect unhovered instances: non-border chrome stays strictly above `insets.top`.
             let instances = builder.sync_window(&spec, &tokens, 1);
             assert!(!instances.is_empty());
             for inst in instances {
-                let [x, y, w, h] = inst.rect;
-                assert!(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite());
-                let is_outer_border = x < bw - 0.5
-                    || x + w > width - bw + 0.5
-                    || y < bw - 0.5
-                    || y + h > 200.0 - bw + 0.5;
-                if !is_outer_border && w > 0.0 && h > 0.0 {
+                if frame.is_visible_chrome(inst) {
+                    let [x, y, w, h] = inst.rect;
                     assert!(
                         y + h <= insets.top + 0.5,
                         "chrome instance rect {:?} overlapped content area (insets.top={}) at width={width}",
@@ -1253,9 +1390,7 @@ mod tests {
                         "chrome instance rect {:?} overflowed horizontal frame at width={width}",
                         inst.rect
                     );
-                    // Outer clip_rounded constrains descendants to the frame rect.
-                    assert!(inst.clip[0] >= -0.5 && inst.clip[2] <= width + 0.5);
-                    assert!(inst.clip[1] >= -0.5 && inst.clip[3] <= 200.0 + 0.5);
+                    frame.assert_clip(inst);
                 }
             }
 
@@ -1270,13 +1405,9 @@ mod tests {
                 };
                 spec.hovered_zone = Some(zone);
                 let hovered_instances = builder.sync_window(&spec, &tokens, 1);
-                let matched = hovered_instances.iter().any(|inst| {
-                    let [x, y, w, h] = inst.rect;
-                    (x - expected.x).abs() <= 1.0
-                        && (y - expected.y).abs() <= 1.0
-                        && (w - expected.width).abs() <= 1.0
-                        && (h - expected.height).abs() <= 1.0
-                });
+                let matched = hovered_instances
+                    .iter()
+                    .any(|inst| matches_button(inst, expected, 1.0));
                 assert!(
                     matched,
                     "expected hovered {zone:?} instance matching {expected:?} at width={width}; emitted rects: {:?}",
@@ -1284,6 +1415,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn tab_strip_spec(win_id: u64, width: f32, tab_count: usize) -> SsdWindowSpec {
+        let mut spec = floating_spec(win_id, "Tabbed Container");
+        spec.style = DecorationStyle::TabStrip;
+        spec.is_floating = false;
+        spec.pose.rect = Rect::new(0.0, 0.0, width, 200.0);
+        spec.tabs = (0..tab_count)
+            .map(|i| SsdTabItem {
+                window_id: WindowId(1000 + i as u64),
+                title: format!("Tab {i}"),
+                app_id: "foot".to_owned(),
+                active: i == 0,
+                focused: i == 0,
+            })
+            .collect();
+
+        spec
     }
 
     #[test]
@@ -1298,33 +1447,16 @@ mod tests {
             (202, 100.0, 20),
             (203, 12.0, 3),
         ] {
-            let mut spec = floating_spec(win_id, "Tabbed Container");
-            spec.style = DecorationStyle::TabStrip;
-            spec.is_floating = false;
-            spec.pose.rect = Rect::new(0.0, 0.0, width, 200.0);
-            spec.tabs = (0..tab_count)
-                .map(|i| SsdTabItem {
-                    window_id: WindowId(1000 + i as u64),
-                    title: format!("Tab {i}"),
-                    app_id: "foot".to_owned(),
-                    active: i == 0,
-                    focused: i == 0,
-                })
-                .collect();
-
+            let mut spec = tab_strip_spec(win_id, width, tab_count);
             let insets = metrics.insets(spec.style, spec.state);
-            let bw = metrics.border_width(spec.state);
+            let frame = FrameBounds::new(&spec, &metrics);
+            let bw = frame.border;
             let instances = builder.sync_window(&spec, &tokens, 1);
             assert!(!instances.is_empty());
 
             for inst in instances {
-                let [x, y, w, h] = inst.rect;
-                assert!(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite());
-                let is_outer_border = x < bw - 0.5
-                    || x + w > width - bw + 0.5
-                    || y < bw - 0.5
-                    || y + h > 200.0 - bw + 0.5;
-                if !is_outer_border && w > 0.0 && h > 0.0 {
+                if frame.is_visible_chrome(inst) {
+                    let [x, y, w, h] = inst.rect;
                     assert!(
                         y + h <= insets.top + 0.5,
                         "tab-strip chrome {:?} overlapped content (insets.top={}) at width={width}",
@@ -1348,13 +1480,9 @@ mod tests {
                     .expect("wide tab must include close button");
                 spec.hovered_zone = Some(SsdHitZone::TabClose(1));
                 let hovered_instances = builder.sync_window(&spec, &tokens, 1);
-                let matched = hovered_instances.iter().any(|inst| {
-                    let [x, y, w, h] = inst.rect;
-                    (x - expected_close.x).abs() <= 1.5
-                        && (y - expected_close.y).abs() <= 1.5
-                        && (w - expected_close.width).abs() <= 1.0
-                        && (h - expected_close.height).abs() <= 1.0
-                });
+                let matched = hovered_instances
+                    .iter()
+                    .any(|inst| matches_button(inst, expected_close, 1.5));
                 assert!(
                     matched,
                     "expected hovered TabClose(1) matching {expected_close:?}; emitted rects: {:?}",
