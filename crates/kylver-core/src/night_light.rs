@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::astronomy::{DaylightKind, daylight_times};
+use crate::astronomy::{DaylightKind, DaylightTimes, daylight_times};
 
 /// Minimum supported color temperature in Kelvin (deep candlelight warmth).
 pub const MIN_NIGHT_LIGHT_TEMP_K: u32 = 1700;
@@ -174,20 +174,38 @@ fn half_cosine(t: f64) -> f64 {
     0.5 * (1.0 - (std::f64::consts::PI * u).cos())
 }
 
-fn build_evaluation(
-    day_k: u32,
-    night_k: u32,
+struct Phase {
     progress: f64,
     next_transition_unix: Option<i64>,
-) -> NightLightEvaluation {
-    let clamped_p = progress.clamp(0.0, 1.0);
+}
+
+impl Phase {
+    fn day(next_transition_unix: Option<i64>) -> Self {
+        Self {
+            progress: 0.0,
+            next_transition_unix,
+        }
+    }
+
+    fn night(next_transition_unix: Option<i64>) -> Self {
+        Self {
+            progress: 1.0,
+            next_transition_unix,
+        }
+    }
+}
+
+fn build_evaluation(cfg: &NightLightConfig, phase: Phase) -> NightLightEvaluation {
+    let day_k = cfg.day_temp_k;
+    let night_k = cfg.night_temp_k;
+    let clamped_p = phase.progress.clamp(0.0, 1.0);
     let interp = f64::from(day_k) + (f64::from(night_k) - f64::from(day_k)) * clamped_p;
     let effective_kelvin = clamp_kelvin(interp.round() as u32);
     NightLightEvaluation {
         active: clamped_p > 0.0,
         effective_kelvin,
         progress: clamped_p as f32,
-        next_transition_unix,
+        next_transition_unix: phase.next_transition_unix,
     }
 }
 
@@ -201,215 +219,248 @@ pub fn evaluate_night_light_kelvin(
     local_utc_offset_secs: i32,
 ) -> NightLightEvaluation {
     let cfg = cfg.clamped();
-    if !cfg.enabled || matches!(cfg.mode, NightLightMode::Off) {
-        return NightLightEvaluation {
-            active: false,
-            effective_kelvin: DEFAULT_DAY_TEMP_K,
-            progress: 0.0,
-            next_transition_unix: None,
-        };
+    const OFF: NightLightEvaluation = NightLightEvaluation {
+        active: false,
+        effective_kelvin: DEFAULT_DAY_TEMP_K,
+        progress: 0.0,
+        next_transition_unix: None,
+    };
+    if !cfg.enabled {
+        return OFF;
     }
 
-    let day_k = cfg.day_temp_k;
-    let night_k = cfg.night_temp_k;
-
-    match cfg.mode {
-        NightLightMode::Off => NightLightEvaluation {
-            active: false,
-            effective_kelvin: DEFAULT_DAY_TEMP_K,
-            progress: 0.0,
-            next_transition_unix: None,
-        },
-        NightLightMode::Manual => NightLightEvaluation {
-            active: true,
-            effective_kelvin: night_k,
-            progress: 1.0,
-            next_transition_unix: None,
-        },
+    let phase = match cfg.mode {
+        NightLightMode::Off => return OFF,
+        NightLightMode::Manual => {
+            return NightLightEvaluation {
+                active: true,
+                effective_kelvin: cfg.night_temp_k,
+                progress: 1.0,
+                next_transition_unix: None,
+            };
+        }
         NightLightMode::Schedule {
             start_minute,
             end_minute,
-        } => evaluate_schedule(
-            unix_secs,
-            local_utc_offset_secs,
+        } => LocalSchedule {
             start_minute,
             end_minute,
-            cfg.transition_mins,
-            day_k,
-            night_k,
-        ),
+            local_utc_offset_secs,
+        }
+        .evaluate(unix_secs, &cfg),
         NightLightMode::AutoSolar {
             latitude_deg,
             longitude_deg,
-        } => evaluate_auto_solar(
+        } => SolarSchedule {
             unix_secs,
             latitude_deg,
             longitude_deg,
-            cfg.transition_mins,
-            day_k,
-            night_k,
-        ),
-    }
+        }
+        .evaluate(&cfg),
+    };
+    build_evaluation(&cfg, phase)
 }
 
-fn evaluate_schedule(
-    unix_secs: i64,
-    local_utc_offset_secs: i32,
+struct LocalSchedule {
     start_minute: u16,
     end_minute: u16,
-    transition_mins: u16,
-    day_k: u32,
-    night_k: u32,
-) -> NightLightEvaluation {
-    let start_s = i64::from(start_minute % 1440) * 60;
-    let end_s = i64::from(end_minute % 1440) * 60;
-    if start_s == end_s {
-        return build_evaluation(day_k, night_k, 0.0, None);
-    }
-
-    let local_secs = unix_secs.saturating_add(i64::from(local_utc_offset_secs));
-    let sec_of_day = local_secs.rem_euclid(SECS_PER_DAY);
-    let night_duration = (end_s - start_s).rem_euclid(SECS_PER_DAY);
-    let day_duration = SECS_PER_DAY - night_duration;
-    let half = (i64::from(transition_mins) * 30)
-        .min(night_duration / 2)
-        .min(day_duration / 2);
-
-    let elapsed = (sec_of_day - start_s).rem_euclid(SECS_PER_DAY);
-
-    let (progress, next_delta) = if half > 0 && elapsed < half {
-        // Second half of evening ramp-up [start, start + half).
-        let t = (elapsed + half) as f64 / (2 * half) as f64;
-        (half_cosine(t), half - elapsed)
-    } else if elapsed < night_duration - half {
-        // Full night plateau [start + half, end - half).
-        (1.0, (night_duration - half) - elapsed)
-    } else if half > 0 && elapsed < night_duration + half {
-        // Morning ramp-down [end - half, end + half).
-        let t = (elapsed - (night_duration - half)) as f64 / (2 * half) as f64;
-        (1.0 - half_cosine(t), (night_duration + half) - elapsed)
-    } else if elapsed < SECS_PER_DAY - half {
-        // Full day plateau [end + half, start - half).
-        (0.0, (SECS_PER_DAY - half) - elapsed)
-    } else {
-        // First half of evening ramp-up [start - half, start).
-        let t = (elapsed - (SECS_PER_DAY - half)) as f64 / (2 * half) as f64;
-        (half_cosine(t), (SECS_PER_DAY + half) - elapsed)
-    };
-
-    build_evaluation(
-        day_k,
-        night_k,
-        progress,
-        Some(unix_secs.saturating_add(next_delta)),
-    )
+    local_utc_offset_secs: i32,
 }
 
-fn evaluate_auto_solar(
+impl LocalSchedule {
+    fn evaluate(&self, unix_secs: i64, cfg: &NightLightConfig) -> Phase {
+        let start_s = i64::from(self.start_minute % 1440) * 60;
+        let end_s = i64::from(self.end_minute % 1440) * 60;
+        if start_s == end_s {
+            return Phase::day(None);
+        }
+
+        let local_secs = unix_secs.saturating_add(i64::from(self.local_utc_offset_secs));
+        let sec_of_day = local_secs.rem_euclid(SECS_PER_DAY);
+        let night_duration = (end_s - start_s).rem_euclid(SECS_PER_DAY);
+        let day_duration = SECS_PER_DAY - night_duration;
+        let half = (i64::from(cfg.transition_mins) * 30)
+            .min(night_duration / 2)
+            .min(day_duration / 2);
+
+        let elapsed = (sec_of_day - start_s).rem_euclid(SECS_PER_DAY);
+
+        let (progress, next_delta) = if half > 0 && elapsed < half {
+            // Second half of evening ramp-up [start, start + half).
+            let t = (elapsed + half) as f64 / (2 * half) as f64;
+            (half_cosine(t), half - elapsed)
+        } else if elapsed < night_duration - half {
+            // Full night plateau [start + half, end - half).
+            (1.0, (night_duration - half) - elapsed)
+        } else if half > 0 && elapsed < night_duration + half {
+            // Morning ramp-down [end - half, end + half).
+            let t = (elapsed - (night_duration - half)) as f64 / (2 * half) as f64;
+            (1.0 - half_cosine(t), (night_duration + half) - elapsed)
+        } else if elapsed < SECS_PER_DAY - half {
+            // Full day plateau [end + half, start - half).
+            (0.0, (SECS_PER_DAY - half) - elapsed)
+        } else {
+            // First half of evening ramp-up [start - half, start).
+            let t = (elapsed - (SECS_PER_DAY - half)) as f64 / (2 * half) as f64;
+            (half_cosine(t), (SECS_PER_DAY + half) - elapsed)
+        };
+
+        Phase {
+            progress,
+            next_transition_unix: Some(unix_secs.saturating_add(next_delta)),
+        }
+    }
+}
+
+struct SolarSchedule {
     unix_secs: i64,
     latitude_deg: f64,
     longitude_deg: f64,
-    transition_mins: u16,
-    day_k: u32,
-    night_k: u32,
-) -> NightLightEvaluation {
-    let today = daylight_times(unix_secs, latitude_deg, longitude_deg);
-    let tomorrow = daylight_times(
-        unix_secs.saturating_add(SECS_PER_DAY),
-        latitude_deg,
-        longitude_deg,
-    );
-    let raw_half = i64::from(transition_mins) * 30;
+}
 
-    match today.kind {
-        DaylightKind::PolarDay => {
-            let next = tomorrow
+impl SolarSchedule {
+    fn evaluate(&self, cfg: &NightLightConfig) -> Phase {
+        let today = daylight_times(self.unix_secs, self.latitude_deg, self.longitude_deg);
+        let tomorrow = daylight_times(
+            self.unix_secs.saturating_add(SECS_PER_DAY),
+            self.latitude_deg,
+            self.longitude_deg,
+        );
+        let raw_half = i64::from(cfg.transition_mins) * 30;
+        let next = |crossing: Option<i64>| {
+            crossing
+                .map(|t| t.saturating_sub(raw_half))
+                .filter(|&t| t > self.unix_secs)
+        };
+        match today.kind {
+            DaylightKind::PolarDay => Phase::day(next(tomorrow.sunset_unix)),
+            DaylightKind::PolarNight => Phase::night(next(tomorrow.sunrise_unix)),
+            DaylightKind::Normal => self.normal_day(&today, &tomorrow, raw_half),
+        }
+    }
+
+    fn normal_day(&self, today: &DaylightTimes, tomorrow: &DaylightTimes, raw_half: i64) -> Phase {
+        let (Some(rise), Some(set)) = (today.sunrise_unix, today.sunset_unix) else {
+            return Phase::day(None);
+        };
+        let daylight = SolarDayLength {
+            day_len: (set - rise).max(0),
+            raw_half,
+        };
+        let half = daylight.half();
+        let now = self.unix_secs;
+        let morning = SolarRamp { center: rise, half };
+        let evening = SolarRamp { center: set, half };
+        if let Some(phase) = morning.at(self, Twilight::Morning) {
+            phase
+        } else if self.is_daytime(&morning, &evening) {
+            Phase::day(Some(evening.start()))
+        } else if let Some(phase) = evening.at(self, Twilight::Evening) {
+            phase
+        } else if now >= evening.end() {
+            self.after_sunset(tomorrow, daylight)
+        } else {
+            self.before_sunrise(daylight, morning)
+        }
+    }
+
+    fn is_daytime(&self, morning: &SolarRamp, evening: &SolarRamp) -> bool {
+        self.unix_secs >= morning.end() && self.unix_secs < evening.start()
+    }
+
+    fn after_sunset(&self, tomorrow: &DaylightTimes, today: SolarDayLength) -> Phase {
+        let Some(rise) = tomorrow.sunrise_unix else {
+            return Phase::night(None);
+        };
+        let daylight = SolarDayLength {
+            day_len: tomorrow
                 .sunset_unix
-                .map(|ss| ss.saturating_sub(raw_half))
-                .filter(|&t| t > unix_secs);
-            build_evaluation(day_k, night_k, 0.0, next)
+                .map_or(today.day_len, |set| (set - rise).max(0)),
+            ..today
+        };
+        let morning = SolarRamp {
+            center: rise,
+            half: daylight.half(),
+        };
+        if let Some(phase) = morning.at(self, Twilight::Morning) {
+            return phase;
         }
-        DaylightKind::PolarNight => {
-            let next = tomorrow
-                .sunrise_unix
-                .map(|sr| sr.saturating_sub(raw_half))
-                .filter(|&t| t > unix_secs);
-            build_evaluation(day_k, night_k, 1.0, next)
-        }
-        DaylightKind::Normal => {
-            let (Some(sr_today), Some(ss_today)) = (today.sunrise_unix, today.sunset_unix) else {
-                return build_evaluation(day_k, night_k, 0.0, None);
-            };
-            let day_len = (ss_today - sr_today).max(0);
-            let night_len = (SECS_PER_DAY - day_len).max(0);
-            let half = raw_half.min(day_len / 2).min(night_len / 2);
+        Phase::night((morning.start() > self.unix_secs).then_some(morning.start()))
+    }
 
-            if half > 0 && unix_secs >= sr_today - half && unix_secs < sr_today + half {
-                // Morning ramp-down centered on sunrise.
-                let t = (unix_secs - (sr_today - half)) as f64 / (2 * half) as f64;
-                build_evaluation(day_k, night_k, 1.0 - half_cosine(t), Some(sr_today + half))
-            } else if unix_secs >= sr_today + half && unix_secs < ss_today - half {
-                // Daytime plateau.
-                build_evaluation(day_k, night_k, 0.0, Some(ss_today - half))
-            } else if half > 0 && unix_secs >= ss_today - half && unix_secs < ss_today + half {
-                // Evening ramp-up centered on sunset.
-                let t = (unix_secs - (ss_today - half)) as f64 / (2 * half) as f64;
-                build_evaluation(day_k, night_k, half_cosine(t), Some(ss_today + half))
-            } else if unix_secs >= ss_today + half {
-                // After today's sunset: check if already inside tomorrow's sunrise transition.
-                if let Some(sr_tom) = tomorrow.sunrise_unix {
-                    let tom_day = tomorrow
-                        .sunset_unix
-                        .map_or(day_len, |ss| (ss - sr_tom).max(0));
-                    let tom_half = raw_half
-                        .min(tom_day / 2)
-                        .min((SECS_PER_DAY - tom_day).max(0) / 2);
-                    if tom_half > 0
-                        && unix_secs >= sr_tom - tom_half
-                        && unix_secs < sr_tom + tom_half
-                    {
-                        let t = (unix_secs - (sr_tom - tom_half)) as f64 / (2 * tom_half) as f64;
-                        return build_evaluation(
-                            day_k,
-                            night_k,
-                            1.0 - half_cosine(t),
-                            Some(sr_tom + tom_half),
-                        );
-                    }
-                    let next = (sr_tom - tom_half > unix_secs).then_some(sr_tom - tom_half);
-                    return build_evaluation(day_k, night_k, 1.0, next);
-                }
-                build_evaluation(day_k, night_k, 1.0, None)
-            } else {
-                // Before today's sunrise: check if still inside yesterday's sunset transition.
-                let yesterday = daylight_times(
-                    unix_secs.saturating_sub(SECS_PER_DAY),
-                    latitude_deg,
-                    longitude_deg,
-                );
-                if let Some(ss_yest) = yesterday.sunset_unix {
-                    let yest_day = yesterday
-                        .sunrise_unix
-                        .map_or(day_len, |sr| (ss_yest - sr).max(0));
-                    let yest_half = raw_half
-                        .min(yest_day / 2)
-                        .min((SECS_PER_DAY - yest_day).max(0) / 2);
-                    if yest_half > 0
-                        && unix_secs >= ss_yest - yest_half
-                        && unix_secs < ss_yest + yest_half
-                    {
-                        let t = (unix_secs - (ss_yest - yest_half)) as f64 / (2 * yest_half) as f64;
-                        return build_evaluation(
-                            day_k,
-                            night_k,
-                            half_cosine(t),
-                            Some(ss_yest + yest_half),
-                        );
-                    }
-                }
-                build_evaluation(day_k, night_k, 1.0, Some(sr_today - half))
+    fn before_sunrise(&self, today: SolarDayLength, morning: SolarRamp) -> Phase {
+        let yesterday = daylight_times(
+            self.unix_secs.saturating_sub(SECS_PER_DAY),
+            self.latitude_deg,
+            self.longitude_deg,
+        );
+        if let Some(set) = yesterday.sunset_unix {
+            let daylight = SolarDayLength {
+                day_len: yesterday
+                    .sunrise_unix
+                    .map_or(today.day_len, |rise| (set - rise).max(0)),
+                ..today
+            };
+            let evening = SolarRamp {
+                center: set,
+                half: daylight.half(),
+            };
+            if let Some(phase) = evening.at(self, Twilight::Evening) {
+                return phase;
             }
         }
+        Phase::night(Some(morning.start()))
+    }
+}
+
+struct SolarDayLength {
+    day_len: i64,
+    raw_half: i64,
+}
+
+impl SolarDayLength {
+    fn half(&self) -> i64 {
+        let night_len = (SECS_PER_DAY - self.day_len).max(0);
+        self.raw_half.min(self.day_len / 2).min(night_len / 2)
+    }
+}
+
+enum Twilight {
+    Morning,
+    Evening,
+}
+
+struct SolarRamp {
+    center: i64,
+    half: i64,
+}
+
+impl SolarRamp {
+    fn start(&self) -> i64 {
+        self.center - self.half
+    }
+
+    fn end(&self) -> i64 {
+        self.center + self.half
+    }
+
+    fn at(&self, schedule: &SolarSchedule, twilight: Twilight) -> Option<Phase> {
+        let now = schedule.unix_secs;
+        if self.half <= 0 || now < self.start() {
+            return None;
+        }
+        if now >= self.end() {
+            return None;
+        }
+        let t = (now - self.start()) as f64 / (2 * self.half) as f64;
+        let progress = match twilight {
+            Twilight::Morning => 1.0 - half_cosine(t),
+            Twilight::Evening => half_cosine(t),
+        };
+        Some(Phase {
+            progress,
+            next_transition_unix: Some(self.end()),
+        })
     }
 }
 
@@ -431,9 +482,7 @@ mod tests {
             transition_mins: 30,
         };
         let ev = evaluate_night_light_kelvin(&off_cfg, EQUINOX_2025_NOON, 0);
-        assert!(!ev.active);
-        assert_eq!(ev.effective_kelvin, DEFAULT_DAY_TEMP_K);
-        assert_eq!(ev.progress, 0.0);
+        assert_daylight(&ev, DEFAULT_DAY_TEMP_K);
         assert_eq!(ev.next_transition_unix, None);
 
         let disabled_manual = NightLightConfig {
@@ -443,9 +492,7 @@ mod tests {
             ..NightLightConfig::default()
         };
         let ev2 = evaluate_night_light_kelvin(&disabled_manual, EQUINOX_2025_NOON, 0);
-        assert!(!ev2.active);
-        assert_eq!(ev2.effective_kelvin, DEFAULT_DAY_TEMP_K);
-        assert_eq!(ev2.progress, 0.0);
+        assert_daylight(&ev2, DEFAULT_DAY_TEMP_K);
     }
 
     #[test]
@@ -472,6 +519,24 @@ mod tests {
         assert_eq!(ev_high.effective_kelvin, MAX_NIGHT_LIGHT_TEMP_K);
     }
 
+    fn assert_midpoint(ev: &NightLightEvaluation) {
+        assert!(ev.active);
+        assert!((ev.progress - 0.5).abs() < 1e-5);
+        assert_eq!(ev.effective_kelvin, 5000);
+    }
+
+    fn assert_daylight(ev: &NightLightEvaluation, kelvin: u32) {
+        assert!(!ev.active);
+        assert_eq!(ev.effective_kelvin, kelvin);
+        assert_eq!(ev.progress, 0.0);
+    }
+
+    fn assert_full_night(ev: &NightLightEvaluation, kelvin: u32) {
+        assert!(ev.active);
+        assert_eq!(ev.effective_kelvin, kelvin);
+        assert_eq!(ev.progress, 1.0);
+    }
+
     #[test]
     fn schedule_midnight_wrap_and_half_cosine_transition() {
         // Midnight-wrapping schedule: 21:00 (1260) to 07:00 (420), 30 min transition (±15 min).
@@ -490,9 +555,7 @@ mod tests {
 
         // 12:00 -> full day.
         let noon = evaluate_night_light_kelvin(&cfg, day0 + 12 * 3600, 0);
-        assert!(!noon.active);
-        assert_eq!(noon.effective_kelvin, 6500);
-        assert_eq!(noon.progress, 0.0);
+        assert_daylight(&noon, 6500);
         assert_eq!(noon.next_transition_unix, Some(day0 + 20 * 3600 + 45 * 60));
 
         // 20:45 -> exact start of evening ramp (progress 0.0).
@@ -502,9 +565,7 @@ mod tests {
 
         // 21:00 -> exact midpoint of evening ramp (progress 0.5, 5000K).
         let ramp_mid = evaluate_night_light_kelvin(&cfg, day0 + 21 * 3600, 0);
-        assert!(ramp_mid.active);
-        assert!((ramp_mid.progress - 0.5).abs() < 1e-5);
-        assert_eq!(ramp_mid.effective_kelvin, 5000);
+        assert_midpoint(&ramp_mid);
         assert_eq!(
             ramp_mid.next_transition_unix,
             Some(day0 + 21 * 3600 + 15 * 60)
@@ -512,21 +573,15 @@ mod tests {
 
         // 21:15 -> full night plateau.
         let night_start = evaluate_night_light_kelvin(&cfg, day0 + 21 * 3600 + 15 * 60, 0);
-        assert!(night_start.active);
-        assert_eq!(night_start.effective_kelvin, 3500);
-        assert_eq!(night_start.progress, 1.0);
+        assert_full_night(&night_start, 3500);
 
         // 00:30 (wrapped past midnight) -> full night plateau.
         let after_midnight = evaluate_night_light_kelvin(&cfg, day0 + 30 * 60, 0);
-        assert!(after_midnight.active);
-        assert_eq!(after_midnight.effective_kelvin, 3500);
-        assert_eq!(after_midnight.progress, 1.0);
+        assert_full_night(&after_midnight, 3500);
 
         // 07:00 -> exact midpoint of morning ramp-down (progress 0.5, 5000K).
         let morning_mid = evaluate_night_light_kelvin(&cfg, day0 + 7 * 3600, 0);
-        assert!(morning_mid.active);
-        assert!((morning_mid.progress - 0.5).abs() < 1e-5);
-        assert_eq!(morning_mid.effective_kelvin, 5000);
+        assert_midpoint(&morning_mid);
         assert_eq!(
             morning_mid.next_transition_unix,
             Some(day0 + 7 * 3600 + 15 * 60)
@@ -584,21 +639,15 @@ mod tests {
 
         // Exact sunset -> midpoint (0.5 -> 5000K).
         let sunset_ev = evaluate_night_light_kelvin(&london_cfg, sunset, 0);
-        assert!(sunset_ev.active);
-        assert!((sunset_ev.progress - 0.5).abs() < 1e-5);
-        assert_eq!(sunset_ev.effective_kelvin, 5000);
+        assert_midpoint(&sunset_ev);
 
         // 2 hours after sunset -> full night (3500K).
         let night_ev = evaluate_night_light_kelvin(&london_cfg, sunset + 7200, 0);
-        assert!(night_ev.active);
-        assert_eq!(night_ev.effective_kelvin, 3500);
-        assert_eq!(night_ev.progress, 1.0);
+        assert_full_night(&night_ev, 3500);
 
         // Exact sunrise -> midpoint (0.5 -> 5000K).
         let sunrise_ev = evaluate_night_light_kelvin(&london_cfg, sunrise, 0);
-        assert!(sunrise_ev.active);
-        assert!((sunrise_ev.progress - 0.5).abs() < 1e-5);
-        assert_eq!(sunrise_ev.effective_kelvin, 5000);
+        assert_midpoint(&sunrise_ev);
 
         // Tromsø polar day (June solstice) -> stays daytime.
         let tromso_cfg = NightLightConfig {
@@ -612,15 +661,11 @@ mod tests {
             transition_mins: 30,
         };
         let polar_day = evaluate_night_light_kelvin(&tromso_cfg, JUNE_SOLSTICE_2025_NOON, 0);
-        assert!(!polar_day.active);
-        assert_eq!(polar_day.effective_kelvin, 6500);
-        assert_eq!(polar_day.progress, 0.0);
+        assert_daylight(&polar_day, 6500);
 
         // Tromsø polar night (December solstice) -> stays full night warmth.
         let polar_night = evaluate_night_light_kelvin(&tromso_cfg, DEC_SOLSTICE_2025_NOON, 0);
-        assert!(polar_night.active);
-        assert_eq!(polar_night.effective_kelvin, 3500);
-        assert_eq!(polar_night.progress, 1.0);
+        assert_full_night(&polar_night, 3500);
     }
 
     #[test]
@@ -641,16 +686,12 @@ mod tests {
 
         // 1s before sunrise -> full night, next transition at exact sunrise.
         let pre_rise = evaluate_night_light_kelvin(&cfg, sunrise - 1, 0);
-        assert!(pre_rise.active);
-        assert_eq!(pre_rise.effective_kelvin, 3600);
-        assert_eq!(pre_rise.progress, 1.0);
+        assert_full_night(&pre_rise, 3600);
         assert_eq!(pre_rise.next_transition_unix, Some(sunrise));
 
         // Exact sunrise -> full day, next transition at exact sunset.
         let at_rise = evaluate_night_light_kelvin(&cfg, sunrise, 0);
-        assert!(!at_rise.active);
-        assert_eq!(at_rise.effective_kelvin, 6500);
-        assert_eq!(at_rise.progress, 0.0);
+        assert_daylight(&at_rise, 6500);
         assert_eq!(at_rise.next_transition_unix, Some(sunset));
 
         // 1s before sunset -> still full day.
@@ -661,9 +702,7 @@ mod tests {
 
         // Exact sunset -> full night.
         let at_set = evaluate_night_light_kelvin(&cfg, sunset, 0);
-        assert!(at_set.active);
-        assert_eq!(at_set.effective_kelvin, 3600);
-        assert_eq!(at_set.progress, 1.0);
+        assert_full_night(&at_set, 3600);
         assert!(at_set.next_transition_unix.is_some_and(|t| t > sunset));
     }
 }
