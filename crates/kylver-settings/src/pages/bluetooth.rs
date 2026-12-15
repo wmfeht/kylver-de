@@ -140,42 +140,47 @@ pub fn build(state: &SettingsState, _menu_layer: &mut Vec<El>) -> Vec<El> {
     };
 
     let mut out = Vec::new();
-    let mut first = true;
-
     if let Some(card) = adapter_section(adapter, look, &needle, &matches) {
-        out.push(section_heading(look, "ADAPTER", first).key("bt-heading-adapter"));
-        first = false;
+        out.push(section_heading(look, "ADAPTER", true).key("bt-heading-adapter"));
         out.push(card.key("bt-card-adapter"));
     }
 
     if !adapter.powered {
-        let device_hit = !needle.is_empty()
-            && state
-                .bluetooth
-                .devices
-                .iter()
-                .any(|dev| device_matches_needle(dev, &needle));
-        if (matches(SEARCH_KEYWORDS) || matches("turn on") || device_hit || out.is_empty())
-            && let Some(card) = powered_off_card(look)
-        {
-            out.push(section_heading(look, "DEVICES", first).key("bt-heading-powered-off"));
-            out.push(card.key("bt-card-powered-off"));
-        }
+        append_powered_off(state, &needle, &matches, &mut out);
         return out;
     }
-
     if let Some(card) = paired_section(state, look, &needle, &matches) {
-        out.push(section_heading(look, "PAIRED DEVICES", first).key("bt-heading-paired"));
-        first = false;
+        out.push(section_heading(look, "PAIRED DEVICES", out.is_empty()).key("bt-heading-paired"));
         out.push(card.key("bt-card-paired"));
     }
 
-    if let Some(card) = nearby_section(state, adapter, look, &needle, &matches) {
-        out.push(section_heading(look, "NEARBY DEVICES", first).key("bt-heading-nearby"));
+    if let Some(card) = nearby_section(state, adapter, &needle, &matches) {
+        out.push(section_heading(look, "NEARBY DEVICES", out.is_empty()).key("bt-heading-nearby"));
         out.push(card.key("bt-card-nearby"));
     }
 
     out
+}
+
+fn append_powered_off(
+    state: &SettingsState,
+    needle: &str,
+    matches: &impl Fn(&str) -> bool,
+    out: &mut Vec<El>,
+) {
+    let look = &state.look;
+    let device_hit = !needle.is_empty()
+        && state
+            .bluetooth
+            .devices
+            .iter()
+            .any(|dev| device_matches_needle(dev, needle));
+    let show_devices =
+        matches(SEARCH_KEYWORDS) || matches("turn on") || device_hit || out.is_empty();
+    if show_devices && let Some(card) = powered_off_card(look) {
+        out.push(section_heading(look, "DEVICES", out.is_empty()).key("bt-heading-powered-off"));
+        out.push(card.key("bt-card-powered-off"));
+    }
 }
 
 fn unavailable_view(service_available: bool, look: &KylverLook) -> Vec<El> {
@@ -262,179 +267,113 @@ fn adapter_section(
         && (adapter.alias.to_ascii_lowercase().contains(needle)
             || adapter.path.to_ascii_lowercase().contains(needle));
 
-    if matches("bluetooth bt bluez adapter controller hci status refresh") || adapter_matches {
+    let visible = |keywords: &str| matches(keywords) || adapter_matches;
+    if visible("bluetooth bt bluez adapter controller hci status refresh") {
         rows.push(Some(adapter_summary_row(adapter, look)));
     }
 
-    if matches("bluetooth bt adapter power powered radio enable disable on off") || adapter_matches
-    {
-        rows.push(Some(switch_row(
-            look,
-            RowSpec::new(
-                "bluetooth-adapter-powered",
-                "Bluetooth",
-                "Enable or disable the local Bluetooth radio adapter.",
-            ),
-            adapter.powered,
-            |s, _, _| {
-                let Some(live) = s.bluetooth.default_adapter() else {
-                    return;
-                };
-                let next_powered = !live.powered;
-                if !next_powered {
-                    s.cancel_bluetooth_remove();
-                }
-                s.bluetooth_set_powered(next_powered);
-            },
-        )));
+    if visible("bluetooth bt adapter power powered radio enable disable on off") {
+        rows.push(Some(adapter_power_row(adapter, look)));
     }
-
-    if matches("bluetooth bt adapter discoverable visible broadcast nearby") || adapter_matches {
-        rows.push(Some(switch_row(
-            look,
-            RowSpec::new(
-                "bluetooth-adapter-discoverable",
-                "Discoverable",
-                "Allow nearby Bluetooth devices to find this computer.",
-            )
-            .indented()
-            .disabled(!adapter.powered),
-            adapter.powered && adapter.discoverable,
-            |s, _, _| {
-                let Some(live) = s.bluetooth.default_adapter() else {
-                    return;
-                };
-                if !live.powered {
-                    return;
-                }
-                s.bluetooth_set_discoverable(!live.discoverable);
-            },
-        )));
+    if visible("bluetooth bt adapter discoverable visible broadcast nearby") {
+        rows.push(Some(discoverable_row(adapter, look)));
     }
-
-    if matches("bluetooth bt adapter scan discovery search nearby devices find") || adapter_matches
-    {
-        let discovering = adapter.powered && adapter.discovering;
-        let scan_desc = if discovering {
-            "Scanning for nearby devices\u{2026}"
-        } else {
-            "Scan to discover nearby Bluetooth devices"
-        };
-        let scan_btn = action_button(
-            look,
-            "bluetooth-discovery-toggle".to_owned(),
-            if discovering {
-                "Stop Scan"
-            } else {
-                "Start Scan"
-            },
-            Some(if discovering {
-                IconName::Square
-            } else {
-                IconName::Search
-            }),
-            discovering,
-            !adapter.powered,
-            |s, _| {
-                let Some(live) = s.bluetooth.default_adapter() else {
-                    return;
-                };
-                if !live.powered {
-                    return;
-                }
-                s.bluetooth_set_discovery(!live.discovering);
-            },
-        );
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new("bluetooth-adapter-discovery", "Device discovery", scan_desc)
-                .indented()
-                .disabled(!adapter.powered),
-            scan_btn,
-        )));
+    if visible("bluetooth bt adapter scan discovery search nearby devices find") {
+        rows.push(Some(discovery_row(adapter, look)));
     }
 
     group_card(look, rows)
 }
 
+fn adapter_power_row(adapter: &BluetoothAdapter, look: &KylverLook) -> El {
+    switch_row(
+        look,
+        RowSpec::new(
+            "bluetooth-adapter-powered",
+            "Bluetooth",
+            "Enable or disable the local Bluetooth radio adapter.",
+        ),
+        adapter.powered,
+        |s, _, _| {
+            let Some(live) = s.bluetooth.default_adapter() else {
+                return;
+            };
+            let next_powered = !live.powered;
+            if !next_powered {
+                s.cancel_bluetooth_remove();
+            }
+            s.bluetooth_set_powered(next_powered);
+        },
+    )
+}
+
+fn discoverable_row(adapter: &BluetoothAdapter, look: &KylverLook) -> El {
+    switch_row(
+        look,
+        RowSpec::new(
+            "bluetooth-adapter-discoverable",
+            "Discoverable",
+            "Allow nearby Bluetooth devices to find this computer.",
+        )
+        .indented()
+        .disabled(!adapter.powered),
+        adapter.powered && adapter.discoverable,
+        |s, _, _| {
+            let Some(live) = s.bluetooth.default_adapter() else {
+                return;
+            };
+            if !live.powered {
+                return;
+            }
+            s.bluetooth_set_discoverable(!live.discoverable);
+        },
+    )
+}
+
+fn discovery_row(adapter: &BluetoothAdapter, look: &KylverLook) -> El {
+    let discovering = adapter.powered && adapter.discovering;
+    let scan_desc = if discovering {
+        "Scanning for nearby devices\u{2026}"
+    } else {
+        "Scan to discover nearby Bluetooth devices"
+    };
+    let scan_btn = action_button(
+        look,
+        "bluetooth-discovery-toggle".to_owned(),
+        if discovering {
+            "Stop Scan"
+        } else {
+            "Start Scan"
+        },
+        Some(if discovering {
+            IconName::Square
+        } else {
+            IconName::Search
+        }),
+        discovering,
+        !adapter.powered,
+        |s, _| {
+            let Some(live) = s.bluetooth.default_adapter() else {
+                return;
+            };
+            if !live.powered {
+                return;
+            }
+            s.bluetooth_set_discovery(!live.discovering);
+        },
+    );
+    option_row(
+        look,
+        RowSpec::new("bluetooth-adapter-discovery", "Device discovery", scan_desc)
+            .indented()
+            .disabled(!adapter.powered),
+        scan_btn,
+    )
+}
+
 fn adapter_summary_row(adapter: &BluetoothAdapter, look: &KylverLook) -> El {
-    let kit = &look.kit;
-    let c = &kit.c;
-    let display_alias = if adapter.alias.trim().is_empty() {
-        "Bluetooth Adapter"
-    } else {
-        adapter.alias.trim()
-    };
-    let controller_id = if adapter.path.trim().is_empty() {
-        "hci0"
-    } else {
-        adapter.path.trim()
-    };
-
-    let (tile_fill, tile_border, icon_name, icon_color) = if adapter.powered {
-        (
-            kit.alpha(c.bg_accent, 0.16),
-            kit.alpha(c.bg_accent, 0.45),
-            IconName::Bluetooth,
-            c.icon_accent,
-        )
-    } else {
-        (
-            look.fill.muted,
-            panel_border(look),
-            IconName::BluetoothOff,
-            c.icon_muted,
-        )
-    };
-
-    let (status_label, status_tone) = if !adapter.powered {
-        ("Off", BadgeTone::Muted)
-    } else if adapter.discovering {
-        ("Scanning", BadgeTone::Accent)
-    } else {
-        ("On", BadgeTone::Accent)
-    };
-
-    let icon_tile = el()
-        .key("bluetooth-adapter-icon")
-        .size(36.0, 36.0)
-        .center()
-        .radius(look.round(9.0))
-        .fill(tile_fill)
-        .border(1.0, tile_border)
-        .child(look.icon_el(icon_name, 18.0, icon_color));
-
-    let title_line = row()
-        .key("bt-adapter-title-line")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .items_center()
-        .child(
-            text(display_alias.to_owned())
-                .key("bluetooth-adapter-alias")
-                .font(row_title_font(look))
-                .color(c.text_base)
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(badge_pill(look, status_label, status_tone).key("bt-adapter-status"));
-
-    let copy = col()
-        .key("bt-adapter-copy")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(3.0)
-        .child(title_line)
-        .child(
-            text(controller_id.to_owned())
-                .key("bluetooth-adapter-path")
-                .font(mono_font(look))
-                .color(c.text_muted)
-                .truncate(),
-        );
+    let icon_tile = adapter_icon(adapter, look);
+    let copy = adapter_copy(adapter, look);
 
     let refresh_btn = icon_button(
         look,
@@ -456,6 +395,88 @@ fn adapter_summary_row(adapter: &BluetoothAdapter, look: &KylverLook) -> El {
         .child(icon_tile)
         .child(copy)
         .child(refresh_btn)
+}
+
+fn adapter_copy(adapter: &BluetoothAdapter, look: &KylverLook) -> El {
+    let c = &look.kit.c;
+    let display_alias = if adapter.alias.trim().is_empty() {
+        "Bluetooth Adapter"
+    } else {
+        adapter.alias.trim()
+    };
+    let controller_id = if adapter.path.trim().is_empty() {
+        "hci0"
+    } else {
+        adapter.path.trim()
+    };
+
+    let (status_label, status_tone) = if !adapter.powered {
+        ("Off", BadgeTone::Muted)
+    } else if adapter.discovering {
+        ("Scanning", BadgeTone::Accent)
+    } else {
+        ("On", BadgeTone::Accent)
+    };
+
+    let title_line = row()
+        .key("bt-adapter-title-line")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .items_center()
+        .child(
+            text(display_alias.to_owned())
+                .key("bluetooth-adapter-alias")
+                .font(row_title_font(look))
+                .color(c.text_base)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(badge_pill(look, status_label, status_tone).key("bt-adapter-status"));
+
+    col()
+        .key("bt-adapter-copy")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(3.0)
+        .child(title_line)
+        .child(
+            text(controller_id.to_owned())
+                .key("bluetooth-adapter-path")
+                .font(mono_font(look))
+                .color(c.text_muted)
+                .truncate(),
+        )
+}
+
+fn adapter_icon(adapter: &BluetoothAdapter, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let (tile_fill, tile_border, icon_name, icon_color) = if adapter.powered {
+        (
+            kit.alpha(c.bg_accent, 0.16),
+            kit.alpha(c.bg_accent, 0.45),
+            IconName::Bluetooth,
+            c.icon_accent,
+        )
+    } else {
+        (
+            look.fill.muted,
+            panel_border(look),
+            IconName::BluetoothOff,
+            c.icon_muted,
+        )
+    };
+
+    el().key("bluetooth-adapter-icon")
+        .size(36.0, 36.0)
+        .center()
+        .radius(look.round(9.0))
+        .fill(tile_fill)
+        .border(1.0, tile_border)
+        .child(look.icon_el(icon_name, 18.0, icon_color))
 }
 
 fn powered_off_card(look: &KylverLook) -> Option<El> {
@@ -542,9 +563,37 @@ fn paired_section(
 }
 
 fn paired_device_row(state: &SettingsState, dev: &BluetoothDevice, look: &KylverLook) -> El {
+    let key_suffix = device_key_suffix(dev);
+    let icon_tile = paired_icon(dev, look, &key_suffix);
+    let copy = paired_copy(dev, look, &key_suffix);
+    let confirming_remove = !dev.address.trim().is_empty()
+        && state
+            .bluetooth_remove_confirm_addr
+            .as_deref()
+            .is_some_and(|addr| addr.eq_ignore_ascii_case(&dev.address));
+
+    let controls = if confirming_remove {
+        remove_confirmation(dev, look, &key_suffix)
+    } else {
+        paired_actions(dev, look, &key_suffix)
+    };
+
+    row()
+        .key(format!("bt-paired-row-{key_suffix}"))
+        .w_full()
+        .min_w(0.0)
+        .px(18.0)
+        .py(14.0)
+        .gap(14.0)
+        .items_center()
+        .child(icon_tile)
+        .child(copy)
+        .child(controls)
+}
+
+fn paired_icon(dev: &BluetoothDevice, look: &KylverLook, key_suffix: &str) -> El {
     let kit = &look.kit;
     let c = &kit.c;
-    let key_suffix = device_key_suffix(dev);
     let icon_name = device_icon(dev.icon.as_deref());
 
     let (tile_fill, tile_border, icon_color) = if dev.connected {
@@ -557,15 +606,18 @@ fn paired_device_row(state: &SettingsState, dev: &BluetoothDevice, look: &Kylver
         (look.fill.muted, panel_border(look), c.icon_muted)
     };
 
-    let icon_tile = el()
-        .key(format!("bt-paired-icon-{key_suffix}"))
+    el().key(format!("bt-paired-icon-{key_suffix}"))
         .size(34.0, 34.0)
         .center()
         .radius(look.round(8.0))
         .fill(tile_fill)
         .border(1.0, tile_border)
-        .child(look.icon_el(icon_name, 17.0, icon_color));
+        .child(look.icon_el(icon_name, 17.0, icon_color))
+}
 
+fn paired_copy(dev: &BluetoothDevice, look: &KylverLook, key_suffix: &str) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
     let mut title_line = row()
         .key(format!("bt-paired-title-line-{key_suffix}"))
         .w_full()
@@ -594,7 +646,7 @@ fn paired_device_row(state: &SettingsState, dev: &BluetoothDevice, look: &Kylver
             .child(battery_pill(look, pct, false).key(format!("bt-paired-battery-{key_suffix}")));
     }
 
-    let copy = col()
+    col()
         .key(format!("bt-paired-copy-{key_suffix}"))
         .grow(1.0)
         .shrink()
@@ -607,110 +659,84 @@ fn paired_device_row(state: &SettingsState, dev: &BluetoothDevice, look: &Kylver
                 .font(mono_font(look))
                 .color(c.text_muted)
                 .truncate(),
-        );
-
-    let confirming_remove = !dev.address.trim().is_empty()
-        && state
-            .bluetooth_remove_confirm_addr
-            .as_deref()
-            .is_some_and(|addr| addr.eq_ignore_ascii_case(&dev.address));
-
-    let controls = if confirming_remove {
-        let addr_remove = dev.address.clone();
-        row()
-            .key(format!("bt-remove-confirm-bar-{key_suffix}"))
-            .gap(8.0)
-            .items_center()
-            .child(action_button(
-                look,
-                format!("bt-remove-cancel-{key_suffix}"),
-                "Cancel",
-                None,
-                false,
-                false,
-                |s, _| s.cancel_bluetooth_remove(),
-            ))
-            .child(danger_action_button(
-                look,
-                format!("bt-remove-confirm-{key_suffix}"),
-                "Remove",
-                Some(IconName::Trash),
-                false,
-                move |s, _| s.bluetooth_remove(&addr_remove),
-            ))
-    } else {
-        let addr_conn = dev.address.clone();
-        let addr_arm = dev.address.clone();
-        let connected = dev.connected;
-
-        let trust_pill = trust_toggle_pill(
-            look,
-            &key_suffix,
-            dev.display_name(),
-            &dev.address,
-            dev.trusted,
-        );
-
-        let conn_btn = if connected {
-            action_button(
-                look,
-                format!("bt-disconnect-{key_suffix}"),
-                "Disconnect",
-                None,
-                false,
-                false,
-                move |s, _| s.bluetooth_disconnect(&addr_conn),
-            )
-        } else {
-            action_button(
-                look,
-                format!("bt-connect-{key_suffix}"),
-                "Connect",
-                None,
-                true,
-                false,
-                move |s, _| s.bluetooth_connect(&addr_conn),
-            )
-        };
-
-        let remove_btn = icon_button(
-            look,
-            format!("bt-remove-arm-{key_suffix}"),
-            format!("Remove {}", dev.display_name()),
-            IconName::Trash,
-            false,
-            move |s, _| s.arm_bluetooth_remove(&addr_arm),
-        );
-
-        row()
-            .key(format!("bt-paired-actions-{key_suffix}"))
-            .gap(8.0)
-            .items_center()
-            .child(trust_pill)
-            .child(conn_btn)
-            .child(remove_btn)
-    };
-
-    row()
-        .key(format!("bt-paired-row-{key_suffix}"))
-        .w_full()
-        .min_w(0.0)
-        .px(18.0)
-        .py(14.0)
-        .gap(14.0)
-        .items_center()
-        .child(icon_tile)
-        .child(copy)
-        .child(controls)
+        )
 }
 
-fn trust_toggle_pill(
-    look: &KylverLook,
-    key_suffix: &str,
-    device_name: &str,
-    address: &str,
-    trusted: bool,
-) -> El {
+fn remove_confirmation(dev: &BluetoothDevice, look: &KylverLook, key_suffix: &str) -> El {
+    let addr_remove = dev.address.clone();
+    row()
+        .key(format!("bt-remove-confirm-bar-{key_suffix}"))
+        .gap(8.0)
+        .items_center()
+        .child(action_button(
+            look,
+            format!("bt-remove-cancel-{key_suffix}"),
+            "Cancel",
+            None,
+            false,
+            false,
+            |s, _| s.cancel_bluetooth_remove(),
+        ))
+        .child(danger_action_button(
+            look,
+            format!("bt-remove-confirm-{key_suffix}"),
+            "Remove",
+            Some(IconName::Trash),
+            false,
+            move |s, _| s.bluetooth_remove(&addr_remove),
+        ))
+}
+
+fn paired_actions(dev: &BluetoothDevice, look: &KylverLook, key_suffix: &str) -> El {
+    let addr_conn = dev.address.clone();
+    let addr_arm = dev.address.clone();
+    let connected = dev.connected;
+
+    let trust_pill = trust_toggle_pill(look, key_suffix, dev);
+
+    let conn_btn = if connected {
+        action_button(
+            look,
+            format!("bt-disconnect-{key_suffix}"),
+            "Disconnect",
+            None,
+            false,
+            false,
+            move |s, _| s.bluetooth_disconnect(&addr_conn),
+        )
+    } else {
+        action_button(
+            look,
+            format!("bt-connect-{key_suffix}"),
+            "Connect",
+            None,
+            true,
+            false,
+            move |s, _| s.bluetooth_connect(&addr_conn),
+        )
+    };
+
+    let remove_btn = icon_button(
+        look,
+        format!("bt-remove-arm-{key_suffix}"),
+        format!("Remove {}", dev.display_name()),
+        IconName::Trash,
+        false,
+        move |s, _| s.arm_bluetooth_remove(&addr_arm),
+    );
+
+    row()
+        .key(format!("bt-paired-actions-{key_suffix}"))
+        .gap(8.0)
+        .items_center()
+        .child(trust_pill)
+        .child(conn_btn)
+        .child(remove_btn)
+}
+
+fn trust_toggle_pill(look: &KylverLook, key_suffix: &str, dev: &BluetoothDevice) -> El {
+    let device_name = dev.display_name();
+    let trusted = dev.trusted;
     let kit = &look.kit;
     let c = &kit.c;
     let (fill, border, hover, preferred_ink, icon, text_label) = if trusted {
@@ -733,7 +759,7 @@ fn trust_toggle_pill(
         )
     };
     let ink = readable_accent_ink(look, card_surface(look), fill, preferred_ink);
-    let addr = address.to_owned();
+    let addr = dev.address.clone();
 
     row()
         .key(format!("bt-trust-{key_suffix}"))
@@ -778,10 +804,10 @@ fn trust_toggle_pill(
 fn nearby_section(
     state: &SettingsState,
     adapter: &BluetoothAdapter,
-    look: &KylverLook,
     needle: &str,
     matches: &impl Fn(&str) -> bool,
 ) -> Option<El> {
+    let look = &state.look;
     let static_match = matches(
         "bluetooth bt nearby devices available scan discovery pair pairing rssi signal headset headphones audio speaker keyboard mouse",
     );
@@ -962,9 +988,8 @@ mod tests {
         assert_eq!(device_icon(None), IconName::Bluetooth);
     }
 
-    #[test]
-    fn paired_and_nearby_filtering_sorting_and_blocked_exclusion() {
-        let devices = vec![
+    fn mixed_devices() -> Vec<BluetoothDevice> {
+        vec![
             BluetoothDevice {
                 icon: Some("input-mouse".to_owned()),
                 paired: true,
@@ -1010,7 +1035,12 @@ mod tests {
                 rssi: Some(-58),
                 ..base_device("AA:BB:CC:DD:EE:08", "Medium Earbuds")
             },
-        ];
+        ]
+    }
+
+    #[test]
+    fn paired_and_nearby_filtering_sorting_and_blocked_exclusion() {
+        let devices = mixed_devices();
 
         let paired: Vec<&str> = paired_devices(&devices)
             .into_iter()
@@ -1123,6 +1153,33 @@ mod tests {
         let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
         let mut state = SettingsState::new(host, SettingsPage::Bluetooth);
 
+        check_discovery(&mut state);
+        let sony_addr = "11:22:33:44:55:01";
+        check_connection_and_trust(&mut state, sony_addr);
+        check_pairing(&mut state);
+        check_removal(&mut state, sony_addr);
+        // Power off disables discoverable, discovery, and connected devices; power on restores.
+        state.bluetooth_set_powered(false);
+        let adapter_off = state
+            .bluetooth
+            .default_adapter()
+            .expect("adapter powered off");
+        assert!(!adapter_off.powered);
+        assert!(!adapter_off.discoverable);
+        assert!(!adapter_off.discovering);
+        assert!(state.bluetooth.devices.iter().all(|d| !d.connected));
+
+        state.bluetooth_set_powered(true);
+        assert!(
+            state
+                .bluetooth
+                .default_adapter()
+                .expect("adapter powered on")
+                .powered
+        );
+    }
+
+    fn check_discovery(state: &mut SettingsState) {
         assert!(state.bluetooth.available);
         let adapter = state
             .bluetooth
@@ -1151,52 +1208,28 @@ mod tests {
                 .expect("adapter after stop scan")
                 .discovering
         );
+    }
 
-        // Paired device disconnect, reconnect, and trust toggle.
-        let sony_addr = "11:22:33:44:55:01";
+    fn check_connection_and_trust(state: &mut SettingsState, sony_addr: &str) {
+        fn sony<'a>(state: &'a SettingsState, address: &str) -> &'a BluetoothDevice {
+            state
+                .bluetooth
+                .devices
+                .iter()
+                .find(|d| d.address == address)
+                .expect("sony present")
+        }
         state.bluetooth_disconnect(sony_addr);
-        assert!(
-            !state
-                .bluetooth
-                .devices
-                .iter()
-                .find(|d| d.address == sony_addr)
-                .expect("sony present")
-                .connected
-        );
-
+        assert!(!sony(state, sony_addr).connected);
         state.bluetooth_connect(sony_addr);
-        assert!(
-            state
-                .bluetooth
-                .devices
-                .iter()
-                .find(|d| d.address == sony_addr)
-                .expect("sony present")
-                .connected
-        );
-
+        assert!(sony(state, sony_addr).connected);
         state.bluetooth_set_trusted(sony_addr, false);
-        assert!(
-            !state
-                .bluetooth
-                .devices
-                .iter()
-                .find(|d| d.address == sony_addr)
-                .expect("sony present")
-                .trusted
-        );
+        assert!(!sony(state, sony_addr).trusted);
         state.bluetooth_set_trusted(sony_addr, true);
-        assert!(
-            state
-                .bluetooth
-                .devices
-                .iter()
-                .find(|d| d.address == sony_addr)
-                .expect("sony present")
-                .trusted
-        );
+        assert!(sony(state, sony_addr).trusted);
+    }
 
+    fn check_pairing(state: &mut SettingsState) {
         // Nearby device pairing moves Keychron from nearby to paired.
         let keychron_addr = "11:22:33:44:55:03";
         assert!(
@@ -1215,7 +1248,9 @@ mod tests {
                 .iter()
                 .any(|d| d.address == keychron_addr)
         );
+    }
 
+    fn check_removal(state: &mut SettingsState, sony_addr: &str) {
         // Two-step remove flow: arm -> cancel preserves device; arm -> remove deletes it.
         state.arm_bluetooth_remove(sony_addr);
         assert_eq!(
@@ -1243,26 +1278,6 @@ mod tests {
                 .iter()
                 .any(|d| d.address == sony_addr),
             "confirming remove must delete device"
-        );
-
-        // Power off disables discoverable, discovery, and connected devices; power on restores.
-        state.bluetooth_set_powered(false);
-        let adapter_off = state
-            .bluetooth
-            .default_adapter()
-            .expect("adapter powered off");
-        assert!(!adapter_off.powered);
-        assert!(!adapter_off.discoverable);
-        assert!(!adapter_off.discovering);
-        assert!(state.bluetooth.devices.iter().all(|d| !d.connected));
-
-        state.bluetooth_set_powered(true);
-        assert!(
-            state
-                .bluetooth
-                .default_adapter()
-                .expect("adapter powered on")
-                .powered
         );
     }
 

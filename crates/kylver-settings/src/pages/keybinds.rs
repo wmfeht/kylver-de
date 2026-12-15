@@ -44,11 +44,15 @@ fn keybind_matches(kb: &KeybindEntry, needle: &str, any_conflicts: bool) -> bool
     if PAGE_WIDE_KEYWORDS.contains(needle) {
         return true;
     }
-    kb.label.to_ascii_lowercase().contains(needle)
-        || kb.id.to_ascii_lowercase().contains(needle)
-        || kb.description.to_ascii_lowercase().contains(needle)
-        || kb.current_chord.to_ascii_lowercase().contains(needle)
-        || kb.default_chord.to_ascii_lowercase().contains(needle)
+    [
+        &kb.label,
+        &kb.id,
+        &kb.description,
+        &kb.current_chord,
+        &kb.default_chord,
+    ]
+    .into_iter()
+    .any(|field| field.to_ascii_lowercase().contains(needle))
         || kb.category.label().to_ascii_lowercase().contains(needle)
 }
 
@@ -60,147 +64,153 @@ pub fn build(state: &SettingsState) -> Vec<El> {
     let matches = |keywords: &str| needle.is_empty() || keywords.contains(&needle);
 
     let mut out = Vec::new();
-    let mut first = true;
 
     for category in KeybindCategory::ALL {
-        if let Some(card) = category_section(state, look, category, &needle, &matches) {
+        if let Some(card) = category_section(state, category, &needle, &matches) {
             out.push(section_heading(
                 look,
                 &category.label().to_ascii_uppercase(),
-                first,
+                out.is_empty(),
             ));
-            first = false;
             out.push(card);
         }
     }
 
     if let Some(card) = workflows_section(state, look, &matches) {
-        out.push(section_heading(look, "ADVANCED LUAU WORKFLOWS", first));
-        first = false;
+        out.push(section_heading(
+            look,
+            "ADVANCED LUAU WORKFLOWS",
+            out.is_empty(),
+        ));
         out.push(card);
     }
 
     if matches("reset all keybinds defaults restore keybinds.toml") {
-        let has_overrides = state.keybinds.iter().any(|kb| kb.overridden)
-            || state.resize_step_px != DEFAULT_RESIZE_STEP_PX
-            || !state.lockscreen_keybind_policy.is_default();
-        out.push(
-            row()
-                .w_full()
-                .pt(look.space.md)
-                .justify_end()
-                .child(action_button(
-                    look,
-                    "keybinds-reset-all".to_owned(),
-                    "Reset all keybinds to defaults",
-                    Some(IconName::Refresh),
-                    false,
-                    !has_overrides,
-                    |s, _| s.reset_all_keybinds(),
-                )),
-        );
+        out.push(reset_all_row(state));
     }
-
-    let _ = first;
     out
+}
+
+fn reset_all_row(state: &SettingsState) -> El {
+    let look = &state.look;
+    let has_overrides = state.keybinds.iter().any(|kb| kb.overridden)
+        || state.resize_step_px != DEFAULT_RESIZE_STEP_PX
+        || !state.lockscreen_keybind_policy.is_default();
+    row()
+        .w_full()
+        .pt(look.space.md)
+        .justify_end()
+        .child(action_button(
+            look,
+            "keybinds-reset-all".to_owned(),
+            "Reset all keybinds to defaults",
+            Some(IconName::Refresh),
+            false,
+            !has_overrides,
+            |s, _| s.reset_all_keybinds(),
+        ))
 }
 
 fn category_section(
     state: &SettingsState,
-    look: &KylverLook,
     category: KeybindCategory,
     needle: &str,
     matches: &impl Fn(&str) -> bool,
 ) -> Option<El> {
-    let mut rows: Vec<Option<El>> = Vec::new();
-
+    let look = &state.look;
     let any_conflicts = state.keybinds.iter().any(|kb| !kb.conflict_with.is_empty());
-    for entry in state.keybinds.iter().filter(|kb| kb.category == category) {
-        if !keybind_matches(entry, needle, any_conflicts) {
-            continue;
-        }
-        rows.push(Some(keybind_row(state, look, entry)));
-    }
-
-    if category == KeybindCategory::WindowsLayout
-        && matches("windows layout resize step pixels incremental width height keybinds.toml")
-    {
-        let overridden = state.resize_step_px != DEFAULT_RESIZE_STEP_PX;
-        let stepper = keyed_number_stepper(
-            look,
-            "keybinds-resize-step".to_owned(),
-            "Window resize step".to_owned(),
-            f64::from(state.resize_step_px),
-            Range::new(
-                f64::from(MIN_RESIZE_STEP_PX),
-                f64::from(MAX_RESIZE_STEP_PX),
-                8.0,
-            ),
-            "px",
-            false,
-            |s, val, _| {
-                s.cancel_recording_keybind();
-                s.set_resize_step_px(val.round() as i32);
-            },
-        );
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new(
-                "keybinds-resize-step",
-                "Window resize step",
-                "Logical pixel increment applied per keyboard resize step (16–160 px).",
-            )
-            .overridden(overridden),
-            stepper,
-        )));
-    }
-
-    if category == KeybindCategory::WorkspacesSession
-        && matches(
+    let mut rows: Vec<_> = state
+        .keybinds
+        .iter()
+        .filter(|kb| kb.category == category)
+        .filter(|kb| keybind_matches(kb, needle, any_conflicts))
+        .map(|entry| Some(keybind_row(state, look, entry)))
+        .collect();
+    let extra = match category {
+        KeybindCategory::WindowsLayout => matches("windows layout resize step pixels incremental width height keybinds.toml")
+            .then(|| resize_step_row(state)),
+        KeybindCategory::WorkspacesSession => matches(
             "workspaces numbered switch move mod+1 mod+9 mod+0 mod+10 mod+shift+1 mod+shift+0",
-        )
-    {
-        let summary = row()
-            .gap(6.0)
-            .items_center()
-            .child(keycap_pill(look, "Mod + 1..9, 0"))
-            .child(keycap_pill(look, "Mod + Shift + 1..9, 0"));
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new(
-                "keybinds-numbered-workspaces",
-                "Numbered workspaces (1–10)",
-                "Switch to workspace 1–10 (Mod+0 for 10) or move the focused window with Shift. Customize in keybinds.luau.",
-            ),
-            summary,
-        )));
-    }
-
-    if category == KeybindCategory::HardwareMedia
-        && matches(
+        ).then(|| numbered_workspaces_row(look)),
+        KeybindCategory::HardwareMedia => matches(
             "hardware media audio volume mute mic brightness keyboard backlight lock screen lockscreen allow keys keybinds.toml",
-        )
-    {
-        let policy = state.lockscreen_keybind_policy;
-        let checked =
-            policy.allow_audio_keys || policy.allow_media_keys || policy.allow_brightness_keys;
-        rows.push(Some(switch_row(
-            look,
-            RowSpec::new(
-                "keybinds-lockscreen-hardware-keys",
-                "Allow media & brightness keys on lock screen",
-                "Permit volume, mute, media transport, and backlight keys while the session is locked.",
-            )
-            .overridden(!policy.is_default()),
-            checked,
-            |s, enabled, _| {
-                s.cancel_recording_keybind();
-                s.set_lockscreen_hardware_keys_allowed(enabled);
-            },
-        )));
+        ).then(|| lockscreen_keys_row(state)),
+        _ => None,
+    };
+    if extra.is_some() {
+        rows.push(extra);
     }
-
     group_card(look, rows)
+}
+
+fn resize_step_row(state: &SettingsState) -> El {
+    let look = &state.look;
+    let overridden = state.resize_step_px != DEFAULT_RESIZE_STEP_PX;
+    let stepper = keyed_number_stepper(
+        look,
+        "keybinds-resize-step".to_owned(),
+        "Window resize step".to_owned(),
+        f64::from(state.resize_step_px),
+        Range::new(
+            f64::from(MIN_RESIZE_STEP_PX),
+            f64::from(MAX_RESIZE_STEP_PX),
+            8.0,
+        ),
+        "px",
+        false,
+        |s, val, _| {
+            s.cancel_recording_keybind();
+            s.set_resize_step_px(val.round() as i32);
+        },
+    );
+    option_row(
+        look,
+        RowSpec::new(
+            "keybinds-resize-step",
+            "Window resize step",
+            "Logical pixel increment applied per keyboard resize step (16–160 px).",
+        )
+        .overridden(overridden),
+        stepper,
+    )
+}
+
+fn numbered_workspaces_row(look: &KylverLook) -> El {
+    let summary = row()
+        .gap(6.0)
+        .items_center()
+        .child(keycap_pill(look, "Mod + 1..9, 0"))
+        .child(keycap_pill(look, "Mod + Shift + 1..9, 0"));
+    option_row(
+        look,
+        RowSpec::new(
+            "keybinds-numbered-workspaces",
+            "Numbered workspaces (1–10)",
+            "Switch to workspace 1–10 (Mod+0 for 10) or move the focused window with Shift. Customize in keybinds.luau.",
+        ),
+        summary,
+    )
+}
+
+fn lockscreen_keys_row(state: &SettingsState) -> El {
+    let look = &state.look;
+    let policy = state.lockscreen_keybind_policy;
+    let checked =
+        policy.allow_audio_keys || policy.allow_media_keys || policy.allow_brightness_keys;
+    switch_row(
+        look,
+        RowSpec::new(
+            "keybinds-lockscreen-hardware-keys",
+            "Allow media & brightness keys on lock screen",
+            "Permit volume, mute, media transport, and backlight keys while the session is locked.",
+        )
+        .overridden(!policy.is_default()),
+        checked,
+        |s, enabled, _| {
+            s.cancel_recording_keybind();
+            s.set_lockscreen_hardware_keys_allowed(enabled);
+        },
+    )
 }
 
 fn keybind_row(state: &SettingsState, look: &KylverLook, entry: &KeybindEntry) -> El {
@@ -268,6 +278,24 @@ fn workflows_section(
         return None;
     }
 
+    let (is_override, target) = workflow_script(state);
+    let controls = workflow_controls(look, is_override, target);
+    group_card(
+        look,
+        vec![Some(option_row(
+            look,
+            RowSpec::new(
+                "keybinds-workflow-script",
+                "workflows/keybinds/keybinds.luau",
+                "Programmatic keybind handlers, conditional macros, and custom Luau workflow logic.",
+            )
+            .overridden(is_override),
+            controls,
+        ))],
+    )
+}
+
+fn workflow_script(state: &SettingsState) -> (bool, EditorTarget) {
     let entry = state
         .luau_configs
         .iter()
@@ -285,6 +313,10 @@ fn workflows_section(
         |e| e.target.clone(),
     );
 
+    (is_override, target)
+}
+
+fn workflow_controls(look: &KylverLook, is_override: bool, target: EditorTarget) -> El {
     let status_pill = if is_override {
         badge_pill(look, "User override", BadgeTone::Accent)
     } else {
@@ -316,26 +348,12 @@ fn workflows_section(
         },
     );
 
-    let controls = row()
+    row()
         .gap(8.0)
         .items_center()
         .child(status_pill)
         .child(open_btn)
-        .child(reload_btn);
-
-    group_card(
-        look,
-        vec![Some(option_row(
-            look,
-            RowSpec::new(
-                "keybinds-workflow-script",
-                "workflows/keybinds/keybinds.luau",
-                "Programmatic keybind handlers, conditional macros, and custom Luau workflow logic.",
-            )
-            .overridden(is_override),
-            controls,
-        ))],
-    )
+        .child(reload_btn)
 }
 
 fn keycap_pill(look: &KylverLook, label: &str) -> El {
