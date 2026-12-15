@@ -238,18 +238,12 @@ pub fn fuzzy_subsequence_score(needle: &str, haystack: &str) -> Option<i64> {
 
     for (hi, &ch) in hay_chars.iter().enumerate() {
         if ni < needle_chars.len() && ch == needle_chars[ni] {
-            if first_pos.is_none() {
-                first_pos = Some(hi);
-            }
+            first_pos.get_or_insert(hi);
             if let Some(prev) = prev_pos {
                 let step = hi.saturating_sub(prev + 1);
                 gaps = gaps.saturating_add(i64::try_from(step).unwrap_or(64));
             }
-            let is_boundary =
-                hi == 0 || hay_chars.get(hi - 1).is_some_and(|c| !c.is_alphanumeric());
-            if is_boundary {
-                boundary_hits += 1;
-            }
+            boundary_hits += i64::from(is_word_boundary(&hay_chars, hi));
             prev_pos = Some(hi);
             ni += 1;
         }
@@ -263,6 +257,10 @@ pub fn fuzzy_subsequence_score(needle: &str, haystack: &str) -> Option<i64> {
     let gap_penalty = gaps.min(40);
     let boundary_bonus = boundary_hits.min(6) * 2;
     Some((75 + start_penalty + gap_penalty - boundary_bonus).max(58))
+}
+
+fn is_word_boundary(chars: &[char], index: usize) -> bool {
+    index == 0 || chars.get(index - 1).is_some_and(|c| !c.is_alphanumeric())
 }
 
 fn term_in_search_words(term: &str, text: &str) -> bool {
@@ -309,29 +307,7 @@ pub fn matches_query(entry: &MenuItem, query: &str) -> bool {
 /// matches, apps, containers, and pinned items.
 #[must_use]
 pub fn search_score(tree: &MenuTree, entry: &MenuItem, query: &str, pinned: bool) -> i64 {
-    let needle = query.trim().to_lowercase();
-    let label = entry.label.to_lowercase();
-    let name_text = name_search_text(entry);
-    let description_text = entry.description.to_lowercase();
-
-    let mut tier: i64 = if label == needle {
-        if entry.parent == "root" { 2 } else { 0 }
-    } else if label.split_whitespace().any(|w| w == needle) {
-        6
-    } else if label.starts_with(&needle) {
-        10
-    } else if word_prefix_matches(&needle, &label) {
-        18
-    } else if label.contains(&needle) {
-        30
-    } else if name_text.contains(&needle) {
-        40
-    } else if description_text_matches(&needle, &description_text) {
-        55
-    } else {
-        fuzzy_subsequence_score(&needle, &label).unwrap_or(90)
-    };
-
+    let mut tier = match_tier(entry, query);
     if entry.is_container() {
         tier -= 2;
     }
@@ -347,6 +323,31 @@ pub fn search_score(tree: &MenuTree, entry: &MenuItem, query: &str, pinned: bool
     tier.saturating_mul(1_000)
         .saturating_add(depth.saturating_mul(25))
         .saturating_add(order)
+}
+
+fn match_tier(entry: &MenuItem, query: &str) -> i64 {
+    let needle = query.trim().to_lowercase();
+    let label = entry.label.to_lowercase();
+    let name_text = name_search_text(entry);
+    let description_text = entry.description.to_lowercase();
+
+    if label == needle {
+        i64::from(entry.parent == "root") * 2
+    } else if term_in_search_words(&needle, &label) {
+        6
+    } else if label.starts_with(&needle) {
+        10
+    } else if word_prefix_matches(&needle, &label) {
+        18
+    } else if label.contains(&needle) {
+        30
+    } else if name_text.contains(&needle) {
+        40
+    } else if description_text_matches(&needle, &description_text) {
+        55
+    } else {
+        fuzzy_subsequence_score(&needle, &label).unwrap_or(90)
+    }
 }
 
 fn score_text_candidate(
@@ -408,15 +409,21 @@ pub fn build_display_rows(
     let trimmed = query.trim();
 
     if !trimmed.is_empty() {
-        return build_search_rows(
-            tree,
-            pins,
+        let mut results = search_menu_tree_rows(tree, pins, active, trimmed);
+        results.extend(search_open_window_rows(
             open_windows,
-            recent_files,
             active,
             trimmed,
             show_open_windows,
-        );
+        ));
+        results.extend(search_recent_file_rows(recent_files, active, trimmed));
+        results.sort_by(|a, b| {
+            a.score
+                .cmp(&b.score)
+                .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+                .then_with(|| a.item_id.cmp(&b.item_id))
+        });
+        return results;
     }
 
     if active == "windows" {
@@ -435,32 +442,37 @@ pub fn build_display_rows(
             .collect();
     }
 
+    browse_menu_rows(tree, pins, active)
+}
+
+fn pinned_rows(tree: &MenuTree, pins: &PinStore) -> Vec<DisplayRow> {
     let mut rows = Vec::new();
-
-    if active == "root" {
-        for pin_id in pins.ids() {
-            let Some(entry) = tree.get(&pin_id) else {
-                continue;
-            };
-            let detail = {
-                let parent = tree.parent_path_for(&entry.id);
-                if parent.is_empty() {
-                    entry.description.clone()
-                } else {
-                    parent
-                }
-            };
-            rows.push(make_display_row(
-                tree,
-                entry,
-                detail,
-                0,
-                RowSection::Pinned,
-                true,
-            ));
-        }
+    for pin_id in pins.ids() {
+        let Some(entry) = tree.get(&pin_id) else {
+            continue;
+        };
+        let parent = tree.parent_path_for(&entry.id);
+        let detail = if parent.is_empty() {
+            entry.description.clone()
+        } else {
+            parent
+        };
+        let placement = RowPlacement {
+            score: 0,
+            section: RowSection::Pinned,
+            pinned: true,
+        };
+        rows.push(make_display_row(tree, entry, detail, placement));
     }
+    rows
+}
 
+fn browse_menu_rows(tree: &MenuTree, pins: &PinStore, active: &str) -> Vec<DisplayRow> {
+    let mut rows = if active == "root" {
+        pinned_rows(tree, pins)
+    } else {
+        Vec::new()
+    };
     let mut main_rows = Vec::new();
     for id in &tree.order {
         let Some(child) = tree.get(id) else {
@@ -480,9 +492,11 @@ pub fn build_display_rows(
             tree,
             child,
             child.description.clone(),
-            order,
-            section,
-            pinned,
+            RowPlacement {
+                score: order,
+                section,
+                pinned,
+            },
         ));
     }
 
@@ -524,7 +538,7 @@ fn search_menu_tree_rows(
     active: &str,
     trimmed_query: &str,
 ) -> Vec<DisplayRow> {
-    if active == "windows" || active == "recent" {
+    if matches!(active, "windows" | "recent") {
         return Vec::new();
     }
     let mut results = Vec::new();
@@ -545,18 +559,24 @@ fn search_menu_tree_rows(
             tree.parent_path_for(&entry.id)
         };
         let score = search_score(tree, entry, trimmed_query, pinned);
-        let section = if entry.kind == MenuKind::App {
-            RowSection::Apps
-        } else if entry.parent == active {
-            RowSection::Main
-        } else {
-            RowSection::Drilldown
+        let placement = RowPlacement {
+            score,
+            section: search_section(entry, active),
+            pinned,
         };
-        results.push(make_display_row(
-            tree, entry, detail, score, section, pinned,
-        ));
+        results.push(make_display_row(tree, entry, detail, placement));
     }
     results
+}
+
+fn search_section(entry: &MenuItem, active: &str) -> RowSection {
+    if entry.kind == MenuKind::App {
+        RowSection::Apps
+    } else if entry.parent == active {
+        RowSection::Main
+    } else {
+        RowSection::Drilldown
+    }
 }
 
 fn search_open_window_rows(
@@ -565,7 +585,7 @@ fn search_open_window_rows(
     trimmed_query: &str,
     show_open_windows: bool,
 ) -> Vec<DisplayRow> {
-    if !show_open_windows || (active != "root" && active != "windows") {
+    if !show_open_windows || !matches!(active, "root" | "windows") {
         return Vec::new();
     }
     let needle = trimmed_query.to_lowercase();
@@ -607,40 +627,17 @@ fn search_recent_file_rows(
     results
 }
 
-fn build_search_rows(
-    tree: &MenuTree,
-    pins: &PinStore,
-    open_windows: &[OpenWindowEntry],
-    recent_files: &[RecentFile],
-    active: &str,
-    trimmed_query: &str,
-    show_open_windows: bool,
-) -> Vec<DisplayRow> {
-    let mut results = search_menu_tree_rows(tree, pins, active, trimmed_query);
-    results.extend(search_open_window_rows(
-        open_windows,
-        active,
-        trimmed_query,
-        show_open_windows,
-    ));
-    results.extend(search_recent_file_rows(recent_files, active, trimmed_query));
-
-    results.sort_by(|a, b| {
-        a.score
-            .cmp(&b.score)
-            .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
-            .then_with(|| a.item_id.cmp(&b.item_id))
-    });
-    results
+struct RowPlacement {
+    score: i64,
+    section: RowSection,
+    pinned: bool,
 }
 
 fn make_display_row(
     tree: &MenuTree,
     entry: &MenuItem,
     detail: String,
-    score: i64,
-    section: RowSection,
-    pinned: bool,
+    placement: RowPlacement,
 ) -> DisplayRow {
     let target = entry.open_target().to_owned();
     let child_count = if entry.is_container() {
@@ -662,9 +659,9 @@ fn make_display_row(
         path: tree.path_for(&entry.id),
         child_count,
         action_kind: entry.action_kind.clone(),
-        pinned,
-        score,
-        section,
+        pinned: placement.pinned,
+        score: placement.score,
+        section: placement.section,
     }
 }
 
@@ -881,9 +878,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn provider_registry_merges_builtins_snapshot_command_runner_and_custom_provider() {
-        use crate::config::LauncherConfig;
+    fn provider_snapshot() -> LauncherSnapshot {
         use crate::launcher::CommandHistoryStore;
 
         let apps = vec![
@@ -912,7 +907,7 @@ mod tests {
         let mut command_history = CommandHistoryStore::default();
         command_history.record("htop", true, 1_000);
 
-        let snapshot = LauncherSnapshot {
+        LauncherSnapshot {
             apps,
             open_windows: windows,
             recent_files: recent,
@@ -921,8 +916,14 @@ mod tests {
             command_history,
             path_executables: vec!["htop-custom".to_owned(), "foot".to_owned()],
             ..LauncherSnapshot::default()
-        };
+        }
+    }
 
+    #[test]
+    fn provider_registry_merges_builtins_snapshot_command_runner_and_custom_provider() {
+        use crate::config::LauncherConfig;
+
+        let snapshot = provider_snapshot();
         let mut registry = built_in_registry();
         assert_eq!(registry.len(), 5);
         registry.register(Arc::new(CustomMockProvider));
