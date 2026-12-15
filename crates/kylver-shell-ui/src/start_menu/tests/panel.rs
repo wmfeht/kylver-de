@@ -1,0 +1,362 @@
+use super::*;
+use kylver_protocol::shm_ring::ShmRingReader;
+use kylver_shell_core::{ComponentPanelDriver, PanelRole, SurfaceLayer};
+
+#[test]
+fn start_menu_metadata_excludes_clock_and_toggles_exclusive_keyboard_mode() {
+    let menu = StartMenu::new();
+    let spec = menu.spec();
+    assert_launcher_surface(&spec);
+    assert!(!spec.initially_visible);
+    assert_eq!(spec.keyboard_mode, KeyboardMode::Exclusive);
+
+    let slices = menu.interested_slices();
+    for required in [
+        ServiceSlice::Launcher,
+        ServiceSlice::Compositor,
+        ServiceSlice::Theme,
+        ServiceSlice::Config,
+    ] {
+        assert!(
+            slices.contains(&required),
+            "missing subscription to {required:?}"
+        );
+    }
+    assert!(
+        !slices.contains(&ServiceSlice::Clock),
+        "hidden launcher must never subscribe to ServiceSlice::Clock"
+    );
+
+    let mut panel = menu.into_rune_panel().expect("rune panel");
+    assert!(!panel.is_visible());
+    assert_eq!(panel.keyboard_mode(), KeyboardMode::None);
+
+    panel.set_visible(true);
+    assert!(panel.is_visible());
+    assert_eq!(panel.keyboard_mode(), KeyboardMode::Exclusive);
+
+    panel.set_visible(false);
+    assert!(!panel.is_visible());
+    assert_eq!(panel.keyboard_mode(), KeyboardMode::None);
+}
+
+fn assert_launcher_surface(spec: &SurfaceSpec) {
+    assert_eq!(spec.panel_id, START_MENU_ID);
+    assert_eq!(spec.role, PanelRole::Launcher);
+    assert_eq!(spec.layer, SurfaceLayer::Overlay);
+}
+
+#[test]
+fn cpu_panel_runtime_renders_home_view_instances_and_r8_glyph_atlas_into_memfd() {
+    let state = fixture_state();
+    let mut rt = CpuPanelRuntime::new(START_MENU_ID, state, view::view, (1440.0, 900.0), 1.0)
+        .expect("create cpu runtime");
+    assert_eq!(rt.font_smoothing(), FontSmoothing::Off);
+
+    let spec = StartMenu::surface_spec();
+    let glass = rt.runtime().state.glass_spec(&spec);
+    let meta = rt
+        .step_frame(0.0, glass)
+        .expect("step frame")
+        .expect("initial commit");
+
+    assert!(
+        meta.instance_count > 10,
+        "expected rich Start Menu instances"
+    );
+    assert!(
+        meta.atlas_dirty_y_end > meta.atlas_dirty_y_start,
+        "expected CPU R8 glyph atlas rows for rendered labels"
+    );
+    let glass = meta.glass;
+    assert!(glass.blur_px > 0);
+    assert!(glass.opacity_u8 > 0);
+
+    let fd = rt.try_clone_ring_fd().expect("clone memfd");
+    let reader = ShmRingReader::from_fd(fd, rt.ring_byte_size() as usize).expect("reader");
+    reader.layout().validate_commit(&meta).expect("valid meta");
+
+    let mut inst_bytes = Vec::new();
+    reader
+        .read_slot_instances(meta.slot_idx as usize, meta.instance_count, &mut inst_bytes)
+        .expect("read instances");
+    assert_eq!(inst_bytes.len(), meta.instance_count as usize * 128);
+
+    let mut atlas_bytes = Vec::new();
+    reader
+        .read_slot_atlas_rows(
+            meta.slot_idx as usize,
+            meta.atlas_dirty_y_start,
+            meta.atlas_dirty_y_end,
+            &mut atlas_bytes,
+        )
+        .expect("read atlas rows");
+    assert!(
+        atlas_bytes.iter().any(|&b| b > 0),
+        "expected non-zero R8 glyph coverage in memfd"
+    );
+}
+
+#[test]
+fn shell_component_adapter_renders_and_handles_commands() {
+    let hub = ServiceHub::offline();
+    let snap = Arc::new(hub.snapshot());
+    let ctx = SurfaceContext::new(START_MENU_ID, snap, None, (1440.0, 900.0), 1.0, true);
+    let (tx, rx) = mpsc::channel();
+    let dispatcher = ShellDispatcher::from_mpsc(tx);
+
+    let mut driver = ComponentPanelDriver::new(Box::new(StartMenu::new()), ctx, dispatcher.clone())
+        .expect("component panel driver");
+
+    let meta = driver
+        .step_frame(0.0, &dispatcher)
+        .expect("step")
+        .expect("commit");
+    assert!(meta.instance_count > 0);
+    assert!(meta.atlas_dirty_y_end > meta.atlas_dirty_y_start);
+
+    let status = driver
+        .on_command("status", &[], &dispatcher)
+        .expect("status command");
+    assert_eq!(status["panel_id"], START_MENU_ID);
+
+    driver.on_keyboard_enter();
+    send_key(
+        &mut driver,
+        KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        },
+        &dispatcher,
+    );
+    assert_eq!(drain_rx(&rx), vec![ShellAction::HideLauncher]);
+}
+
+#[test]
+fn panel_background_click_absorbs_without_dismissing_and_preserves_child_clicks() {
+    let mut menu = MenuPanel::with_layout(LauncherLayout::StartMenu);
+    menu.panel.on_keyboard_enter();
+
+    // Focus the query input by typing a character first, then click a non-interactive area
+    // inside `startmenu-panel` (the passive pinned preview strip).
+    menu.type_text("a");
+    menu.press(Key::Escape);
+    assert!(menu.state().query.text.is_empty());
+    assert!(menu.actions().is_empty());
+
+    menu.click("startmenu-pinned-preview", FRAME);
+
+    assert!(
+        menu.state().visible,
+        "clicking a non-interactive region inside startmenu-panel must not dismiss"
+    );
+    assert!(
+        menu.actions().is_empty(),
+        "non-interactive panel click must emit no HideLauncher"
+    );
+
+    // Clicking an interactive control inside `startmenu-panel` must fire normally.
+    assert!(
+        menu.panel
+            .cpu_runtime()
+            .runtime()
+            .find("startmenu-reload-theme-btn")
+            .is_none(),
+        "duplicate footer reload-theme button must not be rendered"
+    );
+
+    menu.click("startmenu-all-apps-btn", FRAME);
+    assert!(matches!(
+        &menu.state().mode,
+        ViewMode::Browse { route, .. } if route == "apps"
+    ));
+
+    menu.click(SETTINGS_BUTTON_KEY, FRAME);
+    assert_eq!(
+        menu.actions(),
+        vec![ShellAction::OpenSettings(None), ShellAction::HideLauncher]
+    );
+
+    // Also verify component_view absorbs interior clicks and dismisses on scrim clicks.
+    let hub = ServiceHub::offline();
+    let snap = Arc::new(hub.snapshot());
+    let ctx = SurfaceContext::new(START_MENU_ID, snap, None, (1440.0, 900.0), 1.0, true);
+    let (comp_tx, comp_rx) = mpsc::channel();
+    let comp_disp = ShellDispatcher::from_mpsc(comp_tx);
+    let mut comp_driver =
+        ComponentPanelDriver::new(Box::new(StartMenu::new()), ctx, comp_disp.clone())
+            .expect("component panel driver");
+    let _ = comp_driver.step_frame(0.0, &comp_disp).expect("frame");
+
+    // Center of 1440x900 viewport is inside the centered 780x760 panel.
+    click(&mut comp_driver, (720.0, 450.0));
+    let _ = comp_driver
+        .step_frame(1.0 / 60.0, &comp_disp)
+        .expect("step");
+    assert!(
+        drain_rx(&comp_rx).is_empty(),
+        "component_view interior click must not dismiss"
+    );
+
+    // Top-left corner (10, 10) is on the scrim outside the centered panel.
+    click(&mut comp_driver, (10.0, 10.0));
+    let _ = comp_driver
+        .step_frame(1.0 / 60.0, &comp_disp)
+        .expect("step");
+    assert_eq!(drain_rx(&comp_rx), vec![ShellAction::HideLauncher]);
+}
+
+#[test]
+fn start_menu_respects_pinned_layout_top_inset_backdrop_dim_and_scrollbars() {
+    use kylver_services::{BarPosition, PinnedLayout};
+
+    let hub = ServiceHub::offline();
+    let mut snap = hub.snapshot();
+    snap.launcher = fixture_launcher();
+    snap.config.launcher.pinned_layout = PinnedLayout::List;
+    snap.config.launcher.top_inset_auto = true;
+    snap.config.launcher.top_inset_px = 72.0;
+    snap.config.launcher.backdrop_dim = 55;
+    snap.config.bar.position = BarPosition::Top;
+    snap.config.bar.floating = true;
+    snap.config.bar.floating_margin_y = 12.0;
+    snap.config.scrollbars.expand_on_hover = true;
+    snap.config.scrollbars.hover_width = 14;
+
+    let mut state = StartMenuState::from_snapshot(&snap);
+    assert_list_with_auto_inset(&state);
+
+    // Switching to explicit top_inset_px & disabled scrollbar hover expansion updates live.
+    snap.config.launcher.top_inset_auto = false;
+    snap.config.launcher.pinned_layout = PinnedLayout::Tiles;
+    snap.config.scrollbars.expand_on_hover = false;
+    snap.slices.bump(ServiceSlice::Config);
+    let ctx = context(snap, true);
+    assert!(state.apply_context(&ctx));
+    assert_tiles_with_fixed_inset(&state);
+}
+
+fn assert_list_with_auto_inset(state: &StartMenuState) {
+    assert_eq!(state.pinned_cols(), 1);
+    assert!(state.effective_top_inset() >= 36.0);
+    assert_eq!(state.look.scrollbar_hover_width, Some(14.0));
+}
+
+fn assert_tiles_with_fixed_inset(state: &StartMenuState) {
+    assert_eq!(state.pinned_cols(), PIN_GRID_COLS);
+    assert!((state.effective_top_inset() - 72.0).abs() < 0.01);
+    assert_eq!(state.look.scrollbar_hover_width, None);
+}
+
+#[test]
+fn scrollbars_only_config_change_marks_dirty_and_switch_theme_preserves_hover_width() {
+    let hub = ServiceHub::offline();
+    let mut snap = hub.snapshot();
+    snap.launcher = fixture_launcher();
+    snap.config.scrollbars.expand_on_hover = true;
+    snap.config.scrollbars.hover_width = 12;
+
+    let mut state = StartMenuState::from_snapshot(&snap);
+    assert_eq!(state.look.scrollbar_hover_width, Some(12.0));
+
+    // 1. Changing ONLY `config.scrollbars.hover_width` (with theme, launcher, bar unchanged)
+    //    must still return `true` from `apply_context` and refresh `look.scrollbar_hover_width`.
+    snap.config.scrollbars.hover_width = 18;
+    snap.slices.bump(ServiceSlice::Config);
+    let ctx_widen = context(snap.clone(), true);
+    assert!(
+        state.apply_context(&ctx_widen),
+        "changing only config.scrollbars.hover_width must mark StartMenuState dirty"
+    );
+    assert_eq!(state.look.scrollbar_hover_width, Some(18.0));
+
+    // 2. Disabling ONLY `config.scrollbars.expand_on_hover` must also mark dirty.
+    snap.config.scrollbars.expand_on_hover = false;
+    snap.slices.bump(ServiceSlice::Config);
+    let ctx_disable = context(snap.clone(), true);
+    assert!(
+        state.apply_context(&ctx_disable),
+        "disabling only config.scrollbars.expand_on_hover must mark StartMenuState dirty"
+    );
+    assert_eq!(state.look.scrollbar_hover_width, None);
+
+    // 3. Re-enabling scrollbar hover expansion and switching theme inline must preserve
+    //    `scrollbar_hover_width`.
+    snap.config.scrollbars.expand_on_hover = true;
+    snap.config.scrollbars.hover_width = 15;
+    snap.slices.bump(ServiceSlice::Config);
+    let ctx_enable = context(snap, true);
+    assert!(state.apply_context(&ctx_enable));
+    assert_eq!(state.look.scrollbar_hover_width, Some(15.0));
+
+    state.open_route("themes", None);
+    assert!(
+        !state.browse_rows.is_empty(),
+        "built-in themes route contains theme presets"
+    );
+    state.activate_browse_index(0, None);
+    assert!(
+        matches!(
+            state.take_actions().as_slice(),
+            [ShellAction::ApplyThemePreset(_)]
+        ),
+        "activating first row in themes route must execute SwitchTheme"
+    );
+    assert_eq!(
+        state.look.scrollbar_hover_width,
+        Some(15.0),
+        "SwitchTheme must preserve configured scrollbar_hover_width"
+    );
+}
+
+#[test]
+fn start_menu_rune_panel_handles_ime_preedit_commit_and_touch() {
+    use rune::TouchPhase;
+
+    let hub = ServiceHub::offline();
+    let mut snap = hub.snapshot();
+    snap.launcher = fixture_launcher();
+    let mut panel = StartMenu::from_snapshot(&snap)
+        .into_rune_panel()
+        .expect("build start menu rune panel");
+    let dispatcher = ShellDispatcher::noop();
+
+    panel.set_viewport((1440.0, 900.0), 1.0);
+    panel.set_visible(true);
+    panel.on_keyboard_enter();
+    let _ = panel.step_frame(0.0, &dispatcher).expect("initial layout");
+
+    let ime_state = panel.ime_state();
+    assert!(
+        ime_state.enabled && !ime_state.secure && ime_state.cursor_rect.is_some(),
+        "visible StartMenu search text_input must publish enabled non-secure PanelImeState with caret rect; got {ime_state:?}"
+    );
+
+    panel.on_ime_focus(true);
+    panel.on_ime_preedit(Some("ふ".to_owned()), 0, 3);
+    let _ = panel
+        .step_frame(1.0 / 60.0, &dispatcher)
+        .expect("preedit frame");
+    assert!(
+        panel.cpu_runtime().runtime().state.query.is_composing(),
+        "StartMenu search field must show active IME composition during preedit"
+    );
+
+    panel.on_ime_commit("Foot".to_owned());
+    let _ = panel
+        .step_frame(1.0 / 60.0, &dispatcher)
+        .expect("commit frame");
+    assert_eq!(panel.cpu_runtime().runtime().state.query.text, "Foot");
+    assert!(!panel.cpu_runtime().runtime().state.query.is_composing());
+    assert!(panel.cpu_runtime().runtime().state.is_searching());
+
+    // Forward a touch tap on the backdrop scrim (top-left corner) to dismiss cleanly.
+    panel.on_touch(0, TouchPhase::Started, 8.0, 8.0, 100);
+    let _ = panel
+        .step_frame(1.0 / 60.0, &dispatcher)
+        .expect("touch start");
+    panel.on_touch(0, TouchPhase::Ended, 8.0, 8.0, 130);
+    let _ = panel
+        .step_frame(1.0 / 60.0, &dispatcher)
+        .expect("touch end");
+}
