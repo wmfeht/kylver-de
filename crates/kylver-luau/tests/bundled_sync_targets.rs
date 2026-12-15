@@ -166,12 +166,7 @@ fn all_12_bundled_sync_targets_exist_and_validate() {
 
     for (id, plugin) in &plugins {
         let manifest = plugin.manifest();
-        assert_eq!(manifest.id, *id);
-        assert!(!manifest.name.trim().is_empty(), "{id}: empty name");
-        assert!(
-            !manifest.description.trim().is_empty(),
-            "{id}: empty description"
-        );
+        assert_manifest_metadata(id, manifest);
         assert!(
             !manifest.settings_schema.is_empty(),
             "{id}: expected RuneShell settings_schema entries"
@@ -188,6 +183,15 @@ fn all_12_bundled_sync_targets_exist_and_validate() {
             "{id}: expected non-empty permissions.writes"
         );
     }
+}
+
+fn assert_manifest_metadata(id: &str, manifest: &kylver_luau::SyncManifest) {
+    assert_eq!(manifest.id, id);
+    assert!(!manifest.name.trim().is_empty(), "{id}: empty name");
+    assert!(
+        !manifest.description.trim().is_empty(),
+        "{id}: empty description"
+    );
 }
 
 #[test]
@@ -226,18 +230,16 @@ fn all_12_bundled_sync_targets_evaluate_cleanly_across_themes_and_tones() {
             let lighter_out = &tone_payloads[&ThemeTone::Lighter];
             let contrast_out = &tone_payloads[&ThemeTone::Contrast];
 
-            assert_ne!(
-                default_out, darker_out,
-                "{id} ({theme_slug}): Darker tone did not change rendered output vs Default"
-            );
-            assert_ne!(
-                default_out, lighter_out,
-                "{id} ({theme_slug}): Lighter tone did not change rendered output vs Default"
-            );
-            assert_ne!(
-                default_out, contrast_out,
-                "{id} ({theme_slug}): Contrast tone did not change rendered output vs Default"
-            );
+            for (tone, output) in [
+                ("Darker", darker_out),
+                ("Lighter", lighter_out),
+                ("Contrast", contrast_out),
+            ] {
+                assert_ne!(
+                    default_out, output,
+                    "{id} ({theme_slug}): {tone} tone did not change rendered output vs Default"
+                );
+            }
             assert_ne!(
                 darker_out, contrast_out,
                 "{id} ({theme_slug}): Contrast tone produced identical output to Darker"
@@ -285,8 +287,7 @@ fn gtk_uses_top_css_managed_block_and_emits_file_ops_before_gsettings() {
                     !seen_gsettings,
                     "file op `{path}` must be emitted before gsettings ops"
                 );
-                assert_eq!(marker, "kylver.gtk");
-                assert_eq!(comment, "/*");
+                assert_css_marker(marker, comment);
                 assert_eq!(*placement, ManagedBlockPlacement::Top);
                 assert!(!*create_if_missing);
                 assert_eq!(content, "@import url(\"kylver-colors.css\");");
@@ -316,12 +317,23 @@ fn gtk_uses_top_css_managed_block_and_emits_file_ops_before_gsettings() {
     );
 }
 
+fn assert_css_marker(marker: &str, comment: &str) {
+    assert_eq!(marker, "kylver.gtk");
+    assert_eq!(comment, "/*");
+}
+
 #[test]
 fn alacritty_foot_zed_tmux_and_vscode_preserve_user_configs_and_cover_variants() {
     let plugins = load_all_bundled_sync_plugins();
 
-    // Alacritty union-appends general.import instead of clobbering user imports.
-    let alacritty = &plugins["kylver.alacritty"];
+    assert_alacritty_import(&plugins["kylver.alacritty"]);
+    assert_foot_include(&plugins["kylver.foot"]);
+    assert_zed_color_only(&plugins["kylver.zed"]);
+    assert_tmux_variants(&plugins["kylver.tmux"]);
+    assert_vscode_variants(&plugins["kylver.vscode"]);
+}
+
+fn assert_alacritty_import(alacritty: &SyncPlugin) {
     let alacritty_plan = alacritty
         .reduce(&build_context("kylver", ThemeTone::Default))
         .expect("alacritty reduce");
@@ -341,9 +353,9 @@ fn alacritty_foot_zed_tmux_and_vscode_preserve_user_configs_and_cover_variants()
         has_append_import,
         "kylver.alacritty must set append_arrays = [\"general.import\"] on alacritty.toml"
     );
+}
 
-    // Foot places [main]\ninclude=... at the top of foot.ini.
-    let foot = &plugins["kylver.foot"];
+fn assert_foot_include(foot: &SyncPlugin) {
     let foot_plan = foot
         .reduce(&build_context("kylver", ThemeTone::Default))
         .expect("foot reduce");
@@ -364,11 +376,12 @@ fn alacritty_foot_zed_tmux_and_vscode_preserve_user_configs_and_cover_variants()
         has_top_foot_block,
         "kylver.foot must place [main]\\ninclude=... at placement = Top in foot.ini"
     );
+}
 
+fn assert_zed_color_only(zed: &SyncPlugin) {
     // Zed writes a complete native color theme file (`themes/kylver.json`) and keeps
     // `settings.json` strictly color-only: only `theme` (light + dark = "Kylver"), with no
     // `experimental.theme_overrides`, font, or other editor settings.
-    let zed = &plugins["kylver.zed"];
     assert!(
         !zed.manifest().defaults.contains_key("sync_fonts"),
         "kylver.zed must not expose font sync defaults"
@@ -390,90 +403,101 @@ fn alacritty_foot_zed_tmux_and_vscode_preserve_user_configs_and_cover_variants()
             "zed ({theme_slug}) must emit write + merge_json"
         );
 
-        let theme_json_str = match &zed_plan.ops[0] {
-            SyncOp::Write { path, content, .. } => {
-                assert_eq!(path, "$XDG_CONFIG_HOME/zed/themes/kylver.json");
-                content
-            }
-            other => panic!("expected Write op for zed theme file, got {other:?}"),
-        };
-        let theme_doc: serde_json::Value = serde_json::from_str(theme_json_str)
-            .expect("zed themes/kylver.json must be valid JSON");
-        assert_eq!(
-            theme_doc.get("name").and_then(|v| v.as_str()),
-            Some("Kylver")
-        );
-        let theme_entry = theme_doc
-            .get("themes")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.first())
-            .expect("zed themes[0]");
-        assert_eq!(
-            theme_entry.get("name").and_then(|v| v.as_str()),
-            Some("Kylver")
-        );
-        assert_eq!(
-            theme_entry.get("appearance").and_then(|v| v.as_str()),
-            Some(expected_appearance)
-        );
-        let style = theme_entry
-            .get("style")
-            .and_then(|v| v.as_object())
-            .expect("zed style object");
-        assert!(style.contains_key("editor.background"));
-        assert!(style.contains_key("tab_bar.background"));
-        assert!(style.contains_key("terminal.ansi.blue"));
-        assert!(
-            style
-                .get("syntax")
-                .and_then(|v| v.as_object())
-                .is_some_and(|syn| syn.contains_key("keyword") && syn.contains_key("function")),
-            "zed theme must map syntax highlight colors"
-        );
-        assert!(
-            style
-                .get("players")
-                .and_then(|v| v.as_array())
-                .is_some_and(|p| p.len() >= 4),
-            "zed theme must map player cursor/selection colors"
-        );
-
-        let patch = match &zed_plan.ops[1] {
-            SyncOp::MergeJson {
-                path,
-                patch,
-                create_if_missing: false,
-            } => {
-                assert_eq!(path, "$XDG_CONFIG_HOME/zed/settings.json");
-                patch
-            }
-            other => panic!("expected MergeJson op for zed settings.json, got {other:?}"),
-        };
-        assert_eq!(
-            patch.len(),
-            1,
-            "zed settings.json patch must only touch `theme`, got: {patch:?}"
-        );
-        let theme_obj = patch
-            .get("theme")
-            .and_then(|v| v.as_object())
-            .expect("zed theme object");
-        assert_eq!(
-            theme_obj.get("mode").and_then(|v| v.as_str()),
-            Some(expected_appearance)
-        );
-        assert_eq!(
-            theme_obj.get("light").and_then(|v| v.as_str()),
-            Some("Kylver")
-        );
-        assert_eq!(
-            theme_obj.get("dark").and_then(|v| v.as_str()),
-            Some("Kylver")
-        );
+        assert_zed_theme(&zed_plan.ops[0], expected_appearance);
+        assert_zed_settings(&zed_plan.ops[1], expected_appearance);
     }
+}
 
-    // tmux covers both $XDG_CONFIG_HOME/tmux/tmux.conf and $HOME/.tmux.conf and escapes special chars.
-    let tmux = &plugins["kylver.tmux"];
+fn assert_zed_theme(op: &SyncOp, expected_appearance: &str) {
+    let theme_json_str = match op {
+        SyncOp::Write { path, content, .. } => {
+            assert_eq!(path, "$XDG_CONFIG_HOME/zed/themes/kylver.json");
+            content
+        }
+        other => panic!("expected Write op for zed theme file, got {other:?}"),
+    };
+    let theme_doc: serde_json::Value =
+        serde_json::from_str(theme_json_str).expect("zed themes/kylver.json must be valid JSON");
+    assert_eq!(
+        theme_doc.get("name").and_then(|v| v.as_str()),
+        Some("Kylver")
+    );
+    let theme_entry = theme_doc
+        .get("themes")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .expect("zed themes[0]");
+    assert_eq!(
+        theme_entry.get("name").and_then(|v| v.as_str()),
+        Some("Kylver")
+    );
+    assert_eq!(
+        theme_entry.get("appearance").and_then(|v| v.as_str()),
+        Some(expected_appearance)
+    );
+    let style = theme_entry
+        .get("style")
+        .and_then(|v| v.as_object())
+        .expect("zed style object");
+    for key in [
+        "editor.background",
+        "tab_bar.background",
+        "terminal.ansi.blue",
+    ] {
+        assert!(style.contains_key(key), "missing {key}");
+    }
+    assert!(
+        style
+            .get("syntax")
+            .and_then(|v| v.as_object())
+            .is_some_and(|syn| syn.contains_key("keyword") && syn.contains_key("function")),
+        "zed theme must map syntax highlight colors"
+    );
+    assert!(
+        style
+            .get("players")
+            .and_then(|v| v.as_array())
+            .is_some_and(|p| p.len() >= 4),
+        "zed theme must map player cursor/selection colors"
+    );
+}
+
+fn assert_zed_settings(op: &SyncOp, expected_appearance: &str) {
+    let patch = match op {
+        SyncOp::MergeJson {
+            path,
+            patch,
+            create_if_missing: false,
+        } => {
+            assert_eq!(path, "$XDG_CONFIG_HOME/zed/settings.json");
+            patch
+        }
+        other => panic!("expected MergeJson op for zed settings.json, got {other:?}"),
+    };
+    assert_eq!(
+        patch.len(),
+        1,
+        "zed settings.json patch must only touch `theme`, got: {patch:?}"
+    );
+    let theme_obj = patch
+        .get("theme")
+        .and_then(|v| v.as_object())
+        .expect("zed theme object");
+    assert_eq!(
+        theme_obj.get("mode").and_then(|v| v.as_str()),
+        Some(expected_appearance)
+    );
+    assert_eq!(
+        theme_obj.get("light").and_then(|v| v.as_str()),
+        Some("Kylver")
+    );
+    assert_eq!(
+        theme_obj.get("dark").and_then(|v| v.as_str()),
+        Some("Kylver")
+    );
+}
+
+fn assert_tmux_variants(tmux: &SyncPlugin) {
     let mut tmux_ctx = build_context("kylver", ThemeTone::Default);
     tmux_ctx.paths.config_home = "/home/user/$dir\"with\\slash".to_owned();
     let tmux_plan = tmux.reduce(&tmux_ctx).expect("tmux reduce");
@@ -497,9 +521,9 @@ fn alacritty_foot_zed_tmux_and_vscode_preserve_user_configs_and_cover_variants()
         .collect();
     assert!(tmux_blocks.contains(&"$XDG_CONFIG_HOME/tmux/tmux.conf"));
     assert!(tmux_blocks.contains(&"$HOME/.tmux.conf"));
+}
 
-    // VS Code covers both Code/User/settings.json and Code - OSS/User/settings.json.
-    let vscode = &plugins["kylver.vscode"];
+fn assert_vscode_variants(vscode: &SyncPlugin) {
     let vscode_plan = vscode
         .reduce(&build_context("tokyo-night", ThemeTone::Default))
         .expect("vscode reduce");
@@ -519,6 +543,13 @@ fn alacritty_foot_zed_tmux_and_vscode_preserve_user_configs_and_cover_variants()
     assert!(vscode_paths.contains(&"$XDG_CONFIG_HOME/Code - OSS/User/settings.json"));
 }
 
+fn first_write(plan: &SyncPlan) -> &str {
+    match &plan.ops[0] {
+        SyncOp::Write { content, .. } => content,
+        other => panic!("expected write op, got {other:?}"),
+    }
+}
+
 #[test]
 fn neovim_prefers_native_colorscheme_on_default_tone_and_sanitizes_comments() {
     let plugins = load_all_bundled_sync_plugins();
@@ -527,10 +558,7 @@ fn neovim_prefers_native_colorscheme_on_default_tone_and_sanitizes_comments() {
     let default_plan = nvim
         .reduce(&build_context("tokyo-night", ThemeTone::Default))
         .expect("neovim default reduce");
-    let default_lua = match &default_plan.ops[0] {
-        SyncOp::Write { content, .. } => content,
-        other => panic!("expected write op, got {other:?}"),
-    };
+    let default_lua = first_write(&default_plan);
     assert!(
         default_lua.contains("colorscheme = \"tokyonight-night\""),
         "expected native colorscheme hint on default tone:\n{default_lua}"
@@ -539,10 +567,7 @@ fn neovim_prefers_native_colorscheme_on_default_tone_and_sanitizes_comments() {
     let darker_plan = nvim
         .reduce(&build_context("tokyo-night", ThemeTone::Darker))
         .expect("neovim darker reduce");
-    let darker_lua = match &darker_plan.ops[0] {
-        SyncOp::Write { content, .. } => content,
-        other => panic!("expected write op, got {other:?}"),
-    };
+    let darker_lua = first_write(&darker_plan);
     assert!(
         darker_lua.contains("colorscheme = nil"),
         "expected generated palette fallback (colorscheme = nil) on Darker tone:\n{darker_lua}"
@@ -552,10 +577,7 @@ fn neovim_prefers_native_colorscheme_on_default_tone_and_sanitizes_comments() {
     let mut newline_ctx = build_context("tokyo-night", ThemeTone::Default);
     newline_ctx.theme.name = "Evil\nprint('pwned')\r\nTheme".to_owned();
     let newline_plan = nvim.reduce(&newline_ctx).expect("neovim newline reduce");
-    let newline_lua = match &newline_plan.ops[0] {
-        SyncOp::Write { content, .. } => content,
-        other => panic!("expected write op, got {other:?}"),
-    };
+    let newline_lua = first_write(&newline_plan);
     let header_line = newline_lua
         .lines()
         .nth(1)
@@ -592,14 +614,8 @@ fn kitty_settings_overrides_and_opt_in_reload_commands_validate() {
         .insert("opacity_override".to_owned(), serde_json::json!(0.85));
     let muted_plan = kitty.reduce(&muted_ctx).expect("kitty muted reduce");
 
-    let base_conf = match &base_plan.ops[0] {
-        SyncOp::Write { content, .. } => content,
-        other => panic!("expected write op, got {other:?}"),
-    };
-    let muted_conf = match &muted_plan.ops[0] {
-        SyncOp::Write { content, .. } => content,
-        other => panic!("expected write op, got {other:?}"),
-    };
+    let base_conf = first_write(&base_plan);
+    let muted_conf = first_write(&muted_plan);
     assert_ne!(base_conf, muted_conf);
     assert!(muted_conf.contains("background_opacity 0.85"));
 
