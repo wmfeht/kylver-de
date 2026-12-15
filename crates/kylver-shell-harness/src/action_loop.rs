@@ -18,6 +18,14 @@ use kylver_shell_core::{
 };
 use serde_json::{Value, json};
 
+mod compositor;
+
+struct ModalServices<'a> {
+    extensions: Option<&'a Arc<Mutex<ExtensionManager>>>,
+    popups: &'a Arc<Mutex<PopupCoordinator>>,
+    active_modal: &'a ActiveModalState,
+}
+
 const MAX_RECORDED_ACTIONS: usize = 256;
 
 /// Layout geometry passed to [`HarnessActionLoop::open_extension_panel`].
@@ -88,13 +96,18 @@ impl HarnessActionLoop {
         extensions: Option<&Arc<Mutex<ExtensionManager>>>,
         popups: &Arc<Mutex<PopupCoordinator>>,
         active_modal: &ActiveModalState,
-        dispatcher: &ShellDispatcher,
+        _dispatcher: &ShellDispatcher,
     ) -> bool {
+        let modal = ModalServices {
+            extensions,
+            popups,
+            active_modal,
+        };
         let mut changed = false;
         while let Ok(action) = self.rx.try_recv() {
             self.record_action(&action);
             changed = true;
-            self.apply_action(action, hub, extensions, popups, active_modal, dispatcher);
+            self.apply_action(action, hub, &modal);
         }
         changed
     }
@@ -181,11 +194,7 @@ impl HarnessActionLoop {
         };
 
         // Dismiss any active popup card before raising a modal.
-        let _ = popups
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .dismiss();
-        self.panel_visible = false;
+        self.dismiss_popout(popups);
 
         let modal_ctx = ModalCtx {
             monitor_name: "DP-1".to_owned(),
@@ -223,303 +232,193 @@ impl HarnessActionLoop {
         self.dispatched_actions.push_back(action_to_json(action));
     }
 
-    fn apply_action(
-        &mut self,
-        action: ShellAction,
-        hub: &ServiceHub,
-        extensions: Option<&Arc<Mutex<ExtensionManager>>>,
-        popups: &Arc<Mutex<PopupCoordinator>>,
-        active_modal: &ActiveModalState,
-        _dispatcher: &ShellDispatcher,
-    ) {
+    fn apply_action(&mut self, action: ShellAction, hub: &ServiceHub, modal: &ModalServices<'_>) {
+        use ShellAction::*;
         match action {
-            ShellAction::SwitchWorkspace(ws_id) => {
-                if let Some(comp) = self.compositor_state.as_mut() {
-                    comp.active_workspace = ws_id;
-                    let mut found = false;
-                    for ws in &mut comp.workspaces {
-                        ws.active = ws.id == ws_id;
-                        if ws.active {
-                            found = true;
-                            ws.urgent = false;
-                            if !ws.layout_id.is_empty() {
-                                comp.active_layout = ws.layout_id.clone();
-                            }
-                        }
-                    }
-                    if !found {
-                        comp.workspaces
-                            .push(kylver_protocol::ipc::WorkspaceSnapshot {
-                                id: ws_id,
-                                name: ws_id.to_string(),
-                                layout_id: comp.active_layout.clone(),
-                                window_count: 0,
-                                active: true,
-                                urgent: false,
-                            });
-                    }
-                    let focused = comp
-                        .windows
-                        .iter()
-                        .find(|w| w.workspace_id == ws_id)
-                        .map(|w| w.id);
-                    comp.focused_window_id = focused;
-                    for win in &mut comp.windows {
-                        win.focused = Some(win.id) == focused;
-                    }
-                    hub.update_compositor_snapshot(comp.clone());
+            SwitchWorkspace(_)
+            | CycleLayout
+            | SetLayout(_)
+            | FocusWindow(_)
+            | CloseWindow(_)
+            | ToggleFloat(_)
+            | SwitchKeyboardLayout(_)
+            | SetKeyboardLayoutIndex(_) => {
+                if let Some(comp) = &mut self.compositor_state {
+                    compositor::apply(comp, action, hub);
                 }
             }
-            ShellAction::CycleLayout => {
-                if let Some(comp) = self.compositor_state.as_mut()
-                    && !comp.available_layouts.is_empty()
-                {
-                    let cur_idx = comp
-                        .available_layouts
-                        .iter()
-                        .position(|l| l == &comp.active_layout)
-                        .unwrap_or(0);
-                    let next = comp.available_layouts[(cur_idx + 1) % comp.available_layouts.len()]
-                        .clone();
-                    comp.active_layout = next.clone();
-                    for ws in &mut comp.workspaces {
-                        if ws.id == comp.active_workspace || ws.active {
-                            ws.layout_id = next.clone();
-                        }
-                    }
-                    hub.update_compositor_snapshot(comp.clone());
-                }
-            }
-            ShellAction::SetLayout(layout_id) => {
-                if let Some(comp) = self.compositor_state.as_mut() {
-                    comp.active_layout = layout_id.clone();
-                    for ws in &mut comp.workspaces {
-                        if ws.id == comp.active_workspace || ws.active {
-                            ws.layout_id = layout_id.clone();
-                        }
-                    }
-                    hub.update_compositor_snapshot(comp.clone());
-                }
-            }
-            ShellAction::FocusWindow(win_id) => {
-                if let Some(comp) = self.compositor_state.as_mut()
-                    && let Some(target_ws) = comp
-                        .windows
-                        .iter()
-                        .find(|w| w.id == win_id)
-                        .map(|w| w.workspace_id)
-                {
-                    comp.focused_window_id = Some(win_id);
-                    comp.active_workspace = target_ws;
-                    for ws in &mut comp.workspaces {
-                        ws.active = ws.id == target_ws;
-                    }
-                    for win in &mut comp.windows {
-                        win.focused = win.id == win_id;
-                    }
-                    hub.update_compositor_snapshot(comp.clone());
-                }
-            }
-            ShellAction::CloseWindow(win_id) => {
-                if let Some(comp) = self.compositor_state.as_mut() {
-                    comp.windows.retain(|w| w.id != win_id);
-                    if comp.focused_window_id == Some(win_id) {
-                        comp.focused_window_id = comp
-                            .windows
-                            .iter()
-                            .find(|w| w.workspace_id == comp.active_workspace)
-                            .map(|w| w.id);
-                    }
-                    for ws in &mut comp.workspaces {
-                        ws.window_count = comp
-                            .windows
-                            .iter()
-                            .filter(|w| w.workspace_id == ws.id)
-                            .count();
-                    }
-                    hub.update_compositor_snapshot(comp.clone());
-                }
-            }
-            ShellAction::ToggleFloat(win_id) => {
-                if let Some(comp) = self.compositor_state.as_mut() {
-                    for win in &mut comp.windows {
-                        if win.id == win_id {
-                            win.floating = !win.floating;
-                        }
-                    }
-                    hub.update_compositor_snapshot(comp.clone());
-                }
-            }
-            ShellAction::ReloadTheme => {
+            ReloadTheme => {
                 let _ = hub.reload_theme();
             }
-            ShellAction::ApplyThemePreset(preset) => {
+            ApplyThemePreset(preset) => {
                 let _ = hub.apply_theme_preset(&preset);
             }
-            ShellAction::ShowPanel(id) => self.set_panel_visibility(&id, true),
-            ShellAction::HidePanel(id) => self.set_panel_visibility(&id, false),
-            ShellAction::TogglePanel(id) => {
-                let cur = self.is_panel_visible(&id);
-                self.set_panel_visibility(&id, !cur);
+            ShowPanel(id) => self.update_panel(&id, Some(true)),
+            HidePanel(id) => self.update_panel(&id, Some(false)),
+            TogglePanel(id) => self.update_panel(&id, None),
+            SetPanelVisibility { id, visible } => self.update_panel(&id, Some(visible)),
+            ToggleLauncher(_) => self.launcher_visible = !self.launcher_visible,
+            ShowLauncher(_) => self.launcher_visible = true,
+            HideLauncher => self.launcher_visible = false,
+            OpenModal { modal_id, .. } => {
+                self.open_extension_modal(
+                    &modal_id,
+                    modal.extensions,
+                    modal.active_modal,
+                    modal.popups,
+                );
             }
-            ShellAction::SetPanelVisibility { id, visible } => {
-                self.set_panel_visibility(&id, visible);
-            }
-            ShellAction::ToggleLauncher(_) => {
-                self.launcher_visible = !self.launcher_visible;
-            }
-            ShellAction::ShowLauncher(_) => {
-                self.launcher_visible = true;
-            }
-            ShellAction::HideLauncher => {
-                self.launcher_visible = false;
-            }
-            ShellAction::OpenModal { modal_id, .. } => {
-                let _ = self.open_extension_modal(&modal_id, extensions, active_modal, popups);
-            }
-            ShellAction::DismissPopout => {
-                let _ = popups
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .dismiss();
-                self.panel_visible = false;
-            }
-            ShellAction::ShowTooltip { owner, text, .. } => {
-                self.active_tooltip = Some((owner, text));
-            }
-            ShellAction::HideTooltip { owner } => {
-                if owner.is_none()
-                    || self
-                        .active_tooltip
-                        .as_ref()
-                        .is_some_and(|(cur, _)| owner.as_deref() == Some(cur.as_str()))
-                {
-                    self.active_tooltip = None;
-                }
-            }
-            ShellAction::PinItem(item_id) => {
+            DismissPopout => self.dismiss_popout(modal.popups),
+            ShowTooltip { owner, text, .. } => self.active_tooltip = Some((owner, text)),
+            HideTooltip { owner } => self.hide_tooltip(owner.as_deref()),
+            PinItem(item_id) => {
                 let _ = hub.pin_item(&item_id);
             }
-            ShellAction::UnpinItem(item_id) => {
+            UnpinItem(item_id) => {
                 let _ = hub.unpin_item(&item_id);
             }
-            ShellAction::SwitchKeyboardLayout(delta) => {
-                if let Some(comp) = self.compositor_state.as_mut()
-                    && !comp.input.keyboard.layouts.is_empty()
-                {
-                    let len = comp.input.keyboard.layouts.len() as i64;
-                    let cur = i64::from(comp.input.keyboard.active_index);
-                    let next_idx = (cur + i64::from(delta)).rem_euclid(len) as usize;
-                    if let Some(entry) = comp.input.keyboard.layouts.get(next_idx).cloned() {
-                        comp.input.keyboard.active_index = entry.index;
-                        comp.input.keyboard.active_name = entry.name;
-                        comp.input.keyboard.active_short_code = entry.short_code;
-                        hub.update_compositor_snapshot(comp.clone());
-                    }
-                }
-            }
-            ShellAction::SetKeyboardLayoutIndex(index) => {
-                if let Some(comp) = self.compositor_state.as_mut()
-                    && let Some(entry) = comp
-                        .input
-                        .keyboard
-                        .layouts
-                        .iter()
-                        .find(|entry| entry.index == index)
-                        .or_else(|| comp.input.keyboard.layouts.get(index as usize))
-                        .cloned()
-                {
-                    comp.input.keyboard.active_index = entry.index;
-                    comp.input.keyboard.active_name = entry.name;
-                    comp.input.keyboard.active_short_code = entry.short_code;
-                    hub.update_compositor_snapshot(comp.clone());
-                }
-            }
-            ShellAction::SetKeyboardMode { .. }
-            | ShellAction::LaunchApp { .. }
-            | ShellAction::OpenFile(_)
-            | ShellAction::OpenCaptureOverlay(_)
-            | ShellAction::CloseCaptureOverlay
-            | ShellAction::CaptureRequest { .. }
-            | ShellAction::OpenSettings(_)
-            | ShellAction::SetNightLight { .. }
-            | ShellAction::SetDpms { .. }
-            | ShellAction::RequestLock
-            | ShellAction::RequestSessionAction { .. }
-            | ShellAction::ExecuteSessionAction(_)
-            | ShellAction::SimulateUserActivity
-            | ShellAction::RequestRedraw
-            | ShellAction::CopyToClipboard { .. }
-            | ShellAction::RunCommand { .. }
-            | ShellAction::Quit
-            | ShellAction::QuitSession => {}
+            SetKeyboardMode { .. }
+            | LaunchApp { .. }
+            | OpenFile(_)
+            | OpenCaptureOverlay(_)
+            | CloseCaptureOverlay
+            | CaptureRequest { .. }
+            | OpenSettings(_)
+            | SetNightLight { .. }
+            | SetDpms { .. }
+            | RequestLock
+            | RequestSessionAction { .. }
+            | ExecuteSessionAction(_)
+            | SimulateUserActivity
+            | RequestRedraw
+            | CopyToClipboard { .. }
+            | RunCommand { .. }
+            | Quit
+            | QuitSession => {}
         }
     }
 
-    fn is_panel_visible(&self, id: &str) -> bool {
-        match id {
-            LUAU_PANEL_SURFACE_ID => self.panel_visible,
-            LUAU_MODAL_SURFACE_ID => self.modal_visible,
-            NOTIFICATION_TOAST_SURFACE_ID => self.toasts_visible,
-            CAPTURE_HUD_SURFACE_ID => self.capture_hud_visible,
-            DEFAULT_LAUNCHER_PANEL_ID => self.launcher_visible,
-            _ => false,
+    fn dismiss_popout(&mut self, popups: &Mutex<PopupCoordinator>) {
+        let _ = popups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .dismiss();
+        self.panel_visible = false;
+    }
+
+    fn hide_tooltip(&mut self, owner: Option<&str>) {
+        if owner.is_none()
+            || self
+                .active_tooltip
+                .as_ref()
+                .is_some_and(|(cur, _)| owner == Some(cur.as_str()))
+        {
+            self.active_tooltip = None;
         }
     }
 
-    fn set_panel_visibility(&mut self, id: &str, visible: bool) {
-        match id {
-            LUAU_PANEL_SURFACE_ID => self.panel_visible = visible,
-            LUAU_MODAL_SURFACE_ID => self.modal_visible = visible,
-            NOTIFICATION_TOAST_SURFACE_ID => self.toasts_visible = visible,
-            CAPTURE_HUD_SURFACE_ID => self.capture_hud_visible = visible,
-            DEFAULT_LAUNCHER_PANEL_ID => self.launcher_visible = visible,
-            _ => {}
-        }
+    fn update_panel(&mut self, id: &str, visible: Option<bool>) {
+        let current = match id {
+            LUAU_PANEL_SURFACE_ID => &mut self.panel_visible,
+            LUAU_MODAL_SURFACE_ID => &mut self.modal_visible,
+            NOTIFICATION_TOAST_SURFACE_ID => &mut self.toasts_visible,
+            CAPTURE_HUD_SURFACE_ID => &mut self.capture_hud_visible,
+            DEFAULT_LAUNCHER_PANEL_ID => &mut self.launcher_visible,
+            _ => return,
+        };
+        *current = match visible {
+            Some(value) => value,
+            None => !*current,
+        };
     }
 }
 
 fn action_to_json(action: &ShellAction) -> Value {
+    use ShellAction::*;
     match action {
-        ShellAction::SwitchWorkspace(id) => json!({ "kind": "SwitchWorkspace", "id": id }),
-        ShellAction::CycleLayout => json!({ "kind": "CycleLayout" }),
-        ShellAction::SetLayout(id) => json!({ "kind": "SetLayout", "id": id }),
-        ShellAction::FocusWindow(id) => json!({ "kind": "FocusWindow", "id": id }),
-        ShellAction::CloseWindow(id) => json!({ "kind": "CloseWindow", "id": id }),
-        ShellAction::ToggleFloat(id) => json!({ "kind": "ToggleFloat", "id": id }),
-        ShellAction::ReloadTheme => json!({ "kind": "ReloadTheme" }),
-        ShellAction::ShowPanel(id) => json!({ "kind": "ShowPanel", "id": id }),
-        ShellAction::HidePanel(id) => json!({ "kind": "HidePanel", "id": id }),
-        ShellAction::TogglePanel(id) => json!({ "kind": "TogglePanel", "id": id }),
-        ShellAction::ToggleLauncher(route) => {
-            json!({ "kind": "ToggleLauncher", "route": route })
-        }
-        ShellAction::ShowLauncher(route) => json!({ "kind": "ShowLauncher", "route": route }),
-        ShellAction::HideLauncher => json!({ "kind": "HideLauncher" }),
-        ShellAction::SetPanelVisibility { id, visible } => {
-            json!({ "kind": "SetPanelVisibility", "id": id, "visible": visible })
-        }
-        ShellAction::SetKeyboardMode { id, mode } => {
-            json!({ "kind": "SetKeyboardMode", "id": id, "mode": mode })
-        }
-        ShellAction::LaunchApp {
+        SwitchWorkspace(id) => json!({ "kind": "SwitchWorkspace", "id": id }),
+        CycleLayout => json!({ "kind": "CycleLayout" }),
+        SetLayout(id) => json!({ "kind": "SetLayout", "id": id }),
+        FocusWindow(id) => json!({ "kind": "FocusWindow", "id": id }),
+        CloseWindow(id) => json!({ "kind": "CloseWindow", "id": id }),
+        ToggleFloat(id) => json!({ "kind": "ToggleFloat", "id": id }),
+        ReloadTheme => json!({ "kind": "ReloadTheme" }),
+        LaunchApp {
             program,
             args,
             terminal,
         } => {
             json!({ "kind": "LaunchApp", "program": program, "args": args, "terminal": terminal })
         }
-        ShellAction::OpenFile(path) => json!({ "kind": "OpenFile", "path": path }),
-        ShellAction::PinItem(id) => json!({ "kind": "PinItem", "id": id }),
-        ShellAction::UnpinItem(id) => json!({ "kind": "UnpinItem", "id": id }),
-        ShellAction::ApplyThemePreset(name) => {
+        OpenFile(path) => json!({ "kind": "OpenFile", "path": path }),
+        PinItem(id) => json!({ "kind": "PinItem", "id": id }),
+        UnpinItem(id) => json!({ "kind": "UnpinItem", "id": id }),
+        ApplyThemePreset(name) => {
             json!({ "kind": "ApplyThemePreset", "name": name })
         }
-        ShellAction::OpenModal { modal_id, args } => {
+        OpenSettings(page) => {
+            json!({ "kind": "OpenSettings", "page": page })
+        }
+        SetNightLight { .. }
+        | SetDpms { .. }
+        | RequestLock
+        | SwitchKeyboardLayout(_)
+        | SetKeyboardLayoutIndex(_)
+        | RequestSessionAction { .. }
+        | ExecuteSessionAction(_) => system_action_json(action),
+        SimulateUserActivity => json!({ "kind": "SimulateUserActivity" }),
+        RequestRedraw => json!({ "kind": "RequestRedraw" }),
+        CopyToClipboard { text, feedback } => {
+            json!({ "kind": "CopyToClipboard", "text": text, "feedback": feedback })
+        }
+        RunCommand { command, terminal } => {
+            json!({ "kind": "RunCommand", "command": command, "terminal": terminal })
+        }
+        Quit => json!({ "kind": "Quit" }),
+        QuitSession => json!({ "kind": "QuitSession" }),
+        ShowPanel(_)
+        | HidePanel(_)
+        | TogglePanel(_)
+        | ToggleLauncher(_)
+        | ShowLauncher(_)
+        | HideLauncher
+        | SetPanelVisibility { .. }
+        | SetKeyboardMode { .. }
+        | OpenModal { .. }
+        | DismissPopout
+        | ShowTooltip { .. }
+        | HideTooltip { .. }
+        | OpenCaptureOverlay(_)
+        | CloseCaptureOverlay
+        | CaptureRequest { .. } => overlay_action_json(action),
+    }
+}
+
+fn overlay_action_json(action: &ShellAction) -> Value {
+    use ShellAction::*;
+    match action {
+        ShowPanel(id) => json!({ "kind": "ShowPanel", "id": id }),
+        HidePanel(id) => json!({ "kind": "HidePanel", "id": id }),
+        TogglePanel(id) => json!({ "kind": "TogglePanel", "id": id }),
+        ToggleLauncher(route) => {
+            json!({ "kind": "ToggleLauncher", "route": route })
+        }
+        ShowLauncher(route) => json!({ "kind": "ShowLauncher", "route": route }),
+        HideLauncher => json!({ "kind": "HideLauncher" }),
+        SetPanelVisibility { id, visible } => {
+            json!({ "kind": "SetPanelVisibility", "id": id, "visible": visible })
+        }
+        SetKeyboardMode { id, mode } => {
+            json!({ "kind": "SetKeyboardMode", "id": id, "mode": mode })
+        }
+        OpenModal { modal_id, args } => {
             json!({ "kind": "OpenModal", "id": modal_id, "args": args })
         }
-        ShellAction::DismissPopout => json!({ "kind": "DismissPopout" }),
-        ShellAction::ShowTooltip {
+        DismissPopout => json!({ "kind": "DismissPopout" }),
+        HideTooltip { owner } => {
+            json!({ "kind": "HideTooltip", "owner": owner })
+        }
+        ShowTooltip {
             owner,
             text,
             anchor_rect,
@@ -537,20 +436,21 @@ fn action_to_json(action: &ShellAction) -> Value {
                 "is_panel": is_panel,
             })
         }
-        ShellAction::HideTooltip { owner } => {
-            json!({ "kind": "HideTooltip", "owner": owner })
-        }
-        ShellAction::OpenCaptureOverlay(mode) => {
+        OpenCaptureOverlay(mode) => {
             json!({ "kind": "OpenCaptureOverlay", "mode": mode })
         }
-        ShellAction::CloseCaptureOverlay => json!({ "kind": "CloseCaptureOverlay" }),
-        ShellAction::CaptureRequest { action, args_json } => {
+        CloseCaptureOverlay => json!({ "kind": "CloseCaptureOverlay" }),
+        CaptureRequest { action, args_json } => {
             json!({ "kind": "CaptureRequest", "action": action, "args_json": args_json })
         }
-        ShellAction::OpenSettings(page) => {
-            json!({ "kind": "OpenSettings", "page": page })
-        }
-        ShellAction::SetNightLight {
+        _ => unreachable!("only overlay actions are routed here"),
+    }
+}
+
+fn system_action_json(action: &ShellAction) -> Value {
+    use ShellAction::*;
+    match action {
+        SetNightLight {
             enabled,
             temperature_k,
             mode,
@@ -562,21 +462,21 @@ fn action_to_json(action: &ShellAction) -> Value {
                 "mode": mode,
             })
         }
-        ShellAction::SetDpms { mode, output_name } => {
+        SetDpms { mode, output_name } => {
             json!({
                 "kind": "SetDpms",
                 "mode": mode,
                 "output_name": output_name,
             })
         }
-        ShellAction::RequestLock => json!({ "kind": "RequestLock" }),
-        ShellAction::SwitchKeyboardLayout(delta) => {
+        RequestLock => json!({ "kind": "RequestLock" }),
+        SwitchKeyboardLayout(delta) => {
             json!({ "kind": "SwitchKeyboardLayout", "delta": delta })
         }
-        ShellAction::SetKeyboardLayoutIndex(index) => {
+        SetKeyboardLayoutIndex(index) => {
             json!({ "kind": "SetKeyboardLayoutIndex", "index": index })
         }
-        ShellAction::RequestSessionAction {
+        RequestSessionAction {
             action,
             skip_confirm,
         } => {
@@ -586,18 +486,9 @@ fn action_to_json(action: &ShellAction) -> Value {
                 "skip_confirm": skip_confirm,
             })
         }
-        ShellAction::ExecuteSessionAction(action) => {
+        ExecuteSessionAction(action) => {
             json!({ "kind": "ExecuteSessionAction", "action": action })
         }
-        ShellAction::SimulateUserActivity => json!({ "kind": "SimulateUserActivity" }),
-        ShellAction::RequestRedraw => json!({ "kind": "RequestRedraw" }),
-        ShellAction::CopyToClipboard { text, feedback } => {
-            json!({ "kind": "CopyToClipboard", "text": text, "feedback": feedback })
-        }
-        ShellAction::RunCommand { command, terminal } => {
-            json!({ "kind": "RunCommand", "command": command, "terminal": terminal })
-        }
-        ShellAction::Quit => json!({ "kind": "Quit" }),
-        ShellAction::QuitSession => json!({ "kind": "QuitSession" }),
+        _ => unreachable!("only system actions are routed here"),
     }
 }

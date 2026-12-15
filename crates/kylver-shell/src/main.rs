@@ -194,18 +194,221 @@ fn overlay_surface_context(
     )
 }
 
-fn mount_component(
-    host: &mut ShellHost,
-    component: Box<dyn ShellComponent>,
-    panel_id: &str,
-    hub: &ServiceHub,
-    dispatcher: &ShellDispatcher,
-) -> Result<()> {
-    let ctx = overlay_surface_context(panel_id, hub, component.spec().initially_visible);
-    let driver = ComponentPanelDriver::new(component, ctx, dispatcher.clone())
-        .with_context(|| format!("failed to initialize `{panel_id}` panel runtime"))?;
-    host.register_panel(Box::new(driver));
-    Ok(())
+struct PanelMounts<'a> {
+    host: &'a mut ShellHost,
+    hub: &'a ServiceHub,
+    dispatcher: &'a ShellDispatcher,
+    #[cfg(test)]
+    mounted_panel_ids: &'a mut Vec<String>,
+}
+
+impl PanelMounts<'_> {
+    fn mount(&mut self, panel_id: &str, component: Box<dyn ShellComponent>) -> Result<()> {
+        let ctx = overlay_surface_context(panel_id, self.hub, component.spec().initially_visible);
+        let driver = ComponentPanelDriver::new(component, ctx, self.dispatcher.clone())
+            .with_context(|| format!("failed to initialize `{panel_id}` panel runtime"))?;
+        self.host.register_panel(Box::new(driver));
+        #[cfg(test)]
+        self.mounted_panel_ids.push(panel_id.to_owned());
+        Ok(())
+    }
+
+    fn mount_builtins(&mut self) -> Result<()> {
+        self.mount(
+            NOTIFICATION_TOAST_SURFACE_ID,
+            Box::new(NotificationToastSurface::new(self.hub.clone())),
+        )?;
+        let capture_overlay = CaptureOverlay::new(self.dispatcher.clone())
+            .context("failed to initialize capture overlay panel runtime")?;
+        #[cfg(test)]
+        self.mounted_panel_ids
+            .push(capture_overlay.spec().panel_id.clone());
+        self.host.register_panel(Box::new(capture_overlay));
+        self.mount(CAPTURE_HUD_SURFACE_ID, Box::new(CaptureHudSurface::new()))?;
+
+        // Built-in status bar buttons need floating tooltips even without extensions.
+        let tooltips = self.host.tooltips();
+        self.mount(TOOLTIP_SURFACE_ID, Box::new(TooltipSurface::new(tooltips)))
+    }
+
+    fn mount_extensions(
+        &mut self,
+        ext_mgr: &Arc<Mutex<ExtensionManager>>,
+        runtime: &mut ExtensionRuntime,
+    ) -> Result<()> {
+        let popups = self.host.popups();
+        let bar_anchors = self.host.bar_anchors();
+        let active_modal = self.host.active_modal();
+        let bar_exts = LuauBarExtensions::new(
+            Arc::clone(ext_mgr),
+            Arc::clone(&bar_anchors),
+            self.dispatcher.clone(),
+        );
+        runtime.zone_indicators = Some(bar_exts.zone_indicators_hook());
+
+        self.mount(
+            LUAU_PANEL_SURFACE_ID,
+            Box::new(LuauPanelSurface::new(
+                Arc::clone(ext_mgr),
+                popups,
+                bar_anchors,
+                self.dispatcher.clone(),
+            )),
+        )?;
+        self.mount(
+            LUAU_MODAL_SURFACE_ID,
+            Box::new(LuauModalSurface::new(
+                Arc::clone(ext_mgr),
+                active_modal,
+                self.dispatcher.clone(),
+            )),
+        )?;
+        self.mount(
+            LUAU_HUD_SURFACE_ID,
+            Box::new(LuauHudSurface::new(
+                Arc::clone(ext_mgr),
+                self.dispatcher.clone(),
+            )),
+        )
+    }
+}
+
+struct ExtensionDirs {
+    bundled: Option<PathBuf>,
+    user: Option<PathBuf>,
+}
+
+impl ExtensionDirs {
+    fn discover(cli: &Cli) -> Option<Self> {
+        if cli.no_extensions {
+            return None;
+        }
+        let bundled = match &cli.extensions_dir {
+            Some(path) => path.is_dir().then(|| path.clone()),
+            None => discover_bundled_extensions_dir(),
+        };
+        let user = if cli.no_watchers {
+            None
+        } else {
+            discover_user_extensions_dir().filter(|p| p.is_dir())
+        };
+
+        if let Some(explicit) = &cli.extensions_dir
+            && !explicit.is_dir()
+        {
+            warn!(
+                path = %explicit.display(),
+                "specified --extensions-dir does not exist; continuing with built-in chrome"
+            );
+        }
+        if bundled.is_some() || user.is_some() {
+            Some(Self { bundled, user })
+        } else {
+            None
+        }
+    }
+
+    fn watch(
+        self,
+        manager: &Arc<Mutex<ExtensionManager>>,
+        dispatcher: &ShellDispatcher,
+        bridge: &Arc<RealHostBridge>,
+    ) -> Option<ExtensionHotReloadGuard> {
+        let roots: Vec<_> = self.bundled.into_iter().chain(self.user).collect();
+        if roots.is_empty() {
+            return None;
+        }
+        match spawn_extension_hot_reload_with_bridge(
+            Arc::clone(manager),
+            roots,
+            dispatcher.clone(),
+            Some(Arc::clone(bridge)),
+        ) {
+            Ok(guard) => Some(guard),
+            Err(err) => {
+                warn!(error = %err, "failed to start Luau extension hot-reload watcher");
+                None
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ExtensionRuntime {
+    hot_reload_guard: Option<ExtensionHotReloadGuard>,
+    event_guard: Option<ExtensionEventGuard>,
+    zone_indicators: Option<ZoneIndicatorsHook>,
+    loaded_count: usize,
+    #[cfg(test)]
+    loaded_ids: Vec<String>,
+}
+
+impl ExtensionRuntime {
+    fn load(
+        &mut self,
+        ext_mgr: &Mutex<ExtensionManager>,
+        bridge: &RealHostBridge,
+        hub: &ServiceHub,
+    ) {
+        let mut mgr = ext_mgr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let load_errors = mgr.discover_and_load();
+        for err in load_errors {
+            warn!(error = %err, "isolated Luau extension load error");
+        }
+        let _ = sync_shell_config_to_extensions(&mut mgr, &hub.snapshot().config);
+        let loaded = mgr.list_extensions();
+        self.loaded_count = loaded.len();
+        #[cfg(test)]
+        {
+            self.loaded_ids = loaded
+                .into_iter()
+                .filter(|ext| ext.status == kylver_luau::ExtensionStatus::Active)
+                .map(|ext| ext.id)
+                .collect();
+        }
+        bridge.refresh_modal_cache_from(&mgr);
+    }
+
+    fn start(&mut self, cli: &Cli, mounts: &mut PanelMounts<'_>) -> Result<()> {
+        let Some(dirs) = ExtensionDirs::discover(cli) else {
+            return Ok(());
+        };
+        let hub = mounts.hub;
+        let dispatcher = mounts.dispatcher;
+        let bridge = Arc::new(
+            RealHostBridge::new(hub.clone(), dispatcher.clone(), mounts.host.popups())
+                .with_active_modal(mounts.host.active_modal())
+                .with_bar_anchors(mounts.host.bar_anchors())
+                .with_offline_io_sandbox(cli.no_watchers),
+        );
+
+        let ext_mgr = Arc::new(Mutex::new(ExtensionManager::with_dirs(
+            Arc::clone(&bridge) as Arc<dyn HostBridge>,
+            dirs.bundled.clone(),
+            dirs.user.clone(),
+        )));
+        // Attach ExtensionManager BEFORE discover_and_load so extension `init()` callbacks
+        // that schedule host timers (e.g. `shell.timer.*`) or inspect modal specs see a live
+        // bridge rather than falling back to the un-ticked local queue.
+        bridge.attach_extensions(&ext_mgr);
+        self.load(&ext_mgr, &bridge, hub);
+        mounts.host.set_extensions(Arc::clone(&ext_mgr));
+        mounts.host.attach_polkit_auto_modal();
+        mounts.host.attach_portal_picker_auto_modal();
+
+        self.event_guard = Some(wire_service_events_to_extensions(
+            hub,
+            Arc::clone(&ext_mgr),
+            dispatcher.clone(),
+        ));
+
+        if !cli.no_watchers {
+            self.hot_reload_guard = dirs.watch(&ext_mgr, dispatcher, &bridge);
+        }
+        mounts.mount_extensions(&ext_mgr, self)
+    }
 }
 
 fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
@@ -224,223 +427,35 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
 
     let dispatcher = host.dispatcher();
 
-    // Always mount the live notification toast overlay alongside built-in shell surfaces.
-    mount_component(
-        &mut host,
-        Box::new(NotificationToastSurface::new(hub.clone())),
-        NOTIFICATION_TOAST_SURFACE_ID,
-        &hub,
-        &dispatcher,
-    )?;
-    #[cfg(test)]
-    mounted_panel_ids.push(NOTIFICATION_TOAST_SURFACE_ID.to_owned());
-
-    // Mount the interactive screen/video capture overlay and click-through recording border HUD.
-    let capture_overlay = CaptureOverlay::new(dispatcher.clone())
-        .context("failed to initialize capture overlay panel runtime")?;
-    #[cfg(test)]
-    mounted_panel_ids.push(capture_overlay.spec().panel_id.clone());
-    host.register_panel(Box::new(capture_overlay));
-    mount_component(
-        &mut host,
-        Box::new(CaptureHudSurface::new()),
-        CAPTURE_HUD_SURFACE_ID,
-        &hub,
-        &dispatcher,
-    )?;
-    #[cfg(test)]
-    mounted_panel_ids.push(CAPTURE_HUD_SURFACE_ID.to_owned());
-
-    // Always mount the click-through floating tooltip surface outside `--no-extensions` so
-    // built-in StatusBar buttons always have live floating tooltips.
-    let tooltips = host.tooltips();
-    mount_component(
-        &mut host,
-        Box::new(TooltipSurface::new(tooltips)),
-        TOOLTIP_SURFACE_ID,
-        &hub,
-        &dispatcher,
-    )?;
-    #[cfg(test)]
-    mounted_panel_ids.push(TOOLTIP_SURFACE_ID.to_owned());
-
-    let mut zone_indicators: Option<ZoneIndicatorsHook> = None;
-    let mut ext_event_guard = None;
-    let mut ext_hot_reload_guard = None;
-    let mut loaded_extension_count = 0usize;
-    #[cfg(test)]
-    let mut loaded_extension_ids: Vec<String> = Vec::new();
-
-    if !cli.no_extensions {
-        let bundled_dir = cli
-            .extensions_dir
-            .clone()
-            .filter(|p| p.is_dir())
-            .or_else(|| {
-                if cli.extensions_dir.is_some() {
-                    None
-                } else {
-                    discover_bundled_extensions_dir()
-                }
-            });
-        let user_dir = if cli.no_watchers {
-            None
-        } else {
-            discover_user_extensions_dir().filter(|p| p.is_dir())
-        };
-
-        if let Some(explicit) = &cli.extensions_dir
-            && !explicit.is_dir()
-        {
-            warn!(
-                path = %explicit.display(),
-                "specified --extensions-dir does not exist; continuing with built-in chrome"
-            );
-        }
-
-        if bundled_dir.is_some() || user_dir.is_some() {
-            let bridge = Arc::new(
-                RealHostBridge::new(hub.clone(), dispatcher.clone(), host.popups())
-                    .with_active_modal(host.active_modal())
-                    .with_bar_anchors(host.bar_anchors())
-                    .with_offline_io_sandbox(cli.no_watchers),
-            );
-
-            let ext_mgr = Arc::new(Mutex::new(ExtensionManager::with_dirs(
-                Arc::clone(&bridge) as Arc<dyn HostBridge>,
-                bundled_dir.clone(),
-                user_dir.clone(),
-            )));
-            // Attach ExtensionManager BEFORE discover_and_load so extension `init()` callbacks
-            // that schedule host timers (e.g. `shell.timer.*`) or inspect modal specs see a live
-            // bridge rather than falling back to the un-ticked local queue.
-            bridge.attach_extensions(&ext_mgr);
-
-            {
-                let mut mgr = ext_mgr
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let load_errors = mgr.discover_and_load();
-                for err in load_errors {
-                    warn!(error = %err, "isolated Luau extension load error");
-                }
-                let _ = sync_shell_config_to_extensions(&mut mgr, &hub.snapshot().config);
-                let loaded = mgr.list_extensions();
-                loaded_extension_count = loaded.len();
-                #[cfg(test)]
-                {
-                    loaded_extension_ids = loaded
-                        .into_iter()
-                        .filter(|ext| ext.status == kylver_luau::ExtensionStatus::Active)
-                        .map(|ext| ext.id)
-                        .collect();
-                }
-                bridge.refresh_modal_cache_from(&mgr);
-            }
-
-            host.set_extensions(Arc::clone(&ext_mgr));
-            host.attach_polkit_auto_modal();
-            host.attach_portal_picker_auto_modal();
-
-            ext_event_guard = Some(wire_service_events_to_extensions(
-                &hub,
-                Arc::clone(&ext_mgr),
-                dispatcher.clone(),
-            ));
-
-            if !cli.no_watchers {
-                let mut watch_roots = Vec::new();
-                if let Some(dir) = bundled_dir {
-                    watch_roots.push(dir);
-                }
-                if let Some(dir) = user_dir {
-                    watch_roots.push(dir);
-                }
-                if !watch_roots.is_empty() {
-                    match spawn_extension_hot_reload_with_bridge(
-                        Arc::clone(&ext_mgr),
-                        watch_roots,
-                        dispatcher.clone(),
-                        Some(Arc::clone(&bridge)),
-                    ) {
-                        Ok(guard) => ext_hot_reload_guard = Some(guard),
-                        Err(err) => {
-                            warn!(error = %err, "failed to start Luau extension hot-reload watcher");
-                        }
-                    }
-                }
-            }
-
-            let popups = host.popups();
-            let bar_anchors = host.bar_anchors();
-            let active_modal = host.active_modal();
-            let bar_exts = LuauBarExtensions::new(
-                Arc::clone(&ext_mgr),
-                Arc::clone(&bar_anchors),
-                dispatcher.clone(),
-            );
-            zone_indicators = Some(bar_exts.zone_indicators_hook());
-
-            mount_component(
-                &mut host,
-                Box::new(LuauPanelSurface::new(
-                    Arc::clone(&ext_mgr),
-                    popups,
-                    bar_anchors,
-                    dispatcher.clone(),
-                )),
-                LUAU_PANEL_SURFACE_ID,
-                &hub,
-                &dispatcher,
-            )?;
-            #[cfg(test)]
-            mounted_panel_ids.push(LUAU_PANEL_SURFACE_ID.to_owned());
-            mount_component(
-                &mut host,
-                Box::new(LuauModalSurface::new(
-                    Arc::clone(&ext_mgr),
-                    active_modal,
-                    dispatcher.clone(),
-                )),
-                LUAU_MODAL_SURFACE_ID,
-                &hub,
-                &dispatcher,
-            )?;
-            #[cfg(test)]
-            mounted_panel_ids.push(LUAU_MODAL_SURFACE_ID.to_owned());
-            mount_component(
-                &mut host,
-                Box::new(LuauHudSurface::new(
-                    Arc::clone(&ext_mgr),
-                    dispatcher.clone(),
-                )),
-                LUAU_HUD_SURFACE_ID,
-                &hub,
-                &dispatcher,
-            )?;
-            #[cfg(test)]
-            mounted_panel_ids.push(LUAU_HUD_SURFACE_ID.to_owned());
-        }
-    }
+    let mut mounts = PanelMounts {
+        host: &mut host,
+        hub: &hub,
+        dispatcher: &dispatcher,
+        #[cfg(test)]
+        mounted_panel_ids: &mut mounted_panel_ids,
+    };
+    mounts.mount_builtins()?;
+    let mut extensions = ExtensionRuntime::default();
+    extensions.start(cli, &mut mounts)?;
 
     let bar_anchors = host.bar_anchors();
     let host = host.with_bar_factory(status_bar_factory_with_zone_indicators_and_anchors(
         hub,
         cutouts,
-        zone_indicators,
+        extensions.zone_indicators,
         Some(bar_anchors),
     ));
 
     Ok(ShellRuntimeBundle {
         host,
         _temp_cfg_guard: temp_cfg_guard,
-        _ext_event_guard: ext_event_guard,
-        _ext_hot_reload_guard: ext_hot_reload_guard,
-        loaded_extension_count,
+        _ext_event_guard: extensions.event_guard,
+        _ext_hot_reload_guard: extensions.hot_reload_guard,
+        loaded_extension_count: extensions.loaded_count,
         #[cfg(test)]
         mounted_panel_ids,
         #[cfg(test)]
-        loaded_extension_ids,
+        loaded_extension_ids: extensions.loaded_ids,
     })
 }
 
@@ -583,16 +598,41 @@ mod tests {
 
     use super::*;
 
+    fn offline_cli(extensions_dir: Option<PathBuf>) -> Cli {
+        Cli {
+            locker: false,
+            pam_service: None,
+            floating: false,
+            no_watchers: true,
+            cutouts: None,
+            no_extensions: extensions_dir.is_none(),
+            extensions_dir,
+        }
+    }
+
+    fn assert_custom_paths(custom: &Cli) {
+        assert_eq!(custom.cutouts, Some(PathBuf::from("/tmp/cutouts.json")));
+        assert_eq!(
+            custom.extensions_dir,
+            Some(PathBuf::from("/tmp/kylver-ext"))
+        );
+    }
+
     #[test]
     fn cli_parses_default_and_explicit_daemon_flags() {
         let defaults = Cli::try_parse_from(["kylver-shell"]).expect("parse defaults");
-        assert!(!defaults.locker);
-        assert_eq!(defaults.pam_service, None);
-        assert!(!defaults.floating);
-        assert!(!defaults.no_watchers);
-        assert_eq!(defaults.cutouts, None);
-        assert_eq!(defaults.extensions_dir, None);
-        assert!(!defaults.no_extensions);
+        assert_eq!(
+            defaults,
+            Cli {
+                locker: false,
+                pam_service: None,
+                floating: false,
+                no_watchers: false,
+                cutouts: None,
+                extensions_dir: None,
+                no_extensions: false,
+            }
+        );
 
         let custom = Cli::try_parse_from([
             "kylver-shell",
@@ -608,12 +648,20 @@ mod tests {
         assert!(!custom.locker);
         assert!(custom.floating);
         assert!(custom.no_watchers);
-        assert_eq!(custom.cutouts, Some(PathBuf::from("/tmp/cutouts.json")));
-        assert_eq!(
-            custom.extensions_dir,
-            Some(PathBuf::from("/tmp/kylver-ext"))
-        );
+        assert_custom_paths(&custom);
         assert!(custom.no_extensions);
+    }
+
+    fn assert_pam_override_precedence() {
+        assert_eq!(
+            resolve_locker_pam_override(Some("  custom-pam  "), Some("cfg-pam")),
+            Some("custom-pam")
+        );
+        assert_eq!(
+            resolve_locker_pam_override(Some("   "), Some("cfg-pam")),
+            Some("cfg-pam")
+        );
+        assert_eq!(resolve_locker_pam_override(None, None), None);
     }
 
     #[test]
@@ -630,15 +678,7 @@ mod tests {
         assert_eq!(locker_cli.pam_service.as_deref(), Some("kylver-lock"));
         assert!(locker_cli.no_watchers);
 
-        assert_eq!(
-            resolve_locker_pam_override(Some("  custom-pam  "), Some("cfg-pam")),
-            Some("custom-pam")
-        );
-        assert_eq!(
-            resolve_locker_pam_override(Some("   "), Some("cfg-pam")),
-            Some("cfg-pam")
-        );
-        assert_eq!(resolve_locker_pam_override(None, None), None);
+        assert_pam_override_precedence();
 
         let (locker, resolved) = build_native_locker(&locker_cli);
         assert!(!resolved.is_empty());
@@ -671,27 +711,14 @@ mod tests {
 
     #[test]
     fn build_service_hub_honors_offline_and_floating_override() {
-        let offline_cli = Cli {
-            locker: false,
-            pam_service: None,
-            floating: false,
-            no_watchers: true,
-            cutouts: None,
-            extensions_dir: None,
-            no_extensions: true,
-        };
+        let offline_cli = offline_cli(None);
         let (hub, guard) = build_service_hub(&offline_cli).expect("build offline hub");
         assert!(guard.is_none());
         assert!(!hub.snapshot().config.bar.floating);
 
         let floating_cli = Cli {
-            locker: false,
-            pam_service: None,
             floating: true,
-            no_watchers: true,
-            cutouts: None,
-            extensions_dir: None,
-            no_extensions: true,
+            ..offline_cli
         };
         let (floating_hub, guard) =
             build_service_hub(&floating_cli).expect("build floating offline hub");
@@ -751,15 +778,7 @@ kinds = ["bar"]
         .expect("write bad manifest");
         std::fs::write(bad_dir.join("init.luau"), "this is not valid luau !!!").expect("bad");
 
-        let cli = Cli {
-            locker: false,
-            pam_service: None,
-            floating: false,
-            no_watchers: true,
-            cutouts: None,
-            extensions_dir: Some(tmp.path().to_path_buf()),
-            no_extensions: false,
-        };
+        let cli = offline_cli(Some(tmp.path().to_path_buf()));
         let bundle = build_shell_bundle(&cli).expect("shell startup must survive broken extension");
         assert!(bundle.loaded_extension_count >= 1);
         assert!(bundle._ext_event_guard.is_some());
@@ -799,15 +818,7 @@ return ext
         )
         .expect("script");
 
-        let cli = Cli {
-            locker: false,
-            pam_service: None,
-            floating: false,
-            no_watchers: true,
-            cutouts: None,
-            extensions_dir: Some(tmp.path().to_path_buf()),
-            no_extensions: false,
-        };
+        let cli = offline_cli(Some(tmp.path().to_path_buf()));
         let bundle = build_shell_bundle(&cli).expect("build bundle with init timer");
         assert_eq!(bundle.loaded_extension_count, 1);
 
@@ -818,26 +829,7 @@ return ext
         );
     }
 
-    #[test]
-    fn build_shell_bundle_mounts_bar_tooltip_in_default_and_no_extensions_modes() {
-        let bundled_extensions = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extensions");
-        assert!(
-            bundled_extensions.is_dir(),
-            "expected bundled extensions directory at {}",
-            bundled_extensions.display()
-        );
-
-        let default_cli = Cli {
-            locker: false,
-            pam_service: None,
-            floating: false,
-            no_watchers: true,
-            cutouts: None,
-            extensions_dir: Some(bundled_extensions),
-            no_extensions: false,
-        };
-        let default_bundle =
-            build_shell_bundle(&default_cli).expect("build default shell bundle with extensions");
+    fn assert_default_panels(default_bundle: &ShellRuntimeBundle) {
         assert!(
             default_bundle
                 .mounted_panel_ids
@@ -860,6 +852,9 @@ return ext
                 .any(|id| id == LUAU_HUD_SURFACE_ID),
             "default shell bundle must mount `{LUAU_HUD_SURFACE_ID}`"
         );
+    }
+
+    fn assert_bundled_extensions(default_bundle: &ShellRuntimeBundle) {
         assert!(
             default_bundle
                 .loaded_extension_ids
@@ -876,21 +871,9 @@ return ext
             "bundled `kylver.osd` must be discovered and active: {:?}",
             default_bundle.loaded_extension_ids
         );
-        assert!(!default_bundle.host.tooltips().is_visible());
+    }
 
-        let no_ext_cli = Cli {
-            locker: false,
-            pam_service: None,
-            floating: false,
-            no_watchers: true,
-            cutouts: None,
-            extensions_dir: None,
-            no_extensions: true,
-        };
-        let no_ext_bundle =
-            build_shell_bundle(&no_ext_cli).expect("build --no-extensions shell bundle");
-        assert_eq!(no_ext_bundle.loaded_extension_count, 0);
-        assert!(no_ext_bundle.loaded_extension_ids.is_empty());
+    fn assert_builtin_panels(no_ext_bundle: &ShellRuntimeBundle) {
         assert!(
             no_ext_bundle
                 .mounted_panel_ids
@@ -906,5 +889,29 @@ return ext
                 .any(|id| id == LUAU_MODAL_SURFACE_ID || id == LUAU_HUD_SURFACE_ID),
             "`--no-extensions` bundle must not mount Luau overlay surfaces"
         );
+    }
+
+    #[test]
+    fn build_shell_bundle_mounts_bar_tooltip_in_default_and_no_extensions_modes() {
+        let bundled_extensions = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extensions");
+        assert!(
+            bundled_extensions.is_dir(),
+            "expected bundled extensions directory at {}",
+            bundled_extensions.display()
+        );
+
+        let default_cli = offline_cli(Some(bundled_extensions));
+        let default_bundle =
+            build_shell_bundle(&default_cli).expect("build default shell bundle with extensions");
+        assert_default_panels(&default_bundle);
+        assert_bundled_extensions(&default_bundle);
+        assert!(!default_bundle.host.tooltips().is_visible());
+
+        let no_ext_cli = offline_cli(None);
+        let no_ext_bundle =
+            build_shell_bundle(&no_ext_cli).expect("build --no-extensions shell bundle");
+        assert_eq!(no_ext_bundle.loaded_extension_count, 0);
+        assert!(no_ext_bundle.loaded_extension_ids.is_empty());
+        assert_builtin_panels(&no_ext_bundle);
     }
 }
