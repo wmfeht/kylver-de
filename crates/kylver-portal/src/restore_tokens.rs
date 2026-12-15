@@ -320,101 +320,11 @@ impl RestoreTokenStore {
     pub fn load_from_path(path: PathBuf, now_unix_ms: u64) -> Self {
         let mut store = Self {
             path: Some(path.clone()),
-            entries: HashMap::new(),
-            max_entries: MAX_RESTORE_TOKENS,
-            ttl_ms: RESTORE_TOKEN_TTL_MS,
+            ..Self::in_memory()
         };
-
-        if let Some(parent) = path.parent()
-            && has_symlink_component(parent).is_some()
-        {
-            warn!(
-                path = %path.display(),
-                "refusing restore token store inside symlinked directory; starting empty"
-            );
+        let Some(parsed) = PersistedStoreFile::load(&path) else {
             return store;
-        }
-
-        let fd = match rustix_open(
-            &path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(Errno::NOENT) => return store,
-            Err(Errno::LOOP) => {
-                warn!(
-                    path = %path.display(),
-                    "refusing symlinked restore token store; starting empty"
-                );
-                return store;
-            }
-            Err(err) => {
-                warn!(
-                    path = %path.display(),
-                    error = %io::Error::from(err),
-                    "failed to open restore token store"
-                );
-                return store;
-            }
         };
-
-        let file = File::from(fd);
-        let meta = match file.metadata() {
-            Ok(meta) => meta,
-            Err(err) => {
-                warn!(path = %path.display(), error = %err, "failed to fstat restore token store");
-                return store;
-            }
-        };
-        if !meta.is_file() {
-            warn!(
-                path = %path.display(),
-                "refusing non-regular file (e.g. FIFO/directory) for restore token store; starting empty"
-            );
-            return store;
-        }
-        if meta.len() > MAX_STORE_FILE_BYTES {
-            warn!(
-                path = %path.display(),
-                size = meta.len(),
-                "restore token store exceeds maximum allowed size; starting empty"
-            );
-            return store;
-        }
-
-        let mut raw = String::new();
-        if let Err(err) = file.take(MAX_STORE_FILE_BYTES + 1).read_to_string(&mut raw) {
-            warn!(path = %path.display(), error = %err, "failed to read restore token store");
-            return store;
-        }
-        if raw.len() as u64 > MAX_STORE_FILE_BYTES {
-            warn!(
-                path = %path.display(),
-                size = raw.len(),
-                "restore token store exceeded maximum allowed read size; starting empty"
-            );
-            return store;
-        }
-
-        let parsed: PersistedStoreFile = match serde_json::from_str(&raw) {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                warn!(path = %path.display(), error = %err, "failed to parse restore token store JSON");
-                return store;
-            }
-        };
-
-        if parsed.version != RESTORE_TOKEN_SCHEMA_VERSION {
-            warn!(
-                path = %path.display(),
-                version = parsed.version,
-                expected = RESTORE_TOKEN_SCHEMA_VERSION,
-                "ignoring restore token store with unsupported schema version"
-            );
-            return store;
-        }
-
         for entry in parsed.entries {
             if entry.token.is_empty() || entry.record.persist_mode != PERSIST_MODE_PERSISTENT {
                 continue;
@@ -429,7 +339,108 @@ impl RestoreTokenStore {
         let _ = store.evict_lru_if_needed();
         store
     }
+}
 
+impl PersistedStoreFile {
+    fn open_regular_file(path: &Path) -> Option<File> {
+        if let Some(parent) = path.parent()
+            && has_symlink_component(parent).is_some()
+        {
+            warn!(
+                path = %path.display(),
+                "refusing restore token store inside symlinked directory; starting empty"
+            );
+            return None;
+        }
+
+        let fd = match rustix_open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return None,
+            Err(Errno::LOOP) => {
+                warn!(
+                    path = %path.display(),
+                    "refusing symlinked restore token store; starting empty"
+                );
+                return None;
+            }
+            Err(err) => {
+                warn!(
+                    path = %path.display(),
+                    error = %io::Error::from(err),
+                    "failed to open restore token store"
+                );
+                return None;
+            }
+        };
+
+        let file = File::from(fd);
+        let meta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "failed to fstat restore token store");
+                return None;
+            }
+        };
+        if !meta.is_file() {
+            warn!(
+                path = %path.display(),
+                "refusing non-regular file (e.g. FIFO/directory) for restore token store; starting empty"
+            );
+            return None;
+        }
+        if meta.len() > MAX_STORE_FILE_BYTES {
+            warn!(
+                path = %path.display(),
+                size = meta.len(),
+                "restore token store exceeds maximum allowed size; starting empty"
+            );
+            return None;
+        }
+        Some(file)
+    }
+
+    fn load(path: &Path) -> Option<Self> {
+        let file = Self::open_regular_file(path)?;
+        let mut raw = String::new();
+        if let Err(err) = file.take(MAX_STORE_FILE_BYTES + 1).read_to_string(&mut raw) {
+            warn!(path = %path.display(), error = %err, "failed to read restore token store");
+            return None;
+        }
+        if raw.len() as u64 > MAX_STORE_FILE_BYTES {
+            warn!(
+                path = %path.display(),
+                size = raw.len(),
+                "restore token store exceeded maximum allowed read size; starting empty"
+            );
+            return None;
+        }
+
+        let parsed: PersistedStoreFile = match serde_json::from_str(&raw) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "failed to parse restore token store JSON");
+                return None;
+            }
+        };
+
+        if parsed.version != RESTORE_TOKEN_SCHEMA_VERSION {
+            warn!(
+                path = %path.display(),
+                version = parsed.version,
+                expected = RESTORE_TOKEN_SCHEMA_VERSION,
+                "ignoring restore token store with unsupported schema version"
+            );
+            return None;
+        }
+        Some(parsed)
+    }
+}
+
+impl RestoreTokenStore {
     /// Returns the backing disk path if this store persists `persist_mode = 2` entries to disk.
     #[must_use]
     pub fn path(&self) -> Option<&Path> {
@@ -489,14 +500,10 @@ impl RestoreTokenStore {
             RestoreTokenError::InvalidPersistMode(new_record.persist_mode),
         )?;
 
-        let mut disk_dirty = false;
-        if let Some(prev) = old_token
-            && !prev.is_empty()
-            && let Some(old_rec) = self.entries.remove(&(app_id.to_owned(), prev.to_owned()))
-            && old_rec.persist_mode == PERSIST_MODE_PERSISTENT
-        {
-            disk_dirty = true;
-        }
+        let mut disk_dirty = old_token
+            .filter(|token| !token.is_empty())
+            .and_then(|token| self.entries.remove(&(app_id.to_owned(), token.to_owned())))
+            .is_some_and(|record| record.persist_mode == PERSIST_MODE_PERSISTENT);
 
         if mode == PersistMode::DoNotPersist {
             if disk_dirty {
@@ -505,17 +512,13 @@ impl RestoreTokenStore {
             return Ok(None);
         }
 
-        if self.prune_expired_tracking_persistent(now_unix_ms) {
-            disk_dirty = true;
-        }
+        disk_dirty |= self.prune_expired_tracking_persistent(now_unix_ms);
         new_record.updated_unix_ms = now_unix_ms;
 
         let token = generate_restore_token()?;
         self.entries
             .insert((app_id.to_owned(), token.clone()), new_record);
-        if self.evict_lru_if_needed() {
-            disk_dirty = true;
-        }
+        disk_dirty |= self.evict_lru_if_needed();
 
         if mode == PersistMode::Persistent || disk_dirty {
             self.save_persistent_to_disk()?;
@@ -748,6 +751,36 @@ pub(crate) fn has_symlink_component(path: &Path) -> Option<PathBuf> {
     None
 }
 
+fn ensure_directory_component(path: &Path) -> Result<(), PrivateDirError> {
+    let (meta, create_error) = match fs::symlink_metadata(path) {
+        Ok(meta) => (meta, None),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let Err(err) = DirBuilder::new().mode(0o700).create(path) else {
+                return Ok(());
+            };
+            if err.kind() != io::ErrorKind::AlreadyExists {
+                return Err(PrivateDirError::Io(err));
+            }
+            // Another creator won the race. Check what appeared without following links.
+            let meta = fs::symlink_metadata(path).map_err(PrivateDirError::Io)?;
+            (meta, Some(err))
+        }
+        Err(err) => return Err(PrivateDirError::Io(err)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(PrivateDirError::Symlink(path.to_path_buf()));
+    }
+    if !meta.is_dir() {
+        return Err(PrivateDirError::Io(create_error.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "path component exists and is not a directory",
+            )
+        })));
+    }
+    Ok(())
+}
+
 /// Creates `dir` component-by-component without following any symlink, opens the target directory
 /// via `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, and enforces mode `0o700` via `fchmod` propagating
 /// all errors cleanly.
@@ -758,37 +791,7 @@ pub(crate) fn ensure_private_dir_strict(dir: &Path) -> Result<(), PrivateDirErro
         if matches!(comp, Component::RootDir | Component::Prefix(_)) {
             continue;
         }
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(PrivateDirError::Symlink(cur));
-                }
-                if !meta.is_dir() {
-                    return Err(PrivateDirError::Io(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        "path component exists and is not a directory",
-                    )));
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                let mut builder = DirBuilder::new();
-                builder.mode(0o700);
-                if let Err(create_err) = builder.create(&cur) {
-                    if create_err.kind() == io::ErrorKind::AlreadyExists {
-                        let meta = fs::symlink_metadata(&cur).map_err(PrivateDirError::Io)?;
-                        if meta.file_type().is_symlink() {
-                            return Err(PrivateDirError::Symlink(cur));
-                        }
-                        if !meta.is_dir() {
-                            return Err(PrivateDirError::Io(create_err));
-                        }
-                    } else {
-                        return Err(PrivateDirError::Io(create_err));
-                    }
-                }
-            }
-            Err(err) => return Err(PrivateDirError::Io(err)),
-        }
+        ensure_directory_component(&cur)?;
     }
 
     let dir_fd = rustix_open(
