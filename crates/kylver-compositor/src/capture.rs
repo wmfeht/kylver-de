@@ -300,29 +300,6 @@ impl CaptureManager {
     }
 }
 
-/// Validates an output-local logical capture region `(x, y, width, height)` against
-/// `logical_size` and maps it into output-local physical pixels within `physical_size` under
-/// `scale` and `transform` (matching [`kylver_gpu::logical_rect_to_physical_transformed`]).
-///
-/// Returns `None` if `width <= 0 || height <= 0`, if `(x, y)` is negative, or if the region
-/// extends outside `[0..logical_size.width, 0..logical_size.height]` (including overflow).
-#[must_use]
-pub(crate) fn validate_and_scale_screencopy_region(
-    region: [i32; 4],
-    logical_size: CoreSize,
-    physical_size: (u32, u32),
-    scale: f32,
-    transform: OutputTransform,
-) -> Option<[i32; 4]> {
-    region::OutputMapping {
-        logical_size,
-        physical_size,
-        scale,
-        transform,
-    }
-    .map_region(region)
-}
-
 impl KylverState {
     /// Executes any due Stage B `wgpu` captures (screenshots, `zwlr_screencopy_v1`,
     /// `ext-image-copy-capture-v1`, and active screen recording frames) using [`StageBSceneHost`],
