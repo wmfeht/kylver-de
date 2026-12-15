@@ -105,6 +105,43 @@ impl ParsedEdid {
 /// Returns [`EdidError`] if `bytes` is shorter than 128 bytes, lacks the EDID magic header,
 /// fails the 8-bit wrapping checksum, or reports a non-`1.x` structure version.
 pub fn parse_edid(bytes: &[u8]) -> Result<ParsedEdid, EdidError> {
+    let block = validated_base_block(bytes)?;
+    let make = decode_pnp_manufacturer(block[8], block[9]);
+    let fallback_mm = base_size_mm(block);
+    let Descriptors {
+        dtd_mm,
+        product_name,
+        serial_str,
+        ascii_str,
+    } = Descriptors::read(block);
+
+    let model = if !product_name.is_empty() {
+        product_name
+    } else {
+        ascii_str
+    };
+    let serial = if serial_str.is_empty() {
+        numeric_serial_text(block)
+    } else {
+        serial_str
+    };
+    let description = match (make.is_empty(), model.is_empty()) {
+        (false, false) => format!("{make} {model}"),
+        (true, false) => model.clone(),
+        (false, true) => make.clone(),
+        (true, true) => String::new(),
+    };
+
+    Ok(ParsedEdid {
+        make,
+        model,
+        serial,
+        description,
+        physical_mm: dtd_mm.unwrap_or(fallback_mm),
+    })
+}
+
+fn validated_base_block(bytes: &[u8]) -> Result<&[u8], EdidError> {
     if bytes.len() < EDID_BASE_BLOCK_LEN {
         return Err(EdidError::TooShort { len: bytes.len() });
     }
@@ -125,82 +162,69 @@ pub fn parse_edid(bytes: &[u8]) -> Result<ParsedEdid, EdidError> {
         return Err(EdidError::UnsupportedVersion { major, minor });
     }
 
-    let make = decode_pnp_manufacturer(block[8], block[9]);
+    Ok(block)
+}
 
+fn base_size_mm(block: &[u8]) -> (u32, u32) {
     // EDID 1.4 uses `0` in either byte 21 or 22 to signal aspect-ratio encoding instead of cm.
     let cm_w = block[21];
     let cm_h = block[22];
-    let fallback_mm = if cm_w > 0 && cm_h > 0 {
+    if cm_w > 0 && cm_h > 0 {
         (u32::from(cm_w) * 10, u32::from(cm_h) * 10)
     } else {
         (0, 0)
-    };
+    }
+}
 
-    let mut dtd_mm: Option<(u32, u32)> = None;
-    let mut product_name = String::new();
-    let mut serial_str = String::new();
-    let mut ascii_str = String::new();
+fn numeric_serial_text(block: &[u8]) -> String {
+    let numeric_serial = u32::from_le_bytes([block[12], block[13], block[14], block[15]]);
+    if numeric_serial != 0 {
+        numeric_serial.to_string()
+    } else {
+        String::new()
+    }
+}
 
-    for offset in DESCRIPTOR_OFFSETS {
-        let desc = &block[offset..offset + 18];
-        if desc[0] != 0 || desc[1] != 0 {
-            // Detailed Timing Descriptor: bytes 12..15 encode exact millimeter size.
-            if dtd_mm.is_none() {
-                let h_mm = u32::from(desc[12]) | (u32::from(desc[14] & 0xF0) << 4);
-                let v_mm = u32::from(desc[13]) | (u32::from(desc[14] & 0x0F) << 8);
-                if h_mm > 0 && v_mm > 0 {
-                    dtd_mm = Some((h_mm, v_mm));
-                }
-            }
-        } else if desc[2] == 0 {
-            match desc[3] {
-                TAG_PRODUCT_NAME if product_name.is_empty() => {
-                    product_name = decode_descriptor_text(&desc[5..18]);
-                }
-                TAG_SERIAL_NUMBER if serial_str.is_empty() => {
-                    serial_str = decode_descriptor_text(&desc[5..18]);
-                }
-                TAG_ASCII_STRING if ascii_str.is_empty() => {
-                    ascii_str = decode_descriptor_text(&desc[5..18]);
-                }
-                _ => {}
+#[derive(Default)]
+struct Descriptors {
+    dtd_mm: Option<(u32, u32)>,
+    product_name: String,
+    serial_str: String,
+    ascii_str: String,
+}
+
+impl Descriptors {
+    fn read(block: &[u8]) -> Self {
+        let mut fields = Self::default();
+        for offset in DESCRIPTOR_OFFSETS {
+            let desc = &block[offset..offset + 18];
+            if desc[0] != 0 || desc[1] != 0 {
+                fields.dtd_mm = fields.dtd_mm.or_else(|| timing_size_mm(desc));
+            } else if desc[2] == 0 {
+                fields.read_text(desc);
             }
         }
+        fields
     }
 
-    let model = if !product_name.is_empty() {
-        product_name
-    } else {
-        ascii_str
-    };
-
-    let serial = if !serial_str.is_empty() {
-        serial_str
-    } else {
-        let numeric_serial = u32::from_le_bytes([block[12], block[13], block[14], block[15]]);
-        if numeric_serial != 0 {
-            numeric_serial.to_string()
-        } else {
-            String::new()
+    fn read_text(&mut self, desc: &[u8]) {
+        let field = match desc[3] {
+            TAG_PRODUCT_NAME => &mut self.product_name,
+            TAG_SERIAL_NUMBER => &mut self.serial_str,
+            TAG_ASCII_STRING => &mut self.ascii_str,
+            _ => return,
+        };
+        if field.is_empty() {
+            *field = decode_descriptor_text(&desc[5..18]);
         }
-    };
+    }
+}
 
-    let description = match (make.is_empty(), model.is_empty()) {
-        (false, false) => format!("{make} {model}"),
-        (true, false) => model.clone(),
-        (false, true) => make.clone(),
-        (true, true) => String::new(),
-    };
-
-    let physical_mm = dtd_mm.unwrap_or(fallback_mm);
-
-    Ok(ParsedEdid {
-        make,
-        model,
-        serial,
-        description,
-        physical_mm,
-    })
+fn timing_size_mm(desc: &[u8]) -> Option<(u32, u32)> {
+    // Detailed Timing Descriptor: bytes 12..15 encode exact millimeter size.
+    let h_mm = u32::from(desc[12]) | (u32::from(desc[14] & 0xF0) << 4);
+    let v_mm = u32::from(desc[13]) | (u32::from(desc[14] & 0x0F) << 8);
+    (h_mm > 0 && v_mm > 0).then_some((h_mm, v_mm))
 }
 
 fn decode_pnp_manufacturer(hi: u8, lo: u8) -> String {
@@ -277,8 +301,7 @@ mod tests {
 
     fn build_base_edid(
         pnp: [u8; 3],
-        cm_w: u8,
-        cm_h: u8,
+        (cm_w, cm_h): (u8, u8),
         numeric_serial: u32,
         minor: u8,
     ) -> [u8; 128] {
@@ -295,7 +318,7 @@ mod tests {
 
     #[test]
     fn parses_valid_edid_v14_with_dtd_mm_model_and_serial() {
-        let mut block = build_base_edid(*b"DEL", 60, 34, 0, 4);
+        let mut block = build_base_edid(*b"DEL", (60, 34), 0, 4);
         write_dtd_mm(&mut block, 54, 597, 336);
         write_text_descriptor(&mut block, 72, TAG_PRODUCT_NAME, "U2723QE");
         write_text_descriptor(&mut block, 90, TAG_SERIAL_NUMBER, "CN0X92K4");
@@ -315,7 +338,7 @@ mod tests {
 
     #[test]
     fn falls_back_to_base_block_cm_to_mm_and_ascii_descriptor() {
-        let mut block = build_base_edid(*b"SAM", 53, 30, 0, 3);
+        let mut block = build_base_edid(*b"SAM", (53, 30), 0, 3);
         write_text_descriptor(&mut block, 54, TAG_ASCII_STRING, "Odyssey G7");
         finalize_checksum(&mut block);
 
@@ -329,7 +352,7 @@ mod tests {
 
     #[test]
     fn handles_missing_serial_and_edid_v14_aspect_ratio_zero_size() {
-        let mut block = build_base_edid(*b"LEN", 0, 79, 0, 4);
+        let mut block = build_base_edid(*b"LEN", (0, 79), 0, 4);
         write_text_descriptor(&mut block, 54, TAG_PRODUCT_NAME, "ThinkVision");
         finalize_checksum(&mut block);
 
@@ -342,7 +365,7 @@ mod tests {
 
     #[test]
     fn falls_back_to_numeric_serial_when_ff_descriptor_is_absent() {
-        let mut block = build_base_edid(*b"GSM", 60, 34, 42_1234, 4);
+        let mut block = build_base_edid(*b"GSM", (60, 34), 42_1234, 4);
         write_text_descriptor(&mut block, 54, TAG_PRODUCT_NAME, "LG UltraGear");
         finalize_checksum(&mut block);
 
@@ -357,12 +380,12 @@ mod tests {
             Err(EdidError::TooShort { len: 64 })
         );
 
-        let mut bad_header = build_base_edid(*b"DEL", 60, 34, 0, 4);
+        let mut bad_header = build_base_edid(*b"DEL", (60, 34), 0, 4);
         bad_header[0] = 0xAA;
         finalize_checksum(&mut bad_header);
         assert_eq!(parse_edid(&bad_header), Err(EdidError::InvalidHeader));
 
-        let mut bad_checksum = build_base_edid(*b"DEL", 60, 34, 0, 4);
+        let mut bad_checksum = build_base_edid(*b"DEL", (60, 34), 0, 4);
         finalize_checksum(&mut bad_checksum);
         bad_checksum[127] = bad_checksum[127].wrapping_add(1);
         assert_eq!(
@@ -370,7 +393,7 @@ mod tests {
             Err(EdidError::InvalidChecksum { sum: 1 })
         );
 
-        let mut bad_version = build_base_edid(*b"DEL", 60, 34, 0, 4);
+        let mut bad_version = build_base_edid(*b"DEL", (60, 34), 0, 4);
         bad_version[18] = 2;
         bad_version[19] = 0;
         finalize_checksum(&mut bad_version);
@@ -382,7 +405,7 @@ mod tests {
 
     #[test]
     fn ignores_trailing_cea_extension_blocks() {
-        let mut base = build_base_edid(*b"AUS", 60, 34, 0, 4);
+        let mut base = build_base_edid(*b"AUS", (60, 34), 0, 4);
         write_text_descriptor(&mut base, 54, TAG_PRODUCT_NAME, "PG279QM");
         finalize_checksum(&mut base);
 
