@@ -1,0 +1,236 @@
+use super::*;
+
+#[test]
+fn default_focused_window_compiles_nine_slice_underlay_and_overlay_with_punch_out() {
+    let tokens = SemanticTokens::dark_default();
+    let mut set = CompiledDecorationSet::builtin_default();
+    let mut engine = SsdEngine::new(&tokens, 1);
+
+    let ctx = WindowDecorationContext {
+        window_id: WindowId(1),
+        focused: true,
+        ..WindowDecorationContext::default()
+    };
+    engine.update_window(&mut set, &ctx, &tokens, 1);
+    let compiled = engine.compile_window(WindowId(1), 800, 600, true);
+
+    // Rounded corners derived from base_radius(4.0) * scale(2.0) * roundness(1.0) = 8.0
+    assert_eq!(compiled.client_radii, [8.0; 4]);
+    assert!(compiled.continuous_corners);
+
+    // Underlay: 1 drop shadow + 1 outer glow -> both KIND_SHADOW with interior hole punch-out
+    let underlay = compiled.underlay.expect("underlay present");
+    assert!(matches!(underlay.mode, RenderMode::NineSlice { .. }));
+    assert_eq!(underlay.instances.len(), 2);
+    for inst in &underlay.instances {
+        assert_eq!(inst.params[1], KIND_SHADOW);
+        assert!(
+            inst.uv[2] > 0.0 && inst.uv[3] > 0.0,
+            "punch-out hole must be set"
+        );
+    }
+
+    // Overlay: 1 inner glow (KIND_INSET) + 1 solid border (KIND_RECT), 9-slice eligible
+    let overlay = compiled.overlay.expect("overlay present");
+    assert!(matches!(overlay.mode, RenderMode::NineSlice { .. }));
+    assert_eq!(overlay.instances.len(), 2);
+    assert_overlay_layers(&overlay);
+}
+
+fn assert_overlay_layers(overlay: &CompiledPass) {
+    assert_eq!(overlay.instances[0].params[1], KIND_INSET);
+    assert_eq!(overlay.instances[1].params[1], KIND_RECT);
+    assert_eq!(overlay.instances[1].fill, [0.0; 4]);
+}
+
+#[test]
+fn nine_slice_cache_key_is_invariant_to_window_resize() {
+    let tokens = SemanticTokens::dark_default();
+    let mut set = CompiledDecorationSet::builtin_default();
+    let mut engine = SsdEngine::new(&tokens, 1);
+
+    let ctx = WindowDecorationContext {
+        window_id: WindowId(1),
+        focused: false,
+        ..WindowDecorationContext::default()
+    };
+    engine.update_window(&mut set, &ctx, &tokens, 1);
+
+    let small = engine.compile_window(WindowId(1), 400, 300, true);
+    let big = engine.compile_window(WindowId(1), 1920, 1080, true);
+
+    assert_eq!(
+        small.underlay.as_ref().expect("u").mode.cache_key(),
+        big.underlay.as_ref().expect("u").mode.cache_key()
+    );
+    assert_eq!(
+        small.overlay.as_ref().expect("o").mode.cache_key(),
+        big.overlay.as_ref().expect("o").mode.cache_key()
+    );
+}
+
+#[test]
+fn gradient_and_dashed_borders_emit_expected_rune_primitives() {
+    let tokens = SemanticTokens::dark_default();
+    let look = KylverLook::from_tokens(&tokens);
+
+    // 1. Vertical 2-stop linear gradient -> native KIND_GRADIENT
+    let vertical = gradient_border(
+        2.0,
+        BorderGradientSpec {
+            kind: GradientKind::Linear,
+            angle_deg: 90.0,
+            speed_deg_per_sec: 0.0,
+            stops: vec![stop(0.0, "border.accent"), stop(1.0, "text.success")],
+        },
+    );
+    let v_res = resolve_spec(&vertical, &tokens, &look);
+    let v_comp = compile_window_decoration(&v_res, 640, 480, 0.0, true);
+    let v_ov = v_comp.overlay.expect("vertical overlay");
+    assert!(matches!(v_ov.mode, RenderMode::FullFrame { .. }));
+    assert_eq!(v_ov.instances[0].params[1], KIND_GRADIENT);
+
+    // 2. Conic 3-stop gradient -> KIND_EFFECT + GradientRingEffect payload
+    let conic = gradient_border(
+        3.0,
+        BorderGradientSpec {
+            kind: GradientKind::Conic,
+            angle_deg: 45.0,
+            speed_deg_per_sec: 30.0,
+            stops: vec![
+                stop(0.0, "border.accent"),
+                stop(0.5, "border.danger"),
+                stop(1.0, "border.accent"),
+            ],
+        },
+    );
+    let c_res = resolve_spec(&conic, &tokens, &look);
+    let c_comp = compile_window_decoration(&c_res, 640, 480, 1.0, true);
+    let c_ov = c_comp.overlay.expect("conic overlay");
+    assert_eq!(c_ov.instances[0].params[1], KIND_EFFECT);
+    assert_eq!(c_ov.gradient_effects.len(), 1);
+    assert_eq!(c_ov.gradient_effects[0].stop_count, 3);
+
+    // 3. Dashed border -> native KIND_DASHED
+    let dashed = DecorationSpec {
+        borders: vec![BorderLayerSpec {
+            dash: Some(BorderDashSpec {
+                dash: 10.0,
+                gap: 6.0,
+                phase: 0.0,
+                speed: 20.0,
+            }),
+            ..BorderLayerSpec::default()
+        }],
+        shadows: Vec::new(),
+        ..DecorationSpec::default()
+    };
+    let d_res = resolve_spec(&dashed, &tokens, &look);
+    let d_comp = compile_window_decoration(&d_res, 640, 480, 0.5, true);
+    let d_ov = d_comp.overlay.expect("dashed overlay");
+    assert_eq!(d_ov.instances[0].params[1], KIND_DASHED);
+}
+
+fn gradient_border(width: f32, gradient: BorderGradientSpec) -> DecorationSpec {
+    DecorationSpec {
+        borders: vec![BorderLayerSpec {
+            widths: BorderWidths::Uniform(width),
+            paint: BorderPaint::Gradient(gradient),
+            ..BorderLayerSpec::default()
+        }],
+        shadows: Vec::new(),
+        ..DecorationSpec::default()
+    }
+}
+
+fn stop(pos: f32, token: &str) -> GradientStopSpec {
+    GradientStopSpec {
+        pos,
+        color: ColorRef::token(token),
+    }
+}
+
+#[test]
+fn drop_target_decoration_uses_nine_slice_fast_path_across_themes_and_respects_reduced_motion() {
+    let set = CompiledDecorationSet::builtin_default();
+    let drop_ctx = WindowDecorationContext {
+        window_id: WindowId(42),
+        drop_target: true,
+        ..WindowDecorationContext::default()
+    };
+    let default_drop_spec = set.evaluate(&drop_ctx);
+
+    // Also validate neon-style dual-tone solid rings + pulsing outer/inner glow stays 9-slice.
+    let neon_drop_spec = DecorationSpec {
+        borders: vec![
+            BorderLayerSpec {
+                widths: BorderWidths::Uniform(3.0),
+                placement: kylver_core::BorderPlacement::Outside,
+                paint: BorderPaint::Solid(ColorRef::token("text.success")),
+                dash: None,
+                ..BorderLayerSpec::default()
+            },
+            BorderLayerSpec {
+                widths: BorderWidths::Uniform(1.5),
+                placement: kylver_core::BorderPlacement::Inside,
+                paint: BorderPaint::Solid(ColorRef::token_alpha("border.accent", 0.85)),
+                dash: None,
+                ..BorderLayerSpec::default()
+            },
+        ],
+        glows: default_drop_spec.glows.clone(),
+        ..default_drop_spec.clone()
+    };
+
+    let mut light_tokens = SemanticTokens::dark_default();
+    light_tokens.is_light = true;
+
+    for (label, tokens) in [
+        ("dark", SemanticTokens::dark_default()),
+        ("light", light_tokens),
+    ] {
+        let look = KylverLook::from_tokens(&tokens);
+        for (pack, spec) in [("default", &default_drop_spec), ("neon", &neon_drop_spec)] {
+            let resolved = resolve_spec(spec, &tokens, &look);
+            assert_drop_target(label, pack, &resolved);
+        }
+    }
+}
+
+fn assert_drop_target(label: &str, pack: &str, resolved: &ResolvedDecoration) {
+    let comp_t0 = compile_window_decoration(resolved, 800, 600, 0.0, true);
+    let comp_t1 = compile_window_decoration(resolved, 800, 600, 0.9, true);
+
+    let ul0 = comp_t0.underlay.as_ref().expect("drop_target underlay");
+    let ov0 = comp_t0.overlay.as_ref().expect("drop_target overlay");
+    assert!(
+        matches!(ul0.mode, RenderMode::NineSlice { .. }),
+        "{label}/{pack}: drop_target underlay must use NineSlice fast path"
+    );
+    assert!(
+        matches!(ov0.mode, RenderMode::NineSlice { .. }),
+        "{label}/{pack}: drop_target overlay must use NineSlice fast path"
+    );
+    assert!(
+        ov0.instances
+            .iter()
+            .all(|inst| inst.params[1] != KIND_DASHED),
+        "{label}/{pack}: drop_target must not emit KIND_DASHED instances"
+    );
+    // With animations enabled, breathing outer glow changes opacity between t=0 and t=0.9.
+    let ul1 = comp_t1.underlay.as_ref().expect("drop_target underlay t1");
+    assert_ne!(
+        ul0.mode.cache_key(),
+        ul1.mode.cache_key(),
+        "{label}/{pack}: breathing drop_target glow must animate when animations_enabled"
+    );
+
+    // Reduced motion (`animations_enabled = false`) must freeze pulse statically.
+    let rm_t0 = compile_window_decoration(resolved, 800, 600, 0.0, false);
+    let rm_t1 = compile_window_decoration(resolved, 800, 600, 0.9, false);
+    assert_eq!(
+        rm_t0.underlay.expect("rm ul0").mode.cache_key(),
+        rm_t1.underlay.expect("rm ul1").mode.cache_key(),
+        "{label}/{pack}: reduced motion must freeze drop_target glow statically"
+    );
+}

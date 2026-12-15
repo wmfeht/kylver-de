@@ -164,10 +164,13 @@ pub fn compile_window_decoration(
     elapsed_secs: f32,
     animations_enabled: bool,
 ) -> CompiledWindowDecoration {
-    if !resolved.enabled || window_w == 0 || window_h == 0 {
+    let size = WindowSize {
+        width: window_w,
+        height: window_h,
+    };
+    if !resolved.enabled || size.is_empty() {
         return CompiledWindowDecoration::empty();
     }
-
     let time = if animations_enabled {
         elapsed_secs
     } else {
@@ -176,404 +179,344 @@ pub fn compile_window_decoration(
     let half_min = (window_w.min(window_h) as f32) * 0.5;
     let client_radii = resolved.radii.map(|r| r.clamp(0.0, half_min));
 
-    let underlay = if resolved.has_underlay() {
-        Some(compile_underlay(
-            resolved,
-            client_radii,
-            window_w,
-            window_h,
-            time,
-        ))
-    } else {
-        None
+    let frame = Frame {
+        resolved,
+        size,
+        client_radii,
+        time,
     };
-
-    let overlay = if resolved.has_overlay() {
-        Some(compile_overlay(
-            resolved,
-            client_radii,
-            window_w,
-            window_h,
-            time,
-        ))
-    } else {
-        None
-    };
-
     CompiledWindowDecoration {
         client_radii,
         continuous_corners: resolved.continuous_corners,
-        underlay,
-        overlay,
+        underlay: resolved.has_underlay().then(|| frame.underlay()),
+        overlay: resolved.has_overlay().then(|| frame.overlay()),
     }
 }
 
-fn compile_underlay(
-    resolved: &ResolvedDecoration,
-    client_radii: [f32; 4],
-    window_w: u32,
-    window_h: u32,
-    time: f32,
-) -> CompiledPass {
-    let bleed = resolved.underlay_bleed();
-    let max_r = max_radius(client_radii);
+struct WindowSize {
+    width: u32,
+    height: u32,
+}
 
-    // Minimum interior corner reach where the 2D corner Gaussian + rounded corner live.
-    let mut corner_in = max_r.ceil() as u32;
-    for s in &resolved.shadows {
-        if s.opacity > 1e-4 {
-            let reach = (s.blur * 1.5 + s.spread.abs() + s.x.abs().max(s.y.abs())).ceil() as u32;
-            corner_in = corner_in.max(max_r.ceil() as u32 + reach.min(48));
-        }
+impl WindowSize {
+    fn is_empty(&self) -> bool {
+        self.width == 0 || self.height == 0
     }
-    for g in &resolved.glows {
-        if g.placement == GlowPlacement::Outer && g.opacity > 1e-4 {
+
+    fn fits_patch(&self, span: u32) -> bool {
+        self.width >= span && self.height >= span
+    }
+
+    fn target(&self, bleed: BleedInsets, margin: Option<u32>) -> (RenderMode, [f32; 4]) {
+        // A canonical patch has a four-pixel straight span between corners.
+        let patch = margin
+            .map(|m| (m, m * 2 + 4))
+            .filter(|&(_, span)| self.fits_patch(span));
+        let (w, h) = patch.map_or((self.width, self.height), |(_, span)| (span, span));
+        let width = (w + bleed.left + bleed.right).max(1);
+        let height = (h + bleed.top + bleed.bottom).max(1);
+        let mode = if let Some((m, _)) = patch {
+            RenderMode::NineSlice {
+                patch_width: width,
+                patch_height: height,
+                slice_left: bleed.left + m,
+                slice_top: bleed.top + m,
+                slice_right: bleed.right + m,
+                slice_bottom: bleed.bottom + m,
+                bleed,
+                cache_key: 0,
+            }
+        } else {
+            RenderMode::FullFrame {
+                width,
+                height,
+                bleed,
+                cache_key: 0,
+            }
+        };
+        (
+            mode,
+            [bleed.left as f32, bleed.top as f32, w as f32, h as f32],
+        )
+    }
+}
+
+struct Frame<'a> {
+    resolved: &'a ResolvedDecoration,
+    size: WindowSize,
+    client_radii: [f32; 4],
+    time: f32,
+}
+
+impl Frame<'_> {
+    fn underlay_margin(&self) -> Option<u32> {
+        let resolved = self.resolved;
+        let max_r = max_radius(self.client_radii);
+
+        // Minimum interior corner reach where the 2D corner Gaussian + rounded corner live.
+        let mut corner_in = max_r.ceil() as u32;
+        for s in &resolved.shadows {
+            if s.opacity > 1e-4 {
+                let reach =
+                    (s.blur * 1.5 + s.spread.abs() + s.x.abs().max(s.y.abs())).ceil() as u32;
+                corner_in = corner_in.max(max_r.ceil() as u32 + reach.min(48));
+            }
+        }
+        for g in self.glows(GlowPlacement::Outer) {
             let reach = (g.blur * 1.5 + g.spread.abs() + g.x.abs().max(g.y.abs())).ceil() as u32;
             corner_in = corner_in.max(max_r.ceil() as u32 + reach.min(48));
         }
+        let inner_margin = corner_in.clamp(2, 64);
+
+        let all_punch_out = resolved
+            .shadows
+            .iter()
+            .all(|s| s.opacity <= 1e-4 || s.punch_out);
+        all_punch_out.then_some(inner_margin)
     }
-    let inner_margin = corner_in.clamp(2, 64);
 
-    // Only use 9-slice when every shadow/glow punches out the interior (or window is wide enough
-    // that the 8 edge/corner quads don't overlap) AND all shadows/glows are punch_out = true.
-    let all_punch_out = resolved
-        .shadows
-        .iter()
-        .all(|s| s.opacity <= 1e-4 || s.punch_out);
-    let can_nine_slice =
-        all_punch_out && window_w >= inner_margin * 2 + 4 && window_h >= inner_margin * 2 + 4;
+    fn overlay_margin(&self) -> Option<u32> {
+        let resolved = self.resolved;
+        let max_r = max_radius(self.client_radii);
 
-    let (sim_w, sim_h, mode_template) = if can_nine_slice {
-        // Canonical synthetic window size with a 4px invariant straight middle span.
-        let sw = inner_margin * 2 + 4;
-        let sh = inner_margin * 2 + 4;
-        let pw = (sw + bleed.left + bleed.right).max(1);
-        let ph = (sh + bleed.top + bleed.bottom).max(1);
-        let slice_left = bleed.left + inner_margin;
-        let slice_top = bleed.top + inner_margin;
-        let slice_right = bleed.right + inner_margin;
-        let slice_bottom = bleed.bottom + inner_margin;
-        (
-            sw,
-            sh,
-            RenderMode::NineSlice {
-                patch_width: pw,
-                patch_height: ph,
-                slice_left,
-                slice_top,
-                slice_right,
-                slice_bottom,
-                bleed,
-                cache_key: 0,
-            },
-        )
-    } else {
-        let fw = (window_w + bleed.left + bleed.right).max(1);
-        let fh = (window_h + bleed.top + bleed.bottom).max(1);
-        (
-            window_w,
-            window_h,
-            RenderMode::FullFrame {
-                width: fw,
-                height: fh,
-                bleed,
-                cache_key: 0,
-            },
-        )
-    };
+        let all_solid_undashed = resolved.borders.iter().all(|b| {
+            b.opacity <= 1e-4
+                || (matches!(b.paint, ResolvedBorderPaint::Solid(_)) && b.dash.is_none())
+        });
 
-    let win_rect = [
-        bleed.left as f32,
-        bleed.top as f32,
-        sim_w as f32,
-        sim_h as f32,
-    ];
-    let mut instances = Vec::with_capacity(resolved.shadows.len() + resolved.glows.len());
-
-    // Shadows first (furthest behind), then outer glows layered above shadows.
-    for shadow in &resolved.shadows {
-        if shadow.opacity > 1e-4 {
-            push_shadow_instance(
-                &mut instances,
-                win_rect,
-                client_radii,
-                resolved.continuous_corners,
-                shadow,
-            );
-        }
-    }
-    for glow in &resolved.glows {
-        if glow.placement == GlowPlacement::Outer && glow.opacity > 1e-4 {
-            let eff_opacity = effective_glow_opacity(glow, time);
-            if eff_opacity > 1e-4 {
-                let as_shadow = ResolvedShadowLayer {
-                    x: glow.x,
-                    y: glow.y,
-                    blur: glow.blur,
-                    spread: glow.spread,
-                    color: glow.color,
-                    opacity: eff_opacity,
-                    punch_out: true,
-                };
-                push_shadow_instance(
-                    &mut instances,
-                    win_rect,
-                    client_radii,
-                    resolved.continuous_corners,
-                    &as_shadow,
-                );
+        let mut inner_margin = max_r.ceil() as u32 + 2;
+        for b in &resolved.borders {
+            if b.opacity > 1e-4 {
+                let inset_reach = (b.max_width() + b.inset.max(0.0)).ceil() as u32;
+                inner_margin = inner_margin.max(max_r.ceil() as u32 + inset_reach + 2);
             }
         }
-    }
-
-    let key = hash_compiled_pass(DecorationPass::Underlay, mode_template, &instances, &[]);
-    let mode = with_cache_key(mode_template, key);
-
-    CompiledPass {
-        pass: DecorationPass::Underlay,
-        mode,
-        instances,
-        gradient_effects: Vec::new(),
-    }
-}
-
-fn compile_overlay(
-    resolved: &ResolvedDecoration,
-    client_radii: [f32; 4],
-    window_w: u32,
-    window_h: u32,
-    time: f32,
-) -> CompiledPass {
-    let bleed = resolved.overlay_bleed();
-    let max_r = max_radius(client_radii);
-
-    let all_solid_undashed = resolved.borders.iter().all(|b| {
-        b.opacity <= 1e-4 || (matches!(b.paint, ResolvedBorderPaint::Solid(_)) && b.dash.is_none())
-    });
-
-    let mut inner_margin = max_r.ceil() as u32 + 2;
-    for b in &resolved.borders {
-        if b.opacity > 1e-4 {
-            let inset_reach = (b.max_width() + b.inset.max(0.0)).ceil() as u32;
-            inner_margin = inner_margin.max(max_r.ceil() as u32 + inset_reach + 2);
-        }
-    }
-    for g in &resolved.glows {
-        if g.placement == GlowPlacement::Inner && g.opacity > 1e-4 {
+        for g in self.glows(GlowPlacement::Inner) {
             let reach = (g.blur * 1.5 + g.spread.max(0.0) + g.x.abs().max(g.y.abs())).ceil() as u32;
             inner_margin = inner_margin.max(max_r.ceil() as u32 + reach.min(48) + 2);
         }
+
+        all_solid_undashed.then_some(inner_margin.clamp(4, 64))
     }
-    let inner_margin = inner_margin.clamp(4, 64);
 
-    let can_nine_slice =
-        all_solid_undashed && window_w >= inner_margin * 2 + 4 && window_h >= inner_margin * 2 + 4;
+    fn glows(&self, placement: GlowPlacement) -> impl Iterator<Item = &ResolvedGlowLayer> {
+        self.resolved
+            .glows
+            .iter()
+            .filter(move |g| g.placement == placement && g.opacity > 1e-4)
+    }
 
-    let (sim_w, sim_h, mode_template) = if can_nine_slice {
-        let sw = inner_margin * 2 + 4;
-        let sh = inner_margin * 2 + 4;
-        let pw = (sw + bleed.left + bleed.right).max(1);
-        let ph = (sh + bleed.top + bleed.bottom).max(1);
-        let slice_left = bleed.left + inner_margin;
-        let slice_top = bleed.top + inner_margin;
-        let slice_right = bleed.right + inner_margin;
-        let slice_bottom = bleed.bottom + inner_margin;
-        (
-            sw,
-            sh,
-            RenderMode::NineSlice {
-                patch_width: pw,
-                patch_height: ph,
-                slice_left,
-                slice_top,
-                slice_right,
-                slice_bottom,
-                bleed,
-                cache_key: 0,
-            },
-        )
-    } else {
-        let fw = (window_w + bleed.left + bleed.right).max(1);
-        let fh = (window_h + bleed.top + bleed.bottom).max(1);
-        (
-            window_w,
-            window_h,
-            RenderMode::FullFrame {
-                width: fw,
-                height: fh,
-                bleed,
-                cache_key: 0,
-            },
-        )
-    };
+    fn animated_glows(
+        &self,
+        placement: GlowPlacement,
+    ) -> impl Iterator<Item = (&ResolvedGlowLayer, f32)> {
+        self.glows(placement).filter_map(|g| {
+            let opacity = effective_glow_opacity(g, self.time);
+            (opacity > 1e-4).then_some((g, opacity))
+        })
+    }
 
-    let win_rect = [
-        bleed.left as f32,
-        bleed.top as f32,
-        sim_w as f32,
-        sim_h as f32,
-    ];
-    let mut instances = Vec::with_capacity(resolved.borders.len() + resolved.glows.len());
-    let mut gradient_effects = Vec::new();
-
-    // Inner glows first (just inside client edge), then borders layered cleanly over edges.
-    for glow in &resolved.glows {
-        if glow.placement == GlowPlacement::Inner && glow.opacity > 1e-4 {
-            let eff_opacity = effective_glow_opacity(glow, time);
-            if eff_opacity > 1e-4 {
-                push_inset_glow_instance(
-                    &mut instances,
-                    win_rect,
-                    client_radii,
-                    resolved.continuous_corners,
-                    glow,
-                    eff_opacity,
-                );
+    fn underlay(&self) -> CompiledPass {
+        let resolved = self.resolved;
+        let (mode, rect) = self
+            .size
+            .target(resolved.underlay_bleed(), self.underlay_margin());
+        let shape = WindowShape {
+            rect,
+            client_radii: self.client_radii,
+            continuous: resolved.continuous_corners,
+        };
+        let mut instances = Vec::with_capacity(resolved.shadows.len() + resolved.glows.len());
+        // Outer glows sit above the shadows.
+        for shadow in &resolved.shadows {
+            if shadow.opacity > 1e-4 {
+                shape.push_shadow(&mut instances, shadow);
             }
         }
+        for (glow, eff_opacity) in self.animated_glows(GlowPlacement::Outer) {
+            let as_shadow = ResolvedShadowLayer {
+                x: glow.x,
+                y: glow.y,
+                blur: glow.blur,
+                spread: glow.spread,
+                color: glow.color,
+                opacity: eff_opacity,
+                punch_out: true,
+            };
+            shape.push_shadow(&mut instances, &as_shadow);
+        }
+        CompiledPass::finish(DecorationPass::Underlay, mode, instances, Vec::new())
     }
 
-    for border in &resolved.borders {
-        if border.opacity > 1e-4 && border.max_width() > 0.01 {
-            push_border_instance(
-                &mut instances,
-                &mut gradient_effects,
-                win_rect,
-                client_radii,
-                resolved.continuous_corners,
-                border,
-                time,
-            );
+    fn overlay(&self) -> CompiledPass {
+        let resolved = self.resolved;
+        let (mode, rect) = self
+            .size
+            .target(resolved.overlay_bleed(), self.overlay_margin());
+        let shape = WindowShape {
+            rect,
+            client_radii: self.client_radii,
+            continuous: resolved.continuous_corners,
+        };
+        let mut instances = Vec::with_capacity(resolved.borders.len() + resolved.glows.len());
+        let mut effects = Vec::new();
+        // Borders cover the inner rim glow.
+        for (glow, opacity) in self.animated_glows(GlowPlacement::Inner) {
+            shape.push_inset_glow(&mut instances, glow, opacity);
+        }
+        for border in &resolved.borders {
+            if border.opacity > 1e-4 && border.max_width() > 0.01 {
+                instances.push(shape.ring(border).instance(self.time, &mut effects));
+            }
+        }
+        CompiledPass::finish(DecorationPass::Overlay, mode, instances, effects)
+    }
+}
+
+impl CompiledPass {
+    fn finish(
+        pass: DecorationPass,
+        mode: RenderMode,
+        instances: Vec<Instance>,
+        gradient_effects: Vec<GradientRingEffect>,
+    ) -> Self {
+        let key = hash_compiled_pass(pass, mode, &instances, &gradient_effects);
+        Self {
+            pass,
+            mode: with_cache_key(mode, key),
+            instances,
+            gradient_effects,
         }
     }
-
-    let key = hash_compiled_pass(
-        DecorationPass::Overlay,
-        mode_template,
-        &instances,
-        &gradient_effects,
-    );
-    let mode = with_cache_key(mode_template, key);
-
-    CompiledPass {
-        pass: DecorationPass::Overlay,
-        mode,
-        instances,
-        gradient_effects,
-    }
 }
 
-fn push_shadow_instance(
-    out: &mut Vec<Instance>,
-    win_rect: [f32; 4],
+struct WindowShape {
+    rect: [f32; 4],
     client_radii: [f32; 4],
     continuous: bool,
-    shadow: &ResolvedShadowLayer,
-) {
-    let [x, y, w, h] = win_rect;
-    let sp = shadow.spread;
-    let dx = shadow.x - sp;
-    let dy = shadow.y - sp;
-    let rect = [x + dx, y + dy, w + 2.0 * sp, h + 2.0 * sp];
-    if rect[2] <= 0.0 || rect[3] <= 0.0 {
-        return;
-    }
+}
 
-    let sradii = client_radii.map(|r| if r > 0.0 { (r + sp).max(0.0) } else { 0.0 });
-    let fill = shadow.color.premul_srgb(shadow.opacity);
-    let sigma = (shadow.blur * 0.5).max(0.5);
+impl WindowShape {
+    fn push_shadow(&self, out: &mut Vec<Instance>, shadow: &ResolvedShadowLayer) {
+        let Self {
+            rect: win_rect,
+            client_radii,
+            continuous,
+        } = *self;
+        let [x, y, w, h] = win_rect;
+        let sp = shadow.spread;
+        let dx = shadow.x - sp;
+        let dy = shadow.y - sp;
+        let rect = [x + dx, y + dy, w + 2.0 * sp, h + 2.0 * sp];
+        if rect[2] <= 0.0 || rect[3] <= 0.0 {
+            return;
+        }
 
-    let (radii, uv) = if shadow.punch_out {
-        let avg_hole_r = max_radius(client_radii);
-        let hole_r = if continuous && avg_hole_r > 0.0 {
-            -avg_hole_r
+        let sradii = client_radii.map(|r| if r > 0.0 { (r + sp).max(0.0) } else { 0.0 });
+        let fill = shadow.color.premul_srgb(shadow.opacity);
+        let sigma = (shadow.blur * 0.5).max(0.5);
+
+        let (radii, uv) = if shadow.punch_out {
+            let avg_hole_r = max_radius(client_radii);
+            let hole_r = if continuous && avg_hole_r > 0.0 {
+                -avg_hole_r
+            } else {
+                avg_hole_r
+            };
+            ([sradii[0], sradii[1], sradii[2], hole_r], [-dx, -dy, w, h])
         } else {
-            avg_hole_r
+            (sradii, [0.0; 4])
         };
-        ([sradii[0], sradii[1], sradii[2], hole_r], [-dx, -dy, w, h])
-    } else {
-        (sradii, [0.0; 4])
-    };
 
-    out.push(Instance {
-        rect,
-        radii,
-        fill,
-        border: [0.0; 4],
-        params: [0.0, KIND_SHADOW, sigma, 1.0],
-        uv,
-        clip: NO_CLIP,
-        fade: [0; 4],
-    });
+        out.push(Instance {
+            rect,
+            radii,
+            fill,
+            border: [0.0; 4],
+            params: [0.0, KIND_SHADOW, sigma, 1.0],
+            uv,
+            clip: NO_CLIP,
+            fade: [0; 4],
+        });
+    }
+
+    fn push_inset_glow(&self, out: &mut Vec<Instance>, glow: &ResolvedGlowLayer, eff_opacity: f32) {
+        let Self {
+            rect: win_rect,
+            client_radii,
+            continuous,
+        } = *self;
+        let signed_radii = signed_corner_radii(client_radii, continuous);
+        let fill = glow.color.premul_srgb(eff_opacity);
+        let sigma = if glow.blur > 0.0 {
+            (glow.blur * 0.5).max(0.5)
+        } else {
+            0.0
+        };
+        out.push(Instance {
+            rect: win_rect,
+            radii: signed_radii,
+            fill,
+            border: [0.0; 4],
+            params: [glow.spread, KIND_INSET, sigma, 1.0],
+            uv: [glow.x, glow.y, 0.0, 0.0],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        });
+    }
+
+    fn ring<'a>(&self, border: &'a ResolvedBorderLayer) -> BorderRing<'a> {
+        let Self {
+            rect: win_rect,
+            client_radii,
+            continuous,
+        } = *self;
+        let [x, y, w, h] = win_rect;
+        let [t, r, b, l] = border.widths;
+        let factor = match border.placement {
+            BorderPlacement::Outside => 1.0,
+            BorderPlacement::Center => 0.5,
+            BorderPlacement::Inside => 0.0,
+        };
+        let ex_l = l * factor - border.inset;
+        let ex_t = t * factor - border.inset;
+        let ex_r = r * factor - border.inset;
+        let ex_b = b * factor - border.inset;
+
+        let rect = [
+            x - ex_l,
+            y - ex_t,
+            (w + ex_l + ex_r).max(1.0),
+            (h + ex_t + ex_b).max(1.0),
+        ];
+
+        // Concentric outer corner radii matching the expanded border box cleanly.
+        let outer_radii = [
+            grow_corner_radius(client_radii[0], ex_t.max(ex_l)),
+            grow_corner_radius(client_radii[1], ex_t.max(ex_r)),
+            grow_corner_radius(client_radii[2], ex_b.max(ex_r)),
+            grow_corner_radius(client_radii[3], ex_b.max(ex_l)),
+        ];
+        let signed_radii = signed_corner_radii(outer_radii, continuous);
+        BorderRing {
+            border,
+            rect,
+            radii: signed_radii,
+            max_width: border.max_width(),
+        }
+    }
 }
 
-fn push_inset_glow_instance(
-    out: &mut Vec<Instance>,
-    win_rect: [f32; 4],
-    client_radii: [f32; 4],
-    continuous: bool,
-    glow: &ResolvedGlowLayer,
-    eff_opacity: f32,
-) {
-    let signed_radii = signed_corner_radii(client_radii, continuous);
-    let fill = glow.color.premul_srgb(eff_opacity);
-    let sigma = if glow.blur > 0.0 {
-        (glow.blur * 0.5).max(0.5)
-    } else {
-        0.0
-    };
-    out.push(Instance {
-        rect: win_rect,
-        radii: signed_radii,
-        fill,
-        border: [0.0; 4],
-        params: [glow.spread, KIND_INSET, sigma, 1.0],
-        uv: [glow.x, glow.y, 0.0, 0.0],
-        clip: NO_CLIP,
-        fade: [0; 4],
-    });
+struct BorderRing<'a> {
+    border: &'a ResolvedBorderLayer,
+    rect: [f32; 4],
+    radii: [f32; 4],
+    max_width: f32,
 }
 
-fn push_border_instance(
-    out: &mut Vec<Instance>,
-    gradient_effects: &mut Vec<GradientRingEffect>,
-    win_rect: [f32; 4],
-    client_radii: [f32; 4],
-    continuous: bool,
-    border: &ResolvedBorderLayer,
-    time: f32,
-) {
-    let [x, y, w, h] = win_rect;
-    let [t, r, b, l] = border.widths;
-    let factor = match border.placement {
-        BorderPlacement::Outside => 1.0,
-        BorderPlacement::Center => 0.5,
-        BorderPlacement::Inside => 0.0,
-    };
-    let ex_l = l * factor - border.inset;
-    let ex_t = t * factor - border.inset;
-    let ex_r = r * factor - border.inset;
-    let ex_b = b * factor - border.inset;
-
-    let rect = [
-        x - ex_l,
-        y - ex_t,
-        (w + ex_l + ex_r).max(1.0),
-        (h + ex_t + ex_b).max(1.0),
-    ];
-
-    // Concentric outer corner radii matching the expanded border box cleanly.
-    let outer_radii = [
-        grow_corner_radius(client_radii[0], ex_t.max(ex_l)),
-        grow_corner_radius(client_radii[1], ex_t.max(ex_r)),
-        grow_corner_radius(client_radii[2], ex_b.max(ex_r)),
-        grow_corner_radius(client_radii[3], ex_b.max(ex_l)),
-    ];
-    let signed_radii = signed_corner_radii(outer_radii, continuous);
-    let max_bw = border.max_width();
-
-    // Dashed border ring (native Rune KIND_DASHED with optional vertical gradient).
-    if let Some(dash) = border.dash {
+impl BorderRing<'_> {
+    fn dashed(&self, dash: kylver_core::BorderDashSpec, time: f32) -> Instance {
+        let border = self.border;
         let (top_c, bot_c) = match &border.paint {
             ResolvedBorderPaint::Solid(c) => {
                 let p = c.premul_srgb(border.opacity);
@@ -593,97 +536,132 @@ fn push_border_instance(
         };
         let period = (dash.dash + dash.gap).max(2.0);
         let phase = (dash.phase + dash.speed * time).rem_euclid(period);
-        out.push(Instance {
-            rect,
-            radii: signed_radii,
+        Instance {
+            rect: self.rect,
+            radii: self.radii,
             fill: top_c,
             border: bot_c,
-            params: [max_bw, KIND_DASHED, 0.5, 1.0],
+            params: [self.max_width, KIND_DASHED, 0.5, 1.0],
             uv: [dash.dash, dash.gap, phase, 0.0],
             clip: NO_CLIP,
             fade: [0; 4],
-        });
-        return;
+        }
     }
 
-    match &border.paint {
-        ResolvedBorderPaint::Solid(color) => {
-            let edge = color.premul_srgb(border.opacity);
-            let uv = if border.is_uniform_width() {
-                [0.0; 4]
-            } else {
-                border.widths
-            };
-            out.push(Instance {
-                rect,
-                radii: signed_radii,
-                fill: [0.0; 4],
-                border: edge,
-                params: [max_bw, KIND_RECT, 0.5, border.opacity.max(1e-4)],
-                uv,
-                clip: NO_CLIP,
-                fade: [0; 4],
-            });
+    fn instance(&self, time: f32, gradient_effects: &mut Vec<GradientRingEffect>) -> Instance {
+        let border = self.border;
+        if let Some(dash) = border.dash {
+            return self.dashed(dash, time);
         }
-        ResolvedBorderPaint::Gradient {
-            kind,
-            angle_deg,
-            speed_deg_per_sec,
-            stops,
-        } => {
-            let eff_deg = (*angle_deg + *speed_deg_per_sec * time).rem_euclid(360.0);
-            let is_pure_vertical_2stop = *kind == GradientKind::Linear
-                && stops.len() == 2
-                && border.is_uniform_width()
-                && ((eff_deg - 90.0).abs() < 0.25 || (eff_deg - 270.0).abs() < 0.25);
-
-            if is_pure_vertical_2stop {
-                let (top_c, bot_c) = if (eff_deg - 90.0).abs() < 0.25 {
-                    (stops[0].color, stops[1].color)
+        match &border.paint {
+            ResolvedBorderPaint::Solid(color) => {
+                let edge = color.premul_srgb(border.opacity);
+                let uv = if border.is_uniform_width() {
+                    [0.0; 4]
                 } else {
-                    (stops[1].color, stops[0].color)
+                    border.widths
                 };
-                out.push(Instance {
-                    rect,
-                    radii: signed_radii,
+                Instance {
+                    rect: self.rect,
+                    radii: self.radii,
                     fill: [0.0; 4],
-                    border: top_c.premul_srgb(border.opacity),
-                    params: [max_bw, KIND_GRADIENT, 0.5, border.opacity.max(1e-4)],
-                    uv: bot_c.premul_srgb(border.opacity),
+                    border: edge,
+                    params: [self.max_width, KIND_RECT, 0.5, border.opacity.max(1e-4)],
+                    uv,
                     clip: NO_CLIP,
                     fade: [0; 4],
-                });
-            } else {
-                // Multi-stop, angled linear, or conic gradient ring -> inline KIND_EFFECT slot.
-                let effect_idx = gradient_effects.len() as u32;
-                let mut packed_stops = [(0.0_f32, [0.0_f32; 4]); MAX_DECORATION_GRADIENT_STOPS];
-                let count = stops.len().min(MAX_DECORATION_GRADIENT_STOPS);
-                for (dst, src) in packed_stops.iter_mut().zip(stops.iter().take(count)) {
-                    *dst = (src.pos, src.color.premul_srgb(border.opacity));
                 }
-                gradient_effects.push(GradientRingEffect {
-                    rect,
-                    radii: signed_radii,
-                    widths: border.widths,
-                    kind: *kind,
-                    angle_rad: eff_deg.to_radians(),
-                    stop_count: count as u32,
-                    stops: packed_stops,
-                });
-
-                let mark_lo = (effect_idx & 0xffff) as f32;
-                let mark_hi = ((effect_idx >> 16) & 0xffff) as f32;
-                out.push(Instance {
-                    rect,
-                    radii: signed_radii,
-                    fill: [0.0, 0.0, 0.0, 1.0],
-                    border: [mark_lo, mark_hi, 0.0, 0.0],
-                    params: [0.0, KIND_EFFECT, 0.0, 1.0],
-                    uv: [0.0; 4],
-                    clip: NO_CLIP,
-                    fade: [0; 4],
-                });
             }
+            ResolvedBorderPaint::Gradient {
+                kind,
+                angle_deg,
+                speed_deg_per_sec,
+                stops,
+            } => {
+                let eff_deg = (*angle_deg + *speed_deg_per_sec * time).rem_euclid(360.0);
+                if let Some(colors) = self.vertical_colors(*kind, stops, eff_deg) {
+                    self.vertical(colors)
+                } else {
+                    let effect = self.effect(*kind, stops, eff_deg);
+                    let index = gradient_effects.len() as u32;
+                    gradient_effects.push(effect);
+                    self.marker(index)
+                }
+            }
+        }
+    }
+
+    fn vertical_colors(
+        &self,
+        kind: GradientKind,
+        stops: &[crate::ResolvedGradientStop],
+        eff_deg: f32,
+    ) -> Option<(Color, Color)> {
+        if kind != GradientKind::Linear || stops.len() != 2 {
+            return None;
+        }
+        if !self.border.is_uniform_width() {
+            return None;
+        }
+        if (eff_deg - 90.0).abs() < 0.25 {
+            Some((stops[0].color, stops[1].color))
+        } else if (eff_deg - 270.0).abs() < 0.25 {
+            Some((stops[1].color, stops[0].color))
+        } else {
+            None
+        }
+    }
+
+    fn vertical(&self, (top_c, bot_c): (Color, Color)) -> Instance {
+        let border = self.border;
+        Instance {
+            rect: self.rect,
+            radii: self.radii,
+            fill: [0.0; 4],
+            border: top_c.premul_srgb(border.opacity),
+            params: [self.max_width, KIND_GRADIENT, 0.5, border.opacity.max(1e-4)],
+            uv: bot_c.premul_srgb(border.opacity),
+            clip: NO_CLIP,
+            fade: [0; 4],
+        }
+    }
+
+    fn effect(
+        &self,
+        kind: GradientKind,
+        stops: &[crate::ResolvedGradientStop],
+        eff_deg: f32,
+    ) -> GradientRingEffect {
+        let border = self.border;
+        let mut packed_stops = [(0.0_f32, [0.0_f32; 4]); MAX_DECORATION_GRADIENT_STOPS];
+        let count = stops.len().min(MAX_DECORATION_GRADIENT_STOPS);
+        for (dst, src) in packed_stops.iter_mut().zip(stops.iter().take(count)) {
+            *dst = (src.pos, src.color.premul_srgb(border.opacity));
+        }
+        GradientRingEffect {
+            rect: self.rect,
+            radii: self.radii,
+            widths: border.widths,
+            kind,
+            angle_rad: eff_deg.to_radians(),
+            stop_count: count as u32,
+            stops: packed_stops,
+        }
+    }
+
+    // Rune carries the inline effect index as two exactly representable 16-bit halves.
+    fn marker(&self, effect_idx: u32) -> Instance {
+        let mark_lo = (effect_idx & 0xffff) as f32;
+        let mark_hi = ((effect_idx >> 16) & 0xffff) as f32;
+        Instance {
+            rect: self.rect,
+            radii: self.radii,
+            fill: [0.0, 0.0, 0.0, 1.0],
+            border: [mark_lo, mark_hi, 0.0, 0.0],
+            params: [0.0, KIND_EFFECT, 0.0, 1.0],
+            uv: [0.0; 4],
+            clip: NO_CLIP,
+            fade: [0; 4],
         }
     }
 }
@@ -762,54 +740,57 @@ fn hash_compiled_pass(
     instances: &[Instance],
     gradient_effects: &[GradientRingEffect],
 ) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mix_bytes = |h: &mut u64, bytes: &[u8]| {
-        for &b in bytes {
-            *h ^= u64::from(b);
-            *h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-    };
-    let mix_u32 = |h: &mut u64, v: u32| mix_bytes(h, &v.to_le_bytes());
-    let mix_f32 = |h: &mut u64, v: f32| {
-        let bits = if v == 0.0 { 0u32 } else { v.to_bits() };
-        mix_u32(h, bits);
-    };
-
-    mix_u32(&mut h, pass as u32);
+    let mut hash = PassHash(0xcbf2_9ce4_8422_2325);
+    hash.word(pass as u32);
     let (tw, th) = mode.target_size();
-    mix_u32(&mut h, tw);
-    mix_u32(&mut h, th);
-    mix_u32(
-        &mut h,
-        match mode {
-            RenderMode::NineSlice { .. } => 1,
-            RenderMode::FullFrame { .. } => 2,
-        },
-    );
+    hash.word(tw);
+    hash.word(th);
+    hash.word(match mode {
+        RenderMode::NineSlice { .. } => 1,
+        RenderMode::FullFrame { .. } => 2,
+    });
+    hash.bytes(bytemuck::cast_slice(instances));
+    for effect in gradient_effects {
+        hash.effect(effect);
+    }
+    hash.0
+}
 
-    let inst_bytes: &[u8] = bytemuck::cast_slice(instances);
-    mix_bytes(&mut h, inst_bytes);
+// FNV-1a over raw instance bytes and little-endian, zero-normalized effect fields.
+struct PassHash(u64);
 
-    for eff in gradient_effects {
-        for v in eff.rect {
-            mix_f32(&mut h, v);
-        }
-        for v in eff.radii {
-            mix_f32(&mut h, v);
-        }
-        for v in eff.widths {
-            mix_f32(&mut h, v);
-        }
-        mix_u32(&mut h, eff.kind as u32);
-        mix_f32(&mut h, eff.angle_rad);
-        mix_u32(&mut h, eff.stop_count);
-        for (pos, rgba) in eff.stops.iter().take(eff.stop_count as usize) {
-            mix_f32(&mut h, *pos);
-            for c in rgba {
-                mix_f32(&mut h, *c);
-            }
+impl PassHash {
+    fn bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
         }
     }
 
-    h
+    fn word(&mut self, v: u32) {
+        self.bytes(&v.to_le_bytes());
+    }
+
+    fn float(&mut self, v: f32) {
+        self.word(if v == 0.0 { 0 } else { v.to_bits() });
+    }
+
+    fn vector(&mut self, values: [f32; 4]) {
+        for v in values {
+            self.float(v);
+        }
+    }
+
+    fn effect(&mut self, eff: &GradientRingEffect) {
+        self.vector(eff.rect);
+        self.vector(eff.radii);
+        self.vector(eff.widths);
+        self.word(eff.kind as u32);
+        self.float(eff.angle_rad);
+        self.word(eff.stop_count);
+        for (pos, rgba) in eff.stops.iter().take(eff.stop_count as usize) {
+            self.float(*pos);
+            self.vector(*rgba);
+        }
+    }
 }
