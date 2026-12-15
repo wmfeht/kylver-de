@@ -36,23 +36,7 @@ pub const ALLOWED_KEYRING_ENV_KEYS: &[&str] = &[
 pub fn parse_keyring_env_output(stdout: &str) -> Vec<(String, String)> {
     let mut pairs: Vec<(String, String)> = Vec::new();
 
-    for raw_line in stdout.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((raw_key, raw_value)) = line.split_once('=') else {
-            continue;
-        };
-        let key = raw_key.trim();
-        if !ALLOWED_KEYRING_ENV_KEYS.contains(&key) {
-            continue;
-        }
-        let value = raw_value.trim();
-        if value.is_empty() || value.chars().any(char::is_control) {
-            continue;
-        }
-
+    for (key, value) in stdout.lines().filter_map(parse_keyring_env_line) {
         if let Some((_, existing_value)) = pairs.iter_mut().find(|(k, _)| k == key) {
             value.clone_into(existing_value);
         } else {
@@ -61,6 +45,23 @@ pub fn parse_keyring_env_output(stdout: &str) -> Vec<(String, String)> {
     }
 
     pairs
+}
+
+fn parse_keyring_env_line(raw_line: &str) -> Option<(&str, &str)> {
+    let line = raw_line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let (raw_key, raw_value) = line.split_once('=')?;
+    let key = raw_key.trim();
+    if !ALLOWED_KEYRING_ENV_KEYS.contains(&key) {
+        return None;
+    }
+    let value = raw_value.trim();
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return None;
+    }
+    Some((key, value))
 }
 
 /// Returns the `--components=...` argument passed to `gnome-keyring-daemon --start`.

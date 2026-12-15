@@ -126,17 +126,17 @@ impl ShutdownSignalWatcher {
                 .try_clone()
                 .context("failed to clone signal self-pipe writer for SIGTERM")?;
             configure_pipe_end(&writer, "SIGTERM write")?;
-            watcher.register_one(sig, &watcher.term_flag.clone(), writer, "SIGTERM")?;
+            watcher.register_one(sig, ReceivedSignal::Term, writer)?;
         }
         if let Some(sig) = int_sig {
             let writer = write_end
                 .try_clone()
                 .context("failed to clone signal self-pipe writer for SIGINT")?;
             configure_pipe_end(&writer, "SIGINT write")?;
-            watcher.register_one(sig, &watcher.int_flag.clone(), writer, "SIGINT")?;
+            watcher.register_one(sig, ReceivedSignal::Int, writer)?;
         }
         if let Some(sig) = hup_sig {
-            watcher.register_one(sig, &watcher.hup_flag.clone(), write_end, "SIGHUP")?;
+            watcher.register_one(sig, ReceivedSignal::Hup, write_end)?;
         }
 
         Ok(watcher)
@@ -145,16 +145,20 @@ impl ShutdownSignalWatcher {
     fn register_one(
         &mut self,
         signal_num: i32,
-        flag_ref: &Arc<AtomicBool>,
+        received: ReceivedSignal,
         writer: UnixStream,
-        label: &str,
     ) -> anyhow::Result<()> {
+        let flag_ref = match received {
+            ReceivedSignal::Term => &self.term_flag,
+            ReceivedSignal::Int => &self.int_flag,
+            ReceivedSignal::Hup => &self.hup_flag,
+        };
         let flag_id = flag::register(signal_num, Arc::clone(flag_ref))
-            .with_context(|| format!("failed to register {label} atomic flag handler"))?;
+            .with_context(|| format!("failed to register {received} atomic flag handler"))?;
         self.sig_ids.push(flag_id);
 
         let pipe_id = low_level::pipe::register(signal_num, writer)
-            .with_context(|| format!("failed to register {label} self-pipe handler"))?;
+            .with_context(|| format!("failed to register {received} self-pipe handler"))?;
         self.sig_ids.push(pipe_id);
         Ok(())
     }
