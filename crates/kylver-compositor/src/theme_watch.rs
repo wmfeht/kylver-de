@@ -139,11 +139,7 @@ impl ThemeWatcher {
         guard.active_watches.keys().cloned().collect()
     }
 
-    /// Drains all pending events without blocking; promotes/demotes non-recursive ancestor watches
-    /// if directory topology changed and returns `true` if at least one watched target file or
-    /// `themes/*.toml` entry changed since the last poll.
-    #[must_use]
-    pub fn poll_changed(&self) -> bool {
+    fn pending_changes(&self) -> (bool, bool) {
         let mut saw_content = false;
         let mut saw_topology = false;
         while let Ok(ev) = self.rx.try_recv() {
@@ -153,6 +149,15 @@ impl ThemeWatcher {
             }
         }
 
+        (saw_content, saw_topology)
+    }
+
+    /// Drains all pending events without blocking; promotes/demotes non-recursive ancestor watches
+    /// if directory topology changed and returns `true` if at least one watched target file or
+    /// `themes/*.toml` entry changed since the last poll.
+    #[must_use]
+    pub fn poll_changed(&self) -> bool {
+        let (mut saw_content, saw_topology) = self.pending_changes();
         if !saw_content && !saw_topology {
             return false;
         }
@@ -173,7 +178,7 @@ impl ThemeWatcher {
                 saw_content = true;
                 guard.last_snapshot = next_snapshot;
             }
-        } else if saw_content {
+        } else {
             guard.last_snapshot = capture_target_snapshot(&self.norm_files, &self.norm_dirs);
         }
 
@@ -183,12 +188,7 @@ impl ThemeWatcher {
     /// Discards all currently queued change notifications (e.g. after self-initiated persistence)
     /// while still synchronizing any directory watch promotions.
     pub fn drain(&self) {
-        let mut saw_topology = false;
-        while let Ok(ev) = self.rx.try_recv() {
-            if matches!(ev, WatchEvent::TopologyChanged) {
-                saw_topology = true;
-            }
-        }
+        let (_, saw_topology) = self.pending_changes();
         let mut guard = self
             .inner
             .lock()
@@ -206,29 +206,24 @@ impl ThemeWatcher {
 }
 
 fn build_match_targets(norm_files: &[PathBuf], norm_dirs: &[PathBuf]) -> MatchTargets {
-    let mut files = norm_files.to_vec();
-    for file in norm_files {
-        if let (Some(parent), Some(name)) = (file.parent(), file.file_name())
-            && let Ok(canon_parent) = std::fs::canonicalize(parent)
-        {
-            let resolved = canon_parent.join(name);
-            if !files.contains(&resolved) {
-                files.push(resolved);
-            }
-        }
-    }
-
-    let mut dirs = norm_dirs.to_vec();
-    for dir in norm_dirs {
-        if let Ok(canon_dir) = std::fs::canonicalize(dir)
-            && canon_dir.is_dir()
-            && !dirs.contains(&canon_dir)
-        {
-            dirs.push(canon_dir);
-        }
-    }
-
+    let files = with_aliases(norm_files, |file| {
+        let (parent, name) = (file.parent()?, file.file_name()?);
+        Some(std::fs::canonicalize(parent).ok()?.join(name))
+    });
+    let dirs = with_aliases(norm_dirs, |dir| {
+        std::fs::canonicalize(dir).ok().filter(|path| path.is_dir())
+    });
     MatchTargets { files, dirs }
+}
+
+fn with_aliases(paths: &[PathBuf], resolve: impl Fn(&Path) -> Option<PathBuf>) -> Vec<PathBuf> {
+    let mut targets = paths.to_vec();
+    for alias in paths.iter().filter_map(|path| resolve(path)) {
+        if !targets.contains(&alias) {
+            targets.push(alias);
+        }
+    }
+    targets
 }
 
 fn sync_non_recursive_watches(
@@ -308,17 +303,8 @@ fn desired_watch_dirs(
     norm_dirs: &[PathBuf],
 ) -> BTreeMap<PathBuf, (u64, u64)> {
     let mut desired = BTreeMap::new();
-    for file in norm_files {
-        if let Some(parent) = file.parent() {
-            insert_watch_dir(&mut desired, parent);
-            if is_symlink_entry(parent)
-                && let Some(grandparent) = parent.parent()
-            {
-                insert_watch_dir(&mut desired, grandparent);
-            }
-        }
-    }
-    for dir_target in norm_dirs {
+    let parents = norm_files.iter().filter_map(|file| file.parent());
+    for dir_target in parents.chain(norm_dirs.iter().map(PathBuf::as_path)) {
         insert_watch_dir(&mut desired, dir_target);
         if is_symlink_entry(dir_target)
             && let Some(parent) = dir_target.parent()
@@ -330,14 +316,7 @@ fn desired_watch_dirs(
 }
 
 fn nearest_existing_dir(start: &Path) -> Option<PathBuf> {
-    let mut current = Some(start);
-    while let Some(candidate) = current {
-        if candidate.is_dir() {
-            return Some(candidate.to_path_buf());
-        }
-        current = candidate.parent();
-    }
-    None
+    start.ancestors().find(|p| p.is_dir()).map(Path::to_owned)
 }
 
 /// Canonicalizes the deepest existing ancestor of `path` while preserving the leaf/missing tail
@@ -419,35 +398,36 @@ fn matches_theme_content(
         .any(|dir| normalized.parent() == Some(dir.as_path()))
 }
 
+fn regular_file_metadata(path: &Path) -> Option<std::fs::Metadata> {
+    std::fs::metadata(path).ok().filter(|meta| meta.is_file())
+}
+
+fn is_visible_theme(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| !name.starts_with('.'))
+        && path.extension().and_then(|e| e.to_str()) == Some("toml")
+}
+
 fn capture_target_snapshot(
     theme_files: &[PathBuf],
     themes_dirs: &[PathBuf],
 ) -> BTreeMap<PathBuf, FileFingerprint> {
-    let mut snapshot = BTreeMap::new();
-    for file in theme_files {
-        if let Ok(meta) = std::fs::metadata(file)
-            && meta.is_file()
-        {
-            snapshot.insert(file.clone(), file_fingerprint(&meta));
-        }
-    }
+    let mut snapshot: BTreeMap<_, _> = theme_files
+        .iter()
+        .filter_map(|file| {
+            let meta = regular_file_metadata(file)?;
+            Some((file.clone(), file_fingerprint(&meta)))
+        })
+        .collect();
     for dir in themes_dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if file_name.starts_with('.') {
-                continue;
-            }
-            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
-                continue;
-            }
-            if let Ok(meta) = std::fs::metadata(&path)
-                && meta.is_file()
+            if is_visible_theme(&path)
+                && let Some(meta) = regular_file_metadata(&path)
             {
                 snapshot.insert(normalize_target_path(&path), file_fingerprint(&meta));
             }
