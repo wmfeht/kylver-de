@@ -1,0 +1,236 @@
+//! Staging buffer allocation, cropped copies and mapped row conversion.
+use super::{
+    BYTES_PER_PIXEL, CaptureCropRect, CapturePixelFormat, CaptureReadbackResult, CopyMetadata,
+    GpuError, MapOutcomeSlot, StagingSlot, VulkanHostContext,
+};
+use std::sync::{Arc, Mutex};
+
+impl StagingSlot {
+    pub(super) fn finish_mapping(
+        &self,
+        meta: CopyMetadata,
+        outcome: &MapOutcomeSlot,
+    ) -> Result<CaptureReadbackResult, GpuError> {
+        let map_result = outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+
+        match map_result {
+            Some(Ok(())) => {}
+            Some(Err(err)) => {
+                return Err(GpuError::Poll(format!(
+                    "async capture staging buffer map failed: {err}"
+                )));
+            }
+            None => {
+                return Err(GpuError::Poll(
+                    "async capture staging buffer signaled ready without outcome".to_owned(),
+                ));
+            }
+        }
+
+        let buffer = self.buffer.as_ref().ok_or_else(|| {
+            GpuError::Poll("capture staging buffer missing during unpack".to_owned())
+        })?;
+        let result = read_mapped_buffer(buffer, meta)?;
+        buffer.unmap();
+        Ok(result)
+    }
+}
+
+pub(super) fn create_staging_buffer(
+    ctx: &VulkanHostContext,
+    size_bytes: u64,
+    label: &'static str,
+) -> wgpu::Buffer {
+    ctx.device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: size_bytes,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    })
+}
+
+pub(super) struct CroppedTexture<'a> {
+    pub(super) src_texture: &'a wgpu::Texture,
+    pub(super) crop: CaptureCropRect,
+}
+
+impl CroppedTexture<'_> {
+    pub(super) fn encode_copy(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        dst_buffer: &wgpu::Buffer,
+        padded_bytes_per_row: u32,
+    ) {
+        let crop = self.crop;
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: self.src_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: crop.x,
+                    y: crop.y,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: dst_buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(crop.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: crop.width,
+                height: crop.height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    pub(super) fn read_sync(
+        &self,
+        ctx: &VulkanHostContext,
+        buffer: &wgpu::Buffer,
+        meta: CopyMetadata,
+    ) -> Result<CaptureReadbackResult, GpuError> {
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kylver-capture-readback-sync"),
+            });
+        self.encode_copy(&mut encoder, buffer, meta.padded_bytes_per_row);
+        let submission = ctx.queue().submit(Some(encoder.finish()));
+
+        let outcome: MapOutcomeSlot = Arc::new(Mutex::new(None));
+        let outcome_cb = Arc::clone(&outcome);
+        buffer
+            .slice(0..meta.required_bytes)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                let mut guard = outcome_cb
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard = Some(res);
+            });
+
+        ctx.device()
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })
+            .map_err(|err| GpuError::Poll(format!("synchronous capture poll failed: {err}")))?;
+
+        let map_result = outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+
+        match map_result {
+            Some(Ok(())) => {}
+            Some(Err(err)) => {
+                return Err(GpuError::Poll(format!(
+                    "synchronous capture staging buffer map failed: {err}"
+                )));
+            }
+            None => {
+                return Err(GpuError::Poll(
+                    "synchronous capture staging buffer map callback did not fire".to_owned(),
+                ));
+            }
+        }
+
+        let result = read_mapped_buffer(buffer, meta)?;
+        buffer.unmap();
+        Ok(result)
+    }
+}
+
+pub(super) fn validate_source_texture(
+    src_texture: &wgpu::Texture,
+    src_format: wgpu::TextureFormat,
+    src_size: (u32, u32),
+) -> Result<(), GpuError> {
+    if (src_texture.width(), src_texture.height()) != src_size {
+        return Err(GpuError::InvalidDimensions {
+            width: src_size.0,
+            height: src_size.1,
+        });
+    }
+    if src_texture.format() != src_format {
+        return Err(GpuError::SurfacePresent(format!(
+            "capture source texture format mismatch: declared {src_format:?}, actual {:?}",
+            src_texture.format()
+        )));
+    }
+    if !src_texture.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+        return Err(GpuError::SurfacePresent(
+            "capture source texture is missing COPY_SRC usage".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn read_mapped_buffer(
+    buffer: &wgpu::Buffer,
+    meta: CopyMetadata,
+) -> Result<CaptureReadbackResult, GpuError> {
+    let mapped = buffer
+        .slice(0..meta.required_bytes)
+        .get_mapped_range()
+        .map_err(|err| GpuError::Poll(format!("failed to access mapped capture range: {err}")))?;
+    let rgba = unpack_rows_to_opaque_rgba(&mapped, meta);
+    drop(mapped);
+    Ok(CaptureReadbackResult {
+        width: meta.width,
+        height: meta.height,
+        rgba,
+    })
+}
+
+fn unpack_rows_to_opaque_rgba(mapped: &[u8], meta: CopyMetadata) -> Vec<u8> {
+    let CopyMetadata {
+        width,
+        height,
+        padded_bytes_per_row,
+        pixel_format,
+        ..
+    } = meta;
+    let row_bytes = (width as usize) * (BYTES_PER_PIXEL as usize);
+    let padded_row = padded_bytes_per_row as usize;
+    let mut rgba = vec![0_u8; row_bytes * (height as usize)];
+
+    for row in 0..(height as usize) {
+        let src_start = row * padded_row;
+        let src_row = &mapped[src_start..src_start + row_bytes];
+        let dst_start = row * row_bytes;
+        let dst_row = &mut rgba[dst_start..dst_start + row_bytes];
+
+        match pixel_format {
+            CapturePixelFormat::Rgba8Opaque => {
+                dst_row.copy_from_slice(src_row);
+                for px in dst_row.as_chunks_mut::<4>().0 {
+                    px[3] = u8::MAX;
+                }
+            }
+            CapturePixelFormat::Bgra8ToRgba8Opaque => {
+                for (src_px, dst_px) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    dst_px[0] = src_px[2];
+                    dst_px[1] = src_px[1];
+                    dst_px[2] = src_px[0];
+                    dst_px[3] = u8::MAX;
+                }
+            }
+        }
+    }
+
+    rgba
+}

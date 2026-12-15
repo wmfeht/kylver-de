@@ -293,13 +293,14 @@ mod tests {
         }
     }
 
-    fn make_row(
-        item_id: &str,
-        label: &str,
-        score: i64,
-        kind: MenuKind,
-        section: RowSection,
-    ) -> DisplayRow {
+    fn make_row(item_id: &str, label: &str, score: i64, section: RowSection) -> DisplayRow {
+        let kind = match section {
+            RowSection::Apps => MenuKind::App,
+            RowSection::Command => MenuKind::Command,
+            RowSection::Calculator => MenuKind::Calculator,
+            RowSection::Main | RowSection::Extension => MenuKind::Action,
+            _ => panic!("unexpected mock section: {section:?}"),
+        };
         DisplayRow {
             item_id: item_id.to_owned(),
             kind,
@@ -364,28 +365,10 @@ mod tests {
             "prov.a",
             40,
             vec![
-                make_row("id.b", "Bravo", 10, MenuKind::Action, RowSection::Extension),
-                make_row(
-                    "id.a2",
-                    "alpha",
-                    10,
-                    MenuKind::Action,
-                    RowSection::Extension,
-                ),
-                make_row(
-                    "id.a1",
-                    "Alpha",
-                    10,
-                    MenuKind::Action,
-                    RowSection::Extension,
-                ),
-                make_row(
-                    "id.top",
-                    "Zebra",
-                    -50,
-                    MenuKind::Calculator,
-                    RowSection::Calculator,
-                ),
+                make_row("id.b", "Bravo", 10, RowSection::Extension),
+                make_row("id.a2", "alpha", 10, RowSection::Extension),
+                make_row("id.a1", "Alpha", 10, RowSection::Extension),
+                make_row("id.top", "Zebra", -50, RowSection::Calculator),
             ],
         )));
 
@@ -393,13 +376,7 @@ mod tests {
         registry.register(Arc::new(MockProvider::new(
             "prov.b",
             20,
-            vec![make_row(
-                "id.prio",
-                "Zeta",
-                10,
-                MenuKind::Action,
-                RowSection::Main,
-            )],
+            vec![make_row("id.prio", "Zeta", 10, RowSection::Main)],
         )));
 
         let ctx = SearchContext::new(&snapshot, "root", "  query ", true, true, true);
@@ -418,6 +395,18 @@ mod tests {
         assert_eq!(compare_ranked_rows(&pair_a, &pair_b), Ordering::Less);
     }
 
+    fn exclusive_command(
+        id: &'static str,
+        priority: u16,
+        item_id: &str,
+        label: &str,
+    ) -> MockProvider {
+        let row = make_row(item_id, label, 0, RowSection::Command);
+        MockProvider::new(id, priority, vec![row])
+            .with_prefix(">")
+            .exclusive()
+    }
+
     #[test]
     fn exclusive_provider_suppresses_non_exclusive_and_lower_priority_exclusive_providers() {
         let snapshot = LauncherSnapshot::offline();
@@ -426,60 +415,23 @@ mod tests {
         let normal = MockProvider::new(
             "kylver.normal",
             10,
-            vec![make_row(
-                "normal.1",
-                "Normal Item",
-                -100,
-                MenuKind::App,
-                RowSection::Apps,
-            )],
+            vec![make_row("normal.1", "Normal Item", -100, RowSection::Apps)],
         );
         let normal_calls = Arc::clone(&normal.calls);
 
-        let exclusive_low = MockProvider::new(
+        let exclusive_low = exclusive_command(
             "kylver.exclusive-low",
             50,
-            vec![make_row(
-                "cmd.low",
-                "Low Priority Exclusive",
-                0,
-                MenuKind::Command,
-                RowSection::Command,
-            )],
-        )
-        .with_prefix(">")
-        .exclusive();
+            "cmd.low",
+            "Low Priority Exclusive",
+        );
         let exclusive_low_calls = Arc::clone(&exclusive_low.calls);
 
         // Two exclusive providers tied at priority 20: lexicographically smaller id wins.
-        let exclusive_tie_b = MockProvider::new(
-            "kylver.exclusive-b",
-            20,
-            vec![make_row(
-                "cmd.b",
-                "Exclusive B",
-                0,
-                MenuKind::Command,
-                RowSection::Command,
-            )],
-        )
-        .with_prefix(">")
-        .exclusive();
+        let exclusive_tie_b = exclusive_command("kylver.exclusive-b", 20, "cmd.b", "Exclusive B");
         let exclusive_tie_b_calls = Arc::clone(&exclusive_tie_b.calls);
 
-        let exclusive_tie_a = MockProvider::new(
-            "kylver.exclusive-a",
-            20,
-            vec![make_row(
-                "cmd.a",
-                "Exclusive A",
-                0,
-                MenuKind::Command,
-                RowSection::Command,
-            )],
-        )
-        .with_prefix(">")
-        .exclusive();
+        let exclusive_tie_a = exclusive_command("kylver.exclusive-a", 20, "cmd.a", "Exclusive A");
         let exclusive_tie_a_calls = Arc::clone(&exclusive_tie_a.calls);
 
         registry.register(Arc::new(normal));

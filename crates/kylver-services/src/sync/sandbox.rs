@@ -83,9 +83,7 @@ fn expand_normalized_anchor(normalized: &str, xdg: &XdgEnv) -> Result<PathBuf, S
     };
 
     let mut out = base;
-    for segment in rest.split('/').filter(|s| !s.is_empty()) {
-        out.push(segment);
-    }
+    out.extend(rest.split('/').filter(|s| !s.is_empty()));
     Ok(out)
 }
 
@@ -176,33 +174,55 @@ pub fn verify_safe_write_target(
     xdg: &XdgEnv,
     allow_owned_symlink: bool,
 ) -> Result<(), ServiceError> {
+    validate_write_path(real_path)?;
+    let canon_home = canonical_home(xdg)?;
+    let target_is_symlink = check_leaf(real_path, allow_owned_symlink)?;
+    let (mut ancestor, trailing) = resolve_ancestor(real_path, target_is_symlink)?;
+    if !ancestor.starts_with(&canon_home) {
+        return Err(ServiceError::PermissionDenied(format!(
+            "sync target `{}` resolves outside $HOME (`{}` -> `{}`)",
+            real_path.display(),
+            canon_home.display(),
+            ancestor.display()
+        )));
+    }
+    ancestor.extend(trailing.into_iter().rev());
+    verify_canonical_path_allowed(&ancestor, &canon_home, xdg)
+}
+
+fn validate_write_path(real_path: &Path) -> Result<(), ServiceError> {
     if !real_path.is_absolute() {
         return Err(ServiceError::PermissionDenied(format!(
             "sync target `{}` must be an absolute path",
             real_path.display()
         )));
     }
-    for comp in real_path.components() {
-        if matches!(comp, Component::ParentDir) {
-            return Err(ServiceError::PermissionDenied(format!(
-                "sync target `{}` must not contain `..` traversal components",
-                real_path.display()
-            )));
-        }
+    if real_path
+        .components()
+        .any(|comp| comp == Component::ParentDir)
+    {
+        return Err(ServiceError::PermissionDenied(format!(
+            "sync target `{}` must not contain `..` traversal components",
+            real_path.display()
+        )));
     }
 
+    Ok(())
+}
+
+fn canonical_home(xdg: &XdgEnv) -> Result<PathBuf, ServiceError> {
     let home = xdg.home.as_deref().ok_or_else(|| {
         ServiceError::Config("cannot verify sync write target: HOME is unset".to_owned())
     })?;
-    let canon_home = fs::canonicalize(home).map_err(|err| {
+    fs::canonicalize(home).map_err(|err| {
         ServiceError::PermissionDenied(format!(
             "failed to canonicalize HOME `{}`: {err}",
             home.display()
         ))
-    })?;
+    })
+}
 
-    // Reject symlinks at the target leaf itself (live or dangling) unless explicitly allowed for a
-    // Kylver-owned symlink.
+fn check_leaf(real_path: &Path, allow_owned_symlink: bool) -> Result<bool, ServiceError> {
     let target_is_symlink = match fs::symlink_metadata(real_path) {
         Ok(meta) => meta.file_type().is_symlink(),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
@@ -215,6 +235,13 @@ pub fn verify_safe_write_target(
         )));
     }
 
+    Ok(target_is_symlink)
+}
+
+fn resolve_ancestor(
+    real_path: &Path,
+    target_is_symlink: bool,
+) -> Result<(PathBuf, Vec<std::ffi::OsString>), ServiceError> {
     // Walk up from `real_path` (or its parent when `target_is_symlink` is allowed) to locate the
     // nearest existing ancestor and collect trailing non-existent components.
     let probe_start = if target_is_symlink {
@@ -264,21 +291,7 @@ pub fn verify_safe_write_target(
         }
     };
 
-    if !canon_ancestor.starts_with(&canon_home) {
-        return Err(ServiceError::PermissionDenied(format!(
-            "sync target `{}` resolves outside $HOME (`{}` -> `{}`)",
-            real_path.display(),
-            canon_home.display(),
-            canon_ancestor.display()
-        )));
-    }
-
-    let mut effective_canon = canon_ancestor;
-    for part in trailing.into_iter().rev() {
-        effective_canon.push(part);
-    }
-
-    verify_canonical_path_allowed(&effective_canon, &canon_home, xdg)
+    Ok((canon_ancestor, trailing))
 }
 
 fn canonicalize_with_tail(path: &Path) -> PathBuf {
@@ -294,9 +307,7 @@ fn canonicalize_with_tail(path: &Path) -> PathBuf {
         };
         if let Ok(canon_parent) = fs::canonicalize(parent) {
             let mut out = canon_parent;
-            for part in tail.into_iter().rev() {
-                out.push(part);
-            }
+            out.extend(tail.into_iter().rev());
             return out;
         }
         cursor = parent;
@@ -309,6 +320,17 @@ fn verify_canonical_path_allowed(
     canon_home: &Path,
     xdg: &XdgEnv,
 ) -> Result<(), ServiceError> {
+    let home_rel = home_relative_path(effective_canon, canon_home)?;
+    if is_forbidden_sync_path(&home_rel) {
+        return Err(ServiceError::PermissionDenied(format!(
+            "sync target `{}` resolves into forbidden sensitive location `{home_rel}`",
+            effective_canon.display()
+        )));
+    }
+    exclude_kylver_dirs(effective_canon, xdg)
+}
+
+fn home_relative_path(effective_canon: &Path, canon_home: &Path) -> Result<String, ServiceError> {
     let rel = effective_canon.strip_prefix(canon_home).map_err(|_| {
         ServiceError::PermissionDenied(format!(
             "canonical sync target `{}` lies outside $HOME `{}`",
@@ -344,14 +366,10 @@ fn verify_canonical_path_allowed(
         }
     }
 
-    let home_rel = segments.join("/");
-    if is_forbidden_sync_path(&home_rel) {
-        return Err(ServiceError::PermissionDenied(format!(
-            "sync target `{}` resolves into forbidden sensitive location `{home_rel}`",
-            effective_canon.display()
-        )));
-    }
+    Ok(segments.join("/"))
+}
 
+fn exclude_kylver_dirs(effective_canon: &Path, xdg: &XdgEnv) -> Result<(), ServiceError> {
     // Defense-in-depth: unconditionally block Kylver's own config, data, and state directories
     // even when `$XDG_*_HOME` is customized away from standard `.config`/`.local/*` names.
     for (label, protected_opt) in [
@@ -443,119 +461,143 @@ pub fn read_allowed_sync_files(read_patterns: &[String], xdg: &XdgEnv) -> BTreeM
         return out;
     };
 
+    let reader = SyncReader { canon_home, xdg };
     for raw_pattern in read_patterns {
+        reader.read_pattern(raw_pattern, &mut out);
+    }
+    out
+}
+
+struct SyncReader<'a> {
+    canon_home: PathBuf,
+    xdg: &'a XdgEnv,
+}
+
+impl SyncReader<'_> {
+    fn read_pattern(&self, raw_pattern: &str, out: &mut BTreeMap<String, String>) {
         let Ok(normalized) = normalize_sync_logical_path(raw_pattern, true) else {
-            continue;
+            return;
         };
         if is_forbidden_sync_path(&normalized) {
-            continue;
+            return;
         }
 
-        if !contains_glob_meta(&normalized) {
-            if let Ok(real_path) = expand_normalized_anchor(&normalized, xdg)
-                && let Some(content) = read_safe_bounded_file(&real_path, &canon_home, xdg)
-            {
-                out.insert(normalized, content);
+        if contains_glob_meta(&normalized) {
+            self.read_glob(&normalized, out);
+        } else if let Ok(path) = expand_normalized_anchor(&normalized, self.xdg) {
+            self.read_into(normalized, &path, out);
+        }
+    }
+
+    fn read_glob(&self, normalized: &str, out: &mut BTreeMap<String, String>) {
+        let mut matched = Vec::new();
+        self.expand_pattern(normalized, &mut matched);
+        matched.sort_by(|a, b| a.0.cmp(&b.0));
+        for (key, path) in matched {
+            if !is_forbidden_sync_path(&key) {
+                self.read_into(key, &path, out);
             }
-            continue;
         }
+    }
 
-        let Some((anchor, rest)) = split_anchor(&normalized) else {
-            continue;
+    fn read_into(&self, key: String, path: &Path, out: &mut BTreeMap<String, String>) {
+        if let Some(content) = read_safe_bounded_file(path, &self.canon_home, self.xdg) {
+            out.insert(key, content);
+        }
+    }
+
+    fn expand_pattern(&self, normalized: &str, matched: &mut Vec<(String, PathBuf)>) {
+        let Some((anchor, rest)) = split_anchor(normalized) else {
+            return;
         };
         let segments: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
         let Some(first_glob_idx) = segments.iter().position(|seg| contains_glob_meta(seg)) else {
-            continue;
+            return;
         };
 
         let prefix_rel = segments[..first_glob_idx].join("/");
         let prefix_logical = format!("{anchor}{prefix_rel}");
         if is_forbidden_sync_path(&prefix_logical) {
-            continue;
+            return;
         }
-        let Ok(prefix_real) = expand_normalized_anchor(&prefix_logical, xdg) else {
-            continue;
+        let Ok(prefix_real) = expand_normalized_anchor(&prefix_logical, self.xdg) else {
+            return;
         };
         if !prefix_real.is_dir() {
-            continue;
+            return;
         }
 
-        let mut matched: Vec<(String, PathBuf)> = Vec::new();
-        expand_glob_recursive(
-            &prefix_real,
-            &prefix_logical,
+        self.expand_glob_recursive(
+            (prefix_logical, prefix_real),
             &segments[first_glob_idx..],
-            &canon_home,
-            xdg,
-            &mut matched,
+            matched,
         );
-        matched.sort_by(|a, b| a.0.cmp(&b.0));
+    }
 
-        for (logical_key, real_path) in matched {
-            if is_forbidden_sync_path(&logical_key) {
+    fn expand_glob_recursive(
+        &self,
+        (dir_logical, dir_real): (String, PathBuf),
+        remaining_patterns: &[&str],
+        matched: &mut Vec<(String, PathBuf)>,
+    ) {
+        if matched.len() >= MAX_SYNC_READ_FILES_PER_PATTERN {
+            return;
+        }
+        let Some((pat, rest)) = remaining_patterns.split_first() else {
+            return;
+        };
+
+        let Some(children) = self.sorted_children(&dir_real) else {
+            return;
+        };
+
+        for (name, child_path) in children {
+            if matched.len() >= MAX_SYNC_READ_FILES_PER_PATTERN {
+                break;
+            }
+            let Some(child_logical) = matching_child(&dir_logical, pat, &name) else {
                 continue;
-            }
-            if let Some(content) = read_safe_bounded_file(&real_path, &canon_home, xdg) {
-                out.insert(logical_key, content);
-            }
+            };
+
+            self.visit_match((child_logical, child_path), rest, matched);
         }
     }
 
-    out
+    fn visit_match(
+        &self,
+        child: (String, PathBuf),
+        rest: &[&str],
+        matched: &mut Vec<(String, PathBuf)>,
+    ) {
+        if rest.is_empty() {
+            matched.push(child);
+        } else if child.1.is_dir() {
+            self.expand_glob_recursive(child, rest, matched);
+        }
+    }
+
+    fn sorted_children(&self, dir: &Path) -> Option<Vec<(String, PathBuf)>> {
+        let canon = fs::canonicalize(dir).ok()?;
+        verify_canonical_path_allowed(&canon, &self.canon_home, self.xdg).ok()?;
+        let mut children: Vec<_> = fs::read_dir(canon)
+            .ok()?
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().to_str()?.to_owned();
+                Some((name, entry.path()))
+            })
+            .collect();
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+        Some(children)
+    }
 }
 
-fn expand_glob_recursive(
-    dir_real: &Path,
-    dir_logical: &str,
-    remaining_patterns: &[&str],
-    canon_home: &Path,
-    xdg: &XdgEnv,
-    matched: &mut Vec<(String, PathBuf)>,
-) {
-    if matched.len() >= MAX_SYNC_READ_FILES_PER_PATTERN || remaining_patterns.is_empty() {
-        return;
+fn matching_child(dir: &str, pattern: &str, name: &str) -> Option<String> {
+    if !glob_segment_matches(pattern, name) {
+        return None;
     }
-
-    let Ok(canon_dir) = fs::canonicalize(dir_real) else {
-        return;
-    };
-    if verify_canonical_path_allowed(&canon_dir, canon_home, xdg).is_err() {
-        return;
-    }
-
-    let Ok(entries) = fs::read_dir(&canon_dir) else {
-        return;
-    };
-    let mut children: Vec<(String, PathBuf)> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name().to_str()?.to_owned();
-            Some((name, entry.path()))
-        })
-        .collect();
-    children.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let pat = remaining_patterns[0];
-    let rest = &remaining_patterns[1..];
-
-    for (name, child_path) in children {
-        if matched.len() >= MAX_SYNC_READ_FILES_PER_PATTERN {
-            break;
-        }
-        if !glob_segment_matches(pat, &name) {
-            continue;
-        }
-        let child_logical = format!("{dir_logical}/{name}");
-        if is_forbidden_sync_path(&child_logical) {
-            continue;
-        }
-
-        if rest.is_empty() {
-            matched.push((child_logical, child_path));
-        } else if child_path.is_dir() {
-            expand_glob_recursive(&child_path, &child_logical, rest, canon_home, xdg, matched);
-        }
-    }
+    let logical = format!("{dir}/{name}");
+    (!is_forbidden_sync_path(&logical)).then_some(logical)
 }
 
 fn read_safe_bounded_file(path: &Path, canon_home: &Path, xdg: &XdgEnv) -> Option<String> {
@@ -584,18 +626,15 @@ fn read_safe_bounded_file(path: &Path, canon_home: &Path, xdg: &XdgEnv) -> Optio
 }
 
 fn split_anchor(normalized: &str) -> Option<(&'static str, &str)> {
-    for anchor in [
+    [
         ANCHOR_CONFIG,
         ANCHOR_DATA,
         ANCHOR_CACHE,
         ANCHOR_STATE,
         ANCHOR_HOME,
-    ] {
-        if let Some(rest) = normalized.strip_prefix(anchor) {
-            return Some((anchor, rest));
-        }
-    }
-    None
+    ]
+    .into_iter()
+    .find_map(|anchor| normalized.strip_prefix(anchor).map(|rest| (anchor, rest)))
 }
 
 fn contains_glob_meta(s: &str) -> bool {
@@ -616,34 +655,12 @@ fn glob_match_chars(p: &[char], t: &[char]) -> bool {
     let mut star_ti = 0;
 
     while ti < t.len() {
-        if pi < p.len() && p[pi] == '*' {
+        if p.get(pi) == Some(&'*') {
             star_pi = Some(pi);
             star_ti = ti;
             pi += 1;
-        } else if pi < p.len() && p[pi] == '?' {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '[' {
-            if let Some((matched, next_pi)) = match_char_class(&p[pi..], t[ti]) {
-                if matched {
-                    pi += next_pi;
-                    ti += 1;
-                    continue;
-                }
-            } else if p[pi] == t[ti] {
-                pi += 1;
-                ti += 1;
-                continue;
-            }
-            if let Some(sp) = star_pi {
-                pi = sp + 1;
-                star_ti += 1;
-                ti = star_ti;
-            } else {
-                return false;
-            }
-        } else if pi < p.len() && p[pi] == t[ti] {
-            pi += 1;
+        } else if let Some(width) = match_one(&p[pi..], t[ti]) {
+            pi += width;
             ti += 1;
         } else if let Some(sp) = star_pi {
             pi = sp + 1;
@@ -654,40 +671,35 @@ fn glob_match_chars(p: &[char], t: &[char]) -> bool {
         }
     }
 
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
+    p[pi..].iter().all(|&ch| ch == '*')
+}
+
+fn match_one(pat: &[char], ch: char) -> Option<usize> {
+    let first = *pat.first()?;
+    if first == '['
+        && let Some((matched, width)) = match_char_class(pat, ch)
+    {
+        return matched.then_some(width);
     }
-    pi == p.len()
+    (first == '?' || first == ch).then_some(1)
 }
 
 fn match_char_class(pat: &[char], ch: char) -> Option<(bool, usize)> {
-    if pat.first() != Some(&'[') {
-        return None;
-    }
-    let mut idx = 1;
-    let negate = if idx < pat.len() && (pat[idx] == '!' || pat[idx] == '^') {
-        idx += 1;
-        true
-    } else {
-        false
-    };
+    let negate = matches!(pat.get(1), Some('!' | '^'));
+    let mut idx = 1 + usize::from(negate);
     let start = idx;
     let mut matched = false;
     while idx < pat.len() {
         if pat[idx] == ']' && idx > start {
             return Some((if negate { !matched } else { matched }, idx + 1));
         }
-        if idx + 2 < pat.len() && pat[idx + 1] == '-' && pat[idx + 2] != ']' {
-            let lo = pat[idx];
-            let hi = pat[idx + 2];
-            if lo <= ch && ch <= hi {
-                matched = true;
-            }
+        if let [lo, '-', hi, ..] = &pat[idx..]
+            && *hi != ']'
+        {
+            matched |= (*lo..=*hi).contains(&ch);
             idx += 3;
         } else {
-            if pat[idx] == ch {
-                matched = true;
-            }
+            matched |= pat[idx] == ch;
             idx += 1;
         }
     }

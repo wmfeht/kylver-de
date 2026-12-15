@@ -106,33 +106,35 @@ struct SharedNotifyMux {
     watch_state: Mutex<WatchState>,
 }
 
+fn dispatch_event(subscribers: &Weak<Mutex<HashMap<u64, DispatchEntry>>>, event: Event) {
+    if !is_actionable_event_kind(&event.kind) {
+        return;
+    }
+    let Some(subs) = subscribers.upgrade() else {
+        return;
+    };
+    let guard = subs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for sub in guard.values() {
+        if event.paths.is_empty()
+            || event
+                .paths
+                .iter()
+                .any(|p| sub.targets.iter().any(|t| t.matches_path(p)))
+        {
+            let _ = sub.tx.send(event.paths.clone());
+        }
+    }
+}
+
 impl SharedNotifyMux {
     fn new() -> Result<Self, ServiceError> {
         let subscribers: Arc<Mutex<HashMap<u64, DispatchEntry>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let weak_subs = Arc::downgrade(&subscribers);
         let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| match res {
-            Ok(event) => {
-                if !is_actionable_event_kind(&event.kind) {
-                    return;
-                }
-                let Some(subs) = weak_subs.upgrade() else {
-                    return;
-                };
-                let guard = subs
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for sub in guard.values() {
-                    if event.paths.is_empty()
-                        || event
-                            .paths
-                            .iter()
-                            .any(|p| sub.targets.iter().any(|t| t.matches_path(p)))
-                    {
-                        let _ = sub.tx.send(event.paths.clone());
-                    }
-                }
-            }
+            Ok(event) => dispatch_event(&weak_subs, event),
             Err(err) => {
                 tracing::debug!(error = %err, "filesystem watcher reported error");
             }
@@ -214,54 +216,56 @@ impl SharedNotifyMux {
         let desired = desired_dirs(&targets);
         let mut next_dirs = HashSet::with_capacity(desired.len());
 
-        for old_dir in &prev_dirs {
-            if !desired.contains_key(old_dir) {
-                release_dir_watch(&mut state, old_dir);
-            }
+        for old_dir in prev_dirs.iter().filter(|dir| !desired.contains_key(*dir)) {
+            release_dir_watch(&mut state, old_dir);
         }
 
         for (dir, current_id) in desired {
-            if prev_dirs.contains(&dir) {
-                let needs_rewatch = state
-                    .dir_watches
-                    .get(&dir)
-                    .is_none_or(|entry| entry.identity != current_id);
-                if needs_rewatch {
-                    let _ = state.watcher.unwatch(&dir);
-                    match state.watcher.watch(&dir, RecursiveMode::NonRecursive) {
-                        Ok(()) => {
-                            if let Some(entry) = state.dir_watches.get_mut(&dir) {
-                                entry.identity = current_id;
-                            } else {
-                                state.dir_watches.insert(
-                                    dir.clone(),
-                                    DirWatchEntry {
-                                        ref_count: 1,
-                                        identity: current_id,
-                                    },
-                                );
-                            }
-                            next_dirs.insert(dir);
-                        }
-                        Err(err) => {
-                            tracing::debug!(
-                                dir = %dir.display(),
-                                error = %err,
-                                "skipping unwatchable directory during resync"
-                            );
-                            release_dir_watch(&mut state, &dir);
-                        }
-                    }
-                } else {
-                    next_dirs.insert(dir);
-                }
-            } else if acquire_dir_watch(&mut state, dir.clone(), current_id) {
+            let watched = if prev_dirs.contains(&dir) {
+                refresh_dir_watch(&mut state, &dir, current_id)
+            } else {
+                acquire_dir_watch(&mut state, dir.clone(), current_id)
+            };
+            if watched {
                 next_dirs.insert(dir);
             }
         }
 
         state.sub_dirs.insert(sub_id, (targets, next_dirs));
     }
+}
+
+// A retained subscription already owns a reference, even if the inode changed.
+fn refresh_dir_watch(state: &mut WatchState, dir: &Path, identity: (u64, u64)) -> bool {
+    if state
+        .dir_watches
+        .get(dir)
+        .is_some_and(|entry| entry.identity == identity)
+    {
+        return true;
+    }
+    let _ = state.watcher.unwatch(dir);
+    if let Err(err) = state.watcher.watch(dir, RecursiveMode::NonRecursive) {
+        tracing::debug!(
+            dir = %dir.display(),
+            error = %err,
+            "skipping unwatchable directory during resync"
+        );
+        release_dir_watch(state, dir);
+        return false;
+    }
+    if let Some(entry) = state.dir_watches.get_mut(dir) {
+        entry.identity = identity;
+    } else {
+        state.dir_watches.insert(
+            dir.to_owned(),
+            DirWatchEntry {
+                ref_count: 1,
+                identity,
+            },
+        );
+    }
+    true
 }
 
 fn shared_mux() -> Result<Arc<SharedNotifyMux>, ServiceError> {
@@ -345,20 +349,13 @@ pub fn spawn_debounced_watcher(
         let sleep = tokio::time::sleep(Duration::from_secs(3600));
         tokio::pin!(sleep);
 
-        loop {
-            if !running.load(Ordering::Acquire) {
-                break;
-            }
+        while running.load(Ordering::Acquire) {
             tokio::select! {
                 msg = rx.recv() => {
-                    match msg {
-                        Some(_paths) => {
-                            task_reg.mux.sync_subscriber(task_reg.id);
-                            pending = true;
-                            sleep.as_mut().reset(tokio::time::Instant::now() + debounce);
-                        }
-                        None => break,
-                    }
+                    let Some(_paths) = msg else { break };
+                    task_reg.mux.sync_subscriber(task_reg.id);
+                    pending = true;
+                    sleep.as_mut().reset(tokio::time::Instant::now() + debounce);
                 }
                 () = &mut sleep, if pending => {
                     pending = false;

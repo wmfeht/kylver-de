@@ -182,14 +182,13 @@ impl SyncConfig {
             .clamp(MIN_SYNC_DEBOUNCE_MS, MAX_SYNC_DEBOUNCE_MS);
 
         let mut seen = HashSet::new();
-        let mut cleaned_trusted = Vec::with_capacity(self.trusted_exec_targets.len());
-        for raw in self.trusted_exec_targets.drain(..) {
-            let id = raw.trim().to_owned();
-            if !id.is_empty() && seen.insert(id.clone()) {
-                cleaned_trusted.push(id);
-            }
-        }
-        self.trusted_exec_targets = cleaned_trusted;
+        self.trusted_exec_targets = self
+            .trusted_exec_targets
+            .iter()
+            .map(|raw| raw.trim())
+            .filter(|id| !id.is_empty() && seen.insert(*id))
+            .map(str::to_owned)
+            .collect();
 
         let mut cleaned_targets = BTreeMap::new();
         for (raw_id, target_cfg) in self.targets {

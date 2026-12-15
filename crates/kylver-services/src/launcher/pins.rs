@@ -89,6 +89,69 @@ pub struct PinStore {
     loaded_from_disk: bool,
 }
 
+fn valid_item_id(id: &str) -> bool {
+    !id.is_empty() && id != "root"
+}
+
+#[derive(Default)]
+struct PinIds {
+    items: HashSet<String>,
+    folders: HashSet<String>,
+}
+
+impl PinIds {
+    fn item(&mut self, id: &str, label: Option<String>) -> Option<PinnedChild> {
+        let id = id.trim();
+        if !valid_item_id(id) || !self.items.insert(id.to_owned()) {
+            return None;
+        }
+        Some(PinnedChild {
+            id: id.to_owned(),
+            label: normalize_optional_label(label),
+        })
+    }
+
+    fn folder_id(&mut self, id: &str, name: &str) -> String {
+        let mut id = match id.trim() {
+            "" => format!("folder.{}", slugify(name)),
+            id => id.to_owned(),
+        };
+        while !self.folders.insert(id.clone()) {
+            id.push('-');
+        }
+        id
+    }
+
+    fn normalize(&mut self, entry: PinEntry) -> Option<PinEntry> {
+        match entry {
+            PinEntry::Item { id, label } => {
+                let PinnedChild { id, label } = self.item(&id, label)?;
+                Some(PinEntry::Item { id, label })
+            }
+            PinEntry::Folder {
+                id,
+                name,
+                expanded,
+                items,
+            } => {
+                let name = match name.trim() {
+                    "" => "Folder",
+                    name => name,
+                };
+                Some(PinEntry::Folder {
+                    id: self.folder_id(&id, name),
+                    name: name.to_owned(),
+                    expanded,
+                    items: items
+                        .into_iter()
+                        .filter_map(|child| self.item(&child.id, child.label))
+                        .collect(),
+                })
+            }
+        }
+    }
+}
+
 impl PinStore {
     /// Creates a store from a flat list of item IDs, preserving order and deduplicating.
     #[must_use]
@@ -103,66 +166,9 @@ impl PinStore {
     /// Creates a store directly from structured entries, deduplicating item IDs and folder IDs.
     #[must_use]
     pub fn from_entries(entries: Vec<PinEntry>) -> Self {
-        let mut seen_items = HashSet::new();
-        let mut seen_folders = HashSet::new();
+        let mut ids = PinIds::default();
         let mut cleaned = Vec::with_capacity(entries.len());
-
-        for entry in entries {
-            match entry {
-                PinEntry::Item { id, label } => {
-                    let trimmed = id.trim();
-                    if trimmed.is_empty() || trimmed == "root" {
-                        continue;
-                    }
-                    if seen_items.insert(trimmed.to_owned()) {
-                        cleaned.push(PinEntry::Item {
-                            id: trimmed.to_owned(),
-                            label: normalize_optional_label(label),
-                        });
-                    }
-                }
-                PinEntry::Folder {
-                    id,
-                    name,
-                    expanded,
-                    items,
-                } => {
-                    let name = name.trim().to_owned();
-                    let name = if name.is_empty() {
-                        "Folder".to_owned()
-                    } else {
-                        name
-                    };
-                    let mut folder_id = if id.trim().is_empty() {
-                        format!("folder.{}", slugify(&name))
-                    } else {
-                        id.trim().to_owned()
-                    };
-                    while !seen_folders.insert(folder_id.clone()) {
-                        folder_id.push('-');
-                    }
-                    let mut deduped_children = Vec::with_capacity(items.len());
-                    for child in items {
-                        let trimmed = child.id.trim();
-                        if trimmed.is_empty() || trimmed == "root" {
-                            continue;
-                        }
-                        if seen_items.insert(trimmed.to_owned()) {
-                            deduped_children.push(PinnedChild {
-                                id: trimmed.to_owned(),
-                                label: normalize_optional_label(child.label),
-                            });
-                        }
-                    }
-                    cleaned.push(PinEntry::Folder {
-                        id: folder_id,
-                        name,
-                        expanded,
-                        items: deduped_children,
-                    });
-                }
-            }
-        }
+        cleaned.extend(entries.into_iter().filter_map(|entry| ids.normalize(entry)));
 
         Self {
             entries: cleaned,
@@ -292,7 +298,7 @@ impl PinStore {
     /// Pins `id` at the end of the top-level pinned list. Returns `true` if the store changed.
     pub fn pin(&mut self, id: &str) -> bool {
         let trimmed = id.trim();
-        if trimmed.is_empty() || trimmed == "root" || self.is_pinned(trimmed) {
+        if !valid_item_id(trimmed) || self.is_pinned(trimmed) {
             return false;
         }
         self.entries.push(PinEntry::Item {
@@ -368,14 +374,7 @@ impl PinStore {
                     *name = trimmed.to_owned();
                     true
                 }
-                Some(PinEntry::Item { label, .. }) => {
-                    let next = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-                    if *label == next {
-                        return false;
-                    }
-                    *label = next;
-                    true
-                }
+                Some(PinEntry::Item { label, .. }) => rename_item(label, trimmed),
                 None => false,
             },
             PinTarget::FolderChild {
@@ -388,12 +387,7 @@ impl PinStore {
                 let Some(child) = items.get_mut(child_idx) else {
                     return false;
                 };
-                let next = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-                if child.label == next {
-                    return false;
-                }
-                child.label = next;
-                true
+                rename_item(&mut child.label, trimmed)
             }
         }
     }
@@ -540,42 +534,12 @@ impl PinStore {
     /// Files an item (`source`) into the folder `folder_id` (opening the folder).
     /// Folders cannot be nested inside folders.
     pub fn file_into_folder(&mut self, source: PinTarget, folder_id: &str) -> bool {
-        let Some(mut dest_folder_idx) = self.find_folder(folder_id) else {
+        let Some(dest_folder_idx) = self.find_folder(folder_id) else {
             return false;
         };
-        let child = match source {
-            PinTarget::TopLevel(idx) => {
-                if idx >= self.entries.len() || idx == dest_folder_idx {
-                    return false;
-                }
-                if matches!(self.entries[idx], PinEntry::Folder { .. }) {
-                    return false;
-                }
-                let PinEntry::Item { id, label } = self.entries.remove(idx) else {
-                    return false;
-                };
-                if idx < dest_folder_idx {
-                    dest_folder_idx -= 1;
-                }
-                PinnedChild { id, label }
-            }
-            PinTarget::FolderChild {
-                folder_idx,
-                child_idx,
-            } => {
-                if folder_idx == dest_folder_idx {
-                    return false;
-                }
-                let Some(PinEntry::Folder { items, .. }) = self.entries.get_mut(folder_idx) else {
-                    return false;
-                };
-                if child_idx >= items.len() {
-                    return false;
-                }
-                items.remove(child_idx)
-            }
+        let Some((dest_folder_idx, child)) = self.take_for_folder(source, dest_folder_idx) else {
+            return false;
         };
-
         let Some(PinEntry::Folder {
             expanded, items, ..
         }) = self.entries.get_mut(dest_folder_idx)
@@ -587,10 +551,52 @@ impl PinStore {
         true
     }
 
+    fn take_for_folder(
+        &mut self,
+        source: PinTarget,
+        mut dest_folder_idx: usize,
+    ) -> Option<(usize, PinnedChild)> {
+        let child = match source {
+            PinTarget::TopLevel(idx) => {
+                if !matches!(self.entries.get(idx), Some(PinEntry::Item { .. })) {
+                    return None;
+                }
+                let PinEntry::Item { id, label } = self.entries.remove(idx) else {
+                    return None;
+                };
+                if idx < dest_folder_idx {
+                    dest_folder_idx -= 1;
+                }
+                PinnedChild { id, label }
+            }
+            PinTarget::FolderChild {
+                folder_idx,
+                child_idx,
+            } => {
+                if folder_idx == dest_folder_idx {
+                    return None;
+                }
+                let Some(PinEntry::Folder { items, .. }) = self.entries.get_mut(folder_idx) else {
+                    return None;
+                };
+                if child_idx >= items.len() {
+                    return None;
+                }
+                items.remove(child_idx)
+            }
+        };
+
+        Some((dest_folder_idx, child))
+    }
+
+    fn needs_defaults(&self) -> bool {
+        !self.loaded_from_disk && self.entries.is_empty()
+    }
+
     /// Seeds sensible starter pins from installed [`DesktopApp`] entries when no `pins.toml`
     /// exists yet on disk so the pinned section is immediately populated.
     pub fn seed_defaults_from_apps(&mut self, apps: &[DesktopApp]) -> bool {
-        if self.loaded_from_disk || !self.entries.is_empty() || apps.is_empty() {
+        if !self.needs_defaults() || apps.is_empty() {
             return false;
         }
         let candidates: Vec<(&str, String)> = apps
@@ -607,7 +613,7 @@ impl PinStore {
 
     /// Seeds sensible starter pins from app entries inside `tree` when no `pins.toml` exists yet.
     pub fn seed_defaults_from_tree(&mut self, tree: &MenuTree) -> bool {
-        if self.loaded_from_disk || !self.entries.is_empty() {
+        if !self.needs_defaults() {
             return false;
         }
         let candidates: Vec<(&str, String)> = tree
@@ -630,18 +636,6 @@ impl PinStore {
 
     fn seed_from_candidates(&mut self, candidates: &[(&str, String)]) -> bool {
         let mut used = HashSet::new();
-        let mut pick_first = |patterns: &[&str]| -> Option<String> {
-            for pat in patterns {
-                if let Some((id, _)) = candidates
-                    .iter()
-                    .find(|(id, hay)| !used.contains(*id) && hay.contains(pat))
-                {
-                    used.insert((*id).to_owned());
-                    return Some((*id).to_owned());
-                }
-            }
-            None
-        };
 
         let starter_groups: &[&[&str]] = &[
             &["foot", "ghostty", "alacritty", "kitty", "terminal"],
@@ -652,23 +646,45 @@ impl PinStore {
         ];
 
         for group in starter_groups {
-            if let Some(id) = pick_first(group) {
+            if let Some(id) = pick_first(candidates, group, &mut used) {
                 self.entries.push(PinEntry::Item { id, label: None });
             }
         }
 
         // If none of the well-known starter patterns matched, pin up to the first 4 apps.
         if self.entries.is_empty() {
-            for (id, _) in candidates.iter().take(4) {
-                self.entries.push(PinEntry::Item {
+            self.entries
+                .extend(candidates.iter().take(4).map(|(id, _)| PinEntry::Item {
                     id: (*id).to_owned(),
                     label: None,
-                });
-            }
+                }));
         }
 
         !self.entries.is_empty()
     }
+}
+
+fn pick_first(
+    candidates: &[(&str, String)],
+    patterns: &[&str],
+    used: &mut HashSet<String>,
+) -> Option<String> {
+    let (id, _) = patterns.iter().find_map(|pat| {
+        candidates
+            .iter()
+            .find(|(id, hay)| !used.contains(*id) && hay.contains(pat))
+    })?;
+    used.insert((*id).to_owned());
+    Some((*id).to_owned())
+}
+
+fn rename_item(label: &mut Option<String>, trimmed: &str) -> bool {
+    let next = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    if *label == next {
+        return false;
+    }
+    *label = next;
+    true
 }
 
 fn normalize_optional_label(label: Option<String>) -> Option<String> {

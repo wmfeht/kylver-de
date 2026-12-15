@@ -1,0 +1,240 @@
+use super::*;
+
+#[test]
+fn load_layered_deep_merges_system_and_user_overrides() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sys_path = dir.path().join("usr/share/kylver/shell.toml");
+    let local_path = dir.path().join("home/.local/share/kylver/shell.toml");
+    let user_path = dir.path().join("home/.config/kylver/shell.toml");
+    fs::create_dir_all(sys_path.parent().expect("sys parent")).expect("mkdir sys");
+    fs::create_dir_all(local_path.parent().expect("local parent")).expect("mkdir local");
+    fs::create_dir_all(user_path.parent().expect("user parent")).expect("mkdir user");
+
+    fs::write(
+        &sys_path,
+        r#"
+[bar]
+floating = true
+background = "glassy"
+
+[idle]
+lock_secs = 600
+
+[extensions.settings."kylver.clock"]
+format_24h = true
+show_seconds = true
+"#,
+    )
+    .expect("write sys shell.toml");
+
+    fs::write(
+        &local_path,
+        r#"
+[launcher]
+max_recent = 14
+
+[extensions.settings."kylver.clock"]
+show_seconds = false
+"#,
+    )
+    .expect("write local shell.toml");
+
+    fs::write(
+        &user_path,
+        r#"
+[bar]
+position = "bottom"
+"#,
+    )
+    .expect("write user shell.toml");
+
+    let missing_path = dir.path().join("usr/local/share/kylver/shell.toml");
+    let merged = ShellConfig::load_layered(&[sys_path, missing_path, local_path, user_path])
+        .expect("load_layered must succeed");
+
+    assert_retained_system_defaults(&merged);
+    // Local data layer survives and deep-merges nested extension settings:
+    assert_eq!(merged.launcher.max_recent, 14);
+    assert_eq!(
+        merged.extensions.extension_settings_json("kylver.clock"),
+        serde_json::json!({ "format_24h": true, "show_seconds": false })
+    );
+    // User override applies on top of [bar] without clobbering bar.floating:
+    assert_eq!(merged.bar.position, BarPosition::Bottom);
+}
+
+#[test]
+fn load_layered_degrades_gracefully_on_malformed_or_invalid_user_layer() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sys_path = dir.path().join("system/shell.toml");
+    let user_path = dir.path().join("user/shell.toml");
+    fs::create_dir_all(sys_path.parent().expect("sys parent")).expect("mkdir sys");
+    fs::create_dir_all(user_path.parent().expect("user parent")).expect("mkdir user");
+
+    fs::write(
+        &sys_path,
+        r#"
+[bar]
+floating = true
+
+[idle]
+lock_secs = 600
+"#,
+    )
+    .expect("write sys shell.toml");
+
+    // Case 1: syntactically broken TOML in user layer must preserve system defaults.
+    fs::write(&user_path, "[[[broken toml").expect("write broken user");
+    let after_syntax_err = ShellConfig::load_layered(&[sys_path.clone(), user_path.clone()])
+        .expect("syntax error in user layer degrades gracefully");
+    assert!(after_syntax_err.bar.floating);
+    assert_eq!(after_syntax_err.idle.lock_secs, 600);
+
+    // Case 2: schema-invalid value in user layer must also preserve system defaults.
+    fs::write(&user_path, "[bar]\nposition = \"diagonal\"\n").expect("write schema-invalid user");
+    let after_schema_err = ShellConfig::load_layered(&[sys_path, user_path])
+        .expect("invalid field in user layer degrades gracefully");
+    assert!(after_schema_err.bar.floating);
+    assert_eq!(after_schema_err.idle.lock_secs, 600);
+    assert_eq!(after_schema_err.bar.position, BarPosition::Top);
+}
+
+#[test]
+fn shell_config_layers_for_env_and_save_atomic_protect_system_path() {
+    let env = XdgEnv {
+        home: Some(PathBuf::from("/home/alice")),
+        xdg_data_dirs: Some("/opt/custom/share:/usr/share".to_owned()),
+        exe_dir: Some(PathBuf::from("/usr/bin")),
+        ..XdgEnv::default()
+    };
+    assert_eq!(
+        shell_config_layers_for_env(&env),
+        vec![
+            PathBuf::from("/usr/share/kylver/shell.toml"),
+            PathBuf::from("/opt/custom/share/kylver/shell.toml"),
+            PathBuf::from("/home/alice/.local/share/kylver/shell.toml"),
+            PathBuf::from("/home/alice/.config/kylver/shell.toml"),
+        ]
+    );
+
+    let err = ShellConfig::default()
+        .save_atomic(Path::new(SYSTEM_SHELL_CONFIG_PATH))
+        .expect_err("save_atomic must refuse SYSTEM_SHELL_CONFIG_PATH");
+    assert!(matches!(err, ServiceError::Config(_)));
+}
+
+#[test]
+fn load_layered_canonicalizes_idle_and_lock_alias_overrides() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sys_path = dir.path().join("system/shell.toml");
+    let user_path = dir.path().join("user/shell.toml");
+    fs::create_dir_all(sys_path.parent().expect("sys parent")).expect("mkdir sys");
+    fs::create_dir_all(user_path.parent().expect("user parent")).expect("mkdir user");
+
+    fs::write(
+        &sys_path,
+        r#"
+[idle]
+screensaver_secs = 150
+dpms_secs = 300
+
+[lock]
+show_media_widget = true
+lock_on_sleep = true
+"#,
+    )
+    .expect("write sys shell.toml");
+
+    fs::write(
+        &user_path,
+        r#"
+[idle]
+dim_secs = 75
+dpms_off_secs = 180
+
+[lock]
+show_media = false
+lock_before_suspend = false
+"#,
+    )
+    .expect("write user shell.toml");
+
+    let merged = ShellConfig::load_layered(&[sys_path, user_path])
+        .expect("user alias layer cleanly overrides system canonical keys");
+    assert_merged_dim_alias(&merged.idle);
+    assert_merged_dpms_alias(&merged.idle);
+    assert_merged_media_alias(&merged.lock);
+    assert_merged_sleep_alias(&merged.lock);
+}
+
+#[test]
+fn workspace_count_serde_roundtrip_default_clamping_and_layered_override() {
+    // 1. Backwards-compatible default when omitted from shell.toml.
+    let empty = ShellConfig::from_toml_str("").expect("parse empty shell.toml");
+    assert_eq!(empty.workspace_count, DEFAULT_WORKSPACE_COUNT);
+    assert_eq!(ShellConfig::default().workspace_count, 5);
+
+    // 2. Range clamping on parse and normalize (0 -> 1, 99 -> 10).
+    let low = ShellConfig::from_toml_str("workspace_count = 0\n").expect("parse low count");
+    assert_eq!(low.workspace_count, MIN_WORKSPACE_COUNT);
+    let high = ShellConfig::from_toml_str("workspace_count = 99\n").expect("parse high count");
+    assert_eq!(high.workspace_count, MAX_WORKSPACE_COUNT);
+
+    // 3. Pretty TOML round-trip + atomic persistence.
+    let custom = ShellConfig {
+        workspace_count: 8,
+        ..ShellConfig::default()
+    };
+    let toml_text = custom
+        .to_toml_string_pretty()
+        .expect("serialize shell.toml with workspace_count");
+    assert!(
+        toml_text.contains("workspace_count = 8"),
+        "expected top-level workspace_count = 8 in:\n{toml_text}"
+    );
+    let reparsed = ShellConfig::from_toml_str(&toml_text).expect("reparse workspace_count");
+    assert_eq!(reparsed.workspace_count, 8);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("shell.toml");
+    custom.save_atomic(&path).expect("save atomic");
+    let loaded = ShellConfig::load_from_path(&path).expect("load saved shell.toml");
+    assert_eq!(loaded.workspace_count, 8);
+
+    // 4. Layered merge: user shell.toml overrides system shell.toml.
+    let sys_path = dir.path().join("system/shell.toml");
+    let user_path = dir.path().join("user/shell.toml");
+    fs::create_dir_all(sys_path.parent().expect("sys parent")).expect("mkdir sys");
+    fs::create_dir_all(user_path.parent().expect("user parent")).expect("mkdir user");
+    fs::write(&sys_path, "workspace_count = 6\n").expect("write sys");
+    fs::write(&user_path, "workspace_count = 10\n").expect("write user");
+    let merged = ShellConfig::load_layered(&[sys_path, user_path]).expect("load layered");
+    assert_eq!(merged.workspace_count, 10);
+}
+
+fn assert_retained_system_defaults(merged: &ShellConfig) {
+    // System defaults survive when untouched by higher layers:
+    assert!(merged.bar.floating);
+    assert_eq!(merged.bar.background, BarBackgroundMode::Glassy);
+    assert_eq!(merged.idle.lock_secs, 600);
+}
+
+fn assert_merged_dim_alias(idle: &IdleConfig) {
+    assert_eq!(idle.screensaver_secs, 75);
+    assert_eq!(idle.dim_secs(), 75);
+}
+
+fn assert_merged_dpms_alias(idle: &IdleConfig) {
+    assert_eq!(idle.dpms_secs, 180);
+    assert_eq!(idle.dpms_off_secs(), 180);
+}
+
+fn assert_merged_media_alias(lock: &LockConfig) {
+    assert!(!lock.show_media_widget);
+    assert!(!lock.show_media());
+}
+
+fn assert_merged_sleep_alias(lock: &LockConfig) {
+    assert!(!lock.lock_on_sleep);
+    assert!(!lock.lock_before_suspend());
+}
