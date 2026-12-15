@@ -3,11 +3,13 @@ use super::super::{
     DrmPrimaryPlaneAsyncProps, compose_presentation_flags, compute_presentation_refresh,
     drm_event_metadata_to_timestamp, mode_frame_interval, submit_drm_async_page_flip,
 };
-use super::{MockDrmDevice, test_connector, test_crtc, test_fb, test_plane, test_prop};
+use super::MockDrmDevice;
 use smithay::{
     backend::drm::{DrmEventMetadata, DrmEventTime as DrmTime},
     reexports::{
-        drm::control::{AtomicCommitFlags, PageFlipFlags, connector},
+        drm::control::{
+            AtomicCommitFlags, PageFlipFlags, connector, crtc, framebuffer, plane, property,
+        },
         wayland_protocols::wp::{
             content_type::v1::server::wp_content_type_v1,
             presentation_time::server::wp_presentation_feedback,
@@ -16,9 +18,30 @@ use smithay::{
     wayland::presentation::Refresh,
 };
 use std::{
+    num::NonZeroU32,
     os::fd::AsFd,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+fn test_connector() -> connector::Handle {
+    connector::Handle::from(NonZeroU32::new(11).expect("non-zero connector"))
+}
+
+fn test_crtc() -> crtc::Handle {
+    crtc::Handle::from(NonZeroU32::new(22).expect("non-zero crtc"))
+}
+
+fn test_plane() -> plane::Handle {
+    plane::Handle::from(NonZeroU32::new(33).expect("non-zero plane"))
+}
+
+fn test_fb() -> framebuffer::Handle {
+    framebuffer::Handle::from(NonZeroU32::new(44).expect("non-zero fb"))
+}
+
+fn test_prop(n: u32) -> property::Handle {
+    property::Handle::from(NonZeroU32::new(n).expect("non-zero prop"))
+}
 
 #[test]
 fn drm_content_type_controller_maps_enums_deduplicates_and_recovers_from_errors() {

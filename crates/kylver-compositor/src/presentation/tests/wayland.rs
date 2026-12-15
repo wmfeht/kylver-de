@@ -4,16 +4,76 @@ use super::super::{
 };
 use super::{
     PresentationTestClient, PresentedEvent, client_content_type, client_tearing,
-    setup_headless_client, wp_tearing_control_manager_v1,
+    wp_tearing_control_manager_v1,
 };
-use crate::state::KylverState;
-use kylver_core::Action;
+use crate::state::{ClientState, KylverState};
+use kylver_core::{Action, Size};
 use smithay::reexports::wayland_protocols::wp::{
     content_type::v1::server::wp_content_type_v1,
     presentation_time::server::wp_presentation_feedback,
     tearing_control::v1::server::wp_tearing_control_v1::PresentationHint,
 };
-use std::time::Duration;
+use smithay::reexports::wayland_server::Display;
+use std::{os::unix::net::UnixStream, sync::Arc, time::Duration};
+use wayland_client::{Connection, EventQueue};
+
+struct ClientTransport {
+    queue: EventQueue<PresentationTestClient>,
+    conn: Connection,
+}
+
+impl ClientTransport {
+    fn pump(
+        &mut self,
+        display: &mut Display<KylverState>,
+        state: &mut KylverState,
+        client: &mut PresentationTestClient,
+    ) {
+        for _ in 0..4 {
+            let _ = self.conn.flush();
+            display.dispatch_clients(state).expect("dispatch server");
+            display.flush_clients().expect("flush server");
+            if let Some(guard) = self.queue.prepare_read() {
+                let _ = guard.read();
+            }
+            let _ = self.queue.dispatch_pending(client);
+        }
+    }
+}
+
+fn setup_headless_client() -> (
+    Display<KylverState>,
+    KylverState,
+    ClientTransport,
+    PresentationTestClient,
+) {
+    let mut display: Display<KylverState> = Display::new().expect("create display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "kylver-presentation-test".to_owned(),
+        Size::new(1920, 1080),
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("init KylverState");
+
+    let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+    let _server_client = display
+        .handle()
+        .insert_client(server_sock, Arc::new(ClientState::default()))
+        .expect("insert client");
+
+    let conn = Connection::from_socket(client_sock).expect("connect client");
+    let queue = conn.new_event_queue::<PresentationTestClient>();
+    let qh = queue.handle();
+    let mut client = PresentationTestClient::default();
+    let _registry = conn.display().get_registry(&qh, ());
+    let mut transport = ClientTransport { queue, conn };
+    transport.pump(&mut display, &mut state, &mut client);
+    (display, state, transport, client)
+}
 
 fn check_locked_content_type(state: &mut KylverState, output_id: kylver_core::OutputId) {
     // Lockscreen censoring: while locked, content type helpers return Type::None.
@@ -53,8 +113,7 @@ fn headless_wayland_tearing_control_double_buffering_destroy_reattach_and_duplic
     let (mut display, mut state, mut transport, mut client) = setup_headless_client();
     let qh = transport.queue.handle();
 
-    let compositor = client.compositor.clone().expect("wl_compositor bound");
-    let wm_base = client.wm_base.clone().expect("xdg_wm_base bound");
+    let (compositor, wm_base) = client.window_globals();
     let tearing_mgr = client
         .tearing_mgr
         .clone()
@@ -136,12 +195,8 @@ fn headless_wayland_content_type_double_buffering_and_active_fullscreen_helper()
     let (mut display, mut state, mut transport, mut client) = setup_headless_client();
     let qh = transport.queue.handle();
 
-    let compositor = client.compositor.clone().expect("wl_compositor bound");
-    let wm_base = client.wm_base.clone().expect("xdg_wm_base bound");
-    let ct_mgr = client
-        .content_type_mgr
-        .clone()
-        .expect("wp_content_type_manager_v1 bound");
+    let (compositor, wm_base) = client.window_globals();
+    let ct_mgr = client.content_type_manager();
 
     let surface = compositor.create_surface(&qh, ());
     let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
@@ -226,9 +281,8 @@ fn headless_wayland_presentation_feedback_delivery_discard_and_lockscreen_censor
         "wp_presentation must advertise CLOCK_MONOTONIC by default"
     );
 
-    let compositor = client.compositor.clone().expect("wl_compositor bound");
-    let wm_base = client.wm_base.clone().expect("xdg_wm_base bound");
-    let presentation = client.presentation.clone().expect("wp_presentation bound");
+    let (compositor, wm_base) = client.window_globals();
+    let presentation = client.presentation();
 
     let surface = compositor.create_surface(&qh, ());
     let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
@@ -306,13 +360,9 @@ fn bufferless_presentation_feedback_and_content_type_commits_mark_needs_redraw()
     let (mut display, mut state, mut transport, mut client) = setup_headless_client();
     let qh = transport.queue.handle();
 
-    let compositor = client.compositor.clone().expect("wl_compositor bound");
-    let wm_base = client.wm_base.clone().expect("xdg_wm_base bound");
-    let presentation = client.presentation.clone().expect("wp_presentation bound");
-    let ct_mgr = client
-        .content_type_mgr
-        .clone()
-        .expect("wp_content_type_manager_v1 bound");
+    let (compositor, wm_base) = client.window_globals();
+    let presentation = client.presentation();
+    let ct_mgr = client.content_type_manager();
 
     let surface = compositor.create_surface(&qh, ());
     let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());

@@ -9,10 +9,10 @@ mod content_type;
 mod tearing;
 mod timing;
 mod visibility;
-pub use async_flip::{DrmAsyncFlipCaps, DrmPrimaryPlaneAsyncProps};
 
+pub use async_flip::{DrmAsyncFlipCaps, DrmPrimaryPlaneAsyncProps};
 pub use content_type::{DrmContentTypeController, DrmContentTypeEnumValues, surface_content_type};
-use tearing::TearingControlSurfaceData;
+use tearing::DetachReason;
 pub use tearing::{
     TearingControlCachedState, TearingControlState, surface_presentation_hint,
     surface_wants_async_flip,
@@ -36,18 +36,15 @@ use smithay::{
             presentation_time::server::wp_presentation_feedback,
             tearing_control::v1::server::{
                 wp_tearing_control_manager_v1::{self, WpTearingControlManagerV1},
-                wp_tearing_control_v1::{self, PresentationHint, WpTearingControlV1},
+                wp_tearing_control_v1::{self, WpTearingControlV1},
             },
         },
         wayland_server::{
-            Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum, Weak,
+            Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, WEnum, Weak,
             backend::ClientId, protocol::wl_surface::WlSurface,
         },
     },
-    wayland::{
-        compositor::with_states,
-        presentation::{PresentationFeedbackCallback, Refresh},
-    },
+    wayland::presentation::{PresentationFeedbackCallback, Refresh},
 };
 
 use crate::state::KylverState;
@@ -289,29 +286,7 @@ impl Dispatch<WpTearingControlManagerV1, ()> for KylverState {
     ) {
         match request {
             wp_tearing_control_manager_v1::Request::GetTearingControl { id, surface } => {
-                let already_attached = with_states(&surface, |states| {
-                    states
-                        .data_map
-                        .insert_if_missing_threadsafe(TearingControlSurfaceData::new);
-                    states
-                        .data_map
-                        .get::<TearingControlSurfaceData>()
-                        .is_some_and(TearingControlSurfaceData::is_attached)
-                });
-                if already_attached {
-                    manager.post_error(
-                        wp_tearing_control_manager_v1::Error::TearingControlExists,
-                        "wl_surface already has a wp_tearing_control_v1 object attached",
-                    );
-                } else {
-                    let obj = data_init.init(id, surface.downgrade());
-                    let obj_id = obj.id();
-                    with_states(&surface, |states| {
-                        if let Some(data) = states.data_map.get::<TearingControlSurfaceData>() {
-                            data.set_attached(obj_id);
-                        }
-                    });
-                }
+                tearing::attach(manager, id, &surface, data_init);
             }
             wp_tearing_control_manager_v1::Request::Destroy => {}
             _ => {}
@@ -334,34 +309,10 @@ impl Dispatch<WpTearingControlV1, Weak<WlSurface>> for KylverState {
                 let WEnum::Value(hint) = hint else {
                     return;
                 };
-                let Ok(surface) = data.upgrade() else {
-                    return;
-                };
-                with_states(&surface, |states| {
-                    states
-                        .cached_state
-                        .get::<TearingControlCachedState>()
-                        .pending()
-                        .hint = hint;
-                });
+                tearing::set_hint(data, hint);
             }
             wp_tearing_control_v1::Request::Destroy => {
-                let Ok(surface) = data.upgrade() else {
-                    return;
-                };
-                let obj_id = resource.id();
-                with_states(&surface, |states| {
-                    if let Some(surface_data) = states.data_map.get::<TearingControlSurfaceData>() {
-                        surface_data.clear_if_matching(&obj_id);
-                    }
-                    // Spec: destroying wp_tearing_control_v1 reverts the presentation hint to
-                    // vsync on the next wl_surface.commit.
-                    states
-                        .cached_state
-                        .get::<TearingControlCachedState>()
-                        .pending()
-                        .hint = PresentationHint::Vsync;
-                });
+                tearing::detach(resource, data, DetachReason::DestroyRequest);
             }
             _ => {}
         }
@@ -373,23 +324,7 @@ impl Dispatch<WpTearingControlV1, Weak<WlSurface>> for KylverState {
         resource: &WpTearingControlV1,
         data: &Weak<WlSurface>,
     ) {
-        let Ok(surface) = data.upgrade() else {
-            return;
-        };
-        let obj_id = resource.id();
-        with_states(&surface, |states| {
-            let cleared = states
-                .data_map
-                .get::<TearingControlSurfaceData>()
-                .is_some_and(|surface_data| surface_data.clear_if_matching(&obj_id));
-            if cleared {
-                states
-                    .cached_state
-                    .get::<TearingControlCachedState>()
-                    .pending()
-                    .hint = PresentationHint::Vsync;
-            }
-        });
+        tearing::detach(resource, data, DetachReason::ResourceDestroyed);
     }
 }
 
@@ -434,29 +369,21 @@ mod tests {
     mod drm;
     mod wayland;
 
-    use crate::state::{ClientState, KylverState};
-    use kylver_core::Size;
     use smithay::reexports::drm::{
         Device as BasicDrmDevice,
         control::{
             AtomicCommitFlags, Device as ControlDevice, PageFlipFlags, PageFlipTarget,
-            ResourceHandle, atomic::AtomicModeReq, connector, crtc, framebuffer, plane, property,
+            ResourceHandle, atomic::AtomicModeReq, crtc, framebuffer, property,
         },
     };
-    use smithay::reexports::wayland_server::Display;
     use std::{
         cell::RefCell,
         fs::File,
         io,
-        num::NonZeroU32,
-        os::{
-            fd::{AsFd, BorrowedFd},
-            unix::net::UnixStream,
-        },
-        sync::Arc,
+        os::fd::{AsFd, BorrowedFd},
     };
     use wayland_client::{
-        Connection, Dispatch, EventQueue, QueueHandle,
+        Connection, Dispatch, QueueHandle,
         protocol::{wl_compositor, wl_output, wl_registry, wl_surface},
     };
     use wayland_protocols::{
@@ -551,26 +478,6 @@ mod tests {
         }
     }
 
-    fn test_connector() -> connector::Handle {
-        connector::Handle::from(NonZeroU32::new(11).expect("non-zero connector"))
-    }
-
-    fn test_crtc() -> crtc::Handle {
-        crtc::Handle::from(NonZeroU32::new(22).expect("non-zero crtc"))
-    }
-
-    fn test_plane() -> plane::Handle {
-        plane::Handle::from(NonZeroU32::new(33).expect("non-zero plane"))
-    }
-
-    fn test_fb() -> framebuffer::Handle {
-        framebuffer::Handle::from(NonZeroU32::new(44).expect("non-zero fb"))
-    }
-
-    fn test_prop(n: u32) -> property::Handle {
-        property::Handle::from(NonZeroU32::new(n).expect("non-zero prop"))
-    }
-
     // ------------------------------------------------------------------------
     // Headless Wayland wire tests for wp_presentation, wp_tearing_control_v1, wp_content_type_v1
     // ------------------------------------------------------------------------
@@ -596,6 +503,24 @@ mod tests {
         sync_output_count: usize,
         presented_events: Vec<PresentedEvent>,
         discarded_count: usize,
+    }
+
+    impl PresentationTestClient {
+        fn window_globals(&self) -> (wl_compositor::WlCompositor, xdg_wm_base::XdgWmBase) {
+            let compositor = self.compositor.clone().expect("wl_compositor bound");
+            let wm_base = self.wm_base.clone().expect("xdg_wm_base bound");
+            (compositor, wm_base)
+        }
+
+        fn presentation(&self) -> wp_presentation::WpPresentation {
+            self.presentation.clone().expect("wp_presentation bound")
+        }
+
+        fn content_type_manager(&self) -> wp_content_type_manager_v1::WpContentTypeManagerV1 {
+            self.content_type_mgr
+                .clone()
+                .expect("wp_content_type_manager_v1 bound")
+        }
     }
 
     impl Dispatch<wl_registry::WlRegistry, ()> for PresentationTestClient {
@@ -638,39 +563,9 @@ mod tests {
         }
     }
 
-    impl Dispatch<wl_compositor::WlCompositor, ()> for PresentationTestClient {
-        fn event(
-            _: &mut Self,
-            _: &wl_compositor::WlCompositor,
-            _: wl_compositor::Event,
-            (): &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-        }
-    }
-    impl Dispatch<wl_surface::WlSurface, ()> for PresentationTestClient {
-        fn event(
-            _: &mut Self,
-            _: &wl_surface::WlSurface,
-            _: wl_surface::Event,
-            (): &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-        }
-    }
-    impl Dispatch<wl_output::WlOutput, ()> for PresentationTestClient {
-        fn event(
-            _: &mut Self,
-            _: &wl_output::WlOutput,
-            _: wl_output::Event,
-            (): &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-        }
-    }
+    wayland_client::delegate_noop!(PresentationTestClient: ignore wl_compositor::WlCompositor);
+    wayland_client::delegate_noop!(PresentationTestClient: ignore wl_surface::WlSurface);
+    wayland_client::delegate_noop!(PresentationTestClient: ignore wl_output::WlOutput);
     impl Dispatch<xdg_wm_base::XdgWmBase, ()> for PresentationTestClient {
         fn event(
             _: &mut Self,
@@ -699,17 +594,7 @@ mod tests {
             }
         }
     }
-    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for PresentationTestClient {
-        fn event(
-            _: &mut Self,
-            _: &xdg_toplevel::XdgToplevel,
-            _: xdg_toplevel::Event,
-            (): &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-        }
-    }
+    wayland_client::delegate_noop!(PresentationTestClient: ignore xdg_toplevel::XdgToplevel);
     impl Dispatch<wp_presentation::WpPresentation, ()> for PresentationTestClient {
         fn event(
             state: &mut Self,
@@ -763,108 +648,8 @@ mod tests {
             }
         }
     }
-    impl Dispatch<wp_tearing_control_manager_v1::WpTearingControlManagerV1, ()>
-        for PresentationTestClient
-    {
-        fn event(
-            _: &mut Self,
-            _: &wp_tearing_control_manager_v1::WpTearingControlManagerV1,
-            _: wp_tearing_control_manager_v1::Event,
-            (): &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-        }
-    }
-    impl Dispatch<client_tearing::WpTearingControlV1, ()> for PresentationTestClient {
-        fn event(
-            _: &mut Self,
-            _: &client_tearing::WpTearingControlV1,
-            _: client_tearing::Event,
-            (): &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-        }
-    }
-    impl Dispatch<wp_content_type_manager_v1::WpContentTypeManagerV1, ()> for PresentationTestClient {
-        fn event(
-            _: &mut Self,
-            _: &wp_content_type_manager_v1::WpContentTypeManagerV1,
-            _: wp_content_type_manager_v1::Event,
-            (): &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-        }
-    }
-    impl Dispatch<client_content_type::WpContentTypeV1, ()> for PresentationTestClient {
-        fn event(
-            _: &mut Self,
-            _: &client_content_type::WpContentTypeV1,
-            _: client_content_type::Event,
-            (): &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-        }
-    }
-
-    struct ClientTransport {
-        queue: EventQueue<PresentationTestClient>,
-        conn: Connection,
-    }
-
-    impl ClientTransport {
-        fn pump(
-            &mut self,
-            display: &mut Display<KylverState>,
-            state: &mut KylverState,
-            client: &mut PresentationTestClient,
-        ) {
-            for _ in 0..4 {
-                let _ = self.conn.flush();
-                display.dispatch_clients(state).expect("dispatch server");
-                display.flush_clients().expect("flush server");
-                if let Some(guard) = self.queue.prepare_read() {
-                    let _ = guard.read();
-                }
-                let _ = self.queue.dispatch_pending(client);
-            }
-        }
-    }
-
-    fn setup_headless_client() -> (
-        Display<KylverState>,
-        KylverState,
-        ClientTransport,
-        PresentationTestClient,
-    ) {
-        let mut display: Display<KylverState> = Display::new().expect("create display");
-        let mut state = KylverState::new(
-            display.handle(),
-            "kylver-presentation-test".to_owned(),
-            Size::new(1920, 1080),
-            false,
-            None,
-            None,
-            None,
-        )
-        .expect("init KylverState");
-
-        let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
-        let _server_client = display
-            .handle()
-            .insert_client(server_sock, Arc::new(ClientState::default()))
-            .expect("insert client");
-
-        let conn = Connection::from_socket(client_sock).expect("connect client");
-        let queue = conn.new_event_queue::<PresentationTestClient>();
-        let qh = queue.handle();
-        let mut client = PresentationTestClient::default();
-        let _registry = conn.display().get_registry(&qh, ());
-        let mut transport = ClientTransport { queue, conn };
-        transport.pump(&mut display, &mut state, &mut client);
-        (display, state, transport, client)
-    }
+    wayland_client::delegate_noop!(PresentationTestClient: ignore wp_tearing_control_manager_v1::WpTearingControlManagerV1);
+    wayland_client::delegate_noop!(PresentationTestClient: ignore client_tearing::WpTearingControlV1);
+    wayland_client::delegate_noop!(PresentationTestClient: ignore wp_content_type_manager_v1::WpContentTypeManagerV1);
+    wayland_client::delegate_noop!(PresentationTestClient: ignore client_content_type::WpContentTypeV1);
 }
