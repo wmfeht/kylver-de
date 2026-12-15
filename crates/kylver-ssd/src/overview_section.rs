@@ -98,19 +98,8 @@ pub fn overview_section_header_cache_key(
     theme_revision: u64,
 ) -> u64 {
     let width = quantize_section_header_width(spec.width);
-    let badge = spec
-        .badge
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
     let mut hasher = Fnv1a::new(b"kylver:overview-section-header:v1");
-    hasher.mix_str(&spec.label);
-    if let Some(b) = badge {
-        hasher.mix_u32(1);
-        hasher.mix_str(b);
-    } else {
-        hasher.mix_u32(0);
-    }
+    HeaderContent::from(spec).hash_text(&mut hasher);
     hasher.mix_u32(width);
     hasher.mix_u32(OVERVIEW_SECTION_HEADER_HEIGHT);
     let flags = u32::from(spec.accent) | (u32::from(spec.is_empty_placeholder) << 1);
@@ -141,72 +130,13 @@ pub(crate) fn build_section_header_el(
     accent: bool,
     height: u32,
 ) -> El {
-    let kit = &look.kit;
-    let label_text = label.trim().to_uppercase();
-    let label_color = if accent {
-        look.text_accent
-    } else {
-        look.text_muted
+    let content = HeaderContent {
+        label,
+        badge,
+        accent,
     };
-
-    let label_style = TextStyle {
-        size: 11.0,
-        weight: 600.0,
-        ..kit.ty.small_medium
-    }
-    .tracking(0.88)
-    .lh(16.0);
-
-    let mut left_group = row()
-        .items_center()
-        .gap(8.0)
-        .shrink()
-        .min_w(0.0)
-        .child(text(label_text).font(label_style).color(label_color));
-
-    if let Some(badge_text) = badge.map(str::trim).filter(|s| !s.is_empty()) {
-        let (fill, border, fg) = if accent {
-            (
-                kit.alpha(look.accent, 0.16),
-                kit.alpha(look.border_accent, 0.45),
-                look.text_accent,
-            )
-        } else {
-            (
-                look.fill.muted,
-                look.border_subtle.alpha(0.65),
-                look.text_muted,
-            )
-        };
-        let badge_el = row()
-            .h(18.0)
-            .px(6.0)
-            .center()
-            .radius(look.round(5.0))
-            .fill(fill)
-            .border(1.0, border)
-            .a11y_hidden()
-            .child(
-                text(badge_text.to_uppercase())
-                    .font(
-                        TextStyle {
-                            size: 9.5,
-                            weight: 600.0,
-                            ..kit.ty.small_medium
-                        }
-                        .tracking(0.6),
-                    )
-                    .color(fg),
-            );
-        left_group = left_group.child(badge_el);
-    }
-
-    let hairline = el()
-        .grow(1.0)
-        .min_w(8.0)
-        .h(1.0)
-        .fill(look.border_subtle.alpha(0.55))
-        .a11y_hidden();
+    let left_group = content.build_group(look);
+    let hairline = section_hairline(look);
 
     row()
         .w_full()
@@ -217,20 +147,138 @@ pub(crate) fn build_section_header_el(
         .child(hairline)
 }
 
+fn section_hairline(look: &KylverLook) -> El {
+    el().grow(1.0)
+        .min_w(8.0)
+        .h(1.0)
+        .fill(look.border_subtle.alpha(0.55))
+        .a11y_hidden()
+}
+
+struct HeaderContent<'a> {
+    label: &'a str,
+    badge: Option<&'a str>,
+    accent: bool,
+}
+
+impl<'a> From<&'a OverviewSectionHeaderSpec> for HeaderContent<'a> {
+    fn from(spec: &'a OverviewSectionHeaderSpec) -> Self {
+        Self {
+            label: &spec.label,
+            badge: spec.badge.as_deref(),
+            accent: spec.accent,
+        }
+    }
+}
+
+impl HeaderContent<'_> {
+    fn hash_text(&self, hasher: &mut Fnv1a) {
+        let badge = self.normalized_badge();
+        hasher.mix_str(self.label);
+        if let Some(b) = badge {
+            hasher.mix_u32(1);
+            hasher.mix_str(b);
+        } else {
+            hasher.mix_u32(0);
+        }
+    }
+
+    fn normalized_badge(&self) -> Option<&str> {
+        self.badge.map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    fn foreground(&self, look: &KylverLook) -> rune::Color {
+        if self.accent {
+            look.text_accent
+        } else {
+            look.text_muted
+        }
+    }
+
+    fn build_group(&self, look: &KylverLook) -> El {
+        let label = self.label.trim().to_uppercase();
+        let color = self.foreground(look);
+        let style = section_label_style(look);
+        let group = row()
+            .items_center()
+            .gap(8.0)
+            .shrink()
+            .min_w(0.0)
+            .child(text(label).font(style).color(color));
+        match self.build_badge(look) {
+            Some(badge) => group.child(badge),
+            None => group,
+        }
+    }
+
+    fn badge_colors(&self, look: &KylverLook) -> (rune::Color, rune::Color) {
+        if self.accent {
+            (
+                look.kit.alpha(look.accent, 0.16),
+                look.kit.alpha(look.border_accent, 0.45),
+            )
+        } else {
+            (look.fill.muted, look.border_subtle.alpha(0.65))
+        }
+    }
+
+    fn build_badge(&self, look: &KylverLook) -> Option<El> {
+        let badge_text = self.normalized_badge()?;
+        let (fill, border) = self.badge_colors(look);
+        let fg = self.foreground(look);
+        let badge = row()
+            .h(18.0)
+            .px(6.0)
+            .center()
+            .radius(look.round(5.0))
+            .fill(fill)
+            .border(1.0, border)
+            .a11y_hidden()
+            .child(
+                text(badge_text.to_uppercase())
+                    .font(section_badge_style(look))
+                    .color(fg),
+            );
+        Some(badge)
+    }
+}
+
+fn section_label_style(look: &KylverLook) -> TextStyle {
+    TextStyle {
+        size: 11.0,
+        weight: 600.0,
+        ..look.kit.ty.small_medium
+    }
+    .tracking(0.88)
+    .lh(16.0)
+}
+
+fn section_badge_style(look: &KylverLook) -> TextStyle {
+    TextStyle {
+        size: 9.5,
+        weight: 600.0,
+        ..look.kit.ty.small_medium
+    }
+    .tracking(0.6)
+}
+
+fn workspace_hint_style(look: &KylverLook) -> TextStyle {
+    TextStyle {
+        size: 12.0,
+        weight: 400.0,
+        ..look.kit.ty.ui
+    }
+    .lh(16.0)
+}
+
 /// Builds the Rune [`El`] tree for the compact inline empty-workspace hint strip rendered beneath
 /// an empty active workspace section header.
 pub(crate) fn build_empty_workspace_hint_el(look: &KylverLook, height: u32) -> El {
-    let kit = &look.kit;
     let strip_h = height as f32;
     let radius = look.round(10.0).min(strip_h * 0.5);
     let fill = panel_translucent(look.bg_raised, 0.48);
 
-    let hint_style = TextStyle {
-        size: 12.0,
-        weight: 400.0,
-        ..kit.ty.ui
-    }
-    .lh(16.0);
+    let hint_style = workspace_hint_style(look);
 
     row()
         .w_full()
