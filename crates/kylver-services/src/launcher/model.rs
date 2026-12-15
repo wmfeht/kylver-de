@@ -581,22 +581,23 @@ impl MenuTree {
     /// Returns an empty vector for `"root"` or unknown IDs.
     #[must_use]
     pub fn ancestor_path(&self, id: &str) -> Vec<String> {
-        if id.is_empty() || id == "root" || !self.items.contains_key(id) {
+        if matches!(id, "" | "root") {
             return Vec::new();
         }
         let mut chain = Vec::new();
         let mut current = self.get(id);
-        let mut guard = 0;
         while let Some(entry) = current {
-            if entry.id == "root" || guard >= 32 || chain.iter().any(|seen| seen == &entry.id) {
+            if entry.id == "root" || chain.len() >= 32 {
+                break;
+            }
+            if chain.contains(&entry.id) {
                 break;
             }
             chain.push(entry.id.clone());
-            if entry.parent.is_empty() || entry.parent == "root" {
+            if matches!(entry.parent.as_str(), "" | "root") {
                 break;
             }
             current = self.get(&entry.parent);
-            guard += 1;
         }
         chain.reverse();
         chain
@@ -607,14 +608,12 @@ impl MenuTree {
     pub fn depth_for(&self, id: &str) -> usize {
         let mut depth = 0;
         let mut current = self.get(id);
-        let mut guard = 0;
         while let Some(entry) = current {
-            if entry.parent.is_empty() || entry.parent == "root" || guard >= 32 {
+            if matches!(entry.parent.as_str(), "" | "root") || depth >= 32 {
                 break;
             }
             depth += 1;
             current = self.get(&entry.parent);
-            guard += 1;
         }
         depth
     }
