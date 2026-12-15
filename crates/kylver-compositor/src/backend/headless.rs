@@ -44,7 +44,7 @@ use crate::{
     },
     signals::ShutdownSignalWatcher,
     spawn_initial_command,
-    state::{ClientState, KylverState},
+    state::{BackendStartup, ClientState, KylverState},
     write_ready_file,
 };
 
@@ -598,22 +598,13 @@ fn run_loop(
         };
 
         let (socket, socket_name, socket_path) = bind_socket(config.socket_name.as_deref())?;
-        let theme_store = match config.user_theme_path.clone() {
-            Some(path) => kylver_tokens::ThemeStore::load_from_paths(None, Some(path)),
-            None => kylver_tokens::ThemeStore::load_default(),
-        };
-        let mut state = KylverState::new_with_config_paths(
+        let backend = BackendStartup {
             display_handle,
-            socket_name.clone(),
-            config.initial_size,
-            false,
-            config.layouts_dir.as_deref(),
-            config.workflows_dir.as_deref(),
-            config.active_layout.as_deref(),
-            theme_store,
-            config.keybinds_path.clone(),
-            config.settings_socket_path.clone(),
-        )?;
+            socket_name: socket_name.clone(),
+            initial_size: config.initial_size,
+            track_renderer_buffers: false,
+        };
+        let mut state = KylverState::from_backend(backend, &config)?;
         state.headless_mode = true;
 
         let control_socket_target = if let Some(explicit) = config.control_socket.as_deref() {

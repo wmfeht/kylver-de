@@ -8,7 +8,9 @@ use super::{
     session::{InitialOutput, Session},
 };
 use crate::{
-    CompositorConfig, SdNotifyGuard, signals::ShutdownSignalWatcher, state::KylverState,
+    CompositorConfig, SdNotifyGuard,
+    signals::ShutdownSignalWatcher,
+    state::{BackendStartup, KylverState},
     write_ready_file,
 };
 use anyhow::Context;
@@ -131,22 +133,13 @@ fn create_state(
     socket_name: &str,
     host: &HostWindow,
 ) -> anyhow::Result<KylverState> {
-    let theme_store = match config.user_theme_path.clone() {
-        Some(path) => kylver_tokens::ThemeStore::load_from_paths(None, Some(path)),
-        None => kylver_tokens::ThemeStore::load_default(),
-    };
-    let mut state = KylverState::new_with_config_paths(
+    let backend = BackendStartup {
         display_handle,
-        socket_name.to_owned(),
-        host.initial_size,
-        true,
-        config.layouts_dir.as_deref(),
-        config.workflows_dir.as_deref(),
-        config.active_layout.as_deref(),
-        theme_store,
-        config.keybinds_path.clone(),
-        config.settings_socket_path.clone(),
-    )?;
+        socket_name: socket_name.to_owned(),
+        initial_size: host.initial_size,
+        track_renderer_buffers: true,
+    };
+    let mut state = KylverState::from_backend(backend, config)?;
     let _ = apply_nested_scale_120(&mut state, host.initial_scale_120);
     Ok(state)
 }
