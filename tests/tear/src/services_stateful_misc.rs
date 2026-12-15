@@ -1,3 +1,5 @@
+mod idle;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,8 +11,7 @@ use kylver_services::editor::{
 };
 use kylver_services::icon_lookup::{XdgIconCache, is_symbolic_icon};
 use kylver_services::idle::{
-    IdleAction, IdleMonitorConfig, IdleNotificationKind, IdleStateMachine,
-    ScreenSaverInhibitRegistry,
+    IdleMonitorConfig, IdleNotificationKind, IdleStateMachine, ScreenSaverInhibitRegistry,
 };
 use kylver_services::power::{BatteryUsageHistory, BatteryUsageSample};
 use kylver_services::thumbnails::{
@@ -463,15 +464,16 @@ impl Host for MiscHost {
                 screensaver_secs,
                 lock_secs,
             } => {
-                let (action, _) = app.idle_sm.set_config(IdleMonitorConfig {
+                let (actions, _) = app.idle_sm.set_config(IdleMonitorConfig {
                     enabled,
                     screensaver_secs,
                     lock_secs,
+                    ..IdleMonitorConfig::default()
                 });
-                if let Some(IdleAction::StartScreensaver | IdleAction::Lock) = action {
+                if actions.iter().any(idle::starts_stage) {
                     app.err = Some((
                         "idle-config-never-starts-action".to_owned(),
-                        format!("set_config unexpectedly returned {action:?}"),
+                        format!("set_config unexpectedly returned {actions:?}"),
                     ));
                 }
             }
@@ -549,14 +551,12 @@ impl Host for MiscHost {
             MiscAction::IdleNotify { screensaver, idled } => {
                 let was_inhibited = app.idle_sm.is_inhibited();
                 let kind = if screensaver {
-                    IdleNotificationKind::Screensaver
+                    IdleNotificationKind::Dim
                 } else {
                     IdleNotificationKind::Lock
                 };
                 let act = app.idle_sm.handle_notification(kind, idled);
-                if was_inhibited
-                    && matches!(act, Some(IdleAction::StartScreensaver | IdleAction::Lock))
-                {
+                if was_inhibited && act.iter().any(idle::starts_stage) {
                     app.err = Some((
                         "idle-inhibit-blocks-actions".to_owned(),
                         format!("emitted {act:?} while inhibited"),
@@ -874,13 +874,7 @@ impl Test for ServicesStatefulMiscTest {
 
         // IdleStateMachine continuous invariants:
         let st = app.idle_sm.status();
-        // 1. Screensaver and lock screen must never be simultaneously active.
-        if st.screensaver_started && app.idle_sm.is_locked() {
-            return Err(Failure::assert(
-                "idle-screensaver-lock-mutex",
-                "screensaver_started and locked both true simultaneously".to_owned(),
-            ));
-        }
+        idle::check_timers(&app.idle_sm, &st)?;
         // 2. If inhibited, screensaver must never be active!
         if app.idle_sm.is_inhibited() && st.screensaver_started {
             return Err(Failure::assert(
