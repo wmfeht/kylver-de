@@ -280,28 +280,11 @@ mod tests {
             }
         }
     }
-    impl Dispatch<wl_compositor::WlCompositor, ()> for AppClient {
-        fn event(
-            _: &mut Self,
-            _: &wl_compositor::WlCompositor,
-            _: wl_compositor::Event,
-            (): &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-        }
-    }
-    impl Dispatch<wl_surface::WlSurface, ()> for AppClient {
-        fn event(
-            _: &mut Self,
-            _: &wl_surface::WlSurface,
-            _: wl_surface::Event,
-            (): &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-        }
-    }
+
+    wayland_client::delegate_noop!(AppClient: ignore wl_compositor::WlCompositor);
+    wayland_client::delegate_noop!(AppClient: ignore wl_surface::WlSurface);
+    wayland_client::delegate_noop!(AppClient: ignore xdg_toplevel::XdgToplevel);
+
     impl Dispatch<xdg_wm_base::XdgWmBase, ()> for AppClient {
         fn event(
             _: &mut Self,
@@ -316,6 +299,7 @@ mod tests {
             }
         }
     }
+
     impl Dispatch<xdg_surface::XdgSurface, ()> for AppClient {
         fn event(
             _: &mut Self,
@@ -325,20 +309,10 @@ mod tests {
             _: &Connection,
             _: &QueueHandle<Self>,
         ) {
-            if let xdg_surface::Event::Configure { serial } = event {
-                xdg_surf.ack_configure(serial);
-            }
-        }
-    }
-    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for AppClient {
-        fn event(
-            _: &mut Self,
-            _: &xdg_toplevel::XdgToplevel,
-            _: xdg_toplevel::Event,
-            (): &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
+            let xdg_surface::Event::Configure { serial } = event else {
+                return;
+            };
+            xdg_surf.ack_configure(serial);
         }
     }
 
@@ -372,22 +346,142 @@ mod tests {
         }
     }
 
-    fn pump_three(
-        display: &mut Display<KylverState>,
-        state: &mut KylverState,
-        app: &mut ClientEndpoint<AppClient>,
-        obs: &mut ClientEndpoint<ObserverClient>,
-        sbx: &mut ClientEndpoint<ObserverClient>,
-    ) {
-        for _ in 0..5 {
-            app.flush();
-            obs.flush();
-            sbx.flush();
-            display.dispatch_clients(state).expect("dispatch server");
-            display.flush_clients().expect("flush server");
-            app.read_and_dispatch();
-            obs.read_and_dispatch();
-            sbx.read_and_dispatch();
+    struct Clients<'a> {
+        display: &'a mut Display<KylverState>,
+        app: &'a mut ClientEndpoint<AppClient>,
+        obs: &'a mut ClientEndpoint<ObserverClient>,
+        sbx: &'a mut ClientEndpoint<ObserverClient>,
+    }
+
+    impl Clients<'_> {
+        fn pump(&mut self, state: &mut KylverState) {
+            for _ in 0..5 {
+                self.app.flush();
+                self.obs.flush();
+                self.sbx.flush();
+                self.display
+                    .dispatch_clients(state)
+                    .expect("dispatch server");
+                self.display.flush_clients().expect("flush server");
+                self.app.read_and_dispatch();
+                self.obs.read_and_dispatch();
+                self.sbx.read_and_dispatch();
+            }
+        }
+
+        fn assert_sandbox_gating(&self) {
+            assert!(
+                self.obs.state.saw_foreign_list_global && self.obs.state.foreign_list.is_some(),
+                "non-sandboxed client must see and bind ext_foreign_toplevel_list_v1"
+            );
+            assert!(
+                !self.sbx.state.saw_foreign_list_global && self.sbx.state.foreign_list.is_none(),
+                "sandboxed client must be blocked from viewing ext_foreign_toplevel_list_v1"
+            );
+        }
+
+        fn assert_terminal_advertised(&self) {
+            assert_eq!(self.obs.state.handles.len(), 1);
+            let rec = &self.obs.state.handles[0].1;
+            assert!(
+                rec.identifier.as_deref().is_some_and(|s| !s.is_empty()),
+                "ext_foreign_toplevel_handle_v1 must emit a non-empty identifier"
+            );
+            assert_eq!(rec.title.as_deref(), Some("Kylver Terminal"));
+            assert_eq!(rec.app_id.as_deref(), Some("org.kylver.Terminal"));
+            assert!(rec.done_count >= 1);
+            assert!(!rec.closed);
+        }
+
+        fn check_window_lifecycle(
+            &mut self,
+            state: &mut KylverState,
+            app_qh: &QueueHandle<AppClient>,
+        ) {
+            // App maps a Wayland xdg_toplevel with title and app_id.
+            let compositor = self.app.state.compositor.clone().expect("wl_compositor");
+            let wm_base = self.app.state.wm_base.clone().expect("xdg_wm_base");
+            let surface = compositor.create_surface(app_qh, ());
+            let xdg_surface = wm_base.get_xdg_surface(&surface, app_qh, ());
+            let toplevel = xdg_surface.get_toplevel(app_qh, ());
+            toplevel.set_title("Kylver Terminal".to_owned());
+            toplevel.set_app_id("org.kylver.Terminal".to_owned());
+            surface.commit();
+
+            self.pump(state);
+
+            let win_id = *state.windows.keys().next().expect("toplevel registered");
+            assert!(state.foreign_toplevels.contains(win_id));
+            self.assert_terminal_advertised();
+
+            // Server-side `resolve_foreign_toplevel_window_id` resolves the exact compositor WindowId.
+            let server_resources = state
+                .foreign_toplevels
+                .handle(win_id)
+                .expect("foreign toplevel handle")
+                .resources();
+            assert_eq!(server_resources.len(), 1);
+            assert_eq!(
+                resolve_foreign_toplevel_window_id(&server_resources[0]),
+                Some(win_id)
+            );
+
+            // Unchanged metadata sync must be deduplicated (no extra `done` spam).
+            let done_before = self.obs.state.handles[0].1.done_count;
+            assert!(!state.sync_window_metadata(win_id));
+            self.pump(state);
+            assert_eq!(self.obs.state.handles[0].1.done_count, done_before);
+
+            // Updating title emits new `title` + `done`.
+            toplevel.set_title("Kylver Terminal — vim".to_owned());
+            surface.commit();
+            self.pump(state);
+            assert_eq!(
+                self.obs.state.handles[0].1.title.as_deref(),
+                Some("Kylver Terminal — vim")
+            );
+            assert_eq!(self.obs.state.handles[0].1.done_count, done_before + 1);
+
+            // Destroying the toplevel emits `closed` and removes the registry entry.
+            toplevel.destroy();
+            xdg_surface.destroy();
+            surface.destroy();
+            self.pump(state);
+            assert!(!state.foreign_toplevels.contains(win_id));
+            assert!(self.obs.state.handles[0].1.closed);
+
+            self.check_x11_handle(state);
+        }
+
+        fn check_x11_handle(&mut self, state: &mut KylverState) {
+            // Registry also works identically for X11-managed WindowIds (register -> update -> remove).
+            let x11_win_id = state.core.allocate_window_id();
+            state.foreign_toplevels.register::<KylverState>(
+                &mut state.foreign_toplevel_list,
+                x11_win_id,
+                "Steam",
+                "steam",
+            );
+            self.pump(state);
+            assert_eq!(self.obs.state.handles.len(), 2);
+            assert_eq!(self.obs.state.handles[1].1.title.as_deref(), Some("Steam"));
+            assert_eq!(self.obs.state.handles[1].1.app_id.as_deref(), Some("steam"));
+            let x11_resources = state
+                .foreign_toplevels
+                .handle(x11_win_id)
+                .expect("x11 foreign handle")
+                .resources();
+            assert_eq!(
+                resolve_foreign_toplevel_window_id(&x11_resources[0]),
+                Some(x11_win_id)
+            );
+            assert!(
+                state
+                    .foreign_toplevels
+                    .remove(&mut state.foreign_toplevel_list, x11_win_id)
+            );
+            self.pump(state);
+            assert!(self.obs.state.handles[1].1.closed);
         }
     }
 
@@ -449,105 +543,14 @@ mod tests {
         let sbx_qh = sbx.queue.handle();
         let _sbx_reg = sbx.conn.display().get_registry(&sbx_qh, ());
 
-        pump_three(&mut display, &mut state, &mut app, &mut obs, &mut sbx);
-
-        assert!(
-            obs.state.saw_foreign_list_global && obs.state.foreign_list.is_some(),
-            "non-sandboxed client must see and bind ext_foreign_toplevel_list_v1"
-        );
-        assert!(
-            !sbx.state.saw_foreign_list_global && sbx.state.foreign_list.is_none(),
-            "sandboxed client must be blocked from viewing ext_foreign_toplevel_list_v1"
-        );
-
-        // App maps a Wayland xdg_toplevel with title and app_id.
-        let compositor = app.state.compositor.clone().expect("wl_compositor");
-        let wm_base = app.state.wm_base.clone().expect("xdg_wm_base");
-        let surface = compositor.create_surface(&app_qh, ());
-        let xdg_surface = wm_base.get_xdg_surface(&surface, &app_qh, ());
-        let toplevel = xdg_surface.get_toplevel(&app_qh, ());
-        toplevel.set_title("Kylver Terminal".to_owned());
-        toplevel.set_app_id("org.kylver.Terminal".to_owned());
-        surface.commit();
-
-        pump_three(&mut display, &mut state, &mut app, &mut obs, &mut sbx);
-
-        let win_id = *state.windows.keys().next().expect("toplevel registered");
-        assert!(state.foreign_toplevels.contains(win_id));
-        assert_eq!(obs.state.handles.len(), 1);
-        let rec = &obs.state.handles[0].1;
-        assert!(
-            rec.identifier.as_deref().is_some_and(|s| !s.is_empty()),
-            "ext_foreign_toplevel_handle_v1 must emit a non-empty identifier"
-        );
-        assert_eq!(rec.title.as_deref(), Some("Kylver Terminal"));
-        assert_eq!(rec.app_id.as_deref(), Some("org.kylver.Terminal"));
-        assert!(rec.done_count >= 1);
-        assert!(!rec.closed);
-
-        // Server-side `resolve_foreign_toplevel_window_id` resolves the exact compositor WindowId.
-        let server_resources = state
-            .foreign_toplevels
-            .handle(win_id)
-            .expect("foreign toplevel handle")
-            .resources();
-        assert_eq!(server_resources.len(), 1);
-        assert_eq!(
-            resolve_foreign_toplevel_window_id(&server_resources[0]),
-            Some(win_id)
-        );
-
-        // Unchanged metadata sync must be deduplicated (no extra `done` spam).
-        let done_before = obs.state.handles[0].1.done_count;
-        assert!(!state.sync_window_metadata(win_id));
-        pump_three(&mut display, &mut state, &mut app, &mut obs, &mut sbx);
-        assert_eq!(obs.state.handles[0].1.done_count, done_before);
-
-        // Updating title emits new `title` + `done`.
-        toplevel.set_title("Kylver Terminal — vim".to_owned());
-        surface.commit();
-        pump_three(&mut display, &mut state, &mut app, &mut obs, &mut sbx);
-        assert_eq!(
-            obs.state.handles[0].1.title.as_deref(),
-            Some("Kylver Terminal — vim")
-        );
-        assert_eq!(obs.state.handles[0].1.done_count, done_before + 1);
-
-        // Destroying the toplevel emits `closed` and removes the registry entry.
-        toplevel.destroy();
-        xdg_surface.destroy();
-        surface.destroy();
-        pump_three(&mut display, &mut state, &mut app, &mut obs, &mut sbx);
-        assert!(!state.foreign_toplevels.contains(win_id));
-        assert!(obs.state.handles[0].1.closed);
-
-        // Registry also works identically for X11-managed WindowIds (register -> update -> remove).
-        let x11_win_id = state.core.allocate_window_id();
-        state.foreign_toplevels.register::<KylverState>(
-            &mut state.foreign_toplevel_list,
-            x11_win_id,
-            "Steam",
-            "steam",
-        );
-        pump_three(&mut display, &mut state, &mut app, &mut obs, &mut sbx);
-        assert_eq!(obs.state.handles.len(), 2);
-        assert_eq!(obs.state.handles[1].1.title.as_deref(), Some("Steam"));
-        assert_eq!(obs.state.handles[1].1.app_id.as_deref(), Some("steam"));
-        let x11_resources = state
-            .foreign_toplevels
-            .handle(x11_win_id)
-            .expect("x11 foreign handle")
-            .resources();
-        assert_eq!(
-            resolve_foreign_toplevel_window_id(&x11_resources[0]),
-            Some(x11_win_id)
-        );
-        assert!(
-            state
-                .foreign_toplevels
-                .remove(&mut state.foreign_toplevel_list, x11_win_id)
-        );
-        pump_three(&mut display, &mut state, &mut app, &mut obs, &mut sbx);
-        assert!(obs.state.handles[1].1.closed);
+        let mut clients = Clients {
+            display: &mut display,
+            app: &mut app,
+            obs: &mut obs,
+            sbx: &mut sbx,
+        };
+        clients.pump(&mut state);
+        clients.assert_sandbox_gating();
+        clients.check_window_lifecycle(&mut state, &app_qh);
     }
 }
