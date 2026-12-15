@@ -24,13 +24,9 @@ struct MockClockSnapshot {
 }
 
 impl MockClockSnapshot {
-    fn from_parts(
-        date_iso: &str,
-        date_short: &str,
-        time_short: &str,
-        time_seconds: &str,
-        unix_seconds: i64,
-    ) -> Self {
+    fn from_parts(date: (&str, &str), time: (&str, &str), unix_seconds: i64) -> Self {
+        let (date_iso, date_short) = date;
+        let (time_short, time_seconds) = time;
         Self {
             time_short: time_short.to_owned(),
             time_seconds: time_seconds.to_owned(),
@@ -54,10 +50,8 @@ impl Default for ClockMockState {
     fn default() -> Self {
         Self {
             clock: MockClockSnapshot::from_parts(
-                "2025-12-10",
-                "Wed Dec 10",
-                "09:42",
-                "09:42:15",
+                ("2025-12-10", "Wed Dec 10"),
+                ("09:42", "09:42:15"),
                 1_765_359_735,
             ),
             tz_offsets: HashMap::new(),
@@ -376,21 +370,36 @@ fn manifest_declares_panel_capabilities_and_calendar_schema() {
 fn leap_year_feb_29_and_non_leap_feb_28_calendar_layout() {
     // 2024-02-29 is Thursday, ISO W09, Day 60 of 366.
     let bridge = Arc::new(ClockMockBridge::with_clock(MockClockSnapshot::from_parts(
-        "2024-02-29",
-        "Thu Feb 29",
-        "14:20",
-        "14:20:05",
+        ("2024-02-29", "Thu Feb 29"),
+        ("14:20", "14:20:05"),
         1_709_216_405,
     )));
     let mut mgr = load_clock_manager(bridge);
 
     let panel = render_panel_ok(&mut mgr);
+    assert_leap_day_hero(&panel);
+
+    // Year progress bar must be rendered by default.
+    assert!(find_node_by_key(&panel, "clock-year-progress").is_some());
+    assert_leap_month_grid(&panel);
+
+    // Advance 12 months to non-leap February 2025: Feb 28 exists, Feb 29 must NOT exist.
+    dispatch_ok(&mut mgr, "next_year", Value::Null);
+    let panel_2025 = render_panel_ok(&mut mgr);
+    let Some(title_node) = find_node_by_key(&panel_2025, "clock-month-title-text") else {
+        panic!("expected clock-month-title-text");
+    };
+    assert_eq!(first_text(title_node).as_deref(), Some("February 2025"));
+    assert_non_leap_month_end(&panel_2025);
+}
+
+fn assert_leap_day_hero(panel: &ViewNode) {
     let Some(ViewNode::PanelHero {
         props: hero_props,
         title: hero_title,
         subtitle: hero_subtitle,
         ..
-    }) = find_node_by_key(&panel, "clock-panel-hero")
+    }) = find_node_by_key(panel, "clock-panel-hero")
     else {
         panic!("expected PanelHero with key clock-panel-hero");
     };
@@ -400,16 +409,15 @@ fn leap_year_feb_29_and_non_leap_feb_28_calendar_layout() {
         action_handler(hero_props.events.on_press.as_ref()),
         Some("jump_today")
     );
+}
 
-    // Year progress bar must be rendered by default.
-    assert!(find_node_by_key(&panel, "clock-year-progress").is_some());
-
+fn assert_leap_month_grid(panel: &ViewNode) {
     // Grid must be 8 columns (W + 7 days) and contain 8 headers + 6*(1 week + 7 days) = 56 cells.
     let Some(ViewNode::Grid {
         columns,
         children: grid_cells,
         ..
-    }) = find_node_by_key(&panel, "clock-calendar-grid")
+    }) = find_node_by_key(panel, "clock-calendar-grid")
     else {
         panic!("expected clock-calendar-grid");
     };
@@ -420,7 +428,7 @@ fn leap_year_feb_29_and_non_leap_feb_28_calendar_layout() {
     let Some(ViewNode::Box {
         props: feb29_props,
         children: feb29_children,
-    }) = find_node_by_key(&panel, "clock-day-2024-02-29")
+    }) = find_node_by_key(panel, "clock-day-2024-02-29")
     else {
         panic!("leap day 2024-02-29 must exist in Feb 2024 calendar");
     };
@@ -432,7 +440,7 @@ fn leap_year_feb_29_and_non_leap_feb_28_calendar_layout() {
     let Some(ViewNode::Box {
         children: jan29_children,
         ..
-    }) = find_node_by_key(&panel, "clock-day-2024-01-29")
+    }) = find_node_by_key(panel, "clock-day-2024-01-29")
     else {
         panic!("leading overflow day 2024-01-29 must exist in Monday-start Feb 2024");
     };
@@ -441,17 +449,21 @@ fn leap_year_feb_29_and_non_leap_feb_28_calendar_layout() {
     } else {
         panic!("expected Text child for day cell");
     }
+}
 
-    // Advance 12 months to non-leap February 2025: Feb 28 exists, Feb 29 must NOT exist.
-    dispatch_ok(&mut mgr, "next_year", Value::Null);
-    let panel_2025 = render_panel_ok(&mut mgr);
-    let Some(title_node) = find_node_by_key(&panel_2025, "clock-month-title-text") else {
-        panic!("expected clock-month-title-text");
-    };
-    assert_eq!(first_text(title_node).as_deref(), Some("February 2025"));
-    assert!(find_node_by_key(&panel_2025, "clock-day-2025-02-28").is_some());
-    assert!(find_node_by_key(&panel_2025, "clock-day-2025-02-29").is_none());
-    assert!(find_node_by_key(&panel_2025, "clock-day-2025-03-01").is_some());
+fn assert_non_leap_month_end(panel: &ViewNode) {
+    assert!(find_node_by_key(panel, "clock-day-2025-02-28").is_some());
+    assert!(find_node_by_key(panel, "clock-day-2025-02-29").is_none());
+    assert!(find_node_by_key(panel, "clock-day-2025-03-01").is_some());
+}
+
+fn iso_week_labels(panel: &ViewNode) -> Vec<String> {
+    (0..6)
+        .filter_map(|row| {
+            let key = format!("clock-iso-w-{row}");
+            find_node_by_key(panel, &key).and_then(first_text)
+        })
+        .collect()
 }
 
 #[test]
@@ -489,7 +501,9 @@ fn iso_week_1_52_53_edge_cases_are_exact() {
 
     for (date_iso, date_short, unix_secs, expected_subtitle, expected_iso_row_week) in cases {
         let bridge = Arc::new(ClockMockBridge::with_clock(MockClockSnapshot::from_parts(
-            date_iso, date_short, "12:00", "12:00:00", unix_secs,
+            (date_iso, date_short),
+            ("12:00", "12:00:00"),
+            unix_secs,
         )));
         let mut mgr = load_clock_manager(bridge);
         let panel = render_panel_ok(&mut mgr);
@@ -505,12 +519,7 @@ fn iso_week_1_52_53_edge_cases_are_exact() {
             "hero ISO week subtitle mismatch for {date_iso}"
         );
 
-        let week_texts: Vec<String> = (0..6)
-            .filter_map(|row| {
-                let key = format!("clock-iso-w-{row}");
-                find_node_by_key(&panel, &key).and_then(first_text)
-            })
-            .collect();
+        let week_texts = iso_week_labels(&panel);
         assert_eq!(
             week_texts.len(),
             6,
@@ -521,18 +530,20 @@ fn iso_week_1_52_53_edge_cases_are_exact() {
             "expected ISO week {expected_iso_row_week} in grid weeks {week_texts:?} for {date_iso}"
         );
 
-        // Extra check for 2025-12-29: Dec 2025 must contain both W52 and W01 (of 2026).
-        if date_iso == "2025-12-29" {
-            assert!(
-                week_texts.contains(&"52".to_owned()) && week_texts.contains(&"01".to_owned()),
-                "Dec 2025 should span W52 and W01, got {week_texts:?}"
-            );
-        }
-        // Extra check for 2021-01-01: Jan 2021 row 0 is W53, row 1 is W01.
-        if date_iso == "2021-01-01" {
-            assert_eq!(week_texts[0], "53");
-            assert_eq!(week_texts[1], "01");
-        }
+        assert_iso_week_rollover(date_iso, &week_texts);
+    }
+}
+
+fn assert_iso_week_rollover(date_iso: &str, week_texts: &[String]) {
+    if date_iso == "2025-12-29" {
+        assert!(
+            week_texts.contains(&"52".to_owned()) && week_texts.contains(&"01".to_owned()),
+            "Dec 2025 should span W52 and W01, got {week_texts:?}"
+        );
+    }
+    if date_iso == "2021-01-01" {
+        assert_eq!(week_texts[0], "53");
+        assert_eq!(week_texts[1], "01");
     }
 }
 
@@ -542,10 +553,8 @@ fn monday_vs_sunday_week_start_alignment_and_toggle_persists_config() {
     // - Monday-start: leading = 3 -> grid starts Mon 2024-01-29
     // - Sunday-start: leading = 4 -> grid starts Sun 2024-01-28
     let bridge = Arc::new(ClockMockBridge::with_clock(MockClockSnapshot::from_parts(
-        "2024-02-15",
-        "Thu Feb 15",
-        "10:00",
-        "10:00:00",
+        ("2024-02-15", "Thu Feb 15"),
+        ("10:00", "10:00:00"),
         1_707_991_200,
     )));
     let mut mgr = load_clock_manager(Arc::clone(&bridge));
@@ -615,10 +624,8 @@ fn monday_vs_sunday_week_start_alignment_and_toggle_persists_config() {
 #[test]
 fn month_rollover_across_year_boundaries_keyboard_wheel_and_jump_today() {
     let bridge = Arc::new(ClockMockBridge::with_clock(MockClockSnapshot::from_parts(
-        "2025-12-15",
-        "Mon Dec 15",
-        "08:30",
-        "08:30:00",
+        ("2025-12-15", "Mon Dec 15"),
+        ("08:30", "08:30:00"),
         1_765_787_400,
     )));
     let mut mgr = load_clock_manager(Arc::clone(&bridge));
@@ -695,10 +702,8 @@ fn month_rollover_across_year_boundaries_keyboard_wheel_and_jump_today() {
 fn world_clocks_query_shell_tz_offset_and_skip_invalid_zones() {
     // 2026-06-15 20:30:00 UTC (days_from_civil(2026, 6, 15) = 20619 -> 20619*86400 + 20*3600 + 30*60 = 1_781_555_400)
     let bridge = Arc::new(ClockMockBridge::with_clock(MockClockSnapshot::from_parts(
-        "2026-06-15",
-        "Mon Jun 15",
-        "20:30",
-        "20:30:00",
+        ("2026-06-15", "Mon Jun 15"),
+        ("20:30", "20:30:00"),
         1_781_555_400,
     )));
     bridge.with_state(|s| {
@@ -737,89 +742,43 @@ fn world_clocks_query_shell_tz_offset_and_skip_invalid_zones() {
     }
 
     // 4 valid zones rendered (Invalid/Zone skipped cleanly).
-    assert_eq!(
-        find_node_by_key(&panel_wc, "clock-world-label-1")
-            .and_then(first_text)
-            .as_deref(),
-        Some("UTC")
-    );
-    assert_eq!(
-        find_node_by_key(&panel_wc, "clock-world-time-1")
-            .and_then(first_text)
-            .as_deref(),
-        Some("20:30")
-    );
-    assert_eq!(
-        find_node_by_key(&panel_wc, "clock-world-badge-1")
-            .and_then(first_text)
-            .as_deref(),
-        Some("+0h")
-    );
-
-    assert_eq!(
-        find_node_by_key(&panel_wc, "clock-world-label-2")
-            .and_then(first_text)
-            .as_deref(),
-        Some("Tokyo")
-    );
-    assert_eq!(
-        find_node_by_key(&panel_wc, "clock-world-time-2")
-            .and_then(first_text)
-            .as_deref(),
-        Some("05:30")
-    );
-    assert_eq!(
-        find_node_by_key(&panel_wc, "clock-world-badge-2")
-            .and_then(first_text)
-            .as_deref(),
-        Some("+9h · Tomorrow")
-    );
-
-    assert_eq!(
-        find_node_by_key(&panel_wc, "clock-world-label-3")
-            .and_then(first_text)
-            .as_deref(),
-        Some("New York")
-    );
-    assert_eq!(
-        find_node_by_key(&panel_wc, "clock-world-time-3")
-            .and_then(first_text)
-            .as_deref(),
-        Some("16:30")
-    );
-    assert_eq!(
-        find_node_by_key(&panel_wc, "clock-world-badge-3")
-            .and_then(first_text)
-            .as_deref(),
-        Some("-4h")
-    );
-
-    assert_eq!(
-        find_node_by_key(&panel_wc, "clock-world-label-4")
-            .and_then(first_text)
-            .as_deref(),
-        Some("Kolkata")
-    );
-    assert_eq!(
-        find_node_by_key(&panel_wc, "clock-world-time-4")
-            .and_then(first_text)
-            .as_deref(),
-        Some("02:00")
-    );
-    assert_eq!(
-        find_node_by_key(&panel_wc, "clock-world-badge-4")
-            .and_then(first_text)
-            .as_deref(),
-        Some("+5h30 · Tomorrow")
-    );
+    for (row, label, time, badge) in [
+        (1, "UTC", "20:30", "+0h"),
+        (2, "Tokyo", "05:30", "+9h · Tomorrow"),
+        (3, "New York", "16:30", "-4h"),
+        (4, "Kolkata", "02:00", "+5h30 · Tomorrow"),
+    ] {
+        let key = format!("clock-world-label-{row}");
+        assert_eq!(
+            find_node_by_key(&panel_wc, &key)
+                .and_then(first_text)
+                .as_deref(),
+            Some(label)
+        );
+        assert_world_time(&panel_wc, row, time, badge);
+    }
     assert!(find_node_by_key(&panel_wc, "clock-world-row-5").is_none());
+}
 
+fn assert_world_time(panel: &ViewNode, row: usize, time: &str, badge: &str) {
+    for (field, expected) in [("time", time), ("badge", badge)] {
+        let key = format!("clock-world-{field}-{row}");
+        assert_eq!(
+            find_node_by_key(panel, &key)
+                .and_then(first_text)
+                .as_deref(),
+            Some(expected),
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn world_clock_shows_yesterday_for_negative_offset_across_midnight() {
     // Now test Yesterday day-delta at 2026-06-15 02:15:00 UTC with America/New_York (-5h = -18000s).
     let bridge_yest = Arc::new(ClockMockBridge::with_clock(MockClockSnapshot::from_parts(
-        "2026-06-15",
-        "Mon Jun 15",
-        "02:15",
-        "02:15:00",
+        ("2026-06-15", "Mon Jun 15"),
+        ("02:15", "02:15:00"),
         1_781_489_700,
     )));
     bridge_yest.with_state(|s| {
@@ -832,27 +791,17 @@ fn world_clocks_query_shell_tz_offset_and_skip_invalid_zones() {
         json!({ "world_clocks": ["America/New_York"] }),
     );
     let panel_yest = render_panel_ok(&mut mgr_yest);
-    assert_eq!(
-        find_node_by_key(&panel_yest, "clock-world-time-1")
-            .and_then(first_text)
-            .as_deref(),
-        Some("21:15")
-    );
-    assert_eq!(
-        find_node_by_key(&panel_yest, "clock-world-badge-1")
-            .and_then(first_text)
-            .as_deref(),
-        Some("-5h · Yesterday")
-    );
+    assert_world_time(&panel_yest, 1, "21:15", "-5h · Yesterday");
+}
 
+#[test]
+fn world_clock_day_badges_use_the_local_calendar_date() {
     // Non-UTC local timezone case: local date is 2026-06-15 (22:30 PDT, UTC-7) while the
     // UTC timestamp 1_781_587_800 is already 2026-06-16 05:30:00 UTC. Day-delta badges must
     // anchor to the local calendar date (`2026-06-15`), so UTC is Tomorrow and PDT is same-day.
     let bridge_local = Arc::new(ClockMockBridge::with_clock(MockClockSnapshot::from_parts(
-        "2026-06-15",
-        "Mon Jun 15",
-        "22:30",
-        "22:30:00",
+        ("2026-06-15", "Mon Jun 15"),
+        ("22:30", "22:30:00"),
         1_781_587_800,
     )));
     bridge_local.with_state(|s| {
@@ -867,53 +816,14 @@ fn world_clocks_query_shell_tz_offset_and_skip_invalid_zones() {
         json!({ "world_clocks": ["UTC", "America/Los_Angeles", "Asia/Tokyo"] }),
     );
     let panel_local = render_panel_ok(&mut mgr_local);
-    assert_eq!(
-        find_node_by_key(&panel_local, "clock-world-time-1")
-            .and_then(first_text)
-            .as_deref(),
-        Some("05:30")
-    );
-    assert_eq!(
-        find_node_by_key(&panel_local, "clock-world-badge-1")
-            .and_then(first_text)
-            .as_deref(),
-        Some("+0h · Tomorrow")
-    );
-    assert_eq!(
-        find_node_by_key(&panel_local, "clock-world-time-2")
-            .and_then(first_text)
-            .as_deref(),
-        Some("22:30")
-    );
-    assert_eq!(
-        find_node_by_key(&panel_local, "clock-world-badge-2")
-            .and_then(first_text)
-            .as_deref(),
-        Some("-7h")
-    );
-    assert_eq!(
-        find_node_by_key(&panel_local, "clock-world-time-3")
-            .and_then(first_text)
-            .as_deref(),
-        Some("14:30")
-    );
-    assert_eq!(
-        find_node_by_key(&panel_local, "clock-world-badge-3")
-            .and_then(first_text)
-            .as_deref(),
-        Some("+9h · Tomorrow")
-    );
+    assert_world_time(&panel_local, 1, "05:30", "+0h · Tomorrow");
+    assert_world_time(&panel_local, 2, "22:30", "-7h");
+    assert_world_time(&panel_local, 3, "14:30", "+9h · Tomorrow");
 }
 
 #[test]
 fn toggle_panel_syncs_visible_from_host_and_resets_view_to_today() {
-    let bridge = Arc::new(ClockMockBridge::with_clock(MockClockSnapshot::from_parts(
-        "2025-12-10",
-        "Wed Dec 10",
-        "09:42",
-        "09:42:15",
-        1_765_359_735,
-    )));
+    let bridge = Arc::new(ClockMockBridge::default());
     bridge.with_state(|s| {
         s.toggle_panel_visible = Some(true);
     });
@@ -1047,13 +957,7 @@ fn preserves_bar_format_cycling_vertical_rendering_and_toggle_seconds() {
 
 #[test]
 fn direct_render_panel_reopen_resets_view_to_today() {
-    let bridge = Arc::new(ClockMockBridge::with_clock(MockClockSnapshot::from_parts(
-        "2025-12-10",
-        "Wed Dec 10",
-        "09:42",
-        "09:42:15",
-        1_765_359_735,
-    )));
+    let bridge = Arc::new(ClockMockBridge::default());
     let mut mgr = load_clock_manager(Arc::clone(&bridge));
 
     // Initial direct render_panel opens the panel on today's month.
@@ -1103,13 +1007,7 @@ fn direct_render_panel_reopen_resets_view_to_today() {
 
 #[test]
 fn monitorless_ipc_open_and_escape_dismiss_resets_view_on_reopen() {
-    let bridge = Arc::new(ClockMockBridge::with_clock(MockClockSnapshot::from_parts(
-        "2025-12-10",
-        "Wed Dec 10",
-        "09:42",
-        "09:42:15",
-        1_765_359_735,
-    )));
+    let bridge = Arc::new(ClockMockBridge::default());
     let mut mgr = load_clock_manager(Arc::clone(&bridge));
 
     // 1. Monitor-less IPC `open` (must not synthesize a stale `"primary"` monitor key).
