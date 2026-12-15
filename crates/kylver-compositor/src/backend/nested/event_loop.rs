@@ -220,11 +220,13 @@ impl NestedBackend {
 
         if poll_shell_supervisor(
             &mut self.session.shell_supervisor,
-            &self.display.handle(),
             &mut self.state,
-            &self.socket_name,
-            &self.session.session_env_pairs,
-            true,
+            crate::ShellPollContext {
+                display_handle: &self.display.handle(),
+                socket_name: &self.socket_name,
+                extra_env: &self.session.session_env_pairs,
+                notify_systemd: true,
+            },
         ) {
             self.needs_redraw = true;
         }

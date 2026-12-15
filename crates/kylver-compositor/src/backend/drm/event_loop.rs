@@ -412,11 +412,13 @@ fn dispatch_ready_clients_and_bridges(
 fn poll_shell_and_dbus(bundle: &mut DrmSessionBundle) {
     if poll_shell_supervisor(
         &mut bundle.shell_supervisor,
-        &bundle.display.handle(),
         &mut bundle.rt.state,
-        &bundle.socket_name,
-        &bundle.session_env_pairs,
-        true,
+        crate::ShellPollContext {
+            display_handle: &bundle.display.handle(),
+            socket_name: &bundle.socket_name,
+            extra_env: &bundle.session_env_pairs,
+            notify_systemd: true,
+        },
     ) {
         bundle.rt.loop_readiness.mark_wayland_ready();
         bundle.rt.mark_all_enabled_outputs_dirty();
