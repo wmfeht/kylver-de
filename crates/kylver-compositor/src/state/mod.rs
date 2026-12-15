@@ -145,6 +145,7 @@ mod xdg_output;
 
 pub use crate::syncobj::{SurfaceSyncPoints, vulkan_dmabuf_formats};
 use config_input::build_input_watcher;
+use init::build_kylver_state;
 #[cfg(test)]
 use modals::resolve_acyclic_modal_parent;
 pub(crate) use shell_panels::shell_panel_contains_input_point;
@@ -635,7 +636,58 @@ pub struct KylverState {
     pub(crate) spawned_commands: Vec<(String, Vec<String>)>,
 }
 
+/// Backend resources and initial output size resolved after binding the Wayland socket.
+pub(crate) struct BackendStartup {
+    pub(crate) display_handle: DisplayHandle,
+    pub(crate) socket_name: String,
+    pub(crate) initial_size: Size,
+    pub(crate) track_renderer_buffers: bool,
+}
+
+struct StartupPaths<'a> {
+    layouts_dir: Option<&'a Path>,
+    workflows_dir: Option<&'a Path>,
+    active_layout: Option<&'a str>,
+    keybinds_path: Option<PathBuf>,
+    settings_socket_path: Option<PathBuf>,
+}
+
+impl<'a> StartupPaths<'a> {
+    fn new(
+        layouts_dir: Option<&'a Path>,
+        workflows_dir: Option<&'a Path>,
+        active_layout: Option<&'a str>,
+    ) -> Self {
+        Self {
+            layouts_dir,
+            workflows_dir,
+            active_layout,
+            keybinds_path: None,
+            settings_socket_path: None,
+        }
+    }
+}
+
 impl KylverState {
+    /// Start from the backend's actual output and socket, applying the configured overrides.
+    pub(crate) fn from_backend(
+        backend: BackendStartup,
+        config: &crate::CompositorConfig,
+    ) -> anyhow::Result<Self> {
+        let theme_store = match config.user_theme_path.clone() {
+            Some(path) => ThemeStore::load_from_paths(None, Some(path)),
+            None => ThemeStore::load_default(),
+        };
+        let paths = StartupPaths {
+            layouts_dir: config.layouts_dir.as_deref(),
+            workflows_dir: config.workflows_dir.as_deref(),
+            active_layout: config.active_layout.as_deref(),
+            keybinds_path: config.keybinds_path.clone(),
+            settings_socket_path: config.settings_socket_path.clone(),
+        };
+        build_kylver_state(backend, theme_store, paths)
+    }
+
     /// Initializes Smithay protocol globals and the pure [`kylver_core`] model.
     ///
     /// # Errors
@@ -649,16 +701,14 @@ impl KylverState {
         workflows_dir: Option<&Path>,
         active_layout: Option<&str>,
     ) -> anyhow::Result<Self> {
-        Self::new_with_theme_store(
+        let backend = BackendStartup {
             display_handle,
             socket_name,
             initial_size,
             track_renderer_buffers,
-            layouts_dir,
-            workflows_dir,
-            active_layout,
-            ThemeStore::load_default(),
-        )
+        };
+        let paths = StartupPaths::new(layouts_dir, workflows_dir, active_layout);
+        build_kylver_state(backend, ThemeStore::load_default(), paths)
     }
 
     /// Initializes Smithay protocol globals and the pure [`kylver_core`] model with an explicit
@@ -680,18 +730,14 @@ impl KylverState {
         active_layout: Option<&str>,
         theme_store: ThemeStore,
     ) -> anyhow::Result<Self> {
-        Self::new_with_config_paths(
+        let backend = BackendStartup {
             display_handle,
             socket_name,
             initial_size,
             track_renderer_buffers,
-            layouts_dir,
-            workflows_dir,
-            active_layout,
-            theme_store,
-            None,
-            None,
-        )
+        };
+        let paths = StartupPaths::new(layouts_dir, workflows_dir, active_layout);
+        build_kylver_state(backend, theme_store, paths)
     }
 
     /// Initializes Smithay protocol globals and the pure [`kylver_core`] model with explicit
@@ -715,18 +761,18 @@ impl KylverState {
         keybinds_path: Option<PathBuf>,
         settings_socket_path: Option<PathBuf>,
     ) -> anyhow::Result<Self> {
-        init::build_kylver_state(init::StartupPaths {
+        let backend = BackendStartup {
             display_handle,
             socket_name,
             initial_size,
             track_renderer_buffers,
-            layouts_dir,
-            workflows_dir,
-            active_layout,
-            theme_store,
+        };
+        let paths = StartupPaths {
             keybinds_path,
             settings_socket_path,
-        })
+            ..StartupPaths::new(layouts_dir, workflows_dir, active_layout)
+        };
+        build_kylver_state(backend, theme_store, paths)
     }
 }
 

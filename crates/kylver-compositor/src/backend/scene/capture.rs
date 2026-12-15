@@ -9,16 +9,168 @@ use kylver_gpu::{
 use crate::state::KylverState;
 
 use super::{
-    StageBSceneHost,
+    FrameRenderTarget, OutputRenderTargetSpec, StageBRenderOptions, StageBSceneHost,
     targets::{CaptureReuseQuery, can_reuse_rendered_output, can_reuse_rendered_output_for_dmabuf},
-    types::{OutputRenderTargetSpec, StageBRenderOptions},
+    types::StageBSubmitHooks,
 };
 
+type CaptureTexture<'a> = (&'a wgpu::Texture, wgpu::TextureFormat, (u32, u32));
+
+/// A capture-filtered output and the region to copy from it.
+#[derive(Clone, Copy)]
+pub(crate) struct CaptureTarget {
+    pub spec: OutputRenderTargetSpec,
+    pub crop: CaptureCropRect,
+    pub options: StageBRenderOptions,
+}
+
+/// Inputs for one readback or blit, including the presentation texture eligible for reuse.
+pub(crate) struct CaptureRequest<'a> {
+    pub state: &'a mut KylverState,
+    pub panel_host: &'a mut MemfdPanelHost,
+    pub rendered_output: Option<CaptureTexture<'a>>,
+    pub rendered_output_id: Option<OutputId>,
+    pub rendered_has_cursor: bool,
+    pub target: CaptureTarget,
+}
+
+impl CaptureRequest<'_> {
+    fn reuse_query(&self) -> CaptureReuseQuery<'_> {
+        CaptureReuseQuery {
+            state: self.state,
+            rendered_output: self
+                .rendered_output
+                .filter(|_| self.rendered_output_id == Some(self.target.spec.output_id)),
+            output_size: self.target.spec.physical_size,
+            options: self.target.options,
+            rendered_has_cursor: self.rendered_has_cursor,
+        }
+    }
+
+    fn readback_source(&self) -> Option<CaptureTexture<'_>> {
+        let query = self.reuse_query();
+        query
+            .rendered_output
+            .filter(|_| can_reuse_rendered_output(&query))
+    }
+}
+
 impl StageBSceneHost {
+    /// Return the pooled texture even if the render or the subsequent copy fails.
+    fn with_offscreen_capture<T>(
+        &mut self,
+        request: CaptureRequest<'_>,
+        hooks: StageBSubmitHooks<'_>,
+        copy: impl FnOnce(&mut Self, &MemfdPanelHost, CaptureTexture<'_>) -> Result<T, GpuError>,
+    ) -> Result<T, GpuError> {
+        let (width, height) = request.target.spec.physical_size;
+        let panel_host = request.panel_host;
+        let target = self.take_or_create_capture_target(panel_host.context(), width, height)?;
+        let mut frame =
+            FrameRenderTarget::from(&target).output(request.target.spec, request.target.options);
+        frame.hooks = hooks;
+        let result = self
+            .render_frame(request.state, panel_host, frame)
+            .and_then(|_| {
+                copy(
+                    self,
+                    panel_host,
+                    (&target.texture, target.format, (width, height)),
+                )
+            });
+        self.capture_target = Some(target);
+        result
+    }
+
+    /// Read from the matching presentation texture or a filtered offscreen render.
+    pub(crate) fn capture_region_sync_for_output(
+        &mut self,
+        request: CaptureRequest<'_>,
+    ) -> Result<CaptureReadbackResult, GpuError> {
+        let crop = request.target.crop;
+        let read =
+            |host: &mut Self, panels: &MemfdPanelHost, (tex, fmt, size): CaptureTexture<'_>| {
+                host.capture_readback
+                    .read_region_sync(panels.context(), tex, fmt, size, crop)
+            };
+        if let Some(src) = request.readback_source() {
+            return read(self, request.panel_host, src);
+        }
+        self.with_offscreen_capture(
+            request,
+            StageBSubmitHooks::Scanout(Default::default()),
+            read,
+        )
+    }
+
+    /// Blit to a client DMA-BUF without CPU readback. A non-sampleable source can require a
+    /// second attempt from the pooled target, but device loss must always propagate.
+    pub(crate) fn capture_dmabuf_for_output(
+        &mut self,
+        request: CaptureRequest<'_>,
+        dst: &ScanoutDmabufDesc<'_>,
+    ) -> Result<CaptureBlitReport, GpuError> {
+        let crop = request.target.crop;
+        let blit = |host: &mut Self,
+                    panels: &MemfdPanelHost,
+                    (tex, fmt, size): CaptureTexture<'_>| {
+            host.dmabuf_capture_blitter
+                .blit_to_dmabuf(panels.context(), tex, fmt, size, crop, dst)
+        };
+        let query = request.reuse_query();
+        if let Some(src) = query.rendered_output
+            && can_reuse_rendered_output_for_dmabuf(&query, dst.fourcc)
+        {
+            match blit(self, request.panel_host, src) {
+                Ok(report) => return Ok(report),
+                Err(GpuError::DeviceLost) => return Err(GpuError::DeviceLost),
+                Err(_) if !src.0.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        self.with_offscreen_capture(
+            request,
+            StageBSubmitHooks::Scanout(Default::default()),
+            blit,
+        )
+    }
+
+    /// Queue a recording frame, returning `Ok(None)` without rendering when the ring is full.
+    pub(crate) fn start_capture_region_async_for_state(
+        &mut self,
+        request: CaptureRequest<'_>,
+    ) -> Result<Option<CaptureSlotTicket>, GpuError> {
+        if self.capture_readback.idle_slot_count() == 0 {
+            return Ok(None);
+        }
+        let crop = request.target.crop;
+        if let Some(src) = request.readback_source() {
+            return self
+                .encode_and_begin_async_copy(
+                    request.panel_host,
+                    src,
+                    (crop, "kylver-capture-async-copy"),
+                )
+                .map(Some);
+        }
+        let hooks = StageBSubmitHooks::CommandBuffers {
+            pre: None,
+            post: None,
+        };
+        self.with_offscreen_capture(request, hooks, |host, panels, src| {
+            host.encode_and_begin_async_copy(
+                panels,
+                src,
+                (crop, "kylver-capture-async-copy-offscreen"),
+            )
+        })
+        .map(Some)
+    }
+
     fn encode_and_begin_async_copy(
         &mut self,
         panel_host: &MemfdPanelHost,
-        src: (&wgpu::Texture, wgpu::TextureFormat, (u32, u32)),
+        src: CaptureTexture<'_>,
         crop_and_label: (CaptureCropRect, &'static str),
     ) -> Result<CaptureSlotTicket, GpuError> {
         let (tex, fmt, size) = src;
@@ -33,251 +185,5 @@ impl StageBSceneHost {
         let _submission = ctx.queue().submit([encoder.finish()]);
         self.capture_readback.begin_map(ticket);
         Ok(ticket)
-    }
-
-    /// Synchronous offscreen capture helper used by [`crate::capture`] for screenshots and
-    /// `zwlr_screencopy_v1`: reuses `rendered_output` directly when eligible (zero redundant
-    /// full-scene re-render) or renders a capture-filtered frame into the pooled offscreen
-    /// `Rgba8Unorm` capture texture.
-    ///
-    /// # Errors
-    /// Returns [`GpuError`] if rendering or reading back the capture region fails.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "capture helper threads state, panel host, optional rendered output, size, crop, options, and cursor flag"
-    )]
-    pub(crate) fn capture_region_sync_for_state(
-        &mut self,
-        state: &mut KylverState,
-        panel_host: &mut MemfdPanelHost,
-        rendered_output: Option<(&wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
-        output_size: (u32, u32),
-        crop: CaptureCropRect,
-        options: StageBRenderOptions,
-        rendered_has_cursor: bool,
-    ) -> Result<CaptureReadbackResult, GpuError> {
-        let target_id = state.core.focused_output();
-        let target_spec = OutputRenderTargetSpec::unscaled(target_id, output_size);
-        self.capture_region_sync_for_output(
-            state,
-            panel_host,
-            rendered_output,
-            rendered_output.map(|_| target_id),
-            target_spec,
-            crop,
-            options,
-            rendered_has_cursor,
-        )
-    }
-
-    /// Per-output synchronous capture helper for multi-output `zwlr_screencopy_v1` `wl_shm`
-    /// fulfillment: reuses `rendered_output` directly only when `rendered_output_id` matches
-    /// `target_spec.output_id`, otherwise renders `target_spec` into the pooled offscreen capture
-    /// texture before reading back.
-    ///
-    /// # Errors
-    /// Returns [`GpuError`] if rendering or reading back the capture region fails.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "per-output capture helper threads state, panel host, optional rendered output, target spec, crop, options, and cursor flag"
-    )]
-    pub(crate) fn capture_region_sync_for_output(
-        &mut self,
-        state: &mut KylverState,
-        panel_host: &mut MemfdPanelHost,
-        rendered_output: Option<(&wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
-        rendered_output_id: Option<OutputId>,
-        target_spec: OutputRenderTargetSpec,
-        crop: CaptureCropRect,
-        options: StageBRenderOptions,
-        rendered_has_cursor: bool,
-    ) -> Result<CaptureReadbackResult, GpuError> {
-        let output_size = target_spec.physical_size;
-        let query = CaptureReuseQuery {
-            state,
-            rendered_output,
-            output_size,
-            options,
-            rendered_has_cursor,
-        };
-        let can_reuse =
-            rendered_output_id == Some(target_spec.output_id) && can_reuse_rendered_output(&query);
-        if can_reuse && let Some((tex, fmt, size)) = rendered_output {
-            return self.capture_readback.read_region_sync(
-                panel_host.context(),
-                tex,
-                fmt,
-                size,
-                crop,
-            );
-        }
-
-        let target =
-            self.take_or_create_capture_target(panel_host.context(), output_size.0, output_size.1)?;
-        let render_res = self.render_output_frame_into_view(
-            state,
-            panel_host,
-            &target.view,
-            Some(&target.texture),
-            target.format,
-            target_spec,
-            options,
-        );
-        let read_res = render_res.and_then(|_| {
-            self.capture_readback.read_region_sync(
-                panel_host.context(),
-                &target.texture,
-                target.format,
-                (target.width, target.height),
-                crop,
-            )
-        });
-        self.capture_target = Some(target);
-        read_res
-    }
-
-    /// Per-output zero-copy GPU-to-DMA-BUF capture blit helper for `zwlr_screencopy_v1` (v3+) and
-    /// `ext-image-copy-capture-v1`: blits `crop` directly into a client-supplied destination
-    /// [`ScanoutDmabufDesc`] via [`kylver_gpu::DmabufCaptureBlitter`] with zero CPU readback.
-    ///
-    /// Reuses `rendered_output` directly (zero re-render) when `rendered_output_id` matches
-    /// `target_spec.output_id` and its texture usages satisfy the selected blit strategy;
-    /// otherwise renders `target_spec` into the pooled offscreen capture target before blitting.
-    ///
-    /// # Errors
-    /// Returns [`GpuError`] if rendering, DMA-BUF validation/import, GPU blit, or synchronization
-    /// fails.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "zero-copy DMA-BUF capture helper threads state, panel host, optional rendered output, target spec, crop, options, cursor flag, and client destination descriptor"
-    )]
-    pub(crate) fn capture_dmabuf_for_output(
-        &mut self,
-        state: &mut KylverState,
-        panel_host: &mut MemfdPanelHost,
-        rendered_output: Option<(&wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
-        rendered_output_id: Option<OutputId>,
-        target_spec: OutputRenderTargetSpec,
-        crop: CaptureCropRect,
-        options: StageBRenderOptions,
-        rendered_has_cursor: bool,
-        dst: &ScanoutDmabufDesc<'_>,
-    ) -> Result<CaptureBlitReport, GpuError> {
-        let output_size = target_spec.physical_size;
-        let query = CaptureReuseQuery {
-            state,
-            rendered_output,
-            output_size,
-            options,
-            rendered_has_cursor,
-        };
-        let can_reuse = rendered_output_id == Some(target_spec.output_id)
-            && can_reuse_rendered_output_for_dmabuf(&query, dst.fourcc);
-        if can_reuse && let Some((tex, fmt, size)) = rendered_output {
-            match self.dmabuf_capture_blitter.blit_to_dmabuf(
-                panel_host.context(),
-                tex,
-                fmt,
-                size,
-                crop,
-                dst,
-            ) {
-                Ok(report) => return Ok(report),
-                Err(GpuError::DeviceLost) => return Err(GpuError::DeviceLost),
-                Err(_) if !tex.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING) => {}
-                Err(err) => return Err(err),
-            }
-        }
-
-        let target =
-            self.take_or_create_capture_target(panel_host.context(), output_size.0, output_size.1)?;
-        let render_res = self.render_output_frame_into_view(
-            state,
-            panel_host,
-            &target.view,
-            Some(&target.texture),
-            target.format,
-            target_spec,
-            options,
-        );
-        let blit_res = render_res.and_then(|_| {
-            self.dmabuf_capture_blitter.blit_to_dmabuf(
-                panel_host.context(),
-                &target.texture,
-                target.format,
-                (target.width, target.height),
-                crop,
-                dst,
-            )
-        });
-        self.capture_target = Some(target);
-        blit_res
-    }
-
-    /// Non-blocking asynchronous capture copy helper used by [`crate::capture`] for active video
-    /// recordings. Reuses `rendered_output` when eligible or renders a filtered scene into the
-    /// pooled capture target, encodes a staging copy, submits it, and begins async `MAP_READ`.
-    ///
-    /// Returns `Ok(None)` if all staging slots are currently busy (backpressure).
-    ///
-    /// # Errors
-    /// Returns [`GpuError`] if rendering or encoding the staging copy fails.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "async capture helper threads state, panel host, optional rendered output, size, crop, options, and cursor flag"
-    )]
-    pub(crate) fn start_capture_region_async_for_state(
-        &mut self,
-        state: &mut KylverState,
-        panel_host: &mut MemfdPanelHost,
-        rendered_output: Option<(&wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
-        output_size: (u32, u32),
-        crop: CaptureCropRect,
-        options: StageBRenderOptions,
-        rendered_has_cursor: bool,
-    ) -> Result<Option<CaptureSlotTicket>, GpuError> {
-        if self.capture_readback.idle_slot_count() == 0 {
-            return Ok(None);
-        }
-        let query = CaptureReuseQuery {
-            state,
-            rendered_output,
-            output_size,
-            options,
-            rendered_has_cursor,
-        };
-        if can_reuse_rendered_output(&query)
-            && let Some(src) = rendered_output
-        {
-            return self
-                .encode_and_begin_async_copy(panel_host, src, (crop, "kylver-capture-async-copy"))
-                .map(Some);
-        }
-
-        let target =
-            self.take_or_create_capture_target(panel_host.context(), output_size.0, output_size.1)?;
-        let render_res = self.render_frame_into_view(
-            state,
-            panel_host,
-            &target.view,
-            Some(&target.texture),
-            target.format,
-            (target.width, target.height),
-            options,
-        );
-        let encode_res = render_res.and_then(|_| {
-            self.encode_and_begin_async_copy(
-                panel_host,
-                (
-                    &target.texture,
-                    target.format,
-                    (target.width, target.height),
-                ),
-                (crop, "kylver-capture-async-copy-offscreen"),
-            )
-            .map(Some)
-        });
-        self.capture_target = Some(target);
-        encode_res
     }
 }

@@ -38,15 +38,8 @@ impl WgpuCaptureCtx<'_> {
             only_window: rec.only_window,
             target_source_key: None,
         };
-        match self.scene.start_capture_region_async_for_state(
-            self.state,
-            self.panel_host,
-            self.rendered_output,
-            output_dims,
-            crop,
-            opts,
-            self.include_software_cursor,
-        ) {
+        let (scene, request) = self.focused_capture(output_dims, crop, opts);
+        match scene.start_capture_region_async_for_state(request) {
             Ok(Some(_ticket)) => {
                 manager
                     .pending_async_recording_sessions

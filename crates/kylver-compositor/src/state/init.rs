@@ -1,8 +1,7 @@
-//! Startup initialization helpers decomposing [`KylverState::new_with_config_paths`] into
-//! cohesive protocol, seat, plugin/watcher, and output/core setup stages.
+//! Compositor startup: backend resources, configuration, and ordered initialization stages.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::VecDeque,
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -16,7 +15,7 @@ use kylver_luau::{
     WorkflowRegistry, WorkspaceLayoutConfig,
 };
 use kylver_protocol::{
-    ipc::{KeyboardLockState, OutputModeSummary, OutputSummary},
+    ipc::{OutputModeSummary, OutputSummary},
     wayland::server::{
         kylver_rune_surface_manager_v1::KylverRuneSurfaceManagerV1,
         kylver_shell_manager_v1::KylverShellManagerV1,
@@ -25,10 +24,9 @@ use kylver_protocol::{
 use kylver_ssd::SsdEngine;
 use kylver_tokens::{InputConfigStore, KeyboardConfig, ThemeSnapshot, ThemeStore};
 use smithay::{
-    desktop::PopupManager,
     input::{
         Seat, SeatState,
-        keyboard::{KeyboardHandle, LedState, ModifiersState, XkbConfig},
+        keyboard::{KeyboardHandle, LedState, XkbConfig},
         pointer::{CursorImageStatus, PointerHandle},
         touch::TouchHandle,
     },
@@ -38,8 +36,9 @@ use smithay::{
             output_management::v1::server::zwlr_output_manager_v1::ZwlrOutputManagerV1,
             screencopy::v1::server::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
         },
-        wayland_server::{DisplayHandle, protocol::wl_shm},
+        wayland_server::{DisplayHandle, backend::ClientId, protocol::wl_shm},
     },
+    utils::{Logical, Point, Serial},
     wayland::{
         compositor::CompositorState,
         content_type::ContentTypeState,
@@ -101,81 +100,177 @@ use crate::{
 };
 
 use super::{
-    KylverState, MAX_RECENT_INPUT_SERIALS, XdgOutputManager, build_input_watcher,
-    client_is_sandboxed,
+    BackendStartup, KylverState, MAX_RECENT_INPUT_SERIALS, StartupPaths, XdgOutputManager,
+    build_input_watcher, client_is_sandboxed,
 };
 
-pub(super) struct StartupPaths<'a> {
-    pub(super) display_handle: DisplayHandle,
-    pub(super) socket_name: String,
-    pub(super) initial_size: Size,
-    pub(super) track_renderer_buffers: bool,
-    pub(super) layouts_dir: Option<&'a Path>,
-    pub(super) workflows_dir: Option<&'a Path>,
-    pub(super) active_layout: Option<&'a str>,
-    pub(super) theme_store: ThemeStore,
-    pub(super) keybinds_path: Option<PathBuf>,
-    pub(super) settings_socket_path: Option<PathBuf>,
+// Keep the public state flat for disjoint borrows. Declare each startup bundle once and
+// move its fields by name, without maintaining a second list of assignments. Every state
+// field must come from exactly one bundle or be explicitly listed as a default.
+macro_rules! state_parts {
+    (
+        $(bundle $part:ident: $bundle:ident { $($field:ident: $ty:ty,)+ })+
+        defaults { $($empty:ident,)+ }
+        test_defaults { $($test:ident,)+ }
+    ) => {
+        $(struct $bundle { $($field: $ty,)+ })+
+        struct StateParts { $($part: $bundle,)+ }
+
+        impl From<StateParts> for KylverState {
+            fn from(parts: StateParts) -> Self {
+                Self {
+                    $($($field: parts.$part.$field,)+)+
+                    $($empty: Default::default(),)+
+                    $(#[cfg(test)] $test: Default::default(),)+
+                }
+            }
+        }
+    };
 }
 
-struct PluginBundle {
-    layout_registry: LayoutPluginRegistry,
-    workflow_registry: WorkflowRegistry,
-    decoration_registry: DecorationPluginRegistry,
-    ssd_engine: SsdEngine,
-    plugin_watcher: Option<PluginWatcher>,
-    keybinds_watcher: Option<ThemeWatcher>,
-    theme_watcher: Option<ThemeWatcher>,
-    workspace_layouts_path: Option<PathBuf>,
-    layouts_config_watcher: Option<ThemeWatcher>,
-}
-
-struct SeatBundle {
-    seat_state: SeatState<KylverState>,
-    seat: Seat<KylverState>,
-    keyboard: KeyboardHandle<KylverState>,
-    pointer: PointerHandle<KylverState>,
-    touch: TouchHandle<KylverState>,
-    xkb_runtime: XkbRuntimeState,
-    last_applied_keyboard: KeyboardConfig,
-    initial_led_state: LedState,
-    input_store: InputConfigStore,
-    input_watcher: Option<ThemeWatcher>,
-    initial_cursor: (String, u32),
-}
-
-struct ProtocolGlobals {
-    compositor_state: CompositorState,
-    xdg_shell_state: XdgShellState,
-    xdg_decoration_state: XdgDecorationState,
-    xdg_dialog_state: XdgDialogState,
-    xdg_system_bell_state: XdgSystemBellState,
-    foreign_toplevel_list: ForeignToplevelListState,
-    shm_state: ShmState,
-    dmabuf_state: DmabufState,
-    output_manager_state: OutputManagerState,
-    xdg_output_manager: XdgOutputManager,
-    data_device_state: DataDeviceState,
-    primary_selection_state: PrimarySelectionState,
-    ext_data_control_state: ExtDataControlState,
-    wlr_data_control_state: WlrDataControlState,
-    viewporter_state: ViewporterState,
-    single_pixel_buffer_state: SinglePixelBufferState,
-    fractional_scale_state: FractionalScaleManagerState,
-    xdg_activation_state: XdgActivationState,
-    security_context_state: SecurityContextState,
-    cursor_shape_state: CursorShapeManagerState,
-    relative_pointer_state: RelativePointerManagerState,
-    pointer_constraints_state: PointerConstraintsState,
-    pointer_gestures_state: PointerGesturesState,
-    tablet_manager_state: TabletManagerState,
-    idle_inhibit_state: IdleInhibitManagerState,
-    presentation_state: PresentationState,
-    tearing_control_state: TearingControlState,
-    content_type_state: ContentTypeState,
-    ime: ImeState,
-    xwayland_shell_state: XWaylandShellState,
-    xwayland_keyboard_grab_state: XWaylandKeyboardGrabState,
+state_parts! {
+    bundle plugins: PluginBundle {
+        layout_registry: LayoutPluginRegistry,
+        workflow_registry: WorkflowRegistry,
+        decoration_registry: DecorationPluginRegistry,
+        ssd_engine: SsdEngine,
+        plugin_watcher: Option<PluginWatcher>,
+        keybinds_watcher: Option<ThemeWatcher>,
+        theme_watcher: Option<ThemeWatcher>,
+        workspace_layouts_path: Option<PathBuf>,
+        layouts_config_watcher: Option<ThemeWatcher>,
+    }
+    bundle globals: ProtocolGlobals {
+        compositor_state: CompositorState,
+        xdg_shell_state: XdgShellState,
+        xdg_decoration_state: XdgDecorationState,
+        xdg_dialog_state: XdgDialogState,
+        xdg_system_bell_state: XdgSystemBellState,
+        foreign_toplevel_list: ForeignToplevelListState,
+        shm_state: ShmState,
+        dmabuf_state: DmabufState,
+        output_manager_state: OutputManagerState,
+        xdg_output_manager: XdgOutputManager,
+        data_device_state: DataDeviceState,
+        primary_selection_state: PrimarySelectionState,
+        ext_data_control_state: ExtDataControlState,
+        wlr_data_control_state: WlrDataControlState,
+        viewporter_state: ViewporterState,
+        single_pixel_buffer_state: SinglePixelBufferState,
+        fractional_scale_state: FractionalScaleManagerState,
+        xdg_activation_state: XdgActivationState,
+        security_context_state: SecurityContextState,
+        cursor_shape_state: CursorShapeManagerState,
+        relative_pointer_state: RelativePointerManagerState,
+        pointer_constraints_state: PointerConstraintsState,
+        pointer_gestures_state: PointerGesturesState,
+        tablet_manager_state: TabletManagerState,
+        idle_inhibit_state: IdleInhibitManagerState,
+        presentation_state: PresentationState,
+        tearing_control_state: TearingControlState,
+        content_type_state: ContentTypeState,
+        ime: ImeState,
+        xwayland_shell_state: XWaylandShellState,
+        xwayland_keyboard_grab_state: XWaylandKeyboardGrabState,
+    }
+    bundle seat: SeatBundle {
+        seat_state: SeatState<KylverState>,
+        seat: Seat<KylverState>,
+        keyboard: KeyboardHandle<KylverState>,
+        pointer: PointerHandle<KylverState>,
+        touch: TouchHandle<KylverState>,
+        xkb_runtime: XkbRuntimeState,
+        last_applied_keyboard: KeyboardConfig,
+        led_state: LedState,
+        input_store: InputConfigStore,
+        input_watcher: Option<ThemeWatcher>,
+        last_applied_cursor: (String, u32),
+    }
+    bundle session: SessionBundle {
+        display_handle: DisplayHandle,
+        socket_name: String,
+        track_renderer_buffers: bool,
+        core: CoreState,
+        outputs: OutputRegistry,
+        theme_store: ThemeStore,
+        stash: StashSuspendManager,
+        frame_scheduling: FrameSchedulingConfig,
+        shell_config_watcher: Option<ThemeWatcher>,
+        settings_socket_override: Option<PathBuf>,
+    }
+    bundle runtime: RuntimeBundle {
+        reconciler: SpringReconciler,
+        output_management: OutputManagementState,
+        xwayland_output_space: XWaylandOutputSpace,
+        pointer_location: Point<f64, Logical>,
+        auto_centered_pointer: Option<Point<f64, Logical>>,
+        terminal_cmd: String,
+        start_time: Instant,
+        last_tick: Instant,
+        last_plugin_poll: Instant,
+        decorations_dirty: bool,
+        state_revision: u64,
+        last_output_refresh_mhz: i32,
+        needs_redraw: bool,
+        next_client_buffer_id: u64,
+    }
+    bundle services: DesktopServices {
+        shell: ShellProtocolState,
+        shell_ownership_mode: ShellOwnershipMode,
+        shell_supervisor_status: SupervisorStatus,
+        rune_surfaces: RuneSurfaceState,
+        capture: CaptureManager,
+        image_capture: ImageCopyCaptureManager,
+        perf: PerfMonitor,
+        monitor_store: MonitorConfigStore,
+        gamma_control: GammaControlState,
+        color_arbiter: ColorControlArbiter,
+        night_light: NightLightManager,
+        foreign_toplevels: ForeignToplevelRegistry,
+        clipboard_persistence: ClipboardPersistenceStore,
+        recent_input_serials: VecDeque<(Serial, ClientId, Instant)>,
+        security_context_registry: SecurityContextRegistry,
+        presentation_clock_id: u32,
+        idle_tracker: IdleTracker,
+        session_lock: SessionLockRuntime,
+        virtual_keyboards: VirtualKeyboardRegistry,
+        xwayland_scale_mode: XWaylandScaleMode,
+        last_xwayland_scale_mode: Option<XWaylandScaleMode>,
+        xwayland_selection_bridge: XWaylandSelectionBridge,
+        cursor_status: CursorImageStatus,
+    }
+    defaults {
+        metadata_revision, input_store_explicit, device_summaries, pending_device_reconfig,
+        cursor_generation, device_scroll_factors, device_mapped_outputs,
+        shell_restart_count, xwayland_restart_count, pending_shell_restart,
+        last_night_light_snapshot_push, headless_mode, default_top_inset,
+        modifiers, keyboard_locks, pending_led_state, active_key_repeat, suppressed_keys,
+        modal_windows, pending_toplevel_placement, unmapped_wayland_toplevels,
+        pending_compositor_resize_serial, suppress_compositor_resize_serial_for,
+        pending_resize_anchors, last_visual_bell, system_bell_count, pending_bell_event,
+        bell_last_ring_by_client, bell_last_unattributed_ring,
+        dmabuf_global, capture_dmabuf_formats, capture_dmabuf_dev_t, drm_syncobj_state,
+        pending_syncobj_sources, app_catalog_cache, pending_ghost_launches,
+        unrouted_new_windows, wayland_window_pidfds, recent_overview_close_requests,
+        clipboard_owner_client, clipboard_owner_source, primary_selection_owner_client,
+        primary_selection_owner_source, pending_selection_owner_client,
+        pending_security_contexts, last_output_vblanks, pending_dpms_target_output,
+        pending_dpms_apply, last_broadcast_lock_state, last_broadcast_dpms,
+        xwm, xwayland_display, xwayland_client, xwayland_loop_handle,
+        xwayland_needs_restart, last_xwayland_xft_dpi, popups,
+        active_touch_points, active_touch_origins, active_touch_locations,
+        touch_unframed_slots, lock_touch_frame_pending, active_gesture_owner,
+        tablet_seat_clients, tablet_fallback_tip_down, tablet_fallback_buttons,
+        active_tablet_tools, tablet_tool_nonzero_pressure, dnd_active, dnd_icon,
+        windows, surface_to_window, x11_to_window, override_redirect_windows,
+        last_pointer_surface_local, should_quit, inactive_sync_commit, pending_vt_switch,
+        buffer_ids, evicted_client_buffers, overview_pan_drag, active_swipe, tab_badge_cache,
+    }
+    test_defaults {
+        decoration_sync_count, tab_badge_refresh_count, test_unsignaled_sync_windows,
+        test_record_xwm_readvertisements, test_xwm_selection_readvertisements,
+        settings_bin_override, spawned_commands,
+    }
 }
 
 fn init_single_file_watcher(path: PathBuf, label: &str) -> Option<ThemeWatcher> {
@@ -211,8 +306,12 @@ fn init_theme_watcher(theme_store: &ThemeStore) -> Option<ThemeWatcher> {
     }
 }
 
-fn init_plugin_bundle(startup: &StartupPaths<'_>, initial_theme: &ThemeSnapshot) -> PluginBundle {
-    let theme_watcher = init_theme_watcher(&startup.theme_store);
+fn init_plugin_bundle(
+    startup: &StartupPaths<'_>,
+    theme_store: &ThemeStore,
+    initial_theme: &ThemeSnapshot,
+) -> PluginBundle {
+    let theme_watcher = init_theme_watcher(theme_store);
     let layout_roots = LayoutPluginRegistry::default_roots(startup.layouts_dir);
     let layout_registry = LayoutPluginRegistry::discover(layout_roots, startup.active_layout);
 
@@ -243,8 +342,7 @@ fn init_plugin_bundle(startup: &StartupPaths<'_>, initial_theme: &ThemeSnapshot)
             None
         }
     };
-    let workspace_layouts_path = startup
-        .theme_store
+    let workspace_layouts_path = theme_store
         .user_path()
         .and_then(Path::parent)
         .map(|dir| dir.join("layouts.toml"));
@@ -409,10 +507,10 @@ fn init_seat_bundle(display_handle: &DisplayHandle) -> anyhow::Result<SeatBundle
         touch,
         xkb_runtime,
         last_applied_keyboard,
-        initial_led_state,
+        led_state: initial_led_state,
         input_store,
         input_watcher,
-        initial_cursor,
+        last_applied_cursor: initial_cursor,
     })
 }
 
@@ -474,16 +572,17 @@ fn load_persisted_workspace_layouts(
 }
 
 fn init_outputs_and_core(
-    startup: &StartupPaths<'_>,
+    backend: &BackendStartup,
+    active_layout: Option<&str>,
     initial_theme: &ThemeSnapshot,
     plugins: &PluginBundle,
 ) -> (OutputRegistry, OutputId, CoreState) {
     let mut outputs = OutputRegistry::new();
     let primary_id = outputs.register_output(
-        &startup.display_handle,
-        build_initial_output_summary(startup.initial_size),
+        &backend.display_handle,
+        build_initial_output_summary(backend.initial_size),
     );
-    let mut core = CoreState::new(startup.initial_size);
+    let mut core = CoreState::new(backend.initial_size);
     let _ = kylver_core::reduce(
         &mut core,
         Action::SetWindowGaps {
@@ -505,7 +604,7 @@ fn init_outputs_and_core(
     load_persisted_workspace_layouts(
         &mut core,
         plugins.workspace_layouts_path.as_deref(),
-        startup.active_layout,
+        active_layout,
     );
     #[cfg(test)]
     let (overview_cfg, workspace_cfg) = (OverviewConfig::default(), WorkspaceConfig::default());
@@ -555,21 +654,12 @@ fn init_shell_config_and_stash() -> (
     }
 }
 
-struct RuntimeDerived {
-    reconciler: SpringReconciler,
-    output_management: OutputManagementState,
-    xwayland_output_space: XWaylandOutputSpace,
-    initial_pointer: smithay::utils::Point<f64, smithay::utils::Logical>,
-    terminal_cmd: String,
-    now: Instant,
-}
-
-fn build_runtime_derived(
+fn init_runtime(
     outputs: &OutputRegistry,
     primary_id: OutputId,
     initial_theme: &ThemeSnapshot,
     pointer: &PointerHandle<KylverState>,
-) -> RuntimeDerived {
+) -> RuntimeBundle {
     let spring_config = SpringConfig {
         workspace_slide_gap: initial_theme.tokens.motion.workspace_slide_gap,
         ..SpringConfig::default()
@@ -579,220 +669,90 @@ fn build_runtime_derived(
         |out| KylverState::output_center(out.logical_rect),
     );
     pointer.set_location(initial_pointer);
-    RuntimeDerived {
-        reconciler: SpringReconciler::new(spring_config),
-        output_management: OutputManagementState::from_registry(outputs),
-        xwayland_output_space: XWaylandOutputSpace::from_registry(outputs),
-        initial_pointer,
-        terminal_cmd: std::env::var("KYLVER_DEV_TERMINAL").unwrap_or_else(|_| "foot".to_owned()),
-        now: Instant::now(),
+    let reconciler = SpringReconciler::new(spring_config);
+    let output_management = OutputManagementState::from_registry(outputs);
+    let xwayland_output_space = XWaylandOutputSpace::from_registry(outputs);
+    let terminal_cmd = std::env::var("KYLVER_DEV_TERMINAL").unwrap_or_else(|_| "foot".to_owned());
+    let start_time = Instant::now();
+    RuntimeBundle {
+        reconciler,
+        output_management,
+        xwayland_output_space,
+        pointer_location: initial_pointer,
+        auto_centered_pointer: Some(initial_pointer),
+        terminal_cmd,
+        start_time,
+        last_tick: start_time,
+        last_plugin_poll: start_time,
+        decorations_dirty: true,
+        state_revision: 1,
+        last_output_refresh_mhz: 60_000,
+        needs_redraw: true,
+        next_client_buffer_id: 1,
     }
 }
 
-pub(super) fn build_kylver_state(startup: StartupPaths<'_>) -> anyhow::Result<KylverState> {
-    let initial_theme = startup.theme_store.snapshot();
-    let plugins = init_plugin_bundle(&startup, &initial_theme);
-    let globals = init_protocol_globals(&startup.display_handle);
-    let seat_bundle = init_seat_bundle(&startup.display_handle)?;
-    let (outputs, primary_id, core) = init_outputs_and_core(&startup, &initial_theme, &plugins);
-    let (stash, frame_scheduling, shell_config_watcher) = init_shell_config_and_stash();
-    let derived = build_runtime_derived(&outputs, primary_id, &initial_theme, &seat_bundle.pointer);
-
-    Ok(KylverState {
-        core,
-        reconciler: derived.reconciler,
-        last_tick: derived.now,
-        last_plugin_poll: derived.now,
-        layout_registry: plugins.layout_registry,
-        workflow_registry: plugins.workflow_registry,
-        decoration_registry: plugins.decoration_registry,
-        ssd_engine: plugins.ssd_engine,
-        decorations_dirty: true,
-        metadata_revision: 0,
-        #[cfg(test)]
-        decoration_sync_count: 0,
-        #[cfg(test)]
-        tab_badge_refresh_count: 0,
-        plugin_watcher: plugins.plugin_watcher,
-        keybinds_watcher: plugins.keybinds_watcher,
-        workspace_layouts_path: plugins.workspace_layouts_path,
-        layouts_config_watcher: plugins.layouts_config_watcher,
-        theme_watcher: plugins.theme_watcher,
-        theme_store: startup.theme_store,
-        input_store: seat_bundle.input_store,
-        input_store_explicit: false,
-        input_watcher: seat_bundle.input_watcher,
-        shell_config_watcher,
-        frame_scheduling,
-        xkb_runtime: seat_bundle.xkb_runtime,
-        device_summaries: Vec::new(),
-        pending_device_reconfig: false,
-        cursor_generation: 0,
-        last_applied_cursor: seat_bundle.initial_cursor,
-        last_applied_keyboard: seat_bundle.last_applied_keyboard,
-        device_scroll_factors: HashMap::new(),
-        device_mapped_outputs: HashMap::new(),
+fn init_desktop_services() -> DesktopServices {
+    DesktopServices {
         shell: ShellProtocolState::new(),
         shell_ownership_mode: ShellOwnershipMode::Disabled,
         shell_supervisor_status: SupervisorStatus::Disabled,
-        shell_restart_count: 0,
-        xwayland_restart_count: 0,
-        pending_shell_restart: false,
         rune_surfaces: RuneSurfaceState::new(),
         capture: CaptureManager::new(),
         image_capture: ImageCopyCaptureManager::new(),
         perf: PerfMonitor::new(),
         monitor_store: MonitorConfigStore::load_default(),
-        outputs,
-        output_management: derived.output_management,
         gamma_control: GammaControlState::new(),
         color_arbiter: ColorControlArbiter,
         night_light: NightLightManager::load_default(),
-        last_night_light_snapshot_push: None,
-        headless_mode: false,
-        state_revision: 1,
-        default_top_inset: 0,
-        last_output_refresh_mhz: 60_000,
-        modifiers: ModifiersState::default(),
-        keyboard_locks: KeyboardLockState::default(),
-        led_state: seat_bundle.initial_led_state,
-        pending_led_state: None,
-        active_key_repeat: None,
-        suppressed_keys: HashSet::new(),
-        display_handle: startup.display_handle,
-        socket_name: startup.socket_name,
-        compositor_state: globals.compositor_state,
-        xdg_shell_state: globals.xdg_shell_state,
-        xdg_decoration_state: globals.xdg_decoration_state,
-        xdg_dialog_state: globals.xdg_dialog_state,
-        xdg_system_bell_state: globals.xdg_system_bell_state,
-        foreign_toplevel_list: globals.foreign_toplevel_list,
         foreign_toplevels: ForeignToplevelRegistry::new(),
-        modal_windows: HashSet::new(),
-        pending_toplevel_placement: HashMap::new(),
-        unmapped_wayland_toplevels: HashMap::new(),
-        pending_compositor_resize_serial: HashMap::new(),
-        suppress_compositor_resize_serial_for: None,
-        pending_resize_anchors: HashMap::new(),
-        last_visual_bell: None,
-        system_bell_count: 0,
-        pending_bell_event: None,
-        bell_last_ring_by_client: HashMap::new(),
-        bell_last_unattributed_ring: None,
-        shm_state: globals.shm_state,
-        dmabuf_state: globals.dmabuf_state,
-        dmabuf_global: None,
-        capture_dmabuf_formats: Vec::new(),
-        capture_dmabuf_dev_t: None,
-        drm_syncobj_state: None,
-        pending_syncobj_sources: Vec::new(),
-        output_manager_state: globals.output_manager_state,
-        xdg_output_manager: globals.xdg_output_manager,
-        seat_state: seat_bundle.seat_state,
-        data_device_state: globals.data_device_state,
-        primary_selection_state: globals.primary_selection_state,
-        ext_data_control_state: globals.ext_data_control_state,
-        wlr_data_control_state: globals.wlr_data_control_state,
         clipboard_persistence: ClipboardPersistenceStore::new(),
-        stash,
-        app_catalog_cache: HashMap::new(),
-        pending_ghost_launches: Vec::new(),
-        unrouted_new_windows: HashSet::new(),
-        wayland_window_pidfds: HashMap::new(),
-        clipboard_owner_client: None,
-        clipboard_owner_source: None,
-        primary_selection_owner_client: None,
-        primary_selection_owner_source: None,
-        pending_selection_owner_client: None,
-        recent_overview_close_requests: HashMap::new(),
-        #[cfg(test)]
-        test_unsignaled_sync_windows: HashSet::new(),
-        viewporter_state: globals.viewporter_state,
-        single_pixel_buffer_state: globals.single_pixel_buffer_state,
-        fractional_scale_state: globals.fractional_scale_state,
-        xdg_activation_state: globals.xdg_activation_state,
         recent_input_serials: VecDeque::with_capacity(MAX_RECENT_INPUT_SERIALS),
-        security_context_state: globals.security_context_state,
         security_context_registry: SecurityContextRegistry::new(),
-        pending_security_contexts: Vec::new(),
-        cursor_shape_state: globals.cursor_shape_state,
-        relative_pointer_state: globals.relative_pointer_state,
-        pointer_constraints_state: globals.pointer_constraints_state,
-        idle_inhibit_state: globals.idle_inhibit_state,
-        presentation_state: globals.presentation_state,
         presentation_clock_id: CLOCK_MONOTONIC_ID,
-        tearing_control_state: globals.tearing_control_state,
-        content_type_state: globals.content_type_state,
-        last_output_vblanks: HashMap::new(),
         idle_tracker: IdleTracker::new(),
         session_lock: SessionLockRuntime::new(),
-        ime: globals.ime,
         virtual_keyboards: VirtualKeyboardRegistry::new(),
-        pending_dpms_target_output: None,
-        pending_dpms_apply: None,
-        last_broadcast_lock_state: (false, false),
-        last_broadcast_dpms: HashMap::new(),
-        xwayland_shell_state: globals.xwayland_shell_state,
-        xwayland_keyboard_grab_state: globals.xwayland_keyboard_grab_state,
-        xwm: None,
-        xwayland_display: None,
-        xwayland_client: None,
-        xwayland_loop_handle: None,
-        xwayland_needs_restart: false,
         xwayland_scale_mode: XWaylandScaleMode::default(),
         last_xwayland_scale_mode: Some(XWaylandScaleMode::default()),
-        xwayland_output_space: derived.xwayland_output_space,
-        last_xwayland_xft_dpi: None,
         xwayland_selection_bridge: XWaylandSelectionBridge::new(),
-        #[cfg(test)]
-        test_record_xwm_readvertisements: false,
-        #[cfg(test)]
-        test_xwm_selection_readvertisements: Vec::new(),
-        popups: PopupManager::default(),
-        seat: seat_bundle.seat,
-        keyboard: seat_bundle.keyboard,
-        pointer: seat_bundle.pointer,
-        touch: seat_bundle.touch,
-        pointer_gestures_state: globals.pointer_gestures_state,
-        tablet_manager_state: globals.tablet_manager_state,
-        active_touch_points: HashMap::new(),
-        active_touch_origins: HashMap::new(),
-        active_touch_locations: HashMap::new(),
-        touch_unframed_slots: HashSet::new(),
-        lock_touch_frame_pending: false,
-        active_gesture_owner: None,
-        tablet_seat_clients: HashMap::new(),
-        tablet_fallback_tip_down: false,
-        tablet_fallback_buttons: HashSet::new(),
-        active_tablet_tools: Vec::new(),
-        tablet_tool_nonzero_pressure: HashSet::new(),
         cursor_status: CursorImageStatus::default_named(),
-        dnd_active: false,
-        dnd_icon: None,
-        windows: HashMap::new(),
-        surface_to_window: HashMap::new(),
-        x11_to_window: HashMap::new(),
-        override_redirect_windows: Vec::new(),
-        pointer_location: derived.initial_pointer,
-        auto_centered_pointer: Some(derived.initial_pointer),
-        last_pointer_surface_local: None,
-        start_time: derived.now,
-        should_quit: false,
-        needs_redraw: true,
-        inactive_sync_commit: false,
-        pending_vt_switch: None,
-        track_renderer_buffers: startup.track_renderer_buffers,
-        next_client_buffer_id: 1,
-        buffer_ids: HashMap::new(),
-        evicted_client_buffers: Vec::new(),
-        terminal_cmd: derived.terminal_cmd,
-        overview_pan_drag: false,
-        active_swipe: None,
-        tab_badge_cache: HashMap::new(),
-        settings_socket_override: startup.settings_socket_path,
-        #[cfg(test)]
-        settings_bin_override: None,
-        #[cfg(test)]
-        spawned_commands: Vec::new(),
-    })
+    }
+}
+
+pub(super) fn build_kylver_state(
+    backend: BackendStartup,
+    theme_store: ThemeStore,
+    paths: StartupPaths<'_>,
+) -> anyhow::Result<KylverState> {
+    let initial_theme = theme_store.snapshot();
+    let plugins = init_plugin_bundle(&paths, &theme_store, &initial_theme);
+    let globals = init_protocol_globals(&backend.display_handle);
+    let seat = init_seat_bundle(&backend.display_handle)?;
+    let (outputs, primary_id, core) =
+        init_outputs_and_core(&backend, paths.active_layout, &initial_theme, &plugins);
+    let (stash, frame_scheduling, shell_config_watcher) = init_shell_config_and_stash();
+    let runtime = init_runtime(&outputs, primary_id, &initial_theme, &seat.pointer);
+    let services = init_desktop_services();
+
+    Ok(StateParts {
+        plugins,
+        globals,
+        seat,
+        session: SessionBundle {
+            display_handle: backend.display_handle,
+            socket_name: backend.socket_name,
+            track_renderer_buffers: backend.track_renderer_buffers,
+            core,
+            outputs,
+            theme_store,
+            stash,
+            frame_scheduling,
+            shell_config_watcher,
+            settings_socket_override: paths.settings_socket_path,
+        },
+        runtime,
+        services,
+    }
+    .into())
 }

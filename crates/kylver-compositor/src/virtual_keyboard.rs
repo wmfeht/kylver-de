@@ -4,6 +4,8 @@
 //! avoiding IME grab recursion, and cleanly releasing held keys and restoring physical keyboard
 //! modifiers and keymap when a virtual keyboard is destroyed or disconnects.
 
+mod keys;
+
 use std::{
     collections::HashMap,
     fmt,
@@ -15,10 +17,10 @@ use std::{
 
 use kylver_protocol::ipc::KeyboardLockState;
 use smithay::{
-    backend::input::{KeyState, Keycode},
+    backend::input::Keycode,
     input::{
         Seat,
-        keyboard::{FilterResult, KeyboardTarget, Layout, ModifiersState, xkb},
+        keyboard::{KeyboardTarget, Layout, ModifiersState, xkb},
     },
     reexports::{
         wayland_protocols_misc::zwp_virtual_keyboard_v1::server::{
@@ -35,6 +37,7 @@ use smithay::{
 };
 use tracing::debug;
 
+use self::keys::PressedVirtualKey;
 use crate::{focus::FocusTarget, state::KylverState};
 
 const MANAGER_VERSION: u32 = 1;
@@ -106,20 +109,6 @@ struct VirtualModifiers {
     /// Optional explicit non-zero (or custom-keymap) layout group selected by this virtual
     /// keyboard via `zwp_virtual_keyboard_v1::modifiers`.
     group: Option<u32>,
-}
-
-/// Tracked key currently held by a `zwp_virtual_keyboard_v1` instance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PressedVirtualKey {
-    keycode: Keycode,
-    /// `true` when this virtual key press echoed a physically held key forwarded through an
-    /// active `zwp_input_method_keyboard_grab_v2` (so `state.keyboard`'s XKB state already
-    /// reflects the physical transition).
-    echoed_from_physical: bool,
-    /// `true` when the original physical press mutated seat XKB modifiers (e.g. `Shift`,
-    /// `Ctrl`, `Alt`, `CapsLock`), ensuring focused-client modifier sync on release even if an
-    /// IME omits explicit `zwp_virtual_keyboard_v1::modifiers` updates.
-    mods_changed_on_press: bool,
 }
 
 struct VirtualKeyboardInstance {
@@ -208,9 +197,7 @@ impl VirtualKeyboardRegistry {
     /// Returns `true` if any live `zwp_virtual_keyboard_v1` instance currently holds `keycode`.
     #[must_use]
     pub fn any_holds_key(&self, keycode: Keycode) -> bool {
-        self.instances
-            .values()
-            .any(|inst| inst.pressed_keys.iter().any(|k| k.keycode == keycode))
+        self.instances.values().any(|inst| inst.holds_key(keycode))
     }
 
     /// Returns `true` if any live `zwp_virtual_keyboard_v1` instance currently contributes any
@@ -323,13 +310,6 @@ impl VirtualKeyboardRegistry {
             next.serialized.layout_effective = self.physical_mods.serialized.layout_effective;
             self.physical_mods = next;
         }
-    }
-
-    /// Returns whether `keycode` is held by another live virtual keyboard instance besides `exclude`.
-    fn other_vk_holds_key(&self, exclude: VirtualKeyboardId, keycode: Keycode) -> bool {
-        self.instances.iter().any(|(&id, inst)| {
-            id != exclude && inst.pressed_keys.iter().any(|k| k.keycode == keycode)
-        })
     }
 
     /// Computes the union of [`Self::physical_mods`] and all currently live virtual keyboards'
@@ -496,8 +476,7 @@ pub(crate) fn restore_physical_keymap_if_virtual_active(state: &mut KylverState)
 /// virtual keymap was installed when an active `zwp_input_method_keyboard_grab_v2` ends.
 pub(crate) fn on_ime_keyboard_grab_ended(state: &mut KylverState) {
     for inst in state.virtual_keyboards.instances.values_mut() {
-        inst.pressed_keys
-            .retain(|entry| !entry.echoed_from_physical);
+        inst.forget_ime_echoes();
     }
     if state
         .virtual_keyboards
@@ -701,42 +680,7 @@ fn cleanup_virtual_keyboard(state: &mut KylverState, vk_id: VirtualKeyboardId) {
         );
 
     for entry in removed.pressed_keys {
-        let keycode = entry.keycode;
-        if entry.echoed_from_physical {
-            if !state.virtual_keyboards.any_holds_key(keycode) && !state.core.is_locked() {
-                state.handle_ime_echoed_virtual_key(
-                    keycode,
-                    KeyState::Released,
-                    0,
-                    None,
-                    entry.mods_changed_on_press,
-                );
-            }
-            continue;
-        }
-        let still_held = state.xkb_runtime.pressed_keycodes().contains(&keycode)
-            || state.virtual_keyboards.any_holds_key(keycode);
-        if still_held {
-            continue;
-        }
-        if !state.core.is_locked() {
-            state.handle_key_event(keycode, KeyState::Released, 0);
-        } else {
-            let keyboard = state.keyboard.clone();
-            let release_serial = SERIAL_COUNTER.next_serial();
-            let _ = keyboard.input::<(), _>(
-                state,
-                keycode,
-                KeyState::Released,
-                release_serial,
-                0,
-                |state, modifiers, _| {
-                    state.modifiers = *modifiers;
-                    let _ = state.take_suppressed_key(keycode);
-                    FilterResult::Intercept(())
-                },
-            );
-        }
+        entry.release_on_disconnect(state);
     }
 
     if state
@@ -793,6 +737,110 @@ impl Dispatch<ZwpVirtualKeyboardManagerV1, ()> for KylverState {
     }
 }
 
+impl VirtualKeyboardUserData {
+    fn begin_dispatch(
+        &self,
+        state: &mut KylverState,
+        resource: &ZwpVirtualKeyboardV1,
+        request: &str,
+    ) -> Option<crate::ime::VirtualKeyboardDispatchGuard> {
+        let inst = state.virtual_keyboards.instances.get(&self.id)?;
+        if !inst.valid_seat {
+            return None;
+        }
+        if inst.keymap_text.is_none() {
+            resource.post_error(
+                VirtualKeyboardError::NoKeymap,
+                format!("`{request}` sent before keymap."),
+            );
+            return None;
+        }
+        let guard = state.ime.enter_virtual_keyboard_dispatch();
+        ensure_virtual_keymap_active(state, self.id);
+        Some(guard)
+    }
+}
+
+struct ModifierMask {
+    depressed: u32,
+    latched: u32,
+    locked: u32,
+    group: u32,
+}
+
+impl VirtualKeyboardInstance {
+    fn upload_keymap(&mut self, format: u32, fd: OwnedFd, size: u32) {
+        if format != KeymapFormat::XkbV1 as u32 {
+            debug!(format, "unsupported zwp_virtual_keyboard_v1 keymap format");
+            return;
+        }
+        let Some(raw_keymap) = read_keymap_from_fd(fd, size) else {
+            debug!("failed to read zwp_virtual_keyboard_v1 keymap from fd");
+            return;
+        };
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let Some(compiled) = xkb::Keymap::new_from_string(
+            &context,
+            raw_keymap,
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        ) else {
+            debug!("invalid libxkbcommon keymap on zwp_virtual_keyboard_v1");
+            return;
+        };
+        self.keymap_text = Some(compiled.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1));
+        self.keymap_generation = self.keymap_generation.wrapping_add(1);
+        self.xkb_state = Some(xkb::State::new(&compiled));
+        self.layout_count = compiled.num_layouts();
+    }
+
+    fn update_mask(&mut self, mask: ModifierMask) -> Option<VirtualModifiers> {
+        let xkb = self.xkb_state.as_mut()?;
+        let group = mask.group.checked_rem(self.layout_count).unwrap_or(0);
+        let _ = xkb.update_mask(mask.depressed, mask.latched, mask.locked, 0, 0, group);
+        let mut mods = ModifiersState::default();
+        mods.update_with(xkb);
+        Some(VirtualModifiers {
+            mods,
+            group: (group != 0).then_some(group),
+        })
+    }
+}
+
+fn send_grab_modifiers(state: &mut KylverState, mods: ModifiersState) {
+    if !state.core.is_locked()
+        && let Some(focus) = state.keyboard.current_focus()
+    {
+        let seat = state.seat.clone();
+        KeyboardTarget::modifiers(&focus, &seat, state, mods, SERIAL_COUNTER.next_serial());
+    }
+}
+
+fn dispatch_modifiers(state: &mut KylverState, id: VirtualKeyboardId, mask: ModifierMask) {
+    let has_grab = crate::ime::has_ime_keyboard_grab(state);
+    if let Some(inst) = state.virtual_keyboards.instances.get_mut(&id) {
+        let computed = inst.update_mask(mask);
+        if has_grab && state.ime.input_method_client_id() == Some(&inst.client_id) {
+            // An IME echo updates the client, not the device's contribution to seat modifiers.
+            if let Some(modifiers) = computed {
+                send_grab_modifiers(state, modifiers.mods);
+            }
+            return;
+        }
+        if let Some(modifiers) = computed {
+            inst.modifiers = modifiers;
+        }
+    }
+
+    let before = state.keyboard.modifier_state().serialized;
+    apply_effective_modifiers(state, true);
+    // The grab may have hidden physical updates even if the seat already matched the target.
+    let effective = state.keyboard.modifier_state();
+    if has_grab && effective.serialized == before {
+        send_grab_modifiers(state, effective);
+    }
+}
+
 impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData> for KylverState {
     fn request(
         state: &mut Self,
@@ -810,33 +858,8 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData> for KylverState {
 
         match request {
             zwp_virtual_keyboard_v1::Request::Keymap { format, fd, size } => {
-                if format != KeymapFormat::XkbV1 as u32 {
-                    debug!(format, "unsupported zwp_virtual_keyboard_v1 keymap format");
-                    return;
-                }
-                let Some(raw_keymap) = read_keymap_from_fd(fd, size) else {
-                    debug!("failed to read zwp_virtual_keyboard_v1 keymap from fd");
-                    return;
-                };
-                let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-                let Some(compiled) = xkb::Keymap::new_from_string(
-                    &context,
-                    raw_keymap,
-                    xkb::KEYMAP_FORMAT_TEXT_V1,
-                    xkb::KEYMAP_COMPILE_NO_FLAGS,
-                ) else {
-                    debug!("invalid libxkbcommon keymap on zwp_virtual_keyboard_v1");
-                    return;
-                };
-                let canonical = compiled.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
-                let layout_count = compiled.num_layouts();
-                let xkb_state = xkb::State::new(&compiled);
-
                 if let Some(inst) = state.virtual_keyboards.instances.get_mut(&data.id) {
-                    inst.keymap_text = Some(canonical);
-                    inst.keymap_generation = inst.keymap_generation.wrapping_add(1);
-                    inst.xkb_state = Some(xkb_state);
-                    inst.layout_count = layout_count;
+                    inst.upload_keymap(format, fd, size);
                 }
             }
             zwp_virtual_keyboard_v1::Request::Key {
@@ -844,140 +867,14 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData> for KylverState {
                 key,
                 state: raw_state,
             } => {
-                let Some(inst) = state.virtual_keyboards.instances.get(&data.id) else {
+                let Some(_guard) = data.begin_dispatch(state, resource, "key") else {
                     return;
                 };
-                if !inst.valid_seat {
-                    return;
-                }
-                if inst.keymap_text.is_none() {
-                    resource
-                        .post_error(VirtualKeyboardError::NoKeymap, "`key` sent before keymap.");
-                    return;
-                }
-
                 let keycode = Keycode::new(key.saturating_add(8));
-                let key_state = if raw_state == 1 {
-                    KeyState::Pressed
+                if raw_state == 1 {
+                    keys::press(state, data.id, keycode, time);
                 } else {
-                    KeyState::Released
-                };
-
-                let _dispatch_guard = state.ime.enter_virtual_keyboard_dispatch();
-                ensure_virtual_keymap_active(state, data.id);
-                let has_ime_grab = crate::ime::has_ime_keyboard_grab(state);
-
-                match key_state {
-                    KeyState::Pressed => {
-                        let already_pressed_by_self = state
-                            .virtual_keyboards
-                            .instances
-                            .get(&data.id)
-                            .is_some_and(|inst| {
-                                inst.pressed_keys.iter().any(|k| k.keycode == keycode)
-                            });
-                        if already_pressed_by_self {
-                            return;
-                        }
-                        let other_vk_holds =
-                            state.virtual_keyboards.other_vk_holds_key(data.id, keycode);
-                        let grabbed_snapshot = has_ime_grab
-                            .then(|| state.ime.grabbed_physical_key(keycode))
-                            .flatten();
-                        let physically_held =
-                            state.xkb_runtime.pressed_keycodes().contains(&keycode);
-                        let echoed_from_physical =
-                            has_ime_grab && (grabbed_snapshot.is_some() || physically_held);
-
-                        if echoed_from_physical {
-                            let mods_changed_on_press =
-                                grabbed_snapshot.is_some_and(|snap| snap.mods_changed);
-                            if let Some(inst) = state.virtual_keyboards.instances.get_mut(&data.id)
-                            {
-                                if inst.pressed_keys.len() >= MAX_TRACKED_VK_PRESSED_KEYS {
-                                    inst.pressed_keys.remove(0);
-                                }
-                                inst.pressed_keys.push(PressedVirtualKey {
-                                    keycode,
-                                    echoed_from_physical: true,
-                                    mods_changed_on_press,
-                                });
-                            }
-                            if !other_vk_holds {
-                                state.handle_ime_echoed_virtual_key(
-                                    keycode,
-                                    KeyState::Pressed,
-                                    time,
-                                    grabbed_snapshot,
-                                    mods_changed_on_press,
-                                );
-                            }
-                        } else {
-                            let held_elsewhere = physically_held || other_vk_holds;
-                            if let Some(inst) = state.virtual_keyboards.instances.get_mut(&data.id)
-                            {
-                                if inst.pressed_keys.len() >= MAX_TRACKED_VK_PRESSED_KEYS {
-                                    inst.pressed_keys.remove(0);
-                                }
-                                inst.pressed_keys.push(PressedVirtualKey {
-                                    keycode,
-                                    echoed_from_physical: false,
-                                    mods_changed_on_press: false,
-                                });
-                                if let Some(vk_xkb) = inst.xkb_state.as_mut() {
-                                    let _ = vk_xkb.update_key(keycode, xkb::KeyDirection::Down);
-                                    inst.modifiers.mods.update_with(vk_xkb);
-                                }
-                            }
-
-                            if !held_elsewhere {
-                                state.handle_key_event(keycode, KeyState::Pressed, time);
-                            }
-                        }
-                    }
-                    KeyState::Released => {
-                        let mut removed_entry: Option<PressedVirtualKey> = None;
-                        if let Some(inst) = state.virtual_keyboards.instances.get_mut(&data.id)
-                            && let Some(pos) =
-                                inst.pressed_keys.iter().position(|k| k.keycode == keycode)
-                        {
-                            let entry = inst.pressed_keys.remove(pos);
-                            if !entry.echoed_from_physical
-                                && let Some(vk_xkb) = inst.xkb_state.as_mut()
-                            {
-                                let _ = vk_xkb.update_key(keycode, xkb::KeyDirection::Up);
-                                inst.modifiers.mods.update_with(vk_xkb);
-                            }
-                            removed_entry = Some(entry);
-                        }
-
-                        let other_vk_holds =
-                            state.virtual_keyboards.other_vk_holds_key(data.id, keycode);
-                        if let Some(entry) = removed_entry
-                            && entry.echoed_from_physical
-                        {
-                            if !other_vk_holds {
-                                state.handle_ime_echoed_virtual_key(
-                                    keycode,
-                                    KeyState::Released,
-                                    time,
-                                    None,
-                                    entry.mods_changed_on_press,
-                                );
-                            }
-                        } else {
-                            let was_in_self = removed_entry.is_some();
-                            let still_held_elsewhere =
-                                state.xkb_runtime.pressed_keycodes().contains(&keycode)
-                                    || other_vk_holds;
-                            if !still_held_elsewhere
-                                && (was_in_self || state.keyboard.pressed_keys().contains(&keycode))
-                            {
-                                state.handle_key_event(keycode, KeyState::Released, time);
-                            }
-                            apply_effective_modifiers(state, true);
-                        }
-                    }
+                    keys::release(state, data.id, keycode, time);
                 }
             }
             zwp_virtual_keyboard_v1::Request::Modifiers {
@@ -986,94 +883,16 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData> for KylverState {
                 mods_locked,
                 group,
             } => {
-                let Some(inst) = state.virtual_keyboards.instances.get(&data.id) else {
+                let Some(_guard) = data.begin_dispatch(state, resource, "modifiers") else {
                     return;
                 };
-                if !inst.valid_seat {
-                    return;
-                }
-                if inst.keymap_text.is_none() {
-                    resource.post_error(
-                        VirtualKeyboardError::NoKeymap,
-                        "`modifiers` sent before keymap.",
-                    );
-                    return;
-                }
-
-                let _dispatch_guard = state.ime.enter_virtual_keyboard_dispatch();
-                ensure_virtual_keymap_active(state, data.id);
-                let has_ime_grab = crate::ime::has_ime_keyboard_grab(state);
-                let is_ime_client =
-                    state
-                        .virtual_keyboards
-                        .instances
-                        .get(&data.id)
-                        .is_some_and(|inst| {
-                            state.ime.input_method_client_id() == Some(&inst.client_id)
-                        });
-
-                let mut computed_vk_mods: Option<ModifiersState> = None;
-                if let Some(inst) = state.virtual_keyboards.instances.get_mut(&data.id)
-                    && let Some(vk_xkb) = inst.xkb_state.as_mut()
-                {
-                    let clamped_group = if inst.layout_count > 0 {
-                        group % inst.layout_count
-                    } else {
-                        0
-                    };
-                    let _ = vk_xkb.update_mask(
-                        mods_depressed,
-                        mods_latched,
-                        mods_locked,
-                        0,
-                        0,
-                        clamped_group,
-                    );
-                    let mut vk_mods = ModifiersState::default();
-                    vk_mods.update_with(vk_xkb);
-                    computed_vk_mods = Some(vk_mods);
-                    if !(has_ime_grab && is_ime_client) {
-                        inst.modifiers.mods = vk_mods;
-                        inst.modifiers.group = (clamped_group != 0).then_some(clamped_group);
-                    }
-                }
-
-                if has_ime_grab && is_ime_client {
-                    if let Some(vk_mods) = computed_vk_mods
-                        && !state.core.is_locked()
-                        && let Some(focus) = state.keyboard.current_focus()
-                    {
-                        let seat = state.seat.clone();
-                        KeyboardTarget::modifiers(
-                            &focus,
-                            &seat,
-                            state,
-                            vk_mods,
-                            SERIAL_COUNTER.next_serial(),
-                        );
-                    }
-                } else {
-                    let before_serialized = state.keyboard.modifier_state().serialized;
-                    apply_effective_modifiers(state, true);
-                    // While an IME grab is active, the focused client may not have received
-                    // prior physical modifier updates even if `state.keyboard` already matched
-                    // `target_mods`. Deliver the effective modifiers to the focused client.
-                    if has_ime_grab
-                        && state.keyboard.modifier_state().serialized == before_serialized
-                        && !state.core.is_locked()
-                        && let Some(focus) = state.keyboard.current_focus()
-                    {
-                        let seat = state.seat.clone();
-                        let mods = state.keyboard.modifier_state();
-                        KeyboardTarget::modifiers(
-                            &focus,
-                            &seat,
-                            state,
-                            mods,
-                            SERIAL_COUNTER.next_serial(),
-                        );
-                    }
-                }
+                let mask = ModifierMask {
+                    depressed: mods_depressed,
+                    latched: mods_latched,
+                    locked: mods_locked,
+                    group,
+                };
+                dispatch_modifiers(state, data.id, mask);
             }
             zwp_virtual_keyboard_v1::Request::Destroy => {
                 cleanup_virtual_keyboard(state, data.id);

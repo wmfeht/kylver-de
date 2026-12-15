@@ -37,6 +37,35 @@ use super::{
     types::{CURSOR_HEIGHT, CURSOR_WIDTH},
 };
 
+/// Output geometry and plane capabilities for one direct scanout decision.
+#[derive(Clone, Copy)]
+pub struct ScanoutRequest<'a> {
+    /// Output whose workspace and fullscreen state should be evaluated.
+    pub output_id: OutputId,
+    /// Position and extent of the output in global logical coordinates.
+    pub logical_rect: Rect,
+    /// Hardware capabilities, scale, transform, and color overrides for this output.
+    pub caps: &'a OutputScanoutCaps,
+}
+
+impl<'a> ScanoutRequest<'a> {
+    /// Fall back to the physical mode and scale when the focused output is not registered.
+    #[must_use]
+    pub fn focused(state: &KylverState, caps: &'a OutputScanoutCaps) -> Self {
+        let output_id = state.core.focused_output();
+        let logical_rect = state
+            .core
+            .output(output_id)
+            .map(|o| o.logical_rect)
+            .unwrap_or_else(|| fallback_logical_rect_from_caps(caps));
+        Self {
+            output_id,
+            logical_rect,
+            caps,
+        }
+    }
+}
+
 /// Context shared across blocker and candidate collection passes during Direct Scanout evaluation.
 struct ScanoutEvalContext<'a> {
     state: &'a KylverState,
@@ -292,13 +321,7 @@ impl StageBSceneHost {
         state: &KylverState,
         caps: &OutputScanoutCaps,
     ) -> DirectScanoutDecision {
-        let output_id = state.core.focused_output();
-        let logical_rect = state
-            .core
-            .output(output_id)
-            .map(|o| o.logical_rect)
-            .unwrap_or_else(|| fallback_logical_rect_from_caps(caps));
-        self.evaluate_output_scanout_for_output(state, output_id, logical_rect, caps)
+        self.evaluate_scanout(state, ScanoutRequest::focused(state, caps))
     }
 
     fn collect_scanout_blockers_and_candidates(&mut self, ctx: &ScanoutEvalContext<'_>) {
@@ -351,6 +374,22 @@ impl StageBSceneHost {
         logical_rect: Rect,
         caps: &OutputScanoutCaps,
     ) -> DirectScanoutDecision {
+        self.evaluate_scanout(
+            state,
+            ScanoutRequest {
+                output_id,
+                logical_rect,
+                caps,
+            },
+        )
+    }
+
+    /// Evaluate direct scanout and record exactly one decision for the requested output.
+    pub fn evaluate_scanout(
+        &mut self,
+        state: &KylverState,
+        request: ScanoutRequest<'_>,
+    ) -> DirectScanoutDecision {
         if state.core.is_locked() {
             let decision = DirectScanoutDecision::Composite {
                 reason: DirectScanoutFallbackReason::SessionLocked,
@@ -363,6 +402,11 @@ impl StageBSceneHost {
         self.scanout_blockers_scratch.clear();
         self.scanout_ordered_scratch.clear();
 
+        let ScanoutRequest {
+            output_id,
+            logical_rect,
+            caps,
+        } = request;
         let core_output = state.core.output(output_id);
         let has_fullscreen = if core_output.is_some() {
             state.core.has_fullscreen_on_output(output_id)

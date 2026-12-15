@@ -1,0 +1,713 @@
+//! Calloop event-source registration and handlers for DRM `udev` hotplug, `libseat` session
+//! pause/resume, DRM `VBlank` promotion, and wakeup/poll file descriptors.
+
+use std::{os::fd::AsFd, sync::Arc, time::Instant};
+
+use anyhow::Context;
+use kylver_core::{Action, DpmsMode, OutputId};
+use smithay::{
+    backend::{
+        drm::{DrmDeviceNotifier, DrmEvent, DrmEventMetadata},
+        libinput::LibinputInputBackend,
+        session::{Event as SessionEvent, libseat::LibSeatSessionNotifier},
+        udev::{UdevBackend, UdevEvent},
+    },
+    reexports::{
+        calloop::{Interest, LoopHandle, Mode as TriggerMode, PostAction, generic::Generic, ping},
+        drm::control::crtc,
+        wayland_server::{Display, ListeningSocket},
+    },
+    utils::SERIAL_COUNTER,
+};
+use tracing::{debug, info, warn};
+
+use super::{
+    cursor_sync::sync_all_hw_cursors,
+    dpms_lid::{
+        poll_drm_logind, promote_locked_frame_on_vblank, should_lock_on_vt_return,
+        sync_drm_locked_frame_submitted,
+    },
+    frame_callbacks::{
+        flush_overlay_frame_dones, flush_panel_frame_dones_for_output,
+        send_visible_frame_callbacks_for_output,
+    },
+    gamma::sync_drm_gamma_and_night_light,
+    input::{
+        drain_pending_libinput_events, handle_drm_input, reapply_drm_keyboard_leds_on_resume,
+        sync_drm_device_registry,
+    },
+    outputs_reconcile::reconcile_drm_outputs,
+    runtime::{DrmOutputSlot, DrmRuntime, slot_frame_interval},
+};
+use crate::{
+    dbus::DbusBridge,
+    dpms::{OutputPowerState, has_external_connected_display, should_keep_internal_clamshell_off},
+    frame_scheduling::vblank_instant_from_clock,
+    ipc::IpcServer,
+    logind::{LogindBridge, LogindConfig, SleepInhibitState},
+    monitors::is_internal_connector,
+    presentation::{
+        LastVBlankSample, PendingPresentationFeedbacks, compute_presentation_refresh,
+        current_clock_duration, drm_event_metadata_to_timestamp,
+    },
+    signals::ShutdownSignalWatcher,
+    state::KylverState,
+    xwayland::XWaylandHost,
+};
+
+/// All borrowed and owned event sources wired into the DRM `calloop` event loop at startup.
+pub(super) struct DrmCalloopSources<'a> {
+    pub(super) seat_name: &'a str,
+    pub(super) session_notifier: LibSeatSessionNotifier,
+    pub(super) drm_notifier: DrmDeviceNotifier,
+    pub(super) libinput_backend: LibinputInputBackend,
+    pub(super) listener: &'a ListeningSocket,
+    pub(super) display: &'a mut Display<KylverState>,
+    pub(super) xwayland: Option<&'a XWaylandHost>,
+    pub(super) ipc_server: Option<&'a IpcServer>,
+    pub(super) signal_watcher: Arc<ShutdownSignalWatcher>,
+    pub(super) state: &'a KylverState,
+}
+
+/// Registers every startup `calloop` event source (udev hotplug, `libseat` session lifecycle,
+/// DRM `VBlank`/error notifier, libinput, Wayland/XWayland/IPC/signal poll fds, and D-Bus/logind
+/// wakeup pings) and starts the D-Bus and `logind` bridges.
+pub(super) fn register_all_calloop_sources(
+    handle: &LoopHandle<'static, DrmRuntime>,
+    sources: DrmCalloopSources<'_>,
+) -> anyhow::Result<(DbusBridge, LogindBridge)> {
+    register_udev_source(handle, sources.seat_name);
+    register_session_source(handle, sources.session_notifier)?;
+    register_drm_notifier_source(handle, sources.drm_notifier)?;
+    register_poll_sources(
+        handle,
+        DrmPollSources {
+            libinput_backend: sources.libinput_backend,
+            listener: sources.listener,
+            display: sources.display,
+            xwayland: sources.xwayland,
+            ipc_server: sources.ipc_server,
+            signal_watcher: sources.signal_watcher,
+        },
+    )?;
+    register_bridge_pings(handle, sources.state)
+}
+
+/// Borrowed and owned pollable sources wired into the DRM `calloop` event loop at startup.
+struct DrmPollSources<'a> {
+    libinput_backend: LibinputInputBackend,
+    listener: &'a ListeningSocket,
+    display: &'a mut Display<KylverState>,
+    xwayland: Option<&'a XWaylandHost>,
+    ipc_server: Option<&'a IpcServer>,
+    signal_watcher: Arc<ShutdownSignalWatcher>,
+}
+
+/// Registers the runtime `udev` hotplug backend on `handle`, logging a warning on failure.
+fn register_udev_source(handle: &LoopHandle<'static, DrmRuntime>, seat_name: &str) {
+    let udev_backend = match UdevBackend::new(seat_name) {
+        Ok(backend) => backend,
+        Err(err) => {
+            warn!(error = %err, "failed to initialize UdevBackend; runtime hotplug disabled");
+            return;
+        }
+    };
+    if let Err(err) = handle.insert_source(udev_backend, |event, (), rt| {
+        handle_udev_event(rt, event);
+    }) {
+        warn!(error = %err, "failed to insert UdevBackend into calloop; runtime hotplug disabled");
+    }
+}
+
+fn handle_udev_event(rt: &mut DrmRuntime, event: UdevEvent) {
+    match event {
+        UdevEvent::Changed { device_id } if device_id == rt.primary_node.dev_id() => {
+            info!(
+                device_id,
+                "udev DRM change event on primary GPU; reconciling outputs"
+            );
+            if rt.session_active {
+                reconcile_drm_outputs(rt, true);
+            } else {
+                debug!("deferring udev output reconciliation until session activates");
+            }
+        }
+        UdevEvent::Changed { device_id } => {
+            debug!(device_id, "ignoring udev change on non-primary DRM node");
+        }
+        UdevEvent::Added { device_id, path } => {
+            info!(
+                device_id,
+                path = %path.display(),
+                "udev detected secondary DRM device"
+            );
+        }
+        UdevEvent::Removed { device_id } => {
+            if device_id == rt.primary_node.dev_id() {
+                warn!(
+                    device_id,
+                    "udev reported removal of primary DRM device; ignoring to avoid crash"
+                );
+            } else {
+                info!(device_id, "udev reported removal of secondary DRM device");
+            }
+        }
+    }
+}
+
+/// Registers the `libseat` session pause/resume notifier on `handle`.
+fn register_session_source(
+    handle: &LoopHandle<'static, DrmRuntime>,
+    session_notifier: LibSeatSessionNotifier,
+) -> anyhow::Result<()> {
+    handle
+        .insert_source(session_notifier, |event, (), rt| {
+            handle_session_event(rt, event);
+        })
+        .map_err(|err| anyhow::anyhow!("failed to register libseat notifier: {err}"))?;
+    Ok(())
+}
+
+fn handle_session_event(rt: &mut DrmRuntime, event: SessionEvent) {
+    match event {
+        SessionEvent::PauseSession => handle_session_pause(rt),
+        SessionEvent::ActivateSession => handle_session_activate(rt),
+    }
+}
+
+fn pause_output_slot(
+    drm: &smithay::backend::drm::DrmDevice,
+    slot: &mut DrmOutputSlot,
+    pending_overlay_dones: &mut Vec<(kylver_gpu::PanelId, u32, u32)>,
+) {
+    slot.hw_cursor.release();
+    slot.ctm.reset(drm, slot.crtc);
+    slot.gamma.reset(drm, slot.crtc);
+    slot.content_type.reset(drm, slot.connector);
+    slot.vrr.reset_committed_state();
+    slot.shader_ctm = None;
+    slot.has_ctm_color_override = false;
+    slot.last_night_light_sync = None;
+    slot.vblank_pending = false;
+    slot.scheduler.reset_vblank_phase();
+    slot.busy_retry_at = None;
+    slot.locked_frame_pending = false;
+    slot.locked_frame_presented = false;
+    slot.session_lock_frame_pending = false;
+    slot.last_frame_direct_scanout = false;
+    slot.clear_async_flip_state();
+    slot.last_direct_scanout_format = None;
+    slot.rejected_async_flip_formats.clear();
+    slot.primary_plane_has_damage_clips = false;
+    slot.damage_tracker.invalidate_full();
+    slot.active_overlay_planes.clear();
+    slot.pending_frame = None;
+    slot.current_frame = None;
+    pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
+}
+
+fn handle_session_pause(rt: &mut DrmRuntime) {
+    info!(
+        outputs = rt.outputs.len(),
+        "libseat session paused; releasing cursors, resetting input/CTM/gamma, and suspending libinput + DRM"
+    );
+    rt.state.reset_input_state_for_session_pause();
+    rt.locked_frame_submitted = false;
+    let mut pending_overlay_dones = Vec::new();
+    let mut paused_vrr_ids: Vec<(OutputId, bool)> = Vec::new();
+    for (&output_id, slot) in &mut rt.outputs {
+        pause_output_slot(&rt.drm, slot, &mut pending_overlay_dones);
+        paused_vrr_ids.push((output_id, slot.vrr.is_capable()));
+    }
+    for (output_id, capable) in paused_vrr_ids {
+        let _ = rt.state.set_output_vrr_state(output_id, capable, false);
+    }
+    rt.late_latch_timer.disarm(&rt.loop_handle);
+    flush_overlay_frame_dones(&rt.state, pending_overlay_dones);
+    let _ = rt.state.night_light.set_hardware_ctm_active(false);
+    rt.libinput_context.suspend();
+    rt.drm.pause();
+    rt.session_active = false;
+    let _ = rt.state.set_session_lock_presentation_paused(true);
+    rt.dpms.clear_wake_key_swallow();
+    rt.consumed_ssd_buttons.clear();
+    rt.overlay_fb_cache.clear();
+    rt.state.shell.flush_frame_dones();
+    rt.state.rune_surfaces.flush_frame_dones();
+}
+
+fn reapply_input_and_lock_on_activate(rt: &mut DrmRuntime) {
+    if let Err(err) = rt.libinput_context.resume() {
+        warn!(?err, "failed to resume libinput");
+    }
+    drain_pending_libinput_events(rt);
+    let input_cfg = rt.state.input_config();
+    let reconfigured = rt.devices.reapply_all(&input_cfg);
+    debug!(
+        reconfigured,
+        "reapplied input.toml settings across libinput devices after VT resume"
+    );
+    sync_drm_device_registry(rt);
+    if let Err(err) = rt.drm.activate(true) {
+        warn!(error = %err, "failed to reactivate DRM device");
+    }
+    rt.session_active = true;
+    let _ = rt.state.set_session_lock_presentation_paused(false);
+    rt.dpms.clear_wake_key_swallow();
+    if should_lock_on_vt_return(rt.lock_policy.lock_on_vt_return, rt.state.core.is_locked()) {
+        info!("lock_on_vt_return enabled; locking session on VT activation before presenting");
+        rt.state.dispatch(Action::LockSession);
+    }
+    let mut xkb_runtime = std::mem::take(&mut rt.state.xkb_runtime);
+    let keyboard = rt.state.keyboard.clone();
+    let serial = SERIAL_COUNTER.next_serial();
+    let time_ms = rt.state.elapsed_ms();
+    xkb_runtime.verify_clean_on_resume(&mut rt.state, &keyboard, serial, time_ms);
+    rt.state.xkb_runtime = xkb_runtime;
+    reapply_drm_keyboard_leds_on_resume(rt);
+    if !rt.state.core.is_dpms_on() {
+        rt.state.dispatch(Action::SetDpms(DpmsMode::On));
+        let _ = rt.state.take_pending_dpms_apply();
+    }
+    rt.last_core_dpms_on = rt.state.core.is_dpms_on();
+}
+
+fn reset_slot_for_resume(
+    drm: &smithay::backend::drm::DrmDevice,
+    scene: &mut crate::backend::scene::StageBSceneHost,
+    slot: &mut DrmOutputSlot,
+    pending_overlay_dones: &mut Vec<(kylver_gpu::PanelId, u32, u32)>,
+) {
+    if let Err(err) = slot.drm_surface.reset_state() {
+        warn!(
+            output_id = ?slot.output_id,
+            connector = %slot.name,
+            error = %err,
+            "failed to reset DRM surface state on VT resume"
+        );
+    }
+    // Invalidate cached hardware CTM and connector content-type state even when waking from
+    // S3/suspend without a prior `PauseSession` so the next frame re-programs hardware cleanly.
+    slot.ctm.reset(drm, slot.crtc);
+    slot.content_type.reset(drm, slot.connector);
+    slot.vrr.reset_committed_state();
+    slot.shader_ctm = None;
+    slot.has_ctm_color_override = false;
+    slot.pending_frame = None;
+    slot.current_frame = None;
+    slot.last_frame_direct_scanout = false;
+    slot.clear_async_flip_state();
+    slot.last_direct_scanout_format = None;
+    slot.rejected_async_flip_formats.clear();
+    slot.primary_plane_has_damage_clips = false;
+    slot.active_overlay_planes.clear();
+    pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
+    slot.scanout_swapchain.clear();
+    slot.gbm_swapchain.reset_buffers();
+    slot.cpu_dumb_ring.clear();
+    slot.backdrop_blur.invalidate();
+    let _ = scene
+        .compositor
+        .evict_cached_backdrops_for_output(slot.output_id.0);
+    slot.damage_tracker.invalidate_full();
+    slot.last_night_light_sync = None;
+    slot.vblank_pending = false;
+    slot.scheduler.reset_vblank_phase();
+    slot.busy_retry_at = None;
+}
+
+struct ResumePowerContext {
+    keep_internal_clamshell_off: bool,
+    now: Instant,
+}
+
+fn restore_resumed_slot_power(
+    rt: &mut DrmRuntime,
+    output_id: OutputId,
+    ctx: &ResumePowerContext,
+) -> Option<bool> {
+    let active_lut = rt.state.gamma_control.active_lut(output_id).cloned();
+    let slot = rt.outputs.get_mut(&output_id)?;
+    if !slot.enabled {
+        return None;
+    }
+    let keep_off = ctx.keep_internal_clamshell_off && is_internal_connector(&slot.name);
+    if keep_off {
+        let _ = slot.drm_surface.clear();
+        let _ = slot
+            .dpms_prop
+            .set_power(&rt.drm, slot.connector, OutputPowerState::Off);
+        slot.dpms_off = true;
+        slot.needs_redraw = false;
+        rt.dpms
+            .mark_output_state(&slot.name, OutputPowerState::Off, ctx.now);
+        return Some(false);
+    }
+    let _ = slot
+        .dpms_prop
+        .set_power(&rt.drm, slot.connector, OutputPowerState::On);
+    slot.dpms_off = false;
+    slot.hw_cursor.reinitialize();
+    slot.gamma
+        .reapply_or_reset(&rt.drm, slot.crtc, active_lut.as_ref());
+    slot.needs_redraw = true;
+    slot.first_frame = true;
+    rt.dpms
+        .mark_output_state(&slot.name, OutputPowerState::On, ctx.now);
+    Some(true)
+}
+
+fn restore_session_outputs_on_activate(rt: &mut DrmRuntime) {
+    let _ = rt.logind.request_lid_state_refresh();
+    let now = Instant::now();
+    let has_external = has_external_connected_display(
+        rt.outputs
+            .values()
+            .filter(|s| s.enabled)
+            .map(|s| s.name.as_str()),
+    );
+    let power_ctx = ResumePowerContext {
+        keep_internal_clamshell_off: should_keep_internal_clamshell_off(
+            rt.dpms.is_lid_closed(),
+            rt.lock_policy.lid_close_action,
+            has_external,
+        ),
+        now,
+    };
+
+    rt.consumed_ssd_buttons.clear();
+    rt.client_fb_cache.clear();
+    rt.overlay_fb_cache.clear();
+
+    let mut pending_overlay_dones = Vec::new();
+    for slot in rt.outputs.values_mut() {
+        reset_slot_for_resume(&rt.drm, &mut rt.scene, slot, &mut pending_overlay_dones);
+    }
+
+    let output_ids: Vec<OutputId> = rt.outputs.keys().copied().collect();
+    let mut resumed_output_power: Vec<(OutputId, bool)> = Vec::new();
+    for output_id in output_ids {
+        if let Some(powered) = restore_resumed_slot_power(rt, output_id, &power_ctx) {
+            resumed_output_power.push((output_id, powered));
+        }
+    }
+
+    let resumed_vrr_caps: Vec<(OutputId, bool)> = rt
+        .outputs
+        .iter()
+        .map(|(&id, s)| (id, s.vrr.is_capable()))
+        .collect();
+    for (output_id, capable) in resumed_vrr_caps {
+        let _ = rt.state.set_output_vrr_state(output_id, capable, false);
+    }
+    for (output_id, powered) in resumed_output_power {
+        let _ = rt.state.set_output_powered_for_lock(output_id, powered);
+    }
+    flush_overlay_frame_dones(&rt.state, pending_overlay_dones);
+}
+
+fn handle_session_activate(rt: &mut DrmRuntime) {
+    info!(
+        "libseat session activated; resuming DRM, reapplying libinput settings, reconciling outputs, and restoring color state"
+    );
+    rt.locked_frame_submitted = false;
+    for slot in rt.outputs.values_mut() {
+        slot.locked_frame_pending = false;
+        slot.locked_frame_presented = false;
+        slot.session_lock_frame_pending = false;
+    }
+    reapply_input_and_lock_on_activate(rt);
+    reconcile_drm_outputs(rt, true);
+    restore_session_outputs_on_activate(rt);
+    let _ = rt.state.update_drm_syncobj_device(rt.drm_fd.clone());
+    sync_all_hw_cursors(rt);
+    sync_drm_gamma_and_night_light(rt);
+}
+
+/// Registers the DRM device event notifier (`VBlank` + `Error`) on `handle`.
+fn register_drm_notifier_source(
+    handle: &LoopHandle<'static, DrmRuntime>,
+    drm_notifier: DrmDeviceNotifier,
+) -> anyhow::Result<()> {
+    handle
+        .insert_source(drm_notifier, |event, meta, rt| {
+            handle_drm_event(rt, event, *meta);
+        })
+        .map_err(|err| anyhow::anyhow!("failed to register DRM notifier: {err}"))?;
+    Ok(())
+}
+
+fn handle_drm_event(rt: &mut DrmRuntime, event: DrmEvent, meta: Option<DrmEventMetadata>) {
+    match event {
+        DrmEvent::VBlank(crtc) => handle_drm_vblank(rt, crtc, meta),
+        DrmEvent::Error(err) => warn!(error = %err, "DRM device error event"),
+    }
+}
+
+struct VBlankPromotionResult {
+    output_id: OutputId,
+    mirror_source: Option<OutputId>,
+    session_lock_presented: bool,
+    pending_feedbacks: Option<PendingPresentationFeedbacks>,
+    overlay_dones: Vec<(kylver_gpu::PanelId, u32, u32)>,
+    vblank_ts: std::time::Duration,
+    vblank_seq: u64,
+    has_hw_metadata: bool,
+    refresh: smithay::wayland::presentation::Refresh,
+}
+
+fn promote_vblank_slot_frame(
+    slot: &mut DrmOutputSlot,
+    meta: Option<DrmEventMetadata>,
+    clk_id: u32,
+    sched_cfg: crate::frame_scheduling::FrameSchedulingConfig,
+) -> VBlankPromotionResult {
+    // Promote ONLY this output's queued framebuffer to active scanout, releasing its previous
+    // on-screen buffer back to its `Swapchain` (or releasing its direct-scanout client
+    // `wl_buffer`) strictly after VBlank swap.
+    let mut promoted = slot.pending_frame.take();
+    let pending_feedbacks = promoted
+        .as_mut()
+        .map(|frame| std::mem::take(&mut frame.feedbacks));
+    slot.current_frame = promoted;
+    slot.vblank_pending = false;
+    slot.busy_retry_at = None;
+    promote_locked_frame_on_vblank(
+        &mut slot.locked_frame_pending,
+        &mut slot.locked_frame_presented,
+    );
+    let session_lock_presented = std::mem::take(&mut slot.session_lock_frame_pending);
+    let vblank_now = Instant::now();
+    slot.last_client_frame_cb = vblank_now;
+    slot.vrr.on_vblank();
+    slot.async_flip_idle_cb
+        .on_vblank(slot.last_frame_direct_scanout, slot.last_frame_async_flip);
+
+    let (vblank_ts, vblank_seq, has_hw_metadata) = drm_event_metadata_to_timestamp(meta, clk_id);
+    slot.last_vblank = Some(LastVBlankSample {
+        timestamp: vblank_ts,
+        sequence: vblank_seq,
+    });
+    let frame_interval = slot_frame_interval(slot);
+    let vblank_instant = vblank_instant_from_clock(
+        vblank_now,
+        vblank_ts,
+        current_clock_duration(clk_id),
+        has_hw_metadata,
+        frame_interval,
+    );
+    if slot.scheduler.on_vblank(vblank_instant, frame_interval) {
+        debug!(
+            output_id = ?slot.output_id,
+            connector = %slot.name,
+            missed_vblanks = slot.scheduler.missed_vblanks(),
+            margin_us = slot.scheduler.estimated_margin_us(sched_cfg),
+            headroom_us = slot.scheduler.safety_headroom_us(),
+            "DRM late-latch detected missed VBlank; bumped render safety headroom"
+        );
+    }
+
+    VBlankPromotionResult {
+        output_id: slot.output_id,
+        mirror_source: slot.mirror_of,
+        session_lock_presented,
+        pending_feedbacks,
+        overlay_dones: std::mem::take(&mut slot.pending_overlay_frame_dones),
+        vblank_ts,
+        vblank_seq,
+        has_hw_metadata,
+        refresh: compute_presentation_refresh(frame_interval, slot.vrr.is_active()),
+    }
+}
+
+fn deliver_vblank_presentation_feedback(state: &KylverState, result: VBlankPromotionResult) {
+    let Some(feedbacks) = result.pending_feedbacks else {
+        return;
+    };
+    if let Some(wl_output) = state
+        .outputs
+        .get(result.output_id)
+        .map(|m| m.wl_output.clone())
+    {
+        let _ = feedbacks.deliver(
+            &wl_output,
+            result.vblank_ts,
+            result.refresh,
+            result.vblank_seq,
+            result.has_hw_metadata,
+        );
+    } else {
+        let _ = feedbacks.discard();
+    }
+}
+
+/// Syncs `locked_frame_submitted` and wakes `logind` immediately if sleep inhibition is waiting on
+/// a presented lock frame.
+pub(super) fn sync_locked_frame_and_notify_logind(rt: &mut DrmRuntime) {
+    sync_drm_locked_frame_submitted(rt);
+    if !rt.locked_frame_submitted {
+        return;
+    }
+    if matches!(
+        rt.logind.sleep_state(),
+        SleepInhibitState::WaitingForLock { .. }
+    ) {
+        let _ = poll_drm_logind(rt, true, Instant::now());
+    }
+}
+
+fn handle_drm_vblank(rt: &mut DrmRuntime, crtc: crtc::Handle, meta: Option<DrmEventMetadata>) {
+    let mut session_lock_presented_output: Option<OutputId> = None;
+    let clk_id = rt.state.presentation_clock_id();
+    let sched_cfg = rt.effective_frame_scheduling_config();
+    let promotion = rt
+        .crtc_to_output
+        .get(&crtc)
+        .copied()
+        .and_then(|output_id| rt.outputs.get_mut(&output_id))
+        .map(|slot| promote_vblank_slot_frame(slot, meta, clk_id, sched_cfg));
+
+    if let Some(result) = promotion {
+        let output_id = result.output_id;
+        let mirror_source = result.mirror_source;
+        if result.session_lock_presented {
+            session_lock_presented_output = Some(output_id);
+        }
+        rt.state.record_presented_frame();
+        rt.state
+            .record_output_vblank(output_id, result.vblank_ts, result.vblank_seq);
+        let overlay_dones = result.overlay_dones;
+        deliver_vblank_presentation_feedback(
+            &rt.state,
+            VBlankPromotionResult {
+                overlay_dones: Vec::new(),
+                ..result
+            },
+        );
+        send_visible_frame_callbacks_for_output(&rt.state, output_id, mirror_source);
+        flush_overlay_frame_dones(&rt.state, overlay_dones);
+        flush_panel_frame_dones_for_output(&mut rt.state, output_id);
+        rt.wgpu_maintenance.mark_dirty();
+    }
+
+    if let Some(presented_output_id) = session_lock_presented_output
+        && rt
+            .state
+            .mark_output_locked_frame_presented(presented_output_id)
+    {
+        rt.mark_all_enabled_outputs_dirty();
+    }
+    sync_locked_frame_and_notify_logind(rt);
+}
+
+fn insert_read_fd_source(
+    handle: &LoopHandle<'static, DrmRuntime>,
+    fd: std::os::fd::OwnedFd,
+    label: &str,
+    on_ready: impl FnMut(&mut DrmRuntime) + 'static,
+) -> anyhow::Result<()> {
+    let mut on_ready = on_ready;
+    handle
+        .insert_source(
+            Generic::new(fd, Interest::READ, TriggerMode::Level),
+            move |_, _, rt| {
+                on_ready(rt);
+                Ok(PostAction::Continue)
+            },
+        )
+        .map_err(|err| anyhow::anyhow!("failed to register {label}: {err}"))?;
+    Ok(())
+}
+
+/// Registers libinput, Wayland listener/display, XWayland, IPC, and POSIX shutdown signal sources
+/// on `handle`.
+fn register_poll_sources(
+    handle: &LoopHandle<'static, DrmRuntime>,
+    sources: DrmPollSources<'_>,
+) -> anyhow::Result<()> {
+    handle
+        .insert_source(sources.libinput_backend, |event, (), rt| {
+            handle_drm_input(rt, event);
+        })
+        .map_err(|err| anyhow::anyhow!("failed to register libinput backend: {err}"))?;
+
+    let listener_poll_fd = sources
+        .listener
+        .as_fd()
+        .try_clone_to_owned()
+        .context("failed to clone Wayland listener poll fd")?;
+    insert_read_fd_source(handle, listener_poll_fd, "Wayland listener poll fd", |rt| {
+        rt.loop_readiness.mark_listener_ready();
+    })?;
+
+    let wayland_poll_fd = sources
+        .display
+        .backend()
+        .poll_fd()
+        .try_clone_to_owned()
+        .context("failed to clone Wayland display poll fd")?;
+    insert_read_fd_source(handle, wayland_poll_fd, "Wayland poll fd", |rt| {
+        rt.loop_readiness.mark_wayland_ready();
+    })?;
+
+    if let Some(xw) = sources.xwayland {
+        insert_read_fd_source(handle, xw.poll_fd()?, "XWayland poll fd", |rt| {
+            rt.loop_readiness.mark_xwayland_ready();
+        })?;
+    }
+
+    if let Some(srv) = sources.ipc_server {
+        insert_read_fd_source(handle, srv.poll_fd()?, "IPC poll fd", |rt| {
+            rt.loop_readiness.mark_ipc_ready();
+        })?;
+    }
+
+    let signal_poll_fd = sources.signal_watcher.poll_fd()?;
+    let cb_signal_watcher = Arc::clone(&sources.signal_watcher);
+    insert_read_fd_source(
+        handle,
+        signal_poll_fd,
+        "shutdown signal source",
+        move |rt| {
+            if let Some(sig) = cb_signal_watcher.drain_signal() {
+                info!(
+                    signal = %sig,
+                    "received shutdown signal; stopping DRM compositor"
+                );
+                rt.state.should_quit = true;
+            }
+        },
+    )?;
+    Ok(())
+}
+
+/// Registers D-Bus and `logind` wakeup pings on `handle` and starts both bridges.
+fn register_bridge_pings(
+    handle: &LoopHandle<'static, DrmRuntime>,
+    state: &KylverState,
+) -> anyhow::Result<(DbusBridge, LogindBridge)> {
+    let (dbus_ping, dbus_ping_source) =
+        ping::make_ping().context("failed to create D-Bus wakeup ping")?;
+    handle
+        .insert_source(dbus_ping_source, |(), (), _rt| {})
+        .map_err(|err| anyhow::anyhow!("failed to register D-Bus wakeup ping: {err}"))?;
+    let dbus_bridge = DbusBridge::try_start_with_waker(
+        state,
+        Some(Arc::new(move || {
+            dbus_ping.ping();
+        })),
+    );
+
+    let (logind_ping, logind_ping_source) =
+        ping::make_ping().context("failed to create logind wakeup ping")?;
+    handle
+        .insert_source(logind_ping_source, |(), (), _rt| {})
+        .map_err(|err| anyhow::anyhow!("failed to register logind wakeup ping: {err}"))?;
+    let logind = LogindBridge::try_start(
+        LogindConfig::load_default(),
+        Some(Arc::new(move || {
+            logind_ping.ping();
+        })),
+    );
+    Ok((dbus_bridge, logind))
+}

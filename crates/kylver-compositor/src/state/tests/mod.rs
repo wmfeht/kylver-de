@@ -25,6 +25,37 @@ use smithay::{
     },
 };
 use std::{os::unix::net::UnixStream, sync::Arc, time::Duration};
+use wayland_client::{
+    Proxy, QueueHandle, delegate_noop,
+    protocol::{
+        wl_compositor::WlCompositor, wl_registry, wl_seat::WlSeat,
+        wl_surface::WlSurface as ClientSurface,
+    },
+};
+use wayland_protocols::xdg::{
+    activation::v1::client::{xdg_activation_token_v1, xdg_activation_v1::XdgActivationV1},
+    shell::client::{xdg_surface, xdg_toplevel as client_toplevel, xdg_wm_base},
+};
+
+// Wayland fixes the six-argument Dispatch::event signature. These synchronous clients
+// only need the proxy, event and user data, plus child registration for factory events.
+macro_rules! desktop_event {
+    ($proxy:ty, $data:ty => $handler:ident $(; $child:item)?) => {
+        impl wayland_client::Dispatch<$proxy, $data> for DesktopProtoClient {
+            fn event(
+                state: &mut Self,
+                proxy: &$proxy,
+                event: <$proxy as wayland_client::Proxy>::Event,
+                data: &$data,
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+                state.$handler(proxy, event, data);
+            }
+            $($child)?
+        }
+    };
+}
 
 mod activation;
 mod commits_and_frames;
@@ -44,134 +75,86 @@ mod tablet_pressure;
 mod touch;
 mod wayland_toplevel;
 
+fn test_state(name: &str, size: Size) -> (Display<KylverState>, KylverState) {
+    let display = Display::new().expect("display");
+    let state = KylverState::new(
+        display.handle(),
+        name.to_owned(),
+        size,
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("init state");
+    (display, state)
+}
+
+fn desktop(name: &str, size: Size) -> (Display<KylverState>, KylverState, DesktopClient) {
+    let (mut display, mut state) = test_state(name, size);
+    let client = DesktopClient::connect(&mut display, &mut state, ClientState::default());
+    (display, state, client)
+}
+
 #[derive(Default)]
-pub(super) struct DesktopProtoClient {
-    compositor: Option<wayland_client::protocol::wl_compositor::WlCompositor>,
-    wm_base: Option<wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase>,
-    wm_dialog: Option<wayland_protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1>,
-    system_bell: Option<
-        wayland_protocols::xdg::system_bell::v1::client::xdg_system_bell_v1::XdgSystemBellV1,
-    >,
+struct DesktopProtoClient {
+    globals: HashMap<String, (u32, u32)>,
     configure_count: usize,
     last_size: (i32, i32),
     last_states: Vec<u32>,
+    tokens: Vec<String>,
+    frames: commits_and_frames::FrameEvents,
 }
 
-impl wayland_client::Dispatch<wayland_client::protocol::wl_registry::WlRegistry, ()>
-    for DesktopProtoClient
-{
-    fn event(
-        state: &mut Self,
-        registry: &wayland_client::protocol::wl_registry::WlRegistry,
-        event: wayland_client::protocol::wl_registry::Event,
-        (): &(),
-        _: &wayland_client::Connection,
-        qh: &wayland_client::QueueHandle<Self>,
-    ) {
-        if let wayland_client::protocol::wl_registry::Event::Global {
+delegate_noop!(DesktopProtoClient: ignore WlCompositor);
+delegate_noop!(DesktopProtoClient: ignore ClientSurface);
+delegate_noop!(DesktopProtoClient: ignore WlSeat);
+delegate_noop!(DesktopProtoClient: ignore XdgActivationV1);
+desktop_event!(wl_registry::WlRegistry, () => global);
+desktop_event!(xdg_wm_base::XdgWmBase, () => ping);
+desktop_event!(xdg_surface::XdgSurface, () => configure);
+desktop_event!(client_toplevel::XdgToplevel, () => toplevel_configure);
+desktop_event!(xdg_activation_token_v1::XdgActivationTokenV1, () => token_done);
+
+impl DesktopProtoClient {
+    fn global(&mut self, _: &wl_registry::WlRegistry, event: wl_registry::Event, (): &()) {
+        if let wl_registry::Event::Global {
             name,
             interface,
             version,
         } = event
         {
-            match interface.as_str() {
-                "wl_compositor" => {
-                    state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
-                }
-                "xdg_wm_base" => {
-                    state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
-                }
-                "xdg_wm_dialog_v1" => {
-                    state.wm_dialog = Some(registry.bind(name, version.min(1), qh, ()));
-                }
-                "xdg_system_bell_v1" => {
-                    state.system_bell = Some(registry.bind(name, version.min(1), qh, ()));
-                }
-                _ => {}
-            }
+            self.globals.insert(interface, (name, version));
         }
     }
-}
-impl wayland_client::Dispatch<wayland_client::protocol::wl_compositor::WlCompositor, ()>
-    for DesktopProtoClient
-{
-    fn event(
-        _: &mut Self,
-        _: &wayland_client::protocol::wl_compositor::WlCompositor,
-        _: wayland_client::protocol::wl_compositor::Event,
-        (): &(),
-        _: &wayland_client::Connection,
-        _: &wayland_client::QueueHandle<Self>,
-    ) {
-    }
-}
-impl wayland_client::Dispatch<wayland_client::protocol::wl_surface::WlSurface, ()>
-    for DesktopProtoClient
-{
-    fn event(
-        _: &mut Self,
-        _: &wayland_client::protocol::wl_surface::WlSurface,
-        _: wayland_client::protocol::wl_surface::Event,
-        (): &(),
-        _: &wayland_client::Connection,
-        _: &wayland_client::QueueHandle<Self>,
-    ) {
-    }
-}
-impl wayland_client::Dispatch<wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase, ()>
-    for DesktopProtoClient
-{
-    fn event(
-        _: &mut Self,
-        wm_base: &wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase,
-        event: wayland_protocols::xdg::shell::client::xdg_wm_base::Event,
-        (): &(),
-        _: &wayland_client::Connection,
-        _: &wayland_client::QueueHandle<Self>,
-    ) {
-        if let wayland_protocols::xdg::shell::client::xdg_wm_base::Event::Ping { serial } = event {
-            wm_base.pong(serial);
+
+    fn ping(&mut self, wm: &xdg_wm_base::XdgWmBase, event: xdg_wm_base::Event, (): &()) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm.pong(serial);
         }
     }
-}
-impl wayland_client::Dispatch<wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface, ()>
-    for DesktopProtoClient
-{
-    fn event(
-        state: &mut Self,
-        xdg_surf: &wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface,
-        event: wayland_protocols::xdg::shell::client::xdg_surface::Event,
-        (): &(),
-        _: &wayland_client::Connection,
-        _: &wayland_client::QueueHandle<Self>,
-    ) {
-        if let wayland_protocols::xdg::shell::client::xdg_surface::Event::Configure { serial } =
-            event
-        {
-            xdg_surf.ack_configure(serial);
-            state.configure_count += 1;
+
+    fn configure(&mut self, surface: &xdg_surface::XdgSurface, event: xdg_surface::Event, (): &()) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            surface.ack_configure(serial);
+            self.configure_count += 1;
         }
     }
-}
-impl wayland_client::Dispatch<wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel, ()>
-    for DesktopProtoClient
-{
-    fn event(
-        state: &mut Self,
-        _: &wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel,
-        event: wayland_protocols::xdg::shell::client::xdg_toplevel::Event,
+
+    fn toplevel_configure(
+        &mut self,
+        _: &client_toplevel::XdgToplevel,
+        event: client_toplevel::Event,
         (): &(),
-        _: &wayland_client::Connection,
-        _: &wayland_client::QueueHandle<Self>,
     ) {
-        if let wayland_protocols::xdg::shell::client::xdg_toplevel::Event::Configure {
+        if let client_toplevel::Event::Configure {
             width,
             height,
             states,
         } = event
         {
-            state.last_size = (width, height);
-            state.last_states = states
+            self.last_size = (width, height);
+            self.last_states = states
                 .as_chunks::<4>()
                 .0
                 .iter()
@@ -180,70 +163,122 @@ impl wayland_client::Dispatch<wayland_protocols::xdg::shell::client::xdg_topleve
                 .collect();
         }
     }
-}
-impl
-    wayland_client::Dispatch<
-        wayland_protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1,
-        (),
-    > for DesktopProtoClient
-{
-    fn event(
-        _: &mut Self,
-        _: &wayland_protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1,
-        _: wayland_protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::Event,
+
+    fn token_done(
+        &mut self,
+        _: &xdg_activation_token_v1::XdgActivationTokenV1,
+        event: xdg_activation_token_v1::Event,
         (): &(),
-        _: &wayland_client::Connection,
-        _: &wayland_client::QueueHandle<Self>,
     ) {
-    }
-}
-impl
-    wayland_client::Dispatch<
-        wayland_protocols::xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1,
-        (),
-    > for DesktopProtoClient
-{
-    fn event(
-        _: &mut Self,
-        _: &wayland_protocols::xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1,
-        _: wayland_protocols::xdg::dialog::v1::client::xdg_dialog_v1::Event,
-        (): &(),
-        _: &wayland_client::Connection,
-        _: &wayland_client::QueueHandle<Self>,
-    ) {
-    }
-}
-impl
-    wayland_client::Dispatch<
-        wayland_protocols::xdg::system_bell::v1::client::xdg_system_bell_v1::XdgSystemBellV1,
-        (),
-    > for DesktopProtoClient
-{
-    fn event(
-        _: &mut Self,
-        _: &wayland_protocols::xdg::system_bell::v1::client::xdg_system_bell_v1::XdgSystemBellV1,
-        _: wayland_protocols::xdg::system_bell::v1::client::xdg_system_bell_v1::Event,
-        (): &(),
-        _: &wayland_client::Connection,
-        _: &wayland_client::QueueHandle<Self>,
-    ) {
+        if let xdg_activation_token_v1::Event::Done { token } = event {
+            self.tokens.push(token);
+        }
     }
 }
 
-pub(super) fn pump_desktop_proto(
-    display: &mut Display<KylverState>,
-    state: &mut KylverState,
-    conn: &wayland_client::Connection,
-    queue: &mut wayland_client::EventQueue<DesktopProtoClient>,
-    client: &mut DesktopProtoClient,
-) {
-    for _ in 0..5 {
-        let _ = conn.flush();
-        display.dispatch_clients(state).expect("dispatch server");
-        display.flush_clients().expect("flush server");
-        if let Some(guard) = queue.prepare_read() {
-            let _ = guard.read();
+struct DesktopClient {
+    server: smithay::reexports::wayland_server::Client,
+    conn: wayland_client::Connection,
+    registry: wl_registry::WlRegistry,
+    queue: wayland_client::EventQueue<DesktopProtoClient>,
+    events: DesktopProtoClient,
+}
+
+impl DesktopClient {
+    fn connect(
+        display: &mut Display<KylverState>,
+        state: &mut KylverState,
+        data: ClientState,
+    ) -> Self {
+        let (srv, cli) = UnixStream::pair().expect("socketpair");
+        let server = display
+            .handle()
+            .insert_client(srv, Arc::new(data))
+            .expect("insert client");
+        let conn = wayland_client::Connection::from_socket(cli).expect("connect");
+        let queue = conn.new_event_queue();
+        let registry = conn.display().get_registry(&queue.handle(), ());
+        let mut client = Self {
+            server,
+            conn,
+            registry,
+            queue,
+            events: DesktopProtoClient::default(),
+        };
+        client.pump(display, state);
+        client
+    }
+
+    fn pump(&mut self, display: &mut Display<KylverState>, state: &mut KylverState) {
+        for _ in 0..5 {
+            self.conn.flush().expect("flush client");
+            display.dispatch_clients(state).expect("dispatch server");
+            state.flush_display_clients(display).expect("flush server");
+            if let Some(guard) = self.queue.prepare_read() {
+                let _ = guard.read();
+            }
+            self.queue
+                .dispatch_pending(&mut self.events)
+                .expect("dispatch client");
         }
-        queue.dispatch_pending(client).expect("dispatch client");
+    }
+
+    fn bind<I: Proxy + 'static>(&self, max_version: u32) -> I
+    where
+        DesktopProtoClient: wayland_client::Dispatch<I, ()>,
+    {
+        let interface = I::interface().name;
+        let &(name, version) = self
+            .events
+            .globals
+            .get(interface)
+            .unwrap_or_else(|| panic!("missing {interface}"));
+        self.registry
+            .bind(name, version.min(max_version), &self.queue.handle(), ())
+    }
+
+    fn shell(&self, compositor_version: u32, shell_version: u32) -> DesktopShell {
+        DesktopShell {
+            compositor: self.bind(compositor_version),
+            wm_base: self.bind(shell_version),
+            qh: self.queue.handle(),
+        }
+    }
+
+    fn map(
+        &mut self,
+        display: &mut Display<KylverState>,
+        state: &mut KylverState,
+        window: &ClientWindow,
+    ) -> WindowId {
+        use smithay::reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface};
+        window.surface.commit();
+        self.pump(display, state);
+        let surface: WlSurface = self
+            .server
+            .object_from_protocol_id(&display.handle(), window.surface.id().protocol_id())
+            .expect("server surface");
+        state.surface_to_window[&surface.id()]
+    }
+}
+
+struct DesktopShell {
+    compositor: WlCompositor,
+    wm_base: xdg_wm_base::XdgWmBase,
+    qh: QueueHandle<DesktopProtoClient>,
+}
+
+struct ClientWindow {
+    surface: ClientSurface,
+    xdg: xdg_surface::XdgSurface,
+    top: client_toplevel::XdgToplevel,
+}
+
+impl DesktopShell {
+    fn window(&self) -> ClientWindow {
+        let surface = self.compositor.create_surface(&self.qh, ());
+        let xdg = self.wm_base.get_xdg_surface(&surface, &self.qh, ());
+        let top = xdg.get_toplevel(&self.qh, ());
+        ClientWindow { surface, xdg, top }
     }
 }

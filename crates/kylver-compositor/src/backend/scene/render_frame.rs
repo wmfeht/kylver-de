@@ -1,4 +1,4 @@
-//! Primary Stage B per-output frame rendering orchestrator (`render_output_frame_into_view_inner`).
+//! Primary Stage B per-output frame rendering orchestrator.
 
 use std::{collections::HashSet, time::Instant};
 
@@ -12,10 +12,9 @@ use kylver_protocol::wayland::server::kylver_shell_manager_v1::PanelLayer;
 use crate::state::KylverState;
 
 use super::{
-    StageBSceneHost,
+    FrameRenderRequest, StageBSceneHost,
     backdrop::{BackdropOutputGeometry, PlannedPanelBackdrop},
     damage_snapshot::{DamageSnapshotInput, build_output_damage_snapshot},
-    lock_render::SpecialFrameTarget,
     output_viewport::{
         IntermediateResolveTarget, OutputSceneViewport, encode_intermediate_to_target_pass,
     },
@@ -39,28 +38,6 @@ use super::{
         StageBRenderOptions, StageBSubmitHooks,
     },
 };
-
-/// Borrowed target surface, specification, and submission hooks for a Stage B output frame.
-pub(super) struct FrameRenderRequest<'a> {
-    pub(super) target_view: &'a wgpu::TextureView,
-    pub(super) target_texture: Option<&'a wgpu::Texture>,
-    pub(super) target_format: wgpu::TextureFormat,
-    pub(super) spec: OutputRenderTargetSpec,
-    pub(super) options: StageBRenderOptions,
-    pub(super) hooks: StageBSubmitHooks<'a>,
-}
-
-impl<'a> FrameRenderRequest<'a> {
-    fn into_special_target(self) -> SpecialFrameTarget<'a> {
-        SpecialFrameTarget {
-            view: self.target_view,
-            format: self.target_format,
-            spec: self.spec,
-            options: self.options,
-            hooks: self.hooks,
-        }
-    }
-}
 
 fn compute_local_drop_preview(
     state: &KylverState,
@@ -542,7 +519,8 @@ impl StageBSceneHost {
             .iter()
             .any(|b| b.phys_region.blur_px > 0 && b.cached_hit.is_none());
         let target_supports_sampling = req
-            .target_texture
+            .target
+            .texture
             .is_some_and(|tex| tex.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING));
         let use_intermediate = vp.mirror_letterbox.is_some()
             || vp.active_color_matrix.is_some()
@@ -555,7 +533,7 @@ impl StageBSceneHost {
                 (
                     vp.scene_phys_size.0,
                     vp.scene_phys_size.1,
-                    req.target_format,
+                    req.target.format,
                 ),
             )
         });
@@ -635,7 +613,7 @@ impl StageBSceneHost {
         let (pending_items, planned_backdrops) = self.collect_stage1_items(
             state,
             panel_host_ref,
-            (&prepared, req.target_format, req.options),
+            (&prepared, req.target.format, req.options),
         );
 
         let any_dirty_backdrop = planned_backdrops.iter().any(|b| b.cached_hit.is_none());
@@ -657,15 +635,15 @@ impl StageBSceneHost {
             ctx,
             panel_host: panel_host_ref,
             viewport: vp,
-            active_view: req.target_view,
-            target_format: req.target_format,
+            active_view: req.target.view,
+            target_format: req.target.format,
             clear_color: prepared.colors.clear_color,
             blur_source_key,
             partial_render_damage: partial_render_damage.as_deref(),
         };
         let resolve_target = IntermediateResolveTarget {
-            view: req.target_view,
-            format: req.target_format,
+            view: req.target.view,
+            format: req.target.format,
             clear_color: prepared.colors.clear_color,
         };
         let (drawn_dmabuf_set, drawn_dmabuf_ids, base_passes, total_blur_stats, extra_passes) =
@@ -686,7 +664,12 @@ impl StageBSceneHost {
         ))
     }
 
-    pub(super) fn render_output_frame_into_view_inner(
+    /// Renders one output, submitting its scene and synchronization commands in one batch.
+    ///
+    /// # Errors
+    /// Returns a [`GpuError`] for invalid dimensions, device loss, or failures during
+    /// renderer initialization, encoding, or synchronization.
+    pub fn render_frame(
         &mut self,
         state: &mut KylverState,
         panel_host: &mut MemfdPanelHost,

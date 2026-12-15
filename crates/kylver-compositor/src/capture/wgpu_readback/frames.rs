@@ -4,7 +4,7 @@ use super::super::{
     ScreencopyFrameSpec, output_render_target_spec, screencopy_dmabuf_flags_supported,
 };
 use super::{WgpuCaptureCtx, clamp_region_to_crop};
-use crate::backend::scene::{OutputRenderTargetSpec, StageBRenderOptions};
+use crate::backend::scene::{OutputRenderTargetSpec, SceneCaptureTarget, StageBRenderOptions};
 use kylver_gpu::{CaptureCropRect, DmabufPlaneDesc, MAX_DMABUF_PLANES, ScanoutDmabufDesc};
 use smithay::{
     backend::allocator::{Buffer as AllocatorBuffer, dmabuf::Dmabuf},
@@ -12,13 +12,6 @@ use smithay::{
     wayland::dmabuf::get_dmabuf,
 };
 use tracing::{debug, warn};
-
-struct FrameTarget<'a> {
-    spec: &'a ScreencopyFrameSpec,
-    target_spec: OutputRenderTargetSpec,
-    crop: CaptureCropRect,
-    opts: StageBRenderOptions,
-}
 
 impl WgpuCaptureCtx<'_> {
     pub(super) fn copy_frame(&mut self, spec: &ScreencopyFrameSpec, buffer: &WlBuffer) {
@@ -34,15 +27,14 @@ impl WgpuCaptureCtx<'_> {
             target_source_key: None,
         };
 
-        let target = FrameTarget {
-            spec,
-            target_spec,
+        let target = SceneCaptureTarget {
+            spec: target_spec,
             crop,
-            opts,
+            options: opts,
         };
         match get_dmabuf(buffer) {
-            Ok(dmabuf) => self.copy_dmabuf(target, dmabuf),
-            Err(_) => self.copy_shm(target, buffer),
+            Ok(dmabuf) => self.copy_dmabuf(spec, target, dmabuf),
+            Err(_) => self.copy_shm(spec, target, buffer),
         }
     }
 
@@ -81,23 +73,14 @@ impl WgpuCaptureCtx<'_> {
         Some(target_spec)
     }
 
-    fn copy_shm(&mut self, target: FrameTarget<'_>, buffer: &WlBuffer) {
-        let FrameTarget {
-            spec,
-            target_spec,
-            crop,
-            opts,
-        } = target;
-        match self.scene.capture_region_sync_for_output(
-            self.state,
-            self.panel_host,
-            self.rendered_output,
-            self.rendered_output_id,
-            target_spec,
-            crop,
-            opts,
-            self.include_software_cursor,
-        ) {
+    fn copy_shm(
+        &mut self,
+        spec: &ScreencopyFrameSpec,
+        target: SceneCaptureTarget,
+        buffer: &WlBuffer,
+    ) {
+        let (scene, request) = self.capture_request(target);
+        match scene.capture_region_sync_for_output(request) {
             Ok(result) => spec.fulfill_shm(buffer, &result),
             Err(err) => {
                 warn!(
@@ -110,13 +93,13 @@ impl WgpuCaptureCtx<'_> {
         }
     }
 
-    fn copy_dmabuf(&mut self, target: FrameTarget<'_>, dmabuf: &Dmabuf) {
-        let FrameTarget {
-            spec,
-            target_spec,
-            crop,
-            opts,
-        } = target;
+    fn copy_dmabuf(
+        &mut self,
+        spec: &ScreencopyFrameSpec,
+        target: SceneCaptureTarget,
+        dmabuf: &Dmabuf,
+    ) {
+        let crop = target.crop;
         let Some(planes) = validated_planes(spec, dmabuf, crop) else {
             spec.resource.failed();
             return;
@@ -130,17 +113,8 @@ impl WgpuCaptureCtx<'_> {
             planes: &planes,
         };
 
-        match self.scene.capture_dmabuf_for_output(
-            self.state,
-            self.panel_host,
-            self.rendered_output,
-            self.rendered_output_id,
-            target_spec,
-            crop,
-            opts,
-            self.include_software_cursor,
-            &dst_desc,
-        ) {
+        let (scene, request) = self.capture_request(target);
+        match scene.capture_dmabuf_for_output(request, &dst_desc) {
             Ok(_report) => spec.ready(crop.width, crop.height),
             Err(err) => {
                 warn!(

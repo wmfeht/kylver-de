@@ -5,7 +5,7 @@ use super::{
     build_nested_output_render_spec,
 };
 use crate::{
-    backend::scene::StageBRenderOptions,
+    backend::scene::{FrameRenderTarget, StageBRenderOptions},
     logind::SleepInhibitState,
     presentation::{
         PendingPresentationFeedbacks, compute_presentation_refresh, current_clock_duration,
@@ -266,19 +266,22 @@ impl NestedBackend {
             build_nested_output_render_spec(&self.state, self.graphics.surface_host.size());
         let presentation_feedbacks =
             PendingPresentationFeedbacks::collect_visible(&self.state, false, false);
-        let render_res = self.graphics.scene.render_output_frame_into_view(
-            &mut self.state,
-            &mut self.graphics.panel_host,
+        let target = FrameRenderTarget::new(
             &frame_view,
             Some(&frame.texture),
             self.graphics.surface_host.format(),
+        );
+        let request = target.output(
             target_spec,
             StageBRenderOptions {
                 include_cursor: false,
-                exclude_capture_ui: false,
-                only_window: None,
-                target_source_key: None,
+                ..StageBRenderOptions::display()
             },
+        );
+        let render_res = self.graphics.scene.render_frame(
+            &mut self.state,
+            &mut self.graphics.panel_host,
+            request,
         );
         drop(frame_view);
 

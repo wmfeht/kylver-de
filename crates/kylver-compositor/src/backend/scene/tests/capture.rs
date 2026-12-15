@@ -475,14 +475,14 @@ struct ScClient {
     sc_global: Option<(u32, u32)>,
 }
 
-impl Dispatch<WlRegistry, ()> for ScClient {
-    fn event(
-        s: &mut Self,
-        reg: &WlRegistry,
+delegate_dispatch!(ScClient: [WlRegistry: ()] => TestDispatch);
+
+impl HandleEvent<WlRegistry> for ScClient {
+    fn handle(
+        &mut self,
         ev: wl_registry::Event,
-        _: &(),
-        _: &Connection,
-        qh: &QueueHandle<Self>,
+        (): &(),
+        (reg, qh): (&WlRegistry, &QueueHandle<Self>),
     ) {
         let wl_registry::Event::Global {
             name,
@@ -493,9 +493,9 @@ impl Dispatch<WlRegistry, ()> for ScClient {
             return;
         };
         match interface.as_str() {
-            "wl_shm" => s.shm = Some(reg.bind(name, version.min(1), qh, ())),
-            "wl_output" => s.output = Some(reg.bind(name, version.min(3), qh, ())),
-            "zwlr_screencopy_manager_v1" => s.sc_global = Some((name, version.min(3))),
+            "wl_shm" => self.shm = Some(reg.bind(name, version.min(1), qh, ())),
+            "wl_output" => self.output = Some(reg.bind(name, version.min(3), qh, ())),
+            "zwlr_screencopy_manager_v1" => self.sc_global = Some((name, version.min(3))),
             _ => {}
         }
     }
