@@ -10,6 +10,21 @@ use kylver_shell_harness::{BarMode, HarnessConfig, HarnessMode, HeadlessHarness}
 use rune::Key;
 use serde_json::json;
 
+#[path = "headless_harness/rendering.rs"]
+mod rendering;
+#[path = "headless_harness/widgets.rs"]
+mod widgets;
+
+const DEFAULT_RIGHT_ZONE: [&str; 7] = [
+    "kylver.tray",
+    "kylver.keyboard-layout",
+    "kylver.bluetooth",
+    "kylver.audio",
+    "kylver.network",
+    "kylver.notifications",
+    "kylver.power",
+];
+
 fn bundled_extensions_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -26,10 +41,21 @@ fn offline_config(profile: FixtureProfile) -> HarnessConfig {
     }
 }
 
+fn rich_harness() -> HeadlessHarness {
+    HeadlessHarness::new(offline_config(FixtureProfile::Rich)).expect("initialize headless harness")
+}
+
+fn visible_texts(harness: &HeadlessHarness) -> Vec<String> {
+    harness
+        .elements()
+        .into_iter()
+        .filter_map(|el| el.text)
+        .collect()
+}
+
 #[test]
 fn bundled_extensions_load_without_errors_and_record_positive_anchors() {
-    let harness = HeadlessHarness::new(offline_config(FixtureProfile::Rich))
-        .expect("initialize headless harness");
+    let harness = rich_harness();
 
     let telem = harness.telemetry();
     let errors = telem["extension_load_errors"]
@@ -54,18 +80,14 @@ fn bundled_extensions_load_without_errors_and_record_positive_anchors() {
         .expect("status-bar-root must be laid out");
     assert!(bar_rect[2] >= 1400.0 && bar_rect[3] >= 24.0);
 
-    // With BarConfig::default() (layout = None), StatusBar mounts the exact default_bundled()
-    // Right-zone widgets in order (`kylver.tray` first) and excludes opt-in bundled widgets.
+    assert_default_right_zone(&harness);
+    assert!(harness.instance_count() > 0);
+}
+
+fn assert_default_right_zone(harness: &HeadlessHarness) {
+    // The default layout mounts the tray first and excludes opt-in bundled widgets.
     let mut right_xs = Vec::new();
-    for ext_id in [
-        "kylver.tray",
-        "kylver.keyboard-layout",
-        "kylver.bluetooth",
-        "kylver.audio",
-        "kylver.network",
-        "kylver.notifications",
-        "kylver.power",
-    ] {
+    for ext_id in DEFAULT_RIGHT_ZONE {
         let anchor = harness
             .anchor_rect(ext_id)
             .unwrap_or_else(|| panic!("expected recorded anchor for `{ext_id}`"));
@@ -102,8 +124,6 @@ fn bundled_extensions_load_without_errors_and_record_positive_anchors() {
             "opt-in bundled widget `{opt_in}` must not render on the default bar"
         );
     }
-
-    assert!(harness.instance_count() > 0);
 }
 
 #[test]
@@ -185,8 +205,7 @@ fn bar_renders_cleanly_across_all_edges_floating_and_notch() {
 
 #[test]
 fn clicking_panel_extensions_opens_anchored_popup_within_viewport_and_escape_dismisses() {
-    let mut harness = HeadlessHarness::new(offline_config(FixtureProfile::Rich))
-        .expect("initialize headless harness");
+    let mut harness = rich_harness();
 
     for ext_id in [
         "kylver.bluetooth",
@@ -195,33 +214,7 @@ fn clicking_panel_extensions_opens_anchored_popup_within_viewport_and_escape_dis
         "kylver.power",
         "kylver.notifications",
     ] {
-        assert!(
-            harness.click_extension(ext_id),
-            "failed to locate/click bar widget `{ext_id}`"
-        );
-        assert_eq!(
-            harness.telemetry()["active_popout"].as_str(),
-            Some(ext_id),
-            "clicking `{ext_id}` should open its popup panel"
-        );
-
-        let card_key = format!("luau-panel-card:{ext_id}");
-        let card_rect = harness
-            .element_rect(&card_key)
-            .unwrap_or_else(|| panic!("expected popup card element `{card_key}`"));
-        assert!(
-            card_rect[0] >= 0.0
-                && card_rect[1] >= 0.0
-                && card_rect[0] + card_rect[2] <= 1440.5
-                && card_rect[1] + card_rect[3] <= 900.5,
-            "popup `{card_key}` exceeded viewport bounds: {card_rect:?}"
-        );
-
-        harness.press_key(Key::Escape);
-        assert!(
-            harness.telemetry()["active_popout"].is_null(),
-            "Escape must dismiss `{ext_id}` popup"
-        );
+        check_default_panel(&mut harness, ext_id);
     }
 
     // Opt-in extensions (`kylver.monitor`, `kylver.capture`) render in the bar when added via
@@ -245,13 +238,7 @@ fn clicking_panel_extensions_opens_anchored_popup_within_viewport_and_escape_dis
     let monitor_card = harness
         .element_rect("luau-panel-card:kylver.monitor")
         .expect("expected popup card for kylver.monitor");
-    assert!(
-        monitor_card[0] >= 0.0
-            && monitor_card[1] >= 0.0
-            && monitor_card[0] + monitor_card[2] <= 1440.5
-            && monitor_card[1] + monitor_card[3] <= 900.5,
-        "popup `kylver.monitor` exceeded viewport bounds: {monitor_card:?}"
-    );
+    assert_popup_in_viewport("kylver.monitor", monitor_card);
     harness.press_key(Key::Escape);
     assert!(harness.telemetry()["active_popout"].is_null());
 
@@ -276,10 +263,40 @@ fn clicking_panel_extensions_opens_anchored_popup_within_viewport_and_escape_dis
     assert!(harness.telemetry()["active_popout"].is_null());
 }
 
+fn check_default_panel(harness: &mut HeadlessHarness, ext_id: &str) {
+    assert!(
+        harness.click_extension(ext_id),
+        "failed to locate/click bar widget `{ext_id}`"
+    );
+    assert_eq!(
+        harness.telemetry()["active_popout"].as_str(),
+        Some(ext_id),
+        "clicking `{ext_id}` should open its popup panel"
+    );
+    let card_key = format!("luau-panel-card:{ext_id}");
+    let card_rect = harness
+        .element_rect(&card_key)
+        .unwrap_or_else(|| panic!("expected popup card element `{card_key}`"));
+    assert_popup_in_viewport(&card_key, card_rect);
+
+    harness.press_key(Key::Escape);
+    assert!(
+        harness.telemetry()["active_popout"].is_null(),
+        "Escape must dismiss `{ext_id}` popup"
+    );
+}
+
+fn assert_popup_in_viewport(key: &str, rect: [f32; 4]) {
+    let [x, y, width, height] = rect;
+    assert!(
+        x >= 0.0 && y >= 0.0 && x + width <= 1440.5 && y + height <= 900.5,
+        "popup `{key}` exceeded viewport bounds: {rect:?}"
+    );
+}
+
 #[test]
 fn workspace_pill_click_switches_workspace_and_active_click_cycles_layout() {
-    let mut harness = HeadlessHarness::new(offline_config(FixtureProfile::Rich))
-        .expect("initialize headless harness");
+    let mut harness = rich_harness();
 
     assert_eq!(harness.telemetry()["active_workspace"], 1);
     assert_eq!(harness.telemetry()["active_layout"], "kylver.dwindle");
@@ -298,30 +315,21 @@ fn workspace_pill_click_switches_workspace_and_active_click_cycles_layout() {
 
 #[test]
 fn osd_hud_renders_on_event_and_auto_dismisses_on_virtual_clock() {
-    let mut harness = HeadlessHarness::new(offline_config(FixtureProfile::Rich))
-        .expect("initialize headless harness");
+    let mut harness = rich_harness();
 
     harness.trigger_event(
         "osd.volume",
         json!({ "percent": 65, "muted": false, "label": "Volume" }),
     );
-    let visible_texts: Vec<String> = harness
-        .elements()
-        .into_iter()
-        .filter_map(|el| el.text)
-        .collect();
+    let texts = visible_texts(&harness);
     assert!(
-        visible_texts.iter().any(|t| t.contains("65%")),
-        "expected OSD HUD to show 65%, found texts: {visible_texts:?}"
+        texts.iter().any(|t| t.contains("65%")),
+        "expected OSD HUD to show 65%, found texts: {texts:?}"
     );
 
     // Default kylver.osd timeout_ms is 1500ms; advancing virtual time by 2s must auto-dismiss it.
     harness.advance(Duration::from_millis(2100));
-    let texts_after: Vec<String> = harness
-        .elements()
-        .into_iter()
-        .filter_map(|el| el.text)
-        .collect();
+    let texts_after = visible_texts(&harness);
     assert!(
         !texts_after.iter().any(|t| t.contains("65%")),
         "expected OSD HUD to auto-dismiss after virtual timeout"
@@ -330,8 +338,7 @@ fn osd_hud_renders_on_event_and_auto_dismisses_on_virtual_clock() {
 
 #[test]
 fn overlays_scenes_and_only_ext_filter_work_cleanly() {
-    let mut harness = HeadlessHarness::new(offline_config(FixtureProfile::Rich))
-        .expect("initialize headless harness");
+    let mut harness = rich_harness();
 
     harness.set_scene("toasts");
     assert_eq!(harness.telemetry()["toasts_visible"], true);
@@ -341,11 +348,7 @@ fn overlays_scenes_and_only_ext_filter_work_cleanly() {
     assert!(harness.element_rect("startmenu-panel").is_some());
     assert!(harness.element_rect("startmenu-menu-col").is_some());
     assert!(harness.element_rect("startmenu-pinned-col").is_some());
-    let launcher_texts: Vec<String> = harness
-        .elements()
-        .into_iter()
-        .filter_map(|el| el.text)
-        .collect();
+    let launcher_texts = visible_texts(&harness);
     assert!(
         launcher_texts.iter().any(|t| t == "Apps")
             && launcher_texts.iter().any(|t| t == "Open Windows")
@@ -378,31 +381,26 @@ fn overlays_scenes_and_only_ext_filter_work_cleanly() {
     );
 }
 
-#[test]
-fn audio_wheel_and_slider_move_volume_in_expected_direction() {
-    let mut harness = HeadlessHarness::new(offline_config(FixtureProfile::Rich))
-        .expect("initialize headless harness");
-
-    let initial_vol = harness
+fn sink_volume(harness: &HeadlessHarness) -> Option<f64> {
+    harness
         .hub()
         .snapshot()
         .pipewire
         .default_sink()
-        .expect("rich fixture default sink")
-        .volume;
+        .map(|sink| sink.volume)
+}
+
+#[test]
+fn audio_wheel_and_slider_move_volume_in_expected_direction() {
+    let mut harness = rich_harness();
+    let initial_vol = sink_volume(&harness).expect("rich fixture default sink");
 
     // Single Wayland wheel UP click (`dy = +15.0`) on the audio bar icon MUST increase volume.
     assert!(
         harness.scroll_extension("kylver.audio", 0.0, 15.0),
         "audio bar anchor must exist"
     );
-    let after_up = harness
-        .hub()
-        .snapshot()
-        .pipewire
-        .default_sink()
-        .expect("default sink")
-        .volume;
+    let after_up = sink_volume(&harness).expect("default sink");
     assert!(
         after_up > initial_vol + 0.01,
         "scrolling wheel UP must increase volume: initial={initial_vol}, after_up={after_up}"
@@ -411,13 +409,7 @@ fn audio_wheel_and_slider_move_volume_in_expected_direction() {
     // Two wheel DOWN clicks (`dy = -15.0` twice) MUST decrease volume below initial.
     assert!(harness.scroll_extension("kylver.audio", 0.0, -15.0));
     assert!(harness.scroll_extension("kylver.audio", 0.0, -15.0));
-    let after_down = harness
-        .hub()
-        .snapshot()
-        .pipewire
-        .default_sink()
-        .expect("default sink")
-        .volume;
+    let after_down = sink_volume(&harness).expect("default sink");
     assert!(
         after_down < initial_vol - 0.01,
         "scrolling wheel DOWN must decrease volume: initial={initial_vol}, after_down={after_down}"
@@ -434,13 +426,7 @@ fn audio_wheel_and_slider_move_volume_in_expected_direction() {
 
     // Drag to 20% of 150% max = ~30% (must NOT clamp to 150%!).
     harness.drag_points(right_x, mid_y, left_x, mid_y);
-    let vol_low = harness
-        .hub()
-        .snapshot()
-        .pipewire
-        .default_sink()
-        .expect("default sink")
-        .volume;
+    let vol_low = sink_volume(&harness).expect("default sink");
     assert!(
         (0.15..=0.45).contains(&vol_low),
         "dragging slider left must set low volume (never 150%), got {vol_low}"
@@ -448,13 +434,7 @@ fn audio_wheel_and_slider_move_volume_in_expected_direction() {
 
     // Drag to 80% of 150% max = ~120%.
     harness.drag_points(left_x, mid_y, right_x, mid_y);
-    let vol_high = harness
-        .hub()
-        .snapshot()
-        .pipewire
-        .default_sink()
-        .expect("default sink")
-        .volume;
+    let vol_high = sink_volume(&harness).expect("default sink");
     assert!(
         vol_high > vol_low + 0.5,
         "dragging slider right must increase volume: low={vol_low}, high={vol_high}"
@@ -467,113 +447,10 @@ fn audio_wheel_and_slider_move_volume_in_expected_direction() {
 
 #[test]
 fn faulty_and_nan_luau_widgets_cannot_crash_the_shell() {
-    let tmp = tempfile::TempDir::new().expect("tempdir");
-
-    // 1. Healthy sibling bar widget.
-    let good_dir = tmp.path().join("good");
-    std::fs::create_dir_all(&good_dir).expect("mkdir good");
-    std::fs::write(
-        good_dir.join("manifest.toml"),
-        r#"
-id = "test.healthy"
-name = "Healthy"
-version = "0.1.0"
-kinds = ["bar"]
-[defaults]
-section = "right"
-priority = 10
-"#,
-    )
-    .expect("write good manifest");
-    std::fs::write(
-        good_dir.join("init.luau"),
-        r#"
-local M = {}
-function M.render_bar()
-    return ui.text("HEALTHY_WIDGET_OK")
-end
-return M
-"#,
-    )
-    .expect("write good script");
-
-    // 2. Hostile widget returning NaN/Infinity floats and throwing on action.
-    let bad_dir = tmp.path().join("hostile");
-    std::fs::create_dir_all(&bad_dir).expect("mkdir hostile");
-    std::fs::write(
-        bad_dir.join("manifest.toml"),
-        r#"
-id = "test.hostile"
-name = "Hostile"
-version = "0.1.0"
-kinds = ["bar", "panel"]
-[defaults]
-section = "right"
-priority = 20
-"#,
-    )
-    .expect("write hostile manifest");
-    std::fs::write(
-        bad_dir.join("init.luau"),
-        r#"
-local M = {}
-function M.render_bar()
-    local nan = 0 / 0
-    local inf = 1 / 0
-    return ui.row({
-        gap = nan,
-        padding = { top = nan, right = inf, bottom = -inf, left = -5 },
-        margin = { top = nan, right = inf, bottom = nan, left = -inf },
-        opacity = nan,
-        translate_x = nan,
-        translate_y = inf,
-        on_press = "crash_me",
-    }, {
-        ui.text("HOSTILE", { font_size = nan }),
-    })
-end
-function M.on_action()
-    error("intentional widget runtime crash")
-end
-return M
-"#,
-    )
-    .expect("write hostile script");
-
-    // 3. Widget that throws immediately during render_bar.
-    let throw_dir = tmp.path().join("thrower");
-    std::fs::create_dir_all(&throw_dir).expect("mkdir thrower");
-    std::fs::write(
-        throw_dir.join("manifest.toml"),
-        r#"
-id = "test.thrower"
-name = "Thrower"
-version = "0.1.0"
-kinds = ["bar"]
-[defaults]
-section = "right"
-priority = 30
-"#,
-    )
-    .expect("write thrower manifest");
-    std::fs::write(
-        throw_dir.join("init.luau"),
-        r#"
-local M = {}
-function M.render_bar()
-    error("render_bar exploded")
-end
-return M
-"#,
-    )
-    .expect("write thrower script");
-
+    let tmp = widgets::mixed_extensions();
     let cfg = HarnessConfig {
-        mode: HarnessMode::Offline(FixtureProfile::Minimal),
         extensions_dir: Some(tmp.path().to_path_buf()),
-        embedded_fonts: true,
-        install_tree_hook: false,
-        ..HarnessConfig::default()
+        ..offline_config(FixtureProfile::Minimal)
     };
     let mut harness = HeadlessHarness::new(cfg).expect("shell harness must survive faulty widgets");
 
@@ -582,255 +459,22 @@ return M
     harness.settle();
 
     // Healthy sibling widget must remain visible and rendered cleanly.
-    let texts: Vec<String> = harness
-        .elements()
-        .into_iter()
-        .filter_map(|el| el.text)
-        .collect();
+    let texts = visible_texts(&harness);
     assert!(
         texts.iter().any(|t| t == "HEALTHY_WIDGET_OK"),
         "healthy sibling widget must stay rendered alongside broken widgets, got: {texts:?}"
     );
 }
 
-fn assert_non_blank_software_png(
-    harness: &HeadlessHarness,
-    scene: &str,
-    expected_size: (u32, u32),
-    required_region: Option<[f32; 4]>,
-) {
-    assert!(
-        harness.instance_count() > 0,
-        "scene `{scene}` must emit Rune draw instances"
-    );
-    for inst in harness.instances() {
-        assert!(
-            inst.rect.iter().all(|v| v.is_finite()),
-            "scene `{scene}` emitted non-finite instance rect: {:?}",
-            inst.rect
-        );
-    }
-
-    let png_bytes = harness
-        .render_software_png()
-        .unwrap_or_else(|err| panic!("scene `{scene}` software PNG render failed: {err}"));
-    assert!(
-        png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
-        "scene `{scene}` output must have valid PNG signature"
-    );
-
-    let decoded = image::load_from_memory(&png_bytes)
-        .unwrap_or_else(|err| panic!("scene `{scene}` PNG decode failed: {err}"))
-        .to_rgba8();
-    assert_eq!(
-        decoded.dimensions(),
-        expected_size,
-        "scene `{scene}` PNG dimensions mismatch"
-    );
-
-    let mut distinct_colors = std::collections::HashSet::new();
-    for px in decoded.pixels().step_by(7) {
-        distinct_colors.insert(px.0);
-        if distinct_colors.len() >= 12 {
-            break;
-        }
-    }
-    assert!(
-        distinct_colors.len() >= 8,
-        "scene `{scene}` software PNG looks blank/flat (only {} distinct sampled colors)",
-        distinct_colors.len()
-    );
-
-    if let Some([rx, ry, rw, rh]) = required_region {
-        let x0 = (rx.max(0.0).floor() as u32).min(expected_size.0);
-        let y0 = (ry.max(0.0).floor() as u32).min(expected_size.1);
-        let x1 = ((rx + rw).ceil() as u32).min(expected_size.0);
-        let y1 = ((ry + rh).ceil() as u32).min(expected_size.1);
-        assert!(
-            x1 > x0 && y1 > y0,
-            "scene `{scene}` required region {rx},{ry},{rw},{rh} is empty inside {expected_size:?}"
-        );
-        let mut region_colors = std::collections::HashSet::new();
-        for y in (y0..y1).step_by(2) {
-            for x in (x0..x1).step_by(2) {
-                region_colors.insert(decoded.get_pixel(x, y).0);
-                if region_colors.len() >= 12 {
-                    break;
-                }
-            }
-            if region_colors.len() >= 12 {
-                break;
-            }
-        }
-        assert!(
-            region_colors.len() >= 8,
-            "scene `{scene}` inner rendered region [{rx:.1},{ry:.1},{rw:.1},{rh:.1}] looks blank/flat (only {} distinct colors)",
-            region_colors.len()
-        );
-    }
-}
-
 #[test]
 fn component_08_new_panel_and_modal_scenes_render_cleanly_across_profiles_and_software_png() {
-    let scene_names: Vec<&str> = kylver_shell_harness::scenes::SCENES
-        .iter()
-        .map(|(name, _)| *name)
-        .collect();
-    assert_eq!(
-        scene_names.len(),
-        26,
-        "expected all 26 harness scenes to be registered, got {scene_names:?}"
-    );
-    for required in [
-        "panel-bluetooth",
-        "panel-media",
-        "panel-clock",
-        "panel-keyboard-layout",
-        "modal-clipboard",
-        "modal-theme-picker",
-        "modal-emojis",
-    ] {
-        assert!(
-            scene_names.contains(&required),
-            "missing required scene `{required}` in SCENES"
-        );
-    }
-
-    let panel_scenes = [
-        ("panel-bluetooth", "kylver.bluetooth"),
-        ("panel-media", "kylver.media"),
-        ("panel-clock", "kylver.clock"),
-        ("panel-keyboard-layout", "kylver.keyboard-layout"),
-    ];
-    let modal_scenes = [
-        (
-            "modal-clipboard",
-            "kylver.clipboard",
-            "luau-modal-card:kylver.clipboard",
-        ),
-        (
-            "modal-theme-picker",
-            "kylver.theme-picker",
-            "luau-modal-frameless:kylver.theme-picker",
-        ),
-        (
-            "modal-emojis",
-            "kylver.emojis",
-            "luau-modal-card:kylver.emojis",
-        ),
-    ];
-
+    rendering::assert_scenes_registered();
     for profile in FixtureProfile::ALL {
         let mut cfg = offline_config(profile);
         cfg.bar_mode = BarMode::LuauStatusBar;
         cfg.viewport_size = (1280.0, 800.0);
         let mut harness = HeadlessHarness::new(cfg)
             .unwrap_or_else(|err| panic!("failed to initialize harness for {profile:?}: {err}"));
-
-        let telem = harness.telemetry();
-        assert_eq!(
-            telem["extension_load_errors"].as_array().map(Vec::len),
-            Some(0),
-            "zero extension load errors required for {profile:?}: {telem:?}"
-        );
-        assert_eq!(
-            telem["loaded_extensions"].as_array().map(Vec::len),
-            Some(22),
-            "all 22 bundled extensions must load cleanly in {profile:?}"
-        );
-
-        // Full 5-zone LuauStatusBar baseline PNG check + default_bundled() widget verification.
-        harness.set_scene("bar-luau-full");
-        assert!(harness.element_rect("harness-bar-layer").is_some());
-        if profile == FixtureProfile::Rich {
-            assert_non_blank_software_png(&harness, "bar-luau-full", (1280, 800), None);
-        }
-        if profile == FixtureProfile::Stress {
-            // In `Stress`, indicators (Night Light, Stay Awake, Caps Lock) and MPRIS media are all
-            // active, so all 11 canonical `BarLayoutConfig::default_bundled()` widgets render.
-            for default_id in [
-                "kylver.workspaces",
-                "kylver.media",
-                "kylver.clock",
-                "kylver.indicators",
-                "kylver.tray",
-                "kylver.keyboard-layout",
-                "kylver.bluetooth",
-                "kylver.audio",
-                "kylver.network",
-                "kylver.notifications",
-                "kylver.power",
-            ] {
-                let anchor = harness.anchor_rect(default_id).unwrap_or_else(|| {
-                    panic!("default 5-zone bar missing anchor for `{default_id}`")
-                });
-                assert!(
-                    anchor.width > 0.0 && anchor.height > 0.0,
-                    "default 5-zone bar widget `{default_id}` has zero anchor: {anchor:?}"
-                );
-            }
-            assert_non_blank_software_png(&harness, "bar-luau-full", (1280, 800), None);
-        }
-
-        // All 4 new panel scenes render through LuauPanelSurface within viewport bounds.
-        for (scene, ext_id) in panel_scenes {
-            harness.set_scene(scene);
-            // With no MPRIS players, render_panel returns nil and the popup self-dismisses.
-            let hidden = scene == "panel-media" && profile == FixtureProfile::Minimal;
-            assert_eq!(
-                harness.telemetry().get("active_popout"),
-                Some(&serde_json::json!((!hidden).then_some(ext_id))),
-                "unexpected active popout for `{scene}` ({profile:?})"
-            );
-            let card_key = format!("luau-panel-card:{ext_id}");
-            if hidden {
-                assert!(
-                    harness.element_rect(&card_key).is_none(),
-                    "panel-media must auto-hide in Minimal profile when no players exist"
-                );
-                continue;
-            }
-            let card_rect = harness
-                .element_rect(&card_key)
-                .unwrap_or_else(|| panic!("scene `{scene}` ({profile:?}) missing `{card_key}`"));
-            assert!(
-                card_rect[2] > 0.0
-                    && card_rect[3] > 0.0
-                    && card_rect[0] >= -0.5
-                    && card_rect[1] >= -0.5
-                    && card_rect[0] + card_rect[2] <= 1280.5
-                    && card_rect[1] + card_rect[3] <= 800.5,
-                "scene `{scene}` ({profile:?}) popup overflowed viewport: {card_rect:?}"
-            );
-            if matches!(profile, FixtureProfile::Rich | FixtureProfile::Stress) {
-                assert_non_blank_software_png(&harness, scene, (1280, 800), Some(card_rect));
-            }
-        }
-
-        // All 3 new modal scenes render actual inner modal cards/frameless bodies within viewport
-        // bounds with non-trivial rendered pixels inside the modal itself.
-        for (scene, ext_id, inner_key) in modal_scenes {
-            harness.set_scene(scene);
-            assert_eq!(
-                harness.telemetry()["active_modal"].as_str(),
-                Some(ext_id),
-                "scene `{scene}` ({profile:?}) must open `{ext_id}` modal"
-            );
-            let inner_rect = harness.element_rect(inner_key).unwrap_or_else(|| {
-                panic!("scene `{scene}` ({profile:?}) missing inner modal element `{inner_key}`")
-            });
-            assert!(
-                inner_rect[2] >= 120.0
-                    && inner_rect[3] >= 80.0
-                    && inner_rect[0] >= -0.5
-                    && inner_rect[1] >= -0.5
-                    && inner_rect[0] + inner_rect[2] <= 1280.5
-                    && inner_rect[1] + inner_rect[3] <= 800.5,
-                "scene `{scene}` ({profile:?}) inner modal `{inner_key}` has invalid/overflowing bounds: {inner_rect:?}"
-            );
-            if matches!(profile, FixtureProfile::Rich | FixtureProfile::Minimal) {
-                assert_non_blank_software_png(&harness, scene, (1280, 800), Some(inner_rect));
-            }
-        }
+        rendering::check_scenes(&mut harness, profile);
     }
 }
