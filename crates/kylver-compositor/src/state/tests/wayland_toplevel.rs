@@ -1,6 +1,63 @@
 use super::*;
 
 #[test]
+fn client_maximize_before_ghost_routing_to_tiled_workspace() {
+    check_ghost_maximize("kylver.floating", "kylver.master", false);
+}
+
+#[test]
+fn client_maximize_before_ghost_routing_to_floating_workspace() {
+    check_ghost_maximize("kylver.master", "kylver.floating", false);
+}
+
+#[test]
+fn client_maximize_before_ghost_geometry_commit_to_tiled_workspace() {
+    check_ghost_maximize("kylver.floating", "kylver.master", true);
+}
+
+#[test]
+fn client_maximize_before_ghost_geometry_commit_to_floating_workspace() {
+    check_ghost_maximize("kylver.master", "kylver.floating", true);
+}
+
+fn check_ghost_maximize(source: &str, destination: &str, declare_geometry: bool) {
+    let (mut display, mut state, mut client) =
+        desktop("kylver-ghost-maximize", Size::new(1600, 900));
+    state.dispatch(Action::SetWorkspaceLayout(destination.into()));
+    state.dispatch(Action::SwitchWorkspace(2));
+    state.dispatch(Action::SetWorkspaceLayout(source.into()));
+    let app = "org.kylver.Ghost";
+    state.record_ghost_launch_affinity(app, (1, state.core.workspace_output(1)), Instant::now());
+    let window = client.shell(5, 6).window();
+    window.top.set_maximized();
+    if declare_geometry {
+        window.xdg.set_window_geometry(0, 0, 640, 480);
+        window.surface.commit();
+        client.pump(&mut display, &mut state);
+    }
+    window.top.set_app_id(app.into());
+    let id = client.map(&mut display, &mut state, &window);
+    let routed = state.core.window(id).expect("ghost window");
+    assert_eq!(routed.workspace, 1);
+    assert_eq!(state.core.active_workspace(), 2);
+    let floating = destination == "kylver.floating";
+    assert_eq!(routed.maximized, floating);
+    let states = &client.events.last_states;
+    let maximized = u32::from(xdg_toplevel::State::Maximized);
+    let tiled = u32::from(xdg_toplevel::State::TiledLeft);
+    assert_eq!(states.contains(&maximized), floating);
+    assert_eq!(states.contains(&tiled), !floating);
+    let buffer = commits_and_frames::square_buffer(&client, 640);
+    window.surface.attach(Some(&buffer), 0, 0);
+    window.surface.commit();
+    client.pump(&mut display, &mut state);
+    let mapped = state.core.window(id).expect("mapped ghost");
+    assert_eq!(mapped.workspace, 1);
+    assert_eq!(mapped.maximized, floating);
+    assert!(!state.pending_toplevel_placement.contains_key(&id));
+}
+
+#[test]
 fn floating_ssd_configure_subtracts_chrome_and_expands_fixed_size_windows() {
     let (mut display, mut state, mut client) =
         desktop("kylver-floating-ssd-size-test", Size::new(1920, 1080));

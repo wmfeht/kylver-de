@@ -7,10 +7,14 @@ use kylver_core::{
     NotificationAction, OutputId, Size, StashSuspendState, WindowId,
 };
 use kylver_protocol::ipc::{CaptureAction, CaptureAudioMode, CaptureOverlayMode, CaptureTarget};
+use kylver_ssd::SsdInsets;
 use smithay::{
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel,
     utils::{SERIAL_COUNTER, Serial},
-    wayland::xdg_activation::XdgActivationToken,
+    wayland::{
+        shell::xdg::{ToplevelState, ToplevelStateSet},
+        xdg_activation::XdgActivationToken,
+    },
 };
 use tracing::{debug, info, warn};
 
@@ -28,8 +32,17 @@ struct WindowConfigureSpec {
     suspended: bool,
 }
 
-fn set_xdg_state_flag(
-    states: &mut smithay::wayland::shell::xdg::ToplevelStateSet,
+fn xdg_content_size(
+    size: Size,
+    insets: SsdInsets,
+) -> smithay::utils::Size<i32, smithay::utils::Logical> {
+    let width = (size.width as f32 - insets.left - insets.right).round() as i32;
+    let height = (size.height as f32 - insets.top - insets.bottom).round() as i32;
+    (width.max(1), height.max(1)).into()
+}
+
+pub(super) fn set_xdg_state_flag(
+    states: &mut ToplevelStateSet,
     flag: xdg_toplevel::State,
     enabled: bool,
 ) {
@@ -40,49 +53,26 @@ fn set_xdg_state_flag(
     }
 }
 
-fn apply_xdg_pending_configure(
-    toplevel: &smithay::wayland::shell::xdg::ToplevelSurface,
-    spec: &WindowConfigureSpec,
-    next_size: Size,
-) -> (
-    Option<smithay::utils::Size<i32, smithay::utils::Logical>>,
-    Serial,
+pub(super) fn set_xdg_modes(
+    states: &mut ToplevelStateSet,
+    tiled: bool,
+    maximized: bool,
+    fullscreen: bool,
 ) {
-    let prev_size = toplevel.with_pending_state(|pending| {
-        let prev = pending.size;
-        pending.size = Some((next_size.width, next_size.height).into());
-        set_xdg_state_flag(
-            &mut pending.states,
-            xdg_toplevel::State::Activated,
-            spec.activated,
-        );
-        set_xdg_state_flag(
-            &mut pending.states,
-            xdg_toplevel::State::Fullscreen,
-            spec.fullscreen,
-        );
-        set_xdg_state_flag(
-            &mut pending.states,
-            xdg_toplevel::State::Maximized,
-            spec.maximized,
-        );
-        set_xdg_state_flag(
-            &mut pending.states,
-            xdg_toplevel::State::Suspended,
-            spec.suspended,
-        );
-        for edge in [
-            xdg_toplevel::State::TiledLeft,
-            xdg_toplevel::State::TiledRight,
-            xdg_toplevel::State::TiledTop,
-            xdg_toplevel::State::TiledBottom,
-        ] {
-            set_xdg_state_flag(&mut pending.states, edge, spec.tiled);
-        }
-        prev
-    });
-    let serial = toplevel.send_configure();
-    (prev_size, serial)
+    set_xdg_state_flag(states, xdg_toplevel::State::Fullscreen, fullscreen);
+    set_xdg_state_flag(
+        states,
+        xdg_toplevel::State::Maximized,
+        maximized && !fullscreen,
+    );
+    for edge in [
+        xdg_toplevel::State::TiledLeft,
+        xdg_toplevel::State::TiledRight,
+        xdg_toplevel::State::TiledTop,
+        xdg_toplevel::State::TiledBottom,
+    ] {
+        set_xdg_state_flag(states, edge, tiled && !fullscreen);
+    }
 }
 
 fn build_shell_modal_payload(modal_id: &str, args_json: Option<String>) -> String {
@@ -179,35 +169,68 @@ impl KylverState {
         }
     }
 
-    fn execute_configure_window(&mut self, spec: &WindowConfigureSpec) {
-        let insets = crate::ssd_input::desired_window_content_insets(
-            self,
-            spec.id,
-            kylver_ssd::SsdNegotiationPolicy::default(),
-        );
-        let content_w = (spec.size.width as f32 - insets.left - insets.right).round() as i32;
-        let content_h = (spec.size.height as f32 - insets.top - insets.bottom).round() as i32;
-        let Some(window) = self.windows.get(&spec.id).cloned() else {
+    /// Every size-changing configure protects the frame from older buffer commits until
+    /// the client acknowledges it, including replies sent outside the reducer.
+    fn send_xdg_configure(
+        &mut self,
+        id: WindowId,
+        force: bool,
+        update: impl FnOnce(&mut ToplevelState),
+    ) {
+        let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&id) else {
             return;
         };
-        match window {
-            ManagedWindow::Wayland(toplevel) => {
-                let next_size = Size::new(content_w.max(1), content_h.max(1));
-                let (prev_size, serial) = apply_xdg_pending_configure(&toplevel, spec, next_size);
-                let size_changed =
-                    prev_size.is_none_or(|p| p.w != next_size.width || p.h != next_size.height);
-                if self.suppress_compositor_resize_serial_for != Some(spec.id) && size_changed {
-                    self.pending_compositor_resize_serial
-                        .insert(spec.id, serial);
-                }
-                self.track_resize_grab_anchor(spec.id, serial, next_size);
-            }
-            ManagedWindow::X11(x11) => {
-                let _ = x11.set_fullscreen(spec.fullscreen);
-                let _ = x11.set_maximized(spec.maximized);
-                let _ = x11.set_activated(spec.activated);
-            }
+        let (changed, size) = toplevel.with_pending_state(|pending| {
+            let previous = pending.size;
+            update(pending);
+            (previous != pending.size, pending.size)
+        });
+        let serial = if force {
+            toplevel.send_configure()
+        } else if let Some(serial) = toplevel.send_pending_configure() {
+            serial
+        } else {
+            return;
+        };
+        if changed && self.suppress_compositor_resize_serial_for != Some(id) {
+            self.pending_compositor_resize_serial.insert(id, serial);
         }
+        if let Some(size) = size {
+            self.track_resize_grab_anchor(id, serial, Size::new(size.w, size.h));
+        }
+    }
+
+    pub(super) fn configure_xdg_placement(&mut self, id: WindowId, force: bool) {
+        let Some(win) = self.core.prepare_placement_configure(id) else {
+            return;
+        };
+        let size = win.configured_size;
+        let tiled = win.configured_tiled;
+        let maximized = win.configured_maximized;
+        let fullscreen = win.configured_fullscreen;
+        let insets = crate::ssd_input::configured_window_content_insets(self, id);
+        self.send_xdg_configure(id, force, |pending| {
+            if size.width > 0 && size.height > 0 {
+                pending.size = Some(xdg_content_size(size, insets));
+            }
+            set_xdg_modes(&mut pending.states, tiled, maximized, fullscreen);
+        });
+    }
+
+    fn execute_configure_window(&mut self, spec: &WindowConfigureSpec) {
+        if let Some(ManagedWindow::X11(x11)) = self.windows.get(&spec.id) {
+            Self::sync_x11_modes(x11, spec.fullscreen, spec.maximized);
+            let _ = x11.set_activated(spec.activated);
+            return;
+        }
+        let insets = crate::ssd_input::configured_window_content_insets(self, spec.id);
+        self.send_xdg_configure(spec.id, true, |pending| {
+            pending.size = Some(xdg_content_size(spec.size, insets));
+            let states = &mut pending.states;
+            set_xdg_state_flag(states, xdg_toplevel::State::Activated, spec.activated);
+            set_xdg_state_flag(states, xdg_toplevel::State::Suspended, spec.suspended);
+            set_xdg_modes(states, spec.tiled, spec.maximized, spec.fullscreen);
+        });
     }
 
     fn execute_resume_stashed_window(&mut self, id: WindowId, defer_resume_configure: bool) {

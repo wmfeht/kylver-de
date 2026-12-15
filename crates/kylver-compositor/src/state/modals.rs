@@ -315,11 +315,46 @@ impl KylverState {
         check.focused.is_none() && check.win_ws == self.core.active_workspace()
     }
 
-    pub(super) fn apply_modal_presentation(&mut self, id: WindowId, toplevel: &ToplevelSurface) {
-        self.apply_modal_presentation_with_focus_hint(id, toplevel, false);
+    /// Finish parent placement before deciding whether a startup maximize can take effect.
+    pub(super) fn finish_child_placement(&mut self, id: WindowId, was_focused: bool) {
+        if self.modal_windows.contains(&id)
+            && let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&id).cloned()
+        {
+            self.apply_modal_presentation(id, &toplevel, was_focused);
+        }
+        self.reconcile_initial_maximize(id);
     }
 
-    pub(super) fn apply_modal_presentation_with_focus_hint(
+    fn position_modal(
+        &mut self,
+        id: WindowId,
+        toplevel: &ToplevelSurface,
+        parent: Option<WindowId>,
+    ) {
+        // SetFloatingRect also unmaximizes and discards the saved restore rectangle.
+        // Reparenting an already maximized dialog must preserve both, regardless of owner.
+        if let Some(win) = self.core.window(id).filter(|w| w.maximized) {
+            if !win.floating {
+                self.dispatch(Action::ToggleFloating { id });
+            }
+            return;
+        }
+        let usable = self.usable_rect_for_window(id);
+        let anchor_rect = self.modal_anchor_rect(parent, usable);
+        let (desired_w, desired_h) = self.modal_desired_size(id, toplevel, anchor_rect);
+        let w = desired_w.clamp(160.0, usable.width.max(160.0));
+        let h = desired_h.clamp(100.0, usable.height.max(100.0));
+        let max_x = (usable.x + usable.width - w).max(usable.x);
+        let max_y = (usable.y + usable.height - h).max(usable.y);
+        let x = (anchor_rect.x + (anchor_rect.width - w) * 0.5).clamp(usable.x, max_x);
+        let y = (anchor_rect.y + (anchor_rect.height - h) * 0.5).clamp(usable.y, max_y);
+        self.dispatch(Action::SetFloatingRect {
+            id,
+            rect: Rect::new(x, y, w, h),
+        });
+    }
+
+    fn apply_modal_presentation(
         &mut self,
         id: WindowId,
         toplevel: &ToplevelSurface,
@@ -328,25 +363,11 @@ impl KylverState {
         let Some(win_ws) = self.core.window(id).map(|w| w.workspace) else {
             return;
         };
-        let usable = self.usable_rect_for_window(id);
         let same_ws_parent = self
             .modal_parent_window(id)
             .filter(|&pid| self.window_is_on_workspace(pid, win_ws));
-        let anchor_rect = self.modal_anchor_rect(same_ws_parent, usable);
-        let (desired_w, desired_h) = self.modal_desired_size(id, toplevel, anchor_rect);
-
-        let w = desired_w.clamp(160.0, usable.width.max(160.0));
-        let h = desired_h.clamp(100.0, usable.height.max(100.0));
-        let max_x = (usable.x + usable.width - w).max(usable.x);
-        let max_y = (usable.y + usable.height - h).max(usable.y);
-        let x = (anchor_rect.x + (anchor_rect.width - w) * 0.5).clamp(usable.x, max_x);
-        let y = (anchor_rect.y + (anchor_rect.height - h) * 0.5).clamp(usable.y, max_y);
-
         let focused = self.core.focused_window();
-        self.dispatch(Action::SetFloatingRect {
-            id,
-            rect: Rect::new(x, y, w, h),
-        });
+        self.position_modal(id, toplevel, same_ws_parent);
         let focus_check = ModalFocusCheck {
             id,
             win_ws,

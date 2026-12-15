@@ -63,6 +63,7 @@ fn purge_removed_window_records(state: &mut CompositorState, id: WindowId, was_f
     state.modal_parents.retain(|_, p| *p != id);
     state.overview_saved_decorations.remove(&id);
     state.overview_saved_poses.remove(&id);
+    state.window_decorations.remove(&id);
     if state.pre_lock_focus == Some(id) {
         state.pre_lock_focus = None;
     }

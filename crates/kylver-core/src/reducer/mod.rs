@@ -20,10 +20,10 @@ mod workspace_move;
 
 use crate::action::Action;
 use crate::effect::Effect;
-use crate::geometry::Size;
+use crate::geometry::{DecorationStyle, Rect, Size, WindowId};
 use crate::layout_contract::LayoutEvent;
 use crate::overview::OverviewItemId;
-use crate::state::{ActiveGrab, CompositorState};
+use crate::state::{ActiveGrab, CompositorState, WindowState};
 
 use self::ctx::ReduceCtx;
 use self::workspace_move::RelocateRequest;
@@ -620,17 +620,12 @@ fn emit_configure_for_window(
     }
     let is_floating_layout = floating_ws.contains(&win.workspace);
     let next = DesiredConfigure {
-        size: Size::new(
-            (win.desired_pose.rect.width.round() as i32).max(1),
-            (win.desired_pose.rect.height.round() as i32).max(1),
-        ),
         activated: should_activate,
-        tiled: !win.floating && !win.fullscreen && !is_floating_layout,
-        fullscreen: win.fullscreen,
-        maximized: win.maximized && !win.fullscreen,
         suspended: false,
+        ..DesiredConfigure::placement(win, is_floating_layout, frame_size(win.desired_pose.rect))
     };
-    if apply_window_configure(win, next) {
+    let chrome = ctx.state.window_decorations.entry(id).or_default();
+    if apply_window_configure(win, &mut chrome.configured, next) {
         ctx.effects.push(Effect::ConfigureWindow {
             id,
             size: next.size,
@@ -646,6 +641,7 @@ fn emit_configure_for_window(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DesiredConfigure {
     size: Size,
+    decoration: DecorationStyle,
     activated: bool,
     tiled: bool,
     fullscreen: bool,
@@ -653,9 +649,94 @@ struct DesiredConfigure {
     suspended: bool,
 }
 
-fn apply_window_configure(win: &mut crate::state::WindowState, next: DesiredConfigure) -> bool {
+fn frame_size(rect: Rect) -> Size {
+    Size::new(
+        (rect.width.round() as i32).max(1),
+        (rect.height.round() as i32).max(1),
+    )
+}
+
+impl DesiredConfigure {
+    fn placement(win: &WindowState, floating_layout: bool, size: Size) -> Self {
+        Self {
+            size,
+            decoration: win.desired_pose.decorations,
+            activated: win.activated,
+            tiled: !win.floating && !win.fullscreen && !floating_layout,
+            fullscreen: win.fullscreen,
+            maximized: win.maximized && !win.fullscreen,
+            suspended: win.configured_suspended,
+        }
+    }
+}
+
+impl CompositorState {
+    /// Prepare a required protocol reply when layout configures are suppressed. Record the
+    /// advertised frame and modes in the normal deduplication cache, preserving activation
+    /// and suspension. The next layout pass must compare against this reply, not an older one.
+    pub fn prepare_placement_configure(&mut self, id: WindowId) -> Option<&WindowState> {
+        let win = self.window(id)?;
+        let floating_layout = self.is_workspace_floating_layout(win.workspace);
+        let size = self.placement_frame_size(win, floating_layout);
+        let mut next = DesiredConfigure::placement(win, floating_layout, size);
+        next.decoration = self.placement_decoration(win, &next);
+        let win = self.windows.get_mut(&id)?;
+        let chrome = self.window_decorations.entry(id).or_default();
+        apply_window_configure(win, &mut chrome.configured, next);
+        Some(win)
+    }
+
+    fn placement_decoration(&self, win: &WindowState, next: &DesiredConfigure) -> DecorationStyle {
+        if next.fullscreen {
+            return DecorationStyle::None;
+        }
+        if !next.tiled {
+            return DecorationStyle::FloatingTitlebar;
+        }
+        if next.maximized {
+            return DecorationStyle::TilingBorder;
+        }
+        // Use the same slot as placement_frame_size, even under a fullscreen overlay or
+        // drag preview. Before the first layout, prefer the desktop pose over a thumbnail.
+        self.window_decorations
+            .get(&win.id)
+            .and_then(|d| d.tiled)
+            .unwrap_or_else(|| {
+                self.pre_overview_pose(win.id)
+                    .unwrap_or(&win.desired_pose)
+                    .decorations
+            })
+    }
+
+    fn placement_frame_size(&self, win: &WindowState, floating_layout: bool) -> Size {
+        if win.fullscreen {
+            return self
+                .output(self.workspace_output(win.workspace))
+                .map_or(self.output_size(), crate::OutputCoreState::logical_size);
+        }
+        if win.maximized {
+            return frame_size(self.usable_rect_for_workspace(win.workspace));
+        }
+        // The visual pose can be a thumbnail, a drag preview or a previous maximized frame.
+        let saved = if win.floating || floating_layout {
+            win.floating_rect
+        } else {
+            Some(win.tiled_rect)
+        };
+        saved
+            .filter(|rect| rect.width >= 1.0 && rect.height >= 1.0)
+            .map_or(win.configured_size, frame_size)
+    }
+}
+
+fn apply_window_configure(
+    win: &mut WindowState,
+    decoration: &mut DecorationStyle,
+    next: DesiredConfigure,
+) -> bool {
     let current = DesiredConfigure {
         size: win.configured_size,
+        decoration: *decoration,
         activated: win.activated,
         tiled: win.configured_tiled,
         fullscreen: win.configured_fullscreen,
@@ -666,6 +747,7 @@ fn apply_window_configure(win: &mut crate::state::WindowState, next: DesiredConf
         return false;
     }
     win.configured_size = next.size;
+    *decoration = next.decoration;
     win.activated = next.activated;
     win.configured_tiled = next.tiled;
     win.configured_fullscreen = next.fullscreen;

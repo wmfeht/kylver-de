@@ -32,6 +32,8 @@ impl KylverState {
         }
 
         let id = self.core.allocate_window_id();
+        // WindowAdded can overwrite the X11 state before floating placement is known.
+        let requested_maximized = window.is_maximized();
         let auto_float = should_auto_float_x11(&window);
         let initial_raw_geo = window.geometry();
         let title = window.title();
@@ -80,7 +82,14 @@ impl KylverState {
         if let Some(plan) = placement {
             self.place_floating_x11(id, plan, was_focused_after_add);
         }
+        self.finish_x11_registration(id, requested_maximized);
+    }
+
+    fn finish_x11_registration(&mut self, id: WindowId, requested_maximized: bool) {
         let _ = self.sync_window_size_hints(id);
+        if requested_maximized {
+            self.apply_managed_x11_maximize(id, true);
+        }
         self.sync_x11_geometries();
         if self.core.is_overview_active() && !self.recent_overview_close_requests.is_empty() {
             let _ = self.maybe_rescue_overview_close_modal_for_child(id);

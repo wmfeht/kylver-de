@@ -153,11 +153,17 @@ impl KylverState {
         self.execute_effects(cancel_effects);
     }
 
-    fn clear_pending_placement_for_move_action(&mut self, action: &Action) {
+    fn update_pending_placement(&mut self, action: &Action) {
         if self.core.is_locked() {
             return;
         }
         match action {
+            Action::SetMaximized { id, .. } => self.track_initial_maximize(*id, false),
+            Action::ToggleMaximize => {
+                if let Some(id) = self.core.focused_window() {
+                    self.track_initial_maximize(id, false);
+                }
+            }
             Action::MoveFocusedToWorkspace(_) => {
                 if let Some(focused) = self.core.focused_window() {
                     self.pending_toplevel_placement.remove(&focused);
@@ -283,7 +289,7 @@ impl KylverState {
             self.refresh_tab_badge_cache();
             self.cancel_three_finger_layout_swipe();
         }
-        self.clear_pending_placement_for_move_action(action);
+        self.update_pending_placement(action);
         if action_mutates_metadata_revision(action) {
             self.metadata_revision = self.metadata_revision.wrapping_add(1);
         }

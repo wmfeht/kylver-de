@@ -384,7 +384,45 @@ pub fn desired_window_content_insets(
     window_id: WindowId,
     policy: SsdNegotiationPolicy,
 ) -> kylver_ssd::SsdInsets {
-    target_insets(state, window_id, policy, false)
+    target_insets(state, window_id, policy, None)
+}
+
+/// Size a configure with the decoration paired with its advertised frame.
+pub(crate) fn configured_window_content_insets(
+    state: &KylverState,
+    window_id: WindowId,
+) -> kylver_ssd::SsdInsets {
+    let Some(win) = state.core.window(window_id) else {
+        return kylver_ssd::SsdInsets::ZERO;
+    };
+    let requested = state.core.configured_decoration(window_id);
+    insets_with_configured_activation(state, win, requested)
+}
+
+/// A hidden child can become a floating modal after its last tiled configure.
+pub(crate) fn floating_commit_insets(
+    state: &KylverState,
+    win: &WindowState,
+) -> kylver_ssd::SsdInsets {
+    insets_with_configured_activation(state, win, Some(DecorationStyle::FloatingTitlebar))
+}
+
+// Overview focus and move highlights can change without sending an activation configure.
+fn insets_with_configured_activation(
+    state: &KylverState,
+    win: &WindowState,
+    requested: Option<DecorationStyle>,
+) -> kylver_ssd::SsdInsets {
+    let policy = SsdNegotiationPolicy::default();
+    let Some(style) = target_style(state, win.id, policy, requested) else {
+        return kylver_ssd::SsdInsets::ZERO;
+    };
+    let ssd_state = if win.activated {
+        SsdWindowState::Focused
+    } else {
+        SsdWindowState::Normal
+    };
+    insets_for_resolved_style(state, style, ssd_state)
 }
 
 /// Returns the [`kylver_ssd::SsdInsets`] that `window_id` will receive as a floating window
@@ -396,16 +434,21 @@ pub fn floating_window_ssd_insets(
     window_id: WindowId,
     policy: SsdNegotiationPolicy,
 ) -> kylver_ssd::SsdInsets {
-    target_insets(state, window_id, policy, true)
+    target_insets(
+        state,
+        window_id,
+        policy,
+        Some(DecorationStyle::FloatingTitlebar),
+    )
 }
 
 fn target_insets(
     state: &KylverState,
     window_id: WindowId,
     policy: SsdNegotiationPolicy,
-    as_floating: bool,
+    style: Option<DecorationStyle>,
 ) -> kylver_ssd::SsdInsets {
-    let Some(style) = target_style(state, window_id, policy, as_floating) else {
+    let Some(style) = target_style(state, window_id, policy, style) else {
         return kylver_ssd::SsdInsets::ZERO;
     };
     let ssd_state = ssd_window_state_for(state, window_id);
@@ -422,7 +465,8 @@ pub fn resize_window_content_insets(
     as_floating: bool,
     policy: SsdNegotiationPolicy,
 ) -> kylver_ssd::SsdInsets {
-    let Some(style) = target_style(state, window_id, policy, as_floating) else {
+    let requested = as_floating.then_some(DecorationStyle::FloatingTitlebar);
+    let Some(style) = target_style(state, window_id, policy, requested) else {
         return kylver_ssd::SsdInsets::ZERO;
     };
     insets_for_resolved_style(state, style, SsdWindowState::Grabbed)
@@ -432,7 +476,7 @@ fn target_style(
     state: &KylverState,
     window_id: WindowId,
     policy: SsdNegotiationPolicy,
-    as_floating: bool,
+    requested: Option<DecorationStyle>,
 ) -> Option<DecorationStyle> {
     let win = state.core.window(window_id)?;
     let client_prefers_csd = state
@@ -440,14 +484,9 @@ fn target_style(
         .get(&window_id)
         .map(|w| extract_managed_window_ssd_flags(w).0)
         .unwrap_or(false);
-    let requested_style = if as_floating {
-        DecorationStyle::FloatingTitlebar
-    } else {
-        win.desired_pose.decorations
-    };
     Some(negotiate_decoration_style(
         policy.mode,
-        requested_style,
+        requested.unwrap_or(win.desired_pose.decorations),
         client_prefers_csd,
         win.fullscreen,
     ))

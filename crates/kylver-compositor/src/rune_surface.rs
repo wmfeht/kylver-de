@@ -11,7 +11,7 @@ use std::{
     os::fd::OwnedFd,
 };
 
-use kylver_core::{Action, Size};
+use kylver_core::Size;
 use kylver_gpu::PanelId;
 use kylver_protocol::{
     shm_ring::{
@@ -464,14 +464,7 @@ impl SurfaceTarget<'_> {
         let committed_size =
             resolve_committed_surface_size(surface, state.track_renderer_buffers, logical_size)
                 .or(logical_size);
-        if let Some(size) = committed_size
-            && state
-                .core
-                .window(win_id)
-                .is_none_or(|w| w.committed_size != size)
-        {
-            state.dispatch(Action::WindowCommittedSize { id: win_id, size });
-        }
+        state.apply_committed_window_size(win_id, committed_size, logical_size.is_some());
         mark_capture_damage(state, win_id);
     }
 }

@@ -60,21 +60,7 @@ impl KylverState {
     }
 
     fn focus_rescued_modal_child(&mut self, child_id: WindowId, target_workspace: u32) {
-        if self
-            .core
-            .window(child_id)
-            .is_some_and(|w| w.workspace != target_workspace)
-        {
-            self.dispatch(Action::MoveWindowsToWorkspace {
-                windows: vec![child_id],
-                workspace: target_workspace,
-            });
-        }
-        if self.modal_windows.contains(&child_id)
-            && let Some(ManagedWindow::Wayland(tl)) = self.windows.get(&child_id).cloned()
-        {
-            self.apply_modal_presentation(child_id, &tl);
-        }
+        self.route_window_to_workspace(child_id, target_workspace);
         self.dispatch(Action::FocusWindow { id: child_id });
     }
 
