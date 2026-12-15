@@ -188,7 +188,18 @@ fn build_launcher(
         ]
     };
 
-    let recent_files = if drop_recent {
+    LauncherSnapshot {
+        apps,
+        open_windows,
+        recent_files: sample_recent_files(drop_recent),
+        pins,
+        menu_tree,
+        ..LauncherSnapshot::offline()
+    }
+}
+
+fn sample_recent_files(drop_recent: bool) -> Vec<RecentFile> {
+    if drop_recent {
         Vec::new()
     } else {
         vec![
@@ -217,14 +228,6 @@ fn build_launcher(
                 relative_time: "just now".to_owned(),
             },
         ]
-    };
-
-    LauncherSnapshot {
-        apps,
-        open_windows,
-        recent_files,
-        pins,
-        menu_tree,
     }
 }
 
@@ -243,6 +246,7 @@ fn blank_shell_snapshot() -> ShellSnapshot {
             revision: 1,
             active_preset: "kylver-dark".to_owned(),
         },
+        decoration: Default::default(),
         config: Default::default(),
         launcher: Default::default(),
         tray: Default::default(),
@@ -256,6 +260,10 @@ fn blank_shell_snapshot() -> ShellSnapshot {
         clipboard: Vec::new(),
         notifications: Default::default(),
         capture: Default::default(),
+        brightness_by_connector: Default::default(),
+        monitor: Default::default(),
+        polkit: Default::default(),
+        portal_picker: Default::default(),
         slices: SliceRevisions::initial(),
         revision: 1,
     }
