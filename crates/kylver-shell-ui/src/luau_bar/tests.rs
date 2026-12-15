@@ -5,6 +5,8 @@ use tempfile::TempDir;
 
 use super::*;
 
+mod tray;
+
 #[test]
 fn luau_bar_extensions_returns_empty_hook_and_falls_back_when_no_extensions_loaded() {
     let mgr = Arc::new(Mutex::new(ExtensionManager::new(Arc::new(NoopHostBridge))));

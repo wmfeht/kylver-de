@@ -76,6 +76,9 @@ pub struct ActionBinding {
     /// Pointer hover state transition handler.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_hover_change: Option<ActionRef>,
+    /// Notify when the drawn layout settles at zero width or height.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_collapsed: Option<Box<ActionRef>>,
     /// Pointer drag handler.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_drag: Option<ActionRef>,

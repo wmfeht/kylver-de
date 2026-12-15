@@ -36,6 +36,7 @@ pub(super) fn lower_props(
         on_double_press: lower_opt_action(lua, table, "on_double_press", path)?,
         on_wheel: lower_opt_action(lua, table, "on_wheel", path)?,
         on_hover_change: lower_opt_action(lua, table, "on_hover_change", path)?,
+        on_collapsed: lower_opt_action(lua, table, "on_collapsed", path)?.map(Box::new),
         on_drag: lower_opt_action(lua, table, "on_drag", path)?,
         on_key: lower_opt_action(lua, table, "on_key", path)?,
     };

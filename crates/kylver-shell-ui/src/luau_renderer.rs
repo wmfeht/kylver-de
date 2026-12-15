@@ -461,6 +461,7 @@ impl NodeRenderCtx<'_> {
 
     fn style_control<S: LuauHostTarget>(self, node: El, key: &str) -> El {
         let node = apply_style_only(node, &self.props.style, self.ctx);
+        let node = events::attach_collapsed::<S>(node, &self.props.events, self.ctx);
         attach_hover_and_tooltip::<S>(node, &self.props.events, self.ctx, key)
     }
 }

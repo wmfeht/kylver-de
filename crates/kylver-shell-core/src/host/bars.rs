@@ -86,6 +86,16 @@ impl<T: HostTransport> HostRuntime<T> {
             .map(|out| out.global_name)
     }
 
+    pub(super) fn notify_bar_unmounted(&self, panel: &MountedPanel) {
+        // Dropping the surface does not deliver a pointer leave or finish layout springs.
+        if let (Some(extensions), Some(output)) = (&self.extensions, &panel.output) {
+            extensions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .deliver_event("bar.unmounted", serde_json::json!(output.connector_name));
+        }
+    }
+
     fn clear_bar_targets(&self, panel: &MountedPanel) -> bool {
         if let Some(out) = &panel.output {
             self.bar_anchors.clear_monitor(&out.connector_name);
@@ -118,6 +128,7 @@ impl<T: HostTransport> HostRuntime<T> {
             return;
         };
 
+        self.notify_bar_unmounted(&panel);
         let dismissed_popup = self.clear_bar_targets(&panel);
         let surface_key = panel.wayland.surface_key();
         self.clear_held_repeat_for_surface(&surface_key);

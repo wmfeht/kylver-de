@@ -3,7 +3,8 @@
 use std::time::Instant;
 
 use crate::surface::{
-    DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, OutputChangeEvent, OutputInfo, TOOLTIP_SURFACE_ID,
+    DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, OutputChangeEvent, OutputInfo, PanelRole,
+    TOOLTIP_SURFACE_ID,
 };
 
 use super::panels::guard_panel_call;
@@ -119,6 +120,9 @@ impl<T: HostTransport> HostRuntime<T> {
         self.clear_hover(id);
         self.clear_panel_focus(id);
         if let Some(panel) = self.panels.remove(id) {
+            if panel.driver.spec().role == PanelRole::Bar {
+                self.notify_bar_unmounted(&panel);
+            }
             let surface_key = panel.wayland.surface_key();
             self.clear_held_repeat_for_surface(&surface_key);
             if panel.last_exclusive_zone.is_some() {
