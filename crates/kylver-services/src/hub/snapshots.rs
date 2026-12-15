@@ -81,6 +81,11 @@ impl ShellSnapshot {
         if self.compositor == next {
             return false;
         }
+        // Wake idle observers without feeding Wayland holds back into daemon policy.
+        // The compositor already applies them to ext-idle-notify timers.
+        if self.compositor.raw().wayland_inhibitors != next.raw().wayland_inhibitors {
+            changed.push(ServiceSlice::Idle);
+        }
         let outputs_changed = self.compositor.outputs() != next.outputs();
         let next_windows: Vec<OpenWindowEntry> = next
             .visible_windows()

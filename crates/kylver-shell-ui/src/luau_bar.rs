@@ -66,7 +66,7 @@ impl LuauBarExtensions {
         Self {
             extensions,
             bar_anchors,
-            tooltip_anchors: Arc::new(TooltipAnchorCache::default()),
+            tooltip_anchors: Arc::new(TooltipAnchorCache::for_bar(dispatcher.clone())),
             image_pool: default_image_cache(),
             dispatcher,
         }

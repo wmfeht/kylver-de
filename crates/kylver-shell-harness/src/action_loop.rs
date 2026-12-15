@@ -270,6 +270,7 @@ impl HarnessActionLoop {
             }
             DismissPopout => self.dismiss_popout(modal.popups),
             ShowTooltip { owner, text, .. } => self.active_tooltip = Some((owner, text)),
+            SyncBarTooltip { owner, text, .. } => self.sync_bar_tooltip(&owner, text),
             HideTooltip { owner } => self.hide_tooltip(owner.as_deref()),
             PinItem(item_id) => {
                 let _ = hub.pin_item(&item_id);
@@ -304,6 +305,14 @@ impl HarnessActionLoop {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .dismiss();
         self.panel_visible = false;
+    }
+
+    fn sync_bar_tooltip(&mut self, owner: &str, text: String) {
+        if let Some((current, label)) = &mut self.active_tooltip
+            && current == owner
+        {
+            *label = text;
+        }
     }
 
     fn hide_tooltip(&mut self, owner: Option<&str>) {
@@ -387,6 +396,7 @@ fn action_to_json(action: &ShellAction) -> Value {
         | OpenModal { .. }
         | DismissPopout
         | ShowTooltip { .. }
+        | SyncBarTooltip { .. }
         | HideTooltip { .. }
         | OpenCaptureOverlay(_)
         | CloseCaptureOverlay
@@ -415,6 +425,9 @@ fn overlay_action_json(action: &ShellAction) -> Value {
             json!({ "kind": "OpenModal", "id": modal_id, "args": args })
         }
         DismissPopout => json!({ "kind": "DismissPopout" }),
+        SyncBarTooltip { owner, text, .. } => {
+            json!({ "kind": "SyncBarTooltip", "owner": owner, "text": text })
+        }
         HideTooltip { owner } => {
             json!({ "kind": "HideTooltip", "owner": owner })
         }

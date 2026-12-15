@@ -108,24 +108,6 @@ fn assert_clickable(props: &NodeProps, tooltip: &str) {
 }
 
 pub(super) fn assert_active_toggles(root: &ViewNode) {
-    let Some(ViewNode::BarIconButton {
-        glyph,
-        active,
-        opacity,
-        props,
-        ..
-    }) = find_node_by_key(root, "indicator.stay_awake")
-    else {
-        panic!("missing indicator.stay_awake BarIconButton");
-    };
-    assert_eq!(glyph.as_deref(), Some("\u{ef59}"));
-    assert!(*active);
-    assert!(
-        matches!(opacity, Some(op) if (*op - 1.0).abs() < 1e-4),
-        "expected opacity 1.0, got {opacity:?}"
-    );
-    assert_clickable(props, "Stay Awake: On");
-
     for (key, icon, tooltip) in [
         ("indicator.dnd", "\u{f009b}", "Do Not Disturb: On"),
         ("indicator.night_light", "\u{f050e}", "Night Light (4000K)"),

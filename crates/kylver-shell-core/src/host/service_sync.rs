@@ -56,24 +56,26 @@ struct Changes {
     previous: SliceRevisions,
     config: bool,
     theme: bool,
-    idle: bool,
+    idle_policy: bool,
     power: bool,
 }
 
 impl Changes {
-    fn new(previous: SliceRevisions, snapshot: &ShellSnapshot) -> Self {
-        let changed = |slice| snapshot.slices.any_changed(&previous, &[slice]);
+    fn new(previous: &ShellSnapshot, snapshot: &ShellSnapshot) -> Self {
+        let changed = |slice| snapshot.slices.any_changed(&previous.slices, &[slice]);
         Self {
-            previous,
+            previous: previous.slices,
             config: changed(ServiceSlice::Config),
             theme: changed(ServiceSlice::Theme),
-            idle: changed(ServiceSlice::Idle),
+            // Wayland labels notify Idle subscribers too. Replaying unchanged policy
+            // here can wake an explicitly powered-off display while inhibited.
+            idle_policy: changed(ServiceSlice::Idle) && previous.idle != snapshot.idle,
             power: changed(ServiceSlice::Power),
         }
     }
 
     fn affects_idle(&self) -> bool {
-        self.config || self.idle || self.power
+        self.config || self.idle_policy || self.power
     }
 }
 
@@ -99,7 +101,7 @@ impl<T: HostTransport> HostRuntime<T> {
     pub(super) fn apply_service_snapshot(&mut self, snapshot: Arc<ShellSnapshot>) {
         let prev_slices = self.last_slices;
 
-        let changes = Changes::new(prev_slices, &snapshot);
+        let changes = Changes::new(&self.latest_snapshot, &snapshot);
         let compositor_changed = snapshot
             .slices
             .any_changed(&prev_slices, &[ServiceSlice::Compositor]);
@@ -168,7 +170,7 @@ impl<T: HostTransport> HostRuntime<T> {
                     .on_config_changed(&snapshot.config.idle, &mut timer_sink),
             );
         }
-        if changes.idle {
+        if changes.idle_policy {
             let (actions, rearm) = self.idle_daemon.on_idle_snapshot(&snapshot.idle);
             idle_actions.extend(actions);
             needs_rearm |= rearm;

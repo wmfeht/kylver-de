@@ -63,12 +63,14 @@ fn keyboard_layout_and_indicators_lifecycle_xkb_fcitx5_stay_awake_night_light_ca
     select_input_methods(&mut mgr, &bridge);
     activate_indicators(&mut mgr, &bridge, &mon_ctx);
 
-    mgr.dispatch_action(
-        "kylver.indicators",
-        "indicator_click",
-        json!({ "id": "stay_awake" }),
-    )
-    .expect("indicator_click stay_awake");
+    let widget = mgr
+        .render_bar("kylver.stay-awake", &mon_ctx)
+        .expect("Stay Awake");
+    assert!(
+        matches!(widget, ViewNode::BarIconButton { active: true, ref color, .. } if color.as_deref() == Some("accent"))
+    );
+    mgr.dispatch_action("kylver.stay-awake", "toggle", Value::Null)
+        .expect("toggle Stay Awake");
     assert!(!bridge.lock_state().stay_awake);
 
     let ind_ipc = mgr

@@ -399,15 +399,15 @@ fn assert_all_active(mgr: &ExtensionManager) {
 }
 
 #[test]
-fn all_22_bundled_extensions_idle_timer_hygiene_and_destroy_lifecycle() {
+fn all_bundled_extensions_idle_timer_hygiene_and_destroy_lifecycle() {
     let bridge = Arc::new(RealisticMockHostBridge::default());
     let mut mgr = bundled_manager(bridge.clone());
     let load_errors = mgr.discover_and_load();
     assert!(
         load_errors.is_empty(),
-        "expected zero load errors across all 22 bundled extensions: {load_errors:?}"
+        "expected zero load errors across all bundled extensions: {load_errors:?}"
     );
-    assert_eq!(BUNDLED_EXTENSION_IDS.len(), 22);
+    assert_eq!(BUNDLED_EXTENSION_IDS.len(), 23);
 
     assert_idle_surfaces(&mut mgr);
     assert_idle_timer_budget(&mut mgr);
@@ -448,14 +448,14 @@ fn assert_idle_surfaces(mgr: &mut ExtensionManager) {
 }
 
 fn assert_idle_timer_budget(mgr: &mut ExtensionManager) {
-    // Idle timer hygiene budget: across ALL 22 bundled extensions with panels/modals closed,
+    // Idle timer hygiene budget: across all bundled extensions with panels/modals closed,
     // at most 1 background timer may fire (ONLY `kylver.clock`).
     let mut fired_idle = mgr.tick_timers(Instant::now() + Duration::from_secs(120));
     fired_idle.sort();
     fired_idle.dedup();
     assert!(
         fired_idle.len() <= 1,
-        "idle background timers across all 22 extensions must be <= 1 (kylver.clock only), fired: {fired_idle:?}"
+        "idle background timers across all extensions must be <= 1 (kylver.clock only), fired: {fired_idle:?}"
     );
     for ext_id in &fired_idle {
         assert_eq!(
@@ -466,7 +466,7 @@ fn assert_idle_timer_budget(mgr: &mut ExtensionManager) {
 }
 
 fn disable_all_and_check_timers(mgr: &mut ExtensionManager) {
-    // Verify zero runtime errors and clean destroy lifecycle across all 22 extensions.
+    // Verify zero runtime errors and clean destroy lifecycle across all extensions.
     for id in BUNDLED_EXTENSION_IDS {
         let diag = mgr.diagnostics(id).expect("extension diagnostics");
         assert_eq!(diag.errors, 0, "extension '{id}' recorded errors: {diag:?}");
@@ -475,7 +475,7 @@ fn disable_all_and_check_timers(mgr: &mut ExtensionManager) {
         assert_eq!(mgr.extension_status(id), Some(&ExtensionStatus::Disabled));
     }
 
-    // After disabling all 22 extensions, ZERO timers may remain scheduled.
+    // After disabling all extensions, ZERO timers may remain scheduled.
     let fired_after_destroy = mgr.tick_timers(Instant::now() + Duration::from_secs(300));
     assert!(
         fired_after_destroy.is_empty(),

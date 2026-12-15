@@ -32,6 +32,21 @@ impl<T: HostTransport> HostRuntime<T> {
                     Instant::now(),
                 );
             }
+            ShellAction::SyncBarTooltip {
+                owner,
+                text,
+                monitor_global_id,
+            } => {
+                let (changed, cmd) = self.tooltips.sync_owner_texts_for_surface(
+                    monitor_global_id,
+                    false,
+                    &[(owner, text)],
+                    Instant::now(),
+                );
+                if changed {
+                    self.apply_tooltip_command(cmd);
+                }
+            }
             ShellAction::HideTooltip { owner } => {
                 self.handle_hide_tooltip_at(owner, Instant::now());
             }

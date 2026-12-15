@@ -1,0 +1,127 @@
+--!strict
+-- The accent marker tracks the manual override; the glyph also shows app holds.
+type State = {
+	manual: boolean,
+	apps: string,
+}
+
+type IdleStatus = {
+	stay_awake: boolean,
+	active_inhibitors: number?,
+	app_inhibitors: { { app: string, reason: string } }?,
+	wayland_inhibitors: { string }?,
+}
+
+local M = {}
+
+local function clean(value: unknown): string
+	if type(value) ~= "string" then
+		return ""
+	end
+	return (string.gsub(value, "%c", " "))
+end
+
+local function blockers(status: IdleStatus): string
+	local labels: { string } = {}
+	local named: { [string]: boolean } = {}
+	local seen: { [string]: boolean } = {}
+	for _, lease in ipairs(status.app_inhibitors or {}) do
+		local app = clean(lease.app)
+		local reason = clean(lease.reason)
+		if app == "" then
+			app = "Unknown app"
+		end
+		local label = if reason == "" then app else app .. " (" .. reason .. ")"
+		if not seen[label] then
+			table.insert(labels, label)
+			seen[label] = true
+		end
+		named[app] = true
+	end
+	for _, name in ipairs(status.wayland_inhibitors or {}) do
+		local app = clean(name)
+		if app ~= "" and not named[app] then
+			table.insert(labels, app)
+			named[app] = true
+		end
+	end
+	-- Client-mode ScreenSaver counts can include our own manual cookie.
+	if #labels == 0 and not status.stay_awake and (status.active_inhibitors or 0) > 0 then
+		return "Unknown app"
+	end
+	return table.concat(labels, ", ")
+end
+
+local function update(state: State, status: any): boolean
+	if type(status) ~= "table" or type(status.stay_awake) ~= "boolean" then
+		return false
+	end
+	local apps = blockers(status)
+	local changed = state.manual ~= status.stay_awake or state.apps ~= apps
+	state.manual = status.stay_awake
+	state.apps = apps
+	return changed
+end
+
+local function run(state: State, action: string): JsonObject
+	local cmd = string.lower(action)
+	local ok, status: any
+	if cmd == "toggle" then
+		ok, status = pcall(shell.idle.toggle)
+	elseif cmd == "on" or cmd == "enable" or cmd == "inhibit" then
+		ok, status = pcall(shell.idle.set_inhibited, true)
+	elseif cmd == "off" or cmd == "disable" or cmd == "uninhibit" then
+		ok, status = pcall(shell.idle.set_inhibited, false)
+	elseif cmd == "status" or cmd == "refresh" then
+		ok, status = pcall(shell.idle.status)
+	else
+		return { ok = false, error = "unknown idle action: " .. action }
+	end
+	if not ok then
+		return { ok = false, error = tostring(status) }
+	end
+	update(state, status)
+	local active = state.manual or state.apps ~= ""
+	return { ok = true, inhibited = active, active = active }
+end
+
+function M.on_ipc(state: State, action: string, _args: { JsonValue }): JsonValue
+	return run(state, action)
+end
+
+function M.init(): State
+	local state: State = { manual = false, apps = "" }
+	shell.idle.on_change()
+	shell.ipc.register("idle")
+	run(state, "status")
+	return state
+end
+
+function M.on_event(state: State, topic: string, payload: JsonValue): boolean
+	return topic == "idle.changed" and update(state, payload)
+end
+
+function M.on_action(state: State, action: string)
+	if action == "toggle" then
+		run(state, "toggle")
+	end
+end
+
+function M.render_bar(state: State): ViewNode
+	local held = state.apps ~= ""
+	local tip = if state.manual then "Stay Awake: On (Manual)" else "Stay Awake: Off (click to enable)"
+	if held then
+		tip = (if state.manual then tip .. " · " else "") .. "Idle inhibited by " .. state.apps
+	end
+	local button = {} :: BarIconButtonProps
+	button.key = "kylver.stay-awake"
+	button.glyph = ""
+	button.slot = "status"
+	button.active = state.manual
+	button.color = if held then "warning" elseif state.manual then "accent" else "muted"
+	button.tooltip = tip
+	button.on_press = "toggle"
+	return ui.bar_icon_button(button)
+end
+
+return M
