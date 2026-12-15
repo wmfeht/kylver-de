@@ -58,7 +58,7 @@ pub(super) struct SelectionDispatch<'a> {
 
 impl SelectionDispatch<'_> {
     pub(super) fn record<S: Resource>(
-        self,
+        &mut self,
         target: SelectionTarget,
         source: Option<&S>,
         track: fn(S) -> TrackedSelectionSource,

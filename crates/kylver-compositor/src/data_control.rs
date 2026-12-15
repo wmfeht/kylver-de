@@ -355,6 +355,67 @@ delegate_dispatch!(KylverState: [
     ExtDataControlSourceV1: ExtDataControlSourceUserData
 ] => ExtDataControlState);
 
+/// A null source is a selection clear. Only non-selection requests return `None`.
+trait ControlRequest {
+    type Source: Resource;
+
+    const DEVICE: &'static str;
+    const CANCEL: fn(&Self::Source);
+    const TRACK: fn(Self::Source) -> TrackedSelectionSource;
+
+    fn selection(&self) -> Option<(SelectionTarget, Option<&Self::Source>)>;
+}
+
+impl ControlRequest for ext_data_control_device_v1::Request {
+    type Source = ExtDataControlSourceV1;
+
+    const DEVICE: &'static str = "ext_data_control_device_v1";
+    const CANCEL: fn(&Self::Source) = ExtDataControlSourceV1::cancelled;
+    const TRACK: fn(Self::Source) -> TrackedSelectionSource = TrackedSelectionSource::Ext;
+
+    fn selection(&self) -> Option<(SelectionTarget, Option<&Self::Source>)> {
+        match self {
+            Self::SetSelection { source } => Some((SelectionTarget::Clipboard, source.as_ref())),
+            Self::SetPrimarySelection { source } => {
+                Some((SelectionTarget::Primary, source.as_ref()))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl SelectionDispatch<'_> {
+    fn dispatch_control<R: ControlRequest>(
+        mut self,
+        request: R,
+        delegate: impl FnOnce(&mut KylverState, R),
+    ) {
+        let locked = self.state.core.is_locked();
+        let Some((target, source)) = request.selection() else {
+            return delegate(self.state, request);
+        };
+        if locked {
+            if let Some(source) = source {
+                (R::CANCEL)(source);
+            }
+            drop(request);
+            let method = match target {
+                SelectionTarget::Clipboard => "set_selection",
+                SelectionTarget::Primary => "set_primary_selection",
+            };
+            debug!(
+                client_id = ?self.client.id(),
+                "blocked {}.{} while session is locked", R::DEVICE, method
+            );
+            return;
+        }
+
+        self.record(target, source, R::TRACK);
+        delegate(self.state, request);
+        self.state.clear_pending_owner(target);
+    }
+}
+
 impl Dispatch<ExtDataControlDeviceV1, ExtDataControlDeviceUserData> for KylverState {
     fn request(
         state: &mut Self,
@@ -365,59 +426,13 @@ impl Dispatch<ExtDataControlDeviceV1, ExtDataControlDeviceUserData> for KylverSt
         dh: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
-        if state.core.is_locked() {
-            match request {
-                ext_data_control_device_v1::Request::SetSelection { source } => {
-                    if let Some(src) = source {
-                        src.cancelled();
-                    }
-                    debug!(
-                        client_id = ?client.id(),
-                        "blocked ext_data_control_device_v1.set_selection while session is locked"
-                    );
-                    return;
-                }
-                ext_data_control_device_v1::Request::SetPrimarySelection { source } => {
-                    if let Some(src) = source {
-                        src.cancelled();
-                    }
-                    debug!(
-                        client_id = ?client.id(),
-                        "blocked ext_data_control_device_v1.set_primary_selection while session is locked"
-                    );
-                    return;
-                }
-                ext_data_control_device_v1::Request::Destroy => {}
-                _ => {}
-            }
-        }
-
-        let pending = match &request {
-            ext_data_control_device_v1::Request::SetSelection { source } => {
-                Some((SelectionTarget::Clipboard, source))
-            }
-            ext_data_control_device_v1::Request::SetPrimarySelection { source } => {
-                Some((SelectionTarget::Primary, source))
-            }
-            _ => None,
-        }
-        .map(|(target, source)| {
-            SelectionDispatch { state, client, dh }.record(
-                target,
-                source.as_ref(),
-                TrackedSelectionSource::Ext,
-            );
-            target
+        SelectionDispatch { state, client, dh }.dispatch_control(request, |state, request| {
+            <ExtDataControlState as Dispatch<
+                ExtDataControlDeviceV1,
+                ExtDataControlDeviceUserData,
+                Self,
+            >>::request(state, client, resource, request, data, dh, data_init);
         });
-        <ExtDataControlState as Dispatch<
-            ExtDataControlDeviceV1,
-            ExtDataControlDeviceUserData,
-            Self,
-        >>::request(state, client, resource, request, data, dh, data_init);
-
-        if let Some(target) = pending {
-            state.clear_pending_owner(target);
-        }
     }
 
     fn destroyed(
@@ -448,6 +463,24 @@ delegate_dispatch!(KylverState: [
     ZwlrDataControlSourceV1: DataControlSourceUserData
 ] => WlrDataControlState);
 
+impl ControlRequest for zwlr_data_control_device_v1::Request {
+    type Source = ZwlrDataControlSourceV1;
+
+    const DEVICE: &'static str = "zwlr_data_control_device_v1";
+    const CANCEL: fn(&Self::Source) = ZwlrDataControlSourceV1::cancelled;
+    const TRACK: fn(Self::Source) -> TrackedSelectionSource = TrackedSelectionSource::Wlr;
+
+    fn selection(&self) -> Option<(SelectionTarget, Option<&Self::Source>)> {
+        match self {
+            Self::SetSelection { source } => Some((SelectionTarget::Clipboard, source.as_ref())),
+            Self::SetPrimarySelection { source } => {
+                Some((SelectionTarget::Primary, source.as_ref()))
+            }
+            _ => None,
+        }
+    }
+}
+
 impl Dispatch<ZwlrDataControlDeviceV1, DataControlDeviceUserData> for KylverState {
     fn request(
         state: &mut Self,
@@ -458,59 +491,13 @@ impl Dispatch<ZwlrDataControlDeviceV1, DataControlDeviceUserData> for KylverStat
         dh: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
-        if state.core.is_locked() {
-            match request {
-                zwlr_data_control_device_v1::Request::SetSelection { source } => {
-                    if let Some(src) = source {
-                        src.cancelled();
-                    }
-                    debug!(
-                        client_id = ?client.id(),
-                        "blocked zwlr_data_control_device_v1.set_selection while session is locked"
-                    );
-                    return;
-                }
-                zwlr_data_control_device_v1::Request::SetPrimarySelection { source } => {
-                    if let Some(src) = source {
-                        src.cancelled();
-                    }
-                    debug!(
-                        client_id = ?client.id(),
-                        "blocked zwlr_data_control_device_v1.set_primary_selection while session is locked"
-                    );
-                    return;
-                }
-                zwlr_data_control_device_v1::Request::Destroy => {}
-                _ => {}
-            }
-        }
-
-        let pending = match &request {
-            zwlr_data_control_device_v1::Request::SetSelection { source } => {
-                Some((SelectionTarget::Clipboard, source))
-            }
-            zwlr_data_control_device_v1::Request::SetPrimarySelection { source } => {
-                Some((SelectionTarget::Primary, source))
-            }
-            _ => None,
-        }
-        .map(|(target, source)| {
-            SelectionDispatch { state, client, dh }.record(
-                target,
-                source.as_ref(),
-                TrackedSelectionSource::Wlr,
-            );
-            target
+        SelectionDispatch { state, client, dh }.dispatch_control(request, |state, request| {
+            <WlrDataControlState as Dispatch<
+                ZwlrDataControlDeviceV1,
+                DataControlDeviceUserData,
+                Self,
+            >>::request(state, client, resource, request, data, dh, data_init);
         });
-        <WlrDataControlState as Dispatch<
-            ZwlrDataControlDeviceV1,
-            DataControlDeviceUserData,
-            Self,
-        >>::request(state, client, resource, request, data, dh, data_init);
-
-        if let Some(target) = pending {
-            state.clear_pending_owner(target);
-        }
     }
 
     fn destroyed(
