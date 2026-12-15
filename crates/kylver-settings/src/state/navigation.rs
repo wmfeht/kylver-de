@@ -1,0 +1,397 @@
+use kylver_kit::IconName;
+
+use super::SettingsState;
+use crate::pages;
+
+/// Logical left-rail navigation section grouping related [`SettingsPage`]s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NavSection {
+    /// Theme, app sync, bar, launcher, and notification personalization.
+    Personalization,
+    /// Keyboard shortcuts and Luau extensions/scripts.
+    Workspace,
+    /// Displays, input hardware, audio, network, and Bluetooth.
+    Devices,
+    /// Power/lock, startup apps, system integrations, and about/diagnostics.
+    System,
+}
+
+impl NavSection {
+    /// Uppercase left-rail section heading label.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Personalization => "PERSONALIZATION",
+            Self::Workspace => "WORKSPACE",
+            Self::Devices => "DEVICES & CONNECTIVITY",
+            Self::System => "SYSTEM",
+        }
+    }
+
+    /// Stable lowercase key used for Rune element keys.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Personalization => "personalization",
+            Self::Workspace => "workspace",
+            Self::Devices => "devices",
+            Self::System => "system",
+        }
+    }
+}
+
+/// Active page inside the Kylver Settings window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SettingsPage {
+    /// Theme library, swatches, wallpaper, decoration pack, fonts, shape, scrollbars, glass,
+    /// effects & motion.
+    #[default]
+    Appearance,
+    /// External theme & settings sync, global ThemeTone, per-target overrides, diff preview &
+    /// Luau reducer customization.
+    AppSync,
+    /// Bar edge, background, scale, floating margins, behavior toggles, and 5-zone builder.
+    Bar,
+    /// StartMenu vs Omacast, pinned layout, open windows, recents, top inset, and `pins.toml`.
+    Launcher,
+    /// Live D-Bus notification daemon status, DND, test toast, anchor, decks, timeouts, muted apps.
+    Notifications,
+    /// Declarative keybind chord rebinding (`keybinds.toml`) + `keybinds.luau` editor handoff.
+    Keybinds,
+    /// Programmatic Luau scripts (layouts, decorations) + installed shell extensions & settings.
+    Extensions,
+    /// Multi-monitor arrangement, mode/scale/rotation, backlight/DDC brightness, and Night Light.
+    Displays,
+    /// Keyboard XKB layouts & repeat, mouse pointer profile, touchpad gestures, and cursor theme.
+    Input,
+    /// PipeWire output/input selection, live mic level meter, per-app mixer, and system sounds.
+    Audio,
+    /// Active Ethernet/Wi-Fi telemetry, available networks, saved profiles, and VPN toggles.
+    Network,
+    /// BlueZ adapter controls, discovery scanning, paired devices, and nearby pairing.
+    Bluetooth,
+    /// Power profiles, battery telemetry & charge limit, lid/button actions, idle & lock screen.
+    PowerLock,
+    /// XDG autostart `.desktop` applications launched at session login.
+    Startup,
+    /// Preferred editor, compositor IPC socket, XDG Desktop Portal & session integrations.
+    System,
+    /// Identity card, extension health summary, configuration paths, reload & reset maintenance.
+    About,
+}
+
+impl SettingsPage {
+    /// All sixteen settings pages in left-rail declaration order.
+    pub const ALL: [Self; 16] = [
+        Self::Appearance,
+        Self::AppSync,
+        Self::Bar,
+        Self::Launcher,
+        Self::Notifications,
+        Self::Keybinds,
+        Self::Extensions,
+        Self::Displays,
+        Self::Input,
+        Self::Audio,
+        Self::Network,
+        Self::Bluetooth,
+        Self::PowerLock,
+        Self::Startup,
+        Self::System,
+        Self::About,
+    ];
+
+    /// Parses a case-insensitive page slug or alias (used by CLI, single-instance socket, and
+    /// `kylverctl settings [page]`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "appearance" | "theme" | "style" | "themes" => Some(Self::Appearance),
+            "app-sync" | "appsync" | "sync" | "theme-sync" | "tone" => Some(Self::AppSync),
+            "bar" | "panel" | "zones" => Some(Self::Bar),
+            "launcher" | "startmenu" | "menu" | "pins" => Some(Self::Launcher),
+            "notifications" | "notification" | "notif" | "toasts" | "dnd" => {
+                Some(Self::Notifications)
+            }
+            "keybinds" | "keybind" | "keys" | "shortcuts" | "hotkeys" => Some(Self::Keybinds),
+            "extensions" | "extension" | "widgets" | "plugins" | "scripts" | "luau" => {
+                Some(Self::Extensions)
+            }
+            "displays" | "display" | "monitors" | "monitor" | "night-light" | "nightlight"
+            | "color" => Some(Self::Displays),
+            "input" | "keyboard" | "mouse" | "touchpad" | "cursor" => Some(Self::Input),
+            "audio" | "sound" | "volume" | "mic" | "pipewire" => Some(Self::Audio),
+            "network" | "wifi" | "wi-fi" | "ethernet" | "vpn" => Some(Self::Network),
+            "bluetooth" | "bt" => Some(Self::Bluetooth),
+            "power-lock" | "powerlock" | "power" | "battery" | "idle" | "lock" | "lockscreen" => {
+                Some(Self::PowerLock)
+            }
+            "startup" | "autostart" | "startup-apps" => Some(Self::Startup),
+            "system" | "integrations" | "editor" | "ipc" => Some(Self::System),
+            "about" | "diagnostics" | "info" => Some(Self::About),
+            _ => None,
+        }
+    }
+
+    /// Logical left-rail [`NavSection`] containing this page.
+    #[must_use]
+    pub const fn section(self) -> NavSection {
+        match self {
+            Self::Appearance | Self::AppSync | Self::Bar | Self::Launcher | Self::Notifications => {
+                NavSection::Personalization
+            }
+            Self::Keybinds | Self::Extensions => NavSection::Workspace,
+            Self::Displays | Self::Input | Self::Audio | Self::Network | Self::Bluetooth => {
+                NavSection::Devices
+            }
+            Self::PowerLock | Self::Startup | Self::System | Self::About => NavSection::System,
+        }
+    }
+
+    /// Display title rendered in the main topbar.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        self.title_and_key().0
+    }
+
+    /// Stable canonical slug key used for UI element keys, navigation, and reset scopes.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        self.title_and_key().1
+    }
+
+    const fn title_and_key(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Appearance => ("Appearance", "appearance"),
+            Self::AppSync => ("App Sync", "app-sync"),
+            Self::Bar => ("Bar", "bar"),
+            Self::Launcher => ("Launcher", "launcher"),
+            Self::Notifications => ("Notifications", "notifications"),
+            Self::Keybinds => ("Keybinds", "keybinds"),
+            Self::Extensions => ("Extensions & Scripts", "extensions"),
+            Self::Displays => ("Displays & Color", "displays"),
+            Self::Input => ("Input", "input"),
+            Self::Audio => ("Audio", "audio"),
+            Self::Network => ("Network", "network"),
+            Self::Bluetooth => ("Bluetooth", "bluetooth"),
+            Self::PowerLock => ("Power & Lock", "power-lock"),
+            Self::Startup => ("Startup Apps", "startup"),
+            Self::System => ("System & Integrations", "system"),
+            Self::About => ("About & Diagnostics", "about"),
+        }
+    }
+}
+
+/// Left-rail navigation item descriptor.
+#[derive(Clone, Copy, Debug)]
+pub struct NavEntry {
+    /// Target settings page.
+    pub page: SettingsPage,
+    /// Primary rail label.
+    pub label: &'static str,
+    /// Short muted subtitle underneath the label.
+    pub subtitle: &'static str,
+    /// Lucide vector icon.
+    pub icon: IconName,
+}
+
+/// Grouped section of left-rail navigation entries.
+#[derive(Clone, Copy, Debug)]
+pub struct NavGroup {
+    /// Logical section category.
+    pub section: NavSection,
+    /// Uppercase section header title.
+    pub title: &'static str,
+    /// Ordered navigation entries within this section.
+    pub entries: &'static [NavEntry],
+}
+
+const PERSONALIZATION_ENTRIES: [NavEntry; 5] = [
+    NavEntry {
+        page: SettingsPage::Appearance,
+        label: "Appearance",
+        subtitle: "Theme, font, roundness, glow",
+        icon: IconName::Palette,
+    },
+    NavEntry {
+        page: SettingsPage::AppSync,
+        label: "App Sync",
+        subtitle: "External themes, tone, reducers",
+        icon: IconName::Refresh,
+    },
+    NavEntry {
+        page: SettingsPage::Bar,
+        label: "Bar",
+        subtitle: "Edge, background, 5-zone layout",
+        icon: IconName::Monitor,
+    },
+    NavEntry {
+        page: SettingsPage::Launcher,
+        label: "Launcher",
+        subtitle: "StartMenu, Omacast, pins",
+        icon: IconName::Launcher,
+    },
+    NavEntry {
+        page: SettingsPage::Notifications,
+        label: "Notifications",
+        subtitle: "Anchor, decks, timeouts, rules",
+        icon: IconName::Bell,
+    },
+];
+
+const WORKSPACE_ENTRIES: [NavEntry; 2] = [
+    NavEntry {
+        page: SettingsPage::Keybinds,
+        label: "Keybinds",
+        subtitle: "Shortcut chords & keybinds.luau",
+        icon: IconName::Keyboard,
+    },
+    NavEntry {
+        page: SettingsPage::Extensions,
+        label: "Extensions",
+        subtitle: "Luau plugins, layouts, chrome",
+        icon: IconName::Code,
+    },
+];
+
+const DEVICES_ENTRIES: [NavEntry; 5] = [
+    NavEntry {
+        page: SettingsPage::Displays,
+        label: "Displays & Color",
+        subtitle: "Arrangement, scale, Night Light",
+        icon: IconName::Monitor,
+    },
+    NavEntry {
+        page: SettingsPage::Input,
+        label: "Input",
+        subtitle: "Keyboard, mouse, touchpad, cursor",
+        icon: IconName::Keyboard,
+    },
+    NavEntry {
+        page: SettingsPage::Audio,
+        label: "Audio",
+        subtitle: "Output, mic meter, app mixer",
+        icon: IconName::Volume,
+    },
+    NavEntry {
+        page: SettingsPage::Network,
+        label: "Network",
+        subtitle: "Ethernet, Wi-Fi, saved, VPN",
+        icon: IconName::Wifi,
+    },
+    NavEntry {
+        page: SettingsPage::Bluetooth,
+        label: "Bluetooth",
+        subtitle: "Adapter, paired & nearby devices",
+        icon: IconName::Bluetooth,
+    },
+];
+
+const SYSTEM_ENTRIES: [NavEntry; 4] = [
+    NavEntry {
+        page: SettingsPage::PowerLock,
+        label: "Power & Lock",
+        subtitle: "Profiles, battery, idle, locker",
+        icon: IconName::Lock,
+    },
+    NavEntry {
+        page: SettingsPage::Startup,
+        label: "Startup Apps",
+        subtitle: "XDG autostart applications",
+        icon: IconName::Rocket,
+    },
+    NavEntry {
+        page: SettingsPage::System,
+        label: "System",
+        subtitle: "Editor, IPC socket, portal",
+        icon: IconName::Sliders,
+    },
+    NavEntry {
+        page: SettingsPage::About,
+        label: "About",
+        subtitle: "Versions, paths, diagnostics",
+        icon: IconName::Info,
+    },
+];
+
+/// Grouped left-rail navigation sections for all 16 Settings pages.
+pub const NAV_GROUPS: &[NavGroup] = &[
+    NavGroup {
+        section: NavSection::Personalization,
+        title: NavSection::Personalization.title(),
+        entries: &PERSONALIZATION_ENTRIES,
+    },
+    NavGroup {
+        section: NavSection::Workspace,
+        title: NavSection::Workspace.title(),
+        entries: &WORKSPACE_ENTRIES,
+    },
+    NavGroup {
+        section: NavSection::Devices,
+        title: NavSection::Devices.title(),
+        entries: &DEVICES_ENTRIES,
+    },
+    NavGroup {
+        section: NavSection::System,
+        title: NavSection::System.title(),
+        entries: &SYSTEM_ENTRIES,
+    },
+];
+
+/// Flat canonical left-rail navigation entries for all 16 pages.
+pub const NAV_ENTRIES: [NavEntry; 16] = [
+    PERSONALIZATION_ENTRIES[0],
+    PERSONALIZATION_ENTRIES[1],
+    PERSONALIZATION_ENTRIES[2],
+    PERSONALIZATION_ENTRIES[3],
+    PERSONALIZATION_ENTRIES[4],
+    WORKSPACE_ENTRIES[0],
+    WORKSPACE_ENTRIES[1],
+    DEVICES_ENTRIES[0],
+    DEVICES_ENTRIES[1],
+    DEVICES_ENTRIES[2],
+    DEVICES_ENTRIES[3],
+    DEVICES_ENTRIES[4],
+    SYSTEM_ENTRIES[0],
+    SYSTEM_ENTRIES[1],
+    SYSTEM_ENTRIES[2],
+    SYSTEM_ENTRIES[3],
+];
+
+impl SettingsState {
+    /// Returns `true` if `page` contains any setting matching [`Self::search_query`].
+    #[must_use]
+    pub fn page_matches_search(&self, page: SettingsPage) -> bool {
+        let needle = self.search_query.text.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return true;
+        }
+        match page {
+            SettingsPage::Appearance => pages::appearance::matches_search(self, &needle),
+            SettingsPage::AppSync => pages::app_sync::matches_search(self, &needle),
+            SettingsPage::Bar => pages::bar::matches_search(self, &needle),
+            SettingsPage::Launcher => pages::launcher::matches_search(self, &needle),
+            SettingsPage::Notifications => pages::notifications::matches_search(self, &needle),
+            SettingsPage::Keybinds => pages::keybinds::matches_search(self, &needle),
+            SettingsPage::Extensions => pages::extensions::matches_search(self, &needle),
+            SettingsPage::Displays => pages::displays::matches_search(self, &needle),
+            SettingsPage::Input => pages::input::matches_search(self, &needle),
+            SettingsPage::Audio => pages::audio::matches_search(self, &needle),
+            SettingsPage::Network => pages::network::matches_search(self, &needle),
+            SettingsPage::Bluetooth => pages::bluetooth::matches_search(self, &needle),
+            SettingsPage::PowerLock => pages::power_lock::matches_search(self, &needle),
+            SettingsPage::Startup => pages::startup::matches_search(self, &needle),
+            SettingsPage::System => pages::system::matches_search(self, &needle),
+            SettingsPage::About => pages::about::matches_search(self, &needle),
+        }
+    }
+
+    /// Lists all [`SettingsPage`]s matching the current [`Self::search_query`].
+    #[must_use]
+    pub fn matching_pages(&self) -> Vec<SettingsPage> {
+        SettingsPage::ALL
+            .into_iter()
+            .filter(|&p| self.page_matches_search(p))
+            .collect()
+    }
+}
