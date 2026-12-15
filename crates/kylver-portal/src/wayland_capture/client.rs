@@ -3,7 +3,7 @@ use rustix::event::{EventfdFlags, eventfd};
 use std::{
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
 };
@@ -36,7 +36,6 @@ impl WorkerCommandSender {
 pub struct WaylandCaptureClient {
     catalog: Arc<RwLock<CaptureCatalog>>,
     cmd_tx: WorkerCommandSender,
-    alive: Arc<AtomicBool>,
     #[cfg(test)]
     poll_iterations: Arc<AtomicU64>,
     next_session_id: AtomicU64,
@@ -81,7 +80,6 @@ impl WaylandCaptureClient {
             .map_err(|err| CaptureError::WorkerSpawn(format!("eventfd failed: {err}")))?;
         let wakeup = Arc::new(wakeup_fd);
         let catalog = Arc::new(RwLock::new(CaptureCatalog::new()));
-        let alive = Arc::new(AtomicBool::new(true));
         #[cfg(test)]
         let poll_iterations = Arc::new(AtomicU64::new(0));
         let (raw_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -91,7 +89,6 @@ impl WaylandCaptureClient {
         };
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), CaptureError>>(1);
         let worker_catalog = Arc::clone(&catalog);
-        let worker_alive = Arc::clone(&alive);
         #[cfg(test)]
         let worker_iterations = Arc::clone(&poll_iterations);
 
@@ -101,7 +98,6 @@ impl WaylandCaptureClient {
                 worker::Worker {
                     cmd_rx,
                     wakeup_fd: wakeup,
-                    alive: worker_alive,
                     #[cfg(test)]
                     poll_iterations: worker_iterations,
                     ready_tx,
@@ -114,7 +110,6 @@ impl WaylandCaptureClient {
             Ok(Ok(())) => Ok(Self {
                 catalog,
                 cmd_tx,
-                alive,
                 #[cfg(test)]
                 poll_iterations,
                 next_session_id: AtomicU64::new(1),
@@ -132,11 +127,11 @@ impl WaylandCaptureClient {
         }
     }
 
-    /// Returns `true` while the background `kylver-pw-wl` worker thread is still running and
-    /// connected to the Wayland compositor.
+    /// Returns whether the worker's command channel is still open. Once this returns
+    /// `false`, subsequent commands fail with [`CaptureError::WorkerStopped`].
     #[must_use]
     pub fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Acquire) && !self.cmd_tx.is_closed()
+        !self.cmd_tx.is_closed()
     }
 
     #[cfg(test)]
@@ -267,7 +262,6 @@ impl WaylandCaptureClient {
         {
             let _ = handle.join();
         }
-        self.alive.store(false, Ordering::Release);
     }
 }
 

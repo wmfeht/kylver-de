@@ -172,6 +172,26 @@ pub(crate) fn spawn_test_mock_client() -> (
 }
 
 #[tokio::test]
+async fn explicit_shutdown_rejects_commands_while_peer_remains_connected() {
+    use super::{CaptureError, CaptureSessionCommand, CaptureTarget};
+
+    let (client, _peer, _) = spawn_test_mock_client();
+    let session_id = client.allocate_session_id();
+    client.shutdown();
+    assert!(!client.is_alive());
+    assert!(matches!(
+        client.send_session_command(CaptureSessionCommand::Pause { session_id }),
+        Err(CaptureError::WorkerStopped)
+    ));
+    assert!(matches!(
+        client
+            .capture_snapshot(CaptureTarget::Output("DP-TEST".to_owned()), false)
+            .await,
+        Err(CaptureError::WorkerStopped)
+    ));
+}
+
+#[tokio::test]
 async fn wayland_worker_blocks_at_idle_after_startup_events_and_commands() {
     use std::{io::Write, time::Duration};
 
