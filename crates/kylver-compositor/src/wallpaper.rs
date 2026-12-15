@@ -32,27 +32,15 @@ const MAX_OUTPUT_EDGE: u32 = 7680;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WallpaperRequest {
     path: PathBuf,
-    fit: WallpaperFit,
-    width: u32,
-    height: u32,
-    bg_rgba: [u8; 4],
+    output: WallpaperOutput,
 }
 
-impl WallpaperRequest {
-    fn matches(
-        &self,
-        path: &Path,
-        fit: WallpaperFit,
-        width: u32,
-        height: u32,
-        bg_rgba: [u8; 4],
-    ) -> bool {
-        self.width == width
-            && self.height == height
-            && self.fit == fit
-            && self.bg_rgba == bg_rgba
-            && self.path.as_path() == path
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WallpaperOutput {
+    width: u32,
+    height: u32,
+    fit: WallpaperFit,
+    bg_rgba: [u8; 4],
 }
 
 struct WorkerGuard(Arc<AtomicUsize>);
@@ -147,54 +135,52 @@ impl WallpaperRenderer {
         output_height: u32,
         bg_rgba: [u8; 4],
     ) -> bool {
-        let mut dirty = false;
-        let out_w = output_width.clamp(1, MAX_OUTPUT_EDGE);
-        let out_h = output_height.clamp(1, MAX_OUTPUT_EDGE);
-
+        let output = WallpaperOutput {
+            width: output_width.clamp(1, MAX_OUTPUT_EDGE),
+            height: output_height.clamp(1, MAX_OUTPUT_EDGE),
+            fit,
+            bg_rgba,
+        };
         let desired_path = path.map(str::trim).filter(|s| !s.is_empty()).map(Path::new);
+        let mut dirty = self.update_request(desired_path, output);
+        dirty |= self.drain_decodes();
+        dirty |= self.finish_crossfade();
+        dirty
+    }
+
+    fn update_request(&mut self, desired_path: Option<&Path>, output: WallpaperOutput) -> bool {
         let unchanged = match (&self.requested, desired_path) {
             (None, None) => true,
-            (Some(req), Some(p)) => req.matches(p, fit, out_w, out_h, bg_rgba),
+            (Some(req), Some(p)) => req.output == output && req.path.as_path() == p,
             _ => false,
         };
-
-        if !unchanged {
-            let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-            match desired_path {
-                Some(p) => {
-                    let req = WallpaperRequest {
-                        path: p.to_path_buf(),
-                        fit,
-                        width: out_w,
-                        height: out_h,
-                        bg_rgba,
-                    };
-                    self.requested = Some(req.clone());
-                    if spawn_decode_job(
-                        req,
-                        next_gen,
-                        Arc::clone(&self.generation),
-                        Arc::clone(&self.active_workers),
-                        self.tx.clone(),
-                    ) {
-                        self.in_flight_generation = Some(next_gen);
-                    } else {
-                        self.in_flight_generation = None;
-                    }
-                }
-                None => {
-                    self.requested = None;
-                    self.in_flight_generation = None;
-                    if let Some(prev) = self.current.take() {
-                        self.previous = Some(prev);
-                        self.crossfade_start = Some(Instant::now());
-                        dirty = true;
-                    }
-                }
-            }
+        if unchanged {
+            return false;
         }
 
-        // Drain completed background decodes, committing only the latest matching generation.
+        let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(path) = desired_path {
+            let req = WallpaperRequest {
+                path: path.to_path_buf(),
+                output,
+            };
+            self.requested = Some(req.clone());
+            self.in_flight_generation = self.spawn_decode_job(req, next_gen).then_some(next_gen);
+            return false;
+        }
+
+        self.requested = None;
+        self.in_flight_generation = None;
+        let Some(prev) = self.current.take() else {
+            return false;
+        };
+        self.previous = Some(prev);
+        self.crossfade_start = Some(Instant::now());
+        true
+    }
+
+    fn drain_decodes(&mut self) -> bool {
+        let mut dirty = false;
         let latest_gen = self.generation.load(Ordering::Acquire);
         while let Ok(result) = self.rx.try_recv() {
             if result.generation != latest_gen {
@@ -210,26 +196,23 @@ impl WallpaperRenderer {
                 height: decoded.height.max(1),
                 rgba: decoded.rgba,
             };
-            if let Some(old_layer) = self.current.replace(new_layer) {
-                self.previous = Some(old_layer);
-                self.crossfade_start = Some(Instant::now());
-            } else {
-                // Fade cleanly in from the theme backdrop on first wallpaper load.
-                self.previous = None;
-                self.crossfade_start = Some(Instant::now());
-            }
+            // With no old layer, fade in from the theme backdrop.
+            self.previous = self.current.replace(new_layer);
+            self.crossfade_start = Some(Instant::now());
             dirty = true;
         }
+        dirty
+    }
 
+    fn finish_crossfade(&mut self) -> bool {
         if let Some(start) = self.crossfade_start
             && start.elapsed() >= WALLPAPER_CROSSFADE_DURATION
         {
             self.previous = None;
             self.crossfade_start = None;
-            dirty = true;
+            return true;
         }
-
-        dirty
+        false
     }
 
     /// Returns `true` while a background decode or crossfade transition is in flight.
@@ -288,61 +271,58 @@ impl WallpaperRenderer {
 
         out
     }
-}
 
-fn spawn_decode_job(
-    req: WallpaperRequest,
-    job_gen: u64,
-    latest_gen: Arc<AtomicU64>,
-    active_workers: Arc<AtomicUsize>,
-    tx: Sender<WallpaperDecodeResult>,
-) -> bool {
-    let path_for_err = req.path.clone();
-    active_workers.fetch_add(1, Ordering::AcqRel);
-    let guard = WorkerGuard(active_workers);
-    match thread::Builder::new()
-        .name("kylver-wallpaper-decode".to_owned())
-        .spawn(move || {
-            let _guard = guard;
-            if latest_gen.load(Ordering::Acquire) != job_gen {
-                return;
-            }
-            let decoded = match decode_and_fit_wallpaper(
-                &req.path,
-                req.fit,
-                req.width,
-                req.height,
-                req.bg_rgba,
-            ) {
-                Ok(rgba) => Some(DecodedWallpaper {
-                    width: req.width,
-                    height: req.height,
-                    rgba,
-                }),
-                Err(err) => {
-                    warn!(
-                        path = %req.path.display(),
-                        error = %err,
-                        "failed to decode wallpaper image"
-                    );
-                    None
+    fn spawn_decode_job(&self, req: WallpaperRequest, job_gen: u64) -> bool {
+        let latest_gen = Arc::clone(&self.generation);
+        let active_workers = Arc::clone(&self.active_workers);
+        let tx = self.tx.clone();
+        let path_for_err = req.path.clone();
+        active_workers.fetch_add(1, Ordering::AcqRel);
+        let guard = WorkerGuard(active_workers);
+        match thread::Builder::new()
+            .name("kylver-wallpaper-decode".to_owned())
+            .spawn(move || {
+                let _guard = guard;
+                if latest_gen.load(Ordering::Acquire) != job_gen {
+                    return;
                 }
-            };
-            if latest_gen.load(Ordering::Acquire) == job_gen {
-                let _ = tx.send(WallpaperDecodeResult {
-                    generation: job_gen,
-                    decoded,
-                });
+                let decoded = match decode_and_fit_wallpaper(
+                    &req.path,
+                    req.output.fit,
+                    req.output.width,
+                    req.output.height,
+                    req.output.bg_rgba,
+                ) {
+                    Ok(rgba) => Some(DecodedWallpaper {
+                        width: req.output.width,
+                        height: req.output.height,
+                        rgba,
+                    }),
+                    Err(err) => {
+                        warn!(
+                            path = %req.path.display(),
+                            error = %err,
+                            "failed to decode wallpaper image"
+                        );
+                        None
+                    }
+                };
+                if latest_gen.load(Ordering::Acquire) == job_gen {
+                    let _ = tx.send(WallpaperDecodeResult {
+                        generation: job_gen,
+                        decoded,
+                    });
+                }
+            }) {
+            Ok(_) => true,
+            Err(err) => {
+                warn!(
+                    path = %path_for_err.display(),
+                    error = %err,
+                    "failed to spawn wallpaper decode thread"
+                );
+                false
             }
-        }) {
-        Ok(_) => true,
-        Err(err) => {
-            warn!(
-                path = %path_for_err.display(),
-                error = %err,
-                "failed to spawn wallpaper decode thread"
-            );
-            false
         }
     }
 }
@@ -389,12 +369,17 @@ pub fn fit_rgba_to_output(
     out_h: u32,
     bg_rgba: [u8; 4],
 ) -> Vec<u8> {
-    let out_w = out_w.max(1);
-    let out_h = out_h.max(1);
+    let output = WallpaperOutput {
+        width: out_w.max(1),
+        height: out_h.max(1),
+        fit,
+        bg_rgba,
+    };
+    let (out_w, out_h) = (output.width, output.height);
     let sw = src.width();
     let sh = src.height();
     if sw == 0 || sh == 0 {
-        return solid_rgba(out_w, out_h, bg_rgba);
+        return output.solid_rgba();
     }
 
     let filter = if sw > out_w.saturating_mul(2) || sh > out_h.saturating_mul(2) {
@@ -403,26 +388,22 @@ pub fn fit_rgba_to_output(
         FilterType::CatmullRom
     };
 
-    match fit {
-        WallpaperFit::Stretch => {
-            let resized = if sw == out_w && sh == out_h {
-                src.clone()
-            } else {
-                image::imageops::resize(src, out_w, out_h, filter)
-            };
-            resized.into_raw()
+    let resize = |width, height| {
+        if width == sw && height == sh {
+            src.clone()
+        } else {
+            image::imageops::resize(src, width, height, filter)
         }
+    };
+    match fit {
+        WallpaperFit::Stretch => resize(out_w, out_h).into_raw(),
         WallpaperFit::Cover => {
             let scale_x = f64::from(out_w) / f64::from(sw);
             let scale_y = f64::from(out_h) / f64::from(sh);
             let scale = scale_x.max(scale_y);
             let scaled_w = ((f64::from(sw) * scale).round() as u32).max(out_w);
             let scaled_h = ((f64::from(sh) * scale).round() as u32).max(out_h);
-            let resized = if scaled_w == sw && scaled_h == sh {
-                src.clone()
-            } else {
-                image::imageops::resize(src, scaled_w, scaled_h, filter)
-            };
+            let resized = resize(scaled_w, scaled_h);
             let crop_x = (scaled_w.saturating_sub(out_w)) / 2;
             let crop_y = (scaled_h.saturating_sub(out_h)) / 2;
             let mut dst = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
@@ -445,48 +426,48 @@ pub fn fit_rgba_to_output(
             let scale = scale_x.min(scale_y);
             let scaled_w = ((f64::from(sw) * scale).round() as u32).clamp(1, out_w);
             let scaled_h = ((f64::from(sh) * scale).round() as u32).clamp(1, out_h);
-            let resized = if scaled_w == sw && scaled_h == sh {
-                src.clone()
-            } else {
-                image::imageops::resize(src, scaled_w, scaled_h, filter)
-            };
-            blit_centered(&resized, out_w, out_h, bg_rgba)
+            let resized = resize(scaled_w, scaled_h);
+            output.blit_centered(&resized)
         }
-        WallpaperFit::Center => blit_centered(src, out_w, out_h, bg_rgba),
+        WallpaperFit::Center => output.blit_centered(src),
     }
 }
 
-fn solid_rgba(out_w: u32, out_h: u32, bg_rgba: [u8; 4]) -> Vec<u8> {
-    let mut dst = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
-    for px in dst.as_chunks_mut::<4>().0 {
-        *px = bg_rgba;
+impl WallpaperOutput {
+    fn solid_rgba(self) -> Vec<u8> {
+        let mut dst = vec![0u8; (self.width as usize) * (self.height as usize) * 4];
+        for px in dst.as_chunks_mut::<4>().0 {
+            *px = self.bg_rgba;
+        }
+        dst
     }
-    dst
-}
 
-fn blit_centered(src: &RgbaImage, out_w: u32, out_h: u32, bg_rgba: [u8; 4]) -> Vec<u8> {
-    let mut dst = solid_rgba(out_w, out_h, bg_rgba);
+    fn blit_centered(self, src: &RgbaImage) -> Vec<u8> {
+        let mut dst = self.solid_rgba();
+        let (out_w, out_h) = (self.width, self.height);
 
-    let sw = src.width();
-    let sh = src.height();
-    let copy_w = sw.min(out_w) as usize;
-    let copy_h = sh.min(out_h) as usize;
-    let src_x = (sw.saturating_sub(out_w) / 2) as usize;
-    let src_y = (sh.saturating_sub(out_h) / 2) as usize;
-    let dst_x = (out_w.saturating_sub(sw) / 2) as usize;
-    let dst_y = (out_h.saturating_sub(sh) / 2) as usize;
+        let sw = src.width();
+        let sh = src.height();
+        let copy_w = sw.min(out_w) as usize;
+        let copy_h = sh.min(out_h) as usize;
+        let src_x = (sw.saturating_sub(out_w) / 2) as usize;
+        let src_y = (sh.saturating_sub(out_h) / 2) as usize;
+        let dst_x = (out_w.saturating_sub(sw) / 2) as usize;
+        let dst_y = (out_h.saturating_sub(sh) / 2) as usize;
 
-    let src_raw = src.as_raw();
-    let src_stride = (sw as usize) * 4;
-    let dst_stride = (out_w as usize) * 4;
-    let row_bytes = copy_w * 4;
+        let src_raw = src.as_raw();
+        let src_stride = (sw as usize) * 4;
+        let dst_stride = (out_w as usize) * 4;
+        let row_bytes = copy_w * 4;
 
-    for row in 0..copy_h {
-        let s_start = (src_y + row) * src_stride + src_x * 4;
-        let d_start = (dst_y + row) * dst_stride + dst_x * 4;
-        dst[d_start..d_start + row_bytes].copy_from_slice(&src_raw[s_start..s_start + row_bytes]);
+        for row in 0..copy_h {
+            let s_start = (src_y + row) * src_stride + src_x * 4;
+            let d_start = (dst_y + row) * dst_stride + dst_x * 4;
+            dst[d_start..d_start + row_bytes]
+                .copy_from_slice(&src_raw[s_start..s_start + row_bytes]);
+        }
+        dst
     }
-    dst
 }
 
 fn ease_out_cubic(t: f32) -> f32 {
