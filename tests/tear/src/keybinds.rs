@@ -150,7 +150,7 @@ impl Test for KeybindsTest {
         Hosts::new().host("kb", KeybindHost)
     }
 
-    fn state(&self) -> () {}
+    fn state(&self) {}
 
     fn choices(&self, _w: &World<'_, ()>) -> Vec<Choice<KeybindAction>> {
         let actions = [

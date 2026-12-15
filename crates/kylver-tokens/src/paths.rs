@@ -209,11 +209,8 @@ pub fn kylver_layered_asset_dirs(
         }
     }
 
-    if let Some(override_dir) = non_empty_path(env_override) {
-        push_unique_promote(&mut dirs, normalize_lexical(override_dir));
-    }
-
-    if let Some(override_dir) = non_empty_path(explicit_override) {
+    let overrides = [env_override, explicit_override];
+    for override_dir in overrides.into_iter().filter_map(non_empty_path) {
         push_unique_promote(&mut dirs, normalize_lexical(override_dir));
     }
 
@@ -306,27 +303,24 @@ fn resolve_xdg_home(
     non_empty_path(home).map(|h| normalize_lexical(&h.join(home_suffix)))
 }
 
+fn dir_entries(raw: &str) -> impl Iterator<Item = &Path> {
+    raw.split(':').filter(|s| !s.is_empty()).map(Path::new)
+}
+
 fn parse_xdg_dir_list(raw: Option<&str>, default_raw: &str) -> Vec<PathBuf> {
     let mut parsed = Vec::new();
-    if let Some(raw_dirs) = raw {
-        for entry in raw_dirs.split(':') {
-            if entry.is_empty() {
-                continue;
-            }
-            let path = Path::new(entry);
-            // Per XDG Base Directory Specification, relative paths in XDG_*_DIRS are invalid.
-            if !path.is_absolute() {
-                continue;
-            }
-            push_unique(&mut parsed, normalize_lexical(path));
-        }
+    // Per XDG Base Directory Specification, relative paths in XDG_*_DIRS are invalid.
+    for path in raw
+        .into_iter()
+        .flat_map(dir_entries)
+        .filter(|p| p.is_absolute())
+    {
+        push_unique(&mut parsed, normalize_lexical(path));
     }
 
     if parsed.is_empty() {
-        for entry in default_raw.split(':') {
-            if !entry.is_empty() {
-                push_unique(&mut parsed, normalize_lexical(Path::new(entry)));
-            }
+        for path in dir_entries(default_raw) {
+            push_unique(&mut parsed, normalize_lexical(path));
         }
     }
 
@@ -389,17 +383,25 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    fn assert_missing_homes(env: &XdgEnv) {
+        assert_eq!(env.config_home(), None);
+        assert_eq!(env.data_home(), None);
+        assert_eq!(env.state_home(), None);
+        assert_eq!(env.cache_home(), None);
+    }
+
+    fn assert_missing_kylver_dirs(env: &XdgEnv) {
+        assert_eq!(env.kylver_config_dir(), None);
+        assert_eq!(env.kylver_data_home_dir(), None);
+        assert_eq!(env.kylver_state_dir(), None);
+        assert_eq!(env.kylver_cache_dir(), None);
+    }
+
     #[test]
     fn xdg_env_defaults_and_fallbacks_when_vars_missing() {
         let empty = XdgEnv::default();
-        assert_eq!(empty.config_home(), None);
-        assert_eq!(empty.data_home(), None);
-        assert_eq!(empty.state_home(), None);
-        assert_eq!(empty.cache_home(), None);
-        assert_eq!(empty.kylver_config_dir(), None);
-        assert_eq!(empty.kylver_data_home_dir(), None);
-        assert_eq!(empty.kylver_state_dir(), None);
-        assert_eq!(empty.kylver_cache_dir(), None);
+        assert_missing_homes(&empty);
+        assert_missing_kylver_dirs(&empty);
         assert_eq!(
             empty.data_dirs(),
             vec![
@@ -413,22 +415,11 @@ mod tests {
             home: Some(PathBuf::from("/home/alice")),
             ..XdgEnv::default()
         };
-        assert_eq!(
-            home_only.config_home(),
-            Some(PathBuf::from("/home/alice/.config"))
-        );
-        assert_eq!(
-            home_only.data_home(),
-            Some(PathBuf::from("/home/alice/.local/share"))
-        );
-        assert_eq!(
-            home_only.state_home(),
-            Some(PathBuf::from("/home/alice/.local/state"))
-        );
-        assert_eq!(
-            home_only.cache_home(),
-            Some(PathBuf::from("/home/alice/.cache"))
-        );
+        assert_default_homes(&home_only);
+        assert_default_kylver_dirs(&home_only);
+    }
+
+    fn assert_default_kylver_dirs(home_only: &XdgEnv) {
         assert_eq!(
             home_only.kylver_config_dir(),
             Some(PathBuf::from("/home/alice/.config/kylver"))
@@ -458,12 +449,16 @@ mod tests {
             ..XdgEnv::default()
         };
         assert_eq!(env.config_home(), Some(PathBuf::from("/custom/config")));
+        assert_default_data_home(&env);
+        assert_eq!(env.state_home(), Some(PathBuf::from("/custom/state")));
+        assert_eq!(env.cache_home(), Some(PathBuf::from("/custom/cache")));
+    }
+
+    fn assert_default_data_home(env: &XdgEnv) {
         assert_eq!(
             env.data_home(),
             Some(PathBuf::from("/home/alice/.local/share"))
         );
-        assert_eq!(env.state_home(), Some(PathBuf::from("/custom/state")));
-        assert_eq!(env.cache_home(), Some(PathBuf::from("/custom/cache")));
     }
 
     #[test]
@@ -491,36 +486,27 @@ mod tests {
 
     #[test]
     fn kylver_data_dirs_standard_usr_prefix_does_not_shadow_usr_local() {
-        let env = XdgEnv {
-            home: Some(PathBuf::from("/home/alice")),
-            exe_dir: Some(PathBuf::from("/usr/bin")),
-            ..XdgEnv::default()
-        };
-
-        assert_eq!(
-            kylver_data_dirs(&env, "layouts"),
-            vec![
-                PathBuf::from("/usr/share/kylver/layouts"),
-                PathBuf::from("/usr/local/share/kylver/layouts"),
-                PathBuf::from("/home/alice/.local/share/kylver/layouts"),
-            ]
-        );
+        assert_default_data_order("/usr/bin", "layouts");
     }
 
     #[test]
     fn kylver_data_dirs_local_prefix_deduplicates_with_xdg_data_home() {
+        assert_default_data_order("/home/alice/.local/bin", "extensions");
+    }
+
+    fn assert_default_data_order(exe_dir: &str, subdir: &str) {
         let env = XdgEnv {
             home: Some(PathBuf::from("/home/alice")),
-            exe_dir: Some(PathBuf::from("/home/alice/.local/bin")),
+            exe_dir: Some(PathBuf::from(exe_dir)),
             ..XdgEnv::default()
         };
 
         assert_eq!(
-            kylver_data_dirs(&env, "extensions"),
+            kylver_data_dirs(&env, subdir),
             vec![
-                PathBuf::from("/usr/share/kylver/extensions"),
-                PathBuf::from("/usr/local/share/kylver/extensions"),
-                PathBuf::from("/home/alice/.local/share/kylver/extensions"),
+                PathBuf::from("/usr/share/kylver").join(subdir),
+                PathBuf::from("/usr/local/share/kylver").join(subdir),
+                PathBuf::from("/home/alice/.local/share/kylver").join(subdir),
             ]
         );
     }
@@ -541,16 +527,20 @@ mod tests {
         );
     }
 
-    #[test]
-    fn kylver_layered_asset_dirs_orders_data_dev_overrides_and_user_config() {
-        let env = XdgEnv {
+    fn checkout_env() -> XdgEnv {
+        XdgEnv {
             home: Some(PathBuf::from("/home/alice")),
             xdg_config_home: Some(PathBuf::from("/home/alice/.config")),
             xdg_data_dirs: Some("/usr/local/share:/usr/share".to_owned()),
             exe_dir: Some(PathBuf::from("/work/kylver-de/target/debug")),
             cwd: Some(PathBuf::from("/work/kylver-de")),
             ..XdgEnv::default()
-        };
+        }
+    }
+
+    #[test]
+    fn kylver_layered_asset_dirs_orders_data_dev_overrides_and_user_config() {
+        let env = checkout_env();
 
         // Dev tree enabled: `<exe_dir>/../../layouts` and `<cwd>/layouts` resolve to the same
         // path and deduplicate cleanly, followed by env override, explicit override, and config.
@@ -588,11 +578,13 @@ mod tests {
                 PathBuf::from("/home/alice/.config/kylver/layouts"),
             ]
         );
+    }
 
-        // Distinct worktree cwd overrides `<exe_dir>/../../layouts`.
+    #[test]
+    fn worktree_cwd_overrides_executable_checkout() {
         let worktree_env = XdgEnv {
             cwd: Some(PathBuf::from("/work/worktrees/feat")),
-            ..env.clone()
+            ..checkout_env()
         };
         let worktree_dirs = kylver_layered_asset_dirs(&worktree_env, "layouts", None, None, true);
         let exe_repo_idx = worktree_dirs
@@ -604,11 +596,12 @@ mod tests {
             .position(|p| p == Path::new("/work/worktrees/feat/layouts"))
             .expect("cwd repo root present");
         assert!(exe_repo_idx < cwd_repo_idx);
+    }
 
-        // Explicit override duplicating an earlier path promotes it above data dirs while keeping
-        // `$XDG_CONFIG_HOME/kylver/<subdir>` highest.
+    #[test]
+    fn explicit_override_promotes_data_dir_below_user_config() {
         let promoted = kylver_layered_asset_dirs(
-            &env,
+            &checkout_env(),
             "layouts",
             None,
             Some(Path::new("/usr/share/kylver/layouts")),
@@ -653,8 +646,9 @@ mod tests {
                 PathBuf::from("/home/alice/.local/share/kylver/theme.toml"),
             ]
         );
-        assert!(kylver_data_file_candidates(&env, "").is_empty());
-        assert!(kylver_data_file_candidates(&env, "/etc/kylver/shell.toml").is_empty());
+        for invalid in ["", "/etc/kylver/shell.toml"] {
+            assert!(kylver_data_file_candidates(&env, invalid).is_empty());
+        }
     }
 
     #[test]
@@ -667,31 +661,26 @@ mod tests {
             xdg_cache_home: Some(PathBuf::from("cache")),
             ..XdgEnv::default()
         };
-        assert_eq!(
-            with_home.config_home(),
-            Some(PathBuf::from("/home/alice/.config"))
-        );
-        assert_eq!(
-            with_home.data_home(),
-            Some(PathBuf::from("/home/alice/.local/share"))
-        );
-        assert_eq!(
-            with_home.state_home(),
-            Some(PathBuf::from("/home/alice/.local/state"))
-        );
-        assert_eq!(
-            with_home.cache_home(),
-            Some(PathBuf::from("/home/alice/.cache"))
-        );
+        assert_default_homes(&with_home);
 
         let without_home = XdgEnv {
             home: None,
             ..with_home
         };
-        assert_eq!(without_home.config_home(), None);
-        assert_eq!(without_home.data_home(), None);
-        assert_eq!(without_home.state_home(), None);
-        assert_eq!(without_home.cache_home(), None);
+        assert_missing_homes(&without_home);
+    }
+
+    fn assert_default_homes(env: &XdgEnv) {
+        assert_eq!(
+            env.config_home(),
+            Some(PathBuf::from("/home/alice/.config"))
+        );
+        assert_default_data_home(env);
+        assert_eq!(
+            env.state_home(),
+            Some(PathBuf::from("/home/alice/.local/state"))
+        );
+        assert_eq!(env.cache_home(), Some(PathBuf::from("/home/alice/.cache")));
     }
 
     #[test]
@@ -743,14 +732,7 @@ mod tests {
         assert_eq!(SYSTEM_SYNC_DIR, "/usr/share/kylver/sync");
         assert_eq!(SYNC_DIR_ENV_VAR, "KYLVER_SYNC_DIR");
 
-        let env = XdgEnv {
-            home: Some(PathBuf::from("/home/alice")),
-            xdg_config_home: Some(PathBuf::from("/home/alice/.config")),
-            xdg_data_dirs: Some("/usr/local/share:/usr/share".to_owned()),
-            exe_dir: Some(PathBuf::from("/work/kylver-de/target/debug")),
-            cwd: Some(PathBuf::from("/work/kylver-de")),
-            ..XdgEnv::default()
-        };
+        let env = checkout_env();
 
         assert_eq!(
             default_sync_dirs_with_env(

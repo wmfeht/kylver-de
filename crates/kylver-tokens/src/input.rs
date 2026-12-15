@@ -981,127 +981,19 @@ impl InputConfigOverride {
     /// blocks, and normalizes `target` in place.
     pub fn apply_to(&self, target: &mut InputConfig) {
         if let Some(kb) = &self.keyboard {
-            if let Some(v) = &kb.rules {
-                target.keyboard.rules = v.clone();
-            }
-            if let Some(v) = &kb.model {
-                target.keyboard.model = v.clone();
-            }
-            if let Some(v) = &kb.layout {
-                target.keyboard.layout = v.clone();
-            }
-            if let Some(v) = &kb.variant {
-                target.keyboard.variant = v.clone();
-            }
-            if let Some(v) = &kb.options {
-                target.keyboard.options = v.clone();
-            }
-            if let Some(v) = kb.repeat_delay {
-                target.keyboard.repeat_delay = v;
-            }
-            if let Some(v) = kb.repeat_rate {
-                target.keyboard.repeat_rate = v;
-            }
-            if let Some(v) = kb.numlock_by_default {
-                target.keyboard.numlock_by_default = v;
-            }
+            kb.apply_to(&mut target.keyboard);
         }
-
         if let Some(tp) = &self.touchpad {
-            if let Some(v) = tp.tap {
-                target.touchpad.tap = v;
-            }
-            if let Some(v) = tp.tap_button_map {
-                target.touchpad.tap_button_map = v;
-            }
-            if let Some(v) = tp.tap_and_drag {
-                target.touchpad.tap_and_drag = v;
-            }
-            if let Some(v) = tp.tap_drag_lock {
-                target.touchpad.tap_drag_lock = v;
-            }
-            if let Some(v) = tp.natural_scroll {
-                target.touchpad.natural_scroll = v;
-            }
-            if let Some(v) = tp.click_method {
-                target.touchpad.click_method = v;
-            }
-            if let Some(v) = tp.scroll_method {
-                target.touchpad.scroll_method = v;
-            }
-            if let Some(v) = tp.dwt {
-                target.touchpad.dwt = v;
-            }
-            if let Some(v) = tp.dwtp {
-                target.touchpad.dwtp = v;
-            }
-            if let Some(v) = tp.accel_speed {
-                target.touchpad.accel_speed = v;
-            }
-            if let Some(v) = tp.accel_profile {
-                target.touchpad.accel_profile = v;
-            }
-            if let Some(v) = tp.middle_emulation {
-                target.touchpad.middle_emulation = v;
-            }
-            if let Some(v) = tp.left_handed {
-                target.touchpad.left_handed = v;
-            }
-            if let Some(v) = tp.scroll_factor {
-                target.touchpad.scroll_factor = v;
-            }
+            tp.apply_to(&mut target.touchpad);
         }
-
         if let Some(ptr) = &self.pointer {
-            if let Some(v) = ptr.accel_speed {
-                target.pointer.accel_speed = v;
-            }
-            if let Some(v) = ptr.accel_profile {
-                target.pointer.accel_profile = v;
-            }
-            if let Some(v) = ptr.natural_scroll {
-                target.pointer.natural_scroll = v;
-            }
-            if let Some(v) = ptr.left_handed {
-                target.pointer.left_handed = v;
-            }
-            if let Some(v) = ptr.middle_emulation {
-                target.pointer.middle_emulation = v;
-            }
-            if let Some(v) = ptr.scroll_factor {
-                target.pointer.scroll_factor = v;
-            }
+            ptr.apply_to(&mut target.pointer);
         }
-
         if let Some(cur) = &self.cursor {
-            if let Some(v) = &cur.theme {
-                let trimmed = v.trim();
-                target.cursor.theme = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-            }
-            if let Some(v) = cur.size {
-                target.cursor.size = Some(v);
-            }
-            if let Some(v) = cur.hide_when_typing {
-                target.cursor.hide_when_typing = v;
-            }
-            if let Some(v) = cur.inactive_timeout_ms {
-                target.cursor.inactive_timeout_ms = v;
-            }
+            cur.apply_to(&mut target.cursor);
         }
-
         if let Some(gest) = &self.gestures {
-            if let Some(v) = gest.workspace_swipe_fingers {
-                target.gestures.workspace_swipe_fingers = v;
-            }
-            if let Some(v) = gest.overview_swipe_fingers {
-                target.gestures.overview_swipe_fingers = v;
-            }
-            if let Some(v) = gest.workspace_swipe_invert {
-                target.gestures.workspace_swipe_invert = v;
-            }
-            if let Some(v) = gest.pinch_to_client {
-                target.gestures.pinch_to_client = v;
-            }
+            gest.apply_to(&mut target.gestures);
         }
 
         if !self.devices.is_empty() {
@@ -1109,6 +1001,87 @@ impl InputConfigOverride {
         }
 
         *target = std::mem::take(target).normalized();
+    }
+}
+
+fn apply_if_present<T: Clone>(value: &Option<T>, target: &mut T) {
+    if let Some(value) = value {
+        target.clone_from(value);
+    }
+}
+
+impl KeyboardConfigOverride {
+    fn apply_to(&self, target: &mut KeyboardConfig) {
+        apply_if_present(&self.rules, &mut target.rules);
+        apply_if_present(&self.model, &mut target.model);
+        apply_if_present(&self.layout, &mut target.layout);
+        apply_if_present(&self.variant, &mut target.variant);
+        apply_if_present(&self.options, &mut target.options);
+        apply_if_present(&self.repeat_delay, &mut target.repeat_delay);
+        apply_if_present(&self.repeat_rate, &mut target.repeat_rate);
+        apply_if_present(&self.numlock_by_default, &mut target.numlock_by_default);
+    }
+}
+
+impl TouchpadConfigOverride {
+    fn apply_to(&self, target: &mut TouchpadConfig) {
+        apply_if_present(&self.tap, &mut target.tap);
+        apply_if_present(&self.tap_button_map, &mut target.tap_button_map);
+        apply_if_present(&self.tap_and_drag, &mut target.tap_and_drag);
+        apply_if_present(&self.tap_drag_lock, &mut target.tap_drag_lock);
+        apply_if_present(&self.natural_scroll, &mut target.natural_scroll);
+        apply_if_present(&self.click_method, &mut target.click_method);
+        apply_if_present(&self.scroll_method, &mut target.scroll_method);
+        apply_if_present(&self.dwt, &mut target.dwt);
+        apply_if_present(&self.dwtp, &mut target.dwtp);
+        apply_if_present(&self.accel_speed, &mut target.accel_speed);
+        apply_if_present(&self.accel_profile, &mut target.accel_profile);
+        apply_if_present(&self.middle_emulation, &mut target.middle_emulation);
+        apply_if_present(&self.left_handed, &mut target.left_handed);
+        apply_if_present(&self.scroll_factor, &mut target.scroll_factor);
+    }
+}
+
+impl PointerConfigOverride {
+    fn apply_to(&self, target: &mut PointerConfig) {
+        apply_if_present(&self.accel_speed, &mut target.accel_speed);
+        apply_if_present(&self.accel_profile, &mut target.accel_profile);
+        apply_if_present(&self.natural_scroll, &mut target.natural_scroll);
+        apply_if_present(&self.left_handed, &mut target.left_handed);
+        apply_if_present(&self.middle_emulation, &mut target.middle_emulation);
+        apply_if_present(&self.scroll_factor, &mut target.scroll_factor);
+    }
+}
+
+impl CursorConfigOverride {
+    fn apply_to(&self, target: &mut CursorConfig) {
+        if let Some(theme) = &self.theme {
+            let trimmed = theme.trim();
+            target.theme = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        if let Some(size) = self.size {
+            target.size = Some(size);
+        }
+        apply_if_present(&self.hide_when_typing, &mut target.hide_when_typing);
+        apply_if_present(&self.inactive_timeout_ms, &mut target.inactive_timeout_ms);
+    }
+}
+
+impl GesturesConfigOverride {
+    fn apply_to(&self, target: &mut GesturesConfig) {
+        apply_if_present(
+            &self.workspace_swipe_fingers,
+            &mut target.workspace_swipe_fingers,
+        );
+        apply_if_present(
+            &self.overview_swipe_fingers,
+            &mut target.overview_swipe_fingers,
+        );
+        apply_if_present(
+            &self.workspace_swipe_invert,
+            &mut target.workspace_swipe_invert,
+        );
+        apply_if_present(&self.pinch_to_client, &mut target.pinch_to_client);
     }
 }
 
@@ -1329,10 +1302,11 @@ pub fn device_pattern_matches(pattern: &str, device_name: &str) -> bool {
     let mut star_ti = 0_usize;
 
     while ti < txt.len() {
-        if pi < pat.len() && (pat[pi] == '?' || pat[pi] == txt[ti]) {
+        let token = pat.get(pi).copied();
+        if token.is_some_and(|ch| ch == '?' || ch == txt[ti]) {
             pi += 1;
             ti += 1;
-        } else if pi < pat.len() && pat[pi] == '*' {
+        } else if token == Some('*') {
             star_pi = Some(pi);
             star_ti = ti;
             pi += 1;
@@ -1345,11 +1319,7 @@ pub fn device_pattern_matches(pattern: &str, device_name: &str) -> bool {
         }
     }
 
-    while pi < pat.len() && pat[pi] == '*' {
-        pi += 1;
-    }
-
-    pi == pat.len()
+    pat[pi..].iter().all(|&token| token == '*')
 }
 
 fn clamp_finite_f64(value: f64, min: f64, max: f64, fallback: f64) -> f64 {
@@ -1548,41 +1518,54 @@ calibration_matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
         assert_eq!(snap.revision, 1);
 
         let cfg = snap.config;
-        // Inherited from system layer:
+        assert_inherited_settings(&cfg);
+        assert_user_settings(&cfg);
+        assert_eq!(cfg.keyboard.repeat_rate, DEFAULT_REPEAT_RATE);
+        assert_eq!(cfg.gestures.workspace_swipe_fingers, 3);
+        assert_layered_devices(&cfg);
+    }
+
+    fn assert_inherited_settings(cfg: &InputConfig) {
         assert_eq!(cfg.keyboard.layout, "us,de");
         assert_eq!(cfg.keyboard.repeat_delay, 300);
         assert!(cfg.keyboard.numlock_by_default);
-        assert!(!cfg.touchpad.natural_scroll);
-        assert_eq!(cfg.touchpad.click_method, ClickMethod::ButtonAreas);
+        let touchpad = &cfg.touchpad;
+        assert!(!touchpad.natural_scroll);
+        assert_eq!(touchpad.click_method, ClickMethod::ButtonAreas);
         assert_eq!(cfg.cursor.theme.as_deref(), Some("Breeze"));
-        // Overridden by user layer:
+    }
+
+    fn assert_user_settings(cfg: &InputConfig) {
         assert_eq!(cfg.keyboard.options, "grp:win_space_toggle");
         assert_eq!(cfg.touchpad.tap_button_map, TapButtonMap::Lmr);
-        assert_eq!(cfg.pointer.accel_profile, AccelProfile::Flat);
-        assert!((cfg.pointer.accel_speed - (-0.35)).abs() < 1e-9);
+        let pointer = &cfg.pointer;
+        assert_eq!(pointer.accel_profile, AccelProfile::Flat);
+        assert!((pointer.accel_speed - (-0.35)).abs() < 1e-9);
         assert_eq!(cfg.cursor.size, Some(24));
-        // Untouched defaults preserved:
-        assert_eq!(cfg.keyboard.repeat_rate, DEFAULT_REPEAT_RATE);
-        assert_eq!(cfg.gestures.workspace_swipe_fingers, 3);
+    }
+
+    fn assert_layered_devices(cfg: &InputConfig) {
         // Device blocks preserve ascending declaration order (system first, then user):
         assert_eq!(cfg.devices.len(), 2);
         assert_eq!(cfg.devices[0].match_name.as_deref(), Some("*Synaptics*"));
+        let mouse = &cfg.devices[1];
+        assert_eq!(mouse.match_name.as_deref(), Some("*Logitech*MX Master*"));
+        assert_eq!(mouse.vendor_id, Some(1133));
+        assert_eq!(mouse.product_id, Some(16514));
+        assert_mouse_mapping(mouse);
+    }
+
+    fn assert_mouse_mapping(mouse: &DeviceOverrideConfig) {
+        assert_eq!(mouse.mapped_output.as_deref(), Some("DP-1"));
         assert_eq!(
-            cfg.devices[1].match_name.as_deref(),
-            Some("*Logitech*MX Master*")
-        );
-        assert_eq!(cfg.devices[1].vendor_id, Some(1133));
-        assert_eq!(cfg.devices[1].product_id, Some(16514));
-        assert_eq!(cfg.devices[1].mapped_output.as_deref(), Some("DP-1"));
-        assert_eq!(
-            cfg.devices[1].calibration_matrix,
+            mouse.calibration_matrix,
             Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
         );
     }
 
     #[test]
     fn normalization_clamps_ranges_sanitizes_non_finite_and_trims_strings() {
-        let mut cfg = InputConfig {
+        let cfg = InputConfig {
             keyboard: KeyboardConfig {
                 rules: "  evdev  ".to_owned(),
                 model: " pc105 ".to_owned(),
@@ -1619,30 +1602,52 @@ calibration_matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
                 calibration_matrix: Some([1.0, f32::NAN, 0.0, 0.0, 1.0, 0.0]),
                 ..DeviceOverrideConfig::default()
             }],
-        };
-
-        cfg = cfg.normalized();
-        assert_eq!(cfg.keyboard.rules, "evdev");
-        assert_eq!(cfg.keyboard.model, "pc105");
-        assert_eq!(cfg.keyboard.layout, "us,de");
-        assert_eq!(cfg.keyboard.variant, ",nodeadkeys");
-        assert_eq!(cfg.keyboard.options, "caps:escape");
-        assert_eq!(cfg.keyboard.repeat_delay, MIN_REPEAT_DELAY_MS);
-        assert_eq!(cfg.keyboard.repeat_rate, MAX_REPEAT_RATE);
-        assert_eq!(cfg.touchpad.accel_speed, MAX_ACCEL_SPEED);
-        assert_eq!(cfg.touchpad.scroll_factor, DEFAULT_SCROLL_FACTOR);
-        assert_eq!(cfg.pointer.accel_speed, DEFAULT_ACCEL_SPEED);
-        assert_eq!(cfg.pointer.scroll_factor, MIN_SCROLL_FACTOR);
+        }
+        .normalized();
+        assert_normalized_keyboard(&cfg.keyboard);
+        assert_normalized_motion(&cfg);
         assert_eq!(cfg.cursor.theme, None);
         assert_eq!(cfg.cursor.size, Some(MIN_CURSOR_SIZE));
-        assert_eq!(cfg.devices[0].match_name.as_deref(), Some("*Mouse*"));
-        assert_eq!(cfg.devices[0].sysname, None);
-        assert_eq!(cfg.devices[0].accel_speed, Some(MIN_ACCEL_SPEED));
-        assert_eq!(cfg.devices[0].scroll_factor, Some(MAX_SCROLL_FACTOR));
-        assert_eq!(cfg.devices[0].mapped_output.as_deref(), Some("HDMI-A-1"));
-        assert_eq!(cfg.devices[0].calibration_matrix, None);
+        assert_normalized_device(&cfg.devices[0]);
+    }
 
-        // Upper bounds too:
+    fn assert_normalized_keyboard(kb: &KeyboardConfig) {
+        for (actual, expected) in [
+            (&kb.rules, "evdev"),
+            (&kb.model, "pc105"),
+            (&kb.layout, "us,de"),
+            (&kb.variant, ",nodeadkeys"),
+            (&kb.options, "caps:escape"),
+        ] {
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(kb.repeat_delay, MIN_REPEAT_DELAY_MS);
+        assert_eq!(kb.repeat_rate, MAX_REPEAT_RATE);
+    }
+
+    fn assert_normalized_motion(cfg: &InputConfig) {
+        assert_eq!(cfg.touchpad.accel_speed, MAX_ACCEL_SPEED);
+        assert_eq!(cfg.touchpad.scroll_factor, DEFAULT_SCROLL_FACTOR);
+        let pointer = &cfg.pointer;
+        assert_eq!(pointer.accel_speed, DEFAULT_ACCEL_SPEED);
+        assert_eq!(pointer.scroll_factor, MIN_SCROLL_FACTOR);
+    }
+
+    fn assert_normalized_device(mouse: &DeviceOverrideConfig) {
+        assert_eq!(mouse.match_name.as_deref(), Some("*Mouse*"));
+        assert_eq!(mouse.sysname, None);
+        assert_device_motion(mouse, MIN_ACCEL_SPEED, MAX_SCROLL_FACTOR);
+        assert_eq!(mouse.mapped_output.as_deref(), Some("HDMI-A-1"));
+        assert_eq!(mouse.calibration_matrix, None);
+    }
+
+    fn assert_device_motion(device: &DeviceOverrideConfig, speed: f64, scroll: f64) {
+        assert_eq!(device.accel_speed, Some(speed));
+        assert_eq!(device.scroll_factor, Some(scroll));
+    }
+
+    #[test]
+    fn normalization_handles_opposite_bounds_and_infinite_touchpad_speed() {
         let high = InputConfig {
             keyboard: KeyboardConfig {
                 repeat_delay: 9999,
@@ -1664,39 +1669,41 @@ calibration_matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
         .normalized();
         assert_eq!(high.keyboard.repeat_delay, MAX_REPEAT_DELAY_MS);
         assert_eq!(high.keyboard.repeat_rate, MIN_REPEAT_RATE);
-        assert_eq!(high.touchpad.accel_speed, DEFAULT_ACCEL_SPEED);
-        assert_eq!(high.touchpad.scroll_factor, MAX_SCROLL_FACTOR);
+        assert_touchpad_limits(&high.touchpad);
         assert_eq!(high.cursor.theme.as_deref(), Some("Adwaita"));
         assert_eq!(high.cursor.size, Some(MAX_CURSOR_SIZE));
     }
 
+    fn assert_touchpad_limits(touchpad: &TouchpadConfig) {
+        assert_eq!(touchpad.accel_speed, DEFAULT_ACCEL_SPEED);
+        assert_eq!(touchpad.scroll_factor, MAX_SCROLL_FACTOR);
+    }
+
     #[test]
     fn device_pattern_matches_handles_wildcards_case_insensitivity_and_adversarial_inputs() {
-        assert!(device_pattern_matches(
-            "*Logitech*MX Master*",
-            "Logitech MX Master 3S"
-        ));
-        assert!(device_pattern_matches(
-            "*logitech*mx master*",
-            "LOGITECH USB MX MASTER 3"
-        ));
-        assert!(device_pattern_matches("event?", "event4"));
-        assert!(!device_pattern_matches("event?", "event14"));
-        assert!(device_pattern_matches("*", ""));
-        assert!(device_pattern_matches("***", "anything"));
-        assert!(device_pattern_matches("", ""));
-        assert!(!device_pattern_matches("", "Mouse"));
-        assert!(!device_pattern_matches("*Trackpad", "Trackpad Pro"));
-        assert!(device_pattern_matches(
-            "Wacom ?ntuos*",
-            "wacom intuos pro m"
-        ));
-
-        // Multi-byte UTF-8 case folding and `?` single-codepoint matching:
-        assert!(device_pattern_matches("Mäuse*日本語?", "mäuse Pro 日本語A"));
-        assert!(device_pattern_matches("MÄUSE*日本語?", "mäuse 日本語5"));
-        assert!(!device_pattern_matches("Mäuse*日本語?", "mäuse 日本語AB"));
-        assert!(!device_pattern_matches("Mäuse*日本語?", "mäuse 日本語"));
+        for (pattern, name, expected) in [
+            ("*Logitech*MX Master*", "Logitech MX Master 3S", true),
+            ("*logitech*mx master*", "LOGITECH USB MX MASTER 3", true),
+            ("event?", "event4", true),
+            ("event?", "event14", false),
+            ("*", "", true),
+            ("***", "anything", true),
+            ("", "", true),
+            ("", "Mouse", false),
+            ("*Trackpad", "Trackpad Pro", false),
+            ("Wacom ?ntuos*", "wacom intuos pro m", true),
+            // Multi-byte UTF-8 case folding and `?` single-codepoint matching:
+            ("Mäuse*日本語?", "mäuse Pro 日本語A", true),
+            ("MÄUSE*日本語?", "mäuse 日本語5", true),
+            ("Mäuse*日本語?", "mäuse 日本語AB", false),
+            ("Mäuse*日本語?", "mäuse 日本語", false),
+        ] {
+            assert_eq!(
+                device_pattern_matches(pattern, name),
+                expected,
+                "{pattern:?} against {name:?}"
+            );
+        }
 
         // Adversarial ReDoS-style pattern must finish in linear/polynomial time without hanging.
         let evil_pat = "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b";
@@ -1718,9 +1725,7 @@ calibration_matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
         assert_eq!(store.revision(), 1);
         assert_eq!(store.snapshot().config.keyboard.layout, "us");
 
-        // Reload with no disk changes returns Ok(false) and keeps revision unchanged.
-        assert!(!store.reload().expect("unchanged reload"));
-        assert_eq!(store.revision(), 1);
+        assert_unchanged_reload(&store, 1, "unchanged reload");
 
         // Atomic user override creates missing parent directory and bumps revision.
         let updated = store
@@ -1736,8 +1741,7 @@ calibration_matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
         assert_eq!(updated.revision, 2);
         assert_eq!(updated.config.keyboard.layout, "us,de,jp");
         assert_eq!(updated.config.keyboard.repeat_delay, 200);
-        assert_eq!(updated.config.cursor.theme.as_deref(), Some("Adwaita"));
-        assert_eq!(updated.config.cursor.size, Some(32));
+        assert_cursor(&updated.config.cursor, "Adwaita", 32);
         assert!(user_path.exists());
 
         // Second mutation preserves previously saved user keys.
@@ -1758,15 +1762,28 @@ calibration_matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
         )
         .expect("write external edit");
         assert!(store.reload().expect("changed reload"));
-        assert_eq!(store.revision(), 4);
-        assert_eq!(store.snapshot().config.keyboard.layout, "fr");
+        assert_external_layout(&store);
         assert_eq!(store.snapshot().config.gestures.workspace_swipe_fingers, 0);
 
         // Malformed edit returns Err and preserves last known-good snapshot.
         fs::write(&user_path, "[[[invalid toml").expect("write broken toml");
         assert!(matches!(store.reload(), Err(TokenError::InvalidToml(_))));
+        assert_external_layout(&store);
+    }
+
+    fn assert_external_layout(store: &InputConfigStore) {
         assert_eq!(store.revision(), 4);
         assert_eq!(store.snapshot().config.keyboard.layout, "fr");
+    }
+
+    fn assert_unchanged_reload(store: &InputConfigStore, revision: u64, context: &str) {
+        assert!(!store.reload().expect(context));
+        assert_eq!(store.revision(), revision);
+    }
+
+    fn assert_cursor(cursor: &CursorConfig, theme: &str, size: u32) {
+        assert_eq!(cursor.theme.as_deref(), Some(theme));
+        assert_eq!(cursor.size, Some(size));
     }
 
     #[test]
@@ -1837,10 +1854,14 @@ calibration_matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
         for v in [AccelProfile::Adaptive, AccelProfile::Flat] {
             assert_eq!(v.to_string().parse::<AccelProfile>().ok(), Some(v));
         }
-        assert!("bogus".parse::<TapButtonMap>().is_err());
-        assert!("bogus".parse::<ClickMethod>().is_err());
-        assert!("bogus".parse::<ScrollMethod>().is_err());
-        assert!("bogus".parse::<AccelProfile>().is_err());
+        assert_invalid_enum::<TapButtonMap>();
+        assert_invalid_enum::<ClickMethod>();
+        assert_invalid_enum::<ScrollMethod>();
+        assert_invalid_enum::<AccelProfile>();
+    }
+
+    fn assert_invalid_enum<T: FromStr>() {
+        assert!("bogus".parse::<T>().is_err());
     }
 
     #[test]
@@ -1854,8 +1875,7 @@ calibration_matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
             ..InputConfig::default()
         };
         let store = InputConfigStore::in_memory(initial);
-        assert_eq!(store.system_path(), None);
-        assert_eq!(store.user_path(), None);
+        assert_no_backing_files(&store);
         assert_eq!(store.revision(), 1);
         assert_eq!(
             store.snapshot().config.keyboard.repeat_delay,
@@ -1863,8 +1883,7 @@ calibration_matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
         );
 
         // Reloading an in-memory store with no disk backing is a no-op and preserves state.
-        assert!(!store.reload().expect("in-memory reload"));
-        assert_eq!(store.revision(), 1);
+        assert_unchanged_reload(&store, 1, "in-memory reload");
         assert_eq!(store.snapshot().config.keyboard.layout, "us,de");
 
         let updated = store
@@ -1875,8 +1894,7 @@ calibration_matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
             })
             .expect("in-memory update");
         assert_eq!(updated.revision, 2);
-        assert_eq!(updated.config.cursor.theme.as_deref(), Some("Breeze"));
-        assert_eq!(updated.config.cursor.size, Some(48));
+        assert_cursor(&updated.config.cursor, "Breeze", 48);
 
         // Setting cursor.theme to empty string clears a lower-layer theme override cleanly.
         let cleared = store
@@ -1889,9 +1907,13 @@ calibration_matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
         assert_eq!(cleared.config.cursor.size, Some(48));
 
         // Reload still preserves the in-memory snapshot.
-        assert!(!store.reload().expect("in-memory reload after update"));
-        assert_eq!(store.revision(), 3);
+        assert_unchanged_reload(&store, 3, "in-memory reload after update");
         assert_eq!(store.snapshot().config.cursor.size, Some(48));
+    }
+
+    fn assert_no_backing_files(store: &InputConfigStore) {
+        assert_eq!(store.system_path(), None);
+        assert_eq!(store.user_path(), None);
     }
 
     #[test]
@@ -2005,11 +2027,15 @@ calibration_matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
         assert_eq!(cur.theme.as_deref(), Some(""));
         assert_eq!(cur.size, Some(MIN_CURSOR_SIZE));
 
-        assert_eq!(disk_ov.devices.len(), 1);
-        assert_eq!(disk_ov.devices[0].match_name.as_deref(), Some("*Mouse*"));
-        assert_eq!(disk_ov.devices[0].accel_speed, Some(DEFAULT_ACCEL_SPEED));
-        assert_eq!(disk_ov.devices[0].scroll_factor, Some(MIN_SCROLL_FACTOR));
-        assert_eq!(disk_ov.devices[0].calibration_matrix, None);
+        assert_persisted_mouse(&disk_ov.devices);
+    }
+
+    fn assert_persisted_mouse(devices: &[DeviceOverrideConfig]) {
+        assert_eq!(devices.len(), 1);
+        let mouse = &devices[0];
+        assert_eq!(mouse.match_name.as_deref(), Some("*Mouse*"));
+        assert_device_motion(mouse, DEFAULT_ACCEL_SPEED, MIN_SCROLL_FACTOR);
+        assert_eq!(mouse.calibration_matrix, None);
     }
 
     #[test]
@@ -2022,12 +2048,10 @@ calibration_matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
 
         let store = InputConfigStore::load_from_paths(None, Some(user_dir_as_file.clone()));
         assert!(matches!(store.reload(), Err(TokenError::Io { .. })));
-        assert!(matches!(
-            store.update_user_override(|ov| {
-                ov.keyboard.get_or_insert_default().layout = Some("de".to_owned());
-            }),
-            Err(TokenError::Io { .. })
-        ));
+        let update = store.update_user_override(|ov| {
+            ov.keyboard.get_or_insert_default().layout = Some("de".to_owned());
+        });
+        assert!(matches!(update, Err(TokenError::Io { .. })));
         assert!(user_dir_as_file.is_dir());
     }
 }

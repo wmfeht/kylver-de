@@ -10,7 +10,7 @@ use rune::{
 
 use crate::fonts::active_nerd_font_family;
 use crate::icons::{IconName, icon_el, render_icon};
-use crate::look::{KylverLook, SurfaceEffects};
+use crate::look::{KylverLook, ShellDecorationChrome, SurfaceEffects};
 
 /// Visual tone for [`panel_action_button`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -93,22 +93,12 @@ pub(crate) fn linear_contrast_ratio(a: Color, b: Color) -> f32 {
 }
 
 /// Picks a foreground ink for an accent-tinted control that maintains at least `3.0:1` WCAG
-/// contrast across `rest_fill`, `hover_fill`, and `press_fill` composited over `backdrop`.
+/// contrast across the rest, hover, and press fills composited over `backdrop`.
 #[must_use]
-pub(crate) fn readable_accent_ink(
-    look: &KylverLook,
-    backdrop: Color,
-    rest_fill: Color,
-    hover_fill: Color,
-    press_fill: Color,
-) -> Color {
+pub(crate) fn readable_accent_ink(look: &KylverLook, backdrop: Color, fills: [Color; 3]) -> Color {
     let c = &look.kit.c;
     let opaque_backdrop = composite_srgb_over(backdrop, Color::BLACK);
-    let surfaces = [
-        composite_srgb_over(rest_fill, opaque_backdrop),
-        composite_srgb_over(hover_fill, opaque_backdrop),
-        composite_srgb_over(press_fill, opaque_backdrop),
-    ];
+    let surfaces = fills.map(|fill| composite_srgb_over(fill, opaque_backdrop));
     let min_contrast = |ink: Color| -> f32 {
         surfaces
             .into_iter()
@@ -266,10 +256,14 @@ impl PanelStyle {
     }
 }
 
+fn is_positive_finite(value: f32) -> bool {
+    value.is_finite() && value > 0.0
+}
+
 /// Clamps a typography scale factor into `[0.5, 2.5]`, defaulting to `1.0` for invalid values.
 #[must_use]
 pub fn clamp_font_scale(scale: f32) -> f32 {
-    if scale.is_finite() && scale > 0.0 {
+    if is_positive_finite(scale) {
         scale.clamp(0.5, 2.5)
     } else {
         1.0
@@ -297,11 +291,7 @@ pub fn scale_text_style(mut style: TextStyle, font_scale: f32) -> TextStyle {
 /// clamps normal box radii to `corner_radius` while preserving explicit pill radii (`>= 50.0`).
 #[must_use]
 pub fn resolve_panel_radius(requested: f32, corner_radius: f32) -> f32 {
-    if !corner_radius.is_finite()
-        || corner_radius <= 0.0
-        || !requested.is_finite()
-        || requested <= 0.0
-    {
+    if !is_positive_finite(corner_radius) || !is_positive_finite(requested) {
         return 0.0;
     }
     if requested >= 50.0 {
@@ -315,11 +305,7 @@ pub fn resolve_panel_radius(requested: f32, corner_radius: f32) -> f32 {
 /// against the active surface `corner_radius`. Returns `0.0` when `corner_radius <= 0.0`.
 #[must_use]
 pub fn resolve_pill_radius(pill_radius: f32, corner_radius: f32) -> f32 {
-    if !corner_radius.is_finite()
-        || corner_radius <= 0.0
-        || !pill_radius.is_finite()
-        || pill_radius <= 0.0
-    {
+    if !is_positive_finite(corner_radius) || !is_positive_finite(pill_radius) {
         0.0
     } else {
         pill_radius
@@ -344,7 +330,7 @@ pub fn resolve_panel_card_border(
         Some(fx) => {
             let width = fx
                 .panel_border_width
-                .filter(|w| w.is_finite() && *w > 0.0)
+                .filter(|w| is_positive_finite(*w))
                 .unwrap_or(base_width);
             let color = fx.panel_border_color.unwrap_or(default_color);
             (width, color)
@@ -400,11 +386,7 @@ pub fn panel_card_frame_with_effects(
     } else {
         0.0
     };
-    let active_decoration = if effects.is_some() {
-        look.active_panel_decoration()
-    } else {
-        None
-    };
+    let active_decoration = effects.and_then(|_| look.active_panel_decoration());
     let safe_radius = if active_decoration.is_some() {
         look.panel_corner_radius(base_radius)
     } else {
@@ -424,19 +406,12 @@ pub fn panel_card_frame_with_effects(
         .gap(10.0)
         .radius(safe_radius)
         .fill(card_fill);
-    if let Some(dec) = active_decoration {
-        if effects.is_some_and(|fx| fx.panel_border)
-            && let Some(border) = dec.border
-        {
-            card = border.apply_to(card);
-        }
-    } else {
-        let (resolved_border_w, resolved_border_color) =
-            resolve_panel_card_border(border_width, default_border, effects);
-        if resolved_border_w > 0.0 {
-            card = card.border(resolved_border_w, resolved_border_color);
-        }
-    }
+    card = apply_panel_card_border(
+        card,
+        (border_width, default_border),
+        effects,
+        active_decoration,
+    );
     // Compositor-side frosted glass is carried via `PanelGlassSpec`; skip Rune's in-surface
     // `El::backdrop_blur` on isolated offscreen panel cards to avoid redundant full-surface GPU
     // blur passes over transparent/scrim pixels.
@@ -448,6 +423,28 @@ pub fn panel_card_frame_with_effects(
         card = fx.apply_to(card);
     }
     card
+}
+
+fn apply_panel_card_border(
+    card: El,
+    (default_width, default_color): (f32, Color),
+    effects: Option<&SurfaceEffects>,
+    decoration: Option<&ShellDecorationChrome>,
+) -> El {
+    if let Some(dec) = decoration {
+        if effects.is_some_and(|fx| fx.panel_border)
+            && let Some(border) = dec.border
+        {
+            return border.apply_to(card);
+        }
+        return card;
+    }
+    let (width, color) = resolve_panel_card_border(default_width, default_color, effects);
+    if width > 0.0 {
+        card.border(width, color)
+    } else {
+        card
+    }
 }
 
 /// Panel hero banner featuring an optical icon/glyph alongside primary title and optional
@@ -710,8 +707,11 @@ pub fn segmented_control_styled<S: 'static>(
     let active_hover = kit.alpha(c.bg_accent, 0.26);
     let active_press = kit.alpha(c.bg_accent, 0.31);
     let seg_backdrop = composite_srgb_over(look.fill.muted, c.bg_base);
-    let active_ink =
-        readable_accent_ink(look, seg_backdrop, active_fill, active_hover, active_press);
+    let active_ink = readable_accent_ink(
+        look,
+        seg_backdrop,
+        [active_fill, active_hover, active_press],
+    );
 
     for (idx, opt) in options.iter().enumerate() {
         let active = idx == selected_index;
@@ -766,7 +766,7 @@ pub struct PanelSliderSpec<'a> {
 /// Normalizes a pointer X coordinate inside a slider track `[0..width]` into `0.0..=1.0`.
 #[must_use]
 pub fn normalize_slider_position(x: f32, width: f32) -> f32 {
-    if !x.is_finite() || !width.is_finite() || width <= 0.0 {
+    if !x.is_finite() || !is_positive_finite(width) {
         return 0.0;
     }
     (x / width).clamp(0.0, 1.0)
@@ -796,36 +796,8 @@ pub fn panel_slider_styled<S: 'static>(
     })
 }
 
-/// Horizontal slider respecting [`PanelStyle`] corner rounding and font scaling, forwarding the
-/// Rune drag [`Phase`] (`Down`, `Move`, `Up`) so callers can distinguish live scrubbing from final
-/// commit.
-#[must_use]
-pub fn panel_slider_styled_with_phase<S: 'static>(
-    spec: PanelSliderSpec<'_>,
-    look: &KylverLook,
-    style: PanelStyle,
-    on_change: impl Fn(&mut S, f32, Phase, &mut Tx) + 'static,
-) -> El {
+fn slider_header(spec: PanelSliderSpec<'_>, look: &KylverLook, style: PanelStyle) -> El {
     let kit = &look.kit;
-    let clamped = if spec.value.is_finite() {
-        spec.value.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let track_w = if spec.track_width.is_finite() {
-        spec.track_width.max(60.0)
-    } else {
-        160.0
-    };
-    let track_h = 6.0;
-    let hit_h = 20.0;
-    let knob_d = 12.0;
-    let fill_w = (track_w * clamped).clamp(0.0, track_w);
-    let knob_x = (fill_w - knob_d * 0.5).clamp(0.0, (track_w - knob_d).max(0.0));
-    let track_r = resolve_pill_radius(track_h * 0.5, style.corner_radius);
-    let tick_r = resolve_pill_radius(1.0, style.corner_radius);
-    let knob_r = resolve_pill_radius(knob_d * 0.5, style.corner_radius);
-
     let mut header = row()
         .w_full()
         .items_center()
@@ -843,6 +815,48 @@ pub fn panel_slider_styled_with_phase<S: 'static>(
         );
     }
 
+    header
+}
+
+fn slider_track_width(requested: f32) -> f32 {
+    if requested.is_finite() {
+        requested.max(60.0)
+    } else {
+        160.0
+    }
+}
+
+fn slider_tick_positions(ticks: usize, track_w: f32) -> impl Iterator<Item = f32> {
+    let count = if ticks >= 2 { ticks } else { 0 };
+    (0..count).map(move |idx| {
+        let frac = idx as f32 / (ticks - 1) as f32;
+        (frac * (track_w - 2.0)).clamp(0.0, track_w - 2.0)
+    })
+}
+
+/// Horizontal slider respecting [`PanelStyle`] corner rounding and font scaling, forwarding the
+/// Rune drag [`Phase`] (`Down`, `Move`, `Up`) so callers can distinguish live scrubbing from final
+/// commit.
+#[must_use]
+pub fn panel_slider_styled_with_phase<S: 'static>(
+    spec: PanelSliderSpec<'_>,
+    look: &KylverLook,
+    style: PanelStyle,
+    on_change: impl Fn(&mut S, f32, Phase, &mut Tx) + 'static,
+) -> El {
+    let kit = &look.kit;
+    let clamped = crate::clamp_unit(spec.value, 0.0);
+    let track_w = slider_track_width(spec.track_width);
+    let track_h = 6.0;
+    let hit_h = 20.0;
+    let knob_d = 12.0;
+    let fill_w = (track_w * clamped).clamp(0.0, track_w);
+    let knob_x = (fill_w - knob_d * 0.5).clamp(0.0, (track_w - knob_d).max(0.0));
+    let track_r = resolve_pill_radius(track_h * 0.5, style.corner_radius);
+    let tick_r = resolve_pill_radius(1.0, style.corner_radius);
+    let knob_r = resolve_pill_radius(knob_d * 0.5, style.corner_radius);
+
+    let header = slider_header(spec, look, style);
     let track_fill = kit.alpha(look.fill.muted, look.fill.muted.a * 0.72);
     let track_border = kit.alpha(kit.c.std_border, kit.c.std_border.a * 0.68);
     let mut track = el()
@@ -871,17 +885,13 @@ pub fn panel_slider_styled_with_phase<S: 'static>(
                 .fill(kit.c.bg_accent),
         );
 
-    if spec.ticks >= 2 {
-        for idx in 0..spec.ticks {
-            let frac = idx as f32 / (spec.ticks - 1) as f32;
-            let tx_pos = (frac * (track_w - 2.0)).clamp(0.0, track_w - 2.0);
-            track = track.child(
-                el().absolute(tx_pos, (hit_h - 2.0) * 0.5)
-                    .size(2.0, 2.0)
-                    .radius(tick_r)
-                    .fill(kit.alpha(kit.c.text_muted, 0.5)),
-            );
-        }
+    for x in slider_tick_positions(spec.ticks, track_w) {
+        track = track.child(
+            el().absolute(x, (hit_h - 2.0) * 0.5)
+                .size(2.0, 2.0)
+                .radius(tick_r)
+                .fill(kit.alpha(kit.c.text_muted, 0.5)),
+        );
     }
 
     track = track.child(
@@ -946,7 +956,7 @@ pub fn panel_action_button_styled<S: 'static>(
             let fill = kit.alpha(c.bg_accent, 0.20);
             let hover = kit.alpha(c.bg_accent, 0.28);
             let press = kit.alpha(c.bg_accent, 0.36);
-            let ink = readable_accent_ink(look, c.bg_base, fill, hover, press);
+            let ink = readable_accent_ink(look, c.bg_base, [fill, hover, press]);
             (fill, hover, press, kit.alpha(c.bg_accent, 0.65), ink)
         }
         ActionTone::Danger => (
@@ -1113,7 +1123,7 @@ mod tests {
         action_clicks: usize,
     }
 
-    fn harness_view(s: &PanelHarness, _cx: &mut Cx<PanelHarness>) -> El {
+    fn layout_selector(s: &PanelHarness) -> El {
         let segments = [
             SegmentOption {
                 id: "master",
@@ -1129,6 +1139,35 @@ mod tests {
             },
         ];
 
+        segmented_control(
+            "test-seg",
+            &segments,
+            s.selected_segment,
+            &s.look,
+            |st: &mut PanelHarness, idx| {
+                st.selected_segment = idx;
+            },
+        )
+    }
+
+    fn volume_slider(s: &PanelHarness) -> El {
+        panel_slider(
+            PanelSliderSpec {
+                key: "test-slider",
+                label: "Volume",
+                value_label: Some("50%"),
+                value: s.slider_value,
+                ticks: 5,
+                track_width: 280.0,
+            },
+            &s.look,
+            |st: &mut PanelHarness, v, _| {
+                st.slider_value = v;
+            },
+        )
+    }
+
+    fn harness_view(s: &PanelHarness, _cx: &mut Cx<PanelHarness>) -> El {
         panel_card_frame(
             "test-card",
             "Quick Settings",
@@ -1156,29 +1195,8 @@ mod tests {
                         st.toggled = !st.toggled;
                     },
                 ),
-                segmented_control(
-                    "test-seg",
-                    &segments,
-                    s.selected_segment,
-                    &s.look,
-                    |st: &mut PanelHarness, idx| {
-                        st.selected_segment = idx;
-                    },
-                ),
-                panel_slider(
-                    PanelSliderSpec {
-                        key: "test-slider",
-                        label: "Volume",
-                        value_label: Some("50%"),
-                        value: s.slider_value,
-                        ticks: 5,
-                        track_width: 280.0,
-                    },
-                    &s.look,
-                    |st: &mut PanelHarness, v, _| {
-                        st.slider_value = v;
-                    },
-                ),
+                layout_selector(s),
+                volume_slider(s),
                 menu_row(
                     MenuRowSpec {
                         key: "test-row",
@@ -1387,15 +1405,10 @@ mod tests {
         assert!(ratio.is_finite() && ratio >= 1.0);
     }
 
-    #[test]
-    fn panel_card_frame_inherits_window_decoration_chrome_when_enabled() {
-        use crate::look::{
-            ShellBorderPaint, ShellBorderSpec, ShellDecorationChrome, ShellShadowSpec,
-        };
-        use kylver_tokens::SemanticTokens;
-        use rune::render::{KIND_INSET, KIND_SHADOW};
+    fn neon_chrome() -> ShellDecorationChrome {
+        use crate::look::{ShellBorderPaint, ShellBorderSpec, ShellShadowSpec};
 
-        let chrome = ShellDecorationChrome {
+        ShellDecorationChrome {
             pack_id: "kylver.neon".to_owned(),
             corner_radius: Some(10.0),
             border: Some(ShellBorderSpec {
@@ -1433,7 +1446,15 @@ mod tests {
                 },
             ],
             reduced_motion: false,
-        };
+        }
+    }
+
+    #[test]
+    fn panel_card_frame_inherits_window_decoration_chrome_when_enabled() {
+        use kylver_tokens::SemanticTokens;
+        use rune::render::{KIND_INSET, KIND_SHADOW};
+
+        let chrome = neon_chrome();
 
         fn card_view(look: &KylverLook, _cx: &mut Cx<KylverLook>) -> El {
             col().w_full().h_full().center().child(panel_card_frame(

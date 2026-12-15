@@ -156,6 +156,266 @@ fn to_target(case: RegionCase) -> CaptureTarget {
     }
 }
 
+struct CaptureOutput {
+    size: Size,
+    windows: Vec<WindowSummary>,
+}
+
+impl CaptureOutput {
+    fn send(
+        &self,
+        mgr: &mut CaptureManager,
+        action: CaptureAction,
+    ) -> Result<CaptureActionOutcome, String> {
+        mgr.handle_action(action, self.size, &self.windows, "wayland-tear", true)
+    }
+}
+
+// Keep the action's bounds independent of the Size passed to the resolver.
+struct RegionOutput {
+    out_w: i32,
+    out_h: i32,
+    sz: Size,
+}
+
+impl RegionOutput {
+    fn supports_even_crop(&self) -> bool {
+        self.out_w >= 2 && self.out_h >= 2
+    }
+}
+
+fn invalid_even_dimensions(w: i32, h: i32) -> bool {
+    w % 2 != 0 || h % 2 != 0 || w < 2 || h < 2
+}
+
+fn check_region(
+    target: RegionCase,
+    (out_w, out_h): (i32, i32),
+    even_dimensions: bool,
+    wins: &[WindowSummary],
+) -> Result<(), (String, String)> {
+    let sz = Size::new(out_w, out_h);
+    let output = RegionOutput { out_w, out_h, sz };
+    let Ok((rect, _)) = resolve_target_region(to_target(target), sz, wins, even_dimensions) else {
+        if target == RegionCase::FullScreen && output.supports_even_crop() {
+            return Err((
+                "fullscreen-valid".to_owned(),
+                format!("FullScreen failed on {sz:?}"),
+            ));
+        }
+        return Ok(());
+    };
+    check_dimensions(rect, target, sz, even_dimensions)?;
+    check_crop(rect, target, &output, even_dimensions)?;
+    check_coverage(rect, target, &output, even_dimensions)
+}
+
+fn check_dimensions(
+    [x, y, w, h]: [i32; 4],
+    target: RegionCase,
+    sz: Size,
+    even_dimensions: bool,
+) -> Result<(), (String, String)> {
+    // Invariant 1: non-empty & positive
+    let invalid_origin = x < 0 || y < 0;
+    if invalid_origin || non_positive_extent(w, h) {
+        return Err((
+            "region-positive".to_owned(),
+            format!(
+                "resolve_target_region({target:?}, {sz:?}, even={even_dimensions}) -> [{x},{y},{w},{h}]"
+            ),
+        ));
+    }
+    // Invariant 2: even_dimensions => w and h are even >= 2
+    if even_dimensions && invalid_even_dimensions(w, h) {
+        return Err((
+            "region-even-dims".to_owned(),
+            format!("even_dimensions=true returned [{x},{y},{w},{h}]"),
+        ));
+    }
+    Ok(())
+}
+
+fn check_crop(
+    [x, y, w, h]: [i32; 4],
+    target: RegionCase,
+    output: &RegionOutput,
+    even_dimensions: bool,
+) -> Result<(), (String, String)> {
+    let RegionOutput { out_w, out_h, sz } = *output;
+    // Invariant 3: resolved region MUST fit strictly inside the actual output_size
+    // (so CaptureCropRect::validate((out_w, out_h)) succeeds!).
+    if out_w > 0 && out_h > 0 {
+        let crop = CaptureCropRect::new(x as u32, y as u32, w as u32, h as u32);
+        if let Err(e) = crop.validate((out_w as u32, out_h as u32)) {
+            return Err((
+                "region-fits-actual-output".to_owned(),
+                format!(
+                    "resolve_target_region({target:?}, {sz:?}, even={even_dimensions}) returned [{x},{y},{w},{h}] which fails CaptureCropRect::validate(({out_w},{out_h})): {e}"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_coverage(
+    [x, y, w, h]: [i32; 4],
+    target: RegionCase,
+    output: &RegionOutput,
+    even_dimensions: bool,
+) -> Result<(), (String, String)> {
+    // Invariant 4: completely disjoint off-screen regions must be rejected, not silently clamped to a 1x1 corner!
+    if matches!(
+        target,
+        RegionCase::CompletelyOffLeft
+            | RegionCase::CompletelyOffRight
+            | RegionCase::OffScreenWindow
+    ) {
+        return Err((
+            "reject-disjoint-offscreen-region".to_owned(),
+            format!(
+                "resolve_target_region accepted completely off-screen {target:?} as [{x},{y},{w},{h}] instead of returning Err"
+            ),
+        ));
+    }
+    // Invariant 5: HugeU32Width (x=-100, width=u32::MAX) spans [-100, ~4.29B)
+    // which covers the entire output width 0..out_w (modulo even rounding).
+    if target == RegionCase::HugeU32Width && output.supports_even_crop() {
+        let RegionOutput { out_w, sz, .. } = *output;
+        let expected_w = if even_dimensions { out_w & !1 } else { out_w };
+        if x != 0 || w != expected_w {
+            return Err((
+                "huge-u32-width-covers-output".to_owned(),
+                format!(
+                    "resolve_target_region(HugeU32Width, {sz:?}, even={even_dimensions}) returned [{x},{y},{w},{h}], expected x=0 w={expected_w}"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn non_positive_extent(w: i32, h: i32) -> bool {
+    w <= 0 || h <= 0
+}
+
+impl CaptureApp {
+    fn queue_screenshot(&mut self, output: &CaptureOutput, case: RegionCase) {
+        let path = self
+            .dir
+            .join(format!("shot-{}.png", self.seq))
+            .to_string_lossy()
+            .into_owned();
+        self.seq += 1;
+        let res = output.send(
+            &mut self.mgr,
+            CaptureAction::Screenshot {
+                target: to_target(case),
+                include_cursor: false,
+                copy_to_clipboard: false,
+                save_path: Some(path),
+            },
+        );
+        if res.is_ok() && !self.mgr.has_pending_one_shot() {
+            self.err = Some((
+                "screenshot-sets-pending".to_owned(),
+                "queued screenshot but has_pending_one_shot is false".to_owned(),
+            ));
+        }
+    }
+
+    fn start_recording(&mut self, output: &CaptureOutput, target: RegionCase, fps: u32) {
+        let was_rec = self.mgr.is_recording();
+        let path = self
+            .dir
+            .join(format!("rec-{}.mp4", self.seq))
+            .to_string_lossy()
+            .into_owned();
+        self.seq += 1;
+        let res = output.send(
+            &mut self.mgr,
+            CaptureAction::RecordStart {
+                target: to_target(target),
+                include_cursor: true,
+                audio: CaptureAudioMode::None,
+                fps,
+                save_path: Some(path),
+            },
+        );
+        if was_rec && res.is_ok() {
+            self.err = Some((
+                "no-double-recording".to_owned(),
+                "RecordStart succeeded while recording already active".to_owned(),
+            ));
+            return;
+        }
+        if res.is_ok() {
+            let snap = self.mgr.status_snapshot();
+            if !snap.recording || !(10..=120).contains(&snap.fps) {
+                self.err = Some((
+                    "recording-snap-valid".to_owned(),
+                    format!("invalid recording snapshot: {snap:?}"),
+                ));
+            }
+        }
+    }
+
+    fn stop_recording(&mut self, output: &CaptureOutput) {
+        let was_rec = self.mgr.is_recording();
+        let res = output.send(&mut self.mgr, CaptureAction::RecordStop);
+        if was_rec != res.is_ok() {
+            self.err = Some((
+                "stop-matches-active".to_owned(),
+                format!("was_rec={was_rec} but RecordStop res={res:?}"),
+            ));
+            return;
+        }
+        if self.mgr.is_recording() {
+            self.err = Some((
+                "stop-clears-recording".to_owned(),
+                "still recording after RecordStop".to_owned(),
+            ));
+        }
+    }
+
+    fn toggle_recording(&mut self, output: &CaptureOutput, target: RegionCase, fps: u32) {
+        let was_rec = self.mgr.is_recording();
+        let res = output.send(
+            &mut self.mgr,
+            CaptureAction::RecordToggle {
+                target: to_target(target),
+                include_cursor: false,
+                audio: CaptureAudioMode::None,
+                fps,
+            },
+        );
+        if was_rec && res.is_err() {
+            self.err = Some((
+                "toggle-stops-active".to_owned(),
+                format!("RecordToggle failed to stop active recording: {res:?}"),
+            ));
+        }
+    }
+
+    fn open_overlay(&mut self, output: &CaptureOutput) {
+        let res = output.send(
+            &mut self.mgr,
+            CaptureAction::Overlay {
+                mode: Some(CaptureOverlayMode::Screenshot),
+            },
+        );
+        if !matches!(
+            res,
+            Ok(CaptureActionOutcome::OpenOverlay {
+                mode: CaptureOverlayMode::Screenshot
+            })
+        ) {
+            self.err = Some(("open-overlay".to_owned(), format!("got {res:?}")));
+        }
+    }
+}
+
 impl Host for CaptureHost {
     type App = CaptureApp;
     type Action = CaptureModelAction;
@@ -184,7 +444,10 @@ impl Host for CaptureHost {
         app.err = None;
         let wins = sample_windows();
         let output_size = Size::new(1920, 1080);
-
+        let output = CaptureOutput {
+            size: output_size,
+            windows: wins,
+        };
         match action {
             CaptureModelAction::ResolveRegion {
                 out_w,
@@ -192,211 +455,18 @@ impl Host for CaptureHost {
                 target,
                 even_dimensions,
             } => {
-                let sz = Size::new(out_w, out_h);
-                let tgt = to_target(target);
-                let res = resolve_target_region(tgt, sz, &wins, even_dimensions);
-                match res {
-                    Ok(([x, y, w, h], _only_win)) => {
-                        // Invariant 1: non-empty & positive
-                        if x < 0 || y < 0 || w <= 0 || h <= 0 {
-                            app.err = Some((
-                                "region-positive".to_owned(),
-                                format!(
-                                    "resolve_target_region({target:?}, {sz:?}, even={even_dimensions}) -> [{x},{y},{w},{h}]"
-                                ),
-                            ));
-                            return Ok(());
-                        }
-                        // Invariant 2: even_dimensions => w and h are even >= 2
-                        if even_dimensions && (w % 2 != 0 || h % 2 != 0 || w < 2 || h < 2) {
-                            app.err = Some((
-                                "region-even-dims".to_owned(),
-                                format!("even_dimensions=true returned [{x},{y},{w},{h}]"),
-                            ));
-                            return Ok(());
-                        }
-                        // Invariant 3: resolved region MUST fit strictly inside the actual output_size
-                        // (so CaptureCropRect::validate((out_w, out_h)) succeeds!).
-                        if out_w > 0 && out_h > 0 {
-                            let crop = CaptureCropRect::new(x as u32, y as u32, w as u32, h as u32);
-                            if let Err(e) = crop.validate((out_w as u32, out_h as u32)) {
-                                app.err = Some((
-                                    "region-fits-actual-output".to_owned(),
-                                    format!(
-                                        "resolve_target_region({target:?}, {sz:?}, even={even_dimensions}) returned [{x},{y},{w},{h}] which fails CaptureCropRect::validate(({out_w},{out_h})): {e}"
-                                    ),
-                                ));
-                                return Ok(());
-                            }
-                        }
-                        // Invariant 4: completely disjoint off-screen regions must be rejected, not silently clamped to a 1x1 corner!
-                        if matches!(
-                            target,
-                            RegionCase::CompletelyOffLeft
-                                | RegionCase::CompletelyOffRight
-                                | RegionCase::OffScreenWindow
-                        ) {
-                            app.err = Some((
-                                "reject-disjoint-offscreen-region".to_owned(),
-                                format!(
-                                    "resolve_target_region accepted completely off-screen {target:?} as [{x},{y},{w},{h}] instead of returning Err"
-                                ),
-                            ));
-                            return Ok(());
-                        }
-                        // Invariant 5: HugeU32Width (x=-100, width=u32::MAX) spans [-100, ~4.29B)
-                        // which covers the entire output width 0..out_w (modulo even rounding).
-                        if target == RegionCase::HugeU32Width && out_w >= 2 && out_h >= 2 {
-                            let expected_w = if even_dimensions { out_w & !1 } else { out_w };
-                            if x != 0 || w != expected_w {
-                                app.err = Some((
-                                    "huge-u32-width-covers-output".to_owned(),
-                                    format!(
-                                        "resolve_target_region(HugeU32Width, {sz:?}, even={even_dimensions}) returned [{x},{y},{w},{h}], expected x=0 w={expected_w}"
-                                    ),
-                                ));
-                                return Ok(());
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        // FullScreen on valid >= 2x2 output must never fail.
-                        if target == RegionCase::FullScreen && out_w >= 2 && out_h >= 2 {
-                            app.err = Some((
-                                "fullscreen-valid".to_owned(),
-                                format!("FullScreen failed on {sz:?}"),
-                            ));
-                        }
-                    }
-                }
+                app.err =
+                    check_region(target, (out_w, out_h), even_dimensions, &output.windows).err();
             }
-            CaptureModelAction::QueueScreenshot(case) => {
-                let path = app
-                    .dir
-                    .join(format!("shot-{}.png", app.seq))
-                    .to_string_lossy()
-                    .into_owned();
-                app.seq += 1;
-                let res = app.mgr.handle_action(
-                    CaptureAction::Screenshot {
-                        target: to_target(case),
-                        include_cursor: false,
-                        copy_to_clipboard: false,
-                        save_path: Some(path),
-                    },
-                    output_size,
-                    &wins,
-                    "wayland-tear",
-                    true,
-                );
-                if res.is_ok() && !app.mgr.has_pending_one_shot() {
-                    app.err = Some((
-                        "screenshot-sets-pending".to_owned(),
-                        "queued screenshot but has_pending_one_shot is false".to_owned(),
-                    ));
-                }
-            }
+            CaptureModelAction::QueueScreenshot(case) => app.queue_screenshot(&output, case),
             CaptureModelAction::StartRecording { target, fps } => {
-                let was_rec = app.mgr.is_recording();
-                let path = app
-                    .dir
-                    .join(format!("rec-{}.mp4", app.seq))
-                    .to_string_lossy()
-                    .into_owned();
-                app.seq += 1;
-                let res = app.mgr.handle_action(
-                    CaptureAction::RecordStart {
-                        target: to_target(target),
-                        include_cursor: true,
-                        audio: CaptureAudioMode::None,
-                        fps,
-                        save_path: Some(path),
-                    },
-                    output_size,
-                    &wins,
-                    "wayland-tear",
-                    true,
-                );
-                if was_rec && res.is_ok() {
-                    app.err = Some((
-                        "no-double-recording".to_owned(),
-                        "RecordStart succeeded while recording already active".to_owned(),
-                    ));
-                    return Ok(());
-                }
-                if res.is_ok() {
-                    let snap = app.mgr.status_snapshot();
-                    if !snap.recording || !(10..=120).contains(&snap.fps) {
-                        app.err = Some((
-                            "recording-snap-valid".to_owned(),
-                            format!("invalid recording snapshot: {snap:?}"),
-                        ));
-                    }
-                }
+                app.start_recording(&output, target, fps)
             }
-            CaptureModelAction::StopRecording => {
-                let was_rec = app.mgr.is_recording();
-                let res = app.mgr.handle_action(
-                    CaptureAction::RecordStop,
-                    output_size,
-                    &wins,
-                    "wayland-tear",
-                    true,
-                );
-                if was_rec != res.is_ok() {
-                    app.err = Some((
-                        "stop-matches-active".to_owned(),
-                        format!("was_rec={was_rec} but RecordStop res={res:?}"),
-                    ));
-                    return Ok(());
-                }
-                if app.mgr.is_recording() {
-                    app.err = Some((
-                        "stop-clears-recording".to_owned(),
-                        "still recording after RecordStop".to_owned(),
-                    ));
-                }
-            }
+            CaptureModelAction::StopRecording => app.stop_recording(&output),
             CaptureModelAction::ToggleRecording { target, fps } => {
-                let was_rec = app.mgr.is_recording();
-                let res = app.mgr.handle_action(
-                    CaptureAction::RecordToggle {
-                        target: to_target(target),
-                        include_cursor: false,
-                        audio: CaptureAudioMode::None,
-                        fps,
-                    },
-                    output_size,
-                    &wins,
-                    "wayland-tear",
-                    true,
-                );
-                if was_rec && !res.is_ok() {
-                    app.err = Some((
-                        "toggle-stops-active".to_owned(),
-                        format!("RecordToggle failed to stop active recording: {res:?}"),
-                    ));
-                }
+                app.toggle_recording(&output, target, fps)
             }
-            CaptureModelAction::OpenOverlay => {
-                let res = app.mgr.handle_action(
-                    CaptureAction::Overlay {
-                        mode: Some(CaptureOverlayMode::Screenshot),
-                    },
-                    output_size,
-                    &wins,
-                    "wayland-tear",
-                    true,
-                );
-                if !matches!(
-                    res,
-                    Ok(CaptureActionOutcome::OpenOverlay {
-                        mode: CaptureOverlayMode::Screenshot
-                    })
-                ) {
-                    app.err = Some(("open-overlay".to_owned(), format!("got {res:?}")));
-                }
-            }
+            CaptureModelAction::OpenOverlay => app.open_overlay(&output),
             CaptureModelAction::ProcessHeadless => {
                 app.mgr.process_headless_captures();
             }

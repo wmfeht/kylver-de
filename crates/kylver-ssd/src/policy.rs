@@ -147,19 +147,25 @@ impl SsdInsets {
         self.top + self.bottom
     }
 
+    fn sanitized(&self) -> Self {
+        Self {
+            left: sanitize_non_neg(self.left),
+            right: sanitize_non_neg(self.right),
+            top: sanitize_non_neg(self.top),
+            bottom: sanitize_non_neg(self.bottom),
+        }
+    }
+
     /// Computes the inner client content rectangle inside `outer`, clamping dimensions to `>= 0.0`.
     #[must_use]
     pub fn content_rect(&self, outer: Rect) -> Rect {
-        let left = sanitize_non_neg(self.left);
-        let right = sanitize_non_neg(self.right);
-        let top = sanitize_non_neg(self.top);
-        let bottom = sanitize_non_neg(self.bottom);
+        let inset = self.sanitized();
 
         Rect::new(
-            outer.x + left,
-            outer.y + top,
-            (outer.width - left - right).max(0.0),
-            (outer.height - top - bottom).max(0.0),
+            outer.x + inset.left,
+            outer.y + inset.top,
+            (outer.width - inset.left - inset.right).max(0.0),
+            (outer.height - inset.top - inset.bottom).max(0.0),
         )
     }
 
@@ -167,16 +173,13 @@ impl SsdInsets {
     /// frame rectangle.
     #[must_use]
     pub fn outer_rect(&self, content: Rect) -> Rect {
-        let left = sanitize_non_neg(self.left);
-        let right = sanitize_non_neg(self.right);
-        let top = sanitize_non_neg(self.top);
-        let bottom = sanitize_non_neg(self.bottom);
+        let inset = self.sanitized();
 
         Rect::new(
-            content.x - left,
-            content.y - top,
-            (content.width.max(0.0) + left + right).max(0.0),
-            (content.height.max(0.0) + top + bottom).max(0.0),
+            content.x - inset.left,
+            content.y - inset.top,
+            (content.width.max(0.0) + inset.left + inset.right).max(0.0),
+            (content.height.max(0.0) + inset.top + inset.bottom).max(0.0),
         )
     }
 }
@@ -615,10 +618,8 @@ mod tests {
         assert_eq!(m200.button_radius, 8.0);
     }
 
-    #[test]
-    fn from_tokens_matches_normalized_bit_for_bit_for_edge_and_non_finite_values() {
-        let mut cases = Vec::new();
-        cases.push(SemanticTokens::dark_default());
+    fn metric_edge_cases() -> [SemanticTokens; 5] {
+        let default = SemanticTokens::dark_default();
 
         let mut non_finite = SemanticTokens::dark_default();
         non_finite.base_radius = f32::NAN;
@@ -626,7 +627,6 @@ mod tests {
         non_finite.space.bar_height = f32::NAN;
         non_finite.space.xs = f32::NEG_INFINITY;
         non_finite.space.sm = f32::INFINITY;
-        cases.push(non_finite);
 
         let mut negative = SemanticTokens::dark_default();
         negative.base_radius = -12.5;
@@ -634,7 +634,6 @@ mod tests {
         negative.space.bar_height = -10.0;
         negative.space.xs = -4.0;
         negative.space.sm = -2.0;
-        cases.push(negative);
 
         let mut huge = SemanticTokens::dark_default();
         huge.base_radius = 999.0;
@@ -642,7 +641,6 @@ mod tests {
         huge.space.bar_height = 500.0;
         huge.space.xs = 250.0;
         huge.space.sm = 300.0;
-        cases.push(huge);
 
         let mut fractional = SemanticTokens::dark_default();
         fractional.base_radius = 7.25;
@@ -650,9 +648,12 @@ mod tests {
         fractional.space.bar_height = 31.5;
         fractional.space.xs = 3.25;
         fractional.space.sm = 9.75;
-        cases.push(fractional);
+        [default, non_finite, negative, huge, fractional]
+    }
 
-        for raw in &cases {
+    #[test]
+    fn from_tokens_matches_normalized_bit_for_bit_for_edge_and_non_finite_values() {
+        for raw in &metric_edge_cases() {
             let direct = SsdMetrics::from_tokens(raw);
             let normalized = SsdMetrics::from_tokens(&raw.clone().normalized());
             assert_eq!(

@@ -415,6 +415,10 @@ impl Dispatch<KylverShellPanelV1, PanelId> for KylverState {
 #[cfg(test)]
 pub(super) mod test_client {
     use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+    use wayland_protocols::xdg::shell::client::{
+        xdg_surface::{self, XdgSurface},
+        xdg_wm_base::{self, XdgWmBase},
+    };
 
     pub struct TestDispatch;
 
@@ -435,6 +439,40 @@ pub(super) mod test_client {
             qh: &QueueHandle<C>,
         ) {
             client.handle(event, data, (proxy, qh));
+        }
+    }
+
+    /// Test clients that answer XDG pings and acknowledge surface configurations.
+    pub trait XdgTestClient {
+        /// Called after acknowledging each configure event.
+        fn configured(&mut self) {}
+    }
+
+    impl<C: XdgTestClient> HandleEvent<XdgWmBase> for C {
+        fn handle(
+            &mut self,
+            ev: xdg_wm_base::Event,
+            (): &(),
+            (wm, _): (&XdgWmBase, &QueueHandle<Self>),
+        ) {
+            if let xdg_wm_base::Event::Ping { serial } = ev {
+                wm.pong(serial);
+            }
+        }
+    }
+
+    impl<C: XdgTestClient> HandleEvent<XdgSurface> for C {
+        fn handle(
+            &mut self,
+            ev: xdg_surface::Event,
+            (): &(),
+            (xdg, _): (&XdgSurface, &QueueHandle<Self>),
+        ) {
+            let xdg_surface::Event::Configure { serial } = ev else {
+                return;
+            };
+            xdg.ack_configure(serial);
+            self.configured();
         }
     }
 }

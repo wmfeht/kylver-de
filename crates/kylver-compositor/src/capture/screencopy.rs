@@ -2,7 +2,7 @@
 
 use super::{
     CaptureManager, KylverState, OutputId, ScreencopyFrameId, ScreencopyFrameSpec,
-    output_render_target_spec, validate_and_scale_screencopy_region, write_rgba_to_shm_argb8888,
+    output_render_target_spec, region::OutputMapping, write_rgba_to_shm_argb8888,
 };
 use crate::{backend::scene::OutputRenderTargetSpec, output_registry::ManagedOutput};
 use kylver_gpu::{CaptureReadbackResult, DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888};
@@ -83,6 +83,8 @@ impl FrameRequest {
     }
 }
 
+/// Maps an output-local logical region to physical pixels, or uses the entire output if omitted.
+/// Rejects negative origins, non-positive extents and regions outside the logical bounds.
 fn resolve_region(
     request: Option<[i32; 4]>,
     managed: &ManagedOutput,
@@ -90,7 +92,7 @@ fn resolve_region(
 ) -> Option<[i32; 4]> {
     let logical_size = managed.logical_size();
     let output_size = target.physical_size;
-    let Some([x, y, width, height]) = request else {
+    let Some(logical_region) = request else {
         return Some([
             0,
             0,
@@ -99,14 +101,15 @@ fn resolve_region(
         ]);
     };
     let output_transform = target.transform;
-    let region = validate_and_scale_screencopy_region(
-        [x, y, width, height],
+    let mapping = OutputMapping {
         logical_size,
-        output_size,
-        target.scale,
-        output_transform,
-    );
+        physical_size: output_size,
+        scale: target.scale,
+        transform: output_transform,
+    };
+    let region = mapping.map_region(logical_region);
     if region.is_none() {
+        let [x, y, width, height] = logical_region;
         debug!(
             output = %managed.info.name,
             x,

@@ -72,6 +72,311 @@ pub struct WorkflowSnap {
     pub override_count: usize,
 }
 
+fn nonfinite_resize(action: &Action) -> Option<(String, String)> {
+    match action {
+        Action::ResizeFocused { dx, dy } if !dx.is_finite() || !dy.is_finite() => Some((
+            "workflow-resize-finite".to_owned(),
+            format!("ResizeFocused produced non-finite ({dx}, {dy})"),
+        )),
+        Action::ResizeMaster { delta } if !delta.is_finite() => Some((
+            "workflow-resize-master-finite".to_owned(),
+            format!("ResizeMaster produced non-finite {delta}"),
+        )),
+        _ => None,
+    }
+}
+
+impl WorkflowApp {
+    fn dispatch(&mut self, chord_str: &str) {
+        let Ok(chord) = KeyChord::parse(chord_str) else {
+            return;
+        };
+        let dispatched = match self.bundled_plugin.trigger(&chord, &self.ctx) {
+            Ok(v) => v,
+            Err(e) => {
+                self.err = Some((
+                    "bundled-workflow-trigger-error".to_owned(),
+                    format!("trigger({chord_str}) failed: {e}"),
+                ));
+                return;
+            }
+        };
+
+        if let Some(error) = dispatched.iter().flatten().find_map(nonfinite_resize) {
+            self.err = Some(error);
+            return;
+        }
+        if self.active_overrides.bindings.is_empty() {
+            self.check_default_binding(chord_str, dispatched);
+        }
+    }
+
+    fn check_default_binding(&mut self, chord: &str, dispatched: Option<Vec<Action>>) {
+        let is_scroll = self.ctx.active_layout == "kylver.scroll";
+        let step = self
+            .active_overrides
+            .resize_step_px
+            .map(|s| s.clamp(MIN_RESIZE_STEP_PX, MAX_RESIZE_STEP_PX))
+            .unwrap_or(64) as f32;
+
+        let (name, expected) = match (chord, is_scroll) {
+            ("Mod+Left", true) => (
+                "dispatch-mod-left",
+                Some(vec![Action::FocusDirection(Direction::Left)]),
+            ),
+            ("Mod+Left", false) => (
+                "dispatch-mod-left",
+                Some(vec![Action::ResizeFocused { dx: -step, dy: 0.0 }]),
+            ),
+            ("Mod+R", true) => (
+                "dispatch-mod-r",
+                Some(vec![Action::LayoutCommand {
+                    command: "switch_preset_column_width".to_owned(),
+                    args: BTreeMap::new(),
+                }]),
+            ),
+            ("Mod+R", false) => ("dispatch-mod-r", None),
+            ("Mod+F", true) => (
+                "dispatch-mod-f",
+                Some(vec![Action::LayoutCommand {
+                    command: "maximize_column".to_owned(),
+                    args: BTreeMap::new(),
+                }]),
+            ),
+            ("Mod+F", false) => ("dispatch-mod-f", Some(vec![Action::ToggleFocusedFloating])),
+            ("Mod+Return", _) => (
+                "dispatch-mod-return",
+                Some(vec![Action::Spawn {
+                    program: self.ctx.terminal.clone(),
+                    args: Vec::new(),
+                }]),
+            ),
+            _ => return,
+        };
+        if dispatched != expected {
+            let context = if chord == "Mod+Return" {
+                String::new()
+            } else {
+                format!(" on {}", self.ctx.active_layout)
+            };
+            self.err = Some((
+                name.to_owned(),
+                format!("{chord}{context} got {dispatched:?}, expected {expected:?}"),
+            ));
+        }
+    }
+
+    fn save_and_reload(&mut self) {
+        if let Err(e) = self.pending_overrides.save_atomic(&self.keybinds_path) {
+            self.err = Some(("save-keybinds-atomic".to_owned(), format!("{e}")));
+            return;
+        }
+        let loaded = match KeybindOverrides::load_from_path(&self.keybinds_path) {
+            Ok(v) => v,
+            Err(e) => {
+                self.err = Some(("load-keybinds-after-save".to_owned(), format!("{e}")));
+                return;
+            }
+        };
+        match LuauWorkflowPlugin::load_dir_with_budget_and_overrides(
+            &self.bundled_keybinds_dir,
+            DEBUG_BUDGET,
+            &loaded,
+        ) {
+            Ok(p) => {
+                self.bundled_plugin = p;
+                self.active_overrides = loaded;
+            }
+            Err(e) => {
+                self.err = Some((
+                    "reload-bundled-with-overrides".to_owned(),
+                    format!("failed to reload bundled keybinds with overrides: {e}"),
+                ));
+                return;
+            }
+        }
+        self.registry.rescan_and_reload();
+        self.check_launcher_rebind();
+    }
+
+    fn launcher_chord_available(&self, raw_chord: &str, parsed: &KeyChord) -> bool {
+        let ws_up_moved = self
+            .active_overrides
+            .bindings
+            .get("workspace_up")
+            .is_some_and(|c| KeyChord::parse(c).ok().as_ref() != Some(parsed));
+        let is_unique_rebind = raw_chord.eq_ignore_ascii_case("Mod+D")
+            || (raw_chord.eq_ignore_ascii_case("Mod+Prior") && ws_up_moved)
+            || (raw_chord.eq_ignore_ascii_case("Mod+Page_Up") && ws_up_moved);
+        let other_collides = self.active_overrides.bindings.iter().any(|(k, v)| {
+            k != "launcher_toggle" && KeyChord::parse(v).ok().as_ref() == Some(parsed)
+        });
+        is_unique_rebind && !other_collides
+    }
+
+    fn check_launcher_rebind(&mut self) {
+        let Some(raw_chord) = self.active_overrides.bindings.get("launcher_toggle") else {
+            return;
+        };
+        let Ok(parsed) = KeyChord::parse(raw_chord) else {
+            return;
+        };
+        if !self.launcher_chord_available(raw_chord, &parsed) {
+            return;
+        }
+        let got = self
+            .bundled_plugin
+            .trigger(&parsed, &self.ctx)
+            .ok()
+            .flatten();
+        if got != Some(vec![Action::ToggleLauncher]) {
+            self.err = Some((
+                "rebind-launcher-takes-effect".to_owned(),
+                format!(
+                    "rebound launcher_toggle to {raw_chord:?} (overrides={:?}), but trigger returned {got:?} instead of ToggleLauncher",
+                    self.active_overrides.bindings
+                ),
+            ));
+        }
+    }
+
+    fn corrupt_and_reload(&mut self) -> Result<(), Failure> {
+        let prev = self.registry.overrides().clone();
+        fs::write(&self.keybinds_path, "[[[ corrupt keybinds toml")
+            .map_err(|e| Failure::assert("write-corrupt-kb", format!("{e}")))?;
+        self.registry.rescan_and_reload();
+        if self.registry.overrides() != &prev {
+            self.err = Some((
+                "corrupt-keybinds-preserves-prev".to_owned(),
+                format!(
+                    "corrupt keybinds.toml overwrote previous overrides:\n prev={prev:?}\n now={:?}",
+                    self.registry.overrides()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn install_plugin(&mut self, id: &str, chord: &str, action_lua: &str) -> Result<(), Failure> {
+        let dir = self.user_workflows_dir.join(id.replace('.', "_"));
+        fs::create_dir_all(&dir).map_err(|e| Failure::assert("mkdir-custom-wf", format!("{e}")))?;
+        fs::write(
+            dir.join("manifest.toml"),
+            format!(
+                "id = \"{id}\"\nname = \"{id}\"\nkind = \"workflow\"\nentry = \"wf.luau\"\ncapabilities = [\"window.manage\"]\n"
+            ),
+        )
+        .map_err(|e| Failure::assert("write-wf-manifest", format!("{e}")))?;
+        fs::write(
+            dir.join("wf.luau"),
+            format!(
+                "local M = {{}}\nfunction M.setup(kylver)\n  kylver.bind(\"{chord}\", function(_ctx)\n    return {{ {action_lua} }}\n  end)\nend\nreturn M\n"
+            ),
+        )
+        .map_err(|e| Failure::assert("write-wf-script", format!("{e}")))?;
+        self.registry.rescan_and_reload();
+        Ok(())
+    }
+
+    fn test_capability(&mut self, action_kind: CapTestAction) -> Result<(), Failure> {
+        let dir = self._tmp.path().join("cap_test_wf");
+        fs::create_dir_all(&dir).map_err(|e| Failure::assert("mkdir-cap", format!("{e}")))?;
+        fs::write(
+            dir.join("manifest.toml"),
+            "id = \"test.capgate\"\nname = \"CapGate\"\nkind = \"workflow\"\nentry = \"wf.luau\"\ncapabilities = [\"window.manage\"]\n",
+        )
+        .map_err(|e| Failure::assert("write-cap-manifest", format!("{e}")))?;
+        let (expr, expect_denied) = match action_kind {
+            CapTestAction::Spawn => ("kylver.action.spawn(\"foot\")", true),
+            CapTestAction::OpenSettings => ("kylver.action.open_settings()", true),
+            CapTestAction::Quit => ("kylver.action.quit()", true),
+            CapTestAction::ResizeFocused => ("kylver.action.resize_focused(32, 0)", true),
+            CapTestAction::ResizeMaster => ("kylver.action.resize_master(0.05)", true),
+            CapTestAction::CloseFocused => ("kylver.action.close_focused()", false),
+        };
+        fs::write(
+            dir.join("wf.luau"),
+            format!(
+                "local M = {{}}\nfunction M.setup(kylver)\n  kylver.bind(\"Mod+X\", function(_ctx)\n    return {{ {expr} }}\n  end)\nend\nreturn M\n"
+            ),
+        )
+        .map_err(|e| Failure::assert("write-cap-script", format!("{e}")))?;
+        let plugin = LuauWorkflowPlugin::load_dir_with_budget(&dir, DEBUG_BUDGET)
+            .map_err(|e| Failure::assert("load-cap-wf", format!("{e}")))?;
+        let chord = KeyChord::parse("Mod+X").unwrap();
+        let res = plugin.trigger(&chord, &self.ctx);
+        if expect_denied {
+            if !matches!(res, Err(LuauError::CapabilityDenied { .. })) {
+                self.err = Some((
+                    "capability-gate-denied".to_owned(),
+                    format!(
+                        "action {action_kind:?} with only window.manage was not CapabilityDenied: {res:?}"
+                    ),
+                ));
+            }
+        } else if !matches!(res, Ok(Some(_))) {
+            self.err = Some((
+                "capability-gate-allowed".to_owned(),
+                format!("allowed action {action_kind:?} failed: {res:?}"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn test_huge_float(&self) -> Result<(), Failure> {
+        let dir = self._tmp.path().join("huge_float_wf");
+        fs::create_dir_all(&dir).map_err(|e| Failure::assert("mkdir-hf", format!("{e}")))?;
+        fs::write(
+            dir.join("manifest.toml"),
+            "id = \"test.hugefloat\"\nname = \"HugeFloat\"\nkind = \"workflow\"\nentry = \"wf.luau\"\ncapabilities = [\"window.resize\"]\n",
+        )
+        .map_err(|e| Failure::assert("write-hf-manifest", format!("{e}")))?;
+        fs::write(
+            dir.join("wf.luau"),
+            "local M = {}\nfunction M.setup(kylver)\n  kylver.bind(\"Mod+Y\", function(_ctx)\n    return { kylver.action.resize_focused(1e300, -1e300), kylver.action.resize_master(1e300) }\n  end)\nend\nreturn M\n",
+        )
+        .map_err(|e| Failure::assert("write-hf-script", format!("{e}")))?;
+        let plugin = LuauWorkflowPlugin::load_dir_with_budget(&dir, DEBUG_BUDGET)
+            .map_err(|e| Failure::assert("load-hf-wf", format!("{e}")))?;
+        let chord = KeyChord::parse("Mod+Y").unwrap();
+        if let Ok(Some(actions)) = plugin.trigger(&chord, &self.ctx)
+            && let Some((_, message)) = actions.iter().find_map(nonfinite_resize)
+        {
+            return Err(Failure::assert("workflow-huge-f64-to-f32-finite", message));
+        }
+        Ok(())
+    }
+
+    fn test_fallback(&mut self, chord_str: &str) {
+        if let Ok(chord) = KeyChord::parse(chord_str) {
+            let res = self.fallback_registry.dispatch_key(&chord, &self.ctx);
+            let (name, expected) = match chord_str {
+                "Mod+W" => ("fallback-mod-w", Action::CloseFocused),
+                "Mod+O" => ("fallback-mod-o", Action::ToggleOverview),
+                "Mod+Space" => ("fallback-mod-space", Action::ToggleLauncher),
+                "Print" => (
+                    "fallback-print",
+                    Action::OpenCaptureOverlay {
+                        mode: Some("screenshot".to_owned()),
+                    },
+                ),
+                "Mod+Shift+E" => ("fallback-quit", Action::Quit),
+                "Ctrl+A" if res.is_some() => {
+                    self.err = Some((
+                        "fallback-unbound-none".to_owned(),
+                        format!("Ctrl+A got {res:?}"),
+                    ));
+                    return;
+                }
+                _ => return,
+            };
+            if res != Some(vec![expected]) {
+                self.err = Some((name.to_owned(), format!("got {res:?}")));
+            }
+        }
+    }
+}
+
 pub struct WorkflowHost;
 
 impl Host for WorkflowHost {
@@ -145,126 +450,7 @@ impl Host for WorkflowHost {
             WorkflowAction::SetTerminal(term) => {
                 app.ctx.terminal = term;
             }
-            WorkflowAction::DispatchChord(chord_str) => {
-                let Ok(chord) = KeyChord::parse(&chord_str) else {
-                    return Ok(());
-                };
-                let dispatched = match app.bundled_plugin.trigger(&chord, &app.ctx) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        app.err = Some((
-                            "bundled-workflow-trigger-error".to_owned(),
-                            format!("trigger({chord_str}) failed: {e}"),
-                        ));
-                        return Ok(());
-                    }
-                };
-                // Verify any returned ResizeFocused / ResizeMaster has finite deltas
-                if let Some(ref actions) = dispatched {
-                    for a in actions {
-                        match a {
-                            Action::ResizeFocused { dx, dy } => {
-                                if !dx.is_finite() || !dy.is_finite() {
-                                    app.err = Some((
-                                        "workflow-resize-finite".to_owned(),
-                                        format!("ResizeFocused produced non-finite ({dx}, {dy})"),
-                                    ));
-                                    return Ok(());
-                                }
-                            }
-                            Action::ResizeMaster { delta } => {
-                                if !delta.is_finite() {
-                                    app.err = Some((
-                                        "workflow-resize-master-finite".to_owned(),
-                                        format!("ResizeMaster produced non-finite {delta}"),
-                                    ));
-                                    return Ok(());
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-
-                // When overrides.bindings is empty, verify exact context-sensitive dispatch
-                if app.active_overrides.bindings.is_empty() {
-                    let is_scroll = app.ctx.active_layout == "kylver.scroll";
-                    let step = app
-                        .active_overrides
-                        .resize_step_px
-                        .map(|s| s.clamp(MIN_RESIZE_STEP_PX, MAX_RESIZE_STEP_PX))
-                        .unwrap_or(64) as f32;
-                    match chord_str.as_str() {
-                        "Mod+Left" => {
-                            let expected = if is_scroll {
-                                Some(vec![Action::FocusDirection(Direction::Left)])
-                            } else {
-                                Some(vec![Action::ResizeFocused { dx: -step, dy: 0.0 }])
-                            };
-                            if dispatched != expected {
-                                app.err = Some((
-                                    "dispatch-mod-left".to_owned(),
-                                    format!(
-                                        "Mod+Left on {} got {dispatched:?}, expected {expected:?}",
-                                        app.ctx.active_layout
-                                    ),
-                                ));
-                            }
-                        }
-                        "Mod+R" => {
-                            let expected = if is_scroll {
-                                Some(vec![Action::LayoutCommand {
-                                    command: "switch_preset_column_width".to_owned(),
-                                    args: BTreeMap::new(),
-                                }])
-                            } else {
-                                None
-                            };
-                            if dispatched != expected {
-                                app.err = Some((
-                                    "dispatch-mod-r".to_owned(),
-                                    format!(
-                                        "Mod+R on {} got {dispatched:?}, expected {expected:?}",
-                                        app.ctx.active_layout
-                                    ),
-                                ));
-                            }
-                        }
-                        "Mod+F" => {
-                            let expected = if is_scroll {
-                                Some(vec![Action::LayoutCommand {
-                                    command: "maximize_column".to_owned(),
-                                    args: BTreeMap::new(),
-                                }])
-                            } else {
-                                Some(vec![Action::ToggleFocusedFloating])
-                            };
-                            if dispatched != expected {
-                                app.err = Some((
-                                    "dispatch-mod-f".to_owned(),
-                                    format!(
-                                        "Mod+F on {} got {dispatched:?}, expected {expected:?}",
-                                        app.ctx.active_layout
-                                    ),
-                                ));
-                            }
-                        }
-                        "Mod+Return" => {
-                            let expected = Some(vec![Action::Spawn {
-                                program: app.ctx.terminal.clone(),
-                                args: Vec::new(),
-                            }]);
-                            if dispatched != expected {
-                                app.err = Some((
-                                    "dispatch-mod-return".to_owned(),
-                                    format!("Mod+Return got {dispatched:?}, expected {expected:?}"),
-                                ));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            WorkflowAction::DispatchChord(chord) => app.dispatch(&chord),
             WorkflowAction::SetOverrideBinding { action_id, chord } => {
                 app.pending_overrides.bindings.insert(action_id, chord);
             }
@@ -274,229 +460,23 @@ impl Host for WorkflowHost {
             WorkflowAction::SetResizeStep(step) => {
                 app.pending_overrides.resize_step_px = step;
             }
-            WorkflowAction::SaveOverridesAndReload => {
-                if let Err(e) = app.pending_overrides.save_atomic(&app.keybinds_path) {
-                    app.err = Some(("save-keybinds-atomic".to_owned(), format!("{e}")));
-                    return Ok(());
-                }
-                let loaded = match KeybindOverrides::load_from_path(&app.keybinds_path) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        app.err = Some(("load-keybinds-after-save".to_owned(), format!("{e}")));
-                        return Ok(());
-                    }
-                };
-                match LuauWorkflowPlugin::load_dir_with_budget_and_overrides(
-                    &app.bundled_keybinds_dir,
-                    DEBUG_BUDGET,
-                    &loaded,
-                ) {
-                    Ok(p) => {
-                        app.bundled_plugin = p;
-                        app.active_overrides = loaded;
-                    }
-                    Err(e) => {
-                        app.err = Some((
-                            "reload-bundled-with-overrides".to_owned(),
-                            format!("failed to reload bundled keybinds with overrides: {e}"),
-                        ));
-                        return Ok(());
-                    }
-                }
-                app.registry.rescan_and_reload();
-
-                // Check: if user rebound `launcher_toggle` to a chord that doesn't collide
-                // with another overridden or default action, dispatching it must trigger ToggleLauncher!
-                if let Some(raw_chord) = app.active_overrides.bindings.get("launcher_toggle")
-                    && let Ok(parsed) = KeyChord::parse(raw_chord)
-                {
-                    let ws_up_moved = app
-                        .active_overrides
-                        .bindings
-                        .get("workspace_up")
-                        .is_some_and(|c| KeyChord::parse(c).ok().as_ref() != Some(&parsed));
-                    let is_unique_rebind = raw_chord.eq_ignore_ascii_case("Mod+D")
-                        || (raw_chord.eq_ignore_ascii_case("Mod+Prior") && ws_up_moved)
-                        || (raw_chord.eq_ignore_ascii_case("Mod+Page_Up") && ws_up_moved);
-                    let other_collides = app.active_overrides.bindings.iter().any(|(k, v)| {
-                        k != "launcher_toggle" && KeyChord::parse(v).ok().as_ref() == Some(&parsed)
-                    });
-                    if is_unique_rebind && !other_collides {
-                        let got = app.bundled_plugin.trigger(&parsed, &app.ctx).ok().flatten();
-                        if got != Some(vec![Action::ToggleLauncher]) {
-                            app.err = Some((
-                                "rebind-launcher-takes-effect".to_owned(),
-                                format!(
-                                    "rebound launcher_toggle to {raw_chord:?} (overrides={:?}), but trigger returned {got:?} instead of ToggleLauncher",
-                                    app.active_overrides.bindings
-                                ),
-                            ));
-                        }
-                    }
-                }
-            }
-            WorkflowAction::CorruptKeybindsTomlAndReload => {
-                let prev = app.registry.overrides().clone();
-                fs::write(&app.keybinds_path, "[[[ corrupt keybinds toml")
-                    .map_err(|e| Failure::assert("write-corrupt-kb", format!("{e}")))?;
-                app.registry.rescan_and_reload();
-                if app.registry.overrides() != &prev {
-                    app.err = Some((
-                        "corrupt-keybinds-preserves-prev".to_owned(),
-                        format!(
-                            "corrupt keybinds.toml overwrote previous overrides:\n prev={prev:?}\n now={:?}",
-                            app.registry.overrides()
-                        ),
-                    ));
-                }
-            }
+            WorkflowAction::SaveOverridesAndReload => app.save_and_reload(),
+            WorkflowAction::CorruptKeybindsTomlAndReload => app.corrupt_and_reload()?,
             WorkflowAction::InstallCustomRegistryPlugin {
                 id,
                 chord,
                 action_lua,
-            } => {
-                let dir = app.user_workflows_dir.join(id.replace('.', "_"));
-                fs::create_dir_all(&dir)
-                    .map_err(|e| Failure::assert("mkdir-custom-wf", format!("{e}")))?;
-                fs::write(
-                    dir.join("manifest.toml"),
-                    format!(
-                        "id = \"{id}\"\nname = \"{id}\"\nkind = \"workflow\"\nentry = \"wf.luau\"\ncapabilities = [\"window.manage\"]\n"
-                    ),
-                )
-                .map_err(|e| Failure::assert("write-wf-manifest", format!("{e}")))?;
-                fs::write(
-                    dir.join("wf.luau"),
-                    format!(
-                        "local M = {{}}\nfunction M.setup(kylver)\n  kylver.bind(\"{chord}\", function(_ctx)\n    return {{ {action_lua} }}\n  end)\nend\nreturn M\n"
-                    ),
-                )
-                .map_err(|e| Failure::assert("write-wf-script", format!("{e}")))?;
-                app.registry.rescan_and_reload();
-            }
+            } => app.install_plugin(&id, &chord, &action_lua)?,
             WorkflowAction::RemoveCustomRegistryPlugin(id) => {
                 let dir = app.user_workflows_dir.join(id.replace('.', "_"));
                 let _ = fs::remove_dir_all(&dir);
                 app.registry.rescan_and_reload();
             }
             WorkflowAction::TestCapabilityGate { action_kind } => {
-                let dir = app._tmp.path().join("cap_test_wf");
-                fs::create_dir_all(&dir)
-                    .map_err(|e| Failure::assert("mkdir-cap", format!("{e}")))?;
-                fs::write(
-                    dir.join("manifest.toml"),
-                    "id = \"test.capgate\"\nname = \"CapGate\"\nkind = \"workflow\"\nentry = \"wf.luau\"\ncapabilities = [\"window.manage\"]\n",
-                )
-                .map_err(|e| Failure::assert("write-cap-manifest", format!("{e}")))?;
-                let (expr, expect_denied) = match action_kind {
-                    CapTestAction::Spawn => ("kylver.action.spawn(\"foot\")", true),
-                    CapTestAction::OpenSettings => ("kylver.action.open_settings()", true),
-                    CapTestAction::Quit => ("kylver.action.quit()", true),
-                    CapTestAction::ResizeFocused => ("kylver.action.resize_focused(32, 0)", true),
-                    CapTestAction::ResizeMaster => ("kylver.action.resize_master(0.05)", true),
-                    CapTestAction::CloseFocused => ("kylver.action.close_focused()", false),
-                };
-                fs::write(
-                    dir.join("wf.luau"),
-                    format!(
-                        "local M = {{}}\nfunction M.setup(kylver)\n  kylver.bind(\"Mod+X\", function(_ctx)\n    return {{ {expr} }}\n  end)\nend\nreturn M\n"
-                    ),
-                )
-                .map_err(|e| Failure::assert("write-cap-script", format!("{e}")))?;
-                let plugin = LuauWorkflowPlugin::load_dir_with_budget(&dir, DEBUG_BUDGET)
-                    .map_err(|e| Failure::assert("load-cap-wf", format!("{e}")))?;
-                let chord = KeyChord::parse("Mod+X").unwrap();
-                let res = plugin.trigger(&chord, &app.ctx);
-                if expect_denied {
-                    if !matches!(res, Err(LuauError::CapabilityDenied { .. })) {
-                        app.err = Some((
-                            "capability-gate-denied".to_owned(),
-                            format!(
-                                "action {action_kind:?} with only window.manage was not CapabilityDenied: {res:?}"
-                            ),
-                        ));
-                    }
-                } else if !matches!(res, Ok(Some(_))) {
-                    app.err = Some((
-                        "capability-gate-allowed".to_owned(),
-                        format!("allowed action {action_kind:?} failed: {res:?}"),
-                    ));
-                }
+                app.test_capability(action_kind)?
             }
-            WorkflowAction::TestHugeFloatAction => {
-                let dir = app._tmp.path().join("huge_float_wf");
-                fs::create_dir_all(&dir)
-                    .map_err(|e| Failure::assert("mkdir-hf", format!("{e}")))?;
-                fs::write(
-                    dir.join("manifest.toml"),
-                    "id = \"test.hugefloat\"\nname = \"HugeFloat\"\nkind = \"workflow\"\nentry = \"wf.luau\"\ncapabilities = [\"window.resize\"]\n",
-                )
-                .map_err(|e| Failure::assert("write-hf-manifest", format!("{e}")))?;
-                fs::write(
-                    dir.join("wf.luau"),
-                    "local M = {}\nfunction M.setup(kylver)\n  kylver.bind(\"Mod+Y\", function(_ctx)\n    return { kylver.action.resize_focused(1e300, -1e300), kylver.action.resize_master(1e300) }\n  end)\nend\nreturn M\n",
-                )
-                .map_err(|e| Failure::assert("write-hf-script", format!("{e}")))?;
-                let plugin = LuauWorkflowPlugin::load_dir_with_budget(&dir, DEBUG_BUDGET)
-                    .map_err(|e| Failure::assert("load-hf-wf", format!("{e}")))?;
-                let chord = KeyChord::parse("Mod+Y").unwrap();
-                if let Ok(Some(actions)) = plugin.trigger(&chord, &app.ctx) {
-                    for a in actions {
-                        match a {
-                            Action::ResizeFocused { dx, dy }
-                                if !dx.is_finite() || !dy.is_finite() =>
-                            {
-                                return Err(Failure::assert(
-                                    "workflow-huge-f64-to-f32-finite",
-                                    format!("ResizeFocused produced non-finite ({dx}, {dy})"),
-                                ));
-                            }
-                            Action::ResizeMaster { delta } if !delta.is_finite() => {
-                                return Err(Failure::assert(
-                                    "workflow-huge-f64-to-f32-finite",
-                                    format!("ResizeMaster produced non-finite {delta}"),
-                                ));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            WorkflowAction::TestFallbackRegistry(chord_str) => {
-                if let Ok(chord) = KeyChord::parse(&chord_str) {
-                    let res = app.fallback_registry.dispatch_key(&chord, &app.ctx);
-                    match chord_str.as_str() {
-                        "Mod+W" if res != Some(vec![Action::CloseFocused]) => {
-                            app.err = Some(("fallback-mod-w".to_owned(), format!("got {res:?}")));
-                        }
-                        "Mod+O" if res != Some(vec![Action::ToggleOverview]) => {
-                            app.err = Some(("fallback-mod-o".to_owned(), format!("got {res:?}")));
-                        }
-                        "Mod+Space" if res != Some(vec![Action::ToggleLauncher]) => {
-                            app.err =
-                                Some(("fallback-mod-space".to_owned(), format!("got {res:?}")));
-                        }
-                        "Print"
-                            if res
-                                != Some(vec![Action::OpenCaptureOverlay {
-                                    mode: Some("screenshot".to_owned()),
-                                }]) =>
-                        {
-                            app.err = Some(("fallback-print".to_owned(), format!("got {res:?}")));
-                        }
-                        "Mod+Shift+E" if res != Some(vec![Action::Quit]) => {
-                            app.err = Some(("fallback-quit".to_owned(), format!("got {res:?}")));
-                        }
-                        "Ctrl+A" if res.is_some() => {
-                            app.err = Some((
-                                "fallback-unbound-none".to_owned(),
-                                format!("Ctrl+A got {res:?}"),
-                            ));
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            WorkflowAction::TestHugeFloatAction => app.test_huge_float()?,
+            WorkflowAction::TestFallbackRegistry(chord) => app.test_fallback(&chord),
         }
         Ok(())
     }
@@ -513,6 +493,70 @@ impl Host for WorkflowHost {
 }
 
 pub struct LuauWorkflowsTest;
+
+fn override_choices(out: &mut Vec<Choice<WorkflowAction>>) {
+    for (action_id, chord) in [
+        ("launcher_toggle", "Mod+D"),
+        ("launcher_toggle", "Mod+Prior"),
+        ("launcher_toggle", "Mod+Page_Up"),
+        ("workspace_up", "Mod+Q"),
+        ("window_close", "Mod+Shift+Q"),
+        ("terminal_open", "invalid++chord"),
+    ] {
+        out.push(Choice::exact(WorkflowAction::SetOverrideBinding {
+            action_id: action_id.to_owned(),
+            chord: chord.to_owned(),
+        }));
+    }
+    for action_id in ["launcher_toggle", "workspace_up", "window_close"] {
+        out.push(Choice::exact(WorkflowAction::RemoveOverrideBinding(
+            action_id.to_owned(),
+        )));
+    }
+    for step in [None, Some(-10), Some(16), Some(48), Some(500)] {
+        out.push(Choice::exact(WorkflowAction::SetResizeStep(step)));
+    }
+    out.push(Choice::exact(WorkflowAction::SaveOverridesAndReload).weight(3));
+    out.push(Choice::exact(WorkflowAction::CorruptKeybindsTomlAndReload));
+}
+
+fn registry_choices(out: &mut Vec<Choice<WorkflowAction>>) {
+    out.push(Choice::exact(WorkflowAction::InstallCustomRegistryPlugin {
+        id: "z.custom".to_owned(),
+        chord: "Mod+Z".to_owned(),
+        action_lua: "kylver.action.toggle_overview()".to_owned(),
+    }));
+    out.push(Choice::exact(WorkflowAction::RemoveCustomRegistryPlugin(
+        "z.custom".to_owned(),
+    )));
+
+    for kind in [
+        CapTestAction::Spawn,
+        CapTestAction::OpenSettings,
+        CapTestAction::Quit,
+        CapTestAction::ResizeFocused,
+        CapTestAction::ResizeMaster,
+        CapTestAction::CloseFocused,
+    ] {
+        out.push(Choice::exact(WorkflowAction::TestCapabilityGate {
+            action_kind: kind,
+        }));
+    }
+    out.push(Choice::exact(WorkflowAction::TestHugeFloatAction));
+
+    for chord in [
+        "Mod+W",
+        "Mod+O",
+        "Mod+Space",
+        "Print",
+        "Mod+Shift+E",
+        "Ctrl+A",
+    ] {
+        out.push(Choice::exact(WorkflowAction::TestFallbackRegistry(
+            chord.to_owned(),
+        )));
+    }
+}
 
 impl Test for LuauWorkflowsTest {
     type State = ();
@@ -536,7 +580,7 @@ impl Test for LuauWorkflowsTest {
         Hosts::new().host("wf", WorkflowHost)
     }
 
-    fn state(&self) -> () {}
+    fn state(&self) {}
 
     fn choices(&self, _w: &World<'_, ()>) -> Vec<Choice<WorkflowAction>> {
         let mut out = Vec::new();
@@ -580,65 +624,8 @@ impl Test for LuauWorkflowsTest {
             )));
         }
 
-        for (action_id, chord) in [
-            ("launcher_toggle", "Mod+D"),
-            ("launcher_toggle", "Mod+Prior"),
-            ("launcher_toggle", "Mod+Page_Up"),
-            ("workspace_up", "Mod+Q"),
-            ("window_close", "Mod+Shift+Q"),
-            ("terminal_open", "invalid++chord"),
-        ] {
-            out.push(Choice::exact(WorkflowAction::SetOverrideBinding {
-                action_id: action_id.to_owned(),
-                chord: chord.to_owned(),
-            }));
-        }
-        for action_id in ["launcher_toggle", "workspace_up", "window_close"] {
-            out.push(Choice::exact(WorkflowAction::RemoveOverrideBinding(
-                action_id.to_owned(),
-            )));
-        }
-        for step in [None, Some(-10), Some(16), Some(48), Some(500)] {
-            out.push(Choice::exact(WorkflowAction::SetResizeStep(step)));
-        }
-        out.push(Choice::exact(WorkflowAction::SaveOverridesAndReload).weight(3));
-        out.push(Choice::exact(WorkflowAction::CorruptKeybindsTomlAndReload));
-
-        out.push(Choice::exact(WorkflowAction::InstallCustomRegistryPlugin {
-            id: "z.custom".to_owned(),
-            chord: "Mod+Z".to_owned(),
-            action_lua: "kylver.action.toggle_overview()".to_owned(),
-        }));
-        out.push(Choice::exact(WorkflowAction::RemoveCustomRegistryPlugin(
-            "z.custom".to_owned(),
-        )));
-
-        for kind in [
-            CapTestAction::Spawn,
-            CapTestAction::OpenSettings,
-            CapTestAction::Quit,
-            CapTestAction::ResizeFocused,
-            CapTestAction::ResizeMaster,
-            CapTestAction::CloseFocused,
-        ] {
-            out.push(Choice::exact(WorkflowAction::TestCapabilityGate {
-                action_kind: kind,
-            }));
-        }
-        out.push(Choice::exact(WorkflowAction::TestHugeFloatAction));
-
-        for chord in [
-            "Mod+W",
-            "Mod+O",
-            "Mod+Space",
-            "Print",
-            "Mod+Shift+E",
-            "Ctrl+A",
-        ] {
-            out.push(Choice::exact(WorkflowAction::TestFallbackRegistry(
-                chord.to_owned(),
-            )));
-        }
+        override_choices(&mut out);
+        registry_choices(&mut out);
 
         out
     }

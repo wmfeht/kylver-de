@@ -1,11 +1,22 @@
-use std::collections::BTreeSet;
+mod invariants;
 
 use kylver_core::{
-    Action, ActiveGrab, CompositorState, Direction, Effect, MAX_MASTER_RATIO, MIN_MASTER_RATIO,
-    Rect, ResizeEdges, Size, WindowId, reduce,
+    Action, CloseOverviewMode, CompositorState, Direction, Effect, OverviewState, Rect,
+    ResizeEdges, Size, WindowId, WindowPose, WindowState, reduce,
 };
 use serde::{Deserialize, Serialize};
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
+
+// Windows created during global overview start with a default pose. Closing it
+// restores that pose until their workspace is laid out on a visible output.
+pub(super) fn valid_pose_size(state: &CompositorState, win: &WindowState) -> bool {
+    let pose = &win.desired_pose;
+    if pose.hidden || positive_size(&pose.rect) {
+        return true;
+    }
+    let offscreen = !state.is_overview_active() && !state.is_workspace_visible(win.workspace);
+    offscreen && win.desired_pose == WindowPose::default()
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum CoreAction {
@@ -105,6 +116,202 @@ pub struct CoreApp {
     pub post_check_err: Option<(String, String)>,
 }
 
+fn positive_size(rect: &Rect) -> bool {
+    rect.width > 0.0 && rect.height > 0.0
+}
+
+fn close_mode(confirm: bool) -> CloseOverviewMode {
+    if confirm {
+        CloseOverviewMode::Confirm
+    } else {
+        CloseOverviewMode::Cancel
+    }
+}
+
+fn window_metadata(id: u64, title: String) -> Action {
+    Action::WindowMetadataChanged {
+        id: WindowId(id),
+        app_id: format!("app.{title}"),
+        title,
+    }
+}
+
+impl CoreApp {
+    fn configured_window(&self) -> bool {
+        self.last_effects
+            .iter()
+            .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+    }
+}
+
+fn check_layout_effects(
+    app: &mut CoreApp,
+    is_same_ws_switch: bool,
+    pre_active_ws: u32,
+    pre_active_layout: &str,
+) {
+    // Switching to the already-active workspace via hotkey (Mod+1..5) must never swap layout.
+    if is_same_ws_switch && app.state.active_layout_id() != pre_active_layout {
+        app.post_check_err = Some((
+            "switch-same-workspace-no-layout-cycle".to_owned(),
+            format!(
+                "SwitchWorkspace({pre_active_ws}) unexpectedly changed layout from {pre_active_layout} to {}",
+                app.state.active_layout_id()
+            ),
+        ));
+    }
+
+    // Critical invariant: while overview is active, never emit ConfigureWindow size changes.
+    if app.state.is_overview_active() && app.configured_window() {
+        app.post_check_err = Some((
+            "overview-no-configure".to_owned(),
+            format!(
+                "emitted ConfigureWindow while overview active: {:?}",
+                app.last_effects
+            ),
+        ));
+    }
+}
+
+impl CoreAction {
+    fn into_action(self, state: &mut CompositorState) -> Action {
+        use CoreAction::*;
+        match self {
+            AddWindow => Action::WindowAdded {
+                id: state.allocate_window_id(),
+            },
+            RemoveWindow(id) => Action::WindowRemoved { id: WindowId(id) },
+            SwitchWorkspace(ws) => Action::SwitchWorkspace(ws),
+            FocusWorkspaceDelta(d) => Action::FocusWorkspaceDelta(d),
+            FocusWorkspacePrevious => Action::FocusWorkspacePrevious,
+            MoveFocusedToWorkspace(ws) => Action::MoveFocusedToWorkspace(ws),
+            MoveWindowsToWorkspace { ids, ws } => Action::MoveWindowsToWorkspace {
+                windows: ids.into_iter().map(WindowId).collect(),
+                workspace: ws,
+            },
+            FocusWindow(id) => Action::FocusWindow { id: WindowId(id) },
+            FocusNext => Action::FocusNext,
+            FocusPrev => Action::FocusPrev,
+            FocusDirection(d) => Action::FocusDirection(d.into()),
+            MoveDirection(d) => Action::MoveDirection(d.into()),
+            SwapMaster => Action::SwapMaster,
+            ToggleFloating(id) => Action::ToggleFloating { id: WindowId(id) },
+            ToggleFocusedFloating => Action::ToggleFocusedFloating,
+            ToggleFullscreen => Action::ToggleFullscreen,
+            SetFullscreen { id, fullscreen } => Action::SetFullscreen {
+                id: WindowId(id),
+                fullscreen,
+            },
+            SwitchFocusFloatingTiling => Action::SwitchFocusBetweenFloatingAndTiling,
+            ResizeMaster(pct) => Action::ResizeMaster {
+                delta: (pct as f32) / 100.0,
+            },
+            ResizeFocused { dx, dy } => Action::ResizeFocused {
+                dx: dx as f32,
+                dy: dy as f32,
+            },
+            BeginMove { id, x, y } => Action::BeginMove {
+                window: WindowId(id),
+                pointer: (x as f32, y as f32),
+            },
+            BeginResize { id, x, y } => Action::BeginResize {
+                window: WindowId(id),
+                pointer: (x as f32, y as f32),
+                edges: Some(ResizeEdges::BOTTOM_RIGHT),
+            },
+            UpdateGrab { x, y } => Action::UpdateGrab {
+                pointer: (x as f32, y as f32),
+            },
+            EndGrab => Action::EndGrab,
+            OpenOverview => Action::OpenOverview,
+            CloseOverview { confirm } => Action::CloseOverview {
+                mode: close_mode(confirm),
+            },
+            OverviewSelectDelta(d) => Action::OverviewSelectDelta(d),
+            OverviewSwitchWorkspaceDelta(d) => Action::OverviewSwitchWorkspaceDelta(d),
+            OverviewFilterAppend(s) => Action::OverviewFilterAppend(s),
+            OverviewFilterClear => Action::OverviewFilterClear,
+            SetWindowTitle { id, title } => window_metadata(id, title),
+            SetFloatingRect { id, x, y, w, h } => Action::SetFloatingRect {
+                id: WindowId(id),
+                rect: Rect::new(x as f32, y as f32, w as f32, h as f32),
+            },
+            CycleWorkspaceLayout => Action::CycleWorkspaceLayout,
+            OutputResized { w, h } => Action::OutputResized(Size::new(w, h)),
+            SetTopInset(inset) => Action::SetTopInset(inset),
+        }
+    }
+}
+
+fn check_confirmation(app: &mut CoreApp, pre_overview: &OverviewState) {
+    if app.state.is_overview_active() {
+        app.post_check_err = Some((
+            "overview-close-deactivates".to_owned(),
+            "overview still active after CloseOverview(confirm=true)".to_owned(),
+        ));
+    } else if let Some(sel) = pre_overview.selected
+        && missed_focus(&app.state, sel, || app.state.active_workspace())
+    {
+        app.post_check_err = Some((
+            "overview-confirm-focuses-selected".to_owned(),
+            format!(
+                "confirmed overview with selected={:?} but focused={:?}",
+                sel,
+                app.state.focused_window()
+            ),
+        ));
+    }
+}
+
+fn missed_focus(state: &CompositorState, id: WindowId, workspace: impl FnOnce() -> u32) -> bool {
+    state.window(id).is_some_and(|w| w.workspace == workspace())
+        && state.focused_window() != Some(id)
+}
+
+fn check_cancellation(app: &mut CoreApp, pre_overview: &OverviewState) {
+    if app.state.active_workspace() != pre_overview.origin_workspace {
+        app.post_check_err = Some((
+            "overview-cancel-restores-workspace".to_owned(),
+            format!(
+                "cancelled overview expected origin_workspace={} but got {}",
+                pre_overview.origin_workspace,
+                app.state.active_workspace()
+            ),
+        ));
+    } else if let Some(orig) = pre_overview.origin_window
+        && missed_focus(&app.state, orig, || pre_overview.origin_workspace)
+    {
+        app.post_check_err = Some((
+            "overview-cancel-restores-focus".to_owned(),
+            format!(
+                "cancelled overview expected origin_window={:?} but focused={:?}",
+                orig,
+                app.state.focused_window()
+            ),
+        ));
+    }
+}
+
+fn check_previous_workspace(
+    app: &mut CoreApp,
+    pre_active_ws: u32,
+    pre_prev_ws: u32,
+    overview_active: bool,
+) {
+    let can_switch = pre_prev_ws != pre_active_ws && !overview_active;
+    if can_switch && app.state.active_workspace() != pre_prev_ws {
+        app.post_check_err = Some((
+            "focus-workspace-previous".to_owned(),
+            format!(
+                "FocusWorkspacePrevious from {} (prev={}) went to {}",
+                pre_active_ws,
+                pre_prev_ws,
+                app.state.active_workspace()
+            ),
+        ));
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct CoreSnapshot {
     pub active_workspace: u32,
@@ -153,172 +360,18 @@ impl Host for CoreHost {
         let is_same_ws_switch =
             matches!(action, CoreAction::SwitchWorkspace(ws) if ws.max(1) == pre_active_ws);
 
-        let core_action = match action {
-            CoreAction::AddWindow => {
-                let id = app.state.allocate_window_id();
-                Action::WindowAdded { id }
-            }
-            CoreAction::RemoveWindow(id) => Action::WindowRemoved { id: WindowId(id) },
-            CoreAction::SwitchWorkspace(ws) => Action::SwitchWorkspace(ws),
-            CoreAction::FocusWorkspaceDelta(d) => Action::FocusWorkspaceDelta(d),
-            CoreAction::FocusWorkspacePrevious => Action::FocusWorkspacePrevious,
-            CoreAction::MoveFocusedToWorkspace(ws) => Action::MoveFocusedToWorkspace(ws),
-            CoreAction::MoveWindowsToWorkspace { ids, ws } => Action::MoveWindowsToWorkspace {
-                windows: ids.into_iter().map(WindowId).collect(),
-                workspace: ws,
-            },
-            CoreAction::FocusWindow(id) => Action::FocusWindow { id: WindowId(id) },
-            CoreAction::FocusNext => Action::FocusNext,
-            CoreAction::FocusPrev => Action::FocusPrev,
-            CoreAction::FocusDirection(d) => Action::FocusDirection(d.into()),
-            CoreAction::MoveDirection(d) => Action::MoveDirection(d.into()),
-            CoreAction::SwapMaster => Action::SwapMaster,
-            CoreAction::ToggleFloating(id) => Action::ToggleFloating { id: WindowId(id) },
-            CoreAction::ToggleFocusedFloating => Action::ToggleFocusedFloating,
-            CoreAction::ToggleFullscreen => Action::ToggleFullscreen,
-            CoreAction::SetFullscreen { id, fullscreen } => Action::SetFullscreen {
-                id: WindowId(id),
-                fullscreen,
-            },
-            CoreAction::SwitchFocusFloatingTiling => Action::SwitchFocusBetweenFloatingAndTiling,
-            CoreAction::ResizeMaster(pct) => Action::ResizeMaster {
-                delta: (pct as f32) / 100.0,
-            },
-            CoreAction::ResizeFocused { dx, dy } => Action::ResizeFocused {
-                dx: dx as f32,
-                dy: dy as f32,
-            },
-            CoreAction::BeginMove { id, x, y } => Action::BeginMove {
-                window: WindowId(id),
-                pointer: (x as f32, y as f32),
-            },
-            CoreAction::BeginResize { id, x, y } => Action::BeginResize {
-                window: WindowId(id),
-                pointer: (x as f32, y as f32),
-                edges: Some(ResizeEdges::BOTTOM_RIGHT),
-            },
-            CoreAction::UpdateGrab { x, y } => Action::UpdateGrab {
-                pointer: (x as f32, y as f32),
-            },
-            CoreAction::EndGrab => Action::EndGrab,
-            CoreAction::OpenOverview => Action::OpenOverview,
-            CoreAction::CloseOverview { confirm } => Action::CloseOverview {
-                mode: if confirm {
-                    kylver_core::CloseOverviewMode::Confirm
-                } else {
-                    kylver_core::CloseOverviewMode::Cancel
-                },
-            },
-            CoreAction::OverviewSelectDelta(d) => Action::OverviewSelectDelta(d),
-            CoreAction::OverviewSwitchWorkspaceDelta(d) => Action::OverviewSwitchWorkspaceDelta(d),
-            CoreAction::OverviewFilterAppend(s) => Action::OverviewFilterAppend(s),
-            CoreAction::OverviewFilterClear => Action::OverviewFilterClear,
-            CoreAction::SetWindowTitle { id, title } => Action::WindowMetadataChanged {
-                id: WindowId(id),
-                app_id: format!("app.{title}"),
-                title,
-            },
-            CoreAction::SetFloatingRect { id, x, y, w, h } => Action::SetFloatingRect {
-                id: WindowId(id),
-                rect: Rect::new(x as f32, y as f32, w as f32, h as f32),
-            },
-            CoreAction::CycleWorkspaceLayout => Action::CycleWorkspaceLayout,
-            CoreAction::OutputResized { w, h } => Action::OutputResized(Size::new(w, h)),
-            CoreAction::SetTopInset(inset) => Action::SetTopInset(inset),
-        };
+        let core_action = action.into_action(&mut app.state);
         app.last_effects = reduce(&mut app.state, core_action);
 
-        // Switching to the already-active workspace via hotkey (Mod+1..5) must never swap layout.
-        if is_same_ws_switch && app.state.active_layout_id() != pre_active_layout {
-            app.post_check_err = Some((
-                "switch-same-workspace-no-layout-cycle".to_owned(),
-                format!(
-                    "SwitchWorkspace({pre_active_ws}) unexpectedly changed layout from {pre_active_layout} to {}",
-                    app.state.active_layout_id()
-                ),
-            ));
-        }
-
-        // Critical invariant: while overview is active, never emit ConfigureWindow size changes.
-        if app.state.is_overview_active()
-            && app
-                .last_effects
-                .iter()
-                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
-        {
-            app.post_check_err = Some((
-                "overview-no-configure".to_owned(),
-                format!(
-                    "emitted ConfigureWindow while overview active: {:?}",
-                    app.last_effects
-                ),
-            ));
-        }
-
+        check_layout_effects(app, is_same_ws_switch, pre_active_ws, &pre_active_layout);
         if pre_overview.active && is_close_confirm {
-            if app.state.is_overview_active() {
-                app.post_check_err = Some((
-                    "overview-close-deactivates".to_owned(),
-                    "overview still active after CloseOverview(confirm=true)".to_owned(),
-                ));
-            } else if let Some(sel) = pre_overview.selected
-                && app
-                    .state
-                    .window(sel)
-                    .is_some_and(|w| w.workspace == app.state.active_workspace())
-                && app.state.focused_window() != Some(sel)
-            {
-                app.post_check_err = Some((
-                    "overview-confirm-focuses-selected".to_owned(),
-                    format!(
-                        "confirmed overview with selected={:?} but focused={:?}",
-                        sel,
-                        app.state.focused_window()
-                    ),
-                ));
-            }
+            check_confirmation(app, &pre_overview);
         }
-
         if pre_overview.active && is_close_cancel {
-            if app.state.active_workspace() != pre_overview.origin_workspace {
-                app.post_check_err = Some((
-                    "overview-cancel-restores-workspace".to_owned(),
-                    format!(
-                        "cancelled overview expected origin_workspace={} but got {}",
-                        pre_overview.origin_workspace,
-                        app.state.active_workspace()
-                    ),
-                ));
-            } else if let Some(orig) = pre_overview.origin_window
-                && app
-                    .state
-                    .window(orig)
-                    .is_some_and(|w| w.workspace == pre_overview.origin_workspace)
-                && app.state.focused_window() != Some(orig)
-            {
-                app.post_check_err = Some((
-                    "overview-cancel-restores-focus".to_owned(),
-                    format!(
-                        "cancelled overview expected origin_window={:?} but focused={:?}",
-                        orig,
-                        app.state.focused_window()
-                    ),
-                ));
-            }
+            check_cancellation(app, &pre_overview);
         }
-
-        if is_ws_prev && pre_prev_ws != pre_active_ws && !pre_overview.active {
-            if app.state.active_workspace() != pre_prev_ws {
-                app.post_check_err = Some((
-                    "focus-workspace-previous".to_owned(),
-                    format!(
-                        "FocusWorkspacePrevious from {} (prev={}) went to {}",
-                        pre_active_ws,
-                        pre_prev_ws,
-                        app.state.active_workspace()
-                    ),
-                ));
-            }
+        if is_ws_prev {
+            check_previous_workspace(app, pre_active_ws, pre_prev_ws, pre_overview.active);
         }
 
         Ok(())
@@ -362,7 +415,7 @@ impl Test for CompositorCoreTest {
         Hosts::new().host("core", CoreHost)
     }
 
-    fn state(&self) -> () {}
+    fn state(&self) {}
 
     fn choices(&self, w: &World<'_, ()>) -> Vec<Choice<CoreAction>> {
         let s = &w.app::<CoreApp>("core").state;
@@ -375,53 +428,7 @@ impl Test for CompositorCoreTest {
             .collect();
 
         let mut out = Vec::new();
-        if ids.len() < 5 {
-            out.push(Choice::exact(CoreAction::AddWindow).weight(4));
-        }
-        for &id in &ids {
-            out.push(Choice::exact(CoreAction::RemoveWindow(id)).weight(2));
-            out.push(Choice::exact(CoreAction::ToggleFloating(id)));
-            out.push(Choice::exact(CoreAction::SetFullscreen {
-                id,
-                fullscreen: true,
-            }));
-            out.push(Choice::exact(CoreAction::SetFullscreen {
-                id,
-                fullscreen: false,
-            }));
-            out.push(Choice::exact(CoreAction::BeginMove { id, x: 200, y: 200 }));
-            out.push(Choice::exact(CoreAction::BeginResize {
-                id,
-                x: 500,
-                y: 500,
-            }));
-            out.push(Choice::exact(CoreAction::SetWindowTitle {
-                id,
-                title: if id % 2 == 0 {
-                    "term".to_owned()
-                } else {
-                    "web".to_owned()
-                },
-            }));
-            out.push(Choice::exact(CoreAction::SetFloatingRect {
-                id,
-                x: 100,
-                y: 100,
-                w: 400,
-                h: 300,
-            }));
-        }
-        for &id in &active_ids {
-            out.push(Choice::exact(CoreAction::FocusWindow(id)));
-        }
-
-        if ids.len() >= 2 {
-            out.push(Choice::exact(CoreAction::MoveWindowsToWorkspace {
-                ids: vec![ids[0], ids[1]],
-                ws: 2,
-            }));
-        }
-
+        window_choices(&mut out, &ids, &active_ids);
         for ws in 1..=3 {
             out.push(Choice::exact(CoreAction::SwitchWorkspace(ws)).weight(2));
             out.push(Choice::exact(CoreAction::MoveFocusedToWorkspace(ws)));
@@ -482,239 +489,55 @@ impl Test for CompositorCoreTest {
         if let Some((ref name, ref msg)) = app.post_check_err {
             return Err(Failure::assert(name.clone(), msg.clone()));
         }
-        let s = &app.state;
+        invariants::check(app)
+    }
+}
 
-        // 1. Workspace IDs are 1-based.
-        if s.active_workspace() < 1 || s.prev_workspace() < 1 {
-            return Err(Failure::assert(
-                "workspace-id-positive",
-                format!(
-                    "active={} prev={}",
-                    s.active_workspace(),
-                    s.prev_workspace()
-                ),
-            ));
-        }
+fn window_choices(out: &mut Vec<Choice<CoreAction>>, ids: &[u64], active_ids: &[u64]) {
+    if ids.len() < 5 {
+        out.push(Choice::exact(CoreAction::AddWindow).weight(4));
+    }
+    for &id in ids {
+        out.push(Choice::exact(CoreAction::RemoveWindow(id)).weight(2));
+        out.push(Choice::exact(CoreAction::ToggleFloating(id)));
+        out.push(Choice::exact(CoreAction::SetFullscreen {
+            id,
+            fullscreen: true,
+        }));
+        out.push(Choice::exact(CoreAction::SetFullscreen {
+            id,
+            fullscreen: false,
+        }));
+        out.push(Choice::exact(CoreAction::BeginMove { id, x: 200, y: 200 }));
+        out.push(Choice::exact(CoreAction::BeginResize {
+            id,
+            x: 500,
+            y: 500,
+        }));
+        out.push(Choice::exact(CoreAction::SetWindowTitle {
+            id,
+            title: if id % 2 == 0 {
+                "term".to_owned()
+            } else {
+                "web".to_owned()
+            },
+        }));
+        out.push(Choice::exact(CoreAction::SetFloatingRect {
+            id,
+            x: 100,
+            y: 100,
+            w: 400,
+            h: 300,
+        }));
+    }
+    for &id in active_ids {
+        out.push(Choice::exact(CoreAction::FocusWindow(id)));
+    }
 
-        // 2. master_ratio is finite and within bounds.
-        let ratio = s.master_ratio();
-        if !ratio.is_finite() || ratio < MIN_MASTER_RATIO - 1e-4 || ratio > MAX_MASTER_RATIO + 1e-4
-        {
-            return Err(Failure::assert(
-                "master-ratio-bounds",
-                format!("master_ratio={ratio}"),
-            ));
-        }
-
-        // 3. window_order has no duplicates and every entry exists in windows map.
-        let mut seen = BTreeSet::new();
-        for &id in s.window_order() {
-            if !seen.insert(id) {
-                return Err(Failure::assert(
-                    "order-unique",
-                    format!("duplicate window {:?} in order", id),
-                ));
-            }
-            if s.window(id).is_none() {
-                return Err(Failure::assert(
-                    "order-exists",
-                    format!("window {:?} in order missing from map", id),
-                ));
-            }
-        }
-
-        // 4. Focused window must exist and belong to the active workspace.
-        let active_ws_windows = s.active_workspace_window_order();
-        if let Some(fid) = s.focused_window() {
-            let Some(win) = s.window(fid) else {
-                return Err(Failure::assert(
-                    "focused-exists",
-                    format!("focused window {:?} does not exist", fid),
-                ));
-            };
-            if win.workspace != s.active_workspace() {
-                return Err(Failure::assert(
-                    "focused-on-active-workspace",
-                    format!(
-                        "focused window {:?} is on ws {}, active ws is {}",
-                        fid,
-                        win.workspace,
-                        s.active_workspace()
-                    ),
-                ));
-            }
-        } else if !active_ws_windows.is_empty() {
-            return Err(Failure::assert(
-                "non-empty-active-ws-has-focus",
-                format!(
-                    "active ws {} has {} windows ({:?}) but focused is None",
-                    s.active_workspace(),
-                    active_ws_windows.len(),
-                    active_ws_windows
-                ),
-            ));
-        }
-
-        // 5. Activated flag agrees with focused_window on every window (outside overview, which
-        // intentionally suppresses ConfigureWindow).
-        if !s.is_overview_active() {
-            for &id in s.window_order() {
-                let win = s.window(id).unwrap();
-                let expected_activated = s.focused_window() == Some(id);
-                if win.activated != expected_activated {
-                    return Err(Failure::assert(
-                        "activated-matches-focus",
-                        format!(
-                            "window {:?} (ws {}) activated={} but focused={:?} (active ws {})",
-                            id,
-                            win.workspace,
-                            win.activated,
-                            s.focused_window(),
-                            s.active_workspace()
-                        ),
-                    ));
-                }
-            }
-        }
-
-        // 6. Active grab references an existing window on the active workspace, and drop target is valid.
-        if let Some(grab) = s.active_grab() {
-            let gid = s.grabbed_window().unwrap();
-            let Some(gwin) = s.window(gid) else {
-                return Err(Failure::assert(
-                    "grab-window-exists",
-                    format!("active grab references missing window {:?}", gid),
-                ));
-            };
-            if gwin.workspace != s.active_workspace() {
-                return Err(Failure::assert(
-                    "grab-window-on-active-workspace",
-                    format!(
-                        "active grab window {:?} is on ws {}, active ws is {}",
-                        gid,
-                        gwin.workspace,
-                        s.active_workspace()
-                    ),
-                ));
-            }
-            if let ActiveGrab::Move {
-                hovered_target: Some(tid),
-                ..
-            } = grab
-            {
-                if *tid == gid {
-                    return Err(Failure::assert(
-                        "grab-drop-target-not-self",
-                        format!("grabbed window {:?} is its own drop target", gid),
-                    ));
-                }
-                if s.window(*tid)
-                    .is_none_or(|tw| tw.workspace != s.active_workspace() || tw.floating)
-                {
-                    return Err(Failure::assert(
-                        "grab-drop-target-valid",
-                        format!("invalid drop target {:?}", tid),
-                    ));
-                }
-            }
-        }
-
-        // 7. Every window pose has finite geometry and positive dimensions when visible.
-        for &id in s.window_order() {
-            let win = s.window(id).unwrap();
-            let p = &win.desired_pose;
-            if !p.rect.x.is_finite()
-                || !p.rect.y.is_finite()
-                || !p.rect.width.is_finite()
-                || !p.rect.height.is_finite()
-                || !p.scale.is_finite()
-                || !p.rotation.is_finite()
-                || !p.opacity.is_finite()
-            {
-                return Err(Failure::assert(
-                    "pose-finite",
-                    format!("window {:?} has non-finite pose: {:?}", id, p),
-                ));
-            }
-            if !p.hidden && (p.rect.width <= 0.0 || p.rect.height <= 0.0) {
-                return Err(Failure::assert(
-                    "pose-positive-size",
-                    format!("visible window {:?} has non-positive rect {:?}", id, p.rect),
-                ));
-            }
-            if !win.weight.is_finite() || win.weight <= 0.0 {
-                return Err(Failure::assert(
-                    "weight-positive-finite",
-                    format!("window {:?} has invalid weight {}", id, win.weight),
-                ));
-            }
-        }
-
-        // 8. Overview state consistency.
-        let ov = s.overview();
-        if ov.active {
-            if ov.workspace != s.active_workspace() {
-                return Err(Failure::assert(
-                    "overview-workspace-matches-active",
-                    format!(
-                        "overview.workspace={} != active_workspace={}",
-                        ov.workspace,
-                        s.active_workspace()
-                    ),
-                ));
-            }
-            if ov.filter_query.trim().is_empty() && ov.items != ov.all_items {
-                return Err(Failure::assert(
-                    "overview-empty-filter-matches-all",
-                    format!(
-                        "filter_query is empty but items={:?} != all_items={:?}",
-                        ov.items, ov.all_items
-                    ),
-                ));
-            }
-            for &oid in &ov.items {
-                if s.window(oid)
-                    .is_none_or(|w| w.workspace != s.active_workspace())
-                {
-                    return Err(Failure::assert(
-                        "overview-item-valid",
-                        format!(
-                            "overview item {:?} missing or not on active ws {}",
-                            oid,
-                            s.active_workspace()
-                        ),
-                    ));
-                }
-            }
-            if let Some(sel) = ov.selected {
-                if !ov.items.contains(&sel) {
-                    return Err(Failure::assert(
-                        "overview-selected-in-items",
-                        format!("overview selected {:?} not in items {:?}", sel, ov.items),
-                    ));
-                }
-            }
-        }
-
-        // 9. SetKeyboardFocus effect (if emitted) must match final focused_window.
-        if let Some(Effect::SetKeyboardFocus { id }) = app
-            .last_effects
-            .iter()
-            .rev()
-            .find(|e| matches!(e, Effect::SetKeyboardFocus { .. }))
-        {
-            if *id != s.focused_window() {
-                return Err(Failure::assert(
-                    "focus-effect-matches-state",
-                    format!(
-                        "last SetKeyboardFocus effect was {:?} but focused_window is {:?}",
-                        id,
-                        s.focused_window()
-                    ),
-                ));
-            }
-        }
-
-        Ok(())
+    if ids.len() >= 2 {
+        out.push(Choice::exact(CoreAction::MoveWindowsToWorkspace {
+            ids: vec![ids[0], ids[1]],
+            ws: 2,
+        }));
     }
 }

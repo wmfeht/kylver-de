@@ -57,7 +57,7 @@ pub(crate) fn panel_glass_spec_from_look(
     if !t.enabled {
         return kylver_protocol::shm_ring::PanelGlassSpec::default();
     }
-    let blur_px = if t.frosted_glass && t.backdrop_blur.is_finite() && t.backdrop_blur > 0.0 {
+    let blur_px = if t.frosted_glass && t.backdrop_blur.is_finite() {
         t.backdrop_blur.round().clamp(0.0, 64.0) as u32
     } else {
         0
