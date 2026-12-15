@@ -187,7 +187,12 @@ impl ShutdownSignalWatcher {
             }
         }
 
-        let signal = if self.term.swap(false, Ordering::AcqRel) {
+        (self.take_pending_signal(drained_any), eof)
+    }
+
+    fn take_pending_signal(&self, drained_any: bool) -> Option<ReceivedSignal> {
+        // Only clear the highest-priority pending flag on each drain.
+        if self.term.swap(false, Ordering::AcqRel) {
             Some(ReceivedSignal::Term)
         } else if self.int.swap(false, Ordering::AcqRel) {
             Some(ReceivedSignal::Int)
@@ -197,8 +202,7 @@ impl ShutdownSignalWatcher {
             Some(ReceivedSignal::Term)
         } else {
             None
-        };
-        (signal, eof)
+        }
     }
 }
 
