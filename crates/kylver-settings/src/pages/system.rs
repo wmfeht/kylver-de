@@ -144,57 +144,80 @@ fn editor_integrations_section(
 ) -> Option<El> {
     let mut rows = Vec::new();
     let diag = &state.diagnostics;
-    let c = &look.kit.c;
+    let matches_value = |keywords: &str, value: &str| {
+        matches(keywords) || (!needle.is_empty() && value.to_ascii_lowercase().contains(needle))
+    };
+    if matches_value(
+        "system integrations preferred text editor visual xdg-open code nvim zed detected",
+        &diag.detected_editor,
+    ) {
+        rows.push(Some(preferred_editor_row(state)));
+    }
+    if matches_value(
+        "compositor ipc socket path connected offline kylver",
+        &diag.socket_path,
+    ) {
+        rows.push(Some(ipc_row(state)));
+    }
+    if matches_value(
+        "xdg desktop portal sync polarity dark light accent color scheme",
+        &diag.portal_accent_hex,
+    ) {
+        rows.push(Some(portal_row(state)));
+    }
+    if matches("system integrations session environment wayland desktop xdg env") {
+        rows.push(Some(session_environment_row(look)));
+    }
+    group_card(look, rows)
+}
 
-    let editor_matches =
-        matches("system integrations preferred text editor visual xdg-open code nvim zed detected")
-            || (!needle.is_empty() && diag.detected_editor.to_ascii_lowercase().contains(needle));
+fn preferred_editor_row(state: &SettingsState) -> El {
+    let look = &state.look;
+    let diag = &state.diagnostics;
+    let current = state.shell_config.general.editor.as_deref().unwrap_or("");
+    let has_override = !current.is_empty();
 
-    if editor_matches {
-        let current = state.shell_config.general.editor.as_deref().unwrap_or("");
-        let has_override = !current.is_empty();
+    let field = keyed_apply_text_field(
+        state,
+        look,
+        "system-preferred-editor".to_owned(),
+        "Preferred text editor".to_owned(),
+        "Auto ($VISUAL / $EDITOR / xdg-open)".to_owned(),
+        current,
+        230.0,
+        |s, value, _| {
+            let next = if value.trim().is_empty() {
+                None
+            } else {
+                Some(value)
+            };
+            s.set_preferred_editor(next);
+        },
+    );
 
-        let field = keyed_apply_text_field(
-            state,
+    let mut input_row = row().gap(8.0).items_center().child(field);
+    if has_override {
+        input_row = input_row.child(icon_button(
             look,
-            "system-preferred-editor".to_owned(),
-            "Preferred text editor".to_owned(),
-            "Auto ($VISUAL / $EDITOR / xdg-open)".to_owned(),
-            current,
-            230.0,
-            |s, value, _| {
-                let next = if value.trim().is_empty() {
-                    None
-                } else {
-                    Some(value)
-                };
-                s.set_preferred_editor(next);
-            },
-        );
+            "system-preferred-editor-clear".to_owned(),
+            "Clear preferred editor override",
+            IconName::Close,
+            false,
+            |s, _| s.set_preferred_editor(None),
+        ));
+    }
 
-        let mut input_row = row().gap(8.0).items_center().child(field);
-        if has_override {
-            input_row = input_row.child(icon_button(
-                look,
-                "system-preferred-editor-clear".to_owned(),
-                "Clear preferred editor override",
-                IconName::Close,
-                false,
-                |s, _| s.set_preferred_editor(None),
-            ));
-        }
+    let controls = col()
+        .gap(6.0)
+        .items_end()
+        .child(input_row)
+        .child(badge_pill(
+            look,
+            format!("Detected: {}", diag.detected_editor),
+            BadgeTone::Muted,
+        ));
 
-        let controls = col()
-            .gap(6.0)
-            .items_end()
-            .child(input_row)
-            .child(badge_pill(
-                look,
-                format!("Detected: {}", diag.detected_editor),
-                BadgeTone::Muted,
-            ));
-
-        rows.push(Some(option_row(
+    option_row(
             look,
             RowSpec::new(
                 "system-preferred-editor",
@@ -203,112 +226,109 @@ fn editor_integrations_section(
             )
             .overridden(has_override),
             controls,
-        )));
-    }
+        )
+}
 
-    let ipc_matches = matches("compositor ipc socket path connected offline kylver")
-        || (!needle.is_empty() && diag.socket_path.to_ascii_lowercase().contains(needle));
+fn ipc_row(state: &SettingsState) -> El {
+    let look = &state.look;
+    let diag = &state.diagnostics;
+    let c = &look.kit.c;
+    let (status_label, status_tone) = if diag.compositor_connected {
+        ("Connected", BadgeTone::Accent)
+    } else {
+        ("Offline", BadgeTone::Danger)
+    };
+    let truncated = middle_truncate(&diag.socket_path, 38);
+    let controls = row()
+        .gap(10.0)
+        .items_center()
+        .child(
+            text(truncated)
+                .key("system-ipc-socket-path")
+                .font(mono_font(look))
+                .color(c.text_muted),
+        )
+        .child(badge_pill(look, status_label, status_tone));
 
-    if ipc_matches {
-        let (status_label, status_tone) = if diag.compositor_connected {
-            ("Connected", BadgeTone::Accent)
-        } else {
-            ("Offline", BadgeTone::Danger)
-        };
-        let truncated = middle_truncate(&diag.socket_path, 38);
-        let controls = row()
-            .gap(10.0)
-            .items_center()
-            .child(
-                text(truncated)
-                    .key("system-ipc-socket-path")
-                    .font(mono_font(look))
-                    .color(c.text_muted),
-            )
-            .child(badge_pill(look, status_label, status_tone));
+    option_row(
+        look,
+        RowSpec::new(
+            "system-compositor-ipc",
+            "Compositor IPC socket",
+            "Live control socket used for theme, layout, decoration, workflow, and shell synchronization.",
+        ),
+        controls,
+    )
+}
 
-        rows.push(Some(option_row(
+fn portal_row(state: &SettingsState) -> El {
+    let look = &state.look;
+    let diag = &state.diagnostics;
+    let c = &look.kit.c;
+    let polarity = if diag.portal_is_light {
+        "Light"
+    } else {
+        "Dark"
+    };
+    let swatch = el()
+        .key("system-portal-accent-swatch")
+        .size(14.0, 14.0)
+        .radius(look.round(999.0).min(7.0))
+        .fill(c.bg_accent)
+        .border(1.0, control_border(look))
+        .a11y_hidden();
+
+    let controls = row()
+        .gap(8.0)
+        .items_center()
+        .child(badge_pill(look, polarity, BadgeTone::Muted))
+        .child(swatch)
+        .child(
+            text(diag.portal_accent_hex.clone())
+                .key("system-portal-accent-hex")
+                .font(mono_font(look))
+                .color(c.text_base),
+        );
+
+    option_row(
+        look,
+        RowSpec::new(
+            "system-portal-sync",
+            "XDG Desktop Portal sync",
+            "Mirrors Kylver's active polarity and accent color to org.freedesktop.portal.Settings.",
+        ),
+        controls,
+    )
+}
+
+fn session_environment_row(look: &KylverLook) -> El {
+    let (xdg_desktop, wayland_socket) = read_session_environment();
+    let controls = col()
+        .key("system-session-env-values")
+        .gap(6.0)
+        .items_end()
+        .child(env_diag_chip(
             look,
-            RowSpec::new(
-                "system-compositor-ipc",
-                "Compositor IPC socket",
-                "Live control socket used for theme, layout, decoration, workflow, and shell synchronization.",
-            ),
-            controls,
-        )));
-    }
-
-    let portal_matches = matches("xdg desktop portal sync polarity dark light accent color scheme")
-        || (!needle.is_empty() && diag.portal_accent_hex.to_ascii_lowercase().contains(needle));
-
-    if portal_matches {
-        let polarity = if diag.portal_is_light {
-            "Light"
-        } else {
-            "Dark"
-        };
-        let swatch = el()
-            .key("system-portal-accent-swatch")
-            .size(14.0, 14.0)
-            .radius(look.round(999.0).min(7.0))
-            .fill(c.bg_accent)
-            .border(1.0, control_border(look))
-            .a11y_hidden();
-
-        let controls = row()
-            .gap(8.0)
-            .items_center()
-            .child(badge_pill(look, polarity, BadgeTone::Muted))
-            .child(swatch)
-            .child(
-                text(diag.portal_accent_hex.clone())
-                    .key("system-portal-accent-hex")
-                    .font(mono_font(look))
-                    .color(c.text_base),
-            );
-
-        rows.push(Some(option_row(
+            "system-env-xdg-desktop",
+            "XDG_CURRENT_DESKTOP",
+            &xdg_desktop,
+        ))
+        .child(env_diag_chip(
             look,
-            RowSpec::new(
-                "system-portal-sync",
-                "XDG Desktop Portal sync",
-                "Mirrors Kylver's active polarity and accent color to org.freedesktop.portal.Settings.",
-            ),
-            controls,
-        )));
-    }
+            "system-env-wayland",
+            "WAYLAND_DISPLAY",
+            &wayland_socket,
+        ));
 
-    if matches("system integrations session environment wayland desktop xdg env") {
-        let (xdg_desktop, wayland_socket) = read_session_environment();
-        let controls = col()
-            .key("system-session-env-values")
-            .gap(6.0)
-            .items_end()
-            .child(env_diag_chip(
-                look,
-                "system-env-xdg-desktop",
-                "XDG_CURRENT_DESKTOP",
-                &xdg_desktop,
-            ))
-            .child(env_diag_chip(
-                look,
-                "system-env-wayland",
-                "WAYLAND_DISPLAY",
-                &wayland_socket,
-            ));
-
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new(
-                "system-session-env",
-                "Session environment",
-                "Read-only desktop session variables exported to portals and Wayland clients.",
-            ),
-            controls,
-        )));
-    }
-
-    group_card(look, rows)
+    option_row(
+        look,
+        RowSpec::new(
+            "system-session-env",
+            "Session environment",
+            "Read-only desktop session variables exported to portals and Wayland clients.",
+        ),
+        controls,
+    )
 }
 
 fn env_diag_chip(look: &KylverLook, key: &str, var_name: &str, value: &str) -> El {
