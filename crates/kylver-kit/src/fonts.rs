@@ -257,9 +257,6 @@ pub fn rank_nerd_font_candidates(
     preferred_mono: Option<&FontCandidate>,
     candidates: &[FontCandidate],
 ) -> Vec<FontCandidate> {
-    let mut ordered: Vec<FontCandidate> = Vec::new();
-    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
-
     let mut ranked: Vec<(NerdRankKey, &FontCandidate)> = candidates
         .iter()
         .filter(|c| is_nerd_font_candidate(&c.family, &c.path))
@@ -267,46 +264,51 @@ pub fn rank_nerd_font_candidates(
         .collect();
     ranked.sort_by(|(a, _), (b, _)| a.cmp(b));
 
-    let push_unique = |ordered: &mut Vec<FontCandidate>,
-                       seen_paths: &mut HashSet<PathBuf>,
-                       candidate: &FontCandidate| {
-        if seen_paths.insert(candidate.path.clone()) {
-            ordered.push(candidate.clone());
+    let mut order = CandidateOrder::default();
+    if let Some(mono) = preferred_mono.filter(|c| is_nerd_font_candidate(&c.family, &c.path)) {
+        if !FaceNames::new(mono).is_proportional() {
+            order.prefer_regular_proportional(mono, &ranked);
         }
-    };
-
-    if let Some(mono) = preferred_mono
-        && is_nerd_font_candidate(&mono.family, &mono.path)
-    {
-        if is_proportional_nerd_candidate(mono) {
-            push_unique(&mut ordered, &mut seen_paths, mono);
-        } else {
-            if let Some(mono_base) = nerd_base_family(mono) {
-                for (key, candidate) in &ranked {
-                    if key.variant_penalty == 0
-                        && key.style_penalty == 0
-                        && nerd_base_family(candidate).as_deref() == Some(mono_base.as_str())
-                    {
-                        push_unique(&mut ordered, &mut seen_paths, candidate);
-                    }
-                }
-            }
-
-            for (key, candidate) in &ranked {
-                if key.variant_penalty == 0 && key.style_penalty == 0 {
-                    push_unique(&mut ordered, &mut seen_paths, candidate);
-                }
-            }
-
-            push_unique(&mut ordered, &mut seen_paths, mono);
-        }
+        order.push(mono);
     }
-
     for (_, candidate) in ranked {
-        push_unique(&mut ordered, &mut seen_paths, candidate);
+        order.push(candidate);
+    }
+    order.faces
+}
+
+#[derive(Default)]
+struct CandidateOrder {
+    faces: Vec<FontCandidate>,
+    seen: HashSet<PathBuf>,
+}
+
+impl CandidateOrder {
+    fn push(&mut self, candidate: &FontCandidate) {
+        if self.seen.insert(candidate.path.clone()) {
+            self.faces.push(candidate.clone());
+        }
     }
 
-    ordered
+    fn prefer_regular_proportional(
+        &mut self,
+        mono: &FontCandidate,
+        ranked: &[(NerdRankKey, &FontCandidate)],
+    ) {
+        let regular = ranked.iter().filter_map(|(key, face)| {
+            (key.variant_penalty == 0 && key.style_penalty == 0).then_some(*face)
+        });
+        if let Some(base) = nerd_base_family(mono) {
+            for face in regular.clone() {
+                if nerd_base_family(face).as_deref() == Some(base.as_str()) {
+                    self.push(face);
+                }
+            }
+        }
+        for face in regular {
+            self.push(face);
+        }
+    }
 }
 
 /// Scans `dirs` recursively (bounded) for supported Nerd Font files without invoking external tools.
@@ -318,11 +320,7 @@ pub fn scan_nerd_font_dirs(dirs: &[PathBuf]) -> Vec<FontCandidate> {
     let mut seen_files: HashSet<PathBuf> = HashSet::new();
 
     while let Some(dir) = stack.pop() {
-        let canonical = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-        if visited_dirs.len() >= MAX_FONT_SCAN_DIRS || !visited_dirs.insert(canonical) {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&dir) else {
+        let Some(entries) = font_dir_entries(&dir, &mut visited_dirs) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -334,20 +332,26 @@ pub fn scan_nerd_font_dirs(dirs: &[PathBuf]) -> Vec<FontCandidate> {
             if !is_nerd_font_candidate("", &path) || !seen_files.insert(path.clone()) {
                 continue;
             }
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_owned();
             found.push(FontCandidate {
-                family: stem,
+                family: path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_owned(),
                 style: String::new(),
                 path,
             });
         }
     }
-
     found
+}
+
+fn font_dir_entries(dir: &Path, visited: &mut HashSet<PathBuf>) -> Option<fs::ReadDir> {
+    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
+    if visited.len() >= MAX_FONT_SCAN_DIRS || !visited.insert(canonical) {
+        return None;
+    }
+    fs::read_dir(dir).ok()
 }
 
 /// Builds deduplicated, CSS-quoted `(sans, mono)` font family lists from an optional custom UI
@@ -393,7 +397,7 @@ fn file_stem_lower(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn primary_family_lower(family: &str) -> String {
+fn primary_name_lower(family: &str) -> String {
     family
         .split(',')
         .next()
@@ -402,164 +406,158 @@ fn primary_family_lower(family: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn is_mono_nerd_variant(family: &str, stem_lower: &str) -> bool {
-    let any_family_mono = family.split(',').any(|part| {
-        let lower = part.trim().to_ascii_lowercase();
-        lower.ends_with(" mono") || lower.contains("nerd font mono") || lower.ends_with(" nfm")
-    });
-    any_family_mono
-        || stem_lower.contains("nerdfontmono")
-        || stem_lower.contains("nerd-font-mono")
-        || stem_lower.contains("nerd_font_mono")
+struct FaceNames<'a> {
+    candidate: &'a FontCandidate,
+    family: String,
+    stem: String,
 }
 
-fn is_propo_nerd_variant(family: &str, stem_lower: &str) -> bool {
-    family.split(',').any(|part| {
-        let lower = part.trim().to_ascii_lowercase();
-        lower.contains("propo") || lower.ends_with(" nfp")
-    }) || stem_lower.contains("propo")
-}
+impl<'a> FaceNames<'a> {
+    fn new(candidate: &'a FontCandidate) -> Self {
+        Self {
+            candidate,
+            family: primary_name_lower(&candidate.family),
+            stem: file_stem_lower(&candidate.path),
+        }
+    }
 
-fn is_symbols_nerd_family(family_lower: &str, stem_lower: &str) -> bool {
-    family_lower.starts_with("symbols nerd") || stem_lower.starts_with("symbolsnerd")
-}
+    fn is_mono(&self) -> bool {
+        self.candidate.family.split(',').any(|part| {
+            let lower = part.trim().to_ascii_lowercase();
+            lower.ends_with(" mono") || lower.contains("nerd font mono") || lower.ends_with(" nfm")
+        }) || ["nerdfontmono", "nerd-font-mono", "nerd_font_mono"]
+            .iter()
+            .any(|tag| self.stem.contains(tag))
+    }
 
-fn is_proportional_nerd_candidate(candidate: &FontCandidate) -> bool {
-    let family_lower = primary_family_lower(&candidate.family);
-    let stem_lower = file_stem_lower(&candidate.path);
-    is_propo_nerd_variant(&candidate.family, &stem_lower)
-        || (is_symbols_nerd_family(&family_lower, &stem_lower)
-            && !is_mono_nerd_variant(&candidate.family, &stem_lower))
+    fn is_symbols(&self) -> bool {
+        self.family.starts_with("symbols nerd") || self.stem.starts_with("symbolsnerd")
+    }
+
+    fn is_proportional(&self) -> bool {
+        let propo = self.candidate.family.split(',').any(|part| {
+            let lower = part.trim().to_ascii_lowercase();
+            lower.contains("propo") || lower.ends_with(" nfp")
+        }) || self.stem.contains("propo");
+        propo || (self.is_symbols() && !self.is_mono())
+    }
+
+    fn variant_penalty(&self) -> u8 {
+        if self.is_proportional() {
+            0
+        } else if self.is_mono() {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn family_tier(&self) -> u8 {
+        let matches = |families: &[&str], stems: &[&str]| {
+            families
+                .iter()
+                .any(|prefix| self.family.starts_with(prefix))
+                || stems.iter().any(|prefix| self.stem.starts_with(prefix))
+        };
+        if matches(
+            &["jetbrainsmono nerd", "jetbrainsmono nf"],
+            &["jetbrainsmononerd"],
+        ) {
+            0
+        } else if matches(
+            &[
+                "firacode nerd",
+                "firacode nf",
+                "caskaydiamono nerd",
+                "caskaydiacove nerd",
+            ],
+            &["firacodenerd", "caskaydiamononerd", "caskaydiacovenerd"],
+        ) {
+            1
+        } else if self.is_symbols() {
+            2
+        } else {
+            3
+        }
+    }
+
+    fn is_regular(&self, style: &str) -> bool {
+        if !style.is_empty() {
+            return style == "regular";
+        }
+        self.stem.contains("regular")
+            || ![
+                "bold",
+                "light",
+                "medium",
+                "thin",
+                "black",
+                "retina",
+                "semibold",
+                "extrabold",
+            ]
+            .iter()
+            .any(|weight| self.stem.contains(weight))
+    }
+
+    fn style_penalty(&self) -> u8 {
+        let style = primary_name_lower(&self.candidate.style);
+        let contains = |tags: &[&str]| {
+            tags.iter().any(|tag| style.contains(tag))
+                || tags.iter().any(|tag| self.stem.contains(tag))
+        };
+        if contains(&["italic", "oblique"]) {
+            return 4;
+        }
+        if self.is_regular(&style) {
+            return 0;
+        }
+        let medium = matches!(style.as_str(), "retina" | "book" | "medium");
+        if medium
+            || ["retina", "medium"]
+                .iter()
+                .any(|tag| self.stem.contains(tag))
+        {
+            return 1;
+        }
+        if contains(&["semibold", "bold", "light"]) {
+            return 2;
+        }
+        3
+    }
 }
 
 fn extract_nerd_base_from_str(lower: &str) -> Option<String> {
-    let prefix = if let Some((before, _)) = lower.split_once("nerd font") {
-        before
-    } else if let Some((before, _)) = lower.split_once("nerdfont") {
-        before
-    } else if let Some((before, _)) = lower.split_once("nerd-font") {
-        before
-    } else if let Some((before, _)) = lower.split_once("nerd_font") {
-        before
-    } else if let Some((before, _)) = lower.split_once(" nerd") {
-        before
-    } else if let Some(before) = lower
-        .strip_suffix(" nfp")
-        .or_else(|| lower.strip_suffix(" nfm"))
-        .or_else(|| lower.strip_suffix(" nf"))
-    {
-        before
-    } else if let Some((before, _)) = lower.split_once("nerd") {
-        before
-    } else {
-        return None;
-    };
-
+    // Marker priority matters when a name contains more than one spelling.
+    let before = |marker: &str| lower.split_once(marker).map(|(prefix, _)| prefix);
+    let prefix = ["nerd font", "nerdfont", "nerd-font", "nerd_font", " nerd"]
+        .into_iter()
+        .find_map(before)
+        .or_else(|| {
+            [" nfp", " nfm", " nf"]
+                .into_iter()
+                .find_map(|suffix| lower.strip_suffix(suffix))
+        })
+        .or_else(|| before("nerd"))?;
     let normalized: String = prefix.chars().filter(char::is_ascii_alphanumeric).collect();
     (!normalized.is_empty()).then_some(normalized)
 }
 
 fn nerd_base_family(candidate: &FontCandidate) -> Option<String> {
-    let family_lower = primary_family_lower(&candidate.family);
+    let family_lower = primary_name_lower(&candidate.family);
     extract_nerd_base_from_str(&family_lower)
         .or_else(|| extract_nerd_base_from_str(&file_stem_lower(&candidate.path)))
 }
 
 fn nerd_rank_key(candidate: &FontCandidate) -> NerdRankKey {
-    let family_lower = primary_family_lower(&candidate.family);
-    let stem_lower = file_stem_lower(&candidate.path);
-
-    let family_tier = if family_lower.starts_with("jetbrainsmono nerd")
-        || family_lower.starts_with("jetbrainsmono nf")
-        || stem_lower.starts_with("jetbrainsmononerd")
-    {
-        0
-    } else if family_lower.starts_with("firacode nerd")
-        || family_lower.starts_with("firacode nf")
-        || family_lower.starts_with("caskaydiamono nerd")
-        || family_lower.starts_with("caskaydiacove nerd")
-        || stem_lower.starts_with("firacodenerd")
-        || stem_lower.starts_with("caskaydiamononerd")
-        || stem_lower.starts_with("caskaydiacovenerd")
-    {
-        1
-    } else if is_symbols_nerd_family(&family_lower, &stem_lower) {
-        2
-    } else {
-        3
-    };
-
-    let variant_penalty = if is_propo_nerd_variant(&candidate.family, &stem_lower)
-        || (is_symbols_nerd_family(&family_lower, &stem_lower)
-            && !is_mono_nerd_variant(&candidate.family, &stem_lower))
-    {
-        0
-    } else if is_mono_nerd_variant(&candidate.family, &stem_lower) {
-        2
-    } else {
-        1
-    };
-
-    let style_penalty = style_rank_penalty(&candidate.style, &stem_lower);
-
+    let names = FaceNames::new(candidate);
     NerdRankKey {
-        style_penalty,
-        variant_penalty,
-        family_tier,
-        family_lower,
+        family_tier: names.family_tier(),
+        variant_penalty: names.variant_penalty(),
+        style_penalty: names.style_penalty(),
+        family_lower: names.family,
         path: candidate.path.clone(),
     }
-}
-
-fn style_rank_penalty(style: &str, stem_lower: &str) -> u8 {
-    let primary_style = style
-        .split(',')
-        .next()
-        .unwrap_or(style)
-        .trim()
-        .to_ascii_lowercase();
-
-    if primary_style.contains("italic")
-        || primary_style.contains("oblique")
-        || stem_lower.contains("italic")
-        || stem_lower.contains("oblique")
-    {
-        return 4;
-    }
-
-    if primary_style == "regular"
-        || (primary_style.is_empty() && stem_lower.contains("regular"))
-        || (primary_style.is_empty()
-            && !stem_lower.contains("bold")
-            && !stem_lower.contains("light")
-            && !stem_lower.contains("medium")
-            && !stem_lower.contains("thin")
-            && !stem_lower.contains("black")
-            && !stem_lower.contains("retina")
-            && !stem_lower.contains("semibold")
-            && !stem_lower.contains("extrabold"))
-    {
-        return 0;
-    }
-
-    if matches!(primary_style.as_str(), "retina" | "book" | "medium")
-        || stem_lower.contains("retina")
-        || stem_lower.contains("medium")
-    {
-        return 1;
-    }
-
-    if primary_style.contains("semibold")
-        || primary_style.contains("bold")
-        || primary_style.contains("light")
-        || stem_lower.contains("semibold")
-        || stem_lower.contains("bold")
-        || stem_lower.contains("light")
-    {
-        return 2;
-    }
-
-    3
 }
 
 fn split_css_family_list(raw: &str) -> Vec<&str> {
@@ -585,14 +583,15 @@ fn split_css_family_list(raw: &str) -> Vec<&str> {
 
 fn unquote_css_family(entry: &str) -> &str {
     let trimmed = entry.trim();
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-    {
-        trimmed[1..trimmed.len() - 1].trim()
-    } else {
-        trimmed
+    for quote in ['"', '\''] {
+        if let Some(inner) = trimmed
+            .strip_prefix(quote)
+            .and_then(|s| s.strip_suffix(quote))
+        {
+            return inner.trim();
+        }
     }
+    trimmed
 }
 
 fn join_css_families<'a>(families: impl IntoIterator<Item = Option<&'a str>>) -> String {
@@ -723,24 +722,32 @@ fn register_nerd_font_file(path: &Path) -> Option<String> {
     select_registered_family(&families, is_nerd_family_name)
 }
 
+fn register_preferred_mono(mono: &FontCandidate) -> Option<ShellFonts> {
+    if !is_nerd_font_candidate(&mono.family, &mono.path) || !FaceNames::new(mono).is_proportional()
+    {
+        return None;
+    }
+    let canonical_family = register_nerd_font_file(&mono.path)?;
+    tracing::info!(
+        family = %canonical_family,
+        path = %mono.path.display(),
+        source = "fontconfig-monospace",
+        "registered system Nerd Font into Rune"
+    );
+    Some(build_registered_shell_fonts(
+        canonical_family,
+        mono.path.clone(),
+    ))
+}
+
 fn discover_and_register_shell_fonts() -> ShellFonts {
     if !rune::text::system_fonts_enabled() {
         return fallback_shell_fonts();
     }
 
     let preferred_mono = query_fc_match("monospace:weight=regular:slant=roman");
-    if let Some(mono) = preferred_mono.as_ref()
-        && is_nerd_font_candidate(&mono.family, &mono.path)
-        && is_proportional_nerd_candidate(mono)
-        && let Some(canonical_family) = register_nerd_font_file(&mono.path)
-    {
-        tracing::info!(
-            family = %canonical_family,
-            path = %mono.path.display(),
-            source = "fontconfig-monospace",
-            "registered system Nerd Font into Rune"
-        );
-        return build_registered_shell_fonts(canonical_family, mono.path.clone());
+    if let Some(fonts) = preferred_mono.as_ref().and_then(register_preferred_mono) {
+        return fonts;
     }
 
     let mut candidates = query_fc_list();
