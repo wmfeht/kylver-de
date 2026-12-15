@@ -369,6 +369,7 @@ fn assert_widget_positions(anchors: &BarAnchorRegistry, widgets: [(&str, &str, B
 
 fn assert_opt_in_widgets_excluded(all_ids: &[String]) {
     for opt_in in [
+        "kylver.stay-awake",
         "kylver.perf",
         "kylver.monitor",
         "kylver.capture",
@@ -395,12 +396,12 @@ fn default_bar_config_with_all_bundled_extensions_matches_default_bundled_layout
     let errs = mgr.discover_and_load();
     assert!(
         errs.is_empty(),
-        "all 22 bundled extensions must load: {errs:?}"
+        "all 23 bundled extensions must load: {errs:?}"
     );
     assert_eq!(
         mgr.list_extensions().len(),
-        22,
-        "expected all 22 bundled extensions to be loaded"
+        23,
+        "expected all 23 bundled extensions to be loaded"
     );
 
     let default_cfg = kylver_services::BarConfig::default();

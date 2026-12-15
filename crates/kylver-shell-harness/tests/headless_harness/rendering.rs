@@ -62,8 +62,8 @@ pub(super) fn check_scenes(harness: &mut HeadlessHarness, profile: FixtureProfil
     );
     assert_eq!(
         telem["loaded_extensions"].as_array().map(Vec::len),
-        Some(22),
-        "all 22 bundled extensions must load cleanly in {profile:?}"
+        Some(23),
+        "all 23 bundled extensions must load cleanly in {profile:?}"
     );
 
     harness.set_scene("bar-luau-full");

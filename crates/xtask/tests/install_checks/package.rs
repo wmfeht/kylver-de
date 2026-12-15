@@ -63,6 +63,7 @@ pub(crate) fn extensions(pkgdir: &Path) {
         "kylver.polkit",
         "kylver.portal-picker",
         "kylver.power",
+        "kylver.stay-awake",
         "kylver.theme-picker",
         "kylver.tray",
         "kylver.wallpaper-picker",

@@ -54,6 +54,7 @@ fn host_runtime_tooltip_lifecycle_uses_real_output_anchors_warm_handoff_click_an
     assert!(runtime.panels[TOOLTIP_SURFACE_ID].driver.is_visible());
 
     check_initial_geometry(&runtime, &records, right_anchor);
+    check_stationary_update(&mut runtime);
     check_watchdog(&mut runtime, t_show);
     let t_neighbor = handoff(&mut runtime, &bar_key, t_show);
     check_neighbor_geometry(&records, neighbor_anchor);
@@ -140,6 +141,18 @@ fn check_initial_geometry(runtime: &TestHost, records: &Records, right_anchor: L
         (expected_rect.width, expected_rect.height)
     );
     assert_eq!(runtime.panels[TOOLTIP_SURFACE_ID].scale, 1.5);
+}
+
+fn check_stationary_update(runtime: &mut TestHost) {
+    let before = runtime.panels[TOOLTIP_SURFACE_ID].logical_size;
+    runtime.handle_action(ShellAction::SyncBarTooltip {
+        owner: "kylver.power".to_owned(),
+        text: "Charging".to_owned(),
+        monitor_global_id: Some(7),
+    });
+    let active = runtime.tooltips.visible_request().expect("still visible");
+    assert_eq!(active.text, "Charging");
+    assert!(runtime.panels[TOOLTIP_SURFACE_ID].logical_size.0 < before.0);
 }
 
 fn check_watchdog(runtime: &mut TestHost, t_show: Instant) {
@@ -233,6 +246,14 @@ fn click_and_rehover(runtime: &mut TestHost, bar_key: &SurfaceKey, t_neighbor: I
     );
     assert!(!runtime.tooltips.is_visible());
     assert!(!runtime.panels[TOOLTIP_SURFACE_ID].driver.is_visible());
+
+    // A label change queued by the click must not reopen the dismissed tooltip.
+    runtime.handle_action(ShellAction::SyncBarTooltip {
+        owner: "kylver.audio".to_owned(),
+        text: "Muted".to_owned(),
+        monitor_global_id: Some(7),
+    });
+    assert!(runtime.tooltips.pending_or_visible_request().is_none());
 
     // 6. Stale hover watchdog: after revealing, if hovered_panel_id becomes None, watchdog
     // hides bar-tooltip at +100ms.

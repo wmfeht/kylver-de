@@ -10,7 +10,7 @@ use std::{
     os::unix::net::UnixStream,
     time::{Duration, Instant},
 };
-use wayland_client::Connection;
+use wayland_client::{Connection, EventQueue};
 
 use super::{IdleClockCore, IdleTransition};
 use crate::{BackendKind, CompositorConfig, spawn_headless};
@@ -186,7 +186,8 @@ fn wayland_idle_notify_v2_and_inhibit_visibility_across_workspaces_and_lock() {
     // Create a mapped toplevel window on workspace 1 with a child subsurface.
     let surface = compositor.create_surface(&fixture.qh, ());
     let xdg_surf = wm_base.get_xdg_surface(&surface, &fixture.qh, ());
-    let _toplevel = xdg_surf.get_toplevel(&fixture.qh, ());
+    let toplevel = xdg_surf.get_toplevel(&fixture.qh, ());
+    toplevel.set_title("Video player".into());
     let child_surface = compositor.create_surface(&fixture.qh, ());
     let _subsurface = subcompositor.get_subsurface(&child_surface, &surface, &fixture.qh, ());
     child_surface.commit();
@@ -211,10 +212,13 @@ fn wayland_idle_notify_v2_and_inhibit_visibility_across_workspaces_and_lock() {
         "inhibitor on subsurface of visible workspace-1 window must inhibit idle"
     );
     assert_eq!(fixture.state.idle_tracker.total_inhibitor_count(), 2);
+    check_private_labels(&fixture, &["Video player"]);
 
     // Destroying only one inhibitor must keep inhibition active (refcount 2 -> 1).
     inh1.destroy();
+    toplevel.set_app_id("mpv".into());
     fixture.pump();
+    check_private_labels(&fixture, &["mpv"]);
     assert!(fixture.state.idle_tracker.is_inhibited());
     assert_eq!(fixture.state.idle_tracker.total_inhibitor_count(), 1);
 
@@ -229,6 +233,13 @@ fn wayland_idle_notify_v2_and_inhibit_visibility_across_workspaces_and_lock() {
     assert!(!fixture.state.idle_tracker.is_inhibited());
     assert_eq!(fixture.state.idle_tracker.inhibitor_surface_count(), 0);
     assert_eq!(fixture.state.idle_tracker.notification_count(), 0);
+}
+
+fn check_private_labels(fixture: &Fixture, labels: &[&str]) {
+    let trusted = fixture.state.compositor_snapshot();
+    let public = fixture.state.public_compositor_snapshot();
+    assert_eq!(trusted.wayland_inhibitors, labels);
+    assert!(public.wayland_inhibitors.is_empty());
 }
 
 fn check_inhibited_input(fixture: &mut Fixture) {
@@ -294,6 +305,7 @@ fn check_session_lock(fixture: &mut Fixture) {
     fixture.pump();
     assert!(fixture.client.lock_confirmed);
     assert!(fixture.state.core.is_locked());
+    check_private_labels(fixture, &[]);
     assert!(
         !fixture.state.idle_tracker.is_inhibited(),
         "background window inhibitor must be inactive while session is locked"
@@ -430,21 +442,48 @@ fn uncommitted_lock_surface_cannot_inhibit_idle_until_frame_committed() {
     );
 }
 
-#[test]
-fn headless_wayland_e2e_idle_notify_inhibit_workspace_switch_and_v4_shell_control() {
-    let tmp = tempfile::TempDir::new().expect("tempdir");
+fn idle_compositor(tmp: &tempfile::TempDir) -> crate::HeadlessHandle {
     let wayland_sock = tmp.path().join("kylver-idle-e2e.sock");
-    let handle = spawn_headless(CompositorConfig {
+    spawn_headless(CompositorConfig {
         backend: BackendKind::Headless,
         socket_name: Some(wayland_sock.to_string_lossy().into_owned()),
         initial_size: Size::new(1280, 720),
         user_theme_path: Some(tmp.path().join("theme.toml")),
         ..CompositorConfig::default()
     })
-    .expect("spawn headless compositor");
+    .expect("spawn headless compositor")
+}
 
+fn connect_shell(
+    handle: &crate::HeadlessHandle,
+) -> (HeadlessShellClient, EventQueue<HeadlessShellClient>) {
+    let socket = handle
+        .connect_trusted_shell()
+        .expect("connect trusted shell");
+    let conn = Connection::from_socket(socket).expect("shell connection");
+    let mut queue = conn.new_event_queue::<HeadlessShellClient>();
+    let mut shell = HeadlessShellClient::default();
+    let _registry = conn.display().get_registry(&queue.handle(), ());
+    queue.roundtrip(&mut shell).expect("shell registry");
+    assert_eq!(shell.version, Some(6));
+    queue.roundtrip(&mut shell).expect("initial snapshot");
+    (shell, queue)
+}
+
+fn check_disconnect(shell: &mut HeadlessShellClient, queue: &mut EventQueue<HeadlessShellClient>) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !shell.idle_apps.is_empty() && Instant::now() < deadline {
+        queue.roundtrip(shell).expect("app disconnect");
+    }
+    assert!(shell.idle_apps.is_empty(), "stale peer after disconnect");
+}
+
+fn connect_app(
+    handle: &crate::HeadlessHandle,
+) -> (IdleTestClient, EventQueue<IdleTestClient>, UnixStream) {
     // Connect an unprivileged app client binding ext_idle_notifier_v1 + zwp_idle_inhibit_manager_v1.
     let app_stream = UnixStream::connect(handle.socket_path()).expect("connect app socket");
+    let peer = app_stream.try_clone().expect("app socket");
     let app_conn = Connection::from_socket(app_stream).expect("app wayland connection");
     let mut app_queue = app_conn.new_event_queue::<IdleTestClient>();
     let app_qh = app_queue.handle();
@@ -453,6 +492,15 @@ fn headless_wayland_e2e_idle_notify_inhibit_workspace_switch_and_v4_shell_contro
     app_queue.roundtrip(&mut app).expect("app roundtrip");
 
     assert_eq!(app.idle_notifier_version, Some(2));
+    (app, app_queue, peer)
+}
+
+#[test]
+fn headless_wayland_e2e_idle_notify_inhibit_workspace_switch_and_v4_shell_control() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let handle = idle_compositor(&tmp);
+    let (mut app, mut app_queue, peer) = connect_app(&handle);
+    let app_qh = app_queue.handle();
     let compositor = app.compositor.clone().expect("wl_compositor");
     let wm_base = app.wm_base();
     let (seat, notifier) = app.notification_globals();
@@ -461,31 +509,23 @@ fn headless_wayland_e2e_idle_notify_inhibit_workspace_switch_and_v4_shell_contro
         .clone()
         .expect("zwp_idle_inhibit_manager_v1");
 
-    // Connect a trusted v4 shell client over the headless control channel.
-    let shell_cli = handle
-        .connect_trusted_shell()
-        .expect("connect trusted shell");
-    let shell_conn = Connection::from_socket(shell_cli).expect("shell connection");
-    let mut shell_queue = shell_conn.new_event_queue::<HeadlessShellClient>();
-    let shell_qh = shell_queue.handle();
-    let mut shell = HeadlessShellClient::default();
-    let _shell_reg = shell_conn.display().get_registry(&shell_qh, ());
-    shell_queue.roundtrip(&mut shell).expect("shell roundtrip");
-    assert_eq!(shell.version, Some(6));
-    let shell_mgr = shell.manager.clone().expect("v4 shell manager");
-
     // Map a toplevel window on workspace 1 and inhibit idle on its surface.
     let surface = compositor.create_surface(&app_qh, ());
     let xdg_surf = wm_base.get_xdg_surface(&surface, &app_qh, ());
-    let _toplevel = xdg_surf.get_toplevel(&app_qh, ());
+    let toplevel = xdg_surf.get_toplevel(&app_qh, ());
+    toplevel.set_app_id("org.example.Game".into());
+    toplevel.set_title("Private document".into());
     surface.commit();
     app_queue.roundtrip(&mut app).expect("map toplevel");
 
-    let _inhibitor = inhibit_mgr.create_inhibitor(&surface, &app_qh, ());
+    let inhibitor = inhibit_mgr.create_inhibitor(&surface, &app_qh, ());
     let _reg_notif = notifier.get_idle_notification(60, &seat, &app_qh, true);
     let _input_notif = notifier.get_input_idle_notification(60, &seat, &app_qh, false);
     app_queue.roundtrip(&mut app).expect("register timers");
 
+    let (mut shell, mut shell_queue) = connect_shell(&handle);
+    let shell_mgr = shell.manager.clone().expect("v4 shell manager");
+    assert_eq!(shell.idle_apps, ["org.example.Game"]);
     check_inhibited_timer(&mut app, &mut app_queue);
     // Switch to workspace 2 via v4 shell manager -> un-inhibits idle; `reg_notif` fires Idled.
     shell_mgr.switch_workspace(2);
@@ -493,12 +533,39 @@ fn headless_wayland_e2e_idle_notify_inhibit_workspace_switch_and_v4_shell_contro
         .roundtrip(&mut shell)
         .expect("switch to workspace 2");
     check_hidden_timer(&mut app, &mut app_queue);
+    assert!(shell.idle_apps.is_empty());
     // Switch back to workspace 1 -> re-inhibits idle and delivers Resumed.
     shell_mgr.switch_workspace(1);
     shell_queue
         .roundtrip(&mut shell)
         .expect("switch back to workspace 1");
     check_visible_timer(&mut app, &mut app_queue);
+    assert_eq!(shell.idle_apps, ["org.example.Game"]);
+    inhibitor.destroy();
+    app_queue.roundtrip(&mut app).expect("release");
+    shell_queue.roundtrip(&mut shell).expect("released");
+    assert!(shell.idle_apps.is_empty());
+
+    let roleless = compositor.create_surface(&app_qh, ());
+    let _audio = inhibit_mgr.create_inhibitor(&roleless, &app_qh, ());
+    app_queue.roundtrip(&mut app).expect("roleless");
+    shell_queue.roundtrip(&mut shell).expect("audio app");
+    let name = std::fs::read_to_string("/proc/self/comm").expect("peer name");
+    assert_eq!(shell.idle_apps, [name.trim()]);
+
+    // Membership changes must reach the shell even though idle stays inhibited.
+    let game = inhibit_mgr.create_inhibitor(&surface, &app_qh, ());
+    app_queue.roundtrip(&mut app).expect("second app");
+    shell_queue.roundtrip(&mut shell).expect("both apps");
+    let mut expected = [name.trim(), "org.example.Game"];
+    expected.sort_unstable();
+    assert_eq!(shell.idle_apps, expected);
+    game.destroy();
+    app_queue.roundtrip(&mut app).expect("release game");
+    shell_queue.roundtrip(&mut shell).expect("only audio");
+    assert_eq!(shell.idle_apps, [name.trim()]);
+    peer.shutdown(std::net::Shutdown::Both).expect("disconnect");
+    check_disconnect(&mut shell, &mut shell_queue);
     check_shell_power(&mut shell, &mut shell_queue, &shell_mgr);
     handle.stop().expect("stop headless compositor");
 }

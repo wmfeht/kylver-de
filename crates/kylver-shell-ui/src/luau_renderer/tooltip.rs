@@ -2,7 +2,7 @@
 
 use kylver_luau::ActionBinding;
 use kylver_shell_core::{
-    BarEdge, LogicalRect, ShellAction, translate_bar_rect_to_monitor_with_bleed,
+    BarEdge, LogicalRect, ShellAction, ShellDispatcher, translate_bar_rect_to_monitor_with_bleed,
 };
 use rune::{El, Tx};
 use serde_json::json;
@@ -20,6 +20,8 @@ struct TooltipAnchorCacheInner {
     capacity: usize,
     tick: u64,
     entries: HashMap<String, (LogicalRect, u64)>,
+    // The bar has one pointer. Retain only its surface-qualified key and last published text.
+    hovered: Option<(String, String)>,
 }
 
 /// Bounded LRU cache storing raw panel-local [`LogicalRect`]s for tooltip-bearing Luau widgets so
@@ -28,6 +30,7 @@ struct TooltipAnchorCacheInner {
 #[derive(Debug)]
 pub struct TooltipAnchorCache {
     inner: Mutex<TooltipAnchorCacheInner>,
+    bar_dispatcher: Option<ShellDispatcher>,
 }
 
 impl Default for TooltipAnchorCache {
@@ -45,7 +48,31 @@ impl TooltipAnchorCache {
                 capacity: capacity.max(1),
                 tick: 0,
                 entries: HashMap::new(),
+                hovered: None,
             }),
+            bar_dispatcher: None,
+        }
+    }
+
+    pub(crate) fn for_bar(dispatcher: ShellDispatcher) -> Self {
+        Self {
+            bar_dispatcher: Some(dispatcher),
+            ..Self::default()
+        }
+    }
+
+    fn record_hover(&self, key: &str, tip: &str, hovered: bool) {
+        if self.bar_dispatcher.is_none() {
+            return;
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if hovered {
+            inner.hovered = Some((key.to_owned(), tip.to_owned()));
+        } else if inner.hovered.as_ref().is_some_and(|(id, _)| id == key) {
+            inner.hovered = None;
         }
     }
 
@@ -53,15 +80,29 @@ impl TooltipAnchorCache {
     /// actively mounted widgets are never evicted under capacity pressure.
     #[must_use]
     pub fn get_and_touch(&self, key: &str) -> Option<LogicalRect> {
+        self.lookup(key, None).0
+    }
+
+    // Compare text while holding the existing anchor lock; no per-frame update queue.
+    fn lookup(&self, key: &str, tip: Option<&str>) -> (Option<LogicalRect>, bool) {
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.tick = inner.tick.wrapping_add(1);
         let stamp = inner.tick;
-        let entry = inner.entries.get_mut(key)?;
-        entry.1 = stamp;
-        Some(entry.0)
+        let rect = inner.entries.get_mut(key).map(|entry| {
+            entry.1 = stamp;
+            entry.0
+        });
+        let (Some((owner, last)), Some(text)) = (&mut inner.hovered, tip) else {
+            return (rect, false);
+        };
+        if owner != key || last == text {
+            return (rect, false);
+        }
+        text.clone_into(last);
+        (rect, true)
     }
 
     /// Looks up the cached panel-local rectangle for `key` without modifying recency stamps.
@@ -102,11 +143,12 @@ impl TooltipAnchorCache {
 
     /// Removes all cached panel-local anchor entries.
     pub fn clear(&self) {
-        self.inner
+        let mut inner = self
+            .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entries
-            .clear();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.entries.clear();
+        inner.hovered = None;
     }
 
     /// Returns the number of cached entries currently held.
@@ -214,6 +256,7 @@ impl TooltipAnchor {
         mut node_el: El,
         ctx: &RenderViewCtx<'_>,
         owner_key: &str,
+        tip: &str,
     ) -> (El, Self) {
         let transform = ctx.anchor_transform();
         let cache_key = transform.cache_key(owner_key);
@@ -222,7 +265,14 @@ impl TooltipAnchor {
             .clone()
             .unwrap_or_else(fallback_tooltip_anchors);
 
-        let initial_local = cache.get_and_touch(&cache_key);
+        let (initial_local, changed) = cache.lookup(&cache_key, Some(tip));
+        if changed && let Some(dispatcher) = &cache.bar_dispatcher {
+            dispatcher.dispatch(ShellAction::SyncBarTooltip {
+                owner: owner_key.to_owned(),
+                text: tip.to_owned(),
+                monitor_global_id: ctx.monitor_global_id,
+            });
+        }
         let cell = Arc::new(Mutex::new(initial_local));
         let cell_for_layout = Arc::clone(&cell);
         let cache_for_layout = Arc::clone(&cache);
@@ -248,6 +298,7 @@ impl TooltipAnchor {
     }
 
     fn action(&self, owner: &str, tip: &str, hovered: bool) -> ShellAction {
+        self.cache.record_hover(&self.cache_key, tip, hovered);
         if !hovered {
             return ShellAction::HideTooltip {
                 owner: Some(owner.to_owned()),
@@ -290,7 +341,7 @@ pub(super) fn attach_hover_and_tooltip<S: LuauHostTarget>(
     }
 
     let (node_el, tooltip) = if let Some(tip) = tooltip {
-        let (node_el, anchor) = TooltipAnchor::attach::<S>(node_el, ctx, node_owner_key);
+        let (node_el, anchor) = TooltipAnchor::attach::<S>(node_el, ctx, node_owner_key, &tip);
         (node_el, Some((tip, anchor)))
     } else {
         (node_el, None)

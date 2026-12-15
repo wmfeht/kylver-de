@@ -176,6 +176,7 @@ impl IndicatorsMockState {
         params: &Value,
     ) -> HostResult<Value> {
         match (domain, method) {
+            (ServiceDomain::Idle, "status") => Ok(self.idle_status()),
             (ServiceDomain::Idle, "is_inhibited") => Ok(Value::Bool(self.idle_inhibited)),
             (ServiceDomain::Idle, "toggle" | "toggle_stay_awake") => {
                 self.idle_inhibited = !self.idle_inhibited;

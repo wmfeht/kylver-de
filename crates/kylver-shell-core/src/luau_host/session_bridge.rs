@@ -5,7 +5,7 @@ use kylver_services::idle::LockStatusSnapshot;
 use serde_json::{Value, json};
 
 use super::arguments::extract_bool;
-use super::{RealHostBridge, serialize_json, service_err_to_host};
+use super::{RealHostBridge, service_err_to_host, snapshots::idle_snapshot};
 use crate::surface::ShellAction;
 
 impl RealHostBridge {
@@ -36,7 +36,7 @@ impl RealHostBridge {
             status.suspend_on_battery_only = snap.config.idle.suspend_on_battery_only;
         }
         let active_inhibitors = self.hub.idle().snapshot().active_inhibitors;
-        let mut val = serialize_json(&status)?;
+        let mut val = idle_snapshot(&snap, &status)?;
         if let Some(obj) = val.as_object_mut() {
             obj.entry("stay_awake")
                 .or_insert_with(|| json!(status.stay_awake));
@@ -59,7 +59,14 @@ impl RealHostBridge {
             "snapshot" | "status" | "read" | "monitor_status" => self.live_idle_status_json(),
             "is_inhibited" => {
                 let inhibited = self.hub.idle().snapshot().is_inhibited()
-                    || self.hub.idle().monitor_status().is_inhibited();
+                    || self.hub.idle().monitor_status().is_inhibited()
+                    || !self
+                        .hub
+                        .snapshot()
+                        .compositor
+                        .raw()
+                        .wayland_inhibitors
+                        .is_empty();
                 Ok(json!(inhibited))
             }
             "set_inhibited" | "set_stay_awake" | "set_enabled" => {

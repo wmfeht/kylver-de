@@ -60,6 +60,7 @@ pub(super) fn extensions() -> Vec<ExtensionSettingsDescriptor> {
         make_fixture_ext("kylver.media", "Media Player", true, true),
         clock_ext,
         make_fixture_ext("kylver.indicators", "Status Indicators", true, true),
+        make_fixture_ext("kylver.stay-awake", "Stay Awake", true, true),
         make_fixture_ext("kylver.tray", "System Tray", true, true),
         make_fixture_ext("kylver.keyboard-layout", "Keyboard Layout", true, true),
         make_fixture_ext("kylver.bluetooth", "Bluetooth", true, true),

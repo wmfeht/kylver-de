@@ -1,13 +1,12 @@
 --!strict
 -- kylver.indicators/init.luau
--- Modular transient status pills container hosting Stay Awake, Do Not Disturb,
+-- Modular transient status pills container hosting Do Not Disturb,
 -- Night Light, Screen Recording, and Caps Lock.
 
 local screen_recording = require("screen_recording")
 local caps_lock = require("caps_lock")
 local night_light = require("night_light")
 local dnd = require("dnd")
-local stay_awake = require("stay_awake")
 
 type RenderCtx = {
 	vertical: boolean,
@@ -56,7 +55,6 @@ local MODULES: { [string]: IndicatorModule } = {
 	caps_lock = caps_lock :: any,
 	night_light = night_light :: any,
 	dnd = dnd :: any,
-	stay_awake = stay_awake :: any,
 }
 
 local DEFAULT_ITEMS: { string } = {
@@ -64,7 +62,6 @@ local DEFAULT_ITEMS: { string } = {
 	"caps_lock",
 	"night_light",
 	"dnd",
-	"stay_awake",
 }
 
 local ALIAS_MAP: { [string]: string } = {
@@ -79,9 +76,6 @@ local ALIAS_MAP: { [string]: string } = {
 	dnd = "dnd",
 	do_not_disturb = "dnd",
 	donotdisturb = "dnd",
-	stay_awake = "stay_awake",
-	stayawake = "stay_awake",
-	idle = "stay_awake",
 }
 
 local M = {}
@@ -298,16 +292,6 @@ function M.init(ctx: InitCtx): State
 
 	pcall(shell.ipc.register, "kylver.indicators", function(action: string, args: { JsonValue }, st: any): JsonValue
 		return dispatch_indicators_ipc(st :: State, action, args)
-	end)
-
-	pcall(shell.ipc.register, "idle", function(action: string, args: { JsonValue }, st: any): JsonValue
-		local s = st :: State
-		local mod = MODULES.stay_awake
-		if mod.on_ipc ~= nil then
-			return mod.on_ipc(s.subs.stay_awake, string.lower(action), args)
-		end
-		local err: JsonObject = { ok = false, error = "stay_awake ipc unavailable" }
-		return err
 	end)
 
 	pcall(shell.ipc.register, "nightlight", function(action: string, args: { JsonValue }, st: any): JsonValue

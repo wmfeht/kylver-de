@@ -1,4 +1,4 @@
-//! Integration tests validating all 22 bundled `--!strict` `.luau` shell extensions under
+//! Integration tests validating all 23 bundled `--!strict` `.luau` shell extensions under
 //! `extensions/` against a realistic Kylver mock [`HostBridge`].
 
 use std::{
@@ -52,6 +52,7 @@ const BUNDLED_EXTENSION_IDS: &[&str] = &[
     "kylver.polkit",
     "kylver.portal-picker",
     "kylver.power",
+    "kylver.stay-awake",
     "kylver.theme-picker",
     "kylver.tray",
     "kylver.wallpaper-picker",

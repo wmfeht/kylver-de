@@ -5,7 +5,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use kylver_protocol::ipc::SyncCommand;
 use kylver_services::ServiceHub;
 
-use crate::surface::ShellDispatcher;
+use crate::surface::{ShellAction, ShellDispatcher};
 
 use super::panels::{guard_panel_call, panic_payload_message};
 use super::transport::HostTransport;
@@ -73,6 +73,7 @@ impl<T: HostTransport> HostRuntime<T> {
         let result: Result<serde_json::Value, String> = match target {
             "shell" => self.handle_builtin_shell_command(action, &args),
             "settings" => self.handle_settings_command(action, &args),
+            "idle" => self.idle_command(action, args),
             "bar" => {
                 self.handle_bar_command(action);
                 Ok(serde_json::json!({ "bar_hidden": self.bar_hidden }))
@@ -96,6 +97,28 @@ impl<T: HostTransport> HostRuntime<T> {
             _ => self.panel_command(route, &args),
         };
         self.finish_shell_command_reply(route, result);
+    }
+
+    // The idle IPC target belongs to an extension even when its bar button isn't placed.
+    fn idle_command(&self, action: &str, args: Vec<String>) -> CommandResult {
+        let extensions = self
+            .extensions
+            .as_ref()
+            .ok_or("idle extension unavailable")?;
+        let args = args.into_iter().map(serde_json::Value::String).collect();
+        let reply = extensions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .on_ipc("idle", action, args)
+            .map_err(|err| err.to_string())?;
+        if reply["ok"] == false {
+            return Err(reply["error"]
+                .as_str()
+                .unwrap_or("idle command failed")
+                .to_owned());
+        }
+        self.dispatcher.dispatch(ShellAction::RequestRedraw);
+        Ok(reply)
     }
 
     fn hardware_command(&mut self, route: CommandRoute<'_>, args: &[String]) -> CommandResult {

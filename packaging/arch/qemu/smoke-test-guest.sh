@@ -88,7 +88,7 @@ SYSTEMD_UNITS=(
   /usr/lib/systemd/user/xdg-desktop-portal-kylver.service
 )
 
-MIN_EXTENSIONS=22
+MIN_EXTENSIONS=23
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
   printf '[dry-run] Would verify pacman database (`pacman -Q kylver-de` and `pacman -Qk kylver-de`)\n'
