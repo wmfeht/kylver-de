@@ -326,83 +326,48 @@ mod tests {
 
         let expected = [
             (
-                DRM_FORMAT_ARGB8888,
-                *b"AR24",
+                (DRM_FORMAT_ARGB8888, *b"AR24"),
+                (DRM_FORMAT_XRGB8888, *b"XR24"),
                 vk::Format::B8G8R8A8_UNORM,
                 wgpu::TextureFormat::Bgra8Unorm,
                 false,
-                false,
             ),
             (
-                DRM_FORMAT_XRGB8888,
-                *b"XR24",
-                vk::Format::B8G8R8A8_UNORM,
-                wgpu::TextureFormat::Bgra8Unorm,
-                true,
-                false,
-            ),
-            (
-                DRM_FORMAT_ABGR8888,
-                *b"AB24",
+                (DRM_FORMAT_ABGR8888, *b"AB24"),
+                (DRM_FORMAT_XBGR8888, *b"XB24"),
                 vk::Format::R8G8B8A8_UNORM,
                 wgpu::TextureFormat::Rgba8Unorm,
                 false,
-                false,
             ),
             (
-                DRM_FORMAT_XBGR8888,
-                *b"XB24",
-                vk::Format::R8G8B8A8_UNORM,
-                wgpu::TextureFormat::Rgba8Unorm,
-                true,
-                false,
-            ),
-            (
-                DRM_FORMAT_ARGB2101010,
-                *b"AR30",
-                vk::Format::A2R10G10B10_UNORM_PACK32,
-                wgpu::TextureFormat::Rgb10a2Unorm,
-                false,
-                true,
-            ),
-            (
-                DRM_FORMAT_XRGB2101010,
-                *b"XR30",
+                (DRM_FORMAT_ARGB2101010, *b"AR30"),
+                (DRM_FORMAT_XRGB2101010, *b"XR30"),
                 vk::Format::A2R10G10B10_UNORM_PACK32,
                 wgpu::TextureFormat::Rgb10a2Unorm,
                 true,
-                true,
             ),
             (
-                DRM_FORMAT_ABGR2101010,
-                *b"AB30",
+                (DRM_FORMAT_ABGR2101010, *b"AB30"),
+                (DRM_FORMAT_XBGR2101010, *b"XB30"),
                 vk::Format::A2B10G10R10_UNORM_PACK32,
                 wgpu::TextureFormat::Rgb10a2Unorm,
-                false,
-                false,
-            ),
-            (
-                DRM_FORMAT_XBGR2101010,
-                *b"XB30",
-                vk::Format::A2B10G10R10_UNORM_PACK32,
-                wgpu::TextureFormat::Rgb10a2Unorm,
-                true,
                 false,
             ),
         ];
+        for (alpha, opaque, vk_fmt, wgpu_fmt, swaps_rb) in expected {
+            for ((fourcc, ascii), is_opaque) in [(alpha, false), (opaque, true)] {
+                let info = fourcc_to_client_format(fourcc).expect("format must be in table");
+                assert_eq!(info.fourcc, fourcc);
+                assert_eq!(info.fourcc_bytes(), ascii);
+                assert_eq!(info.vk_format, vk_fmt);
+                assert_eq!(info.wgpu_format, wgpu_fmt);
+                assert_eq!(info.is_opaque, is_opaque);
+                assert_eq!(info.bytes_per_pixel, 4);
+                assert_eq!(info.swaps_red_blue(), swaps_rb);
 
-        for (fourcc, ascii, vk_fmt, wgpu_fmt, is_opaque, swaps_rb) in expected {
-            let info = fourcc_to_client_format(fourcc).expect("format must be in table");
-            assert_eq!(info.fourcc, fourcc);
-            assert_eq!(info.fourcc_bytes(), ascii);
-            assert_eq!(info.vk_format, vk_fmt);
-            assert_eq!(info.wgpu_format, wgpu_fmt);
-            assert_eq!(info.is_opaque, is_opaque);
-            assert_eq!(info.bytes_per_pixel, 4);
-            assert_eq!(info.swaps_red_blue(), swaps_rb);
-
-            // Reverse lookup by (vk::Format, is_opaque) must round-trip cleanly.
-            assert_eq!(vk_format_to_client_format(vk_fmt, is_opaque), Some(info));
+                // Reverse lookup by (vk::Format, is_opaque) must round-trip cleanly.
+                assert_eq!(vk_format_to_client_format(vk_fmt, is_opaque), Some(info));
+            }
         }
 
         // Unsupported FourCCs (e.g. NV12, RGB565, zero) return None cleanly.
