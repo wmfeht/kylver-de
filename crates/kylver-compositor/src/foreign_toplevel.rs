@@ -134,7 +134,7 @@ mod tests {
     use kylver_core::Size;
     use smithay::{reexports::wayland_server::Display, wayland::security_context::SecurityContext};
     use wayland_client::{
-        Connection, Dispatch, QueueHandle,
+        Connection, Dispatch, QueueHandle, delegate_dispatch, delegate_noop,
         protocol::{wl_compositor, wl_registry, wl_surface},
     };
     use wayland_protocols::{
@@ -145,7 +145,10 @@ mod tests {
     };
 
     use super::*;
-    use crate::state::{ClientState, KylverState};
+    use crate::{
+        shell_protocol::test_client::{HandleEvent, TestDispatch, XdgTestClient},
+        state::{ClientState, KylverState},
+    };
 
     #[derive(Debug, Default)]
     struct RecordedToplevel {
@@ -253,14 +256,21 @@ mod tests {
         wm_base: Option<xdg_wm_base::XdgWmBase>,
     }
 
-    impl Dispatch<wl_registry::WlRegistry, ()> for AppClient {
-        fn event(
-            state: &mut Self,
-            registry: &wl_registry::WlRegistry,
+    impl XdgTestClient for AppClient {}
+
+    delegate_dispatch!(AppClient: [xdg_wm_base::XdgWmBase: ()] => TestDispatch);
+    delegate_dispatch!(AppClient: [xdg_surface::XdgSurface: ()] => TestDispatch);
+    delegate_dispatch!(AppClient: [wl_registry::WlRegistry: ()] => TestDispatch);
+    delegate_noop!(AppClient: ignore wl_compositor::WlCompositor);
+    delegate_noop!(AppClient: ignore wl_surface::WlSurface);
+    delegate_noop!(AppClient: ignore xdg_toplevel::XdgToplevel);
+
+    impl HandleEvent<wl_registry::WlRegistry> for AppClient {
+        fn handle(
+            &mut self,
             event: wl_registry::Event,
             (): &(),
-            _: &Connection,
-            qh: &QueueHandle<Self>,
+            (registry, qh): (&wl_registry::WlRegistry, &QueueHandle<Self>),
         ) {
             if let wl_registry::Event::Global {
                 name,
@@ -270,49 +280,14 @@ mod tests {
             {
                 match interface.as_str() {
                     "wl_compositor" => {
-                        state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                        self.compositor = Some(registry.bind(name, version.min(6), qh, ()));
                     }
                     "xdg_wm_base" => {
-                        state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                        self.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
                     }
                     _ => {}
                 }
             }
-        }
-    }
-
-    wayland_client::delegate_noop!(AppClient: ignore wl_compositor::WlCompositor);
-    wayland_client::delegate_noop!(AppClient: ignore wl_surface::WlSurface);
-    wayland_client::delegate_noop!(AppClient: ignore xdg_toplevel::XdgToplevel);
-
-    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for AppClient {
-        fn event(
-            _: &mut Self,
-            wm_base: &xdg_wm_base::XdgWmBase,
-            event: xdg_wm_base::Event,
-            (): &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-            if let xdg_wm_base::Event::Ping { serial } = event {
-                wm_base.pong(serial);
-            }
-        }
-    }
-
-    impl Dispatch<xdg_surface::XdgSurface, ()> for AppClient {
-        fn event(
-            _: &mut Self,
-            xdg_surf: &xdg_surface::XdgSurface,
-            event: xdg_surface::Event,
-            (): &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-            let xdg_surface::Event::Configure { serial } = event else {
-                return;
-            };
-            xdg_surf.ack_configure(serial);
         }
     }
 

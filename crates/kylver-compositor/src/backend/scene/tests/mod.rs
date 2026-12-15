@@ -64,9 +64,7 @@ use wayland_client::{
 use wayland_protocols::{
     wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
     xdg::shell::client::{
-        xdg_surface::{self, XdgSurface},
-        xdg_toplevel::XdgToplevel,
-        xdg_wm_base::{self, XdgWmBase},
+        xdg_surface::XdgSurface, xdg_toplevel::XdgToplevel, xdg_wm_base::XdgWmBase,
     },
 };
 
@@ -88,7 +86,7 @@ use super::{
 use crate::{
     backend::damage::{OutputDamageTracker, OutputFrameDamagePlan},
     capture::CAPTURE_OVERLAY_PANEL_KEY,
-    shell_protocol::test_client::{HandleEvent, TestDispatch},
+    shell_protocol::test_client::{HandleEvent, TestDispatch, XdgTestClient},
     state::{ClientState, ContentResizeAnchor, compute_resize_anchor_offset},
     xwayland::ManagedWindow,
 };
@@ -200,42 +198,9 @@ impl HandleEvent<WlRegistry> for BasicXdgShmClient {
     }
 }
 
-/// All scene clients acknowledge XDG configuration; some also wait for it in setup.
-trait XdgSceneClient {
-    fn configured(&mut self) {}
-}
-
-impl XdgSceneClient for BasicXdgShmClient {
+impl XdgTestClient for BasicXdgShmClient {
     fn configured(&mut self) {
         self.configured = true;
-    }
-}
-
-impl<C: XdgSceneClient> HandleEvent<XdgWmBase> for C {
-    fn handle(
-        &mut self,
-        ev: xdg_wm_base::Event,
-        (): &(),
-        (wm, _): (&XdgWmBase, &QueueHandle<Self>),
-    ) {
-        if let xdg_wm_base::Event::Ping { serial } = ev {
-            wm.pong(serial);
-        }
-    }
-}
-
-impl<C: XdgSceneClient> HandleEvent<XdgSurface> for C {
-    fn handle(
-        &mut self,
-        ev: xdg_surface::Event,
-        (): &(),
-        (xdg, _): (&XdgSurface, &QueueHandle<Self>),
-    ) {
-        let xdg_surface::Event::Configure { serial } = ev else {
-            return;
-        };
-        xdg.ack_configure(serial);
-        self.configured();
     }
 }
 

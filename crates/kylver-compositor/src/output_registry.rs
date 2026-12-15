@@ -1399,10 +1399,12 @@ mod tests {
         use std::collections::HashMap;
 
         use wayland_client::{
-            Connection, Dispatch, Proxy, QueueHandle,
+            Proxy, QueueHandle, delegate_dispatch, delegate_noop,
             protocol::{wl_compositor, wl_output, wl_registry, wl_surface},
         };
         use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+        use crate::shell_protocol::test_client::{HandleEvent, TestDispatch, XdgTestClient};
 
         #[derive(Default)]
         pub(super) struct OutputMembershipClient {
@@ -1413,14 +1415,22 @@ mod tests {
             pub(super) left_outputs: Vec<String>,
         }
 
-        impl Dispatch<wl_registry::WlRegistry, ()> for OutputMembershipClient {
-            fn event(
-                state: &mut Self,
-                registry: &wl_registry::WlRegistry,
+        impl XdgTestClient for OutputMembershipClient {}
+
+        delegate_dispatch!(OutputMembershipClient: [xdg_wm_base::XdgWmBase: ()] => TestDispatch);
+        delegate_dispatch!(OutputMembershipClient: [xdg_surface::XdgSurface: ()] => TestDispatch);
+        delegate_dispatch!(OutputMembershipClient: [wl_registry::WlRegistry: ()] => TestDispatch);
+        delegate_dispatch!(OutputMembershipClient: [wl_output::WlOutput: ()] => TestDispatch);
+        delegate_dispatch!(OutputMembershipClient: [wl_surface::WlSurface: ()] => TestDispatch);
+        delegate_noop!(OutputMembershipClient: ignore wl_compositor::WlCompositor);
+        delegate_noop!(OutputMembershipClient: ignore xdg_toplevel::XdgToplevel);
+
+        impl HandleEvent<wl_registry::WlRegistry> for OutputMembershipClient {
+            fn handle(
+                &mut self,
                 event: wl_registry::Event,
                 (): &(),
-                _: &Connection,
-                qh: &QueueHandle<Self>,
+                (registry, qh): (&wl_registry::WlRegistry, &QueueHandle<Self>),
             ) {
                 if let wl_registry::Event::Global {
                     name,
@@ -1430,10 +1440,10 @@ mod tests {
                 {
                     match interface.as_str() {
                         "wl_compositor" => {
-                            state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                            self.compositor = Some(registry.bind(name, version.min(6), qh, ()));
                         }
                         "xdg_wm_base" => {
-                            state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                            self.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
                         }
                         "wl_output" => {
                             let _out: wl_output::WlOutput =
@@ -1444,92 +1454,40 @@ mod tests {
                 }
             }
         }
-        impl Dispatch<wl_compositor::WlCompositor, ()> for OutputMembershipClient {
-            fn event(
-                _: &mut Self,
-                _: &wl_compositor::WlCompositor,
-                _: wl_compositor::Event,
-                (): &(),
-                _: &Connection,
-                _: &QueueHandle<Self>,
-            ) {
-            }
-        }
-        impl Dispatch<wl_output::WlOutput, ()> for OutputMembershipClient {
-            fn event(
-                state: &mut Self,
-                proxy: &wl_output::WlOutput,
+
+        impl HandleEvent<wl_output::WlOutput> for OutputMembershipClient {
+            fn handle(
+                &mut self,
                 event: wl_output::Event,
                 (): &(),
-                _: &Connection,
-                _: &QueueHandle<Self>,
+                (proxy, _): (&wl_output::WlOutput, &QueueHandle<Self>),
             ) {
                 if let wl_output::Event::Name { name } = event {
-                    state.output_names_by_obj.insert(proxy.id(), name);
+                    self.output_names_by_obj.insert(proxy.id(), name);
                 }
             }
         }
-        impl Dispatch<wl_surface::WlSurface, ()> for OutputMembershipClient {
-            fn event(
-                state: &mut Self,
-                _: &wl_surface::WlSurface,
+
+        impl HandleEvent<wl_surface::WlSurface> for OutputMembershipClient {
+            fn handle(
+                &mut self,
                 event: wl_surface::Event,
                 (): &(),
-                _: &Connection,
-                _: &QueueHandle<Self>,
+                _: (&wl_surface::WlSurface, &QueueHandle<Self>),
             ) {
                 match event {
                     wl_surface::Event::Enter { output } => {
-                        if let Some(name) = state.output_names_by_obj.get(&output.id()).cloned() {
-                            state.entered_outputs.push(name);
+                        if let Some(name) = self.output_names_by_obj.get(&output.id()).cloned() {
+                            self.entered_outputs.push(name);
                         }
                     }
                     wl_surface::Event::Leave { output } => {
-                        if let Some(name) = state.output_names_by_obj.get(&output.id()).cloned() {
-                            state.left_outputs.push(name);
+                        if let Some(name) = self.output_names_by_obj.get(&output.id()).cloned() {
+                            self.left_outputs.push(name);
                         }
                     }
                     _ => {}
                 }
-            }
-        }
-        impl Dispatch<xdg_wm_base::XdgWmBase, ()> for OutputMembershipClient {
-            fn event(
-                _: &mut Self,
-                wm_base: &xdg_wm_base::XdgWmBase,
-                event: xdg_wm_base::Event,
-                (): &(),
-                _: &Connection,
-                _: &QueueHandle<Self>,
-            ) {
-                if let xdg_wm_base::Event::Ping { serial } = event {
-                    wm_base.pong(serial);
-                }
-            }
-        }
-        impl Dispatch<xdg_surface::XdgSurface, ()> for OutputMembershipClient {
-            fn event(
-                _: &mut Self,
-                xdg_surf: &xdg_surface::XdgSurface,
-                event: xdg_surface::Event,
-                (): &(),
-                _: &Connection,
-                _: &QueueHandle<Self>,
-            ) {
-                if let xdg_surface::Event::Configure { serial } = event {
-                    xdg_surf.ack_configure(serial);
-                }
-            }
-        }
-        impl Dispatch<xdg_toplevel::XdgToplevel, ()> for OutputMembershipClient {
-            fn event(
-                _: &mut Self,
-                _: &xdg_toplevel::XdgToplevel,
-                _: xdg_toplevel::Event,
-                (): &(),
-                _: &Connection,
-                _: &QueueHandle<Self>,
-            ) {
             }
         }
     }
