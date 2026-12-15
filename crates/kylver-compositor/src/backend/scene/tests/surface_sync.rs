@@ -7,12 +7,7 @@ use std::{
 use wayland_client::protocol::{
     wl_buffer as c_wl_buffer, wl_shm as c_wl_shm, wl_shm_pool as c_wl_shm_pool,
 };
-use wayland_protocols::{
-    wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1,
-    xdg::shell::client::{
-        xdg_surface as c_xdg_surface, xdg_toplevel as c_xdg_toplevel, xdg_wm_base as c_xdg_wm_base,
-    },
-};
+use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 
 use super::*;
 
@@ -20,20 +15,23 @@ use super::*;
 struct ShmSpbClient {
     compositor: Option<WlCompositor>,
     shm: Option<c_wl_shm::WlShm>,
-    wm_base: Option<c_xdg_wm_base::XdgWmBase>,
+    wm_base: Option<XdgWmBase>,
     spb_mgr: Option<WpSinglePixelBufferManagerV1>,
     configured: bool,
     releases: usize,
 }
 
-impl Dispatch<WlRegistry, ()> for ShmSpbClient {
-    fn event(
-        s: &mut Self,
-        reg: &WlRegistry,
+delegate_dispatch!(ShmSpbClient: [WlRegistry: ()] => TestDispatch);
+delegate_dispatch!(ShmSpbClient: [ClientWlBuffer: ()] => TestDispatch);
+delegate_dispatch!(ShmSpbClient: [XdgWmBase: ()] => TestDispatch);
+delegate_dispatch!(ShmSpbClient: [XdgSurface: ()] => TestDispatch);
+
+impl HandleEvent<WlRegistry> for ShmSpbClient {
+    fn handle(
+        &mut self,
         ev: wl_registry::Event,
-        _: &(),
-        _: &Connection,
-        qh: &QueueHandle<Self>,
+        (): &(),
+        (reg, qh): (&WlRegistry, &QueueHandle<Self>),
     ) {
         let wl_registry::Event::Global {
             name,
@@ -44,61 +42,33 @@ impl Dispatch<WlRegistry, ()> for ShmSpbClient {
             return;
         };
         match interface.as_str() {
-            "wl_compositor" => s.compositor = Some(reg.bind(name, version.min(5), qh, ())),
-            "wl_shm" => s.shm = Some(reg.bind(name, version.min(1), qh, ())),
-            "xdg_wm_base" => s.wm_base = Some(reg.bind(name, version.min(3), qh, ())),
+            "wl_compositor" => self.compositor = Some(reg.bind(name, version.min(5), qh, ())),
+            "wl_shm" => self.shm = Some(reg.bind(name, version.min(1), qh, ())),
+            "xdg_wm_base" => self.wm_base = Some(reg.bind(name, version.min(3), qh, ())),
             "wp_single_pixel_buffer_manager_v1" => {
-                s.spb_mgr = Some(reg.bind(name, version.min(1), qh, ()));
+                self.spb_mgr = Some(reg.bind(name, version.min(1), qh, ()));
             }
             _ => {}
         }
     }
 }
 
-impl Dispatch<c_wl_buffer::WlBuffer, ()> for ShmSpbClient {
-    fn event(
-        s: &mut Self,
-        _: &c_wl_buffer::WlBuffer,
+impl HandleEvent<ClientWlBuffer> for ShmSpbClient {
+    fn handle(
+        &mut self,
         ev: c_wl_buffer::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
+        (): &(),
+        _: (&ClientWlBuffer, &QueueHandle<Self>),
     ) {
         if matches!(ev, c_wl_buffer::Event::Release) {
-            s.releases += 1;
+            self.releases += 1;
         }
     }
 }
 
-impl Dispatch<c_xdg_wm_base::XdgWmBase, ()> for ShmSpbClient {
-    fn event(
-        _: &mut Self,
-        wm: &c_xdg_wm_base::XdgWmBase,
-        ev: c_xdg_wm_base::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let c_xdg_wm_base::Event::Ping { serial } = ev {
-            wm.pong(serial);
-        }
-    }
-}
-
-impl Dispatch<c_xdg_surface::XdgSurface, ()> for ShmSpbClient {
-    fn event(
-        s: &mut Self,
-        xs: &c_xdg_surface::XdgSurface,
-        ev: c_xdg_surface::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        let c_xdg_surface::Event::Configure { serial } = ev else {
-            return;
-        };
-        xs.ack_configure(serial);
-        s.configured = true;
+impl XdgSceneClient for ShmSpbClient {
+    fn configured(&mut self) {
+        self.configured = true;
     }
 }
 
@@ -107,7 +77,7 @@ delegate_noop!(ShmSpbClient: ignore WlSurface);
 delegate_noop!(ShmSpbClient: ignore c_wl_shm::WlShm);
 delegate_noop!(ShmSpbClient: ignore c_wl_shm_pool::WlShmPool);
 delegate_noop!(ShmSpbClient: ignore WpSinglePixelBufferManagerV1);
-delegate_noop!(ShmSpbClient: ignore c_xdg_toplevel::XdgToplevel);
+delegate_noop!(ShmSpbClient: ignore XdgToplevel);
 
 struct ConnectedShmHarness {
     display: Display<KylverState>,
@@ -117,8 +87,8 @@ struct ConnectedShmHarness {
     queue: EventQueue<ShmSpbClient>,
     client: ShmSpbClient,
     surf: WlSurface,
-    _xdg: c_xdg_surface::XdgSurface,
-    _toplevel: c_xdg_toplevel::XdgToplevel,
+    _xdg: XdgSurface,
+    _toplevel: XdgToplevel,
 }
 
 impl ConnectedShmHarness {

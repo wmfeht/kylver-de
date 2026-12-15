@@ -18,6 +18,7 @@ mod damage_snapshot;
 mod decorations;
 mod decorations_overview;
 mod decorations_quads;
+mod frame_request;
 mod frozen_render;
 mod ghost_icons;
 mod lock_render;
@@ -74,8 +75,12 @@ use self::types::{
 };
 use self::window_layout::OrderedVisibleWindow;
 
+pub(crate) use self::capture::{CaptureRequest, CaptureTarget as SceneCaptureTarget};
 pub use self::crossfade::{compute_pad_strips, crossfade_old_alpha};
 pub use self::cursor::{default_cursor_rgba, rasterize_cursor_rgba};
+pub use self::frame_request::{FrameRenderRequest, FrameRenderTarget};
+pub(crate) use self::frozen_render::FrozenScreenshot;
+pub use self::scanout::ScanoutRequest;
 pub(crate) use self::targets::has_visible_capture_ui;
 pub use self::types::{
     CURSOR_HEIGHT, CURSOR_WIDTH, MirrorLetterboxTransform, OutputRenderTargetSpec,

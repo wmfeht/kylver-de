@@ -4,9 +4,12 @@ use super::{
     AsyncCaptureCompletion, CaptureManager, FrozenCapturePhase, KylverState, PendingScreenshot,
     region::clamp_region_to_crop,
 };
-use crate::backend::scene::{StageBRenderOptions, StageBSceneHost};
+use crate::backend::scene::{
+    CaptureRequest, FrozenScreenshot, OutputRenderTargetSpec, SceneCaptureTarget,
+    StageBRenderOptions, StageBSceneHost,
+};
 use kylver_core::OutputId;
-use kylver_gpu::{CaptureReadbackResult, GpuError, MemfdPanelHost};
+use kylver_gpu::{CaptureCropRect, CaptureReadbackResult, GpuError, MemfdPanelHost};
 use kylver_protocol::ipc::CaptureOverlayMode;
 use std::time::Instant;
 use tracing::warn;
@@ -124,6 +127,38 @@ impl WgpuCaptureCtx<'_> {
         }
     }
 
+    fn capture_request(
+        &mut self,
+        target: SceneCaptureTarget,
+    ) -> (&mut StageBSceneHost, CaptureRequest<'_>) {
+        let request = CaptureRequest {
+            state: self.state,
+            panel_host: self.panel_host,
+            rendered_output: self.rendered_output,
+            rendered_output_id: self.rendered_output_id,
+            rendered_has_cursor: self.include_software_cursor,
+            target,
+        };
+        (self.scene, request)
+    }
+
+    fn focused_capture(
+        &mut self,
+        output_dims: (u32, u32),
+        crop: CaptureCropRect,
+        options: StageBRenderOptions,
+    ) -> (&mut StageBSceneHost, CaptureRequest<'_>) {
+        let output_id = self.state.core.focused_output();
+        let (scene, mut request) = self.capture_request(SceneCaptureTarget {
+            spec: OutputRenderTargetSpec::unscaled(output_id, output_dims),
+            crop,
+            options,
+        });
+        // Primary screenshots and recording consume the focused frame even without an ID.
+        request.rendered_output_id = Some(output_id);
+        (scene, request)
+    }
+
     fn read_screenshot(
         &mut self,
         req: &PendingScreenshot,
@@ -133,11 +168,13 @@ impl WgpuCaptureCtx<'_> {
         let crop = clamp_region_to_crop(req.region, output_dims.0, output_dims.1);
         if frozen
             && let Some(result) = self.scene.read_frozen_screenshot_sync(
-                self.state,
                 self.panel_host,
-                crop,
-                output_dims,
-                req.include_cursor,
+                FrozenScreenshot {
+                    output_id: self.state.core.focused_output(),
+                    logical_output_dims: output_dims,
+                    crop,
+                    include_cursor: req.include_cursor,
+                },
             )
         {
             return result;
@@ -149,15 +186,8 @@ impl WgpuCaptureCtx<'_> {
             target_source_key: None,
         };
 
-        self.scene.capture_region_sync_for_state(
-            self.state,
-            self.panel_host,
-            self.rendered_output,
-            output_dims,
-            crop,
-            opts,
-            self.include_software_cursor,
-        )
+        let (scene, request) = self.focused_capture(output_dims, crop, opts);
+        scene.capture_region_sync_for_output(request)
     }
 }
 

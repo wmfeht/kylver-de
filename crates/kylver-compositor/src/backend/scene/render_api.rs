@@ -1,7 +1,6 @@
-//! Public Stage B frame-rendering entry points on [`StageBSceneHost`].
+//! Compatibility entry points for Stage B frame rendering.
 //!
-//! These thin public wrappers preserve the exact Stage B single-pass and per-output
-//! presentation contracts and forward into [`StageBSceneHost::render_output_frame_into_view_inner`].
+//! New callers should pass a [`super::FrameRenderRequest`] to [`StageBSceneHost::render_frame`].
 
 use kylver_gpu::{GpuError, MemfdPanelHost};
 
@@ -10,12 +9,10 @@ use kylver_core::WindowPose;
 #[cfg(doc)]
 use kylver_gpu::{BackdropBlurPipeline, SceneCompositor};
 
-use super::StageBSceneHost;
-use super::render_frame::FrameRenderRequest;
 use super::types::{
     OutputRenderTargetSpec, StageBFrameReport, StageBRenderOptions, StageBScanoutSubmission,
-    StageBSubmitHooks,
 };
+use super::{FrameRenderTarget, StageBSceneHost};
 use crate::state::KylverState;
 
 impl StageBSceneHost {
@@ -165,21 +162,10 @@ impl StageBSceneHost {
         pre_submit_cmd: Option<wgpu::CommandBuffer>,
         post_submit_cmd: Option<wgpu::CommandBuffer>,
     ) -> Result<StageBFrameReport, GpuError> {
-        self.render_output_frame_into_view_inner(
-            state,
-            panel_host,
-            FrameRenderRequest {
-                target_view,
-                target_texture,
-                target_format,
-                spec,
-                options,
-                hooks: StageBSubmitHooks::CommandBuffers {
-                    pre: pre_submit_cmd,
-                    post: post_submit_cmd,
-                },
-            },
-        )
+        let request = FrameRenderTarget::new(target_view, target_texture, target_format)
+            .output(spec, options)
+            .with_commands(pre_submit_cmd, post_submit_cmd);
+        self.render_frame(state, panel_host, request)
     }
 
     /// Encodes and submits a complete per-output Stage B compositor frame into `target_view` with
@@ -206,17 +192,9 @@ impl StageBSceneHost {
         options: StageBRenderOptions,
         scanout: StageBScanoutSubmission<'_>,
     ) -> Result<StageBFrameReport, GpuError> {
-        self.render_output_frame_into_view_inner(
-            state,
-            panel_host,
-            FrameRenderRequest {
-                target_view,
-                target_texture,
-                target_format,
-                spec,
-                options,
-                hooks: StageBSubmitHooks::Scanout(scanout),
-            },
-        )
+        let request = FrameRenderTarget::new(target_view, target_texture, target_format)
+            .output(spec, options)
+            .with_scanout(scanout);
+        self.render_frame(state, panel_host, request)
     }
 }

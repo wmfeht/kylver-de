@@ -21,14 +21,20 @@ struct RuneClient {
     gpu_resets: usize,
 }
 
-impl Dispatch<WlRegistry, ()> for RuneClient {
-    fn event(
-        state: &mut Self,
-        registry: &WlRegistry,
+delegate_dispatch!(RuneClient: [WlRegistry: ()] => TestDispatch);
+delegate_dispatch!(RuneClient: [XdgWmBase: ()] => TestDispatch);
+delegate_dispatch!(RuneClient: [XdgSurface: ()] => TestDispatch);
+delegate_dispatch!(RuneClient: [KylverRuneSurfaceManagerV1: ()] => TestDispatch);
+delegate_dispatch!(RuneClient: [KylverRuneSurfaceV1: ()] => TestDispatch);
+
+impl XdgSceneClient for RuneClient {}
+
+impl HandleEvent<WlRegistry> for RuneClient {
+    fn handle(
+        &mut self,
         event: wl_registry::Event,
         (): &(),
-        _: &Connection,
-        qh: &QueueHandle<Self>,
+        (registry, qh): (&WlRegistry, &QueueHandle<Self>),
     ) {
         let wl_registry::Event::Global {
             name,
@@ -39,77 +45,42 @@ impl Dispatch<WlRegistry, ()> for RuneClient {
             return;
         };
         match interface.as_str() {
-            "wl_compositor" => state.compositor = Some(registry.bind(name, version.min(6), qh, ())),
-            "xdg_wm_base" => state.wm_base = Some(registry.bind(name, version.min(6), qh, ())),
+            "wl_compositor" => self.compositor = Some(registry.bind(name, version.min(6), qh, ())),
+            "xdg_wm_base" => self.wm_base = Some(registry.bind(name, version.min(6), qh, ())),
             "kylver_rune_surface_manager_v1" => {
-                state.rune_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                self.rune_manager = Some(registry.bind(name, version.min(1), qh, ()));
             }
             _ => {}
         }
     }
 }
 
-impl Dispatch<XdgWmBase, ()> for RuneClient {
-    fn event(
-        _: &mut Self,
-        wm_base: &XdgWmBase,
-        event: xdg_wm_base::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let xdg_wm_base::Event::Ping { serial } = event {
-            wm_base.pong(serial);
-        }
-    }
-}
-
-impl Dispatch<XdgSurface, ()> for RuneClient {
-    fn event(
-        _: &mut Self,
-        surf: &XdgSurface,
-        event: xdg_surface::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        let xdg_surface::Event::Configure { serial } = event else {
-            return;
-        };
-        surf.ack_configure(serial);
-    }
-}
-
-impl Dispatch<KylverRuneSurfaceManagerV1, ()> for RuneClient {
-    fn event(
-        state: &mut Self,
-        _: &KylverRuneSurfaceManagerV1,
+impl HandleEvent<KylverRuneSurfaceManagerV1> for RuneClient {
+    fn handle(
+        &mut self,
         event: kylver_rune_surface_manager_v1::Event,
         (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
+        _: (&KylverRuneSurfaceManagerV1, &QueueHandle<Self>),
     ) {
         if matches!(event, kylver_rune_surface_manager_v1::Event::GpuReset) {
-            state.gpu_resets += 1;
+            self.gpu_resets += 1;
         }
     }
 }
 
-impl Dispatch<KylverRuneSurfaceV1, ()> for RuneClient {
-    fn event(
-        state: &mut Self,
-        _: &KylverRuneSurfaceV1,
+impl HandleEvent<KylverRuneSurfaceV1> for RuneClient {
+    fn handle(
+        &mut self,
         event: kylver_rune_surface_v1::Event,
         (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
+        _: (&KylverRuneSurfaceV1, &QueueHandle<Self>),
     ) {
         if let kylver_rune_surface_v1::Event::FrameDone {
             slot_idx,
             frame_seq,
         } = event
         {
-            state.frame_dones.push((slot_idx, frame_seq));
+            self.frame_dones.push((slot_idx, frame_seq));
         }
     }
 }

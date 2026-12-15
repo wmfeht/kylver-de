@@ -16,7 +16,7 @@ use crate::{
 };
 
 use super::{
-    StageBSceneHost,
+    FrameRenderTarget, StageBSceneHost,
     cursor::{push_software_cursor_item, scale_to_scale_120},
     lock_render::SpecialFrameTarget,
     output_viewport::{
@@ -31,6 +31,14 @@ use super::{
 };
 
 const FROZEN_CLEAR_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+
+/// A crop in logical coordinates, before applying the snapshot's freeze-time scale.
+pub(crate) struct FrozenScreenshot {
+    pub output_id: OutputId,
+    pub logical_output_dims: (u32, u32),
+    pub crop: CaptureCropRect,
+    pub include_cursor: bool,
+}
 
 fn collect_frozen_capture_specs(state: &KylverState, max_dim: u32) -> Vec<OutputRenderTargetSpec> {
     let mut specs: Vec<OutputRenderTargetSpec> = state
@@ -169,12 +177,7 @@ impl StageBSceneHost {
                 generation,
             },
         );
-        self.render_output_frame_into_view(
-            state,
-            panel_host,
-            &target.view,
-            Some(&target.texture),
-            target.format,
+        let request = FrameRenderTarget::from(&target).output(
             target_spec,
             StageBRenderOptions {
                 include_cursor,
@@ -182,7 +185,8 @@ impl StageBSceneHost {
                 only_window: None,
                 target_source_key: None,
             },
-        )?;
+        );
+        self.render_frame(state, panel_host, request)?;
         Ok(target)
     }
 
@@ -473,22 +477,18 @@ impl StageBSceneHost {
     /// optional freeze-time cursor) when frozen screenshot mode is active.
     pub(crate) fn read_frozen_screenshot_sync(
         &mut self,
-        state: &KylverState,
         panel_host: &MemfdPanelHost,
-        crop: CaptureCropRect,
-        logical_output_dims: (u32, u32),
-        include_cursor: bool,
+        request: FrozenScreenshot,
     ) -> Option<Result<CaptureReadbackResult, GpuError>> {
-        let focused_id = state.core.focused_output();
-        let frozen = self.frozen_outputs.get(&focused_id)?;
-        let target = if include_cursor {
+        let frozen = self.frozen_outputs.get(&request.output_id)?;
+        let target = if request.include_cursor {
             frozen.with_cursor.as_ref().unwrap_or(&frozen.base)
         } else {
             &frozen.base
         };
         let phys_crop = scale_frozen_crop(
-            crop,
-            logical_output_dims,
+            request.crop,
+            request.logical_output_dims,
             (target.width, target.height),
             frozen.scale,
         );
