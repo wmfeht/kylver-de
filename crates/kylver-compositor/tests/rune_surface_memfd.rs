@@ -12,7 +12,7 @@ use std::{
 };
 
 use kylver_compositor::{
-    BackendKind, CompositorConfig, HeadlessHandle,
+    BackendKind, CompositorConfig, HeadlessHandle, HeadlessRuneSurfaceInfo,
     rune_surface::{
         MAX_RUNE_ATLAS_WIDTH, MAX_RUNE_RING_BYTE_SIZE, MAX_RUNE_RING_INSTANCES,
         MAX_RUNE_SURFACE_DIMENSION,
@@ -31,8 +31,9 @@ use kylver_protocol::{
 use rustix::fs::MemfdFlags;
 use tempfile::TempDir;
 use wayland_client::{
-    Connection, Dispatch, EventQueue, QueueHandle,
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle,
     backend::WaylandError,
+    delegate_dispatch, delegate_noop,
     protocol::{wl_compositor, wl_registry, wl_surface},
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
@@ -108,13 +109,40 @@ struct RuneClient {
     gpu_resets: usize,
 }
 
-impl Dispatch<wl_registry::WlRegistry, ()> for RuneClient {
+// All Rune proxies use unit data; only the registry needs the queue handle.
+struct TestDispatch;
+
+trait HandleEvent<I: Proxy>: Sized {
+    fn handle(&mut self, proxy: &I, event: I::Event, qh: &QueueHandle<Self>);
+}
+
+impl<I: Proxy, C: Dispatch<I, ()> + HandleEvent<I>> Dispatch<I, (), C> for TestDispatch {
     fn event(
-        state: &mut Self,
+        client: &mut C,
+        proxy: &I,
+        event: I::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<C>,
+    ) {
+        client.handle(proxy, event, qh);
+    }
+}
+
+delegate_dispatch!(RuneClient: [wl_registry::WlRegistry: ()] => TestDispatch);
+delegate_noop!(RuneClient: ignore wl_compositor::WlCompositor);
+delegate_noop!(RuneClient: ignore wl_surface::WlSurface);
+delegate_dispatch!(RuneClient: [xdg_wm_base::XdgWmBase: ()] => TestDispatch);
+delegate_dispatch!(RuneClient: [xdg_surface::XdgSurface: ()] => TestDispatch);
+delegate_dispatch!(RuneClient: [xdg_toplevel::XdgToplevel: ()] => TestDispatch);
+delegate_dispatch!(RuneClient: [KylverRuneSurfaceManagerV1: ()] => TestDispatch);
+delegate_dispatch!(RuneClient: [KylverRuneSurfaceV1: ()] => TestDispatch);
+
+impl HandleEvent<wl_registry::WlRegistry> for RuneClient {
+    fn handle(
+        &mut self,
         registry: &wl_registry::WlRegistry,
         event: wl_registry::Event,
-        (): &(),
-        _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
         if let wl_registry::Event::Global {
@@ -123,27 +151,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for RuneClient {
             version,
         } = event
         {
-            state.globals.insert(interface.clone());
+            self.globals.insert(interface.clone());
             match interface.as_str() {
                 "wl_compositor" => {
-                    state.compositor = Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
-                        name,
-                        version.min(6),
-                        qh,
-                        (),
-                    ));
+                    self.compositor = Some(registry.bind(name, version.min(6), qh, ()));
                 }
                 "xdg_wm_base" => {
-                    state.wm_base = Some(registry.bind::<xdg_wm_base::XdgWmBase, _, _>(
-                        name,
-                        version.min(5),
-                        qh,
-                        (),
-                    ));
+                    self.wm_base = Some(registry.bind(name, version.min(5), qh, ()));
                 }
                 "kylver_rune_surface_manager_v1" => {
-                    state.rune_manager =
-                        Some(registry.bind::<KylverRuneSurfaceManagerV1, _, _>(name, 1, qh, ()));
+                    self.rune_manager = Some(registry.bind(name, 1, qh, ()));
                 }
                 _ => {}
             }
@@ -151,98 +168,64 @@ impl Dispatch<wl_registry::WlRegistry, ()> for RuneClient {
     }
 }
 
-impl Dispatch<wl_compositor::WlCompositor, ()> for RuneClient {
-    fn event(
-        _: &mut Self,
-        _: &wl_compositor::WlCompositor,
-        _: wl_compositor::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<wl_surface::WlSurface, ()> for RuneClient {
-    fn event(
-        _: &mut Self,
-        _: &wl_surface::WlSurface,
-        _: wl_surface::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<xdg_wm_base::XdgWmBase, ()> for RuneClient {
-    fn event(
-        _: &mut Self,
-        wm_base: &xdg_wm_base::XdgWmBase,
+impl HandleEvent<xdg_wm_base::XdgWmBase> for RuneClient {
+    fn handle(
+        &mut self,
+        wm: &xdg_wm_base::XdgWmBase,
         event: xdg_wm_base::Event,
-        (): &(),
-        _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let xdg_wm_base::Event::Ping { serial } = event {
-            wm_base.pong(serial);
+            wm.pong(serial);
         }
     }
 }
 
-impl Dispatch<xdg_surface::XdgSurface, ()> for RuneClient {
-    fn event(
-        state: &mut Self,
+impl HandleEvent<xdg_surface::XdgSurface> for RuneClient {
+    fn handle(
+        &mut self,
         xdg_surface: &xdg_surface::XdgSurface,
         event: xdg_surface::Event,
-        (): &(),
-        _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
-            state.xdg_configure_count += 1;
+            self.xdg_configure_count += 1;
             xdg_surface.ack_configure(serial);
         }
     }
 }
 
-impl Dispatch<xdg_toplevel::XdgToplevel, ()> for RuneClient {
-    fn event(
-        state: &mut Self,
+impl HandleEvent<xdg_toplevel::XdgToplevel> for RuneClient {
+    fn handle(
+        &mut self,
         _: &xdg_toplevel::XdgToplevel,
         event: xdg_toplevel::Event,
-        (): &(),
-        _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let xdg_toplevel::Event::Configure { width, height, .. } = event {
-            state.configure_sizes.push((width, height));
+            self.configure_sizes.push((width, height));
         }
     }
 }
 
-impl Dispatch<KylverRuneSurfaceManagerV1, ()> for RuneClient {
-    fn event(
-        state: &mut Self,
+impl HandleEvent<KylverRuneSurfaceManagerV1> for RuneClient {
+    fn handle(
+        &mut self,
         _: &KylverRuneSurfaceManagerV1,
         event: kylver_rune_surface_manager_v1::Event,
-        (): &(),
-        _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let kylver_rune_surface_manager_v1::Event::GpuReset = event {
-            state.gpu_resets += 1;
+            self.gpu_resets += 1;
         }
     }
 }
 
-impl Dispatch<KylverRuneSurfaceV1, ()> for RuneClient {
-    fn event(
-        state: &mut Self,
+impl HandleEvent<KylverRuneSurfaceV1> for RuneClient {
+    fn handle(
+        &mut self,
         _: &KylverRuneSurfaceV1,
         event: kylver_rune_surface_v1::Event,
-        (): &(),
-        _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let kylver_rune_surface_v1::Event::FrameDone {
@@ -250,7 +233,7 @@ impl Dispatch<KylverRuneSurfaceV1, ()> for RuneClient {
             frame_seq,
         } = event
         {
-            state.frame_dones.push((slot_idx, frame_seq));
+            self.frame_dones.push((slot_idx, frame_seq));
         }
     }
 }
@@ -281,14 +264,70 @@ fn non_zero_instances(count: usize) -> Vec<u8> {
     bytes
 }
 
-#[test]
-fn unprivileged_rune_surface_maps_managed_window_delivers_frame_done_and_resizes() {
-    let harness = TestHarness::start(Size::new(1440, 900));
-    let (_conn, mut queue, mut client) = harness.connect();
-    let qh = queue.handle();
+struct RuneWindow {
+    rune_surface: KylverRuneSurfaceV1,
+    toplevel: xdg_toplevel::XdgToplevel,
+    xdg_surface: xdg_surface::XdgSurface,
+    surface: wl_surface::WlSurface,
+    rune_mgr: KylverRuneSurfaceManagerV1,
+    _wm_base: xdg_wm_base::XdgWmBase,
+    _compositor: wl_compositor::WlCompositor,
+}
 
-    // 1. Unprivileged client CAN bind kylver_rune_surface_manager_v1 and CANNOT see
-    //    kylver_shell_manager_v1.
+impl RuneWindow {
+    fn new(
+        client: &RuneClient,
+        qh: &QueueHandle<RuneClient>,
+        app_id: &str,
+        title: Option<&str>,
+    ) -> Self {
+        let compositor = client.compositor.clone().expect("wl_compositor");
+        let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+        let rune_mgr = client
+            .rune_manager
+            .clone()
+            .expect("kylver_rune_surface_manager_v1");
+
+        let surface = compositor.create_surface(qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, qh, ());
+        let toplevel = xdg_surface.get_toplevel(qh, ());
+        toplevel.set_app_id(app_id.to_owned());
+        if let Some(title) = title {
+            toplevel.set_title(title.to_owned());
+        }
+        let rune_surface = rune_mgr.attach_surface(&surface, qh, ());
+        Self {
+            rune_surface,
+            toplevel,
+            xdg_surface,
+            surface,
+            rune_mgr,
+            _wm_base: wm_base,
+            _compositor: compositor,
+        }
+    }
+
+    fn destroy_toplevel(&self) {
+        self.toplevel.destroy();
+        self.xdg_surface.destroy();
+        self.surface.destroy();
+    }
+
+    fn submit_settings_frame(&self, slot: u32, sequence: u32, size: (u32, u32)) {
+        self.rune_surface
+            .commit_frame(slot, sequence, 3, 0, 0, 128, 64, size.0, size.1, 12, 235, 0);
+        // Commit wl_surface WITHOUT attaching a wl_buffer or calling set_window_geometry so we prove
+        // KylverState::commit falls back to (logical_width, logical_height) from commit_frame.
+        self.surface.commit();
+    }
+}
+
+fn assert_logical_size(info: &HeadlessRuneSurfaceInfo, width: u32, height: u32) {
+    assert_eq!(info.logical_width, width);
+    assert_eq!(info.logical_height, height);
+}
+
+fn assert_unprivileged_globals(client: &RuneClient) {
     assert!(
         client.globals.contains("kylver_rune_surface_manager_v1"),
         "unprivileged client must see kylver_rune_surface_manager_v1"
@@ -301,67 +340,9 @@ fn unprivileged_rune_surface_maps_managed_window_delivers_frame_done_and_resizes
         !client.globals.contains("kylver_shell_manager_v1"),
         "unprivileged client must NOT see privileged kylver_shell_manager_v1"
     );
+}
 
-    // 2. Create a regular xdg_toplevel (app_id = "org.kylver.Settings") with NO wl_buffer,
-    //    attach kylver_rune_surface_v1 and a validated ShmRingWriter memfd ring.
-    let compositor = client.compositor.clone().expect("wl_compositor");
-    let wm_base = client.wm_base.clone().expect("xdg_wm_base");
-    let rune_mgr = client
-        .rune_manager
-        .clone()
-        .expect("kylver_rune_surface_manager_v1");
-
-    let surface = compositor.create_surface(&qh, ());
-    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
-    let toplevel = xdg_surface.get_toplevel(&qh, ());
-    toplevel.set_app_id("org.kylver.Settings".to_owned());
-    toplevel.set_title("Kylver Settings".to_owned());
-    let rune_surface = rune_mgr.attach_surface(&surface, &qh, ());
-
-    // Initial commit triggers xdg_toplevel + xdg_surface configure.
-    surface.commit();
-    queue.roundtrip(&mut client).expect("initial configure");
-    assert!(
-        client.xdg_configure_count >= 1,
-        "compositor must send initial xdg_surface.configure"
-    );
-
-    let layout = RingLayout::new(64, 128, 64).expect("valid ring layout");
-    let writer = ShmRingWriter::create("settings-test-ring", layout).expect("create ring");
-    rune_surface.attach_ring(writer.as_fd(), writer.byte_size_u32());
-
-    let instances = non_zero_instances(3);
-    let count = writer
-        .write_slot_instances(0, &instances)
-        .expect("write slot 0");
-    assert_eq!(count, 3);
-    rune_surface.commit_frame(
-        0,   // slot_idx
-        1,   // frame_seq
-        3,   // instance_count
-        0,   // atlas_dirty_y_start
-        0,   // atlas_dirty_y_end
-        128, // atlas_width
-        64,  // atlas_height
-        960, // logical_width
-        720, // logical_height
-        12,  // glass_blur_px
-        235, // glass_opacity_u8
-        0,   // wants_next_frame
-    );
-    // Commit wl_surface WITHOUT attaching a wl_buffer or calling set_window_geometry so we prove
-    // KylverState::commit falls back to (logical_width, logical_height) from commit_frame.
-    surface.commit();
-    queue.roundtrip(&mut client).expect("first frame roundtrip");
-
-    // 3. Verify compositor maps it as a regular managed window, records committed size, and
-    //    delivers frame_done(0, 1).
-    assert_eq!(
-        client.frame_dones,
-        vec![(0, 1)],
-        "compositor must deliver frame_done(0, 1) after commit_frame"
-    );
-
+fn assert_settings_window(harness: &TestHarness) -> WindowId {
     let windows = harness.window_list();
     assert_eq!(windows.len(), 1, "expected 1 managed window");
     let settings_win = &windows[0];
@@ -386,11 +367,72 @@ fn unprivileged_rune_surface_maps_managed_window_delivers_frame_done_and_resizes
     let rune_infos = harness.handle.rune_surfaces().expect("query rune surfaces");
     assert_eq!(rune_infos.len(), 1);
     assert!(rune_infos[0].has_ring);
-    assert_eq!(rune_infos[0].logical_width, 960);
-    assert_eq!(rune_infos[0].logical_height, 720);
+    assert_logical_size(&rune_infos[0], 960, 720);
     assert_eq!(rune_infos[0].last_frame_seq, Some(1));
+    WindowId(settings_win.id)
+}
 
-    // 4. Open a second window on the same workspace to trigger a real xdg_toplevel resize
+fn receive_resize(
+    queue: &mut EventQueue<RuneClient>,
+    client: &mut RuneClient,
+    before_configures: usize,
+) -> (i32, i32) {
+    queue.roundtrip(client).expect("receive resize configure");
+    assert!(
+        client.configure_sizes.len() > before_configures,
+        "opening a peer tiled window must send a resize xdg_toplevel.configure"
+    );
+    let (new_w, new_h) = *client
+        .configure_sizes
+        .last()
+        .expect("latest configure size");
+    assert!(
+        new_w > 0 && new_h > 0,
+        "configured resize dimensions must be positive: ({new_w}, {new_h})"
+    );
+    (new_w, new_h)
+}
+
+#[test]
+fn unprivileged_rune_surface_maps_managed_window_delivers_frame_done_and_resizes() {
+    let harness = TestHarness::start(Size::new(1440, 900));
+    let (_conn, mut queue, mut client) = harness.connect();
+    let qh = queue.handle();
+
+    assert_unprivileged_globals(&client);
+    let window = RuneWindow::new(&client, &qh, "org.kylver.Settings", Some("Kylver Settings"));
+    // Initial commit triggers xdg_toplevel + xdg_surface configure.
+    window.surface.commit();
+    queue.roundtrip(&mut client).expect("initial configure");
+    assert!(
+        client.xdg_configure_count >= 1,
+        "compositor must send initial xdg_surface.configure"
+    );
+
+    let layout = RingLayout::new(64, 128, 64).expect("valid ring layout");
+    let writer = ShmRingWriter::create("settings-test-ring", layout).expect("create ring");
+    window
+        .rune_surface
+        .attach_ring(writer.as_fd(), writer.byte_size_u32());
+
+    let instances = non_zero_instances(3);
+    let count = writer
+        .write_slot_instances(0, &instances)
+        .expect("write slot 0");
+    assert_eq!(count, 3);
+    window.submit_settings_frame(0, 1, (960, 720));
+    queue.roundtrip(&mut client).expect("first frame roundtrip");
+
+    // Verify compositor maps it as a regular managed window, records committed size, and
+    //    delivers frame_done(0, 1).
+    assert_eq!(
+        client.frame_dones,
+        vec![(0, 1)],
+        "compositor must deliver frame_done(0, 1) after commit_frame"
+    );
+
+    let settings_id = assert_settings_window(&harness);
+    // Open a second window on the same workspace to trigger a real xdg_toplevel resize
     //    configure on the settings window, then commit the resized frame.
     let before_configures = client.configure_sizes.len();
     let (_conn2, mut queue2, mut client2) = harness.connect();
@@ -406,43 +448,14 @@ fn unprivileged_rune_surface_maps_managed_window_delivers_frame_done_and_resizes
         .roundtrip(&mut client2)
         .expect("peer window initial commit");
 
-    queue
-        .roundtrip(&mut client)
-        .expect("receive resize configure");
-    assert!(
-        client.configure_sizes.len() > before_configures,
-        "opening a peer tiled window must send a resize xdg_toplevel.configure"
-    );
-    let (new_w, new_h) = *client
-        .configure_sizes
-        .last()
-        .expect("latest configure size");
-    assert!(
-        new_w > 0 && new_h > 0,
-        "configured resize dimensions must be positive: ({new_w}, {new_h})"
-    );
+    let (new_w, new_h) = receive_resize(&mut queue, &mut client, before_configures);
     let new_w_u32 = u32::try_from(new_w).expect("positive width");
     let new_h_u32 = u32::try_from(new_h).expect("positive height");
-
     let count = writer
         .write_slot_instances(1, &instances)
         .expect("write slot 1");
     assert_eq!(count, 3);
-    rune_surface.commit_frame(
-        1,         // slot_idx
-        2,         // frame_seq
-        3,         // instance_count
-        0,         // atlas_dirty_y_start
-        0,         // atlas_dirty_y_end
-        128,       // atlas_width
-        64,        // atlas_height
-        new_w_u32, // logical_width
-        new_h_u32, // logical_height
-        12,        // glass_blur_px
-        235,       // glass_opacity_u8
-        0,         // wants_next_frame
-    );
-    surface.commit();
+    window.submit_settings_frame(1, 2, (new_w_u32, new_h_u32));
     queue
         .roundtrip(&mut client)
         .expect("resized frame roundtrip");
@@ -454,7 +467,7 @@ fn unprivileged_rune_surface_maps_managed_window_delivers_frame_done_and_resizes
     );
     let resized_committed = harness
         .handle
-        .window_committed_size(WindowId(settings_win.id))
+        .window_committed_size(settings_id)
         .expect("query resized committed size");
     assert_eq!(
         resized_committed,
@@ -463,31 +476,16 @@ fn unprivileged_rune_surface_maps_managed_window_delivers_frame_done_and_resizes
     );
 }
 
-#[test]
-fn rejects_invalid_ring_and_out_of_bounds_commit_without_poisoning_state() {
-    let harness = TestHarness::start(Size::new(1280, 720));
-    let (_conn, mut queue, mut client) = harness.connect();
-    let qh = queue.handle();
-
-    let compositor = client.compositor.clone().expect("wl_compositor");
-    let wm_base = client.wm_base.clone().expect("xdg_wm_base");
-    let rune_mgr = client
-        .rune_manager
-        .clone()
-        .expect("kylver_rune_surface_manager_v1");
-
-    let surface = compositor.create_surface(&qh, ());
-    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
-    let toplevel = xdg_surface.get_toplevel(&qh, ());
-    toplevel.set_app_id("org.kylver.Settings".to_owned());
-    let rune_surface = rune_mgr.attach_surface(&surface, &qh, ());
-    surface.commit();
-    queue.roundtrip(&mut client).expect("initial roundtrip");
-
+fn reject_missing_and_truncated_ring(
+    harness: &TestHarness,
+    rune_surface: &KylverRuneSurfaceV1,
+    queue: &mut EventQueue<RuneClient>,
+    client: &mut RuneClient,
+) -> File {
     // 1. commit_frame before any ring is attached must be rejected cleanly.
     rune_surface.commit_frame(0, 10, 1, 0, 0, 64, 32, 960, 720, 0, 255, 0);
     queue
-        .roundtrip(&mut client)
+        .roundtrip(client)
         .expect("commit before ring roundtrip");
     assert!(
         client.frame_dones.is_empty(),
@@ -501,31 +499,22 @@ fn rejects_invalid_ring_and_out_of_bounds_commit_without_poisoning_state() {
         .write_all(&[0xde, 0xad, 0xbe, 0xef, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
         .expect("write bad bytes");
     rune_surface.attach_ring(bad_file.as_fd(), 16);
-    queue.roundtrip(&mut client).expect("bad ring roundtrip");
+    queue.roundtrip(client).expect("bad ring roundtrip");
     let infos = harness.handle.rune_surfaces().expect("query rune surfaces");
     assert_eq!(infos.len(), 1);
     assert!(
         !infos[0].has_ring,
         "invalid ring must not be accepted as attached"
     );
+    bad_file
+}
 
-    // 3. Attach a valid ring and commit a valid frame.
-    let layout = RingLayout::new(16, 64, 32).expect("valid ring layout");
-    let writer = ShmRingWriter::create("valid-ring", layout).expect("create valid ring");
-    rune_surface.attach_ring(writer.as_fd(), writer.byte_size_u32());
-
-    let instances = non_zero_instances(2);
-    let count = writer
-        .write_slot_instances(0, &instances)
-        .expect("write slot 0");
-    assert_eq!(count, 2);
-    rune_surface.commit_frame(0, 1, 2, 0, 0, 64, 32, 960, 720, 0, 255, 0);
-    surface.commit();
-    queue
-        .roundtrip(&mut client)
-        .expect("valid commit 1 roundtrip");
-    assert_eq!(client.frame_dones, vec![(0, 1)]);
-
+fn reject_invalid_frames(
+    harness: &TestHarness,
+    rune_surface: &KylverRuneSurfaceV1,
+    queue: &mut EventQueue<RuneClient>,
+    client: &mut RuneClient,
+) {
     // 4. Send out-of-bounds commits (bad slot, excessive instance_count, inverted atlas range,
     //    zero logical dimensions, and oversized logical dimensions).
     rune_surface.commit_frame(99, 2, 1, 0, 0, 64, 32, 111, 111, 0, 255, 0);
@@ -549,7 +538,7 @@ fn rejects_invalid_ring_and_out_of_bounds_commit_without_poisoning_state() {
     );
     rune_surface.commit_frame(0, 14, 1, 0, 0, 64, 32, 960, 100_000, 0, 255, 0);
     queue
-        .roundtrip(&mut client)
+        .roundtrip(client)
         .expect("out-of-bounds commits roundtrip");
 
     // None of the invalid commits may emit frame_done or mutate state.
@@ -561,9 +550,13 @@ fn rejects_invalid_ring_and_out_of_bounds_commit_without_poisoning_state() {
     let infos = harness.handle.rune_surfaces().expect("query rune surfaces");
     assert_eq!(infos.len(), 1);
     assert_eq!(infos[0].last_frame_seq, Some(1));
-    assert_eq!(infos[0].logical_width, 960);
-    assert_eq!(infos[0].logical_height, 720);
+    assert_logical_size(&infos[0], 960, 720);
+}
 
+fn attach_oversized_rings(
+    rune_surface: &KylverRuneSurfaceV1,
+    bad_file: &File,
+) -> (ShmRingWriter, ShmRingWriter) {
     // 4b. Oversized attach_ring requests (exceeding byte-size cap, atlas cap, or instance cap)
     //     must be rejected without clobbering the previously attached valid ring.
     let huge_byte_size = u32::try_from(MAX_RUNE_RING_BYTE_SIZE + 4096).expect("fits u32");
@@ -592,6 +585,39 @@ fn rejects_invalid_ring_and_out_of_bounds_commit_without_poisoning_state() {
         too_many_instances_writer.as_fd(),
         too_many_instances_writer.byte_size_u32(),
     );
+    (wide_atlas_writer, too_many_instances_writer)
+}
+
+#[test]
+fn rejects_invalid_ring_and_out_of_bounds_commit_without_poisoning_state() {
+    let harness = TestHarness::start(Size::new(1280, 720));
+    let (_conn, mut queue, mut client) = harness.connect();
+    let qh = queue.handle();
+    let window = RuneWindow::new(&client, &qh, "org.kylver.Settings", None);
+    let rune_surface = &window.rune_surface;
+    window.surface.commit();
+    queue.roundtrip(&mut client).expect("initial roundtrip");
+    let bad_file =
+        reject_missing_and_truncated_ring(&harness, rune_surface, &mut queue, &mut client);
+    // 3. Attach a valid ring and commit a valid frame.
+    let layout = RingLayout::new(16, 64, 32).expect("valid ring layout");
+    let writer = ShmRingWriter::create("valid-ring", layout).expect("create valid ring");
+    rune_surface.attach_ring(writer.as_fd(), writer.byte_size_u32());
+
+    let instances = non_zero_instances(2);
+    let count = writer
+        .write_slot_instances(0, &instances)
+        .expect("write slot 0");
+    assert_eq!(count, 2);
+    rune_surface.commit_frame(0, 1, 2, 0, 0, 64, 32, 960, 720, 0, 255, 0);
+    window.surface.commit();
+    queue
+        .roundtrip(&mut client)
+        .expect("valid commit 1 roundtrip");
+    assert_eq!(client.frame_dones, vec![(0, 1)]);
+
+    reject_invalid_frames(&harness, rune_surface, &mut queue, &mut client);
+    let (_wide, _excessive) = attach_oversized_rings(rune_surface, &bad_file);
     queue
         .roundtrip(&mut client)
         .expect("oversized rings roundtrip");
@@ -612,8 +638,7 @@ fn rejects_invalid_ring_and_out_of_bounds_commit_without_poisoning_state() {
     let infos = harness.handle.rune_surfaces().expect("query rune surfaces");
     assert_eq!(infos.len(), 1);
     assert_eq!(infos[0].last_frame_seq, Some(5));
-    assert_eq!(infos[0].logical_width, 800);
-    assert_eq!(infos[0].logical_height, 600);
+    assert_logical_size(&infos[0], 800, 600);
     assert!(infos[0].wants_next_frame);
     assert_eq!(
         harness
@@ -625,49 +650,39 @@ fn rejects_invalid_ring_and_out_of_bounds_commit_without_poisoning_state() {
     );
 }
 
+fn reject_duplicate_attachment(harness: &TestHarness) {
+    let (_conn, mut queue, mut client) = harness.connect();
+    let qh = queue.handle();
+    let window = RuneWindow::new(&client, &qh, "org.kylver.DuplicateTest", None);
+    window.surface.commit();
+    queue.roundtrip(&mut client).expect("first attach ok");
+
+    let _duplicate = window.rune_mgr.attach_surface(&window.surface, &qh, ());
+    let err = queue
+        .roundtrip(&mut client)
+        .expect_err("duplicate attach_surface must trigger a protocol error");
+    match err {
+        wayland_client::DispatchError::Backend(WaylandError::Protocol(proto_err)) => {
+            assert_eq!(
+                proto_err.object_interface, "kylver_rune_surface_manager_v1",
+                "protocol error must target kylver_rune_surface_manager_v1"
+            );
+            assert_eq!(
+                proto_err.code,
+                kylver_rune_surface_manager_v1::Error::AlreadyAttached as u32,
+                "protocol error code must be AlreadyAttached (0)"
+            );
+        }
+        other => panic!("expected Wayland protocol error AlreadyAttached, got {other:?}"),
+    }
+}
+
 #[test]
 fn duplicate_attach_surface_posts_protocol_error_and_reattach_after_destroy_succeeds() {
     let harness = TestHarness::start(Size::new(1280, 720));
 
-    // Part A: Duplicate attach_surface on the same wl_surface raises AlreadyAttached protocol error.
-    {
-        let (_conn, mut queue, mut client) = harness.connect();
-        let qh = queue.handle();
-        let compositor = client.compositor.clone().expect("wl_compositor");
-        let wm_base = client.wm_base.clone().expect("xdg_wm_base");
-        let rune_mgr = client
-            .rune_manager
-            .clone()
-            .expect("kylver_rune_surface_manager_v1");
-
-        let surface = compositor.create_surface(&qh, ());
-        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
-        let toplevel = xdg_surface.get_toplevel(&qh, ());
-        toplevel.set_app_id("org.kylver.DuplicateTest".to_owned());
-        let _first = rune_mgr.attach_surface(&surface, &qh, ());
-        surface.commit();
-        queue.roundtrip(&mut client).expect("first attach ok");
-
-        let _duplicate = rune_mgr.attach_surface(&surface, &qh, ());
-        let err = queue
-            .roundtrip(&mut client)
-            .expect_err("duplicate attach_surface must trigger a protocol error");
-        match err {
-            wayland_client::DispatchError::Backend(WaylandError::Protocol(proto_err)) => {
-                assert_eq!(
-                    proto_err.object_interface, "kylver_rune_surface_manager_v1",
-                    "protocol error must target kylver_rune_surface_manager_v1"
-                );
-                assert_eq!(
-                    proto_err.code,
-                    kylver_rune_surface_manager_v1::Error::AlreadyAttached as u32,
-                    "protocol error code must be AlreadyAttached (0)"
-                );
-            }
-            other => panic!("expected Wayland protocol error AlreadyAttached, got {other:?}"),
-        }
-    }
-
+    // Part A: A duplicate attachment disconnects the client.
+    reject_duplicate_attachment(&harness);
     assert!(
         wait_until(Duration::from_secs(2), || {
             harness.window_list().is_empty()
@@ -685,23 +700,12 @@ fn duplicate_attach_surface_posts_protocol_error_and_reattach_after_destroy_succ
     {
         let (_conn, mut queue, mut client) = harness.connect();
         let qh = queue.handle();
-        let compositor = client.compositor.clone().expect("wl_compositor");
-        let wm_base = client.wm_base.clone().expect("xdg_wm_base");
-        let rune_mgr = client
-            .rune_manager
-            .clone()
-            .expect("kylver_rune_surface_manager_v1");
-
-        let surface = compositor.create_surface(&qh, ());
-        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
-        let toplevel = xdg_surface.get_toplevel(&qh, ());
-        toplevel.set_app_id("org.kylver.ReattachTest".to_owned());
-        let first = rune_mgr.attach_surface(&surface, &qh, ());
-        surface.commit();
+        let window = RuneWindow::new(&client, &qh, "org.kylver.ReattachTest", None);
+        window.surface.commit();
         queue.roundtrip(&mut client).expect("first attach ok");
 
-        first.destroy();
-        let second = rune_mgr.attach_surface(&surface, &qh, ());
+        window.rune_surface.destroy();
+        let second = window.rune_mgr.attach_surface(&window.surface, &qh, ());
         let layout = RingLayout::new(16, 64, 32).expect("valid layout");
         let writer = ShmRingWriter::create("reattach-ring", layout).expect("create ring");
         second.attach_ring(writer.as_fd(), writer.byte_size_u32());
@@ -710,21 +714,18 @@ fn duplicate_attach_surface_posts_protocol_error_and_reattach_after_destroy_succ
             .write_slot_instances(0, &instances)
             .expect("write slot 0");
         second.commit_frame(0, 7, 1, 0, 0, 64, 32, 640, 480, 0, 255, 0);
-        surface.commit();
+        window.surface.commit();
         queue.roundtrip(&mut client).expect("reattach commit ok");
 
         assert_eq!(client.frame_dones, vec![(0, 7)]);
         let infos = harness.handle.rune_surfaces().expect("rune surfaces");
         assert_eq!(infos.len(), 1);
-        assert_eq!(infos[0].logical_width, 640);
-        assert_eq!(infos[0].logical_height, 480);
+        assert_logical_size(&infos[0], 640, 480);
         assert_eq!(infos[0].last_frame_seq, Some(7));
 
         // Part C: Destroying wl_surface BEFORE kylver_rune_surface_v1 prunes the dead record
         //         and ignores subsequent commit_frame on the orphaned attachment.
-        toplevel.destroy();
-        xdg_surface.destroy();
-        surface.destroy();
+        window.destroy_toplevel();
         queue
             .roundtrip(&mut client)
             .expect("destroy wl_surface first");
@@ -754,6 +755,41 @@ fn duplicate_attach_surface_posts_protocol_error_and_reattach_after_destroy_succ
     }
 }
 
+fn map_settings_window(
+    qh: &QueueHandle<RuneClient>,
+    queue: &mut EventQueue<RuneClient>,
+    client: &mut RuneClient,
+    ring_name: &str,
+) -> (RuneWindow, ShmRingWriter) {
+    let window = RuneWindow::new(client, qh, "org.kylver.Settings", None);
+    window.surface.commit();
+    queue.roundtrip(client).expect("initial roundtrip");
+
+    let layout = RingLayout::new(16, 64, 32).expect("valid layout");
+    let writer = ShmRingWriter::create(ring_name, layout).expect("create ring");
+    window
+        .rune_surface
+        .attach_ring(writer.as_fd(), writer.byte_size_u32());
+    let instances = non_zero_instances(1);
+    writer
+        .write_slot_instances(0, &instances)
+        .expect("write slot 0");
+    window
+        .rune_surface
+        .commit_frame(0, 1, 1, 0, 0, 64, 32, 960, 720, 0, 255, 0);
+    window.surface.commit();
+    queue.roundtrip(client).expect("commit roundtrip");
+    (window, writer)
+}
+
+fn assert_one_managed_surface(harness: &TestHarness) {
+    assert_eq!(harness.window_list().len(), 1);
+    assert_eq!(
+        harness.handle.rune_surfaces().expect("rune surfaces").len(),
+        1
+    );
+}
+
 #[test]
 fn explicit_destroy_and_client_disconnect_cleanly_remove_window_and_rune_surface() {
     let harness = TestHarness::start(Size::new(1280, 720));
@@ -762,40 +798,10 @@ fn explicit_destroy_and_client_disconnect_cleanly_remove_window_and_rune_surface
     {
         let (_conn, mut queue, mut client) = harness.connect();
         let qh = queue.handle();
-        let compositor = client.compositor.clone().expect("wl_compositor");
-        let wm_base = client.wm_base.clone().expect("xdg_wm_base");
-        let rune_mgr = client
-            .rune_manager
-            .clone()
-            .expect("kylver_rune_surface_manager_v1");
-
-        let surface = compositor.create_surface(&qh, ());
-        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
-        let toplevel = xdg_surface.get_toplevel(&qh, ());
-        toplevel.set_app_id("org.kylver.Settings".to_owned());
-        let rune_surface = rune_mgr.attach_surface(&surface, &qh, ());
-        surface.commit();
-        queue.roundtrip(&mut client).expect("initial roundtrip");
-
-        let layout = RingLayout::new(16, 64, 32).expect("valid layout");
-        let writer = ShmRingWriter::create("destroy-test", layout).expect("create ring");
-        rune_surface.attach_ring(writer.as_fd(), writer.byte_size_u32());
-        let instances = non_zero_instances(1);
-        writer
-            .write_slot_instances(0, &instances)
-            .expect("write slot 0");
-        rune_surface.commit_frame(0, 1, 1, 0, 0, 64, 32, 960, 720, 0, 255, 0);
-        surface.commit();
-        queue.roundtrip(&mut client).expect("commit roundtrip");
-
-        assert_eq!(harness.window_list().len(), 1);
-        assert_eq!(
-            harness.handle.rune_surfaces().expect("rune surfaces").len(),
-            1
-        );
-
+        let (window, _writer) = map_settings_window(&qh, &mut queue, &mut client, "destroy-test");
+        assert_one_managed_surface(&harness);
         // Destroying manager alone must NOT drop the live rune_surface attachment.
-        rune_mgr.destroy();
+        window.rune_mgr.destroy();
         queue.roundtrip(&mut client).expect("manager destroy");
         assert_eq!(
             harness.handle.rune_surfaces().expect("rune surfaces").len(),
@@ -804,10 +810,8 @@ fn explicit_destroy_and_client_disconnect_cleanly_remove_window_and_rune_surface
         );
 
         // Now explicitly destroy the rune_surface and toplevel window.
-        rune_surface.destroy();
-        toplevel.destroy();
-        xdg_surface.destroy();
-        surface.destroy();
+        window.rune_surface.destroy();
+        window.destroy_toplevel();
         queue.roundtrip(&mut client).expect("explicit destroy");
 
         assert!(
@@ -828,48 +832,10 @@ fn explicit_destroy_and_client_disconnect_cleanly_remove_window_and_rune_surface
     {
         let (conn, mut queue, mut client) = harness.connect();
         let qh = queue.handle();
-        let compositor = client.compositor.clone().expect("wl_compositor");
-        let wm_base = client.wm_base.clone().expect("xdg_wm_base");
-        let rune_mgr = client
-            .rune_manager
-            .clone()
-            .expect("kylver_rune_surface_manager_v1");
-
-        let surface = compositor.create_surface(&qh, ());
-        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
-        let toplevel = xdg_surface.get_toplevel(&qh, ());
-        toplevel.set_app_id("org.kylver.Settings".to_owned());
-        let rune_surface = rune_mgr.attach_surface(&surface, &qh, ());
-        surface.commit();
-        queue.roundtrip(&mut client).expect("initial roundtrip");
-
-        let layout = RingLayout::new(16, 64, 32).expect("valid layout");
-        let writer = ShmRingWriter::create("disconnect-test", layout).expect("create ring");
-        rune_surface.attach_ring(writer.as_fd(), writer.byte_size_u32());
-        let instances = non_zero_instances(1);
-        writer
-            .write_slot_instances(0, &instances)
-            .expect("write slot 0");
-        rune_surface.commit_frame(0, 1, 1, 0, 0, 64, 32, 960, 720, 0, 255, 0);
-        surface.commit();
-        queue.roundtrip(&mut client).expect("commit roundtrip");
-
-        assert_eq!(harness.window_list().len(), 1);
-        assert_eq!(
-            harness.handle.rune_surfaces().expect("rune surfaces").len(),
-            1
-        );
-
-        // Drop client connection abruptly without calling destroy().
-        drop((
-            rune_surface,
-            toplevel,
-            xdg_surface,
-            surface,
-            rune_mgr,
-            wm_base,
-            compositor,
-        ));
+        let (window, _writer) =
+            map_settings_window(&qh, &mut queue, &mut client, "disconnect-test");
+        assert_one_managed_surface(&harness);
+        drop(window);
         drop((queue, client, conn));
     }
 
@@ -892,19 +858,9 @@ fn accepts_valid_v2_image_ring_above_64_mib_and_rejects_above_v2_cap() {
     let (_conn, mut queue, mut client) = harness.connect();
     let qh = queue.handle();
 
-    let compositor = client.compositor.clone().expect("wl_compositor");
-    let wm_base = client.wm_base.clone().expect("xdg_wm_base");
-    let rune_mgr = client
-        .rune_manager
-        .clone()
-        .expect("kylver_rune_surface_manager_v1");
-
-    let surface = compositor.create_surface(&qh, ());
-    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
-    let toplevel = xdg_surface.get_toplevel(&qh, ());
-    toplevel.set_app_id("org.kylver.LargeV2RingTest".to_owned());
-    let rune_surface = rune_mgr.attach_surface(&surface, &qh, ());
-    surface.commit();
+    let window = RuneWindow::new(&client, &qh, "org.kylver.LargeV2RingTest", None);
+    let rune_surface = &window.rune_surface;
+    window.surface.commit();
     queue.roundtrip(&mut client).expect("initial roundtrip");
 
     // Construct a valid 73 MiB double-buffered v2 ring (32 MiB per-slot image region — the exact
@@ -921,7 +877,7 @@ fn accepts_valid_v2_image_ring_above_64_mib_and_rejects_above_v2_cap() {
         .write_slot_instances(0, &instances)
         .expect("write slot 0");
     rune_surface.commit_frame(0, 1, 1, 0, 0, 2048, 64, 3840, 2160, 0, 255, 0);
-    surface.commit();
+    window.surface.commit();
     queue
         .roundtrip(&mut client)
         .expect("73 MiB v2 ring attach + commit must succeed");
@@ -935,8 +891,7 @@ fn accepts_valid_v2_image_ring_above_64_mib_and_rejects_above_v2_cap() {
     assert_eq!(infos.len(), 1);
     assert!(infos[0].has_ring);
     assert_eq!(infos[0].last_frame_seq, Some(1));
-    assert_eq!(infos[0].logical_width, 3840);
-    assert_eq!(infos[0].logical_height, 2160);
+    assert_logical_size(&infos[0], 3840, 2160);
 
     // Truly oversized rings above the v2 protocol maximum must still be rejected cleanly without
     // poisoning the existing attached ring.
