@@ -1,0 +1,278 @@
+//! Pooled offscreen render targets, Stage B command submission, and capture target reuse checks.
+
+use kylver_gpu::{
+    CapturePixelFormat, GpuError, ImportedClientTexture, VulkanHostContext,
+    encode_composited_acquire_barriers, encode_composited_release_barriers,
+    encode_foreign_queue_acquire, encode_foreign_queue_release, fourcc_to_client_format,
+    select_capture_blit_plan,
+};
+
+use crate::{
+    capture::{CAPTURE_HUD_PANEL_KEY, CAPTURE_OVERLAY_PANEL_KEY},
+    state::KylverState,
+};
+
+use super::{
+    StageBSceneHost,
+    types::{
+        StageBExplicitSyncBatch, StageBExplicitSyncOutcome, StageBRenderOptions, StageBSubmitHooks,
+    },
+};
+
+/// Descriptor for creating or reusing a pooled offscreen render target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RenderTargetDesc {
+    pub(super) label: &'static str,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) format: wgpu::TextureFormat,
+    pub(super) generation: u64,
+}
+
+pub(super) struct PooledRenderTarget {
+    // Field order is load-bearing: `view` MUST drop before `texture`.
+    pub(super) view: wgpu::TextureView,
+    pub(super) texture: wgpu::Texture,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) format: wgpu::TextureFormat,
+    pub(super) generation: u64,
+}
+
+impl PooledRenderTarget {
+    pub(super) fn new(device: &wgpu::Device, desc: RenderTargetDesc) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(desc.label),
+            size: wgpu::Extent3d {
+                width: desc.width,
+                height: desc.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: desc.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self {
+            view,
+            texture,
+            width: desc.width,
+            height: desc.height,
+            format: desc.format,
+            generation: desc.generation,
+        }
+    }
+
+    pub(super) fn matches(&self, width: u32, height: u32, format: wgpu::TextureFormat) -> bool {
+        self.width == width && self.height == height && self.format == format
+    }
+}
+
+pub(super) struct FrozenOutputFrame {
+    /// Frozen output snapshot without cursor (used as display backdrop beneath `capture-overlay`
+    /// and for screenshots with `include_cursor == false`).
+    pub(super) base: PooledRenderTarget,
+    /// Optional frozen output snapshot with the freeze-time cursor baked in (used when the user
+    /// toggles cursor inclusion ON while in frozen screenshot mode).
+    pub(super) with_cursor: Option<PooledRenderTarget>,
+    /// Output scale factor used when rasterizing `base` / `with_cursor`.
+    pub(super) scale: f32,
+}
+
+impl StageBSceneHost {
+    pub(super) fn take_or_create_capture_target(
+        &mut self,
+        ctx: &VulkanHostContext,
+        width: u32,
+        height: u32,
+    ) -> Result<PooledRenderTarget, GpuError> {
+        if width == 0 || height == 0 {
+            return Err(GpuError::InvalidDimensions { width, height });
+        }
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        if let Some(existing) = self.capture_target.take()
+            && existing.matches(width, height, format)
+        {
+            return Ok(existing);
+        }
+        let generation = self.allocate_target_generation();
+        Ok(PooledRenderTarget::new(
+            ctx.device(),
+            RenderTargetDesc {
+                label: "kylver-stage-b-capture-target",
+                width,
+                height,
+                format,
+                generation,
+            },
+        ))
+    }
+
+    pub(super) fn take_or_create_intermediate_target(
+        &mut self,
+        ctx: &VulkanHostContext,
+        size: (u32, u32),
+        format: wgpu::TextureFormat,
+    ) -> PooledRenderTarget {
+        take_or_create_intermediate_target_fields(
+            &mut self.intermediate_target,
+            &mut self.next_target_generation,
+            ctx,
+            (size.0, size.1, format),
+        )
+    }
+
+    pub(super) fn allocate_target_generation(&mut self) -> u64 {
+        let generation = self.next_target_generation;
+        self.next_target_generation = self.next_target_generation.wrapping_add(1).max(1);
+        generation
+    }
+}
+
+pub(super) fn take_or_create_intermediate_target_fields(
+    slot: &mut Option<PooledRenderTarget>,
+    next_target_generation: &mut u64,
+    ctx: &VulkanHostContext,
+    dims_and_format: (u32, u32, wgpu::TextureFormat),
+) -> PooledRenderTarget {
+    let (width, height, format) = dims_and_format;
+    if let Some(existing) = slot.take()
+        && existing.matches(width, height, format)
+    {
+        return existing;
+    }
+    let generation = *next_target_generation;
+    *next_target_generation = next_target_generation.wrapping_add(1).max(1);
+    PooledRenderTarget::new(
+        ctx.device(),
+        RenderTargetDesc {
+            label: "kylver-stage-b-intermediate-blur-target",
+            width,
+            height,
+            format,
+            generation,
+        },
+    )
+}
+
+fn submit_with_explicit_sync(
+    ctx: &VulkanHostContext,
+    submit_cmds: [Option<wgpu::CommandBuffer>; 3],
+    mut sync: StageBExplicitSyncBatch<'_>,
+) -> Result<(), GpuError> {
+    let waits = std::mem::take(&mut sync.waits);
+    let signal = sync.signal.take();
+    let requested_signal = signal.as_ref().is_some_and(|s| !s.is_noop());
+    let res =
+        sync.pool
+            .submit_wgpu_with_sync(ctx, submit_cmds.into_iter().flatten(), waits, signal)?;
+    *sync.outcome = match res.release_sync_fd {
+        Some(fd) => StageBExplicitSyncOutcome::SyncFd(fd),
+        None if requested_signal => StageBExplicitSyncOutcome::AlreadySignaled,
+        None => StageBExplicitSyncOutcome::NotSignaled,
+    };
+    Ok(())
+}
+
+/// Submits a finished Stage B scene `CommandBuffer` bracketed by pre/post acquire/release barrier
+/// command buffers (merged into at most `3` command buffers total on the [`StageBSubmitHooks::Scanout`]
+/// path) and optional staged explicit-sync wait/signal semaphores in **one** `wgpu::Queue::submit`.
+pub(super) fn submit_stage_b_commands(
+    ctx: &VulkanHostContext,
+    scene_cmd: wgpu::CommandBuffer,
+    active_dmabuf_textures: &[&ImportedClientTexture],
+    hooks: StageBSubmitHooks<'_>,
+) -> Result<usize, GpuError> {
+    match hooks {
+        StageBSubmitHooks::CommandBuffers { pre, post } => {
+            let acquire_cmd = encode_foreign_queue_acquire(ctx, active_dmabuf_textures);
+            let release_cmd = encode_foreign_queue_release(ctx, active_dmabuf_textures);
+            let submit_cmds = [pre, acquire_cmd, Some(scene_cmd), release_cmd, post];
+            let submitted_count = submit_cmds.iter().filter(|cmd| cmd.is_some()).count();
+            let _submission = ctx.queue().submit(submit_cmds.into_iter().flatten());
+            Ok(submitted_count)
+        }
+        StageBSubmitHooks::Scanout(mut scanout) => {
+            let pre_barrier_cmd = encode_composited_acquire_barriers(
+                ctx,
+                scanout.acquire_slot,
+                active_dmabuf_textures,
+            );
+            let post_barrier_cmd = encode_composited_release_barriers(
+                ctx,
+                scanout.release_slot,
+                active_dmabuf_textures,
+            );
+            let submit_cmds = [pre_barrier_cmd, Some(scene_cmd), post_barrier_cmd];
+            let submitted_count = submit_cmds.iter().filter(|cmd| cmd.is_some()).count();
+
+            if let Some(sync) = scanout.explicit_sync.take() {
+                submit_with_explicit_sync(ctx, submit_cmds, sync)?;
+            } else {
+                let _submission = ctx.queue().submit(submit_cmds.into_iter().flatten());
+            }
+
+            Ok(submitted_count)
+        }
+    }
+}
+
+/// Borrowed inputs for deciding whether an already-rendered output texture can be reused for capture.
+pub(super) struct CaptureReuseQuery<'a> {
+    pub(super) state: &'a KylverState,
+    pub(super) rendered_output: Option<(&'a wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
+    pub(super) output_size: (u32, u32),
+    pub(super) options: StageBRenderOptions,
+    pub(super) rendered_has_cursor: bool,
+}
+
+fn common_reuse_preconditions<'a>(
+    query: &CaptureReuseQuery<'a>,
+) -> Option<(&'a wgpu::Texture, wgpu::TextureFormat)> {
+    let (tex, fmt, size) = query.rendered_output?;
+    let compatible = size == query.output_size
+        && query.options.only_window.is_none()
+        && query.options.include_cursor == query.rendered_has_cursor
+        && !(query.options.exclude_capture_ui && super::has_visible_capture_ui(query.state));
+    compatible.then_some((tex, fmt))
+}
+
+pub(super) fn can_reuse_rendered_output(query: &CaptureReuseQuery<'_>) -> bool {
+    let Some((tex, fmt)) = common_reuse_preconditions(query) else {
+        return false;
+    };
+    tex.usage().contains(wgpu::TextureUsages::COPY_SRC)
+        && CapturePixelFormat::from_wgpu_format(fmt).is_ok()
+}
+
+pub(super) fn can_reuse_rendered_output_for_dmabuf(
+    query: &CaptureReuseQuery<'_>,
+    dst_fourcc: u32,
+) -> bool {
+    let Some((tex, fmt)) = common_reuse_preconditions(query) else {
+        return false;
+    };
+    let Some(dst_format) = fourcc_to_client_format(dst_fourcc) else {
+        return false;
+    };
+    // Verify the rendered texture has the usages (`COPY_SRC` or `TEXTURE_BINDING`) needed to blit
+    // directly into `dst_fourcc` without falling back to an offscreen capture render target.
+    select_capture_blit_plan(fmt, tex.usage(), dst_format, true, true).is_ok()
+}
+
+/// Returns `true` if either `capture-overlay` or `capture-hud` is currently visible.
+#[must_use]
+pub(crate) fn has_visible_capture_ui(state: &KylverState) -> bool {
+    state.shell.panels().any(|panel| {
+        panel.visible
+            && matches!(
+                panel.panel_key.as_str(),
+                CAPTURE_OVERLAY_PANEL_KEY | CAPTURE_HUD_PANEL_KEY
+            )
+    })
+}

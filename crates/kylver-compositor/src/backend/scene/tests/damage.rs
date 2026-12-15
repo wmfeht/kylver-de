@@ -1,0 +1,284 @@
+use std::io::{Seek as _, SeekFrom, Write as _};
+use std::os::fd::AsFd as _;
+
+use wayland_client::protocol::wl_shm as client_wl_shm;
+
+use super::*;
+
+struct DamageTestSurface {
+    _sc: smithay::reexports::wayland_server::Client,
+    conn: Connection,
+    queue: EventQueue<BasicXdgShmClient>,
+    client: BasicXdgShmClient,
+    surf: WlSurface,
+    _xdg: XdgSurface,
+    _toplevel: XdgToplevel,
+    _pool: ClientWlShmPool,
+    buffer: ClientWlBuffer,
+    shm_file: std::fs::File,
+    pixels: Vec<u8>,
+    stride: usize,
+}
+
+impl DamageTestSurface {
+    fn setup(
+        display: &mut Display<KylverState>,
+        state: &mut KylverState,
+        size: (u32, u32),
+    ) -> Self {
+        let (server_sock, client_sock) = UnixStream::pair().expect("pair");
+        let sc = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = Connection::from_socket(client_sock).expect("conn");
+        let mut queue = conn.new_event_queue::<BasicXdgShmClient>();
+        let qh = queue.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut client = BasicXdgShmClient::default();
+        pump_wayland_client((display, state), (&conn, &mut queue, &mut client), 4);
+
+        let comp = client.compositor.as_ref().expect("compositor").clone();
+        let shm = client.shm.as_ref().expect("wl_shm").clone();
+        let wm = client.wm_base.as_ref().expect("xdg_wm_base").clone();
+
+        let surf = comp.create_surface(&qh, ());
+        let xdg = wm.get_xdg_surface(&surf, &qh, ());
+        let toplevel = xdg.get_toplevel(&qh, ());
+        surf.commit();
+        pump_wayland_client((display, state), (&conn, &mut queue, &mut client), 4);
+        assert!(client.configured);
+
+        let (buf_w, buf_h) = (size.0 as i32, size.1 as i32);
+        let stride = (buf_w * 4) as usize;
+        let mut pixels = vec![0_u8; stride * (buf_h as usize)];
+        for px in pixels.as_chunks_mut::<4>().0 {
+            *px = [200, 40, 20, 255];
+        }
+        let mut shm_file = tempfile::tempfile().expect("shm tempfile");
+        shm_file.write_all(&pixels).expect("write shm");
+        shm_file.flush().expect("flush shm");
+        let pool = shm.create_pool(shm_file.as_fd(), pixels.len() as i32, &qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            buf_w,
+            buf_h,
+            stride as i32,
+            client_wl_shm::Format::Xrgb8888,
+            &qh,
+            (),
+        );
+        surf.attach(Some(&buffer), 0, 0);
+        surf.damage_buffer(0, 0, buf_w, buf_h);
+        surf.commit();
+        pump_wayland_client((display, state), (&conn, &mut queue, &mut client), 4);
+
+        Self {
+            _sc: sc,
+            conn,
+            queue,
+            client,
+            surf,
+            _xdg: xdg,
+            _toplevel: toplevel,
+            _pool: pool,
+            buffer,
+            shm_file,
+            pixels,
+            stride,
+        }
+    }
+
+    fn paint_patch_and_commit(
+        &mut self,
+        server: (&mut Display<KylverState>, &mut KylverState),
+        rect: (usize, usize, usize, usize),
+        bgra: [u8; 4],
+    ) {
+        let (rx, ry, rw, rh) = rect;
+        for y in ry..(ry + rh) {
+            for x in rx..(rx + rw) {
+                let p = y * self.stride + x * 4;
+                self.pixels[p..p + 4].copy_from_slice(&bgra);
+            }
+        }
+        self.shm_file.seek(SeekFrom::Start(0)).expect("seek");
+        self.shm_file.write_all(&self.pixels).expect("write patch");
+        self.shm_file.flush().expect("flush patch");
+        self.surf.attach(Some(&self.buffer), 0, 0);
+        self.surf
+            .damage_buffer(rx as i32, ry as i32, rw as i32, rh as i32);
+        self.surf.commit();
+        pump_wayland_client(server, (&self.conn, &mut self.queue, &mut self.client), 4);
+    }
+}
+
+fn render_damage_slot(
+    hosts: (&mut StageBSceneHost, &mut KylverState, &mut MemfdPanelHost),
+    target: (&wgpu::Texture, &wgpu::TextureView, OutputRenderTargetSpec),
+    damage: Option<(&OutputDamageTracker, u64)>,
+) -> (StageBFrameReport, Option<OutputFrameDamagePlan>) {
+    let (host, state, panel_host) = hosts;
+    let (tex, view, spec) = target;
+    let opts = StageBRenderOptions {
+        include_cursor: false,
+        ..StageBRenderOptions::display()
+    };
+    let mut plan_out: Option<OutputFrameDamagePlan> = None;
+    let submission = match damage {
+        Some((tracker, slot_key)) => StageBScanoutSubmission {
+            damage: Some(StageBDamageHook {
+                tracker,
+                slot_key,
+                plan_out: &mut plan_out,
+            }),
+            ..StageBScanoutSubmission::default()
+        },
+        None => StageBScanoutSubmission::default(),
+    };
+    let report = host
+        .render_output_frame_into_view_with_scanout(
+            state,
+            panel_host,
+            view,
+            Some(tex),
+            wgpu::TextureFormat::Rgba8Unorm,
+            spec,
+            opts,
+            submission,
+        )
+        .expect("render damage frame");
+    (report, plan_out)
+}
+
+fn verify_damage_frame_sequence(
+    hosts: (&mut StageBSceneHost, &mut KylverState, &mut MemfdPanelHost),
+    display: &mut Display<KylverState>,
+    client_surf: &mut DamageTestSurface,
+    slots: (
+        &wgpu::Texture,
+        &wgpu::TextureView,
+        &wgpu::Texture,
+        &wgpu::TextureView,
+    ),
+) {
+    let (host, state, panel_host) = hosts;
+    let (slot_a_tex, slot_a_view, slot_b_tex, slot_b_view) = slots;
+    let (out_w, out_h) = (slot_a_tex.width(), slot_a_tex.height());
+    let spec = OutputRenderTargetSpec::unscaled(state.core.focused_output(), (out_w, out_h));
+    let mut tracker = OutputDamageTracker::new();
+
+    // Frame 1 -> slot A (age 0, full render).
+    let (_, plan1) = render_damage_slot(
+        (host, state, panel_host),
+        (slot_a_tex, slot_a_view, spec),
+        Some((&tracker, 1)),
+    );
+    let plan1 = plan1.expect("plan1");
+    assert_eq!(plan1.buffer_age, 0);
+    assert_eq!(plan1.scanout_damage_clips, None);
+    assert_eq!(plan1.render_damage_rects, None);
+    tracker.commit(plan1.pending_commit);
+
+    // Frame 2 -> slot B (age 0): green 20x20 patch at (24, 24).
+    client_surf.paint_patch_and_commit((display, state), (24, 24, 20, 20), [20, 230, 30, 255]);
+    let (_, plan2) = render_damage_slot(
+        (host, state, panel_host),
+        (slot_b_tex, slot_b_view, spec),
+        Some((&tracker, 2)),
+    );
+    let plan2 = plan2.expect("plan2");
+    assert_eq!(plan2.buffer_age, 0);
+    assert!(
+        plan2
+            .scanout_damage_clips
+            .as_ref()
+            .is_some_and(|c| c.len() == 1 && c[0].width < out_w && c[0].height < out_h),
+        "Frame 2 scanout clips must be strictly partial, got {:?}",
+        plan2.scanout_damage_clips
+    );
+    assert_eq!(plan2.render_damage_rects, None);
+    tracker.commit(plan2.pending_commit);
+
+    // Frame 3 -> slot A (age 2!): red 16x16 patch at (120, 90).
+    client_surf.paint_patch_and_commit((display, state), (120, 90, 16, 16), [10, 20, 240, 255]);
+    let (r3, plan3) = render_damage_slot(
+        (host, state, panel_host),
+        (slot_a_tex, slot_a_view, spec),
+        Some((&tracker, 1)),
+    );
+    let plan3 = plan3.expect("plan3");
+    assert_eq!(plan3.buffer_age, 2);
+    assert_eq!(
+        plan3.scanout_damage_clips.as_ref().map(Vec::len),
+        Some(1),
+        "scanout FB_DAMAGE_CLIPS must carry ONLY Frame 3's single patch"
+    );
+    assert_eq!(
+        plan3.render_damage_rects.as_ref().map(Vec::len),
+        Some(2),
+        "age-2 render damage must union BOTH Frame 2's and Frame 3's disjoint patches"
+    );
+    assert_eq!(r3.compositor_stats.partial_passes_last_frame, 1);
+    assert_eq!(r3.compositor_stats.scissor_rects_last_frame, 2);
+    tracker.commit(plan3.pending_commit);
+}
+
+#[test]
+fn stage_b_damage_hook_partial_compositing_matches_full_frame_for_client_damage_buffer() {
+    let (out_w, out_h) = (200_u32, 160_u32);
+    let mut display: Display<KylverState> = Display::new().expect("display");
+    let mut state = KylverState::new_with_theme_store(
+        display.handle(),
+        "kylver-damage-hook-test".to_owned(),
+        Size::new(out_w as i32, out_h as i32),
+        true,
+        None,
+        None,
+        None,
+        kylver_tokens::ThemeStore::new(SemanticTokens::dark_default()),
+    )
+    .expect("init state");
+    state.headless_mode = true;
+
+    let mut client_surf = DamageTestSurface::setup(&mut display, &mut state, (out_w, out_h));
+    settle_springs(&mut state, 240);
+    assert!(
+        !state.reconciler.is_animating(),
+        "springs must be settled before steady-state partial compositing"
+    );
+
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+    let mut host = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+    let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+        | wgpu::TextureUsages::TEXTURE_BINDING
+        | wgpu::TextureUsages::COPY_SRC;
+    let (slot_a_tex, slot_a_view) =
+        create_offscreen_target(panel_host.context(), out_w, out_h, usage);
+    let (slot_b_tex, slot_b_view) =
+        create_offscreen_target(panel_host.context(), out_w, out_h, usage);
+    let (ref_tex, ref_view) = create_offscreen_target(panel_host.context(), out_w, out_h, usage);
+    let spec = OutputRenderTargetSpec::unscaled(state.core.focused_output(), (out_w, out_h));
+
+    verify_damage_frame_sequence(
+        (&mut host, &mut state, &mut panel_host),
+        &mut display,
+        &mut client_surf,
+        (&slot_a_tex, &slot_a_view, &slot_b_tex, &slot_b_view),
+    );
+
+    let _ = render_damage_slot(
+        (&mut host, &mut state, &mut panel_host),
+        (&ref_tex, &ref_view, spec),
+        None,
+    );
+    let partial_rgba = readback_texture_rgba(panel_host.context(), &slot_a_tex, out_w, out_h)
+        .expect("readback partial slot A");
+    let ref_rgba =
+        readback_texture_rgba(panel_host.context(), &ref_tex, out_w, out_h).expect("readback ref");
+    assert_eq!(
+        partial_rgba, ref_rgba,
+        "end-to-end Stage B age-2 partial compositing must match full-frame compositing bit-for-bit"
+    );
+}

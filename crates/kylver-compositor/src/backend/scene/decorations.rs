@@ -1,0 +1,963 @@
+//! Per-window Luau decoration synchronization (`SsdEngine` -> `DecorationRenderHost`), fast-path
+//! `DecorationSyncKey` hashing, window label pills, and tab strip indicators.
+
+use std::collections::{HashMap, HashSet};
+
+use kylver_core::{
+    OVERVIEW_FILTER_HUD_INSET, OutputId, OverviewCardGeometry, OverviewSectionHeaderGeometry,
+    OverviewSectionKind, StashSuspendState, TabStripSpec, WindowDecorationContext, WindowId,
+    WindowPose,
+};
+use kylver_gpu::{
+    DecorationDrawOutput, DecorationSurfaceId, GradientRingDraw, SceneTextureKey, VulkanHostContext,
+};
+use kylver_ssd::{
+    CompiledPass, CompiledTabIndicator, CompiledWindowLabel, DEFAULT_LABEL_HEIGHT, DecorationPass,
+    RenderMode, SsdEngine, WindowLabelSpec,
+};
+use kylver_tokens::SemanticTokens;
+use tracing::warn;
+
+use crate::{
+    state::{KylverState, managed_window_metadata},
+    xwayland::ManagedWindow,
+};
+
+use super::{
+    StageBSceneHost,
+    decorations_overview::{OverviewKeepSets, OverviewSyncContext, OverviewViewport},
+    ghost_icons::{fnv1a_hash_str, fnv1a_mix_str, fnv1a_mix_u64, hash_overview_item},
+    types::{DecorationSyncKey, FROZEN_CAPTURE_VIEW_ID, WindowDecorationPlan},
+};
+
+struct SyncWindowEntry {
+    id: WindowId,
+    vis_w: u32,
+    vis_h: u32,
+    in_overview: bool,
+    outgoing: bool,
+    title: String,
+    app_id: String,
+    badge: Option<String>,
+    tab_strip: Option<TabStripSpec>,
+}
+
+struct WindowPlanBuildCtx<'a> {
+    ctx: &'a VulkanHostContext,
+    tokens: &'a SemanticTokens,
+    theme_rev: u64,
+    animations_enabled: bool,
+    overview: &'a OverviewViewport,
+    overview_selected: Option<WindowId>,
+    overview_hovered: Option<WindowId>,
+    overview_cards: &'a [OverviewCardGeometry],
+    overview_card_by_win: &'a HashMap<WindowId, usize>,
+}
+
+fn compute_overview_sections_hash(
+    overview_active: bool,
+    sections: &[OverviewSectionHeaderGeometry],
+) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    if !overview_active {
+        return hash;
+    }
+    for sec in sections {
+        fnv1a_mix_str(&mut hash, &sec.label);
+        if let Some(ref b) = sec.badge {
+            fnv1a_mix_u64(&mut hash, 1);
+            fnv1a_mix_str(&mut hash, b);
+        } else {
+            fnv1a_mix_u64(&mut hash, 0);
+        }
+        let is_active = matches!(
+            sec.kind,
+            OverviewSectionKind::Workspace {
+                is_active: true,
+                ..
+            }
+        );
+        fnv1a_mix_u64(
+            &mut hash,
+            u64::from(is_active) | (u64::from(sec.is_empty_placeholder) << 1),
+        );
+        fnv1a_mix_u64(&mut hash, u64::from(sec.rect.width.to_bits()));
+        fnv1a_mix_u64(&mut hash, u64::from(sec.rect.y.to_bits()));
+    }
+    hash
+}
+
+fn compute_overview_cards_hash(overview_active: bool, cards: &[OverviewCardGeometry]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    if !overview_active {
+        return hash;
+    }
+    for card in cards {
+        fnv1a_mix_u64(&mut hash, hash_overview_item(Some(&card.item)));
+        fnv1a_mix_u64(&mut hash, u64::from(card.cell_rect.width.to_bits()));
+        fnv1a_mix_u64(&mut hash, u64::from(card.cell_rect.x.to_bits()));
+        fnv1a_mix_u64(&mut hash, u64::from(card.cell_rect.y.to_bits()));
+        let suspend_bits: u64 = match card.suspend_state {
+            StashSuspendState::Active => 0,
+            StashSuspendState::StashedExempt => 1,
+            StashSuspendState::WaylandSuspended => 2,
+            StashSuspendState::ProcessFrozen => 3,
+        };
+        let flags = u64::from(card.selected)
+            | (u64::from(card.hovered) << 1)
+            | (u64::from(card.stashed) << 2)
+            | (suspend_bits << 3);
+        fnv1a_mix_u64(&mut hash, flags);
+        if let Some(ref origin) = card.origin_badge {
+            fnv1a_mix_u64(&mut hash, 1);
+            fnv1a_mix_str(&mut hash, origin);
+        } else {
+            fnv1a_mix_u64(&mut hash, 0);
+        }
+    }
+    hash
+}
+
+fn compute_outputs_hash(state: &KylverState) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for out in state.core.outputs().values() {
+        if !out.is_independent() {
+            continue;
+        }
+        fnv1a_mix_u64(&mut hash, u64::from(out.id.0));
+        fnv1a_mix_u64(&mut hash, u64::from(out.active_workspace));
+        fnv1a_mix_u64(&mut hash, u64::from(out.logical_rect.width.to_bits()));
+        fnv1a_mix_u64(
+            &mut hash,
+            state.core.windows_back_to_front_on_output(out.id).len() as u64,
+        );
+    }
+    hash
+}
+
+fn resolve_overview_viewport(state: &KylverState, overview_active: bool) -> OverviewViewport {
+    let overview_output_id = state.core.focused_output();
+    let (out_w, out_h, top_inset, origin_y) = state
+        .core
+        .output(overview_output_id)
+        .map(|out| {
+            (
+                out.logical_rect.width.round().max(1.0) as u32,
+                out.logical_rect.height.round().max(1.0) as u32,
+                out.insets.top.max(0),
+                out.logical_rect.y,
+            )
+        })
+        .unwrap_or_else(|| {
+            let sz = state.core.output_size();
+            (
+                u32::try_from(sz.width.max(1)).unwrap_or(1),
+                u32::try_from(sz.height.max(1)).unwrap_or(1),
+                state.core.top_inset().max(0),
+                0.0,
+            )
+        });
+    let (scroll_x, scroll_y) = if overview_active {
+        state.reconciler.overview_scroll_offset()
+    } else {
+        (0.0, 0.0)
+    };
+    let has_filter_bar = overview_active && !state.core.overview().filter_query.is_empty();
+    let top_hud_inset = if has_filter_bar {
+        OVERVIEW_FILTER_HUD_INSET
+    } else {
+        0.0
+    };
+    OverviewViewport {
+        active: overview_active,
+        out_w,
+        out_h,
+        origin_y,
+        scroll_x,
+        scroll_y,
+        avail_top: top_inset as f32 + top_hud_inset,
+        has_filter_bar,
+    }
+}
+
+fn build_decoration_sync_key(
+    state: &KylverState,
+    ctx_gen: u64,
+    theme_rev_and_anim: (u64, bool),
+    viewport: &OverviewViewport,
+) -> DecorationSyncKey {
+    let (theme_rev, animations_enabled) = theme_rev_and_anim;
+    let overview = state.core.overview();
+    let ghost_count = overview
+        .filtered_items
+        .iter()
+        .filter(|item| item.ghost_app_id().is_some())
+        .count();
+    DecorationSyncKey {
+        ctx_gen,
+        ssd_revision: state.ssd_engine.revision(),
+        geometry_revision: state.reconciler.geometry_revision(),
+        metadata_revision: state.metadata_revision(),
+        theme_rev,
+        animations_enabled,
+        out_w: viewport.out_w,
+        out_h: viewport.out_h,
+        outputs_hash: compute_outputs_hash(state),
+        live_window_count: state.windows.len(),
+        overview_active: viewport.active,
+        overview_selected_hash: hash_overview_item(overview.selected_item.as_ref()),
+        overview_hovered_hash: hash_overview_item(overview.hovered_item.as_ref()),
+        overview_workspace: overview.workspace,
+        overview_origin_workspace: overview.origin_workspace.max(1),
+        overview_filter_hash: fnv1a_hash_str(&overview.filter_query),
+        overview_matched_count: overview.items.len(),
+        overview_ghost_count: ghost_count,
+        overview_total_count: overview.all_items.len(),
+        overview_sections_hash: compute_overview_sections_hash(viewport.active, &overview.sections),
+        overview_cards_hash: compute_overview_cards_hash(viewport.active, &overview.cards),
+        overview_scroll_x_bits: viewport.scroll_x.to_bits(),
+        overview_scroll_y_bits: viewport.scroll_y.to_bits(),
+    }
+}
+
+fn build_window_entry_metadata(
+    state: &KylverState,
+    win_id: WindowId,
+    fallback: (String, String),
+    want_overview_meta: bool,
+) -> (String, String, Option<String>) {
+    if !want_overview_meta {
+        return (String::new(), String::new(), None);
+    }
+    let (app_id, title) = state
+        .windows
+        .get(&win_id)
+        .map(managed_window_metadata)
+        .unwrap_or(fallback);
+    let badge = state.overview_badge_for_window(win_id);
+    (app_id, title, badge)
+}
+
+fn is_sync_entry_visible(
+    state: &KylverState,
+    overview_active: bool,
+    entry: &kylver_core::ReconciledWindow,
+) -> bool {
+    if entry.pose.hidden {
+        return false;
+    }
+    let active_card =
+        overview_active && entry.in_overview && state.core.overview().items.contains(&entry.id);
+    active_card || entry.pose.opacity > 0.01
+}
+
+fn collect_primary_sync_entries(
+    state: &KylverState,
+    overview_active: bool,
+    seen_ids: &mut HashSet<WindowId>,
+) -> Vec<SyncWindowEntry> {
+    let mut entries = Vec::new();
+    for entry in state.reconciler.visible_windows(&state.core) {
+        if !is_sync_entry_visible(state, overview_active, &entry) {
+            continue;
+        }
+        let Some(win) = state.core.window(entry.id) else {
+            continue;
+        };
+        seen_ids.insert(entry.id);
+        let vis_w = (entry.pose.rect.width * entry.pose.scale).round().max(1.0) as u32;
+        let vis_h = (entry.pose.rect.height * entry.pose.scale).round().max(1.0) as u32;
+        let (app_id, title, badge) = build_window_entry_metadata(
+            state,
+            entry.id,
+            (win.app_id.clone(), win.title.clone()),
+            overview_active && entry.in_overview,
+        );
+        let tab_strip = (!entry.in_overview)
+            .then(|| entry.pose.tab_strip.clone())
+            .flatten();
+        entries.push(SyncWindowEntry {
+            id: entry.id,
+            vis_w,
+            vis_h,
+            in_overview: entry.in_overview,
+            outgoing: entry.outgoing,
+            title,
+            app_id,
+            badge,
+            tab_strip,
+        });
+    }
+    entries
+}
+
+struct SecondaryOutputWindow {
+    id: WindowId,
+    workspace: u32,
+    floating: bool,
+    fullscreen: bool,
+    app_id: String,
+    title: String,
+    pose: WindowPose,
+}
+
+fn collect_secondary_output_windows(
+    state: &KylverState,
+    output_id: OutputId,
+    use_pre_overview: bool,
+    seen_ids: &HashSet<WindowId>,
+) -> Vec<SecondaryOutputWindow> {
+    state
+        .core
+        .windows_back_to_front_on_output(output_id)
+        .into_iter()
+        .filter(|win| !seen_ids.contains(&win.id))
+        .map(|win| {
+            let pose = if use_pre_overview {
+                state
+                    .core
+                    .pre_overview_pose(win.id)
+                    .cloned()
+                    .unwrap_or_else(|| win.desired_pose.clone())
+            } else {
+                state
+                    .visual_pose(win.id)
+                    .unwrap_or_else(|| win.desired_pose.clone())
+            };
+            SecondaryOutputWindow {
+                id: win.id,
+                workspace: win.workspace,
+                floating: win.floating,
+                fullscreen: win.fullscreen,
+                app_id: win.app_id.clone(),
+                title: win.title.clone(),
+                pose,
+            }
+        })
+        .collect()
+}
+
+fn update_secondary_window_ssd(
+    state: &mut KylverState,
+    win: &SecondaryOutputWindow,
+    tokens_and_rev: (&SemanticTokens, u64),
+    output_meta: (usize, bool),
+) {
+    let (tokens, theme_rev) = tokens_and_rev;
+    let (window_count, output_in_overview) = output_meta;
+    let overview = state.core.overview();
+    let deco_ctx = WindowDecorationContext {
+        window_id: win.id,
+        focused: state.core.focused_window() == Some(win.id),
+        grabbed: state.core.grabbed_window() == Some(win.id),
+        drop_target: state.core.active_drop_target() == Some(win.id),
+        floating: win.floating,
+        fullscreen: win.fullscreen,
+        urgent: false,
+        xwayland: matches!(state.windows.get(&win.id), Some(ManagedWindow::X11(_))),
+        is_light: tokens.is_light,
+        decoration_style: win.pose.decorations,
+        layout_id: state.core.workspace_layout_id(win.workspace),
+        workspace: win.workspace,
+        window_count,
+        app_id: &win.app_id,
+        title: &win.title,
+        in_overview: output_in_overview,
+        overview_selected: output_in_overview && overview.selected == Some(win.id),
+        overview_hovered: output_in_overview && overview.hovered == Some(win.id),
+        scale: win.pose.scale,
+        tab_strip: win.pose.tab_strip.as_ref(),
+    };
+    state
+        .ssd_engine
+        .update_window(&mut state.decoration_registry, &deco_ctx, tokens, theme_rev);
+}
+
+fn collect_entries_for_secondary_output(
+    state: &mut KylverState,
+    output_id: OutputId,
+    tokens_and_rev: (&SemanticTokens, u64),
+    seen_and_entries: (&mut HashSet<WindowId>, &mut Vec<SyncWindowEntry>),
+) {
+    let (seen_ids, entries) = seen_and_entries;
+    let overview_active = state.core.is_overview_active();
+    let output_in_overview = overview_active && output_id == state.core.focused_output();
+    let output_wins = collect_secondary_output_windows(
+        state,
+        output_id,
+        overview_active && !output_in_overview,
+        seen_ids,
+    );
+    let window_count = state.core.windows_back_to_front_on_output(output_id).len();
+
+    for win in output_wins {
+        if win.pose.hidden || win.pose.opacity <= 0.01 {
+            continue;
+        }
+        seen_ids.insert(win.id);
+        update_secondary_window_ssd(
+            state,
+            &win,
+            tokens_and_rev,
+            (window_count, output_in_overview),
+        );
+        let vis_w = (win.pose.rect.width * win.pose.scale).round().max(1.0) as u32;
+        let vis_h = (win.pose.rect.height * win.pose.scale).round().max(1.0) as u32;
+        let (app_id, title, badge) =
+            build_window_entry_metadata(state, win.id, (win.app_id, win.title), output_in_overview);
+        let tab_strip = (!output_in_overview)
+            .then_some(win.pose.tab_strip)
+            .flatten();
+        entries.push(SyncWindowEntry {
+            id: win.id,
+            vis_w,
+            vis_h,
+            in_overview: output_in_overview,
+            outgoing: false,
+            title,
+            app_id,
+            badge,
+            tab_strip,
+        });
+    }
+}
+
+fn collect_secondary_output_entries(
+    state: &mut KylverState,
+    tokens_and_rev: (&SemanticTokens, u64),
+    seen_ids: &mut HashSet<WindowId>,
+    entries: &mut Vec<SyncWindowEntry>,
+) {
+    if state.core.outputs().len() <= 1 {
+        return;
+    }
+    let focused_output = state.core.focused_output();
+    let sliding = state.reconciler.is_workspace_sliding();
+    let independent_outputs: Vec<OutputId> = state
+        .core
+        .outputs()
+        .values()
+        .filter(|out| out.is_independent() && !(sliding && out.id == focused_output))
+        .map(|out| out.id)
+        .collect();
+    for output_id in independent_outputs {
+        collect_entries_for_secondary_output(state, output_id, tokens_and_rev, (seen_ids, entries));
+    }
+}
+
+fn collect_live_window_ids(state: &KylverState) -> HashSet<WindowId> {
+    state
+        .windows
+        .keys()
+        .copied()
+        .chain(state.core.window_order().iter().copied())
+        .chain(state.core.stashed_window_order().iter().copied())
+        .collect()
+}
+
+fn build_gradient_draws(pass: &CompiledPass) -> Vec<GradientRingDraw> {
+    pass.gradient_effects
+        .iter()
+        .map(|eff| GradientRingDraw {
+            rect: eff.rect,
+            radii: eff.radii,
+            widths: eff.widths,
+            is_conic: eff.kind == kylver_core::GradientKind::Conic,
+            angle_rad: eff.angle_rad,
+            stop_count: eff.stop_count,
+            stops: eff.stops,
+        })
+        .collect()
+}
+
+fn is_stale_decoration_surface(
+    host: &StageBSceneHost,
+    surf_id: DecorationSurfaceId,
+    next_plans: &HashMap<WindowId, WindowDecorationPlan>,
+    overview_and_keep: (bool, &OverviewKeepSets),
+) -> bool {
+    let (overview_active, keep) = overview_and_keep;
+    match surf_id {
+        DecorationSurfaceId::WindowLabel { window_id } => !next_plans
+            .get(&window_id)
+            .and_then(|plan| plan.label)
+            .is_some_and(|(id, _, _, _, _)| id == surf_id),
+        DecorationSurfaceId::TabIndicator { window_id } => !next_plans
+            .get(&window_id)
+            .and_then(|plan| plan.tab_indicator)
+            .is_some_and(|(id, _, _, _, _, _, _)| id == surf_id),
+        DecorationSurfaceId::OverviewFilterBar => !host
+            .overview_filter_bar
+            .is_some_and(|(id, _, _, _, _)| id == surf_id),
+        DecorationSurfaceId::OverviewEmptyState => !host
+            .overview_empty_state
+            .is_some_and(|(id, _, _, _, _)| id == surf_id),
+        DecorationSurfaceId::OverviewSectionHeader(key) => {
+            !overview_active || !keep.sections.contains(&key)
+        }
+        DecorationSurfaceId::OverviewCardFrame(key) => {
+            !overview_active || !keep.cards.contains(&key)
+        }
+        DecorationSurfaceId::OverviewGhostCard(key) => {
+            !overview_active || !keep.ghosts.contains(&key)
+        }
+        DecorationSurfaceId::NineSlicePatch(_)
+        | DecorationSurfaceId::WindowNineSlice { .. }
+        | DecorationSurfaceId::WindowFullFrame { .. } => {
+            host.decoration_host.sampleable_view(surf_id).is_none()
+        }
+    }
+}
+
+impl StageBSceneHost {
+    fn sync_entry_label(
+        &mut self,
+        entry: SyncWindowEntry,
+        ssd_and_build: (&mut SsdEngine, &WindowPlanBuildCtx<'_>),
+        updated: &mut bool,
+    ) -> Option<(DecorationSurfaceId, u32, u32, u32, u32)> {
+        let (ssd_engine, build) = ssd_and_build;
+        if !build.overview.active || !entry.in_overview {
+            return None;
+        }
+        let card_opt = build
+            .overview_card_by_win
+            .get(&entry.id)
+            .and_then(|&idx| build.overview_cards.get(idx));
+        let label_in_viewport = card_opt.is_none_or(|card| {
+            let ly = card.label_rect.y - build.overview.origin_y - build.overview.scroll_y;
+            let lh = card.label_rect.height;
+            ly + lh > build.overview.avail_top && ly < build.overview.out_h as f32
+        });
+        if !label_in_viewport {
+            return None;
+        }
+        let label_max_w = card_opt
+            .map(|card| card.cell_rect.width.round().max(1.0) as u32)
+            .unwrap_or(entry.vis_w)
+            .min(build.overview.out_w)
+            .max(1);
+        let spec = WindowLabelSpec {
+            window_id: entry.id,
+            title: entry.title,
+            app_id: entry.app_id,
+            badge: entry.badge,
+            origin_badge: card_opt.and_then(|card| card.origin_badge.clone()),
+            stash_status: card_opt
+                .filter(|card| card.stashed)
+                .map(|card| card.suspend_state),
+            max_width: label_max_w,
+            height: DEFAULT_LABEL_HEIGHT,
+            selected: !entry.outgoing && build.overview_selected == Some(entry.id),
+            hovered: !entry.outgoing && build.overview_hovered == Some(entry.id),
+        };
+        let compiled_label = ssd_engine.compile_window_label(&spec, build.tokens, build.theme_rev);
+        self.sync_window_label_pass(build.ctx, (entry.id, &compiled_label, ssd_engine), updated)
+            .map(|meta| {
+                (
+                    meta.surface_id,
+                    compiled_label.width,
+                    compiled_label.height,
+                    meta.target_width,
+                    meta.target_height,
+                )
+            })
+    }
+
+    fn sync_entry_tab_indicator(
+        &mut self,
+        entry: &SyncWindowEntry,
+        ssd_and_build: (&mut SsdEngine, &WindowPlanBuildCtx<'_>),
+        updated: &mut bool,
+    ) -> Option<(DecorationSurfaceId, i32, i32, u32, u32, u32, u32)> {
+        let (ssd_engine, build) = ssd_and_build;
+        if entry.in_overview {
+            return None;
+        }
+        let tab_spec = entry.tab_strip.as_ref()?;
+        let compiled_tab = ssd_engine.compile_tab_indicator(
+            tab_spec,
+            entry.vis_w,
+            entry.vis_h,
+            build.tokens,
+            build.theme_rev,
+        )?;
+        self.sync_tab_indicator_pass(build.ctx, (entry.id, &compiled_tab), updated)
+            .map(|meta| {
+                (
+                    meta.surface_id,
+                    compiled_tab.offset_x,
+                    compiled_tab.offset_y,
+                    compiled_tab.width,
+                    compiled_tab.height,
+                    meta.target_width,
+                    meta.target_height,
+                )
+            })
+    }
+
+    fn sync_window_decoration_entry(
+        &mut self,
+        entry: SyncWindowEntry,
+        ssd_and_build: (&mut SsdEngine, &WindowPlanBuildCtx<'_>),
+        updated: &mut bool,
+    ) -> (WindowId, WindowDecorationPlan) {
+        let (ssd_engine, build) = ssd_and_build;
+        let win_id = entry.id;
+        let is_transitioning = ssd_engine.is_window_transitioning(win_id, build.animations_enabled);
+        let compiled =
+            ssd_engine.compile_window(win_id, entry.vis_w, entry.vis_h, build.animations_enabled);
+        let underlay = compiled.underlay.as_ref().and_then(|pass| {
+            self.sync_single_decoration_pass(build.ctx, (win_id, pass, is_transitioning), updated)
+                .map(|m| (m.surface_id, pass.mode, m.target_width, m.target_height))
+        });
+        let overlay = compiled.overlay.as_ref().and_then(|pass| {
+            self.sync_single_decoration_pass(build.ctx, (win_id, pass, is_transitioning), updated)
+                .map(|m| (m.surface_id, pass.mode, m.target_width, m.target_height))
+        });
+        let tab_indicator = self.sync_entry_tab_indicator(&entry, (ssd_engine, build), updated);
+        let label = self.sync_entry_label(entry, (ssd_engine, build), updated);
+        (
+            win_id,
+            WindowDecorationPlan {
+                client_radii: compiled.client_radii,
+                underlay,
+                overlay,
+                label,
+                tab_indicator,
+            },
+        )
+    }
+
+    fn handle_deco_gpu_reset_if_needed(&mut self, ctx: &VulkanHostContext, ctx_gen: u64) -> bool {
+        if self.deco_ctx_generation != 0 && self.deco_ctx_generation != ctx_gen {
+            if let Err(err) = self.decoration_host.handle_gpu_reset(ctx) {
+                warn!(error = %err, "failed to rebuild DecorationRenderHost after GPU reset");
+                return false;
+            }
+            self.clear_decorations();
+        }
+        self.deco_ctx_generation = ctx_gen;
+        true
+    }
+
+    fn evict_stale_decorations(
+        &mut self,
+        next_plans: &HashMap<WindowId, WindowDecorationPlan>,
+        overview_and_keep: (bool, &OverviewKeepSets),
+    ) {
+        let stale_ids: Vec<DecorationSurfaceId> = self
+            .deco_view_ids
+            .keys()
+            .copied()
+            .filter(|&surf_id| {
+                is_stale_decoration_surface(self, surf_id, next_plans, overview_and_keep)
+            })
+            .collect();
+        for stale in stale_ids {
+            self.evict_decoration_view_id(stale);
+        }
+    }
+
+    fn run_window_decorations_sync(
+        &mut self,
+        ctx: &VulkanHostContext,
+        state: &mut KylverState,
+        sync_params: (&SemanticTokens, u64, OverviewViewport),
+    ) -> bool {
+        let (tokens, theme_rev, viewport) = sync_params;
+        let overview_selected = state.core.overview().selected;
+        let overview_hovered = state.core.overview().hovered;
+        let overview_cards_snapshot = if viewport.active {
+            state.core.overview().cards.clone()
+        } else {
+            Vec::new()
+        };
+        let overview_card_by_win: HashMap<WindowId, usize> = overview_cards_snapshot
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, card)| card.window_id().map(|id| (id, idx)))
+            .collect();
+
+        self.decoration_host.begin_frame();
+        let live_ids = collect_live_window_ids(state);
+        for removed in self.decoration_host.prune_windows(&live_ids) {
+            self.evict_decoration_view_id(removed);
+        }
+
+        let mut seen_ids = HashSet::new();
+        let mut entries = collect_primary_sync_entries(state, viewport.active, &mut seen_ids);
+        collect_secondary_output_entries(state, (tokens, theme_rev), &mut seen_ids, &mut entries);
+
+        let build_ctx = WindowPlanBuildCtx {
+            ctx,
+            tokens,
+            theme_rev,
+            animations_enabled: tokens.motion.animations_enabled,
+            overview: &viewport,
+            overview_selected,
+            overview_hovered,
+            overview_cards: &overview_cards_snapshot,
+            overview_card_by_win: &overview_card_by_win,
+        };
+        let mut updated = false;
+        let mut next_plans = HashMap::new();
+        for entry in entries {
+            let (id, plan) = self.sync_window_decoration_entry(
+                entry,
+                (&mut state.ssd_engine, &build_ctx),
+                &mut updated,
+            );
+            next_plans.insert(id, plan);
+        }
+
+        let ov_ctx = OverviewSyncContext {
+            ctx,
+            tokens,
+            theme_rev,
+            viewport,
+        };
+        let keep = self.sync_overview_decorations(state, (&ov_ctx, &next_plans), &mut updated);
+        self.evict_stale_decorations(&next_plans, (viewport.active, &keep));
+        self.window_decorations = next_plans;
+        updated
+    }
+
+    /// Synchronizes Luau window decorations (`SsdEngine` -> `DecorationRenderHost`), overview
+    /// window label pills, Niri-style tab strip indicators, and overview filter/empty-state HUDs
+    /// into Stage B `InternalTexture` surfaces on the shared `VkDevice`.
+    ///
+    /// Uses an O(1) `DecorationSyncKey` fast-path skip so idle/cursor-only frames execute zero
+    /// compilation and zero GPU work. Returns `true` if any GPU decoration surface was newly
+    /// rendered or updated.
+    pub fn sync_window_decorations(
+        &mut self,
+        ctx: &VulkanHostContext,
+        ctx_gen: u64,
+        state: &mut KylverState,
+    ) -> bool {
+        if ctx.gpu_lost() || !self.handle_deco_gpu_reset_if_needed(ctx, ctx_gen) {
+            return false;
+        }
+
+        let snap = state.theme_store.snapshot();
+        let theme_rev = snap.revision ^ state.decoration_registry.revision().rotate_left(32);
+        let animations_enabled = snap.tokens.motion.animations_enabled;
+        let viewport = resolve_overview_viewport(state, state.core.is_overview_active());
+        let mut sync_key =
+            build_decoration_sync_key(state, ctx_gen, (theme_rev, animations_enabled), &viewport);
+
+        if !state.decorations_dirty && self.last_deco_sync_key == Some(sync_key) {
+            return false;
+        }
+
+        #[cfg(test)]
+        {
+            self.deco_sync_full_runs += 1;
+        }
+
+        let updated =
+            self.run_window_decorations_sync(ctx, state, (&snap.tokens, theme_rev, viewport));
+        sync_key.ssd_revision = state.ssd_engine.revision();
+        self.last_deco_sync_key = (!state.decorations_dirty).then_some(sync_key);
+        updated
+    }
+
+    pub(super) fn register_decoration_output(
+        &mut self,
+        meta: DecorationDrawOutput,
+        updated: &mut bool,
+    ) {
+        if meta.rendered {
+            *updated = true;
+        }
+        let next_id = &mut self.next_deco_view_id;
+        let mut inserted_new = false;
+        let entry = self
+            .deco_view_ids
+            .entry(meta.surface_id)
+            .or_insert_with(|| {
+                inserted_new = true;
+                let id = *next_id;
+                *next_id = next_id.wrapping_add(1).max(FROZEN_CAPTURE_VIEW_ID + 1);
+                (id, meta.target_generation)
+            });
+        let view_id = entry.0;
+        let gen_changed = entry.1 != meta.target_generation;
+        entry.1 = meta.target_generation;
+        let content_changed = inserted_new || meta.rendered;
+        if content_changed || gen_changed {
+            let rev = self.next_deco_content_rev;
+            self.next_deco_content_rev = self.next_deco_content_rev.wrapping_add(1).max(1);
+            self.deco_content_revs.insert(view_id, rev);
+        }
+    }
+
+    pub(super) fn evict_decoration_view_id(&mut self, id: DecorationSurfaceId) {
+        if let Some((view_id, _)) = self.deco_view_ids.remove(&id) {
+            self.deco_content_revs.remove(&view_id);
+            let _ = self
+                .compositor
+                .evict_texture(SceneTextureKey::ExternalView(view_id));
+        }
+    }
+
+    fn render_nine_slice_pass(
+        &mut self,
+        ctx: &VulkanHostContext,
+        pass_info: (WindowId, u8, &CompiledPass, bool),
+        gradient_draws: &[GradientRingDraw],
+    ) -> Option<DecorationDrawOutput> {
+        let (window_id, pass_tag, pass, is_transitioning) = pass_info;
+        let RenderMode::NineSlice {
+            patch_width,
+            patch_height,
+            cache_key,
+            ..
+        } = pass.mode
+        else {
+            return None;
+        };
+        if is_transitioning {
+            return self
+                .decoration_host
+                .render_window_nine_slice(
+                    ctx,
+                    window_id,
+                    pass_tag,
+                    cache_key,
+                    patch_width,
+                    patch_height,
+                    &pass.instances,
+                    gradient_draws,
+                )
+                .map_err(|err| {
+                    warn!(error = %err, "failed to render transient per-window 9-slice Rune decoration");
+                })
+                .ok();
+        }
+        match self.decoration_host.ensure_nine_slice_patch(
+            ctx,
+            cache_key,
+            patch_width,
+            patch_height,
+            &pass.instances,
+            gradient_draws,
+        ) {
+            Ok((meta, evicted)) => {
+                for id in evicted {
+                    self.evict_decoration_view_id(id);
+                }
+                Some(meta)
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to render 9-slice Rune decoration patch");
+                None
+            }
+        }
+    }
+
+    fn render_decoration_pass_mode(
+        &mut self,
+        ctx: &VulkanHostContext,
+        pass_info: (WindowId, &CompiledPass, bool),
+        gradient_draws: &[GradientRingDraw],
+    ) -> Option<DecorationDrawOutput> {
+        let (window_id, pass, is_transitioning) = pass_info;
+        let pass_tag = match pass.pass {
+            DecorationPass::Underlay => 0_u8,
+            DecorationPass::Overlay => 1_u8,
+        };
+        match pass.mode {
+            RenderMode::NineSlice { .. } => self.render_nine_slice_pass(
+                ctx,
+                (window_id, pass_tag, pass, is_transitioning),
+                gradient_draws,
+            ),
+            RenderMode::FullFrame {
+                width,
+                height,
+                cache_key,
+                ..
+            } => self
+                .decoration_host
+                .render_window_full_frame(
+                    ctx,
+                    window_id,
+                    pass_tag,
+                    cache_key,
+                    width,
+                    height,
+                    &pass.instances,
+                    gradient_draws,
+                )
+                .map_err(|err| {
+                    warn!(error = %err, "failed to render full-frame Rune window decoration");
+                })
+                .ok(),
+        }
+    }
+
+    fn sync_single_decoration_pass(
+        &mut self,
+        ctx: &VulkanHostContext,
+        pass_info: (WindowId, &CompiledPass, bool),
+        updated: &mut bool,
+    ) -> Option<DecorationDrawOutput> {
+        let gradient_draws = build_gradient_draws(pass_info.1);
+        let meta = self.render_decoration_pass_mode(ctx, pass_info, &gradient_draws)?;
+        self.register_decoration_output(meta, updated);
+        Some(meta)
+    }
+
+    fn sync_window_label_pass(
+        &mut self,
+        ctx: &VulkanHostContext,
+        label_info: (WindowId, &CompiledWindowLabel, &SsdEngine),
+        updated: &mut bool,
+    ) -> Option<DecorationDrawOutput> {
+        let (window_id, compiled, ssd_engine) = label_info;
+        let meta = match self.decoration_host.render_window_label(
+            ctx,
+            window_id,
+            compiled.cache_key,
+            compiled.width,
+            compiled.height,
+            &compiled.instances,
+            ssd_engine.glyph_atlas(),
+        ) {
+            Ok(meta) => meta,
+            Err(err) => {
+                warn!(error = %err, "failed to render overview Rune window label pill");
+                return None;
+            }
+        };
+        self.register_decoration_output(meta, updated);
+        Some(meta)
+    }
+
+    fn sync_tab_indicator_pass(
+        &mut self,
+        ctx: &VulkanHostContext,
+        tab_info: (WindowId, &CompiledTabIndicator),
+        updated: &mut bool,
+    ) -> Option<DecorationDrawOutput> {
+        let (window_id, compiled) = tab_info;
+        let meta = match self.decoration_host.render_tab_indicator(
+            ctx,
+            window_id,
+            compiled.cache_key,
+            compiled.width,
+            compiled.height,
+            &compiled.instances,
+        ) {
+            Ok(meta) => meta,
+            Err(err) => {
+                warn!(error = %err, "failed to render Rune tab strip indicator");
+                return None;
+            }
+        };
+        self.register_decoration_output(meta, updated);
+        Some(meta)
+    }
+}
