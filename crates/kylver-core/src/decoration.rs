@@ -412,19 +412,23 @@ pub struct BorderLayerSpec {
 
 impl Default for BorderLayerSpec {
     fn default() -> Self {
-        Self {
-            enabled: true,
-            widths: BorderWidths::Uniform(2.0),
-            placement: BorderPlacement::Outside,
-            inset: 0.0,
-            paint: BorderPaint::Solid(ColorRef::token("border.subtle")),
-            dash: None,
-            opacity: 1.0,
-        }
+        Self::solid(2.0, "border.subtle")
     }
 }
 
 impl BorderLayerSpec {
+    fn solid(width: f32, token: &str) -> Self {
+        Self {
+            enabled: true,
+            widths: BorderWidths::Uniform(width),
+            placement: BorderPlacement::Outside,
+            inset: 0.0,
+            paint: BorderPaint::Solid(ColorRef::token(token)),
+            dash: None,
+            opacity: 1.0,
+        }
+    }
+
     /// Returns a sanitized copy with clamped dimensions and opacity.
     #[must_use]
     pub fn sanitized(self) -> Self {
@@ -476,19 +480,22 @@ impl Default for ShadowLayerSpec {
     }
 }
 
+fn sanitize_layer_geometry(x: &mut f32, y: &mut f32, blur: &mut f32, spread: &mut f32) {
+    *x = clamp_finite(*x, -MAX_OFFSET_PX, MAX_OFFSET_PX, 0.0);
+    *y = clamp_finite(*y, -MAX_OFFSET_PX, MAX_OFFSET_PX, 0.0);
+    *blur = clamp_finite(*blur, 0.0, MAX_BLUR_PX, 0.0);
+    *spread = clamp_finite(*spread, MIN_SPREAD_PX, MAX_SPREAD_PX, 0.0);
+}
+
 impl ShadowLayerSpec {
     /// Returns a sanitized copy with finite clamped values.
     #[must_use]
-    pub fn sanitized(self) -> Self {
+    pub fn sanitized(mut self) -> Self {
+        sanitize_layer_geometry(&mut self.x, &mut self.y, &mut self.blur, &mut self.spread);
         Self {
-            enabled: self.enabled,
-            x: clamp_finite(self.x, -MAX_OFFSET_PX, MAX_OFFSET_PX, 0.0),
-            y: clamp_finite(self.y, -MAX_OFFSET_PX, MAX_OFFSET_PX, 0.0),
-            blur: clamp_finite(self.blur, 0.0, MAX_BLUR_PX, 0.0),
-            spread: clamp_finite(self.spread, MIN_SPREAD_PX, MAX_SPREAD_PX, 0.0),
             color: self.color.sanitized(),
             opacity: clamp_finite(self.opacity, 0.0, 1.0, 0.38),
-            punch_out: self.punch_out,
+            ..self
         }
     }
 }
@@ -570,17 +577,13 @@ impl Default for GlowLayerSpec {
 impl GlowLayerSpec {
     /// Returns a sanitized copy with finite clamped values.
     #[must_use]
-    pub fn sanitized(self) -> Self {
+    pub fn sanitized(mut self) -> Self {
+        sanitize_layer_geometry(&mut self.x, &mut self.y, &mut self.blur, &mut self.spread);
         Self {
-            enabled: self.enabled,
-            placement: self.placement,
-            x: clamp_finite(self.x, -MAX_OFFSET_PX, MAX_OFFSET_PX, 0.0),
-            y: clamp_finite(self.y, -MAX_OFFSET_PX, MAX_OFFSET_PX, 0.0),
-            blur: clamp_finite(self.blur, 0.0, MAX_BLUR_PX, 0.0),
-            spread: clamp_finite(self.spread, MIN_SPREAD_PX, MAX_SPREAD_PX, 0.0),
             color: self.color.sanitized(),
             opacity: clamp_finite(self.opacity, 0.0, 1.0, 0.26),
             pulse: self.pulse.map(GlowPulseSpec::sanitized),
+            ..self
         }
     }
 }
@@ -845,64 +848,53 @@ impl RulePredicate {
     /// Evaluates whether this predicate matches `ctx`.
     #[must_use]
     pub fn matches(&self, ctx: &WindowDecorationContext<'_>) -> bool {
-        if self.focused.is_some_and(|v| v != ctx.focused) {
-            return false;
-        }
-        if self.grabbed.is_some_and(|v| v != ctx.grabbed) {
-            return false;
-        }
-        if self.drop_target.is_some_and(|v| v != ctx.drop_target) {
-            return false;
-        }
+        self.matches_interaction(ctx)
+            && self.matches_placement(ctx)
+            && self.matches_window_state(ctx)
+            && self.matches_selectors(ctx)
+    }
+
+    fn matches_interaction(&self, ctx: &WindowDecorationContext<'_>) -> bool {
+        self.focused.is_none_or(|v| v == ctx.focused)
+            && self.grabbed.is_none_or(|v| v == ctx.grabbed)
+            && self.drop_target.is_none_or(|v| v == ctx.drop_target)
+    }
+
+    fn matches_placement(&self, ctx: &WindowDecorationContext<'_>) -> bool {
         if self.floating.is_some_and(|v| v != ctx.floating) {
             return false;
         }
         let is_tiled = !ctx.floating && !ctx.fullscreen;
-        if self.tiled.is_some_and(|v| v != is_tiled) {
-            return false;
-        }
-        if self.fullscreen.is_some_and(|v| v != ctx.fullscreen) {
-            return false;
-        }
+        self.tiled.is_none_or(|v| v == is_tiled)
+            && self.fullscreen.is_none_or(|v| v == ctx.fullscreen)
+    }
+
+    fn matches_window_state(&self, ctx: &WindowDecorationContext<'_>) -> bool {
         if self.urgent.is_some_and(|v| v != ctx.urgent) {
             return false;
         }
         let is_solo = ctx.window_count == 1;
-        if self.solo.is_some_and(|v| v != is_solo) {
-            return false;
-        }
-        if self.xwayland.is_some_and(|v| v != ctx.xwayland) {
-            return false;
-        }
-        if self.is_light.is_some_and(|v| v != ctx.is_light) {
-            return false;
-        }
+        self.solo.is_none_or(|v| v == is_solo)
+            && self.xwayland.is_none_or(|v| v == ctx.xwayland)
+            && self.is_light.is_none_or(|v| v == ctx.is_light)
+    }
+
+    fn matches_selectors(&self, ctx: &WindowDecorationContext<'_>) -> bool {
         if let Some(styles) = &self.decoration_styles
             && !styles.contains(&ctx.decoration_style)
         {
             return false;
         }
-        if let Some(layouts) = &self.layout_ids
-            && !layouts.iter().any(|m| m.matches(ctx.layout_id))
-        {
-            return false;
-        }
-        if let Some(app_ids) = &self.app_ids
-            && !app_ids.iter().any(|m| m.matches(ctx.app_id))
-        {
-            return false;
-        }
-        if let Some(titles) = &self.titles
-            && !titles.iter().any(|m| m.matches(ctx.title))
-        {
-            return false;
-        }
-        if let Some(workspaces) = &self.workspaces
-            && !workspaces.contains(&ctx.workspace)
-        {
-            return false;
-        }
-        true
+        let accepts = |patterns: Option<&[StringMatcher]>, value: &str| {
+            patterns.is_none_or(|list| list.iter().any(|m| m.matches(value)))
+        };
+        accepts(self.layout_ids.as_deref(), ctx.layout_id)
+            && accepts(self.app_ids.as_deref(), ctx.app_id)
+            && accepts(self.titles.as_deref(), ctx.title)
+            && self
+                .workspaces
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&ctx.workspace))
     }
 }
 
@@ -967,208 +959,156 @@ impl CompiledDecorationSet {
                     continuous: true,
                     scale_with_roundness: true,
                 },
-                borders: vec![BorderLayerSpec {
-                    enabled: true,
-                    widths: BorderWidths::Uniform(2.0),
-                    placement: BorderPlacement::Outside,
-                    inset: 0.0,
-                    paint: BorderPaint::Solid(ColorRef::token("border.subtle")),
-                    dash: None,
-                    opacity: 1.0,
-                }],
-                shadows: vec![ShadowLayerSpec {
-                    enabled: true,
-                    x: 0.0,
-                    y: 8.0,
-                    blur: 20.0,
-                    spread: 0.0,
-                    color: ColorRef::rgba(Rgba::from_rgb8(0, 0, 0)),
-                    opacity: 0.38,
-                    punch_out: true,
-                }],
+                borders: vec![BorderLayerSpec::default()],
+                shadows: vec![ShadowLayerSpec::default()],
                 glows: Vec::new(),
                 transition: DecorationTransitionSpec::default(),
             },
             rules: vec![
-                DecorationRule {
-                    when: RulePredicate {
-                        focused: Some(true),
-                        ..RulePredicate::default()
-                    },
-                    patch: DecorationPatch {
-                        borders: Some(vec![BorderLayerSpec {
-                            enabled: true,
-                            widths: BorderWidths::Uniform(2.0),
-                            placement: BorderPlacement::Outside,
-                            inset: 0.0,
-                            paint: BorderPaint::Solid(ColorRef::token("border.accent")),
-                            dash: None,
-                            opacity: 1.0,
-                        }]),
-                        glows: Some(vec![
-                            GlowLayerSpec {
-                                enabled: true,
-                                placement: GlowPlacement::Outer,
-                                x: 0.0,
-                                y: 0.0,
-                                blur: 18.0,
-                                spread: 1.0,
-                                color: ColorRef::token("surface.accent"),
-                                opacity: 0.26,
-                                pulse: None,
-                            },
-                            GlowLayerSpec {
-                                enabled: true,
-                                placement: GlowPlacement::Inner,
-                                x: 0.0,
-                                y: 0.0,
-                                blur: 4.0,
-                                spread: 0.0,
-                                color: ColorRef::token("border.accent"),
-                                opacity: 0.14,
-                                pulse: None,
-                            },
-                        ]),
-                        ..DecorationPatch::default()
-                    },
-                },
-                DecorationRule {
-                    when: RulePredicate {
-                        grabbed: Some(true),
-                        ..RulePredicate::default()
-                    },
-                    patch: DecorationPatch {
-                        borders: Some(vec![BorderLayerSpec {
-                            enabled: true,
-                            widths: BorderWidths::Uniform(3.0),
-                            placement: BorderPlacement::Outside,
-                            inset: 0.0,
-                            paint: BorderPaint::Solid(ColorRef::token("text.warning")),
-                            dash: None,
-                            opacity: 1.0,
-                        }]),
-                        shadows: Some(vec![ShadowLayerSpec {
-                            enabled: true,
-                            x: 0.0,
-                            y: 16.0,
-                            blur: 32.0,
-                            spread: 2.0,
-                            color: ColorRef::rgba(Rgba::from_rgb8(0, 0, 0)),
-                            opacity: 0.55,
-                            punch_out: true,
-                        }]),
-                        glows: Some(vec![GlowLayerSpec {
-                            enabled: true,
-                            placement: GlowPlacement::Outer,
-                            x: 0.0,
-                            y: 0.0,
-                            blur: 22.0,
-                            spread: 2.0,
-                            color: ColorRef::token("text.warning"),
-                            opacity: 0.32,
-                            pulse: None,
-                        }]),
-                        ..DecorationPatch::default()
-                    },
-                },
-                DecorationRule {
-                    when: RulePredicate {
-                        drop_target: Some(true),
-                        ..RulePredicate::default()
-                    },
-                    patch: DecorationPatch {
-                        borders: Some(vec![BorderLayerSpec {
-                            enabled: true,
-                            widths: BorderWidths::Uniform(3.0),
-                            placement: BorderPlacement::Outside,
-                            inset: 0.0,
-                            paint: BorderPaint::Solid(ColorRef::token("text.success")),
-                            dash: None,
-                            opacity: 1.0,
-                        }]),
-                        glows: Some(vec![
-                            GlowLayerSpec {
-                                enabled: true,
-                                placement: GlowPlacement::Outer,
-                                x: 0.0,
-                                y: 0.0,
-                                blur: 18.0,
-                                spread: 1.5,
-                                color: ColorRef::token("text.success"),
-                                opacity: 0.30,
-                                pulse: Some(GlowPulseSpec {
-                                    period_secs: 1.8,
-                                    min_opacity: 0.22,
-                                    max_opacity: 0.38,
-                                }),
-                            },
-                            GlowLayerSpec {
-                                enabled: true,
-                                placement: GlowPlacement::Inner,
-                                x: 0.0,
-                                y: 0.0,
-                                blur: 6.0,
-                                spread: 0.0,
-                                color: ColorRef::token("text.success"),
-                                opacity: 0.16,
-                                pulse: None,
-                            },
-                        ]),
-                        ..DecorationPatch::default()
-                    },
-                },
-                DecorationRule {
-                    when: RulePredicate {
-                        floating: Some(true),
-                        ..RulePredicate::default()
-                    },
-                    patch: DecorationPatch {
-                        shadows: Some(vec![
-                            ShadowLayerSpec {
-                                enabled: true,
-                                x: 0.0,
-                                y: 14.0,
-                                blur: 30.0,
-                                spread: 0.0,
-                                color: ColorRef::rgba(Rgba::from_rgb8(0, 0, 0)),
-                                opacity: 0.48,
-                                punch_out: true,
-                            },
-                            ShadowLayerSpec {
-                                enabled: true,
-                                x: 0.0,
-                                y: 3.0,
-                                blur: 8.0,
-                                spread: 0.0,
-                                color: ColorRef::rgba(Rgba::from_rgb8(0, 0, 0)),
-                                opacity: 0.28,
-                                punch_out: true,
-                            },
-                        ]),
-                        ..DecorationPatch::default()
-                    },
-                },
-                DecorationRule {
-                    when: RulePredicate {
-                        fullscreen: Some(true),
-                        ..RulePredicate::default()
-                    },
-                    patch: DecorationPatch {
-                        enabled: Some(false),
-                        ..DecorationPatch::default()
-                    },
-                },
-                DecorationRule {
-                    when: RulePredicate {
-                        decoration_styles: Some(vec![DecorationStyle::None]),
-                        ..RulePredicate::default()
-                    },
-                    patch: DecorationPatch {
-                        enabled: Some(false),
-                        ..DecorationPatch::default()
-                    },
-                },
+                DecorationRule::focused(),
+                DecorationRule::grabbed(),
+                DecorationRule::drop_target(),
+                DecorationRule::floating(),
+                DecorationRule::disable_when(RulePredicate {
+                    fullscreen: Some(true),
+                    ..RulePredicate::default()
+                }),
+                DecorationRule::disable_when(RulePredicate {
+                    decoration_styles: Some(vec![DecorationStyle::None]),
+                    ..RulePredicate::default()
+                }),
             ],
+        }
+    }
+}
+
+impl DecorationRule {
+    fn inner_glow(token: &str, blur: f32, opacity: f32) -> GlowLayerSpec {
+        GlowLayerSpec {
+            enabled: true,
+            placement: GlowPlacement::Inner,
+            x: 0.0,
+            y: 0.0,
+            blur,
+            spread: 0.0,
+            color: ColorRef::token(token),
+            opacity,
+            pulse: None,
+        }
+    }
+
+    fn focused() -> Self {
+        DecorationRule {
+            when: RulePredicate {
+                focused: Some(true),
+                ..RulePredicate::default()
+            },
+            patch: DecorationPatch {
+                borders: Some(vec![BorderLayerSpec::solid(2.0, "border.accent")]),
+                glows: Some(vec![
+                    GlowLayerSpec::default(),
+                    Self::inner_glow("border.accent", 4.0, 0.14),
+                ]),
+                ..DecorationPatch::default()
+            },
+        }
+    }
+
+    fn grabbed() -> Self {
+        DecorationRule {
+            when: RulePredicate {
+                grabbed: Some(true),
+                ..RulePredicate::default()
+            },
+            patch: DecorationPatch {
+                borders: Some(vec![BorderLayerSpec::solid(3.0, "text.warning")]),
+                shadows: Some(vec![ShadowLayerSpec {
+                    y: 16.0,
+                    blur: 32.0,
+                    spread: 2.0,
+                    opacity: 0.55,
+                    ..ShadowLayerSpec::default()
+                }]),
+                glows: Some(vec![GlowLayerSpec {
+                    enabled: true,
+                    placement: GlowPlacement::Outer,
+                    x: 0.0,
+                    y: 0.0,
+                    blur: 22.0,
+                    spread: 2.0,
+                    color: ColorRef::token("text.warning"),
+                    opacity: 0.32,
+                    pulse: None,
+                }]),
+                ..DecorationPatch::default()
+            },
+        }
+    }
+
+    fn drop_target() -> Self {
+        DecorationRule {
+            when: RulePredicate {
+                drop_target: Some(true),
+                ..RulePredicate::default()
+            },
+            patch: DecorationPatch {
+                borders: Some(vec![BorderLayerSpec::solid(3.0, "text.success")]),
+                glows: Some(vec![
+                    GlowLayerSpec {
+                        enabled: true,
+                        placement: GlowPlacement::Outer,
+                        x: 0.0,
+                        y: 0.0,
+                        blur: 18.0,
+                        spread: 1.5,
+                        color: ColorRef::token("text.success"),
+                        opacity: 0.30,
+                        pulse: Some(GlowPulseSpec {
+                            period_secs: 1.8,
+                            min_opacity: 0.22,
+                            max_opacity: 0.38,
+                        }),
+                    },
+                    Self::inner_glow("text.success", 6.0, 0.16),
+                ]),
+                ..DecorationPatch::default()
+            },
+        }
+    }
+
+    fn floating() -> Self {
+        DecorationRule {
+            when: RulePredicate {
+                floating: Some(true),
+                ..RulePredicate::default()
+            },
+            patch: DecorationPatch {
+                shadows: Some(vec![
+                    ShadowLayerSpec {
+                        y: 14.0,
+                        blur: 30.0,
+                        opacity: 0.48,
+                        ..ShadowLayerSpec::default()
+                    },
+                    ShadowLayerSpec {
+                        y: 3.0,
+                        blur: 8.0,
+                        opacity: 0.28,
+                        ..ShadowLayerSpec::default()
+                    },
+                ]),
+                ..DecorationPatch::default()
+            },
+        }
+    }
+
+    fn disable_when(when: RulePredicate) -> Self {
+        Self {
+            when,
+            patch: DecorationPatch {
+                enabled: Some(false),
+                ..DecorationPatch::default()
+            },
         }
     }
 }
@@ -1247,6 +1187,21 @@ impl Default for WindowDecorationContext<'_> {
 }
 
 impl WindowDecorationContext<'_> {
+    fn state_flags(&self) -> u64 {
+        u64::from(self.focused)
+            | (u64::from(self.grabbed) << 1)
+            | (u64::from(self.drop_target) << 2)
+            | (u64::from(self.floating) << 3)
+            | (u64::from(self.fullscreen) << 4)
+            | (u64::from(self.urgent) << 5)
+            | (u64::from(self.xwayland) << 6)
+            | (u64::from(self.is_light) << 7)
+            | (u64::from(self.window_count == 1) << 8)
+            | (u64::from(self.in_overview) << 9)
+            | (u64::from(self.overview_selected) << 10)
+            | (u64::from(self.overview_hovered) << 11)
+    }
+
     /// Computes a fast deterministic 64-bit FNV-1a fingerprint of every semantic field in this
     /// context (used to memoize dynamic Luau `resolve(ctx)` calls across frames).
     #[must_use]
@@ -1267,19 +1222,7 @@ impl WindowDecorationContext<'_> {
         };
 
         mix_u64(&mut h, self.window_id.0);
-        let flags = u64::from(self.focused)
-            | (u64::from(self.grabbed) << 1)
-            | (u64::from(self.drop_target) << 2)
-            | (u64::from(self.floating) << 3)
-            | (u64::from(self.fullscreen) << 4)
-            | (u64::from(self.urgent) << 5)
-            | (u64::from(self.xwayland) << 6)
-            | (u64::from(self.is_light) << 7)
-            | (u64::from(self.window_count == 1) << 8)
-            | (u64::from(self.in_overview) << 9)
-            | (u64::from(self.overview_selected) << 10)
-            | (u64::from(self.overview_hovered) << 11);
-        mix_u64(&mut h, flags);
+        mix_u64(&mut h, self.state_flags());
         mix_u64(
             &mut h,
             match self.decoration_style {
@@ -1373,15 +1316,36 @@ fn wildcard_match_ascii_icase(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-    while pi < pat.len() && pat[pi] == b'*' {
-        pi += 1;
-    }
-    pi == pat.len()
+    pat[pi..].iter().all(|&byte| byte == b'*')
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_solid_paint(spec: &DecorationSpec, token: &str) {
+        assert_eq!(
+            spec.borders[0].paint,
+            BorderPaint::Solid(ColorRef::token(token))
+        );
+    }
+
+    fn assert_drop_target_border(spec: &DecorationSpec) {
+        assert_eq!(spec.borders.len(), 1);
+        assert!(spec.borders[0].dash.is_none());
+        assert_eq!(spec.borders[0].widths, BorderWidths::Uniform(3.0));
+        assert_solid_paint(spec, "text.success");
+    }
+
+    fn assert_drop_target_glows(spec: &DecorationSpec) {
+        assert_eq!(spec.glows.len(), 2);
+        let outer = &spec.glows[0];
+        assert_eq!(outer.placement, GlowPlacement::Outer);
+        assert!(outer.pulse.is_some());
+        let inner = &spec.glows[1];
+        assert_eq!(inner.placement, GlowPlacement::Inner);
+        assert!(inner.pulse.is_none());
+    }
 
     #[test]
     fn builtin_default_cascade_resolves_window_states() {
@@ -1396,10 +1360,7 @@ mod tests {
         let u_spec = set.evaluate(&unfocused);
         assert!(u_spec.enabled);
         assert_eq!(u_spec.borders.len(), 1);
-        assert_eq!(
-            u_spec.borders[0].paint,
-            BorderPaint::Solid(ColorRef::token("border.subtle"))
-        );
+        assert_solid_paint(&u_spec, "border.subtle");
         assert!(u_spec.glows.is_empty());
 
         // Focused window gains accent border + outer & inner glow
@@ -1408,10 +1369,7 @@ mod tests {
             ..unfocused.clone()
         };
         let f_spec = set.evaluate(&focused);
-        assert_eq!(
-            f_spec.borders[0].paint,
-            BorderPaint::Solid(ColorRef::token("border.accent"))
-        );
+        assert_solid_paint(&f_spec, "border.accent");
         assert_eq!(f_spec.glows.len(), 2);
         assert_eq!(f_spec.glows[0].placement, GlowPlacement::Outer);
         assert_eq!(f_spec.glows[1].placement, GlowPlacement::Inner);
@@ -1422,18 +1380,8 @@ mod tests {
             ..unfocused.clone()
         };
         let d_spec = set.evaluate(&drop);
-        assert_eq!(d_spec.borders.len(), 1);
-        assert!(d_spec.borders[0].dash.is_none());
-        assert_eq!(d_spec.borders[0].widths, BorderWidths::Uniform(3.0));
-        assert_eq!(
-            d_spec.borders[0].paint,
-            BorderPaint::Solid(ColorRef::token("text.success"))
-        );
-        assert_eq!(d_spec.glows.len(), 2);
-        assert_eq!(d_spec.glows[0].placement, GlowPlacement::Outer);
-        assert!(d_spec.glows[0].pulse.is_some());
-        assert_eq!(d_spec.glows[1].placement, GlowPlacement::Inner);
-        assert!(d_spec.glows[1].pulse.is_none());
+        assert_drop_target_border(&d_spec);
+        assert_drop_target_glows(&d_spec);
 
         // Fullscreen disables decorations cleanly
         let fs = WindowDecorationContext {
@@ -1445,17 +1393,24 @@ mod tests {
 
     #[test]
     fn wildcard_matcher_handles_exact_prefix_suffix_and_contains() {
-        assert!(StringMatcher::new("firefox").matches("Firefox"));
-        assert!(!StringMatcher::new("firefox").matches("firefox-beta"));
-        assert!(StringMatcher::new("org.kde.*").matches("org.kde.dolphin"));
-        assert!(StringMatcher::new("*ghostty*").matches("com.mitchellh.ghostty"));
-        assert!(StringMatcher::new("*").matches("anything"));
-        assert!(!StringMatcher::new("alacritty*").matches("foot"));
+        for (pattern, candidate, expected) in [
+            ("firefox", "Firefox", true),
+            ("firefox", "firefox-beta", false),
+            ("org.kde.*", "org.kde.dolphin", true),
+            ("*ghostty*", "com.mitchellh.ghostty", true),
+            ("*", "anything", true),
+            ("alacritty*", "foot", false),
+        ] {
+            assert_eq!(
+                StringMatcher::new(pattern).matches(candidate),
+                expected,
+                "{pattern} vs {candidate}"
+            );
+        }
     }
 
-    #[test]
-    fn sanitization_enforces_caps_and_clamps_non_finite_values() {
-        let mut spec = DecorationSpec {
+    fn oversized_decoration() -> DecorationSpec {
+        DecorationSpec {
             enabled: true,
             radius: CornerRadiusSpec::uniform(f32::NAN),
             borders: (0..10)
@@ -1484,20 +1439,31 @@ mod tests {
                 stiffness: Some(f32::NAN),
                 damping: Some(-5.0),
             },
-        };
-        spec = spec.sanitized();
+        }
+    }
 
+    fn assert_layer_caps(spec: &DecorationSpec) {
         assert_eq!(spec.borders.len(), MAX_DECORATION_BORDERS);
         assert_eq!(spec.shadows.len(), MAX_DECORATION_SHADOWS);
         assert_eq!(spec.glows.len(), MAX_DECORATION_GLOWS);
+    }
+
+    #[test]
+    fn sanitization_enforces_caps_and_clamps_non_finite_values() {
+        let spec = oversized_decoration().sanitized();
+        assert_layer_caps(&spec);
         assert_eq!(spec.borders[0].widths.max_width(), MAX_BORDER_WIDTH_PX);
         assert_eq!(spec.borders[0].opacity, 1.0);
-        assert_eq!(spec.shadows[0].blur, MAX_BLUR_PX);
-        assert_eq!(spec.shadows[0].x, -MAX_OFFSET_PX);
-        assert_eq!(spec.shadows[0].spread, MAX_SPREAD_PX);
+        assert_clamped_shadow(&spec.shadows[0]);
         assert_eq!(spec.glows[0].blur, 0.0);
         assert_eq!(spec.radius.kind, RadiusKind::Fixed([0.0; 4]));
         assert_eq!(spec.transition.damping, Some(1.0));
+    }
+
+    fn assert_clamped_shadow(shadow: &ShadowLayerSpec) {
+        assert_eq!(shadow.blur, MAX_BLUR_PX);
+        assert_eq!(shadow.x, -MAX_OFFSET_PX);
+        assert_eq!(shadow.spread, MAX_SPREAD_PX);
     }
 
     #[test]
