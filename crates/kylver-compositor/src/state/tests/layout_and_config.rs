@@ -1,5 +1,6 @@
 use super::*;
 
+mod focus_stress;
 mod session;
 mod snapshots;
 

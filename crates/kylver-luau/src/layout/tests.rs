@@ -7,6 +7,7 @@ use super::*;
 use kylver_core::OverviewWindow;
 
 mod fixtures;
+mod stress;
 
 fn write_inline_plugin(
     dir: &Path,
@@ -137,7 +138,7 @@ fn assert_workspace_eviction(plugin: &mut LuauLayoutPlugin, input: &LayoutInput)
 
     // 6. Dropping workspace 1 evicts its cached ctx, while defaults stays cached by reference.
     plugin.drop_workspace(1);
-    assert!(plugin.cached_ctx.is_none());
+    assert!(plugin.cached_contexts.is_empty());
     let poses_after_ws1_drop = plugin.compute_poses(input).expect("compute after ws1 drop");
     // Note: init_workspace runs on the newly built ctx (setting prev_ctx), then compute runs on
     // that same newly built ctx, so check init_same_ctx == false via workspace snapshot!
@@ -297,7 +298,7 @@ fn stateless_plugin_fast_paths_missing_hooks_without_building_ctx() {
 
     // None of the missing-hook calls should have built or cached a ctx table.
     assert!(
-        plugin.cached_ctx.is_none(),
+        plugin.cached_contexts.is_empty(),
         "missing hooks must short-circuit before building ctx or entering VM"
     );
 
@@ -324,14 +325,14 @@ fn drop_workspace_normalizes_zero_and_one_consistently() {
     snapshots.insert(2, serde_json::json!({ "workspace": 2, "count": 7 }));
     plugin.import_workspace_snapshots(snapshots);
     assert!(plugin.workspace_states.contains_key(&1));
-    assert!(plugin.cached_ctx.is_some());
+    assert_eq!(plugin.cached_contexts.len(), 1);
 
     // Dropping workspace 0 must normalize to 1 and evict live ws1 state, cached ws1 ctx,
     // and both pending snapshots 0 and 1 while preserving workspace 2.
     plugin.drop_workspace(0);
     assert!(!plugin.workspace_states.contains_key(&1));
     assert_normalized_snapshots(&plugin.pending_snapshots);
-    assert!(plugin.cached_ctx.is_none());
+    assert!(plugin.cached_contexts.is_empty());
 
     // 2. Cached ctx built with unnormalized input.workspace == 0 is evicted by drop_workspace(1).
     let mut input_ws0 = input_ws1.clone();
@@ -339,11 +340,11 @@ fn drop_workspace_normalizes_zero_and_one_consistently() {
     let poses = plugin.compute_poses(&input_ws0).expect("compute ws0");
     assert_eq!(poses[&WindowId(1)].rect.x, 0.0);
     assert!(plugin.workspace_states.contains_key(&1));
-    assert!(plugin.cached_ctx.is_some());
+    assert_eq!(plugin.cached_contexts.len(), 1);
 
     plugin.drop_workspace(1);
     assert!(!plugin.workspace_states.contains_key(&1));
-    assert!(plugin.cached_ctx.is_none());
+    assert!(plugin.cached_contexts.is_empty());
 
     // 3. LayoutPluginRegistry::drop_workspace_state(0) also normalizes saved_snapshots.
     let mut reg = LayoutPluginRegistry::discover(vec![root], Some("test.norm"));
@@ -614,10 +615,10 @@ fn assert_bundled_stateless(input: &LayoutInput) {
             .query_overview_order(1, input)
             .expect("bundled overview_order");
         assert_eq!(order, None);
-        assert!(bundled.cached_ctx.is_none());
+        assert!(bundled.cached_contexts.is_empty());
         let poses = bundled.compute_poses(input).expect("bundled compute");
         assert_eq!(poses.len(), input.windows.len());
-        assert!(bundled.cached_ctx.is_some());
+        assert_eq!(bundled.cached_contexts.len(), 1);
     }
 }
 

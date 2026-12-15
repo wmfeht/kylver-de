@@ -58,7 +58,10 @@ impl KylverState {
     /// Returns `true` if any animation is still in progress.
     pub fn tick_animations(&mut self) -> bool {
         let _ = self.poll_session_lock();
-        let now = Instant::now();
+        self.tick_animations_at(Instant::now())
+    }
+
+    pub(crate) fn tick_animations_at(&mut self, now: Instant) -> bool {
         let dt = now.saturating_duration_since(self.last_tick).as_secs_f32();
         self.last_tick = now;
         let scale_was_animating = self.reconciler.is_scale_animating();
