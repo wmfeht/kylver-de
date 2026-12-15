@@ -1,14 +1,18 @@
-//! Pump host events and compositor services before each frame, then pace to the earliest deadline.
+//! Dispatch on readiness or service deadlines, independently of the nested frame clock.
+
+mod schedule;
 
 use super::{
-    NestedEvent, NestedEventOutcome, NestedInputAdapter, apply_nested_event_with_dpms,
-    bootstrap::NestedBackend, gpu::sync_nested_window_dimensions, map_ssd_cursor_icon,
+    NestedDpmsRenderAction, NestedEvent, NestedEventOutcome, NestedInputAdapter,
+    apply_nested_event_with_dpms, bootstrap::NestedBackend, gpu::sync_nested_window_dimensions,
+    map_ssd_cursor_icon, render::FrameResult,
 };
 use crate::{
     LockerPollOutcome, ipc::IpcServer, poll_shell_supervisor,
     shell_protocol::classify_accepted_client, state::INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL,
 };
 use anyhow::Context;
+use schedule::{FramePace, FrameTarget, Scheduler};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -18,15 +22,16 @@ use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
     event::WindowEvent,
-    event_loop::{ActiveEventLoop, ControlFlow},
+    event_loop::ActiveEventLoop,
     platform::pump_events::{EventLoopExtPumpEvents, PumpStatus},
     window::WindowId as WinitWindowId,
 };
 
 /// Target frame pacing interval for the nested development event loop (~60 Hz).
 const NESTED_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const ACCEPTS_PER_LISTENER: usize = 32;
 
-/// Per-frame `winit` [`ApplicationHandler`] collecting translated [`NestedEvent`]s via
+/// Per-turn `winit` [`ApplicationHandler`] collecting translated [`NestedEvent`]s via
 /// [`EventLoopExtPumpEvents::pump_app_events`].
 struct FrameEventCollector<'a> {
     adapter: &'a mut NestedInputAdapter,
@@ -59,6 +64,8 @@ impl NestedBackend {
             self.state.should_quit = true;
         }
 
+        let mut scheduler = Scheduler::new(self)?;
+        let mut pace = FramePace::new(Instant::now());
         while !self.state.should_quit {
             if let Some(sig) = self.signal_watcher.drain_signal() {
                 info!(target: super::LOG_TARGET, signal = %sig,
@@ -68,8 +75,6 @@ impl NestedBackend {
                 break;
             }
 
-            let loop_start = Instant::now();
-
             if !self.pump_events() {
                 break;
             }
@@ -78,13 +83,13 @@ impl NestedBackend {
             self.poll_services();
             self.poll_lock();
             self.poll_redraw();
+            // Apply DPMS transitions before the next input event, even between frames.
             let action = self.power.plan(&mut self.state, &mut self.needs_redraw);
-            let sent_callbacks = self.render(action)?;
-            if self.power.is_on() {
-                self.frame_callbacks(sent_callbacks);
+            let recording = self.state.capture.recording_deadline();
+            pace.service(self, action, recording)?;
+            if !self.state.should_quit {
+                scheduler.wait(self.wait_interval(&pace))?;
             }
-            self.flush_clients()?;
-            self.wait(loop_start);
         }
         Ok(())
     }
@@ -165,12 +170,15 @@ impl NestedBackend {
     }
 
     fn dispatch_clients(&mut self) -> anyhow::Result<()> {
-        // Accept any pending Wayland client connections.
-        while let Some(stream) = self
-            .listener
-            .accept()
-            .context("Wayland socket accept failed")?
-        {
+        // A busy listener stays readable. Give existing clients and timers a turn.
+        for _ in 0..ACCEPTS_PER_LISTENER {
+            let Some(stream) = self
+                .listener
+                .accept()
+                .context("Wayland socket accept failed")?
+            else {
+                break;
+            };
             let client_state = classify_accepted_client(
                 &stream,
                 self.session.shell_supervisor.mode(),
@@ -213,7 +221,7 @@ impl NestedBackend {
 
     fn poll_services(&mut self) {
         if let Some(ref mut srv) = self.session.ipc_server
-            && srv.poll(&mut self.state)
+            && srv.poll_with_accept_limit(&mut self.state, ACCEPTS_PER_LISTENER)
         {
             self.needs_redraw = true;
         }
@@ -296,6 +304,16 @@ impl NestedBackend {
             self.needs_redraw = true;
         }
     }
+}
+
+impl FrameTarget for NestedBackend {
+    fn draw_frame(&mut self, action: NestedDpmsRenderAction) -> anyhow::Result<FrameResult> {
+        self.render(action)
+    }
+
+    fn record_frame(&mut self) -> anyhow::Result<()> {
+        self.capture_offscreen()
+    }
 
     // Deliver frame callbacks to visible and actively captured off-workspace windows even
     // when the active workspace is idle (so toplevel screencasts on inactive workspaces
@@ -324,23 +342,23 @@ impl NestedBackend {
             .context("Wayland client flush failed")?;
         Ok(())
     }
+}
 
-    fn wait(&self, loop_start: Instant) {
+impl NestedBackend {
+    fn wait_interval(&self, pace: &FramePace) -> Duration {
         let now = Instant::now();
-        let base_interval = if self
+        // The IPC fd covers the listener only. Keep the bounded fallback for accepted streams.
+        let ipc_wait = self
             .session
             .ipc_server
             .as_ref()
             .is_some_and(IpcServer::has_active_io)
-        {
-            Duration::from_millis(4)
-        } else {
-            NESTED_FRAME_INTERVAL
-        };
-        let target_interval = compute_nested_wait_interval(
-            base_interval,
+            .then_some(Duration::from_millis(4));
+        pace.timeout(
+            now,
+            self.state.capture.recording_deadline(),
             &[
-                self.state.capture.next_recording_wait(),
+                ipc_wait,
                 self.session.shell_supervisor.next_wakeup(now),
                 self.session
                     .xwayland
@@ -353,14 +371,7 @@ impl NestedBackend {
                 self.session.logind.next_deadline(now),
                 self.session.locker_supervisor.next_deadline(now),
             ],
-        );
-        if let Some(wake_at) = now.checked_add(target_interval) {
-            self.event_loop
-                .set_control_flow(ControlFlow::WaitUntil(wake_at));
-        }
-        if let Some(remaining) = target_interval.checked_sub(loop_start.elapsed()) {
-            std::thread::sleep(remaining);
-        }
+        )
     }
 }
 
