@@ -1,0 +1,628 @@
+//! Layer 3 managed windows, Layer 5 `xdg_popup`s, and Layer 6 XWayland override-redirect
+//! scene item emitters for Stage B frame composition.
+
+use std::collections::HashMap;
+
+use kylver_core::{Rect, Size, WindowId, WindowPose};
+use kylver_gpu::{
+    DecorationSurfaceId, MemfdPanelHost, RoundedClipRect, SceneItem, SceneQuad, SceneTextureKey,
+    SsdDrawItem,
+};
+use kylver_ssd::{SsdInsets, SsdMetrics, SsdWindowSpec};
+use rune::render::Instance;
+use smithay::{
+    desktop::PopupManager,
+    reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
+    utils::{Logical, Point},
+};
+
+use crate::{
+    state::{KylverState, compute_resize_anchor_offset, window_geometry_offset},
+    xwayland::ManagedWindow,
+};
+
+use super::{
+    crossfade::compute_logical_pad_strips,
+    decorations_quads::{
+        DecorationPassDrawSpec, DecorationSubquadSpec, push_decoration_pass_items,
+        push_decoration_subquad_item,
+    },
+    output_viewport::OutputSceneViewport,
+    quads::{
+        NativeCropParams, PixelSnapFlags, SurfaceQuadLayout, build_root_surface_quad,
+        build_subsurface_quad, child_pose_sharing_pivot, clip_rect_with_uv,
+        collect_surface_tree_back_to_front, compute_native_cropped_quad,
+        compute_native_cropped_quad_f32, push_surface_tree_items,
+        resolve_surface_logical_draw_size, screen_pose, should_snap_window_to_pixel_grid,
+        snap_coord_to_physical_grid, snap_window_pose_and_content_rect, unscale_clip_for_pose,
+    },
+    types::{
+        ActiveCrossfadeDraw, MODAL_PARENT_SCRIM_COLOR, PendingSsdDraw, SyncedSurfaceBuffers,
+        WindowDecorationPlan,
+    },
+    window_layout::OrderedVisibleWindow,
+};
+
+/// Borrowed per-frame context for emitting managed windows, popups, and override-redirect items.
+pub(super) struct WindowEmitCtx<'a, 's> {
+    pub(super) state: &'s KylverState,
+    pub(super) panel_host: &'s MemfdPanelHost,
+    pub(super) synced: &'s SyncedSurfaceBuffers,
+    pub(super) viewport: &'s OutputSceneViewport,
+    pub(super) window_ssd_specs: &'s HashMap<WindowId, (SsdWindowSpec, Option<PendingSsdDraw>)>,
+    pub(super) ssd_instances: &'a [Instance],
+    pub(super) ssd_metrics: SsdMetrics,
+    pub(super) window_decorations: &'s HashMap<WindowId, WindowDecorationPlan>,
+    pub(super) deco_view_ids: &'s HashMap<DecorationSurfaceId, (u64, u64)>,
+    pub(super) active_fades: &'s HashMap<WindowId, ActiveCrossfadeDraw>,
+    pub(super) px_per_logical: (f32, f32),
+    pub(super) viewport_clip: Option<Rect>,
+    pub(super) overview_active: bool,
+    pub(super) isolating_window: bool,
+    pub(super) sliding_this_output: bool,
+    pub(super) cull_top: f32,
+    pub(super) pad_color: [f32; 4],
+    pub(super) drop_preview_rect: Option<Rect>,
+    pub(super) drop_preview_color: [f32; 4],
+    pub(super) grabbed_id: Option<WindowId>,
+}
+
+struct WindowGeometryPrep<'a> {
+    pose: WindowPose,
+    content_rect: Rect,
+    visual_rect: Rect,
+    content_radius_px: f32,
+    snap_pixel_grid: bool,
+    pending_ssd: Option<&'a PendingSsdDraw>,
+    deco_plan: Option<WindowDecorationPlan>,
+}
+
+impl<'a, 's> WindowEmitCtx<'a, 's> {
+    fn resolve_ssd_info(
+        &self,
+        win_id: WindowId,
+        is_fullscreen: bool,
+    ) -> (SsdInsets, f32, Option<&'s PendingSsdDraw>) {
+        let Some((spec, pending)) = self.window_ssd_specs.get(&win_id) else {
+            return (SsdInsets::ZERO, 0.0, None);
+        };
+        let insets = if pending.is_some() {
+            self.ssd_metrics.insets(spec.style, spec.state)
+        } else {
+            SsdInsets::ZERO
+        };
+        let radius = if is_fullscreen {
+            0.0
+        } else {
+            self.ssd_metrics.content_radius(spec.style, spec.state)
+        };
+        (insets, radius, pending.as_ref())
+    }
+
+    fn prepare_window_geometry(
+        &self,
+        item: &OrderedVisibleWindow,
+    ) -> Option<WindowGeometryPrep<'s>> {
+        let deco_plan = self.window_decorations.get(&item.id).copied();
+        let (insets, ssd_radius_px, pending_ssd) = self.resolve_ssd_info(item.id, item.fullscreen);
+        let snap_pixel_grid = should_snap_window_to_pixel_grid(
+            &item.pose,
+            PixelSnapFlags {
+                in_overview: item.in_overview,
+                outgoing: item.outgoing,
+                overview_active: self.overview_active,
+                is_workspace_sliding: self.sliding_this_output,
+                window_geometry_animating: self
+                    .state
+                    .reconciler
+                    .is_window_geometry_animating(item.id),
+            },
+        );
+        let (pose, content_rect) = if snap_pixel_grid {
+            snap_window_pose_and_content_rect(&item.pose, insets, self.px_per_logical)
+        } else {
+            (item.pose.clone(), insets.content_rect(item.pose.rect))
+        };
+
+        let vis_w = (pose.rect.width * pose.scale).max(1.0);
+        let vis_h = (pose.rect.height * pose.scale).max(1.0);
+        let vis_x = pose.rect.x + (pose.rect.width - vis_w) * pose.anchor.x;
+        let vis_y = pose.rect.y + (pose.rect.height - vis_h) * pose.anchor.y;
+        if vis_y + vis_h <= self.cull_top || vis_y >= self.viewport.src_logical_size[1] {
+            return None;
+        }
+
+        let deco_radius_px = compute_deco_radius(deco_plan, pose.scale, item.fullscreen);
+        Some(WindowGeometryPrep {
+            pose,
+            content_rect,
+            visual_rect: Rect::new(vis_x, vis_y, vis_w, vis_h),
+            content_radius_px: ssd_radius_px.max(deco_radius_px),
+            snap_pixel_grid,
+            pending_ssd,
+            deco_plan,
+        })
+    }
+
+    fn push_grow_pad_strips(
+        &self,
+        items: &mut Vec<SceneItem<'_>>,
+        win_and_size: (WindowId, Size),
+        prep_and_clip: (&WindowGeometryPrep<'_>, Option<Rect>),
+    ) {
+        let (win_id, committed_size) = win_and_size;
+        let (prep, content_viewport_clip) = prep_and_clip;
+        let resize_anchor = self.state.content_resize_anchor(win_id);
+        for strip in compute_logical_pad_strips(prep.content_rect, committed_size, resize_anchor)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(clipped) = clip_rect_optional(strip, content_viewport_clip) {
+                items.push(SceneItem::SolidRect {
+                    pose: child_pose_sharing_pivot(&prep.pose, clipped),
+                    corner_radius_px: 0.0,
+                    color: self.pad_color,
+                });
+            }
+        }
+    }
+
+    fn try_push_rune_window_surface(
+        &self,
+        items: &mut Vec<SceneItem<'_>>,
+        wl_surface: &WlSurface,
+        layout: &SurfaceQuadLayout<'_>,
+    ) -> bool {
+        let Some(rune_surf) = self.state.rune_surfaces.surface(&wl_surface.id()) else {
+            return false;
+        };
+        let Some(panel_surf) = self.panel_host.panel(rune_surf.id) else {
+            return true;
+        };
+        let rune_w = i32::try_from(panel_surf.width().max(1)).unwrap_or(1) as f32;
+        let rune_h = i32::try_from(panel_surf.height().max(1)).unwrap_or(1) as f32;
+        let Some((draw_rect, uv_rect)) = compute_native_cropped_quad_f32(NativeCropParams {
+            content_rect: layout.content_rect,
+            surface_size: (rune_w, rune_h),
+            src_uv: Rect::new(0.0, 0.0, 1.0, 1.0),
+            geo_offset: (layout.geo_offset.x as f32, layout.geo_offset.y as f32),
+            anchor_offset: layout.anchor_offset,
+        }) else {
+            return true;
+        };
+        if let Some((final_rect, final_uv)) =
+            clip_rect_with_uv(draw_rect, uv_rect, layout.clipped_content_rect)
+        {
+            let mut quad = SceneQuad::new(child_pose_sharing_pivot(layout.pose, final_rect));
+            if layout.content_radius_px > 0.0 {
+                quad.clip_rect = Some(RoundedClipRect::new(
+                    layout.content_rect,
+                    layout.content_radius_px,
+                ));
+            }
+            quad.uv_rect = final_uv;
+            items.push(SceneItem::TexturedQuad {
+                texture: SceneTextureKey::ShellPanel(rune_surf.id),
+                quad,
+            });
+        }
+        true
+    }
+
+    fn push_wayland_surface_tree(
+        &self,
+        items: &mut Vec<SceneItem<'_>>,
+        wl_surface: &WlSurface,
+        layout: &SurfaceQuadLayout<'_>,
+    ) {
+        let root_id = wl_surface.id();
+        for (surf, sub_offset) in collect_surface_tree_back_to_front(wl_surface, (0, 0)) {
+            let Some(resolved) = self.synced.get(&surf) else {
+                continue;
+            };
+            let quad = if surf.id() == root_id {
+                build_root_surface_quad(layout, resolved)
+            } else {
+                build_subsurface_quad(layout, resolved, sub_offset)
+            };
+            if let Some(quad) = quad {
+                items.push(SceneItem::TexturedQuad {
+                    texture: resolved.texture_key,
+                    quad,
+                });
+            }
+        }
+    }
+
+    fn push_window_client_surfaces(
+        &self,
+        items: &mut Vec<SceneItem<'_>>,
+        win_and_size: (WindowId, Size),
+        prep_and_clip: (&WindowGeometryPrep<'_>, Rect),
+    ) {
+        let (win_id, committed_size) = win_and_size;
+        let (prep, clipped_content_rect) = prep_and_clip;
+        let Some(window) = self.state.windows.get(&win_id) else {
+            return;
+        };
+        let Some(wl_surface) = window.wl_surface() else {
+            return;
+        };
+        let geo_offset: Point<i32, Logical> = match window {
+            ManagedWindow::Wayland(_) => window_geometry_offset(&wl_surface),
+            ManagedWindow::X11(_) => (0, 0).into(),
+        };
+        let anchor_offset = compute_resize_anchor_offset(
+            prep.content_rect,
+            committed_size,
+            self.state.content_resize_anchor(win_id),
+        );
+        let layout = SurfaceQuadLayout {
+            pose: &prep.pose,
+            content_rect: prep.content_rect,
+            clipped_content_rect,
+            content_radius_px: prep.content_radius_px,
+            geo_offset,
+            anchor_offset,
+            px_per_logical: self.px_per_logical,
+            snap_pixel_grid: prep.snap_pixel_grid,
+        };
+        if matches!(window, ManagedWindow::Wayland(_))
+            && self.try_push_rune_window_surface(items, &wl_surface, &layout)
+        {
+            return;
+        }
+        self.push_wayland_surface_tree(items, &wl_surface, &layout);
+    }
+
+    fn push_window_resize_crossfade(
+        &self,
+        items: &mut Vec<SceneItem<'_>>,
+        win_id: WindowId,
+        prep_and_clip: (&WindowGeometryPrep<'_>, Rect),
+    ) {
+        let (prep, clipped_content_rect) = prep_and_clip;
+        let Some(&fade) = self.active_fades.get(&win_id) else {
+            return;
+        };
+        let Some((draw_rect, uv_rect)) = compute_native_cropped_quad(
+            prep.content_rect,
+            fade.surface_size,
+            fade.src_uv,
+            fade.geo_offset,
+        ) else {
+            return;
+        };
+        if let Some((final_rect, final_uv)) =
+            clip_rect_with_uv(draw_rect, uv_rect, clipped_content_rect)
+        {
+            let mut quad = SceneQuad::new(child_pose_sharing_pivot(&prep.pose, final_rect));
+            if prep.content_radius_px > 0.0 {
+                quad.clip_rect = Some(RoundedClipRect::new(
+                    prep.content_rect,
+                    prep.content_radius_px,
+                ));
+            }
+            quad.uv_rect = final_uv;
+            quad.opacity_override = Some(fade.alpha * prep.pose.opacity);
+            items.push(SceneItem::TexturedQuad {
+                texture: fade.texture_key,
+                quad,
+            });
+        }
+    }
+
+    fn push_window_deco_pass(
+        &self,
+        items: &mut Vec<SceneItem<'_>>,
+        pass: Option<(DecorationSurfaceId, kylver_ssd::RenderMode, u32, u32)>,
+        rect_and_alpha: (Rect, f32),
+    ) {
+        let Some((surf_id, mode, tw, th)) = pass else {
+            return;
+        };
+        let Some(&(ext_id, _)) = self.deco_view_ids.get(&surf_id) else {
+            return;
+        };
+        push_decoration_pass_items(
+            items,
+            DecorationPassDrawSpec {
+                external_view_id: ext_id,
+                mode,
+                target_size: (tw, th),
+                window_rect: rect_and_alpha.0,
+                alpha: rect_and_alpha.1,
+                viewport_clip: self.viewport_clip,
+            },
+        );
+    }
+
+    fn push_window_tab_indicator(
+        &self,
+        items: &mut Vec<SceneItem<'_>>,
+        in_overview: bool,
+        prep: &WindowGeometryPrep<'_>,
+    ) {
+        if in_overview {
+            return;
+        }
+        let Some((tab_surf_id, off_x, off_y, cw, ch, tw, th)) =
+            prep.deco_plan.and_then(|plan| plan.tab_indicator)
+        else {
+            return;
+        };
+        let Some(&(ext_id, _)) = self.deco_view_ids.get(&tab_surf_id) else {
+            return;
+        };
+        let cw_f = cw.max(1) as f32;
+        let ch_f = ch.max(1) as f32;
+        push_decoration_subquad_item(
+            items,
+            DecorationSubquadSpec {
+                external_view_id: ext_id,
+                src_uv: Rect::new(0.0, 0.0, cw_f / tw.max(1) as f32, ch_f / th.max(1) as f32),
+                dst_rect: Rect::new(
+                    prep.visual_rect.x + off_x as f32,
+                    prep.visual_rect.y + off_y as f32,
+                    cw_f,
+                    ch_f,
+                ),
+                alpha: prep.pose.opacity,
+                viewport_clip: self.viewport_clip,
+            },
+        );
+    }
+
+    fn push_modal_parent_scrim(
+        &self,
+        items: &mut Vec<SceneItem<'_>>,
+        item: &OrderedVisibleWindow,
+        prep_and_clip: (&WindowGeometryPrep<'_>, Option<Rect>),
+    ) {
+        let (prep, content_viewport_clip) = prep_and_clip;
+        let eligible = !item.outgoing && !item.in_overview && !self.isolating_window;
+        if !eligible || !self.state.has_active_modal_child(item.id) {
+            return;
+        }
+        if let Some(scrim_rect) = clip_rect_optional(prep.pose.rect, content_viewport_clip) {
+            items.push(SceneItem::SolidRect {
+                pose: child_pose_sharing_pivot(&prep.pose, scrim_rect),
+                corner_radius_px: prep.content_radius_px,
+                color: MODAL_PARENT_SCRIM_COLOR,
+            });
+        }
+    }
+
+    fn push_window_chrome_and_modal_scrim(
+        &self,
+        items: &mut Vec<SceneItem<'a>>,
+        item: &OrderedVisibleWindow,
+        prep_and_clip: (&WindowGeometryPrep<'s>, Option<Rect>),
+    ) {
+        let (prep, _) = prep_and_clip;
+        if let Some(ssd) = prep.pending_ssd {
+            items.push(SceneItem::SsdOverlay(SsdDrawItem {
+                window_id: ssd.window_id,
+                pose: prep.pose.clone(),
+                instances: &self.ssd_instances[ssd.start..ssd.end],
+                content_revision: Some(ssd.content_revision),
+            }));
+        } else if let Some(plan) = prep.deco_plan {
+            self.push_window_deco_pass(items, plan.overlay, (prep.visual_rect, prep.pose.opacity));
+        }
+        self.push_window_tab_indicator(items, item.in_overview, prep);
+        self.push_modal_parent_scrim(items, item, prep_and_clip);
+    }
+
+    fn maybe_emit_drop_preview(
+        &self,
+        items: &mut Vec<SceneItem<'_>>,
+        item: &OrderedVisibleWindow,
+        drop_preview_emitted: &mut bool,
+    ) {
+        let should_emit =
+            !*drop_preview_emitted && !item.outgoing && self.grabbed_id == Some(item.id);
+        if should_emit && let Some(preview_rect) = self.drop_preview_rect {
+            items.push(SceneItem::SolidRect {
+                pose: screen_pose(preview_rect, 1.0),
+                corner_radius_px: 0.0,
+                color: self.drop_preview_color,
+            });
+            *drop_preview_emitted = true;
+        }
+    }
+
+    fn emit_single_managed_window(
+        &self,
+        items: &mut Vec<SceneItem<'a>>,
+        item: &OrderedVisibleWindow,
+        drop_preview_emitted: &mut bool,
+    ) {
+        let Some(prep) = self.prepare_window_geometry(item) else {
+            return;
+        };
+        self.maybe_emit_drop_preview(items, item, drop_preview_emitted);
+        if let Some(plan) = prep.deco_plan {
+            self.push_window_deco_pass(items, plan.underlay, (prep.visual_rect, prep.pose.opacity));
+        }
+        let content_viewport_clip = self
+            .viewport_clip
+            .map(|vp| unscale_clip_for_pose(vp, &prep.pose));
+        self.push_grow_pad_strips(
+            items,
+            (item.id, item.committed_size),
+            (&prep, content_viewport_clip),
+        );
+        if let Some(clipped) = clip_rect_optional(prep.content_rect, content_viewport_clip) {
+            self.push_window_client_surfaces(
+                items,
+                (item.id, item.committed_size),
+                (&prep, clipped),
+            );
+            self.push_window_resize_crossfade(items, item.id, (&prep, clipped));
+        }
+        self.push_window_chrome_and_modal_scrim(items, item, (&prep, content_viewport_clip));
+    }
+
+    pub(super) fn emit_managed_windows(
+        &self,
+        items: &mut Vec<SceneItem<'a>>,
+        ordered_windows: &[OrderedVisibleWindow],
+    ) -> bool {
+        let mut drop_preview_emitted = false;
+        for item in ordered_windows {
+            self.emit_single_managed_window(items, item, &mut drop_preview_emitted);
+        }
+        drop_preview_emitted
+    }
+
+    pub(super) fn emit_xdg_popups(
+        &self,
+        items: &mut Vec<SceneItem<'_>>,
+        ordered_windows: &[OrderedVisibleWindow],
+    ) {
+        if self.overview_active {
+            return;
+        }
+        for item in ordered_windows {
+            if item.outgoing {
+                continue;
+            }
+            let Some(ManagedWindow::Wayland(toplevel)) = self.state.windows.get(&item.id) else {
+                continue;
+            };
+            let insets = self
+                .window_ssd_specs
+                .get(&item.id)
+                .filter(|(_, pending)| pending.is_some())
+                .map(|(spec, _)| self.ssd_metrics.insets(spec.style, spec.state))
+                .unwrap_or(SsdInsets::ZERO);
+            let content_rect = insets.content_rect(item.pose.rect);
+            let win_x = content_rect.x.round() as i32;
+            let win_y = content_rect.y.round() as i32;
+            for (popup, popup_loc) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
+                let popup_geo_loc = popup.geometry().loc;
+                let px = win_x + popup_loc.x - popup_geo_loc.x;
+                let py = win_y + popup_loc.y - popup_geo_loc.y;
+                push_surface_tree_items(
+                    items,
+                    popup.wl_surface(),
+                    ((px, py), item.pose.opacity),
+                    self.synced,
+                );
+            }
+        }
+    }
+
+    fn emit_single_override_redirect(
+        &self,
+        items: &mut Vec<SceneItem<'_>>,
+        or_win: &smithay::xwayland::X11Surface,
+    ) {
+        if !or_win.alive() {
+            return;
+        }
+        let Some(wl_surface) = or_win.wl_surface() else {
+            return;
+        };
+        let geo = self.state.x11_surface_logical_rect(or_win);
+        let local_x =
+            snap_coord_to_physical_grid(geo.x - self.viewport.src_origin.0, self.px_per_logical.0);
+        let local_y =
+            snap_coord_to_physical_grid(geo.y - self.viewport.src_origin.1, self.px_per_logical.1);
+        let or_rect = Rect::new(local_x, local_y, geo.width.max(1.0), geo.height.max(1.0));
+        if self.viewport.multi_output
+            && or_rect_outside_output(or_rect, self.viewport.src_logical_size)
+        {
+            return;
+        }
+        for (surf, sub_offset) in collect_surface_tree_back_to_front(&wl_surface, (0, 0)) {
+            let Some(resolved) = self.synced.get(&surf) else {
+                continue;
+            };
+            let (eff_w, eff_h, _, _) =
+                resolve_surface_logical_draw_size(resolved, self.px_per_logical, true);
+            let mut quad = SceneQuad::new(screen_pose(
+                Rect::new(
+                    local_x + sub_offset.x as f32,
+                    local_y + sub_offset.y as f32,
+                    eff_w,
+                    eff_h,
+                ),
+                1.0,
+            ));
+            quad.uv_rect = resolved.src_uv;
+            items.push(SceneItem::TexturedQuad {
+                texture: resolved.texture_key,
+                quad,
+            });
+        }
+    }
+
+    pub(super) fn emit_override_redirects(&self, items: &mut Vec<SceneItem<'_>>) {
+        if self.isolating_window || self.overview_active {
+            return;
+        }
+        for or_win in &self.state.override_redirect_windows {
+            self.emit_single_override_redirect(items, or_win);
+        }
+    }
+}
+
+fn compute_deco_radius(
+    deco_plan: Option<WindowDecorationPlan>,
+    pose_scale: f32,
+    is_fullscreen: bool,
+) -> f32 {
+    if is_fullscreen {
+        return 0.0;
+    }
+    let raw_max = deco_plan.map_or(0.0_f32, |p| {
+        p.client_radii.into_iter().fold(0.0_f32, f32::max)
+    });
+    if pose_scale < 0.999 {
+        raw_max * pose_scale.clamp(0.35, 1.0)
+    } else {
+        raw_max
+    }
+}
+
+fn clip_rect_optional(rect: Rect, clip: Option<Rect>) -> Option<Rect> {
+    match clip {
+        Some(vp) => clip_rect_with_uv(rect, Rect::new(0.0, 0.0, 1.0, 1.0), vp).map(|(r, _)| r),
+        None => Some(rect),
+    }
+}
+
+fn or_rect_outside_output(rect: Rect, logical_size: [f32; 2]) -> bool {
+    let out_x = rect.x >= logical_size[0] || rect.x + rect.width <= 0.0;
+    let out_y = rect.y >= logical_size[1] || rect.y + rect.height <= 0.0;
+    out_x || out_y
+}
+
+/// Emits all Layer 3 managed windows back-to-front, returning whether the scroll-drag drop preview
+/// was already emitted behind the grabbed window.
+pub(super) fn emit_managed_windows_layer<'a>(
+    items: &mut Vec<SceneItem<'a>>,
+    ctx: &WindowEmitCtx<'a, '_>,
+    ordered_windows: &[OrderedVisibleWindow],
+) -> bool {
+    ctx.emit_managed_windows(items, ordered_windows)
+}
+
+/// Emits Layer 5 `xdg_popup` trees anchored to each window's SSD content origin.
+pub(super) fn emit_xdg_popups_layer(
+    items: &mut Vec<SceneItem<'_>>,
+    ctx: &WindowEmitCtx<'_, '_>,
+    ordered_windows: &[OrderedVisibleWindow],
+) {
+    ctx.emit_xdg_popups(items, ordered_windows);
+}
+
+/// Emits Layer 6 XWayland override-redirect windows (menus, tooltips, dropdowns).
+pub(super) fn emit_override_redirect_layer(
+    items: &mut Vec<SceneItem<'_>>,
+    ctx: &WindowEmitCtx<'_, '_>,
+) {
+    ctx.emit_override_redirects(items);
+}

@@ -1,0 +1,336 @@
+//! Bounded LRU PNG icon cache for overview ghost launcher cards and shared FNV-1a hash helpers.
+
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{Cursor, Read as _},
+    path::Path,
+};
+
+use kylver_core::OverviewItemId;
+use kylver_gpu::{ExternalTextureRef, VulkanHostContext};
+
+use super::types::FROZEN_CAPTURE_VIEW_ID;
+
+/// Maximum number of decoded `.desktop` PNG icons retained in the bounded overview ghost icon LRU
+/// texture cache.
+pub(super) const MAX_GHOST_ICON_CACHE_ENTRIES: usize = 16;
+/// Maximum file size in bytes accepted when decoding a `.desktop` PNG icon file (2 MiB).
+pub(super) const MAX_GHOST_ICON_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum decoded PNG dimension in pixels accepted for a ghost card icon texture.
+pub(super) const MAX_GHOST_ICON_DIMENSION: u32 = 2048;
+/// Maximum pixel allocation budget (16 MiB) enforced before decoding a ghost icon PNG.
+pub(super) const MAX_GHOST_ICON_DECODE_ALLOC_BYTES: u64 = 16 * 1024 * 1024;
+/// Domain salt mixed into ghost-card underneath label cache keys when hosted alongside ghost card
+/// frames in [`kylver_gpu::DecorationSurfaceId::OverviewGhostCard`].
+pub(super) const GHOST_LABEL_KEY_SALT: u64 = 0x686f_7374_6c61_626c;
+
+enum GhostIconCacheEntry {
+    Loaded {
+        _texture: wgpu::Texture,
+        view: wgpu::TextureView,
+        view_id: u64,
+        generation: u64,
+        width: u32,
+        height: u32,
+        last_used: u64,
+    },
+    Unavailable {
+        last_used: u64,
+    },
+}
+
+impl GhostIconCacheEntry {
+    fn touch(&mut self, tick: u64) {
+        match self {
+            Self::Loaded { last_used, .. } | Self::Unavailable { last_used } => *last_used = tick,
+        }
+    }
+
+    const fn last_used(&self) -> u64 {
+        match self {
+            Self::Loaded { last_used, .. } | Self::Unavailable { last_used } => *last_used,
+        }
+    }
+
+    const fn view_id(&self) -> Option<u64> {
+        match self {
+            Self::Loaded { view_id, .. } => Some(*view_id),
+            Self::Unavailable { .. } => None,
+        }
+    }
+}
+
+/// Bounded LRU cache (max 16 entries, `<= 2 MiB` file size cap) decoding `.desktop` PNG icon files
+/// into `wgpu::Texture`s for overview ghost launcher cards, silently falling back to vector icons
+/// for SVG, missing, oversized, or unreadable files.
+#[derive(Default)]
+pub(super) struct GhostIconCache {
+    entries: HashMap<String, GhostIconCacheEntry>,
+    access_counter: u64,
+    next_generation: u64,
+}
+
+impl GhostIconCache {
+    pub(super) fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            access_counter: 0,
+            next_generation: 1,
+        }
+    }
+
+    pub(super) fn clear(&mut self) -> Vec<u64> {
+        let evicted: Vec<u64> = self
+            .entries
+            .values()
+            .filter_map(GhostIconCacheEntry::view_id)
+            .collect();
+        self.entries.clear();
+        evicted
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn loaded_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| matches!(entry, GhostIconCacheEntry::Loaded { .. }))
+            .count()
+    }
+
+    pub(super) fn external_views(&self) -> impl Iterator<Item = (u64, ExternalTextureRef<'_>)> {
+        self.entries.values().filter_map(|entry| match entry {
+            GhostIconCacheEntry::Loaded {
+                view,
+                view_id,
+                generation,
+                ..
+            } => Some((
+                *view_id,
+                ExternalTextureRef {
+                    view,
+                    generation: *generation,
+                },
+            )),
+            GhostIconCacheEntry::Unavailable { .. } => None,
+        })
+    }
+
+    pub(super) fn external_view_generations(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.entries.values().filter_map(|entry| match entry {
+            GhostIconCacheEntry::Loaded {
+                view_id,
+                generation,
+                ..
+            } => Some((*view_id, *generation)),
+            GhostIconCacheEntry::Unavailable { .. } => None,
+        })
+    }
+
+    pub(super) fn get_or_load(
+        &mut self,
+        ctx: &VulkanHostContext,
+        path_str: &str,
+        next_view_id: &mut u64,
+    ) -> (Option<(u64, u32, u32)>, Vec<u64>) {
+        let key = path_str.trim();
+        if key.is_empty() {
+            return (None, Vec::new());
+        }
+
+        self.access_counter = self.access_counter.wrapping_add(1);
+        let tick = self.access_counter;
+
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.touch(tick);
+            return (cached_entry_info(entry), Vec::new());
+        }
+
+        let evicted = self.evict_if_full();
+        let Some((width, height, rgba)) = decode_png_icon_file(Path::new(key)) else {
+            self.entries.insert(
+                key.to_owned(),
+                GhostIconCacheEntry::Unavailable { last_used: tick },
+            );
+            return (None, evicted);
+        };
+
+        let (texture, view) = upload_ghost_icon_texture(ctx, width, height, &rgba);
+        let view_id = *next_view_id;
+        *next_view_id = next_view_id.wrapping_add(1).max(FROZEN_CAPTURE_VIEW_ID + 1);
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+
+        self.entries.insert(
+            key.to_owned(),
+            GhostIconCacheEntry::Loaded {
+                _texture: texture,
+                view,
+                view_id,
+                generation,
+                width,
+                height,
+                last_used: tick,
+            },
+        );
+        (Some((view_id, width, height)), evicted)
+    }
+
+    fn evict_if_full(&mut self) -> Vec<u64> {
+        let mut evicted = Vec::new();
+        while self.entries.len() >= MAX_GHOST_ICON_CACHE_ENTRIES {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used())
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_key)
+                && let Some(view_id) = removed.view_id()
+            {
+                evicted.push(view_id);
+            }
+        }
+        evicted
+    }
+}
+
+const fn cached_entry_info(entry: &GhostIconCacheEntry) -> Option<(u64, u32, u32)> {
+    match entry {
+        GhostIconCacheEntry::Loaded {
+            view_id,
+            width,
+            height,
+            ..
+        } => Some((*view_id, *width, *height)),
+        GhostIconCacheEntry::Unavailable { .. } => None,
+    }
+}
+
+fn upload_ghost_icon_texture(
+    ctx: &VulkanHostContext,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let extent = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let texture = ctx.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("kylver-overview-ghost-icon"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    ctx.queue().write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width.saturating_mul(4)),
+            rows_per_image: Some(height),
+        },
+        extent,
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
+}
+
+fn is_valid_icon_file_meta(meta: &std::fs::Metadata) -> bool {
+    meta.is_file() && (1..=MAX_GHOST_ICON_FILE_BYTES).contains(&meta.len())
+}
+
+fn is_valid_icon_dims(w: u32, h: u32) -> bool {
+    (1..=MAX_GHOST_ICON_DIMENSION).contains(&w) && (1..=MAX_GHOST_ICON_DIMENSION).contains(&h)
+}
+
+fn read_bounded_png_bytes(path: &Path) -> Option<Vec<u8>> {
+    let ext = path.extension()?.to_str()?;
+    if !ext.eq_ignore_ascii_case("png") {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !is_valid_icon_file_meta(&meta) {
+        return None;
+    }
+    let mut bytes =
+        Vec::with_capacity(usize::try_from(meta.len().min(MAX_GHOST_ICON_FILE_BYTES)).unwrap_or(0));
+    file.take(MAX_GHOST_ICON_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || (bytes.len() as u64) > MAX_GHOST_ICON_FILE_BYTES {
+        return None;
+    }
+    Some(bytes)
+}
+
+pub(super) fn decode_png_icon_file(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let bytes = read_bounded_png_bytes(path)?;
+    let mut reader = image::ImageReader::with_format(Cursor::new(&bytes), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_GHOST_ICON_DIMENSION);
+    limits.max_image_height = Some(MAX_GHOST_ICON_DIMENSION);
+    limits.max_alloc = Some(MAX_GHOST_ICON_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    is_valid_icon_dims(w, h).then(|| (w, h, rgba.into_raw()))
+}
+
+pub(super) fn fnv1a_mix_u64(hash: &mut u64, value: u64) {
+    *hash ^= value;
+    *hash = hash.wrapping_mul(0x0100_0000_01b3);
+}
+
+pub(super) fn fnv1a_mix_str(hash: &mut u64, s: &str) {
+    fnv1a_mix_u64(hash, s.len() as u64);
+    for byte in s.as_bytes() {
+        *hash ^= u64::from(*byte);
+        *hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+}
+
+pub(super) fn hash_overview_item(item: Option<&OverviewItemId>) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    match item {
+        None => fnv1a_mix_u64(&mut hash, 0),
+        Some(OverviewItemId::Window(id)) => {
+            fnv1a_mix_u64(&mut hash, 1);
+            fnv1a_mix_u64(&mut hash, id.0);
+        }
+        Some(OverviewItemId::GhostApp(id)) => {
+            fnv1a_mix_u64(&mut hash, 2);
+            fnv1a_mix_str(&mut hash, id);
+        }
+    }
+    hash
+}
+
+pub(super) fn fnv1a_hash_str(s: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in s.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}

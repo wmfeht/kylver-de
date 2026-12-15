@@ -1,0 +1,851 @@
+//! Per-output Stage B scene damage snapshot builder summarizing every composited layer for
+//! incremental KMS `FB_DAMAGE_CLIPS` and GPU scissor-clipped partial compositing.
+
+use std::collections::HashMap;
+
+use kylver_core::{OutputId, Rect, WindowId, WindowPose};
+use kylver_gpu::{DecorationSurfaceId, MemfdPanelHost, OutputTransform};
+use kylver_protocol::wayland::server::kylver_shell_manager_v1::PanelLayer;
+use kylver_ssd::{SsdInsets, SsdMetrics, SsdWindowSpec};
+use smithay::{
+    desktop::PopupManager,
+    input::pointer::{CursorImageStatus, CursorImageSurfaceData},
+    reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
+    utils::{IsAlive, Logical, Point},
+    wayland::compositor::with_states,
+};
+
+use crate::{
+    backend::damage::{
+        DamageElementKey, OutputDamageTracker, OutputSceneGlobalState, OutputSceneSnapshot,
+        TrackedDamageElement,
+    },
+    ssd_input::SsdCursorIcon,
+    state::{KylverState, compute_resize_anchor_offset, window_geometry_offset},
+    xwayland::ManagedWindow,
+};
+
+use super::{
+    cursor::scale_to_scale_120,
+    damage::{
+        DamageProjection, SurfaceDamageSpec, build_surface_damage_element,
+        expand_rect_by_render_mode_bleed, hash_object_id,
+    },
+    ghost_icons::fnv1a_mix_u64,
+    panels::PanelDrawSpec,
+    quads::{
+        PixelSnapFlags, SurfaceQuadLayout, build_root_surface_quad, build_subsurface_quad,
+        collect_surface_tree_back_to_front, resolve_surface_logical_draw_size,
+        should_snap_window_to_pixel_grid, snap_coord_to_physical_grid,
+        snap_window_pose_and_content_rect,
+    },
+    types::{OutputRenderTargetSpec, PendingSsdDraw, SyncedSurfaceBuffers, WindowDecorationPlan},
+    window_layout::OrderedVisibleWindow,
+};
+
+/// Borrowed per-frame scene snapshot inputs passed to [`build_output_damage_snapshot`].
+pub(super) struct DamageSnapshotInput<'a> {
+    pub(super) tracker: &'a OutputDamageTracker,
+    pub(super) state: &'a KylverState,
+    pub(super) panel_host: &'a MemfdPanelHost,
+    pub(super) synced: &'a SyncedSurfaceBuffers,
+    pub(super) ordered_windows: &'a [OrderedVisibleWindow],
+    pub(super) window_ssd_specs: &'a HashMap<WindowId, (SsdWindowSpec, Option<PendingSsdDraw>)>,
+    pub(super) window_decorations: &'a HashMap<WindowId, WindowDecorationPlan>,
+    pub(super) deco_view_ids: &'a HashMap<DecorationSurfaceId, (u64, u64)>,
+    pub(super) panel_specs: &'a [PanelDrawSpec],
+    pub(super) ssd_metrics: &'a SsdMetrics,
+    pub(super) spec: OutputRenderTargetSpec,
+    pub(super) src_origin: (f32, f32),
+    pub(super) src_logical_size: [f32; 2],
+    pub(super) scene_phys_size: (u32, u32),
+    pub(super) scene_scale: f32,
+    pub(super) scene_transform: OutputTransform,
+    pub(super) px_per_logical: (f32, f32),
+    pub(super) multi_output: bool,
+    pub(super) scene_output_id: OutputId,
+    pub(super) target_workspace: u32,
+    pub(super) theme_revision: u64,
+    pub(super) wallpaper_generations: [Option<u64>; 2],
+    pub(super) has_fullscreen: bool,
+    pub(super) active_color_matrix: Option<[f32; 9]>,
+    pub(super) force_full_frame: bool,
+    pub(super) software_cursor_metrics: Option<(u32, u32, i32, i32)>,
+    pub(super) ssd_hover_cursor: SsdCursorIcon,
+    pub(super) overview_active: bool,
+    pub(super) isolating_window: bool,
+    pub(super) is_workspace_sliding: bool,
+}
+
+impl DamageSnapshotInput<'_> {
+    fn projection(&self) -> DamageProjection {
+        DamageProjection {
+            src_logical_size: self.src_logical_size,
+            scene_phys_size: self.scene_phys_size,
+            scene_scale: self.scene_scale,
+            scene_transform: self.scene_transform,
+        }
+    }
+}
+
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.width).max(b.x + b.width);
+    let y1 = (a.y + a.height).max(b.y + b.height);
+    Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
+fn hash_panel_state(panel: &PanelDrawSpec, panel_host: &MemfdPanelHost) -> u64 {
+    let br = &panel.blur_region;
+    let mut state_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_mix_u64(&mut state_hash, panel.layer as u64);
+    fnv1a_mix_u64(&mut state_hash, u64::from(br.blur_px));
+    fnv1a_mix_u64(&mut state_hash, u64::from(br.corner_radius_px.to_bits()));
+    fnv1a_mix_u64(&mut state_hash, u64::from(br.shadow_radius_px.to_bits()));
+    fnv1a_mix_u64(&mut state_hash, u64::from(br.opacity_u8));
+    for c in br.tint_rgba {
+        fnv1a_mix_u64(&mut state_hash, u64::from(c.to_bits()));
+    }
+    for c in br.shadow_color {
+        fnv1a_mix_u64(&mut state_hash, u64::from(c.to_bits()));
+    }
+    if let Some(surf) = panel_host.panel(panel.panel_id) {
+        fnv1a_mix_u64(&mut state_hash, surf.target_generation());
+        fnv1a_mix_u64(
+            &mut state_hash,
+            surf.last_frame_seq().map_or(u64::MAX, u64::from),
+        );
+    }
+    state_hash
+}
+
+fn push_panel_layer_elements(
+    input: &DamageSnapshotInput<'_>,
+    layer: PanelLayer,
+    out: &mut Vec<TrackedDamageElement>,
+) {
+    let proj = input.projection();
+    for panel in input.panel_specs.iter().filter(|p| p.layer == layer) {
+        let br = &panel.blur_region;
+        let has_shadow = br.shadow_radius_px > 0.0 && br.shadow_color[3] > 0.0;
+        let shadow_pad = if has_shadow {
+            br.shadow_radius_px + br.shadow_offset[0].abs().max(br.shadow_offset[1].abs()) + 2.0
+        } else {
+            0.0
+        };
+        let visual_logical = Rect::new(
+            panel.rect.x - shadow_pad,
+            panel.rect.y - shadow_pad,
+            panel.rect.width + shadow_pad * 2.0,
+            panel.rect.height + shadow_pad * 2.0,
+        );
+        let Some(visual_bounds) = proj.project_rect(visual_logical) else {
+            continue;
+        };
+        let blur_halo_bounds = if br.blur_px > 0 || has_shadow {
+            let halo_pad = (br.blur_px as f32).max(shadow_pad) + 2.0;
+            proj.project_rect(Rect::new(
+                panel.rect.x - halo_pad,
+                panel.rect.y - halo_pad,
+                panel.rect.width + halo_pad * 2.0,
+                panel.rect.height + halo_pad * 2.0,
+            ))
+        } else {
+            None
+        };
+        out.push(TrackedDamageElement {
+            key: DamageElementKey::ShellPanel(panel.panel_id.0),
+            visual_bounds,
+            content_bounds: Some(visual_bounds),
+            blur_halo_bounds,
+            state_hash: hash_panel_state(panel, input.panel_host),
+            surface_commit: None,
+            committed_damage: None,
+        });
+    }
+}
+
+fn resolve_window_ssd_chrome<'a>(
+    input: &DamageSnapshotInput<'a>,
+    win_id: WindowId,
+    is_fullscreen: bool,
+) -> (SsdInsets, f32, Option<&'a PendingSsdDraw>) {
+    let Some((ssd_spec, pending)) = input.window_ssd_specs.get(&win_id) else {
+        return (SsdInsets::ZERO, 0.0, None);
+    };
+    let insets = if pending.is_some() {
+        input.ssd_metrics.insets(ssd_spec.style, ssd_spec.state)
+    } else {
+        SsdInsets::ZERO
+    };
+    let radius = if is_fullscreen {
+        0.0
+    } else {
+        input
+            .ssd_metrics
+            .content_radius(ssd_spec.style, ssd_spec.state)
+    };
+    (insets, radius, pending.as_ref())
+}
+
+fn compute_window_deco_radius(
+    deco_plan: Option<WindowDecorationPlan>,
+    pose_scale: f32,
+    is_fullscreen: bool,
+) -> f32 {
+    if is_fullscreen {
+        return 0.0;
+    }
+    let raw_max = deco_plan.map_or(0.0_f32, |p| {
+        p.client_radii.into_iter().fold(0.0_f32, f32::max)
+    });
+    if pose_scale < 0.999 {
+        raw_max * pose_scale.clamp(0.35, 1.0)
+    } else {
+        raw_max
+    }
+}
+
+fn mix_deco_view_id(
+    deco_view_ids: &HashMap<DecorationSurfaceId, (u64, u64)>,
+    surf_id: DecorationSurfaceId,
+    chrome_hash: &mut u64,
+) {
+    if let Some(&(ext_id, generation)) = deco_view_ids.get(&surf_id) {
+        fnv1a_mix_u64(chrome_hash, ext_id);
+        fnv1a_mix_u64(chrome_hash, generation);
+    }
+}
+
+fn mix_deco_plan_chrome(
+    deco_plan: WindowDecorationPlan,
+    deco_view_ids: &HashMap<DecorationSurfaceId, (u64, u64)>,
+    visual_rect: Rect,
+    chrome_state: (&mut Rect, &mut u64),
+) {
+    let (chrome_logical, chrome_hash) = chrome_state;
+    for (surf_id, mode, _, _) in [deco_plan.underlay, deco_plan.overlay]
+        .into_iter()
+        .flatten()
+    {
+        *chrome_logical = union_rect(
+            *chrome_logical,
+            expand_rect_by_render_mode_bleed(visual_rect, mode),
+        );
+        mix_deco_view_id(deco_view_ids, surf_id, chrome_hash);
+    }
+    if let Some((tab_id, off_x, off_y, cw, ch, _, _)) = deco_plan.tab_indicator {
+        let tab_rect = Rect::new(
+            visual_rect.x + off_x as f32,
+            visual_rect.y + off_y as f32,
+            cw.max(1) as f32,
+            ch.max(1) as f32,
+        );
+        *chrome_logical = union_rect(*chrome_logical, tab_rect);
+        mix_deco_view_id(deco_view_ids, tab_id, chrome_hash);
+    }
+}
+
+fn build_window_chrome_element(
+    input: &DamageSnapshotInput<'_>,
+    item: &OrderedVisibleWindow,
+    pose_and_rects: (&WindowPose, Rect, Rect, f32),
+    chrome_extras: (Option<&PendingSsdDraw>, Option<WindowDecorationPlan>),
+) -> Option<TrackedDamageElement> {
+    let (pose, visual_rect, content_rect, content_radius_px) = pose_and_rects;
+    let (pending_ssd, deco_plan) = chrome_extras;
+    let mut chrome_logical = visual_rect;
+    let mut chrome_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for bits in [
+        pose.rect.x.to_bits(),
+        pose.rect.y.to_bits(),
+        pose.rect.width.to_bits(),
+        pose.rect.height.to_bits(),
+        pose.scale.to_bits(),
+        pose.rotation.to_bits(),
+        pose.opacity.to_bits(),
+        content_radius_px.to_bits(),
+    ] {
+        fnv1a_mix_u64(&mut chrome_hash, u64::from(bits));
+    }
+    fnv1a_mix_u64(
+        &mut chrome_hash,
+        u64::from(item.committed_size.width as u32),
+    );
+    fnv1a_mix_u64(
+        &mut chrome_hash,
+        u64::from(item.committed_size.height as u32),
+    );
+    fnv1a_mix_u64(
+        &mut chrome_hash,
+        u64::from(input.state.has_active_modal_child(item.id)),
+    );
+    if let Some(ssd) = pending_ssd {
+        fnv1a_mix_u64(&mut chrome_hash, ssd.content_revision);
+    }
+    if let Some(plan) = deco_plan {
+        mix_deco_plan_chrome(
+            plan,
+            input.deco_view_ids,
+            visual_rect,
+            (&mut chrome_logical, &mut chrome_hash),
+        );
+    }
+
+    let proj = input.projection();
+    let chrome_bounds = proj.project_rect(chrome_logical)?;
+    let content_bounds = proj.project_rect(content_rect);
+    Some(TrackedDamageElement {
+        key: DamageElementKey::WindowChrome(item.id.0),
+        visual_bounds: chrome_bounds,
+        content_bounds,
+        blur_halo_bounds: None,
+        state_hash: chrome_hash,
+        surface_commit: None,
+        committed_damage: None,
+    })
+}
+
+fn push_rune_window_damage_element(
+    input: &DamageSnapshotInput<'_>,
+    win_and_surf: (WindowId, &WlSurface, Rect),
+    out: &mut Vec<TrackedDamageElement>,
+) -> bool {
+    let (win_id, wl_surface, content_rect) = win_and_surf;
+    let Some(rune_surf) = input.state.rune_surfaces.surface(&wl_surface.id()) else {
+        return false;
+    };
+    let Some(panel_surf) = input.panel_host.panel(rune_surf.id) else {
+        return true;
+    };
+    let Some(rune_bounds) = input.projection().project_rect(content_rect) else {
+        return true;
+    };
+    let mut rune_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_mix_u64(&mut rune_hash, rune_surf.id.0);
+    fnv1a_mix_u64(&mut rune_hash, panel_surf.target_generation());
+    fnv1a_mix_u64(
+        &mut rune_hash,
+        panel_surf.last_frame_seq().map_or(u64::MAX, u64::from),
+    );
+    out.push(TrackedDamageElement {
+        key: DamageElementKey::WindowSurface {
+            window_id: win_id.0,
+            surface_hash: hash_object_id(&wl_surface.id()),
+        },
+        visual_bounds: rune_bounds,
+        content_bounds: Some(rune_bounds),
+        blur_halo_bounds: None,
+        state_hash: rune_hash,
+        surface_commit: None,
+        committed_damage: None,
+    });
+    true
+}
+
+fn build_window_node_damage_element(
+    input: &DamageSnapshotInput<'_>,
+    win_id: WindowId,
+    layout: &SurfaceQuadLayout<'_>,
+    node: (&WlSurface, bool, Point<i32, Logical>),
+) -> Option<TrackedDamageElement> {
+    let (surf, is_root, sub_offset) = node;
+    let resolved = input.synced.get(surf)?;
+    let quad = if is_root {
+        build_root_surface_quad(layout, resolved)
+    } else {
+        build_subsurface_quad(layout, resolved, sub_offset)
+    }?;
+    let spec = SurfaceDamageSpec {
+        key: DamageElementKey::WindowSurface {
+            window_id: win_id.0,
+            surface_hash: hash_object_id(&surf.id()),
+        },
+        surface: surf,
+        resolved,
+        draw_rect: quad.pose.rect,
+        uv_rect: quad.uv_rect,
+        opacity: quad.effective_opacity(),
+        corner_radius_px: quad.corner_radius_px,
+    };
+    build_surface_damage_element(input.tracker, &spec, input.projection())
+}
+
+fn push_window_surface_elements(
+    input: &DamageSnapshotInput<'_>,
+    win_id: WindowId,
+    layout: &SurfaceQuadLayout<'_>,
+    out: &mut Vec<TrackedDamageElement>,
+) {
+    let Some(window) = input.state.windows.get(&win_id) else {
+        return;
+    };
+    let Some(wl_surface) = window.wl_surface() else {
+        return;
+    };
+    if matches!(window, ManagedWindow::Wayland(_))
+        && push_rune_window_damage_element(input, (win_id, &wl_surface, layout.content_rect), out)
+    {
+        return;
+    }
+
+    let root_id = wl_surface.id();
+    for (surf, sub_offset) in collect_surface_tree_back_to_front(&wl_surface, (0, 0)) {
+        if let Some(elem) = build_window_node_damage_element(
+            input,
+            win_id,
+            layout,
+            (&surf, surf.id() == root_id, sub_offset),
+        ) {
+            out.push(elem);
+        }
+    }
+}
+
+fn window_geo_offset(state: &KylverState, win_id: WindowId) -> Point<i32, Logical> {
+    state
+        .windows
+        .get(&win_id)
+        .and_then(|win| match win {
+            ManagedWindow::Wayland(_) => win.wl_surface().map(|s| window_geometry_offset(&s)),
+            ManagedWindow::X11(_) => Some((0, 0).into()),
+        })
+        .unwrap_or_else(|| (0, 0).into())
+}
+
+fn push_single_managed_window_damage(
+    input: &DamageSnapshotInput<'_>,
+    item: &OrderedVisibleWindow,
+    sliding_this_output: bool,
+    out: &mut Vec<TrackedDamageElement>,
+) {
+    let deco_plan = input.window_decorations.get(&item.id).copied();
+    let (insets, ssd_radius_px, pending_ssd) =
+        resolve_window_ssd_chrome(input, item.id, item.fullscreen);
+    let snap_pixel_grid = should_snap_window_to_pixel_grid(
+        &item.pose,
+        PixelSnapFlags {
+            in_overview: item.in_overview,
+            outgoing: item.outgoing,
+            overview_active: input.overview_active,
+            is_workspace_sliding: sliding_this_output,
+            window_geometry_animating: input.state.reconciler.is_window_geometry_animating(item.id),
+        },
+    );
+    let (effective_pose, content_rect) = if snap_pixel_grid {
+        snap_window_pose_and_content_rect(&item.pose, insets, input.px_per_logical)
+    } else {
+        (item.pose.clone(), insets.content_rect(item.pose.rect))
+    };
+
+    let vis_w_f = (effective_pose.rect.width * effective_pose.scale).max(1.0);
+    let vis_h_f = (effective_pose.rect.height * effective_pose.scale).max(1.0);
+    let vis_x_f =
+        effective_pose.rect.x + (effective_pose.rect.width - vis_w_f) * effective_pose.anchor.x;
+    let vis_y_f =
+        effective_pose.rect.y + (effective_pose.rect.height - vis_h_f) * effective_pose.anchor.y;
+    if vis_y_f + vis_h_f <= 0.0 || vis_y_f >= input.src_logical_size[1] {
+        return;
+    }
+    let visual_rect = Rect::new(vis_x_f, vis_y_f, vis_w_f, vis_h_f);
+    let content_radius_px = ssd_radius_px.max(compute_window_deco_radius(
+        deco_plan,
+        effective_pose.scale,
+        item.fullscreen,
+    ));
+
+    if let Some(chrome) = build_window_chrome_element(
+        input,
+        item,
+        (
+            &effective_pose,
+            visual_rect,
+            content_rect,
+            content_radius_px,
+        ),
+        (pending_ssd, deco_plan),
+    ) {
+        out.push(chrome);
+    }
+
+    let anchor_offset = compute_resize_anchor_offset(
+        content_rect,
+        item.committed_size,
+        input.state.content_resize_anchor(item.id),
+    );
+    let layout = SurfaceQuadLayout {
+        pose: &effective_pose,
+        content_rect,
+        clipped_content_rect: content_rect,
+        content_radius_px,
+        geo_offset: window_geo_offset(input.state, item.id),
+        anchor_offset,
+        px_per_logical: input.px_per_logical,
+        snap_pixel_grid,
+    };
+    push_window_surface_elements(input, item.id, &layout, out);
+}
+
+fn push_managed_window_elements(
+    input: &DamageSnapshotInput<'_>,
+    out: &mut Vec<TrackedDamageElement>,
+) {
+    let sliding_this_output = input.is_workspace_sliding
+        && (!input.multi_output || input.state.core.focused_output() == input.scene_output_id);
+    for item in input.ordered_windows {
+        push_single_managed_window_damage(input, item, sliding_this_output, out);
+    }
+}
+
+fn push_surface_tree_damage(
+    input: &DamageSnapshotInput<'_>,
+    root_and_origin: (&WlSurface, (i32, i32), f32),
+    key_fn: impl Fn(u64) -> DamageElementKey,
+    out: &mut Vec<TrackedDamageElement>,
+) -> bool {
+    let (root, origin, opacity) = root_and_origin;
+    let proj = input.projection();
+    let mut pushed = false;
+    for (surf, sub_offset) in collect_surface_tree_back_to_front(root, origin) {
+        let Some(resolved) = input.synced.get(&surf) else {
+            continue;
+        };
+        let dst = Rect::new(
+            sub_offset.x as f32,
+            sub_offset.y as f32,
+            resolved.surface_size.0.max(1) as f32,
+            resolved.surface_size.1.max(1) as f32,
+        );
+        let spec = SurfaceDamageSpec {
+            key: key_fn(hash_object_id(&surf.id())),
+            surface: &surf,
+            resolved,
+            draw_rect: dst,
+            uv_rect: resolved.src_uv,
+            opacity,
+            corner_radius_px: 0.0,
+        };
+        if let Some(elem) = build_surface_damage_element(input.tracker, &spec, proj) {
+            out.push(elem);
+            pushed = true;
+        }
+    }
+    pushed
+}
+
+fn push_popup_elements(input: &DamageSnapshotInput<'_>, out: &mut Vec<TrackedDamageElement>) {
+    for item in input.ordered_windows {
+        if item.outgoing {
+            continue;
+        }
+        let Some(ManagedWindow::Wayland(toplevel)) = input.state.windows.get(&item.id) else {
+            continue;
+        };
+        let insets = input
+            .window_ssd_specs
+            .get(&item.id)
+            .filter(|(_, pending)| pending.is_some())
+            .map(|(ssd_spec, _)| input.ssd_metrics.insets(ssd_spec.style, ssd_spec.state))
+            .unwrap_or(SsdInsets::ZERO);
+        let content_rect = insets.content_rect(item.pose.rect);
+        let win_x = content_rect.x.round() as i32;
+        let win_y = content_rect.y.round() as i32;
+        for (popup, popup_loc) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
+            let popup_geo_loc = popup.geometry().loc;
+            let origin = (
+                win_x + popup_loc.x - popup_geo_loc.x,
+                win_y + popup_loc.y - popup_geo_loc.y,
+            );
+            let _ = push_surface_tree_damage(
+                input,
+                (popup.wl_surface(), origin, item.pose.opacity),
+                DamageElementKey::PopupSurface,
+                out,
+            );
+        }
+    }
+}
+
+fn rect_outside_output(rect: Rect, logical_size: [f32; 2]) -> bool {
+    let out_x = rect.x >= logical_size[0] || rect.x + rect.width <= 0.0;
+    let out_y = rect.y >= logical_size[1] || rect.y + rect.height <= 0.0;
+    out_x || out_y
+}
+
+fn push_single_override_redirect_damage(
+    input: &DamageSnapshotInput<'_>,
+    or_win: &smithay::xwayland::X11Surface,
+    out: &mut Vec<TrackedDamageElement>,
+) {
+    if !or_win.alive() {
+        return;
+    }
+    let Some(wl_surface) = or_win.wl_surface() else {
+        return;
+    };
+    let geo = input.state.x11_surface_logical_rect(or_win);
+    let local_x = snap_coord_to_physical_grid(geo.x - input.src_origin.0, input.px_per_logical.0);
+    let local_y = snap_coord_to_physical_grid(geo.y - input.src_origin.1, input.px_per_logical.1);
+    let or_rect = Rect::new(local_x, local_y, geo.width.max(1.0), geo.height.max(1.0));
+    if input.multi_output && rect_outside_output(or_rect, input.src_logical_size) {
+        return;
+    }
+    let proj = input.projection();
+    for (surf, sub_offset) in collect_surface_tree_back_to_front(&wl_surface, (0, 0)) {
+        let Some(resolved) = input.synced.get(&surf) else {
+            continue;
+        };
+        let (eff_w, eff_h, _, _) =
+            resolve_surface_logical_draw_size(resolved, input.px_per_logical, true);
+        let spec = SurfaceDamageSpec {
+            key: DamageElementKey::OverrideRedirectSurface(hash_object_id(&surf.id())),
+            surface: &surf,
+            resolved,
+            draw_rect: Rect::new(
+                local_x + sub_offset.x as f32,
+                local_y + sub_offset.y as f32,
+                eff_w,
+                eff_h,
+            ),
+            uv_rect: resolved.src_uv,
+            opacity: 1.0,
+            corner_radius_px: 0.0,
+        };
+        if let Some(elem) = build_surface_damage_element(input.tracker, &spec, proj) {
+            out.push(elem);
+        }
+    }
+}
+
+fn push_override_redirect_elements(
+    input: &DamageSnapshotInput<'_>,
+    out: &mut Vec<TrackedDamageElement>,
+) {
+    for or_win in &input.state.override_redirect_windows {
+        push_single_override_redirect_damage(input, or_win, out);
+    }
+}
+
+fn push_ime_popup_elements(input: &DamageSnapshotInput<'_>, out: &mut Vec<TrackedDamageElement>) {
+    if input.state.core.is_locked() || input.isolating_window {
+        return;
+    }
+    let ime_popups = if input.multi_output {
+        input
+            .state
+            .ime
+            .visible_popups_for_output(input.scene_output_id)
+    } else {
+        input.state.ime.visible_popups()
+    };
+    for popup in ime_popups {
+        let _ = push_surface_tree_damage(
+            input,
+            (
+                popup.surface.wl_surface(),
+                (popup.origin.x, popup.origin.y),
+                1.0,
+            ),
+            DamageElementKey::ImePopupSurface,
+            out,
+        );
+    }
+}
+
+fn push_software_cursor_damage_element(
+    input: &DamageSnapshotInput<'_>,
+    cursor: (Point<f64, Logical>, (u32, u32, i32, i32), bool),
+    out: &mut Vec<TrackedDamageElement>,
+) {
+    let (local_pointer, (cursor_w, cursor_h, cursor_hx, cursor_hy), include_hover_and_named) =
+        cursor;
+    let dst = Rect::new(
+        local_pointer.x.round() as f32 - cursor_hx as f32,
+        local_pointer.y.round() as f32 - cursor_hy as f32,
+        cursor_w as f32,
+        cursor_h as f32,
+    );
+    let Some(bounds) = input.projection().project_rect(dst) else {
+        return;
+    };
+    let mut cur_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_mix_u64(&mut cur_hash, input.state.cursor_generation());
+    fnv1a_mix_u64(&mut cur_hash, u64::from(cursor_w));
+    fnv1a_mix_u64(&mut cur_hash, u64::from(cursor_h));
+    fnv1a_mix_u64(&mut cur_hash, u64::from(cursor_hx as u32));
+    fnv1a_mix_u64(&mut cur_hash, u64::from(cursor_hy as u32));
+    if include_hover_and_named {
+        fnv1a_mix_u64(&mut cur_hash, input.ssd_hover_cursor as u64);
+        if let CursorImageStatus::Named(named) = input.state.cursor_status {
+            fnv1a_mix_u64(&mut cur_hash, named as u64);
+        }
+    }
+    out.push(TrackedDamageElement {
+        key: DamageElementKey::SoftwareCursor,
+        visual_bounds: bounds,
+        content_bounds: Some(bounds),
+        blur_halo_bounds: None,
+        state_hash: cur_hash,
+        surface_commit: None,
+        committed_damage: None,
+    });
+}
+
+fn is_pointer_near_output(
+    local_pointer: Point<f64, Logical>,
+    logical_size: [f32; 2],
+    multi_output: bool,
+) -> bool {
+    if !multi_output {
+        return true;
+    }
+    let in_x = local_pointer.x >= -64.0 && local_pointer.x <= f64::from(logical_size[0]) + 64.0;
+    let in_y = local_pointer.y >= -64.0 && local_pointer.y <= f64::from(logical_size[1]) + 64.0;
+    in_x && in_y
+}
+
+fn push_dnd_icon_damage(
+    input: &DamageSnapshotInput<'_>,
+    local_pointer: Point<f64, Logical>,
+    out: &mut Vec<TrackedDamageElement>,
+) {
+    let Some(ref dnd_icon) = input.state.dnd_icon else {
+        return;
+    };
+    if !dnd_icon.surface.alive() {
+        return;
+    }
+    let origin = (
+        local_pointer.x.round() as i32 + dnd_icon.offset.x,
+        local_pointer.y.round() as i32 + dnd_icon.offset.y,
+    );
+    let _ = push_surface_tree_damage(
+        input,
+        (&dnd_icon.surface, origin, 1.0),
+        DamageElementKey::DndIconSurface,
+        out,
+    );
+}
+
+fn push_client_cursor_damage(
+    input: &DamageSnapshotInput<'_>,
+    cursor_surface: &WlSurface,
+    local_pointer: Point<f64, Logical>,
+    out: &mut Vec<TrackedDamageElement>,
+) -> bool {
+    let hotspot = with_states(cursor_surface, |states| {
+        states
+            .data_map
+            .get::<CursorImageSurfaceData>()
+            .map(|data| data.lock().map(|g| g.hotspot).unwrap_or_default())
+            .unwrap_or_default()
+    });
+    let origin = (
+        local_pointer.x.round() as i32 - hotspot.x,
+        local_pointer.y.round() as i32 - hotspot.y,
+    );
+    push_surface_tree_damage(
+        input,
+        (cursor_surface, origin, 1.0),
+        DamageElementKey::ClientCursorSurface,
+        out,
+    )
+}
+
+fn is_cursor_hidden_for_damage(input: &DamageSnapshotInput<'_>, force_default: bool) -> bool {
+    if force_default {
+        return false;
+    }
+    input.state.is_pointer_locked()
+        || matches!(input.state.cursor_status, CursorImageStatus::Hidden)
+}
+
+fn active_client_cursor_surface<'a>(
+    input: &'a DamageSnapshotInput<'_>,
+    force_default: bool,
+) -> Option<&'a WlSurface> {
+    if force_default || input.ssd_hover_cursor != SsdCursorIcon::Default {
+        return None;
+    }
+    match &input.state.cursor_status {
+        CursorImageStatus::Surface(surface) => Some(surface),
+        _ => None,
+    }
+}
+
+fn push_cursor_damage_element(
+    input: &DamageSnapshotInput<'_>,
+    local_pointer: Point<f64, Logical>,
+    metrics: (u32, u32, i32, i32),
+    out: &mut Vec<TrackedDamageElement>,
+) {
+    let force_default =
+        input.state.shell.has_visible_overlay_or_launcher() || input.overview_active;
+    if is_cursor_hidden_for_damage(input, force_default) {
+        return;
+    }
+    if let Some(cursor_surface) = active_client_cursor_surface(input, force_default) {
+        if !push_client_cursor_damage(input, cursor_surface, local_pointer, out) {
+            push_software_cursor_damage_element(input, (local_pointer, metrics, false), out);
+        }
+        return;
+    }
+    push_software_cursor_damage_element(input, (local_pointer, metrics, true), out);
+}
+
+fn push_pointer_and_dnd_elements(
+    input: &DamageSnapshotInput<'_>,
+    out: &mut Vec<TrackedDamageElement>,
+) {
+    let local_pointer = Point::<f64, Logical>::from((
+        input.state.pointer_location.x - f64::from(input.src_origin.0),
+        input.state.pointer_location.y - f64::from(input.src_origin.1),
+    ));
+    if !is_pointer_near_output(local_pointer, input.src_logical_size, input.multi_output) {
+        return;
+    }
+
+    push_dnd_icon_damage(input, local_pointer, out);
+
+    if let Some(metrics) = input.software_cursor_metrics {
+        push_cursor_damage_element(input, local_pointer, metrics, out);
+    }
+}
+
+pub(super) fn build_output_damage_snapshot(input: &DamageSnapshotInput<'_>) -> OutputSceneSnapshot {
+    let global = OutputSceneGlobalState {
+        physical_size: input.spec.physical_size,
+        scale_120: scale_to_scale_120(input.spec.effective_scale()),
+        transform: input.spec.transform as u8,
+        mirror_of: input.spec.mirror_source.map(|id| u64::from(id.0)),
+        theme_revision: input.theme_revision,
+        wallpaper_generations: input.wallpaper_generations,
+        active_workspace: input.target_workspace,
+        has_fullscreen: input.has_fullscreen,
+        shader_ctm_bits: input.active_color_matrix.map(|m| m.map(f32::to_bits)),
+        force_full_frame: input.force_full_frame,
+    };
+
+    if input.force_full_frame {
+        return OutputSceneSnapshot {
+            global,
+            elements: Vec::new(),
+        };
+    }
+
+    let mut elements =
+        Vec::with_capacity(input.ordered_windows.len() * 2 + input.panel_specs.len() + 8);
+    push_panel_layer_elements(input, PanelLayer::Background, &mut elements);
+    push_panel_layer_elements(input, PanelLayer::Bottom, &mut elements);
+    push_managed_window_elements(input, &mut elements);
+    push_panel_layer_elements(input, PanelLayer::Bar, &mut elements);
+    push_popup_elements(input, &mut elements);
+    push_override_redirect_elements(input, &mut elements);
+    push_panel_layer_elements(input, PanelLayer::Top, &mut elements);
+    push_panel_layer_elements(input, PanelLayer::Overlay, &mut elements);
+    push_ime_popup_elements(input, &mut elements);
+    push_pointer_and_dnd_elements(input, &mut elements);
+
+    OutputSceneSnapshot { global, elements }
+}
