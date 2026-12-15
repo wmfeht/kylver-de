@@ -5,31 +5,28 @@
 //! positions with:
 //! - Urgency accent rails (`Low`, `Normal`, `Critical`)
 //! - Bounded raster/inline thumbnail decoding via [`ScaledImagePool`] with Lucide icon fallbacks
-//! - Rich sanitized [`MarkupSpan`] body text rendering (bold, italic, links)
+//! - Rich sanitized [`MarkupSpan`](kylver_services::notifications::MarkupSpan) body text rendering (bold, italic, links)
 //! - Inline progress/OSD bars when `overlay.value` is present
 //! - Interactive action pills, default-action card click (focusing sender window), dismiss button,
 //!   and pointer-hover timer pause/resume
 
+mod card;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use kylver_kit::icons::{IconName, icon_el};
-use kylver_kit::look::KylverLook;
-use kylver_kit::panel_ui::{
-    PanelStyle, resolve_panel_radius, resolve_pill_radius, scale_text_style,
-};
+use card::ToastRenderer;
+use kylver_kit::panel_ui::{PanelStyle, scale_text_style};
 use kylver_protocol::shm_ring::PanelGlassSpec;
-use kylver_services::notifications::{
-    ActiveToast, MarkupSpan, NotificationAnchor, NotificationUrgency, match_notification_window_id,
-};
+use kylver_services::notifications::{ActiveToast, NotificationAnchor};
 use kylver_services::{ServiceHub, ServiceSlice, ShellSnapshot};
 use kylver_shell_core::{
     ComponentHost, KeyboardMode, LogicalRect, NOTIFICATION_TOAST_SURFACE_ID, PanelRole,
-    ShellAction, ShellComponent, SurfaceContext, SurfaceLayer, SurfacePlacement, SurfaceSpec,
+    ShellComponent, SurfaceContext, SurfaceLayer, SurfacePlacement, SurfaceSpec,
 };
-use rune::{Color, Cursor, Cx, El, Pixels, SurfaceFit, TextStyle, Tx, col, el, row, spacer, text};
+use rune::{Cx, El, col, el, row, spacer, text};
 
-use crate::luau_renderer::{ScaledImagePool, ScaledImageStatus, create_image_cache};
+use crate::luau_renderer::{ScaledImagePool, create_image_cache};
 
 /// Slices subscribed to by [`NotificationToastSurface`].
 pub const NOTIFICATION_TOAST_SLICES: [ServiceSlice; 3] = [
@@ -75,278 +72,6 @@ impl NotificationToastSurface {
             hub,
             image_pool: create_image_cache(NOTIFICATION_IMAGE_POOL_CAPACITY),
         }
-    }
-
-    fn render_toast_card(
-        &self,
-        toast: &ActiveToast,
-        width: f32,
-        look: &KylverLook,
-        panel_style: PanelStyle,
-        pause_on_hover: bool,
-    ) -> El {
-        let rec = &toast.record;
-        let toast_id = rec.id;
-        let accent_color = urgency_accent(rec.urgency, look);
-        let card_fill = look.transparency.panel_fill(look.bg_overlay);
-        let border_color = match rec.urgency {
-            NotificationUrgency::Critical => look.border_danger,
-            _ => look
-                .transparency
-                .frosted_border(look.kit.alpha(look.border_base, 0.75)),
-        };
-
-        let header_source = rec.display_source();
-        let hub_dismiss = self.hub.clone();
-        let close_btn = el()
-            .key(format!("toast-close-{toast_id}"))
-            .role("button")
-            .label("Dismiss notification")
-            .size(22.0, 22.0)
-            .items_center()
-            .justify_center()
-            .radius(resolve_pill_radius(11.0, panel_style.corner_radius))
-            .hover_fill(look.kit.c.hover)
-            .press_fill(look.kit.c.pressed)
-            .cursor(Cursor::Pointer)
-            .on_press(move |host: &mut ComponentHost| {
-                let _ = hub_dismiss.notifications().dismiss(toast_id);
-                host.dispatch(ShellAction::RequestRedraw);
-            })
-            .child(icon_el(IconName::Close, 12.0, look.text_muted));
-
-        let header_row = row()
-            .w_full()
-            .items_center()
-            .gap(6.0)
-            .child(
-                text(header_source)
-                    .font(scale_text_style(
-                        look.kit.ty.small_medium,
-                        panel_style.font_scale,
-                    ))
-                    .color(look.text_muted)
-                    .truncate(),
-            )
-            .child(spacer())
-            .child(close_btn);
-
-        let mut content_col = col().grow(1.0).min_w(0.0).gap(4.0).child(header_row);
-
-        if !rec.summary.is_empty() {
-            content_col = content_col.child(
-                text(&rec.summary)
-                    .font(scale_text_style(
-                        TextStyle::new(12.5, 600.0),
-                        panel_style.font_scale,
-                    ))
-                    .color(look.text_strong)
-                    .wrap(),
-            );
-        }
-
-        if !rec.body_spans.is_empty() {
-            content_col = content_col.child(render_markup_body(
-                &rec.body_spans,
-                &rec.body_plain,
-                look,
-                panel_style.font_scale,
-            ));
-        } else if !rec.body_plain.is_empty() {
-            content_col = content_col.child(
-                text(&rec.body_plain)
-                    .font(scale_text_style(look.kit.ty.small, panel_style.font_scale))
-                    .color(look.text_base)
-                    .wrap(),
-            );
-        }
-
-        if let Some(progress_val) = rec.overlay.value {
-            let frac = (progress_val.clamp(0, 100) as f32) / 100.0;
-            let bar_r = resolve_pill_radius(3.0, panel_style.corner_radius);
-            let mut fill_row = row().w_full().min_w(0.0).h(5.0).clip_rounded(bar_r);
-            if frac > 0.0 {
-                fill_row = fill_row.child(
-                    el().grow(frac)
-                        .min_w(0.0)
-                        .h(5.0)
-                        .radius(bar_r)
-                        .fill(accent_color),
-                );
-            }
-            if frac < 1.0 {
-                fill_row = fill_row.child(el().grow(1.0 - frac).min_w(0.0).h(5.0));
-            }
-            content_col = content_col.child(
-                el().key(format!("toast-progress-{toast_id}"))
-                    .w_full()
-                    .h(5.0)
-                    .mt(2.0)
-                    .radius(bar_r)
-                    .fill(look.fill.muted)
-                    .child(fill_row),
-            );
-        }
-
-        let visible_actions: Vec<_> = rec
-            .actions
-            .iter()
-            .filter(|a| a.key != "default" && !a.label.trim().is_empty())
-            .take(3)
-            .collect();
-        if !visible_actions.is_empty() {
-            let mut actions_row = row().w_full().gap(6.0).mt(4.0);
-            for act in visible_actions {
-                let hub_act = self.hub.clone();
-                let key_owned = act.key.clone();
-                let pill = el()
-                    .key(format!("toast-act-{toast_id}-{}", act.key))
-                    .role("button")
-                    .label(&act.label)
-                    .px(10.0)
-                    .py(4.0)
-                    .radius(resolve_panel_radius(
-                        look.round(6.0),
-                        panel_style.corner_radius,
-                    ))
-                    .fill(look.fill.muted)
-                    .hover_fill(look.kit.c.hover)
-                    .press_fill(look.kit.c.pressed)
-                    .border(1.0, look.border_subtle)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |host: &mut ComponentHost| {
-                        if let Some(target) = hub_act
-                            .notifications()
-                            .invoke_action(toast_id, &key_owned, None)
-                        {
-                            let snap = hub_act.snapshot();
-                            if let Some(win_id) = match_notification_window_id(
-                                snap.compositor.open_windows(),
-                                target.desktop_entry.as_deref(),
-                                &target.app_name,
-                            ) {
-                                host.dispatch(ShellAction::FocusWindow(win_id));
-                            }
-                        }
-                        host.dispatch(ShellAction::RequestRedraw);
-                    })
-                    .child(
-                        text(&act.label)
-                            .font(scale_text_style(
-                                look.kit.ty.small_medium,
-                                panel_style.font_scale,
-                            ))
-                            .color(look.text_strong),
-                    );
-                actions_row = actions_row.child(pill);
-            }
-            content_col = content_col.child(actions_row);
-        }
-
-        let leading_icon = self.render_toast_icon(toast, look, accent_color);
-
-        let accent_rail = el().w(3.0).h(32.0).radius(1.5).fill(accent_color);
-
-        let hub_invoke = self.hub.clone();
-        let active_decoration = look.active_panel_decoration();
-        let toast_radius = look.panel_corner_radius(panel_style.corner_radius);
-        let mut card = row()
-            .key(format!("toast-card-{toast_id}"))
-            .role("alert")
-            .label(&rec.summary)
-            .w(width)
-            .padding(12.0)
-            .gap(10.0)
-            .items_start()
-            .radius(toast_radius)
-            .fill(card_fill)
-            .cursor(Cursor::Pointer)
-            .on_press(move |host: &mut ComponentHost| {
-                if let Some(target) = hub_invoke.notifications().invoke(Some(toast_id), None) {
-                    let snap = hub_invoke.snapshot();
-                    if let Some(win_id) = match_notification_window_id(
-                        snap.compositor.open_windows(),
-                        target.desktop_entry.as_deref(),
-                        &target.app_name,
-                    ) {
-                        host.dispatch(ShellAction::FocusWindow(win_id));
-                    }
-                }
-                host.dispatch(ShellAction::RequestRedraw);
-            })
-            .child(accent_rail)
-            .child(leading_icon)
-            .child(content_col);
-
-        if let Some(dec) = active_decoration {
-            if look.effects.panel_border
-                && let Some(border) = dec.border
-            {
-                if rec.urgency == NotificationUrgency::Critical {
-                    card = card.border(border.max_width().max(1.0), look.border_danger);
-                } else {
-                    card = border.apply_to(card);
-                }
-            }
-        } else {
-            card = card.border(1.0, border_color);
-        }
-
-        if pause_on_hover {
-            let hub_hover = self.hub.clone();
-            card = card.on_hover_change(
-                move |_host: &mut ComponentHost, hovered: bool, _tx: &mut Tx| {
-                    if hovered {
-                        hub_hover.notifications().pause_timers();
-                    } else {
-                        hub_hover.notifications().resume_timers();
-                    }
-                },
-            );
-        }
-
-        // Compositor-side frosted glass is signaled via `PanelGlassSpec`; skip Rune's in-surface
-        // `El::backdrop_blur` on isolated offscreen toast surfaces.
-        look.apply_panel_effects(card)
-    }
-
-    fn render_toast_icon(&self, toast: &ActiveToast, look: &KylverLook, accent_color: Color) -> El {
-        if let Some(raw_img) = toast.image_data.as_ref()
-            && raw_img.width > 0
-            && raw_img.height > 0
-        {
-            let px = Pixels::new();
-            px.set(raw_img.width, raw_img.height, raw_img.rgba.to_vec());
-            return el()
-                .size(34.0, 34.0)
-                .clip_rounded(look.round(8.0))
-                .pixels_fit(&px, SurfaceFit::Fill);
-        }
-
-        if let Some(path) = toast
-            .record
-            .image_path
-            .as_deref()
-            .or(toast.record.app_icon_path.as_deref())
-            && let ScaledImageStatus::Ready(cached) =
-                self.image_pool.get_or_load(path, Some(68.0), Some(68.0))
-        {
-            let px = cached.to_rune_pixels();
-            return el()
-                .size(34.0, 34.0)
-                .clip_rounded(look.round(8.0))
-                .pixels_fit(&px, SurfaceFit::Fill);
-        }
-
-        let icon_name = match toast.record.urgency {
-            NotificationUrgency::Critical => IconName::Warning,
-            _ => IconName::Bell,
-        };
-        el().size(32.0, 32.0)
-            .radius(look.round(8.0))
-            .fill(look.fill.muted)
-            .center()
-            .child(icon_el(icon_name, 16.0, accent_color))
     }
 }
 
@@ -402,9 +127,13 @@ impl ShellComponent for NotificationToastSurface {
             .w(width)
             .gap(TOAST_STACK_GAP);
 
+        let renderer = ToastRenderer {
+            surface: self,
+            look: &look,
+            panel_style,
+        };
         for (toast, extra_count) in visible_toasts {
-            let mut card =
-                self.render_toast_card(toast, width, &look, panel_style, cfg.pause_on_hover);
+            let mut card = renderer.render_card(toast, width, cfg.pause_on_hover);
             if extra_count > 0 {
                 card = col().w(width).gap(4.0).child(card).child(
                     row().w_full().px(10.0).child(spacer()).child(
@@ -452,14 +181,7 @@ impl ShellComponent for NotificationToastSurface {
                         .is_some_and(|key| key.starts_with("toast-card-"))
             })
             .map(|el| LogicalRect::from_array(el.rect))
-            .filter(|rect| {
-                rect.x.is_finite()
-                    && rect.y.is_finite()
-                    && rect.width.is_finite()
-                    && rect.height.is_finite()
-                    && rect.width > 0.0
-                    && rect.height > 0.0
-            })
+            .filter(valid_input_rect)
             .collect();
         Some(rects)
     }
@@ -470,6 +192,15 @@ impl Drop for NotificationToastSurface {
         self.hub.notifications().resume_timers();
         self.image_pool.clear();
     }
+}
+
+fn valid_input_rect(rect: &LogicalRect) -> bool {
+    rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.width.is_finite()
+        && rect.height.is_finite()
+        && rect.width > 0.0
+        && rect.height > 0.0
 }
 
 /// Groups active toasts into per-app representatives (returning `(head_toast, extra_in_group)`)
@@ -485,15 +216,14 @@ fn group_visible_toasts(toasts: &[ActiveToast], max_visible: usize) -> Vec<(&Act
         groups.entry(key).or_default().push(toast);
     }
 
-    let mut out = Vec::new();
-    for key in order.into_iter().take(max_visible) {
-        if let Some(items) = groups.get(&key)
-            && let Some(head) = items.first()
-        {
-            out.push((*head, items.len().saturating_sub(1)));
-        }
-    }
-    out
+    order
+        .into_iter()
+        .take(max_visible)
+        .filter_map(|key| {
+            let items = groups.get(&key)?;
+            Some((*items.first()?, items.len().saturating_sub(1)))
+        })
+        .collect()
 }
 
 fn anchor_toast_stack(
@@ -528,55 +258,9 @@ fn anchor_toast_stack(
     (x, y)
 }
 
-fn urgency_accent(urgency: NotificationUrgency, look: &KylverLook) -> Color {
-    match urgency {
-        NotificationUrgency::Low => look.text_muted,
-        NotificationUrgency::Normal => look.accent,
-        NotificationUrgency::Critical => look.text_danger,
-    }
-}
-
-fn render_markup_body(
-    spans: &[MarkupSpan],
-    plain_fallback: &str,
-    look: &KylverLook,
-    font_scale: f32,
-) -> El {
-    let has_rich = spans
-        .iter()
-        .any(|s| s.bold || s.italic || s.underline || s.link.is_some());
-    if !has_rich {
-        return text(plain_fallback)
-            .font(scale_text_style(look.kit.ty.small, font_scale))
-            .color(look.text_base)
-            .wrap();
-    }
-
-    let mut line = row().w_full().gap(2.0);
-    for span in spans {
-        if span.text.is_empty() {
-            continue;
-        }
-        let mut style = scale_text_style(look.kit.ty.small, font_scale);
-        if span.bold {
-            style.weight = 700.0;
-        }
-        if span.italic {
-            style.italic = true;
-        }
-        let color = if span.link.is_some() {
-            look.text_accent
-        } else {
-            look.text_base
-        };
-        line = line.child(text(&span.text).font(style).color(color));
-    }
-    line
-}
-
 #[cfg(test)]
 mod tests {
-    use kylver_services::notifications::IncomingNotification;
+    use kylver_services::notifications::{IncomingNotification, NotificationUrgency};
     use kylver_shell_core::{ComponentPanelDriver, PanelDriver, ShellDispatcher};
 
     use super::*;
@@ -688,6 +372,31 @@ mod tests {
             "hidden/empty toast overlay must expose an empty click-through input region"
         );
 
+        show_two_toasts(&hub, &mut driver);
+        let top_card = assert_card_regions(&driver);
+        assert_hover_timers(&hub, &mut driver, top_card);
+        dismiss_top_card(&hub, &mut driver, top_card);
+        // 5. Dismissing the remaining toast empties the input region back to click-through.
+        let remaining_id = hub.notifications().snapshot().active_toasts[0].record.id;
+        assert!(hub.notifications().dismiss(remaining_id));
+        let empty_ctx = SurfaceContext::new(
+            NOTIFICATION_TOAST_SURFACE_ID,
+            Arc::new(hub.snapshot()),
+            None,
+            (1440.0, 900.0),
+            1.0,
+            false,
+        );
+        driver.set_visible(false);
+        driver.on_context(&empty_ctx);
+        assert_eq!(
+            driver.input_region(),
+            Some(Vec::new()),
+            "input region must return to empty once all toasts are dismissed"
+        );
+    }
+
+    fn show_two_toasts(hub: &ServiceHub, driver: &mut ComponentPanelDriver) {
         // 2. Ingest two toasts from distinct apps, show panel, and step layout.
         let first = hub.notifications().ingest(IncomingNotification {
             app_name: "Kylver Mail".to_owned(),
@@ -718,7 +427,9 @@ mod tests {
         let _ = driver
             .step_frame(0.0, &ShellDispatcher::noop())
             .expect("step two-toast frame");
+    }
 
+    fn assert_card_regions(driver: &ComponentPanelDriver) -> LogicalRect {
         let rects = driver
             .input_region()
             .expect("notification toast surface must always supply an explicit input region");
@@ -757,7 +468,14 @@ mod tests {
                 && !bottom_card.contains(top_card.x + 20.0, gap_y),
             "inter-card gap must pass through"
         );
+        top_card
+    }
 
+    fn assert_hover_timers(
+        hub: &ServiceHub,
+        driver: &mut ComponentPanelDriver,
+        top_card: LogicalRect,
+    ) {
         // 3. Hovering inside the top toast card pauses notification timers; leaving resumes them.
         let inside_x = top_card.x + top_card.width * 0.5;
         let inside_y = top_card.y + top_card.height * 0.5;
@@ -777,7 +495,13 @@ mod tests {
             !hub.notifications().snapshot().timers_paused,
             "leaving toast card bounds must resume notification timers"
         );
+    }
 
+    fn dismiss_top_card(
+        hub: &ServiceHub,
+        driver: &mut ComponentPanelDriver,
+        top_card: LogicalRect,
+    ) {
         // 4. Clicking the dismiss button inside the top toast card dismisses it and shrinks the
         //    input region from 2 rects to 1 rect.
         let dismiss_x = top_card.x + top_card.width - 23.0;
@@ -812,25 +536,6 @@ mod tests {
             after_one.len(),
             1,
             "input region must shrink to 1 rect after dismissing one toast: {after_one:?}"
-        );
-
-        // 5. Dismissing the remaining toast empties the input region back to click-through.
-        let remaining_id = hub.notifications().snapshot().active_toasts[0].record.id;
-        assert!(hub.notifications().dismiss(remaining_id));
-        let empty_ctx = SurfaceContext::new(
-            NOTIFICATION_TOAST_SURFACE_ID,
-            Arc::new(hub.snapshot()),
-            None,
-            (1440.0, 900.0),
-            1.0,
-            false,
-        );
-        driver.set_visible(false);
-        driver.on_context(&empty_ctx);
-        assert_eq!(
-            driver.input_region(),
-            Some(Vec::new()),
-            "input region must return to empty once all toasts are dismissed"
         );
     }
 
