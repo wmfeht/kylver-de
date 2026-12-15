@@ -1,0 +1,260 @@
+use super::*;
+
+#[test]
+fn per_monitor_brightness_mixed_sysfs_ddc_and_multi_monitor_list() {
+    let bridge = Arc::new(MonitorMockBridge::new(
+        MonitorMockState::mixed_three_outputs(),
+    ));
+    let mut mgr = load_monitor_extension(Arc::clone(&bridge));
+
+    // Verify brightness_list() was queried during init.
+    {
+        let s = bridge.lock_state();
+        assert!(
+            s.service_calls.iter().any(|(dom, method, _)| {
+                *dom == ServiceDomain::Compositor && method == "brightness_list"
+            }),
+            "init() must hydrate brightness_by_output via shell.compositor.brightness_list()"
+        );
+    }
+
+    check_internal_display_and_list(&mut mgr);
+
+    check_brightness_commits(&mut mgr, &bridge);
+
+    // 3. Select DP-1 (external DDC/CI) -> shows 'Brightness · DDC/CI' slider.
+    dispatch_or_panic(&mut mgr, "select_monitor", json!({ "index": 2 }));
+    let panel_dp = render_panel_or_panic(&mut mgr, "DP-1");
+    let dp_texts = collect_texts(&panel_dp);
+    assert!(
+        dp_texts.iter().any(|t| t == "Brightness · DDC/CI"),
+        "expected 'Brightness · DDC/CI' header for external DDC/CI display, got {dp_texts:?}"
+    );
+    assert!(has_key(&panel_dp, "brightness_slider:DP-1"));
+
+    // 4. Select HDMI-A-1 (unavailable) -> selected monitor brightness slider is hidden cleanly.
+    dispatch_or_panic(&mut mgr, "select_monitor", json!({ "index": 3 }));
+    let panel_hdmi = render_panel_or_panic(&mut mgr, "HDMI-A-1");
+    assert!(
+        !has_key(&panel_hdmi, "brightness_slider:HDMI-A-1"),
+        "unavailable monitor must hide its selected brightness slider"
+    );
+    let hdmi_texts = collect_texts(&panel_hdmi);
+    assert!(
+        !hdmi_texts.iter().any(|t| t.starts_with("Brightness")),
+        "unavailable monitor must not display a Brightness header, got {hdmi_texts:?}"
+    );
+}
+
+fn check_internal_display_and_list(mgr: &mut ExtensionManager) {
+    // 1. eDP-1 (internal sysfs) selected: shows selected slider + Internal tag + multi-monitor list.
+    let panel_edp = render_panel_or_panic(mgr, "eDP-1");
+    let edp_texts = collect_texts(&panel_edp);
+    assert!(
+        edp_texts.iter().any(|t| t == "Brightness"),
+        "expected 'Brightness' header for eDP-1, got {edp_texts:?}"
+    );
+    assert!(
+        edp_texts.iter().any(|t| t == "Internal"),
+        "expected 'Internal' backend tag for sysfs monitor, got {edp_texts:?}"
+    );
+    let Some(edp_slider) = find_slider(&panel_edp, "brightness_slider:eDP-1") else {
+        panic!("expected brightness_slider:eDP-1");
+    };
+    assert_eq!(edp_slider.min, 0.0);
+    assert_eq!(edp_slider.max, 100.0);
+    assert_eq!(edp_slider.value, 80.0);
+
+    // Compact multi-monitor brightness list appears since 2 outputs (eDP-1, DP-1) are available.
+    assert!(
+        has_key(&panel_edp, "multi_monitor_brightness_section"),
+        "expected compact multi-monitor brightness list when >= 2 outputs are available"
+    );
+    assert!(has_key(&panel_edp, "multi_brightness_slider:eDP-1"));
+    assert!(has_key(&panel_edp, "multi_brightness_slider:DP-1"));
+    assert!(
+        !has_key(&panel_edp, "multi_brightness_slider:HDMI-A-1"),
+        "unavailable HDMI-A-1 must not appear in multi-monitor brightness list"
+    );
+    let Some(multi_dp) = find_slider(&panel_edp, "multi_brightness_slider:DP-1") else {
+        panic!("expected multi_brightness_slider:DP-1");
+    };
+    assert_eq!(multi_dp.value, 55.0);
+    assert_eq!(
+        multi_dp.on_commit.as_ref().map(|a| a.handler.as_str()),
+        Some("output_brightness_commit")
+    );
+    assert_eq!(
+        multi_dp
+            .on_commit
+            .as_ref()
+            .and_then(|a| a.payload.as_ref())
+            .and_then(|p| p.get("output"))
+            .and_then(Value::as_str),
+        Some("DP-1")
+    );
+}
+
+fn check_brightness_commits(mgr: &mut ExtensionManager, bridge: &MonitorMockBridge) {
+    // 2. Multi-monitor list dispatches brightness_set({ output = name, percent = pct }) strictly clamped 0..=100.
+    bridge.clear_records();
+    dispatch_or_panic(
+        mgr,
+        "output_brightness_commit",
+        json!({ "output": "DP-1", "value": 38.4 }),
+    );
+    dispatch_or_panic(
+        mgr,
+        "output_brightness_commit",
+        json!({ "output": "eDP-1", "value": 135 }),
+    );
+    dispatch_or_panic(
+        mgr,
+        "output_brightness_commit",
+        json!({ "output": "DP-1", "value": -12 }),
+    );
+    {
+        let s = bridge.lock_state();
+        let set_calls: Vec<(String, u64)> = s
+            .service_calls
+            .iter()
+            .filter(|(dom, method, _)| {
+                *dom == ServiceDomain::Compositor && method == "brightness_set"
+            })
+            .filter_map(|(_, _, p)| {
+                Some((
+                    p.get("output")?.as_str()?.to_owned(),
+                    p.get("percent")?.as_u64()?,
+                ))
+            })
+            .collect();
+        assert_eq!(
+            set_calls,
+            vec![
+                ("DP-1".to_owned(), 38),
+                ("eDP-1".to_owned(), 100),
+                ("DP-1".to_owned(), 0),
+            ],
+            "multi-monitor brightness sliders must emit strict integer 0..=100 payloads"
+        );
+    }
+}
+#[test]
+fn brightness_hidden_when_ddc_unavailable_and_multi_list_hidden_with_single_controllable() {
+    // Case A: Single monitor with DDC/CI unavailable -> no brightness controls at all.
+    let mut state_none = MonitorMockState::mixed_three_outputs();
+    state_none.outputs = vec![state_none.outputs[2].clone()];
+    state_none.brightness = vec![MockBrightness::unavailable("HDMI-A-1")];
+    let bridge_none = Arc::new(MonitorMockBridge::new(state_none));
+    let mut mgr_none = load_monitor_extension(Arc::clone(&bridge_none));
+
+    let panel_none = render_panel_or_panic(&mut mgr_none, "HDMI-A-1");
+    assert!(!has_key(&panel_none, "brightness_slider:HDMI-A-1"));
+    assert!(!has_key(&panel_none, "multi_monitor_brightness_section"));
+
+    // Case B: 2 monitors where only 1 (eDP-1) is controllable -> single slider on eDP-1, NO multi-monitor list.
+    let mut state_one = MonitorMockState::mixed_three_outputs();
+    state_one.outputs = vec![state_one.outputs[0].clone(), state_one.outputs[2].clone()];
+    state_one.brightness = vec![
+        MockBrightness::sysfs("eDP-1", 72, "intel_backlight"),
+        MockBrightness::unavailable("HDMI-A-1"),
+    ];
+    let bridge_one = Arc::new(MonitorMockBridge::new(state_one));
+    let mut mgr_one = load_monitor_extension(Arc::clone(&bridge_one));
+
+    let panel_edp = render_panel_or_panic(&mut mgr_one, "eDP-1");
+    assert!(has_key(&panel_edp, "brightness_slider:eDP-1"));
+    assert!(
+        !has_key(&panel_edp, "multi_monitor_brightness_section"),
+        "multi-monitor brightness list must stay hidden when fewer than 2 outputs are controllable"
+    );
+}
+
+#[test]
+fn bar_scroll_wheel_targets_bar_monitor_and_skips_unavailable() {
+    let bridge = Arc::new(MonitorMockBridge::new(
+        MonitorMockState::mixed_three_outputs(),
+    ));
+    let mut mgr = load_monitor_extension(Arc::clone(&bridge));
+
+    check_bar_output_bindings(&mut mgr);
+
+    // Scroll up/down on DP-1, double-step up on eDP-1, and scroll on unavailable HDMI-A-1 (ignored).
+    bridge.clear_records();
+    dispatch_or_panic(
+        &mut mgr,
+        "bar_wheel",
+        json!({ "output": "DP-1", "direction": "up", "steps_y": 1 }),
+    );
+    dispatch_or_panic(
+        &mut mgr,
+        "bar_wheel",
+        json!({ "output": "DP-1", "direction": "down", "steps_y": -1 }),
+    );
+    dispatch_or_panic(
+        &mut mgr,
+        "bar_wheel",
+        json!({ "output": "eDP-1", "direction": "up", "steps_y": 2 }),
+    );
+    dispatch_or_panic(
+        &mut mgr,
+        "bar_wheel",
+        json!({ "output": "HDMI-A-1", "direction": "up", "steps_y": 1 }),
+    );
+
+    let s = bridge.lock_state();
+    let adjust_calls: Vec<(String, i64)> = s
+        .service_calls
+        .iter()
+        .filter(|(dom, method, _)| {
+            *dom == ServiceDomain::Compositor && method == "brightness_adjust"
+        })
+        .filter_map(|(_, _, p)| {
+            Some((
+                p.get("output")?.as_str()?.to_owned(),
+                p.get("delta")?.as_i64()?,
+            ))
+        })
+        .collect();
+    assert_eq!(
+        adjust_calls,
+        vec![
+            ("DP-1".to_owned(), 5),
+            ("DP-1".to_owned(), -5),
+            ("eDP-1".to_owned(), 10),
+        ],
+        "bar scroll wheel must dispatch brightness_adjust({{ output, delta }}) only for controllable outputs"
+    );
+}
+
+fn check_bar_output_bindings(mgr: &mut ExtensionManager) {
+    // Render bar on DP-1 -> verify bar icon button binds output="DP-1" in on_wheel and monitor="DP-1" in on_press.
+    let bar_dp = render_bar_or_panic(mgr, "DP-1");
+    let Some(bar_props) = node_props(&bar_dp) else {
+        panic!("expected props on bar_icon_button");
+    };
+    let Some(wheel_action) = &bar_props.events.on_wheel else {
+        panic!("expected on_wheel on bar_icon_button");
+    };
+    assert_eq!(wheel_action.handler, "bar_wheel");
+    assert_eq!(
+        wheel_action
+            .payload
+            .as_ref()
+            .and_then(|p| p.get("output"))
+            .and_then(Value::as_str),
+        Some("DP-1")
+    );
+    let Some(press_action) = &bar_props.events.on_press else {
+        panic!("expected on_press on bar_icon_button");
+    };
+    assert_eq!(press_action.handler, "toggle_panel");
+    assert_eq!(
+        press_action
+            .payload
+            .as_ref()
+            .and_then(|p| p.get("monitor"))
+            .and_then(Value::as_str),
+        Some("DP-1")
+    );
+}
