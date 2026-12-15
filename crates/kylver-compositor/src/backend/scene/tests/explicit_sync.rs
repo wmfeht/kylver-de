@@ -106,6 +106,7 @@ fn assert_host_caches_empty(host: &StageBSceneHost) {
 
 #[test]
 fn render_output_frame_into_view_with_scanout_reports_command_count_and_cancels_sync_on_error() {
+    let _gpu = scene_gpu_guard();
     let (_display, mut state, mut host, mut panel_host) =
         setup_explicit_sync_state("kylver-scanout-submit-test");
     let mut explicit_sync = ExplicitSyncPool::with_max_pool_size(panel_host.context(), 4);
@@ -178,6 +179,7 @@ fn render_output_frame_into_view_with_scanout_reports_command_count_and_cancels_
 
 #[test]
 fn stage_b_sustained_composited_frame_loop_bounds_caches_and_explicit_sync_batches() {
+    let _gpu = scene_gpu_guard();
     let (_display, mut state, mut host, mut panel_host) =
         setup_explicit_sync_state("kylver-sustained-loop-test");
     let mut explicit_sync = ExplicitSyncPool::with_max_pool_size(panel_host.context(), 8);

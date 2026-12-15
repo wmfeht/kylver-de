@@ -363,6 +363,7 @@ fn mount_capture_test_panels(
 
 #[test]
 fn stage_b_scene_host_renders_ssd_frosted_panel_capture_exclusion_and_wgpu_capture() {
+    let _gpu = scene_gpu_guard();
     let (out_w, out_h) = (320_u32, 200_u32);
     let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
     let mut state = KylverState::new(
@@ -893,6 +894,7 @@ fn mount_wgpu_capture_cover_panel(
 
 #[test]
 fn stage_b_wgpu_captures_cover_async_recording_screencopy_and_window_isolation() {
+    let _gpu = scene_gpu_guard();
     let (out_w, out_h) = (240_u32, 160_u32);
     let (mut display, mut state, win_id) = setup_wgpu_capture_suite_state((out_w, out_h));
     let (shell_conn, shell_queue, shell_client) = connect_mock_shell(&mut display, &mut state);

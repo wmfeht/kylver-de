@@ -92,6 +92,7 @@ fn setup_blur_key_isolation_state(
 
 #[test]
 fn target_source_key_never_aliases_internal_intermediate_blur_target() {
+    let _gpu = scene_gpu_guard();
     let dims = (200_u32, 160_u32);
     let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
     let (mut state, red_tokens, _conn, _queue, _client, _frosted) =
@@ -688,6 +689,7 @@ impl BackdropCacheHarness {
 #[test]
 fn stage_b_frosted_panel_backdrop_blur_dirty_region_cache_hits_misses_partial_eviction_and_transforms()
  {
+    let _gpu = scene_gpu_guard();
     let mut h = BackdropCacheHarness::setup();
     h.verify_cold_and_disjoint_hit();
     h.verify_halo_and_theme_invalidation();
