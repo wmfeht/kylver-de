@@ -254,15 +254,11 @@ impl ResolvedDecoration {
             b = b.max(reach + y);
         };
 
-        for s in &self.shadows {
-            if s.opacity > 1e-4 {
-                grow(s.x, s.y, s.blur, s.spread);
-            }
+        for s in self.visible_shadows() {
+            grow(s.x, s.y, s.blur, s.spread);
         }
-        for g in &self.glows {
-            if g.placement == GlowPlacement::Outer && g.opacity > 1e-4 {
-                grow(g.x, g.y, g.blur, g.spread);
-            }
+        for g in self.visible_glows(GlowPlacement::Outer) {
+            grow(g.x, g.y, g.blur, g.spread);
         }
 
         BleedInsets {
@@ -304,17 +300,24 @@ impl ResolvedDecoration {
         }
     }
 
+    fn visible_shadows(&self) -> impl Iterator<Item = &ResolvedShadowLayer> {
+        self.shadows.iter().filter(|s| s.opacity > 1e-4)
+    }
+
+    fn visible_glows(&self, placement: GlowPlacement) -> impl Iterator<Item = &ResolvedGlowLayer> {
+        self.glows
+            .iter()
+            .filter(move |g| g.placement == placement && g.opacity > 1e-4)
+    }
+
     /// Returns `true` if the underlay pass has at least one visible shadow or outer glow.
     #[must_use]
     pub fn has_underlay(&self) -> bool {
         if !self.enabled {
             return false;
         }
-        self.shadows.iter().any(|s| s.opacity > 1e-4)
-            || self
-                .glows
-                .iter()
-                .any(|g| g.placement == GlowPlacement::Outer && g.opacity > 1e-4)
+        self.visible_shadows().next().is_some()
+            || self.visible_glows(GlowPlacement::Outer).next().is_some()
     }
 
     /// Returns `true` if the overlay pass has at least one visible border or inner glow.
@@ -326,10 +329,7 @@ impl ResolvedDecoration {
         self.borders
             .iter()
             .any(|b| b.opacity > 1e-4 && b.max_width() > 0.01)
-            || self
-                .glows
-                .iter()
-                .any(|g| g.placement == GlowPlacement::Inner && g.opacity > 1e-4)
+            || self.visible_glows(GlowPlacement::Inner).next().is_some()
     }
 }
 
@@ -434,27 +434,42 @@ fn resolve_border(spec: &BorderLayerSpec, look: &KylverLook) -> ResolvedBorderLa
     }
 }
 
+fn resolve_effect(
+    blur: f32,
+    color: &ColorRef,
+    opacity: f32,
+    look: &KylverLook,
+) -> (f32, Color, f32) {
+    (
+        blur.max(0.0),
+        resolve_color(color, look),
+        opacity.clamp(0.0, 1.0),
+    )
+}
+
 fn resolve_shadow(spec: &ShadowLayerSpec, look: &KylverLook) -> ResolvedShadowLayer {
+    let (blur, color, opacity) = resolve_effect(spec.blur, &spec.color, spec.opacity, look);
     ResolvedShadowLayer {
         x: spec.x,
         y: spec.y,
-        blur: spec.blur.max(0.0),
+        blur,
         spread: spec.spread,
-        color: resolve_color(&spec.color, look),
-        opacity: spec.opacity.clamp(0.0, 1.0),
+        color,
+        opacity,
         punch_out: spec.punch_out,
     }
 }
 
 fn resolve_glow(spec: &GlowLayerSpec, look: &KylverLook) -> ResolvedGlowLayer {
+    let (blur, color, opacity) = resolve_effect(spec.blur, &spec.color, spec.opacity, look);
     ResolvedGlowLayer {
         placement: spec.placement,
         x: spec.x,
         y: spec.y,
-        blur: spec.blur.max(0.0),
+        blur,
         spread: spec.spread,
-        color: resolve_color(&spec.color, look),
-        opacity: spec.opacity.clamp(0.0, 1.0),
+        color,
+        opacity,
         pulse: spec.pulse,
     }
 }
@@ -472,7 +487,7 @@ pub fn resolve_color(color_ref: &ColorRef, look: &KylverLook) -> Color {
             let mut base = lookup_token_color(name, look);
             if lighten.abs() > 1e-4 {
                 let [l, a, b, orig_a] = base.to_oklab();
-                if l.is_finite() && a.is_finite() && b.is_finite() {
+                if [l, a, b].into_iter().all(f32::is_finite) {
                     base = Color::from_oklab([(l + lighten).clamp(0.0, 1.0), a, b, orig_a]);
                 }
             }

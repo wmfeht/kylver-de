@@ -110,8 +110,7 @@ pub struct CompiledOverviewHud {
 pub const fn quantize_filter_bar_width(max_width: u32) -> u32 {
     quantize_width_in_range(
         max_width,
-        OVERVIEW_FILTER_BAR_MIN_WIDTH,
-        OVERVIEW_FILTER_BAR_MAX_WIDTH,
+        OVERVIEW_FILTER_BAR_MIN_WIDTH..=OVERVIEW_FILTER_BAR_MAX_WIDTH,
     )
 }
 
@@ -122,12 +121,13 @@ pub const fn quantize_filter_bar_width(max_width: u32) -> u32 {
 pub const fn quantize_empty_state_width(max_width: u32) -> u32 {
     quantize_width_in_range(
         max_width,
-        OVERVIEW_EMPTY_STATE_MIN_WIDTH,
-        OVERVIEW_EMPTY_STATE_MAX_WIDTH,
+        OVERVIEW_EMPTY_STATE_MIN_WIDTH..=OVERVIEW_EMPTY_STATE_MAX_WIDTH,
     )
 }
 
-const fn quantize_width_in_range(max_width: u32, min_width: u32, max_bound: u32) -> u32 {
+const fn quantize_width_in_range(max_width: u32, bounds: std::ops::RangeInclusive<u32>) -> u32 {
+    let min_width = *bounds.start();
+    let max_bound = *bounds.end();
     let clamped = if max_width < min_width {
         min_width
     } else if max_width > max_bound {
@@ -146,15 +146,32 @@ const fn quantize_width_in_range(max_width: u32, min_width: u32, max_bound: u32)
 pub fn overview_filter_bar_cache_key(spec: &OverviewFilterBarSpec, theme_revision: u64) -> u64 {
     let width = quantize_filter_bar_width(spec.max_width);
     let mut hasher = Fnv1a::new(b"kylver:overview-filter-bar:v1");
-    hasher.mix_str(&spec.query);
-    hasher.mix_u64(spec.matched_count as u64);
-    hasher.mix_u64(spec.total_count as u64);
-    hasher.mix_u64(spec.ghost_count as u64);
-    hasher.mix_u32(spec.workspace);
+    spec.hash_content(&mut hasher);
     hasher.mix_u32(width);
     hasher.mix_u32(OVERVIEW_FILTER_BAR_HEIGHT);
     hasher.mix_u64(theme_revision);
     hasher.finish()
+}
+
+impl OverviewFilterBarSpec {
+    fn hash_content(&self, hasher: &mut Fnv1a) {
+        hasher.mix_str(&self.query);
+        hasher.mix_u64(self.matched_count as u64);
+        hasher.mix_u64(self.total_count as u64);
+        hasher.mix_u64(self.ghost_count as u64);
+        hasher.mix_u32(self.workspace);
+    }
+
+    fn match_count(&self) -> MatchCount {
+        if self.ghost_count > 0 {
+            MatchCount::Launch(self.ghost_count)
+        } else {
+            MatchCount::Windows {
+                matched: self.matched_count,
+                total: self.total_count,
+            }
+        }
+    }
 }
 
 /// Computes the deterministic 64-bit FNV-1a cache key for an [`OverviewEmptyStateSpec`] at
@@ -174,48 +191,15 @@ pub fn overview_empty_state_cache_key(spec: &OverviewEmptyStateSpec, theme_revis
 /// Builds the Rune [`El`] tree for the overview live-filter bar pill.
 pub(crate) fn build_filter_bar_el(
     look: &KylverLook,
-    query: &str,
-    matched_count: usize,
-    total_count: usize,
-    ghost_count: usize,
+    spec: &OverviewFilterBarSpec,
     height: u32,
 ) -> El {
-    let kit = &look.kit;
     let pill_h = height as f32;
     let pill_radius = look.round(11.0).min(pill_h * 0.5);
     let bg_fill = look.transparency.panel_fill(look.bg_elevated);
 
-    let query_style = TextStyle {
-        size: 13.0,
-        weight: 500.0,
-        ..kit.ty.ui
-    }
-    .lh(18.0);
-
-    let caret = el()
-        .w(2.0)
-        .h(16.0)
-        .radius(1.0)
-        .fill(look.text_accent)
-        .a11y_hidden();
-
-    let query_area = row()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .items_center()
-        .gap(2.0)
-        .child(
-            text(query.to_owned())
-                .font(query_style)
-                .color(look.text_strong)
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(caret);
-
-    let count_badge = build_match_count_badge(look, matched_count, total_count, ghost_count);
+    let query_area = build_query_area(look, &spec.query);
+    let count_badge = build_match_count_badge(look, spec.match_count());
 
     row()
         .w_full()
@@ -231,35 +215,80 @@ pub(crate) fn build_filter_bar_el(
         .child(count_badge)
 }
 
-fn build_match_count_badge(
-    look: &KylverLook,
-    matched_count: usize,
-    total_count: usize,
-    ghost_count: usize,
-) -> El {
+fn build_query_area(look: &KylverLook, query: &str) -> El {
+    let query_style = TextStyle {
+        size: 13.0,
+        weight: 500.0,
+        ..look.kit.ty.ui
+    }
+    .lh(18.0);
+
+    let caret = query_caret(look);
+
+    row()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .items_center()
+        .gap(2.0)
+        .child(
+            text(query.to_owned())
+                .font(query_style)
+                .color(look.text_strong)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(caret)
+}
+
+fn query_caret(look: &KylverLook) -> El {
+    el().w(2.0)
+        .h(16.0)
+        .radius(1.0)
+        .fill(look.text_accent)
+        .a11y_hidden()
+}
+
+enum MatchCount {
+    Launch(usize),
+    Windows { matched: usize, total: usize },
+}
+
+impl MatchCount {
+    fn label(&self) -> String {
+        match self {
+            Self::Launch(ghost_count) => format!("Launch · {ghost_count}"),
+            Self::Windows { matched, total } => format!("{matched} / {total}"),
+        }
+    }
+
+    fn badge_colors(&self, look: &KylverLook) -> (rune::Color, rune::Color, rune::Color) {
+        let kit = &look.kit;
+        match self {
+            Self::Launch(_) => (
+                kit.alpha(look.accent, 0.18),
+                kit.alpha(look.border_accent, 0.45),
+                look.text_accent,
+            ),
+            Self::Windows { matched: 0, .. } => (
+                kit.alpha(look.border_danger, 0.16),
+                kit.alpha(look.border_danger, 0.45),
+                look.text_danger,
+            ),
+            Self::Windows { .. } => (
+                panel_translucent(look.bg_raised, 0.85),
+                look.border_subtle.alpha(0.75),
+                look.text_muted,
+            ),
+        }
+    }
+}
+
+fn build_match_count_badge(look: &KylverLook, count: MatchCount) -> El {
     let kit = &look.kit;
-    let (label_text, fill, border, fg) = if ghost_count > 0 {
-        (
-            format!("Launch · {ghost_count}"),
-            kit.alpha(look.accent, 0.18),
-            kit.alpha(look.border_accent, 0.45),
-            look.text_accent,
-        )
-    } else if matched_count == 0 {
-        (
-            format!("{matched_count} / {total_count}"),
-            kit.alpha(look.border_danger, 0.16),
-            kit.alpha(look.border_danger, 0.45),
-            look.text_danger,
-        )
-    } else {
-        (
-            format!("{matched_count} / {total_count}"),
-            panel_translucent(look.bg_raised, 0.85),
-            look.border_subtle.alpha(0.75),
-            look.text_muted,
-        )
-    };
+    let label_text = count.label();
+    let (fill, border, fg) = count.badge_colors(look);
 
     row()
         .h(22.0)
@@ -287,7 +316,6 @@ pub(crate) fn build_empty_state_el(
     workspace: u32,
     height: u32,
 ) -> El {
-    let kit = &look.kit;
     let pill_h = height as f32;
     let pill_radius = look.round(11.0).min(pill_h * 0.5);
     let bg_fill = panel_translucent(look.bg_raised, 0.88);
@@ -305,18 +333,8 @@ pub(crate) fn build_empty_state_el(
         )
     };
 
-    let title_style = TextStyle {
-        size: 13.0,
-        weight: 600.0,
-        ..kit.ty.ui_medium
-    }
-    .lh(17.0);
-    let subtitle_style = TextStyle {
-        size: 11.0,
-        weight: 400.0,
-        ..kit.ty.small
-    }
-    .lh(15.0);
+    let title_style = empty_title_style(look);
+    let subtitle_style = empty_subtitle_style(look);
 
     col()
         .w_full()
@@ -327,26 +345,37 @@ pub(crate) fn build_empty_state_el(
         .radius(pill_radius)
         .fill(bg_fill)
         .border(1.0, look.border_subtle)
-        .child(
-            row().w_full().min_w(0.0).justify_center().child(
-                text(primary)
-                    .font(title_style)
-                    .color(look.text_strong)
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
-            ),
-        )
-        .child(
-            row().w_full().min_w(0.0).justify_center().child(
-                text(subtitle)
-                    .font(subtitle_style)
-                    .color(look.text_muted)
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
-            ),
-        )
+        .child(empty_state_line(primary, title_style, look.text_strong))
+        .child(empty_state_line(subtitle, subtitle_style, look.text_muted))
+}
+
+fn empty_title_style(look: &KylverLook) -> TextStyle {
+    TextStyle {
+        size: 13.0,
+        weight: 600.0,
+        ..look.kit.ty.ui_medium
+    }
+    .lh(17.0)
+}
+
+fn empty_subtitle_style(look: &KylverLook) -> TextStyle {
+    TextStyle {
+        size: 11.0,
+        weight: 400.0,
+        ..look.kit.ty.small
+    }
+    .lh(15.0)
+}
+
+fn empty_state_line(label: String, style: TextStyle, color: rune::Color) -> El {
+    row().w_full().min_w(0.0).justify_center().child(
+        text(label)
+            .font(style)
+            .color(color)
+            .shrink()
+            .min_w(0.0)
+            .truncate(),
+    )
 }
 
 struct Fnv1a {

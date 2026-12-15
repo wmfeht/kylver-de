@@ -5,7 +5,7 @@
 //! `Bottom`, inside or outside the column rect) alongside window-relative [`kylver_core::Rect`]
 //! hit-test regions so clicks switch tabs directly.
 
-use kylver_core::{Rect, TabPosition, TabStripSpec, WindowId};
+use kylver_core::{Rect, TabEntrySpec, TabPosition, TabStripSpec, WindowId};
 use kylver_kit::KylverLook;
 use rune::render::{Instance, KIND_RECT, NO_CLIP};
 
@@ -57,108 +57,155 @@ pub fn compile_tab_indicator(
     look: &KylverLook,
     theme_revision: u64,
 ) -> Option<CompiledTabIndicator> {
-    if spec.tabs.is_empty() || window_w == 0 || window_h == 0 {
+    if spec.tabs.is_empty() {
+        return None;
+    }
+    if window_w == 0 || window_h == 0 {
         return None;
     }
 
-    let is_vertical = matches!(spec.position, TabPosition::Left | TabPosition::Right);
-    let edge_len = if is_vertical { window_h } else { window_w };
+    let axes = match spec.position {
+        TabPosition::Left | TabPosition::Right => StripAxes {
+            edge: window_h,
+            cross: window_w,
+            vertical: true,
+        },
+        TabPosition::Top | TabPosition::Bottom => StripAxes {
+            edge: window_w,
+            cross: window_h,
+            vertical: false,
+        },
+    };
     let tab_count = spec.tabs.len();
-
-    let desired_span = (edge_len as f32 * TAB_TOTAL_PROPORTION).round();
-    let min_needed = (tab_count as f32 * MIN_SEGMENT_LEN_PX
-        + (tab_count.saturating_sub(1) as f32) * TAB_SEGMENT_GAP_PX)
-        .round();
-    let max_span = (edge_len as f32 - 8.0).max(4.0);
-    let span_px = (desired_span.max(min_needed).min(max_span).max(4.0).round() as u32).max(1);
-    let span_f = span_px as f32;
-
-    let thickness = TAB_BAR_THICKNESS_PX;
-    let surface_cross = thickness + AA_PAD_PX * 2;
-    let surface_main = span_px + AA_PAD_PX * 2;
-    let main_start = (i32::try_from(edge_len).unwrap_or(i32::MAX)
-        - i32::try_from(span_px).unwrap_or(i32::MAX))
-        / 2;
-
-    let thickness_i32 = thickness as i32;
-    let pad_i32 = AA_PAD_PX as i32;
-    let win_w_i32 = i32::try_from(window_w).unwrap_or(i32::MAX);
-    let win_h_i32 = i32::try_from(window_h).unwrap_or(i32::MAX);
-
-    let (width, height, offset_x, offset_y) = match spec.position {
-        TabPosition::Left => {
-            let bar_x = if spec.place_within_column {
-                TAB_EDGE_OFFSET_PX
-            } else {
-                -(TAB_EDGE_OFFSET_PX + thickness_i32)
-            };
-            (
-                surface_cross,
-                surface_main,
-                bar_x - pad_i32,
-                main_start - pad_i32,
-            )
-        }
-        TabPosition::Right => {
-            let bar_x = if spec.place_within_column {
-                win_w_i32 - TAB_EDGE_OFFSET_PX - thickness_i32
-            } else {
-                win_w_i32 + TAB_EDGE_OFFSET_PX
-            };
-            (
-                surface_cross,
-                surface_main,
-                bar_x - pad_i32,
-                main_start - pad_i32,
-            )
-        }
-        TabPosition::Top => {
-            let bar_y = if spec.place_within_column {
-                TAB_EDGE_OFFSET_PX
-            } else {
-                -(TAB_EDGE_OFFSET_PX + thickness_i32)
-            };
-            (
-                surface_main,
-                surface_cross,
-                main_start - pad_i32,
-                bar_y - pad_i32,
-            )
-        }
-        TabPosition::Bottom => {
-            let bar_y = if spec.place_within_column {
-                win_h_i32 - TAB_EDGE_OFFSET_PX - thickness_i32
-            } else {
-                win_h_i32 + TAB_EDGE_OFFSET_PX
-            };
-            (
-                surface_main,
-                surface_cross,
-                main_start - pad_i32,
-                bar_y - pad_i32,
-            )
-        }
-    };
-
-    let gaps_count = tab_count.saturating_sub(1) as f32;
-    let effective_gap = if tab_count > 1 {
-        ((span_f - tab_count as f32 * 2.0) / gaps_count).clamp(0.0, TAB_SEGMENT_GAP_PX)
-    } else {
-        0.0
-    };
-    let seg_len = ((span_f - gaps_count * effective_gap) / tab_count as f32).max(0.0);
-    let thickness_f = thickness as f32;
-    let pad_f = AA_PAD_PX as f32;
-
+    let span = axes.span(tab_count);
+    let surface = StripSurface::new(spec, &axes, span);
+    let layout = SegmentLayout::new(span, spec, &axes);
     let mut instances = Vec::with_capacity(tab_count);
     let mut segments = Vec::with_capacity(tab_count);
 
     for (idx, tab) in spec.tabs.iter().enumerate() {
-        let seg_offset = (idx as f32 * (seg_len + effective_gap)).min(span_f);
-        let seg_end = (seg_offset + seg_len).min(span_f);
+        let instance = layout.capsule(idx, tab, look);
+        let hit_rect = surface.window_rect(instance.rect);
+        instances.push(instance);
+        segments.push((tab.id, hit_rect));
+    }
+
+    let cache_key = hash_tab_indicator(spec, &surface, theme_revision, &instances);
+    Some(CompiledTabIndicator {
+        width: surface.width,
+        height: surface.height,
+        offset_x: surface.offset_x,
+        offset_y: surface.offset_y,
+        cache_key,
+        instances,
+        segments,
+    })
+}
+
+struct StripAxes {
+    edge: u32,
+    cross: u32,
+    vertical: bool,
+}
+
+impl StripAxes {
+    fn span(&self, tab_count: usize) -> u32 {
+        let desired_span = (self.edge as f32 * TAB_TOTAL_PROPORTION).round();
+        let min_needed = (tab_count as f32 * MIN_SEGMENT_LEN_PX
+            + (tab_count.saturating_sub(1) as f32) * TAB_SEGMENT_GAP_PX)
+            .round();
+        let max_span = (self.edge as f32 - 8.0).max(4.0);
+        (desired_span.max(min_needed).min(max_span).max(4.0).round() as u32).max(1)
+    }
+}
+
+struct StripSurface {
+    width: u32,
+    height: u32,
+    offset_x: i32,
+    offset_y: i32,
+}
+
+impl StripSurface {
+    fn new(spec: &TabStripSpec, axes: &StripAxes, span: u32) -> Self {
+        let breadth = TAB_BAR_THICKNESS_PX + AA_PAD_PX * 2;
+        let length = span + AA_PAD_PX * 2;
+        let main_start = (i32::try_from(axes.edge).unwrap_or(i32::MAX)
+            - i32::try_from(span).unwrap_or(i32::MAX))
+            / 2;
+        let thickness = TAB_BAR_THICKNESS_PX as i32;
+        let far_edge = i32::try_from(axes.cross).unwrap_or(i32::MAX);
+        let cross_start = match (spec.position, spec.place_within_column) {
+            (TabPosition::Left | TabPosition::Top, true) => TAB_EDGE_OFFSET_PX,
+            (TabPosition::Left | TabPosition::Top, false) => -(TAB_EDGE_OFFSET_PX + thickness),
+            (TabPosition::Right | TabPosition::Bottom, true) => {
+                far_edge - TAB_EDGE_OFFSET_PX - thickness
+            }
+            (TabPosition::Right | TabPosition::Bottom, false) => far_edge + TAB_EDGE_OFFSET_PX,
+        };
+        let main = main_start - AA_PAD_PX as i32;
+        let cross = cross_start - AA_PAD_PX as i32;
+        if axes.vertical {
+            Self {
+                width: breadth,
+                height: length,
+                offset_x: cross,
+                offset_y: main,
+            }
+        } else {
+            Self {
+                width: length,
+                height: breadth,
+                offset_x: main,
+                offset_y: cross,
+            }
+        }
+    }
+
+    fn window_rect(&self, rect: [f32; 4]) -> Rect {
+        Rect::new(
+            self.offset_x as f32 + rect[0],
+            self.offset_y as f32 + rect[1],
+            rect[2],
+            rect[3],
+        )
+    }
+}
+
+struct SegmentLayout {
+    span: f32,
+    length: f32,
+    gap: f32,
+    vertical: bool,
+}
+
+impl SegmentLayout {
+    fn new(span: u32, spec: &TabStripSpec, axes: &StripAxes) -> Self {
+        let tab_count = spec.tabs.len();
+        let span = span as f32;
+        let gaps_count = tab_count.saturating_sub(1) as f32;
+        let gap = if tab_count > 1 {
+            ((span - tab_count as f32 * 2.0) / gaps_count).clamp(0.0, TAB_SEGMENT_GAP_PX)
+        } else {
+            0.0
+        };
+        let length = ((span - gaps_count * gap) / tab_count as f32).max(0.0);
+        Self {
+            span,
+            length,
+            gap,
+            vertical: axes.vertical,
+        }
+    }
+
+    fn capsule(&self, idx: usize, tab: &TabEntrySpec, look: &KylverLook) -> Instance {
+        let thickness_f = TAB_BAR_THICKNESS_PX as f32;
+        let pad_f = AA_PAD_PX as f32;
+        let seg_offset = (idx as f32 * (self.length + self.gap)).min(self.span);
+        let seg_end = (seg_offset + self.length).min(self.span);
         let clamped_len = (seg_end - seg_offset).max(0.0);
         let radius = (thickness_f * 0.5).min(clamped_len * 0.5);
-        let rect = if is_vertical {
+        let rect = if self.vertical {
             [pad_f, pad_f + seg_offset, thickness_f, clamped_len]
         } else {
             [pad_f + seg_offset, pad_f, clamped_len, thickness_f]
@@ -172,7 +219,7 @@ pub fn compile_tab_indicator(
             look.text_muted.premul_srgb(INACTIVE_TAB_OPACITY)
         };
 
-        instances.push(Instance {
+        Instance {
             rect,
             radii: [radius; 4],
             fill,
@@ -181,36 +228,8 @@ pub fn compile_tab_indicator(
             uv: [0.0; 4],
             clip: NO_CLIP,
             fade: [0; 4],
-        });
-
-        let hit_rect = Rect::new(
-            offset_x as f32 + rect[0],
-            offset_y as f32 + rect[1],
-            rect[2],
-            rect[3],
-        );
-        segments.push((tab.id, hit_rect));
+        }
     }
-
-    let cache_key = hash_tab_indicator(
-        spec,
-        width,
-        height,
-        offset_x,
-        offset_y,
-        theme_revision,
-        &instances,
-    );
-
-    Some(CompiledTabIndicator {
-        width,
-        height,
-        offset_x,
-        offset_y,
-        cache_key,
-        instances,
-        segments,
-    })
 }
 
 /// Hit-tests a window-local pointer coordinate `(local_x, local_y)` (relative to the window's
@@ -233,10 +252,7 @@ pub fn hit_test_tab_segment(
 
 fn hash_tab_indicator(
     spec: &TabStripSpec,
-    width: u32,
-    height: u32,
-    offset_x: i32,
-    offset_y: i32,
+    surface: &StripSurface,
     theme_revision: u64,
     instances: &[Instance],
 ) -> u64 {
@@ -261,10 +277,10 @@ fn hash_tab_indicator(
         },
     );
     mix_u32(&mut h, u32::from(spec.place_within_column));
-    mix_u32(&mut h, width);
-    mix_u32(&mut h, height);
-    mix_i32(&mut h, offset_x);
-    mix_i32(&mut h, offset_y);
+    mix_u32(&mut h, surface.width);
+    mix_u32(&mut h, surface.height);
+    mix_i32(&mut h, surface.offset_x);
+    mix_i32(&mut h, surface.offset_y);
     mix_u64(&mut h, theme_revision);
     let inst_bytes: &[u8] = bytemuck::cast_slice(instances);
     mix_bytes(&mut h, inst_bytes);
