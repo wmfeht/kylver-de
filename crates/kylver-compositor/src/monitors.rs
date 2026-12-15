@@ -91,6 +91,35 @@ pub struct PendingOutputChange {
     pub tearing: TearingPolicy,
 }
 
+enum ConnectorError {
+    EmptyName,
+    SelfMirror,
+}
+
+impl SavedMonitorConfig {
+    fn normalize_connectors(&mut self) -> Result<(), ConnectorError> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Err(ConnectorError::EmptyName);
+        }
+        if name.len() != self.name.len() {
+            self.name = name.to_owned();
+        }
+        let Some(mirror) = self.mirror_of.as_deref() else {
+            return Ok(());
+        };
+        let target = mirror.trim();
+        if target.is_empty() {
+            self.mirror_of = None;
+        } else if target.eq_ignore_ascii_case(&self.name) {
+            return Err(ConnectorError::SelfMirror);
+        } else if target.len() != mirror.len() {
+            self.mirror_of = Some(target.to_owned());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct MonitorsFile {
     #[serde(default)]
@@ -142,45 +171,41 @@ impl MonitorConfigStore {
     #[must_use]
     pub fn load_from_path(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        let mut entries = BTreeMap::new();
-        if let Ok(raw) = fs::read_to_string(&path) {
-            match toml::from_str::<MonitorsFile>(&raw) {
-                Ok(parsed) => {
-                    for mut cfg in parsed.monitors {
-                        let trimmed_name = cfg.name.trim();
-                        if trimmed_name.is_empty() {
-                            continue;
-                        }
-                        if trimmed_name.len() != cfg.name.len() {
-                            cfg.name = trimmed_name.to_owned();
-                        }
-                        if let Some(mirror) = cfg.mirror_of.as_deref() {
-                            let trimmed_mirror = mirror.trim();
-                            if trimmed_mirror.is_empty() {
-                                cfg.mirror_of = None;
-                            } else if trimmed_mirror.eq_ignore_ascii_case(&cfg.name) {
-                                warn!(
-                                    path = %path.display(),
-                                    monitor = %cfg.name,
-                                    "ignoring self-mirroring monitor entry in monitors.toml"
-                                );
-                                cfg.mirror_of = None;
-                            } else if trimmed_mirror.len() != mirror.len() {
-                                cfg.mirror_of = Some(trimmed_mirror.to_owned());
-                            }
-                        }
-                        entries.insert(cfg.name.clone(), cfg);
-                    }
-                }
-                Err(err) => {
-                    warn!(path = %path.display(), error = %err, "failed to parse monitors.toml; ignoring persisted monitor config");
-                }
-            }
-        }
+        let entries = Self::load_entries(&path);
         Self {
             path: Some(path),
             entries,
         }
+    }
+
+    fn load_entries(path: &Path) -> BTreeMap<String, SavedMonitorConfig> {
+        let mut entries = BTreeMap::new();
+        let Ok(raw) = fs::read_to_string(path) else {
+            return entries;
+        };
+        let parsed = match toml::from_str::<MonitorsFile>(&raw) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "failed to parse monitors.toml; ignoring persisted monitor config");
+                return entries;
+            }
+        };
+        for mut cfg in parsed.monitors {
+            match cfg.normalize_connectors() {
+                Ok(()) => {}
+                Err(ConnectorError::EmptyName) => continue,
+                Err(ConnectorError::SelfMirror) => {
+                    warn!(
+                        path = %path.display(),
+                        monitor = %cfg.name,
+                        "ignoring self-mirroring monitor entry in monitors.toml"
+                    );
+                    cfg.mirror_of = None;
+                }
+            }
+            entries.insert(cfg.name.clone(), cfg);
+        }
+        entries
     }
 
     /// Creates an in-memory-only store (used in headless/isolated tests).
@@ -225,21 +250,13 @@ impl MonitorConfigStore {
     /// Returns an error if `cfg.name` is empty or whitespace-only, if `cfg.mirror_of` targets
     /// `cfg.name` itself, or if serializing or writing `monitors.toml` fails.
     pub fn upsert_and_save(&mut self, mut cfg: SavedMonitorConfig) -> anyhow::Result<()> {
-        let trimmed_name = cfg.name.trim();
-        if trimmed_name.is_empty() {
-            anyhow::bail!("monitor connector name must not be empty");
-        }
-        if trimmed_name.len() != cfg.name.len() {
-            cfg.name = trimmed_name.to_owned();
-        }
-        if let Some(mirror) = cfg.mirror_of.as_deref() {
-            let trimmed_mirror = mirror.trim();
-            if trimmed_mirror.is_empty() {
-                cfg.mirror_of = None;
-            } else if trimmed_mirror.eq_ignore_ascii_case(&cfg.name) {
+        match cfg.normalize_connectors() {
+            Ok(()) => {}
+            Err(ConnectorError::EmptyName) => {
+                anyhow::bail!("monitor connector name must not be empty");
+            }
+            Err(ConnectorError::SelfMirror) => {
                 anyhow::bail!("monitor `{}` cannot mirror itself", cfg.name);
-            } else if trimmed_mirror.len() != mirror.len() {
-                cfg.mirror_of = Some(trimmed_mirror.to_owned());
             }
         }
 
