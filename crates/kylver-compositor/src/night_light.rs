@@ -16,6 +16,8 @@
 //!
 //! This module is 100% safe Rust (zero `unsafe`).
 
+mod options;
+
 use std::{
     f64::consts::PI,
     fs,
@@ -29,6 +31,7 @@ use kylver_core::{
     NightLightEvaluation, NightLightMode, OutputId, clamp_kelvin, evaluate_night_light_kelvin,
 };
 use kylver_protocol::ipc::{NightLightCommand, NightLightSnapshot};
+use options::ModeOptions;
 use smithay::reexports::drm::control::{Device as ControlDevice, crtc};
 use tracing::{debug, warn};
 
@@ -168,113 +171,101 @@ pub fn apply_output_color_plan(
         ctm_ctrl.supported(),
     );
 
-    if gamma_owner_active {
-        match ctm_ctrl.apply_matrix(drm, crtc, ColorTransformMatrix::IDENTITY) {
-            Ok(_) => {
-                *hw_ctm_failure_logged = false;
-            }
-            Err(err) => {
-                if !*hw_ctm_failure_logged {
-                    warn!(
-                        ?output_id,
-                        ?crtc,
-                        error = %err,
-                        "failed to clear DRM CRTC CTM to identity while yielding to zwlr_gamma_control_v1"
-                    );
-                    *hw_ctm_failure_logged = true;
-                }
-            }
-        }
-        return AppliedOutputColorPlan {
-            plan,
-            hardware_ctm_active: false,
-            failed_over_to_shader: false,
-        };
-    }
-
-    if plan.ctm_matrix.is_identity() && plan.shader_ctm.is_none() {
-        match ctm_ctrl.apply_matrix(drm, crtc, ColorTransformMatrix::IDENTITY) {
-            Ok(_) => {
-                *hw_ctm_failure_logged = false;
-            }
-            Err(err) => {
-                if !*hw_ctm_failure_logged {
-                    warn!(
-                        ?output_id,
-                        ?crtc,
-                        error = %err,
-                        "failed to clear DRM CRTC CTM back to identity"
-                    );
-                    *hw_ctm_failure_logged = true;
-                }
-            }
-        }
-        return AppliedOutputColorPlan {
-            plan,
-            hardware_ctm_active: false,
-            failed_over_to_shader: false,
-        };
-    }
-
-    if plan.shader_ctm.is_none() {
+    let mut status = CtmStatus {
+        output_id,
+        crtc,
+        failure_logged: hw_ctm_failure_logged,
+    };
+    let neutral = || plan.ctm_matrix.is_identity() && plan.shader_ctm.is_none();
+    if gamma_owner_active || neutral() {
+        let result = ctm_ctrl.apply_matrix(drm, crtc, ColorTransformMatrix::IDENTITY);
+        status.record_clear(result, gamma_owner_active);
+    } else if plan.shader_ctm.is_none() {
         match ctm_ctrl.apply_kelvin(drm, crtc, night_light_kelvin) {
             Ok(true) => {
-                *hw_ctm_failure_logged = false;
+                *status.failure_logged = false;
                 return AppliedOutputColorPlan {
                     plan,
                     hardware_ctm_active: ctm_ctrl.is_active(),
                     failed_over_to_shader: false,
                 };
             }
-            Ok(false) => {
-                if !*hw_ctm_failure_logged {
-                    warn!(
-                        ?output_id,
-                        ?crtc,
-                        kelvin = night_light_kelvin,
-                        "DRM CRTC hardware CTM unavailable at apply time; falling back to GPU shader CTM"
-                    );
-                    *hw_ctm_failure_logged = true;
-                }
-                plan.ctm_matrix = ColorTransformMatrix::IDENTITY;
-                plan.shader_ctm = Some(ColorTransformMatrix::from_kelvin(night_light_kelvin));
-                plan.has_ctm_color_override = true;
-                return AppliedOutputColorPlan {
-                    plan,
-                    hardware_ctm_active: false,
-                    failed_over_to_shader: true,
-                };
-            }
+            Ok(false) => status.record_failure(night_light_kelvin, None),
             Err(err) => {
-                if !*hw_ctm_failure_logged {
-                    warn!(
-                        ?output_id,
-                        ?crtc,
-                        kelvin = night_light_kelvin,
-                        error = %err,
-                        "DRM CRTC hardware CTM rejected by driver; falling back to GPU shader CTM"
-                    );
-                    *hw_ctm_failure_logged = true;
-                }
+                status.record_failure(night_light_kelvin, Some(&err));
                 if ctm_ctrl.is_active() {
                     let _ = ctm_ctrl.apply_matrix(drm, crtc, ColorTransformMatrix::IDENTITY);
                 }
-                plan.ctm_matrix = ColorTransformMatrix::IDENTITY;
-                plan.shader_ctm = Some(ColorTransformMatrix::from_kelvin(night_light_kelvin));
-                plan.has_ctm_color_override = true;
-                return AppliedOutputColorPlan {
-                    plan,
-                    hardware_ctm_active: false,
-                    failed_over_to_shader: true,
-                };
             }
         }
+        plan.ctm_matrix = ColorTransformMatrix::IDENTITY;
+        plan.shader_ctm = Some(ColorTransformMatrix::from_kelvin(night_light_kelvin));
+        plan.has_ctm_color_override = true;
+        return AppliedOutputColorPlan {
+            plan,
+            hardware_ctm_active: false,
+            failed_over_to_shader: true,
+        };
     }
 
     AppliedOutputColorPlan {
         plan,
         hardware_ctm_active: false,
         failed_over_to_shader: false,
+    }
+}
+
+struct CtmStatus<'a> {
+    output_id: OutputId,
+    crtc: crtc::Handle,
+    failure_logged: &'a mut bool,
+}
+
+impl CtmStatus<'_> {
+    fn record_clear(&mut self, result: anyhow::Result<bool>, yielding: bool) {
+        let Err(err) = result else {
+            *self.failure_logged = false;
+            return;
+        };
+        if *self.failure_logged {
+            return;
+        }
+        let (output_id, crtc) = (self.output_id, self.crtc);
+        if yielding {
+            warn!(?output_id, ?crtc, error = %err,
+                "failed to clear DRM CRTC CTM to identity while yielding to zwlr_gamma_control_v1");
+        } else {
+            warn!(?output_id, ?crtc, error = %err,
+                "failed to clear DRM CRTC CTM back to identity");
+        }
+        *self.failure_logged = true;
+    }
+
+    fn record_failure(&mut self, night_light_kelvin: u32, error: Option<&anyhow::Error>) {
+        if *self.failure_logged {
+            return;
+        }
+        let (output_id, crtc) = (self.output_id, self.crtc);
+        match error {
+            None => {
+                warn!(
+                    ?output_id,
+                    ?crtc,
+                    kelvin = night_light_kelvin,
+                    "DRM CRTC hardware CTM unavailable at apply time; falling back to GPU shader CTM"
+                );
+            }
+            Some(err) => {
+                warn!(
+                    ?output_id,
+                    ?crtc,
+                    kelvin = night_light_kelvin,
+                    error = %err,
+                    "DRM CRTC hardware CTM rejected by driver; falling back to GPU shader CTM"
+                );
+            }
+        }
+        *self.failure_logged = true;
     }
 }
 
@@ -291,6 +282,12 @@ pub struct NightLightManager {
     toggle_ramp: Option<ToggleRamp>,
     last_eval_at: Instant,
     hardware_ctm_active: bool,
+}
+
+struct EvaluationTime {
+    now: Instant,
+    unix_secs: i64,
+    utc_offset_secs: i32,
 }
 
 impl Default for NightLightManager {
@@ -566,15 +563,7 @@ impl NightLightManager {
         let prev_active = self.evaluation.active;
         let prev_next = self.evaluation.next_transition_unix;
 
-        let mut ramp_completed = false;
-        if let Some(ramp) = self.toggle_ramp {
-            let (sampled, done) = ramp.sample_kelvin(now);
-            self.effective_kelvin = sampled;
-            if done {
-                self.toggle_ramp = None;
-                ramp_completed = true;
-            }
-        }
+        let ramp_completed = self.advance_toggle_ramp(now);
 
         let needs_schedule_eval = matches!(
             self.config.mode,
@@ -627,37 +616,14 @@ impl NightLightManager {
         unix_secs: i64,
         utc_offset_secs: i32,
     ) -> Result<bool, String> {
-        match command {
-            NightLightCommand::Get => Ok(false),
-            NightLightCommand::On => {
-                let mut next = self.config;
-                next.enabled = true;
-                if matches!(next.mode, NightLightMode::Off) {
-                    next.mode = NightLightMode::Manual;
-                }
-                self.commit_config_change(next, now, unix_secs, utc_offset_secs);
-                Ok(true)
-            }
-            NightLightCommand::Off => {
-                let mut next = self.config;
-                next.enabled = false;
-                self.commit_config_change(next, now, unix_secs, utc_offset_secs);
-                Ok(true)
-            }
+        let next = match command {
+            NightLightCommand::Get => return Ok(false),
+            NightLightCommand::On => self.with_enabled(true),
+            NightLightCommand::Off => self.with_enabled(false),
             NightLightCommand::Toggle => {
                 let currently_on =
                     self.config.enabled && !matches!(self.config.mode, NightLightMode::Off);
-                let mut next = self.config;
-                if currently_on {
-                    next.enabled = false;
-                } else {
-                    next.enabled = true;
-                    if matches!(next.mode, NightLightMode::Off) {
-                        next.mode = NightLightMode::Manual;
-                    }
-                }
-                self.commit_config_change(next, now, unix_secs, utc_offset_secs);
-                Ok(true)
+                self.with_enabled(!currently_on)
             }
             NightLightCommand::Set {
                 temperature_k,
@@ -667,20 +633,48 @@ impl NightLightManager {
                 latitude_deg,
                 longitude_deg,
                 transition_mins,
-            } => {
-                let next = self.validate_and_build_set_config(
-                    temperature_k,
-                    mode.as_deref(),
+            } => self.validate_and_build_set_config(
+                temperature_k,
+                transition_mins,
+                ModeOptions {
+                    mode: mode.as_deref(),
                     start_minute,
                     end_minute,
                     latitude_deg,
                     longitude_deg,
-                    transition_mins,
-                )?;
-                self.commit_config_change(next, now, unix_secs, utc_offset_secs);
-                Ok(true)
-            }
+                },
+            )?,
+        };
+        self.commit_config_change(
+            next,
+            EvaluationTime {
+                now,
+                unix_secs,
+                utc_offset_secs,
+            },
+        );
+        Ok(true)
+    }
+
+    fn with_enabled(&self, enabled: bool) -> NightLightConfig {
+        let mut next = self.config;
+        next.enabled = enabled;
+        if enabled && matches!(next.mode, NightLightMode::Off) {
+            next.mode = NightLightMode::Manual;
         }
+        next
+    }
+
+    fn advance_toggle_ramp(&mut self, now: Instant) -> bool {
+        let Some(ramp) = self.toggle_ramp else {
+            return false;
+        };
+        let (sampled, done) = ramp.sample_kelvin(now);
+        self.effective_kelvin = sampled;
+        if done {
+            self.toggle_ramp = None;
+        }
+        done
     }
 
     /// Applies a `kylver_shell_manager_v1.set_night_light(enabled, temperature_k, mode)` protocol
@@ -724,17 +718,7 @@ impl NightLightManager {
                     next.mode = NightLightMode::Manual;
                 }
                 "schedule" => {
-                    let (start_minute, end_minute) = match self.config.mode {
-                        NightLightMode::Schedule {
-                            start_minute,
-                            end_minute,
-                        } => (start_minute, end_minute),
-                        _ => self.last_schedule,
-                    };
-                    next.mode = NightLightMode::Schedule {
-                        start_minute,
-                        end_minute,
-                    };
+                    next.mode = self.schedule_mode(None, None);
                 }
                 "auto-solar" | "solar" => {
                     let (latitude_deg, longitude_deg) = match self.config.mode {
@@ -763,186 +747,22 @@ impl NightLightManager {
             next.mode = NightLightMode::Manual;
         }
 
-        self.commit_config_change(next, now, unix_secs, utc_offset_secs);
+        self.commit_config_change(
+            next,
+            EvaluationTime {
+                now,
+                unix_secs,
+                utc_offset_secs,
+            },
+        );
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors the seven optional patch fields of NightLightCommand::Set"
-    )]
-    fn validate_and_build_set_config(
-        &self,
-        temperature_k: Option<u32>,
-        mode: Option<&str>,
-        start_minute: Option<u16>,
-        end_minute: Option<u16>,
-        latitude_deg: Option<f64>,
-        longitude_deg: Option<f64>,
-        transition_mins: Option<u16>,
-    ) -> Result<NightLightConfig, String> {
-        let mut next = self.config;
-
-        if let Some(temp) = temperature_k {
-            if !(MIN_NIGHT_LIGHT_TEMP_K..=MAX_NIGHT_LIGHT_TEMP_K).contains(&temp) {
-                return Err(format!(
-                    "temperature {temp}K out of range (expected {MIN_NIGHT_LIGHT_TEMP_K}..={MAX_NIGHT_LIGHT_TEMP_K})"
-                ));
-            }
-            next.night_temp_k = temp;
-        }
-
-        if let Some(mins) = transition_mins {
-            if mins > MAX_TRANSITION_MINS {
-                return Err(format!(
-                    "transition duration {mins} minutes exceeds maximum ({MAX_TRANSITION_MINS})"
-                ));
-            }
-            next.transition_mins = mins;
-        }
-
-        if let Some(start) = start_minute
-            && start >= 1440
-        {
-            return Err(format!(
-                "schedule start minute {start} out of range (expected 0..1440)"
-            ));
-        }
-        if let Some(end) = end_minute
-            && end >= 1440
-        {
-            return Err(format!(
-                "schedule end minute {end} out of range (expected 0..1440)"
-            ));
-        }
-        if let Some(lat) = latitude_deg
-            && (!lat.is_finite() || !(-90.0..=90.0).contains(&lat))
-        {
-            return Err(format!(
-                "latitude {lat} out of range (expected -90.0..=90.0)"
-            ));
-        }
-        if let Some(lon) = longitude_deg
-            && (!lon.is_finite() || !(-180.0..=180.0).contains(&lon))
-        {
-            return Err(format!(
-                "longitude {lon} out of range (expected -180.0..=180.0)"
-            ));
-        }
-
-        let explicit_mode = mode.map(str::trim).filter(|s| !s.is_empty());
-        let has_schedule_args = start_minute.is_some() || end_minute.is_some();
-        let has_solar_args = latitude_deg.is_some() || longitude_deg.is_some();
-
-        if has_schedule_args && has_solar_args {
-            return Err(
-                "cannot combine schedule (--start/--end) and solar (--lat/--lon) options"
-                    .to_owned(),
-            );
-        }
-
-        if let Some(mode_str) = explicit_mode {
-            match mode_str.to_ascii_lowercase().as_str() {
-                "off" => {
-                    next.mode = NightLightMode::Off;
-                    next.enabled = false;
-                }
-                "manual" => {
-                    next.mode = NightLightMode::Manual;
-                    next.enabled = true;
-                }
-                "schedule" => {
-                    let (cur_start, cur_end) = match self.config.mode {
-                        NightLightMode::Schedule {
-                            start_minute: s,
-                            end_minute: e,
-                        } => (s, e),
-                        _ => self.last_schedule,
-                    };
-                    next.mode = NightLightMode::Schedule {
-                        start_minute: start_minute.unwrap_or(cur_start),
-                        end_minute: end_minute.unwrap_or(cur_end),
-                    };
-                    next.enabled = true;
-                }
-                "auto-solar" | "solar" => {
-                    let existing = match self.config.mode {
-                        NightLightMode::AutoSolar {
-                            latitude_deg: lat,
-                            longitude_deg: lon,
-                        } => Some((lat, lon)),
-                        _ => self.last_solar,
-                    };
-                    let (lat, lon) = match (latitude_deg, longitude_deg, existing) {
-                        (Some(lat), Some(lon), _) => (lat, lon),
-                        (Some(lat), None, Some((_, lon))) => (lat, lon),
-                        (None, Some(lon), Some((lat, _))) => (lat, lon),
-                        (None, None, Some((lat, lon))) => (lat, lon),
-                        _ => {
-                            return Err(
-                                "auto-solar mode requires both --lat and --lon coordinates"
-                                    .to_owned(),
-                            );
-                        }
-                    };
-                    next.mode = NightLightMode::AutoSolar {
-                        latitude_deg: lat,
-                        longitude_deg: lon,
-                    };
-                    next.enabled = true;
-                }
-                other => {
-                    return Err(format!(
-                        "invalid night-light mode `{other}` (expected off, manual, schedule, or solar)"
-                    ));
-                }
-            }
-        } else if has_schedule_args {
-            let (cur_start, cur_end) = match self.config.mode {
-                NightLightMode::Schedule {
-                    start_minute: s,
-                    end_minute: e,
-                } => (s, e),
-                _ => self.last_schedule,
-            };
-            next.mode = NightLightMode::Schedule {
-                start_minute: start_minute.unwrap_or(cur_start),
-                end_minute: end_minute.unwrap_or(cur_end),
-            };
-        } else if has_solar_args {
-            let existing = match self.config.mode {
-                NightLightMode::AutoSolar {
-                    latitude_deg: lat,
-                    longitude_deg: lon,
-                } => Some((lat, lon)),
-                _ => self.last_solar,
-            };
-            let (lat, lon) = match (latitude_deg, longitude_deg, existing) {
-                (Some(lat), Some(lon), _) => (lat, lon),
-                (Some(lat), None, Some((_, lon))) => (lat, lon),
-                (None, Some(lon), Some((lat, _))) => (lat, lon),
-                _ => {
-                    return Err(
-                        "both --lat and --lon are required when setting solar coordinates for the first time"
-                            .to_owned(),
-                    );
-                }
-            };
-            next.mode = NightLightMode::AutoSolar {
-                latitude_deg: lat,
-                longitude_deg: lon,
-            };
-        }
-
-        Ok(next.clamped())
-    }
-
-    fn commit_config_change(
-        &mut self,
-        next: NightLightConfig,
-        now: Instant,
-        unix_secs: i64,
-        utc_offset_secs: i32,
-    ) {
+    fn commit_config_change(&mut self, next: NightLightConfig, time: EvaluationTime) {
+        let EvaluationTime {
+            now,
+            unix_secs,
+            utc_offset_secs,
+        } = time;
         // Sample any active ramp at `now` first so rapid re-toggles reverse smoothly from the
         // exact instantaneous color temperature without a single-frame snap.
         if let Some(ramp) = self.toggle_ramp {
@@ -1005,16 +825,10 @@ const _: () = assert!(DEFAULT_DAY_TEMP_K == crate::ctm::NEUTRAL_TEMPERATURE_K);
 
 #[cfg(test)]
 mod tests {
+    mod mock_drm;
+
     use std::{
-        cell::RefCell,
-        collections::HashSet,
-        fs::File,
-        io,
-        num::NonZeroU32,
-        os::{
-            fd::{AsFd, BorrowedFd},
-            unix::net::UnixStream,
-        },
+        os::unix::net::UnixStream,
         sync::Arc,
         time::{Duration, Instant},
     };
@@ -1029,19 +843,14 @@ mod tests {
             Event as ClientManagerEvent, KylverShellManagerV1,
         },
     };
-    use smithay::reexports::{
-        drm::{
-            Device as BasicDrmDevice,
-            control::{Device as ControlDevice, ResourceHandle, crtc, property},
-        },
-        wayland_server::Display,
-    };
+    use mock_drm::{MockDrmDevice, test_crtc, test_prop};
+    use smithay::reexports::wayland_server::Display;
     use tempfile::TempDir;
     use wayland_client::{Connection, Dispatch, QueueHandle, protocol::wl_registry};
 
     use super::{
-        ACTIVE_TRANSITION_CADENCE, IDLE_CADENCE, NightLightManager, TOGGLE_RAMP_DURATION,
-        apply_output_color_plan,
+        ACTIVE_TRANSITION_CADENCE, AppliedOutputColorPlan, IDLE_CADENCE, NightLightManager,
+        TOGGLE_RAMP_DURATION, apply_output_color_plan,
     };
     use crate::{
         ctm::{ColorTransformMatrix, DrmCtmController},
@@ -1052,78 +861,6 @@ mod tests {
 
     const EQUINOX_2025_NOON: i64 = 1_742_472_000; // 2025-03-20T12:00:00Z
 
-    #[derive(Default)]
-    struct MockDrmState {
-        next_blob_id: u64,
-        live_blobs: HashSet<u64>,
-        set_calls: Vec<(u32, u32, u64)>,
-        fail_set_property: bool,
-        fail_nonzero_set_property: bool,
-    }
-
-    struct MockDrmDevice {
-        dummy_fd: File,
-        state: RefCell<MockDrmState>,
-    }
-
-    impl MockDrmDevice {
-        fn new() -> Self {
-            Self {
-                dummy_fd: File::open("/dev/null").expect("open /dev/null for mock DRM fd"),
-                state: RefCell::new(MockDrmState {
-                    next_blob_id: 200,
-                    ..MockDrmState::default()
-                }),
-            }
-        }
-    }
-
-    impl AsFd for MockDrmDevice {
-        fn as_fd(&self) -> BorrowedFd<'_> {
-            self.dummy_fd.as_fd()
-        }
-    }
-
-    impl BasicDrmDevice for MockDrmDevice {}
-
-    impl ControlDevice for MockDrmDevice {
-        fn set_property<T: ResourceHandle>(
-            &self,
-            handle: T,
-            prop: property::Handle,
-            value: property::RawValue,
-        ) -> io::Result<()> {
-            let mut st = self.state.borrow_mut();
-            st.set_calls.push((handle.into(), prop.into(), value));
-            if st.fail_set_property || (st.fail_nonzero_set_property && value != 0) {
-                return Err(io::Error::other("simulated kernel CTM rejection"));
-            }
-            Ok(())
-        }
-
-        fn create_property_blob<T>(&self, _data: &T) -> io::Result<property::Value<'static>> {
-            let mut st = self.state.borrow_mut();
-            let id = st.next_blob_id;
-            st.next_blob_id += 1;
-            st.live_blobs.insert(id);
-            Ok(property::Value::Blob(id))
-        }
-
-        fn destroy_property_blob(&self, blob: u64) -> io::Result<()> {
-            let mut st = self.state.borrow_mut();
-            st.live_blobs.remove(&blob);
-            Ok(())
-        }
-    }
-
-    fn test_crtc() -> crtc::Handle {
-        crtc::Handle::from(NonZeroU32::new(51).expect("non-zero crtc"))
-    }
-
-    fn test_prop() -> property::Handle {
-        property::Handle::from(NonZeroU32::new(88).expect("non-zero prop"))
-    }
-
     #[test]
     fn night_light_toml_atomic_round_trip_persistence_and_corrupt_recovery() {
         let dir = TempDir::new().expect("create tempdir");
@@ -1132,8 +869,9 @@ mod tests {
         // Missing file loads default disabled config cleanly.
         let mut mgr = NightLightManager::load_from_path(&path);
         assert_eq!(mgr.path(), Some(path.as_path()));
-        assert!(!mgr.config().enabled);
-        assert_eq!(mgr.config().mode, NightLightMode::Off);
+        let defaults = mgr.config();
+        assert!(!defaults.enabled);
+        assert_eq!(defaults.mode, NightLightMode::Off);
         assert_eq!(mgr.effective_kelvin(), 6500);
 
         // Apply solar schedule + warm temperature -> persists atomically with no leftover temp file.
@@ -1168,21 +906,31 @@ mod tests {
         // Reload into a fresh manager and verify exact round-trip equality.
         let reloaded = NightLightManager::load_from_path(&path);
         assert_eq!(reloaded.config(), mgr.config());
-        assert!(reloaded.config().enabled);
-        assert_eq!(reloaded.config().night_temp_k, 3400);
-        assert_eq!(reloaded.config().transition_mins, 25);
-        assert_eq!(
-            reloaded.config().mode,
-            NightLightMode::AutoSolar {
-                latitude_deg: 51.5074,
-                longitude_deg: -0.1278,
-            }
-        );
+        let saved = reloaded.config();
+        assert!(saved.enabled);
+        assert_eq!(saved.night_temp_k, 3400);
+        assert_eq!(saved.transition_mins, 25);
+        let solar = NightLightMode::AutoSolar {
+            latitude_deg: 51.5074,
+            longitude_deg: -0.1278,
+        };
+        assert_eq!(saved.mode, solar);
 
         // Corrupt TOML recovers gracefully to default without panicking.
         std::fs::write(&path, "not valid = [ toml").expect("write corrupt toml");
         let recovered = NightLightManager::load_from_path(&path);
         assert_eq!(recovered.config(), NightLightConfig::default());
+    }
+
+    fn assert_manual_idle(mgr: &NightLightManager, now: Instant, kelvin: u32) {
+        assert_eq!(mgr.effective_kelvin(), kelvin);
+        assert!(!mgr.is_toggle_ramping());
+        assert_eq!(mgr.next_wakeup(now), None);
+    }
+
+    fn assert_ramp_sample(mgr: &mut NightLightManager, now: Instant, kelvin: u32) {
+        assert!(mgr.tick_at(now, EQUINOX_2025_NOON, 0));
+        assert_eq!(mgr.effective_kelvin(), kelvin);
     }
 
     #[test]
@@ -1201,9 +949,7 @@ mod tests {
             EQUINOX_2025_NOON,
             0,
         );
-        assert_eq!(mgr.effective_kelvin(), 6500);
-        assert!(!mgr.is_toggle_ramping());
-        assert_eq!(mgr.next_wakeup(t0), None);
+        assert_manual_idle(&mgr, t0, 6500);
 
         // Toggle ON -> ramps smoothly from 6500K to 3500K over 1200ms (half-cosine).
         mgr.apply_command_at(NightLightCommand::Toggle, t0, EQUINOX_2025_NOON, 0)
@@ -1211,7 +957,8 @@ mod tests {
         assert!(mgr.config().enabled);
         assert!(mgr.evaluation().active);
         assert!(mgr.is_toggle_ramping());
-        assert_eq!(mgr.effective_kelvin(), 6500);
+        let initial = mgr.effective_kelvin();
+        assert_eq!(initial, 6500);
         assert!(mgr.next_wakeup(t0).is_some());
 
         // At 300ms (t = 0.25): ease-in-out is 0.5 * (1 - cos(pi/4)) ≈ 0.1464 -> ~6061K.
@@ -1225,8 +972,7 @@ mod tests {
 
         // At 600ms (exact midpoint, t = 0.5): exact midpoint 5000K.
         let t600 = t0 + Duration::from_millis(600);
-        assert!(mgr.tick_at(t600, EQUINOX_2025_NOON, 0));
-        assert_eq!(mgr.effective_kelvin(), 5000);
+        assert_ramp_sample(&mut mgr, t600, 5000);
         assert!(mgr.is_toggle_ramping());
 
         // At 900ms (t = 0.75): symmetric ~3939K.
@@ -1241,9 +987,7 @@ mod tests {
         // At 1200ms: settles cleanly at 3500K and stops ramping (zero idle polling in Manual).
         let t1200 = t0 + TOGGLE_RAMP_DURATION;
         assert!(mgr.tick_at(t1200, EQUINOX_2025_NOON, 0));
-        assert_eq!(mgr.effective_kelvin(), 3500);
-        assert!(!mgr.is_toggle_ramping());
-        assert_eq!(mgr.next_wakeup(t1200), None);
+        assert_manual_idle(&mgr, t1200, 3500);
 
         // Toggle OFF -> ramps smoothly from 3500K back to 6500K; interrupt at 600ms (5000K)
         // and reverse back ON -> must smoothly ramp from 5000K -> 3500K without snapping!
@@ -1251,20 +995,22 @@ mod tests {
         mgr.apply_command_at(NightLightCommand::Off, t_off, EQUINOX_2025_NOON, 0)
             .expect("toggle off");
         let t_off_mid = t_off + Duration::from_millis(600);
-        assert!(mgr.tick_at(t_off_mid, EQUINOX_2025_NOON, 0));
-        assert_eq!(mgr.effective_kelvin(), 5000);
+        assert_ramp_sample(&mut mgr, t_off_mid, 5000);
 
         mgr.apply_command_at(NightLightCommand::On, t_off_mid, EQUINOX_2025_NOON, 0)
             .expect("reverse back on mid-ramp");
         // Immediate kelvin must remain 5000K (no snap back to 6500K).
         assert_eq!(mgr.effective_kelvin(), 5000);
         // Halfway through reversal (600ms later): midpoint between 5000K and 3500K = 4250K.
-        assert!(mgr.tick_at(t_off_mid + Duration::from_millis(600), EQUINOX_2025_NOON, 0));
-        assert_eq!(mgr.effective_kelvin(), 4250);
+        assert_ramp_sample(&mut mgr, t_off_mid + Duration::from_millis(600), 4250);
         // End of reversal (1200ms later): 3500K.
-        assert!(mgr.tick_at(t_off_mid + TOGGLE_RAMP_DURATION, EQUINOX_2025_NOON, 0));
-        assert_eq!(mgr.effective_kelvin(), 3500);
+        assert_ramp_sample(&mut mgr, t_off_mid + TOGGLE_RAMP_DURATION, 3500);
         assert!(!mgr.is_toggle_ramping());
+    }
+
+    fn assert_cadence(mgr: &NightLightManager, now: Instant, cadence: Duration) {
+        assert_eq!(mgr.tick_cadence(), cadence);
+        assert_eq!(mgr.next_wakeup(now), Some(cadence));
     }
 
     #[test]
@@ -1285,8 +1031,7 @@ mod tests {
         // At 12:00 local (plateau) -> 30s idle cadence.
         let mut idle_mgr = NightLightManager::from_config_at(cfg, None, t0, day0 + 12 * 3600, 0);
         assert!(!idle_mgr.is_in_schedule_transition());
-        assert_eq!(idle_mgr.tick_cadence(), IDLE_CADENCE);
-        assert_eq!(idle_mgr.next_wakeup(t0), Some(IDLE_CADENCE));
+        assert_cadence(&idle_mgr, t0, IDLE_CADENCE);
 
         // 10s later: still idle, not re-evaluated yet.
         assert!(!idle_mgr.tick_at(t0 + Duration::from_secs(10), day0 + 12 * 3600 + 10, 0));
@@ -1298,13 +1043,25 @@ mod tests {
         // At 21:00 local (mid-ramp, progress == 0.5) -> 1s active transition cadence!
         let mut ramp_mgr = NightLightManager::from_config_at(cfg, None, t0, day0 + 21 * 3600, 0);
         assert!(ramp_mgr.is_in_schedule_transition());
-        assert_eq!(ramp_mgr.tick_cadence(), ACTIVE_TRANSITION_CADENCE);
-        assert_eq!(ramp_mgr.next_wakeup(t0), Some(ACTIVE_TRANSITION_CADENCE));
+        assert_cadence(&ramp_mgr, t0, ACTIVE_TRANSITION_CADENCE);
         assert_eq!(ramp_mgr.effective_kelvin(), 5000);
 
         // Advancing 1s updates kelvin smoothly along the twilight ramp.
         assert!(ramp_mgr.tick_at(t0 + Duration::from_secs(1), day0 + 21 * 3600 + 1, 0));
         assert!(ramp_mgr.effective_kelvin() < 5000);
+    }
+
+    fn assert_no_shader(applied: &AppliedOutputColorPlan) {
+        assert_eq!(applied.plan.shader_ctm, None);
+        assert!(!applied.plan.has_ctm_color_override);
+    }
+
+    fn assert_shader_fallback(applied: &AppliedOutputColorPlan) {
+        assert!(applied.plan.has_ctm_color_override);
+        assert_eq!(
+            applied.plan.shader_ctm,
+            Some(ColorTransformMatrix::from_kelvin(2700))
+        );
     }
 
     #[test]
@@ -1315,22 +1072,16 @@ mod tests {
         let out_id = OutputId(1);
         let mut ctrl = DrmCtmController::from_probed_property_for_test(prop, true);
         let mut failure_logged = false;
+        let mut apply = |gamma_owner, kelvin, logged: &mut bool| {
+            apply_output_color_plan(&drm, crtc, &mut ctrl, out_id, gamma_owner, kelvin, logged)
+        };
 
         // 1. Healthy hardware CTM at 3400K: shader_ctm = None, has_ctm_color_override = false
         //    (Direct Scanout preserved!).
-        let applied_hw = apply_output_color_plan(
-            &drm,
-            crtc,
-            &mut ctrl,
-            out_id,
-            false,
-            3400,
-            &mut failure_logged,
-        );
+        let applied_hw = apply(false, 3400, &mut failure_logged);
         assert!(applied_hw.hardware_ctm_active);
         assert!(!applied_hw.failed_over_to_shader);
-        assert_eq!(applied_hw.plan.shader_ctm, None);
-        assert!(!applied_hw.plan.has_ctm_color_override);
+        assert_no_shader(&applied_hw);
         assert_eq!(applied_hw.plan.gamma_lut, GammaLutPolicy::Identity);
         assert!(!failure_logged);
         assert_eq!(drm.state.borrow().live_blobs.len(), 1);
@@ -1339,23 +1090,11 @@ mod tests {
         //    must clean up rejected blob (zero leak!), log once, and seamlessly fall back to
         //    shader_ctm = Some(from_kelvin(2700)) with has_ctm_color_override = true.
         drm.state.borrow_mut().fail_set_property = true;
-        let failed_over = apply_output_color_plan(
-            &drm,
-            crtc,
-            &mut ctrl,
-            out_id,
-            false,
-            2700,
-            &mut failure_logged,
-        );
+        let failed_over = apply(false, 2700, &mut failure_logged);
         assert!(!failed_over.hardware_ctm_active);
         assert!(failed_over.failed_over_to_shader);
         assert!(failure_logged);
-        assert!(failed_over.plan.has_ctm_color_override);
-        assert_eq!(
-            failed_over.plan.shader_ctm,
-            Some(ColorTransformMatrix::from_kelvin(2700))
-        );
+        assert_shader_fallback(&failed_over);
         assert_eq!(failed_over.plan.ctm_matrix, ColorTransformMatrix::IDENTITY);
         // Only the previously active blob remains live (newly rejected blob was destroyed).
         assert_eq!(drm.state.borrow().live_blobs.len(), 1);
@@ -1363,55 +1102,29 @@ mod tests {
         // 3. Driver recovers: applying 2700K succeeds on hardware again, clearing shader fallback
         //    and restoring Direct Scanout eligibility.
         drm.state.borrow_mut().fail_set_property = false;
-        let recovered = apply_output_color_plan(
-            &drm,
-            crtc,
-            &mut ctrl,
-            out_id,
-            false,
-            2700,
-            &mut failure_logged,
-        );
+        let recovered = apply(false, 2700, &mut failure_logged);
         assert!(recovered.hardware_ctm_active);
         assert!(!recovered.failed_over_to_shader);
         assert!(!failure_logged);
-        assert_eq!(recovered.plan.shader_ctm, None);
-        assert!(!recovered.plan.has_ctm_color_override);
+        assert_no_shader(&recovered);
 
         // 4. External `zwlr_gamma_control_v1` client takes control -> Night Light yields:
         //    hardware CTM cleared to identity (0), shader_ctm = None, gamma_lut = ClientLut.
-        let yielded = apply_output_color_plan(
-            &drm,
-            crtc,
-            &mut ctrl,
-            out_id,
-            true,
-            2700,
-            &mut failure_logged,
-        );
+        let yielded = apply(true, 2700, &mut failure_logged);
         assert!(!yielded.hardware_ctm_active);
         assert!(!yielded.failed_over_to_shader);
-        assert_eq!(yielded.plan.gamma_lut, GammaLutPolicy::ClientLut);
-        assert_eq!(yielded.plan.ctm_matrix, ColorTransformMatrix::IDENTITY);
-        assert_eq!(yielded.plan.shader_ctm, None);
-        assert!(!yielded.plan.has_ctm_color_override);
+        let plan = yielded.plan;
+        assert_eq!(plan.gamma_lut, GammaLutPolicy::ClientLut);
+        assert_eq!(plan.ctm_matrix, ColorTransformMatrix::IDENTITY);
+        assert_no_shader(&yielded);
         assert!(drm.state.borrow().live_blobs.is_empty());
         assert_eq!(drm.state.borrow().set_calls.last(), Some(&(51, 88, 0)));
 
         // 5. Gamma client releases ownership -> Night Light resumes on hardware CTM automatically!
-        let resumed = apply_output_color_plan(
-            &drm,
-            crtc,
-            &mut ctrl,
-            out_id,
-            false,
-            2700,
-            &mut failure_logged,
-        );
+        let resumed = apply(false, 2700, &mut failure_logged);
         assert!(resumed.hardware_ctm_active);
         assert_eq!(resumed.plan.gamma_lut, GammaLutPolicy::Identity);
-        assert_eq!(resumed.plan.shader_ctm, None);
-        assert!(!resumed.plan.has_ctm_color_override);
+        assert_no_shader(&resumed);
         assert_eq!(drm.state.borrow().live_blobs.len(), 1);
     }
 
@@ -1453,11 +1166,7 @@ mod tests {
         );
         assert!(!failed_over.hardware_ctm_active);
         assert!(failed_over.failed_over_to_shader);
-        assert!(failed_over.plan.has_ctm_color_override);
-        assert_eq!(
-            failed_over.plan.shader_ctm,
-            Some(ColorTransformMatrix::from_kelvin(2700))
-        );
+        assert_shader_fallback(&failed_over);
         assert!(!ctrl.is_active());
         assert!(
             drm.state.borrow().live_blobs.is_empty(),
@@ -1466,12 +1175,11 @@ mod tests {
         assert_eq!(drm.state.borrow().set_calls.last(), Some(&(51, 88, 0)));
     }
 
-    #[test]
-    fn ipc_night_light_dispatch_round_trips_get_on_off_toggle_and_set() {
+    fn test_display(name: &str) -> (Display<KylverState>, KylverState) {
         let display: Display<KylverState> = Display::new().expect("create Wayland display");
         let mut state = KylverState::new(
             display.handle(),
-            "kylver-night-light-ipc-test".to_owned(),
+            name.to_owned(),
             Size::new(1280, 720),
             false,
             None,
@@ -1480,20 +1188,41 @@ mod tests {
         )
         .expect("init KylverState");
         state.night_light = NightLightManager::in_memory();
+        (display, state)
+    }
+
+    fn assert_active(snap: &NightLightSnapshot) {
+        assert!(snap.enabled);
+        assert!(snap.active);
+    }
+
+    fn assert_disabled(snap: &NightLightSnapshot) {
+        assert!(!snap.enabled);
+        assert!(!snap.active);
+    }
+
+    fn decode_snapshot(resp: ControlResponse, expected: &str, decode: &str) -> NightLightSnapshot {
+        let ControlResponse::Ok { data: Some(d), .. } = resp else {
+            panic!("{expected}, got {resp:?}");
+        };
+        serde_json::from_value(d).expect(decode)
+    }
+
+    #[test]
+    fn ipc_night_light_dispatch_round_trips_get_on_off_toggle_and_set() {
+        let (_display, mut state) = test_display("kylver-night-light-ipc-test");
 
         let dir = TempDir::new().expect("tempdir");
         let sock = dir.path().join("night-light-ipc.sock");
         let mut ipc = IpcServer::bind(sock.clone()).expect("bind ipc");
 
-        let call = |ipc: &mut IpcServer,
-                    state: &mut KylverState,
-                    req: ControlRequest|
-         -> ControlResponse {
+        let mut call = |command| {
+            let req = ControlRequest::NightLight { command };
             let sock_clone = sock.clone();
             let handle = std::thread::spawn(move || send_request(&sock_clone, &req));
             let deadline = Instant::now() + Duration::from_secs(2);
             while !handle.is_finished() && Instant::now() < deadline {
-                let _ = ipc.poll(state);
+                let _ = ipc.poll(&mut state);
                 std::thread::sleep(Duration::from_millis(2));
             }
             handle
@@ -1503,95 +1232,54 @@ mod tests {
         };
 
         // Initial Get reports disabled default.
-        let resp = call(
-            &mut ipc,
-            &mut state,
-            ControlRequest::NightLight {
-                command: NightLightCommand::Get,
-            },
+        let resp = call(NightLightCommand::Get);
+        let snap = decode_snapshot(
+            resp,
+            "expected Ok with NightLightSnapshot data",
+            "decode snapshot",
         );
-        let ControlResponse::Ok { data: Some(d), .. } = resp else {
-            panic!("expected Ok with NightLightSnapshot data, got {resp:?}");
-        };
-        let snap: NightLightSnapshot = serde_json::from_value(d).expect("decode snapshot");
-        assert!(!snap.enabled);
-        assert!(!snap.active);
+        assert_disabled(&snap);
         assert_eq!(snap.mode, "off");
         assert_eq!(snap.effective_kelvin, 6500);
 
         // On -> enables in manual mode.
-        let resp = call(
-            &mut ipc,
-            &mut state,
-            ControlRequest::NightLight {
-                command: NightLightCommand::On,
-            },
-        );
-        let ControlResponse::Ok { data: Some(d), .. } = resp else {
-            panic!("expected Ok for On, got {resp:?}");
-        };
-        let snap: NightLightSnapshot = serde_json::from_value(d).expect("decode On snapshot");
-        assert!(snap.enabled);
-        assert!(snap.active);
+        let resp = call(NightLightCommand::On);
+        let snap = decode_snapshot(resp, "expected Ok for On", "decode On snapshot");
+        assert_active(&snap);
         assert_eq!(snap.mode, "manual");
         assert_eq!(snap.target_night_kelvin, 4000);
 
         // Set warm temperature 3200K + schedule.
-        let resp = call(
-            &mut ipc,
-            &mut state,
-            ControlRequest::NightLight {
-                command: NightLightCommand::Set {
-                    temperature_k: Some(3200),
-                    mode: Some("schedule".to_owned()),
-                    start_minute: Some(21 * 60),
-                    end_minute: Some(7 * 60),
-                    latitude_deg: None,
-                    longitude_deg: None,
-                    transition_mins: Some(20),
-                },
-            },
-        );
-        let ControlResponse::Ok { data: Some(d), .. } = resp else {
-            panic!("expected Ok for Set, got {resp:?}");
-        };
-        let snap: NightLightSnapshot = serde_json::from_value(d).expect("decode Set snapshot");
+        let resp = call(NightLightCommand::Set {
+            temperature_k: Some(3200),
+            mode: Some("schedule".to_owned()),
+            start_minute: Some(21 * 60),
+            end_minute: Some(7 * 60),
+            latitude_deg: None,
+            longitude_deg: None,
+            transition_mins: Some(20),
+        });
+        let snap = decode_snapshot(resp, "expected Ok for Set", "decode Set snapshot");
         assert!(snap.enabled);
         assert_eq!(snap.mode, "schedule");
         assert_eq!(snap.target_night_kelvin, 3200);
 
         // Invalid temperature -> clean Err.
-        let err_resp = call(
-            &mut ipc,
-            &mut state,
-            ControlRequest::NightLight {
-                command: NightLightCommand::Set {
-                    temperature_k: Some(900),
-                    mode: None,
-                    start_minute: None,
-                    end_minute: None,
-                    latitude_deg: None,
-                    longitude_deg: None,
-                    transition_mins: None,
-                },
-            },
-        );
+        let err_resp = call(NightLightCommand::Set {
+            temperature_k: Some(900),
+            mode: None,
+            start_minute: None,
+            end_minute: None,
+            latitude_deg: None,
+            longitude_deg: None,
+            transition_mins: None,
+        });
         assert!(!err_resp.is_ok());
 
         // Toggle -> disables while preserving schedule mode.
-        let resp = call(
-            &mut ipc,
-            &mut state,
-            ControlRequest::NightLight {
-                command: NightLightCommand::Toggle,
-            },
-        );
-        let ControlResponse::Ok { data: Some(d), .. } = resp else {
-            panic!("expected Ok for Toggle, got {resp:?}");
-        };
-        let snap: NightLightSnapshot = serde_json::from_value(d).expect("decode Toggle snapshot");
-        assert!(!snap.enabled);
-        assert!(!snap.active);
+        let resp = call(NightLightCommand::Toggle);
+        let snap = decode_snapshot(resp, "expected Ok for Toggle", "decode Toggle snapshot");
+        assert_disabled(&snap);
         assert_eq!(snap.mode, "schedule");
 
         // CompositorSnapshot includes populated `night_light: Some(...)`.
@@ -1599,71 +1287,56 @@ mod tests {
         assert_eq!(comp_snap.night_light, Some(snap));
     }
 
+    #[derive(Default)]
+    struct ShellV3Client {
+        advertised_version: u32,
+        manager: Option<KylverShellManagerV1>,
+        snapshots: Vec<CompositorSnapshot>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for ShellV3Client {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            (): &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+                && interface == "kylver_shell_manager_v1"
+            {
+                state.advertised_version = version;
+                state.manager =
+                    Some(registry.bind::<KylverShellManagerV1, _, _>(name, version.min(3), qh, ()));
+            }
+        }
+    }
+
+    impl Dispatch<KylverShellManagerV1, ()> for ShellV3Client {
+        fn event(
+            state: &mut Self,
+            _: &KylverShellManagerV1,
+            event: ClientManagerEvent,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let ClientManagerEvent::StateSnapshot { json_payload } = event
+                && let Ok(snap) = serde_json::from_str::<CompositorSnapshot>(&json_payload)
+            {
+                state.snapshots.push(snap);
+            }
+        }
+    }
+
     #[test]
     fn shell_protocol_v3_set_night_light_updates_state_and_broadcasts_snapshot() {
-        #[derive(Default)]
-        struct ShellV3Client {
-            advertised_version: u32,
-            manager: Option<KylverShellManagerV1>,
-            snapshots: Vec<CompositorSnapshot>,
-        }
-
-        impl Dispatch<wl_registry::WlRegistry, ()> for ShellV3Client {
-            fn event(
-                state: &mut Self,
-                registry: &wl_registry::WlRegistry,
-                event: wl_registry::Event,
-                (): &(),
-                _: &Connection,
-                qh: &QueueHandle<Self>,
-            ) {
-                if let wl_registry::Event::Global {
-                    name,
-                    interface,
-                    version,
-                } = event
-                    && interface == "kylver_shell_manager_v1"
-                {
-                    state.advertised_version = version;
-                    state.manager = Some(registry.bind::<KylverShellManagerV1, _, _>(
-                        name,
-                        version.min(3),
-                        qh,
-                        (),
-                    ));
-                }
-            }
-        }
-
-        impl Dispatch<KylverShellManagerV1, ()> for ShellV3Client {
-            fn event(
-                state: &mut Self,
-                _: &KylverShellManagerV1,
-                event: ClientManagerEvent,
-                (): &(),
-                _: &Connection,
-                _: &QueueHandle<Self>,
-            ) {
-                if let ClientManagerEvent::StateSnapshot { json_payload } = event
-                    && let Ok(snap) = serde_json::from_str::<CompositorSnapshot>(&json_payload)
-                {
-                    state.snapshots.push(snap);
-                }
-            }
-        }
-
-        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
-        let mut state = KylverState::new(
-            display.handle(),
-            "kylver-shell-v3-night-light-test".to_owned(),
-            Size::new(1280, 720),
-            false,
-            None,
-            None,
-            None,
-        )
-        .expect("init KylverState");
-        state.night_light = NightLightManager::in_memory();
+        let (mut display, mut state) = test_display("kylver-shell-v3-night-light-test");
 
         let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
         let _server_client = display
@@ -1677,14 +1350,12 @@ mod tests {
         let mut client = ShellV3Client::default();
         let _registry = conn.display().get_registry(&qh, ());
 
-        let pump = |display: &mut Display<KylverState>,
-                    state: &mut KylverState,
-                    conn: &Connection,
-                    queue: &mut wayland_client::EventQueue<ShellV3Client>,
-                    client: &mut ShellV3Client| {
+        let mut pump = |client: &mut ShellV3Client| {
             for _ in 0..4 {
                 let _ = conn.flush();
-                display.dispatch_clients(state).expect("dispatch server");
+                display
+                    .dispatch_clients(&mut state)
+                    .expect("dispatch server");
                 display.flush_clients().expect("flush server");
                 if let Some(guard) = queue.prepare_read() {
                     let _ = guard.read();
@@ -1693,7 +1364,7 @@ mod tests {
             }
         };
 
-        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        pump(&mut client);
         assert!(
             client.advertised_version >= 3,
             "kylver_shell_manager_v1 must advertise >= v3 for set_night_light, got {}",
@@ -1706,7 +1377,7 @@ mod tests {
 
         // Send v3 set_night_light(enabled=1, temp=3400, mode="manual") from kylver-shell.
         mgr.set_night_light(1, 3400, "manual".to_owned());
-        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        pump(&mut client);
 
         assert!(state.night_light.config().enabled);
         assert_eq!(state.night_light.config().night_temp_k, 3400);
@@ -1719,8 +1390,7 @@ mod tests {
             .night_light
             .as_ref()
             .expect("night_light snapshot present");
-        assert!(latest.enabled);
-        assert!(latest.active);
+        assert_active(latest);
         assert_eq!(latest.target_night_kelvin, 3400);
         assert_eq!(latest.mode, "manual");
     }
