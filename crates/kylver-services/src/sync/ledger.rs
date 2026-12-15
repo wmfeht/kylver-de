@@ -160,7 +160,7 @@ pub fn sanitize_target_dir_name(target_id: &str) -> String {
             }
         })
         .collect();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." || cleaned.contains("..") {
+    if matches!(cleaned.as_str(), "" | "." | "..") || cleaned.contains("..") {
         format!("target-{}", &sha256_hex(target_id.as_bytes())[..12])
     } else {
         cleaned

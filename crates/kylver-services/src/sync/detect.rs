@@ -72,14 +72,14 @@ impl HostDetectEnv {
     }
 }
 
+fn missing_or_path_like(name: &str) -> bool {
+    name.is_empty() || name.contains('/') || name.contains('\\')
+}
+
 impl DetectEnv for HostDetectEnv {
     fn binary_exists(&self, name: &str) -> bool {
         let trimmed = name.trim();
-        if trimmed.is_empty()
-            || trimmed.contains('/')
-            || trimmed.contains('\\')
-            || trimmed.contains('\0')
-        {
+        if missing_or_path_like(trimmed) || trimmed.contains('\0') {
             return false;
         }
         self.path_dirs.iter().any(|dir| {
@@ -107,12 +107,10 @@ impl DetectEnv for HostDetectEnv {
 
     fn flatpak_installed(&self, app_id: &str) -> bool {
         let trimmed = app_id.trim();
-        if trimmed.is_empty()
-            || trimmed.contains('/')
-            || trimmed.contains('\\')
-            || trimmed.contains("..")
-            || trimmed.contains('\0')
-        {
+        if missing_or_path_like(trimmed) {
+            return false;
+        }
+        if trimmed.contains("..") || trimmed.contains('\0') {
             return false;
         }
         self.flatpak_app_dirs
