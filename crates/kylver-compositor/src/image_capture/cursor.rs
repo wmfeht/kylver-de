@@ -1,0 +1,222 @@
+use super::*;
+
+impl ImageCopyCursorSession {
+    pub(super) fn leave_on_lock(&mut self) {
+        if !self.entered {
+            return;
+        }
+        self.entered = false;
+        self.last_position = None;
+        self.last_hotspot = None;
+        if self.resource.is_alive() {
+            self.resource.leave();
+        }
+    }
+
+    pub(super) fn stop(&mut self) {
+        self.stopped = true;
+        if self.entered {
+            self.entered = false;
+            if self.resource.is_alive() {
+                self.resource.leave();
+            }
+        }
+    }
+
+    fn enter(&mut self, pos: (i32, i32), hotspot: (i32, i32)) {
+        self.entered = true;
+        self.resource.enter();
+        self.resource.position(pos.0, pos.1);
+        self.resource.hotspot(hotspot.0, hotspot.1);
+        self.last_position = Some(pos);
+        self.last_hotspot = Some(hotspot);
+    }
+
+    fn reset_position(&mut self) {
+        self.entered = false;
+        self.last_position = None;
+        self.last_hotspot = None;
+    }
+
+    fn update(&mut self, inside_state: Option<CursorPosition>) {
+        if !self.resource.is_alive() {
+            return;
+        }
+        match inside_state {
+            Some((pos, hotspot)) => {
+                if !self.entered {
+                    self.enter(pos, hotspot);
+                } else {
+                    if self.last_position != Some(pos) {
+                        self.resource.position(pos.0, pos.1);
+                        self.last_position = Some(pos);
+                    }
+                    if self.last_hotspot != Some(hotspot) {
+                        self.resource.hotspot(hotspot.0, hotspot.1);
+                        self.last_hotspot = Some(hotspot);
+                    }
+                }
+            }
+            None => {
+                if self.entered {
+                    self.reset_position();
+                    self.resource.leave();
+                }
+            }
+        }
+    }
+}
+
+type CursorPosition = ((i32, i32), (i32, i32));
+
+fn cursor_position(
+    geom: &ResolvedTargetGeometry,
+    pointer: smithay::utils::Point<f64, smithay::utils::Logical>,
+    spr: &CursorSprite,
+) -> Option<CursorPosition> {
+    let local_x = pointer.x - f64::from(geom.output_logical_rect.x);
+    let local_y = pointer.y - f64::from(geom.output_logical_rect.y);
+    let (phys_x, phys_y) = logical_point_to_physical_transformed(
+        (local_x, local_y),
+        (
+            f64::from(geom.output_logical_rect.width.max(1.0)),
+            f64::from(geom.output_logical_rect.height.max(1.0)),
+        ),
+        geom.target_spec.physical_size,
+        geom.target_spec.transform,
+    );
+    let px = (phys_x - f64::from(geom.crop.x)).round() as i32;
+    let py = (phys_y - f64::from(geom.crop.y)).round() as i32;
+    let cur_w = i32::try_from(spr.width).unwrap_or(1);
+    let cur_h = i32::try_from(spr.height).unwrap_or(1);
+    let target_w = i32::try_from(geom.crop.width).unwrap_or(1);
+    let target_h = i32::try_from(geom.crop.height).unwrap_or(1);
+    let left = px.saturating_sub(spr.hotspot_x);
+    let top = py.saturating_sub(spr.hotspot_y);
+    let right = left.saturating_add(cur_w);
+    let bottom = top.saturating_add(cur_h);
+    let intersects = left < target_w && right > 0 && top < target_h && bottom > 0;
+    intersects.then_some(((px, py), (spr.hotspot_x, spr.hotspot_y)))
+}
+
+impl KylverState {
+    /// Synchronizes all active `ext_image_copy_capture_cursor_session_v1` objects with the current
+    /// compositor pointer location and cursor image, emitting `enter`, `leave`, `position`, and
+    /// `hotspot` events and marking cursor / `paint_cursors` sessions dirty as needed.
+    pub fn sync_image_copy_cursors(&mut self) {
+        let current_sig = current_cursor_signature(&self.cursor_status);
+        let cursor_image_changed = self
+            .image_capture
+            .last_cursor_signature
+            .as_ref()
+            .is_some_and(|prev| *prev != current_sig);
+        self.image_capture.last_cursor_signature = Some(current_sig);
+
+        if self.image_capture.cursor_sessions.is_empty()
+            && !self
+                .image_capture
+                .sessions
+                .values()
+                .any(ImageCopySession::tracks_cursor)
+        {
+            return;
+        }
+        if self.core.is_locked() {
+            self.image_capture.abort_all_for_session_lock();
+            return;
+        }
+
+        self.image_capture.mark_cursor_dirty(cursor_image_changed);
+
+        let sprite = resolve_current_cursor_sprite(&self.cursor_status);
+        let pointer = self.pointer_location;
+        let cursor_ids: Vec<ImageCopyCursorSessionId> =
+            self.image_capture.cursor_sessions.keys().copied().collect();
+
+        for cursor_id in cursor_ids {
+            self.sync_cursor_session(cursor_id, pointer, sprite.as_ref());
+        }
+
+        if self.image_capture.has_due_frames() {
+            self.needs_redraw = true;
+        }
+    }
+
+    fn sync_cursor_session(
+        &mut self,
+        cursor_id: ImageCopyCursorSessionId,
+        pointer: smithay::utils::Point<f64, smithay::utils::Logical>,
+        sprite: Option<&CursorSprite>,
+    ) {
+        let Some((target, stopped)) = self
+            .image_capture
+            .cursor_sessions
+            .get(&cursor_id)
+            .map(|c| (c.target.clone(), c.stopped))
+        else {
+            return;
+        };
+        if stopped {
+            return;
+        }
+        let Some(geom) = resolve_target_geometry(self, &target) else {
+            self.image_capture.stop_sessions_matching(|t| *t == target);
+            return;
+        };
+
+        let inside_state = sprite.and_then(|spr| cursor_position(&geom, pointer, spr));
+        if let Some(cursor) = self.image_capture.cursor_sessions.get_mut(&cursor_id) {
+            cursor.update(inside_state);
+        }
+    }
+}
+
+fn current_cursor_signature(status: &CursorImageStatus) -> CursorSignature {
+    match status {
+        CursorImageStatus::Hidden => CursorSignature::Hidden,
+        CursorImageStatus::Named(icon) => CursorSignature::Named(*icon),
+        CursorImageStatus::Surface(surf) => {
+            let hotspot = compositor::with_states(surf, |states| {
+                states
+                    .data_map
+                    .get::<CursorImageSurfaceData>()
+                    .map(|data| {
+                        let guard = data
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        (guard.hotspot.x, guard.hotspot.y)
+                    })
+                    .unwrap_or((0, 0))
+            });
+            CursorSignature::Surface {
+                object_id: surf.id().protocol_id(),
+                hotspot,
+            }
+        }
+    }
+}
+
+pub(super) fn resolve_current_cursor_sprite(status: &CursorImageStatus) -> Option<CursorSprite> {
+    match status {
+        CursorImageStatus::Hidden => None,
+        CursorImageStatus::Named(icon) => Some(fallback_cursor_sprite(*icon)),
+        CursorImageStatus::Surface(surf) => {
+            let mut sprite = fallback_cursor_sprite(CursorIcon::Default);
+            let hotspot = compositor::with_states(surf, |states| {
+                states
+                    .data_map
+                    .get::<CursorImageSurfaceData>()
+                    .map(|data| {
+                        let guard = data
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        (guard.hotspot.x, guard.hotspot.y)
+                    })
+                    .unwrap_or((sprite.hotspot_x, sprite.hotspot_y))
+            });
+            sprite.hotspot_x = hotspot.0;
+            sprite.hotspot_y = hotspot.1;
+            Some(sprite)
+        }
+    }
+}
