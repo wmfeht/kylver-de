@@ -52,105 +52,122 @@ pub fn parse_recent_xbel(
     if limit == 0 {
         return Vec::new();
     }
-    let mut entries: Vec<RecentFile> = Vec::new();
-    let mut seen_indices: HashMap<PathBuf, Option<usize>> = HashMap::new();
+    let mut index = RecentIndex {
+        home,
+        now_unix,
+        check_exists,
+        entries: Vec::new(),
+        seen_indices: HashMap::new(),
+    };
     let mut rest = raw;
-
-    while let Some(start) = rest.find("<bookmark ") {
-        let after_open = &rest[start + "<bookmark ".len()..];
-        let Some(tag_end) = after_open.find('>') else {
+    while let Some((_, after_open)) = rest.split_once("<bookmark ") {
+        let Some((attrs, remaining)) = after_open.split_once('>') else {
             break;
         };
-        let attrs = &after_open[..tag_end];
-        rest = &after_open[tag_end + 1..];
+        rest = remaining;
+        index.record(Bookmark(attrs));
+    }
+    index.newest(limit)
+}
 
-        let Some(href_raw) = extract_xml_attr(attrs, "href") else {
-            continue;
-        };
-        let href = unescape_xml(&href_raw);
-        let Some(path) = file_uri_to_path(&href) else {
-            continue;
-        };
+struct RecentIndex<'a> {
+    home: Option<&'a Path>,
+    now_unix: i64,
+    check_exists: bool,
+    entries: Vec<RecentFile>,
+    // Cache rejected paths too, so duplicates never retry a failed metadata lookup.
+    seen_indices: HashMap<PathBuf, Option<usize>>,
+}
 
-        if let Some(&existing_idx) = seen_indices.get(&path) {
-            if let Some(existing) = existing_idx.and_then(|idx| entries.get_mut(idx)) {
-                let modified_unix = extract_bookmark_timestamp(attrs);
-                if modified_unix > existing.modified_unix {
-                    existing.modified_unix = modified_unix;
-                    existing.relative_time = format_relative_time(modified_unix, now_unix);
-                }
+impl RecentIndex<'_> {
+    fn record(&mut self, bookmark: Bookmark<'_>) {
+        let Some(path) = bookmark.path() else {
+            return;
+        };
+        if let Some(&index) = self.seen_indices.get(&path) {
+            if let Some(file) = index.and_then(|i| self.entries.get_mut(i)) {
+                bookmark.refresh(file, self.now_unix);
             }
-            continue;
+            return;
         }
+        let index = self.new_file(&path, bookmark).map(|file| {
+            let index = self.entries.len();
+            self.entries.push(file);
+            index
+        });
+        self.seen_indices.insert(path, index);
+    }
 
-        let is_dir = if check_exists {
-            let Ok(meta) = fs::metadata(&path) else {
-                seen_indices.insert(path, None);
-                continue;
-            };
-            meta.is_dir()
+    fn new_file(&self, path: &Path, bookmark: Bookmark<'_>) -> Option<RecentFile> {
+        let is_dir = if self.check_exists {
+            fs::metadata(path).ok()?.is_dir()
         } else {
             false
         };
-
-        let Some(name) = path
+        let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-        else {
-            seen_indices.insert(path, None);
-            continue;
-        };
-
-        let modified_unix = extract_bookmark_timestamp(attrs);
+            .map(str::to_owned)?;
+        let modified_unix = bookmark.timestamp();
         let parent_display = path
             .parent()
-            .map_or_else(String::new, |p| contract_home(p, home));
-        let relative_time = format_relative_time(modified_unix, now_unix);
-
-        let idx = entries.len();
-        seen_indices.insert(path.clone(), Some(idx));
-        entries.push(RecentFile {
-            path,
+            .map_or_else(String::new, |p| contract_home(p, self.home));
+        Some(RecentFile {
+            path: path.to_path_buf(),
             name,
             parent_display,
             is_dir,
             modified_unix,
-            relative_time,
-        });
+            relative_time: format_relative_time(modified_unix, self.now_unix),
+        })
     }
 
-    entries.sort_by(|a, b| {
-        b.modified_unix
-            .cmp(&a.modified_unix)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-    entries.truncate(limit);
-    entries
+    fn newest(mut self, limit: usize) -> Vec<RecentFile> {
+        self.entries.sort_by(|a, b| {
+            b.modified_unix
+                .cmp(&a.modified_unix)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        self.entries.truncate(limit);
+        self.entries
+    }
 }
 
-fn extract_bookmark_timestamp(attrs: &str) -> i64 {
-    ["modified", "visited"]
-        .into_iter()
-        .filter_map(|key| extract_xml_attr(attrs, key).and_then(|ts| parse_iso8601_unix(&ts)))
-        .max()
-        .or_else(|| extract_xml_attr(attrs, "added").and_then(|ts| parse_iso8601_unix(&ts)))
-        .unwrap_or(0)
-}
+struct Bookmark<'a>(&'a str);
 
-fn extract_xml_attr(attrs: &str, key: &str) -> Option<String> {
-    for quote in ['"', '\''] {
-        let needle = format!("{key}={quote}");
-        if let Some(idx) = attrs.find(&needle) {
-            let value_start = idx + needle.len();
-            let tail = &attrs[value_start..];
-            if let Some(end) = tail.find(quote) {
-                return Some(tail[..end].to_owned());
-            }
+impl Bookmark<'_> {
+    fn path(&self) -> Option<PathBuf> {
+        let href = self.attr("href")?;
+        file_uri_to_path(&unescape_xml(href))
+    }
+
+    fn timestamp(&self) -> i64 {
+        let parse = |key| self.attr(key).and_then(parse_iso8601_unix);
+        ["modified", "visited"]
+            .into_iter()
+            .filter_map(parse)
+            .max()
+            .or_else(|| parse("added"))
+            .unwrap_or(0)
+    }
+
+    fn refresh(&self, file: &mut RecentFile, now_unix: i64) {
+        let modified_unix = self.timestamp();
+        if modified_unix > file.modified_unix {
+            file.modified_unix = modified_unix;
+            file.relative_time = format_relative_time(modified_unix, now_unix);
         }
     }
-    None
+
+    fn attr(&self, key: &str) -> Option<&str> {
+        ['"', '\''].into_iter().find_map(|quote| {
+            let needle = format!("{key}={quote}");
+            let (_, tail) = self.0.split_once(&needle)?;
+            let (value, _) = tail.split_once(quote)?;
+            Some(value)
+        })
+    }
 }
 
 /// Single-pass XML entity decoder supporting standard named entities and decimal/hex numeric
@@ -161,17 +178,12 @@ fn unescape_xml(input: &str) -> String {
     let mut i = 0;
 
     while i < bytes.len() {
-        if bytes[i] == b'&' {
-            let search_end = (i + 16).min(bytes.len());
-            if let Some(rel_semi) = bytes[i + 1..search_end].iter().position(|&b| b == b';') {
-                let semi = i + 1 + rel_semi;
-                let entity = &input[i + 1..semi];
-                if let Some(decoded) = decode_xml_entity(entity) {
-                    out.push(decoded);
-                    i = semi + 1;
-                    continue;
-                }
-            }
+        if bytes[i] == b'&'
+            && let Some((decoded, len)) = entity_prefix(&input[i..])
+        {
+            out.push(decoded);
+            i += len;
+            continue;
         }
         let Some(ch) = input[i..].chars().next() else {
             break;
@@ -180,6 +192,15 @@ fn unescape_xml(input: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+fn entity_prefix(input: &str) -> Option<(char, usize)> {
+    let bytes = input.as_bytes();
+    let end = bytes[1..bytes.len().min(16)]
+        .iter()
+        .position(|&b| b == b';')?
+        + 1;
+    Some((decode_xml_entity(&input[1..end])?, end + 1))
 }
 
 fn decode_xml_entity(entity: &str) -> Option<char> {
@@ -273,53 +294,48 @@ pub fn parse_iso8601_unix(input: &str) -> Option<i64> {
     if bytes.len() < 20 {
         return None;
     }
-    if bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || !matches!(bytes[10], b'T' | b't' | b' ')
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-    {
+    if !matches!(bytes[10], b'T' | b't' | b' ') {
         return None;
     }
+    let date = CivilDate::parse(bytes.first_chunk()?)?;
+    let time = parse_clock(bytes[11..].first_chunk()?)?;
+    let offset = parse_offset(skip_fraction(&bytes[19..])?)?;
+    Some(date.days_since_epoch() * 86_400 + time - offset)
+}
 
-    let year = i64::from(parse_ascii_digits(&bytes[0..4])?);
-    let month = parse_ascii_digits(&bytes[5..7])?;
-    let day = parse_ascii_digits(&bytes[8..10])?;
-    let hour = i64::from(parse_ascii_digits(&bytes[11..13])?);
-    let min = i64::from(parse_ascii_digits(&bytes[14..16])?);
-    let sec = i64::from(parse_ascii_digits(&bytes[17..19])?);
-
-    let max_day = days_in_month(year, month)?;
-    if day == 0 || day > max_day || hour > 23 || min > 59 || sec > 59 {
+fn parse_clock(bytes: &[u8; 8]) -> Option<i64> {
+    if bytes[5] != b':' {
         return None;
     }
+    let minutes = parse_hours_minutes(&bytes[..5])?;
+    let seconds = parse_ascii_digits(&bytes[6..])?;
+    (seconds < 60).then(|| minutes * 60 + i64::from(seconds))
+}
 
-    let mut tail = &bytes[19..];
-    if let Some(after_dot) = tail.strip_prefix(b".") {
-        let frac_len = after_dot.iter().take_while(|b| b.is_ascii_digit()).count();
-        if frac_len == 0 {
-            return None;
-        }
-        tail = &after_dot[frac_len..];
-    }
-
-    let offset_secs: i64 = match tail {
-        [b'Z' | b'z'] => 0,
-        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
-            let off_hour = i64::from(parse_ascii_digits(&[*h1, *h2])?);
-            let off_min = i64::from(parse_ascii_digits(&[*m1, *m2])?);
-            if off_hour > 23 || off_min > 59 {
-                return None;
-            }
-            let magnitude = off_hour * 3_600 + off_min * 60;
-            if *sign == b'+' { magnitude } else { -magnitude }
-        }
-        _ => return None,
+fn parse_hours_minutes(bytes: &[u8]) -> Option<i64> {
+    let [h1, h2, b':', m1, m2] = bytes else {
+        return None;
     };
+    let hour = i64::from(parse_ascii_digits(&[*h1, *h2])?);
+    let min = i64::from(parse_ascii_digits(&[*m1, *m2])?);
+    (hour < 24 && min < 60).then_some(hour * 60 + min)
+}
 
-    let days = days_from_civil(year, month, day);
-    let local_secs = days * 86_400 + hour * 3_600 + min * 60 + sec;
-    Some(local_secs - offset_secs)
+fn skip_fraction(tail: &[u8]) -> Option<&[u8]> {
+    let Some(after_dot) = tail.strip_prefix(b".") else {
+        return Some(tail);
+    };
+    let len = after_dot.iter().take_while(|b| b.is_ascii_digit()).count();
+    (len > 0).then(|| &after_dot[len..])
+}
+
+fn parse_offset(tail: &[u8]) -> Option<i64> {
+    match tail {
+        [b'Z' | b'z'] => Some(0),
+        [b'+', clock @ ..] => Some(parse_hours_minutes(clock)? * 60),
+        [b'-', clock @ ..] => Some(-parse_hours_minutes(clock)? * 60),
+        _ => None,
+    }
 }
 
 fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {
@@ -336,45 +352,79 @@ fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {
     Some(value)
 }
 
-fn is_leap_year(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+struct CivilDate {
+    year: i64,
+    month: u32,
+    day: u32,
 }
 
-fn days_in_month(year: i64, month: u32) -> Option<u32> {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
-        4 | 6 | 9 | 11 => Some(30),
-        2 => Some(if is_leap_year(year) { 29 } else { 28 }),
-        _ => None,
+impl CivilDate {
+    fn parse(bytes: &[u8; 10]) -> Option<Self> {
+        if bytes[4] != b'-' || bytes[7] != b'-' {
+            return None;
+        }
+        let date = Self {
+            year: i64::from(parse_ascii_digits(&bytes[0..4])?),
+            month: parse_ascii_digits(&bytes[5..7])?,
+            day: parse_ascii_digits(&bytes[8..10])?,
+        };
+        let max_day = date.days_in_month()?;
+        (1..=max_day).contains(&date.day).then_some(date)
     }
-}
 
-/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let m = i64::from(month);
-    let d = i64::from(day);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
+    fn is_leap_year(&self) -> bool {
+        let year = self.year;
+        (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    }
 
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    let year = y + i64::from(m <= 2);
-    let month = u32::try_from(m).unwrap_or(1);
-    let day = u32::try_from(d).unwrap_or(1);
-    (year, month, day)
+    fn days_in_month(&self) -> Option<u32> {
+        match self.month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+            4 | 6 | 9 | 11 => Some(30),
+            2 => Some(if self.is_leap_year() { 29 } else { 28 }),
+            _ => None,
+        }
+    }
+
+    /// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+    fn days_since_epoch(self) -> i64 {
+        let Self { year, month, day } = self;
+        let y = if month <= 2 { year - 1 } else { year };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let m = i64::from(month);
+        let d = i64::from(day);
+        let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe - 719_468
+    }
+
+    fn from_days(z: i64) -> Self {
+        let z = z + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = mp + if mp < 10 { 3 } else { -9 };
+        let year = y + i64::from(m <= 2);
+        let month = u32::try_from(m).unwrap_or(1);
+        let day = u32::try_from(d).unwrap_or(1);
+        Self { year, month, day }
+    }
+
+    fn month_day(&self) -> String {
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let month_name = MONTHS
+            .get(usize::try_from(self.month.saturating_sub(1)).unwrap_or(0))
+            .copied()
+            .unwrap_or("Jan");
+        format!("{month_name} {}", self.day)
+    }
 }
 
 /// Formats a compact relative timestamp (`just now`, `12 min ago`, `1h ago`, `yesterday`, `Mon`,
@@ -404,20 +454,25 @@ pub fn format_relative_time(timestamp: i64, now: i64) -> String {
         let wd = usize::try_from((day_num + 4).rem_euclid(7)).unwrap_or(0);
         return WEEKDAYS[wd].to_owned();
     }
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let (_year, month, day) = civil_from_days(timestamp.div_euclid(86_400));
-    let month_name = MONTHS
-        .get(usize::try_from(month.saturating_sub(1)).unwrap_or(0))
-        .copied()
-        .unwrap_or("Jan");
-    format!("{month_name} {day}")
+    CivilDate::from_days(timestamp.div_euclid(86_400)).month_day()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_file_time(file: &RecentFile, name: &str, relative: &str) {
+        assert_eq!(file.name, name);
+        assert_eq!(file.relative_time, relative);
+    }
+
+    fn assert_modified(file: &RecentFile, timestamp: &str, relative: &str) {
+        assert_eq!(
+            file.modified_unix,
+            parse_iso8601_unix(timestamp).expect("bookmark timestamp")
+        );
+        assert_eq!(file.relative_time, relative);
+    }
 
     #[test]
     fn parses_xbel_bookmarks_and_formats_relative_time() {
@@ -433,12 +488,10 @@ mod tests {
 
         let files = parse_recent_xbel(xml, Some(Path::new("/home/alice")), now, false, 10);
         assert_eq!(files.len(), 4);
-        assert_eq!(files[0].name, "Q4-capacity-review.pdf");
-        assert_eq!(files[0].relative_time, "12 min ago");
+        assert_file_time(&files[0], "Q4-capacity-review.pdf", "12 min ago");
         assert_eq!(files[0].parent_display, "~/work/reviews");
         assert_eq!(files[0].subtitle(), "12 min ago · ~/work/reviews");
-        assert_eq!(files[1].name, "rack B7.jpg");
-        assert_eq!(files[1].relative_time, "1h ago");
+        assert_file_time(&files[1], "rack B7.jpg", "1h ago");
         assert_eq!(files[2].relative_time, "yesterday");
         assert_eq!(files[3].relative_time, "Mon");
     }
@@ -470,13 +523,14 @@ mod tests {
 
     #[test]
     fn unescape_xml_decodes_single_pass_and_numeric_entities() {
-        assert_eq!(unescape_xml("&amp;lt;"), "&lt;");
-        assert_eq!(
-            unescape_xml("Alice&#39;s &amp; Bob&#x27;s"),
-            "Alice's & Bob's"
-        );
-        assert_eq!(unescape_xml("&amp;#39;"), "&#39;");
-        assert_eq!(unescape_xml("&unknown; &"), "&unknown; &");
+        for (input, expected) in [
+            ("&amp;lt;", "&lt;"),
+            ("Alice&#39;s &amp; Bob&#x27;s", "Alice's & Bob's"),
+            ("&amp;#39;", "&#39;"),
+            ("&unknown; &", "&unknown; &"),
+        ] {
+            assert_eq!(unescape_xml(input), expected, "{input}");
+        }
     }
 
     #[test]
@@ -497,28 +551,15 @@ mod tests {
         assert_eq!(files.len(), 4);
 
         assert_eq!(files[0].name, "older-first.txt");
-        assert_eq!(
-            files[0].modified_unix,
-            parse_iso8601_unix("2026-12-02T17:55:00Z").expect("newest")
-        );
-        assert_eq!(files[0].relative_time, "5 min ago");
+        assert_modified(&files[0], "2026-12-02T17:55:00Z", "5 min ago");
 
         assert_eq!(files[1].name, "newer-first.txt");
-        assert_eq!(
-            files[1].modified_unix,
-            parse_iso8601_unix("2026-12-02T17:50:00Z").expect("second")
-        );
-        assert_eq!(files[1].relative_time, "10 min ago");
+        assert_modified(&files[1], "2026-12-02T17:50:00Z", "10 min ago");
 
-        assert_eq!(files[2].name, "middle.txt");
-        assert_eq!(files[2].relative_time, "30 min ago");
+        assert_file_time(&files[2], "middle.txt", "30 min ago");
 
         assert_eq!(files[3].name, "equal.txt");
-        assert_eq!(
-            files[3].modified_unix,
-            parse_iso8601_unix("2026-12-02T17:00:00Z").expect("equal")
-        );
-        assert_eq!(files[3].relative_time, "1h ago");
+        assert_modified(&files[3], "2026-12-02T17:00:00Z", "1h ago");
 
         // Verify limit truncation uses the updated newest timestamp.
         let top_two = parse_recent_xbel(xml, Some(Path::new("/home/alice")), now, false, 2);
@@ -539,17 +580,17 @@ mod tests {
         let files = parse_recent_xbel(xml, Some(Path::new("/home/alice")), now, false, 5);
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, PathBuf::from("/home/alice/my doc.txt"));
-        assert_eq!(
-            files[0].modified_unix,
-            parse_iso8601_unix("2026-12-02T17:45:00Z").expect("visited")
-        );
-        assert_eq!(files[0].relative_time, "15 min ago");
+        assert_modified(&files[0], "2026-12-02T17:45:00Z", "15 min ago");
     }
 
     #[test]
     fn parse_iso8601_unix_accepts_valid_rfc3339_timestamps() {
         assert_eq!(parse_iso8601_unix("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(parse_iso8601_unix("1969-12-31T23:59:59Z"), Some(-1));
+    }
+
+    #[test]
+    fn accepts_rfc3339_separator_variants() {
         assert_eq!(
             parse_iso8601_unix("  1970-01-01t00:00:00z  "),
             Some(0),
@@ -560,7 +601,10 @@ mod tests {
             Some(0),
             "RFC 3339 space date-time separator"
         );
+    }
 
+    #[test]
+    fn leap_day_precedes_march_by_one_day() {
         // Leap years: divisible by 4 (not 100) and divisible by 400.
         let feb29_2024 = parse_iso8601_unix("2024-02-29T12:34:56Z").expect("2024 leap day");
         let mar01_2024 = parse_iso8601_unix("2024-03-01T12:34:56Z").expect("2024 mar 1");
@@ -569,27 +613,26 @@ mod tests {
         let feb29_2000 = parse_iso8601_unix("2000-02-29T00:00:00Z").expect("2000 leap day");
         let mar01_2000 = parse_iso8601_unix("2000-03-01T00:00:00Z").expect("2000 mar 1");
         assert_eq!(mar01_2000 - feb29_2000, 86_400);
+    }
 
-        // Fractional seconds (GTK/GLib microsecond format).
+    #[test]
+    fn fractions_and_utc_offsets_resolve_to_the_same_second() {
         let base = parse_iso8601_unix("2026-12-02T17:48:00Z").expect("base");
-        assert_eq!(parse_iso8601_unix("2026-12-02T17:48:00.1Z"), Some(base));
-        assert_eq!(
-            parse_iso8601_unix("2026-12-02T17:48:00.123456Z"),
-            Some(base)
-        );
-        assert_eq!(
-            parse_iso8601_unix("2026-12-02T17:48:00.123456789Z"),
-            Some(base)
-        );
+        for input in [
+            "2026-12-02T17:48:00.1Z",
+            "2026-12-02T17:48:00.123456Z",
+            "2026-12-02T17:48:00.123456789Z",
+            "2026-12-02T17:48:00+00:00",
+            "2026-12-02T17:48:00-00:00",
+            "2026-12-02T19:48:00+02:00",
+            "2026-12-02T12:18:00.500-05:30",
+        ] {
+            assert_eq!(parse_iso8601_unix(input), Some(base), "{input}");
+        }
+    }
 
-        // Explicit UTC offsets.
-        assert_eq!(parse_iso8601_unix("2026-12-02T17:48:00+00:00"), Some(base));
-        assert_eq!(parse_iso8601_unix("2026-12-02T17:48:00-00:00"), Some(base));
-        assert_eq!(parse_iso8601_unix("2026-12-02T19:48:00+02:00"), Some(base));
-        assert_eq!(
-            parse_iso8601_unix("2026-12-02T12:18:00.500-05:30"),
-            Some(base)
-        );
+    #[test]
+    fn utc_offsets_handle_epoch_and_day_boundaries() {
         assert_eq!(parse_iso8601_unix("1970-01-01T02:00:00+02:00"), Some(0));
         assert_eq!(parse_iso8601_unix("1969-12-31T19:00:00-05:00"), Some(0));
         assert_eq!(
