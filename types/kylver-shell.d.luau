@@ -194,6 +194,8 @@ export type EventProps = {
 	on_double_press: ActionRef?,
 	on_wheel: ActionRef?,
 	on_hover_change: ActionRef?,
+	-- Fires on a settled layout report with zero width or height, including initial layout.
+	on_collapsed: ActionRef?,
 	on_drag: ActionRef?,
 	on_key: ActionRef?,
 	style: NodeStyle?,

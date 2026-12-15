@@ -12,7 +12,8 @@ type TrayState = {
 	pinned: { string },
 	hidden: { string },
 	hide_shell_owned: boolean,
-	hovered: boolean,
+	hovered_by_monitor: { [string]: boolean },
+	drawer_extent_by_monitor: { [string]: number },
 	popup_mode: ("manage" | "dbusmenu")?,
 	saw_host_panel_open: boolean,
 	panel_open_by_monitor: { [string]: boolean },
@@ -161,6 +162,17 @@ local function tray_icon_size(bar_thickness: number): number
 	return math.max(18, math.floor(bar_thickness * 0.65))
 end
 
+local function tray_slot_extent(bar_thickness: number): number
+	return math.max(27, tray_icon_size(bar_thickness) + 8)
+end
+
+-- Length prefixes keep the ordered sequence unambiguous even when IDs contain
+-- separators. A service can also be replaced without changing its application ID.
+local function drawer_identity(item: TrayItemEntry): string
+	local service = if type(item.service_key) == "string" then item.service_key else ""
+	return `{#item.id}:{item.id}{#service}:{service}`
+end
+
 local function render_tray_icon(item: TrayItemEntry, icon_size: number): ViewNode
 	if type(item.icon_path) == "string" and item.icon_path ~= "" then
 		return ui.image({
@@ -190,50 +202,45 @@ local function render_tray_item_slot(
 	item: TrayItemEntry,
 	bar_thickness: number,
 	is_vertical: boolean,
-	monitor_name: string
+	monitor_name: string,
+	interactive: boolean
 ): ViewNode
+	local slot_extent = tray_slot_extent(bar_thickness)
+	local props: ContainerProps = {
+		key = "tray-item:" .. item.id,
+		width = if is_vertical then bar_thickness else slot_extent,
+		height = if is_vertical then slot_extent else bar_thickness,
+		align = "center",
+		justify = "center",
+	}
+	local icon = render_tray_icon(item, tray_icon_size(bar_thickness))
+	if not interactive then
+		return ui.box(props, { icon })
+	end
+
 	local target_id = item_target_id(item)
 	local has_menu = item_has_menu(item)
 	local only_menu = item_only_menu(item)
 	local display_title = Panel.display_name(item)
-	local icon_size = tray_icon_size(bar_thickness)
-	local slot_extent = math.max(27, icon_size + 8)
-	local slot_w = if is_vertical then bar_thickness else slot_extent
-	local slot_h = if is_vertical then slot_extent else bar_thickness
-
-	return ui.box({
-		key = "tray-item:" .. item.id,
-		width = slot_w,
-		height = slot_h,
-		align = "center",
-		justify = "center",
-		tooltip = item_tooltip(item),
-		on_press = ui.action("item_activate", {
-			id = target_id,
-			item_id = item.id,
-			title = display_title,
-			only_menu = only_menu,
-			has_menu = has_menu,
-			monitor = monitor_name,
-		}),
-		on_secondary_press = ui.action("item_context_menu", {
-			id = target_id,
-			item_id = item.id,
-			title = display_title,
-			has_menu = has_menu,
-			monitor = monitor_name,
-		}),
-		on_middle_press = ui.action("item_secondary_activate", {
-			id = target_id,
-			item_id = item.id,
-		}),
-		on_wheel = ui.action("item_scroll", {
-			id = target_id,
-			item_id = item.id,
-		}),
-	}, {
-		render_tray_icon(item, icon_size),
+	props.tooltip = item_tooltip(item)
+	props.on_press = ui.action("item_activate", {
+		id = target_id,
+		item_id = item.id,
+		title = display_title,
+		only_menu = only_menu,
+		has_menu = has_menu,
+		monitor = monitor_name,
 	})
+	props.on_secondary_press = ui.action("item_context_menu", {
+		id = target_id,
+		item_id = item.id,
+		title = display_title,
+		has_menu = has_menu,
+		monitor = monitor_name,
+	})
+	props.on_middle_press = ui.action("item_secondary_activate", { id = target_id, item_id = item.id })
+	props.on_wheel = ui.action("item_scroll", { id = target_id, item_id = item.id })
+	return ui.box(props, { icon })
 end
 
 local function resolve_config_id(state: TrayState, target_id: string, explicit_item_id: any): string?
@@ -320,7 +327,8 @@ function M.init(ctx: InitCtx): TrayState
 		hide_shell_owned = if ctx.config.hide_shell_owned ~= nil
 			then ctx.config.hide_shell_owned == true
 			else true,
-		hovered = false,
+		hovered_by_monitor = {},
+		drawer_extent_by_monitor = {},
 		popup_mode = nil,
 		saw_host_panel_open = false,
 		panel_open_by_monitor = {},
@@ -331,12 +339,19 @@ function M.init(ctx: InitCtx): TrayState
 		menu_stack = {},
 	}
 
+	shell.on("bar.unmounted")
 	pcall(shell.tray.on_change)
 	refresh_items(state)
 	return state
 end
 
 function M.on_event(state: TrayState, topic: string, payload: JsonValue): boolean?
+	if topic == "bar.unmounted" and type(payload) == "string" then
+		state.hovered_by_monitor[payload] = nil
+		state.drawer_extent_by_monitor[payload] = nil
+		state.panel_open_by_monitor[payload] = nil
+		return true
+	end
 	if string.sub(topic, 1, 4) == "tray" then
 		if type(payload) == "table" and type((payload :: any).items) == "table" then
 			state.items = (payload :: any).items :: { TrayItemEntry }
@@ -391,32 +406,38 @@ function M.render_bar(state: TrayState, monitor_ctx: MonitorCtx): ViewNode
 	local managed = filter_managed_items(state.items, state.hide_shell_owned)
 	local pinned_nodes: { ViewNode } = {}
 	local drawer_nodes: { ViewNode } = {}
+	local drawer_ids: { string } = {}
 
 	local is_vertical = monitor_ctx.vertical == true
 	local thickness = monitor_ctx.bar_thickness or 28
-	local drawer_open = state.hovered or (state.popup_mode ~= nil) or any_open
+	local drawer_open = state.hovered_by_monitor[mon] == true or (state.popup_mode ~= nil) or any_open
 
 	for _, item in ipairs(managed) do
 		if not list_contains(state.hidden, item.id) then
 			if list_contains(state.pinned, item.id) then
-				table.insert(pinned_nodes, render_tray_item_slot(item, thickness, is_vertical, mon))
-			elseif drawer_open then
-				table.insert(drawer_nodes, render_tray_item_slot(item, thickness, is_vertical, mon))
+				table.insert(pinned_nodes, render_tray_item_slot(item, thickness, is_vertical, mon, true))
+			else
+				table.insert(drawer_ids, drawer_identity(item))
+				table.insert(drawer_nodes, render_tray_item_slot(item, thickness, is_vertical, mon, drawer_open))
 			end
 		end
 	end
 
-	local container_fn = if is_vertical then ui.col else ui.row
+	local container_fn: typeof(ui.row) = if is_vertical then ui.col else ui.row
+	local gap = 2
+	local extent = if drawer_open then math.max(0, #drawer_nodes * (tray_slot_extent(thickness) + gap) - gap) else 0
+	-- Hold the old space outside the hover target until Rune reports a fully
+	-- collapsed clip. Reopening moves that space back inside and drops the callback.
+	if drawer_open or monitor_ctx.reduce_motion then
+		state.drawer_extent_by_monitor[mon] = extent
+	end
+	local held = if drawer_open then 0 else state.drawer_extent_by_monitor[mon] or 0
 	local drawer_slot = container_fn({
 		key = "tray-drawer-slot",
 		align = "center",
-		gap = 2,
-		motion = "none",
-		transition = {
-			opacity = 1.0,
-			enter_spring = { duration = 0.22, bounce = 0.0 },
-			exit_spring = { duration = 0.18, bounce = 0.0 },
-		},
+		gap = gap,
+		translate_x = if not drawer_open and not is_vertical then 8 else 0,
+		translate_y = if not drawer_open and is_vertical then 8 else 0,
 	}, drawer_nodes)
 
 	local drawer_wrapper = container_fn({
@@ -428,7 +449,18 @@ function M.render_bar(state: TrayState, monitor_ctx: MonitorCtx): ViewNode
 		clip = true,
 		motion = { duration = 0.22, bounce = 0.0 },
 		opacity = if drawer_open then 1.0 else 0.0,
+		on_collapsed = if held > 0 then ui.action("drawer_collapsed", { monitor = mon }) else nil,
 	}, { drawer_slot })
+
+	-- Keep the trailing edge at the chevron across hover and popup changes.
+	-- Snap the clip and its hit targets together when slots change size or owner.
+	local anchor = container_fn({
+		key = `tray-drawer-anchor:{#pinned_nodes}:{thickness}:{is_vertical}:{table.concat(drawer_ids)}`,
+		width = if is_vertical then nil else 0,
+		height = if is_vertical then 0 else nil,
+		margin = if is_vertical then { top = extent } else { left = extent },
+		justify = "end",
+	}, { drawer_wrapper })
 
 	local chevron = ui.bar_icon_button({
 		key = "tray-chevron",
@@ -441,7 +473,7 @@ function M.render_bar(state: TrayState, monitor_ctx: MonitorCtx): ViewNode
 	})
 
 	local root_children: { ViewNode } = {
-		drawer_wrapper,
+		anchor,
 		chevron,
 	}
 	for _, node in ipairs(pinned_nodes) do
@@ -451,8 +483,9 @@ function M.render_bar(state: TrayState, monitor_ctx: MonitorCtx): ViewNode
 	return container_fn({
 		key = "tray-root",
 		align = "center",
-		gap = 2,
-		on_hover_change = ui.action("hover_change"),
+		gap = gap,
+		margin = if is_vertical then { top = held } else { left = held },
+		on_hover_change = ui.action("hover_change", { monitor = mon }),
 	}, root_children)
 end
 
@@ -484,7 +517,10 @@ function M.on_action(state: TrayState, action_id: string, payload: JsonValue)
 	local p: { [string]: any } = if type(payload) == "table" then payload :: { [string]: any } else {}
 
 	if action_id == "hover_change" then
-		state.hovered = p.hovered == true
+		local mon = if type(p.monitor) == "string" then p.monitor else "primary"
+		state.hovered_by_monitor[mon] = p.hovered == true
+	elseif action_id == "drawer_collapsed" and type(p.monitor) == "string" then
+		state.drawer_extent_by_monitor[p.monitor] = 0
 	elseif action_id == "toggle_manage" then
 		if state.popup_mode == "manage" then
 			close_active_popup(state)

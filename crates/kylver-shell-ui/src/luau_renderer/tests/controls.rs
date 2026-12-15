@@ -51,6 +51,60 @@ fn action_row() -> ViewNode {
     }
 }
 
+fn collapsing_button(height: f32) -> ViewNode {
+    let mut button = mute_button(140.0, height);
+    let ViewNode::Button { props, .. } = &mut button else {
+        unreachable!();
+    };
+    props.style.motion = Some(kylver_luau::SpringSpec::Preset("snap".into()));
+    props.events.on_collapsed = Some(Box::new(ActionRef::with_payload(
+        "closed",
+        json!({"sink":1}),
+    )));
+    ViewNode::Row {
+        props: NodeProps::default(),
+        children: vec![button],
+    }
+}
+
+#[test]
+fn button_reports_collapse_once_after_its_drawn_height_reaches_zero() {
+    let sink = Arc::new(RecordingSink::default());
+    let state = TestRuntimeState {
+        tree: Some(collapsing_button(36.0)),
+        sink: Arc::clone(&sink),
+        ..Default::default()
+    };
+    let mut rt = CpuPanelRuntime::new("collapse", state, render_audio, (200.0, 60.0), 1.0)
+        .expect("button runtime");
+    rt.step_frame(0.0, Default::default()).expect("layout");
+    rt.update_state(|s, _| {
+        s.tree = Some(collapsing_button(0.0));
+        true
+    });
+    let height = |rt: &CpuPanelRuntime<TestRuntimeState>| {
+        rt.runtime()
+            .presented("luau:audio:mute-btn")
+            .expect("button")
+            .0[3]
+    };
+    for _ in 0..120 {
+        if !rt.needs_frame() {
+            break;
+        }
+        rt.step_frame(1.0 / 60.0, Default::default())
+            .expect("frame");
+        if height(&rt) > 0.0 {
+            assert!(sink.events.lock().expect("events").is_empty());
+        }
+    }
+    assert_eq!(height(&rt), 0.0);
+    assert_eq!(
+        *sink.events.lock().expect("events"),
+        [("audio".into(), "closed".into(), json!({"sink":1}))]
+    );
+}
+
 fn profile_selector() -> ViewNode {
     ViewNode::Segmented {
         props: NodeProps::default(),

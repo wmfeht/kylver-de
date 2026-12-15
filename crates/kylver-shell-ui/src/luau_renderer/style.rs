@@ -27,7 +27,7 @@ pub(super) fn apply_style_only(mut node_el: El, style: &NodeStyle, ctx: &RenderV
     if ctx.reduce_motion {
         node_el
     } else {
-        motion(node_el, style)
+        motion(node_el, style, ctx.is_bar)
     }
 }
 
@@ -214,9 +214,16 @@ fn surface_effects(mut node_el: El, style: &NodeStyle, look: &KylverLook) -> El 
     node_el
 }
 
-fn motion(node: El, style: &NodeStyle) -> El {
+fn motion(node: El, style: &NodeStyle, is_bar: bool) -> El {
     let node = apply_optional(node, style.motion.as_ref(), |el, spring| {
-        el.motion(resolve_spring_spec(spring, false))
+        let spring = resolve_spring_spec(spring, false);
+        // Only explicitly sprung subtrees opt out of the bar's instant layout.
+        let el = el.motion(spring);
+        if is_bar && spring != Spring::NONE {
+            el.animated_changes()
+        } else {
+            el
+        }
     });
     let node = apply_optional(node, style.transition.as_ref(), apply_transition);
     let node = apply_optional(node, style.loop_opacity, |el, lo| {

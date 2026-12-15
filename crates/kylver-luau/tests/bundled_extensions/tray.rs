@@ -10,14 +10,11 @@ fn kylver_tray_renders_svg_symbolic_and_pixmap_icons_in_bar_and_manage_panel() {
     assert!(errs.is_empty(), "load errors: {errs:?}");
     let tray_items = icon_items();
     mgr.deliver_event("tray.changed", json!({ "items": tray_items }));
-    // Open the tray drawer via hover so all managed third-party icons render in the bar strip.
-    mgr.dispatch_action("kylver.tray", "hover_change", json!({ "hovered": true }))
-        .expect("hover_change");
-
     let monitor_ctx = MonitorCtx {
         bar_thickness: 30.0,
         ..default_test_monitor_ctx(false)
     };
+    set_hover(&mut mgr, &monitor_ctx, true);
     let bar_tree = mgr
         .render_bar("kylver.tray", &monitor_ctx)
         .expect("tray bar must render");
@@ -178,18 +175,25 @@ fn kylver_tray_popup_lifecycle_closes_popups_on_fallback_activation_and_item_rem
     removed_item(&mut mgr, &host);
 }
 
+fn set_hover(mgr: &mut ExtensionManager, ctx: &MonitorCtx, hovered: bool) {
+    mgr.dispatch_action(
+        "kylver.tray",
+        "hover_change",
+        json!({ "monitor": ctx.monitor_name, "hovered": hovered }),
+    )
+    .expect("hover_change");
+}
+
 fn hover_drawer(mgr: &mut ExtensionManager, host: &RealisticMockHostBridge) {
     let monitor_ctx = default_test_monitor_ctx(false);
 
     // 1. Hovering the tray drawer on/off must emit zero popup commands.
     host.lock_state().ui_commands.clear();
-    mgr.dispatch_action("kylver.tray", "hover_change", json!({ "hovered": true }))
-        .expect("hover true");
+    set_hover(mgr, &monitor_ctx, true);
     let _ = mgr
         .render_bar("kylver.tray", &monitor_ctx)
         .expect("render hovered tray");
-    mgr.dispatch_action("kylver.tray", "hover_change", json!({ "hovered": false }))
-        .expect("hover false");
+    set_hover(mgr, &monitor_ctx, false);
     assert!(
         host.lock_state().ui_commands.is_empty(),
         "hovering tray drawer must never emit open/close popup commands"

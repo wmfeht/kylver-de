@@ -5,6 +5,78 @@ use kylver_services::{ServicePaths, ShellConfig};
 use tempfile::TempDir;
 
 #[test]
+fn remounting_the_same_connector_discards_hover_and_pending_tray_collapse() {
+    use kylver_luau::{ManifestSource, MonitorCtx, NoopHostBridge};
+    use serde_json::json;
+
+    let (mut host, _) = new_test_host(DisplayCutouts::empty());
+    let mut mgr = ExtensionManager::new(Arc::new(NoopHostBridge));
+    let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extensions/kylver.tray");
+    mgr.load_extension_dir(&bundled, ManifestSource::Bundled)
+        .expect("tray");
+    mgr.deliver_event("tray.changed", json!({"items": [{"id":"audio"}]}));
+    let shared = Arc::new(Mutex::new(mgr));
+    host.extensions = Some(shared.clone());
+    let ctx = MonitorCtx {
+        monitor_name: "DP-2".into(),
+        ..Default::default()
+    };
+    let render = || {
+        shared
+            .lock()
+            .expect("manager")
+            .render_bar("kylver.tray", &ctx)
+            .expect("tray")
+    };
+    let hover = |hovered: bool| {
+        shared
+            .lock()
+            .expect("manager")
+            .dispatch_action(
+                "kylver.tray",
+                "hover_change",
+                json!({"monitor":"DP-2","hovered":hovered}),
+            )
+            .expect("hover");
+    };
+    let dp2 = OutputInfo::new(2, "DP-2", 1920.0, 1080.0, 1.0, 60_000);
+    host.handle_output_change(OutputChangeEvent::Added(OutputInfo::new(
+        1, "DP-1", 1920.0, 1080.0, 1.0, 60_000,
+    )));
+    host.handle_output_change(OutputChangeEvent::Added(dp2.clone()));
+    let closed = render();
+    hover(true);
+    assert_ne!(render(), closed);
+    Arc::make_mut(&mut host.latest_snapshot)
+        .config
+        .bar
+        .display_mode = BarDisplayMode::Primary;
+    host.reconcile_bar_outputs();
+    assert!(!host.panels.contains_key("bar:DP-2"));
+    Arc::make_mut(&mut host.latest_snapshot)
+        .config
+        .bar
+        .display_mode = BarDisplayMode::All;
+    host.reconcile_bar_outputs();
+    assert!(host.panels.contains_key("bar:DP-2"));
+    assert!(
+        render() == closed,
+        "cached hover survived display mode change"
+    );
+
+    hover(true);
+    assert_ne!(render(), closed);
+    hover(false);
+    assert_ne!(render(), closed, "collapse should still reserve space");
+    host.handle_output_change(OutputChangeEvent::Removed {
+        global_name: 2,
+        connector_name: "DP-2".into(),
+    });
+    host.handle_output_change(OutputChangeEvent::Added(dp2));
+    assert!(render() == closed, "held space survived hotplug");
+}
+
+#[test]
 fn bar_display_mode_live_switching_mounts_unmounts_and_releases_exclusive_zones() {
     let tmp = TempDir::new().expect("tempdir");
     let paths = ServicePaths::in_dir(tmp.path());
