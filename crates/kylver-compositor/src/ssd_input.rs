@@ -198,26 +198,26 @@ impl SsdHoverState {
         point_y: f32,
         policy: SsdNegotiationPolicy,
     ) -> bool {
-        self.update_from_pointer_with_policy_inner(state, point_x, point_y, policy)
+        self.update_from_pointer_with_policy_inner(state, (point_x, point_y), policy)
             .0
     }
 
     fn update_from_pointer_with_policy_inner(
         &mut self,
         state: &KylverState,
-        point_x: f32,
-        point_y: f32,
+        point: (f32, f32),
         policy: SsdNegotiationPolicy,
     ) -> (bool, bool) {
         if matches!(self.zone, None | Some(SsdHitZone::ClientArea))
-            && let Some(candidate_id) = self.window_id.or_else(|| state.core.focused_window())
-            && let Some(win_id) =
-                try_fast_client_area_window(state, candidate_id, point_x, point_y, policy)
+            && let Some(win_id) = self
+                .window_id
+                .or_else(|| state.core.focused_window())
+                .and_then(|id| try_fast_client_area_window(state, id, point, policy))
         {
             return (self.update(Some((win_id, SsdHitZone::ClientArea))), true);
         }
 
-        let hit = hit_test_windows_ssd_with_policy(state, point_x, point_y, policy);
+        let hit = hit_test_windows_ssd_with_policy(state, point.0, point.1, policy);
         (self.update(hit), false)
     }
 
@@ -225,12 +225,11 @@ impl SsdHoverState {
     fn update_from_pointer_traced(
         &mut self,
         state: &KylverState,
-        point_x: f32,
-        point_y: f32,
+        point: (f32, f32),
         policy: SsdNegotiationPolicy,
     ) -> (bool, HoverUpdatePath) {
         let (changed, used_fast_path) =
-            self.update_from_pointer_with_policy_inner(state, point_x, point_y, policy);
+            self.update_from_pointer_with_policy_inner(state, point, policy);
         let path = if used_fast_path {
             HoverUpdatePath::FastClientArea
         } else {
@@ -385,22 +384,7 @@ pub fn desired_window_content_insets(
     window_id: WindowId,
     policy: SsdNegotiationPolicy,
 ) -> kylver_ssd::SsdInsets {
-    let Some(win) = state.core.window(window_id) else {
-        return kylver_ssd::SsdInsets::ZERO;
-    };
-    let client_prefers_csd = state
-        .windows
-        .get(&window_id)
-        .map(|w| extract_managed_window_ssd_flags(w).0)
-        .unwrap_or(false);
-    let style = negotiate_decoration_style(
-        policy.mode,
-        win.desired_pose.decorations,
-        client_prefers_csd,
-        win.fullscreen,
-    );
-    let ssd_state = ssd_window_state_for(state, window_id);
-    insets_for_resolved_style(state, style, ssd_state)
+    target_insets(state, window_id, policy, false)
 }
 
 /// Returns the [`kylver_ssd::SsdInsets`] that `window_id` will receive as a floating window
@@ -412,20 +396,18 @@ pub fn floating_window_ssd_insets(
     window_id: WindowId,
     policy: SsdNegotiationPolicy,
 ) -> kylver_ssd::SsdInsets {
-    let Some(win) = state.core.window(window_id) else {
+    target_insets(state, window_id, policy, true)
+}
+
+fn target_insets(
+    state: &KylverState,
+    window_id: WindowId,
+    policy: SsdNegotiationPolicy,
+    as_floating: bool,
+) -> kylver_ssd::SsdInsets {
+    let Some(style) = target_style(state, window_id, policy, as_floating) else {
         return kylver_ssd::SsdInsets::ZERO;
     };
-    let client_prefers_csd = state
-        .windows
-        .get(&window_id)
-        .map(|w| extract_managed_window_ssd_flags(w).0)
-        .unwrap_or(false);
-    let style = negotiate_decoration_style(
-        policy.mode,
-        DecorationStyle::FloatingTitlebar,
-        client_prefers_csd,
-        win.fullscreen,
-    );
     let ssd_state = ssd_window_state_for(state, window_id);
     insets_for_resolved_style(state, style, ssd_state)
 }
@@ -440,9 +422,19 @@ pub fn resize_window_content_insets(
     as_floating: bool,
     policy: SsdNegotiationPolicy,
 ) -> kylver_ssd::SsdInsets {
-    let Some(win) = state.core.window(window_id) else {
+    let Some(style) = target_style(state, window_id, policy, as_floating) else {
         return kylver_ssd::SsdInsets::ZERO;
     };
+    insets_for_resolved_style(state, style, SsdWindowState::Grabbed)
+}
+
+fn target_style(
+    state: &KylverState,
+    window_id: WindowId,
+    policy: SsdNegotiationPolicy,
+    as_floating: bool,
+) -> Option<DecorationStyle> {
+    let win = state.core.window(window_id)?;
     let client_prefers_csd = state
         .windows
         .get(&window_id)
@@ -453,13 +445,12 @@ pub fn resize_window_content_insets(
     } else {
         win.desired_pose.decorations
     };
-    let style = negotiate_decoration_style(
+    Some(negotiate_decoration_style(
         policy.mode,
         requested_style,
         client_prefers_csd,
         win.fullscreen,
-    );
-    insets_for_resolved_style(state, style, SsdWindowState::Grabbed)
+    ))
 }
 
 fn ssd_window_state_for(state: &KylverState, window_id: WindowId) -> SsdWindowState {
@@ -586,107 +577,76 @@ pub fn route_ssd_button_press_with_policy(
     }
 
     if let Some(modal_id) = state.topmost_modal_descendant(window_id) {
-        return SsdPointerOutcome::HandledAction {
-            window_id: modal_id,
-            zone,
-            action: Some(Action::FocusWindow { id: modal_id }),
-            start_move: false,
-            start_resize: None,
-            close_window: false,
-        };
+        return focus_outcome(modal_id, zone);
     }
 
     if !is_left_button {
-        return SsdPointerOutcome::HandledAction {
-            window_id,
-            zone,
-            action: Some(Action::FocusWindow { id: window_id }),
-            start_move: false,
-            start_resize: None,
-            close_window: false,
-        };
+        return focus_outcome(window_id, zone);
     }
 
-    match zone {
-        SsdHitZone::ClientArea => SsdPointerOutcome::ClientArea { window_id },
-        SsdHitZone::ButtonClose => SsdPointerOutcome::HandledAction {
-            window_id,
-            zone,
-            action: None,
-            start_move: false,
-            start_resize: None,
-            close_window: true,
-        },
-        SsdHitZone::ButtonFloat => SsdPointerOutcome::HandledAction {
-            window_id,
-            zone,
-            action: Some(Action::ToggleFloating { id: window_id }),
-            start_move: false,
-            start_resize: None,
-            close_window: false,
-        },
+    let pointer = (point_x, point_y);
+    let action = match zone {
+        SsdHitZone::ClientArea => return SsdPointerOutcome::ClientArea { window_id },
+        SsdHitZone::ButtonClose => return button_outcome(window_id, zone, None),
+        SsdHitZone::ButtonFloat => Action::ToggleFloating { id: window_id },
         SsdHitZone::ButtonMaximize => {
             let currently_maximized = state
                 .core
                 .window(window_id)
                 .is_some_and(|win| win.maximized && !win.fullscreen);
-            SsdPointerOutcome::HandledAction {
-                window_id,
-                zone,
-                action: Some(Action::SetMaximized {
-                    id: window_id,
-                    maximized: !currently_maximized,
-                }),
-                start_move: false,
-                start_resize: None,
-                close_window: false,
+            Action::SetMaximized {
+                id: window_id,
+                maximized: !currently_maximized,
             }
         }
-        SsdHitZone::TitlebarDrag => SsdPointerOutcome::HandledAction {
-            window_id,
-            zone,
-            action: Some(Action::BeginMove {
-                window: window_id,
-                pointer: (point_x, point_y),
-            }),
-            start_move: true,
-            start_resize: None,
-            close_window: false,
+        SsdHitZone::TitlebarDrag => Action::BeginMove {
+            window: window_id,
+            pointer,
         },
-        SsdHitZone::BorderResize(edge) => SsdPointerOutcome::HandledAction {
-            window_id,
-            zone,
-            action: Some(Action::BeginResize {
-                window: window_id,
-                pointer: (point_x, point_y),
-                edges: Some(resize_edge_to_core_edges(edge)),
-            }),
-            start_move: false,
-            start_resize: Some(edge),
-            close_window: false,
+        SsdHitZone::BorderResize(edge) => Action::BeginResize {
+            window: window_id,
+            pointer,
+            edges: Some(resize_edge_to_core_edges(edge)),
         },
         SsdHitZone::TabSelect(idx) => {
             let target_id = resolve_tab_window_id(state, window_id, idx, policy);
-            SsdPointerOutcome::HandledAction {
-                window_id: target_id,
-                zone,
-                action: Some(Action::FocusWindow { id: target_id }),
-                start_move: false,
-                start_resize: None,
-                close_window: false,
-            }
+            return focus_outcome(target_id, zone);
         }
         SsdHitZone::TabClose(idx) => {
             let target_id = resolve_tab_window_id(state, window_id, idx, policy);
-            SsdPointerOutcome::HandledAction {
-                window_id: target_id,
-                zone,
-                action: None,
-                start_move: false,
-                start_resize: None,
-                close_window: true,
-            }
+            return button_outcome(target_id, zone, None);
         }
+    };
+    SsdPointerOutcome::HandledAction {
+        window_id,
+        zone,
+        action: Some(action),
+        start_move: zone == SsdHitZone::TitlebarDrag,
+        start_resize: match zone {
+            SsdHitZone::BorderResize(edge) => Some(edge),
+            _ => None,
+        },
+        close_window: false,
+    }
+}
+
+fn focus_outcome(window_id: WindowId, zone: SsdHitZone) -> SsdPointerOutcome {
+    button_outcome(window_id, zone, Some(Action::FocusWindow { id: window_id }))
+}
+
+// Close requests are handled by the compositor rather than dispatched as core actions.
+fn button_outcome(
+    window_id: WindowId,
+    zone: SsdHitZone,
+    action: Option<Action>,
+) -> SsdPointerOutcome {
+    SsdPointerOutcome::HandledAction {
+        window_id,
+        zone,
+        close_window: action.is_none(),
+        action,
+        start_move: false,
+        start_resize: None,
     }
 }
 
@@ -776,33 +736,38 @@ fn resolve_window_hit_geometry(
 /// committed `input_region`), with zero heap allocations.
 #[must_use]
 pub(crate) fn has_obstructing_panel_at(state: &KylverState, px: f64, py: f64) -> bool {
-    for panel in state.shell.panels() {
-        if !panel.visible || panel.role == PanelRole::Hud {
-            continue;
-        }
-        if matches!(panel.layer, PanelLayer::Background | PanelLayer::Bottom) {
-            continue;
-        }
-        let (out_x, out_y, has_fullscreen) = if let Some(out) = state.panel_output(panel) {
-            if !out.is_independent() {
-                continue;
-            }
-            (
-                f64::from(out.logical_rect.x),
-                f64::from(out.logical_rect.y),
-                state.core.has_fullscreen_on_output(out.id),
-            )
-        } else {
-            (0.0, 0.0, state.core.has_active_fullscreen())
-        };
-        if has_fullscreen && panel.layer != PanelLayer::Overlay {
-            continue;
-        }
-        if crate::state::shell_panel_contains_input_point(panel, px - out_x, py - out_y) {
-            return true;
-        }
+    state
+        .shell
+        .panels()
+        .any(|panel| panel_obstructs(state, panel, px, py))
+}
+
+fn panel_obstructs(
+    state: &KylverState,
+    panel: &crate::shell_protocol::ShellPanelRecord,
+    px: f64,
+    py: f64,
+) -> bool {
+    if !panel.visible || panel.role == PanelRole::Hud {
+        return false;
     }
-    false
+    if matches!(panel.layer, PanelLayer::Background | PanelLayer::Bottom) {
+        return false;
+    }
+    let (out_x, out_y, has_fullscreen) = if let Some(out) = state.panel_output(panel) {
+        if !out.is_independent() {
+            return false;
+        }
+        (
+            f64::from(out.logical_rect.x),
+            f64::from(out.logical_rect.y),
+            state.core.has_fullscreen_on_output(out.id),
+        )
+    } else {
+        (0.0, 0.0, state.core.has_active_fullscreen())
+    };
+    (!has_fullscreen || panel.layer == PanelLayer::Overlay)
+        && crate::state::shell_panel_contains_input_point(panel, px - out_x, py - out_y)
 }
 
 /// Returns `true` if an alive X11 override-redirect window (menu, tooltip, dropdown) contains
@@ -814,15 +779,27 @@ pub(crate) fn has_override_redirect_at(state: &KylverState, px: f64, py: f64) ->
             continue;
         }
         let geo = state.x11_surface_logical_rect(or_win);
-        if px >= f64::from(geo.x)
-            && py >= f64::from(geo.y)
-            && px < f64::from(geo.x + geo.width.max(1.0))
-            && py < f64::from(geo.y + geo.height.max(1.0))
-        {
+        if contains_x11_point(geo, px, py) {
             return true;
         }
     }
     false
+}
+
+fn contains_x11_point(geo: kylver_core::Rect, px: f64, py: f64) -> bool {
+    px >= f64::from(geo.x)
+        && py >= f64::from(geo.y)
+        && px < f64::from(geo.x + geo.width.max(1.0))
+        && py < f64::from(geo.y + geo.height.max(1.0))
+}
+
+fn pointer_is_reserved(state: &KylverState) -> bool {
+    state.core.is_overview_active()
+        || state.core.is_locked()
+        || state.core.active_grab().is_some()
+        || state.has_popup_grab()
+        || state.dnd_active
+        || state.has_active_pointer_constraint()
 }
 
 /// Zero-allocation fast-path check for pointer motion strictly inside `candidate_id`'s inner
@@ -839,17 +816,13 @@ pub(crate) fn has_override_redirect_at(state: &KylverState, px: f64, py: f64) ->
 fn try_fast_client_area_window(
     state: &KylverState,
     candidate_id: WindowId,
-    point_x: f32,
-    point_y: f32,
+    (point_x, point_y): (f32, f32),
     policy: SsdNegotiationPolicy,
 ) -> Option<WindowId> {
-    if state.core.is_overview_active()
-        || state.core.is_locked()
-        || state.core.active_grab().is_some()
-        || state.has_popup_grab()
-        || state.dnd_active
-        || state.has_active_pointer_constraint()
-        || has_obstructing_panel_at(state, f64::from(point_x), f64::from(point_y))
+    if pointer_is_reserved(state) {
+        return None;
+    }
+    if has_obstructing_panel_at(state, f64::from(point_x), f64::from(point_y))
         || has_override_redirect_at(state, f64::from(point_x), f64::from(point_y))
     {
         return None;
@@ -875,8 +848,17 @@ fn try_fast_client_area_window(
         state.effective_modal_z_index(candidate_id, pose.z_index),
         candidate_id,
     );
+    (!overlapped_at(state, candidate_key, point_x, point_y)).then_some(candidate_id)
+}
+
+fn overlapped_at(
+    state: &KylverState,
+    candidate_key: (i32, WindowId),
+    point_x: f32,
+    point_y: f32,
+) -> bool {
     for &other_id in state.core.window_order() {
-        if other_id == candidate_id {
+        if other_id == candidate_key.1 {
             continue;
         }
         let Some(other_win) = state.core.window(other_id) else {
@@ -896,11 +878,11 @@ fn try_fast_client_area_window(
         if inverse_transform_point_with_y_offset(other_pose, other_offset_y, point_x, point_y)
             .is_some()
         {
-            return None;
+            return true;
         }
     }
 
-    Some(candidate_id)
+    false
 }
 
 /// Finds the topmost visible managed window containing logical `(point_x, point_y)` in
@@ -957,21 +939,26 @@ fn count_tab_strip_items(
         return count.max(1);
     }
 
-    let mut count = 0usize;
-    for &id in state.core.window_order() {
-        let Some(win) = state.core.window(id) else {
-            continue;
-        };
-        if win.workspace != workspace || win.floating || win.fullscreen {
-            continue;
+    workspace_tabs(state, active_window_id, workspace)
+        .count()
+        .max(1)
+}
+
+fn workspace_tabs(
+    state: &KylverState,
+    active_window_id: WindowId,
+    workspace: u32,
+) -> impl Iterator<Item = (WindowId, &WindowState)> {
+    state.core.window_order().iter().filter_map(move |&id| {
+        let win = state.core.window(id)?;
+        let tiled_here = win.workspace == workspace && !win.floating && !win.fullscreen;
+        if !tiled_here {
+            return None;
         }
         let (other_pose, _) = visual_pose_ref(state, win);
-        if other_pose.decorations != DecorationStyle::TabStrip && id != active_window_id {
-            continue;
-        }
-        count += 1;
-    }
-    count.max(1)
+        (other_pose.decorations == DecorationStyle::TabStrip || id == active_window_id)
+            .then_some((id, win))
+    })
 }
 
 fn resolve_tab_window_id(
@@ -1008,67 +995,37 @@ fn collect_tab_strip_items(
 ) -> Vec<SsdTabItem> {
     let focused_id = state.core.focused_window();
 
+    let item = |id, win, active| {
+        let (app_id, title) = window_tab_metadata(state, id, win);
+        SsdTabItem {
+            window_id: id,
+            title,
+            app_id,
+            active,
+            focused: focused_id == Some(id),
+        }
+    };
+    let fallback = || item(active_window_id, state.core.window(active_window_id), true);
     if let Some(tab_strip) = pose.tab_strip.as_ref().filter(|ts| !ts.tabs.is_empty()) {
         let mut tabs = Vec::with_capacity(tab_strip.tabs.len());
         for entry in &tab_strip.tabs {
             let Some(win) = state.core.window(entry.id) else {
                 continue;
             };
-            let (app_id, title) = window_tab_metadata(state, entry.id, Some(win));
-            tabs.push(SsdTabItem {
-                window_id: entry.id,
-                title,
-                app_id,
-                active: entry.active,
-                focused: focused_id == Some(entry.id),
-            });
+            tabs.push(item(entry.id, Some(win), entry.active));
         }
-        if !tabs.is_empty() {
-            return tabs;
+        if tabs.is_empty() {
+            return vec![fallback()];
         }
-        let (app_id, title) =
-            window_tab_metadata(state, active_window_id, state.core.window(active_window_id));
-        return vec![SsdTabItem {
-            window_id: active_window_id,
-            title,
-            app_id,
-            active: true,
-            focused: focused_id == Some(active_window_id),
-        }];
+        return tabs;
     }
 
     let mut tabs = Vec::new();
-    for &id in state.core.window_order() {
-        let Some(win) = state.core.window(id) else {
-            continue;
-        };
-        if win.workspace != workspace || win.floating || win.fullscreen {
-            continue;
-        }
-        let (other_pose, _) = visual_pose_ref(state, win);
-        if other_pose.decorations != DecorationStyle::TabStrip && id != active_window_id {
-            continue;
-        }
-        let (app_id, title) = window_tab_metadata(state, id, Some(win));
-        tabs.push(SsdTabItem {
-            window_id: id,
-            title,
-            app_id,
-            active: id == active_window_id,
-            focused: focused_id == Some(id),
-        });
+    for (id, win) in workspace_tabs(state, active_window_id, workspace) {
+        tabs.push(item(id, Some(win), id == active_window_id));
     }
-
     if tabs.is_empty() {
-        let (app_id, title) =
-            window_tab_metadata(state, active_window_id, state.core.window(active_window_id));
-        tabs.push(SsdTabItem {
-            window_id: active_window_id,
-            title,
-            app_id,
-            active: true,
-            focused: focused_id == Some(active_window_id),
-        });
+        tabs.push(fallback());
     }
     tabs
 }
@@ -1084,20 +1041,31 @@ pub(crate) const fn x11_client_prefers_csd(smithay_x11_is_decorated: bool) -> bo
     smithay_x11_is_decorated
 }
 
+fn with_toplevel_ssd<T: Default>(
+    toplevel: &smithay::wayland::shell::xdg::ToplevelSurface,
+    read: impl FnOnce(&smithay::wayland::shell::xdg::XdgToplevelSurfaceRoleAttributes) -> T,
+) -> T {
+    with_states(toplevel.wl_surface(), |states| {
+        states
+            .data_map
+            .get::<XdgToplevelSurfaceData>()
+            .and_then(|mutex| mutex.lock().ok())
+            .map(|data| read(&data))
+            .unwrap_or_default()
+    })
+}
+
+fn toplevel_flags(
+    data: &smithay::wayland::shell::xdg::XdgToplevelSurfaceRoleAttributes,
+) -> (bool, bool) {
+    let prefers_csd = data.current.decoration_mode == Some(DecorationMode::ClientSide);
+    let maximized = data.current.states.contains(xdg_toplevel::State::Maximized);
+    (prefers_csd, maximized)
+}
+
 fn extract_managed_window_ssd_flags(window: &ManagedWindow) -> (bool, bool) {
     match window {
-        ManagedWindow::Wayland(toplevel) => with_states(toplevel.wl_surface(), |states| {
-            let Some(data) = states
-                .data_map
-                .get::<XdgToplevelSurfaceData>()
-                .and_then(|mutex| mutex.lock().ok())
-            else {
-                return (false, false);
-            };
-            let prefers_csd = data.current.decoration_mode == Some(DecorationMode::ClientSide);
-            let maximized = data.current.states.contains(xdg_toplevel::State::Maximized);
-            (prefers_csd, maximized)
-        }),
+        ManagedWindow::Wayland(toplevel) => with_toplevel_ssd(toplevel, toplevel_flags),
         ManagedWindow::X11(x11) => (
             x11_client_prefers_csd(x11.is_decorated()),
             x11.is_maximized(),
@@ -1107,18 +1075,10 @@ fn extract_managed_window_ssd_flags(window: &ManagedWindow) -> (bool, bool) {
 
 fn extract_managed_window_ssd_info(window: &ManagedWindow) -> (String, String, bool, bool) {
     match window {
-        ManagedWindow::Wayland(toplevel) => with_states(toplevel.wl_surface(), |states| {
-            let Some(data) = states
-                .data_map
-                .get::<XdgToplevelSurfaceData>()
-                .and_then(|mutex| mutex.lock().ok())
-            else {
-                return (String::new(), String::new(), false, false);
-            };
+        ManagedWindow::Wayland(toplevel) => with_toplevel_ssd(toplevel, |data| {
             let app_id = data.app_id.clone().unwrap_or_default();
             let title = data.title.clone().unwrap_or_default();
-            let prefers_csd = data.current.decoration_mode == Some(DecorationMode::ClientSide);
-            let maximized = data.current.states.contains(xdg_toplevel::State::Maximized);
+            let (prefers_csd, maximized) = toplevel_flags(data);
             (app_id, title, prefers_csd, maximized)
         }),
         ManagedWindow::X11(x11) => (
@@ -1160,11 +1120,7 @@ mod tests {
         let id = state.core.allocate_window_id();
         state.dispatch(Action::WindowAdded { id });
         state.dispatch(Action::SetFloatingRect { id, rect });
-        for _ in 0..180 {
-            if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
-                break;
-            }
-        }
+        settle_reconciler(state);
         id
     }
 
@@ -1194,30 +1150,20 @@ mod tests {
         }
     }
 
-    #[test]
-    fn floating_titlebar_hit_zones_route_drag_buttons_resize_and_client_pass_through() {
-        let (_display, mut state) = create_test_state(Size::new(1280, 720));
-        let rect = Rect::new(100.0, 80.0, 480.0, 320.0);
-        let win_id = add_floating_window(&mut state, rect);
-
-        let tokens = state.theme_store.snapshot().tokens.clone();
-        let metrics = SsdMetrics::from_tokens(&tokens);
-        let spec = build_ssd_window_spec(&state, win_id, None).expect("spec must exist");
-        assert_eq!(spec.style, DecorationStyle::FloatingTitlebar);
-        assert_eq!(spec.state, SsdWindowState::Focused);
-        assert!(spec.is_floating);
-
-        let layout = compute_titlebar_layout(rect.width, spec.state, &metrics);
-
-        // 1. Titlebar drag region.
+    fn assert_titlebar_drag(
+        state: &KylverState,
+        win_id: WindowId,
+        rect: Rect,
+        layout: kylver_ssd::TitlebarLayout,
+    ) {
         let drag_x = rect.x + layout.title_rect.x + 12.0;
         let drag_y = rect.y + layout.bar_rect.y + layout.bar_rect.height * 0.5;
         assert_eq!(
-            hit_test_windows_ssd(&state, drag_x, drag_y),
+            hit_test_windows_ssd(state, drag_x, drag_y),
             Some((win_id, SsdHitZone::TitlebarDrag))
         );
         assert_eq!(
-            route_ssd_button_press(&state, drag_x, drag_y, true),
+            route_ssd_button_press(state, drag_x, drag_y, true),
             SsdPointerOutcome::HandledAction {
                 window_id: win_id,
                 zone: SsdHitZone::TitlebarDrag,
@@ -1230,29 +1176,19 @@ mod tests {
                 close_window: false,
             }
         );
+    }
 
-        // 2. Close button.
-        let close_btn = layout.close_button.expect("close button must fit");
-        let close_x = rect.x + close_btn.x + close_btn.width * 0.5;
-        let close_y = rect.y + close_btn.y + close_btn.height * 0.5;
-        assert_eq!(
-            route_ssd_button_press(&state, close_x, close_y, true),
-            SsdPointerOutcome::HandledAction {
-                window_id: win_id,
-                zone: SsdHitZone::ButtonClose,
-                action: None,
-                start_move: false,
-                start_resize: None,
-                close_window: true,
-            }
-        );
-
-        // 3. Float toggle button.
+    fn assert_titlebar_buttons(
+        state: &KylverState,
+        win_id: WindowId,
+        rect: Rect,
+        layout: kylver_ssd::TitlebarLayout,
+    ) {
         let float_btn = layout.float_button.expect("float button must fit");
         let float_x = rect.x + float_btn.x + float_btn.width * 0.5;
         let float_y = rect.y + float_btn.y + float_btn.height * 0.5;
         assert_eq!(
-            route_ssd_button_press(&state, float_x, float_y, true),
+            route_ssd_button_press(state, float_x, float_y, true),
             SsdPointerOutcome::HandledAction {
                 window_id: win_id,
                 zone: SsdHitZone::ButtonFloat,
@@ -1263,12 +1199,12 @@ mod tests {
             }
         );
 
-        // 4. Maximize button dispatches real maximize (not fullscreen).
+        // Maximize dispatches real maximize (not fullscreen).
         let max_btn = layout.maximize_button.expect("maximize button must fit");
         let max_x = rect.x + max_btn.x + max_btn.width * 0.5;
         let max_y = rect.y + max_btn.y + max_btn.height * 0.5;
         assert_eq!(
-            route_ssd_button_press(&state, max_x, max_y, true),
+            route_ssd_button_press(state, max_x, max_y, true),
             SsdPointerOutcome::HandledAction {
                 window_id: win_id,
                 zone: SsdHitZone::ButtonMaximize,
@@ -1281,12 +1217,13 @@ mod tests {
                 close_window: false,
             }
         );
+    }
 
-        // 5. Right-edge resize handle.
+    fn assert_resize_handles(state: &KylverState, win_id: WindowId, rect: Rect) {
         let resize_x = rect.x + rect.width - 2.0;
         let resize_y = rect.y + rect.height * 0.5;
         assert_eq!(
-            route_ssd_button_press(&state, resize_x, resize_y, true),
+            route_ssd_button_press(state, resize_x, resize_y, true),
             SsdPointerOutcome::HandledAction {
                 window_id: win_id,
                 zone: SsdHitZone::BorderResize(ResizeEdge::Right),
@@ -1301,11 +1238,10 @@ mod tests {
             }
         );
 
-        // 6. Bottom-right corner resize handle.
         let corner_x = rect.x + rect.width - 2.0;
         let corner_y = rect.y + rect.height - 2.0;
         assert_eq!(
-            route_ssd_button_press(&state, corner_x, corner_y, true),
+            route_ssd_button_press(state, corner_x, corner_y, true),
             SsdPointerOutcome::HandledAction {
                 window_id: win_id,
                 zone: SsdHitZone::BorderResize(ResizeEdge::BottomRight),
@@ -1324,8 +1260,44 @@ mod tests {
                 close_window: false,
             }
         );
+    }
 
-        // 7. Client content area passes through untouched.
+    #[test]
+    fn floating_titlebar_hit_zones_route_drag_buttons_resize_and_client_pass_through() {
+        let (_display, mut state) = create_test_state(Size::new(1280, 720));
+        let rect = Rect::new(100.0, 80.0, 480.0, 320.0);
+        let win_id = add_floating_window(&mut state, rect);
+
+        let tokens = state.theme_store.snapshot().tokens.clone();
+        let metrics = SsdMetrics::from_tokens(&tokens);
+        let spec = build_ssd_window_spec(&state, win_id, None).expect("spec must exist");
+        assert_eq!(spec.style, DecorationStyle::FloatingTitlebar);
+        assert_eq!(spec.state, SsdWindowState::Focused);
+        assert!(spec.is_floating);
+
+        let layout = compute_titlebar_layout(rect.width, spec.state, &metrics);
+
+        assert_titlebar_drag(&state, win_id, rect, layout);
+
+        let close_btn = layout.close_button.expect("close button must fit");
+        let close_x = rect.x + close_btn.x + close_btn.width * 0.5;
+        let close_y = rect.y + close_btn.y + close_btn.height * 0.5;
+        assert_eq!(
+            route_ssd_button_press(&state, close_x, close_y, true),
+            SsdPointerOutcome::HandledAction {
+                window_id: win_id,
+                zone: SsdHitZone::ButtonClose,
+                action: None,
+                start_move: false,
+                start_resize: None,
+                close_window: true,
+            }
+        );
+
+        assert_titlebar_buttons(&state, win_id, rect, layout);
+        assert_resize_handles(&state, win_id, rect);
+
+        // Client content area passes through untouched.
         let client_x = rect.x + rect.width * 0.5;
         let client_y = rect.y + rect.height * 0.6;
         assert_eq!(
@@ -1333,7 +1305,7 @@ mod tests {
             SsdPointerOutcome::ClientArea { window_id: win_id }
         );
 
-        // 8. Non-left click on close button focuses without closing.
+        // Non-left click on close button focuses without closing.
         assert_eq!(
             route_ssd_button_press(&state, close_x, close_y, false),
             SsdPointerOutcome::HandledAction {
@@ -1346,7 +1318,7 @@ mod tests {
             }
         );
 
-        // 9. Outside any window returns Miss.
+        // Outside any window returns Miss.
         assert_eq!(
             route_ssd_button_press(&state, 10.0, 10.0, true),
             SsdPointerOutcome::Miss
@@ -1405,11 +1377,12 @@ mod tests {
         let drag_y = rect.y + layout.bar_rect.y + layout.bar_rect.height * 0.5;
         assert!(hover.update_from_pointer(&state, drag_x, drag_y));
         assert!(!hover.update_from_pointer(&state, drag_x, drag_y));
-        assert_eq!(
-            hover.hovered(),
-            (Some(win_id), Some(SsdHitZone::TitlebarDrag))
+        assert_hover(
+            &hover,
+            win_id,
+            SsdHitZone::TitlebarDrag,
+            SsdCursorIcon::Grab,
         );
-        assert_eq!(hover.cursor_icon(), SsdCursorIcon::Grab);
 
         // Move onto close button -> Pointer.
         let close_btn = layout.close_button.expect("close button");
@@ -1458,11 +1431,7 @@ mod tests {
             Action::Relayout,
             Some(&mut tab_layout),
         );
-        for _ in 0..180 {
-            if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
-                break;
-            }
-        }
+        settle_reconciler(&mut state);
 
         let tokens = state.theme_store.snapshot().tokens.clone();
         let metrics = SsdMetrics::from_tokens(&tokens);
@@ -1571,11 +1540,7 @@ mod tests {
             id: win_id,
             fullscreen: true,
         });
-        for _ in 0..180 {
-            if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
-                break;
-            }
-        }
+        settle_reconciler(&mut state);
         for policy in [prefer_ssd, force_ssd, allow_csd] {
             let spec = build_ssd_window_spec_with_policy(&state, win_id, None, policy)
                 .expect("fullscreen window spec");
@@ -1663,11 +1628,7 @@ mod tests {
             id: win_id,
             maximized: true,
         });
-        for _ in 0..180 {
-            if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
-                break;
-            }
-        }
+        settle_reconciler(&mut state);
 
         let spec = build_ssd_window_spec(&state, win_id, None).expect("maximized spec");
         assert!(spec.is_maximized);
@@ -1779,7 +1740,7 @@ mod tests {
         for step in 0..1_000usize {
             let px = rect.x + 40.0 + ((step * 7) % 380) as f32;
             let py = rect.y + 60.0 + ((step * 11) % 220) as f32;
-            let (changed, path) = hover.update_from_pointer_traced(&state, px, py, policy);
+            let (changed, path) = hover.update_from_pointer_traced(&state, (px, py), policy);
             assert_eq!(
                 path,
                 HoverUpdatePath::FastClientArea,
@@ -1790,11 +1751,12 @@ mod tests {
                 step == 0,
                 "only the initial None -> ClientArea transition should report changed"
             );
-            assert_eq!(
-                hover.hovered(),
-                (Some(win_id), Some(SsdHitZone::ClientArea))
+            assert_hover(
+                &hover,
+                win_id,
+                SsdHitZone::ClientArea,
+                SsdCursorIcon::Default,
             );
-            assert_eq!(hover.cursor_icon(), SsdCursorIcon::Default);
         }
 
         assert_eq!(
@@ -1810,10 +1772,66 @@ mod tests {
         });
         settle_reconciler(&mut state);
         reset_spec_build_count();
-        let (changed, path) = hover.update_from_pointer_traced(&state, 4.0, 4.0, policy);
+        let (changed, path) = hover.update_from_pointer_traced(&state, (4.0, 4.0), policy);
         assert_eq!(path, HoverUpdatePath::FastClientArea);
         assert!(!changed);
         assert_eq!(spec_build_count(), 0);
+    }
+
+    fn assert_hover(hover: &SsdHoverState, id: WindowId, zone: SsdHitZone, icon: SsdCursorIcon) {
+        assert_eq!(hover.hovered(), (Some(id), Some(zone)));
+        assert_eq!(hover.cursor_icon(), icon);
+    }
+
+    fn assert_resize_reentry(
+        state: &KylverState,
+        hover: &mut SsdHoverState,
+        window: (WindowId, Rect),
+        policy: SsdNegotiationPolicy,
+    ) {
+        let (win_id, rect) = window;
+        // Enter client area via fast path.
+        let center_x = rect.x + rect.width * 0.5;
+        let center_y = rect.y + rect.height * 0.6;
+        let (changed, path) = hover.update_from_pointer_traced(state, (center_x, center_y), policy);
+        assert!(changed);
+        assert_eq!(path, HoverUpdatePath::FastClientArea);
+        assert_eq!(
+            hover.hovered(),
+            (Some(win_id), Some(SsdHitZone::ClientArea))
+        );
+
+        // Cross into the inner floating resize handle (3px from left edge: inside 2px border
+        // `content_rect`, yet inside the 6px floating `resize_handle_thickness`!).
+        let resize_margin_x = rect.x + 3.0;
+        let resize_margin_y = rect.y + rect.height * 0.5;
+        let (changed, path) =
+            hover.update_from_pointer_traced(state, (resize_margin_x, resize_margin_y), policy);
+        assert!(changed);
+        assert_eq!(path, HoverUpdatePath::FullHitTest);
+        assert_hover(
+            hover,
+            win_id,
+            SsdHitZone::BorderResize(ResizeEdge::Left),
+            SsdCursorIcon::ResizeW,
+        );
+
+        // Moving back into client area while a chrome zone is highlighted must run full update to
+        // clear the hover highlight, then subsequent client-area motion re-enters the fast path.
+        let (changed, path) = hover.update_from_pointer_traced(state, (center_x, center_y), policy);
+        assert!(changed);
+        assert_eq!(path, HoverUpdatePath::FullHitTest);
+        assert_hover(
+            hover,
+            win_id,
+            SsdHitZone::ClientArea,
+            SsdCursorIcon::Default,
+        );
+
+        let (changed, path) =
+            hover.update_from_pointer_traced(state, (center_x + 5.0, center_y + 5.0), policy);
+        assert!(!changed);
+        assert_eq!(path, HoverUpdatePath::FastClientArea);
     }
 
     #[test]
@@ -1833,49 +1851,7 @@ mod tests {
         let mut hover = SsdHoverState::new();
         reset_spec_build_count();
 
-        // Enter client area via fast path.
-        let center_x = rect.x + rect.width * 0.5;
-        let center_y = rect.y + rect.height * 0.6;
-        let (changed, path) = hover.update_from_pointer_traced(&state, center_x, center_y, policy);
-        assert!(changed);
-        assert_eq!(path, HoverUpdatePath::FastClientArea);
-        assert_eq!(
-            hover.hovered(),
-            (Some(win_id), Some(SsdHitZone::ClientArea))
-        );
-
-        // Cross into the inner floating resize handle (3px from left edge: inside 2px border
-        // `content_rect`, yet inside the 6px floating `resize_handle_thickness`!).
-        let resize_margin_x = rect.x + 3.0;
-        let resize_margin_y = rect.y + rect.height * 0.5;
-        let (changed, path) =
-            hover.update_from_pointer_traced(&state, resize_margin_x, resize_margin_y, policy);
-        assert!(changed);
-        assert_eq!(path, HoverUpdatePath::FullHitTest);
-        assert_eq!(
-            hover.hovered(),
-            (
-                Some(win_id),
-                Some(SsdHitZone::BorderResize(ResizeEdge::Left))
-            )
-        );
-        assert_eq!(hover.cursor_icon(), SsdCursorIcon::ResizeW);
-
-        // Moving back into client area while a chrome zone is highlighted must run full update to
-        // clear the hover highlight, then subsequent client-area motion re-enters the fast path.
-        let (changed, path) = hover.update_from_pointer_traced(&state, center_x, center_y, policy);
-        assert!(changed);
-        assert_eq!(path, HoverUpdatePath::FullHitTest);
-        assert_eq!(
-            hover.hovered(),
-            (Some(win_id), Some(SsdHitZone::ClientArea))
-        );
-        assert_eq!(hover.cursor_icon(), SsdCursorIcon::Default);
-
-        let (changed, path) =
-            hover.update_from_pointer_traced(&state, center_x + 5.0, center_y + 5.0, policy);
-        assert!(!changed);
-        assert_eq!(path, HoverUpdatePath::FastClientArea);
+        assert_resize_reentry(&state, &mut hover, (win_id, rect), policy);
 
         // Traverse every chrome zone + outside backdrop and verify exact parity with the
         // reference full-spec oracle.
@@ -1910,7 +1886,7 @@ mod tests {
 
         assert_eq!(spec_build_count(), 0);
         for (px, py, expected_icon) in probe_points {
-            let (_changed, path) = hover.update_from_pointer_traced(&state, px, py, policy);
+            let (_changed, path) = hover.update_from_pointer_traced(&state, (px, py), policy);
             assert_eq!(path, HoverUpdatePath::FullHitTest);
             assert_eq!(hover.cursor_icon(), expected_icon);
 
@@ -1927,23 +1903,19 @@ mod tests {
         }
     }
 
-    #[test]
-    fn fast_path_detects_overlapping_floating_window_above_focused_tiled_window() {
-        let (_display, mut state) = create_test_state(Size::new(1280, 720));
-        let policy = SsdNegotiationPolicy::default();
-
+    fn overlapping_windows(state: &mut KylverState) -> (WindowId, WindowId, Rect) {
         // Full-output tiled window (focused, low z_index) with an unfocused floating window
         // overlapping its interior at higher z_index.
         let tiled_id = state.core.allocate_window_id();
         state.dispatch(Action::WindowAdded { id: tiled_id });
-        settle_reconciler(&mut state);
+        settle_reconciler(state);
 
         let float_rect = Rect::new(300.0, 180.0, 420.0, 280.0);
-        let float_id = add_floating_window(&mut state, float_rect);
+        let float_id = add_floating_window(state, float_rect);
 
         // Refocus the tiled window underneath while keeping `float_id` stacked on top.
         state.dispatch(Action::FocusWindow { id: tiled_id });
-        settle_reconciler(&mut state);
+        settle_reconciler(state);
         assert_eq!(state.core.focused_window(), Some(tiled_id));
         let tiled_z = state.visual_pose(tiled_id).expect("tiled pose").z_index;
         let float_z = state.visual_pose(float_id).expect("float pose").z_index;
@@ -1952,11 +1924,20 @@ mod tests {
             "floating window (z={float_z}) must stack above tiled window (z={tiled_z})"
         );
 
+        (tiled_id, float_id, float_rect)
+    }
+
+    #[test]
+    fn fast_path_detects_overlapping_floating_window_above_focused_tiled_window() {
+        let (_display, mut state) = create_test_state(Size::new(1280, 720));
+        let policy = SsdNegotiationPolicy::default();
+
+        let (tiled_id, float_id, float_rect) = overlapping_windows(&mut state);
         let mut hover = SsdHoverState::new();
         reset_spec_build_count();
 
         // 1. Inside tiled window's non-overlapped client area -> fast path hits `tiled_id`.
-        let (changed, path) = hover.update_from_pointer_traced(&state, 80.0, 80.0, policy);
+        let (changed, path) = hover.update_from_pointer_traced(&state, (80.0, 80.0), policy);
         assert!(changed);
         assert_eq!(path, HoverUpdatePath::FastClientArea);
         assert_eq!(
@@ -1974,21 +1955,24 @@ mod tests {
         let float_title_y =
             float_rect.y + float_layout.bar_rect.y + float_layout.bar_rect.height * 0.5;
         let (changed, path) =
-            hover.update_from_pointer_traced(&state, float_title_x, float_title_y, policy);
+            hover.update_from_pointer_traced(&state, (float_title_x, float_title_y), policy);
         assert!(changed);
         assert_eq!(path, HoverUpdatePath::FullHitTest);
-        assert_eq!(
-            hover.hovered(),
-            (Some(float_id), Some(SsdHitZone::TitlebarDrag))
+        assert_hover(
+            &hover,
+            float_id,
+            SsdHitZone::TitlebarDrag,
+            SsdCursorIcon::Grab,
         );
-        assert_eq!(hover.cursor_icon(), SsdCursorIcon::Grab);
 
         // 3. Move onto overlapping floating window's close button -> `float_id` ButtonClose.
         let close_btn = float_layout.close_button.expect("close button");
         let (changed, path) = hover.update_from_pointer_traced(
             &state,
-            float_rect.x + close_btn.x + close_btn.width * 0.5,
-            float_rect.y + close_btn.y + close_btn.height * 0.5,
+            (
+                float_rect.x + close_btn.x + close_btn.width * 0.5,
+                float_rect.y + close_btn.y + close_btn.height * 0.5,
+            ),
             policy,
         );
         assert!(changed);
@@ -2003,7 +1987,7 @@ mod tests {
         let float_client_x = float_rect.x + float_rect.width * 0.5;
         let float_client_y = float_rect.y + float_rect.height * 0.6;
         let (changed, path) =
-            hover.update_from_pointer_traced(&state, float_client_x, float_client_y, policy);
+            hover.update_from_pointer_traced(&state, (float_client_x, float_client_y), policy);
         assert!(changed);
         assert_eq!(path, HoverUpdatePath::FullHitTest);
         assert_eq!(
@@ -2013,8 +1997,7 @@ mod tests {
 
         let (changed, path) = hover.update_from_pointer_traced(
             &state,
-            float_client_x + 4.0,
-            float_client_y + 4.0,
+            (float_client_x + 4.0, float_client_y + 4.0),
             policy,
         );
         assert!(!changed);
@@ -2034,13 +2017,15 @@ mod tests {
         let center_y = rect.y + rect.height * 0.6;
 
         // Baseline: inside client area -> fast path.
-        let (changed, path) = hover.update_from_pointer_traced(&state, center_x, center_y, policy);
+        let (changed, path) =
+            hover.update_from_pointer_traced(&state, (center_x, center_y), policy);
         assert!(changed);
         assert_eq!(path, HoverUpdatePath::FastClientArea);
 
         // 1. Active DnD disables fast-path short-circuiting.
         state.dnd_active = true;
-        let (_changed, path) = hover.update_from_pointer_traced(&state, center_x, center_y, policy);
+        let (_changed, path) =
+            hover.update_from_pointer_traced(&state, (center_x, center_y), policy);
         assert_eq!(path, HoverUpdatePath::FullHitTest);
         state.dnd_active = false;
 
@@ -2050,21 +2035,24 @@ mod tests {
             pointer: (center_x, center_y),
         });
         assert!(state.core.active_grab().is_some());
-        let (_changed, path) = hover.update_from_pointer_traced(&state, center_x, center_y, policy);
+        let (_changed, path) =
+            hover.update_from_pointer_traced(&state, (center_x, center_y), policy);
         assert_eq!(path, HoverUpdatePath::FullHitTest);
         state.dispatch(Action::EndGrab);
 
         // 3. Session lock disables fast-path short-circuiting.
         state.dispatch(Action::LockSession);
         assert!(state.core.is_locked());
-        let (_changed, path) = hover.update_from_pointer_traced(&state, center_x, center_y, policy);
+        let (_changed, path) =
+            hover.update_from_pointer_traced(&state, (center_x, center_y), policy);
         assert_eq!(path, HoverUpdatePath::FullHitTest);
         state.dispatch(Action::SessionUnlocked);
 
         // 4. Overview mode bypasses fast path and clears hover cleanly.
         state.dispatch(Action::OpenOverview);
         assert!(state.core.is_overview_active());
-        let (changed, path) = hover.update_from_pointer_traced(&state, center_x, center_y, policy);
+        let (changed, path) =
+            hover.update_from_pointer_traced(&state, (center_x, center_y), policy);
         assert!(changed);
         assert_eq!(path, HoverUpdatePath::FullHitTest);
         assert_eq!(hover.hovered(), (None, None));
@@ -2075,7 +2063,8 @@ mod tests {
 
         // 5. Re-enter client area via fast path, then move window away from pointer so pointer
         //    lands on its left resize edge: geometry change takes effect immediately.
-        let (changed, path) = hover.update_from_pointer_traced(&state, center_x, center_y, policy);
+        let (changed, path) =
+            hover.update_from_pointer_traced(&state, (center_x, center_y), policy);
         assert!(changed);
         assert_eq!(path, HoverUpdatePath::FastClientArea);
 
@@ -2085,7 +2074,8 @@ mod tests {
         });
         settle_reconciler(&mut state);
 
-        let (changed, path) = hover.update_from_pointer_traced(&state, center_x, center_y, policy);
+        let (changed, path) =
+            hover.update_from_pointer_traced(&state, (center_x, center_y), policy);
         assert!(changed);
         assert_eq!(path, HoverUpdatePath::FullHitTest);
         assert_eq!(
@@ -2097,135 +2087,127 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fast_path_respects_obstructing_shell_panel_and_allows_background_or_hud_panels() {
-        use std::os::unix::net::UnixStream;
-        use std::sync::Arc;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
 
-        use kylver_protocol::wayland::client::{
-            kylver_shell_manager_v1::{
-                self, KylverShellManagerV1, PanelLayer as ClientLayer, PanelRole as ClientRole,
-            },
-            kylver_shell_panel_v1::{self, KylverShellPanelV1},
-        };
-        use wayland_client::{
-            Connection, Dispatch, QueueHandle,
-            protocol::{
-                wl_compositor::{self, WlCompositor},
-                wl_registry::{self, WlRegistry},
-                wl_surface::{self, WlSurface as ClientWlSurface},
-            },
-        };
+    use kylver_protocol::wayland::client::{
+        kylver_shell_manager_v1::{
+            KylverShellManagerV1, PanelLayer as ClientLayer, PanelRole as ClientRole,
+        },
+        kylver_shell_panel_v1::KylverShellPanelV1,
+    };
+    use wayland_client::{
+        Connection, Dispatch, QueueHandle,
+        protocol::{
+            wl_compositor::WlCompositor,
+            wl_region::WlRegion,
+            wl_registry::{self, WlRegistry},
+            wl_surface::WlSurface as ClientWlSurface,
+        },
+    };
+    struct TestPanelClient {
+        compositor_version: u32,
+        manager_version: u32,
+        compositor: Option<WlCompositor>,
+        manager: Option<KylverShellManagerV1>,
+    }
 
-        #[derive(Default)]
-        struct TestPanelClient {
-            compositor: Option<WlCompositor>,
-            manager: Option<KylverShellManagerV1>,
-        }
-
-        impl Dispatch<WlRegistry, ()> for TestPanelClient {
-            fn event(
-                state: &mut Self,
-                registry: &WlRegistry,
-                event: wl_registry::Event,
-                (): &(),
-                _conn: &Connection,
-                qh: &QueueHandle<Self>,
-            ) {
-                if let wl_registry::Event::Global {
-                    name,
-                    interface,
-                    version,
-                } = event
-                {
-                    match interface.as_str() {
-                        "wl_compositor" => {
-                            state.compositor = Some(registry.bind::<WlCompositor, _, _>(
-                                name,
-                                version.min(5),
-                                qh,
-                                (),
-                            ));
-                        }
-                        "kylver_shell_manager_v1" => {
-                            state.manager = Some(registry.bind::<KylverShellManagerV1, _, _>(
-                                name,
-                                version.min(1),
-                                qh,
-                                (),
-                            ));
-                        }
-                        _ => {}
+    impl Dispatch<WlRegistry, ()> for TestPanelClient {
+        fn event(
+            state: &mut Self,
+            registry: &WlRegistry,
+            event: wl_registry::Event,
+            (): &(),
+            _conn: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor = Some(registry.bind::<WlCompositor, _, _>(
+                            name,
+                            version.min(state.compositor_version),
+                            qh,
+                            (),
+                        ));
                     }
+                    "kylver_shell_manager_v1" => {
+                        state.manager = Some(registry.bind::<KylverShellManagerV1, _, _>(
+                            name,
+                            version.min(state.manager_version),
+                            qh,
+                            (),
+                        ));
+                    }
+                    _ => {}
                 }
             }
         }
-        impl Dispatch<WlCompositor, ()> for TestPanelClient {
-            fn event(
-                _: &mut Self,
-                _: &WlCompositor,
-                _: wl_compositor::Event,
-                (): &(),
-                _: &Connection,
-                _: &QueueHandle<Self>,
-            ) {
-            }
-        }
-        impl Dispatch<ClientWlSurface, ()> for TestPanelClient {
-            fn event(
-                _: &mut Self,
-                _: &ClientWlSurface,
-                _: wl_surface::Event,
-                (): &(),
-                _: &Connection,
-                _: &QueueHandle<Self>,
-            ) {
-            }
-        }
-        impl Dispatch<KylverShellManagerV1, ()> for TestPanelClient {
-            fn event(
-                _: &mut Self,
-                _: &KylverShellManagerV1,
-                _: kylver_shell_manager_v1::Event,
-                (): &(),
-                _: &Connection,
-                _: &QueueHandle<Self>,
-            ) {
-            }
-        }
-        impl Dispatch<KylverShellPanelV1, ()> for TestPanelClient {
-            fn event(
-                _: &mut Self,
-                _: &KylverShellPanelV1,
-                _: kylver_shell_panel_v1::Event,
-                (): &(),
-                _: &Connection,
-                _: &QueueHandle<Self>,
-            ) {
+    }
+
+    wayland_client::delegate_noop!(TestPanelClient: ignore WlCompositor);
+    wayland_client::delegate_noop!(TestPanelClient: ignore ClientWlSurface);
+    wayland_client::delegate_noop!(TestPanelClient: ignore WlRegion);
+    wayland_client::delegate_noop!(TestPanelClient: ignore KylverShellManagerV1);
+    wayland_client::delegate_noop!(TestPanelClient: ignore KylverShellPanelV1);
+
+    struct PanelConnection {
+        _registry: WlRegistry,
+        client: TestPanelClient,
+        queue: wayland_client::EventQueue<TestPanelClient>,
+        conn: Connection,
+        _server_client: smithay::reexports::wayland_server::Client,
+        rounds: usize,
+    }
+
+    impl PanelConnection {
+        fn new(
+            display: &Display<KylverState>,
+            compositor_version: u32,
+            manager_version: u32,
+            rounds: usize,
+        ) -> Self {
+            let (server_stream, client_stream) = UnixStream::pair().expect("unix stream pair");
+            let _server_client = display
+                .handle()
+                .insert_client(
+                    server_stream,
+                    Arc::new(crate::state::ClientState::trusted_shell()),
+                )
+                .expect("insert trusted shell client");
+            let conn = Connection::from_socket(client_stream).expect("client connection");
+            let queue = conn.new_event_queue::<TestPanelClient>();
+            let qh = queue.handle();
+            let _registry = conn.display().get_registry(&qh, ());
+            Self {
+                _server_client,
+                _registry,
+                conn,
+                queue,
+                client: TestPanelClient {
+                    compositor_version,
+                    manager_version,
+                    compositor: None,
+                    manager: None,
+                },
+                rounds,
             }
         }
 
-        let (mut display, mut state) = create_test_state(Size::new(1280, 720));
-        let (server_stream, client_stream) = UnixStream::pair().expect("unix stream pair");
-        let _server_client = display
-            .handle()
-            .insert_client(
-                server_stream,
-                Arc::new(crate::state::ClientState::trusted_shell()),
-            )
-            .expect("insert trusted shell client");
-        let conn = Connection::from_socket(client_stream).expect("client connection");
-        let mut queue = conn.new_event_queue::<TestPanelClient>();
-        let qh = queue.handle();
-        let mut client = TestPanelClient::default();
-        let _registry = conn.display().get_registry(&qh, ());
-
-        let pump = |display: &mut Display<KylverState>,
-                    state: &mut KylverState,
-                    conn: &Connection,
-                    queue: &mut wayland_client::EventQueue<TestPanelClient>,
-                    client: &mut TestPanelClient| {
-            for _ in 0..4 {
+        fn pump(&mut self, display: &mut Display<KylverState>, state: &mut KylverState) {
+            let Self {
+                conn,
+                queue,
+                client,
+                rounds,
+                ..
+            } = self;
+            for _ in 0..*rounds {
                 let _ = conn.flush();
                 let _ = display.dispatch_clients(state);
                 let _ = display.flush_clients();
@@ -2235,11 +2217,37 @@ mod tests {
                 }
                 let _ = queue.dispatch_pending(client);
             }
-        };
+        }
+    }
 
-        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
-        let compositor = client.compositor.as_ref().expect("wl_compositor");
-        let manager = client.manager.as_ref().expect("kylver_shell_manager_v1");
+    fn assert_fast_entry(
+        state: &KylverState,
+        hover: &mut SsdHoverState,
+        win_id: WindowId,
+        point: (f32, f32),
+    ) {
+        let (changed, path) =
+            hover.update_from_pointer_traced(state, point, SsdNegotiationPolicy::default());
+        assert!(changed);
+        assert_eq!(path, HoverUpdatePath::FastClientArea);
+        assert_eq!(
+            hover.hovered(),
+            (Some(win_id), Some(SsdHitZone::ClientArea))
+        );
+    }
+
+    #[test]
+    fn fast_path_respects_obstructing_shell_panel_and_allows_background_or_hud_panels() {
+        let (mut display, mut state) = create_test_state(Size::new(1280, 720));
+        let mut panels = PanelConnection::new(&display, 5, 1, 4);
+        let qh = panels.queue.handle();
+        panels.pump(&mut display, &mut state);
+        let compositor = panels.client.compositor.as_ref().expect("wl_compositor");
+        let manager = panels
+            .client
+            .manager
+            .as_ref()
+            .expect("kylver_shell_manager_v1");
 
         // Background panel covering the whole output (must NOT block fast path).
         let bg_surface = compositor.create_surface(&qh, ());
@@ -2283,7 +2291,7 @@ mod tests {
         top_panel.set_geometry(300, 150, 200, 110);
         top_panel.set_visible(1);
 
-        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        panels.pump(&mut display, &mut state);
 
         let rect = Rect::new(100.0, 80.0, 480.0, 320.0);
         let win_id = add_floating_window(&mut state, rect);
@@ -2291,174 +2299,27 @@ mod tests {
         let mut hover = SsdHoverState::new();
 
         // Point inside window + Background + Hud panels (outside interactive Top panel) -> fast path.
-        let (changed, path) = hover.update_from_pointer_traced(&state, 180.0, 180.0, policy);
-        assert!(changed);
-        assert_eq!(path, HoverUpdatePath::FastClientArea);
-        assert_eq!(
-            hover.hovered(),
-            (Some(win_id), Some(SsdHitZone::ClientArea))
-        );
+        assert_fast_entry(&state, &mut hover, win_id, (180.0, 180.0));
         assert!(!has_obstructing_panel_at(&state, 180.0, 180.0));
 
         // Point covered by interactive Top launcher panel -> fast path declines!
         assert!(has_obstructing_panel_at(&state, 360.0, 200.0));
-        let (_changed, path) = hover.update_from_pointer_traced(&state, 360.0, 200.0, policy);
+        let (_changed, path) = hover.update_from_pointer_traced(&state, (360.0, 200.0), policy);
         assert_eq!(path, HoverUpdatePath::FullHitTest);
     }
 
     #[test]
     fn has_obstructing_panel_at_honors_wl_surface_input_region() {
-        use std::os::unix::net::UnixStream;
-        use std::sync::Arc;
-
-        use kylver_protocol::wayland::client::{
-            kylver_shell_manager_v1::{
-                self, KylverShellManagerV1, PanelLayer as ClientLayer, PanelRole as ClientRole,
-            },
-            kylver_shell_panel_v1::{self, KylverShellPanelV1},
-        };
-        use wayland_client::protocol::{
-            wl_compositor::{self, WlCompositor},
-            wl_region::{self, WlRegion},
-            wl_registry,
-            wl_surface::{self, WlSurface as ClientWlSurface},
-        };
-        use wayland_client::{Connection, Dispatch, QueueHandle};
-
-        #[derive(Default)]
-        struct ToastPanelClient {
-            compositor: Option<WlCompositor>,
-            manager: Option<KylverShellManagerV1>,
-        }
-
-        impl Dispatch<wl_registry::WlRegistry, ()> for ToastPanelClient {
-            fn event(
-                state: &mut Self,
-                registry: &wl_registry::WlRegistry,
-                event: wl_registry::Event,
-                (): &(),
-                _: &Connection,
-                qh: &QueueHandle<Self>,
-            ) {
-                if let wl_registry::Event::Global {
-                    name,
-                    interface,
-                    version,
-                } = event
-                {
-                    match interface.as_str() {
-                        "wl_compositor" => {
-                            state.compositor = Some(registry.bind::<WlCompositor, _, _>(
-                                name,
-                                version.min(6),
-                                qh,
-                                (),
-                            ));
-                        }
-                        "kylver_shell_manager_v1" => {
-                            state.manager = Some(registry.bind::<KylverShellManagerV1, _, _>(
-                                name,
-                                version.min(5),
-                                qh,
-                                (),
-                            ));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        impl Dispatch<WlCompositor, ()> for ToastPanelClient {
-            fn event(
-                _: &mut Self,
-                _: &WlCompositor,
-                _: wl_compositor::Event,
-                (): &(),
-                _: &Connection,
-                _: &QueueHandle<Self>,
-            ) {
-            }
-        }
-        impl Dispatch<ClientWlSurface, ()> for ToastPanelClient {
-            fn event(
-                _: &mut Self,
-                _: &ClientWlSurface,
-                _: wl_surface::Event,
-                (): &(),
-                _: &Connection,
-                _: &QueueHandle<Self>,
-            ) {
-            }
-        }
-        impl Dispatch<WlRegion, ()> for ToastPanelClient {
-            fn event(
-                _: &mut Self,
-                _: &WlRegion,
-                _: wl_region::Event,
-                (): &(),
-                _: &Connection,
-                _: &QueueHandle<Self>,
-            ) {
-            }
-        }
-        impl Dispatch<KylverShellManagerV1, ()> for ToastPanelClient {
-            fn event(
-                _: &mut Self,
-                _: &KylverShellManagerV1,
-                _: kylver_shell_manager_v1::Event,
-                (): &(),
-                _: &Connection,
-                _: &QueueHandle<Self>,
-            ) {
-            }
-        }
-        impl Dispatch<KylverShellPanelV1, ()> for ToastPanelClient {
-            fn event(
-                _: &mut Self,
-                _: &KylverShellPanelV1,
-                _: kylver_shell_panel_v1::Event,
-                (): &(),
-                _: &Connection,
-                _: &QueueHandle<Self>,
-            ) {
-            }
-        }
-
         let (mut display, mut state) = create_test_state(Size::new(1280, 720));
-        let (server_stream, client_stream) = UnixStream::pair().expect("unix stream pair");
-        let _server_client = display
-            .handle()
-            .insert_client(
-                server_stream,
-                Arc::new(crate::state::ClientState::trusted_shell()),
-            )
-            .expect("insert trusted shell client");
-        let conn = Connection::from_socket(client_stream).expect("client connection");
-        let mut queue = conn.new_event_queue::<ToastPanelClient>();
-        let qh = queue.handle();
-        let mut client = ToastPanelClient::default();
-        let _registry = conn.display().get_registry(&qh, ());
-
-        let pump = |display: &mut Display<KylverState>,
-                    state: &mut KylverState,
-                    conn: &Connection,
-                    queue: &mut wayland_client::EventQueue<ToastPanelClient>,
-                    client: &mut ToastPanelClient| {
-            for _ in 0..6 {
-                let _ = conn.flush();
-                let _ = display.dispatch_clients(state);
-                let _ = display.flush_clients();
-                let _ = queue.dispatch_pending(client);
-                if let Some(guard) = conn.prepare_read() {
-                    let _ = guard.read();
-                }
-                let _ = queue.dispatch_pending(client);
-            }
-        };
-
-        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
-        let compositor = client.compositor.clone().expect("wl_compositor");
-        let manager = client.manager.clone().expect("kylver_shell_manager_v1");
+        let mut panels = PanelConnection::new(&display, 6, 5, 6);
+        let qh = panels.queue.handle();
+        panels.pump(&mut display, &mut state);
+        let compositor = panels.client.compositor.clone().expect("wl_compositor");
+        let manager = panels
+            .client
+            .manager
+            .clone()
+            .expect("kylver_shell_manager_v1");
 
         // Full-screen Overlay notification toast surface with input restricted to `(886, 52, 380, 90)`.
         let toast_surface = compositor.create_surface(&qh, ());
@@ -2479,7 +2340,7 @@ mod tests {
         region.destroy();
         toast_panel.set_visible(1);
 
-        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        panels.pump(&mut display, &mut state);
 
         let rect = Rect::new(100.0, 60.0, 960.0, 500.0);
         let win_id = add_floating_window(&mut state, rect);
@@ -2488,17 +2349,11 @@ mod tests {
 
         // Point inside window client area (outside toast card) must NOT be obstructed by toast overlay.
         assert!(!has_obstructing_panel_at(&state, 300.0, 200.0));
-        let (changed, path) = hover.update_from_pointer_traced(&state, 300.0, 200.0, policy);
-        assert!(changed);
-        assert_eq!(path, HoverUpdatePath::FastClientArea);
-        assert_eq!(
-            hover.hovered(),
-            (Some(win_id), Some(SsdHitZone::ClientArea))
-        );
+        assert_fast_entry(&state, &mut hover, win_id, (300.0, 200.0));
 
         // Point inside toast card MUST obstruct SSD hover/fast-path.
         assert!(has_obstructing_panel_at(&state, 920.0, 100.0));
-        let (_changed, path) = hover.update_from_pointer_traced(&state, 920.0, 100.0, policy);
+        let (_changed, path) = hover.update_from_pointer_traced(&state, (920.0, 100.0), policy);
         assert_eq!(path, HoverUpdatePath::FullHitTest);
 
         // Clearing toast input region to empty makes `(920, 100)` pass through cleanly too.
@@ -2506,7 +2361,7 @@ mod tests {
         toast_surface.set_input_region(Some(&empty));
         toast_surface.commit();
         empty.destroy();
-        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        panels.pump(&mut display, &mut state);
         assert!(!has_obstructing_panel_at(&state, 920.0, 100.0));
     }
 
@@ -2578,6 +2433,101 @@ mod tests {
         );
     }
 
+    fn assert_tab_metadata(tab: &SsdTabItem, id: WindowId, title: &str, app_id: &str) {
+        assert_eq!(tab.window_id, id);
+        assert_eq!(tab.title, title);
+        assert_eq!(tab.app_id, app_id);
+    }
+
+    fn assert_initial_tabs(
+        state: &KylverState,
+        w1: WindowId,
+        w2: WindowId,
+    ) -> (WindowPose, SsdWindowSpec) {
+        let w1_pose = state.visual_pose(w1).expect("w1 pose");
+        let w2_pose = state.visual_pose(w2).expect("w2 pose");
+        assert!(!w1_pose.hidden);
+        assert!(w2_pose.hidden);
+        assert_eq!(w1_pose.decorations, DecorationStyle::TabStrip);
+        let strip = w1_pose.tab_strip.as_ref().expect("w1 pose tab_strip");
+        assert_eq!(
+            strip
+                .tabs
+                .iter()
+                .map(|t| (t.id, t.active))
+                .collect::<Vec<_>>(),
+            vec![(w1, true), (w2, false)]
+        );
+        // Titlebar spec for W1 MUST list both W1 and hidden background tab W2 (not [W1] alone).
+        let spec = build_ssd_window_spec(state, w1, None).expect("w1 spec");
+        assert_eq!(spec.style, DecorationStyle::TabStrip);
+        assert_eq!(spec.tabs.len(), 2);
+        assert_eq!(
+            count_tab_strip_items(state, w1, 1, &w1_pose),
+            spec.tabs.len()
+        );
+        assert_tab_metadata(&spec.tabs[0], w1, "Alpha", "org.test.alpha");
+        assert!(spec.tabs[0].active);
+        assert!(spec.tabs[0].focused);
+        assert_tab_metadata(&spec.tabs[1], w2, "Beta", "org.test.beta");
+        assert!(!spec.tabs[1].active);
+        assert!(!spec.tabs[1].focused);
+        (w1_pose, spec)
+    }
+
+    struct TabBar<'a> {
+        state: &'a KylverState,
+        rect: Rect,
+        slots: Vec<kylver_ssd::TabSlotLayout>,
+    }
+
+    impl TabBar<'_> {
+        fn select_point(&self, index: usize) -> (f32, f32) {
+            let slot = self.slots[index].rect;
+            (
+                self.rect.x + slot.x + 12.0,
+                self.rect.y + slot.y + slot.height * 0.5,
+            )
+        }
+
+        fn assert_select(&self, index: usize, id: WindowId) -> SsdPointerOutcome {
+            let (x, y) = self.select_point(index);
+            let outcome = route_ssd_button_press(self.state, x, y, true);
+            assert_eq!(
+                outcome,
+                SsdPointerOutcome::HandledAction {
+                    window_id: id,
+                    zone: SsdHitZone::TabSelect(index),
+                    action: Some(Action::FocusWindow { id }),
+                    start_move: false,
+                    start_resize: None,
+                    close_window: false
+                }
+            );
+            outcome
+        }
+
+        fn assert_close(&self, index: usize, id: WindowId, message: &str) {
+            let close = self.slots[index].close_button.expect(message);
+            assert_eq!(
+                route_ssd_button_press(
+                    self.state,
+                    self.rect.x + close.x + close.width * 0.5,
+                    self.rect.y + close.y + close.height * 0.5,
+                    true
+                ),
+                SsdPointerOutcome::HandledAction {
+                    window_id: id,
+                    zone: SsdHitZone::TabClose(index),
+                    action: None,
+                    start_move: false,
+                    start_resize: None,
+                    close_window: true
+                }
+            );
+        }
+    }
+
     #[test]
     fn scroll_single_tabbed_column_lists_all_column_tabs_including_hidden_background_tab() {
         let (_display, mut state, mut scroll) = create_scroll_test_state(Size::new(1280, 720));
@@ -2589,50 +2539,19 @@ mod tests {
         run_scroll_cmd(&mut state, &mut scroll, "toggle_column_tabbed_display");
         settle_reconciler(&mut state);
 
-        let w1_pose = state.visual_pose(w1).expect("w1 pose");
-        let w2_pose = state.visual_pose(w2).expect("w2 pose");
-        assert!(!w1_pose.hidden);
-        assert!(w2_pose.hidden);
-        assert_eq!(w1_pose.decorations, DecorationStyle::TabStrip);
-        assert_eq!(
-            w1_pose
-                .tab_strip
-                .as_ref()
-                .expect("w1 pose tab_strip")
-                .tabs
-                .iter()
-                .map(|t| (t.id, t.active))
-                .collect::<Vec<_>>(),
-            vec![(w1, true), (w2, false)]
-        );
-
-        // Titlebar spec for W1 MUST list both W1 and hidden background tab W2 (not [W1] alone).
-        let spec = build_ssd_window_spec(&state, w1, None).expect("w1 spec");
-        assert_eq!(spec.style, DecorationStyle::TabStrip);
-        assert_eq!(spec.tabs.len(), 2);
-        assert_eq!(
-            count_tab_strip_items(&state, w1, 1, &w1_pose),
-            spec.tabs.len()
-        );
-        assert_eq!(spec.tabs[0].window_id, w1);
-        assert_eq!(spec.tabs[0].title, "Alpha");
-        assert_eq!(spec.tabs[0].app_id, "org.test.alpha");
-        assert!(spec.tabs[0].active);
-        assert!(spec.tabs[0].focused);
-        assert_eq!(spec.tabs[1].window_id, w2);
-        assert_eq!(spec.tabs[1].title, "Beta");
-        assert_eq!(spec.tabs[1].app_id, "org.test.beta");
-        assert!(!spec.tabs[1].active);
-        assert!(!spec.tabs[1].focused);
-
+        let (w1_pose, spec) = assert_initial_tabs(&state, w1, w2);
         // Hit-testing tab slot 1 in W1's titlebar must return TabSelect(1) with zero spec builds.
         let tokens = state.theme_store.snapshot().tokens.clone();
         let metrics = SsdMetrics::from_tokens(&tokens);
         let slots = compute_tab_strip_layout(w1_pose.rect.width, spec.state, 2, &metrics);
         assert_eq!(slots.len(), 2);
 
-        let tab1_x = w1_pose.rect.x + slots[1].rect.x + 12.0;
-        let tab1_y = w1_pose.rect.y + slots[1].rect.y + slots[1].rect.height * 0.5;
+        let bar = TabBar {
+            state: &state,
+            rect: w1_pose.rect,
+            slots,
+        };
+        let (tab1_x, tab1_y) = bar.select_point(1);
         reset_spec_build_count();
         assert_eq!(
             hit_test_windows_ssd(&state, tab1_x, tab1_y),
@@ -2645,19 +2564,7 @@ mod tests {
         );
 
         // Clicking tab slot 1 routes to FocusWindow(w2), unhiding and activating w2.
-        let outcome = route_ssd_button_press(&state, tab1_x, tab1_y, true);
-        assert_eq!(
-            outcome,
-            SsdPointerOutcome::HandledAction {
-                window_id: w2,
-                zone: SsdHitZone::TabSelect(1),
-                action: Some(Action::FocusWindow { id: w2 }),
-                start_move: false,
-                start_resize: None,
-                close_window: false,
-            }
-        );
-
+        let outcome = bar.assert_select(1, w2);
         let SsdPointerOutcome::HandledAction {
             action: Some(focus_w2),
             ..
@@ -2686,40 +2593,127 @@ mod tests {
 
         // Close buttons on tab 0 and tab 1 target w1 and w2 respectively.
         let slots_after = compute_tab_strip_layout(w2_after.rect.width, w2_spec.state, 2, &metrics);
-        let close0 = slots_after[0].close_button.expect("tab 0 close button");
+        let bar = TabBar {
+            state: &state,
+            rect: w2_after.rect,
+            slots: slots_after,
+        };
+        bar.assert_close(0, w1, "tab 0 close button");
+        bar.assert_close(1, w2, "tab 1 close button");
+    }
+
+    fn assert_column(state: &KylverState, active: &WindowPose, hidden: &[(WindowId, &str)]) {
+        assert!(!active.hidden);
+        for &(id, message) in hidden {
+            assert!(state.visual_pose(id).expect(message).hidden);
+        }
+    }
+
+    fn assert_column_specs(
+        state: &KylverState,
+        [w1, w2, w3, w4, w5]: [WindowId; 5],
+        w1_pose: &WindowPose,
+        w3_pose: &WindowPose,
+    ) -> (SsdWindowSpec, SsdWindowSpec) {
+        // Column A's SSD spec lists ONLY [W1, W2]; Column B's lists ONLY [W3, W4, W5].
+        let col_a_spec = build_ssd_window_spec(state, w1, None).expect("col A spec");
+        assert_eq!(col_a_spec.style, DecorationStyle::TabStrip);
+        assert_eq!(count_tab_strip_items(state, w1, 1, w1_pose), 2);
         assert_eq!(
-            route_ssd_button_press(
-                &state,
-                w2_after.rect.x + close0.x + close0.width * 0.5,
-                w2_after.rect.y + close0.y + close0.height * 0.5,
-                true,
-            ),
-            SsdPointerOutcome::HandledAction {
-                window_id: w1,
-                zone: SsdHitZone::TabClose(0),
-                action: None,
-                start_move: false,
-                start_resize: None,
-                close_window: true,
-            }
+            col_a_spec
+                .tabs
+                .iter()
+                .map(|t| (t.window_id, t.title.as_str(), t.active, t.focused))
+                .collect::<Vec<_>>(),
+            vec![(w1, "ColA-1", true, false), (w2, "ColA-2", false, false)]
         );
-        let close1 = slots_after[1].close_button.expect("tab 1 close button");
+
+        let col_b_spec = build_ssd_window_spec(state, w3, None).expect("col B spec");
+        assert_eq!(col_b_spec.style, DecorationStyle::TabStrip);
+        assert_eq!(count_tab_strip_items(state, w3, 1, w3_pose), 3);
         assert_eq!(
-            route_ssd_button_press(
-                &state,
-                w2_after.rect.x + close1.x + close1.width * 0.5,
-                w2_after.rect.y + close1.y + close1.height * 0.5,
-                true,
-            ),
-            SsdPointerOutcome::HandledAction {
-                window_id: w2,
-                zone: SsdHitZone::TabClose(1),
-                action: None,
-                start_move: false,
-                start_resize: None,
-                close_window: true,
-            }
+            col_b_spec
+                .tabs
+                .iter()
+                .map(|t| (t.window_id, t.title.as_str(), t.active, t.focused))
+                .collect::<Vec<_>>(),
+            vec![
+                (w3, "ColB-1", true, true),
+                (w4, "ColB-2", false, false),
+                (w5, "ColB-3", false, false),
+            ]
         );
+
+        (col_a_spec, col_b_spec)
+    }
+
+    fn assert_focused_column(state: &KylverState, active: WindowId, previous: WindowId) {
+        assert_eq!(state.core.focused_window(), Some(active));
+        assert!(
+            !state
+                .visual_pose(active)
+                .expect("selected tab visible")
+                .hidden
+        );
+        assert!(
+            state
+                .visual_pose(previous)
+                .expect("previous tab hidden")
+                .hidden
+        );
+    }
+
+    fn assert_column_clicks(
+        state: &KylverState,
+        [w1, w2, w3, w4, w5]: [WindowId; 5],
+    ) -> SsdMetrics {
+        let w1_pose = state.visual_pose(w1).expect("w1 pose");
+        let w3_pose = state.visual_pose(w3).expect("w3 pose");
+        assert_column(state, &w1_pose, &[(w2, "w2 pose")]);
+        assert_column(state, &w3_pose, &[(w4, "w4 pose"), (w5, "w5 pose")]);
+        assert_eq!(state.core.focused_window(), Some(w3));
+        let (col_a_spec, col_b_spec) =
+            assert_column_specs(state, [w1, w2, w3, w4, w5], &w1_pose, &w3_pose);
+        let tokens = state.theme_store.snapshot().tokens.clone();
+        let metrics = SsdMetrics::from_tokens(&tokens);
+
+        // Verify hover fast-path in client area and zero-spec-build hit-testing on tab strip.
+        let policy = SsdNegotiationPolicy::default();
+        let mut hover = SsdHoverState::new();
+        reset_spec_build_count();
+        let (_, path) = hover.update_from_pointer_traced(
+            state,
+            (
+                w3_pose.rect.x + w3_pose.rect.width * 0.5,
+                w3_pose.rect.y + w3_pose.rect.height * 0.6,
+            ),
+            policy,
+        );
+        assert_eq!(path, HoverUpdatePath::FastClientArea);
+        assert_eq!(spec_build_count(), 0);
+
+        // Click tab 1 on Column A (W1's titlebar) -> MUST focus W2 (NOT W3 in Column B!).
+        let col_a_slots =
+            compute_tab_strip_layout(w1_pose.rect.width, col_a_spec.state, 2, &metrics);
+        let a = TabBar {
+            state,
+            rect: w1_pose.rect,
+            slots: col_a_slots,
+        };
+        a.assert_select(1, w2);
+        a.assert_select(0, w1);
+        a.assert_close(1, w2, "col A tab 1 close button");
+        // Click tab 1 and tab 2 on Column B (W3's titlebar) -> MUST target W4 and W5!
+        let col_b_slots =
+            compute_tab_strip_layout(w3_pose.rect.width, col_b_spec.state, 3, &metrics);
+        let b = TabBar {
+            state,
+            rect: w3_pose.rect,
+            slots: col_b_slots,
+        };
+        b.assert_select(1, w4);
+        b.assert_select(2, w5);
+        metrics
     }
 
     #[test]
@@ -2743,152 +2737,11 @@ mod tests {
         run_scroll_cmd(&mut state, &mut scroll, "toggle_column_tabbed_display");
         settle_reconciler(&mut state);
 
-        let w1_pose = state.visual_pose(w1).expect("w1 pose");
-        let w3_pose = state.visual_pose(w3).expect("w3 pose");
-        assert!(!w1_pose.hidden);
-        assert!(state.visual_pose(w2).expect("w2 pose").hidden);
-        assert!(!w3_pose.hidden);
-        assert!(state.visual_pose(w4).expect("w4 pose").hidden);
-        assert!(state.visual_pose(w5).expect("w5 pose").hidden);
-        assert_eq!(state.core.focused_window(), Some(w3));
-
-        // Column A's SSD spec lists ONLY [W1, W2]; Column B's lists ONLY [W3, W4, W5].
-        let col_a_spec = build_ssd_window_spec(&state, w1, None).expect("col A spec");
-        assert_eq!(col_a_spec.style, DecorationStyle::TabStrip);
-        assert_eq!(count_tab_strip_items(&state, w1, 1, &w1_pose), 2);
-        assert_eq!(
-            col_a_spec
-                .tabs
-                .iter()
-                .map(|t| (t.window_id, t.title.as_str(), t.active, t.focused))
-                .collect::<Vec<_>>(),
-            vec![(w1, "ColA-1", true, false), (w2, "ColA-2", false, false)]
-        );
-
-        let col_b_spec = build_ssd_window_spec(&state, w3, None).expect("col B spec");
-        assert_eq!(col_b_spec.style, DecorationStyle::TabStrip);
-        assert_eq!(count_tab_strip_items(&state, w3, 1, &w3_pose), 3);
-        assert_eq!(
-            col_b_spec
-                .tabs
-                .iter()
-                .map(|t| (t.window_id, t.title.as_str(), t.active, t.focused))
-                .collect::<Vec<_>>(),
-            vec![
-                (w3, "ColB-1", true, true),
-                (w4, "ColB-2", false, false),
-                (w5, "ColB-3", false, false),
-            ]
-        );
-
-        let tokens = state.theme_store.snapshot().tokens.clone();
-        let metrics = SsdMetrics::from_tokens(&tokens);
-
-        // Verify hover fast-path in client area and zero-spec-build hit-testing on tab strip.
-        let policy = SsdNegotiationPolicy::default();
-        let mut hover = SsdHoverState::new();
-        reset_spec_build_count();
-        let (_, path) = hover.update_from_pointer_traced(
-            &state,
-            w3_pose.rect.x + w3_pose.rect.width * 0.5,
-            w3_pose.rect.y + w3_pose.rect.height * 0.6,
-            policy,
-        );
-        assert_eq!(path, HoverUpdatePath::FastClientArea);
-        assert_eq!(spec_build_count(), 0);
-
-        // Click tab 1 on Column A (W1's titlebar) -> MUST focus W2 (NOT W3 in Column B!).
-        let col_a_slots =
-            compute_tab_strip_layout(w1_pose.rect.width, col_a_spec.state, 2, &metrics);
-        let col_a_tab1_x = w1_pose.rect.x + col_a_slots[1].rect.x + 12.0;
-        let col_a_tab1_y =
-            w1_pose.rect.y + col_a_slots[1].rect.y + col_a_slots[1].rect.height * 0.5;
-        let click_col_a_tab1 = route_ssd_button_press(&state, col_a_tab1_x, col_a_tab1_y, true);
-        assert_eq!(
-            click_col_a_tab1,
-            SsdPointerOutcome::HandledAction {
-                window_id: w2,
-                zone: SsdHitZone::TabSelect(1),
-                action: Some(Action::FocusWindow { id: w2 }),
-                start_move: false,
-                start_resize: None,
-                close_window: false,
-            }
-        );
-
-        // Click tab 0 on Column A -> focuses W1; tab 1 close button -> closes W2.
-        let col_a_tab0_x = w1_pose.rect.x + col_a_slots[0].rect.x + 12.0;
-        let col_a_tab0_y =
-            w1_pose.rect.y + col_a_slots[0].rect.y + col_a_slots[0].rect.height * 0.5;
-        assert_eq!(
-            route_ssd_button_press(&state, col_a_tab0_x, col_a_tab0_y, true),
-            SsdPointerOutcome::HandledAction {
-                window_id: w1,
-                zone: SsdHitZone::TabSelect(0),
-                action: Some(Action::FocusWindow { id: w1 }),
-                start_move: false,
-                start_resize: None,
-                close_window: false,
-            }
-        );
-        let col_a_close1 = col_a_slots[1]
-            .close_button
-            .expect("col A tab 1 close button");
-        assert_eq!(
-            route_ssd_button_press(
-                &state,
-                w1_pose.rect.x + col_a_close1.x + col_a_close1.width * 0.5,
-                w1_pose.rect.y + col_a_close1.y + col_a_close1.height * 0.5,
-                true,
-            ),
-            SsdPointerOutcome::HandledAction {
-                window_id: w2,
-                zone: SsdHitZone::TabClose(1),
-                action: None,
-                start_move: false,
-                start_resize: None,
-                close_window: true,
-            }
-        );
-
-        // Click tab 1 and tab 2 on Column B (W3's titlebar) -> MUST target W4 and W5!
-        let col_b_slots =
-            compute_tab_strip_layout(w3_pose.rect.width, col_b_spec.state, 3, &metrics);
-        let col_b_tab1_x = w3_pose.rect.x + col_b_slots[1].rect.x + 12.0;
-        let col_b_tab1_y =
-            w3_pose.rect.y + col_b_slots[1].rect.y + col_b_slots[1].rect.height * 0.5;
-        assert_eq!(
-            route_ssd_button_press(&state, col_b_tab1_x, col_b_tab1_y, true),
-            SsdPointerOutcome::HandledAction {
-                window_id: w4,
-                zone: SsdHitZone::TabSelect(1),
-                action: Some(Action::FocusWindow { id: w4 }),
-                start_move: false,
-                start_resize: None,
-                close_window: false,
-            }
-        );
-        let col_b_tab2_x = w3_pose.rect.x + col_b_slots[2].rect.x + 12.0;
-        let col_b_tab2_y =
-            w3_pose.rect.y + col_b_slots[2].rect.y + col_b_slots[2].rect.height * 0.5;
-        assert_eq!(
-            route_ssd_button_press(&state, col_b_tab2_x, col_b_tab2_y, true),
-            SsdPointerOutcome::HandledAction {
-                window_id: w5,
-                zone: SsdHitZone::TabSelect(2),
-                action: Some(Action::FocusWindow { id: w5 }),
-                start_move: false,
-                start_resize: None,
-                close_window: false,
-            }
-        );
-
+        let metrics = assert_column_clicks(&state, [w1, w2, w3, w4, w5]);
         // Dispatching Column A's TabSelect(1) unhides W2 in Column A without disturbing Column B!
         dispatch_with_scroll(&mut state, &mut scroll, Action::FocusWindow { id: w2 });
         settle_reconciler(&mut state);
-        assert_eq!(state.core.focused_window(), Some(w2));
-        assert!(!state.visual_pose(w2).expect("w2 visible").hidden);
-        assert!(state.visual_pose(w1).expect("w1 hidden").hidden);
+        assert_focused_column(&state, w2, w1);
         assert!(
             !state
                 .visual_pose(w3)
@@ -2902,25 +2755,15 @@ mod tests {
         let col_b_spec_after = build_ssd_window_spec(&state, w3, None).expect("col B spec after");
         let col_b_slots_after =
             compute_tab_strip_layout(w3_after.rect.width, col_b_spec_after.state, 3, &metrics);
-        let b_tab1_x = w3_after.rect.x + col_b_slots_after[1].rect.x + 12.0;
-        let b_tab1_y =
-            w3_after.rect.y + col_b_slots_after[1].rect.y + col_b_slots_after[1].rect.height * 0.5;
-        assert_eq!(
-            route_ssd_button_press(&state, b_tab1_x, b_tab1_y, true),
-            SsdPointerOutcome::HandledAction {
-                window_id: w4,
-                zone: SsdHitZone::TabSelect(1),
-                action: Some(Action::FocusWindow { id: w4 }),
-                start_move: false,
-                start_resize: None,
-                close_window: false,
-            }
-        );
+        let b = TabBar {
+            state: &state,
+            rect: w3_after.rect,
+            slots: col_b_slots_after,
+        };
+        b.assert_select(1, w4);
         dispatch_with_scroll(&mut state, &mut scroll, Action::FocusWindow { id: w4 });
         settle_reconciler(&mut state);
-        assert_eq!(state.core.focused_window(), Some(w4));
-        assert!(!state.visual_pose(w4).expect("w4 visible").hidden);
-        assert!(state.visual_pose(w3).expect("w3 hidden").hidden);
+        assert_focused_column(&state, w4, w3);
         assert!(
             !state
                 .visual_pose(w2)
@@ -2928,6 +2771,18 @@ mod tests {
                 .hidden
         );
         assert!(state.visual_pose(w1).expect("w1 still hidden").hidden);
+    }
+
+    fn assert_only_live_tab(
+        state: &KylverState,
+        id: WindowId,
+        pose: &WindowPose,
+    ) -> Vec<SsdTabItem> {
+        let items = collect_tab_strip_items(state, id, 1, pose);
+        assert_eq!(count_tab_strip_items(state, id, 1, pose), 1);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].window_id, id);
+        items
     }
 
     #[test]
@@ -2964,10 +2819,7 @@ mod tests {
             }),
             ..WindowPose::default()
         };
-        let collected = collect_tab_strip_items(&state, w1, 1, &pose_partial);
-        assert_eq!(count_tab_strip_items(&state, w1, 1, &pose_partial), 1);
-        assert_eq!(collected.len(), 1);
-        assert_eq!(collected[0].window_id, w1);
+        let _collected = assert_only_live_tab(&state, w1, &pose_partial);
 
         // Fully stale pose.tab_strip falls back to active_window_id alone (never leaks w2!).
         pose_partial.tab_strip = Some(TabStripSpec {
@@ -2979,10 +2831,7 @@ mod tests {
                 urgent: false,
             }],
         });
-        let fallback_items = collect_tab_strip_items(&state, w1, 1, &pose_partial);
-        assert_eq!(count_tab_strip_items(&state, w1, 1, &pose_partial), 1);
-        assert_eq!(fallback_items.len(), 1);
-        assert_eq!(fallback_items[0].window_id, w1);
-        assert!(fallback_items[0].active);
+        let fallback = assert_only_live_tab(&state, w1, &pose_partial);
+        assert!(fallback[0].active);
     }
 }

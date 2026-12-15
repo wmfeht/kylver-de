@@ -185,6 +185,10 @@ struct SupervisorTracker {
 }
 
 impl SupervisorTracker {
+    fn supervises_child(&self) -> bool {
+        self.mode == ShellOwnershipMode::CompositorOwned && !self.shutting_down
+    }
+
     fn new(mode: ShellOwnershipMode, policy: SupervisorPolicy) -> Self {
         let status = initial_status_for_mode(mode);
         Self {
@@ -365,11 +369,10 @@ impl ShellSupervisor {
         extra_env: &[(String, String)],
         now: Instant,
     ) {
-        if self.tracker.mode != ShellOwnershipMode::CompositorOwned
-            || self.tracker.shutting_down
-            || self.tracker.status != SupervisorStatus::Idle
-            || self.child.is_some()
-        {
+        if !self.tracker.supervises_child() || self.tracker.status != SupervisorStatus::Idle {
+            return;
+        }
+        if self.child.is_some() {
             return;
         }
 
@@ -404,7 +407,7 @@ impl ShellSupervisor {
         extra_env: &[(String, String)],
         now: Instant,
     ) -> SupervisorPollOutcome {
-        if self.tracker.mode != ShellOwnershipMode::CompositorOwned || self.tracker.shutting_down {
+        if !self.tracker.supervises_child() {
             return SupervisorPollOutcome::Unchanged;
         }
 
@@ -432,31 +435,30 @@ impl ShellSupervisor {
             }
         }
 
-        if self.tracker.is_respawn_due(now) {
-            match spawn_trusted_shell_with_args(
-                display,
-                self.binary_hint.as_deref(),
-                &[],
-                socket_name,
-                extra_env,
-            ) {
-                Ok((_client, child)) => {
-                    let pid = child.id();
-                    self.child = Some(child);
-                    self.tracker.note_running(pid, now, true);
-                    return SupervisorPollOutcome::Respawned {
-                        pid,
-                        restart_count: self.tracker.restart_count,
-                    };
-                }
-                Err(err) => {
-                    warn!(error = %err, "failed to respawn trusted kylver-shell");
-                    return self.tracker.record_failure(now);
+        if !self.tracker.is_respawn_due(now) {
+            return SupervisorPollOutcome::Unchanged;
+        }
+        match spawn_trusted_shell_with_args(
+            display,
+            self.binary_hint.as_deref(),
+            &[],
+            socket_name,
+            extra_env,
+        ) {
+            Ok((_client, child)) => {
+                let pid = child.id();
+                self.child = Some(child);
+                self.tracker.note_running(pid, now, true);
+                SupervisorPollOutcome::Respawned {
+                    pid,
+                    restart_count: self.tracker.restart_count,
                 }
             }
+            Err(err) => {
+                warn!(error = %err, "failed to respawn trusted kylver-shell");
+                self.tracker.record_failure(now)
+            }
         }
-
-        SupervisorPollOutcome::Unchanged
     }
 
     /// Returns the remaining duration until a pending backoff restart timer expires, if any.
@@ -558,12 +560,28 @@ fn terminate_child(child: &mut Child, grace: Duration) {
         );
     }
 
+    if wait_for_exit(child, grace) {
+        return;
+    }
+
+    warn!(
+        pid = child.id(),
+        grace_ms = grace.as_millis(),
+        "kylver-shell did not exit within grace period; escalating to SIGKILL"
+    );
+    if pid.is_none_or(|pid| kill_process(pid, Signal::KILL).is_err()) {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+}
+
+fn wait_for_exit(child: &mut Child, grace: Duration) -> bool {
     let deadline = Instant::now()
         .checked_add(grace)
         .unwrap_or_else(Instant::now);
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return,
+            Ok(Some(_)) => return true,
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
@@ -583,19 +601,7 @@ fn terminate_child(child: &mut Child, grace: Duration) {
         }
     }
 
-    warn!(
-        pid = child.id(),
-        grace_ms = grace.as_millis(),
-        "kylver-shell did not exit within grace period; escalating to SIGKILL"
-    );
-    if let Some(pid) = pid {
-        if kill_process(pid, Signal::KILL).is_err() {
-            let _ = child.kill();
-        }
-    } else {
-        let _ = child.kill();
-    }
-    let _ = child.wait();
+    false
 }
 
 #[cfg(test)]
@@ -822,6 +828,11 @@ mod tests {
         .expect("init KylverState");
         let dh = display.handle();
 
+        verify_crash_and_respawn(&dh);
+        verify_manual_restart(&dh);
+    }
+
+    fn verify_crash_and_respawn(dh: &super::DisplayHandle) {
         // 1. Spawn `/bin/false` which exits immediately; verify poll schedules 250ms backoff and
         //    respawns once injected clock advances.
         let mut sup = ShellSupervisor::new(
@@ -831,7 +842,7 @@ mod tests {
         );
         let t0 = Instant::now();
         sup.start_initial(
-            &dh,
+            dh,
             "kylver-supervisor-test",
             &[("XDG_CURRENT_DESKTOP".to_owned(), "kylver".to_owned())],
             t0,
@@ -843,7 +854,7 @@ mod tests {
         let t1 = t0 + Duration::from_secs(1);
         let mut scheduled = None;
         for _ in 0..50 {
-            match sup.poll(&dh, "kylver-supervisor-test", &[], t1) {
+            match sup.poll(dh, "kylver-supervisor-test", &[], t1) {
                 SupervisorPollOutcome::Unchanged => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -866,7 +877,7 @@ mod tests {
         );
         assert_eq!(
             sup.poll(
-                &dh,
+                dh,
                 "kylver-supervisor-test",
                 &[],
                 t1 + Duration::from_millis(100)
@@ -876,7 +887,7 @@ mod tests {
 
         // Advance injected clock to `t1 + 250ms`: supervisor respawns and increments restart_count.
         let respawn_outcome = sup.poll(
-            &dh,
+            dh,
             "kylver-supervisor-test",
             &[],
             t1 + Duration::from_millis(250),
@@ -891,9 +902,9 @@ mod tests {
         assert_eq!(sup.restart_count(), 1);
         sup.shutdown(Duration::from_secs(1));
         assert_eq!(sup.status(), SupervisorStatus::Idle);
+    }
 
-        // 2. Spawn `/bin/sleep` (long-lived), verify `force_restart` replaces it and `shutdown`
-        //    terminates cleanly via SIGTERM.
+    fn verify_manual_restart(dh: &super::DisplayHandle) {
         let mut live_sup = ShellSupervisor::new(
             ShellOwnershipMode::CompositorOwned,
             Some(Path::new("/bin/sleep").to_path_buf()),
@@ -906,7 +917,7 @@ mod tests {
             crashes_in_window: 5,
         };
         live_sup
-            .force_restart(&dh, "kylver-supervisor-test", &[], t2)
+            .force_restart(dh, "kylver-supervisor-test", &[], t2)
             .expect("force_restart resets open circuit breaker");
         assert!(matches!(
             live_sup.status(),

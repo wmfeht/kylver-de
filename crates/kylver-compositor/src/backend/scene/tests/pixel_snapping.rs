@@ -351,6 +351,7 @@ fn spawn_stripe_viewport_window(
 
 #[test]
 fn stage_b_resting_window_snaps_fractional_origin_and_scale_for_crisp_1px_stripes() {
+    let _gpu = scene_gpu_guard();
     let Ok(ctx) = VulkanHostContext::new_headless_fallback() else {
         return;
     };

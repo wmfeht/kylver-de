@@ -261,6 +261,7 @@ fn verify_rune_surface_teardown(
 
 #[test]
 fn stage_b_rune_surface_memfd_renders_into_scene_and_cleans_up() {
+    let _gpu = scene_gpu_guard();
     let ctx = VulkanHostContext::new()
         .or_else(|_| VulkanHostContext::new_headless_fallback())
         .expect("init VulkanHostContext");
@@ -319,6 +320,7 @@ fn stage_b_rune_surface_memfd_renders_into_scene_and_cleans_up() {
 
 #[test]
 fn stage_b_rune_surface_translucent_glass_keeps_opaque_foreground_full_alpha() {
+    let _gpu = scene_gpu_guard();
     let ctx = VulkanHostContext::new().expect("VulkanHostContext");
     let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
     let mut scene = StageBSceneHost::new(panel_host.context()).expect("StageBSceneHost");

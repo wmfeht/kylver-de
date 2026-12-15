@@ -186,6 +186,7 @@ fn assert_mirror_ctm_pixels(rgba: &[u8], ctm_3400: &ColorTransformMatrix) {
 
 #[test]
 fn render_output_frame_applies_color_matrix_and_mirror_pillarbox_bars() {
+    let _gpu = scene_gpu_guard();
     let Ok(ctx) = VulkanHostContext::new_headless_fallback() else {
         return;
     };

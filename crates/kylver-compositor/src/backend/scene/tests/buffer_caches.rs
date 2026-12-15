@@ -9,6 +9,7 @@ fn init_headless_panel_and_scene() -> (MemfdPanelHost, StageBSceneHost) {
 
 #[test]
 fn stage_b_evict_client_buffers_cleans_caches_and_scanout_reports_no_candidate_when_empty() {
+    let _gpu = scene_gpu_guard();
     let (mut panel_host, mut scene_host) = init_headless_panel_and_scene();
 
     let id = ClientBufferId(77);
@@ -68,6 +69,7 @@ fn stage_b_evict_client_buffers_cleans_caches_and_scanout_reports_no_candidate_w
 
 #[test]
 fn stage_b_single_pixel_eviction_bounds_scene_compositor_bind_groups() {
+    let _gpu = scene_gpu_guard();
     let (panel_host, mut host) = init_headless_panel_and_scene();
     let ctx = panel_host.context();
     host.single_pixel_cache = SinglePixelTextureCache::with_capacity(8);

@@ -347,6 +347,7 @@ mod tests {
             fd::AsFd,
             unix::net::{UnixListener, UnixStream},
         },
+        path::Path,
         sync::Arc,
         time::Duration,
     };
@@ -427,40 +428,79 @@ mod tests {
         }
     }
 
-    fn connect_sec_client(
-        dh: &mut DisplayHandle,
-        display: &mut Display<KylverState>,
-        state: &mut KylverState,
-    ) -> (Connection, EventQueue<SecMgrClient>, SecMgrClient) {
-        let (srv, cli) = UnixStream::pair().expect("pair");
-        let _ = dh
-            .insert_client(srv, Arc::new(ClientState::default()))
-            .expect("insert client");
-        let conn = Connection::from_socket(cli).expect("conn");
-        let mut q = conn.new_event_queue::<SecMgrClient>();
-        let qh = q.handle();
-        let _reg = conn.display().get_registry(&qh, ());
-        let mut c = SecMgrClient::default();
-        pump_sec(display, state, &conn, &mut q, &mut c);
-        (conn, q, c)
+    impl SecMgrClient {
+        fn request_listener(&self, sock: &Path, qh: &QueueHandle<Self>) -> UnixStream {
+            let listener = UnixListener::bind(sock).expect("bind listener");
+            let (close_r, close_w) = UnixStream::pair().expect("close pair");
+            let ctx = self.mgr.as_ref().expect("mgr").create_listener(
+                listener.as_fd(),
+                close_r.as_fd(),
+                qh,
+                (),
+            );
+            ctx.commit();
+            ctx.destroy();
+            close_w
+        }
     }
 
-    fn pump_sec(
-        display: &mut Display<KylverState>,
-        state: &mut KylverState,
-        conn: &Connection,
-        q: &mut EventQueue<SecMgrClient>,
-        c: &mut SecMgrClient,
-    ) {
-        for _ in 0..4 {
-            let _ = conn.flush();
-            display.dispatch_clients(state).expect("dispatch");
-            display.flush_clients().expect("flush");
-            if let Some(guard) = q.prepare_read() {
-                let _ = guard.read();
+    struct ConnectedSecClient {
+        data: SecMgrClient,
+        queue: EventQueue<SecMgrClient>,
+        conn: Connection,
+    }
+
+    impl ConnectedSecClient {
+        fn connect(
+            dh: &mut DisplayHandle,
+            display: &mut Display<KylverState>,
+            state: &mut KylverState,
+        ) -> Self {
+            let (srv, cli) = UnixStream::pair().expect("pair");
+            let _ = dh
+                .insert_client(srv, Arc::new(ClientState::default()))
+                .expect("insert client");
+            let conn = Connection::from_socket(cli).expect("conn");
+            let queue = conn.new_event_queue::<SecMgrClient>();
+            let qh = queue.handle();
+            let _reg = conn.display().get_registry(&qh, ());
+            let mut client = Self {
+                data: SecMgrClient::default(),
+                queue,
+                conn,
+            };
+            client.pump(display, state);
+            client
+        }
+
+        fn pump(&mut self, display: &mut Display<KylverState>, state: &mut KylverState) {
+            for _ in 0..4 {
+                let _ = self.conn.flush();
+                display.dispatch_clients(state).expect("dispatch");
+                display.flush_clients().expect("flush");
+                if let Some(guard) = self.queue.prepare_read() {
+                    let _ = guard.read();
+                }
+                self.queue
+                    .dispatch_pending(&mut self.data)
+                    .expect("dispatch pending");
+                let _ = self.conn.flush();
             }
-            q.dispatch_pending(c).expect("dispatch pending");
-            let _ = conn.flush();
+        }
+    }
+
+    fn poll_until_listener_count(
+        host: &mut SecurityContextHost,
+        state: &mut KylverState,
+        dh: &DisplayHandle,
+        expected: usize,
+    ) {
+        for _ in 0..5 {
+            host.poll(state, dh);
+            if state.security_context_registry.active_count() == expected {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -531,24 +571,32 @@ mod tests {
         let _ = display.flush_clients();
     }
 
-    #[test]
-    fn guarded_security_context_source_removes_non_listening_fd_without_crashing_calloop() {
-        let mut display: Display<KylverState> = Display::new().expect("display");
-        let mut dh = display.handle();
-        let mut state = KylverState::new(
-            dh.clone(),
-            "kylver-sec-broken-fd".to_owned(),
+    fn security_context_state(dh: DisplayHandle, name: &str) -> KylverState {
+        KylverState::new(
+            dh,
+            name.to_owned(),
             Size::new(1280, 720),
             false,
             None,
             None,
             None,
         )
-        .expect("init state");
+        .expect("init state")
+    }
 
-        let (conn, mut q, mut c) = connect_sec_client(&mut dh, &mut display, &mut state);
-        let qh = q.handle();
-        let mgr = c.mgr.as_ref().expect("wp_security_context_manager_v1");
+    #[test]
+    fn guarded_security_context_source_removes_non_listening_fd_without_crashing_calloop() {
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut dh = display.handle();
+        let mut state = security_context_state(dh.clone(), "kylver-sec-broken-fd");
+
+        let mut client = ConnectedSecClient::connect(&mut dh, &mut display, &mut state);
+        let qh = client.queue.handle();
+        let mgr = client
+            .data
+            .mgr
+            .as_ref()
+            .expect("wp_security_context_manager_v1");
 
         // Pass a connected (non-listening) socket as `listen_fd` and make it readable so
         // `accept()` fails with EINVAL inside `process_events`.
@@ -558,7 +606,7 @@ mod tests {
         ctx.set_sandbox_engine("malicious".to_owned());
         ctx.commit();
         ctx.destroy();
-        pump_sec(&mut display, &mut state, &conn, &mut q, &mut c);
+        client.pump(&mut display, &mut state);
         drop(bad_listen_fd);
         drop(close_read);
 
@@ -593,37 +641,19 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut display: Display<KylverState> = Display::new().expect("display");
         let mut dh = display.handle();
-        let mut state = KylverState::new(
-            dh.clone(),
-            "kylver-sec-caps".to_owned(),
-            Size::new(1280, 720),
-            false,
-            None,
-            None,
-            None,
-        )
-        .expect("init state");
+        let mut state = security_context_state(dh.clone(), "kylver-sec-caps");
         let mut host = SecurityContextHost::new().expect("SecurityContextHost");
 
         // 1. Single client hits MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT (16); 17th is dropped.
-        let (conn1, mut q1, mut c1) = connect_sec_client(&mut dh, &mut display, &mut state);
-        let qh1 = q1.handle();
+        let mut c1 = ConnectedSecClient::connect(&mut dh, &mut display, &mut state);
+        let qh1 = c1.queue.handle();
         let mut close_writers_c1 = Vec::new();
         for idx in 0..(MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT + 3) {
             let sock = tmp.path().join(format!("c1-{idx}.sock"));
-            let listener = UnixListener::bind(&sock).expect("bind listener");
-            let (close_r, close_w) = UnixStream::pair().expect("close pair");
-            let ctx = c1.mgr.as_ref().expect("mgr").create_listener(
-                listener.as_fd(),
-                close_r.as_fd(),
-                &qh1,
-                (),
-            );
-            ctx.commit();
-            ctx.destroy();
+            let close_w = c1.data.request_listener(&sock, &qh1);
             close_writers_c1.push((sock, close_w));
         }
-        pump_sec(&mut display, &mut state, &conn1, &mut q1, &mut c1);
+        c1.pump(&mut display, &mut state);
         host.poll(&mut state, &dh);
         assert_eq!(
             state.security_context_registry.active_count(),
@@ -634,15 +664,12 @@ mod tests {
         //    and subsequent connects to that socket path fail.
         let (closed_sock, closed_writer) = close_writers_c1.remove(0);
         drop(closed_writer);
-        for _ in 0..5 {
-            host.poll(&mut state, &dh);
-            if state.security_context_registry.active_count()
-                == MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT - 1
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        poll_until_listener_count(
+            &mut host,
+            &mut state,
+            &dh,
+            MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT - 1,
+        );
         assert_eq!(
             state.security_context_registry.active_count(),
             MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT - 1,
@@ -655,35 +682,19 @@ mod tests {
 
         // Clean up client 1's remaining listeners so we can cleanly test global cap across 5 clients.
         drop(close_writers_c1);
-        for _ in 0..5 {
-            host.poll(&mut state, &dh);
-            if state.security_context_registry.active_count() == 0 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        poll_until_listener_count(&mut host, &mut state, &dh, 0);
         assert_eq!(state.security_context_registry.active_count(), 0);
 
         // 3. Global cap (64) across 5 clients (each requesting 16 = 80 total -> capped at 64).
         let mut all_writers = Vec::new();
         for client_idx in 0..5 {
-            let (conn, mut q, mut c) = connect_sec_client(&mut dh, &mut display, &mut state);
-            let qh = q.handle();
+            let mut client = ConnectedSecClient::connect(&mut dh, &mut display, &mut state);
+            let qh = client.queue.handle();
             for j in 0..MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT {
                 let sock = tmp.path().join(format!("g-{client_idx}-{j}.sock"));
-                let listener = UnixListener::bind(&sock).expect("bind listener");
-                let (close_r, close_w) = UnixStream::pair().expect("close pair");
-                let ctx = c.mgr.as_ref().expect("mgr").create_listener(
-                    listener.as_fd(),
-                    close_r.as_fd(),
-                    &qh,
-                    (),
-                );
-                ctx.commit();
-                ctx.destroy();
-                all_writers.push(close_w);
+                all_writers.push(client.data.request_listener(&sock, &qh));
             }
-            pump_sec(&mut display, &mut state, &conn, &mut q, &mut c);
+            client.pump(&mut display, &mut state);
             host.poll(&mut state, &dh);
         }
         assert_eq!(

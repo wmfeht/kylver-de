@@ -319,6 +319,7 @@ fn assert_attached_shm_first_pixel(h: &ConnectedShmHarness) {
 
 #[test]
 fn double_buffered_wl_shm_partial_damage_and_single_pixel_buffer_id_hygiene() {
+    let _gpu = scene_gpu_guard();
     let mut h = ConnectedShmHarness::new("kylver-shm-test", true);
     let (panel_host, mut scene_host) = init_scene_and_panel_host();
 
@@ -408,6 +409,7 @@ fn assert_non_shm_spb_rejected(h: &mut ConnectedShmHarness) {
 
 #[test]
 fn direct_wl_shm_upload_fallback_release_order_and_non_shm_rejection() {
+    let _gpu = scene_gpu_guard();
     let mut h = ConnectedShmHarness::new("kylver-shm-fallback-test", false);
     let (panel_host, mut scene_host) = init_scene_and_panel_host();
 

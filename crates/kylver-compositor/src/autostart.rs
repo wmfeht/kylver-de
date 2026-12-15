@@ -57,6 +57,24 @@ pub fn discover_autostart_entries(
     desktop_names: &[&str],
     path_env: Option<&OsStr>,
 ) -> Vec<AutostartEntry> {
+    let search_dirs = autostart_dirs(config_home, config_dirs);
+    let filter = EntryFilter {
+        desktops: normalize_desktop_names(desktop_names),
+        path_env,
+    };
+    let mut seen = HashSet::new();
+    let mut entries: Vec<_> = search_dirs
+        .into_iter()
+        .flat_map(desktop_files)
+        // Even an unreadable or hidden file shadows lower-priority entries.
+        .filter(|(name, _)| seen.insert(name.clone()))
+        .filter_map(|(name, path)| filter.read_entry(name, path))
+        .collect();
+    entries.sort_by(|a, b| a.id.cmp(&b.id));
+    entries
+}
+
+fn autostart_dirs(config_home: Option<&Path>, config_dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut search_dirs = Vec::with_capacity(1 + config_dirs.len());
     if let Some(home) = config_home.filter(|p| !p.as_os_str().is_empty()) {
         search_dirs.push(home.join("autostart"));
@@ -70,57 +88,51 @@ pub fn discover_autostart_entries(
         }
     }
 
-    let normalized_desktops = normalize_desktop_names(desktop_names);
-    let mut seen_filenames: HashSet<OsString> = HashSet::new();
-    let mut entries = Vec::new();
+    search_dirs
+}
 
-    for dir in search_dirs {
-        let Ok(read_dir) = fs::read_dir(&dir) else {
-            continue;
+fn desktop_files(dir: PathBuf) -> Vec<(OsString, PathBuf)> {
+    let Ok(read_dir) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+
+    let mut desktop_files: Vec<(OsString, PathBuf)> = read_dir
+        .filter_map(Result::ok)
+        .filter_map(|item| {
+            let file_name = item.file_name();
+            let path = item.path();
+            let is_desktop = path
+                .extension()
+                .and_then(OsStr::to_str)
+                .is_some_and(|ext| ext == "desktop");
+            if is_desktop && path.is_file() {
+                Some((file_name, path))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    desktop_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    desktop_files
+}
+
+struct EntryFilter<'a> {
+    desktops: Vec<String>,
+    path_env: Option<&'a OsStr>,
+}
+
+impl EntryFilter<'_> {
+    fn read_entry(&self, file_name: OsString, path: PathBuf) -> Option<AutostartEntry> {
+        let Ok(contents) = fs::read_to_string(&path) else {
+            debug!(path = %path.display(), "skipping unreadable autostart desktop entry");
+            return None;
         };
 
-        let mut desktop_files: Vec<(OsString, PathBuf)> = read_dir
-            .filter_map(Result::ok)
-            .filter_map(|item| {
-                let file_name = item.file_name();
-                let path = item.path();
-                let is_desktop = path
-                    .extension()
-                    .and_then(OsStr::to_str)
-                    .is_some_and(|ext| ext == "desktop");
-                if is_desktop && path.is_file() {
-                    Some((file_name, path))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        desktop_files.sort_by(|a, b| a.0.cmp(&b.0));
-
-        for (file_name, path) in desktop_files {
-            // Higher-priority file completely shadows any lower-priority file of the same name,
-            // regardless of whether the higher-priority file is hidden or filtered out.
-            if !seen_filenames.insert(file_name.clone()) {
-                continue;
-            }
-
-            let Ok(contents) = fs::read_to_string(&path) else {
-                debug!(path = %path.display(), "skipping unreadable autostart desktop entry");
-                continue;
-            };
-
-            let id = file_name.to_string_lossy().into_owned();
-            if let Some(entry) =
-                parse_desktop_entry(&id, &path, &contents, &normalized_desktops, path_env)
-            {
-                entries.push(entry);
-            }
-        }
+        let id = file_name.to_string_lossy().into_owned();
+        DesktopEntry::parse(&contents).resolve(id, path, self)
     }
-
-    entries.sort_by(|a, b| a.id.cmp(&b.id));
-    entries
 }
 
 /// Discovers XDG autostart entries using the current process's [`XdgEnv`] and `$PATH`.
@@ -154,7 +166,7 @@ pub fn parse_exec_line(exec: &str) -> Option<(String, Vec<String>)> {
         let (expanded, stripped_field_code) = strip_field_codes(&token.value);
         // Drop tokens that existed solely as field codes (e.g. `%U`, `"%f"`), while preserving
         // intentional empty quoted arguments (`""`) that contained no field codes.
-        if expanded.is_empty() && (stripped_field_code || !token.was_quoted) {
+        if expanded.is_empty() && !token.intentional_empty(stripped_field_code) {
             continue;
         }
         cleaned.push(expanded);
@@ -168,81 +180,55 @@ pub fn parse_exec_line(exec: &str) -> Option<(String, Vec<String>)> {
     Some((program, iter.collect()))
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct ExecToken {
     value: String,
     was_quoted: bool,
 }
 
-fn tokenize_exec(exec: &str) -> Option<Vec<ExecToken>> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut has_token = false;
-    let mut was_quoted = false;
-    let mut chars = exec.chars().peekable();
+impl ExecToken {
+    fn intentional_empty(&self, stripped_field_code: bool) -> bool {
+        !stripped_field_code && self.was_quoted
+    }
 
-    while let Some(ch) = chars.next() {
-        if in_quotes {
-            match ch {
-                '"' => {
-                    in_quotes = false;
-                }
+    fn read_quoted(&mut self, chars: &mut std::str::Chars<'_>) -> Option<()> {
+        self.was_quoted = true;
+        loop {
+            match chars.next()? {
+                '"' => return Some(()),
                 '\\' => {
                     let escaped = chars.next()?;
-                    match escaped {
-                        '"' | '`' | '$' | '\\' => current.push(escaped),
-                        other => {
-                            current.push('\\');
-                            current.push(other);
-                        }
+                    if !matches!(escaped, '"' | '`' | '$' | '\\') {
+                        self.value.push('\\');
                     }
+                    self.value.push(escaped);
                 }
-                other => current.push(other),
-            }
-        } else {
-            match ch {
-                '"' => {
-                    in_quotes = true;
-                    has_token = true;
-                    was_quoted = true;
-                }
-                '\\' => {
-                    has_token = true;
-                    if let Some(escaped) = chars.next() {
-                        current.push(escaped);
-                    } else {
-                        current.push('\\');
-                    }
-                }
-                c if c.is_ascii_whitespace() => {
-                    if has_token {
-                        tokens.push(ExecToken {
-                            value: std::mem::take(&mut current),
-                            was_quoted,
-                        });
-                        has_token = false;
-                        was_quoted = false;
-                    }
-                }
-                other => {
-                    has_token = true;
-                    current.push(other);
-                }
+                other => self.value.push(other),
             }
         }
     }
 
-    if in_quotes {
-        return None;
+    fn finish(&mut self, tokens: &mut Vec<Self>) {
+        if self.was_quoted || !self.value.is_empty() {
+            tokens.push(std::mem::take(self));
+        }
     }
+}
 
-    if has_token {
-        tokens.push(ExecToken {
-            value: current,
-            was_quoted,
-        });
+fn tokenize_exec(exec: &str) -> Option<Vec<ExecToken>> {
+    let mut tokens = Vec::new();
+    let mut current = ExecToken::default();
+    let mut chars = exec.chars();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => current.read_quoted(&mut chars)?,
+            '\\' => current.value.push(chars.next().unwrap_or('\\')),
+            c if c.is_ascii_whitespace() => current.finish(&mut tokens),
+            other => current.value.push(other),
+        }
     }
+    current.finish(&mut tokens);
 
     Some(tokens)
 }
@@ -275,93 +261,111 @@ fn strip_field_codes(token: &str) -> (String, bool) {
     (out, stripped_any)
 }
 
-fn parse_desktop_entry(
-    id: &str,
-    source_path: &Path,
-    contents: &str,
-    desktop_names: &[String],
-    path_env: Option<&OsStr>,
-) -> Option<AutostartEntry> {
-    let mut in_desktop_entry = false;
-    let mut entry_type: Option<&str> = None;
-    let mut name: Option<&str> = None;
-    let mut exec_raw: Option<&str> = None;
-    let mut try_exec: Option<&str> = None;
-    let mut working_dir: Option<&str> = None;
-    let mut hidden = false;
-    let mut gnome_enabled = true;
-    let mut only_show_in: Vec<&str> = Vec::new();
-    let mut not_show_in: Vec<&str> = Vec::new();
-    let mut delay = Duration::ZERO;
+#[derive(Default)]
+struct DesktopEntry<'a> {
+    entry_type: Option<&'a str>,
+    name: Option<&'a str>,
+    exec: Option<&'a str>,
+    try_exec: Option<&'a str>,
+    working_dir: Option<&'a str>,
+    hidden: bool,
+    gnome_disabled: bool,
+    only_show_in: Vec<&'a str>,
+    not_show_in: Vec<&'a str>,
+    delay: Duration,
+}
 
-    for raw_line in contents.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            in_desktop_entry = line == "[Desktop Entry]";
-            continue;
-        }
-        if !in_desktop_entry {
-            continue;
-        }
-        let Some((raw_key, raw_value)) = line.split_once('=') else {
-            continue;
-        };
-        let key = raw_key.trim();
-        let value = raw_value.trim();
+impl<'a> DesktopEntry<'a> {
+    fn parse(contents: &'a str) -> Self {
+        let mut in_desktop_entry = false;
+        let mut entry = Self::default();
 
-        match key {
-            "Type" => entry_type = Some(value),
-            "Name" => name = Some(value),
-            "Exec" => exec_raw = Some(value),
-            "TryExec" => try_exec = Some(value),
-            "Path" => working_dir = Some(value),
-            "Hidden" => hidden = value.eq_ignore_ascii_case("true"),
-            "X-GNOME-Autostart-enabled" => {
-                gnome_enabled = !value.eq_ignore_ascii_case("false");
+        for raw_line in contents.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
             }
-            "OnlyShowIn" => only_show_in = split_semicolon_list(value),
-            "NotShowIn" => not_show_in = split_semicolon_list(value),
-            "X-GNOME-Autostart-Delay" => delay = parse_clamped_delay(value),
+            if line.starts_with('[') && line.ends_with(']') {
+                in_desktop_entry = line == "[Desktop Entry]";
+                continue;
+            }
+            if !in_desktop_entry {
+                continue;
+            }
+            let Some((raw_key, raw_value)) = line.split_once('=') else {
+                continue;
+            };
+            entry.set_field(raw_key.trim(), raw_value.trim());
+        }
+        entry
+    }
+
+    fn set_field(&mut self, key: &str, value: &'a str) {
+        match key {
+            "Type" => self.entry_type = Some(value),
+            "Name" => self.name = Some(value),
+            "Exec" => self.exec = Some(value),
+            "TryExec" => self.try_exec = Some(value),
+            "Path" => self.working_dir = Some(value),
+            "Hidden" => self.hidden = value.eq_ignore_ascii_case("true"),
+            "X-GNOME-Autostart-enabled" => {
+                self.gnome_disabled = value.eq_ignore_ascii_case("false");
+            }
+            "OnlyShowIn" => self.only_show_in = split_semicolon_list(value),
+            "NotShowIn" => self.not_show_in = split_semicolon_list(value),
+            "X-GNOME-Autostart-Delay" => self.delay = parse_clamped_delay(value),
             _ => {}
         }
     }
 
-    if entry_type != Some("Application") || hidden || !gnome_enabled {
-        return None;
+    fn enabled(&self) -> bool {
+        self.entry_type == Some("Application") && !self.hidden && !self.gnome_disabled
     }
 
-    if !only_show_in.is_empty() && !matches_any_desktop(&only_show_in, desktop_names) {
-        return None;
+    fn visible(&self, desktop_names: &[String]) -> bool {
+        if !self.only_show_in.is_empty() && !matches_any_desktop(&self.only_show_in, desktop_names)
+        {
+            return false;
+        }
+        self.not_show_in.is_empty() || !matches_any_desktop(&self.not_show_in, desktop_names)
     }
 
-    if !not_show_in.is_empty() && matches_any_desktop(&not_show_in, desktop_names) {
-        return None;
+    fn resolve(
+        self,
+        id: String,
+        source_path: PathBuf,
+        filter: &EntryFilter<'_>,
+    ) -> Option<AutostartEntry> {
+        if !self.enabled() || !self.visible(&filter.desktops) {
+            return None;
+        }
+
+        if let Some(try_exec_cmd) = self.try_exec.filter(|s| !s.is_empty())
+            && !binary_exists_on_path(try_exec_cmd, filter.path_env)
+        {
+            return None;
+        }
+
+        let (program, args) = parse_exec_line(self.exec?)?;
+        let working_dir = self
+            .working_dir
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let display_name = self
+            .name
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| id.to_owned(), str::to_owned);
+
+        Some(AutostartEntry {
+            id,
+            name: display_name,
+            source_path,
+            program,
+            args,
+            working_dir,
+            delay: self.delay,
+        })
     }
-
-    if let Some(try_exec_cmd) = try_exec.filter(|s| !s.is_empty())
-        && !binary_exists_on_path(try_exec_cmd, path_env)
-    {
-        return None;
-    }
-
-    let (program, args) = parse_exec_line(exec_raw?)?;
-    let working_dir = working_dir.filter(|s| !s.is_empty()).map(PathBuf::from);
-    let display_name = name
-        .filter(|s| !s.is_empty())
-        .map_or_else(|| id.to_owned(), str::to_owned);
-
-    Some(AutostartEntry {
-        id: id.to_owned(),
-        name: display_name,
-        source_path: source_path.to_path_buf(),
-        program,
-        args,
-        working_dir,
-        delay,
-    })
 }
 
 fn split_semicolon_list(raw: &str) -> Vec<&str> {
@@ -490,42 +494,49 @@ impl AutostartRunner {
         }
 
         if !delayed.is_empty() {
-            delayed.sort_by_key(|entry| entry.delay);
-            let env_clone = env.clone();
-            let _ = std::thread::Builder::new()
-                .name("kylver-autostart-delay".to_owned())
-                .spawn(move || {
-                    let mut elapsed = Duration::ZERO;
-                    for entry in delayed {
-                        if let Some(remaining) = entry.delay.checked_sub(elapsed)
-                            && !remaining.is_zero()
-                        {
-                            std::thread::sleep(remaining);
-                            elapsed = entry.delay;
-                        }
-                        match spawn_fn(&entry, &env_clone) {
-                            Ok(()) => {
-                                info!(
-                                    id = %entry.id,
-                                    program = %entry.program,
-                                    delay_secs = entry.delay.as_secs(),
-                                    "launched delayed XDG autostart entry"
-                                );
-                            }
-                            Err(err) => {
-                                warn!(
-                                    id = %entry.id,
-                                    program = %entry.program,
-                                    error = %err,
-                                    "failed to launch delayed XDG autostart entry"
-                                );
-                            }
-                        }
-                    }
-                });
+            Self::schedule_delayed(delayed, env, spawn_fn);
         }
 
         report
+    }
+
+    fn schedule_delayed<F>(mut delayed: Vec<AutostartEntry>, env: &SessionEnv, spawn_fn: F)
+    where
+        F: Fn(&AutostartEntry, &SessionEnv) -> std::io::Result<()> + Send + Sync + 'static,
+    {
+        delayed.sort_by_key(|entry| entry.delay);
+        let env_clone = env.clone();
+        let _ = std::thread::Builder::new()
+            .name("kylver-autostart-delay".to_owned())
+            .spawn(move || {
+                let mut elapsed = Duration::ZERO;
+                for entry in delayed {
+                    if let Some(remaining) = entry.delay.checked_sub(elapsed)
+                        && !remaining.is_zero()
+                    {
+                        std::thread::sleep(remaining);
+                        elapsed = entry.delay;
+                    }
+                    match spawn_fn(&entry, &env_clone) {
+                        Ok(()) => {
+                            info!(
+                                id = %entry.id,
+                                program = %entry.program,
+                                delay_secs = entry.delay.as_secs(),
+                                "launched delayed XDG autostart entry"
+                            );
+                        }
+                        Err(err) => {
+                            warn!(
+                                id = %entry.id,
+                                program = %entry.program,
+                                error = %err,
+                                "failed to launch delayed XDG autostart entry"
+                            );
+                        }
+                    }
+                }
+            });
     }
 }
 
@@ -637,6 +648,33 @@ mod tests {
                 real_bin.display()
             ),
         );
+        write_filtered_entries(&cfg, &non_exec);
+        write_desktop(
+            cfg.path(),
+            "08-negative-delay.desktop",
+            "[Desktop Entry]\nType=Application\nExec=/bin/true\nX-GNOME-Autostart-Delay=-5\n",
+        );
+
+        let entries = discover_autostart_entries(
+            Some(cfg.path()),
+            &[],
+            &["kylver"],
+            Some(bin_dir.path().as_os_str()),
+        );
+
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, "01-valid.desktop");
+        assert_eq!(entries[0].name, "Valid App");
+        assert_eq!(entries[0].program, real_bin.to_string_lossy());
+        assert_eq!(entries[0].args, vec!["--tray"]);
+        assert_eq!(entries[0].working_dir.as_deref(), Some(Path::new("/tmp")));
+        assert_eq!(entries[0].delay, MAX_AUTOSTART_DELAY);
+
+        assert_eq!(entries[1].id, "08-negative-delay.desktop");
+        assert_eq!(entries[1].delay, Duration::ZERO);
+    }
+
+    fn write_filtered_entries(cfg: &TempDir, non_exec: &Path) {
         write_desktop(
             cfg.path(),
             "02-disabled-gnome.desktop",
@@ -670,29 +708,6 @@ mod tests {
                 non_exec.display()
             ),
         );
-        write_desktop(
-            cfg.path(),
-            "08-negative-delay.desktop",
-            "[Desktop Entry]\nType=Application\nExec=/bin/true\nX-GNOME-Autostart-Delay=-5\n",
-        );
-
-        let entries = discover_autostart_entries(
-            Some(cfg.path()),
-            &[],
-            &["kylver"],
-            Some(bin_dir.path().as_os_str()),
-        );
-
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].id, "01-valid.desktop");
-        assert_eq!(entries[0].name, "Valid App");
-        assert_eq!(entries[0].program, real_bin.to_string_lossy());
-        assert_eq!(entries[0].args, vec!["--tray"]);
-        assert_eq!(entries[0].working_dir.as_deref(), Some(Path::new("/tmp")));
-        assert_eq!(entries[0].delay, MAX_AUTOSTART_DELAY);
-
-        assert_eq!(entries[1].id, "08-negative-delay.desktop");
-        assert_eq!(entries[1].delay, Duration::ZERO);
     }
 
     #[test]

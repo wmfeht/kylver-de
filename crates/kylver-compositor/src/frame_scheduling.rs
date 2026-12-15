@@ -350,7 +350,10 @@ pub const fn is_direct_scanout_tearing_eligible(
     candidate_wants_async_flip: bool,
     last_frame_was_async_direct_scanout: bool,
 ) -> bool {
-    if is_mirrored || is_locked || !driver_supports_async_flip {
+    if is_mirrored || is_locked {
+        return false;
+    }
+    if !driver_supports_async_flip {
         return false;
     }
     match tearing_policy {
@@ -393,6 +396,22 @@ pub fn vblank_instant_from_clock(
 struct PendingSubmission {
     expected_vblank: Option<Instant>,
     non_vsync_or_vrr: bool,
+}
+
+struct FrameTiming {
+    start: Instant,
+    interval: Duration,
+}
+
+impl FrameTiming {
+    fn overshot(&self, target: Instant) -> bool {
+        target <= self.start && self.start.saturating_duration_since(target) < self.interval
+    }
+}
+
+struct DeferredRender {
+    render_at: Instant,
+    vblank: Instant,
 }
 
 /// Per-output VBlank phase tracker and rolling EMA render-margin estimator for late-latching
@@ -551,25 +570,15 @@ impl OutputFrameScheduler {
         config: FrameSchedulingConfig,
         bypass_late_latch: bool,
     ) -> RenderScheduleDecision {
-        if config.frame_scheduling == FrameSchedulingMode::Immediate
-            || bypass_late_latch
-            || frame_interval.is_zero()
-        {
-            return RenderScheduleDecision::Immediate;
-        }
-        let Some(next_vblank) = self.predict_next_vblank(now, frame_interval) else {
+        let timing = FrameTiming {
+            start: now,
+            interval: frame_interval,
+        };
+        let Some(target) = self.deferred_render(timing, config, bypass_late_latch) else {
             return RenderScheduleDecision::Immediate;
         };
-        let margin = self.effective_margin(frame_interval, config);
-        let Some(target_render_at) = next_vblank.checked_sub(margin) else {
-            return RenderScheduleDecision::Immediate;
-        };
-        if now >= target_render_at {
-            RenderScheduleDecision::Immediate
-        } else {
-            self.deferred_target_vblank = Some(next_vblank);
-            RenderScheduleDecision::WaitUntil(target_render_at)
-        }
+        self.deferred_target_vblank = Some(target.vblank);
+        RenderScheduleDecision::WaitUntil(target.render_at)
     }
 
     /// Evaluates whether an output with pending redraw work should render immediately or defer
@@ -582,24 +591,32 @@ impl OutputFrameScheduler {
         config: FrameSchedulingConfig,
         bypass_late_latch: bool,
     ) -> RenderScheduleDecision {
-        if config.frame_scheduling == FrameSchedulingMode::Immediate
-            || bypass_late_latch
-            || frame_interval.is_zero()
-        {
-            return RenderScheduleDecision::Immediate;
-        }
-        let Some(next_vblank) = self.predict_next_vblank(now, frame_interval) else {
-            return RenderScheduleDecision::Immediate;
+        let timing = FrameTiming {
+            start: now,
+            interval: frame_interval,
         };
-        let margin = self.effective_margin(frame_interval, config);
-        let Some(target_render_at) = next_vblank.checked_sub(margin) else {
-            return RenderScheduleDecision::Immediate;
-        };
-        if now >= target_render_at {
-            RenderScheduleDecision::Immediate
-        } else {
-            RenderScheduleDecision::WaitUntil(target_render_at)
+        match self.deferred_render(timing, config, bypass_late_latch) {
+            Some(target) => RenderScheduleDecision::WaitUntil(target.render_at),
+            None => RenderScheduleDecision::Immediate,
         }
+    }
+
+    fn deferred_render(
+        &self,
+        timing: FrameTiming,
+        config: FrameSchedulingConfig,
+        bypass_late_latch: bool,
+    ) -> Option<DeferredRender> {
+        if config.frame_scheduling == FrameSchedulingMode::Immediate || bypass_late_latch {
+            return None;
+        }
+        if timing.interval.is_zero() {
+            return None;
+        }
+        let vblank = self.predict_next_vblank(timing.start, timing.interval)?;
+        let margin = self.effective_margin(timing.interval, config);
+        let render_at = vblank.checked_sub(margin)?;
+        (timing.start < render_at).then_some(DeferredRender { render_at, vblank })
     }
 
     /// Records a submitted KMS frame, updating the rolling render-time EMA, bumping headroom
@@ -631,79 +648,92 @@ impl OutputFrameScheduler {
 
         let render_dur = submitted_at.saturating_duration_since(render_started_at);
         let raw_sample_us = (render_dur.as_nanos() as f64) / 1_000.0;
-        let capped_sample_us = raw_sample_us.min(f64::from(MAX_RENDER_MARGIN_US) * 4.0);
-
-        if !was_direct_scanout {
-            if !self.has_render_sample {
-                self.ema_render_us = capped_sample_us.min(f64::from(MAX_RENDER_MARGIN_US));
-                self.has_render_sample = true;
-            } else {
-                let alpha = if capped_sample_us > self.ema_render_us {
-                    EMA_ALPHA_UP
-                } else {
-                    EMA_ALPHA_DOWN
-                };
-                self.ema_render_us = (self.ema_render_us
-                    + alpha * (capped_sample_us - self.ema_render_us))
-                    .clamp(0.0, f64::from(MAX_RENDER_MARGIN_US));
-            }
-        } else if capped_sample_us > self.ema_render_us {
-            // Even on Direct Scanout, reflect genuine spikes upward without letting cheap
-            // zero-copy flips drag down the composited margin.
-            self.ema_render_us = (self.ema_render_us
-                + EMA_ALPHA_UP * (capped_sample_us - self.ema_render_us))
-                .clamp(0.0, f64::from(MAX_RENDER_MARGIN_US));
-        }
-
-        // If observed CPU render+submit time alone exceeded the estimated margin while adaptive
-        // late-latching is active, bump headroom immediately so the next frame starts earlier.
+        self.update_render_ema(raw_sample_us, was_direct_scanout);
         if config.frame_scheduling == FrameSchedulingMode::Adaptive {
-            let prev_margin_us = self.estimated_margin_us(FrameSchedulingConfig {
-                frame_scheduling: config.frame_scheduling,
-                render_margin_us: None,
-            });
-            if raw_sample_us > f64::from(prev_margin_us) {
-                self.ema_render_us = self
-                    .ema_render_us
-                    .max(raw_sample_us.min(f64::from(MAX_RENDER_MARGIN_US)));
-                self.safety_headroom_us = self
-                    .safety_headroom_us
-                    .saturating_add(MISSED_VBLANK_HEADROOM_BUMP_US)
-                    .min(MAX_RENDER_MARGIN_US);
-                self.consecutive_clean_vblanks = 0;
-            }
+            self.account_for_cpu_overrun(raw_sample_us);
         }
 
-        let expected_vblank = if config.frame_scheduling != FrameSchedulingMode::Adaptive
-            || non_vsync_or_vrr
-            || frame_interval.is_zero()
-        {
-            None
-        } else if let Some(dv) = deferred_vblank
-            && dv <= render_started_at
-            && render_started_at.saturating_duration_since(dv) < frame_interval
-        {
-            // Deferred timer overshot the target VBlank itself due to wakeup/scheduler stall:
-            // preserve `dv` so `on_vblank` records the missed VBlank and widens headroom.
-            Some(dv)
-        } else if let Some(next_vblank) =
-            self.predict_next_vblank(render_started_at, frame_interval)
-        {
-            let was_deferred_for_vblank = deferred_vblank == Some(next_vblank);
-            let started_with_full_margin =
-                next_vblank.saturating_duration_since(render_started_at) >= pre_submit_margin;
-            if was_deferred_for_vblank || started_with_full_margin {
-                Some(next_vblank)
-            } else {
+        let expected_vblank =
+            if config.frame_scheduling != FrameSchedulingMode::Adaptive || non_vsync_or_vrr {
                 None
-            }
-        } else {
-            None
-        };
+            } else {
+                let timing = FrameTiming {
+                    start: render_started_at,
+                    interval: frame_interval,
+                };
+                self.expected_vblank(timing, deferred_vblank, pre_submit_margin)
+            };
         self.pending_submission = Some(PendingSubmission {
             expected_vblank,
             non_vsync_or_vrr,
         });
+    }
+
+    fn update_render_ema(&mut self, raw_sample_us: f64, was_direct_scanout: bool) {
+        let sample = raw_sample_us.min(f64::from(MAX_RENDER_MARGIN_US) * 4.0);
+        if was_direct_scanout {
+            // Only genuine spikes should affect the composited margin on zero-copy flips.
+            if sample > self.ema_render_us {
+                self.blend_render_sample(sample, EMA_ALPHA_UP);
+            }
+            return;
+        }
+        if !self.has_render_sample {
+            self.ema_render_us = sample.min(f64::from(MAX_RENDER_MARGIN_US));
+            self.has_render_sample = true;
+            return;
+        }
+        let alpha = if sample > self.ema_render_us {
+            EMA_ALPHA_UP
+        } else {
+            EMA_ALPHA_DOWN
+        };
+        self.blend_render_sample(sample, alpha);
+    }
+
+    fn blend_render_sample(&mut self, sample: f64, alpha: f64) {
+        self.ema_render_us = (self.ema_render_us + alpha * (sample - self.ema_render_us))
+            .clamp(0.0, f64::from(MAX_RENDER_MARGIN_US));
+    }
+
+    fn account_for_cpu_overrun(&mut self, raw_sample_us: f64) {
+        let margin = self.estimated_margin_us(FrameSchedulingConfig {
+            frame_scheduling: FrameSchedulingMode::Adaptive,
+            render_margin_us: None,
+        });
+        if raw_sample_us > f64::from(margin) {
+            self.ema_render_us = self
+                .ema_render_us
+                .max(raw_sample_us.min(f64::from(MAX_RENDER_MARGIN_US)));
+            self.bump_headroom();
+            self.consecutive_clean_vblanks = 0;
+        }
+    }
+
+    fn bump_headroom(&mut self) {
+        self.safety_headroom_us = self
+            .safety_headroom_us
+            .saturating_add(MISSED_VBLANK_HEADROOM_BUMP_US)
+            .min(MAX_RENDER_MARGIN_US);
+    }
+
+    fn expected_vblank(
+        &self,
+        timing: FrameTiming,
+        deferred: Option<Instant>,
+        margin: Duration,
+    ) -> Option<Instant> {
+        if timing.interval.is_zero() {
+            return None;
+        }
+        // Preserve a deferred deadline missed due to timer wakeup jitter.
+        if deferred.is_some_and(|target| timing.overshot(target)) {
+            return deferred;
+        }
+        let next = self.predict_next_vblank(timing.start, timing.interval)?;
+        let was_deferred = deferred == Some(next);
+        let full_margin = next.saturating_duration_since(timing.start) >= margin;
+        (was_deferred || full_margin).then_some(next)
     }
 
     /// Updates VBlank phase tracking upon receiving `DrmEvent::VBlank`.
@@ -712,38 +742,51 @@ impl OutputFrameScheduler {
     /// (`vblank_at > expected_vblank + frame_interval / 2`), in which case `safety_headroom_us`
     /// is bumped immediately to prevent recurring frame drops.
     pub fn on_vblank(&mut self, vblank_at: Instant, frame_interval: Duration) -> bool {
-        let mut missed = false;
         self.deferred_target_vblank = None;
-        if let Some(pending) = self.pending_submission.take()
-            && !pending.non_vsync_or_vrr
-            && !frame_interval.is_zero()
-            && let Some(expected) = pending.expected_vblank
-        {
-            let lateness = vblank_at.saturating_duration_since(expected);
-            let miss_threshold = frame_interval / 2;
-            if lateness > miss_threshold {
-                missed = true;
-                self.missed_vblanks = self.missed_vblanks.saturating_add(1);
-                self.consecutive_clean_vblanks = 0;
-                self.safety_headroom_us = self
-                    .safety_headroom_us
-                    .saturating_add(MISSED_VBLANK_HEADROOM_BUMP_US)
-                    .min(MAX_RENDER_MARGIN_US);
-            } else {
-                self.consecutive_clean_vblanks = self.consecutive_clean_vblanks.saturating_add(1);
-                if self.consecutive_clean_vblanks >= CLEAN_VBLANKS_BEFORE_DECAY {
-                    self.consecutive_clean_vblanks = 0;
-                    if self.safety_headroom_us > DEFAULT_SAFETY_HEADROOM_US {
-                        self.safety_headroom_us = self
-                            .safety_headroom_us
-                            .saturating_sub(CLEAN_VBLANK_DECAY_STEP_US)
-                            .max(DEFAULT_SAFETY_HEADROOM_US);
-                    }
-                }
-            }
-        }
+        let missed = self
+            .take_expected_vblank(frame_interval)
+            .is_some_and(|expected| self.account_for_vblank(vblank_at, expected, frame_interval));
         self.last_vblank_at = Some(vblank_at);
         missed
+    }
+
+    fn take_expected_vblank(&mut self, interval: Duration) -> Option<Instant> {
+        let pending = self.pending_submission.take()?;
+        if pending.non_vsync_or_vrr || interval.is_zero() {
+            return None;
+        }
+        pending.expected_vblank
+    }
+
+    fn account_for_vblank(
+        &mut self,
+        actual: Instant,
+        expected: Instant,
+        interval: Duration,
+    ) -> bool {
+        let lateness = actual.saturating_duration_since(expected);
+        if lateness > interval / 2 {
+            self.missed_vblanks = self.missed_vblanks.saturating_add(1);
+            self.consecutive_clean_vblanks = 0;
+            self.bump_headroom();
+            return true;
+        }
+        self.record_clean_vblank();
+        false
+    }
+
+    fn record_clean_vblank(&mut self) {
+        self.consecutive_clean_vblanks = self.consecutive_clean_vblanks.saturating_add(1);
+        if self.consecutive_clean_vblanks < CLEAN_VBLANKS_BEFORE_DECAY {
+            return;
+        }
+        self.consecutive_clean_vblanks = 0;
+        if self.safety_headroom_us > DEFAULT_SAFETY_HEADROOM_US {
+            self.safety_headroom_us = self
+                .safety_headroom_us
+                .saturating_sub(CLEAN_VBLANK_DECAY_STEP_US)
+                .max(DEFAULT_SAFETY_HEADROOM_US);
+        }
     }
 }
 
@@ -786,36 +829,17 @@ mod tests {
         };
         let expected_target = t0 + interval_144 - Duration::from_micros(1_200);
 
-        // Early in refresh period (1 ms after VBlank): must wait until next_vblank - 1200 us.
-        assert_eq!(
-            sched.plan_render(t0 + Duration::from_millis(1), interval_144, cfg, false),
-            RenderScheduleDecision::WaitUntil(expected_target)
-        );
-        // Still before target by 1 us: still waits for exact same target_render_at.
-        assert_eq!(
-            sched.plan_render(
-                expected_target - Duration::from_micros(1),
-                interval_144,
-                cfg,
-                false
-            ),
-            RenderScheduleDecision::WaitUntil(expected_target)
-        );
-        // Exactly at target_render_at: triggers immediately.
-        assert_eq!(
-            sched.plan_render(expected_target, interval_144, cfg, false),
-            RenderScheduleDecision::Immediate
-        );
-        // Past target_render_at: triggers immediately.
-        assert_eq!(
-            sched.plan_render(
-                expected_target + Duration::from_micros(500),
-                interval_144,
-                cfg,
-                false
-            ),
-            RenderScheduleDecision::Immediate
-        );
+        let plan = |now| sched.plan_render(now, interval_144, cfg, false);
+        let wait = RenderScheduleDecision::WaitUntil(expected_target);
+        assert_eq!(plan(t0 + Duration::from_millis(1)), wait);
+        assert_eq!(plan(expected_target - Duration::from_micros(1)), wait);
+
+        for due in [
+            expected_target,
+            expected_target + Duration::from_micros(500),
+        ] {
+            assert_eq!(plan(due), RenderScheduleDecision::Immediate);
+        }
     }
 
     #[test]
@@ -844,106 +868,8 @@ mod tests {
             RenderScheduleDecision::Immediate
         );
 
-        // First frame after modeset/DPMS wake bypasses.
-        assert!(
-            LateLatchBypassContext {
-                first_frame: true,
-                ..Default::default()
-            }
-            .should_bypass()
-        );
-        // VRR active bypasses.
-        assert!(
-            LateLatchBypassContext {
-                vrr_enabled: true,
-                ..Default::default()
-            }
-            .should_bypass()
-        );
-        // Direct Scanout with tearing active bypasses.
-        assert!(
-            LateLatchBypassContext {
-                direct_scanout_tearing_active: true,
-                ..Default::default()
-            }
-            .should_bypass()
-        );
-        // Session lock pending frame bypasses.
-        assert!(
-            LateLatchBypassContext {
-                session_lock_pending: true,
-                ..Default::default()
-            }
-            .should_bypass()
-        );
-        // Normal composited frame does not bypass.
-        assert!(!LateLatchBypassContext::default().should_bypass());
-
-        // Verify Direct Scanout tearing eligibility matrix.
-        assert!(!is_direct_scanout_tearing_eligible(
-            false,
-            false,
-            true,
-            TearingPolicy::Off,
-            true,
-            true,
-            true
-        ));
-        assert!(is_direct_scanout_tearing_eligible(
-            false,
-            false,
-            true,
-            TearingPolicy::Fullscreen,
-            true,
-            true,
-            false
-        ));
-        assert!(!is_direct_scanout_tearing_eligible(
-            false,
-            false,
-            true,
-            TearingPolicy::Fullscreen,
-            true,
-            false,
-            false
-        ));
-        assert!(is_direct_scanout_tearing_eligible(
-            false,
-            false,
-            true,
-            TearingPolicy::Always,
-            true,
-            false,
-            false
-        ));
-        // Mirrored, locked, or driver without async flip never engages tearing bypass.
-        assert!(!is_direct_scanout_tearing_eligible(
-            true,
-            false,
-            true,
-            TearingPolicy::Always,
-            true,
-            true,
-            true
-        ));
-        assert!(!is_direct_scanout_tearing_eligible(
-            false,
-            true,
-            true,
-            TearingPolicy::Always,
-            true,
-            true,
-            true
-        ));
-        assert!(!is_direct_scanout_tearing_eligible(
-            false,
-            false,
-            false,
-            TearingPolicy::Always,
-            true,
-            true,
-            true
-        ));
+        assert_bypass_contexts();
+        assert_tearing_policies();
 
         // Resetting VBlank phase (e.g. after modeset / DPMS wake) clears anchor -> immediate.
         sched.reset_vblank_phase();
@@ -952,6 +878,69 @@ mod tests {
             sched.plan_render(early, interval_144, cfg, false),
             RenderScheduleDecision::Immediate
         );
+    }
+
+    fn assert_bypass_contexts() {
+        let normal = LateLatchBypassContext::default();
+        for context in [
+            LateLatchBypassContext {
+                first_frame: true,
+                ..normal
+            },
+            LateLatchBypassContext {
+                vrr_enabled: true,
+                ..normal
+            },
+            LateLatchBypassContext {
+                direct_scanout_tearing_active: true,
+                ..normal
+            },
+            LateLatchBypassContext {
+                session_lock_pending: true,
+                ..normal
+            },
+        ] {
+            assert!(context.should_bypass(), "{context:?}");
+        }
+        assert!(!normal.should_bypass());
+    }
+
+    fn assert_tearing_policies() {
+        for (policy, wants_async, last_async, expected) in [
+            (TearingPolicy::Off, true, true, false),
+            (TearingPolicy::Fullscreen, true, false, true),
+            (TearingPolicy::Fullscreen, false, false, false),
+            (TearingPolicy::Always, false, false, true),
+        ] {
+            assert_eq!(
+                is_direct_scanout_tearing_eligible(
+                    false,
+                    false,
+                    true,
+                    policy,
+                    true,
+                    wants_async,
+                    last_async
+                ),
+                expected
+            );
+        }
+        // Mirroring, lock and missing driver support each veto even the Always policy.
+        for (mirrored, locked, supported) in [
+            (true, false, true),
+            (false, true, true),
+            (false, false, false),
+        ] {
+            assert!(!is_direct_scanout_tearing_eligible(
+                mirrored,
+                locked,
+                supported,
+                TearingPolicy::Always,
+                true,
+                true,
+                true
+            ));
+        }
     }
 
     #[test]
@@ -1069,8 +1058,9 @@ mod tests {
         let end = start + Duration::from_micros(250);
         sched.record_frame_submitted(start, end, interval_144, cfg, false, false);
         let missed_vblank_time = cur + interval_144 * 2;
+        let missed = sched.on_vblank(missed_vblank_time, interval_144);
         assert!(
-            sched.on_vblank(missed_vblank_time, interval_144),
+            missed,
             "late VBlank by 1 full period must be detected as a missed VBlank"
         );
         assert_eq!(sched.missed_vblanks(), 1);
@@ -1078,8 +1068,9 @@ mod tests {
             sched.safety_headroom_us(),
             DEFAULT_SAFETY_HEADROOM_US + MISSED_VBLANK_HEADROOM_BUMP_US
         );
+        let bumped_margin = sched.estimated_margin_us(cfg);
         assert!(
-            sched.estimated_margin_us(cfg) >= fast_margin + MISSED_VBLANK_HEADROOM_BUMP_US,
+            bumped_margin >= fast_margin + MISSED_VBLANK_HEADROOM_BUMP_US,
             "missed VBlank must promptly increase render margin"
         );
 
@@ -1110,28 +1101,21 @@ mod tests {
         tiny.ema_render_us = 50.0;
         assert_eq!(tiny.estimated_margin_us(cfg), MIN_RENDER_MARGIN_US);
 
-        // Explicit render_margin_us override takes precedence and clamps into 500..=3000 us.
-        assert_eq!(
-            sched.estimated_margin_us(FrameSchedulingConfig {
+        assert_margin_overrides(&sched);
+    }
+
+    fn assert_margin_overrides(sched: &OutputFrameScheduler) {
+        for (requested, expected) in [
+            (100, MIN_RENDER_MARGIN_US),
+            (1_100, 1_100),
+            (9_999, MAX_RENDER_MARGIN_US),
+        ] {
+            let config = FrameSchedulingConfig {
                 frame_scheduling: FrameSchedulingMode::Adaptive,
-                render_margin_us: Some(100),
-            }),
-            MIN_RENDER_MARGIN_US
-        );
-        assert_eq!(
-            sched.estimated_margin_us(FrameSchedulingConfig {
-                frame_scheduling: FrameSchedulingMode::Adaptive,
-                render_margin_us: Some(1_100),
-            }),
-            1_100
-        );
-        assert_eq!(
-            sched.estimated_margin_us(FrameSchedulingConfig {
-                frame_scheduling: FrameSchedulingMode::Adaptive,
-                render_margin_us: Some(9_999),
-            }),
-            MAX_RENDER_MARGIN_US
-        );
+                render_margin_us: Some(requested),
+            };
+            assert_eq!(sched.estimated_margin_us(config), expected);
+        }
     }
 
     #[test]
@@ -1223,8 +1207,10 @@ mod tests {
             aggregate_output_schedule([d_60_later, d_144_later]),
             MultiOutputSchedulePlan::RenderNow
         );
+    }
 
-        // No outputs needing work -> Idle.
+    #[test]
+    fn no_outputs_needing_work_is_idle() {
         assert_eq!(
             aggregate_output_schedule(std::iter::empty()),
             MultiOutputSchedulePlan::Idle
@@ -1245,33 +1231,17 @@ mod tests {
             Duration::from_micros(350)
         );
 
-        // Without hardware metadata, falls back cleanly to `now`.
-        assert_eq!(
-            vblank_instant_from_clock(now, vblank_ts, clock_now, false, interval),
-            now
-        );
-
-        // Clock skew (vblank_ts > clock_now or huge stale delta) falls back cleanly to `now`.
-        assert_eq!(
-            vblank_instant_from_clock(
-                now,
-                clock_now + Duration::from_millis(5),
-                clock_now,
-                true,
-                interval
-            ),
-            now
-        );
-        assert_eq!(
-            vblank_instant_from_clock(
-                now,
-                Duration::from_secs(1),
-                Duration::from_secs(100),
-                true,
-                interval
-            ),
-            now
-        );
+        // Missing metadata, a future timestamp and a stale timestamp all fall back to now.
+        for (timestamp, clock, has_metadata) in [
+            (vblank_ts, clock_now, false),
+            (clock_now + Duration::from_millis(5), clock_now, true),
+            (Duration::from_secs(1), Duration::from_secs(100), true),
+        ] {
+            assert_eq!(
+                vblank_instant_from_clock(now, timestamp, clock, has_metadata, interval),
+                now
+            );
+        }
     }
 
     #[test]
@@ -1321,8 +1291,10 @@ render_margin_us = 99999
                 render_margin_us: Some(MAX_RENDER_MARGIN_US),
             }
         );
+    }
 
-        // Serde TOML and JSON round-trip.
+    #[test]
+    fn scheduling_config_round_trips_toml_and_json() {
         let custom = FrameSchedulingConfig {
             frame_scheduling: FrameSchedulingMode::Immediate,
             render_margin_us: Some(1_250),
@@ -1335,8 +1307,10 @@ render_margin_us = 99999
         let from_json: FrameSchedulingConfig =
             serde_json::from_str(&json_str).expect("deserialize json");
         assert_eq!(from_json, custom);
+    }
 
-        // Layered merging: system shell.toml sets mode, user kylver.toml overrides margin only.
+    #[test]
+    fn scheduling_config_layers_system_user_and_programmatic_overrides() {
         let dir = tempfile::tempdir().expect("tempdir");
         let sys_shell = dir.path().join("sys-shell.toml");
         let user_kylver = dir.path().join("kylver.toml");

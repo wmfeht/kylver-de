@@ -388,6 +388,7 @@ fn verify_ime_pixels_across_modes(
 
 #[test]
 fn ime_popup_composites_above_overlay_panel_blocks_scanout_and_is_censored_while_locked() {
+    let _gpu = scene_gpu_guard();
     let Ok(ctx) = VulkanHostContext::new_headless_fallback() else {
         return;
     };
@@ -641,6 +642,7 @@ fn assert_cursor_bounds(frame: SampleFrame<'_>, samples: [(u32, u32); 3], center
 
 #[test]
 fn hidpi_software_cursor_renders_at_logical_extents_and_updates_pixels_after_generation_bump() {
+    let _gpu = scene_gpu_guard();
     let Ok(ctx) = VulkanHostContext::new_headless_fallback() else {
         return;
     };
@@ -717,6 +719,7 @@ fn hidpi_software_cursor_renders_at_logical_extents_and_updates_pixels_after_gen
 
 #[test]
 fn stage_b_visible_zero_opacity_shell_panel_blocks_direct_scanout() {
+    let _gpu = scene_gpu_guard();
     let (out_w, out_h) = (640_u32, 360_u32);
     let ctx = VulkanHostContext::new_headless_fallback().expect("headless fallback ctx");
     let mut host = StageBSceneHost::new(&ctx).expect("init StageBSceneHost");

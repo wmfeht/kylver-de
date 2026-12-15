@@ -296,6 +296,7 @@ fn spawn_clipped_subsurface_window(
 
 #[test]
 fn stage_b_subsurfaces_clip_to_window_rounded_corners_without_rounding_interior_edges() {
+    let _gpu = scene_gpu_guard();
     let Ok(ctx) = VulkanHostContext::new_headless_fallback() else {
         return;
     };

@@ -18,7 +18,7 @@ mod surface_sync;
 
 use std::{
     os::unix::net::UnixStream,
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard},
     thread,
     time::{Duration, Instant},
 };
@@ -92,6 +92,15 @@ use crate::{
     state::{ClientState, ContentResizeAnchor, compute_resize_anchor_offset},
     xwayland::ManagedWindow,
 };
+
+/// NVIDIA 620 can hang when one device is destroyed while another builds a pipeline.
+/// Bind this first in each GPU test so it drops after all scene resources. The
+/// equivalent guard in `kylver_gpu` only applies to that crate's own unit tests.
+fn scene_gpu_guard() -> MutexGuard<'static, ()> {
+    static GPU: Mutex<()> = Mutex::new(());
+    GPU.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 #[derive(Clone)]
 struct TestPanelModel {

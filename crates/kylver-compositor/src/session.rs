@@ -5,19 +5,14 @@
 //! module keeps the compositor's own process environment immutable and passes [`SessionEnv`]
 //! explicitly to child processes and external commands via `Command::envs(...)`.
 
-use std::{
-    collections::BTreeMap,
-    io::{ErrorKind, Read},
-    path::Path,
-    process::{Child, Stdio},
-    sync::mpsc,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, io::ErrorKind, path::Path, process::Stdio, time::Duration};
 
 use smithay::reexports::rustix::event::{PollFd, PollFlags, Timespec, poll as rustix_poll};
 use tracing::{debug, info, warn};
 
 use crate::signals::{ReceivedSignal, ShutdownSignalWatcher};
+
+mod child;
 
 /// Canonical desktop identifier exported in `XDG_CURRENT_DESKTOP` and `XDG_SESSION_DESKTOP`.
 pub const KYLVER_DESKTOP_NAME: &str = "kylver";
@@ -71,17 +66,6 @@ pub const SESSION_TEARDOWN_TARGETS: &[&str] = &[
     XDG_DESKTOP_AUTOSTART_TARGET,
 ];
 
-/// Maximum bytes captured from a single helper command's stdout or stderr stream (`64 KiB`).
-const MAX_COMMAND_OUTPUT_BYTES: u64 = 64 * 1024;
-
-/// Polling granularity while waiting on a bounded child process.
-const CHILD_POLL_STEP: Duration = Duration::from_millis(5);
-
-/// Maximum time spent draining `stderr` after the direct child process has already exited, so a
-/// daemonized grandchild (such as `gnome-keyring-daemon --start`) holding `stderr` open never
-/// hangs or burns the full command timeout budget.
-const POST_EXIT_STDERR_DRAIN_CAP: Duration = Duration::from_millis(100);
-
 /// Number of initial polls tolerated while waiting for `kylver.service` to transition out of
 /// `inactive` after `systemctl --user start --no-block kylver-session.target`.
 const STARTUP_TRANSITION_GRACE_POLLS: u32 = 20;
@@ -112,19 +96,7 @@ impl SessionEnv {
         cursor_size: u32,
         extra_env: impl IntoIterator<Item = (String, String)>,
     ) -> Self {
-        let mut vars = BTreeMap::new();
-
-        for (key, value) in extra_env {
-            let trimmed_key = key.trim();
-            if trimmed_key.is_empty()
-                || value.is_empty()
-                || trimmed_key == "WAYLAND_SOCKET"
-                || trimmed_key.contains('=')
-            {
-                continue;
-            }
-            vars.insert(trimmed_key.to_owned(), value);
-        }
+        let Self { mut vars } = Self::from_pairs(extra_env);
 
         let wayland_display = wayland_display.into();
         if !wayland_display.is_empty() {
@@ -167,36 +139,31 @@ impl SessionEnv {
     /// empty values, keys containing `=`, and `WAYLAND_SOCKET`).
     #[must_use]
     pub fn from_pairs(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
-        let mut vars = BTreeMap::new();
+        let mut env = Self {
+            vars: BTreeMap::new(),
+        };
         for (key, value) in pairs {
-            let trimmed_key = key.trim();
-            if trimmed_key.is_empty()
-                || value.is_empty()
-                || trimmed_key == "WAYLAND_SOCKET"
-                || trimmed_key.contains('=')
-            {
-                continue;
-            }
-            vars.insert(trimmed_key.to_owned(), value);
+            env.insert_var(key, value);
         }
-        Self { vars }
+        env
     }
 
     /// Returns a cloned [`SessionEnv`] with one additional or replaced variable (immutable update).
     #[must_use]
     pub fn with_var(&self, key: impl Into<String>, value: impl Into<String>) -> Self {
         let mut next = self.clone();
-        let key = key.into();
-        let value = value.into();
-        let trimmed_key = key.trim();
-        if !trimmed_key.is_empty()
-            && !value.is_empty()
-            && trimmed_key != "WAYLAND_SOCKET"
-            && !trimmed_key.contains('=')
-        {
-            next.vars.insert(trimmed_key.to_owned(), value);
-        }
+        next.insert_var(key.into(), value.into());
         next
+    }
+
+    fn insert_var(&mut self, key: String, value: String) {
+        let trimmed_key = key.trim();
+        if trimmed_key.is_empty() || value.is_empty() {
+            return;
+        }
+        if trimmed_key != "WAYLAND_SOCKET" && !trimmed_key.contains('=') {
+            self.vars.insert(trimmed_key.to_owned(), value);
+        }
     }
 
     /// Returns the underlying ordered environment map for `Command::envs(...)`.
@@ -304,7 +271,7 @@ impl CommandRunner for SystemCommandRunner {
         envs: &BTreeMap<String, String>,
         timeout: Duration,
     ) -> std::io::Result<CommandOutput> {
-        let mut child = crate::rlimit::command(program)
+        let child = crate::rlimit::command(program)
             .args(args)
             .envs(envs)
             .env_remove("WAYLAND_SOCKET")
@@ -313,64 +280,7 @@ impl CommandRunner for SystemCommandRunner {
             .stderr(Stdio::piped())
             .spawn()?;
 
-        let stdout_rx = child.stdout.take().map(|out| {
-            let (tx, rx) = mpsc::channel();
-            let _ = std::thread::Builder::new()
-                .name("kylver-cmd-stdout".to_owned())
-                .spawn(move || {
-                    let mut buf = Vec::new();
-                    let _ = out.take(MAX_COMMAND_OUTPUT_BYTES).read_to_end(&mut buf);
-                    let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
-                });
-            rx
-        });
-        let stderr_rx = child.stderr.take().map(|err| {
-            let (tx, rx) = mpsc::channel();
-            let _ = std::thread::Builder::new()
-                .name("kylver-cmd-stderr".to_owned())
-                .spawn(move || {
-                    let mut buf = Vec::new();
-                    let _ = err.take(MAX_COMMAND_OUTPUT_BYTES).read_to_end(&mut buf);
-                    let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
-                });
-            rx
-        });
-
-        let deadline = Instant::now() + timeout;
-        loop {
-            if let Some(status) = child.try_wait()? {
-                let stdout_wait = deadline.saturating_duration_since(Instant::now());
-                let stdout = stdout_rx
-                    .and_then(|rx| rx.recv_timeout(stdout_wait).ok())
-                    .unwrap_or_default();
-                let stderr_wait = deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(POST_EXIT_STDERR_DRAIN_CAP);
-                let stderr = stderr_rx
-                    .and_then(|rx| rx.recv_timeout(stderr_wait).ok())
-                    .unwrap_or_default();
-                return Ok(CommandOutput {
-                    status_code: status.code(),
-                    stdout,
-                    stderr,
-                    timed_out: false,
-                });
-            }
-
-            let now = Instant::now();
-            if now >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Ok(CommandOutput {
-                    status_code: None,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    timed_out: true,
-                });
-            }
-
-            std::thread::sleep((deadline - now).min(CHILD_POLL_STEP));
-        }
+        child::capture(child, timeout)
     }
 
     fn spawn_detached(
@@ -391,36 +301,9 @@ impl CommandRunner for SystemCommandRunner {
         let label = program.to_owned();
         let _ = std::thread::Builder::new()
             .name(format!("kylver-reap-{label}"))
-            .spawn(move || reap_with_timeout(child, &label, SESSION_COMMAND_TIMEOUT));
+            .spawn(move || child::reap_with_timeout(child, &label, SESSION_COMMAND_TIMEOUT));
 
         Ok(())
-    }
-}
-
-fn reap_with_timeout(mut child: Child, label: &str, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    debug!(
-                        program = label,
-                        timeout_secs = timeout.as_secs(),
-                        "background session helper timed out; terminating"
-                    );
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return;
-                }
-                std::thread::sleep((deadline - now).min(CHILD_POLL_STEP));
-            }
-            Err(err) => {
-                debug!(program = label, error = %err, "failed to poll background session helper");
-                return;
-            }
-        }
     }
 }
 
@@ -492,19 +375,23 @@ impl<R: CommandRunner> SessionEnvSync<R> {
         }
 
         let ordered_keys = ordered_publish_keys(env);
+        let systemd_updated = self.publish_systemd(env, &ordered_keys);
+        let dbus_updated = self.publish_dbus(env, &ordered_keys, systemd_updated);
+        SessionPublishReport {
+            systemd_updated,
+            dbus_updated,
+        }
+    }
+
+    fn publish_systemd(&self, env: &SessionEnv, ordered_keys: &[String]) -> bool {
         let assignments: Vec<String> = ordered_keys
             .iter()
             .filter_map(|key| env.get(key).map(|val| format!("{key}={val}")))
             .collect();
 
-        let mut systemd_args = Vec::with_capacity(2 + assignments.len());
-        systemd_args.push("--user");
-        systemd_args.push("set-environment");
-        for assignment in &assignments {
-            systemd_args.push(assignment.as_str());
-        }
+        let systemd_args = set_environment_args(&assignments);
 
-        let systemd_updated = match self.runner.run_with_timeout(
+        match self.runner.run_with_timeout(
             "systemctl",
             &systemd_args,
             &BTreeMap::new(),
@@ -530,17 +417,22 @@ impl<R: CommandRunner> SessionEnvSync<R> {
                 debug!(error = %err, "systemctl unavailable during startup env sync");
                 false
             }
-        };
+        }
+    }
 
+    fn publish_dbus(
+        &self,
+        env: &SessionEnv,
+        ordered_keys: &[String],
+        systemd_updated: bool,
+    ) -> bool {
         let mut dbus_args = Vec::with_capacity(1 + ordered_keys.len());
         if systemd_updated {
             dbus_args.push("--systemd");
         }
-        for key in &ordered_keys {
-            dbus_args.push(key.as_str());
-        }
+        dbus_args.extend(ordered_keys.iter().map(String::as_str));
 
-        let dbus_updated = match self.runner.run_with_timeout(
+        match self.runner.run_with_timeout(
             "dbus-update-activation-environment",
             &dbus_args,
             env.as_map(),
@@ -569,11 +461,6 @@ impl<R: CommandRunner> SessionEnvSync<R> {
                 );
                 false
             }
-        };
-
-        SessionPublishReport {
-            systemd_updated,
-            dbus_updated,
         }
     }
 
@@ -675,6 +562,14 @@ impl<R: CommandRunner> SessionEnvSync<R> {
     }
 }
 
+fn set_environment_args(assignments: &[String]) -> Vec<&str> {
+    let mut args = Vec::with_capacity(2 + assignments.len());
+    args.push("--user");
+    args.push("set-environment");
+    args.extend(assignments.iter().map(String::as_str));
+    args
+}
+
 /// Returns keys from `env` in stable publish order: [`SESSION_ENV_KEYS`] present in `env` first,
 /// followed by any extra keys (e.g. keyring exports) in sorted `BTreeMap` order.
 fn ordered_publish_keys(env: &SessionEnv) -> Vec<String> {
@@ -684,11 +579,12 @@ fn ordered_publish_keys(env: &SessionEnv) -> Vec<String> {
             keys.push(core_key.to_owned());
         }
     }
-    for key in env.as_map().keys() {
-        if !SESSION_ENV_KEYS.contains(&key.as_str()) {
-            keys.push(key.clone());
-        }
-    }
+    keys.extend(
+        env.as_map()
+            .keys()
+            .filter(|key| !SESSION_ENV_KEYS.contains(&key.as_str()))
+            .cloned(),
+    );
     keys
 }
 
@@ -843,7 +739,7 @@ impl<R: CommandRunner> SessionSupervisorBootstrap<R> {
         Ok(SessionEntryAction::ManagedSessionCompleted)
     }
 
-    fn import_bootstrap_environment(&self, inherited_env: &BTreeMap<String, String>) {
+    fn bootstrap_assignments(inherited_env: &BTreeMap<String, String>) -> Vec<String> {
         let mut assignments = Vec::with_capacity(BOOTSTRAP_IMPORT_KEYS.len() + 3);
         for &key in BOOTSTRAP_IMPORT_KEYS {
             if let Some(value) = inherited_env.get(key).filter(|v| !v.is_empty()) {
@@ -854,13 +750,12 @@ impl<R: CommandRunner> SessionSupervisorBootstrap<R> {
         assignments.push(format!("XDG_SESSION_DESKTOP={KYLVER_DESKTOP_NAME}"));
         assignments.push(format!("XDG_SESSION_TYPE={KYLVER_SESSION_TYPE}"));
 
-        let mut args = Vec::with_capacity(2 + assignments.len());
-        args.push("--user");
-        args.push("set-environment");
-        for assignment in &assignments {
-            args.push(assignment.as_str());
-        }
+        assignments
+    }
 
+    fn import_bootstrap_environment(&self, inherited_env: &BTreeMap<String, String>) {
+        let assignments = Self::bootstrap_assignments(inherited_env);
+        let args = set_environment_args(&assignments);
         match self.runner.run_with_timeout(
             "systemctl",
             &args,
@@ -1035,19 +930,10 @@ fn wait_for_signal_or_interval(
         if interval.is_zero() {
             return None;
         }
-        if let Ok(fd) = watcher.poll_fd() {
-            let mut poll_fds = [PollFd::new(&fd, PollFlags::IN)];
-            let ts = Timespec {
-                tv_sec: i64::try_from(interval.as_secs()).unwrap_or(i64::MAX),
-                tv_nsec: i64::from(interval.subsec_nanos()),
-            };
-            match rustix_poll(&mut poll_fds, Some(&ts)) {
-                Ok(_) => return watcher.drain_signal(),
-                Err(err) if std::io::Error::from(err).kind() == ErrorKind::Interrupted => {
-                    return watcher.drain_signal();
-                }
-                Err(_) => {}
-            }
+        if let Ok(fd) = watcher.poll_fd()
+            && poll_signal_fd(&fd, interval)
+        {
+            return watcher.drain_signal();
         }
     }
 
@@ -1055,6 +941,18 @@ fn wait_for_signal_or_interval(
         std::thread::sleep(interval);
     }
     signals.and_then(ShutdownSignalWatcher::drain_signal)
+}
+
+fn poll_signal_fd(fd: &std::os::fd::OwnedFd, interval: Duration) -> bool {
+    let mut poll_fds = [PollFd::new(fd, PollFlags::IN)];
+    let ts = Timespec {
+        tv_sec: i64::try_from(interval.as_secs()).unwrap_or(i64::MAX),
+        tv_nsec: i64::from(interval.subsec_nanos()),
+    };
+    match rustix_poll(&mut poll_fds, Some(&ts)) {
+        Ok(_) => true,
+        Err(err) => std::io::Error::from(err).kind() == ErrorKind::Interrupted,
+    }
 }
 
 /// Captures [`BOOTSTRAP_IMPORT_KEYS`] from the current process environment without mutating it.
@@ -1097,7 +995,11 @@ mod tests {
     use std::{
         collections::{BTreeMap, VecDeque},
         path::Path,
-        sync::Mutex,
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
         time::Duration,
     };
 
@@ -1221,18 +1123,19 @@ mod tests {
             ],
         );
 
-        assert_eq!(env.get("WAYLAND_DISPLAY"), Some("wayland-1"));
-        assert_eq!(env.get("KYLVER_SOCKET"), Some("/run/user/1000/kylver.sock"));
-        assert_eq!(env.get("XDG_CURRENT_DESKTOP"), Some("kylver"));
-        assert_eq!(env.get("XDG_SESSION_DESKTOP"), Some("kylver"));
-        assert_eq!(env.get("XDG_SESSION_TYPE"), Some("wayland"));
-        assert_eq!(env.get("XCURSOR_THEME"), Some("Adwaita"));
-        assert_eq!(env.get("XCURSOR_SIZE"), Some("24"));
-        assert_eq!(
-            env.get("GNOME_KEYRING_CONTROL"),
-            Some("/run/user/1000/keyring")
-        );
-        assert_eq!(env.get("SSH_AUTH_SOCK"), Some("/run/user/1000/keyring/ssh"));
+        for (key, expected) in [
+            ("WAYLAND_DISPLAY", "wayland-1"),
+            ("KYLVER_SOCKET", "/run/user/1000/kylver.sock"),
+            ("XDG_CURRENT_DESKTOP", "kylver"),
+            ("XDG_SESSION_DESKTOP", "kylver"),
+            ("XDG_SESSION_TYPE", "wayland"),
+            ("XCURSOR_THEME", "Adwaita"),
+            ("XCURSOR_SIZE", "24"),
+            ("GNOME_KEYRING_CONTROL", "/run/user/1000/keyring"),
+            ("SSH_AUTH_SOCK", "/run/user/1000/keyring/ssh"),
+        ] {
+            assert_eq!(env.get(key), Some(expected), "{key}");
+        }
         assert_eq!(
             env.get("WAYLAND_SOCKET"),
             None,
@@ -1270,70 +1173,9 @@ mod tests {
         let calls = sync.runner().calls();
         assert_eq!(calls.len(), 5);
 
-        // 1. systemctl --user set-environment ...
-        assert_eq!(calls[0].kind, "sync");
-        assert_eq!(calls[0].program, "systemctl");
-        assert_eq!(calls[0].timeout, Some(SESSION_COMMAND_TIMEOUT));
-        assert_eq!(&calls[0].args[..2], &["--user", "set-environment"]);
-        assert!(
-            calls[0]
-                .args
-                .contains(&"WAYLAND_DISPLAY=wayland-2".to_owned())
-        );
-        assert!(
-            calls[0]
-                .args
-                .contains(&"KYLVER_SOCKET=/run/user/1000/kylver.sock".to_owned())
-        );
-        assert!(
-            calls[0]
-                .args
-                .contains(&"XDG_CURRENT_DESKTOP=kylver".to_owned())
-        );
-        assert!(
-            calls[0]
-                .args
-                .contains(&"XDG_SESSION_DESKTOP=kylver".to_owned())
-        );
-        assert!(
-            calls[0]
-                .args
-                .contains(&"XDG_SESSION_TYPE=wayland".to_owned())
-        );
-        assert!(
-            calls[0]
-                .args
-                .contains(&"GNOME_KEYRING_CONTROL=/run/user/1000/keyring".to_owned())
-        );
-
-        // 2. dbus-update-activation-environment --systemd <KEYS...> with env map passed directly
-        assert_eq!(calls[1].kind, "sync");
-        assert_eq!(calls[1].program, "dbus-update-activation-environment");
-        assert_eq!(calls[1].timeout, Some(SESSION_COMMAND_TIMEOUT));
-        assert_eq!(calls[1].args[0], "--systemd");
-        assert!(calls[1].args.contains(&"WAYLAND_DISPLAY".to_owned()));
-        assert!(calls[1].args.contains(&"KYLVER_SOCKET".to_owned()));
-        assert!(calls[1].args.contains(&"XDG_CURRENT_DESKTOP".to_owned()));
-        assert_eq!(
-            calls[1].envs.get("WAYLAND_DISPLAY").map(String::as_str),
-            Some("wayland-2")
-        );
-        assert_eq!(
-            calls[1].envs.get("XDG_CURRENT_DESKTOP").map(String::as_str),
-            Some("kylver")
-        );
-
-        // 3 & 4. Async XWayland DISPLAY updates
-        assert_eq!(calls[2].kind, "detached");
-        assert_eq!(calls[2].program, "systemctl");
-        assert_eq!(
-            calls[2].args,
-            vec!["--user", "set-environment", "DISPLAY=:1"]
-        );
-        assert_eq!(calls[3].kind, "detached");
-        assert_eq!(calls[3].program, "dbus-update-activation-environment");
-        assert_eq!(calls[3].args, vec!["--systemd", "DISPLAY"]);
-        assert_eq!(calls[3].envs.get("DISPLAY").map(String::as_str), Some(":1"));
+        assert_systemd_publish(&calls[0]);
+        assert_dbus_publish(&calls[1]);
+        assert_display_updates(&calls[2], &calls[3]);
 
         // 5. Teardown unsets every SESSION_ENV_KEYS entry
         assert_eq!(calls[4].kind, "sync");
@@ -1341,6 +1183,56 @@ mod tests {
         let mut expected_unset = vec!["--user".to_owned(), "unset-environment".to_owned()];
         expected_unset.extend(SESSION_ENV_KEYS.iter().map(|k| (*k).to_owned()));
         assert_eq!(calls[4].args, expected_unset);
+    }
+
+    fn assert_systemd_publish(call: &RecordedCall) {
+        assert_eq!(call.kind, "sync");
+        assert_eq!(call.program, "systemctl");
+        assert_eq!(call.timeout, Some(SESSION_COMMAND_TIMEOUT));
+        let args = &call.args;
+        assert_eq!(&args[..2], &["--user", "set-environment"]);
+        for assignment in [
+            "WAYLAND_DISPLAY=wayland-2",
+            "KYLVER_SOCKET=/run/user/1000/kylver.sock",
+            "XDG_CURRENT_DESKTOP=kylver",
+            "XDG_SESSION_DESKTOP=kylver",
+            "XDG_SESSION_TYPE=wayland",
+            "GNOME_KEYRING_CONTROL=/run/user/1000/keyring",
+        ] {
+            assert!(args.contains(&assignment.to_owned()), "{assignment}");
+        }
+    }
+
+    fn assert_dbus_publish(call: &RecordedCall) {
+        assert_eq!(call.kind, "sync");
+        assert_eq!(call.program, "dbus-update-activation-environment");
+        assert_eq!(call.timeout, Some(SESSION_COMMAND_TIMEOUT));
+        let args = &call.args;
+        assert_eq!(args[0], "--systemd");
+        for key in ["WAYLAND_DISPLAY", "KYLVER_SOCKET", "XDG_CURRENT_DESKTOP"] {
+            assert!(args.contains(&key.to_owned()), "{key}");
+        }
+        assert_eq!(
+            call.envs.get("WAYLAND_DISPLAY").map(String::as_str),
+            Some("wayland-2")
+        );
+        assert_eq!(
+            call.envs.get("XDG_CURRENT_DESKTOP").map(String::as_str),
+            Some("kylver")
+        );
+    }
+
+    fn assert_display_updates(systemd: &RecordedCall, dbus: &RecordedCall) {
+        assert_eq!(systemd.kind, "detached");
+        assert_eq!(systemd.program, "systemctl");
+        assert_eq!(
+            systemd.args,
+            vec!["--user", "set-environment", "DISPLAY=:1"]
+        );
+        assert_eq!(dbus.kind, "detached");
+        assert_eq!(dbus.program, "dbus-update-activation-environment");
+        assert_eq!(dbus.args, vec!["--systemd", "DISPLAY"]);
+        assert_eq!(dbus.envs.get("DISPLAY").map(String::as_str), Some(":1"));
     }
 
     #[test]
@@ -1435,19 +1327,18 @@ mod tests {
             calls[0].args,
             vec!["--user", "cat", KYLVER_COMPOSITOR_SERVICE]
         );
-        assert!(calls[1].args.contains(&"XDG_SEAT=seat0".to_owned()));
-        assert!(calls[1].args.contains(&"XDG_VTNR=1".to_owned()));
-        assert!(calls[1].args.contains(&"LANG=en_US.UTF-8".to_owned()));
-        assert!(
-            calls[1]
-                .args
-                .contains(&"XDG_CURRENT_DESKTOP=kylver".to_owned())
-        );
-        assert!(
-            calls[1]
-                .args
-                .contains(&"XDG_SESSION_TYPE=wayland".to_owned())
-        );
+        for assignment in [
+            "XDG_SEAT=seat0",
+            "XDG_VTNR=1",
+            "LANG=en_US.UTF-8",
+            "XDG_CURRENT_DESKTOP=kylver",
+            "XDG_SESSION_TYPE=wayland",
+        ] {
+            assert!(
+                calls[1].args.contains(&assignment.to_owned()),
+                "{assignment}"
+            );
+        }
         assert_eq!(
             calls[2].args,
             vec![
@@ -1461,8 +1352,12 @@ mod tests {
             calls[3].args,
             vec!["--user", "start", "--no-block", KYLVER_SESSION_TARGET]
         );
+        assert_teardown(&calls[6], &calls[7]);
+    }
+
+    fn assert_teardown(stop: &RecordedCall, unset: &RecordedCall) {
         assert_eq!(
-            calls[6].args,
+            stop.args,
             vec![
                 "--user",
                 "stop",
@@ -1471,9 +1366,9 @@ mod tests {
                 "xdg-desktop-autostart.target",
             ]
         );
-        assert_eq!(&calls[7].args[..2], &["--user", "unset-environment"]);
+        assert_eq!(&unset.args[..2], &["--user", "unset-environment"]);
         for &key in SESSION_ENV_KEYS {
-            assert!(calls[7].args.contains(&key.to_owned()));
+            assert!(unset.args.contains(&key.to_owned()));
         }
     }
 
@@ -1500,10 +1395,9 @@ mod tests {
             ok_out("inactive\n"),
             fail_out(1, "no bus"),
         ]));
-        assert!(active_sync.is_systemd_autostart_active());
-        assert!(active_sync.is_systemd_autostart_active());
-        assert!(!active_sync.is_systemd_autostart_active());
-        assert!(!active_sync.is_systemd_autostart_active());
+        for expected in [true, true, false, false] {
+            assert_eq!(active_sync.is_systemd_autostart_active(), expected);
+        }
     }
 
     #[test]
@@ -1562,57 +1456,63 @@ mod tests {
             out.stdout.trim(),
             "GNOME_KEYRING_CONTROL=/run/user/1000/keyring"
         );
+        assert_prompt_stderr_drain(elapsed);
+    }
+
+    fn assert_prompt_stderr_drain(elapsed: Duration) {
         assert!(
             elapsed < Duration::from_millis(800),
             "post-exit stderr drain must not hang or burn the 2s budget (took {elapsed:?})"
         );
     }
 
+    struct ActiveSignalingRunner {
+        inner: MockRunner,
+        notified: AtomicBool,
+        notify_tx: Mutex<Option<mpsc::SyncSender<()>>>,
+    }
+
+    impl CommandRunner for ActiveSignalingRunner {
+        fn run_with_timeout(
+            &self,
+            program: &str,
+            args: &[&str],
+            envs: &BTreeMap<String, String>,
+            timeout: Duration,
+        ) -> std::io::Result<CommandOutput> {
+            let result = self.inner.run_with_timeout(program, args, envs, timeout);
+            if args.get(1) == Some(&"show") {
+                self.notify_first_show();
+            }
+            result
+        }
+
+        fn spawn_detached(
+            &self,
+            program: &str,
+            args: &[&str],
+            envs: &BTreeMap<String, String>,
+        ) -> std::io::Result<()> {
+            self.inner.spawn_detached(program, args, envs)
+        }
+    }
+
+    impl ActiveSignalingRunner {
+        fn notify_first_show(&self) {
+            if !self.notified.swap(true, Ordering::AcqRel)
+                && let Some(tx) = self.notify_tx.lock().expect("lock notify_tx").take()
+            {
+                let _ = tx.send(());
+            }
+        }
+    }
+
     #[test]
     fn bootstrap_stops_target_and_unsets_env_on_live_shutdown_signal() {
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            mpsc,
-        };
-
         use rustix::process::{Signal, getpid, kill_process};
         use signal_hook::consts::signal::SIGUSR1;
 
         use crate::signals::{SIGNAL_TEST_LOCK, ShutdownSignalWatcher};
-
-        struct ActiveSignalingRunner {
-            inner: MockRunner,
-            notified: AtomicBool,
-            notify_tx: Mutex<Option<mpsc::SyncSender<()>>>,
-        }
-
-        impl CommandRunner for ActiveSignalingRunner {
-            fn run_with_timeout(
-                &self,
-                program: &str,
-                args: &[&str],
-                envs: &BTreeMap<String, String>,
-                timeout: Duration,
-            ) -> std::io::Result<CommandOutput> {
-                let result = self.inner.run_with_timeout(program, args, envs, timeout);
-                if args.get(1) == Some(&"show")
-                    && !self.notified.swap(true, Ordering::AcqRel)
-                    && let Some(tx) = self.notify_tx.lock().expect("lock notify_tx").take()
-                {
-                    let _ = tx.send(());
-                }
-                result
-            }
-
-            fn spawn_detached(
-                &self,
-                program: &str,
-                args: &[&str],
-                envs: &BTreeMap<String, String>,
-            ) -> std::io::Result<()> {
-                self.inner.spawn_detached(program, args, envs)
-            }
-        }
 
         let _guard = SIGNAL_TEST_LOCK.lock().expect("lock signal test");
         let watcher = ShutdownSignalWatcher::for_test_signal(SIGUSR1)
@@ -1664,19 +1564,6 @@ mod tests {
 
         let calls = bootstrap.runner.inner.calls();
         assert_eq!(calls.len(), 7);
-        assert_eq!(
-            calls[5].args,
-            vec![
-                "--user",
-                "stop",
-                "kylver-session.target",
-                "graphical-session.target",
-                "xdg-desktop-autostart.target",
-            ]
-        );
-        assert_eq!(&calls[6].args[..2], &["--user", "unset-environment"]);
-        for &key in SESSION_ENV_KEYS {
-            assert!(calls[6].args.contains(&key.to_owned()));
-        }
+        assert_teardown(&calls[5], &calls[6]);
     }
 }

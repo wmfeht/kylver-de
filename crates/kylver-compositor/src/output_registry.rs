@@ -165,6 +165,10 @@ impl OutputRegistry {
             self.retire_global(dh, global);
         }
 
+        Some((removed, self.clear_mirror_target(dh, id)))
+    }
+
+    fn clear_mirror_target(&mut self, dh: &DisplayHandle, id: OutputId) -> Vec<OutputId> {
         let mut unmirrored = Vec::new();
         for other in self.outputs.values_mut() {
             if other.mirror_of == Some(id) {
@@ -178,7 +182,7 @@ impl OutputRegistry {
             }
         }
 
-        Some((removed, unmirrored))
+        unmirrored
     }
 
     fn validate_output_update(
@@ -191,12 +195,11 @@ impl OutputRegistry {
         };
 
         let normalized = normalize_output_summary(info);
-        let mirror_of = if let Some(ref target_name) = normalized.mirror_of {
-            let target_id = self.validate_mirror_target(id, target_name)?;
-            Some(target_id)
-        } else {
-            None
-        };
+        let mirror_of = normalized
+            .mirror_of
+            .as_ref()
+            .map(|name| self.validate_mirror_target(id, name))
+            .transpose()?;
 
         let will_be_independent = normalized.enabled && mirror_of.is_none();
         if !will_be_independent && !self.has_other_independent_output(id) {
@@ -254,41 +257,14 @@ impl OutputRegistry {
         info: OutputSummary,
     ) -> Result<(&ManagedOutput, Vec<OutputId>), String> {
         self.reap_retired_globals(dh, GLOBAL_REAP_GRACE);
+        let update = self.validate_output_update(id, info)?;
+        self.update_global(dh, id, &update)?;
         let ValidatedOutputUpdate {
             mut normalized,
             mirror_of,
-            will_be_independent,
             name_changed,
             ..
-        } = self.validate_output_update(id, info)?;
-
-        let mut retired_global = None;
-        {
-            let Some(managed) = self.outputs.get_mut(&id) else {
-                return Err(format!("unknown output id {}", id.0));
-            };
-
-            // Keep the existing Smithay `Output` and `wl_output` global only while an already-
-            // published independent output stays independent under the same connector name.
-            // Otherwise (rename, disable, mirror, re-enable, or unmirror), retire any active
-            // global and allocate a fresh Smithay `Output` so clients still holding an unreleased
-            // `wl_output` bound to a removed global never receive further `wl_output` or
-            // `wl_surface.enter` events on that dead object.
-            let keep_existing_global =
-                !name_changed && managed.global.is_some() && will_be_independent;
-            if keep_existing_global {
-                apply_summary_to_smithay_output(&managed.wl_output, &normalized);
-            } else {
-                retired_global = managed.global.take();
-                managed.wl_output = create_smithay_output(&normalized);
-                if will_be_independent {
-                    managed.global = Some(managed.wl_output.create_global::<KylverState>(dh));
-                }
-            }
-        }
-        if let Some(old_global) = retired_global {
-            self.retire_global(dh, old_global);
-        }
+        } = update;
 
         normalized.mirror_of = mirror_of
             .and_then(|tid| self.outputs.get(&tid).map(|t| t.info.name.clone()))
@@ -308,31 +284,56 @@ impl OutputRegistry {
         // If this output was disabled, clear any mirrors targeting it so they do not point to a
         // disabled head (publishing their `wl_output` globals on fresh Smithay `Output`s once they
         // become independent); otherwise keep mirrored connector names in sync if `id` was renamed.
-        let mut unmirrored = Vec::new();
-        if !new_enabled {
-            for other in self.outputs.values_mut() {
-                if other.mirror_of == Some(id) {
-                    other.mirror_of = None;
-                    other.info.mirror_of = None;
-                    if other.is_independent() && other.global.is_none() {
-                        other.wl_output = create_smithay_output(&other.info);
-                        other.global = Some(other.wl_output.create_global::<KylverState>(dh));
-                    }
-                    unmirrored.push(other.id);
-                }
+        let unmirrored = if !new_enabled {
+            self.clear_mirror_target(dh, id)
+        } else {
+            if name_changed {
+                self.rename_mirror_target(id, &new_name);
             }
-        } else if name_changed {
-            for other in self.outputs.values_mut() {
-                if other.mirror_of == Some(id) {
-                    other.info.mirror_of = Some(new_name.clone());
-                }
-            }
-        }
+            Vec::new()
+        };
 
         self.outputs
             .get(&id)
             .map(|out| (out, unmirrored))
             .ok_or_else(|| format!("unknown output id {}", id.0))
+    }
+
+    fn rename_mirror_target(&mut self, id: OutputId, name: &str) {
+        for other in self.outputs.values_mut() {
+            if other.mirror_of == Some(id) {
+                other.info.mirror_of = Some(name.to_owned());
+            }
+        }
+    }
+
+    fn update_global(
+        &mut self,
+        dh: &DisplayHandle,
+        id: OutputId,
+        update: &ValidatedOutputUpdate,
+    ) -> Result<(), String> {
+        let Some(managed) = self.outputs.get_mut(&id) else {
+            return Err(format!("unknown output id {}", id.0));
+        };
+        let keep_existing_global =
+            !update.name_changed && managed.global.is_some() && update.will_be_independent;
+        if keep_existing_global {
+            apply_summary_to_smithay_output(&managed.wl_output, &update.normalized);
+            return Ok(());
+        }
+
+        // A fresh Smithay Output prevents clients holding an unreleased wl_output
+        // from receiving events on a dead global after a rename or role change.
+        let retired_global = managed.global.take();
+        managed.wl_output = create_smithay_output(&update.normalized);
+        if update.will_be_independent {
+            managed.global = Some(managed.wl_output.create_global::<KylverState>(dh));
+        }
+        if let Some(old_global) = retired_global {
+            self.retire_global(dh, old_global);
+        }
+        Ok(())
     }
 
     /// Destroys previously disabled `wl_output` globals that have aged past `grace_period`.
@@ -663,23 +664,38 @@ pub fn clamp_pointer_to_rects(
     prev_pos: Point<f64, Logical>,
 ) -> Point<f64, Logical> {
     if rects.is_empty() {
-        let sx = if pos.x.is_finite() {
-            pos.x
-        } else if prev_pos.x.is_finite() {
-            prev_pos.x
-        } else {
-            0.0
-        };
-        let sy = if pos.y.is_finite() {
-            pos.y
-        } else if prev_pos.y.is_finite() {
-            prev_pos.y
-        } else {
-            0.0
-        };
-        return (sx, sy).into();
+        return (
+            finite_axis(pos.x, prev_pos.x),
+            finite_axis(pos.y, prev_pos.y),
+        )
+            .into();
     }
 
+    let pos = sanitize_pointer(rects, pos, prev_pos);
+    if rects.iter().any(|&r| rect_contains_point(r, pos)) {
+        return pos;
+    }
+    if let Some(rect) = last_visited_rect(rects, prev_pos, pos) {
+        return clamp_point_to_rect(rect, pos);
+    }
+    nearest_point(rects, pos)
+}
+
+fn finite_axis(value: f64, previous: f64) -> f64 {
+    if value.is_finite() {
+        value
+    } else if previous.is_finite() {
+        previous
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_pointer(
+    rects: &[Rect],
+    pos: Point<f64, Logical>,
+    prev_pos: Point<f64, Logical>,
+) -> Point<f64, Logical> {
     let mut min_x = f64::from(rects[0].x);
     let mut min_y = f64::from(rects[0].y);
     let mut max_x = min_x + f64::from(rects[0].width.max(1.0));
@@ -695,51 +711,45 @@ pub fn clamp_pointer_to_rects(
         max_y = max_y.max(ry1);
     }
 
-    let sanitize_axis = |v: f64, prev: f64, rect0_origin: f64, lo: f64, hi: f64| -> f64 {
-        if v.is_nan() {
-            if prev.is_finite() { prev } else { rect0_origin }
-        } else if v.is_finite() {
-            v
-        } else if v.is_sign_positive() {
-            hi + 1.0
-        } else {
-            lo - 1.0
-        }
-    };
-
-    let pos: Point<f64, Logical> = (
-        sanitize_axis(pos.x, prev_pos.x, f64::from(rects[0].x), min_x, max_x),
-        sanitize_axis(pos.y, prev_pos.y, f64::from(rects[0].y), min_y, max_y),
+    (
+        sanitize_axis(pos.x, prev_pos.x, f64::from(rects[0].x), (min_x, max_x)),
+        sanitize_axis(pos.y, prev_pos.y, f64::from(rects[0].y), (min_y, max_y)),
     )
-        .into();
+        .into()
+}
 
-    // 1. Already inside a valid output rect.
-    if rects.iter().any(|&r| rect_contains_point(r, pos)) {
-        return pos;
+fn sanitize_axis(v: f64, prev: f64, origin: f64, (lo, hi): (f64, f64)) -> f64 {
+    if v.is_nan() {
+        if prev.is_finite() { prev } else { origin }
+    } else if v.is_finite() {
+        v
+    } else if v.is_sign_positive() {
+        hi + 1.0
+    } else {
+        lo - 1.0
     }
+}
 
-    // 2. Find the last rect visited along the segment `prev_pos -> pos` (only when `prev_pos` is
-    //    finite).
-    if prev_pos.x.is_finite() && prev_pos.y.is_finite() {
-        let mut best_visited: Option<(f64, Rect)> = None;
-        for &rect in rects {
-            if let Some(t_exit) = segment_last_t_in_rect(prev_pos, pos, rect) {
-                let replace = match best_visited {
-                    None => true,
-                    Some((best_t, _)) => t_exit > best_t,
-                };
-                if replace {
-                    best_visited = Some((t_exit, rect));
-                }
-            }
-        }
-        if let Some((_, rect)) = best_visited {
-            return clamp_point_to_rect(rect, pos);
+fn last_visited_rect(
+    rects: &[Rect],
+    prev_pos: Point<f64, Logical>,
+    pos: Point<f64, Logical>,
+) -> Option<Rect> {
+    if !prev_pos.x.is_finite() || !prev_pos.y.is_finite() {
+        return None;
+    }
+    let mut best_visited: Option<(f64, Rect)> = None;
+    for &rect in rects {
+        if let Some(t_exit) = segment_last_t_in_rect(prev_pos, pos, rect)
+            && best_visited.is_none_or(|(best_t, _)| t_exit > best_t)
+        {
+            best_visited = Some((t_exit, rect));
         }
     }
+    best_visited.map(|(_, rect)| rect)
+}
 
-    // 3. Fallback when `prev_pos` is non-finite or no longer on any output (e.g. disconnected
-    //    head): pick the nearest clamped point across all remaining rects.
+fn nearest_point(rects: &[Rect], pos: Point<f64, Logical>) -> Point<f64, Logical> {
     let mut best_point = clamp_point_to_rect(rects[0], pos);
     let mut best_dist_sq = squared_distance(pos, best_point);
     for &rect in &rects[1..] {
@@ -804,35 +814,20 @@ fn segment_last_t_in_rect(
     let mut t_enter = 0.0_f64;
     let mut t_exit = 1.0_f64;
 
-    if dx.abs() < 1e-12 {
-        if p0.x < x0 || p0.x >= x1 {
-            return None;
+    for (start, delta, lo, hi) in [(p0.x, dx, x0, x1), (p0.y, dy, y0, y1)] {
+        if delta.abs() < 1e-12 {
+            if start < lo || start >= hi {
+                return None;
+            }
+            continue;
         }
-    } else {
-        let mut tx0 = (x0 - p0.x) / dx;
-        let mut tx1 = (x1 - p0.x) / dx;
-        if tx0 > tx1 {
-            std::mem::swap(&mut tx0, &mut tx1);
+        let mut t0 = (lo - start) / delta;
+        let mut t1 = (hi - start) / delta;
+        if t0 > t1 {
+            std::mem::swap(&mut t0, &mut t1);
         }
-        t_enter = t_enter.max(tx0);
-        t_exit = t_exit.min(tx1);
-        if t_enter > t_exit {
-            return None;
-        }
-    }
-
-    if dy.abs() < 1e-12 {
-        if p0.y < y0 || p0.y >= y1 {
-            return None;
-        }
-    } else {
-        let mut ty0 = (y0 - p0.y) / dy;
-        let mut ty1 = (y1 - p0.y) / dy;
-        if ty0 > ty1 {
-            std::mem::swap(&mut ty0, &mut ty1);
-        }
-        t_enter = t_enter.max(ty0);
-        t_exit = t_exit.min(ty1);
+        t_enter = t_enter.max(t0);
+        t_exit = t_exit.min(t1);
         if t_enter > t_exit {
             return None;
         }
@@ -863,13 +858,7 @@ fn normalize_output_summary(mut info: OutputSummary) -> OutputSummary {
     }
     info.transform %= 4;
     if info.description.trim().is_empty() {
-        info.description = if !info.make.is_empty() && !info.model.is_empty() {
-            format!("{} {}", info.make, info.model)
-        } else if !info.model.is_empty() {
-            info.model.clone()
-        } else {
-            info.name.clone()
-        };
+        info.description = default_description(&info);
     }
     if !info.internal {
         info.internal = is_internal_connector(&info.name);
@@ -880,6 +869,16 @@ fn normalize_output_summary(mut info: OutputSummary) -> OutputSummary {
         info.mirror_of = None;
     }
     info
+}
+
+fn default_description(info: &OutputSummary) -> String {
+    if !info.make.is_empty() && !info.model.is_empty() {
+        format!("{} {}", info.make, info.model)
+    } else if !info.model.is_empty() {
+        info.model.clone()
+    } else {
+        info.name.clone()
+    }
 }
 
 fn compute_logical_rect(info: &OutputSummary) -> Rect {
@@ -942,7 +941,7 @@ mod tests {
 
     use super::*;
 
-    fn summary(name: &str, x: i32, y: i32, w: u32, h: u32) -> OutputSummary {
+    fn summary(name: &str, (x, y): (i32, i32), (w, h): (u32, u32)) -> OutputSummary {
         OutputSummary {
             name: name.to_owned(),
             width: w,
@@ -961,13 +960,29 @@ mod tests {
         let dh = display.handle();
         let mut reg = OutputRegistry::new();
 
-        let id1 = reg.register_output(&dh, summary("DP-1", 0, 0, 2560, 1440));
-        let id2 = reg.register_output(&dh, summary("HDMI-A-1", 2560, 360, 1920, 1080));
+        let id1 = reg.register_output(&dh, summary("DP-1", (0, 0), (2560, 1440)));
+        let id2 = reg.register_output(&dh, summary("HDMI-A-1", (2560, 360), (1920, 1080)));
         assert_eq!(id1, OutputId(1));
         assert_eq!(id2, OutputId(2));
         assert_eq!(reg.len(), 2);
+        assert_offset_layout(&reg, id1, id2);
+
+        // Remove DP-1: HDMI-A-1 becomes primary.
+        let (removed, unmirrored) = reg.remove_output(&dh, id1).expect("removed DP-1");
+        assert_eq!(removed.id, id1);
+        assert!(unmirrored.is_empty());
+        assert_eq!(reg.primary_output().map(|o| o.id), Some(id2));
+    }
+
+    fn assert_offset_layout(reg: &OutputRegistry, id1: OutputId, id2: OutputId) {
         assert_eq!(reg.primary_output().map(|o| o.id), Some(id1));
         assert_eq!(reg.output_by_name("HDMI-A-1").map(|o| o.id), Some(id2));
+        assert_offset_hit_testing(reg, id1, id2);
+        // Auto-place puts a third monitor right of HDMI-A-1 (2560 + 1920 = 4480).
+        assert_eq!(reg.auto_place_origin(), (4480, 0));
+    }
+
+    fn assert_offset_hit_testing(reg: &OutputRegistry, id1: OutputId, id2: OutputId) {
         assert_eq!(
             reg.output_at_point((100.0, 100.0).into()).map(|o| o.id),
             Some(id1)
@@ -978,15 +993,6 @@ mod tests {
         );
         // Dead zone above bottom-aligned right monitor returns None.
         assert!(reg.output_at_point((3000.0, 100.0).into()).is_none());
-
-        // Auto-place puts a third monitor right of HDMI-A-1 (2560 + 1920 = 4480).
-        assert_eq!(reg.auto_place_origin(), (4480, 0));
-
-        // Remove DP-1: HDMI-A-1 becomes primary.
-        let (removed, unmirrored) = reg.remove_output(&dh, id1).expect("removed DP-1");
-        assert_eq!(removed.id, id1);
-        assert!(unmirrored.is_empty());
-        assert_eq!(reg.primary_output().map(|o| o.id), Some(id2));
     }
 
     #[test]
@@ -995,9 +1001,9 @@ mod tests {
         let dh = display.handle();
         let mut reg = OutputRegistry::new();
 
-        let a = reg.register_output(&dh, summary("DP-1", 0, 0, 2560, 1440));
-        let b = reg.register_output(&dh, summary("DP-2", 2560, 0, 1920, 1080));
-        let c = reg.register_output(&dh, summary("HDMI-A-1", 4480, 0, 1920, 1080));
+        let a = reg.register_output(&dh, summary("DP-1", (0, 0), (2560, 1440)));
+        let b = reg.register_output(&dh, summary("DP-2", (2560, 0), (1920, 1080)));
+        let c = reg.register_output(&dh, summary("HDMI-A-1", (4480, 0), (1920, 1080)));
 
         // Self-mirror rejected.
         assert!(reg.validate_mirror_target(a, "DP-1").is_err());
@@ -1082,9 +1088,9 @@ mod tests {
         let dh = display.handle();
         let mut reg = OutputRegistry::new();
 
-        let id1 = reg.register_output(&dh, summary("HDMI-A-1", 2560, 0, 1920, 1080));
-        let _id2 = reg.register_output(&dh, summary("DP-2", 0, 1080, 1920, 1080));
-        let _id3 = reg.register_output(&dh, summary("DP-1", 0, 0, 2560, 1440));
+        let id1 = reg.register_output(&dh, summary("HDMI-A-1", (2560, 0), (1920, 1080)));
+        let _id2 = reg.register_output(&dh, summary("DP-2", (0, 1080), (1920, 1080)));
+        let _id3 = reg.register_output(&dh, summary("DP-1", (0, 0), (2560, 1440)));
         let core = CoreState::new(Size::new(2560, 1440));
 
         let ordered = reg.ordered_summaries(id1, &core);
@@ -1133,8 +1139,10 @@ mod tests {
         );
         assert!(inf_prev.x.is_finite() && inf_prev.y.is_finite());
         assert!(rects.iter().any(|&r| rect_contains_point(r, inf_prev)));
+    }
 
-        // 6. Empty rects sanitizes non-finite coords to finite values without panicking.
+    #[test]
+    fn empty_rects_use_finite_coordinates_or_fall_back_to_previous_or_zero() {
         assert_eq!(
             clamp_pointer_to_rects(&[], (42.0, 84.0).into(), (0.0, 0.0).into()),
             (42.0, 84.0).into()
@@ -1159,8 +1167,8 @@ mod tests {
         let dh = display.handle();
         let mut reg = OutputRegistry::new();
 
-        let id1 = reg.register_output(&dh, summary("DP-1", 0, 0, 1920, 1080));
-        let id2 = reg.register_output(&dh, summary("DP-2", 1920, 0, 1920, 1080));
+        let id1 = reg.register_output(&dh, summary("DP-1", (0, 0), (1920, 1080)));
+        let id2 = reg.register_output(&dh, summary("DP-2", (1920, 0), (1920, 1080)));
         assert_eq!(reg.retired_global_count(), 0);
 
         let _ = reg.remove_output(&dh, id2).expect("remove DP-2");
@@ -1176,54 +1184,35 @@ mod tests {
         assert!(reg.get(id1).is_some());
     }
 
-    #[test]
-    fn disabling_mirrored_target_promotes_mirror_to_independent_with_workspace_in_core_and_registry()
-     {
+    fn test_state(name: &str, size: Size) -> (Display<KylverState>, KylverState) {
         let display: Display<KylverState> = Display::new().expect("display");
-        let mut state = KylverState::new(
+        let state = KylverState::new(
             display.handle(),
-            "kylver-mirror-disable-test".to_owned(),
-            Size::new(2560, 1440),
+            name.to_owned(),
+            size,
             false,
             None,
             None,
             None,
         )
         .expect("init KylverState");
+        (display, state)
+    }
+
+    #[test]
+    fn disabling_mirrored_target_promotes_mirror_to_independent_with_workspace_in_core_and_registry()
+     {
+        let (_display, mut state) = test_state("kylver-mirror-disable-test", Size::new(2560, 1440));
 
         // Primary is A (kylver-0, OutputId(1)). Add B (DP-2, mirroring A) and C (HDMI-A-1, independent).
         let id_a = OutputId(1);
         let id_b = state.add_output(OutputSummary {
-            name: "DP-2".to_owned(),
-            width: 1920,
-            height: 1080,
-            refresh_mhz: 60_000,
-            scale_120: 120,
-            x: 2560,
-            y: 0,
             mirror_of: Some("kylver-0".to_owned()),
-            ..OutputSummary::default()
+            ..summary("DP-2", (2560, 0), (1920, 1080))
         });
-        let id_c = state.add_output(OutputSummary {
-            name: "HDMI-A-1".to_owned(),
-            width: 1920,
-            height: 1080,
-            refresh_mhz: 60_000,
-            scale_120: 120,
-            x: 4480,
-            y: 0,
-            ..OutputSummary::default()
-        });
+        let id_c = state.add_output(summary("HDMI-A-1", (4480, 0), (1920, 1080)));
 
-        assert_eq!(state.outputs.get(id_b).expect("B").mirror_of, Some(id_a));
-        assert!(
-            state.outputs.get(id_b).expect("B").global.is_none(),
-            "mirrored output B must not publish a wl_output global"
-        );
-        assert!(
-            state.outputs.get(id_a).expect("A").global.is_some(),
-            "independent output A must publish a wl_output global"
-        );
+        assert_initial_mirror(&state.outputs, id_a, id_b);
         assert!(!state.core.output(id_b).expect("core B").is_independent());
 
         // Renaming A while enabled keeps B's `info.mirror_of` synchronized.
@@ -1257,9 +1246,7 @@ mod tests {
             .expect("disable mirrored target A");
 
         let reg_b = state.outputs.get(id_b).expect("registry B");
-        assert!(reg_b.is_independent());
-        assert_eq!(reg_b.mirror_of, None);
-        assert_eq!(reg_b.info.mirror_of, None);
+        assert_promoted_output(reg_b);
         assert!(
             reg_b.global.is_some(),
             "promoted output B must immediately publish its wl_output global"
@@ -1268,13 +1255,35 @@ mod tests {
             state.outputs.get(id_a).expect("A").global.is_none(),
             "disabled output A must withdraw its wl_output global"
         );
+        assert_promoted_workspace(&state, id_b, id_c);
+    }
 
+    fn assert_initial_mirror(outputs: &OutputRegistry, id_a: OutputId, id_b: OutputId) {
+        assert_eq!(outputs.get(id_b).expect("B").mirror_of, Some(id_a));
+        assert!(
+            outputs.get(id_b).expect("B").global.is_none(),
+            "mirrored output B must not publish a wl_output global"
+        );
+        assert!(
+            outputs.get(id_a).expect("A").global.is_some(),
+            "independent output A must publish a wl_output global"
+        );
+    }
+
+    fn assert_promoted_output(reg_b: &ManagedOutput) {
+        assert!(reg_b.is_independent());
+        assert_eq!(reg_b.mirror_of, None);
+        assert_eq!(reg_b.info.mirror_of, None);
+    }
+
+    fn assert_promoted_workspace(state: &KylverState, id_b: OutputId, id_c: OutputId) {
         let core_b = state.core.output(id_b).expect("core B");
         let core_c = state.core.output(id_c).expect("core C");
         assert!(core_b.is_independent());
         assert_eq!(core_b.mirror_of, None);
-        assert!(core_b.active_workspace > 0);
-        assert_ne!(core_b.active_workspace, core_c.active_workspace);
+        let workspace = core_b.active_workspace;
+        assert!(workspace > 0);
+        assert_ne!(workspace, core_c.active_workspace);
 
         let snap_b = state
             .ordered_output_summaries()
@@ -1292,8 +1301,8 @@ mod tests {
         let mut reg = OutputRegistry::new();
 
         // 1. Register independent A and initially-mirrored B -> only A publishes a global.
-        let a = reg.register_output(&dh, summary("DP-1", 0, 0, 2560, 1440));
-        let mut b_init = summary("HDMI-A-1", 2560, 0, 1920, 1080);
+        let a = reg.register_output(&dh, summary("DP-1", (0, 0), (2560, 1440)));
+        let mut b_init = summary("HDMI-A-1", (2560, 0), (1920, 1080));
         b_init.mirror_of = Some("DP-1".to_owned());
         let b = reg.register_output(&dh, b_init);
 
@@ -1304,15 +1313,7 @@ mod tests {
         );
         assert_eq!(reg.retired_global_count(), 0);
 
-        // Management/IPC summaries still expose B with its mirror_of metadata.
-        let core = CoreState::new(Size::new(2560, 1440));
-        let summaries = reg.ordered_summaries(a, &core);
-        let b_sum = summaries
-            .iter()
-            .find(|o| o.name == "HDMI-A-1")
-            .expect("B must remain visible in ordered_summaries");
-        assert_eq!(b_sum.mirror_of.as_deref(), Some("DP-1"));
-        assert!(b_sum.enabled);
+        assert_mirror_visible_in_summaries(&reg, a);
 
         // Renaming a mirrored output keeps its global omitted.
         let mut b_renamed = reg.get(b).expect("B").info.clone();
@@ -1345,10 +1346,10 @@ mod tests {
         assert_eq!(reg.retired_global_count(), 1);
 
         // Also register C mirroring B (chain C -> B -> A) and disabled D mirroring A.
-        let mut c_init = summary("DP-2", 4480, 0, 1920, 1080);
+        let mut c_init = summary("DP-2", (4480, 0), (1920, 1080));
         c_init.mirror_of = Some("HDMI-A-2".to_owned());
         let c = reg.register_output(&dh, c_init);
-        let mut d_init = summary("DP-3", 6400, 0, 1920, 1080);
+        let mut d_init = summary("DP-3", (6400, 0), (1920, 1080));
         d_init.enabled = false;
         d_init.mirror_of = Some("DP-1".to_owned());
         let d = reg.register_output(&dh, d_init);
@@ -1360,6 +1361,26 @@ mod tests {
         let (_, unmirrored) = reg.remove_output(&dh, a).expect("remove A");
         assert!(unmirrored.contains(&b));
         assert!(unmirrored.contains(&d));
+        assert_globals_after_source_loss(&reg, b, c, d);
+    }
+
+    fn assert_mirror_visible_in_summaries(reg: &OutputRegistry, a: OutputId) {
+        let core = CoreState::new(Size::new(2560, 1440));
+        let summaries = reg.ordered_summaries(a, &core);
+        let b_sum = summaries
+            .iter()
+            .find(|o| o.name == "HDMI-A-1")
+            .expect("B must remain visible in ordered_summaries");
+        assert_eq!(b_sum.mirror_of.as_deref(), Some("DP-1"));
+        assert!(b_sum.enabled);
+    }
+
+    fn assert_globals_after_source_loss(
+        reg: &OutputRegistry,
+        b: OutputId,
+        c: OutputId,
+        d: OutputId,
+    ) {
         assert!(
             reg.get(b).expect("B").global.is_some(),
             "removing mirror source A must restore B's wl_output global"
@@ -1374,26 +1395,22 @@ mod tests {
         );
     }
 
-    #[test]
-    fn move_window_to_output_action_updates_wl_output_enter_and_leave() {
-        use std::{collections::HashMap, os::unix::net::UnixStream, sync::Arc};
+    mod membership {
+        use std::collections::HashMap;
 
-        use kylver_core::Action;
         use wayland_client::{
             Connection, Dispatch, Proxy, QueueHandle,
             protocol::{wl_compositor, wl_output, wl_registry, wl_surface},
         };
         use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
-        use crate::state::ClientState;
-
         #[derive(Default)]
-        struct OutputMembershipClient {
-            compositor: Option<wl_compositor::WlCompositor>,
-            wm_base: Option<xdg_wm_base::XdgWmBase>,
-            output_names_by_obj: HashMap<wayland_client::backend::ObjectId, String>,
-            entered_outputs: Vec<String>,
-            left_outputs: Vec<String>,
+        pub(super) struct OutputMembershipClient {
+            pub(super) compositor: Option<wl_compositor::WlCompositor>,
+            pub(super) wm_base: Option<xdg_wm_base::XdgWmBase>,
+            pub(super) output_names_by_obj: HashMap<wayland_client::backend::ObjectId, String>,
+            pub(super) entered_outputs: Vec<String>,
+            pub(super) left_outputs: Vec<String>,
         }
 
         impl Dispatch<wl_registry::WlRegistry, ()> for OutputMembershipClient {
@@ -1515,19 +1532,21 @@ mod tests {
             ) {
             }
         }
+    }
 
-        let mut display: Display<KylverState> = Display::new().expect("display");
-        let mut state = KylverState::new(
-            display.handle(),
-            "kylver-move-output-membership-test".to_owned(),
-            Size::new(1440, 900),
-            false,
-            None,
-            None,
-            None,
-        )
-        .expect("init KylverState");
-        let out2_id = state.add_output(summary("DP-2", 1440, 0, 1920, 1080));
+    #[test]
+    fn move_window_to_output_action_updates_wl_output_enter_and_leave() {
+        use std::{os::unix::net::UnixStream, sync::Arc};
+
+        use kylver_core::Action;
+        use membership::OutputMembershipClient;
+        use wayland_client::Connection;
+
+        use crate::state::ClientState;
+
+        let (mut display, mut state) =
+            test_state("kylver-move-output-membership-test", Size::new(1440, 900));
+        let out2_id = state.add_output(summary("DP-2", (1440, 0), (1920, 1080)));
 
         let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
         let _srv = display
@@ -1541,11 +1560,7 @@ mod tests {
         let mut client = OutputMembershipClient::default();
         let _reg = conn.display().get_registry(&qh, ());
 
-        let pump = |display: &mut Display<KylverState>,
-                    state: &mut KylverState,
-                    conn: &Connection,
-                    queue: &mut wayland_client::EventQueue<OutputMembershipClient>,
-                    client: &mut OutputMembershipClient| {
+        let mut pump = |state: &mut KylverState, client: &mut OutputMembershipClient| {
             for _ in 0..5 {
                 let _ = conn.flush();
                 display.dispatch_clients(state).expect("dispatch server");
@@ -1557,7 +1572,7 @@ mod tests {
             }
         };
 
-        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        pump(&mut state, &mut client);
         assert_eq!(client.output_names_by_obj.len(), 2);
 
         let comp = client.compositor.clone().expect("compositor");
@@ -1566,7 +1581,7 @@ mod tests {
         let xdg = wm.get_xdg_surface(&surf, &qh, ());
         let _top = xdg.get_toplevel(&qh, ());
         surf.commit();
-        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        pump(&mut state, &mut client);
 
         let win_id = *state.windows.keys().next().expect("window registered");
         assert!(
@@ -1582,7 +1597,7 @@ mod tests {
             window: win_id,
             output: out2_id,
         });
-        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        pump(&mut state, &mut client);
 
         assert!(
             client.left_outputs.iter().any(|n| n == "kylver-0"),
@@ -1603,8 +1618,8 @@ mod tests {
         let dh = display.handle();
         let mut reg = OutputRegistry::new();
 
-        let _a = reg.register_output(&dh, summary("DP-1", 0, 0, 1600, 900));
-        let b = reg.register_output(&dh, summary("HDMI-A-8", 1600, 0, 1920, 1080));
+        let _a = reg.register_output(&dh, summary("DP-1", (0, 0), (1600, 900)));
+        let b = reg.register_output(&dh, summary("HDMI-A-8", (1600, 0), (1920, 1080)));
         let out_initial = reg.get(b).expect("b").wl_output.clone();
         assert_eq!(reg.output_by_wl_output(&out_initial).map(|o| o.id), Some(b));
 
@@ -1638,11 +1653,7 @@ mod tests {
         let out_after_reenable = reg.get(b).expect("b").wl_output.clone();
         assert!(reg.get(b).expect("b").global.is_some());
         assert_ne!(out_after_reenable, out_initial);
-        assert!(reg.output_by_wl_output(&out_initial).is_none());
-        assert_eq!(
-            reg.output_by_wl_output(&out_after_reenable).map(|o| o.id),
-            Some(b)
-        );
+        assert_replaced_lookup(&reg, b, &out_initial, &out_after_reenable);
 
         // Mirroring then unmirroring B must likewise replace the Smithay `Output`.
         let mut b_mirrored = reg.get(b).expect("b").info.clone();
@@ -1660,10 +1671,11 @@ mod tests {
         let out_after_unmirror = reg.get(b).expect("b").wl_output.clone();
         assert_ne!(out_after_unmirror, out_after_reenable);
         assert_ne!(out_after_unmirror, out_initial);
-        assert!(reg.output_by_wl_output(&out_after_reenable).is_none());
-        assert_eq!(
-            reg.output_by_wl_output(&out_after_unmirror).map(|o| o.id),
-            Some(b)
-        );
+        assert_replaced_lookup(&reg, b, &out_after_reenable, &out_after_unmirror);
+    }
+
+    fn assert_replaced_lookup(reg: &OutputRegistry, id: OutputId, stale: &Output, live: &Output) {
+        assert!(reg.output_by_wl_output(stale).is_none());
+        assert_eq!(reg.output_by_wl_output(live).map(|o| o.id), Some(id));
     }
 }

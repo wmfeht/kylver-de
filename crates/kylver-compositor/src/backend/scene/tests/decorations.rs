@@ -167,6 +167,7 @@ fn verify_deco_fast_path_and_transient_routing(
 
 #[test]
 fn stage_b_sync_window_decorations_fast_path_skip_and_transient_nine_slice_routing() {
+    let _gpu = scene_gpu_guard();
     let Some((panel_host, mut scene)) = init_headless_host_pair() else {
         return;
     };
@@ -284,6 +285,7 @@ fn setup_multi_output_slide_state(
 
 #[test]
 fn secondary_output_windows_and_decorations_persist_during_primary_workspace_slide() {
+    let _gpu = scene_gpu_guard();
     let display = Display::<KylverState>::new().expect("display");
     let (mut state, secondary_id, w_primary, w_secondary) =
         setup_multi_output_slide_state(&display);
@@ -403,6 +405,7 @@ fn spawn_retained_shm_window(
 
 #[test]
 fn off_workspace_and_stashed_windows_retain_gpu_textures_until_removed() {
+    let _gpu = scene_gpu_guard();
     let Some((panel_host, mut scene)) = init_headless_host_pair() else {
         return;
     };
@@ -464,6 +467,7 @@ fn off_workspace_and_stashed_windows_retain_gpu_textures_until_removed() {
 
 #[test]
 fn stage_b_off_workspace_resize_crossfade_expires_cleanly() {
+    let _gpu = scene_gpu_guard();
     let Some((_panel_host, mut host)) = init_headless_host_pair() else {
         return;
     };
@@ -488,6 +492,7 @@ fn stage_b_off_workspace_resize_crossfade_expires_cleanly() {
 
 #[test]
 fn stage_b_sync_wallpaper_skips_steady_state_and_detects_revision_or_size_changes() {
+    let _gpu = scene_gpu_guard();
     let Some((_panel_host, mut host)) = init_headless_host_pair() else {
         return;
     };
