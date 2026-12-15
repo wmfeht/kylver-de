@@ -14,6 +14,10 @@
 //! 5. POSIX `SIGTERM` teardown E2E for `kylver-shell` attached to a headless compositor
 //!    (`READY=1` -> `SIGTERM` -> `STOPPING=1`, exit `0`).
 
+#[path = "lifecycle/dispatch.rs"]
+mod dispatch;
+
+use dispatch::{EventContext, Global, HandleEvent, HandleGlobal};
 use std::{
     collections::HashSet,
     fs::{self, File},
@@ -39,7 +43,7 @@ use kylver_protocol::{
 };
 use rustix::process::{Pid, Signal, kill_process};
 use tempfile::TempDir;
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, protocol::wl_registry};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, protocol::wl_registry};
 
 const POLL_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL_STEP: Duration = Duration::from_millis(20);
@@ -310,17 +314,9 @@ impl ChildGuard {
             let _ = kill_process(pid, Signal::TERM);
         }
 
-        let deadline = Instant::now() + GRACEFUL_STOP_TIMEOUT;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if Instant::now() < deadline => {
-                    thread::sleep(POLL_STEP);
-                }
-                Ok(None) | Err(_) => break,
-            }
+        if Self::wait_for_graceful_stop(&mut child) {
+            return;
         }
-
         if let Some(pid) = pid {
             if kill_process(pid, Signal::KILL).is_err() {
                 let _ = child.kill();
@@ -329,6 +325,19 @@ impl ChildGuard {
             let _ = child.kill();
         }
         let _ = child.wait();
+    }
+
+    fn wait_for_graceful_stop(child: &mut Child) -> bool {
+        let deadline = Instant::now() + GRACEFUL_STOP_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return true,
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(POLL_STEP);
+                }
+                Ok(None) | Err(_) => return false,
+            }
+        }
     }
 }
 
@@ -425,76 +434,86 @@ impl ShellV2Client {
     }
 }
 
-impl Dispatch<wl_registry::WlRegistry, ()> for ShellV2Client {
+impl<I: Proxy> Dispatch<I, ()> for ShellV2Client
+where
+    Self: HandleEvent<I>,
+{
     fn event(
-        state: &mut Self,
-        registry: &wl_registry::WlRegistry,
-        event: wl_registry::Event,
-        (): &(),
+        client: &mut Self,
+        proxy: &I,
+        event: I::Event,
+        data: &(),
         _: &Connection,
+        queue: &QueueHandle<Self>,
+    ) {
+        client.handle(proxy, event, (queue, data));
+    }
+}
+
+impl HandleGlobal for ShellV2Client {
+    fn global(
+        &mut self,
+        registry: &wl_registry::WlRegistry,
+        global: Global,
         qh: &QueueHandle<Self>,
     ) {
-        if let wl_registry::Event::Global {
+        let Global {
             name,
             interface,
             version,
-        } = event
-        {
-            state.globals.insert(interface.clone());
-            if interface == "kylver_shell_manager_v1" {
-                state.advertised_manager_version = Some(version);
-                if state.bind_manager {
-                    state.manager = Some(registry.bind::<KylverShellManagerV1, _, _>(
-                        name,
-                        version.min(2),
-                        qh,
-                        (),
-                    ));
-                }
+        } = global;
+        self.globals.insert(interface.clone());
+        if interface == "kylver_shell_manager_v1" {
+            self.advertised_manager_version = Some(version);
+            if self.bind_manager {
+                self.manager =
+                    Some(registry.bind::<KylverShellManagerV1, _, _>(name, version.min(2), qh, ()));
             }
         }
     }
 }
 
-impl Dispatch<KylverShellManagerV1, ()> for ShellV2Client {
-    fn event(
-        state: &mut Self,
+impl HandleEvent<KylverShellManagerV1> for ShellV2Client {
+    fn handle(
+        &mut self,
         _: &KylverShellManagerV1,
         event: ClientManagerEvent,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
+        _: EventContext<'_, Self>,
     ) {
         match event {
             ClientManagerEvent::StateSnapshot { json_payload } => {
-                state.snapshots.push(json_payload);
+                self.snapshots.push(json_payload);
             }
             ClientManagerEvent::StateSnapshotFd { memfd, byte_size } => {
-                state.snapshots.push(read_memfd_utf8(memfd, byte_size));
+                self.snapshots.push(read_memfd_utf8(memfd, byte_size));
             }
             ClientManagerEvent::ThemeChanged { .. } | ClientManagerEvent::ThemeChangedFd { .. } => {
-                state.theme_updates += 1;
+                self.theme_updates += 1;
             }
             _ => {}
         }
     }
 }
 
+struct SessionSockets<'a> {
+    notify: &'a Path,
+    wayland: &'a str,
+    control: &'a Path,
+}
+
 fn spawn_kylver_headless(
     env: &IsolatedEnv,
-    notify_socket: &Path,
-    wayland_socket_name: &str,
-    control_socket: &Path,
+    sockets: SessionSockets<'_>,
     extra_args: &[&str],
 ) -> ChildGuard {
     let kylver_bin = resolve_or_build_kylver_binary();
     let mut cmd = Command::new(&kylver_bin);
     env.apply_to(&mut cmd);
-    cmd.env("NOTIFY_SOCKET", notify_socket)
+    cmd.env("NOTIFY_SOCKET", sockets.notify)
         .args(["--backend", "headless"])
-        .args(["--socket", wayland_socket_name])
+        .args(["--socket", sockets.wayland])
         .arg("--control-socket")
-        .arg(control_socket)
+        .arg(sockets.control)
         .args(extra_args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -524,9 +543,11 @@ fn real_logout_quit_session_exits_cleanly_removes_sockets_and_notifies_stopping(
 
     let mut compositor = spawn_kylver_headless(
         &env,
-        notify.path(),
-        wayland_name,
-        &control_sock,
+        SessionSockets {
+            notify: notify.path(),
+            wayland: wayland_name,
+            control: &control_sock,
+        },
         &["--external-shell", "--shell-bin", &current_exe_str],
     );
 
@@ -656,6 +677,92 @@ fn crash_loop_wayland_shell_helper() {
     }
 }
 
+fn check_circuit_breaker(control_sock: &Path, spawns_log: &Path, notify: &mut MockNotifySocket) {
+    // Wait for 5 crashes (~250ms + 500ms + 1s + 2s = ~3.75s) to trip the circuit breaker.
+    let mut saw_intermediate_restart = false;
+    let opened_snap = poll_until(
+        "shell supervisor opens circuit breaker after 5 crashes",
+        Duration::from_secs(15),
+        || {
+            let snap = fetch_status(control_sock);
+            assert_eq!(
+                snap.shell_ownership_mode.as_deref(),
+                Some("compositor-owned")
+            );
+            if snap.shell_restart_count.is_some_and(|c| c >= 1) {
+                saw_intermediate_restart = true;
+            }
+            (snap.shell_supervisor_state.as_deref() == Some("circuit-open")).then_some(snap)
+        },
+    );
+    assert!(
+        saw_intermediate_restart,
+        "shell_restart_count must increment during backoff respawns"
+    );
+    assert_eq!(
+        opened_snap.shell_restart_count,
+        Some(4),
+        "1 initial launch + 4 automatic respawns = 5 crashes before circuit opens"
+    );
+    assert!(
+        !opened_snap.shell_connected,
+        "shell_connected must be false while circuit breaker is open"
+    );
+    assert_eq!(
+        count_lines(spawns_log),
+        5,
+        "Wayland helper must have bound kylver_shell_manager_v1 and exited 5 times before circuit breaker opened"
+    );
+    notify.wait_for_containing("circuit breaker open (5 crashes)", Duration::from_secs(3));
+
+    // Confirm circuit breaker stops further respawns.
+    thread::sleep(Duration::from_millis(400));
+    let still_open = fetch_status(control_sock);
+    assert_eq!(
+        still_open.shell_supervisor_state.as_deref(),
+        Some("circuit-open")
+    );
+    assert_eq!(still_open.shell_restart_count, Some(4));
+    assert!(!still_open.shell_connected);
+    assert_eq!(count_lines(spawns_log), 5);
+}
+
+fn recover_shell(control_sock: &Path, spawns_log: &Path, stay_alive_flag: &Path) {
+    // Enable healthy stay-alive mode and trigger recovery via `ControlRequest::ShellRestart`.
+    fs::write(stay_alive_flag, b"ok\n").expect("create stay_alive marker");
+    let (restart_msg, _) = ipc_ok(control_sock, &ControlRequest::ShellRestart);
+    assert!(
+        restart_msg.contains("restarted"),
+        "expected restart confirmation message, got `{restart_msg}`"
+    );
+
+    let recovered = poll_until(
+        "shell supervisor resets circuit breaker, enters running state, and shell binds protocol",
+        POLL_TIMEOUT,
+        || {
+            let snap = fetch_status(control_sock);
+            (snap.shell_supervisor_state.as_deref() == Some("running")
+                && snap.shell_connected
+                && snap.shell_restart_count == Some(5)
+                && count_lines(spawns_log) == 6)
+                .then_some(snap)
+        },
+    );
+    assert_eq!(recovered.shell_supervisor_state.as_deref(), Some("running"));
+    assert!(
+        recovered.shell_connected,
+        "recovered Wayland shell helper must stay connected to kylver_shell_manager_v1"
+    );
+    assert_eq!(recovered.shell_restart_count, Some(5));
+
+    // Verify recovered Wayland shell helper remains healthy and connected.
+    thread::sleep(Duration::from_millis(250));
+    let steady = fetch_status(control_sock);
+    assert_eq!(steady.shell_supervisor_state.as_deref(), Some("running"));
+    assert!(steady.shell_connected);
+    assert_eq!(count_lines(spawns_log), 6);
+}
+
 #[test]
 fn shell_crash_loop_supervision_opens_circuit_breaker_and_recovers_on_shell_restart() {
     let env = IsolatedEnv::new();
@@ -688,95 +795,18 @@ fn shell_crash_loop_supervision_opens_circuit_breaker_and_recovers_on_shell_rest
     let stub_str = stub_script.to_string_lossy().into_owned();
     let mut compositor = spawn_kylver_headless(
         &env,
-        notify.path(),
-        wayland_name,
-        &control_sock,
+        SessionSockets {
+            notify: notify.path(),
+            wayland: wayland_name,
+            control: &control_sock,
+        },
         &["--shell-bin", &stub_str],
     );
 
     notify.wait_for_containing("READY=1", POLL_TIMEOUT);
 
-    // Wait for 5 crashes (~250ms + 500ms + 1s + 2s = ~3.75s) to trip the circuit breaker.
-    let mut saw_intermediate_restart = false;
-    let opened_snap = poll_until(
-        "shell supervisor opens circuit breaker after 5 crashes",
-        Duration::from_secs(15),
-        || {
-            let snap = fetch_status(&control_sock);
-            assert_eq!(
-                snap.shell_ownership_mode.as_deref(),
-                Some("compositor-owned")
-            );
-            if snap.shell_restart_count.is_some_and(|c| c >= 1) {
-                saw_intermediate_restart = true;
-            }
-            (snap.shell_supervisor_state.as_deref() == Some("circuit-open")).then_some(snap)
-        },
-    );
-    assert!(
-        saw_intermediate_restart,
-        "shell_restart_count must increment during backoff respawns"
-    );
-    assert_eq!(
-        opened_snap.shell_restart_count,
-        Some(4),
-        "1 initial launch + 4 automatic respawns = 5 crashes before circuit opens"
-    );
-    assert!(
-        !opened_snap.shell_connected,
-        "shell_connected must be false while circuit breaker is open"
-    );
-    assert_eq!(
-        count_lines(&spawns_log),
-        5,
-        "Wayland helper must have bound kylver_shell_manager_v1 and exited 5 times before circuit breaker opened"
-    );
-    notify.wait_for_containing("circuit breaker open (5 crashes)", Duration::from_secs(3));
-
-    // Confirm circuit breaker stops further respawns.
-    thread::sleep(Duration::from_millis(400));
-    let still_open = fetch_status(&control_sock);
-    assert_eq!(
-        still_open.shell_supervisor_state.as_deref(),
-        Some("circuit-open")
-    );
-    assert_eq!(still_open.shell_restart_count, Some(4));
-    assert!(!still_open.shell_connected);
-    assert_eq!(count_lines(&spawns_log), 5);
-
-    // Enable healthy stay-alive mode and trigger recovery via `ControlRequest::ShellRestart`.
-    fs::write(&stay_alive_flag, b"ok\n").expect("create stay_alive marker");
-    let (restart_msg, _) = ipc_ok(&control_sock, &ControlRequest::ShellRestart);
-    assert!(
-        restart_msg.contains("restarted"),
-        "expected restart confirmation message, got `{restart_msg}`"
-    );
-
-    let recovered = poll_until(
-        "shell supervisor resets circuit breaker, enters running state, and shell binds protocol",
-        POLL_TIMEOUT,
-        || {
-            let snap = fetch_status(&control_sock);
-            (snap.shell_supervisor_state.as_deref() == Some("running")
-                && snap.shell_connected
-                && snap.shell_restart_count == Some(5)
-                && count_lines(&spawns_log) == 6)
-                .then_some(snap)
-        },
-    );
-    assert_eq!(recovered.shell_supervisor_state.as_deref(), Some("running"));
-    assert!(
-        recovered.shell_connected,
-        "recovered Wayland shell helper must stay connected to kylver_shell_manager_v1"
-    );
-    assert_eq!(recovered.shell_restart_count, Some(5));
-
-    // Verify recovered Wayland shell helper remains healthy and connected.
-    thread::sleep(Duration::from_millis(250));
-    let steady = fetch_status(&control_sock);
-    assert_eq!(steady.shell_supervisor_state.as_deref(), Some("running"));
-    assert!(steady.shell_connected);
-    assert_eq!(count_lines(&spawns_log), 6);
+    check_circuit_breaker(&control_sock, &spawns_log, &mut notify);
+    recover_shell(&control_sock, &spawns_log, &stay_alive_flag);
 
     // Clean teardown via `ControlRequest::Quit`.
     let _ = ipc_ok(&control_sock, &ControlRequest::Quit);
@@ -787,198 +817,209 @@ fn shell_crash_loop_supervision_opens_circuit_breaker_and_recovers_on_shell_rest
     assert!(!wayland_sock.exists());
 }
 
+fn check_external_supervision(control_sock: &Path) {
+    let initial_snap = fetch_status(control_sock);
+    assert_eq!(
+        initial_snap.shell_ownership_mode.as_deref(),
+        Some("external-systemd")
+    );
+    assert_eq!(
+        initial_snap.shell_supervisor_state.as_deref(),
+        Some("external")
+    );
+    assert!(!initial_snap.shell_connected);
+
+    // `ShellRestart` must direct the user to systemd in ExternalSystemd mode.
+    let restart_resp = send_request(control_sock, &ControlRequest::ShellRestart)
+        .expect("send ShellRestart in ExternalSystemd mode");
+    match restart_resp {
+        ControlResponse::Err { message } => {
+            assert!(
+                message.contains("systemctl --user restart kylver-shell.service"),
+                "unexpected ExternalSystemd ShellRestart error: {message}"
+            );
+        }
+        ControlResponse::Ok { .. } => {
+            panic!("ExternalSystemd mode must reject compositor-driven ShellRestart");
+        }
+    }
+}
+
+fn wait_for_external_bar(control_sock: &Path, label: &str) {
+    poll_until(label, POLL_TIMEOUT, || {
+        let snap = fetch_status(control_sock);
+        (snap.shell_connected && snap.panels.iter().any(|p| p.panel_id.starts_with("bar:")))
+            .then_some(())
+    });
+}
+
+// Phase A: Real `kylver-shell` authenticated over `WAYLAND_DISPLAY` via `SO_PEERCRED` while
+// an untrusted process (this test binary) is denied `kylver_shell_manager_v1`.
+fn check_external_shell_trust(shell_bin: &Path, shell_bin_str: &str) {
+    let env = IsolatedEnv::new();
+    let mut notify = MockNotifySocket::bind(env.path().join("notify-a.sock"));
+    let wayland_name = "kylver-ext-a-wl";
+    let wayland_sock = env.runtime_dir.join(wayland_name);
+    let control_sock = env.runtime_dir.join("kylver-ext-a-control.sock");
+
+    let mut compositor = spawn_kylver_headless(
+        &env,
+        SessionSockets {
+            notify: notify.path(),
+            wayland: wayland_name,
+            control: &control_sock,
+        },
+        &["--external-shell", "--shell-bin", shell_bin_str],
+    );
+    notify.wait_for_containing("READY=1", POLL_TIMEOUT);
+
+    check_external_supervision(&control_sock);
+
+    // Untrusted client (this test executable != kylver-shell) must NOT see the global.
+    let (_untrusted_conn, _untrusted_queue, untrusted) =
+        ShellV2Client::connect(&wayland_sock, false);
+    assert!(
+        untrusted.globals.contains("wl_compositor"),
+        "untrusted client must still see standard Wayland globals"
+    );
+    assert!(
+        !untrusted.globals.contains("kylver_shell_manager_v1"),
+        "untrusted client must never be advertised kylver_shell_manager_v1"
+    );
+    assert_eq!(untrusted.advertised_manager_version, None);
+
+    // Matching executable (`kylver-shell`) connects over `WAYLAND_DISPLAY` (no `WAYLAND_SOCKET`).
+    let spawn_ext_shell = |env: &IsolatedEnv| -> ChildGuard {
+        let mut cmd = Command::new(shell_bin);
+        env.apply_to(&mut cmd);
+        cmd.env("WAYLAND_DISPLAY", wayland_name)
+            .args(["--no-watchers", "--no-extensions"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        ChildGuard::new(cmd.spawn().expect("spawn external kylver-shell"))
+    };
+
+    let mut ext_shell_1 = spawn_ext_shell(&env);
+    wait_for_external_bar(
+        &control_sock,
+        "external kylver-shell authenticates via SO_PEERCRED and mounts bar",
+    );
+
+    // Simulate `systemctl --user restart kylver-shell.service`: stop shell 1, start shell 2.
+    ext_shell_1.send_signal(Signal::TERM);
+    assert_eq!(ext_shell_1.wait_for_exit(POLL_TIMEOUT).code(), Some(0));
+    poll_until(
+        "compositor prunes panels after external shell disconnect",
+        POLL_TIMEOUT,
+        || {
+            let snap = fetch_status(&control_sock);
+            (!snap.shell_connected && snap.panels.is_empty()).then_some(())
+        },
+    );
+
+    let mut ext_shell_2 = spawn_ext_shell(&env);
+    wait_for_external_bar(
+        &control_sock,
+        "reconnected external kylver-shell mounts bar cleanly",
+    );
+
+    ext_shell_2.send_signal(Signal::TERM);
+    assert_eq!(ext_shell_2.wait_for_exit(POLL_TIMEOUT).code(), Some(0));
+    compositor.send_signal(Signal::TERM);
+    assert_eq!(compositor.wait_for_exit(POLL_TIMEOUT).code(), Some(0));
+}
+
+// Connection 1: binds manager and receives initial `state_snapshot` + `theme_changed`.
+fn check_first_connection(wayland_sock: &Path, control_sock: &Path) {
+    let (_conn1, mut queue1, mut client1) = ShellV2Client::connect(wayland_sock, true);
+    assert_eq!(client1.advertised_manager_version, Some(6));
+    assert!(client1.manager.is_some());
+
+    poll_until(
+        "first external connection receives snapshot and theme",
+        POLL_TIMEOUT,
+        || {
+            let _ = queue1.roundtrip(&mut client1);
+            (!client1.snapshots.is_empty() && client1.theme_updates >= 1).then_some(())
+        },
+    );
+    let snap: CompositorSnapshot =
+        serde_json::from_str(&client1.snapshots[0]).expect("parse initial state_snapshot");
+    assert_eq!(
+        snap.shell_ownership_mode.as_deref(),
+        Some("external-systemd")
+    );
+    assert_eq!(snap.shell_supervisor_state.as_deref(), Some("external"));
+    assert!(fetch_status(control_sock).shell_connected);
+}
+
+// Connection 2: reconnects and receives fresh `state_snapshot` + `theme_changed`.
+fn check_reconnected_client(wayland_sock: &Path, control_sock: &Path) {
+    let (_conn2, mut queue2, mut client2) = ShellV2Client::connect(wayland_sock, true);
+    assert_eq!(client2.advertised_manager_version, Some(6));
+    assert!(client2.manager.is_some());
+
+    poll_until(
+        "reconnected external client receives fresh snapshot and theme",
+        POLL_TIMEOUT,
+        || {
+            let _ = queue2.roundtrip(&mut client2);
+            (!client2.snapshots.is_empty() && client2.theme_updates >= 1).then_some(())
+        },
+    );
+    let snap: CompositorSnapshot =
+        serde_json::from_str(&client2.snapshots[0]).expect("parse reconnected state_snapshot");
+    assert_eq!(
+        snap.shell_ownership_mode.as_deref(),
+        Some("external-systemd")
+    );
+    assert!(fetch_status(control_sock).shell_connected);
+}
+
+// Phase B: Wire-level verification that a matching external executable binds
+// `kylver_shell_manager_v1` over `WAYLAND_DISPLAY`, disconnects, reconnects, and receives a
+// fresh `state_snapshot` and `theme_changed` on both connections.
+fn check_external_protocol_reconnect() {
+    let env = IsolatedEnv::new();
+    let mut notify = MockNotifySocket::bind(env.path().join("notify-b.sock"));
+    let wayland_name = "kylver-ext-b-wl";
+    let wayland_sock = env.runtime_dir.join(wayland_name);
+    let control_sock = env.runtime_dir.join("kylver-ext-b-control.sock");
+
+    let current_exe = std::env::current_exe().expect("resolve current test executable");
+    let current_exe_str = current_exe.to_string_lossy().into_owned();
+
+    let mut compositor = spawn_kylver_headless(
+        &env,
+        SessionSockets {
+            notify: notify.path(),
+            wayland: wayland_name,
+            control: &control_sock,
+        },
+        &["--external-shell", "--shell-bin", &current_exe_str],
+    );
+    notify.wait_for_containing("READY=1", POLL_TIMEOUT);
+
+    check_first_connection(&wayland_sock, &control_sock);
+    poll_until(
+        "compositor observes external shell disconnect",
+        POLL_TIMEOUT,
+        || (!fetch_status(&control_sock).shell_connected).then_some(()),
+    );
+
+    check_reconnected_client(&wayland_sock, &control_sock);
+    compositor.send_signal(Signal::TERM);
+    assert_eq!(compositor.wait_for_exit(POLL_TIMEOUT).code(), Some(0));
+}
+
 #[test]
 fn external_systemd_so_peercred_trust_isolation_and_reconnect() {
     let shell_bin = resolve_or_build_shell_binary();
     let shell_bin_str = shell_bin.to_string_lossy().into_owned();
 
-    // Phase A: Real `kylver-shell` authenticated over `WAYLAND_DISPLAY` via `SO_PEERCRED` while
-    // an untrusted process (this test binary) is denied `kylver_shell_manager_v1`.
-    {
-        let env = IsolatedEnv::new();
-        let mut notify = MockNotifySocket::bind(env.path().join("notify-a.sock"));
-        let wayland_name = "kylver-ext-a-wl";
-        let wayland_sock = env.runtime_dir.join(wayland_name);
-        let control_sock = env.runtime_dir.join("kylver-ext-a-control.sock");
-
-        let mut compositor = spawn_kylver_headless(
-            &env,
-            notify.path(),
-            wayland_name,
-            &control_sock,
-            &["--external-shell", "--shell-bin", &shell_bin_str],
-        );
-        notify.wait_for_containing("READY=1", POLL_TIMEOUT);
-
-        let initial_snap = fetch_status(&control_sock);
-        assert_eq!(
-            initial_snap.shell_ownership_mode.as_deref(),
-            Some("external-systemd")
-        );
-        assert_eq!(
-            initial_snap.shell_supervisor_state.as_deref(),
-            Some("external")
-        );
-        assert!(!initial_snap.shell_connected);
-
-        // `ShellRestart` must direct the user to systemd in ExternalSystemd mode.
-        let restart_resp = send_request(&control_sock, &ControlRequest::ShellRestart)
-            .expect("send ShellRestart in ExternalSystemd mode");
-        match restart_resp {
-            ControlResponse::Err { message } => {
-                assert!(
-                    message.contains("systemctl --user restart kylver-shell.service"),
-                    "unexpected ExternalSystemd ShellRestart error: {message}"
-                );
-            }
-            ControlResponse::Ok { .. } => {
-                panic!("ExternalSystemd mode must reject compositor-driven ShellRestart");
-            }
-        }
-
-        // Untrusted client (this test executable != kylver-shell) must NOT see the global.
-        let (_untrusted_conn, _untrusted_queue, untrusted) =
-            ShellV2Client::connect(&wayland_sock, false);
-        assert!(
-            untrusted.globals.contains("wl_compositor"),
-            "untrusted client must still see standard Wayland globals"
-        );
-        assert!(
-            !untrusted.globals.contains("kylver_shell_manager_v1"),
-            "untrusted client must never be advertised kylver_shell_manager_v1"
-        );
-        assert_eq!(untrusted.advertised_manager_version, None);
-
-        // Matching executable (`kylver-shell`) connects over `WAYLAND_DISPLAY` (no `WAYLAND_SOCKET`).
-        let spawn_ext_shell = |env: &IsolatedEnv| -> ChildGuard {
-            let mut cmd = Command::new(&shell_bin);
-            env.apply_to(&mut cmd);
-            cmd.env("WAYLAND_DISPLAY", wayland_name)
-                .args(["--no-watchers", "--no-extensions"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            ChildGuard::new(cmd.spawn().expect("spawn external kylver-shell"))
-        };
-
-        let mut ext_shell_1 = spawn_ext_shell(&env);
-        poll_until(
-            "external kylver-shell authenticates via SO_PEERCRED and mounts bar",
-            POLL_TIMEOUT,
-            || {
-                let snap = fetch_status(&control_sock);
-                (snap.shell_connected && snap.panels.iter().any(|p| p.panel_id.starts_with("bar:")))
-                    .then_some(())
-            },
-        );
-
-        // Simulate `systemctl --user restart kylver-shell.service`: stop shell 1, start shell 2.
-        ext_shell_1.send_signal(Signal::TERM);
-        assert_eq!(ext_shell_1.wait_for_exit(POLL_TIMEOUT).code(), Some(0));
-        poll_until(
-            "compositor prunes panels after external shell disconnect",
-            POLL_TIMEOUT,
-            || {
-                let snap = fetch_status(&control_sock);
-                (!snap.shell_connected && snap.panels.is_empty()).then_some(())
-            },
-        );
-
-        let mut ext_shell_2 = spawn_ext_shell(&env);
-        poll_until(
-            "reconnected external kylver-shell mounts bar cleanly",
-            POLL_TIMEOUT,
-            || {
-                let snap = fetch_status(&control_sock);
-                (snap.shell_connected && snap.panels.iter().any(|p| p.panel_id.starts_with("bar:")))
-                    .then_some(())
-            },
-        );
-
-        ext_shell_2.send_signal(Signal::TERM);
-        assert_eq!(ext_shell_2.wait_for_exit(POLL_TIMEOUT).code(), Some(0));
-        compositor.send_signal(Signal::TERM);
-        assert_eq!(compositor.wait_for_exit(POLL_TIMEOUT).code(), Some(0));
-    }
-
-    // Phase B: Wire-level verification that a matching external executable binds
-    // `kylver_shell_manager_v1` over `WAYLAND_DISPLAY`, disconnects, reconnects, and receives a
-    // fresh `state_snapshot` and `theme_changed` on both connections.
-    {
-        let env = IsolatedEnv::new();
-        let mut notify = MockNotifySocket::bind(env.path().join("notify-b.sock"));
-        let wayland_name = "kylver-ext-b-wl";
-        let wayland_sock = env.runtime_dir.join(wayland_name);
-        let control_sock = env.runtime_dir.join("kylver-ext-b-control.sock");
-
-        let current_exe = std::env::current_exe().expect("resolve current test executable");
-        let current_exe_str = current_exe.to_string_lossy().into_owned();
-
-        let mut compositor = spawn_kylver_headless(
-            &env,
-            notify.path(),
-            wayland_name,
-            &control_sock,
-            &["--external-shell", "--shell-bin", &current_exe_str],
-        );
-        notify.wait_for_containing("READY=1", POLL_TIMEOUT);
-
-        // Connection 1: binds manager and receives initial `state_snapshot` + `theme_changed`.
-        {
-            let (_conn1, mut queue1, mut client1) = ShellV2Client::connect(&wayland_sock, true);
-            assert_eq!(client1.advertised_manager_version, Some(6));
-            assert!(client1.manager.is_some());
-
-            poll_until(
-                "first external connection receives snapshot and theme",
-                POLL_TIMEOUT,
-                || {
-                    let _ = queue1.roundtrip(&mut client1);
-                    (!client1.snapshots.is_empty() && client1.theme_updates >= 1).then_some(())
-                },
-            );
-            let snap: CompositorSnapshot =
-                serde_json::from_str(&client1.snapshots[0]).expect("parse initial state_snapshot");
-            assert_eq!(
-                snap.shell_ownership_mode.as_deref(),
-                Some("external-systemd")
-            );
-            assert_eq!(snap.shell_supervisor_state.as_deref(), Some("external"));
-            assert!(fetch_status(&control_sock).shell_connected);
-        }
-
-        poll_until(
-            "compositor observes external shell disconnect",
-            POLL_TIMEOUT,
-            || (!fetch_status(&control_sock).shell_connected).then_some(()),
-        );
-
-        // Connection 2: reconnects and receives fresh `state_snapshot` + `theme_changed`.
-        {
-            let (_conn2, mut queue2, mut client2) = ShellV2Client::connect(&wayland_sock, true);
-            assert_eq!(client2.advertised_manager_version, Some(6));
-            assert!(client2.manager.is_some());
-
-            poll_until(
-                "reconnected external client receives fresh snapshot and theme",
-                POLL_TIMEOUT,
-                || {
-                    let _ = queue2.roundtrip(&mut client2);
-                    (!client2.snapshots.is_empty() && client2.theme_updates >= 1).then_some(())
-                },
-            );
-            let snap: CompositorSnapshot = serde_json::from_str(&client2.snapshots[0])
-                .expect("parse reconnected state_snapshot");
-            assert_eq!(
-                snap.shell_ownership_mode.as_deref(),
-                Some("external-systemd")
-            );
-            assert!(fetch_status(&control_sock).shell_connected);
-        }
-
-        compositor.send_signal(Signal::TERM);
-        assert_eq!(compositor.wait_for_exit(POLL_TIMEOUT).code(), Some(0));
-    }
+    check_external_shell_trust(&shell_bin, &shell_bin_str);
+    check_external_protocol_reconnect();
 }
 
 #[test]
@@ -991,9 +1032,11 @@ fn compositor_sigterm_teardown_notifies_stopping_exits_zero_and_cleans_sockets()
 
     let mut compositor = spawn_kylver_headless(
         &env,
-        notify.path(),
-        wayland_name,
-        &control_sock,
+        SessionSockets {
+            notify: notify.path(),
+            wayland: wayland_name,
+            control: &control_sock,
+        },
         &["--no-shell"],
     );
 
@@ -1045,9 +1088,11 @@ fn kylver_shell_sigterm_teardown_notifies_stopping_and_exits_zero() {
 
     let mut compositor = spawn_kylver_headless(
         &env,
-        comp_notify.path(),
-        wayland_name,
-        &control_sock,
+        SessionSockets {
+            notify: comp_notify.path(),
+            wayland: wayland_name,
+            control: &control_sock,
+        },
         &["--external-shell", "--shell-bin", &shell_bin_str],
     );
     comp_notify.wait_for_containing("READY=1", POLL_TIMEOUT);

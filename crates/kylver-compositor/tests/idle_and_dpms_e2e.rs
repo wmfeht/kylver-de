@@ -2,6 +2,10 @@
 //! workspace-scoped inhibition, DPMS off/on + wake-on-input, and `SleepInhibitCoordinator` /
 //! `LogindBridge` pre-suspend lock readiness gating.
 
+#[path = "lifecycle/dispatch.rs"]
+mod dispatch;
+
+use dispatch::{EventContext, Global, HandleEvent, HandleGlobal};
 use std::{
     fs::File,
     io::Write,
@@ -35,37 +39,37 @@ use kylver_ssd::SsdNegotiationPolicy;
 use smithay::reexports::wayland_server::Display;
 use tempfile::TempDir;
 use wayland_client::{
-    Connection, Dispatch, EventQueue, QueueHandle,
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_dispatch, delegate_noop,
     protocol::{
-        wl_buffer::{self, WlBuffer},
-        wl_compositor::{self, WlCompositor},
-        wl_output::{self, WlOutput},
-        wl_registry::{self, WlRegistry},
-        wl_seat::{self, WlSeat},
+        wl_buffer::WlBuffer,
+        wl_compositor::WlCompositor,
+        wl_output::WlOutput,
+        wl_registry::WlRegistry,
+        wl_seat::WlSeat,
         wl_shm::{self, WlShm},
-        wl_shm_pool::{self, WlShmPool},
-        wl_surface::{self, WlSurface},
+        wl_shm_pool::WlShmPool,
+        wl_surface::WlSurface,
     },
 };
 use wayland_protocols::{
     ext::{
         idle_notify::v1::client::{
             ext_idle_notification_v1::{self, ExtIdleNotificationV1},
-            ext_idle_notifier_v1::{self, ExtIdleNotifierV1},
+            ext_idle_notifier_v1::ExtIdleNotifierV1,
         },
         session_lock::v1::client::{
-            ext_session_lock_manager_v1::{self, ExtSessionLockManagerV1},
+            ext_session_lock_manager_v1::ExtSessionLockManagerV1,
             ext_session_lock_surface_v1::{self, ExtSessionLockSurfaceV1},
             ext_session_lock_v1::{self, ExtSessionLockV1},
         },
     },
     wp::idle_inhibit::zv1::client::{
-        zwp_idle_inhibit_manager_v1::{self, ZwpIdleInhibitManagerV1},
-        zwp_idle_inhibitor_v1::{self, ZwpIdleInhibitorV1},
+        zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1,
+        zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
     },
     xdg::shell::client::{
         xdg_surface::{self, XdgSurface},
-        xdg_toplevel::{self, XdgToplevel},
+        xdg_toplevel::XdgToplevel,
         xdg_wm_base::{self, XdgWmBase},
     },
 };
@@ -82,9 +86,32 @@ enum IdleKind {
 }
 
 #[derive(Default)]
-struct IdleClient {
+struct SurfaceGlobals {
     compositor: Option<WlCompositor>,
     shm: Option<WlShm>,
+}
+
+impl SurfaceGlobals {
+    fn bind<C>(&mut self, registry: &WlRegistry, global: Global, qh: &QueueHandle<C>)
+    where
+        C: Dispatch<WlCompositor, ()> + Dispatch<WlShm, ()> + 'static,
+    {
+        let Global {
+            name,
+            interface,
+            version,
+        } = global;
+        match interface.as_str() {
+            "wl_compositor" => self.compositor = Some(registry.bind(name, version.min(6), qh, ())),
+            "wl_shm" => self.shm = Some(registry.bind(name, version.min(1), qh, ())),
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct IdleClient {
+    surfaces: SurfaceGlobals,
     wm_base: Option<XdgWmBase>,
     seat: Option<WlSeat>,
     idle_notifier: Option<ExtIdleNotifierV1>,
@@ -96,208 +123,101 @@ struct IdleClient {
     input_resumed: usize,
 }
 
-impl Dispatch<WlRegistry, ()> for IdleClient {
+// Both clients share Wayland's fixed callback, including the idle notification tag.
+struct TestDispatch;
+
+impl<I: Proxy, D, C: Dispatch<I, D> + HandleEvent<I, D>> Dispatch<I, D, C> for TestDispatch {
     fn event(
-        state: &mut Self,
-        registry: &WlRegistry,
-        event: wl_registry::Event,
-        (): &(),
+        client: &mut C,
+        proxy: &I,
+        event: I::Event,
+        data: &D,
         _: &Connection,
-        qh: &QueueHandle<Self>,
+        queue: &QueueHandle<C>,
     ) {
-        if let wl_registry::Event::Global {
+        client.handle(proxy, event, (queue, data));
+    }
+}
+
+delegate_dispatch!(IdleClient: [WlRegistry: ()] => TestDispatch);
+delegate_noop!(IdleClient: ignore WlCompositor);
+delegate_noop!(IdleClient: ignore WlSurface);
+delegate_noop!(IdleClient: ignore WlShm);
+delegate_noop!(IdleClient: ignore WlShmPool);
+delegate_noop!(IdleClient: ignore WlBuffer);
+delegate_dispatch!(IdleClient: [XdgWmBase: ()] => TestDispatch);
+delegate_dispatch!(IdleClient: [XdgSurface: ()] => TestDispatch);
+delegate_noop!(IdleClient: ignore XdgToplevel);
+delegate_noop!(IdleClient: ignore WlSeat);
+delegate_noop!(IdleClient: ignore ExtIdleNotifierV1);
+delegate_dispatch!(IdleClient: [ExtIdleNotificationV1: IdleKind] => TestDispatch);
+delegate_noop!(IdleClient: ignore ZwpIdleInhibitManagerV1);
+delegate_noop!(IdleClient: ignore ZwpIdleInhibitorV1);
+
+impl HandleGlobal for IdleClient {
+    fn global(&mut self, registry: &WlRegistry, global: Global, qh: &QueueHandle<Self>) {
+        let Global {
             name,
-            interface,
+            ref interface,
             version,
-        } = event
-        {
-            match interface.as_str() {
-                "wl_compositor" => {
-                    state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
-                }
-                "wl_shm" => {
-                    state.shm = Some(registry.bind(name, version.min(1), qh, ()));
-                }
-                "xdg_wm_base" => {
-                    state.wm_base = Some(registry.bind(name, version.min(5), qh, ()));
-                }
-                "wl_seat" => {
-                    state.seat = Some(registry.bind(name, version.min(7), qh, ()));
-                }
-                "ext_idle_notifier_v1" => {
-                    state.idle_notifier = Some(registry.bind(name, version.min(2), qh, ()));
-                }
-                "zwp_idle_inhibit_manager_v1" => {
-                    state.inhibit_manager = Some(registry.bind(name, version.min(1), qh, ()));
-                }
-                _ => {}
+        } = global;
+        match interface.as_str() {
+            "xdg_wm_base" => {
+                self.wm_base = Some(registry.bind(name, version.min(5), qh, ()));
             }
+            "wl_seat" => {
+                self.seat = Some(registry.bind(name, version.min(7), qh, ()));
+            }
+            "ext_idle_notifier_v1" => {
+                self.idle_notifier = Some(registry.bind(name, version.min(2), qh, ()));
+            }
+            "zwp_idle_inhibit_manager_v1" => {
+                self.inhibit_manager = Some(registry.bind(name, version.min(1), qh, ()));
+            }
+            _ => self.surfaces.bind(registry, global, qh),
         }
     }
 }
-impl Dispatch<WlCompositor, ()> for IdleClient {
-    fn event(
-        _: &mut Self,
-        _: &WlCompositor,
-        _: wl_compositor::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<WlSurface, ()> for IdleClient {
-    fn event(
-        _: &mut Self,
-        _: &WlSurface,
-        _: wl_surface::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<WlShm, ()> for IdleClient {
-    fn event(
-        _: &mut Self,
-        _: &WlShm,
-        _: wl_shm::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<WlShmPool, ()> for IdleClient {
-    fn event(
-        _: &mut Self,
-        _: &WlShmPool,
-        _: wl_shm_pool::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<WlBuffer, ()> for IdleClient {
-    fn event(
-        _: &mut Self,
-        _: &WlBuffer,
-        _: wl_buffer::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<XdgWmBase, ()> for IdleClient {
-    fn event(
-        _: &mut Self,
-        wm: &XdgWmBase,
-        event: xdg_wm_base::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
+
+impl HandleEvent<XdgWmBase> for IdleClient {
+    fn handle(&mut self, wm: &XdgWmBase, event: xdg_wm_base::Event, _: EventContext<'_, Self>) {
         if let xdg_wm_base::Event::Ping { serial } = event {
             wm.pong(serial);
         }
     }
 }
-impl Dispatch<XdgSurface, ()> for IdleClient {
-    fn event(
-        state: &mut Self,
-        surf: &XdgSurface,
-        event: xdg_surface::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
+
+impl HandleEvent<XdgSurface> for IdleClient {
+    fn handle(&mut self, surf: &XdgSurface, event: xdg_surface::Event, _: EventContext<'_, Self>) {
         if let xdg_surface::Event::Configure { serial } = event {
             surf.ack_configure(serial);
-            state.configured = true;
+            self.configured = true;
         }
     }
 }
-impl Dispatch<XdgToplevel, ()> for IdleClient {
-    fn event(
-        _: &mut Self,
-        _: &XdgToplevel,
-        _: xdg_toplevel::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<WlSeat, ()> for IdleClient {
-    fn event(
-        _: &mut Self,
-        _: &WlSeat,
-        _: wl_seat::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<ExtIdleNotifierV1, ()> for IdleClient {
-    fn event(
-        _: &mut Self,
-        _: &ExtIdleNotifierV1,
-        _: ext_idle_notifier_v1::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<ExtIdleNotificationV1, IdleKind> for IdleClient {
-    fn event(
-        state: &mut Self,
+
+impl HandleEvent<ExtIdleNotificationV1, IdleKind> for IdleClient {
+    fn handle(
+        &mut self,
         _: &ExtIdleNotificationV1,
         event: ext_idle_notification_v1::Event,
-        kind: &IdleKind,
-        _: &Connection,
-        _: &QueueHandle<Self>,
+        (_, kind): EventContext<'_, Self, IdleKind>,
     ) {
         match (kind, event) {
             (IdleKind::Standard, ext_idle_notification_v1::Event::Idled) => {
-                state.standard_idled += 1;
+                self.standard_idled += 1;
             }
             (IdleKind::Standard, ext_idle_notification_v1::Event::Resumed) => {
-                state.standard_resumed += 1;
+                self.standard_resumed += 1;
             }
             (IdleKind::InputOnly, ext_idle_notification_v1::Event::Idled) => {
-                state.input_idled += 1;
+                self.input_idled += 1;
             }
             (IdleKind::InputOnly, ext_idle_notification_v1::Event::Resumed) => {
-                state.input_resumed += 1;
+                self.input_resumed += 1;
             }
             _ => {}
         }
-    }
-}
-impl Dispatch<ZwpIdleInhibitManagerV1, ()> for IdleClient {
-    fn event(
-        _: &mut Self,
-        _: &ZwpIdleInhibitManagerV1,
-        _: zwp_idle_inhibit_manager_v1::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<ZwpIdleInhibitorV1, ()> for IdleClient {
-    fn event(
-        _: &mut Self,
-        _: &ZwpIdleInhibitorV1,
-        _: zwp_idle_inhibitor_v1::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
     }
 }
 
@@ -447,8 +367,8 @@ fn idle_inhibit_suppresses_standard_idle_not_input_idle_and_uninhibits_on_worksp
     let mut client = IdleClient::default();
     queue.roundtrip(&mut client).expect("registry roundtrip");
 
-    let comp = client.compositor.clone().expect("wl_compositor");
-    let shm = client.shm.clone().expect("wl_shm");
+    let comp = client.surfaces.compositor.clone().expect("wl_compositor");
+    let shm = client.surfaces.shm.clone().expect("wl_shm");
     let wm = client.wm_base.clone().expect("xdg_wm_base");
     let seat = client.seat.clone().expect("wl_seat");
     let notifier = client.idle_notifier.clone().expect("ext_idle_notifier_v1");
@@ -568,26 +488,10 @@ fn dpms_off_via_ipc_pauses_redraws_and_wakes_on_input() {
         "Lock::Wake must restore dpms_on == true"
     );
 
-    // Part B: Redraw pause plan + incoming pointer/key input wakes dpms_on == true.
-    let display: Display<KylverState> = Display::new().expect("create Wayland display");
-    let mut state = KylverState::new(
-        display.handle(),
-        "kylver-dpms-wake-e2e".to_owned(),
-        Size::new(1280, 720),
-        true,
-        None,
-        None,
-        None,
-    )
-    .expect("init KylverState");
-    let mut dpms = DpmsController::new();
-    dpms.register_output("nested-0", OutputPowerState::On);
-    let mut adapter = NestedInputAdapter::new(1280, 720, false);
-    let mut ssd_hover = SsdHoverState::default();
-    let mut ssd_buttons = SsdButtonTracker::new();
-    let ssd_policy = SsdNegotiationPolicy::default();
+    check_nested_input_wake();
+}
 
-    let t0 = Instant::now();
+fn check_redraw_pause(state: &mut KylverState, dpms: &mut DpmsController, t0: Instant) {
     state.dispatch(Action::SetDpms(DpmsMode::Off));
     let _ = dpms.apply_mode(DpmsMode::Off, t0);
     assert!(!state.core.is_dpms_on());
@@ -601,6 +505,35 @@ fn dpms_off_via_ipc_pauses_redraws_and_wakes_on_input() {
         NestedDpmsRenderAction::PauseRedraw,
         "subsequent frames while DPMS off must pause redraws completely"
     );
+}
+
+fn test_display(name: &str) -> (Display<KylverState>, KylverState) {
+    let display: Display<KylverState> = Display::new().expect("create Wayland display");
+    let state = KylverState::new(
+        display.handle(),
+        name.to_owned(),
+        Size::new(1280, 720),
+        true,
+        None,
+        None,
+        None,
+    )
+    .expect("init KylverState");
+    (display, state)
+}
+
+fn check_nested_input_wake() {
+    // Part B: Redraw pause plan + incoming pointer/key input wakes dpms_on == true.
+    let (_display, mut state) = test_display("kylver-dpms-wake-e2e");
+    let mut dpms = DpmsController::new();
+    dpms.register_output("nested-0", OutputPowerState::On);
+    let mut adapter = NestedInputAdapter::new(1280, 720, false);
+    let mut ssd_hover = SsdHoverState::default();
+    let mut ssd_buttons = SsdButtonTracker::new();
+    let ssd_policy = SsdNegotiationPolicy::default();
+
+    let t0 = Instant::now();
+    check_redraw_pause(&mut state, &mut dpms, t0);
 
     // Pointer motion wakes DPMS immediately.
     let pointer_ev = adapter.translate_cursor_moved(PhysicalPosition::new(420.0, 260.0), 10);
@@ -653,146 +586,62 @@ fn dpms_off_via_ipc_pauses_redraws_and_wakes_on_input() {
 
 #[derive(Default)]
 struct SleepLockClient {
-    compositor: Option<WlCompositor>,
-    shm: Option<WlShm>,
+    surfaces: SurfaceGlobals,
     output: Option<WlOutput>,
     lock_manager: Option<ExtSessionLockManagerV1>,
     locked: bool,
     last_configure: Option<(u32, u32)>,
 }
 
-impl Dispatch<WlRegistry, ()> for SleepLockClient {
-    fn event(
-        state: &mut Self,
-        registry: &WlRegistry,
-        event: wl_registry::Event,
-        (): &(),
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        if let wl_registry::Event::Global {
+delegate_dispatch!(SleepLockClient: [WlRegistry: ()] => TestDispatch);
+delegate_noop!(SleepLockClient: ignore WlCompositor);
+delegate_noop!(SleepLockClient: ignore WlSurface);
+delegate_noop!(SleepLockClient: ignore WlShm);
+delegate_noop!(SleepLockClient: ignore WlShmPool);
+delegate_noop!(SleepLockClient: ignore WlBuffer);
+delegate_noop!(SleepLockClient: ignore WlOutput);
+delegate_noop!(SleepLockClient: ignore ExtSessionLockManagerV1);
+delegate_dispatch!(SleepLockClient: [ExtSessionLockV1: ()] => TestDispatch);
+delegate_dispatch!(SleepLockClient: [ExtSessionLockSurfaceV1: ()] => TestDispatch);
+
+impl HandleGlobal for SleepLockClient {
+    fn global(&mut self, registry: &WlRegistry, global: Global, qh: &QueueHandle<Self>) {
+        let Global {
             name,
-            interface,
+            ref interface,
             version,
-        } = event
-        {
-            match interface.as_str() {
-                "wl_compositor" => {
-                    state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
-                }
-                "wl_shm" => {
-                    state.shm = Some(registry.bind(name, version.min(1), qh, ()));
-                }
-                "wl_output" if state.output.is_none() => {
-                    state.output = Some(registry.bind(name, version.min(4), qh, ()));
-                }
-                "ext_session_lock_manager_v1" => {
-                    state.lock_manager = Some(registry.bind(name, version.min(1), qh, ()));
-                }
-                _ => {}
+        } = global;
+        match interface.as_str() {
+            "wl_output" if self.output.is_none() => {
+                self.output = Some(registry.bind(name, version.min(4), qh, ()));
             }
+            "ext_session_lock_manager_v1" => {
+                self.lock_manager = Some(registry.bind(name, version.min(1), qh, ()));
+            }
+            _ => self.surfaces.bind(registry, global, qh),
         }
     }
 }
-impl Dispatch<WlCompositor, ()> for SleepLockClient {
-    fn event(
-        _: &mut Self,
-        _: &WlCompositor,
-        _: wl_compositor::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<WlSurface, ()> for SleepLockClient {
-    fn event(
-        _: &mut Self,
-        _: &WlSurface,
-        _: wl_surface::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<WlShm, ()> for SleepLockClient {
-    fn event(
-        _: &mut Self,
-        _: &WlShm,
-        _: wl_shm::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<WlShmPool, ()> for SleepLockClient {
-    fn event(
-        _: &mut Self,
-        _: &WlShmPool,
-        _: wl_shm_pool::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<WlBuffer, ()> for SleepLockClient {
-    fn event(
-        _: &mut Self,
-        _: &WlBuffer,
-        _: wl_buffer::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<WlOutput, ()> for SleepLockClient {
-    fn event(
-        _: &mut Self,
-        _: &WlOutput,
-        _: wl_output::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<ExtSessionLockManagerV1, ()> for SleepLockClient {
-    fn event(
-        _: &mut Self,
-        _: &ExtSessionLockManagerV1,
-        _: ext_session_lock_manager_v1::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<ExtSessionLockV1, ()> for SleepLockClient {
-    fn event(
-        state: &mut Self,
+
+impl HandleEvent<ExtSessionLockV1> for SleepLockClient {
+    fn handle(
+        &mut self,
         _: &ExtSessionLockV1,
         event: ext_session_lock_v1::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
+        _: EventContext<'_, Self>,
     ) {
         if matches!(event, ext_session_lock_v1::Event::Locked) {
-            state.locked = true;
+            self.locked = true;
         }
     }
 }
-impl Dispatch<ExtSessionLockSurfaceV1, ()> for SleepLockClient {
-    fn event(
-        state: &mut Self,
+
+impl HandleEvent<ExtSessionLockSurfaceV1> for SleepLockClient {
+    fn handle(
+        &mut self,
         surf: &ExtSessionLockSurfaceV1,
         event: ext_session_lock_surface_v1::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
+        _: EventContext<'_, Self>,
     ) {
         if let ext_session_lock_surface_v1::Event::Configure {
             serial,
@@ -801,54 +650,16 @@ impl Dispatch<ExtSessionLockSurfaceV1, ()> for SleepLockClient {
         } = event
         {
             surf.ack_configure(serial);
-            state.last_configure = Some((width, height));
+            self.last_configure = Some((width, height));
         }
     }
 }
 
-fn pump_sleep_lock(
-    display: &mut Display<KylverState>,
+fn prepare_sleep_lock(
     state: &mut KylverState,
-    conn: &Connection,
-    queue: &mut EventQueue<SleepLockClient>,
-    client: &mut SleepLockClient,
+    coordinator: &mut SleepInhibitCoordinator,
+    t0: Instant,
 ) {
-    for _ in 0..8 {
-        let _ = conn.flush();
-        display.dispatch_clients(state).expect("dispatch");
-        display.flush_clients().expect("flush");
-        let _ = queue.dispatch_pending(client);
-        if let Some(guard) = conn.prepare_read() {
-            let _ = guard.read();
-        }
-        let _ = queue.dispatch_pending(client);
-    }
-}
-
-#[test]
-fn sleep_inhibit_coordinator_holds_inhibitor_until_locked_secure_and_frame_submitted() {
-    let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
-    let mut state = KylverState::new(
-        display.handle(),
-        "kylver-sleep-inhibit-e2e".to_owned(),
-        Size::new(1280, 720),
-        true,
-        None,
-        None,
-        None,
-    )
-    .expect("init KylverState");
-
-    // Offline LogindBridge degrades gracefully without panicking.
-    let mut offline_bridge = LogindBridge::offline(LogindConfig::default());
-    let t0 = Instant::now();
-    assert_eq!(offline_bridge.sleep_state(), SleepInhibitState::Offline);
-    assert!(!offline_bridge.poll(&mut state, false, t0).handled_any);
-
-    // Armed SleepInhibitCoordinator paired with real ext_session_lock_v1 handshake.
-    let mut coordinator = SleepInhibitCoordinator::new();
-    assert_eq!(coordinator.state(), SleepInhibitState::Armed);
-
     // 1. PrepareForSleep(true) while unlocked triggers Action::LockSession and HOLDS inhibitor.
     let act = coordinator.on_prepare_for_sleep(true, state.is_session_lock_secure(), true, t0);
     assert_eq!(act, SleepInhibitAction::TriggerLockAndWait);
@@ -862,57 +673,13 @@ fn sleep_inhibit_coordinator_holds_inhibitor_until_locked_secure_and_frame_submi
     );
     state.dispatch(Action::LockSession);
     assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locking);
+}
 
-    // 2. Locker binds ext_session_lock_manager_v1 and calls lock() -> `locked` event sent,
-    //    but NO lock surface committed yet -> inhibitor MUST stay held!
-    let (srv_sock, cli_sock) = UnixStream::pair().expect("socket pair");
-    display
-        .handle()
-        .insert_client(srv_sock, Arc::new(ClientState::default()))
-        .expect("insert lock client");
-    let conn = Connection::from_socket(cli_sock).expect("conn");
-    let mut queue = conn.new_event_queue::<SleepLockClient>();
-    let qh = queue.handle();
-    let _reg = conn.display().get_registry(&qh, ());
-    let mut locker = SleepLockClient::default();
-    pump_sleep_lock(&mut display, &mut state, &conn, &mut queue, &mut locker);
-
-    let lock = locker
-        .lock_manager
-        .as_ref()
-        .expect("ext_session_lock_manager_v1")
-        .lock(&qh, ());
-    pump_sleep_lock(&mut display, &mut state, &conn, &mut queue, &mut locker);
-    assert!(
-        !locker.locked,
-        "locked() must stay deferred until a locked frame presents"
-    );
-    assert!(state.mark_all_outputs_locked_frame_presented());
-    pump_sleep_lock(&mut display, &mut state, &conn, &mut queue, &mut locker);
-    assert!(locker.locked);
-    assert!(!state.is_session_lock_secure());
-    assert_eq!(
-        coordinator.on_lock_secure_changed(state.is_session_lock_secure()),
-        SleepInhibitAction::Noop,
-        "sleep inhibitor must stay held before lock surface commits"
-    );
-
-    // 3. Locker commits lock surface -> is_session_lock_secure() == true, but before locked frame
-    //    is presented (`frame_submitted == false`), inhibitor STILL stays held.
-    let surf = locker
-        .compositor
-        .as_ref()
-        .expect("wl_compositor")
-        .create_surface(&qh, ());
-    let _role = lock.get_lock_surface(&surf, locker.output.as_ref().expect("wl_output"), &qh, ());
-    pump_sleep_lock(&mut display, &mut state, &conn, &mut queue, &mut locker);
-    let (w, h) = locker.last_configure.expect("configure");
-    let (_f, _p, buf) = create_shm_buffer(locker.shm.as_ref().expect("wl_shm"), &qh, w, h);
-    surf.attach(Some(&buf), 0, 0);
-    surf.commit();
-    pump_sleep_lock(&mut display, &mut state, &conn, &mut queue, &mut locker);
-    assert!(state.is_session_lock_secure());
-
+fn check_frame_release_and_resume(
+    state: &KylverState,
+    coordinator: &mut SleepInhibitCoordinator,
+    t0: Instant,
+) {
     let locked_frame_submitted = false;
     assert_eq!(
         coordinator
@@ -936,14 +703,13 @@ fn sleep_inhibit_coordinator_holds_inhibitor_until_locked_secure_and_frame_submi
         coordinator.on_prepare_for_sleep(false, true, true, t0 + Duration::from_secs(10));
     assert_eq!(resume_act, SleepInhibitAction::ReacquireInhibitorAndWake);
     assert_eq!(coordinator.state(), SleepInhibitState::Armed);
+}
 
-    // 6. Safety ceiling: if a future suspend starts while unlocked and no locker commits within
-    //    4 seconds, the inhibitor releases at the 4 s deadline while keeping the session locked.
-    lock.unlock_and_destroy();
-    pump_sleep_lock(&mut display, &mut state, &conn, &mut queue, &mut locker);
-    assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Unlocked);
-
-    let t_sleep2 = t0 + Duration::from_secs(20);
+fn check_lock_timeout(
+    state: &mut KylverState,
+    coordinator: &mut SleepInhibitCoordinator,
+    t_sleep2: Instant,
+) {
     assert_eq!(
         coordinator.on_prepare_for_sleep(true, false, true, t_sleep2),
         SleepInhibitAction::TriggerLockAndWait
@@ -962,4 +728,98 @@ fn sleep_inhibit_coordinator_holds_inhibitor_until_locked_secure_and_frame_submi
         state.core.is_locked(),
         "compositor must keep outputs censored solid black even after safety timeout"
     );
+}
+
+fn connect_locker(display: &Display<KylverState>) -> Connection {
+    let (srv_sock, cli_sock) = UnixStream::pair().expect("socket pair");
+    display
+        .handle()
+        .insert_client(srv_sock, Arc::new(ClientState::default()))
+        .expect("insert lock client");
+    Connection::from_socket(cli_sock).expect("conn")
+}
+
+#[test]
+fn sleep_inhibit_coordinator_holds_inhibitor_until_locked_secure_and_frame_submitted() {
+    let (mut display, mut state) = test_display("kylver-sleep-inhibit-e2e");
+
+    // Offline LogindBridge degrades gracefully without panicking.
+    let mut offline_bridge = LogindBridge::offline(LogindConfig::default());
+    let t0 = Instant::now();
+    assert_eq!(offline_bridge.sleep_state(), SleepInhibitState::Offline);
+    assert!(!offline_bridge.poll(&mut state, false, t0).handled_any);
+
+    // Armed SleepInhibitCoordinator paired with real ext_session_lock_v1 handshake.
+    let mut coordinator = SleepInhibitCoordinator::new();
+    assert_eq!(coordinator.state(), SleepInhibitState::Armed);
+
+    prepare_sleep_lock(&mut state, &mut coordinator, t0);
+
+    // 2. Locker binds ext_session_lock_manager_v1 and calls lock() -> `locked` event sent,
+    //    but NO lock surface committed yet -> inhibitor MUST stay held!
+    let conn = connect_locker(&display);
+    let mut queue = conn.new_event_queue::<SleepLockClient>();
+    let qh = queue.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut locker = SleepLockClient::default();
+    let mut pump = |state: &mut KylverState, client: &mut SleepLockClient| {
+        for _ in 0..8 {
+            let _ = conn.flush();
+            display.dispatch_clients(state).expect("dispatch");
+            display.flush_clients().expect("flush");
+            let _ = queue.dispatch_pending(client);
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            let _ = queue.dispatch_pending(client);
+        }
+    };
+    pump(&mut state, &mut locker);
+
+    let lock = locker
+        .lock_manager
+        .as_ref()
+        .expect("ext_session_lock_manager_v1")
+        .lock(&qh, ());
+    pump(&mut state, &mut locker);
+    assert!(
+        !locker.locked,
+        "locked() must stay deferred until a locked frame presents"
+    );
+    assert!(state.mark_all_outputs_locked_frame_presented());
+    pump(&mut state, &mut locker);
+    assert!(locker.locked);
+    assert!(!state.is_session_lock_secure());
+    assert_eq!(
+        coordinator.on_lock_secure_changed(state.is_session_lock_secure()),
+        SleepInhibitAction::Noop,
+        "sleep inhibitor must stay held before lock surface commits"
+    );
+
+    // 3. Locker commits lock surface -> is_session_lock_secure() == true, but before locked frame
+    //    is presented (`frame_submitted == false`), inhibitor STILL stays held.
+    let surf = locker
+        .surfaces
+        .compositor
+        .as_ref()
+        .expect("wl_compositor")
+        .create_surface(&qh, ());
+    let _role = lock.get_lock_surface(&surf, locker.output.as_ref().expect("wl_output"), &qh, ());
+    pump(&mut state, &mut locker);
+    let (w, h) = locker.last_configure.expect("configure");
+    let (_f, _p, buf) = create_shm_buffer(locker.surfaces.shm.as_ref().expect("wl_shm"), &qh, w, h);
+    surf.attach(Some(&buf), 0, 0);
+    surf.commit();
+    pump(&mut state, &mut locker);
+    assert!(state.is_session_lock_secure());
+
+    check_frame_release_and_resume(&state, &mut coordinator, t0);
+
+    // 6. Safety ceiling: if a future suspend starts while unlocked and no locker commits within
+    //    4 seconds, the inhibitor releases at the 4 s deadline while keeping the session locked.
+    lock.unlock_and_destroy();
+    pump(&mut state, &mut locker);
+    assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Unlocked);
+
+    check_lock_timeout(&mut state, &mut coordinator, t0 + Duration::from_secs(20));
 }

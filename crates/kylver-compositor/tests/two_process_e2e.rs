@@ -3,6 +3,10 @@
 //! connected via `WAYLAND_SOCKET` (`spawn_trusted_shell`) + control IPC (`kylver-protocol::ipc`)
 //! + concurrent untrusted Wayland client crash-isolation and recovery verification.
 
+#[path = "lifecycle/dispatch.rs"]
+mod dispatch;
+
+use dispatch::{EventContext, Global, HandleEvent, HandleGlobal};
 use std::{
     collections::HashSet,
     os::unix::net::UnixStream,
@@ -24,7 +28,7 @@ use kylver_protocol::ipc::{
 };
 use tempfile::TempDir;
 use wayland_client::{
-    Connection, Dispatch, EventQueue, QueueHandle,
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
     protocol::{wl_compositor, wl_registry, wl_surface},
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
@@ -130,20 +134,22 @@ fn poll_until<T>(label: &str, mut check: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+fn bar_frame_ready(p: &HeadlessPanelInfo) -> bool {
+    p.panel_id.starts_with("bar:")
+        && p.role == "bar"
+        && p.visible
+        && p.has_ring
+        && p.width > 0
+        && p.height > 0
+        && p.last_frame_seq.is_some_and(|seq| seq >= 1)
+}
+
 fn wait_for_initial_shell_panels(handle: &HeadlessHandle) -> Vec<HeadlessPanelInfo> {
     poll_until(
         "kylver-shell bar:* + launcher mounted with committed memfd frame",
         || {
             let panels = handle.shell_panels().ok()?;
-            let bar_ready = panels.iter().any(|p| {
-                p.panel_id.starts_with("bar:")
-                    && p.role == "bar"
-                    && p.visible
-                    && p.has_ring
-                    && p.width > 0
-                    && p.height > 0
-                    && p.last_frame_seq.is_some_and(|seq| seq >= 1)
-            });
+            let bar_ready = panels.iter().any(bar_frame_ready);
             let launcher_ready = panels.iter().any(|p| {
                 p.panel_id == "launcher" && p.role == "launcher" && p.has_ring && !p.visible
             });
@@ -160,53 +166,67 @@ struct UntrustedAppClient {
     configured: bool,
 }
 
-impl Dispatch<wl_registry::WlRegistry, ()> for UntrustedAppClient {
+impl<I: Proxy> Dispatch<I, ()> for UntrustedAppClient
+where
+    Self: HandleEvent<I>,
+{
     fn event(
-        state: &mut Self,
-        registry: &wl_registry::WlRegistry,
-        event: wl_registry::Event,
-        (): &(),
+        client: &mut Self,
+        proxy: &I,
+        event: I::Event,
+        data: &(),
         _: &Connection,
+        queue: &QueueHandle<Self>,
+    ) {
+        client.handle(proxy, event, (queue, data));
+    }
+}
+
+delegate_noop!(UntrustedAppClient: ignore xdg_toplevel::XdgToplevel);
+delegate_noop!(UntrustedAppClient: ignore wl_compositor::WlCompositor);
+delegate_noop!(UntrustedAppClient: ignore wl_surface::WlSurface);
+
+impl HandleGlobal for UntrustedAppClient {
+    fn global(
+        &mut self,
+        registry: &wl_registry::WlRegistry,
+        global: Global,
         qh: &QueueHandle<Self>,
     ) {
-        if let wl_registry::Event::Global {
+        let Global {
             name,
             interface,
             version,
-        } = event
-        {
-            state.globals.insert(interface.clone());
-            match interface.as_str() {
-                "wl_compositor" => {
-                    state.compositor = Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
-                        name,
-                        version.min(6),
-                        qh,
-                        (),
-                    ));
-                }
-                "xdg_wm_base" => {
-                    state.wm_base = Some(registry.bind::<xdg_wm_base::XdgWmBase, _, _>(
-                        name,
-                        version.min(5),
-                        qh,
-                        (),
-                    ));
-                }
-                _ => {}
+        } = global;
+        self.globals.insert(interface.clone());
+        match interface.as_str() {
+            "wl_compositor" => {
+                self.compositor = Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
+                    name,
+                    version.min(6),
+                    qh,
+                    (),
+                ));
             }
+            "xdg_wm_base" => {
+                self.wm_base = Some(registry.bind::<xdg_wm_base::XdgWmBase, _, _>(
+                    name,
+                    version.min(5),
+                    qh,
+                    (),
+                ));
+            }
+            _ => {}
         }
     }
 }
 
-impl Dispatch<xdg_wm_base::XdgWmBase, ()> for UntrustedAppClient {
-    fn event(
-        _: &mut Self,
+impl HandleEvent<xdg_wm_base::XdgWmBase> for UntrustedAppClient {
+    fn handle(
+        &mut self,
         wm_base: &xdg_wm_base::XdgWmBase,
         event: xdg_wm_base::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
+        _: EventContext<'_, Self>,
     ) {
         if let xdg_wm_base::Event::Ping { serial } = event {
             wm_base.pong(serial);
@@ -214,36 +234,19 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for UntrustedAppClient {
     }
 }
 
-impl Dispatch<xdg_surface::XdgSurface, ()> for UntrustedAppClient {
-    fn event(
-        state: &mut Self,
+impl HandleEvent<xdg_surface::XdgSurface> for UntrustedAppClient {
+    fn handle(
+        &mut self,
         xdg_surface: &xdg_surface::XdgSurface,
         event: xdg_surface::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
+        _: EventContext<'_, Self>,
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
             xdg_surface.ack_configure(serial);
-            state.configured = true;
+            self.configured = true;
         }
     }
 }
-
-impl Dispatch<xdg_toplevel::XdgToplevel, ()> for UntrustedAppClient {
-    fn event(
-        _: &mut Self,
-        _: &xdg_toplevel::XdgToplevel,
-        _: xdg_toplevel::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-wayland_client::delegate_noop!(UntrustedAppClient: ignore wl_compositor::WlCompositor);
-wayland_client::delegate_noop!(UntrustedAppClient: ignore wl_surface::WlSurface);
 
 struct ConnectedApp {
     _surface: wl_surface::WlSurface,
@@ -304,6 +307,157 @@ impl ConnectedApp {
     }
 }
 
+fn check_workspace_and_layout(control_sock: &Path, bar_id: &str) {
+    let (pong, _) = ipc_ok(control_sock, &ControlRequest::Ping);
+    assert_eq!(pong, "pong");
+
+    let status = fetch_status(control_sock);
+    assert!(status.shell_connected, "Status must report shell_connected");
+    assert_eq!(status.active_workspace, 1);
+    assert!(status.panels.iter().any(|p| p.panel_id == bar_id));
+    assert!(status.panels.iter().any(|p| p.panel_id == "launcher"));
+
+    // SwitchWorkspace(3)
+    let _ = ipc_ok(control_sock, &ControlRequest::SwitchWorkspace { id: 3 });
+    let status_ws3 = fetch_status(control_sock);
+    assert_eq!(status_ws3.active_workspace, 3);
+
+    // LayoutCycle
+    let layout_before = status_ws3.active_layout.clone();
+    let _ = ipc_ok(control_sock, &ControlRequest::LayoutCycle);
+    let status_cycled = fetch_status(control_sock);
+    if status_cycled.available_layouts.len() > 1 {
+        assert_ne!(
+            status_cycled.active_layout, layout_before,
+            "LayoutCycle must advance active layout"
+        );
+    }
+}
+
+fn show_launcher(handle: &HeadlessHandle, control_sock: &Path, label: &str) {
+    // Launcher Toggle (hidden -> visible, commits real GPU-free Rune frame)
+    let _ = ipc_ok(
+        control_sock,
+        &ControlRequest::Launcher {
+            action: LauncherAction::Toggle,
+            route: None,
+            item_id: None,
+        },
+    );
+    poll_until(label, || {
+        let panels = handle.shell_panels().ok()?;
+        panels
+            .iter()
+            .find(|p| p.panel_id == "launcher")
+            .and_then(|p| (p.visible && p.last_frame_seq.is_some_and(|seq| seq >= 1)).then_some(()))
+    });
+}
+
+fn check_panel_toggles(handle: &HeadlessHandle, control_sock: &Path, bar_id: &str) {
+    show_launcher(
+        handle,
+        control_sock,
+        "launcher becomes visible and commits Rune frame",
+    );
+    // Launcher Toggle again (visible -> hidden)
+    let _ = ipc_ok(
+        control_sock,
+        &ControlRequest::Launcher {
+            action: LauncherAction::Toggle,
+            route: None,
+            item_id: None,
+        },
+    );
+    poll_until("launcher hides after second toggle", || {
+        let panels = handle.shell_panels().ok()?;
+        panels
+            .iter()
+            .find(|p| p.panel_id == "launcher")
+            .and_then(|p| (!p.visible).then_some(()))
+    });
+
+    // Bar Toggle (visible -> hidden -> visible)
+    let _ = ipc_ok(
+        control_sock,
+        &ControlRequest::Bar {
+            action: BarAction::Toggle,
+        },
+    );
+    poll_until("bar hides after Bar Toggle", || {
+        let panels = handle.shell_panels().ok()?;
+        panels
+            .iter()
+            .find(|p| p.panel_id == bar_id)
+            .and_then(|p| (!p.visible).then_some(()))
+    });
+    let _ = ipc_ok(
+        control_sock,
+        &ControlRequest::Bar {
+            action: BarAction::Toggle,
+        },
+    );
+    poll_until("bar restores after second Bar Toggle", || {
+        let panels = handle.shell_panels().ok()?;
+        panels
+            .iter()
+            .find(|p| p.panel_id == bar_id)
+            .and_then(|p| p.visible.then_some(()))
+    });
+}
+
+fn check_shell_list_and_reload_theme(control_sock: &Path, bar_id: &str) {
+    // ShellList
+    let (_, list_data) = ipc_ok(control_sock, &ControlRequest::ShellList);
+    let listed: Vec<PanelSummary> = serde_json::from_value(list_data.expect("ShellList data"))
+        .expect("parse PanelSummary list");
+    assert!(listed.iter().any(|p| p.panel_id == bar_id));
+    assert!(listed.iter().any(|p| p.panel_id == "launcher"));
+
+    // Theme Reload
+    let (_, theme_data) = ipc_ok(
+        control_sock,
+        &ControlRequest::Theme {
+            command: ThemeCommand::Reload,
+        },
+    );
+    assert!(
+        theme_data
+            .as_ref()
+            .and_then(|v| v.get("revision"))
+            .and_then(serde_json::Value::as_u64)
+            .is_some(),
+        "Theme Reload must return a revision"
+    );
+}
+
+fn check_crash_isolation(control_sock: &Path, shell: &mut ShellChildGuard, app: &mut ConnectedApp) {
+    poll_until("compositor tracks connected client window", || {
+        let snap = fetch_status(control_sock);
+        (!snap.windows.is_empty()).then_some(())
+    });
+
+    shell.kill_and_wait();
+
+    poll_until(
+        "compositor detects kylver-shell disconnect and prunes panels",
+        || {
+            let snap = fetch_status(control_sock);
+            (!snap.shell_connected && snap.panels.is_empty()).then_some(())
+        },
+    );
+
+    // Client and compositor must remain completely unaffected.
+    app.verify_alive();
+    let (pong_after_crash, _) = ipc_ok(control_sock, &ControlRequest::Ping);
+    assert_eq!(pong_after_crash, "pong");
+    let status_after_crash = fetch_status(control_sock);
+    assert_eq!(
+        status_after_crash.windows.len(),
+        1,
+        "Wayland client window must survive kylver-shell crash"
+    );
+}
+
 #[test]
 fn two_process_kylver_shell_lifecycle_ipc_and_crash_recovery() {
     let shell_bin = resolve_or_build_shell_binary();
@@ -341,144 +495,14 @@ fn two_process_kylver_shell_lifecycle_ipc_and_crash_recovery() {
         .clone();
 
     // 2. Verify full control IPC surface end-to-end against compositor + live `kylver-shell`.
-    let (pong, _) = ipc_ok(&control_sock, &ControlRequest::Ping);
-    assert_eq!(pong, "pong");
-
-    let status = fetch_status(&control_sock);
-    assert!(status.shell_connected, "Status must report shell_connected");
-    assert_eq!(status.active_workspace, 1);
-    assert!(status.panels.iter().any(|p| p.panel_id == bar_id));
-    assert!(status.panels.iter().any(|p| p.panel_id == "launcher"));
-
-    // SwitchWorkspace(3)
-    let _ = ipc_ok(&control_sock, &ControlRequest::SwitchWorkspace { id: 3 });
-    let status_ws3 = fetch_status(&control_sock);
-    assert_eq!(status_ws3.active_workspace, 3);
-
-    // LayoutCycle
-    let layout_before = status_ws3.active_layout.clone();
-    let _ = ipc_ok(&control_sock, &ControlRequest::LayoutCycle);
-    let status_cycled = fetch_status(&control_sock);
-    if status_cycled.available_layouts.len() > 1 {
-        assert_ne!(
-            status_cycled.active_layout, layout_before,
-            "LayoutCycle must advance active layout"
-        );
-    }
-
-    // Launcher Toggle (hidden -> visible, commits real GPU-free Rune frame)
-    let _ = ipc_ok(
-        &control_sock,
-        &ControlRequest::Launcher {
-            action: LauncherAction::Toggle,
-            route: None,
-            item_id: None,
-        },
-    );
-    poll_until("launcher becomes visible and commits Rune frame", || {
-        let panels = handle.shell_panels().ok()?;
-        panels
-            .iter()
-            .find(|p| p.panel_id == "launcher")
-            .and_then(|p| (p.visible && p.last_frame_seq.is_some_and(|seq| seq >= 1)).then_some(()))
-    });
-
-    // Launcher Toggle again (visible -> hidden)
-    let _ = ipc_ok(
-        &control_sock,
-        &ControlRequest::Launcher {
-            action: LauncherAction::Toggle,
-            route: None,
-            item_id: None,
-        },
-    );
-    poll_until("launcher hides after second toggle", || {
-        let panels = handle.shell_panels().ok()?;
-        panels
-            .iter()
-            .find(|p| p.panel_id == "launcher")
-            .and_then(|p| (!p.visible).then_some(()))
-    });
-
-    // Bar Toggle (visible -> hidden -> visible)
-    let _ = ipc_ok(
-        &control_sock,
-        &ControlRequest::Bar {
-            action: BarAction::Toggle,
-        },
-    );
-    poll_until("bar hides after Bar Toggle", || {
-        let panels = handle.shell_panels().ok()?;
-        panels
-            .iter()
-            .find(|p| p.panel_id == bar_id)
-            .and_then(|p| (!p.visible).then_some(()))
-    });
-    let _ = ipc_ok(
-        &control_sock,
-        &ControlRequest::Bar {
-            action: BarAction::Toggle,
-        },
-    );
-    poll_until("bar restores after second Bar Toggle", || {
-        let panels = handle.shell_panels().ok()?;
-        panels
-            .iter()
-            .find(|p| p.panel_id == bar_id)
-            .and_then(|p| p.visible.then_some(()))
-    });
-
-    // ShellList
-    let (_, list_data) = ipc_ok(&control_sock, &ControlRequest::ShellList);
-    let listed: Vec<PanelSummary> = serde_json::from_value(list_data.expect("ShellList data"))
-        .expect("parse PanelSummary list");
-    assert!(listed.iter().any(|p| p.panel_id == bar_id));
-    assert!(listed.iter().any(|p| p.panel_id == "launcher"));
-
-    // Theme Reload
-    let (_, theme_data) = ipc_ok(
-        &control_sock,
-        &ControlRequest::Theme {
-            command: ThemeCommand::Reload,
-        },
-    );
-    assert!(
-        theme_data
-            .as_ref()
-            .and_then(|v| v.get("revision"))
-            .and_then(serde_json::Value::as_u64)
-            .is_some(),
-        "Theme Reload must return a revision"
-    );
+    check_workspace_and_layout(&control_sock, &bar_id);
+    check_panel_toggles(&handle, &control_sock, &bar_id);
+    check_shell_list_and_reload_theme(&control_sock, &bar_id);
 
     // 3. Crash isolation & recovery:
     // Connect a real untrusted Wayland client window, then SIGKILL `kylver-shell`.
     let mut app = ConnectedApp::connect(handle.socket_path());
-    poll_until("compositor tracks connected client window", || {
-        let snap = fetch_status(&control_sock);
-        (!snap.windows.is_empty()).then_some(())
-    });
-
-    shell_1.kill_and_wait();
-
-    poll_until(
-        "compositor detects kylver-shell disconnect and prunes panels",
-        || {
-            let snap = fetch_status(&control_sock);
-            (!snap.shell_connected && snap.panels.is_empty()).then_some(())
-        },
-    );
-
-    // Client and compositor must remain completely unaffected.
-    app.verify_alive();
-    let (pong_after_crash, _) = ipc_ok(&control_sock, &ControlRequest::Ping);
-    assert_eq!(pong_after_crash, "pong");
-    let status_after_crash = fetch_status(&control_sock);
-    assert_eq!(
-        status_after_crash.windows.len(),
-        1,
-        "Wayland client window must survive kylver-shell crash"
-    );
+    check_crash_isolation(&control_sock, &mut shell_1, &mut app);
 
     // Respawn a fresh `kylver-shell --no-watchers` and verify full recovery.
     let child_2 = handle
@@ -488,27 +512,11 @@ fn two_process_kylver_shell_lifecycle_ipc_and_crash_recovery() {
 
     let _recovered_panels = wait_for_initial_shell_panels(&handle);
 
-    let _ = ipc_ok(
+    show_launcher(
+        &handle,
         &control_sock,
-        &ControlRequest::Launcher {
-            action: LauncherAction::Toggle,
-            route: None,
-            item_id: None,
-        },
-    );
-    poll_until(
         "recovered launcher becomes visible and commits Rune frame",
-        || {
-            let panels = handle.shell_panels().ok()?;
-            panels
-                .iter()
-                .find(|p| p.panel_id == "launcher")
-                .and_then(|p| {
-                    (p.visible && p.last_frame_seq.is_some_and(|seq| seq >= 1)).then_some(())
-                })
-        },
     );
-
     app.verify_alive();
 
     // Clean teardown.
