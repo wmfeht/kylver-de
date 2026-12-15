@@ -3,12 +3,9 @@ use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     io::{Errno, read as rustix_read, write as rustix_write},
 };
+use std::io;
 #[cfg(test)]
-use std::sync::atomic::AtomicU64;
-use std::{
-    io,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{debug, warn};
 use wayland_client::{
     DispatchError, EventQueue,
@@ -16,16 +13,6 @@ use wayland_client::{
 };
 
 use super::*;
-
-struct WorkerAliveGuard {
-    alive: Arc<AtomicBool>,
-}
-
-impl Drop for WorkerAliveGuard {
-    fn drop(&mut self) {
-        self.alive.store(false, Ordering::Release);
-    }
-}
 
 pub(super) fn signal_eventfd(fd: &OwnedFd) {
     let one = 1_u64.to_ne_bytes();
@@ -131,17 +118,13 @@ pub(super) struct Worker {
     pub(super) ready_tx: std::sync::mpsc::SyncSender<Result<(), CaptureError>>,
     #[cfg(test)]
     pub(super) poll_iterations: Arc<AtomicU64>,
-    pub(super) alive: Arc<AtomicBool>,
     pub(super) wakeup_fd: Arc<OwnedFd>,
+    // Dropping the sole receiver publishes shutdown to is_alive() and send() together.
     pub(super) cmd_rx: mpsc::UnboundedReceiver<WorkerCommand>,
 }
 
 impl Worker {
     pub(super) fn run(mut self, conn: &Connection, catalog: Arc<RwLock<CaptureCatalog>>) {
-        let _alive_guard = WorkerAliveGuard {
-            alive: Arc::clone(&self.alive),
-        };
-
         let mut event_queue: EventQueue<CaptureClientState> = conn.new_event_queue();
         let qh = event_queue.handle();
         let mut state = CaptureClientState::new(catalog);
