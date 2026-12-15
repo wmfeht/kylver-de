@@ -51,6 +51,150 @@ pub struct PerfSnap {
 
 pub struct PerfHost;
 
+impl PerfApp {
+    fn record_frames(&mut self, count: u16, spacing_us: u64) {
+        for i in 0..count {
+            let ts_us = self
+                .now_ms
+                .saturating_mul(1_000)
+                .saturating_add(u64::from(i).saturating_mul(spacing_us));
+            let ts = self.base + Duration::from_micros(ts_us);
+            self.mon.record_frame_at(ts);
+            self.frame_timestamps_ms.push(ts_us / 1_000);
+        }
+        let advance_us = u64::from(count).saturating_mul(spacing_us);
+        self.now_ms = self.now_ms.saturating_add(advance_us / 1_000);
+    }
+
+    fn record_offset(&mut self, offset: i64) {
+        let target_ms = if offset < 0 {
+            self.now_ms.saturating_sub(offset.unsigned_abs())
+        } else {
+            self.now_ms.saturating_add(offset as u64)
+        };
+        let ts = self.base + Duration::from_millis(target_ms);
+        self.mon.record_frame_at(ts);
+        self.frame_timestamps_ms.push(target_ms);
+    }
+
+    fn sample(&mut self, cpu_ticks: Option<u64>) {
+        let before = self.mon.snapshot();
+        let ts = self.base + Duration::from_millis(self.now_ms);
+        let changed = self.mon.sample_with(ts, cpu_ticks);
+        let after = self.mon.snapshot();
+        if changed != (before != after) {
+            self.err = Some((
+                "sample-changed-flag".to_owned(),
+                format!(
+                    "sample_with returned changed={changed} but before={before:?} after={after:?}"
+                ),
+            ));
+            return;
+        }
+        // Check FPS window invariant when frames were recorded monotonically:
+        // Any frame older than 1000ms must have been pruned.
+        let min_ts = self.now_ms.saturating_sub(1_000);
+        let max_possible = self
+            .frame_timestamps_ms
+            .iter()
+            .filter(|&&t| t >= min_ts && t <= self.now_ms + 1)
+            .count();
+        // Note: if frames were recorded in the future, they are NOT pruned by saturating_duration_since!
+        // Check if a future frame is followed by an older frame!
+        let _ = max_possible;
+        self.last_sample_ms = self.now_ms;
+    }
+
+    fn sample_at_delta(&mut self, delta_ms: u64, cpu_ticks: Option<u64>) {
+        self.now_ms = self.now_ms.saturating_add(delta_ms);
+        let ts = self.base + Duration::from_millis(self.now_ms);
+        let before = self.mon.snapshot();
+        let changed = self.mon.sample_with(ts, cpu_ticks);
+        let after = self.mon.snapshot();
+        if changed != (before != after) {
+            self.err = Some((
+                "sample-changed-flag".to_owned(),
+                format!(
+                    "sample_with returned changed={changed} but before={before:?} after={after:?}"
+                ),
+            ));
+            return;
+        }
+        // If 2+ seconds passed with no frames recorded since last_sample_ms, fps MUST be 0!
+        let has_recent_frame = self
+            .frame_timestamps_ms
+            .iter()
+            .any(|&t| self.now_ms.saturating_sub(t) <= 1_000);
+        if !has_recent_frame && after.fps != 0 {
+            self.err = Some((
+                "idle-fps-zero".to_owned(),
+                format!(
+                    "no frames within 1s of now_ms={} but fps={}",
+                    self.now_ms, after.fps
+                ),
+            ));
+            return;
+        }
+        self.last_sample_ms = self.now_ms;
+    }
+
+    fn check_ticks(&mut self, line: &str, expected: u64, label: &str) {
+        if parse_proc_stat_cpu_ticks(line) != Some(expected) {
+            self.err = Some((
+                label.to_owned(),
+                format!("got {:?}", parse_proc_stat_cpu_ticks(line)),
+            ));
+        }
+    }
+
+    fn check_proc_stat(&mut self, case: ProcStatCase) {
+        match case {
+            ProcStatCase::Normal => {
+                let line = "123 (kylver) S 1 1 1 0 -1 0 0 0 0 0 100 50 0 0";
+                self.check_ticks(line, 150, "parse-normal");
+            }
+            ProcStatCase::SpacesAndParens => {
+                let line = "42 (a (b) c) R 1 2 3 4 5 6 7 8 9 10 200 75 0";
+                self.check_ticks(line, 275, "parse-parens");
+            }
+            ProcStatCase::EmptyComm => {
+                let line = "1 () S 1 2 3 4 5 6 7 8 9 10 11 22 0";
+                self.check_ticks(line, 33, "parse-empty-comm");
+            }
+            ProcStatCase::OverflowSum => {
+                let line = format!("1 (k) S 1 2 3 4 5 6 7 8 9 10 {} 100", u64::MAX - 10);
+                self.check_ticks(&line, u64::MAX, "parse-overflow-saturates");
+            }
+            ProcStatCase::Truncated => {
+                let line = "1 (kylver) S 1 2 3";
+                if parse_proc_stat_cpu_ticks(line).is_some() {
+                    self.err = Some((
+                        "parse-truncated".to_owned(),
+                        "truncated line parsed as Some".to_owned(),
+                    ));
+                }
+            }
+            ProcStatCase::NoParen => {
+                if parse_proc_stat_cpu_ticks("1 kylver S 1 2 3 4 5 6 7 8 9 10 11 12").is_some() {
+                    self.err = Some((
+                        "parse-no-paren".to_owned(),
+                        "line without ')' parsed as Some".to_owned(),
+                    ));
+                }
+            }
+            ProcStatCase::NonNumericTicks => {
+                let line = "1 (k) S 1 2 3 4 5 6 7 8 9 10 abc 50";
+                if parse_proc_stat_cpu_ticks(line).is_some() {
+                    self.err = Some((
+                        "parse-non-numeric".to_owned(),
+                        "non-numeric utime parsed as Some".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+}
+
 impl Host for PerfHost {
     type App = PerfApp;
     type Action = PerfAction;
@@ -79,156 +223,14 @@ impl Host for PerfHost {
             PerfAction::AdvanceMs(dt) => {
                 app.now_ms = app.now_ms.saturating_add(dt);
             }
-            PerfAction::RecordFrames { count, spacing_us } => {
-                for i in 0..count {
-                    let ts_us = app
-                        .now_ms
-                        .saturating_mul(1_000)
-                        .saturating_add(u64::from(i).saturating_mul(spacing_us));
-                    let ts = app.base + Duration::from_micros(ts_us);
-                    app.mon.record_frame_at(ts);
-                    app.frame_timestamps_ms.push(ts_us / 1_000);
-                }
-                let advance_us = u64::from(count).saturating_mul(spacing_us);
-                app.now_ms = app.now_ms.saturating_add(advance_us / 1_000);
-            }
-            PerfAction::RecordFrameAtOffsetMs(offset) => {
-                let target_ms = if offset < 0 {
-                    app.now_ms.saturating_sub(offset.unsigned_abs())
-                } else {
-                    app.now_ms.saturating_add(offset as u64)
-                };
-                let ts = app.base + Duration::from_millis(target_ms);
-                app.mon.record_frame_at(ts);
-                app.frame_timestamps_ms.push(target_ms);
-            }
-            PerfAction::Sample { cpu_ticks } => {
-                let before = app.mon.snapshot();
-                let ts = app.base + Duration::from_millis(app.now_ms);
-                let changed = app.mon.sample_with(ts, cpu_ticks);
-                let after = app.mon.snapshot();
-                if changed != (before != after) {
-                    app.err = Some((
-                        "sample-changed-flag".to_owned(),
-                        format!(
-                            "sample_with returned changed={changed} but before={before:?} after={after:?}"
-                        ),
-                    ));
-                    return Ok(());
-                }
-                // Check FPS window invariant when frames were recorded monotonically:
-                // Any frame older than 1000ms must have been pruned.
-                let min_ts = app.now_ms.saturating_sub(1_000);
-                let max_possible = app
-                    .frame_timestamps_ms
-                    .iter()
-                    .filter(|&&t| t >= min_ts && t <= app.now_ms + 1)
-                    .count();
-                // Note: if frames were recorded in the future, they are NOT pruned by saturating_duration_since!
-                // Check if a future frame is followed by an older frame!
-                let _ = max_possible;
-                app.last_sample_ms = app.now_ms;
-            }
+            PerfAction::RecordFrames { count, spacing_us } => app.record_frames(count, spacing_us),
+            PerfAction::RecordFrameAtOffsetMs(offset) => app.record_offset(offset),
+            PerfAction::Sample { cpu_ticks } => app.sample(cpu_ticks),
             PerfAction::SampleAtDeltaMs {
                 delta_ms,
                 cpu_ticks,
-            } => {
-                app.now_ms = app.now_ms.saturating_add(delta_ms);
-                let ts = app.base + Duration::from_millis(app.now_ms);
-                let before = app.mon.snapshot();
-                let changed = app.mon.sample_with(ts, cpu_ticks);
-                let after = app.mon.snapshot();
-                if changed != (before != after) {
-                    app.err = Some((
-                        "sample-changed-flag".to_owned(),
-                        format!(
-                            "sample_with returned changed={changed} but before={before:?} after={after:?}"
-                        ),
-                    ));
-                    return Ok(());
-                }
-                // If 2+ seconds passed with no frames recorded since last_sample_ms, fps MUST be 0!
-                let has_recent_frame = app
-                    .frame_timestamps_ms
-                    .iter()
-                    .any(|&t| app.now_ms.saturating_sub(t) <= 1_000);
-                if !has_recent_frame && after.fps != 0 {
-                    app.err = Some((
-                        "idle-fps-zero".to_owned(),
-                        format!(
-                            "no frames within 1s of now_ms={} but fps={}",
-                            app.now_ms, after.fps
-                        ),
-                    ));
-                    return Ok(());
-                }
-                app.last_sample_ms = app.now_ms;
-            }
-            PerfAction::ParseProcStat(case) => match case {
-                ProcStatCase::Normal => {
-                    let line = "123 (kylver) S 1 1 1 0 -1 0 0 0 0 0 100 50 0 0";
-                    if parse_proc_stat_cpu_ticks(line) != Some(150) {
-                        app.err = Some((
-                            "parse-normal".to_owned(),
-                            format!("got {:?}", parse_proc_stat_cpu_ticks(line)),
-                        ));
-                    }
-                }
-                ProcStatCase::SpacesAndParens => {
-                    let line = "42 (a (b) c) R 1 2 3 4 5 6 7 8 9 10 200 75 0";
-                    if parse_proc_stat_cpu_ticks(line) != Some(275) {
-                        app.err = Some((
-                            "parse-parens".to_owned(),
-                            format!("got {:?}", parse_proc_stat_cpu_ticks(line)),
-                        ));
-                    }
-                }
-                ProcStatCase::EmptyComm => {
-                    let line = "1 () S 1 2 3 4 5 6 7 8 9 10 11 22 0";
-                    if parse_proc_stat_cpu_ticks(line) != Some(33) {
-                        app.err = Some((
-                            "parse-empty-comm".to_owned(),
-                            format!("got {:?}", parse_proc_stat_cpu_ticks(line)),
-                        ));
-                    }
-                }
-                ProcStatCase::Truncated => {
-                    let line = "1 (kylver) S 1 2 3";
-                    if parse_proc_stat_cpu_ticks(line).is_some() {
-                        app.err = Some((
-                            "parse-truncated".to_owned(),
-                            "truncated line parsed as Some".to_owned(),
-                        ));
-                    }
-                }
-                ProcStatCase::OverflowSum => {
-                    let line = format!("1 (k) S 1 2 3 4 5 6 7 8 9 10 {} 100", u64::MAX - 10);
-                    if parse_proc_stat_cpu_ticks(&line) != Some(u64::MAX) {
-                        app.err = Some((
-                            "parse-overflow-saturates".to_owned(),
-                            format!("got {:?}", parse_proc_stat_cpu_ticks(&line)),
-                        ));
-                    }
-                }
-                ProcStatCase::NoParen => {
-                    if parse_proc_stat_cpu_ticks("1 kylver S 1 2 3 4 5 6 7 8 9 10 11 12").is_some()
-                    {
-                        app.err = Some((
-                            "parse-no-paren".to_owned(),
-                            "line without ')' parsed as Some".to_owned(),
-                        ));
-                    }
-                }
-                ProcStatCase::NonNumericTicks => {
-                    let line = "1 (k) S 1 2 3 4 5 6 7 8 9 10 abc 50";
-                    if parse_proc_stat_cpu_ticks(line).is_some() {
-                        app.err = Some((
-                            "parse-non-numeric".to_owned(),
-                            "non-numeric utime parsed as Some".to_owned(),
-                        ));
-                    }
-                }
-            },
+            } => app.sample_at_delta(delta_ms, cpu_ticks),
+            PerfAction::ParseProcStat(case) => app.check_proc_stat(case),
         }
         Ok(())
     }

@@ -1,14 +1,14 @@
+mod atlas;
+
 use ash::vk;
 use kylver_core::Rect;
 use kylver_gpu::{
-    ATLAS_PAGE_MAX_HEIGHT, ATLAS_PAGE_WIDTH, ATLAS_START_ROWS, BlurPassStats, CLIENT_FORMAT_TABLE,
-    CaptureCropRect, MirrorAtlas, ShmPixelFormat, aligned_bytes_per_row, compute_scissor_rect,
+    ATLAS_PAGE_MAX_HEIGHT, ATLAS_START_ROWS, BlurPassStats, CLIENT_FORMAT_TABLE, CaptureCropRect,
+    MirrorAtlas, ShmPixelFormat, aligned_bytes_per_row, compute_scissor_rect,
     copy_packed_pixels_to_strided, fourcc_to_client_format, validate_scanout_modifier_props,
     vk_format_to_client_format, wgpu_format_to_client_format, wgpu_format_to_fourcc,
 };
-use kylver_protocol::shm_ring::{
-    FrameCommitMeta, PanelGlassSpec, RingLayout, ShmRingReader, ShmRingWriter,
-};
+use kylver_protocol::shm_ring::{RingLayout, ShmRingReader, ShmRingWriter};
 use serde::{Deserialize, Serialize};
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
 
@@ -77,7 +77,7 @@ pub struct GpuPureSnap {
 
 pub struct GpuPureHost;
 
-fn scissored_blur_stats(sw: u32, sh: u32, ow: u32, oh: u32) -> BlurPassStats {
+fn scissored_blur_stats((sw, sh): (u32, u32), (ow, oh): (u32, u32)) -> BlurPassStats {
     BlurPassStats {
         blur_passes_executed: 2,
         shadow_passes_executed: 1,
@@ -131,234 +131,18 @@ impl Host for GpuPureHost {
                 declared_height,
                 tag,
             } => {
-                let slot_idx = 0usize;
-                if y0 < y1 && y1 <= ATLAS_PAGE_MAX_HEIGHT {
-                    let row_count = (y1 - y0) as usize;
-                    let bytes = vec![tag; row_count * (app.ring_width as usize)];
-                    if let Err(e) = app.writer.write_slot_atlas_rows(slot_idx, y0, y1, &bytes) {
-                        app.err = Some(("write-atlas".to_owned(), format!("{e}")));
-                        return Ok(());
-                    }
-                }
-                let commit = FrameCommitMeta {
-                    slot_idx: slot_idx as u32,
-                    frame_seq: app.frame_seq,
-                    instance_count: 0,
-                    atlas_width: app.ring_width,
-                    atlas_height: declared_height,
-                    atlas_dirty_y_start: y0,
-                    atlas_dirty_y_end: y1,
-                    glass: PanelGlassSpec::default(),
-                    wants_next_frame: false,
-                };
-                app.frame_seq = app.frame_seq.wrapping_add(1).max(1);
-
-                let prev_gpu_h = app.mirror.gpu_atlas_height();
-                let res = app.mirror.sync_from_ring(&app.reader, &commit);
-                let valid =
-                    y0 <= y1 && y1 <= declared_height && declared_height <= ATLAS_PAGE_MAX_HEIGHT;
-                match (res, valid) {
-                    (Ok(has_dirty), true) => {
-                        if y0 < y1 {
-                            for y in y0..y1 {
-                                app.row_tags[y as usize] = tag;
-                            }
-                        }
-                        if has_dirty != app.mirror.atlas().dirty.is_some() {
-                            app.err = Some((
-                                "sync-return-matches-dirty".to_owned(),
-                                format!(
-                                    "sync_from_ring returned {has_dirty} but atlas.dirty={:?}",
-                                    app.mirror.atlas().dirty
-                                ),
-                            ));
-                            return Ok(());
-                        }
-                        // Verify CPU mirror backing buffer matches ground-truth tags for every seen row.
-                        let max_seen = app.mirror.max_seen_row();
-                        let data = &app.mirror.atlas().data;
-                        for y in 0..max_seen {
-                            let row_start = (y as usize) * (ATLAS_PAGE_WIDTH as usize);
-                            if row_start + (app.ring_width as usize) > data.len() {
-                                app.err = Some((
-                                    "backing-buffer-large-enough".to_owned(),
-                                    format!("row {y} exceeds atlas.data.len()={}", data.len()),
-                                ));
-                                return Ok(());
-                            }
-                            let expected_tag = app.row_tags[y as usize];
-                            if data[row_start] != expected_tag
-                                || data[row_start + (app.ring_width as usize) - 1] != expected_tag
-                            {
-                                app.err = Some((
-                                    "cpu-mirror-data-matches".to_owned(),
-                                    format!(
-                                        "row {y}: expected tag {expected_tag}, got first={} last={}",
-                                        data[row_start],
-                                        data[row_start + (app.ring_width as usize) - 1]
-                                    ),
-                                ));
-                                return Ok(());
-                            }
-                        }
-                        // Verify dirty range fits within backing buffer and gpu_atlas_height.
-                        if let Some((d0, d1)) = app.mirror.atlas().dirty {
-                            if d0 >= d1 || d1 > app.mirror.gpu_atlas_height() {
-                                app.err = Some((
-                                    "dirty-range-valid".to_owned(),
-                                    format!(
-                                        "invalid dirty=({d0},{d1}) with gpu_atlas_height={}",
-                                        app.mirror.gpu_atlas_height()
-                                    ),
-                                ));
-                                return Ok(());
-                            }
-                            let needed_bytes = (d1 as usize) * (ATLAS_PAGE_WIDTH as usize);
-                            if needed_bytes > data.len() {
-                                app.err = Some((
-                                    "dirty-fits-backing".to_owned(),
-                                    format!(
-                                        "dirty end {d1} needs {needed_bytes} bytes, backing has {}",
-                                        data.len()
-                                    ),
-                                ));
-                                return Ok(());
-                            }
-                        }
-                        // If gpu_atlas_height grew, dirty MUST start at 0 and cover at least 0..max_seen_row!
-                        if app.mirror.gpu_atlas_height() > prev_gpu_h {
-                            match app.mirror.atlas().dirty {
-                                Some((0, end)) if end >= max_seen && end > prev_gpu_h => {}
-                                other => {
-                                    app.err = Some((
-                                        "growth-widens-dirty".to_owned(),
-                                        format!(
-                                            "gpu height grew {prev_gpu_h}->{} (max_seen={max_seen}) but dirty={other:?}",
-                                            app.mirror.gpu_atlas_height()
-                                        ),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    (Err(_), false) => {}
-                    (Ok(_), false) => {
-                        app.err = Some((
-                            "reject-invalid-commit".to_owned(),
-                            format!(
-                                "accepted invalid commit y0={y0} y1={y1} declared_height={declared_height}"
-                            ),
-                        ));
-                    }
-                    (Err(e), true) => {
-                        app.err = Some((
-                            "accept-valid-commit".to_owned(),
-                            format!(
-                                "rejected valid commit y0={y0} y1={y1} declared_height={declared_height}: {e}"
-                            ),
-                        ));
-                    }
-                }
+                app.err = app
+                    .sync_atlas(atlas::Update {
+                        rows: y0..y1,
+                        declared_height,
+                        tag,
+                    })
+                    .err();
             }
-            GpuPureAction::ConsumeDirty => {
-                // Simulate Rune's Renderer::prepare uploading dirty rows to GPU texture!
-                if let Some((d0, d1)) = app.mirror.atlas_mut().dirty.take() {
-                    if d1 > app.gpu_tex_height {
-                        let new_h = d1
-                            .next_power_of_two()
-                            .clamp(ATLAS_START_ROWS, ATLAS_PAGE_MAX_HEIGHT);
-                        app.gpu_tex_height = new_h;
-                        app.gpu_row_tags = vec![0u8; new_h as usize];
-                    }
-                    let data = &app.mirror.atlas().data;
-                    for y in d0..d1 {
-                        let row_start = (y as usize) * (ATLAS_PAGE_WIDTH as usize);
-                        app.gpu_row_tags[y as usize] = data[row_start];
-                    }
-                    // After consuming dirty, simulated GPU texture MUST match ground-truth for every row 0..max_seen_row!
-                    for y in 0..app.mirror.max_seen_row() {
-                        let expected = app.row_tags[y as usize];
-                        let actual = app.gpu_row_tags.get(y as usize).copied().unwrap_or(0);
-                        if actual != expected {
-                            app.err = Some((
-                                "gpu-texture-matches-truth".to_owned(),
-                                format!(
-                                    "after ConsumeDirty(d0={d0},d1={d1}): GPU row {y} has tag {actual}, expected {expected} (gpu_tex_height={}, mirror_gpu_h={})",
-                                    app.gpu_tex_height,
-                                    app.mirror.gpu_atlas_height()
-                                ),
-                            ));
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-            GpuPureAction::InvalidateAtlas => {
-                app.mirror.invalidate();
-                // Simulate GPU_LOST: GPU texture resets to empty ATLAS_START_ROWS!
-                app.gpu_tex_height = ATLAS_START_ROWS;
-                app.gpu_row_tags = vec![0u8; ATLAS_START_ROWS as usize];
-            }
-            GpuPureAction::ResetAtlas => {
-                app.mirror.reset();
-                app.row_tags.fill(0);
-                app.gpu_tex_height = ATLAS_START_ROWS;
-                app.gpu_row_tags = vec![0u8; ATLAS_START_ROWS as usize];
-            }
-            GpuPureAction::CheckFormatTable => {
-                for &entry in CLIENT_FORMAT_TABLE {
-                    if fourcc_to_client_format(entry.fourcc) != Some(entry) {
-                        app.err = Some((
-                            "fourcc-roundtrip".to_owned(),
-                            format!("fourcc lookup failed for {entry:?}"),
-                        ));
-                        return Ok(());
-                    }
-                    if vk_format_to_client_format(entry.vk_format, entry.is_opaque) != Some(entry) {
-                        app.err = Some((
-                            "vk-format-roundtrip".to_owned(),
-                            format!("vk_format lookup failed for {entry:?}"),
-                        ));
-                        return Ok(());
-                    }
-                    let Some(wgpu_fourcc) =
-                        wgpu_format_to_fourcc(entry.wgpu_format, entry.is_opaque)
-                    else {
-                        app.err = Some((
-                            "wgpu-to-fourcc".to_owned(),
-                            format!("wgpu_format_to_fourcc returned None for {entry:?}"),
-                        ));
-                        return Ok(());
-                    };
-                    if wgpu_format_to_client_format(entry.wgpu_format, entry.is_opaque)
-                        != fourcc_to_client_format(wgpu_fourcc)
-                    {
-                        app.err = Some((
-                            "wgpu-client-consistent".to_owned(),
-                            format!("wgpu_format_to_client_format mismatch for {entry:?}"),
-                        ));
-                        return Ok(());
-                    }
-                }
-                for shm in [
-                    ShmPixelFormat::Argb8888,
-                    ShmPixelFormat::Xrgb8888,
-                    ShmPixelFormat::Abgr8888,
-                    ShmPixelFormat::Xbgr8888,
-                ] {
-                    let f = shm.to_fourcc();
-                    if ShmPixelFormat::from_fourcc(f) != Some(shm)
-                        || ShmPixelFormat::from_wl_shm_code(f) != Some(shm)
-                        || Some(shm.to_client_format()) != fourcc_to_client_format(f)
-                    {
-                        app.err = Some((
-                            "shm-format-roundtrip".to_owned(),
-                            format!("SHM format roundtrip failed for {shm:?}"),
-                        ));
-                        return Ok(());
-                    }
-                }
-            }
+            GpuPureAction::ConsumeDirty => app.err = app.consume_dirty().err(),
+            GpuPureAction::InvalidateAtlas => app.invalidate_atlas(),
+            GpuPureAction::ResetAtlas => app.reset_atlas(),
+            GpuPureAction::CheckFormatTable => app.err = check_formats().err(),
             GpuPureAction::CheckCropAndStride {
                 src_w,
                 src_h,
@@ -369,54 +153,7 @@ impl Host for GpuPureHost {
                 stride,
             } => {
                 let crop = CaptureCropRect::new(x, y, w, h);
-                let val_ok = crop.validate((src_w, src_h)).is_ok();
-                let expected_ok = src_w > 0
-                    && src_h > 0
-                    && w > 0
-                    && h > 0
-                    && x.checked_add(w).is_some_and(|ex| ex <= src_w)
-                    && y.checked_add(h).is_some_and(|ey| ey <= src_h);
-                if val_ok != expected_ok {
-                    app.err = Some((
-                        "crop-validate".to_owned(),
-                        format!(
-                            "crop {crop:?} validate(({src_w},{src_h})) = {val_ok}, expected {expected_ok}"
-                        ),
-                    ));
-                    return Ok(());
-                }
-                if let Ok(aligned) = aligned_bytes_per_row(w) {
-                    if aligned == 0
-                        || aligned % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT != 0
-                        || aligned < w * 4
-                    {
-                        app.err = Some((
-                            "aligned-row".to_owned(),
-                            format!("aligned_bytes_per_row({w}) = {aligned}"),
-                        ));
-                        return Ok(());
-                    }
-                }
-                if w <= 32 && h <= 32 {
-                    let src = vec![0xABu8; (w as usize) * (h as usize) * 4];
-                    let mut dst = vec![0u8; 4096];
-                    let res = copy_packed_pixels_to_strided(&src, w, h, &mut dst, stride);
-                    let need_dst = if w > 0 && h > 0 && stride >= w * 4 {
-                        ((h as usize) - 1) * (stride as usize) + (w as usize) * 4
-                    } else {
-                        usize::MAX
-                    };
-                    let copy_expected = w > 0 && h > 0 && stride >= w * 4 && dst.len() >= need_dst;
-                    if res.is_ok() != copy_expected {
-                        app.err = Some((
-                            "copy-strided-validation".to_owned(),
-                            format!(
-                                "copy_packed_pixels_to_strided(w={w},h={h},stride={stride}) ok={} expected={copy_expected}",
-                                res.is_ok()
-                            ),
-                        ));
-                    }
-                }
+                app.err = check_crop(crop, (src_w, src_h), stride).err();
             }
             GpuPureAction::CheckScissorAndBlurStats {
                 rx,
@@ -428,29 +165,7 @@ impl Host for GpuPureHost {
                 oh,
             } => {
                 let rect = Rect::new(rx.unwrap_or(f32::NAN), ry, rw, rh);
-                if let Some([sx, sy, sw, sh]) = compute_scissor_rect(rect, halo, ow, oh) {
-                    if sw == 0
-                        || sh == 0
-                        || u64::from(sx) + u64::from(sw) > u64::from(ow)
-                        || u64::from(sy) + u64::from(sh) > u64::from(oh)
-                    {
-                        app.err = Some((
-                            "scissor-in-bounds".to_owned(),
-                            format!("scissor [{sx},{sy},{sw},{sh}] out of bounds for {ow}x{oh}"),
-                        ));
-                        return Ok(());
-                    }
-                    let mut stats = scissored_blur_stats(sw, sh, ow, oh);
-                    let r = stats.blur_coverage_ratio();
-                    if !r.is_finite() || r < 0.0 {
-                        app.err = Some((
-                            "blur-ratio-finite".to_owned(),
-                            format!("blur_coverage_ratio()={r}"),
-                        ));
-                        return Ok(());
-                    }
-                    stats.accumulate(BlurPassStats::default());
-                }
+                app.err = check_scissor(rect, halo, (ow, oh)).err();
             }
             GpuPureAction::CheckModifierProps {
                 modifier,
@@ -460,30 +175,12 @@ impl Host for GpuPureHost {
                 has_disjoint,
                 driver_planes,
             } => {
-                let mut flags = vk::FormatFeatureFlags::SAMPLED_IMAGE;
-                if has_color {
-                    flags |= vk::FormatFeatureFlags::COLOR_ATTACHMENT;
-                }
-                if has_disjoint {
-                    flags |= vk::FormatFeatureFlags::DISJOINT;
-                }
-                let props = [vk::DrmFormatModifierPropertiesEXT {
-                    drm_format_modifier: modifier,
-                    drm_format_modifier_plane_count: driver_planes,
-                    drm_format_modifier_tiling_features: flags,
-                }];
-                let res = validate_scanout_modifier_props(modifier, planes, disjoint, &props);
-                let expected =
-                    has_color && planes == (driver_planes as usize) && (!disjoint || has_disjoint);
-                if res.is_ok() != expected {
-                    app.err = Some((
-                        "modifier-props-spec".to_owned(),
-                        format!(
-                            "validate_scanout_modifier_props ok={} expected={expected}",
-                            res.is_ok()
-                        ),
-                    ));
-                }
+                let driver = DriverModifier {
+                    has_color,
+                    has_disjoint,
+                    driver_planes,
+                };
+                app.err = driver.check(modifier, planes, disjoint).err();
             }
         }
         Ok(())
@@ -496,6 +193,234 @@ impl Host for GpuPureHost {
             dirty: app.mirror.atlas().dirty,
         })
     }
+}
+
+fn check_formats() -> Result<(), (String, String)> {
+    for &entry in CLIENT_FORMAT_TABLE {
+        if fourcc_to_client_format(entry.fourcc) != Some(entry) {
+            return Err((
+                "fourcc-roundtrip".to_owned(),
+                format!("fourcc lookup failed for {entry:?}"),
+            ));
+        }
+        if vk_format_to_client_format(entry.vk_format, entry.is_opaque) != Some(entry) {
+            return Err((
+                "vk-format-roundtrip".to_owned(),
+                format!("vk_format lookup failed for {entry:?}"),
+            ));
+        }
+        let Some(wgpu_fourcc) = wgpu_format_to_fourcc(entry.wgpu_format, entry.is_opaque) else {
+            return Err((
+                "wgpu-to-fourcc".to_owned(),
+                format!("wgpu_format_to_fourcc returned None for {entry:?}"),
+            ));
+        };
+        if wgpu_format_to_client_format(entry.wgpu_format, entry.is_opaque)
+            != fourcc_to_client_format(wgpu_fourcc)
+        {
+            return Err((
+                "wgpu-client-consistent".to_owned(),
+                format!("wgpu_format_to_client_format mismatch for {entry:?}"),
+            ));
+        }
+    }
+    check_shm_formats()
+}
+
+fn check_shm_formats() -> Result<(), (String, String)> {
+    for shm in [
+        ShmPixelFormat::Argb8888,
+        ShmPixelFormat::Xrgb8888,
+        ShmPixelFormat::Abgr8888,
+        ShmPixelFormat::Xbgr8888,
+    ] {
+        let f = shm.to_fourcc();
+        let code_mismatch = ShmPixelFormat::from_fourcc(f) != Some(shm)
+            || ShmPixelFormat::from_wl_shm_code(f) != Some(shm);
+        if code_mismatch || Some(shm.to_client_format()) != fourcc_to_client_format(f) {
+            return Err((
+                "shm-format-roundtrip".to_owned(),
+                format!("SHM format roundtrip failed for {shm:?}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn crop_fits(crop: &CaptureCropRect, (src_w, src_h): (u32, u32)) -> bool {
+    let CaptureCropRect {
+        x,
+        y,
+        width: w,
+        height: h,
+    } = *crop;
+    src_w > 0
+        && src_h > 0
+        && w > 0
+        && h > 0
+        && x.checked_add(w).is_some_and(|ex| ex <= src_w)
+        && y.checked_add(h).is_some_and(|ey| ey <= src_h)
+}
+
+fn check_crop(
+    crop: CaptureCropRect,
+    (src_w, src_h): (u32, u32),
+    stride: u32,
+) -> Result<(), (String, String)> {
+    let val_ok = crop.validate((src_w, src_h)).is_ok();
+    let expected_ok = crop_fits(&crop, (src_w, src_h));
+    if val_ok != expected_ok {
+        return Err((
+            "crop-validate".to_owned(),
+            format!("crop {crop:?} validate(({src_w},{src_h})) = {val_ok}, expected {expected_ok}"),
+        ));
+    }
+    check_alignment(&crop)?;
+    if crop.width <= 32 && crop.height <= 32 {
+        check_copy(&crop, stride)?;
+    }
+    Ok(())
+}
+
+fn check_alignment(crop: &CaptureCropRect) -> Result<(), (String, String)> {
+    let w = crop.width;
+    let Ok(aligned) = aligned_bytes_per_row(w) else {
+        return Ok(());
+    };
+    let misaligned = aligned == 0 || aligned % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT != 0;
+    if misaligned || aligned < w * 4 {
+        return Err((
+            "aligned-row".to_owned(),
+            format!("aligned_bytes_per_row({w}) = {aligned}"),
+        ));
+    }
+    Ok(())
+}
+
+fn valid_stride(crop: &CaptureCropRect, stride: u32) -> bool {
+    crop.width > 0 && crop.height > 0 && stride >= crop.width * 4
+}
+
+fn check_copy(crop: &CaptureCropRect, stride: u32) -> Result<(), (String, String)> {
+    let (w, h) = (crop.width, crop.height);
+    let src = vec![0xABu8; (w as usize) * (h as usize) * 4];
+    let mut dst = vec![0u8; 4096];
+    let res = copy_packed_pixels_to_strided(&src, w, h, &mut dst, stride);
+    let need_dst = if valid_stride(crop, stride) {
+        ((h as usize) - 1) * (stride as usize) + (w as usize) * 4
+    } else {
+        usize::MAX
+    };
+    let copy_expected = valid_stride(crop, stride) && dst.len() >= need_dst;
+    if res.is_ok() != copy_expected {
+        return Err((
+            "copy-strided-validation".to_owned(),
+            format!(
+                "copy_packed_pixels_to_strided(w={w},h={h},stride={stride}) ok={} expected={copy_expected}",
+                res.is_ok()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn check_scissor(rect: Rect, halo: u32, (ow, oh): (u32, u32)) -> Result<(), (String, String)> {
+    if let Some([sx, sy, sw, sh]) = compute_scissor_rect(rect, halo, ow, oh) {
+        let empty = sw == 0 || sh == 0;
+        if empty || exceeds_output([sx, sy, sw, sh], (ow, oh)) {
+            return Err((
+                "scissor-in-bounds".to_owned(),
+                format!("scissor [{sx},{sy},{sw},{sh}] out of bounds for {ow}x{oh}"),
+            ));
+        }
+        let mut stats = scissored_blur_stats((sw, sh), (ow, oh));
+        let r = stats.blur_coverage_ratio();
+        if !r.is_finite() || r < 0.0 {
+            return Err((
+                "blur-ratio-finite".to_owned(),
+                format!("blur_coverage_ratio()={r}"),
+            ));
+        }
+        stats.accumulate(BlurPassStats::default());
+    }
+    Ok(())
+}
+
+fn exceeds_output([sx, sy, sw, sh]: [u32; 4], (ow, oh): (u32, u32)) -> bool {
+    u64::from(sx) + u64::from(sw) > u64::from(ow) || u64::from(sy) + u64::from(sh) > u64::from(oh)
+}
+
+struct DriverModifier {
+    has_color: bool,
+    has_disjoint: bool,
+    driver_planes: u32,
+}
+
+impl DriverModifier {
+    fn check(self, modifier: u64, planes: usize, disjoint: bool) -> Result<(), (String, String)> {
+        let Self {
+            has_color,
+            has_disjoint,
+            driver_planes,
+        } = self;
+        let mut flags = vk::FormatFeatureFlags::SAMPLED_IMAGE;
+        if has_color {
+            flags |= vk::FormatFeatureFlags::COLOR_ATTACHMENT;
+        }
+        if has_disjoint {
+            flags |= vk::FormatFeatureFlags::DISJOINT;
+        }
+        let props = [vk::DrmFormatModifierPropertiesEXT {
+            drm_format_modifier: modifier,
+            drm_format_modifier_plane_count: driver_planes,
+            drm_format_modifier_tiling_features: flags,
+        }];
+        let res = validate_scanout_modifier_props(modifier, planes, disjoint, &props);
+        let expected =
+            has_color && planes == (driver_planes as usize) && (!disjoint || has_disjoint);
+        if res.is_ok() != expected {
+            return Err((
+                "modifier-props-spec".to_owned(),
+                format!(
+                    "validate_scanout_modifier_props ok={} expected={expected}",
+                    res.is_ok()
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn atlas_choices() -> Vec<Choice<GpuPureAction>> {
+    let mut out = Vec::new();
+    for (y0, y1, dh, tag) in [
+        (0, 32, 128, 11),
+        (32, 120, 256, 22),
+        (240, 300, 512, 33),
+        (300, 512, 512, 44),
+        (500, 700, 1024, 55),
+        (0, 0, 256, 66),
+        (0, 0, 512, 77),  // declared_height grows with empty dirty range!
+        (0, 0, 1024, 88), // declared_height grows again with empty dirty range!
+        (100, 100, 128, 99),
+        (200, 100, 256, 1), // invalid: y0 > y1
+        (0, 300, 256, 2),   // invalid: y1 > declared_height
+        (0, 10, 4096, 3),   // invalid: declared_height > 2048
+    ] {
+        out.push(
+            Choice::exact(GpuPureAction::SyncAtlas {
+                y0,
+                y1,
+                declared_height: dh,
+                tag,
+            })
+            .weight(2),
+        );
+    }
+    out.push(Choice::exact(GpuPureAction::ConsumeDirty).weight(5));
+    out.push(Choice::exact(GpuPureAction::InvalidateAtlas).weight(3));
+    out.push(Choice::exact(GpuPureAction::ResetAtlas));
+    out
 }
 
 pub struct GpuPureTest;
@@ -528,34 +453,7 @@ impl Test for GpuPureTest {
     fn state(&self) {}
 
     fn choices(&self, _w: &World<'_, ()>) -> Vec<Choice<GpuPureAction>> {
-        let mut out = Vec::new();
-        for (y0, y1, dh, tag) in [
-            (0, 32, 128, 11),
-            (32, 120, 256, 22),
-            (240, 300, 512, 33),
-            (300, 512, 512, 44),
-            (500, 700, 1024, 55),
-            (0, 0, 256, 66),
-            (0, 0, 512, 77),  // declared_height grows with empty dirty range!
-            (0, 0, 1024, 88), // declared_height grows again with empty dirty range!
-            (100, 100, 128, 99),
-            (200, 100, 256, 1), // invalid: y0 > y1
-            (0, 300, 256, 2),   // invalid: y1 > declared_height
-            (0, 10, 4096, 3),   // invalid: declared_height > 2048
-        ] {
-            out.push(
-                Choice::exact(GpuPureAction::SyncAtlas {
-                    y0,
-                    y1,
-                    declared_height: dh,
-                    tag,
-                })
-                .weight(2),
-            );
-        }
-        out.push(Choice::exact(GpuPureAction::ConsumeDirty).weight(5));
-        out.push(Choice::exact(GpuPureAction::InvalidateAtlas).weight(3));
-        out.push(Choice::exact(GpuPureAction::ResetAtlas));
+        let mut out = atlas_choices();
         out.push(Choice::exact(GpuPureAction::CheckFormatTable));
 
         for (sw, sh, x, y, w, h, stride) in [
