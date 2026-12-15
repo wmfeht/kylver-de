@@ -27,7 +27,7 @@ use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
 };
 use wayland_protocols::wp::text_input::zv3::client::{
-    zwp_text_input_manager_v3::{self, ZwpTextInputManagerV3},
+    zwp_text_input_manager_v3::ZwpTextInputManagerV3,
     zwp_text_input_v3::{self, ZwpTextInputV3},
 };
 use wayland_protocols::xdg::decoration::zv1::client::{
@@ -293,6 +293,15 @@ pub fn reconcile_post_frame_recording(runtime: &mut CpuPanelRuntime<SettingsStat
 // wayland-client Dispatch implementations
 // ─────────────────────────────────────────────────────────────────────────────
 
+wayland_client::delegate_noop!(WaylandAppState: ignore wl_compositor::WlCompositor);
+wayland_client::delegate_noop!(WaylandAppState: ignore wl_surface::WlSurface);
+wayland_client::delegate_noop!(WaylandAppState: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
+wayland_client::delegate_noop!(WaylandAppState: ignore zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1);
+wayland_client::delegate_noop!(WaylandAppState: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
+wayland_client::delegate_noop!(WaylandAppState: ignore ZwpTextInputManagerV3);
+wayland_client::delegate_noop!(WaylandAppState: ignore wl_data_device_manager::WlDataDeviceManager);
+wayland_client::delegate_noop!(WaylandAppState: ignore wl_data_source::WlDataSource);
+
 impl Dispatch<wl_registry::WlRegistry, ()> for WaylandAppState {
     fn event(
         state: &mut Self,
@@ -359,30 +368,6 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandAppState {
             }
             _ => {}
         }
-    }
-}
-
-impl Dispatch<wl_compositor::WlCompositor, ()> for WaylandAppState {
-    fn event(
-        _state: &mut Self,
-        _proxy: &wl_compositor::WlCompositor,
-        _event: wl_compositor::Event,
-        _data: &(),
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<wl_surface::WlSurface, ()> for WaylandAppState {
-    fn event(
-        _state: &mut Self,
-        _proxy: &wl_surface::WlSurface,
-        _event: wl_surface::Event,
-        _data: &(),
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-    ) {
     }
 }
 
@@ -496,42 +481,6 @@ impl Dispatch<KylverRuneSurfaceV1, ()> for WaylandAppState {
     }
 }
 
-impl Dispatch<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1, ()> for WaylandAppState {
-    fn event(
-        _state: &mut Self,
-        _proxy: &zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
-        _event: zxdg_decoration_manager_v1::Event,
-        _data: &(),
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for WaylandAppState {
-    fn event(
-        _state: &mut Self,
-        _proxy: &zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
-        _event: zxdg_toplevel_decoration_v1::Event,
-        _data: &(),
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, ()> for WaylandAppState {
-    fn event(
-        _state: &mut Self,
-        _proxy: &wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
-        _event: wp_fractional_scale_manager_v1::Event,
-        _data: &(),
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-    ) {
-    }
-}
-
 impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for WaylandAppState {
     fn event(
         state: &mut Self,
@@ -633,18 +582,6 @@ impl Dispatch<wl_touch::WlTouch, ()> for WaylandAppState {
             }
             _ => {}
         }
-    }
-}
-
-impl Dispatch<ZwpTextInputManagerV3, ()> for WaylandAppState {
-    fn event(
-        _state: &mut Self,
-        _proxy: &ZwpTextInputManagerV3,
-        _event: zwp_text_input_manager_v3::Event,
-        _data: &(),
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-    ) {
     }
 }
 
@@ -828,18 +765,6 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandAppState {
     }
 }
 
-impl Dispatch<wl_data_device_manager::WlDataDeviceManager, ()> for WaylandAppState {
-    fn event(
-        _state: &mut Self,
-        _proxy: &wl_data_device_manager::WlDataDeviceManager,
-        _event: wl_data_device_manager::Event,
-        _data: &(),
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-    ) {
-    }
-}
-
 impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandAppState {
     fn event(
         state: &mut Self,
@@ -910,18 +835,6 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandAppState {
                     .or_insert_with(|| MIME_UTF8_LEGACY.to_owned());
             }
         }
-    }
-}
-
-impl Dispatch<wl_data_source::WlDataSource, ()> for WaylandAppState {
-    fn event(
-        _state: &mut Self,
-        _proxy: &wl_data_source::WlDataSource,
-        _event: wl_data_source::Event,
-        _data: &(),
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-    ) {
     }
 }
 
