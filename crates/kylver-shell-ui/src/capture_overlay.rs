@@ -11,12 +11,13 @@
 //! - Floating bottom-center frosted toolbar switching Screenshot / Video, target mode, cursor
 //!   inclusion, audio source (`Off` / `System` / `Mic` / `Both`), and recording FPS (`60` / `30`).
 
+mod canvas;
+mod toolbar;
+
 use std::os::fd::BorrowedFd;
 use std::sync::{Arc, Mutex};
 
-use kylver_kit::icons::{IconName, icon_el};
 use kylver_kit::look::KylverLook;
-use kylver_kit::panel_ui::{PanelStyle, resolve_pill_radius};
 use kylver_protocol::ipc::{
     CaptureAction, CaptureAudioMode, CaptureOverlayMode, CaptureTarget, WindowSummary,
 };
@@ -27,10 +28,7 @@ use kylver_shell_core::{
     PanelDriver, PanelRuntimeError, RunePanelComponent, ShellAction, ShellDispatcher,
     SurfaceContext, SurfaceSpec,
 };
-use rune::{
-    Color, Cursor, Cx, El, Family, Key, KeyEvent, KeyModifierState, Mods, PointerButton, TextStyle,
-    Tx, col, el, row, text,
-};
+use rune::{Key, KeyEvent, KeyModifierState, Mods, PointerButton, Tx};
 
 /// Slices subscribed to by [`CaptureOverlay`].
 pub const CAPTURE_OVERLAY_SLICES: &[ServiceSlice] = &[
@@ -126,6 +124,14 @@ impl Default for CaptureOverlayState {
     }
 }
 
+fn valid_dimension(value: f32) -> bool {
+    value.is_finite() && value >= 1.0
+}
+
+fn contains_point([x, y, w, h]: [f32; 4], (px, py): (f32, f32)) -> bool {
+    px >= x && px <= x + w && py >= y && py <= y + h
+}
+
 impl CaptureOverlayState {
     /// Applies a reactive [`SurfaceContext`] snapshot to this overlay state.
     pub fn apply_context(&mut self, ctx: &SurfaceContext) -> bool {
@@ -144,9 +150,14 @@ impl CaptureOverlayState {
             tx.set_font_families(sans, mono);
         }
         let (w, h) = ctx.logical_size;
-        if w.is_finite() && w >= 1.0 && h.is_finite() && h >= 1.0 {
+        if valid_dimension(w) && valid_dimension(h) {
             self.viewport = (w, h);
         }
+        self.sync_workspace(ctx);
+        true
+    }
+
+    fn sync_workspace(&mut self, ctx: &SurfaceContext) {
         let active_ws = ctx.snapshot.compositor.active_workspace_id();
         self.active_workspace = active_ws;
         self.overview_active = ctx.snapshot.compositor.raw().overview.is_some();
@@ -164,7 +175,6 @@ impl CaptureOverlayState {
             .cloned()
             .collect();
         self.refresh_hovered_window();
-        true
     }
 
     /// Resets transient selection drag state when the overlay opens with `mode`.
@@ -275,13 +285,15 @@ impl CaptureOverlayState {
     /// Returns `true` if logical point `(x, y)` lies over the floating bottom toolbar.
     #[must_use]
     pub fn is_over_toolbar(&self, x: f32, y: f32) -> bool {
-        if let Some([tx, ty, tw, th]) = self.toolbar_rect
-            && tw > 1.0
-            && th > 1.0
+        if let Some([tx, ty, tw, th]) = self.toolbar_rect.filter(|&[_, _, w, h]| w > 1.0 && h > 1.0)
         {
             const PAD: f32 = 4.0;
             return x >= tx - PAD && x <= tx + tw + PAD && y >= ty - PAD && y <= ty + th + PAD;
         }
+        self.over_fallback_toolbar((x, y))
+    }
+
+    fn over_fallback_toolbar(&self, (x, y): (f32, f32)) -> bool {
         let (vw, vh) = self.viewport;
         let bar_w = TOOLBAR_FALLBACK_HIT_WIDTH.min((vw - 24.0).max(200.0));
         let left = (vw - bar_w) * 0.5;
@@ -345,54 +357,61 @@ impl CaptureOverlayState {
         self.pointer_pos = (cx, cy);
 
         match self.target_kind {
-            CaptureTargetKind::Region => {
-                if pressed {
-                    if let Some([rx, ry, rw, rh]) = self.selection
-                        && rw >= MIN_REGION_EXTENT_PX
-                        && rh >= MIN_REGION_EXTENT_PX
-                        && cx >= rx
-                        && cx <= rx + rw
-                        && cy >= ry
-                        && cy <= ry + rh
-                    {
-                        self.move_offset = Some((cx - rx, cy - ry));
-                        self.drag_start = None;
-                        return true;
-                    }
-                    self.move_offset = None;
-                    self.drag_start = Some((cx, cy));
-                    self.selection = Some([cx, cy, 0.0, 0.0]);
-                    true
-                } else {
-                    let was_dragging = self.drag_start.take().is_some();
-                    let was_moving = self.move_offset.take().is_some();
-                    if was_dragging
-                        && let Some([_, _, w, h]) = self.selection
-                        && (w < MIN_REGION_EXTENT_PX || h < MIN_REGION_EXTENT_PX)
-                    {
-                        self.selection = None;
-                    }
-                    was_dragging || was_moving
-                }
+            CaptureTargetKind::Region if pressed => {
+                self.begin_region_drag();
+                true
             }
-            CaptureTargetKind::Window => {
-                if pressed {
-                    self.refresh_hovered_window();
-                    if self.hovered_window_id.is_some() {
-                        self.commit_capture();
-                        return true;
-                    }
-                }
-                false
+            CaptureTargetKind::Region => self.finish_region_drag(),
+            CaptureTargetKind::Window if pressed => self.capture_hovered_window(),
+            CaptureTargetKind::FullScreen if pressed => {
+                self.commit_capture();
+                true
             }
-            CaptureTargetKind::FullScreen => {
-                if pressed {
-                    self.commit_capture();
-                    return true;
-                }
-                false
-            }
+            CaptureTargetKind::Window | CaptureTargetKind::FullScreen => false,
         }
+    }
+
+    fn capture_hovered_window(&mut self) -> bool {
+        self.refresh_hovered_window();
+        if self.hovered_window_id.is_none() {
+            return false;
+        }
+        self.commit_capture();
+        true
+    }
+
+    fn capture_region(&self) -> Option<[f32; 4]> {
+        self.selection
+            .filter(|&[_, _, w, h]| w >= MIN_REGION_EXTENT_PX && h >= MIN_REGION_EXTENT_PX)
+    }
+
+    fn begin_region_drag(&mut self) {
+        let (cx, cy) = self.pointer_pos;
+        if let Some([rx, ry, _, _]) = self
+            .capture_region()
+            .filter(|rect| contains_point(*rect, self.pointer_pos))
+        {
+            self.move_offset = Some((cx - rx, cy - ry));
+            self.drag_start = None;
+            return;
+        }
+        self.move_offset = None;
+        self.drag_start = Some((cx, cy));
+        self.selection = Some([cx, cy, 0.0, 0.0]);
+    }
+
+    fn finish_region_drag(&mut self) -> bool {
+        let was_dragging = self.drag_start.take().is_some();
+        let was_moving = self.move_offset.take().is_some();
+        if was_dragging && self.selection_is_too_small() {
+            self.selection = None;
+        }
+        was_dragging || was_moving
+    }
+
+    fn selection_is_too_small(&self) -> bool {
+        self.selection
+            .is_some_and(|[_, _, w, h]| w < MIN_REGION_EXTENT_PX || h < MIN_REGION_EXTENT_PX)
     }
 
     /// Handles overlay keyboard shortcuts (`Escape`, `Enter`, `1`/`2`/`3`, `s`/`v`, `c`, `a`, arrow
@@ -407,24 +426,7 @@ impl CaptureOverlayState {
                 self.commit_capture();
                 true
             }
-            Key::Left | Key::Right | Key::Up | Key::Down => {
-                let step = if event.mods.shift { 10.0 } else { 1.0 };
-                let (dx, dy) = match event.key {
-                    Key::Left => (-step, 0.0),
-                    Key::Right => (step, 0.0),
-                    Key::Up => (0.0, -step),
-                    Key::Down => (0.0, step),
-                    _ => (0.0, 0.0),
-                };
-                if let Some([x, y, w, h]) = self.selection {
-                    let (vw, vh) = self.viewport;
-                    let nx = (x + dx).clamp(0.0, (vw - w).max(0.0));
-                    let ny = (y + dy).clamp(0.0, (vh - h).max(0.0));
-                    self.selection = Some([nx, ny, w, h]);
-                    return true;
-                }
-                false
-            }
+            Key::Left | Key::Right | Key::Up | Key::Down => self.nudge_selection(event),
             Key::Text(ref ch) => match ch.to_ascii_lowercase().as_str() {
                 " " => {
                     self.commit_capture();
@@ -476,6 +478,25 @@ impl CaptureOverlayState {
         }
     }
 
+    fn nudge_selection(&mut self, event: &KeyEvent) -> bool {
+        let step = if event.mods.shift { 10.0 } else { 1.0 };
+        let (dx, dy) = match event.key {
+            Key::Left => (-step, 0.0),
+            Key::Right => (step, 0.0),
+            Key::Up => (0.0, -step),
+            Key::Down => (0.0, step),
+            _ => (0.0, 0.0),
+        };
+        if let Some([x, y, w, h]) = self.selection {
+            let (vw, vh) = self.viewport;
+            let nx = (x + dx).clamp(0.0, (vw - w).max(0.0));
+            let ny = (y + dy).clamp(0.0, (vh - h).max(0.0));
+            self.selection = Some([nx, ny, w, h]);
+            return true;
+        }
+        false
+    }
+
     /// Resolves the active [`CaptureTarget`], closes the overlay, and queues the compositor
     /// [`ShellAction::CaptureRequest`].
     pub fn commit_capture(&mut self) {
@@ -515,10 +536,7 @@ impl CaptureOverlayState {
     pub fn resolved_target(&self) -> CaptureTarget {
         match self.target_kind {
             CaptureTargetKind::Region => {
-                if let Some([x, y, w, h]) = self.selection
-                    && w >= MIN_REGION_EXTENT_PX
-                    && h >= MIN_REGION_EXTENT_PX
-                {
+                if let Some([x, y, w, h]) = self.capture_region() {
                     CaptureTarget::Region {
                         x: x.round() as i32,
                         y: y.round() as i32,
@@ -605,7 +623,7 @@ impl CaptureOverlay {
     pub fn new(dispatcher: ShellDispatcher) -> Result<Self, PanelRuntimeError> {
         let spec = SurfaceSpec::capture_overlay();
         let mut inner =
-            RunePanelComponent::new(spec, CaptureOverlayState::default(), render_overlay)?
+            RunePanelComponent::new(spec, CaptureOverlayState::default(), canvas::render_overlay)?
                 .with_interested_slices(CAPTURE_OVERLAY_SLICES)
                 .with_on_snapshot_tx(|state, ctx, tx| state.apply_context_with_tx(ctx, Some(tx)))
                 .with_on_key(|state, event, _tx| state.handle_key(event))
@@ -800,544 +818,6 @@ impl PanelDriver for CaptureOverlay {
     fn glass_spec(&self) -> PanelGlassSpec {
         self.inner.glass_spec()
     }
-}
-
-fn render_overlay(state: &CaptureOverlayState, _cx: &mut Cx<CaptureOverlayState>) -> El {
-    let look = &state.look;
-    let (vw, vh) = state.viewport;
-    let scrim = look.kit.alpha(look.bg_scrim, 0.52);
-    let accent = if state.mode == CaptureOverlayMode::Video {
-        look.border_danger
-    } else {
-        look.accent
-    };
-
-    let mut root = el()
-        .key("capture-overlay-root")
-        .w(vw)
-        .h(vh)
-        .cursor(match state.target_kind {
-            CaptureTargetKind::Region => Cursor::Crosshair,
-            CaptureTargetKind::Window | CaptureTargetKind::FullScreen => Cursor::Pointer,
-        })
-        .instant_changes();
-
-    // 1. Cutout scrim & selection highlight according to target mode.
-    match state.target_kind {
-        CaptureTargetKind::Region => {
-            if let Some([rx, ry, rw, rh]) = state.selection
-                && rw >= 2.0
-                && rh >= 2.0
-            {
-                root = push_cutout_scrim(root, vw, vh, rx, ry, rw, rh, scrim);
-                root = push_selection_frame(
-                    root,
-                    rx,
-                    ry,
-                    rw,
-                    rh,
-                    accent,
-                    &format!("{} × {}", rw.round() as u32, rh.round() as u32),
-                    look,
-                );
-            } else {
-                root = root
-                    .child(
-                        el().key("capture-scrim-full")
-                            .absolute(0.0, 0.0)
-                            .w(vw)
-                            .h(vh)
-                            .fill(scrim)
-                            .instant_changes(),
-                    )
-                    .child(render_hint_pill(
-                        vw,
-                        vh,
-                        "Drag to select region  •  Enter for full screen  •  Esc to cancel",
-                        look,
-                    ));
-            }
-        }
-        CaptureTargetKind::Window => {
-            if let Some(win) = state.hovered_window() {
-                let [wx, wy, ww, wh] = win.geometry;
-                let rx = wx as f32;
-                let ry = wy as f32;
-                let rw = ww as f32;
-                let rh = wh as f32;
-                let label = if win.title.is_empty() {
-                    format!("{}  ({ww} × {wh})", win.app_id)
-                } else {
-                    format!("{}  •  {}  ({ww} × {wh})", win.app_id, win.title)
-                };
-                root = push_cutout_scrim(root, vw, vh, rx, ry, rw, rh, scrim);
-                root = push_selection_frame(root, rx, ry, rw, rh, accent, &label, look);
-            } else {
-                root = root
-                    .child(
-                        el().key("capture-scrim-window-empty")
-                            .absolute(0.0, 0.0)
-                            .w(vw)
-                            .h(vh)
-                            .fill(scrim)
-                            .instant_changes(),
-                    )
-                    .child(render_hint_pill(
-                        vw,
-                        vh,
-                        "No windows on active workspace  •  Click or press Enter for full screen",
-                        look,
-                    ));
-            }
-        }
-        CaptureTargetKind::FullScreen => {
-            root = root
-                .child(
-                    el().key("capture-fullscreen-frame")
-                        .absolute(0.0, 0.0)
-                        .w(vw)
-                        .h(vh)
-                        .border(3.0, accent)
-                        .instant_changes(),
-                )
-                .child(render_hint_pill(
-                    vw,
-                    vh,
-                    &format!(
-                        "Full Screen ({} × {})  •  Click anywhere or press Enter",
-                        vw.round() as u32,
-                        vh.round() as u32
-                    ),
-                    look,
-                ));
-        }
-    }
-
-    // 2. Floating bottom-center frosted toolbar.
-    root = root.child(render_toolbar(state, vw, vh, accent, look));
-    root
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "cutout scrim viewport bounds, inner selection rect, and scrim color"
-)]
-fn push_cutout_scrim(
-    root: El,
-    vw: f32,
-    vh: f32,
-    rx: f32,
-    ry: f32,
-    rw: f32,
-    rh: f32,
-    scrim: Color,
-) -> El {
-    let x0 = rx.clamp(0.0, vw);
-    let y0 = ry.clamp(0.0, vh);
-    let x1 = (rx + rw).clamp(x0, vw);
-    let y1 = (ry + rh).clamp(y0, vh);
-    let mid_h = (y1 - y0).max(0.0);
-
-    let mut out = root;
-    if y0 > 0.0 {
-        out = out.child(
-            el().key("capture-scrim-top")
-                .absolute(0.0, 0.0)
-                .w(vw)
-                .h(y0)
-                .fill(scrim)
-                .instant_changes(),
-        );
-    }
-    if y1 < vh {
-        out = out.child(
-            el().key("capture-scrim-bottom")
-                .absolute(0.0, y1)
-                .w(vw)
-                .h((vh - y1).max(0.0))
-                .fill(scrim)
-                .instant_changes(),
-        );
-    }
-    if x0 > 0.0 && mid_h > 0.0 {
-        out = out.child(
-            el().key("capture-scrim-left")
-                .absolute(0.0, y0)
-                .w(x0)
-                .h(mid_h)
-                .fill(scrim)
-                .instant_changes(),
-        );
-    }
-    if x1 < vw && mid_h > 0.0 {
-        out = out.child(
-            el().key("capture-scrim-right")
-                .absolute(x1, y0)
-                .w((vw - x1).max(0.0))
-                .h(mid_h)
-                .fill(scrim)
-                .instant_changes(),
-        );
-    }
-    out
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "selection frame coordinates, accent color, badge label, and theme look"
-)]
-fn push_selection_frame(
-    root: El,
-    rx: f32,
-    ry: f32,
-    rw: f32,
-    rh: f32,
-    accent: Color,
-    badge_text: &str,
-    look: &KylverLook,
-) -> El {
-    let handle_sz = 8.0;
-    let half = handle_sz * 0.5;
-    let badge_y = if ry >= 32.0 { ry - 28.0 } else { ry + 8.0 };
-    let badge_x = (rx + 2.0).max(8.0);
-
-    let badge = el()
-        .key("capture-dim-badge")
-        .absolute(badge_x, badge_y)
-        .px(8.0)
-        .py(3.0)
-        .radius(6.0)
-        .fill(look.bg_overlay)
-        .border(1.0, accent)
-        .instant_changes()
-        .child(
-            text(badge_text)
-                .font(TextStyle::new(11.5, 600.0).family(Family::Mono))
-                .color(look.text_strong),
-        );
-
-    let corners = [
-        ("tl", rx - half, ry - half),
-        ("tr", rx + rw - half, ry - half),
-        ("bl", rx - half, ry + rh - half),
-        ("br", rx + rw - half, ry + rh - half),
-    ];
-
-    let mut out = root
-        .child(
-            el().key("capture-selection-border")
-                .absolute(rx, ry)
-                .w(rw)
-                .h(rh)
-                .border(2.0, accent)
-                .instant_changes(),
-        )
-        .child(badge);
-
-    for (tag, cx, cy) in corners {
-        out = out.child(
-            el().key(format!("capture-handle-{tag}"))
-                .absolute(cx, cy)
-                .size(handle_sz, handle_sz)
-                .radius(2.0)
-                .fill(accent)
-                .border(1.0, look.bg_base)
-                .instant_changes(),
-        );
-    }
-    out
-}
-
-fn render_hint_pill(vw: f32, vh: f32, message: &str, look: &KylverLook) -> El {
-    el().key("capture-hint-container")
-        .absolute(0.0, (vh * 0.44).max(48.0))
-        .w(vw)
-        .items_center()
-        .justify_center()
-        .instant_changes()
-        .child(
-            el().px(14.0)
-                .py(7.0)
-                .radius(999.0)
-                .fill(look.bg_overlay)
-                .border(1.0, look.border_base)
-                .child(
-                    text(message)
-                        .font(TextStyle::new(12.5, 500.0))
-                        .color(look.text_base),
-                ),
-        )
-}
-
-fn render_toolbar(
-    state: &CaptureOverlayState,
-    vw: f32,
-    vh: f32,
-    accent: Color,
-    look: &KylverLook,
-) -> El {
-    let corner_radius = PanelStyle::default().corner_radius;
-    let pill_r = resolve_pill_radius(10.0, corner_radius);
-    let btn_r = resolve_pill_radius(7.0, corner_radius);
-    let is_video = state.mode == CaptureOverlayMode::Video;
-
-    let mut bar = row()
-        .key("capture-toolbar-pill")
-        .h(TOOLBAR_HEIGHT)
-        .px(10.0)
-        .gap(6.0)
-        .items_center()
-        .radius(pill_r)
-        .fill(look.bg_overlay)
-        .border(1.0, look.border_base)
-        .cursor(Cursor::Default)
-        .on_layout(|s: &mut CaptureOverlayState, rect: [f32; 4]| {
-            s.toolbar_rect = Some(rect);
-        })
-        .instant_changes();
-
-    // Mode group: Screenshot | Video
-    bar = bar
-        .child(toolbar_pill_button(
-            "cap-mode-shot",
-            IconName::Camera,
-            "Photo",
-            !is_video,
-            accent,
-            btn_r,
-            look,
-            |s| s.set_mode(CaptureOverlayMode::Screenshot),
-        ))
-        .child(toolbar_pill_button(
-            "cap-mode-video",
-            IconName::Video,
-            "Video",
-            is_video,
-            look.border_danger,
-            btn_r,
-            look,
-            |s| s.set_mode(CaptureOverlayMode::Video),
-        ))
-        .child(toolbar_divider(look));
-
-    // Target group: Region | Window (hidden in overview) | Screen
-    bar = bar.child(toolbar_pill_button(
-        "cap-target-region",
-        IconName::Crop,
-        "Region",
-        state.target_kind == CaptureTargetKind::Region,
-        accent,
-        btn_r,
-        look,
-        |s| s.set_target_kind(CaptureTargetKind::Region),
-    ));
-    if !state.overview_active {
-        bar = bar.child(toolbar_pill_button(
-            "cap-target-window",
-            IconName::AppWindow,
-            "Window",
-            state.target_kind == CaptureTargetKind::Window,
-            accent,
-            btn_r,
-            look,
-            |s| s.set_target_kind(CaptureTargetKind::Window),
-        ));
-    }
-    bar = bar
-        .child(toolbar_pill_button(
-            "cap-target-screen",
-            IconName::Monitor,
-            "Screen",
-            state.target_kind == CaptureTargetKind::FullScreen,
-            accent,
-            btn_r,
-            look,
-            |s| s.set_target_kind(CaptureTargetKind::FullScreen),
-        ))
-        .child(toolbar_divider(look));
-
-    // Cursor toggle (available in both Photo and Video modes)
-    bar = bar.child(toolbar_pill_button(
-        "cap-toggle-cursor",
-        IconName::Check,
-        "Cursor",
-        state.include_cursor,
-        accent,
-        btn_r,
-        look,
-        |s| s.include_cursor = !s.include_cursor,
-    ));
-
-    // Mode-specific toggles: Clipboard copy in Photo mode; System Audio, Mic & FPS in Video mode.
-    if is_video {
-        let sys_on = state.system_audio_enabled();
-        let mic_on = state.mic_audio_enabled();
-        bar = bar
-            .child(toolbar_pill_button(
-                "cap-toggle-sys-audio",
-                if sys_on {
-                    IconName::Volume
-                } else {
-                    IconName::VolumeMute
-                },
-                "System",
-                sys_on,
-                accent,
-                btn_r,
-                look,
-                CaptureOverlayState::toggle_system_audio,
-            ))
-            .child(toolbar_pill_button(
-                "cap-toggle-mic",
-                if mic_on {
-                    IconName::Mic
-                } else {
-                    IconName::MicOff
-                },
-                "Mic",
-                mic_on,
-                accent,
-                btn_r,
-                look,
-                CaptureOverlayState::toggle_mic_audio,
-            ))
-            .child(toolbar_pill_button(
-                "cap-toggle-fps",
-                IconName::Activity,
-                if state.fps >= 60 { "60 FPS" } else { "30 FPS" },
-                state.fps >= 60,
-                accent,
-                btn_r,
-                look,
-                CaptureOverlayState::toggle_fps,
-            ));
-    } else {
-        bar = bar.child(toolbar_pill_button(
-            "cap-toggle-clipboard",
-            IconName::Copy,
-            "Clipboard",
-            state.copy_to_clipboard,
-            accent,
-            btn_r,
-            look,
-            CaptureOverlayState::toggle_clipboard,
-        ));
-    }
-
-    bar = bar.child(toolbar_divider(look));
-
-    // Primary CTA (Capture / Record)
-    let cta_label = if is_video { "Record" } else { "Capture" };
-    let cta_icon = if is_video {
-        IconName::Video
-    } else {
-        IconName::Camera
-    };
-    let cta_fg = look.text_strong;
-    bar = bar.child(
-        row()
-            .key("cap-cta-go")
-            .role("button")
-            .label(cta_label)
-            .h(32.0)
-            .px(12.0)
-            .gap(6.0)
-            .items_center()
-            .radius(btn_r)
-            .fill(accent)
-            .cursor(Cursor::Pointer)
-            .on_press(|s: &mut CaptureOverlayState| {
-                s.commit_capture();
-            })
-            .child(icon_el(cta_icon, 14.0, cta_fg))
-            .child(
-                text(cta_label)
-                    .font(TextStyle::new(12.5, 600.0))
-                    .color(cta_fg),
-            ),
-    );
-
-    // Cancel / Esc button
-    bar = bar.child(
-        el().key("cap-cancel")
-            .role("button")
-            .label("Cancel capture")
-            .size(30.0, 30.0)
-            .items_center()
-            .justify_center()
-            .radius(btn_r)
-            .hover_fill(look.kit.c.hover)
-            .press_fill(look.kit.c.pressed)
-            .cursor(Cursor::Pointer)
-            .on_press(|s: &mut CaptureOverlayState| {
-                s.push_action(ShellAction::CloseCaptureOverlay);
-            })
-            .child(icon_el(IconName::Close, 14.0, look.text_muted)),
-    );
-
-    // Full-width flex wrapper centering the floating toolbar near the bottom edge.
-    col()
-        .key("capture-toolbar-anchor")
-        .absolute(0.0, (vh - TOOLBAR_BOTTOM_MARGIN - TOOLBAR_HEIGHT).max(0.0))
-        .w(vw)
-        .items_center()
-        .instant_changes()
-        .child(bar)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "toolbar pill button spec parameters"
-)]
-fn toolbar_pill_button(
-    key: &'static str,
-    icon: IconName,
-    label: &str,
-    active: bool,
-    active_accent: Color,
-    radius: f32,
-    look: &KylverLook,
-    on_click: impl Fn(&mut CaptureOverlayState) + 'static,
-) -> El {
-    let fg = if active {
-        look.text_strong
-    } else {
-        look.text_muted
-    };
-    let fill = if active {
-        look.kit.alpha(active_accent, 0.22)
-    } else {
-        Color::TRANSPARENT
-    };
-    let border = if active {
-        look.kit.alpha(active_accent, 0.72)
-    } else {
-        Color::TRANSPARENT
-    };
-
-    row()
-        .key(key)
-        .role("button")
-        .label(label)
-        .h(30.0)
-        .px(9.0)
-        .gap(5.0)
-        .items_center()
-        .radius(radius)
-        .fill(fill)
-        .border(1.0, border)
-        .hover_fill(look.kit.c.hover)
-        .press_fill(look.kit.c.pressed)
-        .cursor(Cursor::Pointer)
-        .on_press(on_click)
-        .child(icon_el(icon, 13.0, if active { active_accent } else { fg }))
-        .child(text(label).font(TextStyle::new(12.0, 500.0)).color(fg))
-}
-
-fn toolbar_divider(look: &KylverLook) -> El {
-    el().w(1.0)
-        .h(20.0)
-        .fill(look.kit.alpha(look.border_base, 0.75))
 }
 
 #[cfg(test)]

@@ -56,13 +56,17 @@ const PASSWORD_CARET_WIDTH_PX: f32 = 2.0;
 /// Maximum displayed characters for the compact media track pill before ellipsizing.
 const MAX_MEDIA_LABEL_CHARS: usize = 40;
 
-/// Converts a linear light channel in `[0.0, 1.0]` to sRGB.
-fn linear_to_srgb(c: f32) -> f32 {
-    let clamped = if c.is_finite() {
+fn unit_channel(c: f32) -> f32 {
+    if c.is_finite() {
         c.clamp(0.0, 1.0)
     } else {
         0.0
-    };
+    }
+}
+
+/// Converts a linear light channel in `[0.0, 1.0]` to sRGB.
+fn linear_to_srgb(c: f32) -> f32 {
+    let clamped = unit_channel(c);
     if clamped <= 0.003_130_8 {
         clamped * 12.92
     } else {
@@ -72,11 +76,7 @@ fn linear_to_srgb(c: f32) -> f32 {
 
 /// Converts an sRGB channel in `[0.0, 1.0]` to linear light.
 fn srgb_to_linear(c: f32) -> f32 {
-    let clamped = if c.is_finite() {
-        c.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    let clamped = unit_channel(c);
     if clamped <= 0.04045 {
         clamped / 12.92
     } else {
@@ -109,21 +109,7 @@ pub fn composite_srgb_over(fg: Color, bg: Color) -> Color {
 #[must_use]
 pub fn linear_contrast_ratio(a: Color, b: Color) -> f32 {
     let lum = |c: Color| {
-        let r = if c.r.is_finite() {
-            c.r.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let g = if c.g.is_finite() {
-            c.g.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let b_ch = if c.b.is_finite() {
-            c.b.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let [r, g, b_ch] = [c.r, c.g, c.b].map(unit_channel);
         0.2126 * r + 0.7152 * g + 0.0722 * b_ch
     };
     let l1 = lum(a);
@@ -289,6 +275,115 @@ pub struct LockScreenPalette {
     pub confirm_ink: Color,
 }
 
+struct ControlFills {
+    rest: Color,
+    hover: Color,
+    press: Color,
+    border: Color,
+}
+
+impl ControlFills {
+    fn pill(look: &KylverLook) -> Self {
+        let kit = &look.kit;
+        let pill_alpha = if look.is_light { 0.86 } else { 0.78 };
+        let pill_bg = kit.alpha(look.bg_overlay, pill_alpha);
+        let pill_hover = kit.alpha(look.bg_elevated, (pill_alpha + 0.10).min(0.98));
+        let pill_press = kit.alpha(look.bg_raised, (pill_alpha + 0.16).min(1.0));
+        let pill_border = kit.alpha(look.border_base, if look.is_light { 0.75 } else { 0.65 });
+        Self {
+            rest: pill_bg,
+            hover: pill_hover,
+            press: pill_press,
+            border: pill_border,
+        }
+    }
+
+    fn submit(look: &KylverLook) -> Self {
+        let kit = &look.kit;
+        let submit_bg = kit.alpha(look.accent, if look.is_light { 0.16 } else { 0.22 });
+        let submit_hover = kit.alpha(look.accent, if look.is_light { 0.26 } else { 0.34 });
+        let submit_press = kit.alpha(look.accent, if look.is_light { 0.34 } else { 0.44 });
+        let submit_border = kit.alpha(look.accent, 0.50);
+        Self {
+            rest: submit_bg,
+            hover: submit_hover,
+            press: submit_press,
+            border: submit_border,
+        }
+    }
+
+    fn confirm(look: &KylverLook) -> Self {
+        let kit = &look.kit;
+        let confirm_bg = kit.alpha(look.text_danger, if look.is_light { 0.18 } else { 0.24 });
+        let confirm_hover = kit.alpha(look.text_danger, if look.is_light { 0.28 } else { 0.34 });
+        let confirm_press = kit.alpha(look.text_danger, if look.is_light { 0.36 } else { 0.44 });
+        let confirm_border = kit.alpha(look.text_danger, 0.72);
+        Self {
+            rest: confirm_bg,
+            hover: confirm_hover,
+            press: confirm_press,
+            border: confirm_border,
+        }
+    }
+
+    fn ink(&self, look: &KylverLook, preferred: Color, backdrop: Color) -> Color {
+        readable_ink_for_preferred(look, preferred, backdrop, self.rest, self.hover, self.press)
+    }
+}
+
+fn static_ink(look: &KylverLook, preferred: Color, backdrop: Color, fill: Color) -> Color {
+    readable_ink_for_preferred(look, preferred, backdrop, fill, fill, fill)
+}
+
+fn wallpaper_scrim(look: &KylverLook) -> Color {
+    if look.is_light {
+        Color {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 0.48,
+        }
+    } else {
+        Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.48,
+        }
+    }
+}
+
+fn gradient(look: &KylverLook) -> (Color, Color) {
+    let gradient_top = Color {
+        a: 1.0,
+        ..look.bg_base
+    };
+    let accent_tint_bottom = look
+        .kit
+        .alpha(look.accent, if look.is_light { 0.14 } else { 0.16 });
+    let gradient_bottom = composite_srgb_over(accent_tint_bottom, gradient_top);
+    (gradient_top, gradient_bottom)
+}
+
+fn hero_inks(look: &KylverLook, backdrop: Color) -> (Color, Color) {
+    let ink = |preferred| static_ink(look, preferred, backdrop, Color::TRANSPARENT);
+    (ink(look.text_strong), ink(look.text_muted))
+}
+
+fn alert_colors(
+    look: &KylverLook,
+    card_bg: Color,
+    tone: Color,
+    border_alpha: f32,
+) -> (Color, Color, Color) {
+    let bg = look
+        .kit
+        .alpha(tone, if look.is_light { 0.14 } else { 0.18 });
+    let border = look.kit.alpha(tone, border_alpha);
+    let ink = static_ink(look, tone, card_bg, bg);
+    (bg, border, ink)
+}
+
 impl LockScreenPalette {
     /// Derives a contrast-checked [`LockScreenPalette`] from `look`.
     #[must_use]
@@ -296,135 +391,33 @@ impl LockScreenPalette {
         let kit = &look.kit;
         let c = &kit.c;
 
-        let gradient_top = Color {
-            a: 1.0,
-            ..look.bg_base
-        };
-        let accent_tint_bottom = kit.alpha(look.accent, if look.is_light { 0.14 } else { 0.16 });
-        let gradient_bottom = composite_srgb_over(accent_tint_bottom, gradient_top);
-
-        let wallpaper_scrim = if look.is_light {
-            Color {
-                r: 1.0,
-                g: 1.0,
-                b: 1.0,
-                a: 0.48,
-            }
-        } else {
-            Color {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.48,
-            }
-        };
-
+        let (gradient_top, gradient_bottom) = gradient(look);
+        let wallpaper_scrim = wallpaper_scrim(look);
         let effective_backdrop = gradient_top;
-        let hero_clock_ink = readable_ink_for_preferred(
-            look,
-            look.text_strong,
-            effective_backdrop,
-            Color::TRANSPARENT,
-            Color::TRANSPARENT,
-            Color::TRANSPARENT,
-        );
-        let hero_date_ink = readable_ink_for_preferred(
-            look,
-            look.text_muted,
-            effective_backdrop,
-            Color::TRANSPARENT,
-            Color::TRANSPARENT,
-            Color::TRANSPARENT,
-        );
+        let (hero_clock_ink, hero_date_ink) = hero_inks(look, effective_backdrop);
 
-        let pill_alpha = if look.is_light { 0.86 } else { 0.78 };
-        let pill_bg = kit.alpha(look.bg_overlay, pill_alpha);
-        let pill_hover = kit.alpha(look.bg_elevated, (pill_alpha + 0.10).min(0.98));
-        let pill_press = kit.alpha(look.bg_raised, (pill_alpha + 0.16).min(1.0));
-        let pill_border = kit.alpha(look.border_base, if look.is_light { 0.75 } else { 0.65 });
-        let pill_ink = readable_ink_for_preferred(
-            look,
-            look.text_strong,
-            effective_backdrop,
-            pill_bg,
-            pill_hover,
-            pill_press,
-        );
-        let pill_muted_ink = readable_ink_for_preferred(
-            look,
-            look.text_muted,
-            effective_backdrop,
-            pill_bg,
-            pill_hover,
-            pill_press,
-        );
-
+        let pill = ControlFills::pill(look);
+        let pill_ink = pill.ink(look, look.text_strong, effective_backdrop);
+        let pill_muted_ink = pill.ink(look, look.text_muted, effective_backdrop);
         let card_bg =
             composite_srgb_over(look.transparency.panel_fill(c.bg_base), effective_backdrop);
         let field_bg = kit.alpha(c.layer_01, if look.is_light { 0.96 } else { 0.92 });
         let field_border = look.border_accent;
         let field_error_border = look.border_danger;
-        let field_ink = readable_ink_for_preferred(
-            look,
-            look.text_strong,
-            card_bg,
-            field_bg,
-            field_bg,
-            field_bg,
-        );
-        let field_placeholder_ink = readable_ink_for_preferred(
-            look,
-            look.text_muted,
-            card_bg,
-            field_bg,
-            field_bg,
-            field_bg,
-        );
-
+        let field_ink = static_ink(look, look.text_strong, card_bg, field_bg);
+        let field_placeholder_ink = static_ink(look, look.text_muted, card_bg, field_bg);
         let avatar_bg = kit.alpha(look.accent, if look.is_light { 0.16 } else { 0.20 });
         let avatar_ink = readable_accent_ink(look, card_bg, avatar_bg, avatar_bg, avatar_bg);
 
-        let submit_bg = kit.alpha(look.accent, if look.is_light { 0.16 } else { 0.22 });
-        let submit_hover = kit.alpha(look.accent, if look.is_light { 0.26 } else { 0.34 });
-        let submit_press = kit.alpha(look.accent, if look.is_light { 0.34 } else { 0.44 });
-        let submit_border = kit.alpha(look.accent, 0.50);
-        let submit_ink = readable_accent_ink(look, field_bg, submit_bg, submit_hover, submit_press);
+        let submit = ControlFills::submit(look);
+        let submit_ink = submit.ink(look, look.text_accent, field_bg);
 
-        let warning_bg = kit.alpha(look.text_warning, if look.is_light { 0.14 } else { 0.18 });
-        let warning_border = kit.alpha(look.text_warning, 0.50);
-        let warning_ink = readable_ink_for_preferred(
-            look,
-            look.text_warning,
-            card_bg,
-            warning_bg,
-            warning_bg,
-            warning_bg,
-        );
-
-        let error_bg = kit.alpha(look.text_danger, if look.is_light { 0.14 } else { 0.18 });
-        let error_border = kit.alpha(look.text_danger, 0.55);
-        let error_ink = readable_ink_for_preferred(
-            look,
-            look.text_danger,
-            card_bg,
-            error_bg,
-            error_bg,
-            error_bg,
-        );
-
-        let confirm_bg = kit.alpha(look.text_danger, if look.is_light { 0.18 } else { 0.24 });
-        let confirm_hover = kit.alpha(look.text_danger, if look.is_light { 0.28 } else { 0.34 });
-        let confirm_press = kit.alpha(look.text_danger, if look.is_light { 0.36 } else { 0.44 });
-        let confirm_border = kit.alpha(look.text_danger, 0.72);
-        let confirm_ink = readable_ink_for_preferred(
-            look,
-            look.text_danger,
-            effective_backdrop,
-            confirm_bg,
-            confirm_hover,
-            confirm_press,
-        );
-
+        let (warning_bg, warning_border, warning_ink) =
+            alert_colors(look, card_bg, look.text_warning, 0.50);
+        let (error_bg, error_border, error_ink) =
+            alert_colors(look, card_bg, look.text_danger, 0.55);
+        let confirm = ControlFills::confirm(look);
+        let confirm_ink = confirm.ink(look, look.text_danger, effective_backdrop);
         Self {
             gradient_top,
             gradient_bottom,
@@ -432,10 +425,10 @@ impl LockScreenPalette {
             effective_backdrop,
             hero_clock_ink,
             hero_date_ink,
-            pill_bg,
-            pill_hover,
-            pill_press,
-            pill_border,
+            pill_bg: pill.rest,
+            pill_hover: pill.hover,
+            pill_press: pill.press,
+            pill_border: pill.border,
             pill_ink,
             pill_muted_ink,
             card_bg,
@@ -446,10 +439,10 @@ impl LockScreenPalette {
             field_placeholder_ink,
             avatar_bg,
             avatar_ink,
-            submit_bg,
-            submit_hover,
-            submit_press,
-            submit_border,
+            submit_bg: submit.rest,
+            submit_hover: submit.hover,
+            submit_press: submit.press,
+            submit_border: submit.border,
             submit_ink,
             warning_bg,
             warning_border,
@@ -457,10 +450,10 @@ impl LockScreenPalette {
             error_bg,
             error_border,
             error_ink,
-            confirm_bg,
-            confirm_hover,
-            confirm_press,
-            confirm_border,
+            confirm_bg: confirm.rest,
+            confirm_hover: confirm.hover,
+            confirm_press: confirm.press,
+            confirm_border: confirm.border,
             confirm_ink,
         }
     }
@@ -484,6 +477,13 @@ pub fn lock_screen_view(state: &LockSurfaceState, _cx: &mut Cx<LockSurfaceState>
 
 /// Stateless Rune builder for Kylver's native GPU-free lock screen UI.
 pub struct LockScreenView;
+
+struct AuthCardStyle<'a> {
+    look: &'a KylverLook,
+    pal: &'a LockScreenPalette,
+    pstyle: PanelStyle,
+    inner_radius: f32,
+}
 
 impl LockScreenView {
     /// Builds the complete lock screen [`El`] tree for `state` using [`KylverLook`] derived from
@@ -621,28 +621,11 @@ impl LockScreenView {
             .fill(pal.pill_bg)
             .border(1.0, pal.pill_border);
 
-        // Optional compact media track indicator.
-        if let Some(media) = state.media.as_ref() {
-            let raw_label = media.compact_label();
-            if !raw_label.is_empty() {
-                let truncated = truncate_label(&raw_label, MAX_MEDIA_LABEL_CHARS);
-                let media_icon = if media.playing {
-                    IconName::Music
-                } else {
-                    IconName::Pause
-                };
-                strip = strip.child(
-                    row()
-                        .key("lock-media-pill")
-                        .items_center()
-                        .gap(6.0)
-                        .child(icon_el(media_icon, 14.0, pal.pill_muted_ink))
-                        .child(text(truncated).font(label_style).color(pal.pill_ink)),
-                );
-                strip = strip.child(Self::status_divider(pal.pill_border));
-            }
+        if let Some(media) = Self::media_pill(state, pal, label_style) {
+            strip = strip
+                .child(media)
+                .child(Self::status_divider(pal.pill_border));
         }
-
         // XKB keyboard layout badge.
         let layout_badge = if state.xkb_layout.trim().is_empty() {
             "US"
@@ -660,30 +643,62 @@ impl LockScreenView {
 
         // Battery pill (strictly hidden on desktops when `!battery.is_present`).
         if state.battery.is_present {
-            let pct = state.battery.percentage.clamp(0.0, 100.0).round() as u32;
-            let bat_icon = if state.battery.state.is_charging_or_full() {
-                IconName::BatteryCharging
-            } else if pct < 20 {
-                IconName::BatteryLow
-            } else {
-                IconName::Battery
-            };
             strip = strip.child(Self::status_divider(pal.pill_border));
-            strip = strip.child(
-                row()
-                    .key("lock-battery-pill")
-                    .items_center()
-                    .gap(6.0)
-                    .child(icon_el(bat_icon, 14.0, pal.pill_ink))
-                    .child(
-                        text(format!("{pct}%"))
-                            .font(label_style)
-                            .color(pal.pill_ink),
-                    ),
-            );
+            strip = strip.child(Self::battery_pill(state, pal, label_style));
         }
 
         strip
+    }
+
+    fn media_pill(
+        state: &LockSurfaceState,
+        pal: &LockScreenPalette,
+        label_style: TextStyle,
+    ) -> Option<El> {
+        let media = state.media.as_ref()?;
+        let raw_label = media.compact_label();
+        if raw_label.is_empty() {
+            return None;
+        }
+        let truncated = truncate_label(&raw_label, MAX_MEDIA_LABEL_CHARS);
+        let media_icon = if media.playing {
+            IconName::Music
+        } else {
+            IconName::Pause
+        };
+        Some(
+            row()
+                .key("lock-media-pill")
+                .items_center()
+                .gap(6.0)
+                .child(icon_el(media_icon, 14.0, pal.pill_muted_ink))
+                .child(text(truncated).font(label_style).color(pal.pill_ink)),
+        )
+    }
+
+    fn battery_pill(
+        state: &LockSurfaceState,
+        pal: &LockScreenPalette,
+        label_style: TextStyle,
+    ) -> El {
+        let pct = state.battery.percentage.clamp(0.0, 100.0).round() as u32;
+        let bat_icon = if state.battery.state.is_charging_or_full() {
+            IconName::BatteryCharging
+        } else if pct < 20 {
+            IconName::BatteryLow
+        } else {
+            IconName::Battery
+        };
+        row()
+            .key("lock-battery-pill")
+            .items_center()
+            .gap(6.0)
+            .child(icon_el(bat_icon, 14.0, pal.pill_ink))
+            .child(
+                text(format!("{pct}%"))
+                    .font(label_style)
+                    .color(pal.pill_ink),
+            )
     }
 
     fn status_divider(color: Color) -> El {
@@ -734,58 +749,21 @@ impl LockScreenView {
         let pill_radius = resolve_pill_radius(999.0, pstyle.corner_radius);
 
         let user_row = Self::build_user_identity_row(state, look, pal, pstyle);
-        let password_field = Self::build_password_field(state, look, pal, pstyle, inner_radius);
+        let style = AuthCardStyle {
+            look,
+            pal,
+            pstyle,
+            inner_radius,
+        };
+        let password_field = Self::build_password_field(state, &style);
 
         let mut children: Vec<El> = vec![user_row, password_field];
 
         if state.caps_lock {
-            let caps_style = scale_text_style(
-                TextStyle::new(12.0, 600.0).family(Family::Sans).lh(16.0),
-                pstyle.font_scale,
-            );
-            let caps_pill = row()
-                .key("lock-caps-lock-badge")
-                .items_center()
-                .gap(6.0)
-                .px(10.0)
-                .py(5.0)
-                .radius(pill_radius)
-                .fill(pal.warning_bg)
-                .border(1.0, pal.warning_border)
-                .child(icon_el(IconName::Warning, 13.0, pal.warning_ink))
-                .child(
-                    text("Caps Lock is on")
-                        .font(caps_style)
-                        .color(pal.warning_ink),
-                );
-            children.push(row().w_full().justify_start().child(caps_pill));
+            children.push(Self::caps_badge(pal, pstyle, pill_radius));
         }
-
         if let Some(err_msg) = state.error_message.as_deref() {
-            let err_style = scale_text_style(
-                TextStyle::new(12.0, 500.0).family(Family::Sans).lh(16.0),
-                pstyle.font_scale,
-            );
-            let mut banner = row()
-                .key("lock-error-banner")
-                .w_full()
-                .items_center()
-                .gap(8.0)
-                .px(12.0)
-                .py(8.0)
-                .radius(inner_radius)
-                .fill(pal.error_bg)
-                .border(1.0, pal.error_border)
-                .child(icon_el(IconName::Error, 15.0, pal.error_ink))
-                .child(text(err_msg).font(err_style).color(pal.error_ink).grow(1.0));
-            if state.failed_attempts > 1 {
-                banner = banner.child(
-                    text(format!("×{}", state.failed_attempts))
-                        .font(err_style)
-                        .color(pal.error_ink),
-                );
-            }
-            children.push(banner);
+            children.push(Self::error_banner(state, err_msg, &style));
         }
 
         // `panel_card_frame_with_effects` already applies `14.0 px` outer padding; adding `6.0 px`
@@ -813,6 +791,57 @@ impl LockScreenView {
         } else {
             card
         }
+    }
+
+    fn caps_badge(pal: &LockScreenPalette, pstyle: PanelStyle, pill_radius: f32) -> El {
+        let caps_style = scale_text_style(
+            TextStyle::new(12.0, 600.0).family(Family::Sans).lh(16.0),
+            pstyle.font_scale,
+        );
+        let caps_pill = row()
+            .key("lock-caps-lock-badge")
+            .items_center()
+            .gap(6.0)
+            .px(10.0)
+            .py(5.0)
+            .radius(pill_radius)
+            .fill(pal.warning_bg)
+            .border(1.0, pal.warning_border)
+            .child(icon_el(IconName::Warning, 13.0, pal.warning_ink))
+            .child(
+                text("Caps Lock is on")
+                    .font(caps_style)
+                    .color(pal.warning_ink),
+            );
+        row().w_full().justify_start().child(caps_pill)
+    }
+
+    fn error_banner(state: &LockSurfaceState, err_msg: &str, style: &AuthCardStyle<'_>) -> El {
+        let (pal, pstyle, inner_radius) = (style.pal, style.pstyle, style.inner_radius);
+        let err_style = scale_text_style(
+            TextStyle::new(12.0, 500.0).family(Family::Sans).lh(16.0),
+            pstyle.font_scale,
+        );
+        let mut banner = row()
+            .key("lock-error-banner")
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .px(12.0)
+            .py(8.0)
+            .radius(inner_radius)
+            .fill(pal.error_bg)
+            .border(1.0, pal.error_border)
+            .child(icon_el(IconName::Error, 15.0, pal.error_ink))
+            .child(text(err_msg).font(err_style).color(pal.error_ink).grow(1.0));
+        if state.failed_attempts > 1 {
+            banner = banner.child(
+                text(format!("×{}", state.failed_attempts))
+                    .font(err_style)
+                    .color(pal.error_ink),
+            );
+        }
+        banner
     }
 
     fn build_user_identity_row(
@@ -885,13 +914,8 @@ impl LockScreenView {
             .child(icon_el(IconName::Lock, 16.0, look.text_muted))
     }
 
-    fn build_password_field(
-        state: &LockSurfaceState,
-        look: &KylverLook,
-        pal: &LockScreenPalette,
-        pstyle: PanelStyle,
-        field_radius: f32,
-    ) -> El {
+    fn build_password_field(state: &LockSurfaceState, style: &AuthCardStyle<'_>) -> El {
+        let pal = style.pal;
         let dot_count = state.displayed_dot_count().min(MAX_DISPLAYED_PASSWORD_DOTS);
         let border_color = if state.error_message.is_some() {
             pal.field_error_border
@@ -899,6 +923,37 @@ impl LockScreenView {
             pal.field_border
         };
 
+        let input_content = Self::password_content(state, style, dot_count);
+        let submit_btn = Self::submit_button(state, style);
+        row()
+            .key("lock-password-field")
+            .w_full()
+            .h(PASSWORD_FIELD_HEIGHT)
+            .pl(12.0)
+            .pr(6.0)
+            .items_center()
+            .gap(8.0)
+            .radius(style.inner_radius)
+            .fill(pal.field_bg)
+            .border(1.5, border_color)
+            .child(input_content)
+            .child(submit_btn)
+    }
+
+    fn password_caret(look: &KylverLook) -> El {
+        el().key("lock-password-caret")
+            .w(PASSWORD_CARET_WIDTH_PX)
+            .h(18.0)
+            .radius(1.0)
+            .fill(look.accent)
+    }
+
+    fn password_content(
+        state: &LockSurfaceState,
+        style: &AuthCardStyle<'_>,
+        dot_count: usize,
+    ) -> El {
+        let (look, pal, pstyle) = (style.look, style.pal, style.pstyle);
         let text_style = scale_text_style(
             TextStyle::new(14.0, 400.0).family(Family::Sans).lh(18.0),
             pstyle.font_scale,
@@ -925,19 +980,11 @@ impl LockScreenView {
                         .color(pal.field_placeholder_ink),
                 );
         } else if dot_count == 0 {
-            input_content = input_content
-                .child(
-                    el().key("lock-password-caret")
-                        .w(PASSWORD_CARET_WIDTH_PX)
-                        .h(18.0)
-                        .radius(1.0)
-                        .fill(look.accent),
-                )
-                .child(
-                    text("Enter password")
-                        .font(text_style)
-                        .color(pal.field_placeholder_ink),
-                );
+            input_content = input_content.child(Self::password_caret(look)).child(
+                text("Enter password")
+                    .font(text_style)
+                    .color(pal.field_placeholder_ink),
+            );
         } else {
             let dot_radius = resolve_pill_radius(PASSWORD_DOT_SIZE_PX * 0.5, pstyle.corner_radius);
             for _ in 0..dot_count {
@@ -947,15 +994,13 @@ impl LockScreenView {
                         .fill(pal.field_ink),
                 );
             }
-            input_content = input_content.child(
-                el().key("lock-password-caret")
-                    .w(PASSWORD_CARET_WIDTH_PX)
-                    .h(18.0)
-                    .radius(1.0)
-                    .fill(look.accent),
-            );
+            input_content = input_content.child(Self::password_caret(look));
         }
+        input_content
+    }
 
+    fn submit_button(state: &LockSurfaceState, style: &AuthCardStyle<'_>) -> El {
+        let (look, pal, pstyle) = (style.look, style.pal, style.pstyle);
         let btn_radius = resolve_panel_radius(look.round(6.0), pstyle.corner_radius);
         let mut submit_btn = el()
             .key("lock-submit-button")
@@ -984,20 +1029,7 @@ impl LockScreenView {
                     s.push_action(LockUiAction::SubmitPassword);
                 });
         }
-
-        row()
-            .key("lock-password-field")
-            .w_full()
-            .h(PASSWORD_FIELD_HEIGHT)
-            .pl(12.0)
-            .pr(6.0)
-            .items_center()
-            .gap(8.0)
-            .radius(field_radius)
-            .fill(pal.field_bg)
-            .border(1.5, border_color)
-            .child(input_content)
-            .child(submit_btn)
+        submit_btn
     }
 
     fn build_power_pills(
@@ -1461,10 +1493,8 @@ mod tests {
 
     #[test]
     fn lock_screen_glyphs_rasterize_into_cpu_r8_atlas_for_primary_and_secondary_outputs() {
-        use kylver_protocol::shm_ring::ShmRingReader;
         use rune::FontSmoothing;
         use rune::render::Kind;
-        use rune::text::ATLAS_SIZE;
 
         let font_setup = lock_screen_font_setup();
 
@@ -1515,60 +1545,69 @@ mod tests {
                 glyph_instances.len()
             );
 
-            // Read back the uploaded R8 atlas band directly from the memfd ring slot and verify
-            // every glyph instance uses page-0 CPU bitmap masks within the uploaded row range.
-            let reader = ShmRingReader::from_fd(
-                rt.try_clone_ring_fd().expect("clone ring fd"),
-                rt.ring_byte_size() as usize,
-            )
-            .expect("open ShmRingReader");
-            let mut atlas_band = Vec::new();
-            reader
-                .read_slot_atlas_rows(
-                    meta.slot_idx as usize,
-                    meta.atlas_dirty_y_start,
-                    meta.atlas_dirty_y_end,
-                    &mut atlas_band,
-                )
-                .expect("read uploaded R8 atlas rows");
-            let non_zero_texels = atlas_band.iter().filter(|&&b| b > 0).count();
-            assert!(
-                non_zero_texels > 500,
-                "uploaded lock screen R8 glyph atlas must contain substantial glyph coverage (got {non_zero_texels} non-zero texels)"
-            );
+            assert_uploaded_glyphs(&rt, &meta, &glyph_instances);
+        }
+    }
 
-            for glyph in &glyph_instances {
-                assert_eq!(
-                    glyph.radii[3], 0.0,
-                    "FontSmoothing::Off lock glyphs must not emit GPU outline-only records"
-                );
-                assert_eq!(
-                    glyph.params[2], 0.0,
-                    "lock screen glyphs must reside on page 0 of the transported R8 atlas"
-                );
-                let uv_y = glyph.uv[1].max(0.0) as u32;
-                let span_h = if glyph.uv[3] > 0.0 {
-                    glyph.uv[3]
-                } else {
-                    glyph.rect[3]
-                }
-                .ceil() as u32;
-                assert!(
-                    uv_y >= meta.atlas_dirty_y_start
-                        && uv_y.saturating_add(span_h) <= meta.atlas_dirty_y_end.min(ATLAS_SIZE),
-                    "glyph UV rows {uv_y}..{} fall outside uploaded dirty band {}..{}",
-                    uv_y.saturating_add(span_h),
-                    meta.atlas_dirty_y_start,
-                    meta.atlas_dirty_y_end
-                );
+    fn assert_uploaded_glyphs(
+        rt: &CpuPanelRuntime<LockSurfaceState>,
+        meta: &kylver_protocol::shm_ring::FrameCommitMeta,
+        glyph_instances: &[&rune::render::Instance],
+    ) {
+        use kylver_protocol::shm_ring::ShmRingReader;
+        use rune::text::ATLAS_SIZE;
+        // Read back the uploaded R8 atlas band directly from the memfd ring slot and verify
+        // every glyph instance uses page-0 CPU bitmap masks within the uploaded row range.
+        let reader = ShmRingReader::from_fd(
+            rt.try_clone_ring_fd().expect("clone ring fd"),
+            rt.ring_byte_size() as usize,
+        )
+        .expect("open ShmRingReader");
+        let mut atlas_band = Vec::new();
+        reader
+            .read_slot_atlas_rows(
+                meta.slot_idx as usize,
+                meta.atlas_dirty_y_start,
+                meta.atlas_dirty_y_end,
+                &mut atlas_band,
+            )
+            .expect("read uploaded R8 atlas rows");
+        let non_zero_texels = atlas_band.iter().filter(|&&b| b > 0).count();
+        assert!(
+            non_zero_texels > 500,
+            "uploaded lock screen R8 glyph atlas must contain substantial glyph coverage (got {non_zero_texels} non-zero texels)"
+        );
+
+        for glyph in glyph_instances {
+            assert_eq!(
+                glyph.radii[3], 0.0,
+                "FontSmoothing::Off lock glyphs must not emit GPU outline-only records"
+            );
+            assert_eq!(
+                glyph.params[2], 0.0,
+                "lock screen glyphs must reside on page 0 of the transported R8 atlas"
+            );
+            let uv_y = glyph.uv[1].max(0.0) as u32;
+            let span_h = if glyph.uv[3] > 0.0 {
+                glyph.uv[3]
+            } else {
+                glyph.rect[3]
             }
+            .ceil() as u32;
+            assert!(
+                uv_y >= meta.atlas_dirty_y_start
+                    && uv_y.saturating_add(span_h) <= meta.atlas_dirty_y_end.min(ATLAS_SIZE),
+                "glyph UV rows {uv_y}..{} fall outside uploaded dirty band {}..{}",
+                uv_y.saturating_add(span_h),
+                meta.atlas_dirty_y_start,
+                meta.atlas_dirty_y_end
+            );
         }
     }
 
     #[test]
     fn lock_screen_4k_and_ultrawide_blurred_wallpaper_keeps_rune_ring_compact() {
         use image::{ImageBuffer, Rgba};
-        use kylver_protocol::shm_ring::{PanelGlassSpec, ShmRingReader};
         use kylver_shell_core::{
             CpuPanelRuntime, MAX_BLURRED_WALLPAPER_HEIGHT, MAX_BLURRED_WALLPAPER_WIDTH,
             WallpaperBackdrop,
@@ -1620,40 +1659,45 @@ mod tests {
                 .expect("step 4K lock frame")
                 .expect("frame meta");
 
-            // Double-buffered v2 ring must stay compact (<= 4 MiB image region per slot, <= 24 MiB
-            // total; ~17 MiB with Rune's shelf-packed atlas page vs the 73 MiB 4K ring).
-            assert!(
-                rt.ring_layout().image_region_bytes() <= 4 * 1024 * 1024,
-                "4K/ultrawide blurred lock image region must stay <= 4 MiB per slot, got {} bytes",
-                rt.ring_layout().image_region_bytes()
-            );
-            assert!(
-                (rt.ring_byte_size() as usize) <= 24 * 1024 * 1024,
-                "4K/ultrawide blurred lock ring must stay <= 24 MiB, got {} bytes",
-                rt.ring_byte_size()
-            );
-
-            let reader = ShmRingReader::from_fd(
-                rt.try_clone_ring_fd().expect("clone ring fd"),
-                rt.ring_byte_size() as usize,
-            )
-            .expect("open ShmRingReader");
-            let delta = reader
-                .read_slot_image_delta(meta.slot_idx as usize)
-                .expect("read image delta")
-                .expect("v2 ring must contain image delta");
-            assert!(
-                delta
-                    .updates
-                    .iter()
-                    .any(|u| u.active && !u.rgba.is_empty() && u.rgba.len() <= 4 * 1024 * 1024),
-                "expected active compact blurred wallpaper page (<= 4 MiB) in ImageAtlasDelta, got {:?}",
-                delta
-                    .updates
-                    .iter()
-                    .map(|u| (u.active, u.width, u.height, u.rgba.len()))
-                    .collect::<Vec<_>>()
-            );
+            assert_compact_wallpaper_ring(&rt, meta.slot_idx as usize);
         }
+    }
+
+    fn assert_compact_wallpaper_ring(rt: &CpuPanelRuntime<LockSurfaceState>, slot_idx: usize) {
+        use kylver_protocol::shm_ring::ShmRingReader;
+        // Double-buffered v2 ring must stay compact (<= 4 MiB image region per slot, <= 24 MiB
+        // total; ~17 MiB with Rune's shelf-packed atlas page vs the 73 MiB 4K ring).
+        assert!(
+            rt.ring_layout().image_region_bytes() <= 4 * 1024 * 1024,
+            "4K/ultrawide blurred lock image region must stay <= 4 MiB per slot, got {} bytes",
+            rt.ring_layout().image_region_bytes()
+        );
+        assert!(
+            (rt.ring_byte_size() as usize) <= 24 * 1024 * 1024,
+            "4K/ultrawide blurred lock ring must stay <= 24 MiB, got {} bytes",
+            rt.ring_byte_size()
+        );
+
+        let reader = ShmRingReader::from_fd(
+            rt.try_clone_ring_fd().expect("clone ring fd"),
+            rt.ring_byte_size() as usize,
+        )
+        .expect("open ShmRingReader");
+        let delta = reader
+            .read_slot_image_delta(slot_idx)
+            .expect("read image delta")
+            .expect("v2 ring must contain image delta");
+        assert!(
+            delta
+                .updates
+                .iter()
+                .any(|u| u.active && !u.rgba.is_empty() && u.rgba.len() <= 4 * 1024 * 1024),
+            "expected active compact blurred wallpaper page (<= 4 MiB) in ImageAtlasDelta, got {:?}",
+            delta
+                .updates
+                .iter()
+                .map(|u| (u.active, u.width, u.height, u.rgba.len()))
+                .collect::<Vec<_>>()
+        );
     }
 }
