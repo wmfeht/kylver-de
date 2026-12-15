@@ -634,7 +634,10 @@ impl Test for LuauScrollTest {
                     if !w.desired_pose.hover_focusable {
                         return Err(Failure::assert(
                             "scroll-pinned-floating-hover-focusable",
-                            format!("scroll pinned floating {:?} must have hover_focusable=true", w.id),
+                            format!(
+                                "scroll pinned floating {:?} must have hover_focusable=true",
+                                w.id
+                            ),
                         ));
                     }
                     if let Some(mtz) = max_tiled_z
@@ -655,7 +658,10 @@ impl Test for LuauScrollTest {
                                     "scroll-focused-floating-on-top",
                                     format!(
                                         "scroll focused pinned floating {:?} z={} <= {:?} z={}",
-                                        w.id, w.desired_pose.z_index, ow.id, ow.desired_pose.z_index
+                                        w.id,
+                                        w.desired_pose.z_index,
+                                        ow.id,
+                                        ow.desired_pose.z_index
                                     ),
                                 ));
                             }
@@ -743,7 +749,7 @@ impl Test for LuauScrollTest {
                     format!("window {:?} non-finite pose: {:?}", id, p),
                 ));
             }
-            if !p.hidden && (p.rect.width <= 0.0 || p.rect.height <= 0.0) {
+            if !crate::compositor_core::valid_pose_size(s, win) {
                 return Err(Failure::assert(
                     "pose-positive-size",
                     format!("visible window {:?} non-positive rect {:?}", id, p.rect),

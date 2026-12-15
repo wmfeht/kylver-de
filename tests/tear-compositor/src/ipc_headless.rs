@@ -166,6 +166,30 @@ impl IpcHost {
         })
     }
 
+    fn connected_name(app: &IpcApp) -> Result<String, Failure> {
+        app.state
+            .primary_output_info()
+            .map(|info| info.name.clone())
+            .ok_or_else(|| Failure::assert("primary-output", "missing headless output"))
+    }
+
+    fn self_mirror(name: String) -> MonitorCommand {
+        MonitorCommand::Set {
+            mirror_of: Some(name.clone()),
+            name,
+            width: None,
+            height: None,
+            refresh_mhz: None,
+            scale_120: None,
+            transform: None,
+            x: None,
+            y: None,
+            enabled: None,
+            vrr: None,
+            tearing: None,
+        }
+    }
+
     fn act_inner(app: &mut IpcApp, action: IpcAction) -> Result<(), Failure> {
         app.err = None;
         match action {
@@ -278,7 +302,7 @@ impl IpcHost {
                     },
                     IpcReqKind::MonitorGetConnected => ControlRequest::Monitor {
                         command: MonitorCommand::Get {
-                            name: Some(app.state.output_info.name.clone()),
+                            name: Some(Self::connected_name(app)?),
                         },
                     },
                     IpcReqKind::MonitorGetUnknown => ControlRequest::Monitor {
@@ -288,7 +312,7 @@ impl IpcHost {
                     },
                     IpcReqKind::MonitorSetValid => ControlRequest::Monitor {
                         command: MonitorCommand::Set {
-                            name: app.state.output_info.name.clone(),
+                            name: Self::connected_name(app)?,
                             width: Some(1920),
                             height: Some(1080),
                             refresh_mhz: Some(120_000),
@@ -297,20 +321,13 @@ impl IpcHost {
                             x: Some(0),
                             y: Some(0),
                             mirror_of: Some(String::new()),
+                            enabled: None,
+                            vrr: None,
+                            tearing: None,
                         },
                     },
                     IpcReqKind::MonitorSetSelfMirror => ControlRequest::Monitor {
-                        command: MonitorCommand::Set {
-                            name: app.state.output_info.name.clone(),
-                            width: None,
-                            height: None,
-                            refresh_mhz: None,
-                            scale_120: None,
-                            transform: None,
-                            x: None,
-                            y: None,
-                            mirror_of: Some(app.state.output_info.name.clone()),
-                        },
+                        command: Self::self_mirror(Self::connected_name(app)?),
                     },
                     IpcReqKind::ShellList => ControlRequest::ShellList,
                     IpcReqKind::ShellShowDisconnected => ControlRequest::ShellShow {

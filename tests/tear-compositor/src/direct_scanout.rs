@@ -127,6 +127,16 @@ pub struct ScanoutSnap {
 
 pub struct ScanoutHost;
 
+fn candidate_rect(caps: &OutputScanoutCaps, fullscreen: bool, nan_rect: bool) -> Rect {
+    if nan_rect {
+        Rect::new(f32::NAN, 0.0, 1920.0, 1080.0)
+    } else if fullscreen {
+        caps.output_rect()
+    } else {
+        Rect::new(10.0, 10.0, 800.0, 600.0)
+    }
+}
+
 fn fmt_by_idx(idx: u8) -> ScanoutFormatModifier {
     match idx % 3 {
         0 => ScanoutFormatModifier::new(DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR),
@@ -154,6 +164,8 @@ impl Host for ScanoutHost {
                 supports_explicit_sync: true,
                 has_hardware_cursor: true,
                 has_ctm_color_override: false,
+                supports_async_flip: false,
+                tearing_policy: kylver_gpu::TearingPolicy::Off,
             },
             overlay_planes: vec![
                 OverlayPlaneCaps {
@@ -209,13 +221,7 @@ impl Host for ScanoutHost {
                 supported_fmt,
                 nan_rect,
             } => {
-                let rect = if nan_rect {
-                    Rect::new(f32::NAN, 0.0, 1920.0, 1080.0)
-                } else if fullscreen {
-                    app.caps.output_rect()
-                } else {
-                    Rect::new(10.0, 10.0, 800.0, 600.0)
-                };
+                let rect = candidate_rect(&app.caps, fullscreen, nan_rect);
                 let (fourcc, modifier) = if supported_fmt {
                     (DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR)
                 } else {
@@ -239,6 +245,7 @@ impl Host for ScanoutHost {
                     has_subsurfaces_or_popups: has_popup,
                     has_active_animation_or_crossfade: animating,
                     requires_explicit_sync: explicit_sync,
+                    wants_async_flip: false,
                 });
             }
             ScanoutAction::ClearCandidates => app.candidates.clear(),

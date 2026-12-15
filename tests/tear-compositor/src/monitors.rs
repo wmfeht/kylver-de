@@ -5,6 +5,7 @@ use kylver_compositor::monitors::{
     MonitorConfigStore, SavedMonitorConfig, is_internal_connector, logical_output_size,
     transform_from_quarter_turns,
 };
+use kylver_compositor::output_registry::ManagedOutput;
 use kylver_compositor::state::KylverState;
 use kylver_core::Size;
 use serde::{Deserialize, Serialize};
@@ -74,6 +75,28 @@ pub struct MonitorSnap {
 pub struct MonitorHost;
 
 impl MonitorHost {
+    fn primary(app: &MonitorApp) -> Result<&ManagedOutput, Failure> {
+        app.state
+            .primary_output()
+            .ok_or_else(|| Failure::assert("primary-output", "missing headless output"))
+    }
+
+    fn mode_error(output: &ManagedOutput, width: u32, height: u32) -> Option<(String, String)> {
+        let mode = output.wl_output.current_mode()?;
+        if u32::try_from(mode.size.w).ok() == Some(width)
+            && u32::try_from(mode.size.h).ok() == Some(height)
+        {
+            return None;
+        }
+        Some((
+            "wayland-mode-matches-output-info".to_owned(),
+            format!(
+                "output_info is {width}x{height} but Wayland OutputMode is {}x{}",
+                mode.size.w, mode.size.h
+            ),
+        ))
+    }
+
     fn open_inner() -> Result<MonitorApp, Failure> {
         let tmp = tempfile::tempdir()
             .map_err(|e| Failure::assert("tempdir", format!("tempdir failed: {e}")))?;
@@ -140,6 +163,7 @@ impl MonitorHost {
                     x,
                     y,
                     mirror_of,
+                    ..SavedMonitorConfig::default()
                 };
                 let normalized_cfg = SavedMonitorConfig {
                     name: trimmed_name.clone(),
@@ -263,7 +287,7 @@ impl MonitorHost {
                 y,
                 mirror_of,
             } => {
-                let before = app.state.output_info.clone();
+                let before = Self::primary(app)?.info.clone();
                 let res = app.state.apply_monitor_set(
                     &name,
                     width,
@@ -274,6 +298,9 @@ impl MonitorHost {
                     x,
                     y,
                     mirror_of.clone(),
+                    None,
+                    None,
+                    None,
                 );
                 match res {
                     Ok(updated) => {
@@ -290,20 +317,10 @@ impl MonitorHost {
                         }
                         // Invariant 2: physical dimensions must fit in i32 (Wayland OutputMode uses i32)
                         // and agree with the Wayland output mode size!
-                        let wl_mode = app.state.output.current_mode();
-                        if let Some(mode) = wl_mode {
-                            if u32::try_from(mode.size.w).ok() != Some(updated.width)
-                                || u32::try_from(mode.size.h).ok() != Some(updated.height)
-                            {
-                                app.err = Some((
-                                    "wayland-mode-matches-output-info".to_owned(),
-                                    format!(
-                                        "output_info is {}x{} but Wayland OutputMode is {}x{}",
-                                        updated.width, updated.height, mode.size.w, mode.size.h
-                                    ),
-                                ));
-                                return Ok(());
-                            }
+                        app.err =
+                            Self::mode_error(Self::primary(app)?, updated.width, updated.height);
+                        if app.err.is_some() {
+                            return Ok(());
                         }
                         // Invariant 3: CoreState output_size matches logical_output_size.
                         let expected_logical = logical_output_size(
@@ -333,12 +350,12 @@ impl MonitorHost {
                     }
                     Err(_) => {
                         // On Err, output_info must remain unchanged!
-                        if app.state.output_info != before {
+                        let after = &Self::primary(app)?.info;
+                        if after != &before {
                             app.err = Some((
                                 "error-leaves-output-unchanged".to_owned(),
                                 format!(
-                                    "apply_monitor_set returned Err but mutated output_info from {before:?} to {:?}",
-                                    app.state.output_info
+                                    "apply_monitor_set returned Err but mutated output_info from {before:?} to {after:?}"
                                 ),
                             ));
                         }
@@ -381,13 +398,14 @@ impl MonitorHost {
     }
 
     fn observe_inner(app: &MonitorApp) -> Option<MonitorSnap> {
+        let info = app.state.primary_output_info()?;
         Some(MonitorSnap {
-            output_name: app.state.output_info.name.clone(),
-            output_w: app.state.output_info.width,
-            output_h: app.state.output_info.height,
-            output_scale_120: app.state.output_info.scale_120,
-            output_transform: app.state.output_info.transform,
-            output_mirror: app.state.output_info.mirror_of.clone(),
+            output_name: info.name.clone(),
+            output_w: info.width,
+            output_h: info.height,
+            output_scale_120: info.scale_120,
+            output_transform: info.transform,
+            output_mirror: info.mirror_of.clone(),
             has_pending_change: app.expected_pending.is_some(),
         })
     }

@@ -1,3 +1,5 @@
+mod direct_routes;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -80,6 +82,9 @@ impl LauncherApp {
             recent_files: self.recent.clone(),
             pins: self.pins.clone(),
             menu_tree,
+            theme_palettes: Default::default(),
+            command_history: Default::default(),
+            path_executables: Vec::new(),
         }
     }
 }
@@ -228,19 +233,11 @@ impl Host for LauncherHost {
 
                 // Resolved route invariants.
                 match &resolved {
+                    ResolvedRoute::ModalRedirect { modal_id, .. } => {
+                        direct_routes::check_modal(app, &resolved, modal_id);
+                    }
                     ResolvedRoute::BuiltInRoute(route) => {
-                        if resolved.submenu_id().is_some() {
-                            app.err = Some((
-                                "builtin-no-submenu-id".to_owned(),
-                                format!("BuiltInRoute({route:?}) returned submenu_id"),
-                            ));
-                        }
-                        if resolved.canonical_route_key() != format!("builtin:{}", route.as_str()) {
-                            app.err = Some((
-                                "builtin-canonical-key".to_owned(),
-                                format!("unexpected canonical key for {route:?}"),
-                            ));
-                        }
+                        direct_routes::check_builtin(app, &resolved, route);
                     }
                     ResolvedRoute::Submenu(path) => {
                         if path.is_empty() {
@@ -870,6 +867,7 @@ impl Test for LauncherSearchRoutesTest {
             "appearance.themes.my_custom_theme",
             "appearance.themes.theme.v2",
             "appearance.wallpapers",
+            "wallpapers",
             "style.themes",
             "power.reboot",
             "session.lock",

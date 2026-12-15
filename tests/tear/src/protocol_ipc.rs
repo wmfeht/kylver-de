@@ -10,8 +10,8 @@ use kylver_protocol::ipc::{
     CaptureStatusSnapshot, CaptureTarget, CompositorSnapshot, ControlRequest, ControlResponse,
     DecorationCommand, IpcError, LauncherAction, MonitorCommand, OutputModeSummary, OutputSummary,
     OverviewAction, OverviewSnapshot, PanelSummary, ThemeCommand, WallpaperCommand, WindowSummary,
-    WorkspaceSnapshot, bind_listener, read_request, send_request, socket_path_for_display,
-    write_response,
+    WorkspaceSnapshot, bind_listener, private_fallback_runtime_dir, read_request, send_request,
+    socket_path_for_display, write_response,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -74,6 +74,23 @@ pub enum FrameEdge {
     MissingSocketConnect,
 }
 
+fn monitor_set() -> MonitorCommand {
+    MonitorCommand::Set {
+        name: "DP-1".to_owned(),
+        width: Some(3840),
+        height: Some(2160),
+        refresh_mhz: Some(144_000),
+        scale_120: Some(180),
+        transform: Some(3),
+        x: Some(-1920),
+        y: Some(0),
+        mirror_of: Some(String::new()),
+        enabled: None,
+        vrr: None,
+        tearing: None,
+    }
+}
+
 fn build_request(kind: RequestKind) -> ControlRequest {
     match kind {
         RequestKind::Ping => ControlRequest::Ping,
@@ -125,17 +142,7 @@ fn build_request(kind: RequestKind) -> ControlRequest {
             },
         },
         RequestKind::MonitorSet => ControlRequest::Monitor {
-            command: MonitorCommand::Set {
-                name: "DP-1".to_owned(),
-                width: Some(3840),
-                height: Some(2160),
-                refresh_mhz: Some(144_000),
-                scale_120: Some(180),
-                transform: Some(3),
-                x: Some(-1920),
-                y: Some(0),
-                mirror_of: Some(String::new()),
-            },
+            command: monitor_set(),
         },
         RequestKind::ShellDispatch => ControlRequest::ShellDispatch {
             target: "bar:DP-1".to_owned(),
@@ -170,6 +177,41 @@ fn build_request(kind: RequestKind) -> ControlRequest {
         RequestKind::WorkflowReload => ControlRequest::WorkflowReload,
         RequestKind::Quit => ControlRequest::Quit,
     }
+}
+
+const STALE_FILE: &[u8] = b"stale-socket-placeholder";
+
+fn plant_stale_file(path: &Path) -> Result<(), Failure> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| Failure::assert("create-socket-dir", e.to_string()))?;
+    }
+    if path.exists() {
+        fs::remove_file(path).map_err(|e| Failure::assert("clear-stale-path", e.to_string()))?;
+    }
+    fs::write(path, STALE_FILE).map_err(|e| Failure::assert("plant-stale-file", e.to_string()))
+}
+
+fn check_regular_file_refusal(path: &Path) -> Result<(), Failure> {
+    use std::io::ErrorKind;
+
+    match bind_listener(path) {
+        Err(IpcError::Bind { source, .. }) if source.kind() == ErrorKind::InvalidInput => {}
+        other => {
+            return Err(Failure::assert(
+                "bind-refuses-regular-file",
+                format!("expected InvalidInput for regular file, got {other:?}"),
+            ));
+        }
+    }
+    if fs::read(path).as_deref().ok() != Some(STALE_FILE) {
+        return Err(Failure::assert(
+            "bind-preserves-regular-file",
+            "bind_listener changed the placeholder",
+        ));
+    }
+    // Only the fixture may remove the placeholder before the normal bind transition.
+    fs::remove_file(path).map_err(|e| Failure::assert("remove-placeholder", e.to_string()))
 }
 
 pub struct IpcApp {
@@ -215,6 +257,9 @@ impl Host for IpcHost {
                 if app.listener.is_some() {
                     return Ok(());
                 }
+                if app.sock_path.is_file() {
+                    check_regular_file_refusal(&app.sock_path)?;
+                }
                 match bind_listener(&app.sock_path) {
                     Ok(l) => app.listener = Some(l),
                     Err(e) => {
@@ -234,10 +279,7 @@ impl Host for IpcHost {
                 if app.listener.is_some() {
                     return Ok(());
                 }
-                if let Some(parent) = app.sock_path.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let _ = fs::write(&app.sock_path, b"stale-socket-placeholder");
+                plant_stale_file(&app.sock_path)?;
             }
 
             IpcModelAction::TryDoubleBind => {
@@ -471,6 +513,7 @@ impl Host for IpcHost {
                     }),
                     compositor_fps: 144,
                     compositor_cpu_tenths: 25,
+                    ..CompositorSnapshot::default()
                 };
                 let s = match serde_json::to_string(&snap) {
                     Ok(s) => s,
@@ -631,8 +674,8 @@ impl Host for IpcHost {
                 let out = socket_path_for_display(dir_ref, display.as_deref());
                 let expected_base = runtime_dir
                     .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+                    .filter(|s| !s.trim().is_empty())
+                    .map_or_else(private_fallback_runtime_dir, PathBuf::from);
                 if out.parent() != Some(expected_base.as_path()) {
                     app.err = Some((
                         "socket-path-stays-in-runtime-dir".to_owned(),
