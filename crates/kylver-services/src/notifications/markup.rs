@@ -3,35 +3,18 @@
 
 use serde::{Deserialize, Serialize};
 
-const MAX_ENTITY_PASSES: usize = 3;
+mod browser;
+mod entities;
+mod url;
+
+pub use browser::is_known_browser;
+use browser::lift_browser_origin;
+pub use entities::decode_entities_bounded;
+pub use url::validate_url;
+
 const MAX_URL_LEN: usize = 2048;
 const MAX_TAG_SCAN_LEN: usize = MAX_URL_LEN + 64;
 const MAX_BR_SCAN_LEN: usize = 16;
-
-const BROWSER_NAMES: &[&str] = &[
-    "chromium",
-    "google-chrome",
-    "google chrome",
-    "chrome",
-    "brave",
-    "brave-browser",
-    "firefox",
-    "mozilla firefox",
-    "zen",
-    "zen-browser",
-    "zen browser",
-    "vivaldi",
-    "vivaldi-stable",
-    "microsoft-edge",
-    "edge",
-    "opera",
-    "librewolf",
-    "waterfox",
-    "floorp",
-    "helium",
-    "thorium",
-    "ungoogled-chromium",
-];
 
 /// A single styled text span extracted from notification body markup.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,433 +64,66 @@ impl StyleState {
     fn current_link(&self) -> Option<&str> {
         self.links.iter().rev().find_map(|opt| opt.as_deref())
     }
-}
 
-/// Returns `true` if `app_name` or `desktop_entry` identifies a known web browser whose
-/// notifications include a leading site-origin line.
-#[must_use]
-pub fn is_known_browser(app_name: &str, desktop_entry: Option<&str>) -> bool {
-    let matches_browser = |raw: &str| {
-        let lower = raw.trim().to_ascii_lowercase();
-        if lower.is_empty() {
-            return false;
-        }
-        let stem = lower.strip_suffix(".desktop").unwrap_or(&lower);
-        BROWSER_NAMES
-            .iter()
-            .any(|&b| stem == b || stem.ends_with(&format!(".{b}")))
-    };
-    matches_browser(app_name) || desktop_entry.is_some_and(matches_browser)
-}
-
-/// Decodes common HTML/XML entities with at most 3 bounded passes so doubly-escaped payloads
-/// render cleanly without unbounded expansion.
-#[must_use]
-pub fn decode_entities_bounded(input: &str) -> String {
-    let mut current = input.to_owned();
-    for _ in 0..MAX_ENTITY_PASSES {
-        let next = decode_entities_once(&current);
-        if next == current {
-            break;
-        }
-        current = next;
+    fn matches_span(&self, span: &MarkupSpan, link: &Option<String>) -> bool {
+        span.bold == (self.bold > 0)
+            && span.italic == (self.italic > 0)
+            && span.underline == (self.underline > 0)
+            && span.strikethrough == (self.strikethrough > 0)
+            && &span.link == link
     }
-    current
-}
 
-fn decode_entities_once(input: &str) -> String {
-    if !input.contains('&') {
-        return input.to_owned();
-    }
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'&' {
-            let window_end = (i + 14).min(bytes.len());
-            if let Some(semi_rel) = bytes[i + 1..window_end].iter().position(|&b| b == b';')
-                && semi_rel > 0
-                && semi_rel <= 12
-            {
-                let entity = &input[i + 1..i + 1 + semi_rel];
-                if let Some(decoded) = decode_single_entity(entity) {
-                    out.push_str(&decoded);
-                    i += semi_rel + 2;
-                    continue;
-                }
+    fn apply(&mut self, tag: ParsedTag, spans: &mut Vec<MarkupSpan>) {
+        match tag {
+            ParsedTag::OpenBold => self.bold = self.bold.saturating_add(1),
+            ParsedTag::CloseBold => self.bold = self.bold.saturating_sub(1),
+            ParsedTag::OpenItalic => self.italic = self.italic.saturating_add(1),
+            ParsedTag::CloseItalic => self.italic = self.italic.saturating_sub(1),
+            ParsedTag::OpenUnderline => self.underline = self.underline.saturating_add(1),
+            ParsedTag::CloseUnderline => self.underline = self.underline.saturating_sub(1),
+            ParsedTag::OpenStrike => self.strikethrough = self.strikethrough.saturating_add(1),
+            ParsedTag::CloseStrike => self.strikethrough = self.strikethrough.saturating_sub(1),
+            ParsedTag::LineBreak => push_span(spans, "\n", self, None),
+            ParsedTag::OpenLink(url) => self.links.push(url),
+            ParsedTag::CloseLink => {
+                let _ = self.links.pop();
             }
         }
-        if let Some(ch) = input[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
     }
-    out
 }
 
-fn decode_single_entity(entity: &str) -> Option<String> {
-    match entity {
-        "amp" => Some("&".to_owned()),
-        "lt" => Some("<".to_owned()),
-        "gt" => Some(">".to_owned()),
-        "quot" => Some("\"".to_owned()),
-        "apos" => Some("'".to_owned()),
-        "nbsp" => Some(" ".to_owned()),
-        _ if entity.starts_with('#') => {
-            let rest = &entity[1..];
-            let code = if let Some(hex) = rest.strip_prefix('x').or_else(|| rest.strip_prefix('X'))
-            {
-                if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return None;
-                }
-                u32::from_str_radix(hex, 16).ok()?
-            } else {
-                if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                rest.parse::<u32>().ok()?
-            };
-            let ch = char::from_u32(code)?;
-            if ch == '\0' || (ch.is_control() && ch != '\n' && ch != '\t') {
-                return None;
+#[derive(Clone, Copy)]
+enum TagScan {
+    Body,
+    FirstLine,
+    BlankLine,
+}
+
+impl TagScan {
+    fn limit(self) -> usize {
+        match self {
+            Self::Body => MAX_TAG_SCAN_LEN,
+            Self::FirstLine | Self::BlankLine => MAX_BR_SCAN_LEN,
+        }
+    }
+
+    fn interrupted(self, byte: u8) -> bool {
+        byte == b'<' || (matches!(self, Self::FirstLine) && matches!(byte, b'\n' | b'\r'))
+    }
+
+    fn close(self, bytes: &[u8], open_idx: usize) -> Option<usize> {
+        let start = open_idx + 1;
+        let end = (start + self.limit()).min(bytes.len());
+        for (rel, &b) in bytes[start..end].iter().enumerate() {
+            if b == b'>' {
+                return Some(rel);
             }
-            Some(ch.to_string())
-        }
-        _ => None,
-    }
-}
-
-/// Validates a notification hyperlink URL against a strict ASCII allowlist (`http`, `https`,
-/// `mailto` only), rejecting userinfo `@` on HTTP(S), control characters, whitespace, backslashes,
-/// encoded traversal segments, and obfuscated numeric IPv4 hosts.
-#[must_use]
-pub fn validate_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_URL_LEN || !trimmed.is_ascii() {
-        return None;
-    }
-    if trimmed
-        .bytes()
-        .any(|b| b <= 0x20 || b == 0x7F || b == b'\\' || b == b'<' || b == b'>' || b == b'"')
-    {
-        return None;
-    }
-
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("%2e%2e")
-        || lower.contains("%2f..")
-        || lower.contains("..%2f")
-        || lower.contains("%5c")
-        || lower.contains("%00")
-        || lower.contains("%0a")
-        || lower.contains("%0d")
-    {
-        return None;
-    }
-
-    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "mailto:") {
-        let addr_part = rest.split('?').next().unwrap_or(rest);
-        let (local, domain) = addr_part.split_once('@')?;
-        if local.is_empty()
-            || local.starts_with('.')
-            || local.ends_with('.')
-            || local.contains("..")
-            || !local.bytes().all(is_valid_mailto_local_byte)
-        {
-            return None;
-        }
-        if domain.is_empty()
-            || domain.contains('@')
-            || !domain.contains('.')
-            || domain.starts_with('.')
-            || domain.ends_with('.')
-            || domain.contains("..")
-            || !domain
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-            || domain
-                .split('.')
-                .any(|label| label.is_empty() || label.starts_with('-') || label.ends_with('-'))
-        {
-            return None;
-        }
-        return Some(trimmed.to_owned());
-    }
-
-    let after_scheme = strip_ascii_prefix_ignore_case(trimmed, "https://")
-        .or_else(|| strip_ascii_prefix_ignore_case(trimmed, "http://"))?;
-
-    let authority_end = after_scheme
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme.len());
-    let authority = &after_scheme[..authority_end];
-    if authority.is_empty() || authority.contains('@') {
-        return None;
-    }
-
-    let host = if let Some(after_open) = authority.strip_prefix('[') {
-        let close = after_open.find(']')?;
-        let ipv6 = &after_open[..close];
-        if ipv6.is_empty() || !ipv6.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
-            return None;
-        }
-        let remainder = &after_open[close + 1..];
-        if !remainder.is_empty() {
-            let port_str = remainder.strip_prefix(':')?;
-            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+            if self.interrupted(b) {
                 return None;
             }
         }
-        ipv6
-    } else {
-        let (h, port_opt) = match authority.rsplit_once(':') {
-            Some((h, p)) if !h.contains(':') => (h, Some(p)),
-            _ => (authority, None),
-        };
-        if let Some(port_str) = port_opt
-            && (port_str.is_empty() || port_str.parse::<u16>().is_err())
-        {
-            return None;
-        }
-        if h.is_empty()
-            || h.starts_with('.')
-            || h.ends_with('.')
-            || h.contains("..")
-            || !h
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-        {
-            return None;
-        }
-        if is_obfuscated_numeric_ipv4_host(h) {
-            return None;
-        }
-        h
-    };
-
-    if host.is_empty() {
-        return None;
-    }
-
-    let path_and_more = &after_scheme[authority_end..];
-    let path_only = path_and_more
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(path_and_more);
-    if path_only.split('/').any(|seg| seg == "..") {
-        return None;
-    }
-
-    Some(trimmed.to_owned())
-}
-
-fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.as_bytes()
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
-    {
-        Some(&s[prefix.len()..])
-    } else {
         None
     }
-}
-
-fn is_valid_mailto_local_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'.' | b'!'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'/'
-                | b'='
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'{'
-                | b'|'
-                | b'}'
-                | b'~'
-        )
-}
-
-fn is_obfuscated_numeric_ipv4_host(host: &str) -> bool {
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.is_empty() {
-        return true;
-    }
-    let is_numeric_label = |label: &str| {
-        if label.is_empty() {
-            return false;
-        }
-        if let Some(hex) = label
-            .strip_prefix("0x")
-            .or_else(|| label.strip_prefix("0X"))
-        {
-            return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
-        }
-        label.bytes().all(|b| b.is_ascii_digit())
-    };
-
-    if labels.iter().all(|l| is_numeric_label(l)) {
-        if labels.len() != 4 {
-            return true;
-        }
-        for label in &labels {
-            if label.starts_with("0x") || label.starts_with("0X") {
-                return true;
-            }
-            if label.len() > 1 && label.starts_with('0') {
-                return true;
-            }
-            if label.parse::<u8>().is_err() {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn extract_host_from_url(url: &str) -> Option<String> {
-    let after = strip_ascii_prefix_ignore_case(url, "https://")
-        .or_else(|| strip_ascii_prefix_ignore_case(url, "http://"))?;
-    let authority = after.split(['/', '?', '#']).next()?;
-    if authority.is_empty() || authority.contains('@') {
-        return None;
-    }
-    let host = if let Some(after_open) = authority.strip_prefix('[') {
-        after_open.split(']').next()?
-    } else {
-        authority.split(':').next()?
-    };
-    let normalized = host.trim().to_ascii_lowercase();
-    if normalized.is_empty() {
-        return None;
-    }
-    let clean = match normalized.strip_prefix("www.") {
-        Some("") => return None,
-        Some(rest) if rest.contains('.') && !rest.starts_with('.') => rest,
-        _ => normalized.as_str(),
-    };
-    Some(clean.to_owned())
-}
-
-fn lift_browser_origin(body: &str) -> (Option<String>, &str) {
-    let trimmed = body.trim_start_matches([' ', '\t']);
-    let line_break = find_first_line_break(trimmed);
-    let (first_line, rest) = match line_break {
-        Some((end, next_start)) => (trimmed[..end].trim(), &trimmed[next_start..]),
-        None => return (None, body),
-    };
-    if first_line.is_empty() {
-        return (None, body);
-    }
-
-    if first_line.len() >= 10
-        && first_line
-            .as_bytes()
-            .get(..2)
-            .is_some_and(|head| head.eq_ignore_ascii_case(b"<a"))
-        && first_line
-            .as_bytes()
-            .get(2)
-            .is_some_and(u8::is_ascii_whitespace)
-        && let Some(open_end) = first_line.find('>')
-        && first_line
-            .as_bytes()
-            .get(first_line.len().saturating_sub(4)..)
-            .is_some_and(|tail| tail.eq_ignore_ascii_case(b"</a>"))
-    {
-        let tag_attrs = &first_line[2..open_end];
-        if let Some(href) = extract_href_attr(tag_attrs) {
-            let decoded_href = decode_entities_bounded(&href);
-            if let Some(valid_url) = validate_url(&decoded_href)
-                && let Some(host) = extract_host_from_url(&valid_url)
-            {
-                let remaining = trim_leading_blank_lines(rest);
-                return (Some(host), remaining);
-            }
-        }
-    }
-
-    if let Some(valid_url) = validate_url(&decode_entities_bounded(first_line))
-        && let Some(host) = extract_host_from_url(&valid_url)
-    {
-        let remaining = trim_leading_blank_lines(rest);
-        return (Some(host), remaining);
-    }
-
-    (None, body)
-}
-
-fn find_bounded_tag_close(bytes: &[u8], open_idx: usize, max_len: usize) -> Option<usize> {
-    let start = open_idx + 1;
-    let end = (start + max_len).min(bytes.len());
-    for (rel, &b) in bytes[start..end].iter().enumerate() {
-        if b == b'>' {
-            return Some(rel);
-        }
-        if b == b'<' {
-            return None;
-        }
-    }
-    None
-}
-
-fn find_first_line_break(s: &str) -> Option<(usize, usize)> {
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-            return Some((i, i + 2));
-        }
-        if bytes[i] == b'\n' {
-            return Some((i, i + 1));
-        }
-        if bytes[i] == b'<' {
-            let start = i + 1;
-            let end = (start + MAX_BR_SCAN_LEN).min(bytes.len());
-            for (rel, &b) in bytes[start..end].iter().enumerate() {
-                if b == b'<' || b == b'\n' || b == b'\r' {
-                    break;
-                }
-                if b == b'>' {
-                    let tag = s[start..start + rel].trim();
-                    if is_br_tag(tag) {
-                        return Some((i, start + rel + 1));
-                    }
-                    break;
-                }
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn trim_leading_blank_lines(mut s: &str) -> &str {
-    loop {
-        if let Some(rest) = s.strip_prefix("\r\n") {
-            s = rest;
-        } else if let Some(rest) = s.strip_prefix('\n') {
-            s = rest;
-        } else if s.starts_with('<')
-            && let Some(close_rel) = find_bounded_tag_close(s.as_bytes(), 0, MAX_BR_SCAN_LEN)
-            && is_br_tag(s[1..1 + close_rel].trim())
-        {
-            s = &s[2 + close_rel..];
-        } else {
-            break;
-        }
-    }
-    s
 }
 
 fn is_br_tag(tag_inner: &str) -> bool {
@@ -515,55 +131,44 @@ fn is_br_tag(tag_inner: &str) -> bool {
     clean.eq_ignore_ascii_case("br")
 }
 
-fn extract_href_attr(attrs: &str) -> Option<String> {
-    let bytes = attrs.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let name_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
-            i += 1;
-        }
-        let name = &attrs[name_start..i];
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] != b'=' {
-            continue;
-        }
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let value = if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let quote = bytes[i];
-            i += 1;
-            let val_start = i;
-            while i < bytes.len() && bytes[i] != quote {
-                i += 1;
+struct Attributes<'a>(&'a str);
+
+impl<'a> Attributes<'a> {
+    fn href(mut self) -> Option<&'a str> {
+        while !self.0.is_empty() {
+            let attrs = self.0.trim_ascii_start();
+            let end = attrs
+                .find(|c: char| c.is_ascii_whitespace() || c == '=')
+                .unwrap_or(attrs.len());
+            let name = &attrs[..end];
+            self.0 = attrs[end..].trim_ascii_start();
+            let Some(after_eq) = self.0.strip_prefix('=') else {
+                continue;
+            };
+            self.0 = after_eq.trim_ascii_start();
+            let value = self.take_value()?;
+            if name.eq_ignore_ascii_case("href") {
+                return Some(value);
             }
-            let val = &attrs[val_start..i];
-            if i < bytes.len() {
-                i += 1;
-            }
-            val
-        } else {
-            let val_start = i;
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            &attrs[val_start..i]
-        };
-        if name.eq_ignore_ascii_case("href") {
-            return Some(value.to_owned());
         }
+        None
     }
-    None
+
+    fn take_value(&mut self) -> Option<&'a str> {
+        let input = self.0;
+        let first = input.chars().next()?;
+        if matches!(first, '"' | '\'') {
+            let quoted = &input[1..];
+            let (value, tail) = quoted.split_once(first).unwrap_or((quoted, ""));
+            self.0 = tail;
+            return Some(value);
+        }
+        let end = input
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(input.len());
+        self.0 = &input[end..];
+        Some(&input[..end])
+    }
 }
 
 enum ParsedTag {
@@ -590,17 +195,23 @@ fn try_parse_allowed_tag(tag_inner: &str) -> Option<ParsedTag> {
     }
 
     if let Some(closing) = trimmed.strip_prefix('/') {
-        let name = closing.trim();
-        return match name.to_ascii_lowercase().as_str() {
-            "b" | "strong" => Some(ParsedTag::CloseBold),
-            "i" | "em" => Some(ParsedTag::CloseItalic),
-            "u" => Some(ParsedTag::CloseUnderline),
-            "s" => Some(ParsedTag::CloseStrike),
-            "a" => Some(ParsedTag::CloseLink),
-            _ => None,
-        };
+        return closing_tag(closing.trim());
     }
+    opening_tag(trimmed)
+}
 
+fn closing_tag(name: &str) -> Option<ParsedTag> {
+    match name.to_ascii_lowercase().as_str() {
+        "b" | "strong" => Some(ParsedTag::CloseBold),
+        "i" | "em" => Some(ParsedTag::CloseItalic),
+        "u" => Some(ParsedTag::CloseUnderline),
+        "s" => Some(ParsedTag::CloseStrike),
+        "a" => Some(ParsedTag::CloseLink),
+        _ => None,
+    }
+}
+
+fn opening_tag(trimmed: &str) -> Option<ParsedTag> {
     let (name, rest) = match trimmed.find(|c: char| c.is_ascii_whitespace()) {
         Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
         None => (trimmed, ""),
@@ -612,8 +223,9 @@ fn try_parse_allowed_tag(tag_inner: &str) -> Option<ParsedTag> {
         "u" if rest.is_empty() => Some(ParsedTag::OpenUnderline),
         "s" if rest.is_empty() => Some(ParsedTag::OpenStrike),
         "a" => {
-            let valid = extract_href_attr(rest)
-                .map(|raw| decode_entities_bounded(&raw))
+            let valid = Attributes(rest)
+                .href()
+                .map(decode_entities_bounded)
                 .and_then(|decoded| validate_url(&decoded));
             Some(ParsedTag::OpenLink(valid))
         }
@@ -630,28 +242,20 @@ fn push_span(
     if text.is_empty() {
         return;
     }
-    let bold = style.bold > 0;
-    let italic = style.italic > 0;
-    let underline = style.underline > 0;
-    let strikethrough = style.strikethrough > 0;
     let link = link_override.or_else(|| style.current_link().map(str::to_owned));
 
     if let Some(last) = spans.last_mut()
-        && last.bold == bold
-        && last.italic == italic
-        && last.underline == underline
-        && last.strikethrough == strikethrough
-        && last.link == link
+        && style.matches_span(last, &link)
     {
         last.text.push_str(text);
         return;
     }
     spans.push(MarkupSpan {
         text: text.to_owned(),
-        bold,
-        italic,
-        underline,
-        strikethrough,
+        bold: style.bold > 0,
+        italic: style.italic > 0,
+        underline: style.underline > 0,
+        strikethrough: style.strikethrough > 0,
         link,
     });
 }
@@ -666,90 +270,95 @@ fn emit_text_with_linkification(spans: &mut Vec<MarkupSpan>, raw_text: &str, sty
         return;
     }
 
-    let mut cursor = 0usize;
-    while cursor < decoded.len() {
-        let rest = &decoded[cursor..];
-        let next_pos = find_bare_url_start(rest);
-        let Some(rel_start) = next_pos else {
+    let mut rest = decoded.as_str();
+    while !rest.is_empty() {
+        let Some(start) = find_bare_url_start(rest.as_bytes()) else {
             push_span(spans, rest, style, None);
             break;
         };
-        let abs_start = cursor + rel_start;
-        if abs_start > cursor {
-            push_span(spans, &decoded[cursor..abs_start], style, None);
+        if start > 0 {
+            push_span(spans, &rest[..start], style, None);
         }
-        let url_slice = &decoded[abs_start..];
-        let raw_len = url_slice
-            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
-            .unwrap_or(url_slice.len());
+        let url_slice = &rest[start..];
+        let raw_len = url_slice.find(is_url_delimiter).unwrap_or(url_slice.len());
         let candidate = trim_trailing_url_punctuation(&url_slice[..raw_len]);
         if !candidate.is_empty()
             && let Some(valid) = validate_url(candidate)
         {
             push_span(spans, candidate, style, Some(valid));
-            cursor = abs_start + candidate.len();
+            rest = &url_slice[candidate.len()..];
         } else {
             let step = raw_len.max(1);
-            push_span(spans, &decoded[abs_start..abs_start + step], style, None);
-            cursor = abs_start + step;
+            push_span(spans, &url_slice[..step], style, None);
+            rest = &url_slice[step..];
         }
     }
 }
 
-fn find_bare_url_start(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    while i + 7 <= bytes.len() {
-        let at_boundary = i == 0
-            || !bytes[i - 1].is_ascii_alphanumeric()
-                && bytes[i - 1] != b'_'
-                && bytes[i - 1] != b'-';
-        if at_boundary
-            && ((i + 8 <= bytes.len() && bytes[i..i + 8].eq_ignore_ascii_case(b"https://"))
-                || bytes[i..i + 7].eq_ignore_ascii_case(b"http://"))
-        {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+fn is_url_delimiter(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'')
 }
 
-fn trim_trailing_url_punctuation(mut s: &str) -> &str {
-    let mut open_parens = 0usize;
-    let mut close_parens = 0usize;
-    let mut open_brackets = 0usize;
-    let mut close_brackets = 0usize;
-    for &b in s.as_bytes() {
-        match b {
-            b'(' => open_parens += 1,
-            b')' => close_parens += 1,
-            b'[' => open_brackets += 1,
-            b']' => close_brackets += 1,
-            _ => {}
+fn find_bare_url_start(bytes: &[u8]) -> Option<usize> {
+    (0..bytes.len().saturating_sub(6)).find(|&i| {
+        let boundary = i == 0 || !is_word_byte(bytes[i - 1]);
+        boundary && starts_http(&bytes[i..])
+    })
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+fn starts_http(bytes: &[u8]) -> bool {
+    bytes
+        .get(..8)
+        .is_some_and(|head| head.eq_ignore_ascii_case(b"https://"))
+        || bytes
+            .get(..7)
+            .is_some_and(|head| head.eq_ignore_ascii_case(b"http://"))
+}
+
+#[derive(Default)]
+struct UrlPunctuation {
+    parens: isize,
+    brackets: isize,
+}
+
+impl UrlPunctuation {
+    fn count(bytes: &[u8]) -> Self {
+        let mut balance = Self::default();
+        for &b in bytes {
+            match b {
+                b'(' => balance.parens += 1,
+                b')' => balance.parens -= 1,
+                b'[' => balance.brackets += 1,
+                b']' => balance.brackets -= 1,
+                _ => {}
+            }
         }
+        balance
     }
 
-    while let Some(last) = s.chars().last() {
-        let should_strip = match last {
+    fn strip(&mut self, last: char) -> bool {
+        match last {
             '.' | ',' | ';' | ':' | '!' | '?' => true,
-            ')' if close_parens > open_parens => {
-                close_parens -= 1;
+            ')' if self.parens < 0 => {
+                self.parens += 1;
                 true
             }
-            ']' if close_brackets > open_brackets => {
-                close_brackets -= 1;
+            ']' if self.brackets < 0 => {
+                self.brackets += 1;
                 true
             }
             _ => false,
-        };
-        if should_strip {
-            s = &s[..s.len() - last.len_utf8()];
-        } else {
-            break;
         }
     }
-    s
+}
+
+fn trim_trailing_url_punctuation(s: &str) -> &str {
+    let mut balance = UrlPunctuation::count(s.as_bytes());
+    s.trim_end_matches(|last| balance.strip(last))
 }
 
 /// Parses a Freedesktop notification body string into a sanitized [`ParsedBody`] with styled
@@ -766,49 +375,19 @@ pub fn parse_body(raw_body: &str, app_name: &str, desktop_entry: Option<&str>) -
     let mut spans: Vec<MarkupSpan> = Vec::new();
     let mut style = StyleState::default();
     let mut text_start = 0usize;
-    let bytes = effective_body.as_bytes();
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        if bytes[i] == b'<'
-            && let Some(close_rel) = find_bounded_tag_close(bytes, i, MAX_TAG_SCAN_LEN)
-        {
-            let tag_inner = &effective_body[i + 1..i + 1 + close_rel];
-            if let Some(parsed) = try_parse_allowed_tag(tag_inner) {
-                if i > text_start {
-                    emit_text_with_linkification(
-                        &mut spans,
-                        &effective_body[text_start..i],
-                        &style,
-                    );
-                }
-                match parsed {
-                    ParsedTag::OpenBold => style.bold = style.bold.saturating_add(1),
-                    ParsedTag::CloseBold => style.bold = style.bold.saturating_sub(1),
-                    ParsedTag::OpenItalic => style.italic = style.italic.saturating_add(1),
-                    ParsedTag::CloseItalic => style.italic = style.italic.saturating_sub(1),
-                    ParsedTag::OpenUnderline => style.underline = style.underline.saturating_add(1),
-                    ParsedTag::CloseUnderline => {
-                        style.underline = style.underline.saturating_sub(1);
-                    }
-                    ParsedTag::OpenStrike => {
-                        style.strikethrough = style.strikethrough.saturating_add(1);
-                    }
-                    ParsedTag::CloseStrike => {
-                        style.strikethrough = style.strikethrough.saturating_sub(1);
-                    }
-                    ParsedTag::LineBreak => push_span(&mut spans, "\n", &style, None),
-                    ParsedTag::OpenLink(url) => style.links.push(url),
-                    ParsedTag::CloseLink => {
-                        let _ = style.links.pop();
-                    }
-                }
-                i += close_rel + 2;
-                text_start = i;
-                continue;
-            }
+    for (i, _) in effective_body.match_indices('<') {
+        let Some(close_rel) = TagScan::Body.close(effective_body.as_bytes(), i) else {
+            continue;
+        };
+        let tag_inner = &effective_body[i + 1..i + 1 + close_rel];
+        let Some(parsed) = try_parse_allowed_tag(tag_inner) else {
+            continue;
+        };
+        if i > text_start {
+            emit_text_with_linkification(&mut spans, &effective_body[text_start..i], &style);
         }
-        i += 1;
+        style.apply(parsed, &mut spans);
+        text_start = i + close_rel + 2;
     }
 
     if text_start < effective_body.len() {
@@ -826,17 +405,15 @@ pub fn parse_body(raw_body: &str, app_name: &str, desktop_entry: Option<&str>) -
 fn collapse_plain_text(spans: &[MarkupSpan]) -> String {
     let mut out = String::new();
     let mut prev_space = true;
-    for span in spans {
-        for ch in span.text.chars() {
-            if ch.is_whitespace() {
-                if !prev_space {
-                    out.push(' ');
-                    prev_space = true;
-                }
-            } else {
-                out.push(ch);
-                prev_space = false;
+    for ch in spans.iter().flat_map(|span| span.text.chars()) {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
             }
+        } else {
+            out.push(ch);
+            prev_space = false;
         }
     }
     out.trim_end().to_owned()
@@ -844,7 +421,43 @@ fn collapse_plain_text(spans: &[MarkupSpan]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::url::extract_host_from_url;
     use super::*;
+
+    #[test]
+    fn malformed_entities_stay_literal_and_decoding_stops_after_three_passes() {
+        let raw = "é&&lt; &#xA;&#9; &#0; &#13; &#xD800; &#x+41; &amp;amp;amp;lt;";
+        assert_eq!(
+            decode_entities_bounded(raw),
+            "é&< \n\t &#0; &#13; &#xD800; &#x+41; &lt;"
+        );
+    }
+
+    #[test]
+    fn nested_invalid_anchor_keeps_outer_link_and_merges_identical_styles() {
+        let raw = "<a disabled HREF = 'https://one.test' href=https://two.test>\
+                   A<a href='bad'>B</a>C</a> (https://one.test/a(b)).";
+        let parsed = parse_body(raw, "Mail", None);
+        assert_eq!(parsed.spans.len(), 4);
+        assert_eq!(parsed.spans[0].text, "ABC");
+        assert_eq!(parsed.spans[0].link.as_deref(), Some("https://one.test"));
+        assert_eq!(parsed.spans[1].text, " (");
+        assert_eq!(
+            parsed.spans[2].link.as_deref(),
+            Some("https://one.test/a(b)")
+        );
+        assert_eq!(parsed.spans[3].text, ").");
+    }
+
+    #[test]
+    fn browser_break_scan_distinguishes_first_line_from_blank_lines() {
+        let parsed = parse_body("https://one.test<br/><br\n/>Hi", "Firefox", None);
+        assert_eq!(parsed.source_origin.as_deref(), Some("one.test"));
+        assert_eq!(parsed.spans[0].text, "Hi");
+        let split_tag = parse_body("https://one.test<br\n/>Hi", "Firefox", None);
+        assert_eq!(split_tag.source_origin, None);
+        assert_eq!(split_tag.body_plain, "https://one.test Hi");
+    }
 
     #[test]
     fn extract_host_strips_www_case_insensitively_without_empty_or_bare_tld() {
