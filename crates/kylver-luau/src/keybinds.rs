@@ -753,16 +753,14 @@ fn format_key_name(canonical: &str) -> String {
         "xf86screensaver" => "XF86ScreenSaver".to_owned(),
         "xf86sleep" => "XF86Sleep".to_owned(),
         "xf86poweroff" => "XF86PowerOff".to_owned(),
-        other
-            if other.starts_with('f')
-                && other.len() >= 2
-                && other[1..].bytes().all(|b| b.is_ascii_digit()) =>
-        {
-            other.to_ascii_uppercase()
-        }
-        other if other.len() == 1 => other.to_ascii_uppercase(),
+        other if is_function_key(other) || other.len() == 1 => other.to_ascii_uppercase(),
         other => other.to_owned(),
     }
+}
+
+fn is_function_key(name: &str) -> bool {
+    name.strip_prefix('f')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Detects colliding effective chords across `catalog` when `overrides` are applied.
@@ -784,13 +782,11 @@ pub fn detect_conflicts(
         }
     }
 
-    let mut conflicts = BTreeMap::new();
-    for (chord, ids) in by_chord {
-        if ids.len() > 1 {
-            conflicts.insert(format_key_chord(&chord), ids);
-        }
-    }
-    conflicts
+    by_chord
+        .into_iter()
+        .filter(|(_, ids)| ids.len() > 1)
+        .map(|(chord, ids)| (format_key_chord(&chord), ids))
+        .collect()
 }
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), LuauError> {

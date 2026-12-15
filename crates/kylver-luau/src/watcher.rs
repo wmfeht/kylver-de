@@ -37,23 +37,8 @@ impl PluginWatcher {
             }
         }
 
-        let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
-            let Ok(event) = res else {
-                return;
-            };
-            if !matches!(
-                event.kind,
-                EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-            ) {
-                return;
-            }
-            for path in event.paths {
-                if is_plugin_file(&path) {
-                    let _ = tx.send(ReloadEvent { path });
-                }
-            }
-        })
-        .map_err(|err| LuauError::Watcher(err.to_string()))?;
+        let mut watcher = notify::recommended_watcher(move |res| forward_plugin_changes(res, &tx))
+            .map_err(|err| LuauError::Watcher(err.to_string()))?;
 
         for root in &watched_roots {
             watcher
@@ -83,6 +68,23 @@ impl PluginWatcher {
             changed = true;
         }
         changed
+    }
+}
+
+fn forward_plugin_changes(result: notify::Result<Event>, tx: &mpsc::Sender<ReloadEvent>) {
+    let Ok(event) = result else {
+        return;
+    };
+    if !matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+    ) {
+        return;
+    }
+    for path in event.paths {
+        if is_plugin_file(&path) {
+            let _ = tx.send(ReloadEvent { path });
+        }
     }
 }
 
