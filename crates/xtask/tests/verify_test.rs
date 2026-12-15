@@ -59,11 +59,11 @@ struct StagingFixture {
 }
 
 impl StagingFixture {
-    fn new(prefix: &str) -> Self {
-        Self::with_destdir_name("stage", prefix)
+    fn new(prefix: impl AsRef<Path>) -> Self {
+        Self::with_destdir_name(Path::new("stage"), prefix.as_ref())
     }
 
-    fn with_destdir_name(destdir_name: &str, prefix: &str) -> Self {
+    fn with_destdir_name(destdir_name: &Path, prefix: &Path) -> Self {
         let temp = tempfile::tempdir().expect("create isolated tempdir");
         let root = temp.path().to_path_buf();
         let source_bin_dir = root.join("release-bins");
@@ -111,6 +111,19 @@ impl StagingFixture {
             destdir,
             prefix: PathBuf::from(prefix),
         }
+    }
+
+    fn verify_command(&self, destdir: &Path, repo: &Path) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_xtask"));
+        command
+            .current_dir(&self.root)
+            .args(["verify-staging", "--destdir"])
+            .arg(destdir)
+            .arg("--prefix")
+            .arg(&self.prefix)
+            .arg("--repo-root")
+            .arg(repo);
+        command
     }
 
     fn verify(&self) -> Result<String> {
@@ -190,12 +203,16 @@ fn verify_staging_passes_for_valid_destdir_install_with_all_real_assets() {
     let summary = fixture
         .verify()
         .expect("valid staged FHS tree must pass verification");
-    assert!(summary.contains("5 binaries"), "summary: {summary}");
-    assert!(summary.contains("8 asset dirs"), "summary: {summary}");
-    assert!(summary.contains("22 extensions"), "summary: {summary}");
-    assert!(summary.contains("12 sync targets"), "summary: {summary}");
-    assert!(summary.contains("4 systemd units"), "summary: {summary}");
-    assert!(summary.contains("3 D-Bus services"), "summary: {summary}");
+    for expected in [
+        "5 binaries",
+        "8 asset dirs",
+        "22 extensions",
+        "12 sync targets",
+        "4 systemd units",
+        "3 D-Bus services",
+    ] {
+        assert!(summary.contains(expected), "summary: {summary}");
+    }
 
     // Auto-detected repo_root (None) must also pass cleanly.
     let auto_args = VerifyStagingArgs {
@@ -476,10 +493,14 @@ fn verify_arch_pkg_catches_missing_pkginfo_backup_depends_and_install_scriptlet(
     )
     .expect_err("broken .PKGINFO and missing .INSTALL must fail");
     let msg = err.to_string();
-    assert!(msg.contains("backup = etc/pam.d/kylver-lock"), "msg: {msg}");
-    assert!(msg.contains("depend = pam"), "msg: {msg}");
-    assert!(msg.contains("depend = pipewire"), "msg: {msg}");
-    assert!(msg.contains("`.INSTALL`"), "msg: {msg}");
+    for expected in [
+        "backup = etc/pam.d/kylver-lock",
+        "depend = pam",
+        "depend = pipewire",
+        "`.INSTALL`",
+    ] {
+        assert!(msg.contains(expected), "msg: {msg}");
+    }
 }
 
 #[test]
@@ -556,10 +577,9 @@ fn verify_arch_pkg_catches_non_executable_binary_leaked_srcdir_dbus_case_and_bad
         msg.contains("usr/bin/kylver") && msg.contains("-rw-r--r--"),
         "msg: {msg}"
     );
-    assert!(msg.contains("srcdir"), "msg: {msg}");
-    assert!(msg.contains("/pkg/"), "msg: {msg}");
-    assert!(msg.contains("[D-Bus Service]"), "msg: {msg}");
-    assert!(msg.contains("#%PAM-1.0"), "msg: {msg}");
+    for expected in ["srcdir", "/pkg/", "[D-Bus Service]", "#%PAM-1.0"] {
+        assert!(msg.contains(expected), "msg: {msg}");
+    }
 }
 
 #[test]
@@ -690,34 +710,34 @@ fn verify_staging_catches_unexpanded_placeholder_relative_dbus_exec_and_missing_
         .verify()
         .expect_err("unexpanded placeholder and missing files must fail");
     let msg = err.to_string();
-    assert!(msg.contains("input.toml"), "msg: {msg}");
-    assert!(msg.contains("kylver-portals.conf"), "msg: {msg}");
-    assert!(msg.contains("@SHELL_BIN@"), "msg: {msg}");
-    assert!(msg.contains("absolute runtime path"), "msg: {msg}");
+    for expected in [
+        "input.toml",
+        "kylver-portals.conf",
+        "@SHELL_BIN@",
+        "absolute runtime path",
+    ] {
+        assert!(msg.contains(expected), "msg: {msg}");
+    }
 }
 
 #[test]
 fn verify_staging_handles_relative_ancestor_and_trailing_slash_destdirs() {
-    let xtask_bin = env!("CARGO_BIN_EXE_xtask");
-    let repo_str = repo_root().to_str().expect("utf8 repo root").to_owned();
+    let repo = repo_root();
+    let repo = Path::new(repo.to_str().expect("utf8 repo root"));
+    check_relative_destdirs(repo);
+    check_ancestor_destdir(repo);
+    check_absolute_trailing_slash();
+}
 
+fn check_relative_destdirs(repo: &Path) {
     // 1. Relative `--destdir kylver` and `--destdir usr` with `--prefix /usr`:
     //    valid `/usr/bin/kylver` must pass without false positives, while leaked `kylver/usr/...`
     //    or `usr/usr/...` must fail cleanly.
     for rel_name in ["kylver", "usr"] {
-        let fixture = StagingFixture::with_destdir_name(rel_name, "/usr");
+        let fixture = StagingFixture::with_destdir_name(Path::new(rel_name), Path::new("/usr"));
 
-        let ok_out = Command::new(xtask_bin)
-            .current_dir(&fixture.root)
-            .args([
-                "verify-staging",
-                "--destdir",
-                rel_name,
-                "--prefix",
-                "/usr",
-                "--repo-root",
-                &repo_str,
-            ])
+        let ok_out = fixture
+            .verify_command(Path::new(rel_name), repo)
             .output()
             .expect("run xtask verify-staging with relative destdir");
         assert!(
@@ -736,17 +756,8 @@ fn verify_staging_handles_relative_ancestor_and_trailing_slash_destdirs() {
         );
         fs::write(&unit_path, leaked).expect("write relative leak");
 
-        let fail_out = Command::new(xtask_bin)
-            .current_dir(&fixture.root)
-            .args([
-                "verify-staging",
-                "--destdir",
-                rel_name,
-                "--prefix",
-                "/usr",
-                "--repo-root",
-                &repo_str,
-            ])
+        let fail_out = fixture
+            .verify_command(Path::new(rel_name), repo)
             .output()
             .expect("run xtask verify-staging on leaked relative destdir");
         assert!(
@@ -759,21 +770,14 @@ fn verify_staging_handles_relative_ancestor_and_trailing_slash_destdirs() {
             "expected staged_prefix leak error for `{rel_name}`, got stderr={stderr}"
         );
     }
+}
 
+fn check_ancestor_destdir(repo: &Path) {
     // 2. Relative ancestor-named `--destdir opt/` (with trailing slash) and `--prefix /opt/kylver`:
     //    valid `/opt/kylver/bin/kylver` passes, while leaked `opt/opt/kylver/...` fails.
-    let opt_fixture = StagingFixture::with_destdir_name("opt", "/opt/kylver");
-    let ok_opt = Command::new(xtask_bin)
-        .current_dir(&opt_fixture.root)
-        .args([
-            "verify-staging",
-            "--destdir",
-            "opt/",
-            "--prefix",
-            "/opt/kylver",
-            "--repo-root",
-            &repo_str,
-        ])
+    let opt_fixture = StagingFixture::with_destdir_name(Path::new("opt"), Path::new("/opt/kylver"));
+    let ok_opt = opt_fixture
+        .verify_command(Path::new("opt/"), repo)
         .output()
         .expect("run verify-staging with trailing-slash destdir");
     assert!(
@@ -795,17 +799,8 @@ fn verify_staging_handles_relative_ancestor_and_trailing_slash_destdirs() {
     )
     .expect("write opt staged_prefix leak");
 
-    let fail_opt = Command::new(xtask_bin)
-        .current_dir(&opt_fixture.root)
-        .args([
-            "verify-staging",
-            "--destdir",
-            "opt/",
-            "--prefix",
-            "/opt/kylver",
-            "--repo-root",
-            &repo_str,
-        ])
+    let fail_opt = opt_fixture
+        .verify_command(Path::new("opt/"), repo)
         .output()
         .expect("run verify-staging on leaked opt/ destdir");
     assert!(!fail_opt.status.success());
@@ -814,7 +809,9 @@ fn verify_staging_handles_relative_ancestor_and_trailing_slash_destdirs() {
         opt_stderr.contains("leaks staging destdir `opt/opt/kylver`"),
         "expected opt/opt/kylver leak, got: {opt_stderr}"
     );
+}
 
+fn check_absolute_trailing_slash() {
     // 3. Absolute trailing-slash `--destdir <stage>/` passes when clean and catches leaks.
     let abs_fixture = StagingFixture::new("/usr");
     let trailing_destdir = PathBuf::from(format!("{}/", abs_fixture.destdir.display()));
@@ -906,22 +903,14 @@ fn verify_staging_rejects_symlinked_binaries_files_and_extension_directories() {
         .verify()
         .expect_err("symlinked binaries, extension dirs, and manifests must be rejected");
     let msg = err.to_string();
-    assert!(
-        msg.contains("usr/bin/kylver") && msg.contains("must be a regular file"),
-        "msg: {msg}"
-    );
-    assert!(
-        msg.contains("kylver.audio") && msg.contains("must be a real directory"),
-        "msg: {msg}"
-    );
-    assert!(
-        msg.contains("kylver.symlink-extra") && msg.contains("must be a real directory"),
-        "msg: {msg}"
-    );
-    assert!(
-        msg.contains("kylver.clock/manifest.toml") && msg.contains("must be a regular file"),
-        "msg: {msg}"
-    );
+    for (path, diagnostic) in [
+        ("usr/bin/kylver", "must be a regular file"),
+        ("kylver.audio", "must be a real directory"),
+        ("kylver.symlink-extra", "must be a real directory"),
+        ("kylver.clock/manifest.toml", "must be a regular file"),
+    ] {
+        assert!(msg.contains(path) && msg.contains(diagnostic), "msg: {msg}");
+    }
 }
 
 #[test]
