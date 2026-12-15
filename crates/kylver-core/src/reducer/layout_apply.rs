@@ -575,13 +575,12 @@ fn apply_computed_poses(
         } else if is_floating_ws {
             apply_floating_window_pose(win, pose, usable_rect, true);
         } else {
+            if !preserve_tiled_rect {
+                win.tiled_rect = pose.rect;
+                state.window_decorations.entry(id).or_default().tiled = Some(pose.decorations);
+            }
             let is_top_max = top_maximized_tiled == Some(id);
-            apply_tiled_window_pose(
-                win,
-                pose,
-                (usable_rect, preserve_tiled_rect, is_top_max),
-                &mut max_tiled_z,
-            );
+            apply_tiled_window_pose(win, pose, (usable_rect, is_top_max), &mut max_tiled_z);
         }
     }
     handled_floating
@@ -627,13 +626,10 @@ fn apply_maximized_floating_pose(
 fn apply_tiled_window_pose(
     win: &mut WindowState,
     pose: WindowPose,
-    opts: (Rect, bool, bool),
+    opts: (Rect, bool),
     max_tiled_z: &mut i32,
 ) {
-    let (usable_rect, preserve_tiled_rect, is_top_max) = opts;
-    if !preserve_tiled_rect {
-        win.tiled_rect = pose.rect;
-    }
+    let (usable_rect, is_top_max) = opts;
     if win.maximized && !win.fullscreen {
         let z = if is_top_max {
             FLOATING_BASE_Z - 1

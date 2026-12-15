@@ -4,7 +4,7 @@
 
 use std::time::Instant;
 
-use kylver_core::{Action, ResizeEdges, Size, WindowId};
+use kylver_core::{Action, DecorationStyle, ResizeEdges, Size, WindowId};
 use smithay::{
     desktop::{
         PopupGrab, PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy,
@@ -37,9 +37,9 @@ use tracing::{debug, warn};
 
 use crate::focus::FocusTarget;
 
-use super::KylverState;
+use super::{KylverState, effects::set_xdg_state_flag};
 
-type ConfigureKey = (Size, bool, bool, bool, bool);
+type ConfigureKey = (Size, Option<DecorationStyle>, bool, bool, bool, bool);
 
 fn map_xdg_resize_edge(edges: xdg_toplevel::ResizeEdge) -> Option<ResizeEdges> {
     match edges {
@@ -64,6 +64,7 @@ impl KylverState {
         self.core.window(id).map(|w| {
             (
                 w.configured_size,
+                self.core.configured_decoration(id),
                 w.activated,
                 w.configured_tiled,
                 w.configured_fullscreen,
@@ -127,52 +128,89 @@ impl KylverState {
         }
     }
 
+    pub(super) fn track_initial_maximize(&mut self, id: WindowId, requested: bool) {
+        if let Some(placement) = self.pending_toplevel_placement.get_mut(&id) {
+            placement.client_maximize = requested;
+        }
+    }
+
+    fn has_initial_maximize(&self, id: WindowId) -> bool {
+        self.pending_toplevel_placement
+            .get(&id)
+            .is_some_and(|placement| placement.client_maximize)
+    }
+
+    pub(super) fn apply_wayland_client_maximize(&mut self, id: WindowId, maximized: bool) {
+        // A redundant request must not take ownership of a user-maximized window.
+        let already_maximized = self.core.window(id).is_some_and(|w| w.maximized);
+        let client_owned = !already_maximized || self.has_initial_maximize(id);
+        self.request_client_maximized(id, maximized);
+        // Dispatch cancels any earlier intent, including when the user chose the same state.
+        self.track_initial_maximize(id, maximized && client_owned);
+    }
+
+    pub(super) fn reconcile_initial_maximize(&mut self, id: WindowId) {
+        if !self.has_initial_maximize(id) {
+            return;
+        }
+        let Some(win) = self.core.window(id) else {
+            return;
+        };
+        let maximized = self.uses_floating_placement(win);
+        if win.fullscreen {
+            self.core.set_fullscreen_restore_maximized(id, maximized);
+        } else if win.maximized != maximized {
+            self.dispatch(Action::SetMaximized { id, maximized });
+            self.track_initial_maximize(id, true);
+        }
+        self.configure_xdg_placement(id, false);
+    }
+
+    fn reply_if_unconfigured(&mut self, id: WindowId, before: Option<ConfigureKey>) {
+        if before == self.window_configure_key(id) {
+            self.configure_xdg_placement(id, true);
+        }
+    }
+
     fn handle_maximize_state_request(&mut self, surface: ToplevelSurface, maximized: bool) {
         let wl_id = surface.wl_surface().id();
         if let Some(unmapped) = self.unmapped_wayland_toplevels.get_mut(&wl_id) {
             unmapped.requested_maximized = Some(maximized);
-            surface.with_pending_state(|pending| {
-                if maximized {
-                    pending.states.set(xdg_toplevel::State::Maximized);
-                } else {
-                    pending.states.unset(xdg_toplevel::State::Maximized);
-                }
-            });
             if surface.is_initial_configure_sent() {
-                surface.send_configure();
+                self.configure_remapping_toplevel(&surface, Some(maximized));
             }
             return;
         }
-        let configured = if let Some(&id) = self.surface_to_window.get(&wl_id) {
-            let before = self.window_configure_key(id);
-            self.dispatch(Action::SetMaximized { id, maximized });
-            before != self.window_configure_key(id)
-        } else {
-            false
-        };
-        if !configured {
+        let Some(&id) = self.surface_to_window.get(&wl_id) else {
             surface.send_configure();
-        }
+            return;
+        };
+        let before = self.window_configure_key(id);
+        self.apply_wayland_client_maximize(id, maximized);
+        self.reply_if_unconfigured(id, before);
     }
 
     fn handle_fullscreen_state_request(&mut self, surface: ToplevelSurface, fullscreen: bool) {
         let wl_id = surface.wl_surface().id();
         if let Some(unmapped) = self.unmapped_wayland_toplevels.get_mut(&wl_id) {
             unmapped.requested_fullscreen = Some(fullscreen);
+            let requested_maximized = unmapped.requested_maximized;
             surface.with_pending_state(|pending| {
-                if fullscreen {
-                    pending.states.set(xdg_toplevel::State::Fullscreen);
-                } else {
-                    pending.states.unset(xdg_toplevel::State::Fullscreen);
-                }
+                set_xdg_state_flag(
+                    &mut pending.states,
+                    xdg_toplevel::State::Fullscreen,
+                    fullscreen,
+                );
             });
             if surface.is_initial_configure_sent() {
-                surface.send_configure();
+                self.configure_remapping_toplevel(&surface, requested_maximized);
             }
             return;
         }
         if let Some(&id) = self.surface_to_window.get(&wl_id) {
+            let before = self.window_configure_key(id);
             self.dispatch(Action::SetFullscreen { id, fullscreen });
+            self.reply_if_unconfigured(id, before);
         }
     }
 
@@ -361,9 +399,8 @@ impl XdgShellHandler for KylverState {
         if self.maybe_rescue_overview_close_modal_for_child(id) {
             return;
         }
-        let relocated = self.relocate_unmapped_child_to_parent_workspace(id);
-        if !relocated && self.modal_windows.contains(&id) {
-            self.apply_modal_presentation(id, &surface);
+        if !self.relocate_unmapped_child_to_parent_workspace(id) {
+            self.finish_child_placement(id, false);
         }
     }
 }
@@ -381,7 +418,7 @@ impl XdgDialogHandler for KylverState {
                 return;
             }
             let restored_maximized = was_focused && self.restore_pending_maximized_for_modal(id);
-            self.apply_modal_presentation_with_focus_hint(id, &toplevel, restored_maximized);
+            self.finish_child_placement(id, restored_maximized);
         } else {
             let was_focused = self.core.focused_window() == Some(id);
             let parent_id = self.modal_parent_window(id);

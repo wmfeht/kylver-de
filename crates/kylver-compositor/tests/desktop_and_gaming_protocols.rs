@@ -25,6 +25,8 @@ mod foreign;
 mod gaming;
 #[path = "desktop_and_gaming_protocols/geometry.rs"]
 mod geometry;
+#[path = "desktop_and_gaming_protocols/maximize.rs"]
+mod maximize;
 #[path = "desktop_and_gaming_protocols/remap.rs"]
 mod remap;
 #[path = "desktop_and_gaming_protocols/size_hints.rs"]
@@ -86,11 +88,11 @@ struct DesktopClient {
     tearing_mgr: Option<WpTearingControlManagerV1>,
     content_type_mgr: Option<WpContentTypeManagerV1>,
     outputs: Vec<wl_output::WlOutput>,
-    last_configure_serial: Option<u32>,
+    deferred_serials: std::collections::HashMap<wayland_client::backend::ObjectId, u32>,
     configure_count: usize,
     defer_ack: bool,
     last_size: (i32, i32),
-    last_states: Vec<u32>,
+    states_by_toplevel: std::collections::HashMap<wayland_client::backend::ObjectId, Vec<u32>>,
     configure_sizes_by_toplevel:
         std::collections::HashMap<wayland_client::backend::ObjectId, Vec<(i32, i32)>>,
     feedbacks: Vec<PresentationRecord>,
@@ -183,9 +185,12 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for DesktopClient {
         _: &QueueHandle<Self>,
     ) {
         if let xdg_surface::Event::Configure { serial } = ev {
-            state.last_configure_serial = Some(serial);
             state.configure_count += 1;
-            if !state.defer_ack {
+            if state.defer_ack {
+                state
+                    .deferred_serials
+                    .insert(wayland_client::Proxy::id(xdg_surf), serial);
+            } else {
                 xdg_surf.ack_configure(serial);
             }
         }
@@ -213,12 +218,15 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for DesktopClient {
                 .entry(wayland_client::Proxy::id(toplevel))
                 .or_default()
                 .push((width, height));
-            state.last_states = states
+            let flags = states
                 .as_chunks::<4>()
                 .0
                 .iter()
                 .map(|&c| u32::from_ne_bytes(c))
                 .collect();
+            state
+                .states_by_toplevel
+                .insert(wayland_client::Proxy::id(toplevel), flags);
         }
     }
 }

@@ -120,6 +120,14 @@ pub struct WindowState {
     pub size_hints: WindowSizeHints,
 }
 
+/// The tiled slot survives fullscreen and maximization. Its chrome can differ from both
+/// the current visual pose and the last configure sent to the client.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct WindowDecorations {
+    pub(crate) tiled: Option<DecorationStyle>,
+    pub(crate) configured: DecorationStyle,
+}
+
 /// Pure compositor model driven by [`crate::reduce`] / [`crate::reduce_with_layout`].
 #[derive(Debug, Clone)]
 pub struct CompositorState {
@@ -141,6 +149,7 @@ pub struct CompositorState {
     pub(crate) order: Vec<WindowId>,
     pub(crate) stash_order: Vec<WindowId>,
     pub(crate) windows: BTreeMap<WindowId, WindowState>,
+    pub(crate) window_decorations: BTreeMap<WindowId, WindowDecorations>,
     pub(crate) focused: Option<WindowId>,
     pub(crate) last_tiled_focus: BTreeMap<u32, WindowId>,
     pub(crate) last_floating_focus: BTreeMap<u32, WindowId>,
@@ -190,6 +199,7 @@ impl CompositorState {
             order: Vec::new(),
             stash_order: Vec::new(),
             windows: BTreeMap::new(),
+            window_decorations: BTreeMap::new(),
             focused: None,
             last_tiled_focus: BTreeMap::new(),
             last_floating_focus: BTreeMap::new(),
@@ -325,6 +335,12 @@ impl CompositorState {
         self.overview_saved_poses.get(&id)
     }
 
+    /// Decoration style paired with the last configured outer frame, before SSD negotiation.
+    #[must_use]
+    pub fn configured_decoration(&self, id: WindowId) -> Option<DecorationStyle> {
+        self.window_decorations.get(&id).map(|d| d.configured)
+    }
+
     /// Records or clears the active modal parent for `child` so fullscreen focus rules keep
     /// a fullscreen ancestor intact while one of its modal dialogs is focused above it.
     pub fn set_modal_parent(&mut self, child: WindowId, parent: Option<WindowId>) {
@@ -422,6 +438,37 @@ impl CompositorState {
     #[must_use]
     pub fn last_maximized_focus(&self, workspace: u32) -> Option<WindowId> {
         self.last_maximized_focus.get(&workspace).copied()
+    }
+
+    /// Reconcile the restore mode of a fullscreen window after initial placement changes.
+    /// Unlike `Action::SetMaximized`, this leaves fullscreen, its pose and focus intact.
+    pub fn set_fullscreen_restore_maximized(&mut self, id: WindowId, maximized: bool) {
+        let Some(win) = self.windows.get(&id).filter(|w| w.fullscreen && !w.stashed) else {
+            return;
+        };
+        let ws = win.workspace;
+        let usable = self.usable_rect_for_workspace(ws);
+        let Some(win) = self
+            .windows
+            .get_mut(&id)
+            .filter(|w| w.maximized != maximized)
+        else {
+            return;
+        };
+        win.maximized = maximized;
+        if maximized {
+            // On the first move from tiling there may be no floating geometry yet.
+            // The live pose is fullscreen; use the underlying slot instead.
+            let slot = win.tiled_rect;
+            let valid_slot = slot.width >= 1.0 && slot.height >= 1.0;
+            let previous = win.floating_rect.replace(usable);
+            win.pre_maximize_floating_rect = previous.or(valid_slot.then_some(slot));
+        } else {
+            win.floating_rect = win.pre_maximize_floating_rect.take();
+            if self.last_maximized_focus.get(&ws) == Some(&id) {
+                self.last_maximized_focus.remove(&ws);
+            }
+        }
     }
 
     /// Updates the outer-frame [`WindowSizeHints`] stored on `id`. Returns `true` if the

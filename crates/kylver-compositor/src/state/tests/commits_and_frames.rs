@@ -83,7 +83,7 @@ impl DesktopProtoClient {
     }
 }
 
-fn square_buffer(client: &DesktopClient, side: i32) -> WlBuffer {
+pub(super) fn square_buffer(client: &DesktopClient, side: i32) -> WlBuffer {
     let shm = client.bind::<WlShm>(1);
     let qh = client.queue.handle();
     let memfd = memfd_create(c"kylver-commit-test", MemfdFlags::CLOEXEC).expect("memfd_create");

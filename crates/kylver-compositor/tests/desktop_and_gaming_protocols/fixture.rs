@@ -106,6 +106,7 @@ impl App {
     }
 
     pub fn clear_configures(&mut self, window: &Toplevel) {
+        self.client.states_by_toplevel.remove(&window.role.id());
         self.client
             .configure_sizes_by_toplevel
             .entry(window.role.id())
@@ -124,8 +125,15 @@ impl App {
         self.configures(window)?.last().copied()
     }
 
+    pub fn states(&self, window: &Toplevel) -> &[u32] {
+        self.client
+            .states_by_toplevel
+            .get(&window.role.id())
+            .expect("expected a configure for this toplevel")
+    }
+
     pub fn resume_acks(&mut self, window: &Toplevel) {
-        if let Some(serial) = self.client.last_configure_serial {
+        if let Some(serial) = self.client.deferred_serials.remove(&window.xdg.id()) {
             window.xdg.ack_configure(serial);
         }
         self.client.defer_ack = false;

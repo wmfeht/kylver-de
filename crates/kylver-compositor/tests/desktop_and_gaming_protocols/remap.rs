@@ -1,7 +1,7 @@
 //! Unmap and remap the original role and surface through null-buffer commits.
 use super::fixture::{Desktop, Toplevel};
 use kylver_compositor::{ssd_input::build_ssd_window_spec, state::KylverState};
-use kylver_core::{Size, WindowId};
+use kylver_core::{Action, Size, WindowId};
 use smithay::{
     reexports::wayland_server::protocol::wl_surface::WlSurface, wayland::seat::WaylandFocus,
 };
@@ -263,8 +263,85 @@ fn assert_modal_restored(state: &KylverState, m_remapped: WindowId) {
     );
 }
 
+#[test]
+fn client_maximize_before_and_after_initial_remap_commit_stays_tiled() {
+    let mut desktop = Desktop::with_layout("kylver.dwindle");
+    let win = desktop.app.titled("remap-tiled");
+    desktop.map(&win, (640, 480));
+    desktop.unmap(&win);
+    let before = desktop.app.client.configure_count;
+    win.role.set_maximized();
+    desktop.pump();
+    assert_eq!(desktop.app.client.configure_count, before);
+    desktop.commit(&win);
+    let maximized = u32::from(xdg_toplevel::State::Maximized);
+    let tiled = u32::from(xdg_toplevel::State::TiledLeft);
+    assert_eq!(desktop.app.client.configure_count, before + 1);
+    assert!(!desktop.app.states(&win).contains(&maximized));
+    assert!(desktop.app.states(&win).contains(&tiled));
+    win.role.set_maximized();
+    desktop.pump();
+    assert_eq!(desktop.app.client.configure_count, before + 2);
+    assert!(!desktop.app.states(&win).contains(&maximized));
+    assert!(desktop.app.states(&win).contains(&tiled));
+    desktop.attach(&win, (640, 480));
+    let id = desktop.find_window_by_title("remap-tiled");
+    let remapped = desktop.state.core.window(id).expect("remapped");
+    assert!(remapped.configured_tiled && !remapped.maximized);
+    assert!(!desktop.app.states(&win).contains(&maximized));
+}
+
+#[test]
+fn client_maximize_on_remap_follows_the_parent_workspace() {
+    let mut desktop = Desktop::with_layout("kylver.master");
+    let parent = desktop.app.titled("parent");
+    desktop.map(&parent, (640, 480));
+    let child = desktop.app.titled("child");
+    desktop.map(&child, (320, 240));
+    desktop.unmap(&child);
+    desktop.state.dispatch(Action::SwitchWorkspace(2));
+    desktop
+        .state
+        .dispatch(Action::SetWorkspaceLayout("kylver.floating".into()));
+    child.role.set_maximized();
+    child.role.set_parent(Some(&parent.role));
+    desktop.commit(&child);
+    let maximized = u32::from(xdg_toplevel::State::Maximized);
+    assert!(!desktop.app.states(&child).contains(&maximized));
+    desktop.attach(&child, (320, 240));
+    let id = desktop.find_window_by_title("child");
+    let remapped = desktop.state.core.window(id).expect("child");
+    assert_eq!(remapped.workspace, 1);
+    assert!(!remapped.maximized);
+}
+
+#[test]
+fn client_maximize_on_remap_honors_a_floating_modal_on_a_tiling_workspace() {
+    let mut desktop = Desktop::with_layout("kylver.master");
+    let parent = desktop.app.toplevel();
+    desktop.map(&parent, (640, 480));
+    let child = desktop.app.titled("modal");
+    child.role.set_parent(Some(&parent.role));
+    let dialog = desktop.app.dialog(&child);
+    dialog.set_modal();
+    desktop.map(&child, (320, 240));
+    desktop.unmap(&child);
+    child.role.set_maximized();
+    desktop.commit(&child);
+    let maximized = u32::from(xdg_toplevel::State::Maximized);
+    assert!(desktop.app.states(&child).contains(&maximized));
+    desktop.attach(&child, (1600, 900));
+    let id = desktop.find_window_by_title("modal");
+    let remapped = desktop.state.core.window(id).expect("modal");
+    assert!(remapped.floating && remapped.maximized);
+    let original = remapped.pre_maximize_floating_rect.expect("restore rect");
+    child.role.unset_maximized();
+    desktop.pump();
+    assert_eq!(desktop.frame(id), original);
+}
+
 pub(super) fn pre_remap_requests() {
-    let mut desktop = Desktop::new(Size::new(1600, 900));
+    let mut desktop = Desktop::with_layout("kylver.floating");
 
     // Map then unmap a toplevel via null-buffer commit.
     let win = desktop.app.titled("remap-state-win");
@@ -312,9 +389,9 @@ fn request_maximize(desktop: &mut Desktop, win: &Toplevel) {
         "initial remap commit must emit exactly one configure"
     );
     assert!(
-        desktop.app.client.last_states.contains(&maximized_state),
+        desktop.app.states(win).contains(&maximized_state),
         "initial remap configure must immediately advertise Maximized, got {:?}",
-        desktop.app.client.last_states
+        desktop.app.states(win)
     );
 }
 
@@ -332,9 +409,9 @@ fn change_fullscreen(desktop: &mut Desktop, win: &Toplevel) {
         "set_fullscreen after initial remap commit must emit a configure reply"
     );
     assert!(
-        desktop.app.client.last_states.contains(&fullscreen_state),
+        desktop.app.states(win).contains(&fullscreen_state),
         "configure reply must advertise Fullscreen, got {:?}",
-        desktop.app.client.last_states
+        desktop.app.states(win)
     );
 
     let cfgs_after_fs = desktop.app.client.configure_count;
@@ -346,10 +423,10 @@ fn change_fullscreen(desktop: &mut Desktop, win: &Toplevel) {
         "unset_fullscreen after initial remap commit must emit a configure reply"
     );
     assert!(
-        !desktop.app.client.last_states.contains(&fullscreen_state)
-            && desktop.app.client.last_states.contains(&maximized_state),
+        !desktop.app.states(win).contains(&fullscreen_state)
+            && desktop.app.states(win).contains(&maximized_state),
         "configure reply after unset_fullscreen must clear Fullscreen while keeping Maximized, got {:?}",
-        desktop.app.client.last_states
+        desktop.app.states(win)
     );
 
     let cfgs_after_unfs = desktop.app.client.configure_count;
@@ -357,9 +434,9 @@ fn change_fullscreen(desktop: &mut Desktop, win: &Toplevel) {
     desktop.pump();
     assert_eq!(desktop.app.client.configure_count, cfgs_after_unfs + 1);
     assert!(
-        !desktop.app.client.last_states.contains(&maximized_state),
+        !desktop.app.states(win).contains(&maximized_state),
         "configure reply after unset_maximized must clear Maximized, got {:?}",
-        desktop.app.client.last_states
+        desktop.app.states(win)
     );
 
     // Request fullscreen again before buffer attach and verify the remapped window is fullscreen.
@@ -367,5 +444,5 @@ fn change_fullscreen(desktop: &mut Desktop, win: &Toplevel) {
     win.role.set_fullscreen(None);
     desktop.pump();
     assert_eq!(desktop.app.client.configure_count, cfgs_before_final_fs + 1);
-    assert!(desktop.app.client.last_states.contains(&fullscreen_state));
+    assert!(desktop.app.states(win).contains(&fullscreen_state));
 }

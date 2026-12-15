@@ -1,9 +1,6 @@
-//! Unmapped child relocation onto parent workspaces and pending maximized-state restoration for
-//! modal dialogs on [`KylverState`].
+//! Initial workspace routing and pending maximized-state restoration for modal dialogs.
 
 use kylver_core::{Action, WindowId};
-
-use crate::xwayland::ManagedWindow;
 
 use super::{KylverState, PendingToplevelPlacement};
 
@@ -137,9 +134,6 @@ impl KylverState {
     }
 
     pub(super) fn relocate_unmapped_child_to_parent_workspace(&mut self, id: WindowId) -> bool {
-        if !self.pending_toplevel_placement.contains_key(&id) {
-            return false;
-        }
         let Some(parent_ws) = self
             .modal_parent_window(id)
             .and_then(|pid| self.core.window(pid))
@@ -147,6 +141,27 @@ impl KylverState {
         else {
             return false;
         };
+        self.relocate_unmapped_window(id, parent_ws)
+    }
+
+    /// Route a launch or rescued dialog without treating initial placement as a user move.
+    pub(super) fn route_window_to_workspace(&mut self, id: WindowId, workspace: u32) {
+        if self.relocate_unmapped_window(id, workspace) {
+            return;
+        }
+        if !self.window_is_on_workspace(id, workspace) {
+            self.dispatch(Action::MoveWindowsToWorkspace {
+                windows: vec![id],
+                workspace,
+            });
+        }
+        self.finish_child_placement(id, false);
+    }
+
+    fn relocate_unmapped_window(&mut self, id: WindowId, parent_ws: u32) -> bool {
+        if !self.pending_toplevel_placement.contains_key(&id) {
+            return false;
+        }
         let Some(win_ws) = self.core.window(id).map(|w| w.workspace) else {
             return false;
         };
@@ -173,11 +188,7 @@ impl KylverState {
         self.reset_relocated_placement_entries(&to_move, parent_ws, restore_focus);
 
         for &wid in &to_move {
-            if self.modal_windows.contains(&wid)
-                && let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&wid).cloned()
-            {
-                self.apply_modal_presentation(wid, &toplevel);
-            }
+            self.finish_child_placement(wid, false);
         }
         true
     }

@@ -2,7 +2,7 @@
 
 use super::ManagedWindow;
 use crate::{focus::FocusTarget, state::KylverState};
-use kylver_core::{Action, ResizeEdges};
+use kylver_core::{Action, ResizeEdges, WindowId};
 use smithay::{
     reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
     utils::SERIAL_COUNTER,
@@ -80,17 +80,51 @@ impl KylverState {
 
     pub(super) fn set_x11_maximized(&mut self, window: &X11Surface, maximized: bool) {
         if let Some(&id) = self.x11_to_window.get(&window.window_id()) {
-            self.dispatch(Action::SetMaximized { id, maximized });
+            self.apply_managed_x11_maximize(id, maximized);
         } else {
+            // Smithay also uses this state for pre-map toggle/remove requests.
             let _ = window.set_maximized(maximized);
             self.sync_x11_geometries();
         }
     }
 
+    pub(super) fn apply_managed_x11_maximize(&mut self, id: WindowId, maximized: bool) {
+        self.request_client_maximized(id, maximized);
+        self.reconcile_x11_modes(id);
+    }
+
     pub(super) fn set_x11_fullscreen(&mut self, window: &X11Surface, fullscreen: bool) {
-        let _ = window.set_fullscreen(fullscreen);
         if let Some(&id) = self.x11_to_window.get(&window.window_id()) {
             self.dispatch(Action::SetFullscreen { id, fullscreen });
+            self.reconcile_x11_modes(id);
+        } else {
+            let _ = window.set_fullscreen(fullscreen);
+        }
+    }
+
+    fn reconcile_x11_modes(&mut self, id: WindowId) {
+        let Some(ManagedWindow::X11(window)) = self.windows.get(&id) else {
+            return;
+        };
+        let Some(win) = self.core.window(id) else {
+            return;
+        };
+        let fullscreen = win.fullscreen;
+        let maximized = win.maximized && !fullscreen;
+        // Suppressed configures still change EWMH state. Record that change so cancellation
+        // compares against the advertised modes and Smithay accepts the next ADD.
+        if win.configured_maximized != maximized || win.configured_fullscreen != fullscreen {
+            self.core.prepare_placement_configure(id);
+        }
+        Self::sync_x11_modes(window, fullscreen, maximized);
+    }
+
+    pub(crate) fn sync_x11_modes(window: &X11Surface, fullscreen: bool, maximized: bool) {
+        if window.is_fullscreen() != fullscreen {
+            let _ = window.set_fullscreen(fullscreen);
+        }
+        if window.is_maximized() != maximized {
+            let _ = window.set_maximized(maximized);
         }
     }
 

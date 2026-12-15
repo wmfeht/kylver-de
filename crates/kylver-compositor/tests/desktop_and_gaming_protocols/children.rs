@@ -1,7 +1,7 @@
 //! Issue #78: children follow their parent's workspace and output without stealing focus.
 use super::fixture::{Desktop, Toplevel};
 use kylver_compositor::{focus::FocusTarget, state::KylverState};
-use kylver_core::{Action, OutputId, Rect, Size, WindowId, WindowState};
+use kylver_core::{Action, DecorationStyle, OutputId, Rect, Size, WindowId, WindowState};
 use kylver_protocol::ipc::{OutputModeSummary, OutputSummary};
 use wayland_protocols::xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1;
 
@@ -9,7 +9,7 @@ struct Children {
     modal_id: WindowId,
     non_modal_id: WindowId,
     _dialog: XdgDialogV1,
-    _modal: Toplevel,
+    modal: Toplevel,
     _non_modal: Toplevel,
 }
 
@@ -38,7 +38,7 @@ fn open_children(
         modal_id,
         non_modal_id,
         _dialog: m_dlg,
-        _modal: m_window,
+        modal: m_window,
         _non_modal: t_window,
     }
 }
@@ -66,6 +66,9 @@ pub(super) fn preserve_workspace_focus() {
     //    so naive fallback to the last window in order cannot mask focus restoration bugs.
     desktop.state.dispatch(Action::SwitchWorkspace(2));
     assert_eq!(desktop.state.core.active_workspace(), 2);
+    desktop
+        .state
+        .dispatch(Action::SetWorkspaceLayout("kylver.master".into()));
 
     let w2a_window = desktop.app.titled("ws2-a");
     desktop.map(&w2a_window, (640, 480));
@@ -120,10 +123,19 @@ pub(super) fn preserve_workspace_focus() {
 }
 
 fn switch_back_to_family(desktop: &mut Desktop, parent_id: WindowId, children: &Children) {
+    let modal_id = children.modal_id;
+    let frame = desktop
+        .state
+        .core
+        .window(modal_id)
+        .expect("hidden modal")
+        .floating_rect
+        .expect("hidden frame");
+    desktop.app.clear_configures(&children.modal);
     desktop.state.dispatch(Action::SwitchWorkspace(1));
+    desktop.pump();
     assert_eq!(desktop.state.core.active_workspace(), 1);
     assert_family_workspace(&desktop.state, parent_id, children);
-    let modal_id = children.modal_id;
     assert_eq!(
         desktop.state.core.focused_window(),
         Some(modal_id),
@@ -133,6 +145,12 @@ fn switch_back_to_family(desktop: &mut Desktop, parent_id: WindowId, children: &
         !desktop.state.core.window(modal_id).expect("m").urgent,
         "focusing modal M upon switching to workspace 1 must clear urgency"
     );
+    assert_eq!(desktop.frame(modal_id), frame);
+    let content = desktop.insets(modal_id).content_rect(frame);
+    let reply = desktop.app.last_configure(&children.modal).expect("focus");
+    assert_eq!(reply, (content.width as i32, content.height as i32));
+    desktop.attach(&children.modal, reply);
+    assert_eq!(desktop.frame(modal_id), frame);
 }
 
 fn assert_family_workspace(state: &KylverState, parent_id: WindowId, children: &Children) {
@@ -169,6 +187,15 @@ fn assert_background_children(state: &KylverState, children: &Children, parent_r
     // M MUST be centered on P's rect (80, 70, 760, 500) -> center (460, 320), clamped inside
     // workspace 1's usable rect [0..1600, 36..900].
     let m_rect = m_win.floating_rect.expect("modal floating rect");
+    // The child was tiled when configured, but became a hidden floating modal before map.
+    assert_eq!(m_win.committed_size, Size::new(360, 220));
+    let chrome = kylver_ssd::compute_ssd_insets(
+        DecorationStyle::FloatingTitlebar,
+        kylver_ssd::SsdWindowState::Normal,
+        &state.theme_store.snapshot().tokens,
+    );
+    assert_eq!(m_rect.width, 360.0 + chrome.horizontal());
+    assert_eq!(m_rect.height, 220.0 + chrome.vertical());
     assert_centered(m_rect, parent_rect, "modal M");
     assert!(m_rect.x >= 0.0 && m_rect.x + m_rect.width <= 1600.0);
     assert!(m_rect.y >= 36.0 && m_rect.y + m_rect.height <= 900.0);
@@ -488,7 +515,7 @@ pub(super) fn preserve_maximized() {
     let w2_window = desktop.app.titled("ws2-maximized");
     desktop.map(&w2_window, (1600, 900));
     let w2_id = desktop.find_window_by_title("ws2-maximized");
-    w2_window.role.set_maximized();
+    desktop.state.dispatch(Action::ToggleMaximize);
     desktop.pump();
     assert!(desktop.state.core.window(w2_id).expect("w2").maximized);
     assert_eq!(desktop.state.core.focused_window(), Some(w2_id));
