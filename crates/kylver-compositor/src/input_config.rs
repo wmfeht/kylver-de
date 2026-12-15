@@ -95,28 +95,19 @@ impl fmt::Display for DeviceKind {
 /// 8. `Unknown`
 #[must_use]
 pub fn classify_device_kind(caps: &[DeviceCapability], tap_finger_count: u32) -> DeviceKind {
-    let has = |target: DeviceCapability| caps.contains(&target);
-
-    if has(DeviceCapability::TabletTool) {
-        DeviceKind::TabletTool
-    } else if has(DeviceCapability::TabletPad) {
-        DeviceKind::TabletPad
-    } else if has(DeviceCapability::Touch) {
-        DeviceKind::Touch
-    } else if has(DeviceCapability::Pointer) {
-        if tap_finger_count > 0 {
-            DeviceKind::Touchpad
-        } else {
-            DeviceKind::Pointer
-        }
-    } else if has(DeviceCapability::Keyboard) {
-        DeviceKind::Keyboard
-    } else if has(DeviceCapability::Gesture) {
-        DeviceKind::Gesture
-    } else if has(DeviceCapability::Switch) {
-        DeviceKind::Switch
-    } else {
-        DeviceKind::Unknown
+    let priority = [
+        (DeviceCapability::TabletTool, DeviceKind::TabletTool),
+        (DeviceCapability::TabletPad, DeviceKind::TabletPad),
+        (DeviceCapability::Touch, DeviceKind::Touch),
+        (DeviceCapability::Pointer, DeviceKind::Pointer),
+        (DeviceCapability::Keyboard, DeviceKind::Keyboard),
+        (DeviceCapability::Gesture, DeviceKind::Gesture),
+        (DeviceCapability::Switch, DeviceKind::Switch),
+    ];
+    match priority.into_iter().find(|(cap, _)| caps.contains(cap)) {
+        Some((_, DeviceKind::Pointer)) if tap_finger_count > 0 => DeviceKind::Touchpad,
+        Some((_, kind)) => kind,
+        None => DeviceKind::Unknown,
     }
 }
 
@@ -257,47 +248,21 @@ impl Default for ResolvedDeviceSettings {
 /// - `vendor_id` and `product_id` match exact numeric USB/PCI identifiers.
 #[must_use]
 pub fn device_override_matches(override_cfg: &DeviceOverrideConfig, meta: &DeviceMetadata) -> bool {
-    let match_name = override_cfg
-        .match_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let sysname = override_cfg
-        .sysname
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let name = non_blank(override_cfg.match_name.as_deref());
+    let sysname = non_blank(override_cfg.sysname.as_deref());
+    let vendor = override_cfg.vendor_id;
+    let product = override_cfg.product_id;
+    let has_criteria = name.or(sysname).is_some() || vendor.or(product).is_some();
 
-    if match_name.is_none()
-        && sysname.is_none()
-        && override_cfg.vendor_id.is_none()
-        && override_cfg.product_id.is_none()
-    {
-        return false;
-    }
+    has_criteria
+        && name.is_none_or(|pattern| device_pattern_matches(pattern, &meta.name))
+        && sysname.is_none_or(|pattern| device_pattern_matches(pattern, &meta.sysname))
+        && vendor.is_none_or(|id| meta.vendor_id == id)
+        && product.is_none_or(|id| meta.product_id == id)
+}
 
-    if let Some(pattern) = match_name
-        && !device_pattern_matches(pattern, &meta.name)
-    {
-        return false;
-    }
-    if let Some(pattern) = sysname
-        && !device_pattern_matches(pattern, &meta.sysname)
-    {
-        return false;
-    }
-    if let Some(vid) = override_cfg.vendor_id
-        && meta.vendor_id != vid
-    {
-        return false;
-    }
-    if let Some(pid) = override_cfg.product_id
-        && meta.product_id != pid
-    {
-        return false;
-    }
-
-    true
+fn non_blank(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
 }
 
 /// Purely resolves effective per-device `libinput` and compositor settings for `meta` from
@@ -318,7 +283,17 @@ pub fn resolve_device_settings(
     config: &InputConfig,
     meta: &DeviceMetadata,
 ) -> ResolvedDeviceSettings {
-    let mut resolved = match meta.kind {
+    let mut resolved = base_settings(config, meta.kind);
+    for rule in &config.devices {
+        if device_override_matches(rule, meta) {
+            resolved.apply_override(rule);
+        }
+    }
+    resolved
+}
+
+fn base_settings(config: &InputConfig, kind: DeviceKind) -> ResolvedDeviceSettings {
+    match kind {
         DeviceKind::Touchpad => {
             let tp = &config.touchpad;
             ResolvedDeviceSettings {
@@ -359,70 +334,39 @@ pub fn resolve_device_settings(
         | DeviceKind::Gesture
         | DeviceKind::Switch
         | DeviceKind::Unknown => ResolvedDeviceSettings::default(),
-    };
+    }
+}
 
-    for ov in &config.devices {
-        if !device_override_matches(ov, meta) {
-            continue;
-        }
-        if let Some(v) = ov.tap {
-            resolved.tap = Some(v);
-        }
-        if let Some(v) = ov.tap_button_map {
-            resolved.tap_button_map = Some(v);
-        }
-        if let Some(v) = ov.tap_and_drag {
-            resolved.tap_and_drag = Some(v);
-        }
-        if let Some(v) = ov.tap_drag_lock {
-            resolved.tap_drag_lock = Some(v);
-        }
-        if let Some(v) = ov.natural_scroll {
-            resolved.natural_scroll = Some(v);
-        }
-        if let Some(v) = ov.click_method {
-            resolved.click_method = Some(v);
-        }
-        if let Some(v) = ov.scroll_method {
-            resolved.scroll_method = Some(v);
-        }
-        if let Some(v) = ov.dwt {
-            resolved.dwt = Some(v);
-        }
-        if let Some(v) = ov.dwtp {
-            resolved.dwtp = Some(v);
-        }
-        if let Some(v) = ov.accel_speed {
-            resolved.accel_speed = Some(sanitize_accel_speed(v));
-        }
-        if let Some(v) = ov.accel_profile {
-            resolved.accel_profile = Some(v);
-        }
-        if let Some(v) = ov.middle_emulation {
-            resolved.middle_emulation = Some(v);
-        }
-        if let Some(v) = ov.left_handed {
-            resolved.left_handed = Some(v);
-        }
+impl ResolvedDeviceSettings {
+    fn apply_override(&mut self, ov: &DeviceOverrideConfig) {
+        self.tap = ov.tap.or(self.tap);
+        self.tap_button_map = ov.tap_button_map.or(self.tap_button_map);
+        self.tap_and_drag = ov.tap_and_drag.or(self.tap_and_drag);
+        self.tap_drag_lock = ov.tap_drag_lock.or(self.tap_drag_lock);
+        self.natural_scroll = ov.natural_scroll.or(self.natural_scroll);
+        self.click_method = ov.click_method.or(self.click_method);
+        self.scroll_method = ov.scroll_method.or(self.scroll_method);
+        self.dwt = ov.dwt.or(self.dwt);
+        self.dwtp = ov.dwtp.or(self.dwtp);
+        self.accel_speed = ov
+            .accel_speed
+            .map(sanitize_accel_speed)
+            .or(self.accel_speed);
+        self.accel_profile = ov.accel_profile.or(self.accel_profile);
+        self.middle_emulation = ov.middle_emulation.or(self.middle_emulation);
+        self.left_handed = ov.left_handed.or(self.left_handed);
         if let Some(v) = ov.scroll_factor {
-            resolved.scroll_factor = sanitize_scroll_factor(v);
+            self.scroll_factor = sanitize_scroll_factor(v);
         }
-        if let Some(output) = ov
-            .mapped_output
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            resolved.mapped_output = Some(output.to_owned());
+        if let Some(output) = non_blank(ov.mapped_output.as_deref()) {
+            self.mapped_output = Some(output.to_owned());
         }
         if let Some(matrix) = ov.calibration_matrix
             && matrix.iter().all(|v| v.is_finite())
         {
-            resolved.calibration_matrix = Some(matrix);
+            self.calibration_matrix = Some(matrix);
         }
     }
-
-    resolved
 }
 
 /// Applies resolved settings to a live `libinput` [`input::Device`], guarding every setter with
@@ -439,33 +383,52 @@ pub fn apply_settings_to_libinput_device(
     settings: &ResolvedDeviceSettings,
 ) {
     if device.config_tap_finger_count() > 0 {
-        if let Some(enabled) = settings.tap {
-            log_config_result(device.config_tap_set_enabled(enabled), device, "tap");
-        }
-        if let Some(map) = settings.tap_button_map {
-            let libinput_map = to_libinput_tap_button_map(map);
-            log_config_result(
-                device.config_tap_set_button_map(libinput_map),
-                device,
-                "tap_button_map",
-            );
-        }
-        if let Some(enabled) = settings.tap_and_drag {
-            log_config_result(
-                device.config_tap_set_drag_enabled(enabled),
-                device,
-                "tap_and_drag",
-            );
-        }
-        if let Some(enabled) = settings.tap_drag_lock {
-            log_config_result(
-                device.config_tap_set_drag_lock_enabled(enabled),
-                device,
-                "tap_drag_lock",
-            );
-        }
+        apply_tapping(device, settings);
     }
+    apply_click_and_scroll(device, settings);
+    if let Some(enabled) = settings.dwt
+        && device.config_dwt_is_available()
+    {
+        log_config_result(device.config_dwt_set_enabled(enabled), device, "dwt");
+    }
+    if device.config_accel_is_available() {
+        apply_acceleration(device, settings);
+    }
+    apply_buttons(device, settings);
+    if device.config_calibration_has_matrix() {
+        apply_calibration(device, settings.calibration_matrix);
+    }
+}
 
+fn apply_tapping(device: &mut input::Device, settings: &ResolvedDeviceSettings) {
+    if let Some(enabled) = settings.tap {
+        log_config_result(device.config_tap_set_enabled(enabled), device, "tap");
+    }
+    if let Some(map) = settings.tap_button_map {
+        let libinput_map = to_libinput_tap_button_map(map);
+        log_config_result(
+            device.config_tap_set_button_map(libinput_map),
+            device,
+            "tap_button_map",
+        );
+    }
+    if let Some(enabled) = settings.tap_and_drag {
+        log_config_result(
+            device.config_tap_set_drag_enabled(enabled),
+            device,
+            "tap_and_drag",
+        );
+    }
+    if let Some(enabled) = settings.tap_drag_lock {
+        log_config_result(
+            device.config_tap_set_drag_lock_enabled(enabled),
+            device,
+            "tap_drag_lock",
+        );
+    }
+}
+
+fn apply_click_and_scroll(device: &mut input::Device, settings: &ResolvedDeviceSettings) {
     if let Some(enabled) = settings.natural_scroll
         && device.config_scroll_has_natural_scroll()
     {
@@ -477,95 +440,98 @@ pub fn apply_settings_to_libinput_device(
     }
 
     if let Some(method) = settings.click_method {
-        let supported_methods = device.config_click_methods();
-        match to_libinput_click_method(method) {
-            Some(libinput_method) if supported_methods.contains(&libinput_method) => {
-                log_config_result(
-                    device.config_click_set_method(libinput_method),
-                    device,
-                    "click_method",
-                );
-            }
-            Some(_) => {
-                debug!(
-                    sysname = device.sysname(),
-                    name = device.name(),
-                    click_method = %method,
-                    "click method not supported by libinput device; skipping"
-                );
-            }
-            None if !supported_methods.is_empty() => {
-                debug!(
-                    sysname = device.sysname(),
-                    name = device.name(),
-                    "libinput 0.9 bindings do not expose ClickMethod::None; leaving click method unchanged"
-                );
-            }
-            None => {}
-        }
+        apply_click_method(device, method);
     }
-
     if let Some(method) = settings.scroll_method {
-        let supported_methods = device.config_scroll_methods();
-        let libinput_method = to_libinput_scroll_method(method);
-        // `input` 0.9's `config_scroll_methods()` tests `bitmask & 0 != 0` for `NoScroll` so
-        // `NoScroll` is never pushed into the Vec, even though `libinput` always permits
-        // disabling scrolling on any device with configurable scroll methods.
-        let is_supported = if libinput_method == input::ScrollMethod::NoScroll {
-            !supported_methods.is_empty()
-        } else {
-            supported_methods.contains(&libinput_method)
-        };
-        if is_supported {
+        apply_scroll_method(device, method);
+    }
+}
+
+fn apply_click_method(device: &mut input::Device, method: ClickMethod) {
+    let supported_methods = device.config_click_methods();
+    match to_libinput_click_method(method) {
+        Some(libinput_method) if supported_methods.contains(&libinput_method) => {
             log_config_result(
-                device.config_scroll_set_method(libinput_method),
+                device.config_click_set_method(libinput_method),
                 device,
-                "scroll_method",
+                "click_method",
+            );
+        }
+        Some(_) => {
+            debug!(
+                sysname = device.sysname(),
+                name = device.name(),
+                click_method = %method,
+                "click method not supported by libinput device; skipping"
+            );
+        }
+        None if !supported_methods.is_empty() => {
+            debug!(
+                sysname = device.sysname(),
+                name = device.name(),
+                "libinput 0.9 bindings do not expose ClickMethod::None; leaving click method unchanged"
+            );
+        }
+        None => {}
+    }
+}
+
+fn apply_scroll_method(device: &mut input::Device, method: ScrollMethod) {
+    let supported_methods = device.config_scroll_methods();
+    let libinput_method = to_libinput_scroll_method(method);
+    // `input` 0.9's `config_scroll_methods()` tests `bitmask & 0 != 0` for `NoScroll` so
+    // `NoScroll` is never pushed into the Vec, even though `libinput` always permits
+    // disabling scrolling on any device with configurable scroll methods.
+    let is_supported = if libinput_method == input::ScrollMethod::NoScroll {
+        !supported_methods.is_empty()
+    } else {
+        supported_methods.contains(&libinput_method)
+    };
+    if is_supported {
+        log_config_result(
+            device.config_scroll_set_method(libinput_method),
+            device,
+            "scroll_method",
+        );
+    } else {
+        debug!(
+            sysname = device.sysname(),
+            name = device.name(),
+            scroll_method = %method,
+            "scroll method not supported by libinput device; skipping"
+        );
+    }
+}
+
+fn apply_acceleration(device: &mut input::Device, settings: &ResolvedDeviceSettings) {
+    if let Some(speed) = settings.accel_speed {
+        let clamped = sanitize_accel_speed(speed);
+        log_config_result(
+            device.config_accel_set_speed(clamped),
+            device,
+            "accel_speed",
+        );
+    }
+    if let Some(profile) = settings.accel_profile {
+        let libinput_profile = to_libinput_accel_profile(profile);
+        if device.config_accel_profiles().contains(&libinput_profile) {
+            log_config_result(
+                device.config_accel_set_profile(libinput_profile),
+                device,
+                "accel_profile",
             );
         } else {
             debug!(
                 sysname = device.sysname(),
                 name = device.name(),
-                scroll_method = %method,
-                "scroll method not supported by libinput device; skipping"
+                accel_profile = %profile,
+                "accel profile not supported by libinput device; skipping"
             );
         }
     }
+}
 
-    if let Some(enabled) = settings.dwt
-        && device.config_dwt_is_available()
-    {
-        log_config_result(device.config_dwt_set_enabled(enabled), device, "dwt");
-    }
-
-    if device.config_accel_is_available() {
-        if let Some(speed) = settings.accel_speed {
-            let clamped = sanitize_accel_speed(speed);
-            log_config_result(
-                device.config_accel_set_speed(clamped),
-                device,
-                "accel_speed",
-            );
-        }
-        if let Some(profile) = settings.accel_profile {
-            let libinput_profile = to_libinput_accel_profile(profile);
-            if device.config_accel_profiles().contains(&libinput_profile) {
-                log_config_result(
-                    device.config_accel_set_profile(libinput_profile),
-                    device,
-                    "accel_profile",
-                );
-            } else {
-                debug!(
-                    sysname = device.sysname(),
-                    name = device.name(),
-                    accel_profile = %profile,
-                    "accel profile not supported by libinput device; skipping"
-                );
-            }
-        }
-    }
-
+fn apply_buttons(device: &mut input::Device, settings: &ResolvedDeviceSettings) {
     if let Some(enabled) = settings.middle_emulation
         && device.config_middle_emulation_is_available()
     {
@@ -585,28 +551,25 @@ pub fn apply_settings_to_libinput_device(
             "left_handed",
         );
     }
+}
 
-    if device.config_calibration_has_matrix() {
-        if let Some(matrix) = settings.calibration_matrix
-            && matrix.iter().all(|v| v.is_finite())
-        {
-            log_config_result(
-                device.config_calibration_set_matrix(matrix),
-                device,
-                "calibration_matrix",
-            );
-        } else if settings.calibration_matrix.is_none() {
-            let default_matrix = device.config_calibration_default_matrix();
-            if device.config_calibration_matrix() != default_matrix {
-                let restore = default_matrix.unwrap_or(IDENTITY_CALIBRATION_MATRIX);
-                log_config_result(
-                    device.config_calibration_set_matrix(restore),
-                    device,
-                    "calibration_matrix",
-                );
+fn apply_calibration(device: &mut input::Device, matrix: Option<[f32; 6]>) {
+    let matrix = match matrix {
+        Some(matrix) if matrix.iter().all(|v| v.is_finite()) => matrix,
+        Some(_) => return,
+        None => {
+            let default = device.config_calibration_default_matrix();
+            if device.config_calibration_matrix() == default {
+                return;
             }
+            default.unwrap_or(IDENTITY_CALIBRATION_MATRIX)
         }
-    }
+    };
+    log_config_result(
+        device.config_calibration_set_matrix(matrix),
+        device,
+        "calibration_matrix",
+    );
 }
 
 /// Internal entry stored per connected `libinput` device inside [`DeviceRegistry`].
@@ -806,131 +769,167 @@ mod tests {
 
     use super::*;
 
-    fn sample_touchpad() -> DeviceMetadata {
+    fn sample_device(
+        kind: DeviceKind,
+        sysname: &str,
+        name: &str,
+        ids: (u32, u32),
+    ) -> DeviceMetadata {
         DeviceMetadata {
-            sysname: "event6".to_owned(),
-            name: "SynPS/2 Synaptics TouchPad".to_owned(),
-            kind: DeviceKind::Touchpad,
-            vendor_id: 0x0002,
-            product_id: 0x0007,
-            tap_supported: true,
-            natural_scroll_supported: true,
+            sysname: sysname.to_owned(),
+            name: name.to_owned(),
+            kind,
+            vendor_id: ids.0,
+            product_id: ids.1,
+            tap_supported: kind == DeviceKind::Touchpad,
+            natural_scroll_supported: matches!(kind, DeviceKind::Touchpad | DeviceKind::Pointer),
         }
+    }
+
+    fn sample_touchpad() -> DeviceMetadata {
+        sample_device(
+            DeviceKind::Touchpad,
+            "event6",
+            "SynPS/2 Synaptics TouchPad",
+            (0x0002, 0x0007),
+        )
     }
 
     fn sample_mouse() -> DeviceMetadata {
-        DeviceMetadata {
-            sysname: "event4".to_owned(),
-            name: "Logitech MX Master 3S".to_owned(),
-            kind: DeviceKind::Pointer,
-            vendor_id: 0x046d,
-            product_id: 0x4082,
-            tap_supported: false,
-            natural_scroll_supported: true,
-        }
+        sample_device(
+            DeviceKind::Pointer,
+            "event4",
+            "Logitech MX Master 3S",
+            (0x046d, 0x4082),
+        )
     }
 
     fn sample_touchscreen() -> DeviceMetadata {
-        DeviceMetadata {
-            sysname: "event9".to_owned(),
-            name: "ELAN Touchscreen".to_owned(),
-            kind: DeviceKind::Touch,
-            vendor_id: 0x04f3,
-            product_id: 0x2a10,
-            tap_supported: false,
-            natural_scroll_supported: false,
-        }
+        sample_device(
+            DeviceKind::Touch,
+            "event9",
+            "ELAN Touchscreen",
+            (0x04f3, 0x2a10),
+        )
     }
 
     fn sample_tablet_pen() -> DeviceMetadata {
-        DeviceMetadata {
-            sysname: "event12".to_owned(),
-            name: "Wacom Intuos Pro M Pen".to_owned(),
-            kind: DeviceKind::TabletTool,
-            vendor_id: 0x056a,
-            product_id: 0x0357,
-            tap_supported: false,
-            natural_scroll_supported: false,
-        }
+        sample_device(
+            DeviceKind::TabletTool,
+            "event12",
+            "Wacom Intuos Pro M Pen",
+            (0x056a, 0x0357),
+        )
     }
 
     fn sample_keyboard() -> DeviceMetadata {
-        DeviceMetadata {
-            sysname: "event3".to_owned(),
-            name: "AT Translated Set 2 keyboard".to_owned(),
-            kind: DeviceKind::Keyboard,
-            vendor_id: 0x0001,
-            product_id: 0x0001,
-            tap_supported: false,
-            natural_scroll_supported: false,
-        }
+        sample_device(
+            DeviceKind::Keyboard,
+            "event3",
+            "AT Translated Set 2 keyboard",
+            (0x0001, 0x0001),
+        )
     }
 
     #[test]
     fn classify_device_kind_distinguishes_all_hardware_classes_and_multi_capability_devices() {
-        // Touchpad: Pointer + Gesture with tap support.
-        assert_eq!(
-            classify_device_kind(&[DeviceCapability::Pointer, DeviceCapability::Gesture], 3),
-            DeviceKind::Touchpad
-        );
-        // Standard mouse: Pointer without tap support.
-        assert_eq!(
-            classify_device_kind(&[DeviceCapability::Pointer], 0),
-            DeviceKind::Pointer
-        );
-        // Gaming mouse exposing Pointer + Keyboard (macro keys) classifies as Pointer.
-        assert_eq!(
-            classify_device_kind(&[DeviceCapability::Keyboard, DeviceCapability::Pointer], 0),
-            DeviceKind::Pointer
-        );
-        // Touchscreen (even if also advertising Gesture or Pointer) classifies as Touch.
-        assert_eq!(
-            classify_device_kind(&[DeviceCapability::Touch, DeviceCapability::Gesture], 0),
-            DeviceKind::Touch
-        );
-        // Graphics tablet stylus (even if also advertising Pointer) classifies as TabletTool.
-        assert_eq!(
-            classify_device_kind(
-                &[DeviceCapability::Pointer, DeviceCapability::TabletTool],
-                0
-            ),
-            DeviceKind::TabletTool
-        );
-        // Graphics tablet pad (even if also advertising Keyboard) classifies as TabletPad.
-        assert_eq!(
-            classify_device_kind(
-                &[DeviceCapability::Keyboard, DeviceCapability::TabletPad],
-                0
-            ),
-            DeviceKind::TabletPad
-        );
-        // Keyboard (even if also advertising Switch) classifies as Keyboard.
-        assert_eq!(
-            classify_device_kind(&[DeviceCapability::Keyboard, DeviceCapability::Switch], 0),
-            DeviceKind::Keyboard
-        );
-        // Gesture-only, Switch-only, and capability-less devices.
-        assert_eq!(
-            classify_device_kind(&[DeviceCapability::Gesture], 0),
-            DeviceKind::Gesture
-        );
-        assert_eq!(
-            classify_device_kind(&[DeviceCapability::Switch], 0),
-            DeviceKind::Switch
-        );
-        assert_eq!(classify_device_kind(&[], 0), DeviceKind::Unknown);
+        use DeviceCapability as Cap;
+        for (caps, fingers, expected) in [
+            (&[Cap::Pointer, Cap::Gesture][..], 3, DeviceKind::Touchpad),
+            (&[Cap::Pointer], 0, DeviceKind::Pointer),
+            (&[Cap::Keyboard, Cap::Pointer], 0, DeviceKind::Pointer),
+            (&[Cap::Touch, Cap::Gesture], 0, DeviceKind::Touch),
+            (&[Cap::Pointer, Cap::TabletTool], 0, DeviceKind::TabletTool),
+            (&[Cap::Keyboard, Cap::TabletPad], 0, DeviceKind::TabletPad),
+            (&[Cap::Keyboard, Cap::Switch], 0, DeviceKind::Keyboard),
+            (&[Cap::Gesture], 0, DeviceKind::Gesture),
+            (&[Cap::Switch], 0, DeviceKind::Switch),
+            (&[], 0, DeviceKind::Unknown),
+        ] {
+            assert_eq!(classify_device_kind(caps, fingers), expected, "{caps:?}");
+        }
+    }
 
-        // Verify canonical string representations match IPC expectations.
-        assert_eq!(DeviceKind::Keyboard.as_str(), "keyboard");
-        assert_eq!(DeviceKind::Touchpad.as_str(), "touchpad");
-        assert_eq!(DeviceKind::Pointer.as_str(), "pointer");
-        assert_eq!(DeviceKind::Touch.as_str(), "touch");
-        assert_eq!(DeviceKind::TabletTool.as_str(), "tablet-tool");
-        assert_eq!(DeviceKind::TabletPad.as_str(), "tablet-pad");
-        assert_eq!(DeviceKind::Gesture.as_str(), "gesture");
-        assert_eq!(DeviceKind::Switch.as_str(), "switch");
-        assert_eq!(DeviceKind::Unknown.as_str(), "unknown");
+    #[test]
+    fn device_kinds_have_canonical_ipc_names() {
+        for (kind, name) in [
+            (DeviceKind::Keyboard, "keyboard"),
+            (DeviceKind::Touchpad, "touchpad"),
+            (DeviceKind::Pointer, "pointer"),
+            (DeviceKind::Touch, "touch"),
+            (DeviceKind::TabletTool, "tablet-tool"),
+            (DeviceKind::TabletPad, "tablet-pad"),
+            (DeviceKind::Gesture, "gesture"),
+            (DeviceKind::Switch, "switch"),
+            (DeviceKind::Unknown, "unknown"),
+        ] {
+            assert_eq!(kind.as_str(), name);
+        }
         assert_eq!(DeviceKind::Touchpad.to_string(), "touchpad");
+    }
+
+    fn assert_touchpad_taps(tp: &ResolvedDeviceSettings) {
+        assert_eq!(tp.tap, Some(false));
+        assert_eq!(tp.tap_button_map, Some(TapButtonMap::Lmr));
+        let drag = (tp.tap_and_drag, tp.tap_drag_lock);
+        assert_eq!(drag, (Some(false), Some(true)));
+    }
+
+    fn assert_touchpad_gestures(tp: &ResolvedDeviceSettings) {
+        assert_eq!(tp.natural_scroll, Some(false));
+        assert_eq!(tp.click_method, Some(ClickMethod::ButtonAreas));
+        assert_eq!(tp.scroll_method, Some(ScrollMethod::Edge));
+        assert_touchpad_inhibition(tp, Some(false));
+    }
+
+    fn assert_touchpad_inhibition(settings: &ResolvedDeviceSettings, expected: Option<bool>) {
+        assert_eq!(settings.dwt, expected);
+        assert_eq!(settings.dwtp, expected);
+    }
+
+    fn assert_flat_left_handed(tp: &ResolvedDeviceSettings) {
+        assert_eq!(tp.accel_profile, Some(AccelProfile::Flat));
+        assert_eq!(tp.middle_emulation, Some(true));
+        assert_eq!(tp.left_handed, Some(true));
+    }
+
+    fn assert_no_tapping(mouse: &ResolvedDeviceSettings) {
+        assert_eq!(mouse.tap, None);
+        assert_eq!(mouse.tap_button_map, None);
+        let drag = (mouse.tap_and_drag, mouse.tap_drag_lock);
+        assert_eq!(drag, (None, None));
+    }
+
+    fn assert_no_touchpad_methods(mouse: &ResolvedDeviceSettings) {
+        assert_eq!(mouse.click_method, None);
+        assert_eq!(mouse.scroll_method, None);
+        assert_touchpad_inhibition(mouse, None);
+    }
+
+    fn assert_mouse_buttons(mouse: &ResolvedDeviceSettings, left_handed: bool) {
+        assert_eq!(mouse.middle_emulation, Some(true));
+        assert_eq!(mouse.left_handed, Some(left_handed));
+    }
+
+    fn assert_touch_mapping(touch: &ResolvedDeviceSettings) {
+        assert_eq!(touch.mapped_output.as_deref(), Some("eDP-1"));
+        assert_eq!(
+            touch.calibration_matrix,
+            Some([0.0, -1.0, 1.0, 1.0, 0.0, 0.0])
+        );
+    }
+
+    fn assert_trackpoint_has_no_touchpad_settings(tp_point: &ResolvedDeviceSettings) {
+        assert_eq!(tp_point.tap, None);
+        assert_eq!(tp_point.click_method, None);
+        assert_eq!(tp_point.dwt, None);
+    }
+
+    fn assert_untracked_defaults(registry: &DeviceRegistry) {
+        assert!(
+            (registry.scroll_factor_for_sysname("event4") - DEFAULT_SCROLL_FACTOR).abs() < 1e-9
+        );
+        assert_eq!(registry.mapped_output_for_sysname("event4"), None);
     }
 
     #[test]
@@ -964,37 +963,21 @@ mod tests {
         };
 
         let tp = resolve_device_settings(&config, &sample_touchpad());
-        assert_eq!(tp.tap, Some(false));
-        assert_eq!(tp.tap_button_map, Some(TapButtonMap::Lmr));
-        assert_eq!(tp.tap_and_drag, Some(false));
-        assert_eq!(tp.tap_drag_lock, Some(true));
-        assert_eq!(tp.natural_scroll, Some(false));
-        assert_eq!(tp.click_method, Some(ClickMethod::ButtonAreas));
-        assert_eq!(tp.scroll_method, Some(ScrollMethod::Edge));
-        assert_eq!(tp.dwt, Some(false));
-        assert_eq!(tp.dwtp, Some(false));
+        assert_touchpad_taps(&tp);
+        assert_touchpad_gestures(&tp);
         assert_eq!(tp.accel_speed, Some(0.45));
-        assert_eq!(tp.accel_profile, Some(AccelProfile::Flat));
-        assert_eq!(tp.middle_emulation, Some(true));
-        assert_eq!(tp.left_handed, Some(true));
+        assert_flat_left_handed(&tp);
         assert!((tp.scroll_factor - 1.75).abs() < 1e-9);
         assert_eq!(tp.mapped_output, None);
         assert_eq!(tp.calibration_matrix, None);
 
         let mouse = resolve_device_settings(&config, &sample_mouse());
-        assert_eq!(mouse.tap, None);
-        assert_eq!(mouse.tap_button_map, None);
-        assert_eq!(mouse.tap_and_drag, None);
-        assert_eq!(mouse.tap_drag_lock, None);
-        assert_eq!(mouse.click_method, None);
-        assert_eq!(mouse.scroll_method, None);
-        assert_eq!(mouse.dwt, None);
-        assert_eq!(mouse.dwtp, None);
+        assert_no_tapping(&mouse);
+        assert_no_touchpad_methods(&mouse);
         assert_eq!(mouse.natural_scroll, Some(true));
         assert_eq!(mouse.accel_speed, Some(-0.25));
         assert_eq!(mouse.accel_profile, Some(AccelProfile::Flat));
-        assert_eq!(mouse.middle_emulation, Some(true));
-        assert_eq!(mouse.left_handed, Some(true));
+        assert_mouse_buttons(&mouse, true);
         assert!((mouse.scroll_factor - 2.5).abs() < 1e-9);
 
         // Keyboards, touchscreens, and tablets start neutral until matched by `[[device]]`.
@@ -1061,8 +1044,7 @@ mod tests {
         assert_eq!(mouse.accel_profile, Some(AccelProfile::Flat));
         assert_eq!(mouse.accel_speed, Some(0.35));
         assert_eq!(mouse.natural_scroll, Some(true));
-        assert_eq!(mouse.middle_emulation, Some(true));
-        assert_eq!(mouse.left_handed, Some(false));
+        assert_mouse_buttons(&mouse, false);
         assert!((mouse.scroll_factor - 2.25).abs() < 1e-9);
         assert_eq!(mouse.mapped_output, None);
 
@@ -1125,11 +1107,7 @@ mod tests {
         assert_eq!(mouse.scroll_factor, MIN_SCROLL_FACTOR);
 
         let touch = resolve_device_settings(&config, &sample_touchscreen());
-        assert_eq!(touch.mapped_output.as_deref(), Some("eDP-1"));
-        assert_eq!(
-            touch.calibration_matrix,
-            Some([0.0, -1.0, 1.0, 1.0, 0.0, 0.0])
-        );
+        assert_touch_mapping(&touch);
         assert_eq!(touch.scroll_factor, MAX_SCROLL_FACTOR);
         assert_eq!(touch.accel_speed, Some(MIN_ACCEL_SPEED));
 
@@ -1141,15 +1119,12 @@ mod tests {
 
     #[test]
     fn touchpad_and_trackpoint_overrides_apply_all_knob_fields_and_sanitize_non_finite_overrides() {
-        let trackpoint = DeviceMetadata {
-            sysname: "event7".to_owned(),
-            name: "TPPS/2 Elan TrackPoint".to_owned(),
-            kind: DeviceKind::Pointer,
-            vendor_id: 0x0002,
-            product_id: 0x000a,
-            tap_supported: false,
-            natural_scroll_supported: true,
-        };
+        let trackpoint = sample_device(
+            DeviceKind::Pointer,
+            "event7",
+            "TPPS/2 Elan TrackPoint",
+            (0x0002, 0x000a),
+        );
 
         let config = InputConfig {
             devices: vec![
@@ -1189,19 +1164,10 @@ mod tests {
         };
 
         let tp = resolve_device_settings(&config, &sample_touchpad());
-        assert_eq!(tp.tap, Some(false));
-        assert_eq!(tp.tap_button_map, Some(TapButtonMap::Lmr));
-        assert_eq!(tp.tap_and_drag, Some(false));
-        assert_eq!(tp.tap_drag_lock, Some(true));
-        assert_eq!(tp.natural_scroll, Some(false));
-        assert_eq!(tp.click_method, Some(ClickMethod::ButtonAreas));
-        assert_eq!(tp.scroll_method, Some(ScrollMethod::Edge));
-        assert_eq!(tp.dwt, Some(false));
-        assert_eq!(tp.dwtp, Some(false));
+        assert_touchpad_taps(&tp);
+        assert_touchpad_gestures(&tp);
         assert_eq!(tp.accel_speed, Some(DEFAULT_ACCEL_SPEED));
-        assert_eq!(tp.accel_profile, Some(AccelProfile::Flat));
-        assert_eq!(tp.middle_emulation, Some(true));
-        assert_eq!(tp.left_handed, Some(true));
+        assert_flat_left_handed(&tp);
         assert_eq!(tp.scroll_factor, DEFAULT_SCROLL_FACTOR);
 
         let tp_point = resolve_device_settings(&config, &trackpoint);
@@ -1209,9 +1175,7 @@ mod tests {
         assert_eq!(tp_point.accel_speed, Some(0.25));
         assert!((tp_point.scroll_factor - 0.75).abs() < 1e-9);
         // Unspecified touchpad-only fields remain None on Pointer devices.
-        assert_eq!(tp_point.tap, None);
-        assert_eq!(tp_point.click_method, None);
-        assert_eq!(tp_point.dwt, None);
+        assert_trackpoint_has_no_touchpad_settings(&tp_point);
     }
 
     #[test]
@@ -1246,16 +1210,13 @@ mod tests {
         assert!(registry.is_empty());
         assert_eq!(registry.len(), 0);
         assert!(registry.summaries().is_empty());
-        assert!(
-            (registry.scroll_factor_for_sysname("event4") - DEFAULT_SCROLL_FACTOR).abs() < 1e-9
-        );
-        assert_eq!(registry.mapped_output_for_sysname("event4"), None);
+        assert_untracked_defaults(&registry);
         assert!(!registry.remove_by_sysname("event4"));
         assert_eq!(registry.reapply_all(&config), 0);
     }
 
     #[test]
-    fn libinput_enum_conversions_cover_all_variants() {
+    fn tap_button_maps_cover_all_variants() {
         assert_eq!(
             to_libinput_tap_button_map(TapButtonMap::Lrm),
             input::TapButtonMap::LeftRightMiddle
@@ -1264,6 +1225,10 @@ mod tests {
             to_libinput_tap_button_map(TapButtonMap::Lmr),
             input::TapButtonMap::LeftMiddleRight
         );
+    }
+
+    #[test]
+    fn click_methods_map_to_libinput() {
         assert_eq!(
             to_libinput_click_method(ClickMethod::ButtonAreas),
             Some(input::ClickMethod::ButtonAreas)
@@ -1273,22 +1238,25 @@ mod tests {
             Some(input::ClickMethod::Clickfinger)
         );
         assert_eq!(to_libinput_click_method(ClickMethod::None), None);
-        assert_eq!(
-            to_libinput_scroll_method(ScrollMethod::TwoFinger),
-            input::ScrollMethod::TwoFinger
-        );
-        assert_eq!(
-            to_libinput_scroll_method(ScrollMethod::Edge),
-            input::ScrollMethod::Edge
-        );
-        assert_eq!(
-            to_libinput_scroll_method(ScrollMethod::OnButtonDown),
-            input::ScrollMethod::OnButtonDown
-        );
-        assert_eq!(
-            to_libinput_scroll_method(ScrollMethod::NoScroll),
-            input::ScrollMethod::NoScroll
-        );
+    }
+
+    #[test]
+    fn scroll_methods_map_to_libinput() {
+        for (method, expected) in [
+            (ScrollMethod::TwoFinger, input::ScrollMethod::TwoFinger),
+            (ScrollMethod::Edge, input::ScrollMethod::Edge),
+            (
+                ScrollMethod::OnButtonDown,
+                input::ScrollMethod::OnButtonDown,
+            ),
+            (ScrollMethod::NoScroll, input::ScrollMethod::NoScroll),
+        ] {
+            assert_eq!(to_libinput_scroll_method(method), expected);
+        }
+    }
+
+    #[test]
+    fn acceleration_profiles_map_to_libinput() {
         assert_eq!(
             to_libinput_accel_profile(AccelProfile::Adaptive),
             input::AccelProfile::Adaptive
