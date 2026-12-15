@@ -11,7 +11,7 @@ use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
 use kylver_services::BarBackgroundMode;
-use kylver_shell_core::parse_bar_edge;
+use kylver_shell_core::{BarEdge, parse_bar_edge};
 use kylver_shell_harness::fixtures::FixtureProfile;
 use kylver_shell_harness::scenes::SCENES;
 use kylver_shell_harness::{BarMode, HarnessConfig, HarnessMode, build_app};
@@ -92,10 +92,14 @@ fn parse_dimensions(raw: &str) -> Result<(f32, f32)> {
     let h: f32 = h_str
         .parse()
         .with_context(|| format!("invalid height `{h_str}` in `{raw}`"))?;
-    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+    if !valid_dimensions(w, h) {
         bail!("dimensions must be finite positive numbers, got `{raw}`");
     }
     Ok((w, h))
+}
+
+fn valid_dimensions(w: f32, h: f32) -> bool {
+    w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0
 }
 
 fn parse_bar_bg(raw: &str) -> Result<BarBackgroundMode> {
@@ -129,138 +133,86 @@ fn parse_trigger_event(raw: &str) -> Result<(String, Value)> {
     }
 }
 
+fn parse_edge(raw: &str) -> Result<BarEdge> {
+    parse_bar_edge(raw).ok_or_else(|| {
+        anyhow::anyhow!("unknown --edge `{raw}` (expected: top, bottom, left, right)")
+    })
+}
+
+fn parse_scale(flag: &str, raw: &str) -> Result<f32> {
+    raw.parse()
+        .with_context(|| format!("invalid {flag} `{raw}`"))
+}
+
+fn extension_ids(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 fn parse_cli(raw_args: Vec<String>) -> Result<Option<(HarnessConfig, Vec<String>)>> {
     let mut cfg = HarnessConfig::default();
     let mut rune_args = Vec::new();
     let mut live_mode = false;
     let mut fixture_profile = FixtureProfile::Rich;
 
-    let mut i = 0;
-    while i < raw_args.len() {
-        let arg = raw_args[i].as_str();
-        let next_val = |idx: &mut usize, flag: &str| -> Result<String> {
-            *idx += 1;
-            raw_args
-                .get(*idx)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("{flag} requires a value"))
+    let mut args = raw_args.into_iter();
+    while let Some(arg) = args.next() {
+        let mut value = || {
+            args.next()
+                .ok_or_else(|| anyhow::anyhow!("{arg} requires a value"))
         };
-
-        match arg {
+        match arg.as_str() {
             "-h" | "--help" => {
                 print_help();
                 return Ok(None);
             }
-            "--rune-help" => {
-                rune_args.push("--help".to_owned());
-            }
+            "--rune-help" => rune_args.push("--help".to_owned()),
             "--list-fixtures" => {
                 for profile in FixtureProfile::ALL {
                     println!("{}", profile.as_str());
                 }
                 return Ok(None);
             }
-            "--live" => {
-                live_mode = true;
-            }
+            "--live" => live_mode = true,
             "--fixture" => {
-                let raw = next_val(&mut i, "--fixture")?;
-                fixture_profile = FixtureProfile::from_str(&raw).map_err(anyhow::Error::msg)?;
+                fixture_profile =
+                    FixtureProfile::from_str(&value()?).map_err(anyhow::Error::msg)?;
             }
-            "--preset" => {
-                cfg.theme_preset = Some(next_val(&mut i, "--preset")?);
-            }
-            "--edge" => {
-                let raw = next_val(&mut i, "--edge")?;
-                let edge = parse_bar_edge(&raw).ok_or_else(|| {
-                    anyhow::anyhow!("unknown --edge `{raw}` (expected: top, bottom, left, right)")
-                })?;
-                cfg.edge = Some(edge);
-            }
-            "--floating" => {
-                cfg.floating = Some(true);
-            }
-            "--bar-bg" => {
-                let raw = next_val(&mut i, "--bar-bg")?;
-                cfg.bar_background = Some(parse_bar_bg(&raw)?);
-            }
-            "--bar-scale" => {
-                let raw = next_val(&mut i, "--bar-scale")?;
-                let scale: f32 = raw
-                    .parse()
-                    .with_context(|| format!("invalid --bar-scale `{raw}`"))?;
-                cfg.bar_height_scale = Some(scale);
-            }
-            "--notch" => {
-                let raw = next_val(&mut i, "--notch")?;
-                cfg.notch = Some(parse_dimensions(&raw)?);
-            }
-            "--luau-bar" => {
-                cfg.bar_mode = BarMode::LuauStatusBar;
-            }
-            "--extensions-dir" => {
-                cfg.extensions_dir = Some(PathBuf::from(next_val(&mut i, "--extensions-dir")?));
-            }
-            "--only-ext" => {
-                let raw = next_val(&mut i, "--only-ext")?;
-                let list: Vec<String> = raw
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect();
-                cfg.only_extensions = Some(list);
-            }
-            "--no-extensions" => {
-                cfg.no_extensions = true;
-            }
-            "--open-panel" => {
-                cfg.open_panel = Some(next_val(&mut i, "--open-panel")?);
-            }
-            "--open-modal" => {
-                cfg.open_modal = Some(next_val(&mut i, "--open-modal")?);
-            }
-            "--trigger-event" => {
-                let raw = next_val(&mut i, "--trigger-event")?;
-                cfg.trigger_events.push(parse_trigger_event(&raw)?);
-            }
-            "--show-launcher" => {
-                cfg.show_launcher = true;
-            }
-            "--show-toasts" => {
-                cfg.show_toasts = true;
-            }
-            "--show-capture-hud" => {
-                cfg.show_capture_hud = true;
-            }
-            "--wallpaper" => {
-                cfg.wallpaper_path = Some(PathBuf::from(next_val(&mut i, "--wallpaper")?));
-            }
-            "--embedded-fonts" => {
-                cfg.embedded_fonts = true;
-            }
+            "--preset" => cfg.theme_preset = Some(value()?),
+            "--edge" => cfg.edge = Some(parse_edge(&value()?)?),
+            "--floating" => cfg.floating = Some(true),
+            "--bar-bg" => cfg.bar_background = Some(parse_bar_bg(&value()?)?),
+            "--bar-scale" => cfg.bar_height_scale = Some(parse_scale(&arg, &value()?)?),
+            "--notch" => cfg.notch = Some(parse_dimensions(&value()?)?),
+            "--luau-bar" => cfg.bar_mode = BarMode::LuauStatusBar,
+            "--extensions-dir" => cfg.extensions_dir = Some(PathBuf::from(value()?)),
+            "--only-ext" => cfg.only_extensions = Some(extension_ids(&value()?)),
+            "--no-extensions" => cfg.no_extensions = true,
+            "--open-panel" => cfg.open_panel = Some(value()?),
+            "--open-modal" => cfg.open_modal = Some(value()?),
+            "--trigger-event" => cfg.trigger_events.push(parse_trigger_event(&value()?)?),
+            "--show-launcher" => cfg.show_launcher = true,
+            "--show-toasts" => cfg.show_toasts = true,
+            "--show-capture-hud" => cfg.show_capture_hud = true,
+            "--wallpaper" => cfg.wallpaper_path = Some(PathBuf::from(value()?)),
+            "--embedded-fonts" => cfg.embedded_fonts = true,
             // Mirror Rune's `--size` and `--scale` into `HarnessConfig` while still forwarding
             // them to Rune so `OutputInfo` and `SurfaceContext` match the requested viewport.
             "--size" => {
-                let raw = next_val(&mut i, "--size")?;
+                let raw = value()?;
                 cfg.viewport_size = parse_dimensions(&raw)?;
-                rune_args.push("--size".to_owned());
-                rune_args.push(raw);
+                rune_args.extend([arg, raw]);
             }
             "--scale" => {
-                let raw = next_val(&mut i, "--scale")?;
-                let s: f32 = raw
-                    .parse()
-                    .with_context(|| format!("invalid --scale `{raw}`"))?;
-                cfg.scale = s;
-                rune_args.push("--scale".to_owned());
-                rune_args.push(raw);
+                let raw = value()?;
+                cfg.scale = parse_scale(&arg, &raw)?;
+                rune_args.extend([arg, raw]);
             }
-            other => {
-                rune_args.push(other.to_owned());
-            }
+            _ => rune_args.push(arg),
         }
-        i += 1;
     }
 
     cfg.mode = if live_mode {
