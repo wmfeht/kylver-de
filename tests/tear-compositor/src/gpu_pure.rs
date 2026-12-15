@@ -77,6 +77,16 @@ pub struct GpuPureSnap {
 
 pub struct GpuPureHost;
 
+fn scissored_blur_stats(sw: u32, sh: u32, ow: u32, oh: u32) -> BlurPassStats {
+    BlurPassStats {
+        blur_passes_executed: 2,
+        shadow_passes_executed: 1,
+        total_blur_pixels: u64::from(sw) * u64::from(sh),
+        output_pixels: u64::from(ow) * u64::from(oh),
+        ..BlurPassStats::default()
+    }
+}
+
 impl Host for GpuPureHost {
     type App = GpuPureApp;
     type Action = GpuPureAction;
@@ -430,12 +440,7 @@ impl Host for GpuPureHost {
                         ));
                         return Ok(());
                     }
-                    let mut stats = BlurPassStats {
-                        blur_passes_executed: 2,
-                        shadow_passes_executed: 1,
-                        total_blur_pixels: u64::from(sw) * u64::from(sh),
-                        output_pixels: u64::from(ow) * u64::from(oh),
-                    };
+                    let mut stats = scissored_blur_stats(sw, sh, ow, oh);
                     let r = stats.blur_coverage_ratio();
                     if !r.is_finite() || r < 0.0 {
                         app.err = Some((
