@@ -30,17 +30,7 @@ pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
     if needle.is_empty() || SEARCH_KEYWORDS.contains(needle) {
         return true;
     }
-    if state
-        .diagnostics
-        .available_layouts
-        .iter()
-        .any(|l| l.to_ascii_lowercase().contains(needle))
-    {
-        return true;
-    }
-    if state.decorations.iter().any(|d| {
-        d.id.to_ascii_lowercase().contains(needle) || d.name.to_ascii_lowercase().contains(needle)
-    }) {
+    if layout_matches(state, needle) || decoration_matches(state, needle) {
         return true;
     }
     state
@@ -49,15 +39,26 @@ pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
         .any(|ext| extension_matches(ext, needle))
 }
 
+fn layout_matches(state: &SettingsState, needle: &str) -> bool {
+    state
+        .diagnostics
+        .available_layouts
+        .iter()
+        .any(|l| l.to_ascii_lowercase().contains(needle))
+}
+
+fn decoration_matches(state: &SettingsState, needle: &str) -> bool {
+    state.decorations.iter().any(|d| {
+        d.id.to_ascii_lowercase().contains(needle) || d.name.to_ascii_lowercase().contains(needle)
+    })
+}
+
 fn extension_matches(ext: &ExtensionSettingsDescriptor, needle: &str) -> bool {
-    if needle.is_empty()
-        || ext.id.to_ascii_lowercase().contains(needle)
-        || ext.name.to_ascii_lowercase().contains(needle)
-        || ext.description.to_ascii_lowercase().contains(needle)
-    {
-        return true;
-    }
-    schema_matches_search(&ext.settings_schema, needle)
+    needle.is_empty()
+        || [&ext.id, &ext.name, &ext.description]
+            .into_iter()
+            .any(|field| field.to_ascii_lowercase().contains(needle))
+        || schema_matches_search(&ext.settings_schema, needle)
 }
 
 /// Resolves the safe copy-on-edit [`EditorTarget`] for a shell extension's entry `.luau` script.
@@ -105,61 +106,43 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     let matches = |keywords: &str| needle.is_empty() || keywords.contains(&needle);
 
     let mut out = Vec::new();
-    let mut first = true;
-
-    if let Some(card) = scripts_section(state, look, &needle, &matches, menu_layer) {
-        out.push(section_heading(look, "PROGRAMMATIC LUAU SCRIPTS", first));
-        first = false;
+    if let Some(card) = scripts_section(state, &needle, &matches, menu_layer) {
+        out.push(section_heading(look, "PROGRAMMATIC LUAU SCRIPTS", true));
         out.push(card);
     }
 
     let ext_list_matches = matches(
         "installed shell extensions plugins luau enable disable reload error traceback schema settings",
     );
-    let visible_extensions: Vec<&ExtensionSettingsDescriptor> = if ext_list_matches {
-        state.extensions.iter().collect()
-    } else {
-        state
-            .extensions
-            .iter()
-            .filter(|ext| extension_matches(ext, &needle))
-            .collect()
-    };
+    let visible_extensions: Vec<_> = state
+        .extensions
+        .iter()
+        .filter(|ext| ext_list_matches || extension_matches(ext, &needle))
+        .collect();
 
-    if (ext_list_matches || !visible_extensions.is_empty())
-        && let Some(card) = extensions_list_section(state, look, &visible_extensions)
-    {
-        out.push(section_heading(look, "INSTALLED SHELL EXTENSIONS", first));
-        first = false;
+    if let Some(card) = extensions_list_section(state, ext_list_matches, &visible_extensions) {
+        out.push(section_heading(
+            look,
+            "INSTALLED SHELL EXTENSIONS",
+            out.is_empty(),
+        ));
         out.push(card);
     }
 
-    let selected = if needle.is_empty() {
-        state
-            .selected_extension_id
-            .as_deref()
-            .and_then(|id| state.extensions.iter().find(|ext| ext.id == id))
-            .or_else(|| state.extensions.first())
-    } else {
-        state
-            .selected_extension_id
-            .as_deref()
-            .and_then(|id| visible_extensions.iter().copied().find(|ext| ext.id == id))
-            .or_else(|| visible_extensions.first().copied())
-    };
+    // An empty query includes every extension in its original order.
+    let selected = state
+        .selected_extension_id
+        .as_deref()
+        .and_then(|id| visible_extensions.iter().copied().find(|ext| ext.id == id))
+        .or_else(|| visible_extensions.first().copied());
 
-    if let Some(ext) = selected
-        && (needle.is_empty()
-            || ext_list_matches
-            || extension_matches(ext, &needle)
-            || matches("schema settings"))
-        && let Some(card) =
-            selected_extension_settings_section(state, look, ext, &needle, menu_layer)
+    if let Some(ext) = selected.filter(|ext| settings_match(ext, &needle, ext_list_matches))
+        && let Some(card) = selected_extension_settings_section(state, ext, &needle, menu_layer)
     {
         out.push(section_heading(
             look,
             &format!("{} SETTINGS", ext.name.to_ascii_uppercase()),
-            first,
+            out.is_empty(),
         ));
         out.push(card);
     }
@@ -167,218 +150,237 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     out
 }
 
+fn settings_match(ext: &ExtensionSettingsDescriptor, needle: &str, list_matches: bool) -> bool {
+    needle.is_empty()
+        || list_matches
+        || extension_matches(ext, needle)
+        || "schema settings".contains(needle)
+}
+
 fn scripts_section(
     state: &SettingsState,
-    look: &KylverLook,
     needle: &str,
     matches: &impl Fn(&str) -> bool,
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
     let mut rows = Vec::new();
 
-    let layout_matches =
-        matches("programmatic luau scripts window layouts master dwindle scroll floating folder")
-            || (!needle.is_empty()
-                && state
-                    .diagnostics
-                    .available_layouts
-                    .iter()
-                    .any(|l| l.to_ascii_lowercase().contains(needle)));
-
-    if layout_matches {
-        let active_layout = state.diagnostics.active_layout.clone();
-        let active_display = format_layout_label(&active_layout);
-
-        let options: Vec<ChoiceOption> = state
-            .diagnostics
-            .available_layouts
-            .iter()
-            .map(|id| {
-                let layout_id = id.clone();
-                let selected = *id == active_layout;
-                ChoiceOption::new(format_layout_label(id), selected, move |s, _| {
-                    s.set_layout(&layout_id);
-                })
-            })
-            .collect();
-
-        let picker = choice_menu(
-            state,
-            look,
-            ChoiceSpec {
-                id: Cow::Borrowed("extensions-active-layout"),
-                title: Cow::Borrowed("Window layout"),
-                current: active_display,
-                disabled: options.is_empty(),
-                options,
-            },
-            menu_layer,
-        );
-
-        let layout_slug = active_layout
-            .strip_prefix("kylver.")
-            .unwrap_or(&active_layout);
-        let edit_target = state
-            .luau_configs
-            .iter()
-            .find(|cfg| {
-                cfg.kind == "layout"
-                    && (cfg.id == active_layout || cfg.id == format!("kylver.{layout_slug}"))
-            })
-            .map_or_else(
-                || {
-                    EditorTarget::File(
-                        state
-                            .diagnostics
-                            .layouts_dir
-                            .join(layout_slug)
-                            .join("layout.luau"),
-                    )
-                },
-                |cfg| cfg.target.clone(),
-            );
-
-        let edit_btn = action_button(
-            look,
-            "extensions-edit-active-layout".to_owned(),
-            "Edit Active Layout",
-            Some(IconName::Code),
-            false,
-            false,
-            move |s, _| s.open_in_editor(&edit_target),
-        );
-
-        let folder_target = EditorTarget::Directory(state.diagnostics.layouts_dir.clone());
-        let folder_btn = icon_button(
-            look,
-            "extensions-open-layouts-folder".to_owned(),
-            "Open Layouts Folder",
-            IconName::FolderOpen,
-            false,
-            move |s, _| s.open_in_editor(&folder_target),
-        );
-
-        let controls = row()
-            .gap(8.0)
-            .items_center()
-            .child(picker)
-            .child(edit_btn)
-            .child(folder_btn);
-
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new(
-                "extensions-window-layouts",
-                "Window Layouts",
-                "Select the active workspace tiling algorithm or edit its layout.luau script.",
-            ),
-            controls,
-        )));
+    if matches("programmatic luau scripts window layouts master dwindle scroll floating folder")
+        || layout_matches(state, needle)
+    {
+        rows.push(Some(layout_row(state, menu_layer)));
     }
+    if matches("programmatic luau scripts window decorations pack chrome ssd reload")
+        || decoration_matches(state, needle)
+    {
+        rows.push(Some(decoration_row(state, menu_layer)));
+    }
+    group_card(&state.look, rows)
+}
 
-    let deco_matches =
-        matches("programmatic luau scripts window decorations pack chrome ssd reload")
-            || (!needle.is_empty()
-                && state.decorations.iter().any(|d| {
-                    d.id.to_ascii_lowercase().contains(needle)
-                        || d.name.to_ascii_lowercase().contains(needle)
-                }));
+fn layout_picker(state: &SettingsState, menu_layer: &mut Vec<El>) -> El {
+    let look = &state.look;
+    let active_layout = state.diagnostics.active_layout.clone();
+    let active_display = format_layout_label(&active_layout);
 
-    if deco_matches {
-        let active_deco = state.diagnostics.active_decoration.clone();
-        let active_pack = state.decorations.iter().find(|d| d.id == active_deco);
-        let active_label = active_pack.map_or_else(
-            || format_layout_label(&active_deco),
-            |pack| pack.name.clone(),
-        );
-
-        let options: Vec<ChoiceOption> = state
-            .decorations
-            .iter()
-            .map(|pack| {
-                let pack_id = pack.id.clone();
-                let selected = pack.id == active_deco;
-                let label = if pack.is_custom {
-                    format!("{} (Custom)", pack.name)
-                } else {
-                    pack.name.clone()
-                };
-                ChoiceOption::new(label, selected, move |s, _| s.set_decoration(&pack_id))
+    let options: Vec<ChoiceOption> = state
+        .diagnostics
+        .available_layouts
+        .iter()
+        .map(|id| {
+            let layout_id = id.clone();
+            let selected = *id == active_layout;
+            ChoiceOption::new(format_layout_label(id), selected, move |s, _| {
+                s.set_layout(&layout_id);
             })
-            .collect();
+        })
+        .collect();
 
-        let picker = choice_menu(
-            state,
-            look,
-            ChoiceSpec {
-                id: Cow::Borrowed("extensions-active-decoration"),
-                title: Cow::Borrowed("Window decoration pack"),
-                current: active_label,
-                disabled: options.is_empty(),
-                options,
-            },
-            menu_layer,
-        );
+    choice_menu(
+        state,
+        look,
+        ChoiceSpec {
+            id: Cow::Borrowed("extensions-active-layout"),
+            title: Cow::Borrowed("Window layout"),
+            current: active_display,
+            disabled: options.is_empty(),
+            options,
+        },
+        menu_layer,
+    )
+}
 
-        let deco_target = active_pack.map_or_else(
+fn layout_target(state: &SettingsState) -> EditorTarget {
+    let active_layout = &state.diagnostics.active_layout;
+    let layout_slug = active_layout
+        .strip_prefix("kylver.")
+        .unwrap_or(active_layout);
+    state
+        .luau_configs
+        .iter()
+        .find(|cfg| {
+            cfg.kind == "layout"
+                && (cfg.id == *active_layout || cfg.id == format!("kylver.{layout_slug}"))
+        })
+        .map_or_else(
             || {
-                let slug = active_deco.strip_prefix("kylver.").unwrap_or(&active_deco);
                 EditorTarget::File(
                     state
                         .diagnostics
-                        .decorations_dir
-                        .join(slug)
-                        .join("decoration.luau"),
+                        .layouts_dir
+                        .join(layout_slug)
+                        .join("layout.luau"),
                 )
             },
-            |pack| pack.editor_target.clone(),
-        );
+            |cfg| cfg.target.clone(),
+        )
+}
 
-        let edit_btn = action_button(
-            look,
-            "extensions-edit-active-decoration".to_owned(),
-            "Edit Active Pack",
-            Some(IconName::Code),
-            false,
-            false,
-            move |s, _| s.open_in_editor(&deco_target),
-        );
+fn layout_row(state: &SettingsState, menu_layer: &mut Vec<El>) -> El {
+    let look = &state.look;
+    let picker = layout_picker(state, menu_layer);
+    let edit_target = layout_target(state);
+    let edit_btn = action_button(
+        look,
+        "extensions-edit-active-layout".to_owned(),
+        "Edit Active Layout",
+        Some(IconName::Code),
+        false,
+        false,
+        move |s, _| s.open_in_editor(&edit_target),
+    );
 
-        let reload_btn = icon_button(
-            look,
-            "extensions-reload-decorations".to_owned(),
-            "Reload decoration packs",
-            IconName::Refresh,
-            false,
-            |s, _| s.reload_decorations(),
-        );
+    let folder_target = EditorTarget::Directory(state.diagnostics.layouts_dir.clone());
+    let folder_btn = icon_button(
+        look,
+        "extensions-open-layouts-folder".to_owned(),
+        "Open Layouts Folder",
+        IconName::FolderOpen,
+        false,
+        move |s, _| s.open_in_editor(&folder_target),
+    );
 
-        let controls = row()
-            .gap(8.0)
-            .items_center()
-            .child(picker)
-            .child(edit_btn)
-            .child(reload_btn);
+    let controls = row()
+        .gap(8.0)
+        .items_center()
+        .child(picker)
+        .child(edit_btn)
+        .child(folder_btn);
 
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new(
-                "extensions-window-decorations",
-                "Window Decorations",
-                "Switch native Rune SSD decoration packs or edit decoration.luau directly.",
-            ),
-            controls,
-        )));
-    }
+    option_row(
+        look,
+        RowSpec::new(
+            "extensions-window-layouts",
+            "Window Layouts",
+            "Select the active workspace tiling algorithm or edit its layout.luau script.",
+        ),
+        controls,
+    )
+}
 
-    group_card(look, rows)
+fn decoration_picker(state: &SettingsState, menu_layer: &mut Vec<El>) -> (El, EditorTarget) {
+    let look = &state.look;
+    let active_deco = state.diagnostics.active_decoration.clone();
+    let active_pack = state.decorations.iter().find(|d| d.id == active_deco);
+    let active_label = active_pack.map_or_else(
+        || format_layout_label(&active_deco),
+        |pack| pack.name.clone(),
+    );
+
+    let options: Vec<ChoiceOption> = state
+        .decorations
+        .iter()
+        .map(|pack| {
+            let pack_id = pack.id.clone();
+            let selected = pack.id == active_deco;
+            let label = if pack.is_custom {
+                format!("{} (Custom)", pack.name)
+            } else {
+                pack.name.clone()
+            };
+            ChoiceOption::new(label, selected, move |s, _| s.set_decoration(&pack_id))
+        })
+        .collect();
+
+    let picker = choice_menu(
+        state,
+        look,
+        ChoiceSpec {
+            id: Cow::Borrowed("extensions-active-decoration"),
+            title: Cow::Borrowed("Window decoration pack"),
+            current: active_label,
+            disabled: options.is_empty(),
+            options,
+        },
+        menu_layer,
+    );
+
+    let deco_target = active_pack.map_or_else(
+        || {
+            let slug = active_deco.strip_prefix("kylver.").unwrap_or(&active_deco);
+            EditorTarget::File(
+                state
+                    .diagnostics
+                    .decorations_dir
+                    .join(slug)
+                    .join("decoration.luau"),
+            )
+        },
+        |pack| pack.editor_target.clone(),
+    );
+
+    (picker, deco_target)
+}
+
+fn decoration_row(state: &SettingsState, menu_layer: &mut Vec<El>) -> El {
+    let look = &state.look;
+    let (picker, deco_target) = decoration_picker(state, menu_layer);
+    let edit_btn = action_button(
+        look,
+        "extensions-edit-active-decoration".to_owned(),
+        "Edit Active Pack",
+        Some(IconName::Code),
+        false,
+        false,
+        move |s, _| s.open_in_editor(&deco_target),
+    );
+
+    let reload_btn = icon_button(
+        look,
+        "extensions-reload-decorations".to_owned(),
+        "Reload decoration packs",
+        IconName::Refresh,
+        false,
+        |s, _| s.reload_decorations(),
+    );
+
+    let controls = row()
+        .gap(8.0)
+        .items_center()
+        .child(picker)
+        .child(edit_btn)
+        .child(reload_btn);
+
+    option_row(
+        look,
+        RowSpec::new(
+            "extensions-window-decorations",
+            "Window Decorations",
+            "Switch native Rune SSD decoration packs or edit decoration.luau directly.",
+        ),
+        controls,
+    )
 }
 
 fn extensions_list_section(
     state: &SettingsState,
-    look: &KylverLook,
+    show_empty: bool,
     extensions: &[&ExtensionSettingsDescriptor],
 ) -> Option<El> {
+    let look = &state.look;
+    if !show_empty && extensions.is_empty() {
+        return None;
+    }
     if extensions.is_empty() {
         return group_card(
             look,
@@ -406,15 +408,8 @@ fn extensions_list_section(
     group_card(look, rows)
 }
 
-fn extension_master_row(
-    state: &SettingsState,
-    look: &KylverLook,
-    ext: &ExtensionSettingsDescriptor,
-) -> El {
-    let kit = &look.kit;
-    let c = &kit.c;
-    let is_selected = state.selected_extension_id.as_deref() == Some(ext.id.as_str());
-    let expanded = state.expanded_tracebacks.contains(&ext.id);
+fn extension_info(look: &KylverLook, ext: &ExtensionSettingsDescriptor, is_selected: bool) -> El {
+    let c = &look.kit.c;
 
     let (health_label, health_tone) = match &ext.health {
         ExtensionHealth::Active => ("Active", BadgeTone::Accent),
@@ -442,7 +437,7 @@ fn extension_master_row(
     header_badges = header_badges.child(badge_pill(look, health_label, health_tone));
 
     let select_id = ext.id.clone();
-    let mut info_col = col()
+    let info_col = col()
         .key(format!("extensions-select-{}", ext.id))
         .role("button")
         .label(format!("Select {} extension", ext.name))
@@ -462,13 +457,20 @@ fn extension_master_row(
     } else {
         format!("{} · {}", ext.description.trim(), ext.id)
     };
-    info_col = info_col.child(
+    info_col.child(
         text(desc_line)
             .font(row_desc_font(look))
             .color(c.text_muted)
             .wrap(),
-    );
+    )
+}
 
+fn extension_controls(
+    state: &SettingsState,
+    ext: &ExtensionSettingsDescriptor,
+    expanded: bool,
+) -> El {
+    let look = &state.look;
     let edit_target = extension_editor_target(state, ext);
     let edit_btn = icon_button(
         look,
@@ -516,7 +518,20 @@ fn extension_master_row(
             move |s, _| s.toggle_extension_traceback(&tb_id),
         ));
     }
-    controls = controls.child(edit_btn).child(reload_btn).child(toggle);
+    controls.child(edit_btn).child(reload_btn).child(toggle)
+}
+
+fn extension_master_row(
+    state: &SettingsState,
+    look: &KylverLook,
+    ext: &ExtensionSettingsDescriptor,
+) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let is_selected = state.selected_extension_id.as_deref() == Some(ext.id.as_str());
+    let expanded = state.expanded_tracebacks.contains(&ext.id);
+    let info_col = extension_info(look, ext, is_selected);
+    let controls = extension_controls(state, ext, expanded);
 
     let main_row = row()
         .w_full()
@@ -567,11 +582,11 @@ fn extension_master_row(
 
 fn selected_extension_settings_section(
     state: &SettingsState,
-    look: &KylverLook,
     ext: &ExtensionSettingsDescriptor,
     needle: &str,
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
+    let look = &state.look;
     let editor_target = extension_editor_target(state, ext);
     if ext.settings_schema.is_empty() {
         let open_btn = action_button(
