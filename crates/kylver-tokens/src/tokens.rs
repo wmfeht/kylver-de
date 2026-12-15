@@ -620,23 +620,7 @@ impl SemanticTokens {
     pub fn normalized(self) -> Self {
         let name = self.name.trim();
         let decoration = self.decoration.trim();
-        let mut external: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-        for (target, entries) in self.external {
-            let target_trimmed = target.trim();
-            if target_trimmed.is_empty() {
-                continue;
-            }
-            for (k, v) in entries {
-                let kt = k.trim();
-                let vt = v.trim();
-                if !kt.is_empty() && !vt.is_empty() {
-                    external
-                        .entry(target_trimmed.to_owned())
-                        .or_default()
-                        .insert(kt.to_owned(), vt.to_owned());
-                }
-            }
-        }
+        let external = normalize_external_hints(self.external);
         Self {
             name: if name.is_empty() {
                 crate::presets::DEFAULT_PRESET_NAME.to_owned()
@@ -695,6 +679,32 @@ impl SemanticTokens {
         };
         (self.scaled_radius(outer_base) - pad).max(0.0)
     }
+}
+
+type ExternalHints = BTreeMap<String, BTreeMap<String, String>>;
+
+fn normalize_external_hints(hints: ExternalHints) -> ExternalHints {
+    let mut normalized = ExternalHints::new();
+    for (target, entries) in hints {
+        let target = target.trim();
+        if target.is_empty() {
+            continue;
+        }
+        // Merge targets that trim to the same name, preserving map order for collisions.
+        for (key, value) in entries.into_iter().filter_map(normalize_hint) {
+            normalized
+                .entry(target.to_owned())
+                .or_default()
+                .insert(key, value);
+        }
+    }
+    normalized
+}
+
+fn normalize_hint((key, value): (String, String)) -> Option<(String, String)> {
+    let key = key.trim();
+    let value = value.trim();
+    (!key.is_empty() && !value.is_empty()).then(|| (key.to_owned(), value.to_owned()))
 }
 
 /// Clamps a roundness multiplier into `[MIN_ROUNDNESS, MAX_ROUNDNESS]` (`0.0..=2.0`).

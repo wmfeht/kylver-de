@@ -7,6 +7,8 @@ use crate::color::Rgba;
 use crate::tokens::SemanticTokens;
 use crate::tone::{Oklab, ThemeTone, ensure_contrast, oklab_to_srgb, srgb_to_oklab};
 
+const CHROMATIC_SLOTS: [usize; 12] = [1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14];
+
 /// Standard 16-color ANSI terminal palette (`color0`–`color15`).
 ///
 /// Embedded optionally on [`SemanticTokens::ansi`]. When a theme omits `[ansi]`,
@@ -125,20 +127,7 @@ impl AnsiPalette {
         }
     }
 
-    /// Deterministically derives a balanced, WCAG-legible 16-color ANSI palette from `tokens`.
-    ///
-    /// - Seeds `red`, `green`, `yellow`, and (when hue-compatible) `blue`/`magenta`/`cyan` from
-    ///   `tokens.text.*`, synthesizing any missing hues in perceptual OKLab matching the theme's
-    ///   chromatic lightness and saturation.
-    /// - Guarantees ANSI chromatic slots `1..=6` and `9..=14` meet at least `3.0:1` WCAG contrast
-    ///   against `tokens.surface.base`, `white` (`7`) meets `>= 4.5:1`, and `bright_white` (`15`)
-    ///   meets `>= 7.0:1` on both dark and light themes.
-    #[must_use]
-    pub fn derive_from(tokens: &SemanticTokens) -> Self {
-        let bg = tokens.surface.base.with_alpha(1.0);
-        let is_light = tokens.is_light;
-        let prefer_lighter = !is_light;
-
+    fn chromatic_seeds(tokens: &SemanticTokens) -> [Rgba; 6] {
         // Compute representative chromatic lightness and chroma from existing semantic colors.
         let seeds = [
             tokens.text.danger,
@@ -149,7 +138,7 @@ impl AnsiPalette {
         let seed_labs = seeds.map(srgb_to_oklab);
         let avg_l = seed_labs.iter().map(|lab| lab.l).sum::<f32>() / 4.0;
         let avg_c = seed_labs.iter().map(|lab| lab.chroma()).sum::<f32>() / 4.0;
-        let synth_l = if is_light {
+        let synth_l = if tokens.is_light {
             avg_l.clamp(0.42, 0.56)
         } else {
             avg_l.clamp(0.68, 0.80)
@@ -164,32 +153,39 @@ impl AnsiPalette {
         let synth_hue =
             |deg: f32| oklab_to_srgb(Oklab::from_lch(synth_l, synth_c, deg.to_radians()), 1.0);
 
-        let raw_red = tokens.text.danger.with_alpha(1.0);
-        let raw_green = tokens.text.success.with_alpha(1.0);
-        let raw_yellow = tokens.text.warning.with_alpha(1.0);
-        let raw_blue = if accent_is_chromatic && (215.0..280.0).contains(&accent_hue_deg) {
-            accent_opaque
-        } else {
-            synth_hue(252.0)
+        let accent_or_synth = |range: std::ops::Range<f32>, fallback| {
+            if accent_is_chromatic && range.contains(&accent_hue_deg) {
+                accent_opaque
+            } else {
+                synth_hue(fallback)
+            }
         };
-        let raw_magenta = if accent_is_chromatic && (280.0..345.0).contains(&accent_hue_deg) {
-            accent_opaque
-        } else {
-            synth_hue(312.0)
-        };
-        let raw_cyan = if accent_is_chromatic && (170.0..215.0).contains(&accent_hue_deg) {
-            accent_opaque
-        } else {
-            synth_hue(198.0)
-        };
+        [
+            tokens.text.danger.with_alpha(1.0),
+            tokens.text.success.with_alpha(1.0),
+            tokens.text.warning.with_alpha(1.0),
+            accent_or_synth(215.0..280.0, 252.0),
+            accent_or_synth(280.0..345.0, 312.0),
+            accent_or_synth(170.0..215.0, 198.0),
+        ]
+    }
 
+    /// Deterministically derives a balanced, WCAG-legible 16-color ANSI palette from `tokens`.
+    ///
+    /// - Seeds `red`, `green`, `yellow`, and (when hue-compatible) `blue`/`magenta`/`cyan` from
+    ///   `tokens.text.*`, synthesizing any missing hues in perceptual OKLab matching the theme's
+    ///   chromatic lightness and saturation.
+    /// - Guarantees ANSI chromatic slots `1..=6` and `9..=14` meet at least `3.0:1` WCAG contrast
+    ///   against `tokens.surface.base`, `white` (`7`) meets `>= 4.5:1`, and `bright_white` (`15`)
+    ///   meets `>= 7.0:1` on both dark and light themes.
+    #[must_use]
+    pub fn derive_from(tokens: &SemanticTokens) -> Self {
+        let bg = tokens.surface.base.with_alpha(1.0);
+        let is_light = tokens.is_light;
+        let prefer_lighter = !is_light;
         let chroma_floor = 3.2_f32;
-        let red = ensure_contrast(raw_red, bg, chroma_floor, prefer_lighter);
-        let green = ensure_contrast(raw_green, bg, chroma_floor, prefer_lighter);
-        let yellow = ensure_contrast(raw_yellow, bg, chroma_floor, prefer_lighter);
-        let blue = ensure_contrast(raw_blue, bg, chroma_floor, prefer_lighter);
-        let magenta = ensure_contrast(raw_magenta, bg, chroma_floor, prefer_lighter);
-        let cyan = ensure_contrast(raw_cyan, bg, chroma_floor, prefer_lighter);
+        let [red, green, yellow, blue, magenta, cyan] = Self::chromatic_seeds(tokens)
+            .map(|color| ensure_contrast(color, bg, chroma_floor, prefer_lighter));
 
         let derive_bright = |base_color: Rgba| {
             let shifted = if is_light {
@@ -204,31 +200,7 @@ impl AnsiPalette {
             ensure_contrast(shifted.with_alpha(1.0), bg, chroma_floor, prefer_lighter)
         };
 
-        let black = if is_light {
-            tokens
-                .surface
-                .elevated
-                .with_alpha(1.0)
-                .shift_oklab_lightness(-0.04)
-        } else {
-            tokens
-                .surface
-                .bar
-                .with_alpha(1.0)
-                .shift_oklab_lightness(-0.02)
-        };
-
-        let bright_black = if is_light {
-            ensure_contrast(tokens.text.muted.with_alpha(1.0), bg, 3.0, false)
-        } else {
-            let muted_mix = tokens
-                .border
-                .base
-                .with_alpha(1.0)
-                .blend(tokens.text.muted.with_alpha(1.0), 0.55);
-            ensure_contrast(muted_mix, bg, 2.6, true)
-        };
-
+        let (black, bright_black) = Self::derive_blacks(tokens, bg);
         let white = ensure_contrast(tokens.text.base.with_alpha(1.0), bg, 4.5, prefer_lighter);
         let bright_white =
             ensure_contrast(tokens.text.strong.with_alpha(1.0), bg, 7.0, prefer_lighter);
@@ -253,6 +225,35 @@ impl AnsiPalette {
         }
     }
 
+    fn derive_blacks(tokens: &SemanticTokens, bg: Rgba) -> (Rgba, Rgba) {
+        let black = if tokens.is_light {
+            tokens
+                .surface
+                .elevated
+                .with_alpha(1.0)
+                .shift_oklab_lightness(-0.04)
+        } else {
+            tokens
+                .surface
+                .bar
+                .with_alpha(1.0)
+                .shift_oklab_lightness(-0.02)
+        };
+
+        let bright_black = if tokens.is_light {
+            ensure_contrast(tokens.text.muted.with_alpha(1.0), bg, 3.0, false)
+        } else {
+            let muted_mix = tokens
+                .border
+                .base
+                .with_alpha(1.0)
+                .blend(tokens.text.muted.with_alpha(1.0), 0.55);
+            ensure_contrast(muted_mix, bg, 2.6, true)
+        };
+
+        (black, bright_black)
+    }
+
     /// Transforms this ANSI 16 palette for `tone` against the tone-adjusted `base_surface`.
     ///
     /// - [`ThemeTone::Default`] returns `*self` unmodified.
@@ -264,93 +265,62 @@ impl AnsiPalette {
     ///   `>= 7.0:1` for `white`, and `>= 10.0:1` for `bright_white`).
     #[must_use]
     pub fn with_tone(&self, base_surface: Rgba, is_light: bool, tone: ThemeTone) -> Self {
-        if tone == ThemeTone::Default {
-            return *self;
-        }
-
+        let (shift, black_shift) = match (tone, is_light) {
+            (ThemeTone::Default, _) => return *self,
+            (ThemeTone::Contrast, _) => return self.high_contrast(base_surface, !is_light),
+            (ThemeTone::Darker, true) => (-0.03, -0.04),
+            (ThemeTone::Darker, false) => (-0.02, -0.04),
+            (ThemeTone::Lighter, true) => (0.015, 0.02),
+            (ThemeTone::Lighter, false) => (0.025, 0.035),
+        };
         let bg = base_surface.with_alpha(1.0);
-        let prefer_lighter = !is_light;
+        let mut colors = self.as_array();
+        colors[0] = colors[0].with_alpha(1.0).shift_oklab_lightness(black_shift);
+        for idx in CHROMATIC_SLOTS {
+            colors[idx] = ensure_contrast(
+                colors[idx].with_alpha(1.0).shift_oklab_lightness(shift),
+                bg,
+                3.0,
+                !is_light,
+            );
+        }
+        colors[8] = ensure_contrast(
+            colors[8].with_alpha(1.0).shift_oklab_lightness(shift),
+            bg,
+            2.2,
+            !is_light,
+        );
+        colors[7] = ensure_contrast(colors[7].with_alpha(1.0), bg, 4.5, !is_light);
+        colors[15] = ensure_contrast(colors[15].with_alpha(1.0), bg, 7.0, !is_light);
+        Self::from_array(colors)
+    }
+
+    fn high_contrast(&self, base_surface: Rgba, prefer_lighter: bool) -> Self {
+        let bg = base_surface.with_alpha(1.0);
         let dir = if prefer_lighter { 1.0_f32 } else { -1.0_f32 };
         let mut colors = self.as_array();
-
-        match tone {
-            ThemeTone::Default => {}
-            ThemeTone::Darker => {
-                let shift = if is_light { -0.03 } else { -0.02 };
-                colors[0] = colors[0].with_alpha(1.0).shift_oklab_lightness(-0.04);
-                for idx in [1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14] {
-                    colors[idx] = ensure_contrast(
-                        colors[idx].with_alpha(1.0).shift_oklab_lightness(shift),
-                        bg,
-                        3.0,
-                        prefer_lighter,
-                    );
-                }
-                colors[8] = ensure_contrast(
-                    colors[8].with_alpha(1.0).shift_oklab_lightness(shift),
-                    bg,
-                    2.2,
-                    prefer_lighter,
-                );
-                colors[7] = ensure_contrast(colors[7].with_alpha(1.0), bg, 4.5, prefer_lighter);
-                colors[15] = ensure_contrast(colors[15].with_alpha(1.0), bg, 7.0, prefer_lighter);
-            }
-            ThemeTone::Lighter => {
-                let shift = if is_light { 0.015 } else { 0.025 };
-                colors[0] = colors[0]
+        colors[0] = colors[0].with_alpha(1.0).shift_oklab_lightness(-0.05);
+        for idx in CHROMATIC_SLOTS {
+            colors[idx] = ensure_contrast(
+                colors[idx]
                     .with_alpha(1.0)
-                    .shift_oklab_lightness(if is_light { 0.02 } else { 0.035 });
-                for idx in [1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14] {
-                    colors[idx] = ensure_contrast(
-                        colors[idx].with_alpha(1.0).shift_oklab_lightness(shift),
-                        bg,
-                        3.0,
-                        prefer_lighter,
-                    );
-                }
-                colors[8] = ensure_contrast(
-                    colors[8].with_alpha(1.0).shift_oklab_lightness(shift),
-                    bg,
-                    2.2,
-                    prefer_lighter,
-                );
-                colors[7] = ensure_contrast(colors[7].with_alpha(1.0), bg, 4.5, prefer_lighter);
-                colors[15] = ensure_contrast(colors[15].with_alpha(1.0), bg, 7.0, prefer_lighter);
-            }
-            ThemeTone::Contrast => {
-                colors[0] = colors[0].with_alpha(1.0).shift_oklab_lightness(-0.05);
-                for idx in [1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14] {
-                    colors[idx] = ensure_contrast(
-                        colors[idx]
-                            .with_alpha(1.0)
-                            .scale_oklab_chroma(1.12)
-                            .shift_oklab_lightness(dir * 0.045),
-                        bg,
-                        4.5,
-                        prefer_lighter,
-                    );
-                }
-                colors[8] = ensure_contrast(
-                    colors[8].with_alpha(1.0).shift_oklab_lightness(dir * 0.08),
-                    bg,
-                    3.5,
-                    prefer_lighter,
-                );
-                colors[7] = ensure_contrast(
-                    colors[7].with_alpha(1.0).shift_oklab_lightness(dir * 0.05),
-                    bg,
-                    7.0,
-                    prefer_lighter,
-                );
-                colors[15] = ensure_contrast(
-                    colors[15].with_alpha(1.0).shift_oklab_lightness(dir * 0.05),
-                    bg,
-                    10.0,
-                    prefer_lighter,
-                );
-            }
+                    .scale_oklab_chroma(1.12)
+                    .shift_oklab_lightness(dir * 0.045),
+                bg,
+                4.5,
+                prefer_lighter,
+            );
         }
-
+        for (idx, shift, floor) in [(8, 0.08, 3.5), (7, 0.05, 7.0), (15, 0.05, 10.0)] {
+            colors[idx] = ensure_contrast(
+                colors[idx]
+                    .with_alpha(1.0)
+                    .shift_oklab_lightness(dir * shift),
+                bg,
+                floor,
+                prefer_lighter,
+            );
+        }
         Self::from_array(colors)
     }
 }

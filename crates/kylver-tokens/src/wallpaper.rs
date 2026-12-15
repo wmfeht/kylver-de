@@ -189,44 +189,62 @@ pub fn discover_wallpapers_in_dirs(
     let active_slug = active_theme
         .map(normalize_theme_slug)
         .filter(|s| !s.is_empty());
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    let mut out = Vec::new();
-    let system_root = Path::new(SYSTEM_WALLPAPERS_DIR);
+    let mut wallpapers = WallpaperCollection::default();
 
-    // 1. Theme-specific subdirectories matching the active theme first.
-    if let Some(ref active) = active_slug {
-        for root in roots {
-            let is_user = !root.starts_with(system_root);
-            for (slug, _, dir) in list_theme_subdirs(root) {
-                if slug == *active {
-                    collect_images_from_dir(&dir, active, is_user, &mut seen, &mut out);
-                }
-            }
-        }
+    if let Some(active) = active_slug.as_deref() {
+        wallpapers.collect_themes(roots, |slug| slug == active);
     }
-
-    // 2. Top-level global images in each root.
     for root in roots {
-        let is_user = !root.starts_with(system_root);
         if root.is_dir() {
-            collect_images_from_dir(root, "", is_user, &mut seen, &mut out);
+            wallpapers.collect_images(root, "", !root.starts_with(SYSTEM_WALLPAPERS_DIR));
         }
     }
-
-    // 3. Optional other theme subdirectories when browsing all themes.
     if include_all_themes {
+        wallpapers.collect_themes(roots, |slug| active_slug.as_deref() != Some(slug));
+    }
+
+    wallpapers.entries
+}
+
+#[derive(Default)]
+struct WallpaperCollection {
+    seen: HashSet<PathBuf>,
+    entries: Vec<WallpaperEntry>,
+}
+
+impl WallpaperCollection {
+    fn collect_themes(&mut self, roots: &[PathBuf], include: impl Fn(&str) -> bool) {
         for root in roots {
-            let is_user = !root.starts_with(system_root);
+            let is_user = !root.starts_with(SYSTEM_WALLPAPERS_DIR);
             for (slug, _, dir) in list_theme_subdirs(root) {
-                if active_slug.as_deref() == Some(slug.as_str()) {
-                    continue;
+                if include(&slug) {
+                    self.collect_images(&dir, &slug, is_user);
                 }
-                collect_images_from_dir(&dir, &slug, is_user, &mut seen, &mut out);
             }
         }
     }
 
-    out
+    fn collect_images(&mut self, dir: &Path, theme_slug: &str, is_user: bool) {
+        for path in list_images(dir) {
+            let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if !self.seen.insert(canonical.clone()) {
+                continue;
+            }
+            let filename = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_owned();
+            let label = format_wallpaper_label(&path);
+            self.entries.push(WallpaperEntry {
+                path: canonical,
+                filename,
+                label,
+                theme_slug: theme_slug.to_owned(),
+                is_user,
+            });
+        }
+    }
 }
 
 fn list_theme_subdirs(root: &Path) -> Vec<(String, String, PathBuf)> {
@@ -260,15 +278,9 @@ fn list_theme_subdirs(root: &Path) -> Vec<(String, String, PathBuf)> {
     subdirs
 }
 
-fn collect_images_from_dir(
-    dir: &Path,
-    theme_slug: &str,
-    is_user: bool,
-    seen: &mut HashSet<PathBuf>,
-    out: &mut Vec<WallpaperEntry>,
-) {
+fn list_images(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return Vec::new();
     };
     let mut files: Vec<PathBuf> = entries
         .flatten()
@@ -288,25 +300,7 @@ fn collect_images_from_dir(
         an.to_ascii_lowercase().cmp(&bn.to_ascii_lowercase())
     });
 
-    for path in files {
-        let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if !seen.insert(canonical.clone()) {
-            continue;
-        }
-        let filename = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_owned();
-        let label = format_wallpaper_label(&path);
-        out.push(WallpaperEntry {
-            path: canonical,
-            filename,
-            label,
-            theme_slug: theme_slug.to_owned(),
-            is_user,
-        });
-    }
+    files
 }
 
 /// Formats a wallpaper file stem into a clean human-readable display label.
