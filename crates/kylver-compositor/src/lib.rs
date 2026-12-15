@@ -273,14 +273,24 @@ pub(crate) fn build_session_env(
     )
 }
 
+pub(crate) struct ShellPollContext<'a> {
+    display_handle: &'a DisplayHandle,
+    socket_name: &'a str,
+    extra_env: &'a [(String, String)],
+    notify_systemd: bool,
+}
+
 pub(crate) fn poll_shell_supervisor(
     supervisor: &mut ShellSupervisor,
-    display_handle: &DisplayHandle,
     state: &mut state::KylverState,
-    socket_name: &str,
-    extra_env: &[(String, String)],
-    notify_systemd: bool,
+    context: ShellPollContext<'_>,
 ) -> bool {
+    let ShellPollContext {
+        display_handle,
+        socket_name,
+        extra_env,
+        notify_systemd,
+    } = context;
     let now = Instant::now();
     let restart_requested = state.take_pending_shell_restart();
     if restart_requested {
