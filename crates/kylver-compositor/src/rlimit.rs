@@ -250,16 +250,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn raise_nofile_rlimit_raises_soft_to_hard_and_restores_original_in_child() {
-        let _guard = TEST_RLIMIT_LOCK.lock().expect("lock rlimit tests");
-
+    fn lower_soft_limit_if_at_maximum() {
         // Ensure soft < hard before testing so the test exercises an actual elevation even in
         // containers where soft and hard start equal. Only lower the soft limit by 1 when needed
         // so parallel tests in the binary never risk EMFILE.
         let initial = getrlimit(Resource::Nofile);
-        if initial.current == initial.maximum
-            && let Some(hard) = initial.maximum
+        if initial.current != initial.maximum {
+            return;
+        }
+        if let Some(hard) = initial.maximum
             && hard > 256
         {
             setrlimit(
@@ -271,7 +270,12 @@ mod tests {
             )
             .expect("temporarily lower soft RLIMIT_NOFILE below hard limit");
         }
+    }
 
+    #[test]
+    fn raise_nofile_rlimit_raises_soft_to_hard_and_restores_original_in_child() {
+        let _guard = TEST_RLIMIT_LOCK.lock().expect("lock rlimit tests");
+        lower_soft_limit_if_at_maximum();
         let before = getrlimit(Resource::Nofile);
         let Some(expected_raised) = compute_raised_nofile_limit(before) else {
             // Unreachable unless hard limit is unlimited or <= 256; verify no-op safety.
