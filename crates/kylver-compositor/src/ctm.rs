@@ -416,24 +416,7 @@ impl DrmCtmController {
         }
 
         if is_identity {
-            if let Err(err) = drm.set_property(crtc, prop, 0) {
-                // Kernel CRTC state is now uncertain; invalidate dedup cache while keeping
-                // `active_blob` intact so the owned blob is destroyed on the next commit/reset.
-                self.applied_words = None;
-                return Err(err).with_context(|| {
-                    format!("failed to clear DRM CRTC CTM property on {crtc:?} to bypass identity")
-                });
-            }
-            if let Some(old_blob) = self.active_blob.take()
-                && let Err(err) = drm.destroy_property_blob(old_blob)
-            {
-                warn!(
-                    ?crtc,
-                    blob = old_blob,
-                    error = %err,
-                    "failed to destroy superseded DRM CTM property blob after identity clear"
-                );
-            }
+            self.clear_identity(drm, crtc, prop)?;
             self.applied_words = Some(target_words);
             debug!(?crtc, "cleared DRM CRTC CTM property to bypass identity");
             return Ok(true);
@@ -448,24 +431,69 @@ impl DrmCtmController {
         };
 
         if let Err(err) = drm.set_property(crtc, prop, new_blob_id) {
-            // Invalidate cached dedup state while keeping `active_blob` intact so the previous
-            // owned blob will still be destroyed on the next successful commit or `reset()`.
-            self.applied_words = None;
-            if let Err(cleanup_err) = drm.destroy_property_blob(new_blob_id) {
-                warn!(
-                    ?crtc,
-                    blob = new_blob_id,
-                    error = %cleanup_err,
-                    "failed to destroy newly created DRM CTM blob after set_property error"
-                );
-            }
+            self.discard_failed_blob(drm, crtc, new_blob_id);
             return Err(err).with_context(|| {
                 format!("failed to apply DRM CTM property blob {new_blob_id} on {crtc:?}")
             });
         }
+        self.replace_blob(drm, crtc, new_blob_id);
+        self.applied_words = Some(target_words);
+        debug!(?crtc, blob = new_blob_id, "applied DRM CRTC hardware CTM");
+        Ok(true)
+    }
 
-        if let Some(old_blob) = self.active_blob.replace(new_blob_id)
-            && old_blob != new_blob_id
+    fn clear_identity(
+        &mut self,
+        drm: &impl ControlDevice,
+        crtc: crtc::Handle,
+        prop: property::Handle,
+    ) -> anyhow::Result<()> {
+        if let Err(err) = drm.set_property(crtc, prop, 0) {
+            // Kernel CRTC state is now uncertain; invalidate dedup cache while keeping
+            // `active_blob` intact so the owned blob is destroyed on the next commit/reset.
+            self.applied_words = None;
+            return Err(err).with_context(|| {
+                format!("failed to clear DRM CRTC CTM property on {crtc:?} to bypass identity")
+            });
+        }
+        if let Some(old_blob) = self.active_blob.take()
+            && let Err(err) = drm.destroy_property_blob(old_blob)
+        {
+            warn!(
+                ?crtc,
+                blob = old_blob,
+                error = %err,
+                "failed to destroy superseded DRM CTM property blob after identity clear"
+            );
+        }
+        Ok(())
+    }
+
+    fn discard_failed_blob(
+        &mut self,
+        drm: &impl ControlDevice,
+        crtc: crtc::Handle,
+        new_blob_id: u64,
+    ) {
+        // Invalidate cached dedup state while keeping `active_blob` intact so the previous
+        // owned blob will still be destroyed on the next successful commit or `reset()`.
+        self.applied_words = None;
+        if let Err(cleanup_err) = drm.destroy_property_blob(new_blob_id) {
+            warn!(
+                ?crtc,
+                blob = new_blob_id,
+                error = %cleanup_err,
+                "failed to destroy newly created DRM CTM blob after set_property error"
+            );
+        }
+    }
+
+    fn replace_blob(&mut self, drm: &impl ControlDevice, crtc: crtc::Handle, new_blob_id: u64) {
+        let superseded = self
+            .active_blob
+            .replace(new_blob_id)
+            .filter(|&id| id != new_blob_id);
+        if let Some(old_blob) = superseded
             && let Err(err) = drm.destroy_property_blob(old_blob)
         {
             warn!(
@@ -475,10 +503,6 @@ impl DrmCtmController {
                 "failed to destroy previous DRM CTM property blob after replacement"
             );
         }
-
-        self.applied_words = Some(target_words);
-        debug!(?crtc, blob = new_blob_id, "applied DRM CRTC hardware CTM");
-        Ok(true)
     }
 
     /// Clears any active CTM property on `crtc` back to bypass identity (`0`) and destroys any
@@ -628,20 +652,21 @@ mod tests {
 
     #[test]
     fn encode_and_decode_drm_s31_32_sign_magnitude_exact_cases() {
-        assert_eq!(encode_drm_s31_32(0.0), 0);
-        assert_eq!(encode_drm_s31_32(-0.0), 0);
-        assert_eq!(encode_drm_s31_32(1.0), 1_u64 << 32);
+        for (value, expected) in [(0.0, 0), (-0.0, 0), (1.0, 1_u64 << 32)] {
+            assert_eq!(encode_drm_s31_32(value), expected);
+        }
         // Critical Linux DRM invariant: -1.0 is sign-magnitude `(1 << 63) | (1 << 32)`,
         // NOT two's complement `0xFFFF_FFFF_0000_0000`!
         assert_eq!(encode_drm_s31_32(-1.0), DRM_S31_32_SIGN_BIT | (1_u64 << 32));
         assert_ne!(encode_drm_s31_32(-1.0), 0xFFFF_FFFF_0000_0000_u64);
 
-        assert_eq!(encode_drm_s31_32(0.5), 1_u64 << 31);
-        assert_eq!(
-            encode_drm_s31_32(-0.25),
-            DRM_S31_32_SIGN_BIT | (1_u64 << 30)
-        );
-        assert_eq!(encode_drm_s31_32(2.5), (2_u64 << 32) | (1_u64 << 31));
+        for (value, expected) in [
+            (0.5, 1_u64 << 31),
+            (-0.25, DRM_S31_32_SIGN_BIT | (1_u64 << 30)),
+            (2.5, (2_u64 << 32) | (1_u64 << 31)),
+        ] {
+            assert_eq!(encode_drm_s31_32(value), expected);
+        }
 
         for &val in &[0.0_f64, 1.0, -1.0, 0.5, -0.25, 2.5, -3.75] {
             let decoded = decode_drm_s31_32(encode_drm_s31_32(val));
@@ -661,9 +686,9 @@ mod tests {
 
     #[test]
     fn encode_drm_s31_32_handles_nan_inf_subnormal_and_overflow_clamping() {
-        assert_eq!(encode_drm_s31_32(f64::NAN), 0);
-        assert_eq!(encode_drm_s31_32(-1e-20), 0);
-        assert_eq!(encode_drm_s31_32(1e-20), 0);
+        for value in [f64::NAN, -1e-20, 1e-20] {
+            assert_eq!(encode_drm_s31_32(value), 0);
+        }
 
         assert_eq!(encode_drm_s31_32(f64::INFINITY), DRM_S31_32_MAX_MAGNITUDE);
         assert_eq!(
@@ -694,17 +719,13 @@ mod tests {
         );
 
         // - Extreme finite bounds (`f64::MAX` / `f64::MIN`) clamp cleanly without overflow.
-        assert_eq!(encode_drm_s31_32(f64::MAX), DRM_S31_32_MAX_MAGNITUDE);
-        assert_eq!(
-            encode_drm_s31_32(f64::MIN),
-            DRM_S31_32_SIGN_BIT | DRM_S31_32_MAX_MAGNITUDE
-        );
-
-        assert_eq!(encode_drm_s31_32(1e15), DRM_S31_32_MAX_MAGNITUDE);
-        assert_eq!(
-            encode_drm_s31_32(-1e15),
-            DRM_S31_32_SIGN_BIT | DRM_S31_32_MAX_MAGNITUDE
-        );
+        for (positive, negative) in [(f64::MAX, f64::MIN), (1e15, -1e15)] {
+            assert_eq!(encode_drm_s31_32(positive), DRM_S31_32_MAX_MAGNITUDE);
+            assert_eq!(
+                encode_drm_s31_32(negative),
+                DRM_S31_32_SIGN_BIT | DRM_S31_32_MAX_MAGNITUDE
+            );
+        }
     }
 
     #[test]
@@ -792,16 +813,24 @@ mod tests {
         }
     }
 
+    fn assert_inactive(ctrl: &DrmCtmController) {
+        assert!(!ctrl.is_active());
+        assert_eq!(ctrl.active_blob_id(), None);
+    }
+
+    fn assert_only_live_blob(drm: &FakeDrmDevice, id: u64) {
+        let st = drm.state.borrow();
+        assert_eq!(st.live_blobs.len(), 1);
+        assert!(st.live_blobs.contains(&id));
+    }
+
     #[test]
     fn unsupported_controller_is_strict_noop() {
         let drm = FakeDrmDevice::new();
         let crtc = test_crtc();
         let mut ctrl = DrmCtmController::unsupported();
 
-        assert!(!ctrl.supported());
-        assert!(!ctrl.is_active());
-        assert_eq!(ctrl.ctm_property(), None);
-        assert_eq!(ctrl.active_blob_id(), None);
+        assert_unsupported(&ctrl);
 
         assert!(!ctrl.apply_kelvin(&drm, crtc, 3400).expect("apply warm"));
         assert!(!ctrl.apply_kelvin(&drm, crtc, 6500).expect("apply neutral"));
@@ -811,6 +840,13 @@ mod tests {
         assert!(st.created_blobs.is_empty());
         assert!(st.destroyed_blobs.is_empty());
         assert!(st.set_calls.is_empty());
+    }
+
+    fn assert_unsupported(ctrl: &DrmCtmController) {
+        assert!(!ctrl.supported());
+        assert!(!ctrl.is_active());
+        assert_eq!(ctrl.ctm_property(), None);
+        assert_eq!(ctrl.active_blob_id(), None);
     }
 
     #[test]
@@ -823,13 +859,24 @@ mod tests {
         assert!(ctrl.supported());
         assert!(!ctrl.is_active());
 
+        check_initial_programming(&mut ctrl, &drm, crtc);
+        check_failed_replacement(&mut ctrl, &drm, crtc);
+        check_clear_and_resume(&mut ctrl, &drm, crtc);
+    }
+
+    fn check_initial_programming(
+        ctrl: &mut DrmCtmController,
+        drm: &FakeDrmDevice,
+        crtc: crtc::Handle,
+    ) {
         // Initial neutral 6500K when CRTC already has null blob (0) must issue 0 ioctls.
-        assert!(ctrl.apply_kelvin(&drm, crtc, 6500).expect("neutral noop"));
+        assert!(ctrl.apply_kelvin(drm, crtc, 6500).expect("neutral noop"));
         assert_eq!(drm.state.borrow().set_calls.len(), 0);
         assert_eq!(drm.state.borrow().created_blobs.len(), 0);
 
         // Apply 3400K: creates blob 100 (72 bytes) and sets CRTC property.
-        assert!(ctrl.apply_kelvin(&drm, crtc, 3400).expect("apply 3400K"));
+        let applied = ctrl.apply_kelvin(drm, crtc, 3400).expect("apply 3400K");
+        assert!(applied);
         assert!(ctrl.is_active());
         assert_eq!(ctrl.active_blob_id(), Some(100));
         {
@@ -837,46 +884,52 @@ mod tests {
             assert_eq!(st.created_blobs, vec![(100, DRM_CTM_BLOB_BYTE_LEN)]);
             assert_eq!(st.set_calls, vec![(42, 77, 100)]);
             assert!(st.destroyed_blobs.is_empty());
-            assert!(st.live_blobs.contains(&100));
         }
+        assert!(drm.state.borrow().live_blobs.contains(&100));
 
         // Repeating 3400K must deduplicate with 0 additional ioctls!
-        assert!(ctrl.apply_kelvin(&drm, crtc, 3400).expect("dedup 3400K"));
+        let repeated = ctrl.apply_kelvin(drm, crtc, 3400).expect("dedup 3400K");
+        assert!(repeated);
         assert_eq!(drm.state.borrow().created_blobs.len(), 1);
         assert_eq!(drm.state.borrow().set_calls.len(), 1);
 
         // Changing to 2700K creates blob 101, applies it, then destroys old blob 100.
-        assert!(ctrl.apply_kelvin(&drm, crtc, 2700).expect("apply 2700K"));
+        let changed = ctrl.apply_kelvin(drm, crtc, 2700).expect("apply 2700K");
+        assert!(changed);
         assert_eq!(ctrl.active_blob_id(), Some(101));
         {
             let st = drm.state.borrow();
             assert_eq!(st.created_blobs.len(), 2);
             assert_eq!(st.set_calls.last(), Some(&(42, 77, 101)));
             assert_eq!(st.destroyed_blobs, vec![100]);
-            assert_eq!(st.live_blobs.len(), 1);
-            assert!(st.live_blobs.contains(&101));
         }
+        assert_only_live_blob(drm, 101);
+    }
 
+    fn check_failed_replacement(
+        ctrl: &mut DrmCtmController,
+        drm: &FakeDrmDevice,
+        crtc: crtc::Handle,
+    ) {
         // Simulated set_property failure while switching to 4500K must destroy newly created blob
         // 102, preserve active blob 101 intact (no blob leak!), and invalidate dedup state so
         // re-applying the previously active temperature (2700K) re-issues set_property.
         drm.state.borrow_mut().fail_set_property = true;
-        let err = ctrl.apply_kelvin(&drm, crtc, 4500);
+        let err = ctrl.apply_kelvin(drm, crtc, 4500);
         assert!(err.is_err(), "expected set_property failure to propagate");
         assert_eq!(ctrl.active_blob_id(), Some(101));
         {
             let st = drm.state.borrow();
             assert_eq!(st.destroyed_blobs, vec![100, 102]);
-            assert_eq!(st.live_blobs.len(), 1);
-            assert!(st.live_blobs.contains(&101));
         }
+        assert_only_live_blob(drm, 101);
         drm.state.borrow_mut().fail_set_property = false;
 
         // Re-applying 2700K after the set_property error MUST NOT falsely deduplicate; it creates
         // blob 103, re-issues set_property, and destroys superseded blob 101.
         let sets_before_reapply = drm.state.borrow().set_calls.len();
         assert!(
-            ctrl.apply_kelvin(&drm, crtc, 2700)
+            ctrl.apply_kelvin(drm, crtc, 2700)
                 .expect("reapply 2700K after error")
         );
         assert_eq!(drm.state.borrow().set_calls.len(), sets_before_reapply + 1);
@@ -885,14 +938,18 @@ mod tests {
             let st = drm.state.borrow();
             assert_eq!(st.set_calls.last(), Some(&(42, 77, 103)));
             assert_eq!(st.destroyed_blobs, vec![100, 102, 101]);
-            assert_eq!(st.live_blobs.len(), 1);
-            assert!(st.live_blobs.contains(&103));
         }
+        assert_only_live_blob(drm, 103);
+    }
 
+    fn check_clear_and_resume(
+        ctrl: &mut DrmCtmController,
+        drm: &FakeDrmDevice,
+        crtc: crtc::Handle,
+    ) {
         // Returning to neutral 6500K sets CTM property to 0 (null blob) and destroys blob 103.
-        assert!(ctrl.apply_kelvin(&drm, crtc, 6500).expect("clear to 6500K"));
-        assert!(!ctrl.is_active());
-        assert_eq!(ctrl.active_blob_id(), None);
+        assert!(ctrl.apply_kelvin(drm, crtc, 6500).expect("clear to 6500K"));
+        assert_inactive(ctrl);
         {
             let st = drm.state.borrow();
             assert_eq!(st.set_calls.last(), Some(&(42, 77, 0)));
@@ -902,22 +959,22 @@ mod tests {
 
         // Repeating neutral 6500K deduplicates with 0 ioctls.
         let prev_sets = drm.state.borrow().set_calls.len();
-        assert!(ctrl.apply_kelvin(&drm, crtc, 6500).expect("dedup 6500K"));
+        assert!(ctrl.apply_kelvin(drm, crtc, 6500).expect("dedup 6500K"));
         assert_eq!(drm.state.borrow().set_calls.len(), prev_sets);
 
         // Apply 3400K again, then reset (e.g. VT pause): clears CRTC to 0, destroys blob, and
         // invalidates dedup cache so VT resume re-applies cleanly.
-        assert!(ctrl.apply_kelvin(&drm, crtc, 3400).expect("apply 3400K"));
+        let reapplied = ctrl.apply_kelvin(drm, crtc, 3400).expect("apply 3400K");
+        assert!(reapplied);
         assert_eq!(ctrl.active_blob_id(), Some(104));
-        ctrl.reset(&drm, crtc);
-        assert!(!ctrl.is_active());
-        assert_eq!(ctrl.active_blob_id(), None);
+        ctrl.reset(drm, crtc);
+        assert_inactive(ctrl);
         assert!(drm.state.borrow().live_blobs.is_empty());
         assert_eq!(drm.state.borrow().set_calls.last(), Some(&(42, 77, 0)));
 
         // After VT resume, applying 6500K re-writes 0 once because dedup state was invalidated.
         let sets_before_resume = drm.state.borrow().set_calls.len();
-        assert!(ctrl.apply_kelvin(&drm, crtc, 6500).expect("resume neutral"));
+        assert!(ctrl.apply_kelvin(drm, crtc, 6500).expect("resume neutral"));
         assert_eq!(drm.state.borrow().set_calls.len(), sets_before_resume + 1);
     }
 
@@ -943,12 +1000,12 @@ mod tests {
             ctrl.apply_matrix(&drm, crtc, nan_identity)
                 .expect("apply off-diagonal NaN matrix")
         );
-        assert!(!ctrl.is_active());
-        assert_eq!(ctrl.active_blob_id(), None);
+        assert_inactive(&ctrl);
         {
             let st = drm.state.borrow();
             assert_eq!(st.created_blobs.len(), 1);
-            assert_eq!(st.set_calls.last(), Some(&(42, 77, 0)));
+            let last_set = st.set_calls.last();
+            assert_eq!(last_set, Some(&(42, 77, 0)));
             assert!(st.live_blobs.is_empty());
             assert_eq!(st.destroyed_blobs, vec![100]);
         }
