@@ -2,7 +2,8 @@ use std::collections::BTreeSet;
 use std::fs;
 
 use kylver_services::clipboard_history::{
-    ClipboardEntryType, ClipboardHistoryPaths, ClipboardHistoryService, PASSWORD_MANAGER_HINT_MIME,
+    ClipboardEntry, ClipboardEntryType, ClipboardHistoryPaths, ClipboardHistoryService,
+    PASSWORD_MANAGER_HINT_MIME,
 };
 use serde::{Deserialize, Serialize};
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World, parallel_round};
@@ -163,7 +164,7 @@ impl Test for ClipboardHistoryTest {
         Hosts::new().host("clip", ClipHost)
     }
 
-    fn state(&self) -> () {}
+    fn state(&self) {}
 
     fn choices(&self, w: &World<'_, ()>) -> Vec<Choice<ClipAction>> {
         let app = w.app::<ClipApp>("clip");
@@ -229,8 +230,15 @@ impl Test for ClipboardHistoryTest {
         let app = w.app::<ClipApp>("clip");
         let list = app.svc.list();
 
-        // 0. At quiet, disk file must agree with in-memory list.
-        let reloaded = ClipboardHistoryService::offline(app.paths.clone(), MAX_ENTRIES);
+        app.check_reload(&list)?;
+        let referenced_images = check_entries(&list)?;
+        app.check_orphans(&referenced_images)
+    }
+}
+
+impl ClipApp {
+    fn check_reload(&self, list: &[ClipboardEntry]) -> Result<(), Failure> {
+        let reloaded = ClipboardHistoryService::offline(self.paths.clone(), MAX_ENTRIES);
         let after = reloaded.list();
         let before_keys: Vec<_> = list
             .iter()
@@ -249,62 +257,74 @@ impl Test for ClipboardHistoryTest {
             ));
         }
 
-        // 1. Capacity bound.
-        if list.len() > MAX_ENTRIES {
-            return Err(Failure::assert(
-                "cap-bound",
-                format!("entries len {} > max {}", list.len(), MAX_ENTRIES),
-            ));
-        }
-
-        // 2. No duplicates and no sensitive text leaked.
-        let mut seen = BTreeSet::new();
-        let mut referenced_images = BTreeSet::new();
-        for entry in &list {
-            if !seen.insert(entry.dedup_key()) {
-                return Err(Failure::assert(
-                    "unique-dedup-keys",
-                    format!("duplicate entry key {:?}", entry.dedup_key()),
-                ));
-            }
-            if entry.text.as_deref() == Some("secret-pw") {
-                return Err(Failure::assert(
-                    "no-sensitive-leak",
-                    "sensitive password found in clipboard history",
-                ));
-            }
-            if entry.entry_type == ClipboardEntryType::Image {
-                if let Some(ref p) = entry.path {
-                    referenced_images.insert(p.clone());
-                    if !std::path::Path::new(p).is_file() {
-                        return Err(Failure::assert(
-                            "image-blob-exists",
-                            format!("history references missing image file {p}"),
-                        ));
-                    }
-                }
-            }
-        }
-
-        // 3. No orphaned image blobs left on disk.
-        if let Ok(rd) = fs::read_dir(&app.paths.image_dir) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if let Some(name) = p.file_name().and_then(|n| n.to_str())
-                    && name.starts_with('.')
-                {
-                    continue;
-                }
-                let p_str = p.to_string_lossy().into_owned();
-                if !referenced_images.contains(&p_str) {
-                    return Err(Failure::assert(
-                        "no-orphaned-image-blobs",
-                        format!("orphaned image file on disk: {p_str}"),
-                    ));
-                }
-            }
-        }
-
         Ok(())
     }
+
+    fn check_orphans(&self, referenced_images: &BTreeSet<String>) -> Result<(), Failure> {
+        let Ok(rd) = fs::read_dir(&self.paths.image_dir) else {
+            return Ok(());
+        };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                && name.starts_with('.')
+            {
+                continue;
+            }
+            let p_str = p.to_string_lossy().into_owned();
+            if !referenced_images.contains(&p_str) {
+                return Err(Failure::assert(
+                    "no-orphaned-image-blobs",
+                    format!("orphaned image file on disk: {p_str}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_entries(list: &[ClipboardEntry]) -> Result<BTreeSet<String>, Failure> {
+    if list.len() > MAX_ENTRIES {
+        return Err(Failure::assert(
+            "cap-bound",
+            format!("entries len {} > max {}", list.len(), MAX_ENTRIES),
+        ));
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut referenced_images = BTreeSet::new();
+    for entry in list {
+        if !seen.insert(entry.dedup_key()) {
+            return Err(Failure::assert(
+                "unique-dedup-keys",
+                format!("duplicate entry key {:?}", entry.dedup_key()),
+            ));
+        }
+        if entry.text.as_deref() == Some("secret-pw") {
+            return Err(Failure::assert(
+                "no-sensitive-leak",
+                "sensitive password found in clipboard history",
+            ));
+        }
+        check_image(entry, &mut referenced_images)?;
+    }
+    Ok(referenced_images)
+}
+
+fn check_image(
+    entry: &ClipboardEntry,
+    referenced_images: &mut BTreeSet<String>,
+) -> Result<(), Failure> {
+    if entry.entry_type == ClipboardEntryType::Image
+        && let Some(p) = &entry.path
+    {
+        referenced_images.insert(p.clone());
+        if !std::path::Path::new(p).is_file() {
+            return Err(Failure::assert(
+                "image-blob-exists",
+                format!("history references missing image file {p}"),
+            ));
+        }
+    }
+    Ok(())
 }
