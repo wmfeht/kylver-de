@@ -1,0 +1,641 @@
+use kylver_kit::icons::{self, IconName};
+use kylver_kit::look::KylverLook;
+use kylver_kit::scrollbar::bounded_scroll_with_bar;
+use kylver_services::ThemePaletteSummary;
+use kylver_services::launcher::{AppBadge, DisplayRow, LauncherActionKind, MenuKind};
+use rune::{
+    Cursor, El, Family, PointerEvent, PointerPress, ScrollSpec, TextStyle, Tx, col, row, spacer,
+    text,
+};
+
+use super::{
+    RenderMode, app_icon_tile, apply_row_selection, badge_pill, control_surface_fill,
+    muted_pill_fill, radius_px, recent_file_icon, scaled_font, short_badge_label,
+    startmenu_bar_look, theme_palette_swatch_el,
+};
+use crate::readable_accent_ink;
+use crate::start_menu::state::{
+    ContextMenuOrigin, LIST_VIEWPORT_KEY, SearchRow, SearchSection, StartMenuState, row_element_key,
+};
+
+#[derive(Clone, Copy)]
+enum ListRowTarget {
+    Search,
+    Browse,
+}
+
+pub(super) struct Lists<'a> {
+    pub(super) state: &'a StartMenuState,
+    pub(super) look: &'a KylverLook,
+    pub(super) mode: RenderMode,
+}
+
+impl Lists<'_> {
+    fn visible_rows<'a, T>(&self, rows: &'a [T]) -> &'a [T] {
+        match self.mode {
+            RenderMode::Component => &rows[..rows.len().min(12)],
+            RenderMode::Interactive => rows,
+        }
+    }
+
+    fn rows(&self, key: &'static str) -> El {
+        let list = col().key(key).w_full();
+        match self.mode {
+            RenderMode::Component => list.grow(1.0).shrink().min_h(0.0),
+            RenderMode::Interactive => list,
+        }
+    }
+
+    pub(super) fn browse(&self, breadcrumbs: &[String]) -> El {
+        let state = self.state;
+        let look = self.look;
+        let kit = &look.kit;
+        let trail = breadcrumbs_trail(breadcrumbs, look, self.mode);
+        let route_header = row()
+            .key("startmenu-browse-header")
+            .w_full()
+            .px(12.0)
+            .pt(10.0)
+            .pb(6.0)
+            .items_center()
+            .child(trail)
+            .child(spacer())
+            .child(
+                text(format!("{} items", state.browse_rows.len()))
+                    .font(scaled_font(look, kit.ty.small))
+                    .color(kit.c.text_weak),
+            );
+
+        if self.mode == RenderMode::Interactive && state.browse_rows.is_empty() {
+            return col().w_full().grow(1.0).child(route_header).child(
+                col().w_full().grow(1.0).center().child(
+                    text("No items in this view")
+                        .font(scaled_font(look, kit.ty.ui))
+                        .color(kit.c.text_weak),
+                ),
+            );
+        }
+
+        let mut list_col = self
+            .rows("startmenu-browse-rows")
+            .px(12.0)
+            .pb(12.0)
+            .gap(2.0);
+        for (idx, item) in self.visible_rows(&state.browse_rows).iter().enumerate() {
+            list_col = list_col.child(self.display_row(item, idx, ListRowTarget::Browse));
+        }
+        col()
+            .key("startmenu-browse-body")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .child(route_header)
+            .child(self.viewport("Browse items", list_col))
+    }
+
+    pub(super) fn search(&self) -> El {
+        let state = self.state;
+        let look = self.look;
+        if state.search_rows.is_empty() {
+            return search_empty_state(state.is_command_mode(), look);
+        }
+
+        let mut list_col = self.rows("startmenu-search-rows").px(12.0).py(8.0).gap(2.0);
+        let mut last_section: Option<SearchSection> = None;
+        for (idx, SearchRow { section, row }) in
+            self.visible_rows(&state.search_rows).iter().enumerate()
+        {
+            if last_section != Some(*section) {
+                list_col = list_col.child(section_label(section.title(), look));
+                last_section = Some(*section);
+            }
+
+            list_col = list_col.child(self.display_row(row, idx, ListRowTarget::Search));
+        }
+        self.viewport("Search results", list_col)
+    }
+
+    fn viewport(&self, label: &'static str, content: El) -> El {
+        if self.mode == RenderMode::Component {
+            return content;
+        }
+        let state = self.state;
+        let look = self.look;
+        let key = LIST_VIEWPORT_KEY;
+        let viewport = col()
+            .key(key)
+            .role("listbox")
+            .label(label)
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .on_scroll_offset(state.list_bar.watch())
+            .preserve_focus_on_press(true)
+            .child(content);
+
+        bounded_scroll_with_bar::<StartMenuState>(
+            viewport,
+            &state.list_bar,
+            "startmenu-list-scrollbar",
+            key,
+            startmenu_bar_look(look),
+        )
+        .grow(1.0)
+    }
+
+    fn display_row(&self, item: &DisplayRow, idx: usize, target: ListRowTarget) -> El {
+        let selected = match target {
+            ListRowTarget::Search => self.state.search_selected,
+            ListRowTarget::Browse => self.state.browse_selected,
+        };
+        let row = ListRow {
+            item,
+            idx,
+            active: idx == selected,
+            look: self.look,
+        };
+        let theme = row_theme_preview(self.state, &item.action_kind);
+        match self.mode {
+            RenderMode::Interactive => row.interactive(theme, target),
+            RenderMode::Component => row.visual(theme),
+        }
+    }
+}
+
+fn breadcrumbs_trail(breadcrumbs: &[String], look: &KylverLook, mode: RenderMode) -> El {
+    let kit = &look.kit;
+
+    let mut home = row().key("startmenu-crumb-home");
+    if mode == RenderMode::Interactive {
+        home = home.role("button").label("Home");
+    }
+    home = home.px(6.0).py(2.0).radius(radius_px(look, 4.0));
+    if mode == RenderMode::Interactive {
+        home = home
+            .hover(kit.c.hover)
+            .cursor(Cursor::Pointer)
+            .on_press_tx(|s: &mut StartMenuState, tx: &mut Tx| s.return_home(Some(tx)));
+    }
+    let mut trail = row().gap(4.0).items_center().child(
+        home.child(
+            text("HOME")
+                .font(scaled_font(look, look.ty.heading))
+                .color(kit.c.text_weak),
+        ),
+    );
+
+    let last_idx = breadcrumbs.len().saturating_sub(1);
+    for (idx, crumb) in breadcrumbs.iter().enumerate() {
+        let is_last = idx == last_idx;
+        trail = trail.child(look.icon_el(IconName::ChevronRight, 11.0, kit.c.icon_muted));
+        let mut crumb_el = row()
+            .key(format!("startmenu-crumb-{idx}"))
+            .px(6.0)
+            .py(2.0)
+            .radius(radius_px(look, 4.0))
+            .child(
+                text(crumb.to_uppercase())
+                    .font(scaled_font(look, look.ty.heading))
+                    .color(if is_last {
+                        kit.c.text_base
+                    } else {
+                        kit.c.text_weak
+                    }),
+            );
+        if mode == RenderMode::Interactive && !is_last {
+            crumb_el = crumb_el
+                .role("button")
+                .label(crumb.clone())
+                .hover(kit.c.hover)
+                .cursor(Cursor::Pointer)
+                .on_press_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+                    s.jump_to_breadcrumb(idx, Some(tx));
+                });
+        }
+        trail = trail.child(crumb_el);
+    }
+    trail
+}
+
+fn search_empty_state(command_mode: bool, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    let (icon, message) = if command_mode {
+        (
+            IconName::Terminal,
+            "Type a command to run · Tab completes $PATH · Shift+Enter runs in terminal",
+        )
+    } else {
+        (
+            IconName::Search,
+            "No matching apps, open windows, files, or actions",
+        )
+    };
+    col()
+        .key("startmenu-search-empty")
+        .w_full()
+        .grow(1.0)
+        .center()
+        .gap(6.0)
+        .child(look.icon_el(icon, 22.0, kit.c.icon_muted))
+        .child(
+            text(message)
+                .font(scaled_font(look, kit.ty.ui))
+                .color(kit.c.text_weak),
+        )
+}
+
+fn section_label(label: &str, look: &KylverLook) -> El {
+    row().w_full().px(10.0).pt(8.0).pb(4.0).child(
+        text(label.to_owned())
+            .font(scaled_font(look, look.ty.heading))
+            .color(look.kit.c.text_weak),
+    )
+}
+
+fn calculator_result_card_visual(
+    item: &DisplayRow,
+    idx: usize,
+    active: bool,
+    look: &KylverLook,
+) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+
+    let card_fill = if active {
+        kit.alpha(c.bg_accent, 0.12)
+    } else {
+        control_surface_fill(look)
+    };
+    let card_border = if active {
+        look.border_accent
+    } else {
+        c.border_muted
+    };
+    let tile_ink = readable_accent_ink(look, card_fill, c.bg_accent, c.bg_accent, c.bg_accent);
+
+    let icon_tile = row()
+        .w(40.0)
+        .h(40.0)
+        .center()
+        .radius(radius_px(look, 8.0))
+        .fill(c.bg_accent)
+        .a11y_hidden()
+        .child(look.icon_el(IconName::Calculator, 20.0, tile_ink));
+
+    let center_col = calculator_text(item, look);
+    let copy_pill = copy_hint(idx, active, look);
+    let a11y_label = if item.detail.is_empty() {
+        item.label.clone()
+    } else {
+        format!("{} {}", item.detail, item.label)
+    };
+
+    row()
+        .key(row_element_key(idx))
+        .role("option")
+        .label(a11y_label)
+        .w_full()
+        .min_h(72.0)
+        .px(16.0)
+        .py(12.0)
+        .gap(14.0)
+        .items_center()
+        .radius(radius_px(look, 8.0))
+        .fill(card_fill)
+        .border(1.0, card_border)
+        .child(icon_tile)
+        .child(center_col)
+        .child(copy_pill)
+}
+
+fn calculator_text(item: &DisplayRow, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let mut center_col = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
+        text(item.label.clone())
+            .font(scaled_font(
+                look,
+                TextStyle {
+                    size: 20.0,
+                    weight: 700.0,
+                    ..kit.ty.ui
+                }
+                .lh(26.0),
+            ))
+            .color(c.text_strong)
+            .truncate(),
+    );
+
+    if !item.detail.is_empty() {
+        center_col = center_col.child(
+            text(item.detail.clone())
+                .font(scaled_font(look, kit.ty.small))
+                .color(c.text_muted)
+                .truncate(),
+        );
+    }
+
+    if !item.path.is_empty() {
+        center_col = center_col.child(
+            text(item.path.clone())
+                .font(scaled_font(
+                    look,
+                    TextStyle {
+                        size: 11.0,
+                        ..kit.ty.small
+                    }
+                    .family(Family::Mono),
+                ))
+                .color(c.text_weak)
+                .truncate(),
+        );
+    }
+    center_col
+}
+
+fn copy_hint(idx: usize, active: bool, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    row()
+        .key(format!("startmenu-calc-copy-pill-{idx}"))
+        .px(8.0)
+        .py(4.0)
+        .gap(5.0)
+        .items_center()
+        .radius(radius_px(look, 4.0))
+        .fill(if active {
+            kit.alpha(c.bg_accent, 0.16)
+        } else {
+            muted_pill_fill(look)
+        })
+        .border(
+            1.0,
+            if active {
+                kit.alpha(look.border_accent, 0.45)
+            } else {
+                c.border_muted
+            },
+        )
+        .a11y_hidden()
+        .child(look.icon_el(
+            IconName::Copy,
+            12.0,
+            if active { c.icon_accent } else { c.icon_muted },
+        ))
+        .child(
+            text("Enter to copy")
+                .font(scaled_font(look, kit.ty.small))
+                .color(if active { c.text_accent } else { c.text_weak }),
+        )
+}
+
+type ThemePreview<'a> = (bool, Option<(&'a str, &'a ThemePaletteSummary)>);
+
+fn row_theme_preview<'a>(
+    state: &'a StartMenuState,
+    action_kind: &'a LauncherActionKind,
+) -> ThemePreview<'a> {
+    match action_kind {
+        LauncherActionKind::SwitchTheme { preset } => (
+            state.is_active_theme(preset),
+            state
+                .theme_palette_for(preset)
+                .map(|palette| (preset.as_str(), palette)),
+        ),
+        _ => (false, None),
+    }
+}
+
+struct ListRow<'a> {
+    item: &'a DisplayRow,
+    idx: usize,
+    active: bool,
+    look: &'a KylverLook,
+}
+
+impl ListRow<'_> {
+    fn visual(&self, (active_theme, theme_preview): ThemePreview<'_>) -> El {
+        let Self {
+            item,
+            idx,
+            active,
+            look,
+        } = *self;
+        if item.kind == MenuKind::Calculator {
+            return calculator_result_card_visual(item, idx, active, look);
+        }
+
+        let kit = &look.kit;
+        let has_detail = !item.detail.is_empty();
+        let base_height = if has_detail { 46.0 } else { 38.0 };
+        let height = (base_height * look.font_scale().max(1.0)).round();
+        let is_container = matches!(item.kind, MenuKind::Menu | MenuKind::Link);
+
+        let tile = self.icon(is_container, active_theme);
+        let text_col = self.text(has_detail);
+        let mut row_el = row()
+            .key(row_element_key(idx))
+            .role("option")
+            .label(item.label.clone())
+            .w_full()
+            .min_h(height)
+            .px(10.0)
+            .gap(10.0)
+            .items_center()
+            .radius(radius_px(look, 4.0))
+            .child(tile)
+            .child(text_col);
+
+        if let Some((preset, palette)) = theme_preview {
+            row_el = row_el.child(theme_palette_swatch_el(preset, palette, active_theme, look));
+        }
+
+        if active_theme {
+            row_el = row_el.child(look.icon_el(IconName::Check, 13.0, kit.c.icon_accent));
+        }
+
+        if item.pinned {
+            row_el = row_el.child(badge_pill("PIN", look, true));
+        }
+
+        row_el = with_badge(row_el, item, look);
+        if is_container {
+            row_el = row_el.child(look.icon_el(
+                IconName::ChevronRight,
+                13.0,
+                if active {
+                    kit.c.icon_accent
+                } else {
+                    kit.c.icon_muted
+                },
+            ));
+        }
+
+        apply_row_selection(row_el, active, look)
+    }
+
+    fn icon(&self, is_container: bool, active_theme: bool) -> El {
+        let Self {
+            item, active, look, ..
+        } = *self;
+        let kit = &look.kit;
+        let icon_name = match item.kind {
+            MenuKind::Command => IconName::Terminal,
+            MenuKind::RecentFile => recent_file_icon(&item.label, item.icon == "folder"),
+            _ => {
+                let icon_spec = icons::resolve_app_icon(
+                    &item.item_id,
+                    &item.app_id,
+                    &item.label,
+                    is_container,
+                    item.badge == AppBadge::Tui,
+                    item.badge == AppBadge::WebApp,
+                );
+                return app_icon_tile(look, icon_spec, &item.label, active || active_theme);
+            }
+        };
+        let mut tile = row()
+            .w(26.0)
+            .h(26.0)
+            .center()
+            .radius(radius_px(look, 4.0))
+            .fill(look.fill.tile)
+            .a11y_hidden()
+            .child(look.icon_el(
+                icon_name,
+                15.0,
+                if active {
+                    kit.c.icon_accent
+                } else {
+                    kit.c.icon_base
+                },
+            ));
+
+        if item.kind == MenuKind::Command && active {
+            tile = tile.border(1.0, kit.c.border_focus);
+        }
+        tile
+    }
+
+    fn text(&self, has_detail: bool) -> El {
+        let Self {
+            item, active, look, ..
+        } = *self;
+        let kit = &look.kit;
+        let mut text_col = col().grow(1.0).shrink().min_w(0.0).gap(1.0).child(
+            text(item.label.clone())
+                .font(scaled_font(
+                    look,
+                    TextStyle {
+                        weight: if active {
+                            kit.ty.ui_medium.weight
+                        } else {
+                            kit.ty.ui.weight
+                        },
+                        ..kit.ty.ui_compact
+                    },
+                ))
+                .color(kit.c.text_base)
+                .truncate(),
+        );
+
+        if has_detail {
+            text_col = text_col.child(
+                text(item.detail.clone())
+                    .font(scaled_font(look, kit.ty.small))
+                    .color(kit.c.text_weak)
+                    .truncate(),
+            );
+        }
+
+        text_col
+    }
+
+    fn interactive(&self, theme: ThemePreview<'_>, target: ListRowTarget) -> El {
+        let Self {
+            item, idx, look, ..
+        } = *self;
+        let kit = &look.kit;
+        let is_container = matches!(item.kind, MenuKind::Menu | MenuKind::Link);
+        let pinnable = !matches!(
+            item.kind,
+            MenuKind::Window | MenuKind::RecentFile | MenuKind::Calculator | MenuKind::Command
+        );
+
+        let mut row_el = self.visual(theme);
+        row_el = row_el
+            .cursor(Cursor::Pointer)
+            .press_fill(kit.c.pressed)
+            .on_pointer_move_local(
+                move |s: &mut StartMenuState, ev: PointerEvent, tx: &mut Tx| {
+                    let changed = match target {
+                        ListRowTarget::Search => s.hover_search_row(idx, ev.window()),
+                        ListRowTarget::Browse => s.hover_browse_row(idx, ev.window()),
+                    };
+                    if !changed {
+                        tx.live_only();
+                    }
+                },
+            )
+            .on_press_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+                let skip_confirm = tx.mods().shift;
+                match target {
+                    ListRowTarget::Search => {
+                        s.search_selected = idx;
+                        s.activate_search_index_with_confirm(idx, skip_confirm, Some(tx));
+                    }
+                    ListRowTarget::Browse => {
+                        s.browse_selected = idx;
+                        s.activate_browse_index_with_confirm(idx, skip_confirm, Some(tx));
+                    }
+                }
+            });
+
+        if pinnable {
+            let ctx_id = item.item_id.clone();
+            let ctx_label = item.label.clone();
+            row_el = row_el.on_secondary_press(
+                move |s: &mut StartMenuState, point: PointerPress, _tx: &mut Tx| {
+                    match target {
+                        ListRowTarget::Search => s.search_selected = idx,
+                        ListRowTarget::Browse => s.browse_selected = idx,
+                    }
+                    s.open_context_menu(
+                        ctx_id.clone(),
+                        ctx_label.clone(),
+                        is_container,
+                        ContextMenuOrigin::MenuItem,
+                        point,
+                    );
+                },
+            );
+        }
+
+        row_el
+    }
+}
+
+fn with_badge(mut row_el: El, item: &DisplayRow, look: &KylverLook) -> El {
+    if item.kind == MenuKind::Window {
+        row_el = row_el.child(badge_pill("WIN", look, true));
+    } else if item.kind == MenuKind::Command {
+        if matches!(
+            item.action_kind,
+            LauncherActionKind::RunCommand { terminal: true, .. }
+        ) {
+            row_el = row_el.child(badge_pill("TUI", look, true));
+        } else if item.item_id == "cmd.run" {
+            row_el = row_el.child(badge_pill("RUN", look, true));
+        } else if item.item_id.starts_with("cmd.path.") {
+            row_el = row_el.child(badge_pill("TAB", look, false));
+        }
+    } else if let Some(badge_text) = short_badge_label(item.badge) {
+        row_el = row_el.child(badge_pill(badge_text, look, false));
+    }
+    row_el
+}
