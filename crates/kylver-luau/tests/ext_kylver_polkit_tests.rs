@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use kylver_luau::{
-    EffectSequencePreset, ExtensionManager, HostBridge, HostResult, ModalCtx, ServiceDomain,
-    UiCommand, ViewNode,
+    EffectSequencePreset, EffectSequenceSpec, ExtensionManager, HostBridge, HostResult, ModalCtx,
+    ServiceDomain, UiCommand, ViewNode,
 };
 use serde_json::{Value, json};
 
@@ -43,6 +43,104 @@ impl PolkitMockBridge {
     }
 }
 
+impl PolkitMockState {
+    fn dispatch(&mut self, domain: ServiceDomain, method: &str, params: &Value) -> Value {
+        self.calls.push((domain, method.to_owned(), params.clone()));
+        if domain != ServiceDomain::Polkit {
+            return json!({ "ok": true });
+        }
+
+        match method {
+            "active" => self.queue.front().cloned().unwrap_or(Value::Null),
+            "queue" => Value::Array(self.queue.iter().cloned().collect()),
+            "snapshot" | "state" | "status" => json!({
+                "registered": true,
+                "active": self.queue.front().cloned(),
+                "queue": self.queue.iter().cloned().collect::<Vec<_>>(),
+            }),
+            "select_identity" => Value::Bool(self.select_identity(params)),
+            "cancel" => Value::Bool(self.cancel(params)),
+            "submit" | "respond" => self.submit(),
+            "unlock_drive" => self.unlock_drive(params),
+            _ => Value::Null,
+        }
+    }
+
+    fn select_identity(&mut self, params: &Value) -> bool {
+        let Some(arr) = params.as_array() else {
+            return false;
+        };
+        let (Some(cookie), Some(user)) = (
+            arr.first().and_then(Value::as_str),
+            arr.get(1).and_then(Value::as_str),
+        ) else {
+            return false;
+        };
+        if let Some(front) = self.queue.front_mut()
+            && front["cookie"].as_str() == Some(cookie)
+        {
+            front["selected_identity"] = Value::String(user.to_owned());
+            return true;
+        }
+        false
+    }
+
+    fn cancel(&mut self, params: &Value) -> bool {
+        let cookie = params
+            .as_str()
+            .or_else(|| self.queue.front().and_then(|p| p["cookie"].as_str()));
+        if let Some(c) = cookie
+            && let Some(pos) = self
+                .queue
+                .iter()
+                .position(|p| p["cookie"].as_str() == Some(c))
+        {
+            self.queue.remove(pos);
+            return true;
+        }
+        false
+    }
+
+    fn submit(&mut self) -> Value {
+        let outcome = self
+            .submit_outcomes
+            .pop_front()
+            .unwrap_or_else(|| json!({ "ok": true, "outcome": "succeeded" }));
+        if outcome["ok"].as_bool() == Some(true) || outcome["outcome"].as_str() == Some("succeeded")
+        {
+            let _ = self.queue.pop_front();
+        }
+        outcome
+    }
+
+    fn unlock_drive(&mut self, params: &Value) -> Value {
+        let dev = params
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+            .unwrap_or("/dev/nvme0n1p3");
+        let label = params
+            .as_array()
+            .and_then(|a| a.get(1))
+            .and_then(Value::as_str)
+            .unwrap_or(dev);
+        let cookie = format!("drive-unlock:{dev}");
+        self.queue.push_back(json!({
+            "cookie": cookie,
+            "kind": { "kind": "drive-unlock", "device": dev, "label": label },
+            "action_id": "org.kylver.drive-unlock",
+            "message": format!("Unlock {label}"),
+            "icon_name": "drive-harddisk-encrypted",
+            "identities": [],
+            "selected_identity": "",
+            "status": { "state": "awaiting-input" },
+            "prompt_text": "Passphrase",
+            "echo_on": false,
+        }));
+        Value::String(cookie)
+    }
+}
+
 impl HostBridge for PolkitMockBridge {
     fn ui_command(&self, _ext_id: &str, command: UiCommand) -> HostResult<Value> {
         self.lock_state().ui_commands.push(command);
@@ -56,93 +154,7 @@ impl HostBridge for PolkitMockBridge {
         method: &str,
         params: Value,
     ) -> HostResult<Value> {
-        let mut s = self.lock_state();
-        s.calls.push((domain, method.to_owned(), params.clone()));
-
-        if domain != ServiceDomain::Polkit {
-            return Ok(json!({ "ok": true }));
-        }
-
-        match method {
-            "active" => Ok(s.queue.front().cloned().unwrap_or(Value::Null)),
-            "queue" => Ok(Value::Array(s.queue.iter().cloned().collect())),
-            "snapshot" | "state" | "status" => Ok(json!({
-                "registered": true,
-                "active": s.queue.front().cloned(),
-                "queue": s.queue.iter().cloned().collect::<Vec<_>>(),
-            })),
-            "select_identity" => {
-                if let Some(arr) = params.as_array()
-                    && let (Some(cookie), Some(user)) = (
-                        arr.first().and_then(Value::as_str),
-                        arr.get(1).and_then(Value::as_str),
-                    )
-                    && let Some(front) = s.queue.front_mut()
-                    && front["cookie"].as_str() == Some(cookie)
-                {
-                    front["selected_identity"] = Value::String(user.to_owned());
-                    return Ok(Value::Bool(true));
-                }
-                Ok(Value::Bool(false))
-            }
-            "cancel" => {
-                let cookie = params.as_str().map(str::to_owned).or_else(|| {
-                    s.queue
-                        .front()
-                        .and_then(|p| p["cookie"].as_str())
-                        .map(str::to_owned)
-                });
-                if let Some(c) = cookie
-                    && let Some(pos) = s
-                        .queue
-                        .iter()
-                        .position(|p| p["cookie"].as_str() == Some(&c))
-                {
-                    s.queue.remove(pos);
-                    return Ok(Value::Bool(true));
-                }
-                Ok(Value::Bool(false))
-            }
-            "submit" | "respond" => {
-                let outcome = s
-                    .submit_outcomes
-                    .pop_front()
-                    .unwrap_or_else(|| json!({ "ok": true, "outcome": "succeeded" }));
-                if outcome["ok"].as_bool() == Some(true)
-                    || outcome["outcome"].as_str() == Some("succeeded")
-                {
-                    let _ = s.queue.pop_front();
-                }
-                Ok(outcome)
-            }
-            "unlock_drive" => {
-                let dev = params
-                    .as_array()
-                    .and_then(|a| a.first())
-                    .and_then(Value::as_str)
-                    .unwrap_or("/dev/nvme0n1p3");
-                let label = params
-                    .as_array()
-                    .and_then(|a| a.get(1))
-                    .and_then(Value::as_str)
-                    .unwrap_or(dev);
-                let cookie = format!("drive-unlock:{dev}");
-                s.queue.push_back(json!({
-                    "cookie": cookie,
-                    "kind": { "kind": "drive-unlock", "device": dev, "label": label },
-                    "action_id": "org.kylver.drive-unlock",
-                    "message": format!("Unlock {label}"),
-                    "icon_name": "drive-harddisk-encrypted",
-                    "identities": [],
-                    "selected_identity": "",
-                    "status": { "state": "awaiting-input" },
-                    "prompt_text": "Passphrase",
-                    "echo_on": false,
-                }));
-                Ok(Value::String(cookie))
-            }
-            _ => Ok(Value::Null),
-        }
+        Ok(self.lock_state().dispatch(domain, method, &params))
     }
 }
 
@@ -151,11 +163,7 @@ fn bundled_extensions_dir() -> PathBuf {
 }
 
 fn load_manager(bridge: Arc<PolkitMockBridge>) -> ExtensionManager {
-    let mut mgr = ExtensionManager::with_dirs(
-        bridge as Arc<dyn HostBridge>,
-        Some(bundled_extensions_dir()),
-        None,
-    );
+    let mut mgr = ExtensionManager::with_dirs(bridge, Some(bundled_extensions_dir()), None);
     let errs = mgr.discover_and_load();
     assert!(
         errs.is_empty(),
@@ -257,28 +265,7 @@ fn sample_polkit_prompt(cookie: &str) -> Value {
     })
 }
 
-#[test]
-fn polkit_masks_password_never_leaks_plaintext_and_wipes_on_error_submit_cancel_close() {
-    let bridge = Arc::new(PolkitMockBridge::default());
-    bridge.push_prompt(sample_polkit_prompt("cookie-mask-1"));
-    let mut mgr = load_manager(Arc::clone(&bridge));
-
-    assert_eq!(
-        mgr.resolve_modal_id("polkit").as_deref(),
-        Some("kylver.polkit")
-    );
-    let spec = mgr.modal_spec("kylver.polkit").expect("polkit modal spec");
-    assert!(!spec.dismiss_on_escape);
-    assert!(!spec.dismiss_on_outside_click);
-    assert_eq!(spec.width, Some(420.0));
-
-    let ctx = default_modal_ctx(false);
-    let open = mgr
-        .on_modal_open("kylver.polkit", json!({}), &ctx)
-        .expect("on_modal_open");
-    assert!(!open.cancel);
-
-    // Type a secret password and verify ViewNode tree NEVER contains plaintext.
+fn type_and_check_masked_password(mgr: &mut ExtensionManager, ctx: &ModalCtx) {
     let secret = "S3cr3t!Pass";
     for ch in secret.chars() {
         assert!(mgr.on_modal_key(
@@ -288,7 +275,7 @@ fn polkit_masks_password_never_leaks_plaintext_and_wipes_on_error_submit_cancel_
     }
 
     let rendered = mgr
-        .render_modal("kylver.polkit", &ctx)
+        .render_modal("kylver.polkit", ctx)
         .expect("render_modal");
     let mut texts = Vec::new();
     collect_all_strings(&rendered, &mut texts);
@@ -314,6 +301,57 @@ fn polkit_masks_password_never_leaks_plaintext_and_wipes_on_error_submit_cancel_
         !ipc_state.to_string().contains(secret),
         "IPC state must never leak plaintext password"
     );
+}
+
+fn password_effect(tree: &ViewNode) -> Option<EffectSequenceSpec> {
+    let pw_field =
+        find_node_by_key(tree, "polkit-password-field").expect("polkit-password-field node");
+    let ViewNode::Row { props, .. } = pw_field else {
+        panic!("expected Row for polkit-password-field");
+    };
+    props.style.effect_sequence
+}
+
+fn assert_error_motion(mgr: &mut ExtensionManager) {
+    let tree_shake = mgr
+        .render_modal("kylver.polkit", &default_modal_ctx(false))
+        .expect("render with shake");
+    let seq = password_effect(&tree_shake).expect("expected shake effect_sequence on error");
+    assert_eq!(seq.preset, EffectSequencePreset::Shake);
+    assert_eq!(seq.amplitude, Some(8.0));
+    assert_eq!(seq.trigger, Some(1));
+
+    // Check reduce_motion = true suppresses shake effect
+    let tree_reduced = mgr
+        .render_modal("kylver.polkit", &default_modal_ctx(true))
+        .expect("render with reduce_motion");
+    assert!(
+        password_effect(&tree_reduced).is_none(),
+        "reduce_motion must suppress shake effect_sequence"
+    );
+}
+
+#[test]
+fn polkit_masks_password_never_leaks_plaintext_and_wipes_on_error_submit_cancel_close() {
+    let bridge = Arc::new(PolkitMockBridge::default());
+    bridge.push_prompt(sample_polkit_prompt("cookie-mask-1"));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+
+    assert_eq!(
+        mgr.resolve_modal_id("polkit").as_deref(),
+        Some("kylver.polkit")
+    );
+    let spec = mgr.modal_spec("kylver.polkit").expect("polkit modal spec");
+    assert!(!spec.dismiss_on_escape);
+    assert!(!spec.dismiss_on_outside_click);
+    assert_eq!(spec.width, Some(420.0));
+
+    let ctx = default_modal_ctx(false);
+    let open = mgr
+        .on_modal_open("kylver.polkit", json!({}), &ctx)
+        .expect("on_modal_open");
+    assert!(!open.cancel);
+    type_and_check_masked_password(&mut mgr, &ctx);
 
     // Failed submit wipes password immediately, increments error_seq, and triggers shake effect.
     bridge.push_submit_outcome(json!({
@@ -329,37 +367,7 @@ fn polkit_masks_password_never_leaks_plaintext_and_wipes_on_error_submit_cancel_
     assert_eq!(after_fail["password_len"], json!(0));
     assert_eq!(after_fail["error_text"], json!("Authentication failure"));
     assert_eq!(after_fail["error_seq"], json!(1));
-
-    // Check effect_sequence shake when reduce_motion = false
-    let tree_shake = mgr
-        .render_modal("kylver.polkit", &default_modal_ctx(false))
-        .expect("render with shake");
-    let pw_field =
-        find_node_by_key(&tree_shake, "polkit-password-field").expect("polkit-password-field node");
-    let ViewNode::Row { props, .. } = pw_field else {
-        panic!("expected Row for polkit-password-field");
-    };
-    let seq = props
-        .style
-        .effect_sequence
-        .expect("expected shake effect_sequence on error");
-    assert_eq!(seq.preset, EffectSequencePreset::Shake);
-    assert_eq!(seq.amplitude, Some(8.0));
-    assert_eq!(seq.trigger, Some(1));
-
-    // Check reduce_motion = true suppresses shake effect
-    let tree_reduced = mgr
-        .render_modal("kylver.polkit", &default_modal_ctx(true))
-        .expect("render with reduce_motion");
-    let pw_field_reduced = find_node_by_key(&tree_reduced, "polkit-password-field")
-        .expect("polkit-password-field node");
-    let ViewNode::Row { props, .. } = pw_field_reduced else {
-        panic!("expected Row for polkit-password-field");
-    };
-    assert!(
-        props.style.effect_sequence.is_none(),
-        "reduce_motion must suppress shake effect_sequence"
-    );
+    assert_error_motion(&mut mgr);
 
     // Type again, then Escape cancels via shell.polkit.cancel and wipes password.
     assert!(mgr.on_modal_key("kylver.polkit", json!({ "key": "x", "text": "x" })));
@@ -380,52 +388,16 @@ fn polkit_masks_password_never_leaks_plaintext_and_wipes_on_error_submit_cancel_
     );
 }
 
-#[test]
-fn polkit_identity_cycling_details_disclosure_queued_advance_and_zero_idle_work() {
-    let bridge = Arc::new(PolkitMockBridge::default());
-    bridge.push_prompt(sample_polkit_prompt("cookie-q1"));
-    bridge.push_prompt(json!({
-        "cookie": "cookie-q2",
-        "kind": { "kind": "polkit" },
-        "action_id": "org.freedesktop.systemd1.manage-units",
-        "message": "Restart system service",
-        "icon_name": "system-run",
-        "identities": [
-            { "kind": "unix-user", "uid": 0, "username": "root" }
-        ],
-        "selected_identity": "root",
-        "status": { "state": "awaiting-input" },
-        "echo_on": false,
-    }));
-
-    let mut mgr = load_manager(Arc::clone(&bridge));
-    let ctx = default_modal_ctx(false);
-
-    // 1. Before opening, polkit.changed event must do ZERO host calls and return empty notified list.
-    bridge.clear_calls();
-    let idle_notified = mgr.deliver_event("polkit.changed", json!({ "registered": true }));
-    assert!(
-        !idle_notified.iter().any(|id| id == "kylver.polkit"),
-        "closed polkit modal must return false for polkit.changed"
-    );
-    assert!(
-        bridge.lock_state().calls.is_empty(),
-        "closed polkit modal must make zero host calls on polkit.changed"
-    );
-
-    // 2. Open modal -> adopts cookie-q1; details collapsed by default.
-    let _ = mgr
-        .on_modal_open("kylver.polkit", json!({}), &ctx)
-        .expect("open");
+fn check_details_disclosure(mgr: &mut ExtensionManager, ctx: &ModalCtx) {
     let collapsed = mgr
-        .render_modal("kylver.polkit", &ctx)
+        .render_modal("kylver.polkit", ctx)
         .expect("render collapsed");
     assert!(find_node_by_key(&collapsed, "polkit-details-panel").is_none());
 
     // Toggle details via Ctrl+D -> reveals program, command_line, and vendor metadata.
     assert!(mgr.on_modal_key("kylver.polkit", json!({ "key": "d", "ctrl": true })));
     let expanded = mgr
-        .render_modal("kylver.polkit", &ctx)
+        .render_modal("kylver.polkit", ctx)
         .expect("render expanded");
     let details_panel = find_node_by_key(&expanded, "polkit-details-panel")
         .expect("details panel must appear after Ctrl+D");
@@ -450,11 +422,12 @@ fn polkit_identity_cycling_details_disclosure_queued_advance_and_zero_idle_work(
     mgr.on_action("kylver.polkit", "toggle_details", Value::Null)
         .expect("toggle_details action");
     let collapsed_again = mgr
-        .render_modal("kylver.polkit", &ctx)
+        .render_modal("kylver.polkit", ctx)
         .expect("render collapsed again");
     assert!(find_node_by_key(&collapsed_again, "polkit-details-panel").is_none());
+}
 
-    // 3. Tab / Shift+Tab cycles identities and calls shell.polkit.select_identity.
+fn check_identity_cycle(mgr: &mut ExtensionManager) {
     assert!(mgr.on_modal_key("kylver.polkit", json!({ "key": "Tab" })));
     let st_after_tab = mgr
         .on_ipc("kylver.polkit", "state", Vec::new())
@@ -466,12 +439,55 @@ fn polkit_identity_cycling_details_disclosure_queued_advance_and_zero_idle_work(
         .on_ipc("kylver.polkit", "state", Vec::new())
         .expect("state");
     assert_eq!(st_after_shift_tab["selected_identity"], json!("alice"));
+}
 
-    // 4. Succeeding first prompt auto-advances to queued second prompt cookie-q2 without closing.
+fn submit_successfully(mgr: &mut ExtensionManager, bridge: &PolkitMockBridge, key: &str) {
     bridge.push_submit_outcome(json!({ "ok": true, "outcome": "succeeded" }));
-    assert!(mgr.on_modal_key("kylver.polkit", json!({ "key": "p", "text": "p" })));
+    assert!(mgr.on_modal_key("kylver.polkit", json!({ "key": key, "text": key })));
     assert!(mgr.on_modal_key("kylver.polkit", json!({ "key": "Enter" })));
+}
 
+#[test]
+fn polkit_identity_cycling_details_disclosure_queued_advance_and_zero_idle_work() {
+    let bridge = Arc::new(PolkitMockBridge::default());
+    bridge.push_prompt(sample_polkit_prompt("cookie-q1"));
+    bridge.push_prompt(json!({
+        "cookie": "cookie-q2",
+        "kind": { "kind": "polkit" },
+        "action_id": "org.freedesktop.systemd1.manage-units",
+        "message": "Restart system service",
+        "icon_name": "system-run",
+        "identities": [
+            { "kind": "unix-user", "uid": 0, "username": "root" }
+        ],
+        "selected_identity": "root",
+        "status": { "state": "awaiting-input" },
+        "echo_on": false,
+    }));
+
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx(false);
+
+    // Before opening, polkit.changed must do zero host calls.
+    bridge.clear_calls();
+    let idle_notified = mgr.deliver_event("polkit.changed", json!({ "registered": true }));
+    assert!(
+        !idle_notified.iter().any(|id| id == "kylver.polkit"),
+        "closed polkit modal must return false for polkit.changed"
+    );
+    assert!(
+        bridge.lock_state().calls.is_empty(),
+        "closed polkit modal must make zero host calls on polkit.changed"
+    );
+
+    let _ = mgr
+        .on_modal_open("kylver.polkit", json!({}), &ctx)
+        .expect("open");
+    check_details_disclosure(&mut mgr, &ctx);
+    check_identity_cycle(&mut mgr);
+
+    // Succeeding first prompt auto-advances to queued second prompt cookie-q2 without closing.
+    submit_successfully(&mut mgr, &bridge, "p");
     let st_q2 = mgr
         .on_ipc("kylver.polkit", "state", Vec::new())
         .expect("state q2");
@@ -480,10 +496,8 @@ fn polkit_identity_cycling_details_disclosure_queued_advance_and_zero_idle_work(
     assert_eq!(st_q2["password_len"], json!(0));
     assert_eq!(st_q2["selected_identity"], json!("root"));
 
-    // 5. Succeeding second prompt closes modal cleanly.
-    bridge.push_submit_outcome(json!({ "ok": true, "outcome": "succeeded" }));
-    assert!(mgr.on_modal_key("kylver.polkit", json!({ "key": "q", "text": "q" })));
-    assert!(mgr.on_modal_key("kylver.polkit", json!({ "key": "Enter" })));
+    // Succeeding second prompt closes modal cleanly.
+    submit_successfully(&mut mgr, &bridge, "q");
     let st_done = mgr
         .on_ipc("kylver.polkit", "state", Vec::new())
         .expect("state done");
