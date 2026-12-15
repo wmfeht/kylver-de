@@ -2,21 +2,23 @@
 //! album-art caching.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Cursor, Read};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::SystemTime;
 
-use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 use zbus::fdo::{DBusProxy, PropertiesProxy};
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
-use zbus::{Connection, MatchRule, MessageStream, Proxy};
+use zbus::{Connection, Proxy};
 
 use crate::ServiceError;
-use crate::config::{kylver_cache_dir, write_file_atomic};
+
+mod artwork;
+mod watcher;
+use artwork::{ArtCacheEntry, default_art_cache_dir};
+pub use artwork::{is_remote_art_url, remote_art_cache_path};
 
 type MediaChangeCallback = Arc<dyn Fn(MediaSnapshot) + Send + Sync>;
 
@@ -31,13 +33,6 @@ pub const MPRIS_PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
 /// Sentinel `mpris:trackid` object path defined by the MPRIS2 specification when no track is
 /// active.
 pub const MPRIS_NO_TRACK_ID: &str = "/org/mpris/MediaPlayer2/TrackList/NoTrack";
-
-const REMOTE_ART_MAX_BYTES: usize = 4 * 1024 * 1024;
-const REMOTE_ART_MAX_SIDE: u32 = 4096;
-const REMOTE_ART_TIMEOUT: Duration = Duration::from_secs(5);
-const REMOTE_ART_RETRY_COOLDOWN: Duration = Duration::from_secs(300);
-const MAX_CACHED_ART_FILES: usize = 32;
-const MAX_ART_CACHE_ENTRIES: usize = 128;
 
 /// Canonical MPRIS2 `PlaybackStatus`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +125,10 @@ pub struct MprisPlayer {
 }
 
 impl MprisPlayer {
+    fn matches_key(&self, key: &str) -> bool {
+        self.key == key || self.bus_name == key
+    }
+
     /// Returns `true` if the player exposes at least a non-empty track title or artist.
     #[must_use]
     pub fn has_metadata(&self) -> bool {
@@ -265,11 +264,13 @@ pub fn matches_active_audio_stream(player: &MprisPlayer, active_audio_apps: &[St
         !app_lower.is_empty()
             && (app_lower == key_base
                 || app_lower == ident_lower
-                || app_lower.contains(&key_base)
-                || key_base.contains(&app_lower)
-                || (!ident_lower.is_empty()
-                    && (app_lower.contains(&ident_lower) || ident_lower.contains(&app_lower))))
+                || overlaps(&app_lower, &key_base)
+                || (!ident_lower.is_empty() && overlaps(&app_lower, &ident_lower)))
     })
+}
+
+fn overlaps(app: &str, player: &str) -> bool {
+    app.contains(player) || player.contains(app)
 }
 
 /// Sorts MPRIS players by priority:
@@ -318,154 +319,10 @@ pub fn choose_active_player(
     ranked: &[MprisPlayer],
     selected_key: Option<&str>,
 ) -> Option<MprisPlayer> {
-    if let Some(wanted) = selected_key
-        && let Some(found) = ranked
-            .iter()
-            .find(|p| p.key == wanted || p.bus_name == wanted)
-    {
-        return Some(found.clone());
-    }
-    ranked.first().cloned()
-}
-
-#[derive(Clone, Debug)]
-enum ArtCacheEntry {
-    Pending,
-    Ready(PathBuf),
-    Failed(Instant),
-}
-
-/// Returns `true` if `url` is a remote HTTP/HTTPS artwork URL that needs local caching before
-/// native UI image rendering.
-#[must_use]
-pub fn is_remote_art_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    trimmed.starts_with("https://") || trimmed.starts_with("http://")
-}
-
-fn default_art_cache_dir() -> PathBuf {
-    kylver_cache_dir()
-        .map(|d| d.join("mpris-art"))
-        .unwrap_or_else(|| std::env::temp_dir().join("kylver-mpris-art"))
-}
-
-/// Deterministic, path-traversal-safe cache path for a remote album art URL.
-#[must_use]
-pub fn remote_art_cache_path(cache_dir: &Path, url: &str) -> PathBuf {
-    const FNV_OFFSET_A: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_OFFSET_B: u64 = 0x8422_2325_cbf2_9ce4;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-
-    let mut h1 = FNV_OFFSET_A;
-    let mut h2 = FNV_OFFSET_B;
-    for &b in url.as_bytes() {
-        h1 ^= u64::from(b);
-        h1 = h1.wrapping_mul(FNV_PRIME);
-        h2 = h2.wrapping_mul(FNV_PRIME);
-        h2 ^= u64::from(b).wrapping_add(0x9e);
-    }
-    cache_dir.join(format!("art-{h1:016x}{h2:016x}.img"))
-}
-
-fn validate_remote_art_bytes(bytes: &[u8]) -> Result<(), String> {
-    if bytes.is_empty() {
-        return Err("empty response body".to_owned());
-    }
-    if bytes.len() > REMOTE_ART_MAX_BYTES {
-        return Err(format!("artwork exceeds {REMOTE_ART_MAX_BYTES} byte limit"));
-    }
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(REMOTE_ART_MAX_SIDE);
-    limits.max_image_height = Some(REMOTE_ART_MAX_SIDE);
-    limits.max_alloc = Some((REMOTE_ART_MAX_BYTES * 4) as u64);
-
-    let mut reader = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| format!("failed to probe image format: {e}"))?;
-    reader.limits(limits);
-    if reader.format().is_none() {
-        return Err("unrecognized image format".to_owned());
-    }
-    let (w, h) = reader
-        .into_dimensions()
-        .map_err(|e| format!("failed to read image dimensions: {e}"))?;
-    if w == 0 || h == 0 || w > REMOTE_ART_MAX_SIDE || h > REMOTE_ART_MAX_SIDE {
-        return Err(format!(
-            "artwork dimensions {w}x{h} outside 1..={REMOTE_ART_MAX_SIDE}"
-        ));
-    }
-    Ok(())
-}
-
-fn prune_art_cache_dir(cache_dir: &Path, max_files: usize) {
-    if cache_dir.as_os_str().is_empty() {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(cache_dir) else {
-        return;
-    };
-    let mut files: Vec<(SystemTime, PathBuf)> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("img") {
-                return None;
-            }
-            let meta = entry.metadata().ok()?;
-            if !meta.is_file() {
-                return None;
-            }
-            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            Some((mtime, path))
-        })
-        .collect();
-    if files.len() <= max_files {
-        return;
-    }
-    files.sort_by_key(|(mtime, _)| *mtime);
-    let remove_count = files.len().saturating_sub(max_files);
-    for (_, path) in files.into_iter().take(remove_count) {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
-fn fetch_and_cache_remote_art(url: &str, cache_dir: &Path) -> Result<PathBuf, String> {
-    if cache_dir.as_os_str().is_empty() {
-        return Err("remote art cache directory is empty".to_owned());
-    }
-    if !is_remote_art_url(url) {
-        return Err("unsupported artwork URL scheme".to_owned());
-    }
-    let target = remote_art_cache_path(cache_dir, url);
-    if target.is_file() {
-        return Ok(target);
-    }
-
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(REMOTE_ART_TIMEOUT))
-        .max_redirects(3)
-        .http_status_as_error(true)
-        .build()
-        .new_agent();
-
-    let response = agent
-        .get(url)
-        .call()
-        .map_err(|e| format!("HTTP fetch failed: {e}"))?;
-
-    let mut body = response
-        .into_body()
-        .into_reader()
-        .take((REMOTE_ART_MAX_BYTES + 1) as u64);
-    let mut bytes = Vec::with_capacity(64 * 1024);
-    body.read_to_end(&mut bytes)
-        .map_err(|e| format!("failed to read artwork body: {e}"))?;
-
-    validate_remote_art_bytes(&bytes)?;
-
-    write_file_atomic(&target, &bytes).map_err(|e| format!("failed to cache art file: {e}"))?;
-    prune_art_cache_dir(cache_dir, MAX_CACHED_ART_FILES);
-    Ok(target)
+    selected_key
+        .and_then(|wanted| ranked.iter().find(|p| p.matches_key(wanted)))
+        .or_else(|| ranked.first())
+        .cloned()
 }
 
 struct MediaState {
@@ -526,60 +383,6 @@ impl MediaState {
         self.rebuild_snapshot().then(|| self.snapshot.clone())
     }
 
-    fn resolve_art_url(
-        &mut self,
-        raw_url: Option<&str>,
-        to_fetch: &mut Vec<String>,
-    ) -> Option<String> {
-        let trimmed = raw_url?.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        if !is_remote_art_url(trimmed) {
-            return Some(trimmed.to_owned());
-        }
-        if self.art_cache_dir.as_os_str().is_empty() {
-            return None;
-        }
-
-        if let Some(entry) = self.art_cache.get(trimmed) {
-            match entry {
-                ArtCacheEntry::Ready(path) if path.is_file() => {
-                    return Some(format!("file://{}", path.display()));
-                }
-                ArtCacheEntry::Ready(_) => {}
-                ArtCacheEntry::Pending => return None,
-                ArtCacheEntry::Failed(at) if at.elapsed() < REMOTE_ART_RETRY_COOLDOWN => {
-                    return None;
-                }
-                ArtCacheEntry::Failed(_) => {}
-            }
-        }
-
-        let disk_path = remote_art_cache_path(&self.art_cache_dir, trimmed);
-        if disk_path.is_file() {
-            self.art_cache
-                .insert(trimmed.to_owned(), ArtCacheEntry::Ready(disk_path.clone()));
-            return Some(format!("file://{}", disk_path.display()));
-        }
-
-        if self.art_cache.len() >= MAX_ART_CACHE_ENTRIES {
-            self.art_cache.retain(|_, entry| match entry {
-                ArtCacheEntry::Pending => true,
-                ArtCacheEntry::Ready(p) => p.is_file(),
-                ArtCacheEntry::Failed(at) => at.elapsed() < REMOTE_ART_RETRY_COOLDOWN,
-            });
-            if self.art_cache.len() >= MAX_ART_CACHE_ENTRIES {
-                self.art_cache
-                    .retain(|_, entry| matches!(entry, ArtCacheEntry::Pending));
-            }
-        }
-        self.art_cache
-            .insert(trimmed.to_owned(), ArtCacheEntry::Pending);
-        to_fetch.push(trimmed.to_owned());
-        None
-    }
-
     fn rebuild_snapshot_with_pending(&mut self) -> (bool, Vec<String>) {
         let mut pending_art = Vec::new();
         let list: Vec<MprisPlayer> = self
@@ -595,7 +398,7 @@ impl MediaState {
             .collect();
         let ranked = rank_players(&list, &self.active_audio_apps);
         if let Some(sel) = self.selected_key.as_deref()
-            && !ranked.iter().any(|p| p.key == sel || p.bus_name == sel)
+            && !ranked.iter().any(|p| p.matches_key(sel))
         {
             self.selected_key = None;
         }
@@ -619,6 +422,12 @@ impl MediaState {
     fn rebuild_snapshot(&mut self) -> bool {
         self.rebuild_snapshot_with_pending().0
     }
+}
+
+struct SeekResult {
+    offset_us: i64,
+    authoritative_pos: Option<u64>,
+    now_ms: u64,
 }
 
 struct MediaServiceInner {
@@ -687,13 +496,12 @@ impl MediaService {
         }
     }
 
-    fn finalize_seek_position(
-        &self,
-        before_seek: &MprisPlayer,
-        offset_us: i64,
-        authoritative_pos: Option<u64>,
-        now_ms: u64,
-    ) {
+    fn finalize_seek_position(&self, before_seek: &MprisPlayer, result: SeekResult) {
+        let SeekResult {
+            offset_us,
+            authoritative_pos,
+            now_ms,
+        } = result;
         if let Some(pos) = authoritative_pos {
             self.update_player_position(&before_seek.bus_name, pos, now_ms);
             return;
@@ -754,109 +562,6 @@ impl MediaService {
             self.notify_change(snap);
         }
         updated
-    }
-
-    async fn ensure_missing_bus_owners(&self, dbus: &DBusProxy<'_>) {
-        let missing: Vec<String> = {
-            let guard = self
-                .inner
-                .state
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard
-                .raw_players
-                .keys()
-                .filter(|bus| !guard.bus_owners.contains_key(*bus))
-                .cloned()
-                .collect()
-        };
-        if missing.is_empty() {
-            return;
-        }
-        let mut resolved = Vec::with_capacity(missing.len());
-        for bus in missing {
-            if let Ok(bus_name) = zbus::names::BusName::try_from(bus.as_str())
-                && let Ok(owner) = dbus.get_name_owner(bus_name).await
-            {
-                resolved.push((bus, owner.as_str().to_owned()));
-            }
-        }
-        if !resolved.is_empty() {
-            let mut guard = self
-                .inner
-                .state
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (bus, owner) in resolved {
-                if guard.raw_players.contains_key(&bus) {
-                    guard.bus_owners.insert(bus, owner);
-                }
-            }
-        }
-    }
-
-    fn spawn_art_downloads(
-        &self,
-        rt: &tokio::runtime::Handle,
-        running: &Arc<AtomicBool>,
-        urls: Vec<String>,
-    ) {
-        for url in urls {
-            if !running.load(Ordering::Acquire) {
-                break;
-            }
-            let service = self.clone();
-            let running = Arc::clone(running);
-            let cache_dir = {
-                service
-                    .inner
-                    .state
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .art_cache_dir
-                    .clone()
-            };
-            rt.spawn(async move {
-                let url_for_fetch = url.clone();
-                let fetch_res = tokio::task::spawn_blocking(move || {
-                    fetch_and_cache_remote_art(&url_for_fetch, &cache_dir)
-                })
-                .await;
-
-                if !running.load(Ordering::Acquire) {
-                    return;
-                }
-
-                let updated = {
-                    let mut guard = service
-                        .inner
-                        .state
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    match fetch_res {
-                        Ok(Ok(path)) => {
-                            guard.art_cache.insert(url, ArtCacheEntry::Ready(path));
-                        }
-                        Ok(Err(err)) => {
-                            tracing::debug!(url = %url, error = %err, "failed to fetch remote MPRIS album art");
-                            guard
-                                .art_cache
-                                .insert(url, ArtCacheEntry::Failed(Instant::now()));
-                        }
-                        Err(err) => {
-                            tracing::debug!(url = %url, error = %err, "MPRIS art fetch task failed");
-                            guard
-                                .art_cache
-                                .insert(url, ArtCacheEntry::Failed(Instant::now()));
-                        }
-                    }
-                    guard.rebuild_snapshot().then(|| guard.snapshot.clone())
-                };
-                if let Some(snap) = updated {
-                    service.notify_change(snap);
-                }
-            });
-        }
     }
 
     /// Returns a cloned copy of the latest [`MediaSnapshot`].
@@ -976,284 +681,6 @@ impl MediaService {
             self.notify_change(snapshot.clone());
         }
         snapshot
-    }
-
-    /// Starts the async MPRIS2 discovery, `PropertiesChanged`, and `Seeked` watcher on the session
-    /// bus.
-    pub fn start(
-        &self,
-        rt: &tokio::runtime::Handle,
-        running: Arc<AtomicBool>,
-        on_change: impl Fn(MediaSnapshot) + Send + Sync + 'static,
-    ) -> tokio::task::JoinHandle<()> {
-        let service = self.clone();
-        let rt_handle = rt.clone();
-        let on_change: MediaChangeCallback = Arc::new(on_change);
-        *self
-            .inner
-            .on_change
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(on_change);
-        rt.spawn(async move {
-            let conn = match Connection::session().await {
-                Ok(c) => c,
-                Err(err) => {
-                    tracing::debug!(error = %err, "session D-Bus unavailable; media service offline");
-                    return;
-                }
-            };
-            *service.inner.connection.lock().await = Some(conn.clone());
-
-            let dbus = match DBusProxy::new(&conn).await {
-                Ok(p) => p,
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed to create DBusProxy for MPRIS");
-                    return;
-                }
-            };
-
-            if let Ok(names) = dbus.list_names().await {
-                let mut fetched = Vec::new();
-                for name in names {
-                    let s = name.as_str();
-                    if s.starts_with(MPRIS_PREFIX)
-                        && let Some(player) = fetch_mpris_player(&conn, Some(&dbus), s, true).await
-                    {
-                        let owner = dbus
-                            .get_name_owner(name.as_ref())
-                            .await
-                            .ok()
-                            .map(|o| o.as_str().to_owned());
-                        fetched.push((player, owner));
-                    }
-                }
-                let (updated, pending_art) = {
-                    let mut guard = service
-                        .inner
-                        .state
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.available = true;
-                    guard.raw_players.clear();
-                    guard.bus_owners.clear();
-                    for (p, owner) in fetched {
-                        if let Some(unique) = owner {
-                            guard.bus_owners.insert(p.bus_name.clone(), unique);
-                        }
-                        guard.raw_players.insert(p.bus_name.clone(), p);
-                    }
-                    let (changed, pending) = guard.rebuild_snapshot_with_pending();
-                    (changed.then(|| guard.snapshot.clone()), pending)
-                };
-                if let Some(snap) = updated {
-                    service.notify_change(snap);
-                }
-                if !pending_art.is_empty() {
-                    service.spawn_art_downloads(&rt_handle, &running, pending_art);
-                }
-            }
-
-            let mut owner_stream = dbus.receive_name_owner_changed().await.ok();
-            let mut props_stream = match MatchRule::builder()
-                .msg_type(zbus::message::Type::Signal)
-                .interface("org.freedesktop.DBus.Properties")
-                .and_then(|b| b.member("PropertiesChanged"))
-                .and_then(|b| b.path(MPRIS_OBJECT_PATH))
-            {
-                Ok(builder) => MessageStream::for_match_rule(builder.build(), &conn, Some(64))
-                    .await
-                    .ok(),
-                Err(_) => None,
-            };
-            let mut seeked_stream = match MatchRule::builder()
-                .msg_type(zbus::message::Type::Signal)
-                .interface(MPRIS_PLAYER_INTERFACE)
-                .and_then(|b| b.member("Seeked"))
-                .and_then(|b| b.path(MPRIS_OBJECT_PATH))
-            {
-                Ok(builder) => MessageStream::for_match_rule(builder.build(), &conn, Some(64))
-                    .await
-                    .ok(),
-                Err(_) => None,
-            };
-
-            while running.load(Ordering::Acquire) {
-                if owner_stream.is_none() && props_stream.is_none() && seeked_stream.is_none() {
-                    break;
-                }
-                tokio::select! {
-                    sig_opt = async {
-                        match owner_stream.as_mut() {
-                            Some(s) => s.next().await,
-                            None => std::future::pending().await,
-                        }
-                    } => {
-                        match sig_opt {
-                            Some(sig) => {
-                                if let Ok(args) = sig.args() {
-                                    let name = args.name().as_str();
-                                    if !name.starts_with(MPRIS_PREFIX) {
-                                        continue;
-                                    }
-                                    let new_owner = args
-                                        .new_owner()
-                                        .as_ref()
-                                        .map(|o| o.as_str().to_owned())
-                                        .filter(|o| !o.is_empty());
-                                    if let Some(owner) = new_owner {
-                                        if let Some(player) =
-                                            fetch_mpris_player(&conn, Some(&dbus), name, true).await
-                                        {
-                                            let (updated, pending_art) = {
-                                                let mut guard = service
-                                                    .inner
-                                                    .state
-                                                    .write()
-                                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                                guard.bus_owners.insert(player.bus_name.clone(), owner);
-                                                guard.raw_players.insert(player.bus_name.clone(), player);
-                                                let (changed, pending) = guard.rebuild_snapshot_with_pending();
-                                                (changed.then(|| guard.snapshot.clone()), pending)
-                                            };
-                                            if let Some(snap) = updated {
-                                                service.notify_change(snap);
-                                            }
-                                            if !pending_art.is_empty() {
-                                                service.spawn_art_downloads(&rt_handle, &running, pending_art);
-                                            }
-                                        } else {
-                                            let updated = {
-                                                let mut guard = service
-                                                    .inner
-                                                    .state
-                                                    .write()
-                                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                                guard.raw_players.remove(name);
-                                                guard.bus_owners.remove(name);
-                                                guard.rebuild_snapshot().then(|| guard.snapshot.clone())
-                                            };
-                                            if let Some(snap) = updated {
-                                                service.notify_change(snap);
-                                            }
-                                        }
-                                    } else {
-                                        let updated = {
-                                            let mut guard = service
-                                                .inner
-                                                .state
-                                                .write()
-                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                            guard.raw_players.remove(name);
-                                            guard.bus_owners.remove(name);
-                                            guard.rebuild_snapshot().then(|| guard.snapshot.clone())
-                                        };
-                                        if let Some(snap) = updated {
-                                            service.notify_change(snap);
-                                        }
-                                    }
-                                }
-                            }
-                            None => {
-                                owner_stream = None;
-                            }
-                        }
-                    }
-                    msg_opt = async {
-                        match props_stream.as_mut() {
-                            Some(s) => s.next().await,
-                            None => std::future::pending().await,
-                        }
-                    } => {
-                        match msg_opt {
-                            Some(Ok(msg)) => {
-                                let (relevant, force_position) = properties_changed_needs_position_refresh(&msg);
-                                if !relevant {
-                                    continue;
-                                }
-                                let sender = msg.header().sender().map(|s| s.as_str().to_owned());
-                                service.ensure_missing_bus_owners(&dbus).await;
-                                let target_buses: Vec<String> = {
-                                    let guard = service
-                                        .inner
-                                        .state
-                                        .read()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    let matched = sender
-                                        .as_deref()
-                                        .map(|s| guard.matching_bus_names_for_sender(s))
-                                        .unwrap_or_default();
-                                    if matched.is_empty() {
-                                        guard.raw_players.keys().cloned().collect()
-                                    } else {
-                                        matched
-                                    }
-                                };
-                                let mut refreshed = Vec::with_capacity(target_buses.len());
-                                for bus in target_buses {
-                                    let player =
-                                        fetch_mpris_player(&conn, Some(&dbus), &bus, force_position)
-                                            .await;
-                                    refreshed.push((bus, player));
-                                }
-                                let (updated, pending_art) = {
-                                    let mut guard = service
-                                        .inner
-                                        .state
-                                        .write()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    for (bus, maybe_player) in refreshed {
-                                        if let Some(p) = maybe_player {
-                                            guard.raw_players.insert(p.bus_name.clone(), p);
-                                        } else {
-                                            guard.raw_players.remove(&bus);
-                                            guard.bus_owners.remove(&bus);
-                                        }
-                                    }
-                                    let (changed, pending) = guard.rebuild_snapshot_with_pending();
-                                    (changed.then(|| guard.snapshot.clone()), pending)
-                                };
-                                if let Some(snap) = updated {
-                                    service.notify_change(snap);
-                                }
-                                if !pending_art.is_empty() {
-                                    service.spawn_art_downloads(&rt_handle, &running, pending_art);
-                                }
-                            }
-                            Some(Err(_)) => {}
-                            None => {
-                                props_stream = None;
-                            }
-                        }
-                    }
-                    seek_opt = async {
-                        match seeked_stream.as_mut() {
-                            Some(s) => s.next().await,
-                            None => std::future::pending().await,
-                        }
-                    } => {
-                        match seek_opt {
-                            Some(Ok(msg)) => {
-                                if let Ok(position_us) = msg.body().deserialize::<i64>()
-                                    && let Some(sender) = msg.header().sender().map(|s| s.as_str().to_owned())
-                                {
-                                    service.ensure_missing_bus_owners(&dbus).await;
-                                    let _ = service.apply_seeked_signal(
-                                        &sender,
-                                        position_us,
-                                        now_epoch_ms(),
-                                    );
-                                }
-                            }
-                            Some(Err(_)) => {}
-                            None => {
-                                seeked_stream = None;
-                            }
-                        }
-                    }
-                }
-            }
-            *service.inner.connection.lock().await = None;
-        })
     }
 
     async fn invoke_player_method(&self, method: &str) -> Result<(), ServiceError> {
@@ -1460,7 +887,14 @@ impl MediaService {
             .await
             .ok()
             .and_then(|raw| parse_position_value(&raw, active.length_us));
-        self.finalize_seek_position(&active, offset_us, authoritative_pos, now_epoch_ms());
+        self.finalize_seek_position(
+            &active,
+            SeekResult {
+                offset_us,
+                authoritative_pos,
+                now_ms: now_epoch_ms(),
+            },
+        );
         Ok(())
     }
 
@@ -1486,24 +920,6 @@ impl MediaService {
             self.update_player_position(&active.bus_name, pos, now_epoch_ms());
         }
         Ok(parsed)
-    }
-}
-
-fn properties_changed_needs_position_refresh(msg: &zbus::Message) -> (bool, bool) {
-    match msg
-        .body()
-        .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
-    {
-        Ok((iface, changed, invalidated)) => {
-            let relevant = iface == MPRIS_PLAYER_INTERFACE || iface == MPRIS_ROOT_INTERFACE;
-            let force_position = changed.contains_key("PlaybackStatus")
-                || changed.contains_key("Metadata")
-                || invalidated
-                    .iter()
-                    .any(|k| k == "PlaybackStatus" || k == "Metadata" || k == "Position");
-            (relevant, force_position)
-        }
-        Err(_) => (true, true),
     }
 }
 
@@ -1572,8 +988,10 @@ async fn fetch_mpris_player(
 
     let mut player = parse_mpris_player_props(
         bus_name,
-        &root_props,
-        &player_props,
+        PlayerProperties {
+            root: &root_props,
+            player: &player_props,
+        },
         explicit_position.as_ref(),
         now_epoch_ms(),
     );
@@ -1581,13 +999,35 @@ async fn fetch_mpris_player(
     Some(player)
 }
 
+struct PlayerProperties<'a> {
+    root: &'a HashMap<String, OwnedValue>,
+    player: &'a HashMap<String, OwnedValue>,
+}
+
+fn parse_artist(metadata: &HashMap<String, OwnedValue>) -> String {
+    metadata
+        .get("xesam:artist")
+        .and_then(|v| Vec::<String>::try_from(v.clone()).ok())
+        .map(|list| {
+            list.into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .or_else(|| owned_str(metadata, "xesam:artist"))
+        .unwrap_or_default()
+}
+
 fn parse_mpris_player_props(
     bus_name: &str,
-    root_props: &HashMap<String, OwnedValue>,
-    player_props: &HashMap<String, OwnedValue>,
+    properties: PlayerProperties<'_>,
     explicit_position: Option<&OwnedValue>,
     now_ms: u64,
 ) -> MprisPlayer {
+    let PlayerProperties {
+        root: root_props,
+        player: player_props,
+    } = properties;
     let key = player_key_from_bus_name(bus_name);
     let identity = owned_str(root_props, "Identity").unwrap_or_else(|| key.clone());
     let desktop_entry = owned_str(root_props, "DesktopEntry")
@@ -1616,17 +1056,7 @@ fn parse_mpris_player_props(
         });
     let position_updated_at_ms = position_us.map(|_| now_ms);
 
-    let artist = metadata
-        .get("xesam:artist")
-        .and_then(|v| Vec::<String>::try_from(v.clone()).ok())
-        .map(|list| {
-            list.into_iter()
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .or_else(|| owned_str(&metadata, "xesam:artist"))
-        .unwrap_or_default();
+    let artist = parse_artist(&metadata);
 
     let can_play = owned_bool(player_props, "CanPlay").unwrap_or(false);
     let can_pause = owned_bool(player_props, "CanPause").unwrap_or(false);
@@ -1724,850 +1154,4 @@ fn owned_bool(map: &HashMap<String, OwnedValue>, key: &str) -> Option<bool> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::atomic::AtomicUsize;
-
-    use zbus::zvariant::{OwnedObjectPath, Str};
-
-    use super::*;
-    use crate::{ServiceSlice, SliceRevisions};
-
-    fn mk_player(
-        bus_name: &str,
-        identity: &str,
-        status: PlaybackStatus,
-        title: &str,
-    ) -> MprisPlayer {
-        MprisPlayer {
-            bus_name: bus_name.to_owned(),
-            key: player_key_from_bus_name(bus_name),
-            identity: identity.to_owned(),
-            desktop_entry: None,
-            owner_pid: None,
-            playback_status: status,
-            title: title.to_owned(),
-            artist: "Artist".to_owned(),
-            album: String::new(),
-            art_url: None,
-            track_id: None,
-            length_us: None,
-            position_us: None,
-            position_updated_at_ms: None,
-            can_play: true,
-            can_pause: true,
-            can_go_next: true,
-            can_go_previous: true,
-            can_seek: false,
-            can_control: true,
-            is_proxy: is_proxy_player(bus_name),
-            has_active_audio_stream: false,
-        }
-    }
-
-    #[test]
-    fn ranks_playing_and_audio_stream_players_and_deprioritizes_playerctld() {
-        let players = vec![
-            mk_player(
-                "org.mpris.MediaPlayer2.playerctld",
-                "playerctld",
-                PlaybackStatus::Playing,
-                "Proxy Track",
-            ),
-            mk_player(
-                "org.mpris.MediaPlayer2.chromium.instance1",
-                "Chromium",
-                PlaybackStatus::Paused,
-                "Video",
-            ),
-            mk_player(
-                "org.mpris.MediaPlayer2.spotify",
-                "Spotify",
-                PlaybackStatus::Playing,
-                "Track A",
-            ),
-            mk_player(
-                "org.mpris.MediaPlayer2.mpv",
-                "mpv",
-                PlaybackStatus::Playing,
-                "Track B",
-            ),
-        ];
-
-        let ranked = rank_players(&players, &["mpv".to_owned()]);
-        assert_eq!(ranked[0].key, "mpv");
-        assert!(ranked[0].has_active_audio_stream);
-        assert_eq!(ranked[1].key, "spotify");
-        assert_eq!(ranked[2].key, "chromium.instance1");
-        assert_eq!(ranked[3].key, "playerctld");
-        assert!(ranked[3].is_proxy);
-    }
-
-    #[test]
-    fn supports_manual_selection_and_source_cycling() {
-        let svc = MediaService::offline();
-        svc.set_players(
-            vec![
-                mk_player(
-                    "org.mpris.MediaPlayer2.spotify",
-                    "Spotify",
-                    PlaybackStatus::Playing,
-                    "Track A",
-                ),
-                mk_player(
-                    "org.mpris.MediaPlayer2.mpv",
-                    "mpv",
-                    PlaybackStatus::Paused,
-                    "Track B",
-                ),
-            ],
-            true,
-        );
-        assert_eq!(svc.snapshot().active_key.as_deref(), Some("spotify"));
-        assert_eq!(svc.source_next().active_key.as_deref(), Some("mpv"));
-        assert_eq!(svc.source_previous().active_key.as_deref(), Some("spotify"));
-        assert_eq!(
-            svc.select_player("mpv")
-                .expect("select mpv")
-                .active_key
-                .as_deref(),
-            Some("mpv")
-        );
-        assert!(svc.select_player("missing").is_err());
-    }
-
-    #[test]
-    fn remote_art_validation_and_disk_cache_resolution() {
-        assert!(validate_remote_art_bytes(b"").is_err());
-        assert!(validate_remote_art_bytes(b"<html>not image</html>").is_err());
-
-        let mut png_bytes = Vec::new();
-        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 128, 255]));
-        image::DynamicImage::ImageRgba8(img)
-            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
-            .expect("encode png");
-        assert!(validate_remote_art_bytes(&png_bytes).is_ok());
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let url = "https://example.invalid/cover.png";
-        let cached = remote_art_cache_path(dir.path(), url);
-        std::fs::write(&cached, &png_bytes).expect("write cache");
-
-        let svc = MediaService::offline_with_cache_dir(dir.path().to_path_buf());
-        let mut player = mk_player(
-            "org.mpris.MediaPlayer2.mpv",
-            "mpv",
-            PlaybackStatus::Playing,
-            "Cached Art",
-        );
-        player.art_url = Some(url.to_owned());
-        let snap = svc.set_players(vec![player], true);
-        let expected = format!("file://{}", cached.display());
-        assert_eq!(
-            snap.active.expect("active").art_url.as_deref(),
-            Some(expected.as_str())
-        );
-    }
-
-    #[test]
-    fn empty_cache_dir_disables_remote_art_disk_lookup_and_writes() {
-        let url = "https://example.invalid/empty-cache-dir-cover.png";
-        let cwd_candidate = remote_art_cache_path(Path::new(""), url);
-        assert!(!cwd_candidate.exists());
-
-        assert!(fetch_and_cache_remote_art(url, Path::new("")).is_err());
-        let svc = MediaService::offline_with_cache_dir(PathBuf::new());
-        let mut player = mk_player(
-            "org.mpris.MediaPlayer2.mpv",
-            "mpv",
-            PlaybackStatus::Playing,
-            "Offline Track",
-        );
-        player.art_url = Some(url.to_owned());
-        let snap = svc.set_players(vec![player], true);
-        assert_eq!(snap.active.expect("active").art_url, None);
-        assert!(
-            !cwd_candidate.exists(),
-            "empty art_cache_dir must never write into CWD"
-        );
-    }
-
-    #[test]
-    fn extracts_length_track_id_can_seek_and_position_metadata() {
-        // mpris:length variants
-        let mut meta = HashMap::new();
-        assert_eq!(parse_length_us(&meta), None);
-
-        meta.insert("mpris:length".to_owned(), OwnedValue::from(180_000_000_i64));
-        assert_eq!(parse_length_us(&meta), Some(180_000_000));
-
-        meta.insert("mpris:length".to_owned(), OwnedValue::from(240_000_000_u64));
-        assert_eq!(parse_length_us(&meta), Some(240_000_000));
-
-        meta.insert("mpris:length".to_owned(), OwnedValue::from(90_000_000_i32));
-        assert_eq!(parse_length_us(&meta), Some(90_000_000));
-
-        meta.insert("mpris:length".to_owned(), OwnedValue::from(60_000_000_u32));
-        assert_eq!(parse_length_us(&meta), Some(60_000_000));
-
-        for invalid in [
-            OwnedValue::from(0_i64),
-            OwnedValue::from(-1_000_i64),
-            OwnedValue::from(0_u64),
-            OwnedValue::from(0_i32),
-            OwnedValue::from(-5_i32),
-            OwnedValue::from(0_u32),
-            OwnedValue::from(Str::from("180000000")),
-        ] {
-            meta.insert("mpris:length".to_owned(), invalid);
-            assert_eq!(parse_length_us(&meta), None);
-        }
-
-        // mpris:trackid variants (ObjectPath, Str, empty/whitespace, wrong type)
-        meta.clear();
-        assert_eq!(parse_track_id(&meta), None);
-
-        let obj_path =
-            OwnedObjectPath::try_from("/org/mpris/MediaPlayer2/Track/42").expect("valid path");
-        meta.insert(
-            "mpris:trackid".to_owned(),
-            OwnedValue::try_from(Value::from(obj_path)).expect("trackid value"),
-        );
-        assert_eq!(
-            parse_track_id(&meta).as_deref(),
-            Some("/org/mpris/MediaPlayer2/Track/42")
-        );
-
-        meta.insert(
-            "mpris:trackid".to_owned(),
-            OwnedValue::from(Str::from("  /spotify/track/abc  ")),
-        );
-        assert_eq!(parse_track_id(&meta).as_deref(), Some("/spotify/track/abc"));
-
-        meta.insert("mpris:trackid".to_owned(), OwnedValue::from(Str::from("")));
-        assert_eq!(parse_track_id(&meta), None);
-
-        meta.insert(
-            "mpris:trackid".to_owned(),
-            OwnedValue::from(Str::from("   ")),
-        );
-        assert_eq!(parse_track_id(&meta), None);
-
-        meta.insert("mpris:trackid".to_owned(), OwnedValue::from(42_i64));
-        assert_eq!(parse_track_id(&meta), None);
-
-        let no_track_path = OwnedObjectPath::try_from(MPRIS_NO_TRACK_ID).expect("valid path");
-        meta.insert(
-            "mpris:trackid".to_owned(),
-            OwnedValue::try_from(Value::from(no_track_path)).expect("no-track path value"),
-        );
-        assert_eq!(parse_track_id(&meta), None);
-
-        meta.insert(
-            "mpris:trackid".to_owned(),
-            OwnedValue::from(Str::from(MPRIS_NO_TRACK_ID)),
-        );
-        assert_eq!(parse_track_id(&meta), None);
-
-        // Full parse_mpris_player_props with CanSeek, Position clamping, and explicit Position override
-        let mut root_props = HashMap::new();
-        root_props.insert(
-            "Identity".to_owned(),
-            OwnedValue::from(Str::from("Spotify")),
-        );
-
-        let mut player_meta = HashMap::new();
-        player_meta.insert(
-            "xesam:title".to_owned(),
-            OwnedValue::from(Str::from("Track One")),
-        );
-        player_meta.insert(
-            "mpris:trackid".to_owned(),
-            OwnedValue::try_from(Value::from(
-                OwnedObjectPath::try_from("/org/mpris/MediaPlayer2/Track/7").expect("valid path"),
-            ))
-            .expect("trackid value"),
-        );
-        player_meta.insert("mpris:length".to_owned(), OwnedValue::from(200_000_000_i64));
-
-        let mut player_props = HashMap::new();
-        player_props.insert(
-            "PlaybackStatus".to_owned(),
-            OwnedValue::from(Str::from("Playing")),
-        );
-        player_props.insert("CanPlay".to_owned(), OwnedValue::from(true));
-        player_props.insert("CanPause".to_owned(), OwnedValue::from(true));
-        player_props.insert("CanGoNext".to_owned(), OwnedValue::from(true));
-        player_props.insert("CanGoPrevious".to_owned(), OwnedValue::from(true));
-        player_props.insert("CanSeek".to_owned(), OwnedValue::from(true));
-        player_props.insert("CanControl".to_owned(), OwnedValue::from(true));
-        player_props.insert("Position".to_owned(), OwnedValue::from(-500_i64));
-        player_props.insert(
-            "Metadata".to_owned(),
-            OwnedValue::try_from(Value::from(player_meta)).expect("metadata dict"),
-        );
-
-        // Negative Position from GetAll clamps to 0.
-        let parsed = parse_mpris_player_props(
-            "org.mpris.MediaPlayer2.spotify",
-            &root_props,
-            &player_props,
-            None,
-            1_700_000_000_000,
-        );
-        assert_eq!(
-            parsed.track_id.as_deref(),
-            Some("/org/mpris/MediaPlayer2/Track/7")
-        );
-        assert_eq!(parsed.length_us, Some(200_000_000));
-        assert_eq!(parsed.position_us, Some(0));
-        assert_eq!(parsed.position_updated_at_ms, Some(1_700_000_000_000));
-        assert!(parsed.can_seek);
-
-        // Explicit Position override takes precedence and clamps > length_us to length_us.
-        let explicit = OwnedValue::from(350_000_000_i64);
-        let parsed_explicit = parse_mpris_player_props(
-            "org.mpris.MediaPlayer2.spotify",
-            &root_props,
-            &player_props,
-            Some(&explicit),
-            1_700_000_005_000,
-        );
-        assert_eq!(parsed_explicit.position_us, Some(200_000_000));
-        assert_eq!(
-            parsed_explicit.position_updated_at_ms,
-            Some(1_700_000_005_000)
-        );
-
-        // Unparseable explicit_position falls back cleanly to player_props["Position"].
-        player_props.insert("Position".to_owned(), OwnedValue::from(75_000_000_i64));
-        let invalid_explicit = OwnedValue::from(Str::from("not-a-position"));
-        let parsed_fallback = parse_mpris_player_props(
-            "org.mpris.MediaPlayer2.spotify",
-            &root_props,
-            &player_props,
-            Some(&invalid_explicit),
-            1_700_000_007_000,
-        );
-        assert_eq!(parsed_fallback.position_us, Some(75_000_000));
-        assert_eq!(
-            parsed_fallback.position_updated_at_ms,
-            Some(1_700_000_007_000)
-        );
-
-        // Missing CanSeek and Position default cleanly to false / None.
-        player_props.remove("CanSeek");
-        player_props.remove("Position");
-        let parsed_minimal = parse_mpris_player_props(
-            "org.mpris.MediaPlayer2.spotify",
-            &root_props,
-            &player_props,
-            None,
-            1_700_000_009_000,
-        );
-        assert!(!parsed_minimal.can_seek);
-        assert_eq!(parsed_minimal.position_us, None);
-        assert_eq!(parsed_minimal.position_updated_at_ms, None);
-    }
-
-    #[test]
-    fn seeked_signal_clamps_position_updates_timestamp_and_bumps_media_revision() {
-        let svc = MediaService::offline();
-        let mut player = mk_player(
-            "org.mpris.MediaPlayer2.spotify",
-            "Spotify",
-            PlaybackStatus::Playing,
-            "Seekable Track",
-        );
-        player.length_us = Some(180_000_000);
-        player.position_us = Some(10_000_000);
-        player.position_updated_at_ms = Some(1_700_000_000_000);
-        player.can_seek = true;
-        svc.set_players(vec![player], true);
-
-        {
-            let mut guard = svc
-                .inner
-                .state
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.bus_owners.insert(
-                "org.mpris.MediaPlayer2.spotify".to_owned(),
-                ":1.77".to_owned(),
-            );
-        }
-
-        let revisions = Arc::new(Mutex::new(SliceRevisions::initial()));
-        let calls = Arc::new(AtomicUsize::new(0));
-        {
-            let revisions_cb = Arc::clone(&revisions);
-            let calls_cb = Arc::clone(&calls);
-            *svc.inner
-                .on_change
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(Arc::new(move |_snap| {
-                    calls_cb.fetch_add(1, Ordering::SeqCst);
-                    revisions_cb
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .bump(ServiceSlice::Media);
-                }));
-        }
-
-        // Normal seek within track duration.
-        let snap1 = svc
-            .apply_seeked_signal(":1.77", 45_000_000, 1_700_000_001_000)
-            .expect("seeked should update snapshot");
-        let active1 = snap1.active.expect("active player");
-        assert_eq!(active1.position_us, Some(45_000_000));
-        assert_eq!(active1.position_updated_at_ms, Some(1_700_000_001_000));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            revisions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(ServiceSlice::Media),
-            2
-        );
-
-        // Negative position clamps to 0.
-        let snap2 = svc
-            .apply_seeked_signal(":1.77", -25_000_000, 1_700_000_002_000)
-            .expect("negative seeked should clamp to 0");
-        let active2 = snap2.active.expect("active player");
-        assert_eq!(active2.position_us, Some(0));
-        assert_eq!(active2.position_updated_at_ms, Some(1_700_000_002_000));
-        assert_eq!(
-            revisions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(ServiceSlice::Media),
-            3
-        );
-
-        // Position beyond length_us clamps to length_us.
-        let snap3 = svc
-            .apply_seeked_signal(":1.77", 500_000_000, 1_700_000_003_000)
-            .expect("overshoot seeked should clamp to length_us");
-        let active3 = snap3.active.expect("active player");
-        assert_eq!(active3.position_us, Some(180_000_000));
-        assert_eq!(active3.position_updated_at_ms, Some(1_700_000_003_000));
-        assert_eq!(
-            revisions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(ServiceSlice::Media),
-            4
-        );
-
-        // Unknown sender is ignored without bumping revision.
-        assert!(
-            svc.apply_seeked_signal(":1.999", 10_000_000, 1_700_000_004_000)
-                .is_none()
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
-        assert_eq!(
-            revisions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(ServiceSlice::Media),
-            4
-        );
-
-        // Player with unknown length_us clamps negative to 0 and keeps positive values unclamped.
-        let mut live_stream = mk_player(
-            "org.mpris.MediaPlayer2.mpv",
-            "mpv",
-            PlaybackStatus::Playing,
-            "Live Stream",
-        );
-        live_stream.length_us = None;
-        svc.set_players(vec![live_stream], true);
-        let snap_live = svc
-            .apply_seeked_signal("org.mpris.MediaPlayer2.mpv", 999_000_000, 1_700_000_005_000)
-            .expect("live stream seeked");
-        assert_eq!(
-            snap_live.active.expect("active").position_us,
-            Some(999_000_000)
-        );
-    }
-
-    #[test]
-    fn set_position_clamping_and_fallback_seek_offset_math() {
-        // Clamping with known length
-        assert_eq!(clamp_position_us(-1, Some(100_000_000)), 0);
-        assert_eq!(clamp_position_us(i64::MIN, Some(100_000_000)), 0);
-        assert_eq!(clamp_position_us(0, Some(100_000_000)), 0);
-        assert_eq!(clamp_position_us(42_000_000, Some(100_000_000)), 42_000_000);
-        assert_eq!(
-            clamp_position_us(250_000_000, Some(100_000_000)),
-            100_000_000
-        );
-        // Clamping without length
-        assert_eq!(clamp_position_us(-50, None), 0);
-        assert_eq!(clamp_position_us(500_000_000, None), 500_000_000);
-
-        // Fallback relative Seek(clamped_target - current) offset computation
-        assert_eq!(
-            compute_seek_offset_us(60_000_000, Some(15_000_000)),
-            45_000_000
-        );
-        assert_eq!(
-            compute_seek_offset_us(15_000_000, Some(60_000_000)),
-            -45_000_000
-        );
-        assert_eq!(compute_seek_offset_us(30_000_000, Some(30_000_000)), 0);
-        assert_eq!(compute_seek_offset_us(30_000_000, None), 30_000_000);
-        assert_eq!(compute_seek_offset_us(u64::MAX, Some(0)), i64::MAX);
-        assert_eq!(compute_seek_offset_us(0, Some(u64::MAX)), i64::MIN);
-
-        // Relative seek estimation and clamping
-        assert_eq!(
-            apply_relative_seek_us(Some(30_000_000), 15_000_000, Some(100_000_000)),
-            45_000_000
-        );
-        assert_eq!(
-            apply_relative_seek_us(Some(90_000_000), 30_000_000, Some(100_000_000)),
-            100_000_000
-        );
-        assert_eq!(
-            apply_relative_seek_us(Some(10_000_000), -30_000_000, Some(100_000_000)),
-            0
-        );
-        assert_eq!(
-            apply_relative_seek_us(Some(10_000_000), i64::MIN, Some(100_000_000)),
-            0
-        );
-        assert_eq!(apply_relative_seek_us(None, 25_000_000, None), 25_000_000);
-        assert_eq!(apply_relative_seek_us(None, -25_000_000, None), 0);
-    }
-
-    #[tokio::test]
-    async fn offline_seek_set_position_and_refresh_position_avoid_dbus_io() {
-        let svc = MediaService::offline();
-
-        // No active player
-        assert!(matches!(
-            svc.set_position(10_000_000).await,
-            Err(ServiceError::Dbus(_))
-        ));
-        assert!(matches!(
-            svc.seek(5_000_000).await,
-            Err(ServiceError::Dbus(_))
-        ));
-        assert_eq!(
-            svc.refresh_position()
-                .await
-                .expect("offline refresh with no player"),
-            None
-        );
-
-        // Active player with can_seek == false
-        let mut non_seekable = mk_player(
-            "org.mpris.MediaPlayer2.radio",
-            "Radio",
-            PlaybackStatus::Playing,
-            "Live Radio",
-        );
-        non_seekable.can_seek = false;
-        non_seekable.position_us = Some(12_000_000);
-        svc.set_players(vec![non_seekable], true);
-
-        assert!(matches!(
-            svc.set_position(30_000_000).await,
-            Err(ServiceError::InvalidArgs(_))
-        ));
-        assert!(matches!(
-            svc.seek(5_000_000).await,
-            Err(ServiceError::InvalidArgs(_))
-        ));
-        assert_eq!(
-            svc.refresh_position()
-                .await
-                .expect("offline refresh returns cached position"),
-            Some(12_000_000)
-        );
-
-        // Active player with can_seek == true while offline
-        let mut seekable = mk_player(
-            "org.mpris.MediaPlayer2.spotify",
-            "Spotify",
-            PlaybackStatus::Playing,
-            "Seekable Song",
-        );
-        seekable.can_seek = true;
-        seekable.track_id = Some("/org/mpris/MediaPlayer2/Track/1".to_owned());
-        seekable.length_us = Some(180_000_000);
-        seekable.position_us = Some(25_000_000);
-        svc.set_players(vec![seekable], true);
-
-        assert!(matches!(
-            svc.set_position(40_000_000).await,
-            Err(ServiceError::Dbus(_))
-        ));
-        assert!(matches!(
-            svc.seek(-5_000_000).await,
-            Err(ServiceError::Dbus(_))
-        ));
-        assert_eq!(
-            svc.refresh_position()
-                .await
-                .expect("offline refresh returns cached position without D-Bus"),
-            Some(25_000_000)
-        );
-    }
-
-    #[test]
-    fn mpris_player_backwards_compatible_json_deserialization() {
-        let legacy_json = r#"{
-            "bus_name": "org.mpris.MediaPlayer2.spotify",
-            "key": "spotify",
-            "identity": "Spotify",
-            "playback_status": "playing",
-            "title": "Legacy Track",
-            "artist": "Legacy Artist",
-            "album": "Legacy Album",
-            "can_play": true,
-            "can_pause": true,
-            "can_go_next": true,
-            "can_go_previous": true,
-            "can_control": true,
-            "is_proxy": false,
-            "has_active_audio_stream": true
-        }"#;
-
-        let parsed: MprisPlayer =
-            serde_json::from_str(legacy_json).expect("deserialize legacy MprisPlayer");
-        assert_eq!(parsed.key, "spotify");
-        assert_eq!(parsed.art_url, None);
-        assert_eq!(parsed.track_id, None);
-        assert_eq!(parsed.length_us, None);
-        assert_eq!(parsed.position_us, None);
-        assert_eq!(parsed.position_updated_at_ms, None);
-        assert!(!parsed.can_seek);
-
-        let mut full = parsed;
-        full.track_id = Some("/org/mpris/MediaPlayer2/Track/9".to_owned());
-        full.length_us = Some(210_000_000);
-        full.position_us = Some(42_000_000);
-        full.position_updated_at_ms = Some(1_700_000_123_456);
-        full.can_seek = true;
-
-        let roundtrip: MprisPlayer = serde_json::from_str(
-            &serde_json::to_string(&full).expect("serialize full MprisPlayer"),
-        )
-        .expect("deserialize full MprisPlayer");
-        assert_eq!(roundtrip, full);
-    }
-
-    #[test]
-    fn finalize_seek_position_interpolates_playing_vs_paused_and_preserves_concurrent_seeked() {
-        // 1. Elapsed-time-adjusted estimation while Playing vs Paused/Stopped.
-        assert_eq!(
-            estimate_current_position_us(
-                Some(30_000_000),
-                Some(1_000_000),
-                PlaybackStatus::Playing,
-                Some(180_000_000),
-                1_010_000,
-            ),
-            Some(40_000_000)
-        );
-        assert_eq!(
-            estimate_current_position_us(
-                Some(30_000_000),
-                Some(1_000_000),
-                PlaybackStatus::Paused,
-                Some(180_000_000),
-                1_010_000,
-            ),
-            Some(30_000_000)
-        );
-        assert_eq!(
-            estimate_current_position_us(
-                Some(30_000_000),
-                Some(1_000_000),
-                PlaybackStatus::Stopped,
-                Some(180_000_000),
-                1_010_000,
-            ),
-            Some(30_000_000)
-        );
-        // Playing past track length clamps to length_us.
-        assert_eq!(
-            estimate_current_position_us(
-                Some(170_000_000),
-                Some(1_000_000),
-                PlaybackStatus::Playing,
-                Some(180_000_000),
-                1_030_000,
-            ),
-            Some(180_000_000)
-        );
-
-        let svc = MediaService::offline();
-        let mut playing = mk_player(
-            "org.mpris.MediaPlayer2.spotify",
-            "Spotify",
-            PlaybackStatus::Playing,
-            "Playing Track",
-        );
-        playing.can_seek = true;
-        playing.length_us = Some(180_000_000);
-        playing.position_us = Some(30_000_000);
-        playing.position_updated_at_ms = Some(1_000_000);
-        svc.set_players(vec![playing.clone()], true);
-
-        // Fallback while Playing advances by 10s elapsed (30s -> 40s) before adding +5s -> 45s.
-        svc.finalize_seek_position(&playing, 5_000_000, None, 1_010_000);
-        let after_playing = svc.snapshot().active.expect("active playing");
-        assert_eq!(after_playing.position_us, Some(45_000_000));
-        assert_eq!(after_playing.position_updated_at_ms, Some(1_010_000));
-
-        // Fallback while Paused does NOT advance elapsed time (30s + 5s -> 35s).
-        let mut paused = playing.clone();
-        paused.playback_status = PlaybackStatus::Paused;
-        svc.set_players(vec![paused.clone()], true);
-        svc.finalize_seek_position(&paused, 5_000_000, None, 1_010_000);
-        let after_paused = svc.snapshot().active.expect("active paused");
-        assert_eq!(after_paused.position_us, Some(35_000_000));
-        assert_eq!(after_paused.position_updated_at_ms, Some(1_010_000));
-
-        // 2. A concurrent Seeked signal landing during Seek MUST NOT be overwritten by fallback.
-        svc.set_players(vec![playing.clone()], true);
-        {
-            let mut guard = svc
-                .inner
-                .state
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.bus_owners.insert(
-                "org.mpris.MediaPlayer2.spotify".to_owned(),
-                ":1.77".to_owned(),
-            );
-        }
-        let notify_count = Arc::new(AtomicUsize::new(0));
-        {
-            let notify_cb = Arc::clone(&notify_count);
-            *svc.inner
-                .on_change
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(Arc::new(move |_snap| {
-                    notify_cb.fetch_add(1, Ordering::SeqCst);
-                }));
-        }
-
-        // Simulate Seeked arriving while Seek RPC is in flight.
-        svc.apply_seeked_signal(":1.77", 92_500_000, 1_010_050)
-            .expect("concurrent seeked applied");
-        assert_eq!(notify_count.load(Ordering::SeqCst), 1);
-
-        // Now Seek finishes without authoritative Position: must preserve 92_500_000 @ 1_010_050!
-        svc.finalize_seek_position(&playing, 5_000_000, None, 1_010_100);
-        let preserved = svc
-            .snapshot()
-            .active
-            .expect("active after concurrent seeked");
-        assert_eq!(preserved.position_us, Some(92_500_000));
-        assert_eq!(preserved.position_updated_at_ms, Some(1_010_050));
-        assert_eq!(notify_count.load(Ordering::SeqCst), 1);
-
-        // 3. When authoritative post-seek Position succeeds, it IS applied (clamped to length_us).
-        svc.finalize_seek_position(&playing, 5_000_000, Some(250_000_000), 1_010_200);
-        let authoritative = svc.snapshot().active.expect("active after authoritative");
-        assert_eq!(authoritative.position_us, Some(180_000_000));
-        assert_eq!(authoritative.position_updated_at_ms, Some(1_010_200));
-        assert_eq!(notify_count.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
-    fn seeked_signal_updates_multiple_players_for_same_unique_sender_with_per_player_clamping() {
-        let svc = MediaService::offline();
-        let mut alpha = mk_player(
-            "org.mpris.MediaPlayer2.alpha",
-            "Alpha",
-            PlaybackStatus::Playing,
-            "Short Clip",
-        );
-        alpha.length_us = Some(60_000_000);
-        alpha.position_us = Some(5_000_000);
-
-        let mut beta = mk_player(
-            "org.mpris.MediaPlayer2.beta",
-            "Beta",
-            PlaybackStatus::Paused,
-            "Long Podcast",
-        );
-        beta.length_us = Some(240_000_000);
-        beta.position_us = Some(10_000_000);
-
-        let mut unrelated = mk_player(
-            "org.mpris.MediaPlayer2.gamma",
-            "Gamma",
-            PlaybackStatus::Paused,
-            "Other Player",
-        );
-        unrelated.length_us = Some(300_000_000);
-        unrelated.position_us = Some(20_000_000);
-
-        svc.set_players(vec![alpha, beta, unrelated], true);
-        {
-            let mut guard = svc
-                .inner
-                .state
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.bus_owners.insert(
-                "org.mpris.MediaPlayer2.alpha".to_owned(),
-                ":1.77".to_owned(),
-            );
-            guard
-                .bus_owners
-                .insert("org.mpris.MediaPlayer2.beta".to_owned(), ":1.77".to_owned());
-            guard.bus_owners.insert(
-                "org.mpris.MediaPlayer2.gamma".to_owned(),
-                ":1.88".to_owned(),
-            );
-        }
-
-        let snap = svc
-            .apply_seeked_signal(":1.77", 150_000_000, 1_700_000_010_000)
-            .expect("shared sender seeked updates both owned players");
-        let find = |key: &str| {
-            snap.players
-                .iter()
-                .find(|p| p.key == key)
-                .expect("player present")
-        };
-
-        // Alpha is clamped to its 60s length; Beta accepts full 150s; Gamma is untouched.
-        assert_eq!(find("alpha").position_us, Some(60_000_000));
-        assert_eq!(
-            find("alpha").position_updated_at_ms,
-            Some(1_700_000_010_000)
-        );
-        assert_eq!(find("beta").position_us, Some(150_000_000));
-        assert_eq!(find("beta").position_updated_at_ms, Some(1_700_000_010_000));
-        assert_eq!(find("gamma").position_us, Some(20_000_000));
-        assert_eq!(find("gamma").position_updated_at_ms, None);
-    }
-
-    #[tokio::test]
-    async fn stop_returns_dbus_error_when_no_player_or_offline() {
-        let svc = MediaService::offline();
-        let no_player = svc.stop().await.expect_err("no active player");
-        assert!(matches!(no_player, ServiceError::Dbus(_)));
-
-        let player = mk_player(
-            "org.mpris.MediaPlayer2.spotify",
-            "Spotify",
-            PlaybackStatus::Playing,
-            "Track",
-        );
-        svc.set_players(vec![player], true);
-
-        let offline_err = svc.stop().await.expect_err("offline D-Bus error");
-        assert!(matches!(offline_err, ServiceError::Dbus(_)));
-    }
-}
+mod tests;
