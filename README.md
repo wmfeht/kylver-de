@@ -142,3 +142,30 @@ mise run typos
 # Build all release binaries (kylver, kylver-shell, kylver-settings, kylverctl)
 mise run build
 ```
+
+### Nested compositor benchmark
+
+```bash
+mise run bench-compositors -- --runs 4 --json target/compositor-samples.json
+```
+
+Requires Linux, Python 3, Sway, niri, Hyprland (Lua configuration) and a GPU render
+node (`--device /dev/dri/renderD128` by default). The runner creates private homes,
+Wayland sockets and disconnected D-Bus addresses. Headless Sway hosts niri, which
+provides the `xdg_wm_base` version required by Hyprland. Each pair runs release
+Kylver and installed Hyprland sequentially, reversing order every pair. Both use
+Master, no desktop shell or X11 clients, and a verified 1280×720 60 Hz output.
+
+The table shows pooled medians and nearest-rank p95 for the client timings. Each run measures:
+
+- Startup through a client registry and output check, then compositor-only idle CPU
+  (100% = one core, two seconds after one second settling) and proportional memory (PSS).
+- 100 sequential Wayland sync round trips and 120 full-damage 640×360 shared-memory
+  commits to frame callback, after 30 warmups.
+- 30 cycles opening a second toplevel alongside the first, 225 ms apart. Initial
+  configure and first callback are timed from creation. The client targets close
+  at 125 ms and synchronizes before the next cycle.
+
+Frame callbacks signal when the client may draw again. They do not measure presentation
+or input-to-photon latency. The nested event loops and host pacing affect these numbers;
+use them for nested comparisons, not bare-metal DRM performance.
