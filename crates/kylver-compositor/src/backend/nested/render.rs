@@ -14,13 +14,13 @@ use crate::{
 };
 use kylver_gpu::GpuError;
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
-#[derive(PartialEq, Eq)]
-enum FrameResult {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FrameResult {
     /// Swapchain captures and visible callbacks were both serviced.
-    PresentedScene,
+    PresentedScene(Duration),
     /// No scene reached the swapchain; captures still need an offscreen pass.
     Offscreen,
     GpuLost,
@@ -32,8 +32,7 @@ struct AcquiredFrame {
 }
 
 impl NestedBackend {
-    /// Returns whether the visible callbacks have already been sent for this frame.
-    pub(super) fn render(&mut self, action: NestedDpmsRenderAction) -> anyhow::Result<bool> {
+    pub(super) fn render(&mut self, action: NestedDpmsRenderAction) -> anyhow::Result<FrameResult> {
         let should_render = match action {
             NestedDpmsRenderAction::RenderScene => self.prepare_scene(),
             NestedDpmsRenderAction::RenderBlackClear => true,
@@ -51,17 +50,25 @@ impl NestedBackend {
         if result == FrameResult::GpuLost || self.graphics.panel_host.gpu_lost() {
             self.recover_gpu()?;
         } else if result == FrameResult::Offscreen {
+            self.capture_offscreen()?;
+        }
+        Ok(result)
+    }
+
+    /// A recording deadline may fall between two swapchain frames.
+    pub(super) fn capture_offscreen(&mut self) -> anyhow::Result<()> {
+        if !self.graphics.panel_host.gpu_lost() {
             self.state.process_wgpu_captures(
                 &mut self.graphics.scene,
                 &mut self.graphics.panel_host,
                 None,
                 false,
             );
-            if self.graphics.panel_host.gpu_lost() {
-                self.recover_gpu()?;
-            }
         }
-        Ok(result == FrameResult::PresentedScene)
+        if self.graphics.panel_host.gpu_lost() {
+            self.recover_gpu()?;
+        }
+        Ok(())
     }
 
     fn recover_gpu(&mut self) -> anyhow::Result<()> {
@@ -250,9 +257,11 @@ impl NestedBackend {
         FrameResult::Offscreen
     }
 
-    fn present(&self, frame: wgpu::SurfaceTexture) {
+    fn present(&self, frame: wgpu::SurfaceTexture) -> Duration {
         self.window.pre_present_notify();
+        let before_swap = Instant::now();
         self.graphics.panel_host.context().queue().present(frame);
+        before_swap.elapsed()
     }
 
     fn render_scene(
@@ -305,11 +314,11 @@ impl NestedBackend {
                     drop(presentation_feedbacks);
                     return FrameResult::GpuLost;
                 }
-                self.present(frame);
+                let swap = self.present(frame);
                 let confirmed =
                     self.deliver_feedback(presentation_feedbacks, rendered_locked_frame);
                 self.finish_scene(confirmed, suboptimal);
-                FrameResult::PresentedScene
+                FrameResult::PresentedScene(swap)
             }
             Err(GpuError::DeviceLost) => {
                 drop(frame);

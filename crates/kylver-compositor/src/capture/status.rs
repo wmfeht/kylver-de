@@ -62,6 +62,14 @@ impl CaptureManager {
             .is_some_and(|rec| Instant::now() >= rec.next_frame_at)
     }
 
+    /// Identifies the scheduled frame even after its deadline has passed. A successful
+    /// late readback advances this value; a full readback queue leaves it unchanged.
+    pub(crate) fn recording_deadline(&self) -> Option<(u64, Instant)> {
+        self.active_recording
+            .as_ref()
+            .map(|rec| (rec.session_id, rec.next_frame_at))
+    }
+
     /// Returns `true` if any capture work (screenshot, screencopy, or due recording frame) should
     /// execute immediately.
     #[must_use]

@@ -145,6 +145,15 @@ mise run build
 
 ### Nested compositor benchmark
 
+The nested backend wakes on host input, Wayland connections (including sandbox
+listeners) and requests, control connections, XWayland and shutdown signals. It
+flushes protocol replies before acquiring a surface texture. The 16 ms frame clock
+paces drawing and frame callbacks; the 4 ms fallback for in-flight control requests
+only shortens the wait for services. Each turn accepts at most 32 connections per
+main listener. The Wayland library drains already-connected clients in a single
+dispatch call, so an unbounded request stream or blocking GPU work can still delay
+the next turn.
+
 ```bash
 mise run bench-compositors -- --runs 4 --json target/compositor-samples.json
 ```
