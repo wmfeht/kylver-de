@@ -219,37 +219,53 @@ pub fn register_shell_module(
 ) -> mlua::Result<Table> {
     register_shell_module_with_runtime(
         lua,
-        ext_id,
-        capabilities,
-        defaults,
-        host,
-        bindings,
-        InterruptBudget::new(),
-        Arc::new(Mutex::new(LocalTimerQueue::default())),
+        ShellMetadata {
+            ext_id,
+            capabilities,
+            defaults,
+        },
+        ShellRuntimeHandles {
+            host,
+            bindings,
+            interrupt_budget: InterruptBudget::new(),
+            local_timers: Arc::new(Mutex::new(LocalTimerQueue::default())),
+        },
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper threading per-extension runtime handles cleanly"
-)]
+/// Manifest fields borrowed while registering the `shell` API.
+pub(crate) struct ShellMetadata<'a> {
+    pub(crate) ext_id: &'a str,
+    pub(crate) capabilities: &'a [ExtensionCapability],
+    pub(crate) defaults: &'a serde_json::Map<String, serde_json::Value>,
+}
+
+/// Runtime handles shared with the extension's `shell` closures.
+pub(crate) struct ShellRuntimeHandles {
+    pub(crate) host: Arc<dyn HostBridge>,
+    pub(crate) bindings: Arc<Mutex<ExtensionBindings>>,
+    pub(crate) interrupt_budget: Arc<InterruptBudget>,
+    pub(crate) local_timers: Arc<Mutex<LocalTimerQueue>>,
+}
+
 pub(crate) fn register_shell_module_with_runtime(
     lua: &Lua,
-    ext_id: &str,
-    capabilities: &[ExtensionCapability],
-    defaults: &serde_json::Map<String, serde_json::Value>,
-    host: Arc<dyn HostBridge>,
-    bindings: Arc<Mutex<ExtensionBindings>>,
-    interrupt_budget: Arc<InterruptBudget>,
-    local_timers: Arc<Mutex<LocalTimerQueue>>,
+    metadata: ShellMetadata<'_>,
+    runtime: ShellRuntimeHandles,
 ) -> mlua::Result<Table> {
+    let ShellRuntimeHandles {
+        host,
+        bindings,
+        interrupt_budget,
+        local_timers,
+    } = runtime;
     lua.set_named_registry_value(TOPIC_HANDLERS_KEY, lua.create_table()?)?;
     lua.set_named_registry_value(IPC_HANDLERS_KEY, lua.create_table()?)?;
 
     let ctx = ApiContext {
-        ext_id: Arc::from(ext_id),
-        capabilities: Arc::new(capabilities.iter().copied().collect()),
-        defaults: Arc::new(defaults.clone()),
+        ext_id: Arc::from(metadata.ext_id),
+        capabilities: Arc::new(metadata.capabilities.iter().copied().collect()),
+        defaults: Arc::new(metadata.defaults.clone()),
         host,
         bindings,
         interrupt_budget,
