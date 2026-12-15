@@ -207,7 +207,7 @@ impl StatusBarState {
         let floating = self.ctx.snapshot.config.bar.floating;
         BarAnchorTransform::new(
             &self.ctx,
-            self.layout(),
+            Some(self.layout()),
             self.effective_shadow_bleed_px(floating),
         )
     }
@@ -450,6 +450,7 @@ pub fn status_bar_view(state: &StatusBarState, _cx: &mut Cx<StatusBarState>) -> 
         zone_indicators: state.zone_indicators.as_ref(),
         bar_anchors: state.bar_anchors.as_ref(),
         local_rects: None,
+        output_local_layout: false,
     }
     .with_cutout(&state.ctx);
     render_status_bar::<StatusBarState>(&state.ctx, &state.look, &params)

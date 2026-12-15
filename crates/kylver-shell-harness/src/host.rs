@@ -245,7 +245,7 @@ impl HostSetup {
             144_000,
         );
 
-        let mut status_bar = StatusBar::for_output(&output);
+        let mut status_bar = StatusBar::for_output(&output).with_output_local_layout(true);
         if let Some(hook) = right_indicators {
             status_bar = status_bar.with_right_indicators(hook);
         }

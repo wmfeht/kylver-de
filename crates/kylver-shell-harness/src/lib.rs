@@ -904,24 +904,25 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn floating_bar_hover_reports_rendered_audio_bounds() {
+    fn floating_bar(edge: BarEdge) -> HeadlessHarness {
+        HeadlessHarness::new(HarnessConfig {
+            mode: HarnessMode::Offline(FixtureProfile::Rich),
+            edge: Some(edge),
+            floating: Some(true),
+            extensions_dir: Some(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions"),
+            ),
+            embedded_fonts: true,
+            install_tree_hook: false,
+            ..HarnessConfig::default()
+        })
+        .expect("floating bar")
+    }
+
+    fn check_hover_bounds(key: &str) {
         for edge in [BarEdge::Bottom, BarEdge::Right] {
-            let cfg = HarnessConfig {
-                mode: HarnessMode::Offline(FixtureProfile::Rich),
-                edge: Some(edge),
-                floating: Some(true),
-                extensions_dir: Some(
-                    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions"),
-                ),
-                embedded_fonts: true,
-                install_tree_hook: false,
-                ..HarnessConfig::default()
-            };
-            let mut harness = HeadlessHarness::new(cfg).expect("floating bar");
-            let button = harness
-                .element_rect("luau-bar:kylver.audio:audio_bar_btn")
-                .expect("audio button");
+            let mut harness = floating_bar(edge);
+            let button = harness.element_rect(key).expect("bar button");
             let [x, y, w, h] = button;
             harness.runtime.pointer_move(x + 0.5 * w, y + 0.5 * h);
             harness.settle();
@@ -936,8 +937,64 @@ mod tests {
             assert_eq!(action["is_panel"], false);
             let anchor: LogicalRect =
                 serde_json::from_value(action["anchor_rect"].clone()).expect("tooltip bounds");
-            assert_eq!(anchor.to_array(), button, "{edge:?}");
+            assert_eq!(anchor.to_array(), button, "{edge:?} {key}");
         }
+    }
+
+    #[test]
+    fn floating_bar_hover_reports_rendered_audio_bounds() {
+        check_hover_bounds("luau-bar:kylver.audio:audio_bar_btn");
+    }
+
+    #[test]
+    fn floating_bar_hover_reports_rendered_launcher_bounds() {
+        check_hover_bounds("bar-launcher-btn");
+    }
+
+    fn check_drawer_motion(edge: BarEdge) {
+        let mut harness = floating_bar(edge);
+        let (x, y) = harness
+            .runtime
+            .find("luau-bar:kylver.tray:tray-chevron")
+            .expect("tray chevron");
+        let drawer = |h: &HeadlessHarness| {
+            let (rect, alpha) = h
+                .runtime
+                .presented("luau-bar:kylver.tray:tray-drawer")
+                .expect("tray drawer");
+            (rect[2 + usize::from(edge.is_vertical())], alpha)
+        };
+        assert_eq!(drawer(&harness), (0.0, 0.0));
+        for (px, py, opening) in [(x, y, true), (400.0, 400.0, false)] {
+            harness.runtime.pointer_move(px, py);
+            let mut previous = drawer(&harness);
+            for _ in 0..6 {
+                harness.step(1.0 / 60.0);
+                let (extent, alpha) = drawer(&harness);
+                assert!(
+                    alpha > 0.0 && alpha < 1.0,
+                    "{edge:?} snapped to {extent}, alpha {alpha}"
+                );
+                if opening {
+                    assert!(extent > previous.0 && alpha > previous.1);
+                } else {
+                    assert!(extent < previous.0 && alpha < previous.1);
+                }
+                previous = (extent, alpha);
+            }
+            harness.advance(Duration::from_secs(1));
+        }
+        assert_eq!(drawer(&harness), (0.0, 0.0));
+    }
+
+    #[test]
+    fn floating_bar_horizontal_tray_expands_and_fades() {
+        check_drawer_motion(BarEdge::Bottom);
+    }
+
+    #[test]
+    fn floating_bar_vertical_tray_expands_and_fades() {
+        check_drawer_motion(BarEdge::Right);
     }
 
     #[test]

@@ -255,6 +255,7 @@ struct RenderBarParams<'a> {
     zone_indicators: Option<&'a ZoneIndicatorsHook>,
     bar_anchors: Option<&'a Arc<BarAnchorRegistry>>,
     local_rects: Option<&'a anchors::LocalRects>,
+    output_local_layout: bool,
 }
 
 impl RenderBarParams<'_> {

@@ -85,6 +85,8 @@ pub struct RenderViewCtx<'a> {
     pub panel_style: PanelStyle,
     /// `true` when rendering inside a status bar surface.
     pub is_bar: bool,
+    /// Bar layout callbacks already include the surface origin in a shared output tree.
+    pub output_local_layout: bool,
     /// `true` when rendering inside an anchored popup/panel/modal surface (tooltips place below
     /// and flip above near the bottom monitor edge).
     pub is_panel: bool,
@@ -156,6 +158,7 @@ impl<'a> RenderViewCtx<'a> {
             monitor_global_id: None,
             panel_style: PanelStyle::from_look(look),
             is_bar,
+            output_local_layout: false,
             is_panel: !is_bar,
             panel_origin: (0.0, 0.0),
             key_prefix: format!("{prefix}:{id}"),

@@ -372,8 +372,7 @@ impl SectionRender<'_> {
             self.bleed_px,
         )
         .with_tooltip_anchors(Arc::clone(&self.composer.tooltip_anchors));
-        // Only a separate bar surface needs a local-to-output tooltip transform.
-        render_ctx.is_bar = !self.composer.output_local_layout;
+        render_ctx.output_local_layout = self.composer.output_local_layout;
 
         let rendered = render_view_node_for::<S>(&view_node, &render_ctx);
         Some(self.anchor::<S>(ext_id, order_idx, rendered))
@@ -444,14 +443,7 @@ impl LuauStatusBar {
     /// Creates a new [`LuauStatusBar`] for `output`.
     #[must_use]
     pub fn for_output(output: &OutputInfo, composer: LuauBarExtensions) -> Self {
-        let panel_id = bar_panel_id(&output.connector_name);
-        let fallback =
-            StatusBar::for_output(output).with_bar_anchors(Arc::clone(&composer.bar_anchors));
-        Self {
-            panel_id,
-            composer,
-            fallback,
-        }
+        Self::new(bar_panel_id(&output.connector_name), composer)
     }
 
     /// Creates a new [`LuauStatusBar`] with an explicit `panel_id`.
@@ -460,6 +452,7 @@ impl LuauStatusBar {
         let id = panel_id.into();
         let fallback = StatusBar::new()
             .with_panel_id(id.clone())
+            .with_output_local_layout(composer.output_local_layout)
             .with_bar_anchors(Arc::clone(&composer.bar_anchors));
         Self {
             panel_id: id,

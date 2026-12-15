@@ -175,7 +175,7 @@ struct WidgetAnchorTransform {
     floating_margins: Option<(f32, f32)>,
     output_size: (f32, f32),
     bleed_px: f32,
-    is_bar: bool,
+    translate_bar: bool,
     is_panel: bool,
     panel_origin: (f32, f32),
     monitor_name: Option<String>,
@@ -194,7 +194,7 @@ fn sanitize_local_rect(rect: [f32; 4]) -> Option<LogicalRect> {
 
 impl WidgetAnchorTransform {
     fn translate_local_logical_rect(&self, local: LogicalRect) -> LogicalRect {
-        if self.is_bar && !self.is_panel {
+        if self.translate_bar {
             translate_bar_rect_to_monitor_with_bleed(
                 local,
                 self.bar_edge,
@@ -235,7 +235,7 @@ impl RenderViewCtx<'_> {
             floating_margins: self.floating_margins,
             output_size: self.output_size,
             bleed_px: self.bleed_px,
-            is_bar: self.is_bar,
+            translate_bar: self.is_bar && !self.is_panel && !self.output_local_layout,
             is_panel: self.is_panel,
             panel_origin: self.panel_origin,
             monitor_name: self.monitor_name.clone(),

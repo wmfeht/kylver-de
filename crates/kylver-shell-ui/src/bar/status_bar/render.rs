@@ -23,7 +23,8 @@ pub(super) fn render_status_bar<S: StatusBarActionSink>(
     params: &RenderBarParams<'_>,
 ) -> El {
     let config = &ctx.snapshot.config.bar;
-    let layout = BarLayout::configured(params.edge, params.metrics, params.notch, config);
+    let layout = (!params.output_local_layout)
+        .then(|| BarLayout::configured(params.edge, params.metrics, params.notch, config));
     let transparent = params.background == BarBackgroundMode::Transparent;
     let bleed = look.bar_shadow_bleed_px(config.floating, transparent);
     let transform = BarAnchorTransform::new(ctx, layout, bleed);
