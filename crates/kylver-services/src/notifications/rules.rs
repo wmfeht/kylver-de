@@ -48,10 +48,10 @@ pub fn glob_matches_ci(pattern: &str, text: &str) -> bool {
     let mut star_ti: usize = 0;
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+        if p.get(pi).is_some_and(|&ch| ch == '?' || ch == t[ti]) {
             pi += 1;
             ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if p.get(pi) == Some(&'*') {
             star_pi = Some(pi);
             pi += 1;
             star_ti = ti;
@@ -64,10 +64,7 @@ pub fn glob_matches_ci(pattern: &str, text: &str) -> bool {
         }
     }
 
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+    p[pi..].iter().all(|&ch| ch == '*')
 }
 
 /// Trims surrounding whitespace and strips a single trailing `.desktop` suffix
@@ -85,70 +82,59 @@ pub(super) fn strip_desktop_suffix(raw: &str) -> &str {
     trimmed
 }
 
-fn matches_identifier(key_raw: &str, key_stem: &str, target_raw: &str, target_stem: &str) -> bool {
-    if target_stem.is_empty() {
-        return false;
+struct Identifier<'a> {
+    raw: &'a str,
+    stem: &'a str,
+}
+
+impl<'a> Identifier<'a> {
+    fn new(value: &'a str) -> Self {
+        let raw = value.trim();
+        Self {
+            raw,
+            stem: strip_desktop_suffix(raw),
+        }
     }
-    if target_stem.eq_ignore_ascii_case(key_stem) || target_raw.eq_ignore_ascii_case(key_raw) {
-        return true;
+
+    fn matches(&self, target: &Self) -> bool {
+        if self.stem.is_empty() || target.stem.is_empty() {
+            return false;
+        }
+        target.stem.eq_ignore_ascii_case(self.stem)
+            || target.raw.eq_ignore_ascii_case(self.raw)
+            || self.matches_glob(target)
     }
-    if !key_raw.contains(['*', '?']) {
-        return false;
+
+    fn matches_glob(&self, target: &Self) -> bool {
+        if !self.raw.contains(['*', '?']) {
+            return false;
+        }
+        glob_matches_ci(self.stem, target.stem)
+            || ((self.raw != self.stem || target.raw != target.stem)
+                && glob_matches_ci(self.raw, target.raw))
     }
-    if glob_matches_ci(key_stem, target_stem) {
-        return true;
-    }
-    (key_raw != key_stem || target_raw != target_stem) && glob_matches_ci(key_raw, target_raw)
+}
+
+fn pattern(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
 }
 
 /// Returns `true` if every non-`None` condition on `rule` matches `ctx`.
 #[must_use]
 pub fn rule_matches(rule: &NotificationRule, ctx: &RuleMatchContext<'_>) -> bool {
-    if let Some(ref pat) = rule.app_name
-        && !pat.trim().is_empty()
-        && !glob_matches_ci(pat, ctx.app_name)
-    {
-        return false;
-    }
-    if let Some(ref pat) = rule.desktop_entry
-        && !pat.trim().is_empty()
-    {
-        let Some(entry) = ctx.desktop_entry else {
-            return false;
-        };
-        let pat_raw = pat.trim();
-        let pat_stem = strip_desktop_suffix(pat_raw);
-        let entry_raw = entry.trim();
-        let entry_stem = strip_desktop_suffix(entry_raw);
-        if pat_stem.is_empty() || !matches_identifier(pat_raw, pat_stem, entry_raw, entry_stem) {
-            return false;
-        }
-    }
-    if let Some(ref pat) = rule.category
-        && !pat.trim().is_empty()
-    {
-        let Some(cat) = ctx.category else {
-            return false;
-        };
-        if !glob_matches_ci(pat, cat) {
-            return false;
-        }
-    }
-    if let Some(want_urgency) = rule.urgency
-        && ctx.urgency != want_urgency
-    {
-        return false;
-    }
-    if let Some(ref needle) = rule.summary_contains
-        && !needle.trim().is_empty()
-        && !ctx
-            .summary
-            .to_ascii_lowercase()
-            .contains(&needle.trim().to_ascii_lowercase())
-    {
-        return false;
-    }
-    true
+    pattern(rule.app_name.as_deref()).is_none_or(|pat| glob_matches_ci(pat, ctx.app_name))
+        && pattern(rule.desktop_entry.as_deref()).is_none_or(|pat| {
+            ctx.desktop_entry
+                .is_some_and(|entry| Identifier::new(pat).matches(&Identifier::new(entry)))
+        })
+        && pattern(rule.category.as_deref())
+            .is_none_or(|pat| ctx.category.is_some_and(|cat| glob_matches_ci(pat, cat)))
+        && rule.urgency.is_none_or(|urgency| ctx.urgency == urgency)
+        && pattern(rule.summary_contains.as_deref()).is_none_or(|needle| {
+            ctx.summary
+                .to_ascii_lowercase()
+                .contains(&needle.to_ascii_lowercase())
+        })
 }
 
 /// Returns `true` when `app_name` or `desktop_entry` matches an entry in `muted_apps` (config or
@@ -160,29 +146,41 @@ pub fn is_app_muted(
     app_name: &str,
     desktop_entry: Option<&str>,
 ) -> bool {
-    let app_raw = app_name.trim();
-    let app_stem = strip_desktop_suffix(app_raw);
-    let de_raw = desktop_entry.map(str::trim);
-    let de_stem = de_raw.map(strip_desktop_suffix);
+    let app = Identifier::new(app_name);
+    let desktop = desktop_entry.map(Identifier::new);
 
     let matches_key = |entry: &str| {
-        let key_raw = entry.trim();
-        let key_stem = strip_desktop_suffix(key_raw);
-        if key_stem.is_empty() {
+        let key = Identifier::new(entry);
+        if key.stem.is_empty() {
             return false;
         }
-        if matches_identifier(key_raw, key_stem, app_raw, app_stem) {
-            return true;
-        }
-        if let (Some(de_raw), Some(de_stem)) = (de_raw, de_stem)
-            && matches_identifier(key_raw, key_stem, de_raw, de_stem)
-        {
-            return true;
-        }
-        false
+        key.matches(&app) || desktop.as_ref().is_some_and(|de| key.matches(de))
     };
 
     config.muted_apps.iter().any(|m| matches_key(m)) || runtime_muted.iter().any(|m| matches_key(m))
+}
+
+fn bypasses_quiet(
+    config: &NotificationsConfig,
+    matched: Option<&NotificationRule>,
+    urgency: NotificationUrgency,
+) -> bool {
+    matched.is_some_and(|r| r.bypass_dnd)
+        || (urgency == NotificationUrgency::Critical && config.critical_bypasses_dnd)
+}
+
+fn ignored(
+    effective_urgency: NotificationUrgency,
+    timeout_override_ms: Option<u32>,
+) -> RuleDecision {
+    RuleDecision {
+        ignore: true,
+        show_toast: false,
+        silenced: true,
+        effective_urgency,
+        timeout_override_ms,
+        suppress_sound: true,
+    }
 }
 
 /// Evaluates ordered [`NotificationRule`]s, per-app mute lists, Do Not Disturb, and fullscreen
@@ -196,64 +194,30 @@ pub fn evaluate_rules(
     runtime_muted: &BTreeSet<String>,
     ctx: &RuleMatchContext<'_>,
 ) -> RuleDecision {
-    let mut effective_urgency = ctx.urgency;
-    let mut rule_mute = false;
-    let mut rule_bypass_dnd = false;
-    let mut timeout_override_ms = None;
-
-    if let Some(matched) = config.rules.iter().find(|r| rule_matches(r, ctx)) {
-        if let Some(u) = matched.urgency_override {
-            effective_urgency = u;
-        }
-        if matched.ignore {
-            return RuleDecision {
-                ignore: true,
-                show_toast: false,
-                silenced: true,
-                effective_urgency,
-                timeout_override_ms: matched.timeout_ms,
-                suppress_sound: true,
-            };
-        }
-        rule_mute = matched.mute;
-        rule_bypass_dnd = matched.bypass_dnd;
-        timeout_override_ms = matched.timeout_ms;
+    let matched = config.rules.iter().find(|r| rule_matches(r, ctx));
+    let effective_urgency = matched
+        .and_then(|r| r.urgency_override)
+        .unwrap_or(ctx.urgency);
+    let timeout_override_ms = matched.and_then(|r| r.timeout_ms);
+    if matched.is_some_and(|r| r.ignore) {
+        return ignored(effective_urgency, timeout_override_ms);
     }
 
     let app_muted = is_app_muted(config, runtime_muted, ctx.app_name, ctx.desktop_entry);
-    if rule_mute || app_muted {
-        return RuleDecision {
-            ignore: true,
-            show_toast: false,
-            silenced: true,
-            effective_urgency,
-            timeout_override_ms,
-            suppress_sound: true,
-        };
+    if matched.is_some_and(|r| r.mute) || app_muted {
+        return ignored(effective_urgency, timeout_override_ms);
     }
 
     let quiet_active = dnd || (config.quiet_on_fullscreen && fullscreen_active);
-    let bypasses_quiet = rule_bypass_dnd
-        || (effective_urgency == NotificationUrgency::Critical && config.critical_bypasses_dnd);
-
-    if quiet_active && !bypasses_quiet {
-        return RuleDecision {
-            ignore: false,
-            show_toast: false,
-            silenced: true,
-            effective_urgency,
-            timeout_override_ms,
-            suppress_sound: true,
-        };
-    }
-
+    let bypasses_quiet = bypasses_quiet(config, matched, effective_urgency);
+    let silenced = quiet_active && !bypasses_quiet;
     RuleDecision {
         ignore: false,
-        show_toast: true,
-        silenced: false,
+        show_toast: !silenced,
+        silenced,
         effective_urgency,
         timeout_override_ms,
-        suppress_sound: false,
+        suppress_sound: silenced,
     }
 }
 
@@ -266,20 +230,21 @@ mod tests {
 
     #[test]
     fn strip_desktop_suffix_handles_case_whitespace_and_utf8() {
-        assert_eq!(strip_desktop_suffix("foo.desktop"), "foo");
-        assert_eq!(strip_desktop_suffix("FOO.DESKTOP"), "FOO");
-        assert_eq!(strip_desktop_suffix("  Firefox.DeSkToP  "), "Firefox");
-        assert_eq!(
-            strip_desktop_suffix("org.mozilla.firefox"),
-            "org.mozilla.firefox"
-        );
-        assert_eq!(strip_desktop_suffix(".desktop"), "");
-        assert_eq!(strip_desktop_suffix("  .DESKTOP  "), "");
-        assert_eq!(strip_desktop_suffix(""), "");
-        assert_eq!(strip_desktop_suffix("   "), "");
-        // Multi-byte UTF-8 boundary check where `len - 8` is not a char boundary.
-        assert_eq!(strip_desktop_suffix("🦀🦀a"), "🦀🦀a");
-        assert_eq!(strip_desktop_suffix("é.desktop"), "é");
+        for (input, expected) in [
+            ("foo.desktop", "foo"),
+            ("FOO.DESKTOP", "FOO"),
+            ("  Firefox.DeSkToP  ", "Firefox"),
+            ("org.mozilla.firefox", "org.mozilla.firefox"),
+            (".desktop", ""),
+            ("  .DESKTOP  ", ""),
+            ("", ""),
+            ("   ", ""),
+            // `len - 8` is not a char boundary.
+            ("🦀🦀a", "🦀🦀a"),
+            ("é.desktop", "é"),
+        ] {
+            assert_eq!(strip_desktop_suffix(input), expected, "{input:?}");
+        }
     }
 
     #[test]
@@ -295,27 +260,17 @@ mod tests {
         let rt = BTreeSet::new();
 
         // Mute key "foo.desktop" matches bare desktop_entry, suffixed, uppercase, and app_name.
-        assert!(is_app_muted(&cfg, &rt, "Other", Some("foo")));
-        assert!(is_app_muted(&cfg, &rt, "Other", Some("foo.desktop")));
-        assert!(is_app_muted(&cfg, &rt, "Other", Some("FOO.DESKTOP")));
-        assert!(is_app_muted(&cfg, &rt, "Other", Some("  foo.desktop  ")));
-        assert!(is_app_muted(&cfg, &rt, "foo", None));
-        assert!(is_app_muted(&cfg, &rt, "FOO", None));
-        assert!(is_app_muted(&cfg, &rt, "foo.desktop", None));
+        for entry in ["foo", "foo.desktop", "FOO.DESKTOP", "  foo.desktop  "] {
+            assert!(is_app_muted(&cfg, &rt, "Other", Some(entry)), "{entry:?}");
+        }
+        for app in ["foo", "FOO", "foo.desktop"] {
+            assert!(is_app_muted(&cfg, &rt, app, None), "{app}");
+        }
 
         // Reverse-DNS and mixed-case keys.
-        assert!(is_app_muted(
-            &cfg,
-            &rt,
-            "Browser",
-            Some("org.mozilla.firefox")
-        ));
-        assert!(is_app_muted(
-            &cfg,
-            &rt,
-            "Browser",
-            Some("ORG.MOZILLA.FIREFOX.DESKTOP")
-        ));
+        for entry in ["org.mozilla.firefox", "ORG.MOZILLA.FIREFOX.DESKTOP"] {
+            assert!(is_app_muted(&cfg, &rt, "Browser", Some(entry)), "{entry}");
+        }
         assert!(is_app_muted(&cfg, &rt, "firefox", None));
 
         // Non-matching apps stay unmuted.
@@ -336,9 +291,9 @@ mod tests {
         };
         let rt = BTreeSet::new();
 
-        assert!(is_app_muted(&cfg, &rt, "Other", Some("foo.desktop")));
-        assert!(is_app_muted(&cfg, &rt, "Other", Some("FOO.DESKTOP")));
-        assert!(is_app_muted(&cfg, &rt, "Other", Some("foo")));
+        for entry in ["foo.desktop", "FOO.DESKTOP", "foo"] {
+            assert!(is_app_muted(&cfg, &rt, "Other", Some(entry)), "{entry}");
+        }
         assert!(is_app_muted(&cfg, &rt, "foo", None));
         assert!(is_app_muted(&cfg, &rt, "foo.desktop", None));
         assert!(!is_app_muted(&cfg, &rt, "foobar", Some("foobar.desktop")));
@@ -368,18 +323,9 @@ mod tests {
         };
         let rt = BTreeSet::new();
 
-        assert!(is_app_muted(
-            &cfg,
-            &rt,
-            "Browser",
-            Some("org.mozilla.firefox")
-        ));
-        assert!(is_app_muted(
-            &cfg,
-            &rt,
-            "Browser",
-            Some("org.mozilla.thunderbird.DESKTOP")
-        ));
+        for entry in ["org.mozilla.firefox", "org.mozilla.thunderbird.DESKTOP"] {
+            assert!(is_app_muted(&cfg, &rt, "Browser", Some(entry)), "{entry}");
+        }
         assert!(is_app_muted(&cfg, &rt, "Other", Some("chat.desktop")));
         assert!(!is_app_muted(&cfg, &rt, "Other", Some("org.gnome.Files")));
     }
@@ -397,15 +343,14 @@ mod tests {
         };
         let rt = BTreeSet::from([".desktop".to_owned(), "   ".to_owned()]);
 
-        assert!(!is_app_muted(&cfg, &rt, "", None));
-        assert!(!is_app_muted(&cfg, &rt, "   ", Some("")));
-        assert!(!is_app_muted(&cfg, &rt, ".desktop", Some(".desktop")));
-        assert!(!is_app_muted(
-            &cfg,
-            &rt,
-            "Firefox",
-            Some("org.mozilla.firefox")
-        ));
+        for (app, entry) in [
+            ("", None),
+            ("   ", Some("")),
+            (".desktop", Some(".desktop")),
+            ("Firefox", Some("org.mozilla.firefox")),
+        ] {
+            assert!(!is_app_muted(&cfg, &rt, app, entry), "{app:?} {entry:?}");
+        }
 
         // Even a wildcard mute key must not match empty / bare `.desktop` targets.
         let wild_cfg = NotificationsConfig {
@@ -478,6 +423,14 @@ mod tests {
         assert!(!rule_matches(&rule_wildcard, &ctx_empty_stem));
     }
 
+    fn unmute_firefox(svc: &NotificationService) {
+        // Bare `.desktop` cannot be added as a runtime mute key.
+        assert!(!svc.set_app_muted(".desktop", true));
+        // Unmuting via bare stem removes the `.desktop`-suffixed config entry cleanly.
+        assert!(svc.set_app_muted("org.mozilla.firefox", false));
+        assert!(svc.snapshot().muted_apps.is_empty());
+    }
+
     #[test]
     fn service_mutes_and_unmutes_across_desktop_suffix_variants() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -497,12 +450,7 @@ mod tests {
         });
         assert!(muted.ignored);
 
-        // Bare `.desktop` cannot be added as a runtime mute key.
-        assert!(!svc.set_app_muted(".desktop", true));
-
-        // Unmuting via bare stem removes the `.desktop`-suffixed config entry cleanly.
-        assert!(svc.set_app_muted("org.mozilla.firefox", false));
-        assert!(svc.snapshot().muted_apps.is_empty());
+        unmute_firefox(&svc);
 
         let allowed = svc.ingest(IncomingNotification {
             app_name: "Browser".to_owned(),
