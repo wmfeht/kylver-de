@@ -11,7 +11,7 @@ use kylver_services::NotificationAnchor;
 use kylver_services::notifications::{
     MAX_NOTIFICATION_HISTORY_LIMIT, MAX_NOTIFICATION_MAX_VISIBLE, MAX_NOTIFICATION_TIMEOUT_MS,
     MAX_NOTIFICATION_WIDTH, MIN_NOTIFICATION_HISTORY_LIMIT, MIN_NOTIFICATION_MAX_VISIBLE,
-    MIN_NOTIFICATION_TIMEOUT_MS, MIN_NOTIFICATION_WIDTH,
+    MIN_NOTIFICATION_TIMEOUT_MS, MIN_NOTIFICATION_WIDTH, NotificationsConfig,
 };
 use rune::{Cursor, El, Tx, col, row, text};
 
@@ -139,52 +139,7 @@ fn service_section(
     if matches("dbus ownership service daemon active standby dnd do not disturb status")
         || owner_matches
     {
-        let (badge_label, tone) = if status.dbus_owned {
-            if status.dnd {
-                ("Active (DND)".to_owned(), BadgeTone::Accent)
-            } else {
-                ("Active".to_owned(), BadgeTone::Accent)
-            }
-        } else if let Some(owner) = status.owner_name.as_deref()
-            && !owner.trim().is_empty()
-        {
-            (format!("Standby (held by {owner})"), BadgeTone::Muted)
-        } else {
-            ("Standby".to_owned(), BadgeTone::Muted)
-        };
-
-        let controls = row()
-            .gap(12.0)
-            .items_center()
-            .child(badge_pill(look, badge_label, tone))
-            .child(
-                row()
-                    .gap(8.0)
-                    .items_center()
-                    .child(
-                        text("DND")
-                            .font(small_medium_font(look))
-                            .color(look.kit.c.text_muted),
-                    )
-                    .child(switch_control(
-                        look,
-                        "settings-switch-notifications-dnd".to_owned(),
-                        "Do Not Disturb",
-                        status.dnd,
-                        false,
-                        |s, on, _| s.set_dnd(on),
-                    )),
-            );
-
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new(
-                "notifications-dbus-status",
-                "Desktop notification daemon",
-                "Live org.freedesktop.Notifications D-Bus ownership and Do Not Disturb mode.",
-            ),
-            controls,
-        )));
+        rows.push(Some(service_status_row(state, look)));
     }
 
     if matches("send test notification preview toast card") {
@@ -210,150 +165,215 @@ fn service_section(
     group_card(look, rows)
 }
 
+fn service_status_row(state: &SettingsState, look: &KylverLook) -> El {
+    let status = &state.diagnostics.notifications_status;
+    let (badge_label, tone) = if status.dbus_owned {
+        if status.dnd {
+            ("Active (DND)".to_owned(), BadgeTone::Accent)
+        } else {
+            ("Active".to_owned(), BadgeTone::Accent)
+        }
+    } else if let Some(owner) = status.owner_name.as_deref()
+        && !owner.trim().is_empty()
+    {
+        (format!("Standby (held by {owner})"), BadgeTone::Muted)
+    } else {
+        ("Standby".to_owned(), BadgeTone::Muted)
+    };
+
+    let controls = row()
+        .gap(12.0)
+        .items_center()
+        .child(badge_pill(look, badge_label, tone))
+        .child(
+            row()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    text("DND")
+                        .font(small_medium_font(look))
+                        .color(look.kit.c.text_muted),
+                )
+                .child(switch_control(
+                    look,
+                    "settings-switch-notifications-dnd".to_owned(),
+                    "Do Not Disturb",
+                    status.dnd,
+                    false,
+                    |s, on, _| s.set_dnd(on),
+                )),
+        );
+
+    option_row(
+        look,
+        RowSpec::new(
+            "notifications-dbus-status",
+            "Desktop notification daemon",
+            "Live org.freedesktop.Notifications D-Bus ownership and Do Not Disturb mode.",
+        ),
+        controls,
+    )
+}
+
 fn layout_section(
     state: &SettingsState,
     look: &KylverLook,
     matches: &impl Fn(&str) -> bool,
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
-    let cfg = &state.shell_config.notifications;
     let mut rows = Vec::new();
 
     if matches(
         "anchor corner position top-right top-center top-left bottom-right bottom-center bottom-left",
     ) {
-        let options = NotificationAnchor::ALL
-            .into_iter()
-            .map(|anchor| {
-                ChoiceOption::new(anchor_label(anchor), cfg.anchor == anchor, move |s, _| {
-                    let mut next = s.shell_config.notifications.clone();
-                    next.anchor = anchor;
-                    s.set_notifications_config(next);
-                })
-            })
-            .collect();
-        let ctrl = choice_menu(
-            state,
-            look,
-            ChoiceSpec {
-                id: Cow::Borrowed("notifications-anchor"),
-                title: Cow::Borrowed("Anchor corner"),
-                current: anchor_label(cfg.anchor).to_owned(),
-                disabled: false,
-                options,
-            },
-            menu_layer,
-        );
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new(
-                "notifications-anchor",
-                "Anchor corner",
-                "Screen corner or edge where notification toasts appear and stack.",
-            ),
-            ctrl,
-        )));
+        rows.push(Some(anchor_row(state, look, menu_layer)));
     }
-
     if matches("stack layout grouping per-app collapsible decks flat chronological") {
-        let ctrl = segmented_toggles(
-            look,
-            "settings-notifications-stack-layout",
-            vec![
-                (
-                    "Per-app decks",
-                    cfg.group_by_app,
-                    Rc::new(|s: &mut SettingsState, _: &mut Tx| {
-                        let mut next = s.shell_config.notifications.clone();
-                        next.group_by_app = true;
-                        s.set_notifications_config(next);
-                    }) as PickHandler,
-                ),
-                (
-                    "Flat stack",
-                    !cfg.group_by_app,
-                    Rc::new(|s: &mut SettingsState, _: &mut Tx| {
-                        let mut next = s.shell_config.notifications.clone();
-                        next.group_by_app = false;
-                        s.set_notifications_config(next);
-                    }),
-                ),
-            ],
-        );
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new(
-                "notifications-group-by-app",
-                "Stack layout",
-                "Group multiple toasts from the same app into collapsible decks or show a flat stack.",
-            ),
-            ctrl,
-        )));
+        rows.push(Some(stack_layout_row(state, look)));
     }
-
     if matches("max visible toasts stack limit count") {
-        let ctrl = keyed_number_stepper(
-            look,
-            "notifications-max-visible".to_owned(),
-            "Max visible toasts".to_owned(),
-            cfg.max_visible as f64,
-            Range::new(
-                MIN_NOTIFICATION_MAX_VISIBLE as f64,
-                MAX_NOTIFICATION_MAX_VISIBLE as f64,
-                1.0,
-            ),
-            "",
-            false,
-            |s, v, _| {
-                let mut next = s.shell_config.notifications.clone();
-                next.max_visible = (v.round().max(1.0) as usize)
-                    .clamp(MIN_NOTIFICATION_MAX_VISIBLE, MAX_NOTIFICATION_MAX_VISIBLE);
-                s.set_notifications_config(next);
-            },
-        );
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new(
-                "notifications-max-visible",
-                "Max visible toasts",
-                "Maximum cards or app decks shown simultaneously before folding extras (1–8).",
-            ),
-            ctrl,
-        )));
+        rows.push(Some(max_visible_row(state, look)));
     }
-
     if matches("card width pixels size toast") {
-        let ctrl = keyed_number_stepper(
-            look,
-            "notifications-card-width".to_owned(),
-            "Card width".to_owned(),
-            f64::from(cfg.width),
-            Range::new(
-                f64::from(MIN_NOTIFICATION_WIDTH),
-                f64::from(MAX_NOTIFICATION_WIDTH),
-                8.0,
-            ),
-            "px",
-            false,
-            |s, v, _| {
-                let mut next = s.shell_config.notifications.clone();
-                next.width = (v.round().max(0.0) as u32)
-                    .clamp(MIN_NOTIFICATION_WIDTH, MAX_NOTIFICATION_WIDTH);
-                s.set_notifications_config(next);
-            },
-        );
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new(
-                "notifications-card-width",
-                "Card width",
-                "Horizontal width of notification toast cards in logical pixels (300–440 px).",
-            ),
-            ctrl,
-        )));
+        rows.push(Some(card_width_row(state, look)));
     }
-
     group_card(look, rows)
+}
+
+fn anchor_row(state: &SettingsState, look: &KylverLook, menu_layer: &mut Vec<El>) -> El {
+    let cfg = &state.shell_config.notifications;
+    let options = NotificationAnchor::ALL
+        .into_iter()
+        .map(|anchor| {
+            ChoiceOption::new(anchor_label(anchor), cfg.anchor == anchor, move |s, _| {
+                let mut next = s.shell_config.notifications.clone();
+                next.anchor = anchor;
+                s.set_notifications_config(next);
+            })
+        })
+        .collect();
+    let ctrl = choice_menu(
+        state,
+        look,
+        ChoiceSpec {
+            id: Cow::Borrowed("notifications-anchor"),
+            title: Cow::Borrowed("Anchor corner"),
+            current: anchor_label(cfg.anchor).to_owned(),
+            disabled: false,
+            options,
+        },
+        menu_layer,
+    );
+    option_row(
+        look,
+        RowSpec::new(
+            "notifications-anchor",
+            "Anchor corner",
+            "Screen corner or edge where notification toasts appear and stack.",
+        ),
+        ctrl,
+    )
+}
+
+fn stack_layout_row(state: &SettingsState, look: &KylverLook) -> El {
+    let cfg = &state.shell_config.notifications;
+    let ctrl = segmented_toggles(
+        look,
+        "settings-notifications-stack-layout",
+        vec![
+            (
+                "Per-app decks",
+                cfg.group_by_app,
+                Rc::new(|s: &mut SettingsState, _: &mut Tx| {
+                    let mut next = s.shell_config.notifications.clone();
+                    next.group_by_app = true;
+                    s.set_notifications_config(next);
+                }) as PickHandler,
+            ),
+            (
+                "Flat stack",
+                !cfg.group_by_app,
+                Rc::new(|s: &mut SettingsState, _: &mut Tx| {
+                    let mut next = s.shell_config.notifications.clone();
+                    next.group_by_app = false;
+                    s.set_notifications_config(next);
+                }),
+            ),
+        ],
+    );
+    option_row(
+        look,
+        RowSpec::new(
+            "notifications-group-by-app",
+            "Stack layout",
+            "Group multiple toasts from the same app into collapsible decks or show a flat stack.",
+        ),
+        ctrl,
+    )
+}
+
+fn max_visible_row(state: &SettingsState, look: &KylverLook) -> El {
+    let cfg = &state.shell_config.notifications;
+    let ctrl = keyed_number_stepper(
+        look,
+        "notifications-max-visible".to_owned(),
+        "Max visible toasts".to_owned(),
+        cfg.max_visible as f64,
+        Range::new(
+            MIN_NOTIFICATION_MAX_VISIBLE as f64,
+            MAX_NOTIFICATION_MAX_VISIBLE as f64,
+            1.0,
+        ),
+        "",
+        false,
+        |s, v, _| {
+            let mut next = s.shell_config.notifications.clone();
+            next.max_visible = (v.round().max(1.0) as usize)
+                .clamp(MIN_NOTIFICATION_MAX_VISIBLE, MAX_NOTIFICATION_MAX_VISIBLE);
+            s.set_notifications_config(next);
+        },
+    );
+    option_row(
+        look,
+        RowSpec::new(
+            "notifications-max-visible",
+            "Max visible toasts",
+            "Maximum cards or app decks shown simultaneously before folding extras (1–8).",
+        ),
+        ctrl,
+    )
+}
+
+fn card_width_row(state: &SettingsState, look: &KylverLook) -> El {
+    let cfg = &state.shell_config.notifications;
+    let ctrl = keyed_number_stepper(
+        look,
+        "notifications-card-width".to_owned(),
+        "Card width".to_owned(),
+        f64::from(cfg.width),
+        Range::new(
+            f64::from(MIN_NOTIFICATION_WIDTH),
+            f64::from(MAX_NOTIFICATION_WIDTH),
+            8.0,
+        ),
+        "px",
+        false,
+        |s, v, _| {
+            let mut next = s.shell_config.notifications.clone();
+            next.width =
+                (v.round().max(0.0) as u32).clamp(MIN_NOTIFICATION_WIDTH, MAX_NOTIFICATION_WIDTH);
+            s.set_notifications_config(next);
+        },
+    );
+    option_row(
+        look,
+        RowSpec::new(
+            "notifications-card-width",
+            "Card width",
+            "Horizontal width of notification toast cards in logical pixels (300–440 px).",
+        ),
+        ctrl,
+    )
 }
 
 fn timeouts_section(
@@ -434,7 +454,7 @@ fn behavior_section(
     let mut rows = Vec::new();
 
     if matches("pause timers on hover countdown freeze") {
-        rows.push(Some(switch_row(
+        rows.push(Some(behavior_switch(
             look,
             RowSpec::new(
                 "notifications-pause-on-hover",
@@ -442,16 +462,12 @@ fn behavior_section(
                 "Freeze expiry countdowns while the pointer hovers over any toast card.",
             ),
             cfg.pause_on_hover,
-            |s, on, _| {
-                let mut next = s.shell_config.notifications.clone();
-                next.pause_on_hover = on;
-                s.set_notifications_config(next);
-            },
+            |next, on| next.pause_on_hover = on,
         )));
     }
 
     if matches("silence during fullscreen quiet games video") {
-        rows.push(Some(switch_row(
+        rows.push(Some(behavior_switch(
             look,
             RowSpec::new(
                 "notifications-quiet-on-fullscreen",
@@ -459,16 +475,12 @@ fn behavior_section(
                 "Suppress non-critical toast popups while the focused monitor has a fullscreen window.",
             ),
             cfg.quiet_on_fullscreen,
-            |s, on, _| {
-                let mut next = s.shell_config.notifications.clone();
-                next.quiet_on_fullscreen = on;
-                s.set_notifications_config(next);
-            },
+            |next, on| next.quiet_on_fullscreen = on,
         )));
     }
 
     if matches("critical alerts bypass dnd do not disturb urgent") {
-        rows.push(Some(switch_row(
+        rows.push(Some(behavior_switch(
             look,
             RowSpec::new(
                 "notifications-critical-bypasses-dnd",
@@ -476,16 +488,12 @@ fn behavior_section(
                 "Allow critical-urgency notifications to surface even while Do Not Disturb is active.",
             ),
             cfg.critical_bypasses_dnd,
-            |s, on, _| {
-                let mut next = s.shell_config.notifications.clone();
-                next.critical_bypasses_dnd = on;
-                s.set_notifications_config(next);
-            },
+            |next, on| next.critical_bypasses_dnd = on,
         )));
     }
 
     if matches("notification chime sound alert audio playback") {
-        rows.push(Some(switch_row(
+        rows.push(Some(behavior_switch(
             look,
             RowSpec::new(
                 "notifications-sound-enabled",
@@ -493,16 +501,22 @@ fn behavior_section(
                 "Play a subtle system alert chime when audible notifications arrive.",
             ),
             cfg.sound_enabled,
-            |s, on, _| {
-                let mut next = s.shell_config.notifications.clone();
-                next.sound_enabled = on;
-                s.set_notifications_config(next);
-            },
+            |next, on| next.sound_enabled = on,
         )));
     }
+    rows.extend(history_rows(state, look, matches));
+    group_card(look, rows)
+}
 
+fn history_rows(
+    state: &SettingsState,
+    look: &KylverLook,
+    matches: &impl Fn(&str) -> bool,
+) -> Vec<Option<El>> {
+    let cfg = &state.shell_config.notifications;
+    let mut rows = Vec::new();
     if matches("persist notification history save disk center") {
-        rows.push(Some(switch_row(
+        rows.push(Some(behavior_switch(
             look,
             RowSpec::new(
                 "notifications-persist-history",
@@ -510,51 +524,63 @@ fn behavior_section(
                 "Save non-transient Notification Center history to disk across shell restarts.",
             ),
             cfg.persist_history,
-            |s, on, _| {
-                let mut next = s.shell_config.notifications.clone();
-                next.persist_history = on;
-                s.set_notifications_config(next);
-            },
+            |next, on| next.persist_history = on,
         )));
     }
-
     if matches("notification history limit count capacity") {
-        let disabled = !cfg.persist_history;
-        let ctrl = keyed_number_stepper(
-            look,
-            "notifications-history-limit".to_owned(),
-            "History limit".to_owned(),
-            cfg.history_limit as f64,
-            Range::new(
-                MIN_NOTIFICATION_HISTORY_LIMIT as f64,
-                MAX_NOTIFICATION_HISTORY_LIMIT as f64,
-                20.0,
-            ),
-            "",
-            disabled,
-            |s, v, _| {
-                let mut next = s.shell_config.notifications.clone();
-                next.history_limit = (v.round().max(20.0) as usize).clamp(
-                    MIN_NOTIFICATION_HISTORY_LIMIT,
-                    MAX_NOTIFICATION_HISTORY_LIMIT,
-                );
-                s.set_notifications_config(next);
-            },
-        );
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new(
-                "notifications-history-limit",
-                "History limit",
-                "Maximum retained records stored in Notification Center history (20–500).",
-            )
-            .indented()
-            .disabled(disabled),
-            ctrl,
-        )));
+        rows.push(Some(history_limit_row(state, look)));
     }
+    rows
+}
 
-    group_card(look, rows)
+fn behavior_switch(
+    look: &KylverLook,
+    spec: RowSpec<'_>,
+    enabled: bool,
+    update: fn(&mut NotificationsConfig, bool),
+) -> El {
+    switch_row(look, spec, enabled, move |s, on, _| {
+        let mut next = s.shell_config.notifications.clone();
+        update(&mut next, on);
+        s.set_notifications_config(next);
+    })
+}
+
+fn history_limit_row(state: &SettingsState, look: &KylverLook) -> El {
+    let cfg = &state.shell_config.notifications;
+    let disabled = !cfg.persist_history;
+    let ctrl = keyed_number_stepper(
+        look,
+        "notifications-history-limit".to_owned(),
+        "History limit".to_owned(),
+        cfg.history_limit as f64,
+        Range::new(
+            MIN_NOTIFICATION_HISTORY_LIMIT as f64,
+            MAX_NOTIFICATION_HISTORY_LIMIT as f64,
+            20.0,
+        ),
+        "",
+        disabled,
+        |s, v, _| {
+            let mut next = s.shell_config.notifications.clone();
+            next.history_limit = (v.round().max(20.0) as usize).clamp(
+                MIN_NOTIFICATION_HISTORY_LIMIT,
+                MAX_NOTIFICATION_HISTORY_LIMIT,
+            );
+            s.set_notifications_config(next);
+        },
+    );
+    option_row(
+        look,
+        RowSpec::new(
+            "notifications-history-limit",
+            "History limit",
+            "Maximum retained records stored in Notification Center history (20–500).",
+        )
+        .indented()
+        .disabled(disabled),
+        ctrl,
+    )
 }
 
 fn muted_apps_section(
@@ -610,35 +636,7 @@ fn muted_apps_section(
         .gap(8.0);
 
     for app in matching_apps {
-        let app_name = app.clone();
-        let remove_key = format!("notifications-unmute-{}", app.to_ascii_lowercase());
-        let pill = row()
-            .key(remove_key)
-            .role("button")
-            .label(format!("Unmute {app_name}"))
-            .px(10.0)
-            .py(5.0)
-            .gap(6.0)
-            .items_center()
-            .radius(look.round(999.0))
-            .fill(look.fill.muted)
-            .hover(c.hover)
-            .press(c.pressed)
-            .border(1.0, c.border_muted)
-            .focusable(true)
-            .focus_ring(2.0, -2.0, c.border_focus)
-            .cursor(Cursor::Pointer)
-            .press_on_return()
-            .on_press_tx(move |s: &mut SettingsState, _| {
-                s.remove_muted_notification_app(&app_name);
-            })
-            .child(
-                text(app.clone())
-                    .font(small_medium_font(look))
-                    .color(c.text_base),
-            )
-            .child(look.icon_el(IconName::Close, 12.0, c.text_muted));
-        pills = pills.child(pill);
+        pills = pills.child(unmute_pill(look, app));
     }
 
     group_card(
@@ -658,4 +656,36 @@ fn muted_apps_section(
                 .child(pills),
         )],
     )
+}
+
+fn unmute_pill(look: &KylverLook, app: &str) -> El {
+    let c = &look.kit.c;
+    let app_name = app.to_owned();
+    let remove_key = format!("notifications-unmute-{}", app.to_ascii_lowercase());
+    row()
+        .key(remove_key)
+        .role("button")
+        .label(format!("Unmute {app_name}"))
+        .px(10.0)
+        .py(5.0)
+        .gap(6.0)
+        .items_center()
+        .radius(look.round(999.0))
+        .fill(look.fill.muted)
+        .hover(c.hover)
+        .press(c.pressed)
+        .border(1.0, c.border_muted)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .cursor(Cursor::Pointer)
+        .press_on_return()
+        .on_press_tx(move |s: &mut SettingsState, _| {
+            s.remove_muted_notification_app(&app_name);
+        })
+        .child(
+            text(app.to_owned())
+                .font(small_medium_font(look))
+                .color(c.text_base),
+        )
+        .child(look.icon_el(IconName::Close, 12.0, c.text_muted))
 }
