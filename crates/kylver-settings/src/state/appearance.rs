@@ -1,0 +1,178 @@
+use kylver_tokens::{
+    MotionOverride, SpaceOverride, SurfaceEffectsOverride, ThemeOverride, TransparencyOverride,
+    TypeOverride, WallpaperFit,
+};
+use rune::Tx;
+
+use super::SettingsState;
+
+impl SettingsState {
+    /// Switches active theme preset and rebuilds [`Self::look`] immediately.
+    pub fn set_theme_preset(&mut self, slug: &str, tx: &mut Tx) {
+        let prev_families = self.look.families.clone();
+        self.record_host_result(self.host.set_theme_preset(slug), None);
+        self.refresh_from_host();
+        if self.look.families != prev_families {
+            self.sync_font_families(tx);
+            self.pending_font_sync = false;
+        }
+    }
+
+    /// Applies a sparse [`ThemeOverride`] patch and rebuilds [`Self::look`] immediately.
+    pub fn patch_theme(&mut self, patch: ThemeOverride) {
+        self.record_host_result(self.host.patch_theme(&patch), None);
+        self.refresh_from_host();
+    }
+
+    /// Applies a sparse [`ThemeOverride`] patch and syncs Rune font families when changed.
+    pub fn patch_theme_tx(&mut self, patch: ThemeOverride, tx: &mut Tx) {
+        let prev_families = self.look.families.clone();
+        self.record_host_result(self.host.patch_theme(&patch), None);
+        self.refresh_from_host();
+        if self.look.families != prev_families {
+            self.sync_font_families(tx);
+            self.pending_font_sync = false;
+        }
+    }
+
+    /// Updates proportional UI font (`typography.sans`) and applies live to Rune.
+    pub fn set_sans_font(&mut self, family: String, tx: &mut Tx) {
+        self.patch_fonts(
+            TypeOverride {
+                sans: Some(family),
+                ..TypeOverride::default()
+            },
+            tx,
+        );
+    }
+
+    /// Updates monospace font (`typography.mono`) and applies live to Rune.
+    pub fn set_mono_font(&mut self, family: String, tx: &mut Tx) {
+        self.patch_fonts(
+            TypeOverride {
+                mono: Some(family),
+                ..TypeOverride::default()
+            },
+            tx,
+        );
+    }
+
+    fn patch_fonts(&mut self, typography: TypeOverride, tx: &mut Tx) {
+        self.patch_theme_tx(
+            ThemeOverride {
+                typography: Some(typography),
+                ..ThemeOverride::default()
+            },
+            tx,
+        );
+    }
+
+    /// Updates `typography.base_size` (`9..=20` px).
+    pub fn set_base_font_size(&mut self, px: f32) {
+        self.patch_theme(ThemeOverride {
+            typography: Some(TypeOverride {
+                base_size: Some(px.clamp(8.0, 28.0)),
+                ..TypeOverride::default()
+            }),
+            ..ThemeOverride::default()
+        });
+    }
+
+    /// Toggles transparency effects on or off cleanly.
+    pub fn set_transparency_enabled(&mut self, enabled: bool) {
+        let patch = if enabled {
+            ThemeOverride {
+                transparency: Some(TransparencyOverride {
+                    surface_opacity: Some(0.92),
+                    raised_opacity: Some(0.95),
+                    frosted_glass: Some(true),
+                    ..TransparencyOverride::default()
+                }),
+                ..ThemeOverride::default()
+            }
+        } else {
+            ThemeOverride {
+                transparency: Some(TransparencyOverride {
+                    surface_opacity: Some(1.0),
+                    raised_opacity: Some(1.0),
+                    frosted_glass: Some(false),
+                    ..TransparencyOverride::default()
+                }),
+                ..ThemeOverride::default()
+            }
+        };
+        self.patch_theme(patch);
+    }
+
+    /// Updates `[effects]` overrides atomically.
+    pub fn patch_effects(&mut self, effects: SurfaceEffectsOverride) {
+        self.patch_theme(ThemeOverride {
+            effects: Some(effects),
+            ..ThemeOverride::default()
+        });
+    }
+
+    /// Updates `[transparency]` overrides atomically.
+    pub fn patch_transparency(&mut self, transparency: TransparencyOverride) {
+        self.patch_theme(ThemeOverride {
+            transparency: Some(transparency),
+            ..ThemeOverride::default()
+        });
+    }
+
+    /// Updates `[motion]` overrides atomically.
+    pub fn patch_motion(&mut self, motion: MotionOverride) {
+        self.patch_theme(ThemeOverride {
+            motion: Some(motion),
+            ..ThemeOverride::default()
+        });
+    }
+
+    /// Updates `[space]` overrides atomically.
+    pub fn patch_space(&mut self, space: SpaceOverride) {
+        self.patch_theme(ThemeOverride {
+            space: Some(space),
+            ..ThemeOverride::default()
+        });
+    }
+
+    /// Clears sparse user theme overrides while keeping the active preset.
+    pub fn reset_theme_overrides(&mut self, tx: &mut Tx) {
+        let prev_families = self.look.families.clone();
+        self.record_host_result(
+            self.host.reset_theme_overrides(),
+            Some("Reset theme overrides to preset defaults".to_owned()),
+        );
+        self.refresh_from_host();
+        if self.look.families != prev_families {
+            self.sync_font_families(tx);
+            self.pending_font_sync = false;
+        }
+    }
+
+    /// Updates wallpaper scaling fit mode.
+    pub fn set_wallpaper_fit(&mut self, fit: WallpaperFit) {
+        self.record_host_result(self.host.set_wallpaper_fit(fit), None);
+        self.refresh_from_host();
+    }
+
+    /// Clears the active theme's wallpaper.
+    pub fn clear_wallpaper(&mut self) {
+        self.record_host_result(
+            self.host.clear_wallpaper(),
+            Some("Cleared desktop wallpaper".to_owned()),
+        );
+        self.refresh_from_host();
+    }
+
+    /// Opens the interactive shell wallpaper picker modal.
+    pub fn open_wallpaper_picker(&mut self) {
+        self.record_host_result(self.host.open_wallpaper_picker(), None);
+    }
+
+    /// Switches active window decoration pack.
+    pub fn set_decoration(&mut self, id: &str) {
+        self.record_host_result(self.host.set_decoration(id), None);
+        self.refresh_from_host();
+    }
+}
