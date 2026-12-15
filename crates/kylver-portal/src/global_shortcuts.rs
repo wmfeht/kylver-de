@@ -8,25 +8,23 @@
 //! This module is 100% safe Rust (zero `unsafe`).
 
 use std::{
-    collections::{HashMap, HashSet},
-    path::PathBuf,
+    collections::HashMap,
     sync::{Arc, Mutex},
 };
 
-use kylver_protocol::ipc::{ControlRequest, default_socket_path, send_request};
 use thiserror::Error;
 use tracing::debug;
 use zbus::{
     Connection,
-    zvariant::{Array, Dict, OwnedObjectPath, OwnedValue, Str, StructureBuilder, Type, Value},
+    zvariant::{OwnedObjectPath, OwnedValue},
 };
 
 use crate::{
     PORTAL_OBJECT_PATH,
     request::{
-        PORTAL_RESPONSE_CANCELLED, PORTAL_RESPONSE_OTHER, PORTAL_RESPONSE_SUCCESS,
-        PortalCallContext, RequestRegistry, SessionCloseCallback, SessionRegistry,
-        caller_matches_owner, validate_owned_object_path,
+        ActiveRequestGuard, PORTAL_RESPONSE_CANCELLED, PORTAL_RESPONSE_OTHER,
+        PORTAL_RESPONSE_SUCCESS, PortalCallContext, PortalLifecycleError, RequestRegistry,
+        SessionCloseCallback, SessionRegistry, caller_matches_owner, validate_owned_object_path,
     },
 };
 
@@ -91,246 +89,14 @@ pub struct ShortcutDescriptor {
     pub trigger_description: String,
 }
 
-impl ShortcutDescriptor {
-    /// Converts this shortcut descriptor into the XDG GlobalShortcuts `(s, a{sv})` wire entry.
-    #[must_use]
-    pub fn to_portal_entry(&self) -> (String, HashMap<String, OwnedValue>) {
-        let mut props = HashMap::with_capacity(2);
-        props.insert(
-            "description".to_owned(),
-            OwnedValue::from(Str::from(self.description.clone())),
-        );
-        props.insert(
-            "trigger_description".to_owned(),
-            OwnedValue::from(Str::from(self.trigger_description.clone())),
-        );
-        (self.id.clone(), props)
-    }
-}
+mod bridge;
+mod payload;
 
-/// Encodes a slice of [`ShortcutDescriptor`] entries into a D-Bus `OwnedValue` with signature
-/// `a(sa{sv})` for the `"shortcuts"` result key of `BindShortcuts` and `ListShortcuts`.
-///
-/// # Errors
-/// Returns a [`zbus::zvariant::Error`] if `zvariant` value construction fails.
-pub fn encode_shortcuts_owned_value(
-    shortcuts: &[ShortcutDescriptor],
-) -> Result<OwnedValue, zbus::zvariant::Error> {
-    let elem_sig = <(String, HashMap<String, OwnedValue>) as Type>::SIGNATURE;
-    let mut arr = Array::new(elem_sig);
-    for shortcut in shortcuts {
-        let (id, props) = shortcut.to_portal_entry();
-        let dict = Dict::from(props);
-        let tuple = StructureBuilder::new()
-            .add_field(id)
-            .append_field(Value::Dict(dict))
-            .build()?;
-        arr.append(Value::Structure(tuple))?;
-    }
-    OwnedValue::try_from(Value::Array(arr))
-}
-
-/// Validates a single global shortcut identifier.
-///
-/// # Errors
-/// Returns [`GlobalShortcutsError::InvalidId`] if empty, whitespace-only, longer than
-/// [`MAX_SHORTCUT_ID_LEN`], or containing NUL/control characters.
-pub fn validate_shortcut_id(id: &str) -> Result<&str, GlobalShortcutsError> {
-    if id.is_empty()
-        || id.trim().is_empty()
-        || id.len() > MAX_SHORTCUT_ID_LEN
-        || id.chars().any(|c| c == '\0' || c.is_control())
-    {
-        return Err(GlobalShortcutsError::InvalidId(
-            "shortcut id must be non-empty, <= 128 bytes, and contain no control characters"
-                .to_owned(),
-        ));
-    }
-    Ok(id)
-}
-
-/// Validates a preferred shortcut trigger string (XDG Shortcuts syntax such as `"CTRL+SHIFT+m"`,
-/// `"LOGO+F1"`, or `"<Control><Alt>p"`).
-///
-/// # Errors
-/// Returns [`GlobalShortcutsError::InvalidTrigger`] when oversized or containing control chars.
-pub fn validate_preferred_trigger(id: &str, trigger: &str) -> Result<String, GlobalShortcutsError> {
-    let trimmed = trigger.trim();
-    if trimmed.len() > MAX_SHORTCUT_TRIGGER_LEN {
-        return Err(GlobalShortcutsError::InvalidTrigger {
-            id: id.to_owned(),
-            reason: format!("trigger exceeds {MAX_SHORTCUT_TRIGGER_LEN} bytes"),
-        });
-    }
-    if trimmed.chars().any(|c| c == '\0' || c.is_control()) {
-        return Err(GlobalShortcutsError::InvalidTrigger {
-            id: id.to_owned(),
-            reason: "trigger contains control characters".to_owned(),
-        });
-    }
-    if trimmed.contains("++") || trimmed.starts_with('+') || trimmed.ends_with('+') {
-        return Err(GlobalShortcutsError::InvalidTrigger {
-            id: id.to_owned(),
-            reason: "malformed `+` separator in trigger".to_owned(),
-        });
-    }
-    Ok(trimmed.to_owned())
-}
-
-/// Parses and validates the raw `shortcuts: a(sa{sv})` payload passed to `BindShortcuts`.
-///
-/// # Errors
-/// Returns [`GlobalShortcutsError`] if count limits, uniqueness, IDs, descriptions, or triggers
-/// fail validation.
-pub fn parse_bind_shortcuts(
-    raw: &[(String, HashMap<String, OwnedValue>)],
-) -> Result<Vec<ShortcutDescriptor>, GlobalShortcutsError> {
-    if raw.len() > MAX_SHORTCUTS_PER_SESSION {
-        return Err(GlobalShortcutsError::TooManyShortcuts { count: raw.len() });
-    }
-
-    let mut seen = HashSet::with_capacity(raw.len());
-    let mut parsed = Vec::with_capacity(raw.len());
-
-    for (id, opts) in raw {
-        let valid_id = validate_shortcut_id(id)?;
-        if !seen.insert(valid_id) {
-            return Err(GlobalShortcutsError::DuplicateId(valid_id.to_owned()));
-        }
-
-        let description = match opts.get("description") {
-            Some(val) => {
-                let text: &str =
-                    val.try_into()
-                        .map_err(|_| GlobalShortcutsError::InvalidDescription {
-                            id: valid_id.to_owned(),
-                            reason: "`description` must be a string".to_owned(),
-                        })?;
-                if text.len() > MAX_SHORTCUT_DESCRIPTION_LEN
-                    || text.chars().any(|c| c == '\0' || c.is_control())
-                {
-                    return Err(GlobalShortcutsError::InvalidDescription {
-                        id: valid_id.to_owned(),
-                        reason: format!(
-                            "description must be <= {MAX_SHORTCUT_DESCRIPTION_LEN} bytes with no control characters"
-                        ),
-                    });
-                }
-                text.to_owned()
-            }
-            None => valid_id.to_owned(),
-        };
-
-        let preferred_trigger = match opts.get("preferred_trigger") {
-            Some(val) => {
-                let raw_trig: &str =
-                    val.try_into()
-                        .map_err(|_| GlobalShortcutsError::InvalidTrigger {
-                            id: valid_id.to_owned(),
-                            reason: "`preferred_trigger` must be a string".to_owned(),
-                        })?;
-                let validated = validate_preferred_trigger(valid_id, raw_trig)?;
-                (!validated.is_empty()).then_some(validated)
-            }
-            None => None,
-        };
-
-        let trigger_description = preferred_trigger.clone().unwrap_or_default();
-        parsed.push(ShortcutDescriptor {
-            id: valid_id.to_owned(),
-            description,
-            preferred_trigger,
-            trigger_description,
-        });
-    }
-
-    Ok(parsed)
-}
-
-/// Bridge hook notifying the `kylver` compositor whenever a GlobalShortcuts session binds
-/// shortcuts or closes.
-pub trait GlobalShortcutsBridge: Send + Sync {
-    /// Called when `session_handle` (belonging to `app_id`) binds a validated shortcut list.
-    fn on_shortcuts_bound(
-        &self,
-        session_handle: &str,
-        app_id: &str,
-        shortcuts: &[ShortcutDescriptor],
-    );
-
-    /// Called when `session_handle` closes so all compositor-side registrations are released.
-    fn on_session_closed(&self, session_handle: &str, app_id: &str);
-}
-
-/// Default [`GlobalShortcutsBridge`] forwarding bind/unbind updates to `kylver` over
-/// `kylver-protocol` Unix control IPC without blocking the D-Bus event loop.
-#[derive(Debug, Clone)]
-pub struct CompositorGlobalShortcutsBridge {
-    socket_path: PathBuf,
-}
-
-impl Default for CompositorGlobalShortcutsBridge {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl CompositorGlobalShortcutsBridge {
-    /// Creates a bridge targeting `kylver`'s default control IPC socket path.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            socket_path: default_socket_path(),
-        }
-    }
-
-    /// Creates a bridge targeting an explicit compositor control socket path.
-    #[must_use]
-    pub fn with_socket_path(socket_path: PathBuf) -> Self {
-        Self { socket_path }
-    }
-
-    fn dispatch_async(&self, action: &str, args: Vec<String>) {
-        let path = self.socket_path.clone();
-        let req = ControlRequest::ShellDispatch {
-            target: "global-shortcuts".to_owned(),
-            action: action.to_owned(),
-            args,
-        };
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn_blocking(move || {
-                if let Err(err) = send_request(&path, &req) {
-                    debug!(
-                        socket = %path.display(),
-                        error = %err,
-                        "compositor global-shortcuts IPC bridge offline; keeping portal registration"
-                    );
-                }
-            });
-        }
-    }
-}
-
-impl GlobalShortcutsBridge for CompositorGlobalShortcutsBridge {
-    fn on_shortcuts_bound(
-        &self,
-        session_handle: &str,
-        app_id: &str,
-        shortcuts: &[ShortcutDescriptor],
-    ) {
-        let mut args = Vec::with_capacity(2 + shortcuts.len());
-        args.push(session_handle.to_owned());
-        args.push(app_id.to_owned());
-        for sc in shortcuts {
-            args.push(format!("{}={}", sc.id, sc.trigger_description));
-        }
-        self.dispatch_async("bind", args);
-    }
-
-    fn on_session_closed(&self, session_handle: &str, app_id: &str) {
-        self.dispatch_async("unbind", vec![session_handle.to_owned(), app_id.to_owned()]);
-    }
-}
+pub use bridge::{CompositorGlobalShortcutsBridge, GlobalShortcutsBridge};
+pub use payload::{
+    encode_shortcuts_owned_value, parse_bind_shortcuts, validate_preferred_trigger,
+    validate_shortcut_id,
+};
 
 struct GlobalShortcutsSession {
     app_id: String,
@@ -510,12 +276,44 @@ impl GlobalShortcutsBackend {
             session.shortcuts.clone()
         };
 
-        let Ok(encoded) = encode_shortcuts_owned_value(&shortcuts) else {
-            return (PORTAL_RESPONSE_OTHER, HashMap::new());
+        payload::shortcuts_response(&shortcuts)
+    }
+
+    fn replace_owned_shortcuts(
+        &self,
+        session_handle: &str,
+        caller: Option<&str>,
+        shortcuts: &[ShortcutDescriptor],
+    ) -> Option<String> {
+        let mut guard = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let session = guard.get_mut(session_handle)?;
+        if !caller_matches_owner(session.owner_bus_name.as_deref(), caller) {
+            return None;
+        }
+        session.shortcuts = shortcuts.to_vec();
+        Some(session.app_id.clone())
+    }
+
+    async fn begin_bind(
+        &self,
+        ctx: &PortalCallContext<'_>,
+        handle: &OwnedObjectPath,
+        session_handle: &OwnedObjectPath,
+    ) -> Result<(ActiveRequestGuard, OwnedObjectPath), PortalLifecycleError> {
+        let handle = validate_owned_object_path(handle)?;
+        let session = validate_owned_object_path(session_handle)?;
+        let guard = match ctx.connection {
+            Some(conn) => {
+                self.requests
+                    .begin_dbus(conn.clone(), handle, ctx.caller_bus_name.map(str::to_owned))
+                    .await?
+            }
+            None => self.requests.begin_local(&handle)?,
         };
-        let mut results = HashMap::with_capacity(1);
-        results.insert("shortcuts".to_owned(), encoded);
-        (PORTAL_RESPONSE_SUCCESS, results)
+        Ok((guard, session))
     }
 
     /// Handles `org.freedesktop.impl.portal.GlobalShortcuts.BindShortcuts`.
@@ -528,26 +326,9 @@ impl GlobalShortcutsBackend {
         _parent_window: String,
         _options: HashMap<String, OwnedValue>,
     ) -> (u32, HashMap<String, OwnedValue>) {
-        let Ok(validated_handle) = validate_owned_object_path(&handle) else {
-            return (PORTAL_RESPONSE_OTHER, HashMap::new());
-        };
-        let Ok(validated_session) = validate_owned_object_path(&session_handle) else {
-            return (PORTAL_RESPONSE_OTHER, HashMap::new());
-        };
-
-        let req_guard = match ctx.connection {
-            Some(conn) => {
-                self.requests
-                    .begin_dbus(
-                        conn.clone(),
-                        validated_handle,
-                        ctx.caller_bus_name.map(str::to_owned),
-                    )
-                    .await
-            }
-            None => self.requests.begin_local(&validated_handle),
-        };
-        let Ok(req_guard) = req_guard else {
+        let Ok((req_guard, validated_session)) =
+            self.begin_bind(&ctx, &handle, &session_handle).await
+        else {
             return (PORTAL_RESPONSE_OTHER, HashMap::new());
         };
 
@@ -565,26 +346,9 @@ impl GlobalShortcutsBackend {
             }
         };
 
-        let app_id = {
-            let mut guard = self
-                .sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match guard.get_mut(validated_session.as_str()) {
-                Some(session)
-                    if caller_matches_owner(
-                        session.owner_bus_name.as_deref(),
-                        ctx.caller_bus_name,
-                    ) =>
-                {
-                    session.shortcuts = parsed.clone();
-                    Some(session.app_id.clone())
-                }
-                _ => None,
-            }
-        };
-
-        let Some(app_id) = app_id else {
+        let Some(app_id) =
+            self.replace_owned_shortcuts(validated_session.as_str(), ctx.caller_bus_name, &parsed)
+        else {
             req_guard.finish().await;
             return (PORTAL_RESPONSE_OTHER, HashMap::new());
         };
@@ -600,12 +364,7 @@ impl GlobalShortcutsBackend {
 
         req_guard.finish().await;
 
-        let Ok(encoded) = encode_shortcuts_owned_value(&parsed) else {
-            return (PORTAL_RESPONSE_OTHER, HashMap::new());
-        };
-        let mut results = HashMap::with_capacity(1);
-        results.insert("shortcuts".to_owned(), encoded);
-        (PORTAL_RESPONSE_SUCCESS, results)
+        payload::shortcuts_response(&parsed)
     }
 
     /// Emits `org.freedesktop.impl.portal.GlobalShortcuts.Activated` on `connection`.
@@ -620,10 +379,7 @@ impl GlobalShortcutsBackend {
         timestamp: u64,
         options: HashMap<String, OwnedValue>,
     ) -> zbus::Result<()> {
-        let iface_ref = connection
-            .object_server()
-            .interface::<_, GlobalShortcutsDbusInterface>(PORTAL_OBJECT_PATH)
-            .await?;
+        let iface_ref = shortcuts_interface(connection).await?;
         GlobalShortcutsDbusInterface::activated(
             iface_ref.signal_emitter(),
             session_handle,
@@ -646,10 +402,7 @@ impl GlobalShortcutsBackend {
         timestamp: u64,
         options: HashMap<String, OwnedValue>,
     ) -> zbus::Result<()> {
-        let iface_ref = connection
-            .object_server()
-            .interface::<_, GlobalShortcutsDbusInterface>(PORTAL_OBJECT_PATH)
-            .await?;
+        let iface_ref = shortcuts_interface(connection).await?;
         GlobalShortcutsDbusInterface::deactivated(
             iface_ref.signal_emitter(),
             session_handle,
@@ -670,10 +423,7 @@ impl GlobalShortcutsBackend {
         session_handle: OwnedObjectPath,
         shortcuts: &[ShortcutDescriptor],
     ) -> zbus::Result<()> {
-        let iface_ref = connection
-            .object_server()
-            .interface::<_, GlobalShortcutsDbusInterface>(PORTAL_OBJECT_PATH)
-            .await?;
+        let iface_ref = shortcuts_interface(connection).await?;
         let wire: Vec<(String, HashMap<String, OwnedValue>)> = shortcuts
             .iter()
             .map(ShortcutDescriptor::to_portal_entry)
@@ -685,6 +435,15 @@ impl GlobalShortcutsBackend {
         )
         .await
     }
+}
+
+async fn shortcuts_interface(
+    connection: &Connection,
+) -> zbus::Result<zbus::object_server::InterfaceRef<GlobalShortcutsDbusInterface>> {
+    connection
+        .object_server()
+        .interface(PORTAL_OBJECT_PATH)
+        .await
 }
 
 mod dbus_interface {
@@ -804,6 +563,8 @@ use dbus_interface::GlobalShortcutsDbusInterface;
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
+
+    use zbus::zvariant::Str;
 
     use super::*;
     use crate::request::validate_object_path;
@@ -929,7 +690,21 @@ mod tests {
         assert_eq!(create_code, PORTAL_RESPONSE_SUCCESS);
         assert_eq!(backend.active_session_count(), 1);
 
-        // BindShortcuts with 2 shortcuts.
+        bind_voice_shortcuts(&backend, &s1).await;
+        assert_list_and_caller_checks(&backend, &h1, &s1).await;
+
+        // Closing the Session removes all shortcuts and notifies the compositor bridge.
+        assert!(
+            sess_reg
+                .close_session(s1.as_str(), false, HashMap::new())
+                .await
+        );
+        assert_eq!(backend.active_session_count(), 0);
+        assert!(backend.shortcuts_for_session(s1.as_str()).is_none());
+        assert_bridge_events(&bridge, &s1);
+    }
+
+    async fn bind_voice_shortcuts(backend: &GlobalShortcutsBackend, s1: &OwnedObjectPath) {
         let h2 = validate_object_path("/org/freedesktop/portal/desktop/request/1/gs2").expect("h2");
         let (bind_code, bind_res) = backend
             .bind_shortcuts(
@@ -961,9 +736,14 @@ mod tests {
             .try_into()
             .expect("str");
         assert_eq!(trig0, "CTRL+SHIFT+m");
+    }
 
-        // ListShortcuts returns the same bound shortcuts.
-        let (list_code, list_res) = backend.list_shortcuts(Some(":1.77"), &h1, &s1);
+    async fn assert_list_and_caller_checks(
+        backend: &GlobalShortcutsBackend,
+        h1: &OwnedObjectPath,
+        s1: &OwnedObjectPath,
+    ) {
+        let (list_code, list_res) = backend.list_shortcuts(Some(":1.77"), h1, s1);
         assert_eq!(list_code, PORTAL_RESPONSE_SUCCESS);
         let listed_wire: Vec<(String, HashMap<String, OwnedValue>)> = list_res
             .get("shortcuts")
@@ -974,9 +754,9 @@ mod tests {
         assert_eq!(listed_wire.len(), 2);
 
         // Unauthorized or missing caller bus name fails closed cleanly.
-        let (unauth_code, _) = backend.list_shortcuts(Some(":1.999"), &h1, &s1);
+        let (unauth_code, _) = backend.list_shortcuts(Some(":1.999"), h1, s1);
         assert_eq!(unauth_code, PORTAL_RESPONSE_OTHER);
-        let (missing_list_code, _) = backend.list_shortcuts(None, &h1, &s1);
+        let (missing_list_code, _) = backend.list_shortcuts(None, h1, s1);
         assert_eq!(missing_list_code, PORTAL_RESPONSE_OTHER);
         let h_missing = validate_object_path("/org/freedesktop/portal/desktop/request/1/gsm")
             .expect("h_missing");
@@ -991,16 +771,9 @@ mod tests {
             )
             .await;
         assert_eq!(missing_bind_code, PORTAL_RESPONSE_OTHER);
+    }
 
-        // Closing the Session removes all shortcuts and notifies the compositor bridge.
-        assert!(
-            sess_reg
-                .close_session(s1.as_str(), false, HashMap::new())
-                .await
-        );
-        assert_eq!(backend.active_session_count(), 0);
-        assert!(backend.shortcuts_for_session(s1.as_str()).is_none());
-
+    fn assert_bridge_events(bridge: &RecordingBridge, s1: &OwnedObjectPath) {
         let bound_log = bridge
             .bound_events
             .lock()
