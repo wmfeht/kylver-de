@@ -16,34 +16,18 @@
 //!
 //! This module is 100% safe Rust (zero `unsafe`).
 
-use std::{
-    collections::HashSet,
-    fs::{self, DirBuilder, OpenOptions},
-    future::Future,
-    io::{self, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::{Path, PathBuf},
-    pin::Pin,
-    time::Duration,
-};
+use std::{collections::HashSet, future::Future, io, path::PathBuf, pin::Pin, time::Duration};
 
-use futures_util::future::join_all;
-use rustix::{
-    fs::{Mode, OFlags, fchmod, open as rustix_open},
-    io::Errno,
-};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::time::{Instant, timeout_at};
-use tracing::{debug, warn};
+use tracing::warn;
 use zbus::{Connection, Proxy, proxy::CacheProperties};
 
 use crate::{
     request::RequestCancelToken,
-    restore_tokens::{PrivateDirError, ensure_private_dir_strict},
     wayland_capture::{
-        CaptureCatalog, CaptureError, CaptureTarget, CapturedImage, OutputCatalogEntry,
-        ToplevelCatalogEntry, WaylandCaptureClient,
+        CaptureError, CaptureTarget, CapturedImage, OutputCatalogEntry, ToplevelCatalogEntry,
+        WaylandCaptureClient,
     },
 };
 
@@ -69,9 +53,6 @@ pub const MAX_PICKER_CANDIDATES: usize = 256;
 
 /// Maximum byte length of `request_id` accepted by `org.kylver.Shell.PortalPicker`.
 pub const MAX_PICKER_REQUEST_ID_BYTES: usize = 256;
-
-/// Maximum sanitized directory component length derived from a request ID.
-const MAX_SANITIZED_REQUEST_ID_LEN: usize = 64;
 
 /// Upper bound on sending `CancelPick` to `kylver-shell` after `Request.Close()`.
 const CANCEL_PICK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -185,28 +166,8 @@ pub enum PickerError {
     Unavailable(String),
 }
 
-/// Sanitizes an arbitrary request ID into a safe single path component containing only ASCII
-/// alphanumerics, `-`, and `_` (bounded to `64` bytes).
-#[must_use]
-pub fn sanitize_request_id_for_path(request_id: &str) -> String {
-    let mut sanitized = String::with_capacity(request_id.len().min(MAX_SANITIZED_REQUEST_ID_LEN));
-    for ch in request_id.chars() {
-        if sanitized.len() >= MAX_SANITIZED_REQUEST_ID_LEN {
-            break;
-        }
-        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-            sanitized.push(ch);
-        } else {
-            sanitized.push('_');
-        }
-    }
-    let trimmed = sanitized.trim_matches('_');
-    if trimmed.is_empty() {
-        "req".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
+mod storage;
+pub use storage::{ThumbnailDirGuard, default_thumbnail_root_dir, sanitize_request_id_for_path};
 
 /// Derives a valid `org.kylver.Shell.PortalPicker` `request_id` guaranteed to be non-empty, free
 /// of NUL/control characters, and strictly `<= MAX_PICKER_REQUEST_ID_BYTES` (`256` bytes).
@@ -245,232 +206,8 @@ pub fn bound_picker_request_id(raw: &str) -> String {
     out
 }
 
-/// Resolves the default root directory for ephemeral ScreenCast picker thumbnails:
-/// `$XDG_RUNTIME_DIR/kylver-portal-thumbs`.
-#[must_use]
-pub fn default_thumbnail_root_dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(|dir| PathBuf::from(dir).join(THUMBNAIL_ROOT_DIR_NAME))
-}
-
-/// RAII guard owning an ephemeral `0o700` per-request thumbnail directory.
-///
-/// Removes the entire request thumbnail directory when dropped so captured previews never linger
-/// on disk after `PickSources` settles or cancels.
-#[derive(Debug)]
-pub struct ThumbnailDirGuard {
-    dir: PathBuf,
-}
-
-impl ThumbnailDirGuard {
-    /// Creates a `0o700` request directory under `root_dir` (refusing symlinks on both `root_dir`
-    /// and the per-request directory).
-    ///
-    /// # Errors
-    /// Returns [`PickerError::SymlinkRefused`] or [`PickerError::Io`] on permission/path failure.
-    pub fn create_in(root_dir: &Path, request_id: &str) -> Result<Self, PickerError> {
-        ensure_private_dir_no_symlink(root_dir)?;
-        let safe_id = sanitize_request_id_for_path(request_id);
-        let suffix = crate::restore_tokens::generate_restore_token()
-            .unwrap_or_else(|_| format!("pid{}", std::process::id()));
-        let short_suffix: String = suffix.chars().take(8).collect();
-        let dir = root_dir.join(format!("{safe_id}-{short_suffix}"));
-
-        if let Ok(meta) = fs::symlink_metadata(&dir)
-            && meta.file_type().is_symlink()
-        {
-            return Err(PickerError::SymlinkRefused(dir));
-        }
-
-        let mut builder = DirBuilder::new();
-        builder.mode(0o700);
-        builder.create(&dir)?;
-
-        let dir_fd = rustix_open(
-            &dir,
-            OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|errno| {
-            if errno == Errno::LOOP {
-                PickerError::SymlinkRefused(dir.clone())
-            } else {
-                PickerError::Io(io::Error::from(errno))
-            }
-        })?;
-        fchmod(&dir_fd, Mode::RWXU).map_err(|errno| PickerError::Io(io::Error::from(errno)))?;
-
-        Ok(Self { dir })
-    }
-
-    /// Creates a `0o700` request directory under [`default_thumbnail_root_dir`].
-    ///
-    /// Returns `Ok(None)` when `$XDG_RUNTIME_DIR` is unset (allowing picker flow to proceed
-    /// cleanly without thumbnails).
-    ///
-    /// # Errors
-    /// Returns [`PickerError`] if the runtime directory exists as a symlink or cannot be created.
-    pub fn create_default(request_id: &str) -> Result<Option<Self>, PickerError> {
-        let Some(root) = default_thumbnail_root_dir() else {
-            return Ok(None);
-        };
-        Self::create_in(&root, request_id).map(Some)
-    }
-
-    /// Returns the filesystem path of the ephemeral per-request thumbnail directory.
-    #[must_use]
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    /// Writes `png_bytes` to `<dir>/thumb-<index>.png` using `create_new(true)` (`O_CREAT|O_EXCL`)
-    /// and mode `0o600` (never following symlinks).
-    ///
-    /// # Errors
-    /// Returns [`PickerError::Io`] if creating or writing the thumbnail file fails.
-    pub fn write_thumbnail_png(
-        &self,
-        index: usize,
-        png_bytes: &[u8],
-    ) -> Result<PathBuf, PickerError> {
-        write_thumbnail_png_in(&self.dir, index, png_bytes)
-    }
-}
-
-fn write_thumbnail_png_in(
-    dir: &Path,
-    index: usize,
-    png_bytes: &[u8],
-) -> Result<PathBuf, PickerError> {
-    let path = dir.join(format!("thumb-{index}.png"));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
-    file.write_all(png_bytes)?;
-    Ok(path)
-}
-
-impl Drop for ThumbnailDirGuard {
-    fn drop(&mut self) {
-        if let Err(err) = fs::remove_dir_all(&self.dir)
-            && err.kind() != io::ErrorKind::NotFound
-        {
-            debug!(
-                dir = %self.dir.display(),
-                error = %err,
-                "failed to clean up ephemeral ScreenCast thumbnail directory"
-            );
-        }
-    }
-}
-
-fn ensure_private_dir_no_symlink(dir: &Path) -> Result<(), PickerError> {
-    ensure_private_dir_strict(dir).map_err(|err| match err {
-        PrivateDirError::Symlink(path) => PickerError::SymlinkRefused(path),
-        PrivateDirError::Io(io_err) => PickerError::Io(io_err),
-    })
-}
-
-/// Builds deterministic monitor and window [`OfferedCandidate`] entries from a live
-/// [`CaptureCatalog`], filtered by `allow_monitors` and `allow_windows` and bounded to
-/// [`MAX_PICKER_CANDIDATES`] (`256`) matching `org.kylver.Shell.PortalPicker`.
-#[must_use]
-pub fn build_candidates_from_catalog(
-    catalog: &CaptureCatalog,
-    allow_monitors: bool,
-    allow_windows: bool,
-) -> Vec<OfferedCandidate> {
-    let mut offered = Vec::new();
-
-    if allow_monitors {
-        for output in catalog.outputs() {
-            if offered.len() >= MAX_PICKER_CANDIDATES {
-                return offered;
-            }
-            if output.connector_name.is_empty() {
-                continue;
-            }
-            let width = u32::try_from(if output.mode_width > 0 {
-                output.mode_width
-            } else {
-                output.logical_width.max(0)
-            })
-            .unwrap_or(0);
-            let height = u32::try_from(if output.mode_height > 0 {
-                output.mode_height
-            } else {
-                output.logical_height.max(0)
-            })
-            .unwrap_or(0);
-            let subtitle = if width > 0 && height > 0 {
-                format!("{width}×{height} @ {} Hz", output.refresh_hz())
-            } else if !output.description.is_empty() {
-                output.description.clone()
-            } else {
-                "Display".to_owned()
-            };
-            let id = format!("monitor:{}", output.connector_name);
-            let title = output.connector_name.clone();
-            offered.push(OfferedCandidate {
-                candidate: PortalCandidate {
-                    id,
-                    kind: PortalSourceKind::Monitor,
-                    title,
-                    subtitle,
-                    app_id: None,
-                    width,
-                    height,
-                    thumbnail_path: None,
-                },
-                target: CaptureTarget::Output(output.connector_name.clone()),
-                output: Some(output),
-                toplevel: None,
-            });
-        }
-    }
-
-    if allow_windows {
-        for toplevel in catalog.toplevels() {
-            if offered.len() >= MAX_PICKER_CANDIDATES {
-                break;
-            }
-            if toplevel.identifier.is_empty() {
-                continue;
-            }
-            let title = if toplevel.title.is_empty() {
-                if toplevel.app_id.is_empty() {
-                    toplevel.identifier.clone()
-                } else {
-                    toplevel.app_id.clone()
-                }
-            } else {
-                toplevel.title.clone()
-            };
-            let app_id_opt = (!toplevel.app_id.is_empty()).then(|| toplevel.app_id.clone());
-            let id = format!("window:{}", toplevel.identifier);
-            offered.push(OfferedCandidate {
-                candidate: PortalCandidate {
-                    id,
-                    kind: PortalSourceKind::Window,
-                    title,
-                    subtitle: toplevel.app_id.clone(),
-                    app_id: app_id_opt,
-                    width: 0,
-                    height: 0,
-                    thumbnail_path: None,
-                },
-                target: CaptureTarget::Toplevel(toplevel.identifier.clone()),
-                output: None,
-                toplevel: Some(toplevel),
-            });
-        }
-    }
-
-    offered
-}
+mod catalog;
+pub use catalog::build_candidates_from_catalog;
 
 /// Captures fresh downscaled `320×180` PNG thumbnails for `offered` candidates into `thumb_dir`
 /// within a strict `budget` (normally [`THUMBNAIL_BUDGET`] = `250 ms`), offloading CPU-bound
@@ -503,83 +240,16 @@ pub async fn populate_thumbnails_with_budget_cancellable<F, Fut>(
     F: Fn(CaptureTarget, Duration) -> Fut,
     Fut: Future<Output = Result<CapturedImage, CaptureError>>,
 {
-    if offered.is_empty() || budget.is_zero() {
-        return;
+    thumbnails::ThumbnailBatch {
+        thumb_dir,
+        budget,
+        cancel_token,
     }
-    if cancel_token.is_some_and(RequestCancelToken::is_cancelled) {
-        return;
-    }
-
-    let deadline = Instant::now() + budget;
-    let base_dir = thumb_dir.dir().to_path_buf();
-    let futures: Vec<_> = offered
-        .iter()
-        .enumerate()
-        .map(|(idx, item)| {
-            let target = item.target.clone();
-            let dir_for_task = base_dir.clone();
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let fut = capture_fn(target, remaining);
-            async move {
-                let capture_and_write = async move {
-                    let img = fut.await?;
-                    let orig_w = img.width;
-                    let orig_h = img.height;
-                    let encode_res = tokio::task::spawn_blocking(move || {
-                        let thumb_png = img
-                            .to_picker_thumbnail()
-                            .and_then(|thumb| thumb.encode_png())
-                            .map_err(|err| err.to_string())?;
-                        write_thumbnail_png_in(&dir_for_task, idx, &thumb_png)
-                            .map_err(|err| err.to_string())
-                    })
-                    .await;
-                    match encode_res {
-                        Ok(Ok(path)) => Ok::<(u32, u32, PathBuf), CaptureError>((orig_w, orig_h, path)),
-                        Ok(Err(msg)) => Err(CaptureError::ImageEncode(msg)),
-                        Err(join_err) => Err(CaptureError::ImageEncode(join_err.to_string())),
-                    }
-                };
-                match timeout_at(deadline, capture_and_write).await {
-                    Ok(Ok((orig_w, orig_h, path))) => Some((idx, orig_w, orig_h, path)),
-                    Ok(Err(err)) => {
-                        debug!(candidate_index = idx, error = %err, "picker thumbnail snapshot failed; using placeholder");
-                        None
-                    }
-                    Err(_) => {
-                        debug!(candidate_index = idx, "picker thumbnail exceeded budget; using placeholder");
-                        None
-                    }
-                }
-            }
-        })
-        .collect();
-
-    let captured = if let Some(token) = cancel_token {
-        tokio::select! {
-            biased;
-            () = token.cancelled() => return,
-            results = join_all(futures) => results,
-        }
-    } else {
-        join_all(futures).await
-    };
-
-    for maybe_item in captured {
-        let Some((idx, orig_w, orig_h, path)) = maybe_item else {
-            continue;
-        };
-        if let Some(entry) = offered.get_mut(idx) {
-            if entry.candidate.width == 0 {
-                entry.candidate.width = orig_w;
-            }
-            if entry.candidate.height == 0 {
-                entry.candidate.height = orig_h;
-            }
-            entry.candidate.thumbnail_path = Some(path.to_string_lossy().into_owned());
-        }
-    }
+    .populate(offered, capture_fn)
+    .await;
 }
+
+mod thumbnails;
 
 /// Convenience wrapper capturing fresh `320×180` candidate thumbnails from a live
 /// [`WaylandCaptureClient`] within [`THUMBNAIL_BUDGET`] (`250 ms`), raced against `cancel_token`.
@@ -640,8 +310,21 @@ pub fn validate_picker_response(
         )));
     }
 
+    validate_selected_ids(&selected, options, offered)?;
+
+    Ok(PickerDecision::Selected {
+        selected_ids: selected,
+        persist: persist && options.allow_persist,
+    })
+}
+
+fn validate_selected_ids(
+    selected: &[String],
+    options: &PortalPickerOptions,
+    offered: &[PortalCandidate],
+) -> Result<(), PickerError> {
     let mut seen = HashSet::with_capacity(selected.len());
-    for id in &selected {
+    for id in selected {
         if id.is_empty() {
             return Err(PickerError::InvalidSelection(
                 "picker returned empty candidate ID".to_owned(),
@@ -668,11 +351,7 @@ pub fn validate_picker_response(
             )));
         }
     }
-
-    Ok(PickerDecision::Selected {
-        selected_ids: selected,
-        persist: persist && options.allow_persist,
-    })
+    Ok(())
 }
 
 /// Boxed future alias returned by [`PortalPickerTransport`] implementations.
@@ -797,68 +476,19 @@ pub async fn run_picker_dialog(
 #[cfg(test)]
 mod tests {
     use std::{
+        fs,
         os::unix::fs::PermissionsExt,
-        sync::{
-            Arc, Mutex,
-            atomic::{AtomicU64, Ordering},
-        },
+        sync::{Arc, Mutex},
         time::Duration,
     };
 
-    use wayland_client::protocol::wl_output;
+    use tokio::time::Instant;
 
     use super::*;
+    use crate::wayland_capture::CaptureCatalog;
 
-    static THUMB_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    struct TestTempRoot {
-        path: PathBuf,
-    }
-
-    impl TestTempRoot {
-        fn new(tag: &str) -> Self {
-            let seq = THUMB_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "kylver-portal-picker-test-{}-{}-{seq}",
-                std::process::id(),
-                tag
-            ));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).expect("create temp root");
-            Self { path }
-        }
-    }
-
-    impl Drop for TestTempRoot {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
-
-    fn sample_candidates() -> Vec<PortalCandidate> {
-        vec![
-            PortalCandidate {
-                id: "monitor:DP-1".to_owned(),
-                kind: PortalSourceKind::Monitor,
-                title: "DP-1".to_owned(),
-                subtitle: "2560×1440 @ 144 Hz".to_owned(),
-                app_id: None,
-                width: 2560,
-                height: 1440,
-                thumbnail_path: None,
-            },
-            PortalCandidate {
-                id: "window:win-7".to_owned(),
-                kind: PortalSourceKind::Window,
-                title: "Terminal".to_owned(),
-                subtitle: "org.example.Terminal".to_owned(),
-                app_id: Some("org.example.Terminal".to_owned()),
-                width: 1280,
-                height: 720,
-                thumbnail_path: None,
-            },
-        ]
-    }
+    mod fixtures;
+    use fixtures::{TestTempRoot, sample_candidates, thumbnail_catalog};
 
     #[test]
     fn json_schema_matches_kylver_services_portal_picker_wire_format() {
@@ -946,6 +576,10 @@ mod tests {
             Err(PickerError::InvalidSelection(_))
         ));
 
+        assert_multi_selection(&offered);
+    }
+
+    fn assert_multi_selection(offered: &[PortalCandidate]) {
         // Duplicate IDs rejected even when multiple=true.
         let opts_multi = PortalPickerOptions {
             allow_monitors: true,
@@ -960,7 +594,7 @@ mod tests {
                 r#"["monitor:DP-1","monitor:DP-1"]"#,
                 true,
                 &opts_multi,
-                &offered,
+                offered,
             ),
             Err(PickerError::InvalidSelection(_))
         ));
@@ -971,7 +605,7 @@ mod tests {
             r#"["monitor:DP-1","window:win-7"]"#,
             true,
             &opts_multi,
-            &offered,
+            offered,
         )
         .expect("valid multi selection");
         assert_eq!(
@@ -988,28 +622,7 @@ mod tests {
         let temp_root = TestTempRoot::new("thumbs-budget");
         let root_dir = temp_root.path.join(THUMBNAIL_ROOT_DIR_NAME);
 
-        let mut catalog = CaptureCatalog::new();
-        catalog.upsert_output(OutputCatalogEntry {
-            global_id: 1,
-            connector_name: "DP-1".to_owned(),
-            description: "Fast Monitor".to_owned(),
-            logical_x: 0,
-            logical_y: 0,
-            logical_width: 1920,
-            logical_height: 1080,
-            mode_width: 1920,
-            mode_height: 1080,
-            refresh_mhz: 60_000,
-            scale: 1,
-            transform: wl_output::Transform::Normal,
-            wl_output: None,
-        });
-        catalog.upsert_toplevel(ToplevelCatalogEntry {
-            identifier: "slow-win".to_owned(),
-            app_id: "org.example.Slow".to_owned(),
-            title: "Slow Window".to_owned(),
-            handle: None,
-        });
+        let catalog = thumbnail_catalog();
 
         let mut offered = build_candidates_from_catalog(&catalog, true, true);
         assert_eq!(offered.len(), 2);
