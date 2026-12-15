@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use zbus::zvariant::{OwnedValue, Value};
 
 use super::super::NotificationUrgency;
-use super::super::images::{RawImageData, validate_image_data_header};
+use super::super::images::RawImageData;
 
 /// Parsed Freedesktop v1.2 hint values extracted from a `Notify` `a{sv}` dictionary.
 #[derive(Clone, Debug, Default)]
@@ -121,40 +121,27 @@ pub fn parse_image_data_value(val: &OwnedValue) -> Option<RawImageData> {
     if fields.len() != 7 {
         return None;
     }
-    let width = i32::try_from(&fields[0]).ok()?;
-    let height = i32::try_from(&fields[1]).ok()?;
-    let rowstride = i32::try_from(&fields[2]).ok()?;
-    let has_alpha = bool::try_from(&fields[3]).ok()?;
-    let bits_per_sample = i32::try_from(&fields[4]).ok()?;
-    let channels = i32::try_from(&fields[5]).ok()?;
+    let mut raw = RawImageData {
+        width: i32::try_from(&fields[0]).ok()?,
+        height: i32::try_from(&fields[1]).ok()?,
+        rowstride: i32::try_from(&fields[2]).ok()?,
+        has_alpha: bool::try_from(&fields[3]).ok()?,
+        bits_per_sample: i32::try_from(&fields[4]).ok()?,
+        channels: i32::try_from(&fields[5]).ok()?,
+        data: Vec::new(),
+    };
 
     let Value::Array(arr) = unwrap_value(&fields[6]) else {
         return None;
     };
-    let _hdr = validate_image_data_header(
-        width,
-        height,
-        rowstride,
-        has_alpha,
-        bits_per_sample,
-        channels,
-        arr.len(),
-    )?;
-    let mut data = Vec::with_capacity(arr.len());
+    raw.validate_header(arr.len())?;
+    raw.data.reserve_exact(arr.len());
     for elem in arr.iter() {
         let byte = u8::try_from(elem).ok()?;
-        data.push(byte);
+        raw.data.push(byte);
     }
 
-    Some(RawImageData {
-        width,
-        height,
-        rowstride,
-        has_alpha,
-        bits_per_sample,
-        channels,
-        data,
-    })
+    Some(raw)
 }
 
 /// Extracts all standard Freedesktop v1.2 hints from a `Notify` `hints` map.
