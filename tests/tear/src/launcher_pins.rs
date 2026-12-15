@@ -66,6 +66,103 @@ pub struct PinSnap {
 
 pub struct PinHost;
 
+fn child(folder_idx: usize, child_idx: usize) -> PinTarget {
+    PinTarget::FolderChild {
+        folder_idx,
+        child_idx,
+    }
+}
+
+impl PinApp {
+    fn move_child_up(&mut self, target: PinTarget) {
+        self.preserving_items("move-preserves-items", "move_target_up", |store| {
+            let _ = store.move_target_up(target);
+        });
+    }
+
+    fn move_child_down(&mut self, target: PinTarget) {
+        self.preserving_items("move-preserves-items", "move_target_down", |store| {
+            let _ = store.move_target_down(target);
+        });
+    }
+
+    fn file(&mut self, target: PinTarget, folder_id: &str) {
+        let operation = match target {
+            PinTarget::TopLevel(_) => "file_into_folder",
+            PinTarget::FolderChild { .. } => "file_into_folder(child)",
+        };
+        self.preserving_items("file-preserves-items", operation, |store| {
+            let _ = store.file_into_folder(target, folder_id);
+        });
+    }
+
+    fn remove_top(&mut self, idx: usize) {
+        // If removing a folder, all its children must remain pinned!
+        let folder_children: Option<Vec<String>> = match self.store.entries().get(idx) {
+            Some(PinEntry::Folder { items, .. }) => {
+                Some(items.iter().map(|c| c.id.clone()).collect())
+            }
+            _ => None,
+        };
+        let _ = self.store.remove_target(PinTarget::TopLevel(idx));
+        let Some(children) = folder_children else {
+            return;
+        };
+        for cid in children {
+            if !self.store.is_pinned(&cid) {
+                self.invariant_err = Some((
+                    "folder-delete-preserves-children".to_owned(),
+                    format!("deleting folder dropped child {cid}"),
+                ));
+            }
+        }
+    }
+
+    fn preserving_items(
+        &mut self,
+        invariant: &str,
+        operation: &str,
+        apply: impl FnOnce(&mut PinStore),
+    ) {
+        let before: BTreeSet<_> = self.store.ids().into_iter().collect();
+        apply(&mut self.store);
+        let after: BTreeSet<_> = self.store.ids().into_iter().collect();
+        if before != after {
+            self.invariant_err = Some((
+                invariant.to_owned(),
+                format!("{operation} changed items: {before:?} -> {after:?}"),
+            ));
+        }
+    }
+
+    fn save_and_reload(&mut self) -> Result<(), Failure> {
+        if let Err(e) = self.store.save(&self.path) {
+            return Err(Failure::assert("save-pins", format!("save failed: {e}")));
+        }
+        match PinStore::load(&self.path) {
+            Ok(reloaded) => {
+                if reloaded.entries() != self.store.entries() {
+                    self.invariant_err = Some((
+                        "save-load-roundtrip".to_owned(),
+                        format!(
+                            "entries mismatch after save/load:\n before={:?}\n after={:?}",
+                            self.store.entries(),
+                            reloaded.entries()
+                        ),
+                    ));
+                }
+            }
+            Err(e) => {
+                self.invariant_err = Some((
+                    "save-load-parse".to_owned(),
+                    format!("load failed after save: {e}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Host for PinHost {
     type App = PinApp;
     type Action = PinAction;
@@ -88,19 +185,19 @@ impl Host for PinHost {
         app.invariant_err = None;
         match action {
             PinAction::Pin(id) => {
-                let _ = app.store.pin(&id);
+                app.store.pin(&id);
             }
             PinAction::Unpin(id) => {
-                let _ = app.store.unpin(&id);
+                app.store.unpin(&id);
             }
             PinAction::Toggle(id) => {
-                let _ = app.store.toggle(&id);
+                app.store.toggle(&id);
             }
             PinAction::CreateFolder(name) => {
-                let _ = app.store.create_folder(&name);
+                app.store.create_folder(&name);
             }
             PinAction::ToggleFolder(fid) => {
-                let _ = app.store.toggle_folder(&fid);
+                app.store.toggle_folder(&fid);
             }
             PinAction::RenameTopLevel { idx, name } => {
                 let _ = app.store.rename_target(PinTarget::TopLevel(idx), &name);
@@ -110,148 +207,44 @@ impl Host for PinHost {
                 child_idx,
                 name,
             } => {
-                let _ = app.store.rename_target(
-                    PinTarget::FolderChild {
-                        folder_idx,
-                        child_idx,
-                    },
-                    &name,
-                );
+                let _ = app.store.rename_target(child(folder_idx, child_idx), &name);
             }
-            PinAction::RemoveTopLevel(idx) => {
-                // If removing a folder, all its children must remain pinned!
-                let folder_children: Option<Vec<String>> = match app.store.entries().get(idx) {
-                    Some(PinEntry::Folder { items, .. }) => {
-                        Some(items.iter().map(|c| c.id.clone()).collect())
-                    }
-                    _ => None,
-                };
-                let _ = app.store.remove_target(PinTarget::TopLevel(idx));
-                if let Some(children) = folder_children {
-                    for cid in children {
-                        if !app.store.is_pinned(&cid) {
-                            app.invariant_err = Some((
-                                "folder-delete-preserves-children".to_owned(),
-                                format!("deleting folder dropped child {cid}"),
-                            ));
-                        }
-                    }
-                }
-            }
+            PinAction::RemoveTopLevel(idx) => app.remove_top(idx),
             PinAction::RemoveChild {
                 folder_idx,
                 child_idx,
             } => {
-                let _ = app.store.remove_target(PinTarget::FolderChild {
-                    folder_idx,
-                    child_idx,
-                });
+                let _ = app.store.remove_target(child(folder_idx, child_idx));
             }
             PinAction::MoveUp(id) => {
-                let _ = app.store.move_up(&id);
+                app.store.move_up(&id);
             }
             PinAction::MoveDown(id) => {
-                let _ = app.store.move_down(&id);
+                app.store.move_down(&id);
             }
             PinAction::MoveTopUp(idx) => {
-                let _ = app.store.move_target_up(PinTarget::TopLevel(idx));
+                app.store.move_target_up(PinTarget::TopLevel(idx));
             }
             PinAction::MoveTopDown(idx) => {
-                let _ = app.store.move_target_down(PinTarget::TopLevel(idx));
+                app.store.move_target_down(PinTarget::TopLevel(idx));
             }
             PinAction::MoveChildUp {
                 folder_idx,
                 child_idx,
-            } => {
-                let before: BTreeSet<String> = app.store.ids().into_iter().collect();
-                let _ = app.store.move_target_up(PinTarget::FolderChild {
-                    folder_idx,
-                    child_idx,
-                });
-                let after: BTreeSet<String> = app.store.ids().into_iter().collect();
-                if before != after {
-                    app.invariant_err = Some((
-                        "move-preserves-items".to_owned(),
-                        format!("move_target_up changed items: {before:?} -> {after:?}"),
-                    ));
-                }
-            }
+            } => app.move_child_up(child(folder_idx, child_idx)),
             PinAction::MoveChildDown {
                 folder_idx,
                 child_idx,
-            } => {
-                let before: BTreeSet<String> = app.store.ids().into_iter().collect();
-                let _ = app.store.move_target_down(PinTarget::FolderChild {
-                    folder_idx,
-                    child_idx,
-                });
-                let after: BTreeSet<String> = app.store.ids().into_iter().collect();
-                if before != after {
-                    app.invariant_err = Some((
-                        "move-preserves-items".to_owned(),
-                        format!("move_target_down changed items: {before:?} -> {after:?}"),
-                    ));
-                }
-            }
+            } => app.move_child_down(child(folder_idx, child_idx)),
             PinAction::FileTopIntoFolder { idx, folder_id } => {
-                let before: BTreeSet<String> = app.store.ids().into_iter().collect();
-                let _ = app
-                    .store
-                    .file_into_folder(PinTarget::TopLevel(idx), &folder_id);
-                let after: BTreeSet<String> = app.store.ids().into_iter().collect();
-                if before != after {
-                    app.invariant_err = Some((
-                        "file-preserves-items".to_owned(),
-                        format!("file_into_folder changed items: {before:?} -> {after:?}"),
-                    ));
-                }
+                app.file(PinTarget::TopLevel(idx), &folder_id)
             }
             PinAction::FileChildIntoFolder {
                 folder_idx,
                 child_idx,
                 folder_id,
-            } => {
-                let before: BTreeSet<String> = app.store.ids().into_iter().collect();
-                let _ = app.store.file_into_folder(
-                    PinTarget::FolderChild {
-                        folder_idx,
-                        child_idx,
-                    },
-                    &folder_id,
-                );
-                let after: BTreeSet<String> = app.store.ids().into_iter().collect();
-                if before != after {
-                    app.invariant_err = Some((
-                        "file-preserves-items".to_owned(),
-                        format!("file_into_folder(child) changed items: {before:?} -> {after:?}"),
-                    ));
-                }
-            }
-            PinAction::SaveAndReloadCheck => {
-                if let Err(e) = app.store.save(&app.path) {
-                    return Err(Failure::assert("save-pins", format!("save failed: {e}")));
-                }
-                match PinStore::load(&app.path) {
-                    Ok(reloaded) => {
-                        if reloaded.entries() != app.store.entries() {
-                            app.invariant_err = Some((
-                                "save-load-roundtrip".to_owned(),
-                                format!(
-                                    "entries mismatch after save/load:\n before={:?}\n after={:?}",
-                                    app.store.entries(),
-                                    reloaded.entries()
-                                ),
-                            ));
-                        }
-                    }
-                    Err(e) => {
-                        app.invariant_err = Some((
-                            "save-load-parse".to_owned(),
-                            format!("load failed after save: {e}"),
-                        ));
-                    }
-                }
-            }
+            } => app.file(child(folder_idx, child_idx), &folder_id),
+            PinAction::SaveAndReloadCheck => app.save_and_reload()?,
         }
         Ok(())
     }
@@ -265,6 +258,94 @@ impl Host for PinHost {
 }
 
 pub struct LauncherPinsTest;
+
+fn child_choices(
+    out: &mut Vec<Choice<PinAction>>,
+    idx: usize,
+    child_idx: usize,
+    folder_ids: &[String],
+) {
+    out.push(Choice::exact(PinAction::RemoveChild {
+        folder_idx: idx,
+        child_idx,
+    }));
+    out.push(Choice::exact(PinAction::MoveChildUp {
+        folder_idx: idx,
+        child_idx,
+    }));
+    out.push(Choice::exact(PinAction::MoveChildDown {
+        folder_idx: idx,
+        child_idx,
+    }));
+    out.push(Choice::exact(PinAction::RenameChild {
+        folder_idx: idx,
+        child_idx,
+        name: "ChildAlias".to_owned(),
+    }));
+    for fid in folder_ids {
+        out.push(Choice::exact(PinAction::FileChildIntoFolder {
+            folder_idx: idx,
+            child_idx,
+            folder_id: fid.clone(),
+        }));
+    }
+}
+
+fn check_item(
+    id: &str,
+    folder: Option<&str>,
+    seen_items: &mut BTreeSet<String>,
+) -> Result<(), Failure> {
+    if id.trim().is_empty() || id == "root" {
+        return Err(match folder {
+            Some(_) => Failure::assert("valid-child-id", format!("invalid child id {id:?}")),
+            None => Failure::assert("valid-item-id", format!("invalid top-level item id {id:?}")),
+        });
+    }
+    if seen_items.insert(id.to_owned()) {
+        return Ok(());
+    }
+    let message = match folder {
+        Some(folder) => format!("duplicate item id {id:?} in folder {folder}"),
+        None => format!("duplicate item id {id:?}"),
+    };
+    Err(Failure::assert("unique-item-ids", message))
+}
+
+fn check_folder(id: &str, name: &str, seen_folders: &mut BTreeSet<String>) -> Result<(), Failure> {
+    if id.trim().is_empty() || name.trim().is_empty() {
+        return Err(Failure::assert(
+            "valid-folder",
+            format!("invalid folder id={id:?} name={name:?}"),
+        ));
+    }
+    if !seen_folders.insert(id.to_owned()) {
+        return Err(Failure::assert(
+            "unique-folder-ids",
+            format!("duplicate folder id {id:?}"),
+        ));
+    }
+    Ok(())
+}
+
+fn check_lookup(s: &PinStore, seen_items: &BTreeSet<String>) -> Result<(), Failure> {
+    for id in seen_items {
+        if !s.is_pinned(id) || s.find_item(id).is_none() {
+            return Err(Failure::assert(
+                "find-item-agrees",
+                format!("item {id:?} in entries but find_item/is_pinned disagrees"),
+            ));
+        }
+    }
+    if s.ids().len() != seen_items.len() {
+        return Err(Failure::assert(
+            "ids-len-matches",
+            format!("ids() len {} != unique {}", s.ids().len(), seen_items.len()),
+        ));
+    }
+
+    Ok(())
+}
 
 impl Test for LauncherPinsTest {
     type State = ();
@@ -290,7 +371,7 @@ impl Test for LauncherPinsTest {
         Hosts::new().host("pins", PinHost)
     }
 
-    fn state(&self) -> () {}
+    fn state(&self) {}
 
     fn choices(&self, w: &World<'_, ()>) -> Vec<Choice<PinAction>> {
         let store = &w.app::<PinApp>("pins").store;
@@ -344,30 +425,7 @@ impl Test for LauncherPinsTest {
             }
             if let PinEntry::Folder { items, .. } = entry {
                 for child_idx in 0..items.len() {
-                    out.push(Choice::exact(PinAction::RemoveChild {
-                        folder_idx: idx,
-                        child_idx,
-                    }));
-                    out.push(Choice::exact(PinAction::MoveChildUp {
-                        folder_idx: idx,
-                        child_idx,
-                    }));
-                    out.push(Choice::exact(PinAction::MoveChildDown {
-                        folder_idx: idx,
-                        child_idx,
-                    }));
-                    out.push(Choice::exact(PinAction::RenameChild {
-                        folder_idx: idx,
-                        child_idx,
-                        name: "ChildAlias".to_owned(),
-                    }));
-                    for fid in &folder_ids {
-                        out.push(Choice::exact(PinAction::FileChildIntoFolder {
-                            folder_idx: idx,
-                            child_idx,
-                            folder_id: fid.clone(),
-                        }));
-                    }
+                    child_choices(&mut out, idx, child_idx, &folder_ids);
                 }
             }
         }
@@ -391,68 +449,18 @@ impl Test for LauncherPinsTest {
         let mut seen_folders = BTreeSet::new();
         for entry in s.entries() {
             match entry {
-                PinEntry::Item { id, .. } => {
-                    if id.trim().is_empty() || id == "root" {
-                        return Err(Failure::assert(
-                            "valid-item-id",
-                            format!("invalid top-level item id {id:?}"),
-                        ));
-                    }
-                    if !seen_items.insert(id.clone()) {
-                        return Err(Failure::assert(
-                            "unique-item-ids",
-                            format!("duplicate item id {id:?}"),
-                        ));
-                    }
-                }
+                PinEntry::Item { id, .. } => check_item(id, None, &mut seen_items)?,
                 PinEntry::Folder {
                     id, name, items, ..
                 } => {
-                    if id.trim().is_empty() || name.trim().is_empty() {
-                        return Err(Failure::assert(
-                            "valid-folder",
-                            format!("invalid folder id={id:?} name={name:?}"),
-                        ));
-                    }
-                    if !seen_folders.insert(id.clone()) {
-                        return Err(Failure::assert(
-                            "unique-folder-ids",
-                            format!("duplicate folder id {id:?}"),
-                        ));
-                    }
+                    check_folder(id, name, &mut seen_folders)?;
                     for child in items {
-                        if child.id.trim().is_empty() || child.id == "root" {
-                            return Err(Failure::assert(
-                                "valid-child-id",
-                                format!("invalid child id {:?}", child.id),
-                            ));
-                        }
-                        if !seen_items.insert(child.id.clone()) {
-                            return Err(Failure::assert(
-                                "unique-item-ids",
-                                format!("duplicate item id {:?} in folder {id}", child.id),
-                            ));
-                        }
+                        check_item(&child.id, Some(id), &mut seen_items)?;
                     }
                 }
             }
         }
 
-        for id in &seen_items {
-            if !s.is_pinned(id) || s.find_item(id).is_none() {
-                return Err(Failure::assert(
-                    "find-item-agrees",
-                    format!("item {id:?} in entries but find_item/is_pinned disagrees"),
-                ));
-            }
-        }
-        if s.ids().len() != seen_items.len() {
-            return Err(Failure::assert(
-                "ids-len-matches",
-                format!("ids() len {} != unique {}", s.ids().len(), seen_items.len()),
-            ));
-        }
-
-        Ok(())
+        check_lookup(s, &seen_items)
     }
 }

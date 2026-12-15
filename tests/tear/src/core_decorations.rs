@@ -1,21 +1,21 @@
+mod choices;
+mod extreme;
+mod fingerprint;
+mod packs;
+mod sanitized;
+
+use sanitized::verify_spec_sanitized;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 
 use kylver_core::{
-    BorderDashSpec, BorderGradientSpec, BorderLayerSpec, BorderPaint, BorderPlacement,
-    BorderWidths, ColorRef, CompiledDecorationSet, CornerRadiusSpec, DecorationPatch,
-    DecorationProvider, DecorationRule, DecorationSpec, DecorationStyle, DecorationTransitionSpec,
-    GlowLayerSpec, GlowPlacement, GlowPulseSpec, GradientKind, GradientStopSpec, MAX_BLUR_PX,
-    MAX_BORDER_WIDTH_PX, MAX_DECORATION_BORDERS, MAX_DECORATION_GLOWS,
-    MAX_DECORATION_GRADIENT_STOPS, MAX_DECORATION_RULES, MAX_DECORATION_SHADOWS, MAX_OFFSET_PX,
-    MAX_RADIUS_PX, MAX_SPREAD_PX, MIN_SPREAD_PX, RadiusKind, RulePredicate, ShadowLayerSpec,
-    StringMatcher, TabEntrySpec, TabPosition, TabStripSpec, WindowDecorationContext, WindowId,
+    BorderLayerSpec, BorderWidths, CompiledDecorationSet, DecorationPatch, DecorationProvider,
+    DecorationRule, DecorationStyle, MAX_DECORATION_RULES, RulePredicate, StringMatcher,
+    TabEntrySpec, TabPosition, TabStripSpec, WindowDecorationContext, WindowId,
 };
-use kylver_luau::decoration::{
-    DecorationPluginRegistry, LuauDecorationPlugin, MINIMAL_DECORATION_ID, NEON_DECORATION_ID,
-};
-use kylver_tokens::{DEFAULT_DECORATION_ID, Rgba};
+use kylver_luau::decoration::{DecorationPluginRegistry, LuauDecorationPlugin};
+use kylver_tokens::DEFAULT_DECORATION_ID;
 use serde::{Deserialize, Serialize};
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
 use tempfile::TempDir;
@@ -101,169 +101,6 @@ pub struct DecoSnap {
     pub plugin_loaded: bool,
 }
 
-fn verify_spec_sanitized(spec: &DecorationSpec) -> Result<(), (String, String)> {
-    if spec.borders.len() > MAX_DECORATION_BORDERS {
-        return Err((
-            "cap-borders".to_owned(),
-            format!(
-                "borders len {} > {MAX_DECORATION_BORDERS}",
-                spec.borders.len()
-            ),
-        ));
-    }
-    if spec.shadows.len() > MAX_DECORATION_SHADOWS {
-        return Err((
-            "cap-shadows".to_owned(),
-            format!(
-                "shadows len {} > {MAX_DECORATION_SHADOWS}",
-                spec.shadows.len()
-            ),
-        ));
-    }
-    if spec.glows.len() > MAX_DECORATION_GLOWS {
-        return Err((
-            "cap-glows".to_owned(),
-            format!("glows len {} > {MAX_DECORATION_GLOWS}", spec.glows.len()),
-        ));
-    }
-    match spec.radius.kind {
-        RadiusKind::Fixed(r) => {
-            for v in r {
-                if !v.is_finite() || !(0.0..=MAX_RADIUS_PX).contains(&v) {
-                    return Err((
-                        "radius-bounds".to_owned(),
-                        format!("fixed radius {v} out of [0, {MAX_RADIUS_PX}]"),
-                    ));
-                }
-            }
-        }
-        RadiusKind::TokenScaled { scale } => {
-            if !scale.is_finite() || !(0.0..=16.0).contains(&scale) {
-                return Err((
-                    "radius-scale-bounds".to_owned(),
-                    format!("token scale {scale} out of [0, 16]"),
-                ));
-            }
-        }
-    }
-    for b in &spec.borders {
-        for w in b.widths.as_trbl() {
-            if !w.is_finite() || !(0.0..=MAX_BORDER_WIDTH_PX).contains(&w) {
-                return Err((
-                    "border-width-bounds".to_owned(),
-                    format!("border width {w} out of [0, {MAX_BORDER_WIDTH_PX}]"),
-                ));
-            }
-        }
-        if !b.inset.is_finite() || !(-32.0..=32.0).contains(&b.inset) {
-            return Err((
-                "border-inset-bounds".to_owned(),
-                format!("border inset {} out of bounds", b.inset),
-            ));
-        }
-        if !b.opacity.is_finite() || !(0.0..=1.0).contains(&b.opacity) {
-            return Err((
-                "border-opacity-bounds".to_owned(),
-                format!("border opacity {} out of [0,1]", b.opacity),
-            ));
-        }
-        if let BorderPaint::Gradient(g) = &b.paint {
-            if g.stops.len() < 2 || g.stops.len() > MAX_DECORATION_GRADIENT_STOPS {
-                return Err((
-                    "gradient-stop-count".to_owned(),
-                    format!("gradient stops len {} invalid", g.stops.len()),
-                ));
-            }
-            if !g.angle_deg.is_finite() || !(0.0..360.0).contains(&g.angle_deg) {
-                return Err((
-                    "gradient-angle-bounds".to_owned(),
-                    format!("gradient angle_deg {} not in [0, 360)", g.angle_deg),
-                ));
-            }
-            for win in g.stops.windows(2) {
-                if win[0].pos > win[1].pos {
-                    return Err((
-                        "gradient-stops-sorted".to_owned(),
-                        format!("gradient stops unsorted: {} > {}", win[0].pos, win[1].pos),
-                    ));
-                }
-            }
-        }
-        if let Some(d) = b.dash
-            && (!d.dash.is_finite()
-                || !(1.0..=256.0).contains(&d.dash)
-                || !d.gap.is_finite()
-                || !(1.0..=256.0).contains(&d.gap)
-                || !d.phase.is_finite()
-                || !d.speed.is_finite()
-                || !(-512.0..=512.0).contains(&d.speed))
-        {
-            return Err((
-                "dash-bounds".to_owned(),
-                format!("border dash invalid: {d:?}"),
-            ));
-        }
-    }
-    for s in &spec.shadows {
-        if !s.x.is_finite()
-            || !(-MAX_OFFSET_PX..=MAX_OFFSET_PX).contains(&s.x)
-            || !s.y.is_finite()
-            || !(-MAX_OFFSET_PX..=MAX_OFFSET_PX).contains(&s.y)
-            || !s.blur.is_finite()
-            || !(0.0..=MAX_BLUR_PX).contains(&s.blur)
-            || !s.spread.is_finite()
-            || !(MIN_SPREAD_PX..=MAX_SPREAD_PX).contains(&s.spread)
-            || !s.opacity.is_finite()
-            || !(0.0..=1.0).contains(&s.opacity)
-        {
-            return Err((
-                "shadow-bounds".to_owned(),
-                format!("shadow out of bounds: {s:?}"),
-            ));
-        }
-    }
-    for g in &spec.glows {
-        if !g.x.is_finite()
-            || !(-MAX_OFFSET_PX..=MAX_OFFSET_PX).contains(&g.x)
-            || !g.y.is_finite()
-            || !(-MAX_OFFSET_PX..=MAX_OFFSET_PX).contains(&g.y)
-            || !g.blur.is_finite()
-            || !(0.0..=MAX_BLUR_PX).contains(&g.blur)
-            || !g.spread.is_finite()
-            || !(MIN_SPREAD_PX..=MAX_SPREAD_PX).contains(&g.spread)
-            || !g.opacity.is_finite()
-            || !(0.0..=1.0).contains(&g.opacity)
-        {
-            return Err((
-                "glow-bounds".to_owned(),
-                format!("glow out of bounds: {g:?}"),
-            ));
-        }
-        if let Some(p) = g.pulse
-            && (!p.period_secs.is_finite()
-                || !(0.2..=60.0).contains(&p.period_secs)
-                || !p.min_opacity.is_finite()
-                || !p.max_opacity.is_finite()
-                || p.min_opacity < 0.0
-                || p.max_opacity > 1.0
-                || p.min_opacity > p.max_opacity)
-        {
-            return Err((
-                "glow-pulse-bounds".to_owned(),
-                format!("glow pulse invalid: {p:?}"),
-            ));
-        }
-    }
-    let resanitized = spec.clone().sanitized();
-    if *spec != resanitized {
-        return Err((
-            "sanitize-idempotent".to_owned(),
-            format!("spec != spec.sanitized():\n orig={spec:?}\n sani={resanitized:?}"),
-        ));
-    }
-    Ok(())
-}
-
 pub struct DecoHost;
 
 impl Host for DecoHost {
@@ -313,13 +150,7 @@ impl Host for DecoHost {
                 border_width,
                 overflow_layers,
             } => {
-                let count = if overflow_layers { 10 } else { 1 };
-                let borders = (0..count)
-                    .map(|_| BorderLayerSpec {
-                        widths: BorderWidths::Uniform(border_width),
-                        ..BorderLayerSpec::default()
-                    })
-                    .collect();
+                let patch = border_patch(disable, border_width, overflow_layers);
                 let rule = DecorationRule {
                     when: RulePredicate {
                         focused,
@@ -332,130 +163,16 @@ impl Host for DecoHost {
                         workspaces: workspace.map(|w| vec![w]),
                         ..RulePredicate::default()
                     },
-                    patch: DecorationPatch {
-                        enabled: if disable { Some(false) } else { None },
-                        borders: Some(borders),
-                        ..DecorationPatch::default()
-                    },
+                    patch,
                 };
                 app.set.rules.push(rule);
             }
-
-            DecoAction::SanitizeSet => {
-                let once = app.set.clone().sanitized();
-                let twice = once.clone().sanitized();
-                if once != twice {
-                    app.err = Some((
-                        "compiled-set-sanitize-idempotent".to_owned(),
-                        "CompiledDecorationSet::sanitized() is not idempotent".to_owned(),
-                    ));
-                    return Ok(());
-                }
-                if once.rules.len() > MAX_DECORATION_RULES {
-                    app.err = Some((
-                        "compiled-set-rule-cap".to_owned(),
-                        format!("rules len {} > {MAX_DECORATION_RULES}", once.rules.len()),
-                    ));
-                    return Ok(());
-                }
-                app.set = once;
-            }
-
+            DecoAction::SanitizeSet => sanitize_set(app),
             DecoAction::ResetSetToBuiltin => {
                 app.set = CompiledDecorationSet::builtin_default();
             }
 
-            DecoAction::EvaluateContext {
-                focused,
-                grabbed,
-                drop_target,
-                floating,
-                fullscreen,
-                urgent,
-                xwayland,
-                is_light,
-                window_count,
-                workspace,
-                app_id,
-                title,
-                in_overview,
-                scale_pct,
-                with_tabs,
-            } => {
-                let strip = TabStripSpec {
-                    position: TabPosition::Top,
-                    place_within_column: true,
-                    tabs: vec![
-                        TabEntrySpec {
-                            id: WindowId(1),
-                            active: focused,
-                            urgent,
-                        },
-                        TabEntrySpec {
-                            id: WindowId(2),
-                            active: !focused,
-                            urgent: false,
-                        },
-                    ],
-                };
-                let ctx = WindowDecorationContext {
-                    window_id: WindowId(1),
-                    focused,
-                    grabbed,
-                    drop_target,
-                    floating,
-                    fullscreen,
-                    urgent,
-                    xwayland,
-                    is_light,
-                    decoration_style: if with_tabs {
-                        DecorationStyle::TabStrip
-                    } else {
-                        DecorationStyle::TilingBorder
-                    },
-                    layout_id: "kylver.scroll",
-                    workspace,
-                    window_count,
-                    app_id: &app_id,
-                    title: &title,
-                    in_overview,
-                    overview_selected: in_overview && focused,
-                    overview_hovered: false,
-                    scale: scale_pct as f32 / 100.0,
-                    tab_strip: with_tabs.then_some(&strip),
-                };
-
-                // Pure Rust evaluation
-                let spec = app.set.evaluate(&ctx);
-                if let Err(e) = verify_spec_sanitized(&spec) {
-                    app.err = Some(e);
-                    return Ok(());
-                }
-
-                // Rule evaluation determinism & agreement with manual fold
-                let mut manual = app.set.base.clone();
-                for r in &app.set.rules {
-                    if r.when.matches(&ctx) {
-                        manual.apply_patch(&r.patch);
-                    }
-                }
-                if spec != manual.sanitized() {
-                    app.err = Some((
-                        "evaluate-matches-manual-cascade".to_owned(),
-                        "CompiledDecorationSet::evaluate disagreed with sequential rule cascade"
-                            .to_owned(),
-                    ));
-                    return Ok(());
-                }
-
-                // Luau registry evaluation
-                let reg_spec = app.registry.resolve(&ctx, app.theme_revision);
-                if let Err(e) = verify_spec_sanitized(&reg_spec) {
-                    app.err = Some(e);
-                    return Ok(());
-                }
-            }
-
+            context @ DecoAction::EvaluateContext { .. } => evaluate_context(app, context),
             DecoAction::TestExtremeSanitize {
                 use_nan,
                 use_inf,
@@ -464,499 +181,26 @@ impl Host for DecoHost {
                 min_op,
                 max_op,
             } => {
-                let bad = if use_nan {
-                    f32::NAN
-                } else if use_inf {
-                    f32::INFINITY
-                } else {
-                    -9999.0
-                };
-                let stops: Vec<GradientStopSpec> = (0..stop_count)
-                    .map(|i| GradientStopSpec {
-                        pos: if i % 2 == 0 {
-                            1.0 - (i as f32 * 0.25)
-                        } else {
-                            bad
-                        },
-                        color: ColorRef::Token {
-                            name: " border.accent ".to_owned(),
-                            alpha: Some(bad),
-                            lighten: bad,
-                        },
-                    })
-                    .collect();
-                let spec = DecorationSpec {
-                    enabled: true,
-                    radius: CornerRadiusSpec {
-                        kind: RadiusKind::Fixed([bad, 1000.0, -50.0, 12.0]),
-                        continuous: true,
-                        scale_with_roundness: true,
-                    },
-                    borders: (0..8)
-                        .map(|_| BorderLayerSpec {
-                            enabled: true,
-                            widths: BorderWidths::Sides {
-                                top: bad,
-                                right: 999.0,
-                                bottom: -5.0,
-                                left: 2.0,
-                            },
-                            placement: BorderPlacement::Center,
-                            inset: bad,
-                            paint: BorderPaint::Gradient(BorderGradientSpec {
-                                kind: GradientKind::Conic,
-                                angle_deg: if use_nan { f32::NAN } else { angle_deg },
-                                speed_deg_per_sec: bad,
-                                stops: stops.clone(),
-                            }),
-                            dash: Some(BorderDashSpec {
-                                dash: bad,
-                                gap: -10.0,
-                                phase: bad,
-                                speed: 9999.0,
-                            }),
-                            opacity: bad,
-                        })
-                        .collect(),
-                    shadows: (0..8)
-                        .map(|_| ShadowLayerSpec {
-                            enabled: true,
-                            x: bad,
-                            y: 999.0,
-                            blur: bad,
-                            spread: -999.0,
-                            color: ColorRef::Rgba(Rgba {
-                                r: bad,
-                                g: 2.0,
-                                b: -1.0,
-                                a: bad,
-                            }),
-                            opacity: bad,
-                            punch_out: true,
-                        })
-                        .collect(),
-                    glows: (0..8)
-                        .map(|_| GlowLayerSpec {
-                            enabled: true,
-                            placement: GlowPlacement::Inner,
-                            x: -999.0,
-                            y: bad,
-                            blur: 999.0,
-                            spread: 999.0,
-                            color: ColorRef::token("surface.accent"),
-                            opacity: bad,
-                            pulse: Some(GlowPulseSpec {
-                                period_secs: bad,
-                                min_opacity: min_op,
-                                max_opacity: max_op,
-                            }),
-                        })
-                        .collect(),
-                    transition: DecorationTransitionSpec {
-                        enabled: true,
-                        stiffness: Some(bad),
-                        damping: Some(bad),
-                    },
-                };
-                let sanitized = spec.sanitized();
-                if let Err(e) = verify_spec_sanitized(&sanitized) {
-                    app.err = Some(e);
-                }
+                let bad = extreme_value(use_nan, use_inf);
+                let angle = if use_nan { f32::NAN } else { angle_deg };
+                app.err = extreme::check(bad, angle, stop_count, (min_op, max_op)).err();
             }
-
             DecoAction::TestStringMatcher { pattern, candidate } => {
-                let m = StringMatcher::new(pattern.clone());
-                let matched = m.matches(&candidate);
-                // Exact (no wildcard) must equal eq_ignore_ascii_case
-                if !pattern.contains('*') && matched != candidate.eq_ignore_ascii_case(&pattern) {
-                    app.err = Some((
-                        "string-matcher-exact".to_owned(),
-                        format!("exact mismatch for pat={pattern:?}, cand={candidate:?}"),
-                    ));
-                    return Ok(());
-                }
-                // Collapsing consecutive '*' must give identical result
-                let mut collapsed = String::new();
-                let mut prev_star = false;
-                for ch in pattern.chars() {
-                    if ch == '*' {
-                        if !prev_star {
-                            collapsed.push('*');
-                        }
-                        prev_star = true;
-                    } else {
-                        collapsed.push(ch);
-                        prev_star = false;
-                    }
-                }
-                if StringMatcher::new(collapsed.clone()).matches(&candidate) != matched {
-                    app.err = Some((
-                        "string-matcher-star-collapse".to_owned(),
-                        format!(
-                            "pattern {pattern:?} vs collapsed {collapsed:?} disagreed on {candidate:?}"
-                        ),
-                    ));
-                    return Ok(());
-                }
-                // Case-insensitivity on ASCII uppercase/lowercase
-                if m.matches(&candidate.to_ascii_uppercase()) != matched
-                    || m.matches(&candidate.to_ascii_lowercase()) != matched
-                {
-                    app.err = Some((
-                        "string-matcher-ascii-icase".to_owned(),
-                        format!("case sensitivity bug for pat={pattern:?}, cand={candidate:?}"),
-                    ));
-                }
+                check_matcher(app, pattern, &candidate)
             }
-
-            DecoAction::TestFingerprintSensitivity => {
-                let base = WindowDecorationContext::default();
-                let base_fp = base.state_fingerprint();
-                if base_fp != base.state_fingerprint() {
-                    app.err = Some((
-                        "fingerprint-deterministic".to_owned(),
-                        "state_fingerprint not deterministic".to_owned(),
-                    ));
-                    return Ok(());
-                }
-                let strip_a = TabStripSpec {
-                    position: TabPosition::Top,
-                    place_within_column: false,
-                    tabs: vec![TabEntrySpec {
-                        id: WindowId(1),
-                        active: true,
-                        urgent: false,
-                    }],
-                };
-                let strip_b = TabStripSpec {
-                    position: TabPosition::Bottom,
-                    place_within_column: false,
-                    tabs: vec![TabEntrySpec {
-                        id: WindowId(1),
-                        active: true,
-                        urgent: false,
-                    }],
-                };
-                let variants: Vec<(&str, WindowDecorationContext<'_>)> = vec![
-                    (
-                        "window_id",
-                        WindowDecorationContext {
-                            window_id: WindowId(9),
-                            ..base.clone()
-                        },
-                    ),
-                    (
-                        "focused",
-                        WindowDecorationContext {
-                            focused: true,
-                            ..base.clone()
-                        },
-                    ),
-                    (
-                        "grabbed",
-                        WindowDecorationContext {
-                            grabbed: true,
-                            ..base.clone()
-                        },
-                    ),
-                    (
-                        "drop_target",
-                        WindowDecorationContext {
-                            drop_target: true,
-                            ..base.clone()
-                        },
-                    ),
-                    (
-                        "floating",
-                        WindowDecorationContext {
-                            floating: true,
-                            ..base.clone()
-                        },
-                    ),
-                    (
-                        "fullscreen",
-                        WindowDecorationContext {
-                            fullscreen: true,
-                            ..base.clone()
-                        },
-                    ),
-                    (
-                        "urgent",
-                        WindowDecorationContext {
-                            urgent: true,
-                            ..base.clone()
-                        },
-                    ),
-                    (
-                        "xwayland",
-                        WindowDecorationContext {
-                            xwayland: true,
-                            ..base.clone()
-                        },
-                    ),
-                    (
-                        "is_light",
-                        WindowDecorationContext {
-                            is_light: true,
-                            ..base.clone()
-                        },
-                    ),
-                    (
-                        "decoration_style",
-                        WindowDecorationContext {
-                            decoration_style: DecorationStyle::None,
-                            ..base.clone()
-                        },
-                    ),
-                    (
-                        "layout_id",
-                        WindowDecorationContext {
-                            layout_id: "kylver.dwindle",
-                            ..base.clone()
-                        },
-                    ),
-                    (
-                        "workspace",
-                        WindowDecorationContext {
-                            workspace: 2,
-                            ..base.clone()
-                        },
-                    ),
-                    (
-                        "window_count",
-                        WindowDecorationContext {
-                            window_count: 3,
-                            ..base.clone()
-                        },
-                    ),
-                    (
-                        "app_id",
-                        WindowDecorationContext {
-                            app_id: "foot",
-                            ..base.clone()
-                        },
-                    ),
-                    (
-                        "title",
-                        WindowDecorationContext {
-                            title: "Shell",
-                            ..base.clone()
-                        },
-                    ),
-                    (
-                        "in_overview",
-                        WindowDecorationContext {
-                            in_overview: true,
-                            ..base.clone()
-                        },
-                    ),
-                    (
-                        "overview_selected",
-                        WindowDecorationContext {
-                            overview_selected: true,
-                            ..base.clone()
-                        },
-                    ),
-                    (
-                        "overview_hovered",
-                        WindowDecorationContext {
-                            overview_hovered: true,
-                            ..base.clone()
-                        },
-                    ),
-                    (
-                        "scale",
-                        WindowDecorationContext {
-                            scale: 0.5,
-                            ..base.clone()
-                        },
-                    ),
-                    (
-                        "tab_strip_some",
-                        WindowDecorationContext {
-                            tab_strip: Some(&strip_a),
-                            ..base.clone()
-                        },
-                    ),
-                    (
-                        "tab_strip_pos",
-                        WindowDecorationContext {
-                            tab_strip: Some(&strip_b),
-                            ..base.clone()
-                        },
-                    ),
-                ];
-                let mut seen = BTreeSet::new();
-                seen.insert(base_fp);
-                for (label, ctx) in &variants {
-                    let fp = ctx.state_fingerprint();
-                    if fp == base_fp {
-                        app.err = Some((
-                            "fingerprint-mutation-collision".to_owned(),
-                            format!("mutating {label} produced same fingerprint as default"),
-                        ));
-                        return Ok(());
-                    }
-                    seen.insert(fp);
-                }
-                if seen.len() != variants.len() + 1 {
-                    app.err = Some((
-                        "fingerprint-distinct-variants".to_owned(),
-                        format!(
-                            "fingerprint collision among {} variants (unique={})",
-                            variants.len() + 1,
-                            seen.len()
-                        ),
-                    ));
-                }
-            }
-
-            DecoAction::SwitchPack(raw) => {
-                let resolved = app.registry.resolve_id(&raw);
-                match app.registry.set_active(&raw) {
-                    Ok(canonical) => {
-                        if app.registry.active_id() != canonical {
-                            app.err = Some((
-                                "registry-set-active-match".to_owned(),
-                                format!(
-                                    "set_active({raw:?}) returned {canonical:?} but active_id={:?}",
-                                    app.registry.active_id()
-                                ),
-                            ));
-                        }
-                    }
-                    Err(_) => {
-                        if resolved.is_some()
-                            && app
-                                .registry
-                                .ordered_decoration_ids()
-                                .contains(resolved.as_ref().unwrap())
-                        {
-                            // Only fail if it was a valid loaded pack
-                            app.err = Some((
-                                "registry-set-active-loaded-failed".to_owned(),
-                                format!("set_active({raw:?}) failed despite being loaded"),
-                            ));
-                        }
-                    }
-                }
-            }
-
-            DecoAction::SyncFromTheme(raw) => {
-                let prev = app.registry.active_id().to_owned();
-                let changed = app.registry.sync_from_theme(&raw);
-                if changed && app.registry.active_id() == prev {
-                    app.err = Some((
-                        "sync-from-theme-changed-flag".to_owned(),
-                        format!(
-                            "sync_from_theme({raw:?}) returned true without changing active_id"
-                        ),
-                    ));
-                }
-            }
-
+            DecoAction::TestFingerprintSensitivity => fingerprint::check(app),
+            DecoAction::SwitchPack(raw) => packs::switch(app, &raw),
+            DecoAction::SyncFromTheme(raw) => packs::sync(app, &raw),
             DecoAction::WriteDynamicUserPack {
                 pack_id,
                 corrupt,
                 width_base,
-            } => {
-                let dir = app.user_root.join(pack_id.replace('.', "_"));
-                fs::create_dir_all(&dir)
-                    .map_err(|e| Failure::assert("mkdir-pack", format!("{e}")))?;
-                fs::write(
-                    dir.join("manifest.toml"),
-                    format!(
-                        "id = \"{pack_id}\"\nname = \"{pack_id}\"\nkind = \"decoration\"\nentry = \"decoration.luau\"\n"
-                    ),
-                )
-                .map_err(|e| Failure::assert("write-manifest", format!("{e}")))?;
-                let script = if corrupt {
-                    "return {{{ syntax error".to_owned()
-                } else {
-                    format!(
-                        r##"
-local calls = 0
-return {{
-    base = {{
-        border = {{ width = {width_base}, color = "border.subtle" }},
-        radius = {{ tl = 8, tr = 8, br = 8, bl = 8 }},
-    }},
-    rules = {{
-        {{ when = {{ focused = true }}, border = {{ width = {width_base} + 1, color = "border.accent" }} }},
-        {{ when = {{ fullscreen = true }}, enabled = false }},
-    }},
-    resolve = function(ctx)
-        calls = calls + 1
-        if ctx.urgent then
-            return {{ border = {{ width = math.min(32, {width_base} + calls), color = "#ff0055" }} }}
-        end
-        return nil
-    end,
-}}
-"##
-                    )
-                };
-                fs::write(dir.join("decoration.luau"), script)
-                    .map_err(|e| Failure::assert("write-script", format!("{e}")))?;
-                if !corrupt && let Ok(p) = LuauDecorationPlugin::load_dir(&dir) {
-                    app.dynamic_plugin = Some(p);
-                }
-            }
-
-            DecoAction::RescanAndReload => {
-                let prev_rev = app.registry.revision();
-                app.registry.rescan_and_reload();
-                if app.registry.revision() != prev_rev + 1 {
-                    app.err = Some((
-                        "registry-reload-rev-bump".to_owned(),
-                        format!(
-                            "expected revision {}, got {}",
-                            prev_rev + 1,
-                            app.registry.revision()
-                        ),
-                    ));
-                }
-            }
-
+            } => packs::write(app, &pack_id, corrupt, width_base)?,
+            DecoAction::RescanAndReload => packs::reload(app),
             DecoAction::BumpThemeRevision => {
                 app.theme_revision = app.theme_revision.saturating_add(1);
             }
-
-            DecoAction::TestDynamicMemoization => {
-                if let Some(plugin) = app.dynamic_plugin.as_mut() {
-                    let ctx = WindowDecorationContext {
-                        window_id: WindowId(42),
-                        urgent: true,
-                        ..WindowDecorationContext::default()
-                    };
-                    let s1 = plugin.resolve(&ctx, app.theme_revision);
-                    let s2 = plugin.resolve(&ctx, app.theme_revision);
-                    if s1 != s2 {
-                        app.err = Some((
-                            "dynamic-resolve-memoized".to_owned(),
-                            format!(
-                                "consecutive calls with identical (ctx, rev) differed:\n s1={s1:?}\n s2={s2:?}"
-                            ),
-                        ));
-                        return Ok(());
-                    }
-                    let s3 = plugin.resolve(&ctx, app.theme_revision + 1);
-                    if let Err(e) = verify_spec_sanitized(&s3) {
-                        app.err = Some(e);
-                        return Ok(());
-                    }
-                    // Because `calls` increments on urgent windows, bumping theme_revision must re-run resolve()
-                    // unless width already hit the cap of 32.
-                    if s1.borders[0].widths.max_width() < 32.0 && s1 == s3 {
-                        app.err = Some((
-                            "dynamic-resolve-rev-invalidates".to_owned(),
-                            format!(
-                                "bumping theme_revision did not invalidate resolve cache: {s1:?}"
-                            ),
-                        ));
-                    }
-                }
-            }
+            DecoAction::TestDynamicMemoization => packs::check_memoization(app),
         }
         Ok(())
     }
@@ -969,6 +213,195 @@ return {{
             theme_revision: app.theme_revision,
             plugin_loaded: app.registry.is_plugin_loaded(),
         })
+    }
+}
+
+fn border_patch(disable: bool, border_width: f32, overflow_layers: bool) -> DecorationPatch {
+    let count = if overflow_layers { 10 } else { 1 };
+    let borders = (0..count)
+        .map(|_| BorderLayerSpec {
+            widths: BorderWidths::Uniform(border_width),
+            ..BorderLayerSpec::default()
+        })
+        .collect();
+    DecorationPatch {
+        enabled: if disable { Some(false) } else { None },
+        borders: Some(borders),
+        ..DecorationPatch::default()
+    }
+}
+
+fn extreme_value(use_nan: bool, use_inf: bool) -> f32 {
+    if use_nan {
+        f32::NAN
+    } else if use_inf {
+        f32::INFINITY
+    } else {
+        -9999.0
+    }
+}
+
+fn sanitize_set(app: &mut DecoApp) {
+    let once = app.set.clone().sanitized();
+    let twice = once.clone().sanitized();
+    if once != twice {
+        app.err = Some((
+            "compiled-set-sanitize-idempotent".to_owned(),
+            "CompiledDecorationSet::sanitized() is not idempotent".to_owned(),
+        ));
+        return;
+    }
+    if once.rules.len() > MAX_DECORATION_RULES {
+        app.err = Some((
+            "compiled-set-rule-cap".to_owned(),
+            format!("rules len {} > {MAX_DECORATION_RULES}", once.rules.len()),
+        ));
+        return;
+    }
+    app.set = once;
+}
+
+fn tab_strip(focused: bool, urgent: bool) -> TabStripSpec {
+    TabStripSpec {
+        position: TabPosition::Top,
+        place_within_column: true,
+        tabs: vec![
+            TabEntrySpec {
+                id: WindowId(1),
+                active: focused,
+                urgent,
+            },
+            TabEntrySpec {
+                id: WindowId(2),
+                active: !focused,
+                urgent: false,
+            },
+        ],
+    }
+}
+
+fn evaluate_context(app: &mut DecoApp, action: DecoAction) {
+    let DecoAction::EvaluateContext {
+        focused,
+        grabbed,
+        drop_target,
+        floating,
+        fullscreen,
+        urgent,
+        xwayland,
+        is_light,
+        window_count,
+        workspace,
+        app_id,
+        title,
+        in_overview,
+        scale_pct,
+        with_tabs,
+    } = action
+    else {
+        unreachable!("expected EvaluateContext")
+    };
+    let strip = tab_strip(focused, urgent);
+    let ctx = WindowDecorationContext {
+        window_id: WindowId(1),
+        focused,
+        grabbed,
+        drop_target,
+        floating,
+        fullscreen,
+        urgent,
+        xwayland,
+        is_light,
+        decoration_style: if with_tabs {
+            DecorationStyle::TabStrip
+        } else {
+            DecorationStyle::TilingBorder
+        },
+        layout_id: "kylver.scroll",
+        workspace,
+        window_count,
+        app_id: &app_id,
+        title: &title,
+        in_overview,
+        overview_selected: in_overview && focused,
+        overview_hovered: false,
+        scale: scale_pct as f32 / 100.0,
+        tab_strip: with_tabs.then_some(&strip),
+    };
+    app.err = check_evaluation(app, &ctx).err();
+}
+
+fn check_evaluation(
+    app: &mut DecoApp,
+    ctx: &WindowDecorationContext<'_>,
+) -> Result<(), (String, String)> {
+    // Pure Rust evaluation
+    let spec = app.set.evaluate(ctx);
+    verify_spec_sanitized(&spec)?;
+    // Rule evaluation determinism & agreement with manual fold
+    let mut manual = app.set.base.clone();
+    for r in &app.set.rules {
+        if r.when.matches(ctx) {
+            manual.apply_patch(&r.patch);
+        }
+    }
+    if spec != manual.sanitized() {
+        return Err((
+            "evaluate-matches-manual-cascade".to_owned(),
+            "CompiledDecorationSet::evaluate disagreed with sequential rule cascade".to_owned(),
+        ));
+    }
+
+    // Luau registry evaluation
+    let reg_spec = app.registry.resolve(ctx, app.theme_revision);
+    verify_spec_sanitized(&reg_spec)
+}
+
+fn collapse_stars(pattern: &str) -> String {
+    let mut collapsed = String::new();
+    let mut prev_star = false;
+    for ch in pattern.chars() {
+        if ch == '*' {
+            if !prev_star {
+                collapsed.push('*');
+            }
+            prev_star = true;
+        } else {
+            collapsed.push(ch);
+            prev_star = false;
+        }
+    }
+    collapsed
+}
+
+fn check_matcher(app: &mut DecoApp, pattern: String, candidate: &str) {
+    let m = StringMatcher::new(pattern.clone());
+    let matched = m.matches(candidate);
+    // Exact (no wildcard) must equal eq_ignore_ascii_case
+    if !pattern.contains('*') && matched != candidate.eq_ignore_ascii_case(&pattern) {
+        app.err = Some((
+            "string-matcher-exact".to_owned(),
+            format!("exact mismatch for pat={pattern:?}, cand={candidate:?}"),
+        ));
+        return;
+    }
+    // Collapsing consecutive '*' must give identical result
+    let collapsed = collapse_stars(&pattern);
+    if StringMatcher::new(collapsed.clone()).matches(candidate) != matched {
+        app.err = Some((
+            "string-matcher-star-collapse".to_owned(),
+            format!("pattern {pattern:?} vs collapsed {collapsed:?} disagreed on {candidate:?}"),
+        ));
+        return;
+    }
+    // Case-insensitivity on ASCII uppercase/lowercase
+    if m.matches(&candidate.to_ascii_uppercase()) != matched
+        || m.matches(&candidate.to_ascii_lowercase()) != matched
+    {
+        app.err = Some((
+            "string-matcher-ascii-icase".to_owned(),
+            format!("case sensitivity bug for pat={pattern:?}, cand={candidate:?}"),
+        ));
     }
 }
 
@@ -996,170 +429,10 @@ impl Test for CoreDecorationsTest {
         Hosts::new().host("deco", DecoHost)
     }
 
-    fn state(&self) -> () {}
+    fn state(&self) {}
 
     fn choices(&self, _w: &World<'_, ()>) -> Vec<Choice<DecoAction>> {
-        let mut out = Vec::new();
-        out.push(Choice::exact(DecoAction::AddRule {
-            focused: Some(true),
-            floating: None,
-            fullscreen: None,
-            tiled: Some(true),
-            solo: None,
-            app_pattern: Some("*foot*".to_owned()),
-            title_pattern: None,
-            workspace: Some(1),
-            disable: false,
-            border_width: 4.0,
-            overflow_layers: false,
-        }));
-        out.push(Choice::exact(DecoAction::AddRule {
-            focused: None,
-            floating: Some(true),
-            fullscreen: None,
-            tiled: None,
-            solo: Some(true),
-            app_pattern: None,
-            title_pattern: Some("Settings*".to_owned()),
-            workspace: None,
-            disable: false,
-            border_width: 999.0,
-            overflow_layers: true,
-        }));
-        out.push(Choice::exact(DecoAction::AddRule {
-            focused: None,
-            floating: None,
-            fullscreen: Some(true),
-            tiled: None,
-            solo: None,
-            app_pattern: None,
-            title_pattern: None,
-            workspace: None,
-            disable: true,
-            border_width: -5.0,
-            overflow_layers: false,
-        }));
-        out.push(Choice::exact(DecoAction::SanitizeSet).weight(2));
-        out.push(Choice::exact(DecoAction::ResetSetToBuiltin));
-
-        for (focused, floating, fullscreen, urgent, wc, app, title, tabs) in [
-            (false, false, false, false, 1, "foot", "Terminal", false),
-            (
-                true,
-                false,
-                false,
-                false,
-                2,
-                "org.mozilla.firefox",
-                "GitHub",
-                true,
-            ),
-            (
-                true,
-                true,
-                false,
-                true,
-                1,
-                "kylver-settings",
-                "Settings - Appearance",
-                false,
-            ),
-            (true, false, true, false, 3, "mpv", "Video", false),
-        ] {
-            out.push(Choice::exact(DecoAction::EvaluateContext {
-                focused,
-                grabbed: floating && urgent,
-                drop_target: !focused && !floating,
-                floating,
-                fullscreen,
-                urgent,
-                xwayland: wc > 2,
-                is_light: wc % 2 == 0,
-                window_count: wc,
-                workspace: 1,
-                app_id: app.to_owned(),
-                title: title.to_owned(),
-                in_overview: wc == 2,
-                scale_pct: if wc == 2 { 52 } else { 100 },
-                with_tabs: tabs,
-            }));
-        }
-
-        for (use_nan, use_inf, angle, stops, min_op, max_op) in [
-            (true, false, 45.0, 0, 0.8, 0.2),
-            (false, true, -725.0, 1, -0.5, 2.5),
-            (false, false, 1080.5, 12, 0.9, 0.1),
-            (false, false, -30.0, 3, 0.2, 0.6),
-        ] {
-            out.push(Choice::exact(DecoAction::TestExtremeSanitize {
-                use_nan,
-                use_inf,
-                angle_deg: angle,
-                stop_count: stops,
-                min_op,
-                max_op,
-            }));
-        }
-
-        for (pat, cand) in [
-            ("firefox", "Firefox"),
-            ("org.kde.*", "org.kde.dolphin"),
-            ("*ghostty*", "com.mitchellh.ghostty"),
-            ("***a***b***", "xxAyyBzz"),
-            ("*", ""),
-            ("", ""),
-            ("", "nonempty"),
-            ("foo*bar", "foobar"),
-            ("foo*bar", "foobaz"),
-            ("*übung*", "Übung"),
-        ] {
-            out.push(Choice::exact(DecoAction::TestStringMatcher {
-                pattern: pat.to_owned(),
-                candidate: cand.to_owned(),
-            }));
-        }
-
-        out.push(Choice::exact(DecoAction::TestFingerprintSensitivity).weight(2));
-
-        for pack in [
-            DEFAULT_DECORATION_ID,
-            NEON_DECORATION_ID,
-            MINIMAL_DECORATION_ID,
-            "neon",
-            "minimal",
-            "default",
-            "user.dyn",
-            "nonexistent",
-        ] {
-            out.push(Choice::exact(DecoAction::SwitchPack(pack.to_owned())));
-            out.push(Choice::exact(DecoAction::SyncFromTheme(pack.to_owned())));
-        }
-
-        out.push(Choice::exact(DecoAction::WriteDynamicUserPack {
-            pack_id: "user.dyn".to_owned(),
-            corrupt: false,
-            width_base: 2,
-        }));
-        out.push(Choice::exact(DecoAction::WriteDynamicUserPack {
-            pack_id: "user.dyn".to_owned(),
-            corrupt: true,
-            width_base: 2,
-        }));
-        out.push(Choice::exact(DecoAction::WriteDynamicUserPack {
-            pack_id: DEFAULT_DECORATION_ID.to_owned(),
-            corrupt: false,
-            width_base: 5,
-        }));
-        out.push(Choice::exact(DecoAction::WriteDynamicUserPack {
-            pack_id: DEFAULT_DECORATION_ID.to_owned(),
-            corrupt: true,
-            width_base: 5,
-        }));
-        out.push(Choice::exact(DecoAction::RescanAndReload).weight(2));
-        out.push(Choice::exact(DecoAction::BumpThemeRevision));
-        out.push(Choice::exact(DecoAction::TestDynamicMemoization).weight(2));
-
-        out
+        choices::all()
     }
 
     fn act(&self, w: &mut World<'_, ()>, action: DecoAction) -> Result<(), Failure> {

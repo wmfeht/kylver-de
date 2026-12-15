@@ -50,6 +50,160 @@ pub struct ShmSnap {
 
 pub struct ShmHost;
 
+impl ShmApp {
+    fn write_instances(&mut self, slot: usize, count: u32, fill: u8) {
+        let bytes = vec![fill; (count as usize) * INSTANCE_BYTE_SIZE];
+        let res = self.writer.write_slot_instances(slot, &bytes);
+        let should_ok = slot < RING_SLOTS && count <= MAX_INSTANCES;
+        match (should_ok, res) {
+            (true, Ok(n)) => {
+                if n != count {
+                    self.check_err = Some((
+                        "write-instance-count".to_owned(),
+                        format!("wrote {count} instances but returned {n}"),
+                    ));
+                } else {
+                    self.expected_instances[slot] = bytes;
+                    self.check_instances(slot, count);
+                }
+            }
+            (true, Err(e)) => {
+                self.check_err = Some((
+                    "valid-write-instances-ok".to_owned(),
+                    format!("valid write failed: {e}"),
+                ));
+            }
+            (false, Ok(n)) => {
+                self.check_err = Some((
+                    "invalid-write-instances-rejected".to_owned(),
+                    format!("invalid write slot={slot} count={count} succeeded with {n}"),
+                ));
+            }
+            (false, Err(_)) => {}
+        }
+    }
+
+    fn check_instances(&mut self, slot: usize, count: u32) {
+        let mut read_back = Vec::new();
+        if let Err(e) = self.reader.read_slot_instances(slot, count, &mut read_back) {
+            self.check_err = Some((
+                "read-instances-after-write".to_owned(),
+                format!("read failed: {e}"),
+            ));
+        } else if read_back != self.expected_instances[slot] {
+            self.check_err = Some((
+                "instances-roundtrip".to_owned(),
+                format!("slot {slot} read back mismatch"),
+            ));
+        }
+    }
+
+    fn write_atlas_rows(&mut self, slot: usize, rows: std::ops::Range<u32>, fill: u8) {
+        let (y_start, y_end) = (rows.start, rows.end);
+        let row_count = y_end.saturating_sub(y_start) as usize;
+        let data = vec![fill; row_count * (ATLAS_W as usize)];
+        let res = self
+            .writer
+            .write_slot_atlas_rows(slot, y_start, y_end, &data);
+        let should_ok = slot < RING_SLOTS && y_start <= y_end && y_end <= ATLAS_MAX_H;
+        match (should_ok, res) {
+            (true, Ok(())) => {
+                let start = (y_start * ATLAS_W) as usize;
+                let end = (y_end * ATLAS_W) as usize;
+                self.expected_atlas[slot][start..end].copy_from_slice(&data);
+                self.check_atlas(slot, y_start, y_end);
+            }
+            (true, Err(e)) => {
+                self.check_err = Some((
+                    "valid-write-atlas-ok".to_owned(),
+                    format!("valid atlas write failed: {e}"),
+                ));
+            }
+            (false, Ok(())) => {
+                self.check_err = Some((
+                    "invalid-write-atlas-rejected".to_owned(),
+                    format!("invalid atlas write slot={slot} {y_start}..{y_end} succeeded"),
+                ));
+            }
+            (false, Err(_)) => {}
+        }
+    }
+
+    fn check_atlas(&mut self, slot: usize, y_start: u32, y_end: u32) {
+        let mut full = Vec::new();
+        if let Err(e) = self
+            .reader
+            .read_slot_atlas_rows(slot, 0, ATLAS_MAX_H, &mut full)
+        {
+            self.check_err = Some((
+                "read-atlas-after-write".to_owned(),
+                format!("read atlas failed: {e}"),
+            ));
+        } else if full != self.expected_atlas[slot] {
+            self.check_err = Some((
+                "atlas-no-clobber".to_owned(),
+                format!("slot {slot} atlas bytes mismatch after writing {y_start}..{y_end}"),
+            ));
+        }
+    }
+
+    fn validate_and_read(&mut self, meta: FrameCommitMeta) {
+        if self.reader.layout().validate_commit(&meta).is_err() {
+            return;
+        }
+        // If validate_commit accepts `meta`, reading those instances and dirty rows MUST succeed!
+        let mut inst = Vec::new();
+        if let Err(e) =
+            self.reader
+                .read_slot_instances(meta.slot_idx as usize, meta.instance_count, &mut inst)
+        {
+            self.check_err = Some((
+                "validated-commit-instances-readable".to_owned(),
+                format!("validate_commit accepted {meta:?} but read_slot_instances failed: {e}"),
+            ));
+        }
+        let mut atlas = Vec::new();
+        if let Err(e) = self.reader.read_slot_atlas_rows(
+            meta.slot_idx as usize,
+            meta.atlas_dirty_y_start,
+            meta.atlas_dirty_y_end,
+            &mut atlas,
+        ) {
+            self.check_err = Some((
+                "validated-commit-atlas-readable".to_owned(),
+                format!("validate_commit accepted {meta:?} but read_slot_atlas_rows failed: {e}"),
+            ));
+        }
+    }
+
+    fn reopen_reader(&mut self) -> Result<(), Failure> {
+        let header_bytes = self.writer.layout().to_header().to_bytes();
+        match RingHeader::from_bytes(&header_bytes).and_then(|h| RingLayout::from_header(&h)) {
+            Ok(layout) if layout == *self.writer.layout() => {}
+            other => {
+                self.check_err = Some((
+                    "header-roundtrip".to_owned(),
+                    format!("header roundtrip failed: {other:?}"),
+                ));
+            }
+        }
+        let fd = self
+            .writer
+            .try_clone_fd()
+            .map_err(|e| Failure::assert("reclone-fd", format!("clone_fd failed: {e}")))?;
+        match ShmRingReader::from_fd(fd, self.writer.byte_size()) {
+            Ok(r) => self.reader = r,
+            Err(e) => {
+                self.check_err = Some((
+                    "reopen-reader".to_owned(),
+                    format!("ShmRingReader::from_fd failed: {e}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Host for ShmHost {
     type App = ShmApp;
     type Action = ShmAction;
@@ -80,48 +234,7 @@ impl Host for ShmHost {
         app.check_err = None;
         match action {
             ShmAction::WriteInstances { slot, count, fill } => {
-                let bytes = vec![fill; (count as usize) * INSTANCE_BYTE_SIZE];
-                let res = app.writer.write_slot_instances(slot, &bytes);
-                let should_ok = slot < RING_SLOTS && count <= MAX_INSTANCES;
-                match (should_ok, res) {
-                    (true, Ok(n)) => {
-                        if n != count {
-                            app.check_err = Some((
-                                "write-instance-count".to_owned(),
-                                format!("wrote {count} instances but returned {n}"),
-                            ));
-                        } else {
-                            app.expected_instances[slot] = bytes;
-                            let mut read_back = Vec::new();
-                            if let Err(e) =
-                                app.reader.read_slot_instances(slot, count, &mut read_back)
-                            {
-                                app.check_err = Some((
-                                    "read-instances-after-write".to_owned(),
-                                    format!("read failed: {e}"),
-                                ));
-                            } else if read_back != app.expected_instances[slot] {
-                                app.check_err = Some((
-                                    "instances-roundtrip".to_owned(),
-                                    format!("slot {slot} read back mismatch"),
-                                ));
-                            }
-                        }
-                    }
-                    (true, Err(e)) => {
-                        app.check_err = Some((
-                            "valid-write-instances-ok".to_owned(),
-                            format!("valid write failed: {e}"),
-                        ));
-                    }
-                    (false, Ok(n)) => {
-                        app.check_err = Some((
-                            "invalid-write-instances-rejected".to_owned(),
-                            format!("invalid write slot={slot} count={count} succeeded with {n}"),
-                        ));
-                    }
-                    (false, Err(_)) => {}
-                }
+                app.write_instances(slot, count, fill);
             }
             ShmAction::WriteAtlasRows {
                 slot,
@@ -129,49 +242,7 @@ impl Host for ShmHost {
                 y_end,
                 fill,
             } => {
-                let row_count = y_end.saturating_sub(y_start) as usize;
-                let data = vec![fill; row_count * (ATLAS_W as usize)];
-                let res = app
-                    .writer
-                    .write_slot_atlas_rows(slot, y_start, y_end, &data);
-                let should_ok = slot < RING_SLOTS && y_start <= y_end && y_end <= ATLAS_MAX_H;
-                match (should_ok, res) {
-                    (true, Ok(())) => {
-                        let start = (y_start * ATLAS_W) as usize;
-                        let end = (y_end * ATLAS_W) as usize;
-                        app.expected_atlas[slot][start..end].copy_from_slice(&data);
-                        let mut full = Vec::new();
-                        if let Err(e) =
-                            app.reader
-                                .read_slot_atlas_rows(slot, 0, ATLAS_MAX_H, &mut full)
-                        {
-                            app.check_err = Some((
-                                "read-atlas-after-write".to_owned(),
-                                format!("read atlas failed: {e}"),
-                            ));
-                        } else if full != app.expected_atlas[slot] {
-                            app.check_err = Some((
-                                "atlas-no-clobber".to_owned(),
-                                format!(
-                                    "slot {slot} atlas bytes mismatch after writing {y_start}..{y_end}"
-                                ),
-                            ));
-                        }
-                    }
-                    (true, Err(e)) => {
-                        app.check_err = Some((
-                            "valid-write-atlas-ok".to_owned(),
-                            format!("valid atlas write failed: {e}"),
-                        ));
-                    }
-                    (false, Ok(())) => {
-                        app.check_err = Some((
-                            "invalid-write-atlas-rejected".to_owned(),
-                            format!("invalid atlas write slot={slot} {y_start}..{y_end} succeeded"),
-                        ));
-                    }
-                    (false, Err(_)) => {}
-                }
+                app.write_atlas_rows(slot, y_start..y_end, fill);
             }
             ShmAction::ValidateAndReadCommit {
                 slot,
@@ -192,64 +263,9 @@ impl Host for ShmHost {
                     glass: PanelGlassSpec::default(),
                     wants_next_frame: false,
                 };
-                if app.reader.layout().validate_commit(&meta).is_ok() {
-                    // If validate_commit accepts `meta`, reading those instances and dirty rows MUST succeed!
-                    let mut inst = Vec::new();
-                    if let Err(e) = app.reader.read_slot_instances(
-                        meta.slot_idx as usize,
-                        meta.instance_count,
-                        &mut inst,
-                    ) {
-                        app.check_err = Some((
-                            "validated-commit-instances-readable".to_owned(),
-                            format!(
-                                "validate_commit accepted {meta:?} but read_slot_instances failed: {e}"
-                            ),
-                        ));
-                    }
-                    let mut atlas = Vec::new();
-                    if let Err(e) = app.reader.read_slot_atlas_rows(
-                        meta.slot_idx as usize,
-                        meta.atlas_dirty_y_start,
-                        meta.atlas_dirty_y_end,
-                        &mut atlas,
-                    ) {
-                        app.check_err = Some((
-                            "validated-commit-atlas-readable".to_owned(),
-                            format!(
-                                "validate_commit accepted {meta:?} but read_slot_atlas_rows failed: {e}"
-                            ),
-                        ));
-                    }
-                }
+                app.validate_and_read(meta);
             }
-            ShmAction::ReopenReader => {
-                let header_bytes = app.writer.layout().to_header().to_bytes();
-                match RingHeader::from_bytes(&header_bytes)
-                    .and_then(|h| RingLayout::from_header(&h))
-                {
-                    Ok(layout) if layout == *app.writer.layout() => {}
-                    other => {
-                        app.check_err = Some((
-                            "header-roundtrip".to_owned(),
-                            format!("header roundtrip failed: {other:?}"),
-                        ));
-                    }
-                }
-                let fd = app
-                    .writer
-                    .try_clone_fd()
-                    .map_err(|e| Failure::assert("reclone-fd", format!("clone_fd failed: {e}")))?;
-                match ShmRingReader::from_fd(fd, app.writer.byte_size()) {
-                    Ok(r) => app.reader = r,
-                    Err(e) => {
-                        app.check_err = Some((
-                            "reopen-reader".to_owned(),
-                            format!("ShmRingReader::from_fd failed: {e}"),
-                        ));
-                    }
-                }
-            }
+            ShmAction::ReopenReader => app.reopen_reader()?,
         }
         Ok(())
     }
@@ -264,6 +280,19 @@ impl Host for ShmHost {
 }
 
 pub struct ShmRingTest;
+
+fn instances(slot: usize, count: u32, fill: u8) -> Choice<ShmAction> {
+    Choice::exact(ShmAction::WriteInstances { slot, count, fill })
+}
+
+fn atlas_rows(slot: usize, y_start: u32, y_end: u32, fill: u8) -> Choice<ShmAction> {
+    Choice::exact(ShmAction::WriteAtlasRows {
+        slot,
+        y_start,
+        y_end,
+        fill,
+    })
+}
 
 impl Test for ShmRingTest {
     type State = ();
@@ -290,70 +319,20 @@ impl Test for ShmRingTest {
         Hosts::new().host("shm", ShmHost)
     }
 
-    fn state(&self) -> () {}
+    fn state(&self) {}
 
     fn choices(&self, _w: &World<'_, ()>) -> Vec<Choice<ShmAction>> {
         vec![
-            Choice::exact(ShmAction::WriteInstances {
-                slot: 0,
-                count: 0,
-                fill: 0xAA,
-            }),
-            Choice::exact(ShmAction::WriteInstances {
-                slot: 0,
-                count: 3,
-                fill: 0x11,
-            })
-            .weight(2),
-            Choice::exact(ShmAction::WriteInstances {
-                slot: 1,
-                count: 8,
-                fill: 0x22,
-            })
-            .weight(2),
-            Choice::exact(ShmAction::WriteInstances {
-                slot: 0,
-                count: 9,
-                fill: 0x33,
-            }),
-            Choice::exact(ShmAction::WriteInstances {
-                slot: 2,
-                count: 1,
-                fill: 0x44,
-            }),
-            Choice::exact(ShmAction::WriteAtlasRows {
-                slot: 0,
-                y_start: 0,
-                y_end: 4,
-                fill: 0x55,
-            })
-            .weight(2),
-            Choice::exact(ShmAction::WriteAtlasRows {
-                slot: 0,
-                y_start: 4,
-                y_end: 16,
-                fill: 0x66,
-            })
-            .weight(2),
-            Choice::exact(ShmAction::WriteAtlasRows {
-                slot: 1,
-                y_start: 2,
-                y_end: 10,
-                fill: 0x77,
-            })
-            .weight(2),
-            Choice::exact(ShmAction::WriteAtlasRows {
-                slot: 0,
-                y_start: 10,
-                y_end: 6,
-                fill: 0x88,
-            }),
-            Choice::exact(ShmAction::WriteAtlasRows {
-                slot: 0,
-                y_start: 0,
-                y_end: 17,
-                fill: 0x99,
-            }),
+            instances(0, 0, 0xAA),
+            instances(0, 3, 0x11).weight(2),
+            instances(1, 8, 0x22).weight(2),
+            instances(0, 9, 0x33),
+            instances(2, 1, 0x44),
+            atlas_rows(0, 0, 4, 0x55).weight(2),
+            atlas_rows(0, 4, 16, 0x66).weight(2),
+            atlas_rows(1, 2, 10, 0x77).weight(2),
+            atlas_rows(0, 10, 6, 0x88),
+            atlas_rows(0, 0, 17, 0x99),
             Choice::exact(ShmAction::ValidateAndReadCommit {
                 slot: 0,
                 instance_count: 4,
