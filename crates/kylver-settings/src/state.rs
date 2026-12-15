@@ -75,7 +75,7 @@ pub struct SettingsState {
     pub host: Arc<dyn KylverSettingsHost>,
     /// Live derived visual look bundle (`KylverLook::from_tokens_with_focus`).
     pub look: KylverLook,
-    /// Cached active theme snapshot.
+    /// Unmodified active palette, also used as the starting point for App Sync previews.
     pub theme_snapshot: ThemeSnapshot,
     /// Cached Theme Library entries (built-in + custom `.toml` themes).
     pub theme_catalog: Vec<ThemeCatalogEntry>,
@@ -707,7 +707,8 @@ fn build_look(snapshot: &ThemeSnapshot, shell: &ShellConfig, window_active: bool
         .scrollbars
         .expand_on_hover
         .then_some(shell.scrollbars.hover_width as f32);
-    KylverLook::from_tokens_with_focus(&snapshot.tokens, window_active)
+    let theme = shell.shell_theme(snapshot.clone());
+    KylverLook::from_tokens_with_focus(&theme.tokens, window_active)
         .with_scrollbar_hover_width(hover_width)
 }
 

@@ -1,4 +1,45 @@
 use super::*;
+use kylver_tokens::ThemeTone;
+
+#[test]
+fn shell_theme_variants_follow_previews_and_reload_without_tinting_sync_inputs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = ServicePaths::in_dir(dir.path());
+    let hub = ServiceHub::with_paths(paths.clone());
+    let base = hub.apply_theme_preset("nord").expect("set nord");
+    let wakeups = count_wakeups(&hub, &[ServiceSlice::Theme]);
+    hub.update_config(|cfg| {
+        cfg.theme_variants.insert("nord".into(), ThemeTone::Darker);
+        cfg.theme_variants
+            .insert("kylver-light".into(), ThemeTone::Contrast);
+    })
+    .expect("save variants");
+    let darker = hub.snapshot().theme;
+    assert!(darker.revision > base.revision);
+    assert_eq!(darker.tokens, base.tokens.with_tone(ThemeTone::Darker));
+    let reloaded = hub.reload_theme();
+    assert_eq!(reloaded, darker);
+    assert_eq!(wakeups.load(Ordering::Acquire), 1);
+    let restarted = ServiceHub::with_paths(paths);
+    assert_eq!(restarted.snapshot().theme.tokens, darker.tokens);
+
+    let preview = hub
+        .preview_theme_preset(Some("kylver-light"))
+        .expect("preview");
+    let light = preset_by_name("kylver-light").expect("light preset");
+    assert_eq!(preview.tokens, light.with_tone(ThemeTone::Contrast));
+    assert_eq!(hub.inner.sync_runtime_inputs().tokens, base.tokens);
+    let restored = hub.preview_theme_preset(None).expect("restore");
+    assert_eq!(restored.tokens, darker.tokens);
+    assert!(restored.revision > preview.revision);
+    assert_eq!(wakeups.load(Ordering::Acquire), 3);
+
+    hub.set_config(ShellConfig::default());
+    assert_eq!(hub.snapshot().theme.tokens, base.tokens);
+    hub.reload_config();
+    assert_eq!(hub.snapshot().theme.tokens, darker.tokens);
+    assert_eq!(wakeups.load(Ordering::Acquire), 5);
+}
 
 #[test]
 fn service_hub_hot_reloads_shell_toml_and_persists_pins_in_tempdir() {

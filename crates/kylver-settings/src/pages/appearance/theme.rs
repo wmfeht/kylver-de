@@ -14,7 +14,11 @@ use crate::controls::{
 };
 
 use crate::host::{ThemeCatalogEntry, format_theme_display_name};
+use crate::pages::tone::tone_selector;
 use crate::state::{SettingsState, ThemeFilter};
+
+pub(super) const VARIANT_KEYWORDS: &str =
+    "shell theme variant default darker lighter contrast tone settings";
 
 pub(super) fn catalog_matches(state: &SettingsState, needle: &str) -> bool {
     needle.is_empty()
@@ -36,6 +40,9 @@ pub(super) fn theme_card_section(
 
     if matches("current theme active palette swatch theme.toml edit") {
         rows.push(Some(current_theme(state, look)));
+    }
+    if matches(VARIANT_KEYWORDS) {
+        rows.push(Some(theme_variant(state, look)));
     }
     if matches("desktop wallpaper background image fit cover contain stretch center picker clear") {
         rows.push(Some(wallpaper(look, tokens)));
@@ -89,6 +96,24 @@ pub(super) fn theme_card_section(
     group_card(look, rows)
 }
 
+fn theme_variant(state: &SettingsState, look: &KylverLook) -> El {
+    let slug = &state.theme_snapshot.active_preset;
+    option_row(
+        look,
+        RowSpec::new(
+            "shell-theme-variant",
+            "Shell theme variant",
+            "Adjust the shell and Settings for this theme. Synced apps use their own tone.",
+        ),
+        tone_selector(
+            look,
+            "appearance-theme-variant",
+            state.shell_config.theme_variant(slug),
+            SettingsState::set_theme_variant,
+        ),
+    )
+}
+
 fn current_theme(state: &SettingsState, look: &KylverLook) -> El {
     let tokens = &state.theme_snapshot.tokens;
     let display_name = format_theme_display_name(&state.theme_snapshot.active_preset);
@@ -117,7 +142,7 @@ fn current_theme(state: &SettingsState, look: &KylverLook) -> El {
         RowSpec::new(
             "current-theme",
             "Current theme",
-            "Active Kylver palette mirrored live to compositor SSD, shell chrome, and desktop portal.",
+            "Base palette for the shell, window decorations, and desktop portal.",
         ),
         preview,
     )

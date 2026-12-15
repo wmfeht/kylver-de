@@ -517,11 +517,12 @@ fn build_native_locker(cli: &Cli) -> (NativeSessionLocker, String) {
     } else {
         ShellConfig::load_default()
     };
-    let theme_tokens = if cli.no_watchers {
-        ThemeService::offline().snapshot().tokens
+    let theme = if cli.no_watchers {
+        ThemeService::offline()
     } else {
-        ThemeService::load_default().snapshot().tokens
+        ThemeService::load_default()
     };
+    let theme_tokens = shell_cfg.shell_theme(theme.snapshot()).tokens;
     let battery = if cli.no_watchers {
         BatterySnapshot::default()
     } else {

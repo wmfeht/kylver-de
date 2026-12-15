@@ -31,7 +31,7 @@ pub const SEARCH_KEYWORDS: &str = "appearance theme preset custom library palett
 /// Returns `true` if `needle` (already lowercased) matches any setting or theme on this page.
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
-    if needle.is_empty() || SEARCH_KEYWORDS.contains(needle) {
+    if SEARCH_KEYWORDS.contains(needle) || theme::VARIANT_KEYWORDS.contains(needle) {
         return true;
     }
     state.theme_catalog.iter().any(|entry| {

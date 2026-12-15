@@ -1,7 +1,7 @@
 //! Kylver shell configuration (`~/.config/kylver/shell.toml`) with atomic persistence and safe
 //! defaults.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -9,7 +9,7 @@ pub use kylver_core::{
     DEFAULT_WORKSPACE_COUNT, LidCloseAction, MAX_WORKSPACE_COUNT, MIN_WORKSPACE_COUNT,
     PowerButtonAction, clamp_workspace_count,
 };
-use kylver_tokens::{XdgEnv, kylver_data_file_candidates};
+use kylver_tokens::{ThemeSnapshot, ThemeTone, XdgEnv, kylver_data_file_candidates};
 use serde::{Deserialize, Serialize};
 
 use crate::ServiceError;
@@ -270,6 +270,9 @@ pub struct ShellConfig {
     /// `kylver.workspaces` bar widget.
     #[serde(default = "default_workspace_count")]
     pub workspace_count: u32,
+    /// Shell and Settings palette variants keyed by canonical theme slug.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub theme_variants: BTreeMap<String, ThemeTone>,
     /// General shell preferences (such as preferred text editor).
     pub general: GeneralConfig,
     /// Status bar behavior and visual configuration.
@@ -296,6 +299,7 @@ impl Default for ShellConfig {
     fn default() -> Self {
         Self {
             workspace_count: DEFAULT_WORKSPACE_COUNT,
+            theme_variants: BTreeMap::new(),
             general: GeneralConfig::default(),
             bar: BarConfig::default(),
             launcher: LauncherConfig::default(),
@@ -311,6 +315,23 @@ impl Default for ShellConfig {
 }
 
 impl ShellConfig {
+    /// Returns the remembered shell variant, falling back to the authored palette.
+    #[must_use]
+    pub fn theme_variant(&self, slug: &str) -> ThemeTone {
+        self.theme_variants.get(slug).copied().unwrap_or_default()
+    }
+
+    /// Derives a presentation snapshot from the unmodified theme (including live previews).
+    /// App Sync always works from the original committed tokens.
+    #[must_use]
+    pub fn shell_theme(&self, mut base: ThemeSnapshot) -> ThemeSnapshot {
+        let tone = self.theme_variant(&base.active_preset);
+        if tone != ThemeTone::Default {
+            base.tokens = base.tokens.with_tone(tone);
+        }
+        base
+    }
+
     /// Resolves the default user configuration path: `$XDG_CONFIG_HOME/kylver/shell.toml` or
     /// `~/.config/kylver/shell.toml`.
     #[must_use]
@@ -458,6 +479,7 @@ impl ShellConfig {
     pub fn normalized(self) -> Self {
         Self {
             workspace_count: clamp_workspace_count(self.workspace_count),
+            theme_variants: self.theme_variants,
             general: self.general.normalized(),
             bar: self.bar.normalized(),
             launcher: self.launcher.normalized(),
