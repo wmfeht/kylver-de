@@ -106,34 +106,29 @@ pub(crate) struct ValidatedImageHeader {
     pub channels: usize,
 }
 
-#[must_use]
-pub(crate) fn validate_image_data_header(
-    width: i32,
-    height: i32,
-    rowstride: i32,
-    has_alpha: bool,
-    bits_per_sample: i32,
-    channels: i32,
-    data_len: usize,
-) -> Option<ValidatedImageHeader> {
-    if data_len > MAX_IMAGE_DATA_BYTES {
-        return None;
+impl RawImageData {
+    /// Accept a separate length so D-Bus can validate before copying the payload.
+    #[must_use]
+    pub(super) fn validate_header(&self, data_len: usize) -> Option<ValidatedImageHeader> {
+        if data_len > MAX_IMAGE_DATA_BYTES {
+            return None;
+        }
+        let width = u32::try_from(self.width).ok()?;
+        let height = u32::try_from(self.height).ok()?;
+        let dimensions = 1..=MAX_IMAGE_DATA_DIM;
+        if !dimensions.contains(&width) || !dimensions.contains(&height) {
+            return None;
+        }
+        let channels = validated_channels(self.bits_per_sample, self.channels, self.has_alpha)?;
+        let rowstride = usize::try_from(self.rowstride).ok()?;
+        let header = ValidatedImageHeader {
+            width,
+            height,
+            rowstride,
+            channels,
+        };
+        (data_len >= header.required_len()?).then_some(header)
     }
-    let width = u32::try_from(width).ok()?;
-    let height = u32::try_from(height).ok()?;
-    let dimensions = 1..=MAX_IMAGE_DATA_DIM;
-    if !dimensions.contains(&width) || !dimensions.contains(&height) {
-        return None;
-    }
-    let channels = validated_channels(bits_per_sample, channels, has_alpha)?;
-    let rowstride = usize::try_from(rowstride).ok()?;
-    let header = ValidatedImageHeader {
-        width,
-        height,
-        rowstride,
-        channels,
-    };
-    (data_len >= header.required_len()?).then_some(header)
 }
 
 fn validated_channels(bits_per_sample: i32, channels: i32, has_alpha: bool) -> Option<usize> {
@@ -208,15 +203,7 @@ fn source_range(index: usize, src: usize, dst: usize) -> std::ops::Range<usize> 
 /// `<= 128px` RGBA8888 [`NotificationImageData`].
 #[must_use]
 pub fn validate_and_downsample_image_data(raw: &RawImageData) -> Option<NotificationImageData> {
-    let hdr = validate_image_data_header(
-        raw.width,
-        raw.height,
-        raw.rowstride,
-        raw.has_alpha,
-        raw.bits_per_sample,
-        raw.channels,
-        raw.data.len(),
-    )?;
+    let hdr = raw.validate_header(raw.data.len())?;
     let width = hdr.width;
     let height = hdr.height;
     let w_usize = usize::try_from(width).ok()?;
