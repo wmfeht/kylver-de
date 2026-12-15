@@ -217,20 +217,14 @@ impl DecorationAnimator {
         let mut changed = false;
         for entry in self.windows.values_mut() {
             let outcome = entry.step(dt);
-            if outcome.still_moving {
-                any_spring = true;
-            }
-            if outcome.changed {
-                changed = true;
-            }
+            any_spring |= outcome.still_moving;
+            changed |= outcome.changed;
             if animations_enabled && entry.last_resolved.has_continuous_animation() {
                 any_continuous = true;
             }
         }
         self.any_continuous = any_continuous;
-        if any_continuous != prev_any_continuous {
-            changed = true;
-        }
+        changed |= any_continuous != prev_any_continuous;
         if any_continuous && dt > 0.0 {
             self.elapsed_secs = (self.elapsed_secs + dt).rem_euclid(3600.0);
             changed = true;
@@ -299,103 +293,22 @@ fn blend_decoration(a: &ResolvedDecoration, b: &ResolvedDecoration, t: f32) -> R
         lerp(a.radii[3], b.radii[3], t),
     ];
 
-    let border_count = a.borders.len().max(b.borders.len());
-    let mut borders = Vec::with_capacity(border_count);
-    for i in 0..border_count {
-        match (a.borders.get(i), b.borders.get(i)) {
-            (Some(ba), Some(bb)) => borders.push(blend_border(ba, bb, t)),
-            (Some(ba), None) => {
-                let mut faded = ba.clone();
-                faded.opacity *= 1.0 - t;
-                if faded.opacity > 1e-4 {
-                    borders.push(faded);
-                }
-            }
-            (None, Some(bb)) => {
-                let mut faded = bb.clone();
-                faded.opacity *= t;
-                if faded.opacity > 1e-4 {
-                    borders.push(faded);
-                }
-            }
-            (None, None) => {}
-        }
-    }
-
-    let shadow_count = a.shadows.len().max(b.shadows.len());
-    let mut shadows = Vec::with_capacity(shadow_count);
-    for i in 0..shadow_count {
-        match (a.shadows.get(i), b.shadows.get(i)) {
-            (Some(sa), Some(sb)) => shadows.push(ResolvedShadowLayer {
-                x: lerp(sa.x, sb.x, t),
-                y: lerp(sa.y, sb.y, t),
-                blur: lerp(sa.blur, sb.blur, t).max(0.0),
-                spread: lerp(sa.spread, sb.spread, t),
-                color: lerp_color(sa.color, sb.color, t),
-                opacity: lerp(sa.opacity, sb.opacity, t).clamp(0.0, 1.0),
-                punch_out: sb.punch_out,
-            }),
-            (Some(sa), None) => {
-                let mut faded = *sa;
-                faded.opacity *= 1.0 - t;
-                if faded.opacity > 1e-4 {
-                    shadows.push(faded);
-                }
-            }
-            (None, Some(sb)) => {
-                let mut faded = *sb;
-                faded.opacity *= t;
-                if faded.opacity > 1e-4 {
-                    shadows.push(faded);
-                }
-            }
-            (None, None) => {}
-        }
-    }
-
-    let glow_count = a.glows.len().max(b.glows.len());
-    let mut glows = Vec::with_capacity(glow_count);
-    for i in 0..glow_count {
-        match (a.glows.get(i), b.glows.get(i)) {
-            (Some(ga), Some(gb)) if ga.placement == gb.placement => glows.push(ResolvedGlowLayer {
-                placement: gb.placement,
-                x: lerp(ga.x, gb.x, t),
-                y: lerp(ga.y, gb.y, t),
-                blur: lerp(ga.blur, gb.blur, t).max(0.0),
-                spread: lerp(ga.spread, gb.spread, t),
-                color: lerp_color(ga.color, gb.color, t),
-                opacity: lerp(ga.opacity, gb.opacity, t).clamp(0.0, 1.0),
-                pulse: gb.pulse,
-            }),
-            (Some(ga), Some(gb)) => {
-                let mut out_a = *ga;
-                out_a.opacity *= 1.0 - t;
-                if out_a.opacity > 1e-4 {
-                    glows.push(out_a);
-                }
-                let mut in_b = *gb;
-                in_b.opacity *= t;
-                if in_b.opacity > 1e-4 {
-                    glows.push(in_b);
-                }
-            }
-            (Some(ga), None) => {
-                let mut faded = *ga;
-                faded.opacity *= 1.0 - t;
-                if faded.opacity > 1e-4 {
-                    glows.push(faded);
-                }
-            }
-            (None, Some(gb)) => {
-                let mut faded = *gb;
-                faded.opacity *= t;
-                if faded.opacity > 1e-4 {
-                    glows.push(faded);
-                }
-            }
-            (None, None) => {}
-        }
-    }
+    let blend = Blend(t);
+    let borders = blend.layers(
+        (&a.borders, &b.borders),
+        |x, y| Some(blend_border(x, y, t)),
+        |b| &mut b.opacity,
+    );
+    let shadows = blend.layers(
+        (&a.shadows, &b.shadows),
+        |x, y| Some(blend.shadow(x, y)),
+        |s| &mut s.opacity,
+    );
+    let glows = blend.layers(
+        (&a.glows, &b.glows),
+        |x, y| blend.glow(x, y),
+        |g| &mut g.opacity,
+    );
 
     ResolvedDecoration {
         enabled: b.enabled,
@@ -407,6 +320,80 @@ fn blend_decoration(a: &ResolvedDecoration, b: &ResolvedDecoration, t: f32) -> R
         transition_enabled: b.transition_enabled,
         spring_stiffness: b.spring_stiffness,
         spring_damping: b.spring_damping,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Blend(f32);
+
+impl Blend {
+    // Pair layers by index. Incompatible pairs fade out then in, in paint order.
+    fn layers<L: Clone>(
+        self,
+        (from, to): (&[L], &[L]),
+        interpolate: impl Fn(&L, &L) -> Option<L>,
+        opacity: impl Fn(&mut L) -> &mut f32,
+    ) -> Vec<L> {
+        let count = from.len().max(to.len());
+        let mut layers = Vec::with_capacity(count);
+        for i in 0..count {
+            let old = from.get(i);
+            let new = to.get(i);
+            if let Some(layer) = old.zip(new).and_then(|(a, b)| interpolate(a, b)) {
+                layers.push(layer);
+                continue;
+            }
+            if let Some(layer) = old {
+                push_faded(&mut layers, layer.clone(), 1.0 - self.0, &opacity);
+            }
+            if let Some(layer) = new {
+                push_faded(&mut layers, layer.clone(), self.0, &opacity);
+            }
+        }
+        layers
+    }
+
+    fn shadow(self, a: &ResolvedShadowLayer, b: &ResolvedShadowLayer) -> ResolvedShadowLayer {
+        let t = self.0;
+        ResolvedShadowLayer {
+            x: lerp(a.x, b.x, t),
+            y: lerp(a.y, b.y, t),
+            blur: lerp(a.blur, b.blur, t).max(0.0),
+            spread: lerp(a.spread, b.spread, t),
+            color: lerp_color(a.color, b.color, t),
+            opacity: lerp(a.opacity, b.opacity, t).clamp(0.0, 1.0),
+            punch_out: b.punch_out,
+        }
+    }
+
+    fn glow(self, a: &ResolvedGlowLayer, b: &ResolvedGlowLayer) -> Option<ResolvedGlowLayer> {
+        if a.placement != b.placement {
+            return None;
+        }
+        let t = self.0;
+        Some(ResolvedGlowLayer {
+            placement: b.placement,
+            x: lerp(a.x, b.x, t),
+            y: lerp(a.y, b.y, t),
+            blur: lerp(a.blur, b.blur, t).max(0.0),
+            spread: lerp(a.spread, b.spread, t),
+            color: lerp_color(a.color, b.color, t),
+            opacity: lerp(a.opacity, b.opacity, t).clamp(0.0, 1.0),
+            pulse: b.pulse,
+        })
+    }
+}
+
+fn push_faded<L>(
+    layers: &mut Vec<L>,
+    mut layer: L,
+    factor: f32,
+    opacity: impl FnOnce(&mut L) -> &mut f32,
+) {
+    let alpha = opacity(&mut layer);
+    *alpha *= factor;
+    if *alpha > 1e-4 {
+        layers.push(layer);
     }
 }
 
@@ -528,29 +515,14 @@ mod tests {
     }
 
     fn dashed_decoration(transition_enabled: bool) -> ResolvedDecoration {
-        ResolvedDecoration {
-            enabled: true,
-            radii: [8.0; 4],
-            continuous_corners: true,
-            borders: vec![ResolvedBorderLayer {
-                widths: [2.0; 4],
-                placement: BorderPlacement::Outside,
-                inset: 0.0,
-                paint: ResolvedBorderPaint::Solid(Color::WHITE),
-                dash: Some(BorderDashSpec {
-                    dash: 8.0,
-                    gap: 4.0,
-                    phase: 0.0,
-                    speed: 24.0,
-                }),
-                opacity: 1.0,
-            }],
-            shadows: Vec::new(),
-            glows: Vec::new(),
-            transition_enabled,
-            spring_stiffness: 420.0,
-            spring_damping: 34.0,
-        }
+        let mut decoration = static_decoration(transition_enabled);
+        decoration.borders[0].dash = Some(BorderDashSpec {
+            dash: 8.0,
+            gap: 4.0,
+            phase: 0.0,
+            speed: 24.0,
+        });
+        decoration
     }
 
     fn pulse_glow_decoration(transition_enabled: bool) -> ResolvedDecoration {
@@ -580,6 +552,16 @@ mod tests {
         }
     }
 
+    fn assert_continuous(animator: &DecorationAnimator) {
+        assert!(animator.any_continuous);
+        assert!(animator.is_animating());
+    }
+
+    fn assert_idle(animator: &DecorationAnimator) {
+        assert!(!animator.any_continuous);
+        assert!(!animator.is_animating());
+    }
+
     #[test]
     fn new_window_with_continuous_decoration_sets_any_continuous_immediately() {
         for (name, dec) in [
@@ -590,29 +572,41 @@ mod tests {
             let mut animator = DecorationAnimator::new();
             let id = WindowId(1);
             assert!(animator.set_target(id, dec.clone(), true));
-            assert!(
-                animator.any_continuous,
-                "{name}: any_continuous must be true immediately after set_target"
-            );
-            assert!(
-                animator.is_animating(),
-                "{name}: is_animating() must be true immediately for new continuous window"
-            );
-            assert!(
-                animator.is_window_transitioning(id, true),
-                "{name}: is_window_transitioning(id, true) must match is_animating()"
-            );
+            assert_new_continuous(&animator, id, name);
 
             // When animations are disabled, a brand-new continuous window must not animate.
             let mut disabled_animator = DecorationAnimator::new();
             assert!(disabled_animator.set_target(id, dec, false));
-            assert!(
-                !disabled_animator.any_continuous,
-                "{name}: any_continuous must remain false when animations_enabled is false"
-            );
-            assert!(!disabled_animator.is_animating());
-            assert!(!disabled_animator.is_window_transitioning(id, false));
+            assert_new_disabled(&disabled_animator, id, name);
         }
+    }
+
+    fn assert_new_continuous(animator: &DecorationAnimator, id: WindowId, name: &str) {
+        assert!(
+            animator.any_continuous,
+            "{name}: any_continuous must be true immediately after set_target"
+        );
+        assert!(
+            animator.is_animating(),
+            "{name}: is_animating() must be true immediately for new continuous window"
+        );
+        assert!(
+            animator.is_window_transitioning(id, true),
+            "{name}: is_window_transitioning(id, true) must match is_animating()"
+        );
+    }
+
+    fn assert_new_disabled(disabled_animator: &DecorationAnimator, id: WindowId, name: &str) {
+        assert!(
+            !disabled_animator.any_continuous,
+            "{name}: any_continuous must remain false when animations_enabled is false"
+        );
+        assert!(!disabled_animator.is_animating());
+        assert!(!disabled_animator.is_window_transitioning(id, false));
+    }
+
+    fn change_target(animator: &mut DecorationAnimator, id: WindowId, target: ResolvedDecoration) {
+        assert!(animator.set_target(id, target, true));
     }
 
     #[test]
@@ -623,38 +617,33 @@ mod tests {
 
         // Start settled with static decoration.
         assert!(animator.set_target(w1, static_decoration(false), true));
-        assert!(!animator.any_continuous);
-        assert!(!animator.is_animating());
+        assert_idle(&animator);
 
         // 1. Snapped update (transition_enabled = false): no spring, yet is_animating() must
         //    immediately become true via any_continuous.
         assert!(animator.set_target(w1, conic_decoration(false), true));
-        assert!(animator.any_continuous);
-        assert!(animator.is_animating());
+        assert_continuous(&animator);
         assert!(animator.is_window_transitioning(w1, true));
 
         // 2. Snapped update back to static on the sole continuous window must immediately clear
         //    any_continuous and is_animating().
         assert!(animator.set_target(w1, static_decoration(false), true));
-        assert!(!animator.any_continuous);
-        assert!(!animator.is_animating());
+        assert_idle(&animator);
         assert!(!animator.is_window_transitioning(w1, true));
 
         // 3. Updating from disabled -> continuous (snapped) also activates any_continuous.
-        assert!(animator.set_target(w1, ResolvedDecoration::disabled(), true));
+        change_target(&mut animator, w1, ResolvedDecoration::disabled());
         assert!(!animator.is_animating());
-        assert!(animator.set_target(w1, dashed_decoration(true), true));
-        assert!(animator.any_continuous);
-        assert!(animator.is_animating());
+        change_target(&mut animator, w1, dashed_decoration(true));
+        assert_continuous(&animator);
         // Updating continuous -> disabled (snapped) clears any_continuous immediately.
-        assert!(animator.set_target(w1, ResolvedDecoration::disabled(), true));
-        assert!(!animator.any_continuous);
-        assert!(!animator.is_animating());
+        change_target(&mut animator, w1, ResolvedDecoration::disabled());
+        assert_idle(&animator);
 
         // 4. Spring-transitioned update static -> continuous -> static:
-        assert!(animator.set_target(w1, static_decoration(true), true));
+        change_target(&mut animator, w1, static_decoration(true));
         assert!(!animator.is_animating());
-        assert!(animator.set_target(w1, pulse_glow_decoration(true), true));
+        change_target(&mut animator, w1, pulse_glow_decoration(true));
         assert!(
             animator.is_animating(),
             "spring transition into continuous decoration must animate immediately"
@@ -663,24 +652,21 @@ mod tests {
         for _ in 0..180 {
             assert!(animator.step(1.0 / 60.0, true));
         }
-        assert!(animator.any_continuous);
-        assert!(animator.is_animating());
+        assert_continuous(&animator);
 
         // Add a second continuous window w2, then spring w1 back to static.
-        assert!(animator.set_target(w2, conic_decoration(false), true));
-        assert!(animator.set_target(w1, static_decoration(true), true));
+        change_target(&mut animator, w2, conic_decoration(false));
+        change_target(&mut animator, w1, static_decoration(true));
         assert!(animator.is_animating());
         for _ in 0..180 {
             assert!(animator.step(1.0 / 60.0, true));
         }
         // w2 is still continuous -> must remain animating.
-        assert!(animator.any_continuous);
-        assert!(animator.is_animating());
+        assert_continuous(&animator);
 
         // Snapping w2 back to static leaves zero continuous or springing windows.
         assert!(animator.set_target(w2, static_decoration(false), true));
-        assert!(!animator.any_continuous);
-        assert!(!animator.is_animating());
+        assert_idle(&animator);
     }
 
     #[test]
@@ -689,21 +675,16 @@ mod tests {
         let w1 = WindowId(7);
 
         assert!(animator.set_target(w1, conic_decoration(true), true));
-        assert!(animator.any_continuous);
-        assert!(animator.is_animating());
+        assert_continuous(&animator);
 
         // Spring back to static decoration (transition_enabled = true).
-        assert!(animator.set_target(w1, static_decoration(true), true));
+        change_target(&mut animator, w1, static_decoration(true));
         assert!(animator.is_animating());
 
         // On first step, conic border blends to solid target so continuous drops while spring
         // remains in flight until settled.
         assert!(animator.step(1.0 / 60.0, true));
-        assert!(!animator.any_continuous);
-        assert!(
-            animator.is_animating(),
-            "in-flight spring must keep is_animating() true even after continuous effect ends"
-        );
+        assert_spring_only(&animator);
 
         let mut settled = false;
         for _ in 0..240 {
@@ -713,8 +694,15 @@ mod tests {
             }
         }
         assert!(settled, "spring must settle to idle");
+        assert_idle(&animator);
+    }
+
+    fn assert_spring_only(animator: &DecorationAnimator) {
         assert!(!animator.any_continuous);
-        assert!(!animator.is_animating());
+        assert!(
+            animator.is_animating(),
+            "in-flight spring must keep is_animating() true even after continuous effect ends"
+        );
     }
 
     #[test]
@@ -724,21 +712,18 @@ mod tests {
         let conic = conic_decoration(false);
 
         assert!(animator.set_target(w1, conic.clone(), true));
-        assert!(animator.any_continuous);
-        assert!(animator.is_animating());
+        assert_continuous(&animator);
 
         // Same target with animations disabled must clear any_continuous and report change.
         assert!(animator.set_target(w1, conic.clone(), false));
-        assert!(!animator.any_continuous);
-        assert!(!animator.is_animating());
+        assert_idle(&animator);
 
         // Repeating with animations still disabled is a no-op.
         assert!(!animator.set_target(w1, conic.clone(), false));
 
         // Re-enabling animations with same target must restore any_continuous and report change.
         assert!(animator.set_target(w1, conic.clone(), true));
-        assert!(animator.any_continuous);
-        assert!(animator.is_animating());
+        assert_continuous(&animator);
         assert!(!animator.set_target(w1, conic, true));
     }
 
@@ -752,32 +737,31 @@ mod tests {
         assert!(animator.set_target(w_static, static_decoration(false), true));
         assert!(animator.set_target(w_conic, conic_decoration(false), true));
         assert!(animator.set_target(w_pulse, pulse_glow_decoration(false), true));
-        assert!(animator.any_continuous);
-        assert!(animator.is_animating());
+        assert_continuous(&animator);
 
         // Pruning a static window leaves continuous windows active.
         let live: HashSet<WindowId> = [w_conic, w_pulse].into_iter().collect();
         assert!(animator.prune_closed(&live));
-        assert!(animator.any_continuous);
-        assert!(animator.is_animating());
+        assert_continuous(&animator);
 
         // Pruning one of two continuous windows keeps any_continuous true.
         assert!(animator.prune_closed_with(|id| id == w_pulse));
-        assert!(animator.any_continuous);
-        assert!(animator.is_animating());
+        assert_continuous(&animator);
 
         // Pruning the last continuous window immediately clears any_continuous.
         assert!(animator.prune_closed_with(|_| false));
-        assert!(!animator.any_continuous);
-        assert!(!animator.is_animating());
+        assert_idle(&animator);
 
         // When animations are disabled, pruning another window must not spuriously activate
         // any_continuous even though a remaining window has a continuous decoration.
         assert!(animator.set_target(w_static, static_decoration(false), false));
         assert!(animator.set_target(w_conic, conic_decoration(false), false));
+        assert_disabled_prune(&mut animator, w_conic);
+    }
+
+    fn assert_disabled_prune(animator: &mut DecorationAnimator, w_conic: WindowId) {
         assert!(!animator.any_continuous);
         assert!(animator.prune_closed_with(|id| id == w_conic));
-        assert!(!animator.any_continuous);
-        assert!(!animator.is_animating());
+        assert_idle(animator);
     }
 }

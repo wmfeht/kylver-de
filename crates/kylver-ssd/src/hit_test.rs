@@ -243,15 +243,13 @@ pub fn compute_tab_strip_layout(
     let avail_w = (max_right - origin_x).max(0.0);
 
     let gap_count = tab_count.saturating_sub(1) as f32;
-    let effective_gap = if gap_count > 0.0 && avail_w > 0.0 {
-        let raw_total_gaps = metrics.tab_gap * gap_count;
-        if raw_total_gaps > avail_w * 0.25 {
-            (avail_w * 0.25 / gap_count).min(metrics.tab_gap)
-        } else {
-            metrics.tab_gap
-        }
-    } else {
+    // Cap gaps at a quarter of the available space, even for crowded strips.
+    let effective_gap = if !(gap_count > 0.0 && avail_w > 0.0) {
         0.0
+    } else if metrics.tab_gap * gap_count > avail_w * 0.25 {
+        (avail_w * 0.25 / gap_count).min(metrics.tab_gap)
+    } else {
+        metrics.tab_gap
     };
     let total_gaps = effective_gap * gap_count;
     let tab_w = ((avail_w - total_gaps) / (tab_count as f32)).max(0.0);
@@ -265,16 +263,14 @@ pub fn compute_tab_strip_layout(
         let x = (origin_x + (index as f32) * (tab_w + effective_gap)).min(max_right);
         let slot_w = tab_w.min((max_right - x).max(0.0));
         let rect = Rect::new(x, tab_y, slot_w, tab_h);
-        let close_button = if slot_w >= close_sz + close_pad * 2.0 + 8.0 {
-            Some(Rect::new(
+        let close_button = (slot_w >= close_sz + close_pad * 2.0 + 8.0).then(|| {
+            Rect::new(
                 x + slot_w - close_pad - close_sz,
                 tab_y + (tab_h - close_sz) * 0.5,
                 close_sz,
                 close_sz,
-            ))
-        } else {
-            None
-        };
+            )
+        });
         slots.push(TabSlotLayout {
             index,
             rect,
@@ -313,26 +309,24 @@ pub fn inverse_transform_point_with_y_offset(
     point_y: f32,
 ) -> Option<(f32, f32)> {
     let rect_y = pose.rect.y + offset_y;
-    if !point_x.is_finite()
-        || !point_y.is_finite()
-        || !pose.scale.is_finite()
-        || !pose.rotation.is_finite()
-        || !pose.opacity.is_finite()
-        || !pose.rect.x.is_finite()
-        || !rect_y.is_finite()
-        || !pose.rect.width.is_finite()
-        || !pose.rect.height.is_finite()
-        || !pose.anchor.x.is_finite()
-        || !pose.anchor.y.is_finite()
-    {
+    let inputs = [
+        point_x,
+        point_y,
+        pose.scale,
+        pose.rotation,
+        pose.opacity,
+        pose.rect.x,
+        rect_y,
+        pose.rect.width,
+        pose.rect.height,
+        pose.anchor.x,
+        pose.anchor.y,
+    ];
+    if !inputs.into_iter().all(f32::is_finite) {
         return None;
     }
 
-    if pose.scale <= f32::EPSILON
-        || pose.opacity <= 0.0
-        || pose.rect.width <= 0.0
-        || pose.rect.height <= 0.0
-    {
+    if !has_visible_extent(pose) {
         return None;
     }
 
@@ -351,10 +345,66 @@ pub fn inverse_transform_point_with_y_offset(
     let local_x = unrotated_x / pose.scale + anchor_local_x;
     let local_y = unrotated_y / pose.scale + anchor_local_y;
 
-    if local_x >= 0.0 && local_x < pose.rect.width && local_y >= 0.0 && local_y < pose.rect.height {
-        Some((local_x, local_y))
-    } else {
-        None
+    let point = LocalPoint {
+        x: local_x,
+        y: local_y,
+    };
+    point
+        .inside_local_bounds(pose.rect)
+        .then_some((local_x, local_y))
+}
+
+fn has_visible_extent(pose: &WindowPose) -> bool {
+    pose.scale > f32::EPSILON
+        && pose.opacity > 0.0
+        && pose.rect.width > 0.0
+        && pose.rect.height > 0.0
+}
+
+#[derive(Clone, Copy)]
+struct LocalPoint {
+    x: f32,
+    y: f32,
+}
+
+impl LocalPoint {
+    fn inside_local_bounds(self, rect: Rect) -> bool {
+        (0.0..rect.width).contains(&self.x) && (0.0..rect.height).contains(&self.y)
+    }
+
+    fn valid_for(self, geom: &SsdHitGeometry) -> bool {
+        [self.x, self.y, geom.width, geom.height]
+            .into_iter()
+            .all(f32::is_finite)
+            && self.inside_local_bounds(Rect::new(0.0, 0.0, geom.width, geom.height))
+    }
+
+    fn hits(self, button: Option<Rect>) -> bool {
+        button.is_some_and(|rect| rect.contains(self.x, self.y))
+    }
+
+    fn titlebar_zone(self, layout: TitlebarLayout) -> SsdHitZone {
+        if self.hits(layout.close_button) {
+            SsdHitZone::ButtonClose
+        } else if self.hits(layout.maximize_button) {
+            SsdHitZone::ButtonMaximize
+        } else if self.hits(layout.float_button) {
+            SsdHitZone::ButtonFloat
+        } else {
+            SsdHitZone::TitlebarDrag
+        }
+    }
+
+    fn tab_zone(self, slots: &[TabSlotLayout]) -> SsdHitZone {
+        for slot in slots {
+            if self.hits(slot.close_button) {
+                return SsdHitZone::TabClose(slot.index);
+            }
+            if slot.rect.contains(self.x, self.y) {
+                return SsdHitZone::TabSelect(slot.index);
+            }
+        }
+        SsdHitZone::TitlebarDrag
     }
 }
 
@@ -387,17 +437,11 @@ pub fn is_local_point_in_client_area(
     local_x: f32,
     local_y: f32,
 ) -> bool {
-    let width = geom.width;
-    let height = geom.height;
-    if !local_x.is_finite()
-        || !local_y.is_finite()
-        || !width.is_finite()
-        || !height.is_finite()
-        || local_x < 0.0
-        || local_x >= width
-        || local_y < 0.0
-        || local_y >= height
-    {
+    let point = LocalPoint {
+        x: local_x,
+        y: local_y,
+    };
+    if !point.valid_for(geom) {
         return false;
     }
 
@@ -405,7 +449,7 @@ pub fn is_local_point_in_client_area(
         return true;
     }
 
-    if detect_resize_edge(geom, metrics, local_x, local_y).is_some() {
+    if detect_resize_edge(geom, metrics, point).is_some() {
         return false;
     }
 
@@ -442,17 +486,11 @@ pub fn hit_test_window_geometry_local(
     local_x: f32,
     local_y: f32,
 ) -> Option<SsdHitZone> {
-    let width = geom.width;
-    let height = geom.height;
-    if !local_x.is_finite()
-        || !local_y.is_finite()
-        || !width.is_finite()
-        || !height.is_finite()
-        || local_x < 0.0
-        || local_x >= width
-        || local_y < 0.0
-        || local_y >= height
-    {
+    let point = LocalPoint {
+        x: local_x,
+        y: local_y,
+    };
+    if !point.valid_for(geom) {
         return None;
     }
 
@@ -460,66 +498,28 @@ pub fn hit_test_window_geometry_local(
         return Some(SsdHitZone::ClientArea);
     }
 
-    if let Some(edge) = detect_resize_edge(geom, metrics, local_x, local_y) {
+    if let Some(edge) = detect_resize_edge(geom, metrics, point) {
         return Some(SsdHitZone::BorderResize(edge));
     }
 
     let insets = metrics.insets(geom.style, geom.state);
-    match geom.style {
-        DecorationStyle::None | DecorationStyle::TilingBorder => Some(SsdHitZone::ClientArea),
-        DecorationStyle::FloatingTitlebar => {
-            if local_y < insets.top {
-                let layout = compute_titlebar_layout(width, geom.state, metrics);
-                if layout
-                    .close_button
-                    .is_some_and(|r| r.contains(local_x, local_y))
-                {
-                    return Some(SsdHitZone::ButtonClose);
-                }
-                if layout
-                    .maximize_button
-                    .is_some_and(|r| r.contains(local_x, local_y))
-                {
-                    return Some(SsdHitZone::ButtonMaximize);
-                }
-                if layout
-                    .float_button
-                    .is_some_and(|r| r.contains(local_x, local_y))
-                {
-                    return Some(SsdHitZone::ButtonFloat);
-                }
-                Some(SsdHitZone::TitlebarDrag)
-            } else {
-                Some(SsdHitZone::ClientArea)
-            }
+    let zone = match geom.style {
+        DecorationStyle::FloatingTitlebar if local_y < insets.top => {
+            point.titlebar_zone(compute_titlebar_layout(geom.width, geom.state, metrics))
         }
-        DecorationStyle::TabStrip => {
-            if local_y < insets.top {
-                let slots = compute_tab_strip_layout(width, geom.state, tab_count, metrics);
-                for slot in &slots {
-                    if slot
-                        .close_button
-                        .is_some_and(|r| r.contains(local_x, local_y))
-                    {
-                        return Some(SsdHitZone::TabClose(slot.index));
-                    }
-                    if slot.rect.contains(local_x, local_y) {
-                        return Some(SsdHitZone::TabSelect(slot.index));
-                    }
-                }
-                Some(SsdHitZone::TitlebarDrag)
-            } else {
-                Some(SsdHitZone::ClientArea)
-            }
+        DecorationStyle::TabStrip if local_y < insets.top => {
+            let slots = compute_tab_strip_layout(geom.width, geom.state, tab_count, metrics);
+            point.tab_zone(&slots)
         }
-    }
+        _ => SsdHitZone::ClientArea,
+    };
+    Some(zone)
 }
 
 fn detect_resize_edge(
     geom: &SsdHitGeometry,
     metrics: &SsdMetrics,
-    local_x: f32,
-    local_y: f32,
+    point: LocalPoint,
 ) -> Option<ResizeEdge> {
     if geom.is_maximized || geom.style == DecorationStyle::None {
         return None;
@@ -527,50 +527,84 @@ fn detect_resize_edge(
 
     let width = geom.width;
     let height = geom.height;
-    let bw = metrics.border_width(geom.state);
-    let (side_band, top_band, bottom_band, corner_span) = if geom.is_floating {
-        let side = metrics.resize_handle_thickness.max(bw);
-        // Keep the top grab band strictly above titlebar buttons & tab pills.
-        let top = bw.max(4.0);
-        (side, top, side, (side * 2.0).max(12.0))
-    } else {
-        (bw, bw, bw, (bw * 4.0).max(8.0))
+    let bands = ResizeBands::for_window(geom, metrics);
+    let side_band = bands.side.min(width * 0.5);
+    let top_band = bands.top.min(height * 0.5);
+    let bottom_band = bands.side.min(height * 0.5);
+
+    let horizontal = ResizeAxis {
+        position: point.x,
+        extent: width,
+        corner_span: bands.corner_span,
+        start: point.x < side_band,
+        end: point.x >= width - side_band,
     };
-
-    let side_band = side_band.min(width * 0.5);
-    let top_band = top_band.min(height * 0.5);
-    let bottom_band = bottom_band.min(height * 0.5);
-
-    let on_left = local_x < side_band;
-    let on_right = local_x >= width - side_band;
-    let on_top = local_y < top_band;
-    let on_bottom = local_y >= height - bottom_band;
-
-    if !on_left && !on_right && !on_top && !on_bottom {
+    let vertical = ResizeAxis {
+        position: point.y,
+        extent: height,
+        corner_span: bands.corner_span,
+        start: point.y < top_band,
+        end: point.y >= height - bottom_band,
+    };
+    if !horizontal.in_band() && !vertical.in_band() {
         return None;
     }
 
-    let mut left = on_left || local_x < corner_span;
-    let mut right = on_right || local_x >= width - corner_span;
-    let mut top = on_top || local_y < corner_span;
-    let mut bottom = on_bottom || local_y >= height - corner_span;
-
-    if left && right {
-        if local_x < width * 0.5 {
-            right = false;
-        } else {
-            left = false;
-        }
-    }
-    if top && bottom {
-        if local_y < height * 0.5 {
-            bottom = false;
-        } else {
-            top = false;
-        }
-    }
-
+    let (left, right) = horizontal.with_corners();
+    let (top, bottom) = vertical.with_corners();
     ResizeEdge::from_sides(top, bottom, left, right)
+}
+
+struct ResizeBands {
+    side: f32,
+    top: f32,
+    corner_span: f32,
+}
+
+impl ResizeBands {
+    fn for_window(geom: &SsdHitGeometry, metrics: &SsdMetrics) -> Self {
+        let bw = metrics.border_width(geom.state);
+        if geom.is_floating {
+            let side = metrics.resize_handle_thickness.max(bw);
+            Self {
+                side,
+                // Keep the top grab band strictly above titlebar buttons & tab pills.
+                top: bw.max(4.0),
+                corner_span: (side * 2.0).max(12.0),
+            }
+        } else {
+            Self {
+                side: bw,
+                top: bw,
+                corner_span: (bw * 4.0).max(8.0),
+            }
+        }
+    }
+}
+
+struct ResizeAxis {
+    position: f32,
+    extent: f32,
+    corner_span: f32,
+    start: bool,
+    end: bool,
+}
+
+impl ResizeAxis {
+    fn in_band(&self) -> bool {
+        self.start || self.end
+    }
+
+    fn with_corners(&self) -> (bool, bool) {
+        let start = self.start || self.position < self.corner_span;
+        let end = self.end || self.position >= self.extent - self.corner_span;
+        if start && end {
+            // Overlapping corners split at the midpoint, with ties going right/bottom.
+            let first_half = self.position < self.extent * 0.5;
+            return (first_half, !first_half);
+        }
+        (start, end)
+    }
 }
 
 #[cfg(test)]
@@ -742,24 +776,7 @@ mod tests {
             // All 8 resize edges and corners.
             let w = pose.rect.width;
             let h = pose.rect.height;
-            let edge_probes = [
-                ((w * 0.5, 1.5), ResizeEdge::Top),
-                ((w * 0.5, h - 2.0), ResizeEdge::Bottom),
-                ((2.0, h * 0.5), ResizeEdge::Left),
-                ((w - 2.0, h * 0.5), ResizeEdge::Right),
-                ((2.0, 2.0), ResizeEdge::TopLeft),
-                ((w - 2.0, 2.0), ResizeEdge::TopRight),
-                ((2.0, h - 2.0), ResizeEdge::BottomLeft),
-                ((w - 2.0, h - 2.0), ResizeEdge::BottomRight),
-            ];
-            for ((lx, ly), expected_edge) in edge_probes {
-                let (wx, wy) = forward_transform(&pose, lx, ly);
-                assert_eq!(
-                    hit_test_window(&spec, &tokens, wx, wy),
-                    Some(SsdHitZone::BorderResize(expected_edge)),
-                    "edge {expected_edge:?} failed for scale={scale} rot={rotation}"
-                );
-            }
+            assert_resize_zones(&spec, &tokens);
 
             // Client area.
             let content = metrics
@@ -775,6 +792,30 @@ mod tests {
             // Outside the window.
             let (ox, oy) = forward_transform(&pose, w + 10.0, h * 0.5);
             assert_eq!(hit_test_window(&spec, &tokens, ox, oy), None);
+        }
+    }
+
+    fn assert_resize_zones(spec: &SsdWindowSpec, tokens: &SemanticTokens) {
+        let pose = &spec.pose;
+        let (scale, rotation) = (pose.scale, pose.rotation);
+        let (w, h) = (pose.rect.width, pose.rect.height);
+        let edge_probes = [
+            ((w * 0.5, 1.5), ResizeEdge::Top),
+            ((w * 0.5, h - 2.0), ResizeEdge::Bottom),
+            ((2.0, h * 0.5), ResizeEdge::Left),
+            ((w - 2.0, h * 0.5), ResizeEdge::Right),
+            ((2.0, 2.0), ResizeEdge::TopLeft),
+            ((w - 2.0, 2.0), ResizeEdge::TopRight),
+            ((2.0, h - 2.0), ResizeEdge::BottomLeft),
+            ((w - 2.0, h - 2.0), ResizeEdge::BottomRight),
+        ];
+        for ((lx, ly), expected_edge) in edge_probes {
+            let (wx, wy) = forward_transform(pose, lx, ly);
+            assert_eq!(
+                hit_test_window(spec, tokens, wx, wy),
+                Some(SsdHitZone::BorderResize(expected_edge)),
+                "edge {expected_edge:?} failed for scale={scale} rot={rotation}"
+            );
         }
     }
 
@@ -794,29 +835,7 @@ mod tests {
         };
         let mut spec = sample_spec(DecorationStyle::TabStrip, pose.clone());
         spec.is_floating = false;
-        spec.tabs = vec![
-            SsdTabItem {
-                window_id: WindowId(1),
-                title: "Editor".to_owned(),
-                app_id: "nvim".to_owned(),
-                active: true,
-                focused: true,
-            },
-            SsdTabItem {
-                window_id: WindowId(2),
-                title: "Shell".to_owned(),
-                app_id: "foot".to_owned(),
-                active: false,
-                focused: false,
-            },
-            SsdTabItem {
-                window_id: WindowId(3),
-                title: "Docs".to_owned(),
-                app_id: "firefox".to_owned(),
-                active: false,
-                focused: false,
-            },
-        ];
+        spec.tabs = sample_tabs();
 
         let slots =
             compute_tab_strip_layout(pose.rect.width, spec.state, spec.tabs.len(), &metrics);
@@ -872,6 +891,32 @@ mod tests {
             hit_test_window(&spec, &tokens, dx, dy),
             Some(SsdHitZone::TitlebarDrag)
         );
+    }
+
+    fn sample_tabs() -> Vec<SsdTabItem> {
+        vec![
+            SsdTabItem {
+                window_id: WindowId(1),
+                title: "Editor".to_owned(),
+                app_id: "nvim".to_owned(),
+                active: true,
+                focused: true,
+            },
+            SsdTabItem {
+                window_id: WindowId(2),
+                title: "Shell".to_owned(),
+                app_id: "foot".to_owned(),
+                active: false,
+                focused: false,
+            },
+            SsdTabItem {
+                window_id: WindowId(3),
+                title: "Docs".to_owned(),
+                app_id: "firefox".to_owned(),
+                active: false,
+                focused: false,
+            },
+        ]
     }
 
     #[test]
@@ -952,33 +997,7 @@ mod tests {
             f32::NAN,
             f32::INFINITY,
         ] {
-            let safe_w = if raw_w.is_finite() {
-                raw_w.max(0.0)
-            } else {
-                0.0
-            };
-            let layout = compute_titlebar_layout(raw_w, SsdWindowState::Focused, &metrics);
-            for rect in [
-                Some(layout.bar_rect),
-                Some(layout.title_rect),
-                layout.float_button,
-                layout.maximize_button,
-                layout.close_button,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                assert!(rect.x.is_finite() && rect.y.is_finite());
-                assert!(rect.width.is_finite() && rect.height.is_finite());
-                assert!(rect.x >= 0.0 && rect.width >= 0.0);
-                assert!(
-                    rect.x + rect.width <= safe_w + 1e-4,
-                    "rect {rect:?} overflowed width {safe_w} (raw={raw_w})"
-                );
-            }
-            if let Some(close) = layout.close_button {
-                assert!(layout.title_rect.x + layout.title_rect.width <= close.x + 1e-4);
-            }
+            assert_titlebar_bounds(raw_w, &metrics);
         }
 
         // Extreme narrow, zero, negative, non-finite, and crowded many-tab layouts.
@@ -999,33 +1018,66 @@ mod tests {
                 0.0
             };
             for tab_count in [1usize, 3, 20, 50, 100] {
-                let slots =
-                    compute_tab_strip_layout(raw_w, SsdWindowState::Focused, tab_count, &metrics);
-                assert_eq!(slots.len(), tab_count);
-                for (i, slot) in slots.iter().enumerate() {
-                    assert_eq!(slot.index, i);
-                    assert!(slot.rect.x.is_finite() && slot.rect.y.is_finite());
-                    assert!(slot.rect.width.is_finite() && slot.rect.height.is_finite());
-                    assert!(slot.rect.x >= 0.0 && slot.rect.width >= 0.0);
-                    assert!(
-                        slot.rect.x + slot.rect.width <= safe_w + 1e-4,
-                        "tab {i}/{tab_count} rect {:?} overflowed width {safe_w} (raw={raw_w})",
-                        slot.rect
-                    );
-                    if let Some(next) = slots.get(i + 1) {
-                        assert!(
-                            slot.rect.x + slot.rect.width <= next.rect.x + 1e-4,
-                            "tab {i} ({:?}) overlapped tab {} ({:?}) at width {safe_w}",
-                            slot.rect,
-                            i + 1,
-                            next.rect
-                        );
-                    }
-                    if let Some(close) = slot.close_button {
-                        assert!(close.x >= slot.rect.x - 1e-4);
-                        assert!(close.x + close.width <= slot.rect.x + slot.rect.width + 1e-4);
-                    }
-                }
+                assert_tab_bounds(raw_w, safe_w, tab_count, &metrics);
+            }
+        }
+    }
+
+    fn assert_titlebar_bounds(raw_w: f32, metrics: &SsdMetrics) {
+        let safe_w = if raw_w.is_finite() {
+            raw_w.max(0.0)
+        } else {
+            0.0
+        };
+        let layout = compute_titlebar_layout(raw_w, SsdWindowState::Focused, metrics);
+        for rect in [
+            Some(layout.bar_rect),
+            Some(layout.title_rect),
+            layout.float_button,
+            layout.maximize_button,
+            layout.close_button,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            assert!(rect.x.is_finite() && rect.y.is_finite());
+            assert!(rect.width.is_finite() && rect.height.is_finite());
+            assert!(rect.x >= 0.0 && rect.width >= 0.0);
+            assert!(
+                rect.x + rect.width <= safe_w + 1e-4,
+                "rect {rect:?} overflowed width {safe_w} (raw={raw_w})"
+            );
+        }
+        if let Some(close) = layout.close_button {
+            assert!(layout.title_rect.x + layout.title_rect.width <= close.x + 1e-4);
+        }
+    }
+
+    fn assert_tab_bounds(raw_w: f32, safe_w: f32, tab_count: usize, metrics: &SsdMetrics) {
+        let slots = compute_tab_strip_layout(raw_w, SsdWindowState::Focused, tab_count, metrics);
+        assert_eq!(slots.len(), tab_count);
+        for (i, slot) in slots.iter().enumerate() {
+            assert_eq!(slot.index, i);
+            assert!(slot.rect.x.is_finite() && slot.rect.y.is_finite());
+            assert!(slot.rect.width.is_finite() && slot.rect.height.is_finite());
+            assert!(slot.rect.x >= 0.0 && slot.rect.width >= 0.0);
+            assert!(
+                slot.rect.x + slot.rect.width <= safe_w + 1e-4,
+                "tab {i}/{tab_count} rect {:?} overflowed width {safe_w} (raw={raw_w})",
+                slot.rect
+            );
+            if let Some(next) = slots.get(i + 1) {
+                assert!(
+                    slot.rect.x + slot.rect.width <= next.rect.x + 1e-4,
+                    "tab {i} ({:?}) overlapped tab {} ({:?}) at width {safe_w}",
+                    slot.rect,
+                    i + 1,
+                    next.rect
+                );
+            }
+            if let Some(close) = slot.close_button {
+                assert!(close.x >= slot.rect.x - 1e-4);
+                assert!(close.x + close.width <= slot.rect.x + slot.rect.width + 1e-4);
             }
         }
     }
@@ -1088,49 +1140,68 @@ mod tests {
 
         for style in styles {
             for state in states {
-                for is_floating in [false, true] {
-                    for is_maximized in [false, true] {
-                        let pose = WindowPose {
-                            rect: Rect::new(50.0, 40.0, 320.0, 220.0),
-                            ..WindowPose::default()
-                        };
-                        let spec = SsdWindowSpec {
-                            window_id: WindowId(1),
-                            title: String::from("Test"),
-                            app_id: String::from("test.app"),
-                            style,
-                            state,
-                            is_floating,
-                            is_maximized,
-                            pose,
-                            tabs: Vec::new(),
-                            hovered_zone: None,
-                        };
-                        let geom = SsdHitGeometry::from_spec(&spec);
+                assert_client_area_modes(style, state, &metrics);
+            }
+        }
+    }
 
-                        // Sample borders, resize margins, titlebar/tab strip, corners, interior,
-                        // and out-of-bounds coordinates.
-                        let xs = [
-                            -1.0_f32, 0.0, 0.5, 1.5, 2.5, 3.5, 5.5, 6.0, 6.5, 20.0, 160.0, 313.5,
-                            314.0, 316.5, 319.5, 320.0,
-                        ];
-                        let ys = [
-                            -1.0_f32, 0.0, 0.5, 1.5, 3.5, 4.5, 16.0, 33.0, 34.0, 36.0, 110.0,
-                            213.5, 214.0, 217.5, 219.5, 220.0,
-                        ];
-                        for &lx in &xs {
-                            for &ly in &ys {
-                                let expected = hit_test_window_local(&spec, &metrics, lx, ly)
-                                    == Some(SsdHitZone::ClientArea);
-                                let actual = is_local_point_in_client_area(&geom, &metrics, lx, ly);
-                                assert_eq!(
-                                    actual, expected,
-                                    "mismatch for style={style:?} state={state:?} floating={is_floating} maximized={is_maximized} at ({lx}, {ly})"
-                                );
-                            }
-                        }
-                    }
-                }
+    fn assert_client_area_modes(
+        style: DecorationStyle,
+        state: SsdWindowState,
+        metrics: &SsdMetrics,
+    ) {
+        for is_floating in [false, true] {
+            for is_maximized in [false, true] {
+                let pose = WindowPose {
+                    rect: Rect::new(50.0, 40.0, 320.0, 220.0),
+                    ..WindowPose::default()
+                };
+                let spec = SsdWindowSpec {
+                    window_id: WindowId(1),
+                    title: String::from("Test"),
+                    app_id: String::from("test.app"),
+                    style,
+                    state,
+                    is_floating,
+                    is_maximized,
+                    pose,
+                    tabs: Vec::new(),
+                    hovered_zone: None,
+                };
+                assert_client_area_samples(&spec, metrics);
+            }
+        }
+    }
+
+    fn assert_client_area_samples(spec: &SsdWindowSpec, metrics: &SsdMetrics) {
+        let SsdWindowSpec {
+            style,
+            state,
+            is_floating,
+            is_maximized,
+            ..
+        } = spec;
+        let geom = SsdHitGeometry::from_spec(spec);
+
+        // Sample borders, resize margins, titlebar/tab strip, corners, interior,
+        // and out-of-bounds coordinates.
+        let xs = [
+            -1.0_f32, 0.0, 0.5, 1.5, 2.5, 3.5, 5.5, 6.0, 6.5, 20.0, 160.0, 313.5, 314.0, 316.5,
+            319.5, 320.0,
+        ];
+        let ys = [
+            -1.0_f32, 0.0, 0.5, 1.5, 3.5, 4.5, 16.0, 33.0, 34.0, 36.0, 110.0, 213.5, 214.0, 217.5,
+            219.5, 220.0,
+        ];
+        for &lx in &xs {
+            for &ly in &ys {
+                let expected =
+                    hit_test_window_local(spec, metrics, lx, ly) == Some(SsdHitZone::ClientArea);
+                let actual = is_local_point_in_client_area(&geom, metrics, lx, ly);
+                assert_eq!(
+                    actual, expected,
+                    "mismatch for style={style:?} state={state:?} floating={is_floating} maximized={is_maximized} at ({lx}, {ly})"
+                );
             }
         }
     }
