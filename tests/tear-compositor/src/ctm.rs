@@ -214,76 +214,16 @@ impl Host for CtmHost {
                 st.fail_destroy_blob = fail_destroy;
                 st.return_non_blob = non_blob;
             }
-            CtmAction::ApplyKelvin(kelvin) => {
-                let ctm = ColorTransformMatrix::from_kelvin(kelvin);
-                // Check kelvin invariants!
-                for &v in &ctm.matrix {
-                    if !v.is_finite() || !(0.0..=1.0).contains(&v) {
-                        app.err = Some((
-                            "kelvin-bounds".to_owned(),
-                            format!("from_kelvin({kelvin}) produced out-of-range entry {v}"),
-                        ));
-                        return Ok(());
-                    }
-                }
-                if kelvin == NEUTRAL_TEMPERATURE_K && !ctm.is_identity() {
-                    app.err = Some((
-                        "kelvin-neutral-identity".to_owned(),
-                        format!("from_kelvin({NEUTRAL_TEMPERATURE_K}) is not identity: {ctm:?}"),
-                    ));
-                    return Ok(());
-                }
-                if kelvin < MIN_TEMPERATURE_K
-                    && ctm != ColorTransformMatrix::from_kelvin(MIN_TEMPERATURE_K)
-                {
-                    app.err = Some((
-                        "kelvin-min-clamp".to_owned(),
-                        format!("from_kelvin({kelvin}) != from_kelvin({MIN_TEMPERATURE_K})"),
-                    ));
-                    return Ok(());
-                }
-                if kelvin > MAX_TEMPERATURE_K
-                    && ctm != ColorTransformMatrix::from_kelvin(MAX_TEMPERATURE_K)
-                {
-                    app.err = Some((
-                        "kelvin-max-clamp".to_owned(),
-                        format!("from_kelvin({kelvin}) != from_kelvin({MAX_TEMPERATURE_K})"),
-                    ));
-                    return Ok(());
-                }
-                let blob = ctm.to_drm_ctm_blob();
-                if blob.len() != DRM_CTM_BLOB_BYTE_LEN {
-                    app.err = Some((
-                        "blob-len".to_owned(),
-                        format!("blob len {} != {DRM_CTM_BLOB_BYTE_LEN}", blob.len()),
-                    ));
-                    return Ok(());
-                }
-                self.run_apply(app, ctm);
-            }
+            CtmAction::ApplyKelvin(kelvin) => match checked_kelvin(kelvin) {
+                Ok(ctm) => self.run_apply(app, ctm),
+                Err(err) => app.err = Some(err),
+            },
             CtmAction::ApplyGains { r, g, b } => {
                 let ctm = ColorTransformMatrix::from_rgb_gains(r, g, b);
                 self.run_apply(app, ctm);
             }
             CtmAction::ApplySpecial(kind) => {
-                let ctm = match kind {
-                    SpecialMatrix::Identity => ColorTransformMatrix::IDENTITY,
-                    SpecialMatrix::NearIdentity => {
-                        ColorTransformMatrix::from_rgb_gains(1.0 + 1e-10, 1.0 - 1e-10, 1.0)
-                    }
-                    SpecialMatrix::NegZeroIdentity => ColorTransformMatrix {
-                        matrix: [1.0, -0.0, 0.0, -0.0, 1.0, -0.0, 0.0, -0.0, 1.0],
-                    },
-                    SpecialMatrix::NanEntry => {
-                        ColorTransformMatrix::from_rgb_gains(f64::NAN, 1.0, 1.0)
-                    }
-                    SpecialMatrix::InfEntry => {
-                        ColorTransformMatrix::from_rgb_gains(f64::INFINITY, 1.0, 1.0)
-                    }
-                    SpecialMatrix::NegativeGain => {
-                        ColorTransformMatrix::from_rgb_gains(-1.0, 0.5, -0.25)
-                    }
-                };
+                let ctm = kind.matrix();
                 if matches!(kind, SpecialMatrix::NanEntry | SpecialMatrix::InfEntry)
                     && ctm.is_identity()
                 {
@@ -296,75 +236,9 @@ impl Host for CtmHost {
                 self.run_apply(app, ctm);
             }
             CtmAction::Reset => {
-                let had_fault = app.drm.state.borrow().fail_destroy_blob;
-                app.ctrl.reset(&app.drm, app.crtc);
-                if had_fault {
-                    app.had_destroy_fault = true;
-                }
-                app.last_applied_ok = None;
-                if app.ctrl.is_active() || app.ctrl.active_blob_id().is_some() {
-                    app.err = Some((
-                        "reset-clears-active-blob".to_owned(),
-                        format!(
-                            "after reset(), active_blob_id={:?}",
-                            app.ctrl.active_blob_id()
-                        ),
-                    ));
-                }
+                app.reset();
             }
-            CtmAction::CheckCodec(sample) => {
-                match sample {
-                    CodecSample::RawNegZeroBit => {
-                        let dec = decode_drm_s31_32(1_u64 << 63);
-                        if dec != 0.0 || dec.is_sign_negative() {
-                            app.err = Some((
-                                "decode-neg-zero".to_owned(),
-                                format!("decode(1<<63) = {dec:?}"),
-                            ));
-                        }
-                    }
-                    _ => {
-                        let val = match sample {
-                            CodecSample::Zero => 0.0,
-                            CodecSample::NegZero => -0.0,
-                            CodecSample::One => 1.0,
-                            CodecSample::NegOne => -1.0,
-                            CodecSample::Half => 0.5,
-                            CodecSample::NegQuarter => -0.25,
-                            CodecSample::TinySubnormal => -1e-20,
-                            CodecSample::TwoPow31 => f64::from(1_u32 << 31),
-                            CodecSample::NegTwoPow31 => -f64::from(1_u32 << 31),
-                            CodecSample::Nan => f64::NAN,
-                            CodecSample::Inf => f64::INFINITY,
-                            CodecSample::NegInf => f64::NEG_INFINITY,
-                            CodecSample::RawNegZeroBit => unreachable!(),
-                        };
-                        let enc = encode_drm_s31_32(val);
-                        // Must never encode negative zero (sign bit set with magnitude 0).
-                        if enc == (1_u64 << 63) {
-                            app.err = Some((
-                                "encode-no-neg-zero".to_owned(),
-                                format!("encode_drm_s31_32({val:?}) produced negative zero"),
-                            ));
-                            return Ok(());
-                        }
-                        let dec = decode_drm_s31_32(enc);
-                        if !dec.is_finite() {
-                            app.err = Some((
-                                "decode-always-finite".to_owned(),
-                                format!("decode_drm_s31_32({enc:#x}) was non-finite: {dec:?}"),
-                            ));
-                            return Ok(());
-                        }
-                        if val.is_finite() && val.abs() < 1e9 && (dec - val).abs() > 1e-8 {
-                            app.err = Some((
-                                "codec-roundtrip".to_owned(),
-                                format!("roundtrip drift for {val}: enc={enc:#x} dec={dec}"),
-                            ));
-                        }
-                    }
-                }
-            }
+            CtmAction::CheckCodec(sample) => app.err = sample.check().err(),
         }
         Ok(())
     }
@@ -378,6 +252,258 @@ impl Host for CtmHost {
             live_blob_count: st.live_blobs.len(),
             crtc_prop: st.active_crtc_prop,
         })
+    }
+}
+
+fn checked_kelvin(kelvin: u32) -> Result<ColorTransformMatrix, (String, String)> {
+    let ctm = ColorTransformMatrix::from_kelvin(kelvin);
+    // Check kelvin invariants!
+    for &v in &ctm.matrix {
+        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+            return Err((
+                "kelvin-bounds".to_owned(),
+                format!("from_kelvin({kelvin}) produced out-of-range entry {v}"),
+            ));
+        }
+    }
+    if kelvin == NEUTRAL_TEMPERATURE_K && !ctm.is_identity() {
+        return Err((
+            "kelvin-neutral-identity".to_owned(),
+            format!("from_kelvin({NEUTRAL_TEMPERATURE_K}) is not identity: {ctm:?}"),
+        ));
+    }
+    check_clamping(kelvin, &ctm)?;
+    let blob = ctm.to_drm_ctm_blob();
+    if blob.len() != DRM_CTM_BLOB_BYTE_LEN {
+        return Err((
+            "blob-len".to_owned(),
+            format!("blob len {} != {DRM_CTM_BLOB_BYTE_LEN}", blob.len()),
+        ));
+    }
+    Ok(ctm)
+}
+
+fn check_clamping(kelvin: u32, ctm: &ColorTransformMatrix) -> Result<(), (String, String)> {
+    if kelvin < MIN_TEMPERATURE_K && *ctm != ColorTransformMatrix::from_kelvin(MIN_TEMPERATURE_K) {
+        return Err((
+            "kelvin-min-clamp".to_owned(),
+            format!("from_kelvin({kelvin}) != from_kelvin({MIN_TEMPERATURE_K})"),
+        ));
+    }
+    if kelvin > MAX_TEMPERATURE_K && *ctm != ColorTransformMatrix::from_kelvin(MAX_TEMPERATURE_K) {
+        return Err((
+            "kelvin-max-clamp".to_owned(),
+            format!("from_kelvin({kelvin}) != from_kelvin({MAX_TEMPERATURE_K})"),
+        ));
+    }
+    Ok(())
+}
+
+impl SpecialMatrix {
+    fn matrix(&self) -> ColorTransformMatrix {
+        match self {
+            SpecialMatrix::Identity => ColorTransformMatrix::IDENTITY,
+            SpecialMatrix::NearIdentity => {
+                ColorTransformMatrix::from_rgb_gains(1.0 + 1e-10, 1.0 - 1e-10, 1.0)
+            }
+            SpecialMatrix::NegZeroIdentity => ColorTransformMatrix {
+                matrix: [1.0, -0.0, 0.0, -0.0, 1.0, -0.0, 0.0, -0.0, 1.0],
+            },
+            SpecialMatrix::NanEntry => ColorTransformMatrix::from_rgb_gains(f64::NAN, 1.0, 1.0),
+            SpecialMatrix::InfEntry => {
+                ColorTransformMatrix::from_rgb_gains(f64::INFINITY, 1.0, 1.0)
+            }
+            SpecialMatrix::NegativeGain => ColorTransformMatrix::from_rgb_gains(-1.0, 0.5, -0.25),
+        }
+    }
+}
+
+impl CodecSample {
+    fn check(self) -> Result<(), (String, String)> {
+        let val = match self {
+            CodecSample::Zero => 0.0,
+            CodecSample::NegZero => -0.0,
+            CodecSample::One => 1.0,
+            CodecSample::NegOne => -1.0,
+            CodecSample::Half => 0.5,
+            CodecSample::NegQuarter => -0.25,
+            CodecSample::TinySubnormal => -1e-20,
+            CodecSample::TwoPow31 => f64::from(1_u32 << 31),
+            CodecSample::NegTwoPow31 => -f64::from(1_u32 << 31),
+            CodecSample::Nan => f64::NAN,
+            CodecSample::Inf => f64::INFINITY,
+            CodecSample::NegInf => f64::NEG_INFINITY,
+            CodecSample::RawNegZeroBit => {
+                let dec = decode_drm_s31_32(1_u64 << 63);
+                if dec != 0.0 || dec.is_sign_negative() {
+                    return Err((
+                        "decode-neg-zero".to_owned(),
+                        format!("decode(1<<63) = {dec:?}"),
+                    ));
+                }
+                return Ok(());
+            }
+        };
+        check_roundtrip(val)
+    }
+}
+
+fn check_roundtrip(val: f64) -> Result<(), (String, String)> {
+    let enc = encode_drm_s31_32(val);
+    // Must never encode negative zero (sign bit set with magnitude 0).
+    if enc == (1_u64 << 63) {
+        return Err((
+            "encode-no-neg-zero".to_owned(),
+            format!("encode_drm_s31_32({val:?}) produced negative zero"),
+        ));
+    }
+    let dec = decode_drm_s31_32(enc);
+    if !dec.is_finite() {
+        return Err((
+            "decode-always-finite".to_owned(),
+            format!("decode_drm_s31_32({enc:#x}) was non-finite: {dec:?}"),
+        ));
+    }
+    let in_range = val.is_finite() && val.abs() < 1e9;
+    if in_range && (dec - val).abs() > 1e-8 {
+        return Err((
+            "codec-roundtrip".to_owned(),
+            format!("roundtrip drift for {val}: enc={enc:#x} dec={dec}"),
+        ));
+    }
+    Ok(())
+}
+
+impl FakeDrmState {
+    fn ioctls_changed(&self, set_before: usize, create_before: usize) -> bool {
+        self.set_calls != set_before || self.create_calls != create_before
+    }
+}
+
+impl CtmApp {
+    fn reset(&mut self) {
+        let had_fault = self.drm.state.borrow().fail_destroy_blob;
+        self.ctrl.reset(&self.drm, self.crtc);
+        if had_fault {
+            self.had_destroy_fault = true;
+        }
+        self.last_applied_ok = None;
+        if self.ctrl.is_active() || self.ctrl.active_blob_id().is_some() {
+            self.err = Some((
+                "reset-clears-active-blob".to_owned(),
+                format!(
+                    "after reset(), active_blob_id={:?}",
+                    self.ctrl.active_blob_id()
+                ),
+            ));
+        }
+    }
+
+    fn check_support(&mut self, applied: bool) -> bool {
+        if !self.ctrl.supported() {
+            if applied {
+                self.err = Some((
+                    "unsupported-returns-false".to_owned(),
+                    "unsupported controller returned Ok(true)".to_owned(),
+                ));
+            }
+            return false;
+        }
+        if !applied {
+            self.err = Some((
+                "supported-returns-true".to_owned(),
+                "supported controller returned Ok(false)".to_owned(),
+            ));
+            return false;
+        }
+        true
+    }
+
+    fn check_applied(&mut self, target_words: [u64; 9], is_id: bool, before: (usize, usize)) {
+        let (set_before, create_before) = before;
+        // Dedup invariant: if last_applied_ok == Some(target_words), 0 ioctls!
+        let st = self.drm.state.borrow();
+        if self.last_applied_ok == Some(target_words)
+            && st.ioctls_changed(set_before, create_before)
+        {
+            self.err = Some((
+                "dedup-zero-ioctls".to_owned(),
+                format!(
+                    "unchanged matrix triggered ioctls: set {}->{}, create {}->{}",
+                    set_before, st.set_calls, create_before, st.create_calls
+                ),
+            ));
+            return;
+        }
+        self.last_applied_ok = Some(target_words);
+        if let Err(err) = check_active_blob(&self.ctrl, &st, is_id) {
+            self.err = Some(err);
+            return;
+        }
+        // Zero blob leak invariant (when destroy didn't fail):
+        if !self.had_destroy_fault {
+            let expected_live = usize::from(self.ctrl.active_blob_id().is_some());
+            if st.live_blobs.len() != expected_live {
+                self.err = Some((
+                    "no-blob-leak".to_owned(),
+                    format!(
+                        "live_blobs={:?} expected count {expected_live} (active={:?})",
+                        st.live_blobs,
+                        self.ctrl.active_blob_id()
+                    ),
+                ));
+            }
+        }
+    }
+
+    fn apply_failed(&mut self) {
+        // On error, dedup cache must be invalidated so next apply retries.
+        self.last_applied_ok = None;
+        let st = self.drm.state.borrow();
+        if !self.had_destroy_fault {
+            let expected_live = usize::from(self.ctrl.active_blob_id().is_some());
+            if st.live_blobs.len() != expected_live {
+                self.err = Some((
+                    "no-blob-leak-on-error".to_owned(),
+                    format!(
+                        "live_blobs={:?} leaked on error (active={:?})",
+                        st.live_blobs,
+                        self.ctrl.active_blob_id()
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+fn check_active_blob(
+    ctrl: &DrmCtmController,
+    st: &FakeDrmState,
+    is_id: bool,
+) -> Result<(), (String, String)> {
+    // Active blob consistency:
+    if is_id {
+        if ctrl.active_blob_id().is_some() || st.active_crtc_prop != 0 {
+            return Err((
+                "identity-clears-blob".to_owned(),
+                format!(
+                    "identity left active_blob={:?} crtc_prop={}",
+                    ctrl.active_blob_id(),
+                    st.active_crtc_prop
+                ),
+            ));
+        }
+        return Ok(());
+    }
+    match ctrl.active_blob_id() {
+        Some(id) if st.active_crtc_prop == id => Ok(()),
+        other => Err((
+            "non-identity-sets-blob".to_owned(),
+            format!(
+                "non-identity active_blob={other:?} != crtc_prop={}",
+                st.active_crtc_prop
+            ),
+        )),
     }
 }
 
@@ -397,98 +523,11 @@ impl CtmHost {
         }
         match res {
             Ok(applied) => {
-                if !app.ctrl.supported() {
-                    if applied {
-                        app.err = Some((
-                            "unsupported-returns-false".to_owned(),
-                            "unsupported controller returned Ok(true)".to_owned(),
-                        ));
-                    }
-                    return;
-                }
-                if !applied {
-                    app.err = Some((
-                        "supported-returns-true".to_owned(),
-                        "supported controller returned Ok(false)".to_owned(),
-                    ));
-                    return;
-                }
-                // Dedup invariant: if last_applied_ok == Some(target_words), 0 ioctls!
-                let st = app.drm.state.borrow();
-                if app.last_applied_ok == Some(target_words)
-                    && (st.set_calls != set_before || st.create_calls != create_before)
-                {
-                    app.err = Some((
-                        "dedup-zero-ioctls".to_owned(),
-                        format!(
-                            "unchanged matrix triggered ioctls: set {}->{}, create {}->{}",
-                            set_before, st.set_calls, create_before, st.create_calls
-                        ),
-                    ));
-                    return;
-                }
-                app.last_applied_ok = Some(target_words);
-                // Active blob consistency:
-                if is_id {
-                    if app.ctrl.active_blob_id().is_some() || st.active_crtc_prop != 0 {
-                        app.err = Some((
-                            "identity-clears-blob".to_owned(),
-                            format!(
-                                "identity left active_blob={:?} crtc_prop={}",
-                                app.ctrl.active_blob_id(),
-                                st.active_crtc_prop
-                            ),
-                        ));
-                        return;
-                    }
-                } else {
-                    match app.ctrl.active_blob_id() {
-                        Some(id) if st.active_crtc_prop == id => {}
-                        other => {
-                            app.err = Some((
-                                "non-identity-sets-blob".to_owned(),
-                                format!(
-                                    "non-identity active_blob={other:?} != crtc_prop={}",
-                                    st.active_crtc_prop
-                                ),
-                            ));
-                            return;
-                        }
-                    }
-                }
-                // Zero blob leak invariant (when destroy didn't fail):
-                if !app.had_destroy_fault {
-                    let expected_live = usize::from(app.ctrl.active_blob_id().is_some());
-                    if st.live_blobs.len() != expected_live {
-                        app.err = Some((
-                            "no-blob-leak".to_owned(),
-                            format!(
-                                "live_blobs={:?} expected count {expected_live} (active={:?})",
-                                st.live_blobs,
-                                app.ctrl.active_blob_id()
-                            ),
-                        ));
-                    }
+                if app.check_support(applied) {
+                    app.check_applied(target_words, is_id, (set_before, create_before));
                 }
             }
-            Err(_) => {
-                // On error, dedup cache must be invalidated so next apply retries.
-                app.last_applied_ok = None;
-                let st = app.drm.state.borrow();
-                if !app.had_destroy_fault {
-                    let expected_live = usize::from(app.ctrl.active_blob_id().is_some());
-                    if st.live_blobs.len() != expected_live {
-                        app.err = Some((
-                            "no-blob-leak-on-error".to_owned(),
-                            format!(
-                                "live_blobs={:?} leaked on error (active={:?})",
-                                st.live_blobs,
-                                app.ctrl.active_blob_id()
-                            ),
-                        ));
-                    }
-                }
-            }
+            Err(_) => app.apply_failed(),
         }
     }
 }

@@ -1,13 +1,13 @@
-use std::collections::HashSet;
+mod choices;
+mod decisions;
 
 use kylver_core::{Rect, Size, WindowId};
 use kylver_gpu::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XRGB8888,
-    DirectScanoutDecision, DirectScanoutFallbackReason, DirectScanoutStats,
-    HardwareCursorCandidate, HardwareCursorCaps, MultiPlaneScanoutDecision, OutputScanoutCaps,
+    DirectScanoutStats, HardwareCursorCandidate, HardwareCursorCaps, OutputScanoutCaps,
     OutputTransform, OverlayBlocker, OverlayBlockerKind, OverlayPlaneCaps,
     OverlayPromotionCandidate, ScanoutCandidateSurface, ScanoutFormatModifier,
-    evaluate_direct_scanout, evaluate_hardware_cursor, evaluate_multi_plane_scanout,
+    evaluate_hardware_cursor,
 };
 use serde::{Deserialize, Serialize};
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
@@ -209,103 +209,11 @@ impl Host for ScanoutHost {
                 app.caps.has_ctm_color_override = ctm_override;
                 app.caps.supports_explicit_sync = explicit_sync;
             }
-            ScanoutAction::PushCandidate {
-                window_id,
-                fullscreen,
-                opaque,
-                opacity,
-                has_ssd,
-                has_popup,
-                animating,
-                explicit_sync,
-                supported_fmt,
-                nan_rect,
-            } => {
-                let rect = candidate_rect(&app.caps, fullscreen, nan_rect);
-                let (fourcc, modifier) = if supported_fmt {
-                    (DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR)
-                } else {
-                    (u32::from_le_bytes(*b"NV12"), 999)
-                };
-                if app.candidates.len() >= 4 {
-                    app.candidates.remove(0);
-                }
-                app.candidates.push(ScanoutCandidateSurface {
-                    window_id: WindowId(window_id),
-                    buffer_id: window_id * 10 + 1,
-                    rect,
-                    scale: 1.0,
-                    rotation: 0.0,
-                    opacity: opacity.unwrap_or(f32::NAN),
-                    is_opaque: opaque,
-                    fourcc,
-                    modifier,
-                    buffer_transform: OutputTransform::Normal,
-                    has_ssd,
-                    has_subsurfaces_or_popups: has_popup,
-                    has_active_animation_or_crossfade: animating,
-                    requires_explicit_sync: explicit_sync,
-                    wants_async_flip: false,
-                });
-            }
+            ScanoutAction::PushCandidate { .. } => app.push_candidate(action),
             ScanoutAction::ClearCandidates => app.candidates.clear(),
-            ScanoutAction::AddBlocker {
-                kind,
-                visible,
-                blur_px,
-                opacity_u8,
-                on_screen,
-                zero_sized,
-                nan_rect,
-            } => {
-                let rect = if nan_rect {
-                    Rect::new(0.0, f32::NAN, 100.0, 40.0)
-                } else if zero_sized {
-                    Rect::new(0.0, 0.0, 0.0, 0.0)
-                } else if on_screen {
-                    Rect::new(20.0, 20.0, 240.0, 80.0)
-                } else {
-                    Rect::new(5000.0, 5000.0, 200.0, 80.0)
-                };
-                if app.blockers.len() >= 5 {
-                    app.blockers.remove(0);
-                }
-                app.blockers.push(OverlayBlocker {
-                    kind: kind.to_kind(),
-                    rect,
-                    visible,
-                    blur_px,
-                    opacity_u8,
-                });
-            }
+            ScanoutAction::AddBlocker { .. } => app.add_blocker(action),
             ScanoutAction::ClearBlockers => app.blockers.clear(),
-            ScanoutAction::AddPromotableOverlay {
-                panel_id,
-                kind,
-                blur_px,
-                opacity_u8,
-                has_dmabuf,
-                fmt_idx,
-                in_bounds,
-            } => {
-                let rect = if in_bounds {
-                    Rect::new(20.0, 20.0, 240.0, 80.0)
-                } else {
-                    Rect::new(-10.0, 20.0, 240.0, 80.0)
-                };
-                if app.promotable.len() >= 4 {
-                    app.promotable.remove(0);
-                }
-                app.promotable.push(OverlayPromotionCandidate {
-                    panel_id,
-                    kind: kind.to_kind(),
-                    rect,
-                    blur_px,
-                    opacity_u8,
-                    format: fmt_by_idx(fmt_idx),
-                    has_dmabuf,
-                });
-            }
+            ScanoutAction::AddPromotableOverlay { .. } => app.add_overlay(action),
             ScanoutAction::ClearPromotable => app.promotable.clear(),
             ScanoutAction::SetOverlayPlanes {
                 count,
@@ -316,13 +224,7 @@ impl Host for ScanoutHost {
                 app.overlay_planes.clear();
                 for i in 0..usize::from(count) {
                     let plane_index = if duplicate_index { 0 } else { i };
-                    let formats = if heterogeneous && i == 0 {
-                        vec![fmt_by_idx(0), fmt_by_idx(1)]
-                    } else if heterogeneous && i == 1 {
-                        vec![fmt_by_idx(0)]
-                    } else {
-                        vec![fmt_by_idx(0), fmt_by_idx(1), fmt_by_idx(2)]
-                    };
+                    let formats = plane_formats(i, heterogeneous);
                     app.overlay_planes.push(OverlayPlaneCaps {
                         plane_index,
                         formats,
@@ -330,140 +232,10 @@ impl Host for ScanoutHost {
                     });
                 }
             }
-            ScanoutAction::EvaluateSingleAndRecord => {
-                let decision = evaluate_direct_scanout(&app.caps, &app.candidates, &app.blockers);
-                // Safety invariants when DirectScanout is chosen:
-                if let DirectScanoutDecision::DirectScanout {
-                    window_id, format, ..
-                } = decision
-                {
-                    if app.caps.has_ctm_color_override {
-                        app.err = Some((
-                            "ctm-blocks-scanout".to_owned(),
-                            "DirectScanout engaged despite has_ctm_color_override".to_owned(),
-                        ));
-                        return Ok(());
-                    }
-                    if app
-                        .blockers
-                        .iter()
-                        .any(|b| b.visible && b.kind == OverlayBlockerKind::CaptureInProgress)
-                    {
-                        app.err = Some((
-                            "capture-blocks-scanout".to_owned(),
-                            "DirectScanout engaged despite visible CaptureInProgress".to_owned(),
-                        ));
-                        return Ok(());
-                    }
-                    if !app.caps.supports_format(format) {
-                        app.err = Some((
-                            "format-supported".to_owned(),
-                            format!("DirectScanout chose unsupported format {format:?}"),
-                        ));
-                        return Ok(());
-                    }
-                    let Some(top) = app.candidates.last() else {
-                        app.err = Some((
-                            "top-exists".to_owned(),
-                            "DirectScanout engaged with empty candidates".to_owned(),
-                        ));
-                        return Ok(());
-                    };
-                    if top.window_id != window_id
-                        || top.has_ssd
-                        || top.has_subsurfaces_or_popups
-                        || top.has_active_animation_or_crossfade
-                        || !top.is_opaque
-                    {
-                        app.err = Some((
-                            "candidate-eligible".to_owned(),
-                            format!("DirectScanout chose ineligible top candidate {top:?}"),
-                        ));
-                        return Ok(());
-                    }
-                }
-                app.stats.record(decision);
-                self.check_stats(app);
-            }
-            ScanoutAction::EvaluateMultiAndRecord => {
-                let decision = evaluate_multi_plane_scanout(
-                    &app.caps,
-                    &app.overlay_planes,
-                    &app.candidates,
-                    &app.blockers,
-                    &app.promotable,
-                );
-                if let MultiPlaneScanoutDecision::DirectScanout { ref overlays, .. } = decision {
-                    let mut used_planes = HashSet::new();
-                    let mut used_panels = HashSet::new();
-                    for assign in overlays {
-                        if !used_planes.insert(assign.plane_index) {
-                            app.err = Some((
-                                "distinct-overlay-planes".to_owned(),
-                                format!(
-                                    "duplicate plane_index {} in {overlays:?}",
-                                    assign.plane_index
-                                ),
-                            ));
-                            return Ok(());
-                        }
-                        if !used_panels.insert(assign.panel_id) {
-                            app.err = Some((
-                                "distinct-overlay-panels".to_owned(),
-                                format!("duplicate panel_id {} in {overlays:?}", assign.panel_id),
-                            ));
-                            return Ok(());
-                        }
-                        let plane_ok = app.overlay_planes.iter().any(|p| {
-                            p.plane_index == assign.plane_index
-                                && p.supports_alpha
-                                && p.supports_format(assign.format)
-                        });
-                        if !plane_ok {
-                            app.err = Some((
-                                "overlay-plane-compatible".to_owned(),
-                                format!(
-                                    "assignment {assign:?} incompatible with {:?}",
-                                    app.overlay_planes
-                                ),
-                            ));
-                            return Ok(());
-                        }
-                    }
-                    // Also check: if single-plane would allow scanout and there are NO promotable overlays,
-                    // multi-plane must NOT have any overlays assigned.
-                    if app.promotable.is_empty() && !overlays.is_empty() {
-                        app.err = Some((
-                            "no-phantom-overlays".to_owned(),
-                            format!("assigned overlays {overlays:?} when promotable list empty"),
-                        ));
-                        return Ok(());
-                    }
-                }
-                app.stats.record_multi_plane(&decision);
-                self.check_stats(app);
-            }
-            ScanoutAction::RecordFallback => {
-                let was_scanning = app.stats.is_currently_scanning_out();
-                let prev_total = app.stats.total_frames;
-                app.stats
-                    .record_fallback(DirectScanoutFallbackReason::UnsupportedFormatOrModifier);
-                if was_scanning && app.stats.total_frames != prev_total {
-                    app.err = Some((
-                        "fallback-reclassifies-inplace".to_owned(),
-                        format!(
-                            "record_fallback changed total_frames from {prev_total} to {} when previously scanning out",
-                            app.stats.total_frames
-                        ),
-                    ));
-                    return Ok(());
-                }
-                self.check_stats(app);
-            }
-            ScanoutAction::ResetStats => {
-                app.stats.reset();
-                self.check_stats(app);
-            }
+            ScanoutAction::EvaluateSingleAndRecord => self.evaluate_single(app),
+            ScanoutAction::EvaluateMultiAndRecord => self.evaluate_multi(app),
+            ScanoutAction::RecordFallback => self.record_fallback(app),
+            ScanoutAction::ResetStats => self.reset_stats(app),
             ScanoutAction::CheckHardwareCursor {
                 max_w,
                 max_h,
@@ -474,42 +246,10 @@ impl Host for ScanoutHost {
                 visible,
                 argb,
             } => {
-                let caps = HardwareCursorCaps {
-                    max_width: max_w,
-                    max_height: max_h,
-                    supports_argb8888: true,
-                };
-                let cand = HardwareCursorCandidate {
-                    width: w,
-                    height: h,
-                    hotspot_x: hx,
-                    hotspot_y: hy,
-                    x: 100,
-                    y: 100,
-                    visible,
-                    is_argb8888: argb,
-                };
-                let ok = evaluate_hardware_cursor(&caps, &cand);
-                let expected = visible
-                    && argb
-                    && max_w > 0
-                    && max_h > 0
-                    && w >= 1
-                    && w <= max_w
-                    && h >= 1
-                    && h <= max_h
-                    && hx >= 0
-                    && hy >= 0
-                    && (hx as u64) < u64::from(w)
-                    && (hy as u64) < u64::from(h);
-                if ok != expected {
-                    app.err = Some((
-                        "hw-cursor-spec".to_owned(),
-                        format!(
-                            "evaluate_hardware_cursor({caps:?}, {cand:?}) = {ok}, expected {expected}"
-                        ),
-                    ));
-                }
+                app.check_cursor(
+                    cursor_caps(max_w, max_h),
+                    cursor_candidate((w, h), (hx, hy), visible, argb),
+                );
             }
         }
         Ok(())
@@ -528,37 +268,152 @@ impl Host for ScanoutHost {
     }
 }
 
-impl ScanoutHost {
-    fn check_stats(&self, app: &mut ScanoutApp) {
-        let s = app.stats;
-        if s.total_frames != s.scanout_frames + s.composite_frames {
-            app.err = Some((
-                "stats-sum".to_owned(),
-                format!(
-                    "total={} != scanout={} + composite={}",
-                    s.total_frames, s.scanout_frames, s.composite_frames
-                ),
-            ));
-            return;
+impl ScanoutApp {
+    fn push_candidate(&mut self, action: ScanoutAction) {
+        let ScanoutAction::PushCandidate {
+            window_id,
+            fullscreen,
+            opaque,
+            opacity,
+            has_ssd,
+            has_popup,
+            animating,
+            explicit_sync,
+            supported_fmt,
+            nan_rect,
+        } = action
+        else {
+            unreachable!()
+        };
+        let rect = candidate_rect(&self.caps, fullscreen, nan_rect);
+        let (fourcc, modifier) = if supported_fmt {
+            (DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR)
+        } else {
+            (u32::from_le_bytes(*b"NV12"), 999)
+        };
+        if self.candidates.len() >= 4 {
+            self.candidates.remove(0);
         }
-        if s.multi_plane_overlay_frames > s.scanout_frames {
-            app.err = Some((
-                "stats-multi-le-scanout".to_owned(),
-                format!(
-                    "multi_plane={} > scanout={}",
-                    s.multi_plane_overlay_frames, s.scanout_frames
-                ),
-            ));
-            return;
+        self.candidates.push(ScanoutCandidateSurface {
+            window_id: WindowId(window_id),
+            buffer_id: window_id * 10 + 1,
+            rect,
+            scale: 1.0,
+            rotation: 0.0,
+            opacity: opacity.unwrap_or(f32::NAN),
+            is_opaque: opaque,
+            fourcc,
+            modifier,
+            buffer_transform: OutputTransform::Normal,
+            has_ssd,
+            has_subsurfaces_or_popups: has_popup,
+            has_active_animation_or_crossfade: animating,
+            requires_explicit_sync: explicit_sync,
+            wants_async_flip: false,
+        });
+    }
+
+    fn add_blocker(&mut self, action: ScanoutAction) {
+        let ScanoutAction::AddBlocker {
+            kind,
+            visible,
+            blur_px,
+            opacity_u8,
+            on_screen,
+            zero_sized,
+            nan_rect,
+        } = action
+        else {
+            unreachable!()
+        };
+        let rect = if nan_rect {
+            Rect::new(0.0, f32::NAN, 100.0, 40.0)
+        } else if zero_sized {
+            Rect::new(0.0, 0.0, 0.0, 0.0)
+        } else if on_screen {
+            Rect::new(20.0, 20.0, 240.0, 80.0)
+        } else {
+            Rect::new(5000.0, 5000.0, 200.0, 80.0)
+        };
+        if self.blockers.len() >= 5 {
+            self.blockers.remove(0);
         }
-        let ratio = s.scanout_ratio();
-        if !ratio.is_finite() || !(0.0..=1.0).contains(&ratio) {
-            app.err = Some((
-                "stats-ratio-bounds".to_owned(),
-                format!("scanout_ratio()={ratio} out of [0, 1]"),
+        self.blockers.push(OverlayBlocker {
+            kind: kind.to_kind(),
+            rect,
+            visible,
+            blur_px,
+            opacity_u8,
+        });
+    }
+
+    fn add_overlay(&mut self, action: ScanoutAction) {
+        let ScanoutAction::AddPromotableOverlay {
+            panel_id,
+            kind,
+            blur_px,
+            opacity_u8,
+            has_dmabuf,
+            fmt_idx,
+            in_bounds,
+        } = action
+        else {
+            unreachable!()
+        };
+        let rect = if in_bounds {
+            Rect::new(20.0, 20.0, 240.0, 80.0)
+        } else {
+            Rect::new(-10.0, 20.0, 240.0, 80.0)
+        };
+        if self.promotable.len() >= 4 {
+            self.promotable.remove(0);
+        }
+        self.promotable.push(OverlayPromotionCandidate {
+            panel_id,
+            kind: kind.to_kind(),
+            rect,
+            blur_px,
+            opacity_u8,
+            format: fmt_by_idx(fmt_idx),
+            has_dmabuf,
+        });
+    }
+
+    fn check_cursor(&mut self, caps: HardwareCursorCaps, cand: HardwareCursorCandidate) {
+        let ok = evaluate_hardware_cursor(&caps, &cand);
+        let expected = cand.visible
+            && cand.is_argb8888
+            && cursor_fits(&cand, &caps)
+            && hotspot_in_bounds(&cand);
+        if ok != expected {
+            self.err = Some((
+                "hw-cursor-spec".to_owned(),
+                format!("evaluate_hardware_cursor({caps:?}, {cand:?}) = {ok}, expected {expected}"),
             ));
         }
     }
+}
+
+fn plane_formats(i: usize, heterogeneous: bool) -> Vec<ScanoutFormatModifier> {
+    if heterogeneous && i == 0 {
+        vec![fmt_by_idx(0), fmt_by_idx(1)]
+    } else if heterogeneous && i == 1 {
+        vec![fmt_by_idx(0)]
+    } else {
+        vec![fmt_by_idx(0), fmt_by_idx(1), fmt_by_idx(2)]
+    }
+}
+
+fn cursor_fits(cand: &HardwareCursorCandidate, caps: &HardwareCursorCaps) -> bool {
+    let (max_w, max_h) = (caps.max_width, caps.max_height);
+    let (w, h) = (cand.width, cand.height);
+    max_w > 0 && max_h > 0 && w >= 1 && w <= max_w && h >= 1 && h <= max_h
+}
+
+fn hotspot_in_bounds(cand: &HardwareCursorCandidate) -> bool {
+    let (w, h) = (cand.width, cand.height);
+    let (hx, hy) = (cand.hotspot_x, cand.hotspot_y);
+    hx >= 0 && hy >= 0 && (hx as u64) < u64::from(w) && (hy as u64) < u64::from(h)
 }
 
 pub struct DirectScanoutTest;
@@ -591,209 +446,7 @@ impl Test for DirectScanoutTest {
     fn state(&self) {}
 
     fn choices(&self, _w: &World<'_, ()>) -> Vec<Choice<ScanoutAction>> {
-        let mut out = Vec::new();
-        out.push(Choice::exact(ScanoutAction::SetOutput {
-            w: 1920,
-            h: 1080,
-            scale: Some(1.0),
-            hw_cursor: true,
-            ctm_override: false,
-            explicit_sync: true,
-        }));
-        out.push(Choice::exact(ScanoutAction::SetOutput {
-            w: 1920,
-            h: 1080,
-            scale: Some(1.5),
-            hw_cursor: false,
-            ctm_override: false,
-            explicit_sync: false,
-        }));
-        out.push(Choice::exact(ScanoutAction::SetOutput {
-            w: 0,
-            h: 0,
-            scale: Some(1.0),
-            hw_cursor: true,
-            ctm_override: false,
-            explicit_sync: true,
-        }));
-        out.push(Choice::exact(ScanoutAction::SetOutput {
-            w: 1920,
-            h: 1080,
-            scale: None,
-            hw_cursor: true,
-            ctm_override: true,
-            explicit_sync: true,
-        }));
-
-        // Candidates
-        out.push(
-            Choice::exact(ScanoutAction::PushCandidate {
-                window_id: 1,
-                fullscreen: true,
-                opaque: true,
-                opacity: Some(1.0),
-                has_ssd: false,
-                has_popup: false,
-                animating: false,
-                explicit_sync: false,
-                supported_fmt: true,
-                nan_rect: false,
-            })
-            .weight(5),
-        );
-        out.push(Choice::exact(ScanoutAction::PushCandidate {
-            window_id: 2,
-            fullscreen: true,
-            opaque: true,
-            opacity: Some(0.9995),
-            has_ssd: false,
-            has_popup: false,
-            animating: false,
-            explicit_sync: true,
-            supported_fmt: true,
-            nan_rect: false,
-        }));
-        out.push(Choice::exact(ScanoutAction::PushCandidate {
-            window_id: 3,
-            fullscreen: false,
-            opaque: true,
-            opacity: Some(1.0),
-            has_ssd: true,
-            has_popup: false,
-            animating: false,
-            explicit_sync: false,
-            supported_fmt: true,
-            nan_rect: false,
-        }));
-        out.push(Choice::exact(ScanoutAction::PushCandidate {
-            window_id: 4,
-            fullscreen: true,
-            opaque: true,
-            opacity: None,
-            has_ssd: false,
-            has_popup: false,
-            animating: false,
-            explicit_sync: false,
-            supported_fmt: false,
-            nan_rect: true,
-        }));
-        out.push(Choice::exact(ScanoutAction::ClearCandidates));
-
-        // Blockers
-        for kind in [
-            BlockerKindArg::HudOrOsd,
-            BlockerKindArg::NotificationToast,
-            BlockerKindArg::ShellPanel,
-            BlockerKindArg::SoftwareCursor,
-            BlockerKindArg::CaptureInProgress,
-            BlockerKindArg::ActiveDragOrCrossfade,
-        ] {
-            out.push(Choice::exact(ScanoutAction::AddBlocker {
-                kind,
-                visible: true,
-                blur_px: 0,
-                opacity_u8: 255,
-                on_screen: true,
-                zero_sized: false,
-                nan_rect: false,
-            }));
-            out.push(Choice::exact(ScanoutAction::AddBlocker {
-                kind,
-                visible: true,
-                blur_px: 12,
-                opacity_u8: 0,
-                on_screen: true,
-                zero_sized: false,
-                nan_rect: false,
-            }));
-        }
-        out.push(Choice::exact(ScanoutAction::AddBlocker {
-            kind: BlockerKindArg::ActiveDragOrCrossfade,
-            visible: true,
-            blur_px: 0,
-            opacity_u8: 0,
-            on_screen: false,
-            zero_sized: true,
-            nan_rect: false,
-        }));
-        out.push(Choice::exact(ScanoutAction::AddBlocker {
-            kind: BlockerKindArg::HudOrOsd,
-            visible: true,
-            blur_px: 0,
-            opacity_u8: 255,
-            on_screen: true,
-            zero_sized: false,
-            nan_rect: true,
-        }));
-        out.push(Choice::exact(ScanoutAction::ClearBlockers).weight(2));
-
-        // Promotable overlays (including duplicate panel_id & heterogeneous formats!)
-        for (pid, kind, fmt_idx, blur, op, dmabuf, in_b) in [
-            (10, BlockerKindArg::HudOrOsd, 0, 0, 255, true, true),
-            (11, BlockerKindArg::NotificationToast, 1, 0, 255, true, true),
-            (10, BlockerKindArg::NotificationToast, 0, 0, 255, true, true), // dup panel_id!
-            (12, BlockerKindArg::HudOrOsd, 0, 8, 255, true, true),          // blurred!
-            (13, BlockerKindArg::HudOrOsd, 0, 0, 200, true, true),          // partial alpha!
-            (14, BlockerKindArg::HudOrOsd, 0, 0, 255, false, true),         // no dmabuf!
-            (15, BlockerKindArg::HudOrOsd, 0, 0, 255, true, false),         // out of bounds!
-        ] {
-            out.push(Choice::exact(ScanoutAction::AddPromotableOverlay {
-                panel_id: pid,
-                kind,
-                blur_px: blur,
-                opacity_u8: op,
-                has_dmabuf: dmabuf,
-                fmt_idx,
-                in_bounds: in_b,
-            }));
-        }
-        out.push(Choice::exact(ScanoutAction::ClearPromotable).weight(2));
-
-        // Overlay plane configs
-        out.push(Choice::exact(ScanoutAction::SetOverlayPlanes {
-            count: 2,
-            duplicate_index: false,
-            supports_alpha: true,
-            heterogeneous: true,
-        }));
-        out.push(Choice::exact(ScanoutAction::SetOverlayPlanes {
-            count: 2,
-            duplicate_index: true,
-            supports_alpha: true,
-            heterogeneous: false,
-        }));
-        out.push(Choice::exact(ScanoutAction::SetOverlayPlanes {
-            count: 1,
-            duplicate_index: false,
-            supports_alpha: false,
-            heterogeneous: false,
-        }));
-
-        out.push(Choice::exact(ScanoutAction::EvaluateSingleAndRecord).weight(5));
-        out.push(Choice::exact(ScanoutAction::EvaluateMultiAndRecord).weight(6));
-        out.push(Choice::exact(ScanoutAction::RecordFallback).weight(3));
-        out.push(Choice::exact(ScanoutAction::ResetStats));
-        out.push(Choice::exact(ScanoutAction::CheckHardwareCursor {
-            max_w: 64,
-            max_h: 64,
-            w: 24,
-            h: 24,
-            hx: 0,
-            hy: 23,
-            visible: true,
-            argb: true,
-        }));
-        out.push(Choice::exact(ScanoutAction::CheckHardwareCursor {
-            max_w: 64,
-            max_h: 64,
-            w: 24,
-            h: 24,
-            hx: -1,
-            hy: 24,
-            visible: true,
-            argb: true,
-        }));
-        out
+        choices::all()
     }
 
     fn act(&self, w: &mut World<'_, ()>, action: ScanoutAction) -> Result<(), Failure> {
@@ -807,5 +460,31 @@ impl Test for DirectScanoutTest {
             return Err(Failure::assert(name.clone(), msg.clone()));
         }
         Ok(())
+    }
+}
+
+fn cursor_caps(max_w: u32, max_h: u32) -> HardwareCursorCaps {
+    HardwareCursorCaps {
+        max_width: max_w,
+        max_height: max_h,
+        supports_argb8888: true,
+    }
+}
+
+fn cursor_candidate(
+    (w, h): (u32, u32),
+    (hx, hy): (i32, i32),
+    visible: bool,
+    argb: bool,
+) -> HardwareCursorCandidate {
+    HardwareCursorCandidate {
+        width: w,
+        height: h,
+        hotspot_x: hx,
+        hotspot_y: hy,
+        x: 100,
+        y: 100,
+        visible,
+        is_argb8888: argb,
     }
 }
