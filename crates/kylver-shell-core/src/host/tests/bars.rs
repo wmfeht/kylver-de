@@ -369,6 +369,7 @@ fn bar_display_mode_unmount_cleans_popups_anchors_tooltips_and_respects_bar_hidd
         new_test_host_with_hub(hub.clone(), DisplayCutouts::empty(), tmp.path().join("sa"));
 
     mount_bar_overlays(&mut host);
+    configure_and_refresh_popup(&mut host, "DP-2");
     // Switch to Primary -> bar:DP-2 unmounts and cleans anchors, popup, hover, and tooltip.
     let mut cfg = ShellConfig::default();
     cfg.bar.display_mode = BarDisplayMode::Primary;
@@ -414,6 +415,68 @@ fn bar_display_mode_unmount_cleans_popups_anchors_tooltips_and_respects_bar_hidd
         host.panels["bar:DP-2"].last_exclusive_zone,
         Some((BarEdge::Top, 30))
     );
+}
+
+fn configure_and_refresh_popup(host: &mut TestHost, output_name: &str) -> Option<u32> {
+    host.handle_panel_configure(
+        LUAU_PANEL_SURFACE_ID,
+        PanelConfigure {
+            width: 2560,
+            height: 1440,
+            scale_120: 180,
+            output_name,
+        },
+    );
+    let panel = &host.panels[LUAU_PANEL_SURFACE_ID];
+    assert_eq!(
+        panel.output_global_name, None,
+        "global panel stays unpinned"
+    );
+    let ctx = host.build_context(panel, true);
+    let mut popups = host.popups.lock().expect("popups");
+    popups
+        .refresh_luau_panel(&ctx, &host.bar_anchors)
+        .expect("open popup")
+        .kind
+        .monitor_global_id()
+}
+
+#[test]
+fn unpinned_popup_refresh_preserves_anchor_until_output_is_known() {
+    let (mut host, _) = new_test_host(DisplayCutouts::empty());
+    mount_bar_overlays(&mut host);
+    // An unnamed configure must not substitute the first output's copy of the widget.
+    let mut other = host
+        .bar_anchors
+        .get(Some("DP-2"), None, "kylver.clock")
+        .expect("clock");
+    other.monitor_name = "DP-1".into();
+    other.monitor_global_id = Some(1);
+    host.bar_anchors.record(other);
+    assert_eq!(configure_and_refresh_popup(&mut host, ""), Some(2));
+}
+
+#[test]
+fn unpinned_popup_refresh_tracks_configured_output_and_dismisses_on_unplug() {
+    let (mut host, _) = new_test_host(DisplayCutouts::empty());
+    mount_bar_overlays(&mut host);
+    let id = configure_and_refresh_popup(&mut host, "DP-2");
+    let panel = &host.panels[LUAU_PANEL_SURFACE_ID];
+    assert_eq!(
+        panel
+            .output
+            .as_ref()
+            .expect("configured output")
+            .global_name,
+        2
+    );
+    assert_eq!(id, Some(2));
+    host.handle_output_change(OutputChangeEvent::Removed {
+        global_name: 2,
+        connector_name: "DP-2".into(),
+    });
+    assert!(host.popups.lock().expect("popups").active().is_none());
+    assert!(!host.panels[LUAU_PANEL_SURFACE_ID].driver.is_visible());
 }
 
 fn mount_bar_overlays(host: &mut TestHost) {

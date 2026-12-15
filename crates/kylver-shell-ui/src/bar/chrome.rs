@@ -6,6 +6,7 @@ use kylver_kit::icons::{IconName, icon_el, render_icon};
 use kylver_kit::look::{KylverLook, SurfaceEffects};
 use kylver_protocol::shm_ring::PanelGlassSpec;
 pub use kylver_services::BarBackgroundMode;
+use kylver_shell_core::surface::base_bar_thickness;
 use kylver_shell_core::{BarEdge, NotchSpec};
 use kylver_tokens::SemanticTokens;
 use rune::{Color, Cursor, El, Family, Icon, TextStyle, el, text};
@@ -135,8 +136,8 @@ impl BarMetrics {
         Self {
             base_size: base,
             font_scale: scale,
-            size_horizontal: 30.0 * scale,
-            size_vertical: 32.0 * scale,
+            size_horizontal: base_bar_thickness(BarEdge::Top) * scale,
+            size_vertical: base_bar_thickness(BarEdge::Left) * scale,
             icon_slot: 30.0 * scale,
             status_slot: 24.0 * scale,
             icon_canvas: 18.0 * scale,

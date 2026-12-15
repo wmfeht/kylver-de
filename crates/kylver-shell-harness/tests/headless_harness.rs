@@ -172,6 +172,34 @@ fn right_zone_bar_widgets_do_not_overlap_horizontally() {
 }
 
 #[test]
+fn review_floating_audio_card_leaves_one_gap_from_rendered_bar() {
+    for edge in [BarEdge::Right, BarEdge::Bottom, BarEdge::Left, BarEdge::Top] {
+        let mut cfg = offline_config(FixtureProfile::Rich);
+        cfg.edge = Some(edge);
+        cfg.floating = Some(true);
+        cfg.open_panel = Some("kylver.audio".into());
+        let harness = HeadlessHarness::new(cfg).expect("audio panel");
+        let [x, y, w, h] = harness.element_rect("status-bar-root").expect("bar");
+        let [cx, cy, cw, ch] = harness
+            .element_rect("luau-panel-card:kylver.audio")
+            .expect("audio");
+        let gap = match edge {
+            BarEdge::Top => cy - y - h,
+            BarEdge::Bottom => y - cy - ch,
+            BarEdge::Left => cx - x - w,
+            BarEdge::Right => x - cx - cw,
+        };
+        assert!((gap - 8.0).abs() < 0.51, "{edge:?} gap: {gap}");
+        let widget = harness
+            .element_rect("luau-bar-anchor:kylver.audio")
+            .expect("audio widget");
+        let anchor = harness.anchor_rect("kylver.audio").expect("audio anchor");
+        assert!((anchor.x - widget[0]).abs() < 0.51);
+        assert!((anchor.y - widget[1]).abs() < 0.51);
+    }
+}
+
+#[test]
 fn bar_renders_cleanly_across_all_edges_floating_and_notch() {
     for (edge, floating) in [
         (BarEdge::Top, false),

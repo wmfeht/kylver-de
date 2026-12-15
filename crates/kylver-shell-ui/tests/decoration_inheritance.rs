@@ -275,7 +275,7 @@ fn switch_to_floating_via_transparent(
 
     // 5. Floating bar + #92 (`shell_inherit_decorations = true`, `bar_decoration_effects = false`):
     //    inherits FULL 4-sided window border (2.5px neon gradient) + shadow + glow, expands
-    //    surface for unclipped bleed on all sides, keeps exclusive_zone = None, and restricts
+    //    surface for unclipped bleed on all sides, reserves 38px without bleed, and restricts
     //    input_region strictly to the floating pill rect (10, 8, 1900, 30).
     cfg.bar.background = BarBackgroundMode::Opaque;
     cfg.bar.floating = true;
@@ -294,7 +294,8 @@ fn check_floating_neon(bar: &mut MountedBar, hub: &ServiceHub, dispatcher: &Shel
         expanded_float.height >= BAR_HEIGHT + 8.0 + 46.0 - 1e-3,
         "floating bar surface must reserve outer (8px) + inward (46px) bleed, got {expanded_float:?}"
     );
-    assert_eq!(bar.desired_exclusive_zone(true), None);
+    assert_eq!(bar.desired_exclusive_zone(true), Some((BarEdge::Top, 38)));
+    assert_eq!(bar.desired_exclusive_zone(false), Some((BarEdge::Top, 30)));
     bar.set_viewport((expanded_float.width, expanded_float.height), 1.0);
     let sized_float_ctx = context(
         "bar:DP-1",
@@ -677,6 +678,58 @@ fn check_bar_bounds(rect: LogicalRect, geometry: LogicalRect) {
 struct BarPlacement {
     edge: BarEdge,
     local_y: f32,
+}
+
+#[test]
+fn floating_bar_components_follow_live_edge_and_margin_changes() {
+    use kylver_shell_ui::{LuauBarExtensions, LuauStatusBar};
+
+    let tmp = TempDir::new().expect("bar ext tempdir");
+    write_clock_extension(&tmp);
+    let dispatcher = ShellDispatcher::noop();
+    let composer = LuauBarExtensions::new(
+        load_extensions(&tmp),
+        Arc::new(BarAnchorRegistry::new()),
+        dispatcher.clone(),
+    );
+    let mut snap = ServiceHub::offline().snapshot();
+    let ctx = context("bar", snap.clone(), OUTPUT);
+    let mut rust = StatusBar::new()
+        .into_rune_component(ctx.clone())
+        .expect("mount Rune bar");
+    let mut component =
+        ComponentPanelDriver::new(Box::new(StatusBar::new()), ctx.clone(), dispatcher.clone())
+            .expect("mount component bar");
+    let mut luau = ComponentPanelDriver::new(
+        Box::new(LuauStatusBar::new("bar", composer)),
+        ctx,
+        dispatcher,
+    )
+    .expect("mount Luau bar");
+    snap.config.bar.floating = true;
+    for (edge, thickness, span) in [
+        (BarEdge::Top, 30, 38),
+        (BarEdge::Bottom, 30, 39),
+        (BarEdge::Left, 32, 49),
+        (BarEdge::Right, 32, 50),
+    ] {
+        snap.config.bar.position = edge;
+        snap.config.bar.floating_margin_y = if edge == BarEdge::Top { 7.5 } else { 8.5 };
+        snap.config.bar.floating_margin_x = if edge == BarEdge::Left { 16.5 } else { 17.5 };
+        let ctx = context("bar", snap.clone(), OUTPUT);
+        for driver in [&mut rust as &mut dyn PanelDriver, &mut component, &mut luau] {
+            driver.on_context(&ctx);
+            assert_eq!(driver.desired_exclusive_zone(true), Some((edge, span)));
+            assert_eq!(
+                driver.desired_exclusive_zone(false),
+                Some((edge, thickness))
+            );
+            driver.set_visible(false);
+            assert_eq!(driver.desired_exclusive_zone(true), None);
+            driver.set_visible(true);
+            assert_eq!(driver.desired_exclusive_zone(true), Some((edge, span)));
+        }
+    }
 }
 
 fn check_status_bar(

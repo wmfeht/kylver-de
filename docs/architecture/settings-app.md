@@ -340,6 +340,12 @@ Fifteen left-rail navigation pages organized into **4 logical sections** (`NAV_G
 | **BAR LAYOUT (5 ZONES)** | 5 zone cards: `Left`, `Center Begin`, `Center`, `Center End`, `Right` | Per-zone count pill + `"+ Add widget"` dropdown; per-widget `"Move…"` zone picker, `↑`/`↓` reorder, `⚙` jump to Extensions page, `🗑` remove | Installed `ExtensionKind::Bar` extensions | `shell.toml` `[bar.layout]` |
 | *(Footer)* | Reset bar layout to defaults | Action button | Restores `[bar]` defaults | `shell.toml` |
 
+Tiled and maximized windows stop at the inner edge of a visible bar. A floating bar
+reserves its thickness plus `floating_margin_y` on the top or bottom edge, or
+`floating_margin_x` on the left or right. A matching display cutout can increase
+the thickness before the margin is added. The shell rounds the sum up to whole
+logical pixels and excludes shadow and glow. Hiding the bar releases this space.
+
 ### Page 3: Launcher (`launcher`)
 
 | Section | Setting Row | Control | Range / Options | Persistence / IPC |

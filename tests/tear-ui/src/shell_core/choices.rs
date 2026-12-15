@@ -156,7 +156,7 @@ pub(super) fn popups() -> [Choice<ShellCoreAction>; 16] {
     ]
 }
 
-pub(super) fn geometry() -> [Choice<ShellCoreAction>; 5] {
+pub(super) fn geometry() -> [Choice<ShellCoreAction>; 7] {
     [
         Choice::exact(ShellCoreAction::CheckPlacement {
             edge: 0,
@@ -185,6 +185,24 @@ pub(super) fn geometry() -> [Choice<ShellCoreAction>; 5] {
             floating: true,
             mon_w: 400.0,
             mon_h: 600.0,
+        }),
+        Choice::exact(ShellCoreAction::CheckPlacement {
+            edge: 1,
+            thickness: 30.25,
+            fx: 16.0,
+            fy: 7.25,
+            floating: true,
+            mon_w: 1920.0,
+            mon_h: 1080.0,
+        }),
+        Choice::exact(ShellCoreAction::CheckPlacement {
+            edge: 3,
+            thickness: 32.0,
+            fx: 18.0,
+            fy: 6.0,
+            floating: true,
+            mon_w: 1440.0,
+            mon_h: 900.0,
         }),
         Choice::exact(ShellCoreAction::CheckTooltipRect {
             is_panel: false,

@@ -1,6 +1,78 @@
 use super::*;
 
 #[test]
+fn floating_bar_publishes_occupied_span_and_releases_it_live() {
+    for (edge, plain, raised) in [
+        (BarEdge::Top, 38, 48),
+        (BarEdge::Bottom, 38, 48),
+        (BarEdge::Left, 44, 54),
+        (BarEdge::Right, 44, 54),
+    ] {
+        check_bar_reservations(edge, plain, raised);
+    }
+}
+
+fn check_bar_reservations(edge: BarEdge, plain: u32, raised: u32) {
+    let mut cutouts = DisplayCutouts::empty();
+    cutouts.insert(NotchSpec {
+        connector: "DP-1".to_owned(),
+        height: 40.25,
+        width: 180.0,
+        edge,
+        notch_floor: None,
+    });
+    let (mut host, records) = new_test_host(cutouts);
+    host.bar_factory = Some(Box::new(move |_, _| {
+        let mut spec = SurfaceSpec::bar("bar:DP-1", edge, 30.25);
+        spec.placement = crate::SurfacePlacement::Bar {
+            edge,
+            thickness: 30.25,
+            floating_margin_x: 13.25,
+            floating_margin_y: 7.25,
+        };
+        Ok(build_mock_panel(spec, "bar"))
+    }));
+    host.handle_output_change(OutputChangeEvent::Added(OutputInfo::new(
+        1, "DP-1", 1920.0, 1080.0, 1.0, 60_000,
+    )));
+    let mut config = host.hub.snapshot().config;
+    config.bar.position = edge;
+    config.bar.floating = true;
+    host.hub.set_config(config.clone());
+    host.apply_service_snapshot(Arc::new(host.hub.snapshot()));
+    assert_eq!(host.bar_anchors.bar_zone("DP-1"), Some((edge, raised)));
+    host.handle_bar_command("hide");
+    assert_eq!(host.bar_anchors.bar_zone("DP-1"), None);
+    host.handle_bar_command("show");
+    config.bar.display_cutouts_enabled = false;
+    host.hub.set_config(config.clone());
+    host.apply_service_snapshot(Arc::new(host.hub.snapshot()));
+    config.bar.floating = false;
+    host.hub.set_config(config);
+    host.apply_service_snapshot(Arc::new(host.hub.snapshot()));
+
+    let zones: Vec<_> = records
+        .lock()
+        .expect("records")
+        .exclusive_zones
+        .iter()
+        .map(|(_, z)| *z)
+        .collect();
+    assert_eq!(
+        zones,
+        [
+            Some(41),
+            Some(raised),
+            None,
+            Some(raised),
+            Some(plain),
+            Some(31)
+        ]
+        .map(|size| size.map(|px| (edge, px)))
+    );
+}
+
+#[test]
 fn compute_panel_rect_preserves_floating_margins_on_bottom_and_right_bars_with_cutouts() {
     let mut cutouts = DisplayCutouts::empty();
     cutouts.insert(NotchSpec {

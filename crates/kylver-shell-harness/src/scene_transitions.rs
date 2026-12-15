@@ -89,7 +89,8 @@ impl ShellHarnessComponent {
                 Arc::clone(ext_mgr),
                 Arc::clone(&self.bar_anchors),
                 ShellDispatcher::noop(),
-            );
+            )
+            .with_output_local_layout();
             bar = bar.with_right_indicators(composer.right_indicators_hook_for::<ComponentHost>());
         }
         self.status_bar = bar;

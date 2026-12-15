@@ -257,6 +257,24 @@ struct RenderBarParams<'a> {
     local_rects: Option<&'a anchors::LocalRects>,
 }
 
+impl RenderBarParams<'_> {
+    // Extension hooks receive these same metrics for widget and tooltip transforms.
+    fn with_cutout(mut self, ctx: &SurfaceContext) -> Self {
+        self.notch = self
+            .notch
+            .filter(|_| ctx.snapshot.config.bar.display_cutouts_enabled);
+        if let Some(notch) = self.notch {
+            let thickness = if self.edge.is_horizontal() {
+                &mut self.metrics.size_horizontal
+            } else {
+                &mut self.metrics.size_vertical
+            };
+            *thickness = notch.effective_bar_size(self.edge, *thickness);
+        }
+        self
+    }
+}
+
 fn view_metrics(ctx: &SurfaceContext, look: &KylverLook) -> BarMetrics {
     let mut metrics =
         BarMetrics::from_look(look).with_height_scale(ctx.snapshot.config.bar.bar_height_scale);
