@@ -383,7 +383,7 @@ mod tests {
         os::fd::{AsFd, BorrowedFd},
     };
     use wayland_client::{
-        Connection, Dispatch, QueueHandle,
+        QueueHandle, delegate_dispatch, delegate_noop,
         protocol::{wl_compositor, wl_output, wl_registry, wl_surface},
     };
     use wayland_protocols::{
@@ -400,6 +400,8 @@ mod tests {
         },
         xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
     };
+
+    use crate::shell_protocol::test_client::{HandleEvent, TestDispatch, XdgTestClient};
 
     // ------------------------------------------------------------------------
     // Mock DRM device for safe unit testing of DrmContentTypeController & async flip
@@ -523,14 +525,28 @@ mod tests {
         }
     }
 
-    impl Dispatch<wl_registry::WlRegistry, ()> for PresentationTestClient {
-        fn event(
-            state: &mut Self,
-            registry: &wl_registry::WlRegistry,
+    impl XdgTestClient for PresentationTestClient {}
+
+    delegate_dispatch!(PresentationTestClient: [xdg_wm_base::XdgWmBase: ()] => TestDispatch);
+    delegate_dispatch!(PresentationTestClient: [xdg_surface::XdgSurface: ()] => TestDispatch);
+    delegate_dispatch!(PresentationTestClient: [wl_registry::WlRegistry: ()] => TestDispatch);
+    delegate_dispatch!(PresentationTestClient: [wp_presentation::WpPresentation: ()] => TestDispatch);
+    delegate_dispatch!(PresentationTestClient: [client_feedback::WpPresentationFeedback: ()] => TestDispatch);
+    delegate_noop!(PresentationTestClient: ignore wl_compositor::WlCompositor);
+    delegate_noop!(PresentationTestClient: ignore wl_surface::WlSurface);
+    delegate_noop!(PresentationTestClient: ignore wl_output::WlOutput);
+    delegate_noop!(PresentationTestClient: ignore xdg_toplevel::XdgToplevel);
+    delegate_noop!(PresentationTestClient: ignore wp_tearing_control_manager_v1::WpTearingControlManagerV1);
+    delegate_noop!(PresentationTestClient: ignore client_tearing::WpTearingControlV1);
+    delegate_noop!(PresentationTestClient: ignore wp_content_type_manager_v1::WpContentTypeManagerV1);
+    delegate_noop!(PresentationTestClient: ignore client_content_type::WpContentTypeV1);
+
+    impl HandleEvent<wl_registry::WlRegistry> for PresentationTestClient {
+        fn handle(
+            &mut self,
             event: wl_registry::Event,
             (): &(),
-            _: &Connection,
-            qh: &QueueHandle<Self>,
+            (registry, qh): (&wl_registry::WlRegistry, &QueueHandle<Self>),
         ) {
             if let wl_registry::Event::Global {
                 name,
@@ -540,22 +556,22 @@ mod tests {
             {
                 match interface.as_str() {
                     "wl_compositor" => {
-                        state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                        self.compositor = Some(registry.bind(name, version.min(6), qh, ()));
                     }
                     "xdg_wm_base" => {
-                        state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                        self.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
                     }
                     "wl_output" => {
-                        state.output = Some(registry.bind(name, version.min(4), qh, ()));
+                        self.output = Some(registry.bind(name, version.min(4), qh, ()));
                     }
                     "wp_presentation" => {
-                        state.presentation = Some(registry.bind(name, version.min(2), qh, ()));
+                        self.presentation = Some(registry.bind(name, version.min(2), qh, ()));
                     }
                     "wp_tearing_control_manager_v1" => {
-                        state.tearing_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                        self.tearing_mgr = Some(registry.bind(name, version.min(1), qh, ()));
                     }
                     "wp_content_type_manager_v1" => {
-                        state.content_type_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                        self.content_type_mgr = Some(registry.bind(name, version.min(1), qh, ()));
                     }
                     _ => {}
                 }
@@ -563,64 +579,29 @@ mod tests {
         }
     }
 
-    wayland_client::delegate_noop!(PresentationTestClient: ignore wl_compositor::WlCompositor);
-    wayland_client::delegate_noop!(PresentationTestClient: ignore wl_surface::WlSurface);
-    wayland_client::delegate_noop!(PresentationTestClient: ignore wl_output::WlOutput);
-    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for PresentationTestClient {
-        fn event(
-            _: &mut Self,
-            wm_base: &xdg_wm_base::XdgWmBase,
-            event: xdg_wm_base::Event,
-            (): &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-            if let xdg_wm_base::Event::Ping { serial } = event {
-                wm_base.pong(serial);
-            }
-        }
-    }
-    impl Dispatch<xdg_surface::XdgSurface, ()> for PresentationTestClient {
-        fn event(
-            _: &mut Self,
-            xdg_surface: &xdg_surface::XdgSurface,
-            event: xdg_surface::Event,
-            (): &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-            if let xdg_surface::Event::Configure { serial } = event {
-                xdg_surface.ack_configure(serial);
-            }
-        }
-    }
-    wayland_client::delegate_noop!(PresentationTestClient: ignore xdg_toplevel::XdgToplevel);
-    impl Dispatch<wp_presentation::WpPresentation, ()> for PresentationTestClient {
-        fn event(
-            state: &mut Self,
-            _: &wp_presentation::WpPresentation,
+    impl HandleEvent<wp_presentation::WpPresentation> for PresentationTestClient {
+        fn handle(
+            &mut self,
             event: wp_presentation::Event,
             (): &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
+            _: (&wp_presentation::WpPresentation, &QueueHandle<Self>),
         ) {
             if let wp_presentation::Event::ClockId { clk_id } = event {
-                state.clock_id = Some(clk_id);
+                self.clock_id = Some(clk_id);
             }
         }
     }
-    impl Dispatch<client_feedback::WpPresentationFeedback, ()> for PresentationTestClient {
-        fn event(
-            state: &mut Self,
-            _: &client_feedback::WpPresentationFeedback,
+
+    impl HandleEvent<client_feedback::WpPresentationFeedback> for PresentationTestClient {
+        fn handle(
+            &mut self,
             event: client_feedback::Event,
             (): &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
+            _: (&client_feedback::WpPresentationFeedback, &QueueHandle<Self>),
         ) {
             match event {
                 client_feedback::Event::SyncOutput { .. } => {
-                    state.sync_output_count += 1;
+                    self.sync_output_count += 1;
                 }
                 client_feedback::Event::Presented {
                     tv_sec_hi,
@@ -633,7 +614,7 @@ mod tests {
                 } => {
                     let tv_sec = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
                     let seq = (u64::from(seq_hi) << 32) | u64::from(seq_lo);
-                    state.presented_events.push(PresentedEvent {
+                    self.presented_events.push(PresentedEvent {
                         tv_sec,
                         tv_nsec,
                         refresh,
@@ -642,14 +623,10 @@ mod tests {
                     });
                 }
                 client_feedback::Event::Discarded => {
-                    state.discarded_count += 1;
+                    self.discarded_count += 1;
                 }
                 _ => {}
             }
         }
     }
-    wayland_client::delegate_noop!(PresentationTestClient: ignore wp_tearing_control_manager_v1::WpTearingControlManagerV1);
-    wayland_client::delegate_noop!(PresentationTestClient: ignore client_tearing::WpTearingControlV1);
-    wayland_client::delegate_noop!(PresentationTestClient: ignore wp_content_type_manager_v1::WpContentTypeManagerV1);
-    wayland_client::delegate_noop!(PresentationTestClient: ignore client_content_type::WpContentTypeV1);
 }

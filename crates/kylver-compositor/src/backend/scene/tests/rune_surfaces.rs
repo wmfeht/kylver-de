@@ -27,7 +27,7 @@ delegate_dispatch!(RuneClient: [XdgSurface: ()] => TestDispatch);
 delegate_dispatch!(RuneClient: [KylverRuneSurfaceManagerV1: ()] => TestDispatch);
 delegate_dispatch!(RuneClient: [KylverRuneSurfaceV1: ()] => TestDispatch);
 
-impl XdgSceneClient for RuneClient {}
+impl XdgTestClient for RuneClient {}
 
 impl HandleEvent<WlRegistry> for RuneClient {
     fn handle(

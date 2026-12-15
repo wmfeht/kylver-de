@@ -66,7 +66,7 @@ impl HandleEvent<ClientWlBuffer> for ShmSpbClient {
     }
 }
 
-impl XdgSceneClient for ShmSpbClient {
+impl XdgTestClient for ShmSpbClient {
     fn configured(&mut self) {
         self.configured = true;
     }
