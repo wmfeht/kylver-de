@@ -120,72 +120,71 @@ pub fn is_ime_name(im_name: &str) -> bool {
 /// Parses the INI-like `~/.config/fcitx5/profile` file into structured groups and input methods.
 #[must_use]
 pub fn parse_fcitx5_profile(raw: &str) -> Fcitx5Profile {
-    let mut group_map: BTreeMap<usize, Fcitx5Group> = BTreeMap::new();
-    let mut group_items: BTreeMap<(usize, usize), (String, String)> = BTreeMap::new();
-    let mut order_map: BTreeMap<usize, String> = BTreeMap::new();
+    let mut profile = ProfileBuilder::default();
+    let mut current = Section::None;
+    for line in raw.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            current = profile.section(header.trim());
+        } else if let Some((key, value)) = line.split_once('=') {
+            profile.set(current, key.trim(), value.trim());
+        }
+    }
+    profile.finish()
+}
 
-    #[derive(Clone, Copy)]
-    enum Section {
-        None,
-        Group(usize),
-        GroupItem(usize, usize),
-        GroupOrder,
+#[derive(Clone, Copy)]
+enum Section {
+    None,
+    Group(usize),
+    GroupItem(usize, usize),
+    GroupOrder,
+}
+
+#[derive(Default)]
+struct ProfileBuilder {
+    groups: BTreeMap<usize, Fcitx5Group>,
+    items: BTreeMap<(usize, usize), (String, String)>,
+    order: BTreeMap<usize, String>,
+}
+
+impl ProfileBuilder {
+    fn section(&mut self, header: &str) -> Section {
+        if header == "GroupOrder" {
+            return Section::GroupOrder;
+        }
+        let Some(rest) = header.strip_prefix("Groups/") else {
+            return Section::None;
+        };
+        match rest.split('/').collect::<Vec<_>>().as_slice() {
+            [group] if let Ok(g) = group.parse() => {
+                self.groups.entry(g).or_default();
+                Section::Group(g)
+            }
+            [group, "Items", item] if let (Ok(g), Ok(i)) = (group.parse(), item.parse()) => {
+                self.groups.entry(g).or_default();
+                self.items.entry((g, i)).or_default();
+                Section::GroupItem(g, i)
+            }
+            _ => Section::None,
+        }
     }
 
-    let mut current = Section::None;
-
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
-            continue;
-        }
-        if let Some(header) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            let header = header.trim();
-            if header == "GroupOrder" {
-                current = Section::GroupOrder;
-            } else if let Some(rest) = header.strip_prefix("Groups/") {
-                let parts: Vec<&str> = rest.split('/').collect();
-                if parts.len() == 1
-                    && let Ok(g_idx) = parts[0].parse::<usize>()
-                {
-                    group_map.entry(g_idx).or_default();
-                    current = Section::Group(g_idx);
-                } else if parts.len() == 3
-                    && parts[1] == "Items"
-                    && let (Ok(g_idx), Ok(i_idx)) =
-                        (parts[0].parse::<usize>(), parts[2].parse::<usize>())
-                {
-                    group_map.entry(g_idx).or_default();
-                    group_items.entry((g_idx, i_idx)).or_default();
-                    current = Section::GroupItem(g_idx, i_idx);
-                } else {
-                    current = Section::None;
-                }
-            } else {
-                current = Section::None;
-            }
-            continue;
-        }
-
-        let Some((key, value)) = trimmed.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        let value = value.trim();
-
-        match current {
-            Section::None => {}
-            Section::Group(g_idx) => {
-                let grp = group_map.entry(g_idx).or_default();
+    fn set(&mut self, section: Section, key: &str, value: &str) {
+        match section {
+            Section::Group(g) => {
+                let group = self.groups.entry(g).or_default();
                 match key {
-                    "Name" => grp.name = value.to_owned(),
-                    "Default Layout" => grp.default_layout = value.to_owned(),
-                    "DefaultIM" => grp.default_im = value.to_owned(),
+                    "Name" => group.name = value.to_owned(),
+                    "Default Layout" => group.default_layout = value.to_owned(),
+                    "DefaultIM" => group.default_im = value.to_owned(),
                     _ => {}
                 }
             }
-            Section::GroupItem(g_idx, i_idx) => {
-                let item = group_items.entry((g_idx, i_idx)).or_default();
+            Section::GroupItem(g, i) => {
+                let item = self.items.entry((g, i)).or_default();
                 match key {
                     "Name" => item.0 = value.to_owned(),
                     "Layout" => item.1 = value.to_owned(),
@@ -193,43 +192,46 @@ pub fn parse_fcitx5_profile(raw: &str) -> Fcitx5Profile {
                 }
             }
             Section::GroupOrder => {
-                if let Ok(ord_idx) = key.parse::<usize>() {
-                    order_map.insert(ord_idx, value.to_owned());
+                if let Ok(index) = key.parse() {
+                    self.order.insert(index, value.to_owned());
                 }
             }
+            Section::None => {}
         }
     }
 
-    for ((g_idx, _i_idx), (name, layout)) in group_items {
-        if name.is_empty() {
-            continue;
+    fn finish(mut self) -> Fcitx5Profile {
+        for ((g_idx, _i_idx), (name, layout)) in self.items {
+            if name.is_empty() {
+                continue;
+            }
+            if let Some(grp) = self.groups.get_mut(&g_idx) {
+                let is_keyboard = !is_ime_name(&name);
+                let short_label = ime_short_label(&name);
+                grp.items.push(Fcitx5InputMethod {
+                    name,
+                    layout,
+                    short_label,
+                    is_keyboard,
+                });
+            }
         }
-        if let Some(grp) = group_map.get_mut(&g_idx) {
-            let is_keyboard = !is_ime_name(&name);
-            let short_label = ime_short_label(&name);
-            grp.items.push(Fcitx5InputMethod {
-                name,
-                layout,
-                short_label,
-                is_keyboard,
+
+        let group_order: Vec<String> = self.order.into_values().collect();
+        let mut groups: Vec<Fcitx5Group> = self.groups.into_values().collect();
+        if !group_order.is_empty() {
+            groups.sort_by_key(|g| {
+                group_order
+                    .iter()
+                    .position(|name| name == &g.name)
+                    .unwrap_or(usize::MAX)
             });
         }
-    }
 
-    let group_order: Vec<String> = order_map.into_values().collect();
-    let mut groups: Vec<Fcitx5Group> = group_map.into_values().collect();
-    if !group_order.is_empty() {
-        groups.sort_by_key(|g| {
-            group_order
-                .iter()
-                .position(|name| name == &g.name)
-                .unwrap_or(usize::MAX)
-        });
-    }
-
-    Fcitx5Profile {
-        groups,
-        group_order,
+        Fcitx5Profile {
+            groups,
+            group_order,
+        }
     }
 }
 
@@ -428,21 +430,25 @@ impl Fcitx5Service {
     /// Queries the current input method over `org.fcitx.Fcitx5` D-Bus (or returns the cached value
     /// offline).
     pub async fn current_input_method(&self) -> String {
-        let conn_opt = self
-            .inner
+        self.query_current_im()
+            .await
+            .unwrap_or_else(|| self.snapshot().active_im)
+    }
+
+    async fn query_current_im(&self) -> Option<String> {
+        let conn = self.connection()?;
+        let proxy = build_fcitx5_proxy(&conn).await?;
+        let im = read_active_im(&proxy).await?;
+        self.apply_active_im(im.clone(), true);
+        Some(im)
+    }
+
+    fn connection(&self) -> Option<Connection> {
+        self.inner
             .connection
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(conn) = conn_opt
-            && let Some(proxy) = build_fcitx5_proxy(&conn).await
-            && let Ok(reply) = proxy.call_method("CurrentInputMethod", &()).await
-            && let Ok(im) = reply.body().deserialize::<String>()
-        {
-            self.apply_active_im(im.clone(), true);
-            return im;
-        }
-        self.snapshot().active_im
+            .clone()
     }
 
     /// Invokes `org.fcitx.Fcitx.Controller1.Toggle`, falling back to deterministic offline IME
@@ -452,20 +458,18 @@ impl Fcitx5Service {
     /// # Errors
     /// Returns [`ServiceError`] if neither D-Bus nor profile input methods are available.
     pub async fn toggle(&self) -> Result<Fcitx5Snapshot, ServiceError> {
-        let conn_opt = self
-            .inner
-            .connection
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(conn) = conn_opt
-            && let Some(proxy) = build_fcitx5_proxy(&conn).await
-            && proxy.call_method("Toggle", &()).await.is_ok()
-        {
-            let _ = self.current_input_method().await;
-            return Ok(self.snapshot());
+        if let Some(snapshot) = self.toggle_remote().await {
+            return Ok(snapshot);
         }
         self.toggle_local()
+    }
+
+    async fn toggle_remote(&self) -> Option<Fcitx5Snapshot> {
+        let conn = self.connection()?;
+        let proxy = build_fcitx5_proxy(&conn).await?;
+        proxy.call_method("Toggle", &()).await.ok()?;
+        let _ = self.current_input_method().await;
+        Some(self.snapshot())
     }
 
     /// Invokes `NextInputMethod` (falling back to `SetCurrentIM` on the next profile entry or
@@ -474,13 +478,7 @@ impl Fcitx5Service {
     /// # Errors
     /// Returns [`ServiceError`] if cycling fails and no profile input methods exist.
     pub async fn next_input_method(&self) -> Result<Fcitx5Snapshot, ServiceError> {
-        let conn_opt = self
-            .inner
-            .connection
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(conn) = conn_opt
+        if let Some(conn) = self.connection()
             && let Some(proxy) = build_fcitx5_proxy(&conn).await
         {
             if proxy.call_method("NextInputMethod", &()).await.is_ok() {
@@ -517,13 +515,7 @@ impl Fcitx5Service {
                 "input method name must not be empty".to_owned(),
             ));
         }
-        let conn_opt = self
-            .inner
-            .connection
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(conn) = conn_opt
+        if let Some(conn) = self.connection()
             && let Some(proxy) = build_fcitx5_proxy(&conn).await
         {
             proxy
@@ -556,11 +548,7 @@ impl Fcitx5Service {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        self.inner
-            .connection
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+        self.disconnect();
     }
 
     /// Starts the Fcitx5 profile `inotify` watcher and (optionally) reactive session D-Bus signal
@@ -576,15 +564,29 @@ impl Fcitx5Service {
         let service = self.clone();
         let on_change = Arc::new(on_change);
 
+        self.watch_profile(rt, &running, &on_change);
+        rt.spawn(async move {
+            if connect_dbus && running.load(Ordering::Acquire) {
+                service.listen(running, on_change).await;
+            }
+        })
+    }
+
+    fn watch_profile(
+        &self,
+        rt: &tokio::runtime::Handle,
+        running: &Arc<AtomicBool>,
+        on_change: &Arc<impl Fn(Fcitx5Snapshot) + Send + Sync + 'static>,
+    ) {
         if let Some(profile_path) = self.inner.profile_path.clone() {
             let targets = vec![WatchTarget::file(profile_path)];
             let svc_watch = self.clone();
-            let cb_watch = Arc::clone(&on_change);
+            let cb_watch = Arc::clone(on_change);
             if let Ok(guard) = fs_watch::spawn_debounced_watcher(
                 rt,
                 targets,
                 fs_watch::DEFAULT_DEBOUNCE,
-                Arc::clone(&running),
+                Arc::clone(running),
                 move || {
                     if let Some(snap) = svc_watch.reload_profile() {
                         cb_watch(snap);
@@ -598,148 +600,126 @@ impl Fcitx5Service {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(guard);
             }
         }
+    }
 
-        rt.spawn(async move {
-            if !connect_dbus || !running.load(Ordering::Acquire) {
-                return;
+    async fn connect(&self) -> Option<Connection> {
+        let conn = match Connection::session().await {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::debug!(error = %err, "session D-Bus unavailable; fcitx5 using profile only");
+                return None;
             }
-            let conn = match Connection::session().await {
-                Ok(c) => c,
-                Err(err) => {
-                    tracing::debug!(error = %err, "session D-Bus unavailable; fcitx5 using profile only");
-                    return;
-                }
-            };
-            *service
-                .inner
-                .connection
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(conn.clone());
+        };
+        *self
+            .inner
+            .connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(conn.clone());
 
-            let Some(proxy) = build_fcitx5_proxy(&conn).await else {
-                service
-                    .inner
-                    .connection
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
-                return;
-            };
+        Some(conn)
+    }
 
-            let mut owner_stream = match DBusProxy::new(&conn).await {
-                Ok(dbus) => dbus.receive_name_owner_changed().await.ok(),
-                Err(_) => None,
-            };
-            let mut props_stream = match MatchRule::builder()
-                .msg_type(zbus::message::Type::Signal)
-                .interface("org.freedesktop.DBus.Properties")
-                .and_then(|b| b.member("PropertiesChanged"))
-                .and_then(|b| b.path(FCITX5_CONTROLLER_PATH))
-            {
-                Ok(builder) => MessageStream::for_match_rule(builder.build(), &conn, Some(32))
-                    .await
-                    .ok(),
-                Err(_) => None,
-            };
-            let mut controller_stream = match MatchRule::builder()
-                .msg_type(zbus::message::Type::Signal)
-                .interface(FCITX5_CONTROLLER_INTERFACE)
-            {
-                Ok(builder) => MessageStream::for_match_rule(builder.build(), &conn, Some(32))
-                    .await
-                    .ok(),
-                Err(_) => None,
-            };
+    fn disconnect(&self) {
+        self.inner
+            .connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
 
-            refresh_fcitx5_from_dbus(&service, &proxy, &on_change).await;
+    async fn listen(
+        &self,
+        running: Arc<AtomicBool>,
+        on_change: Arc<impl Fn(Fcitx5Snapshot) + Send + Sync + 'static>,
+    ) {
+        let Some(conn) = self.connect().await else {
+            return;
+        };
+        let Some(proxy) = build_fcitx5_proxy(&conn).await else {
+            self.disconnect();
+            return;
+        };
+        let mut owner_stream = match DBusProxy::new(&conn).await {
+            Ok(dbus) => dbus.receive_name_owner_changed().await.ok(),
+            Err(_) => None,
+        };
+        let props = MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .interface("org.freedesktop.DBus.Properties")
+            .and_then(|b| b.member("PropertiesChanged"))
+            .and_then(|b| b.path(FCITX5_CONTROLLER_PATH));
+        let mut props_stream = signal_stream(&conn, props.ok().map(|b| b.build())).await;
+        let controller = MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .interface(FCITX5_CONTROLLER_INTERFACE);
 
-            let mut poll_interval = tokio::time::interval(Duration::from_secs(2));
-            poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            // Consume the immediate first tick because we just refreshed above.
-            poll_interval.tick().await;
+        let mut controller_stream = signal_stream(&conn, controller.ok().map(|b| b.build())).await;
+        refresh_fcitx5_from_dbus(self, &proxy, &on_change).await;
 
-            while running.load(Ordering::Acquire) {
-                tokio::select! {
-                    sig_opt = async {
-                        match owner_stream.as_mut() {
-                            Some(s) => s.next().await,
-                            None => std::future::pending().await,
-                        }
-                    } => {
-                        match sig_opt {
-                            Some(sig) => {
-                                if let Ok(args) = sig.args()
-                                    && args.name().as_str() == FCITX5_BUS_NAME
-                                {
-                                    let gone = args
-                                        .new_owner()
-                                        .as_ref()
-                                        .is_none_or(|owner| owner.is_empty());
-                                    if gone {
-                                        let cur = service.snapshot();
-                                        let profile_available = !cur.input_methods.is_empty();
-                                        let fallback_im = if profile_available {
-                                            cur.active_im
-                                        } else {
-                                            String::new()
-                                        };
-                                        if service.apply_active_im(fallback_im, profile_available) {
-                                            on_change(service.snapshot());
-                                        }
-                                    } else {
-                                        refresh_fcitx5_from_dbus(&service, &proxy, &on_change).await;
-                                    }
-                                }
-                            }
-                            None => {
-                                owner_stream = None;
-                            }
-                        }
-                    }
-                    msg_opt = async {
-                        match props_stream.as_mut() {
-                            Some(s) => s.next().await,
-                            None => std::future::pending().await,
-                        }
-                    } => {
-                        match msg_opt {
-                            Some(Ok(_)) => {
-                                refresh_fcitx5_from_dbus(&service, &proxy, &on_change).await;
-                            }
-                            Some(Err(_)) => {}
-                            None => {
-                                props_stream = None;
-                            }
-                        }
-                    }
-                    msg_opt = async {
-                        match controller_stream.as_mut() {
-                            Some(s) => s.next().await,
-                            None => std::future::pending().await,
-                        }
-                    } => {
-                        match msg_opt {
-                            Some(Ok(_)) => {
-                                refresh_fcitx5_from_dbus(&service, &proxy, &on_change).await;
-                            }
-                            Some(Err(_)) => {}
-                            None => {
-                                controller_stream = None;
-                            }
-                        }
-                    }
-                    _ = poll_interval.tick() => {
-                        refresh_fcitx5_from_dbus(&service, &proxy, &on_change).await;
+        let mut poll_interval = tokio::time::interval(Duration::from_secs(2));
+        poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume the immediate first tick because we just refreshed above.
+        poll_interval.tick().await;
+
+        while running.load(Ordering::Acquire) {
+            tokio::select! {
+                signal = next_signal(&mut owner_stream) => {
+                    if let Some(signal) = signal {
+                        self.owner_changed(signal, &proxy, &on_change).await;
+                    } else {
+                        owner_stream = None;
                     }
                 }
+                message = next_signal(&mut props_stream) => {
+                    match message {
+                        Some(Ok(_)) => refresh_fcitx5_from_dbus(self, &proxy, &on_change).await,
+                        Some(Err(_)) => {}
+                        None => props_stream = None,
+                    }
+                }
+                message = next_signal(&mut controller_stream) => {
+                    match message {
+                        Some(Ok(_)) => refresh_fcitx5_from_dbus(self, &proxy, &on_change).await,
+                        Some(Err(_)) => {}
+                        None => controller_stream = None,
+                    }
+                }
+                _ = poll_interval.tick() => {
+                    refresh_fcitx5_from_dbus(self, &proxy, &on_change).await;
+                }
             }
-            service
-                .inner
-                .connection
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-        })
+        }
+        self.disconnect();
+    }
+
+    async fn owner_changed(
+        &self,
+        signal: zbus::fdo::NameOwnerChanged,
+        proxy: &Proxy<'_>,
+        on_change: &Arc<impl Fn(Fcitx5Snapshot) + Send + Sync + 'static>,
+    ) {
+        let Ok(args) = signal.args() else { return };
+        if args.name().as_str() != FCITX5_BUS_NAME {
+            return;
+        }
+        if args
+            .new_owner()
+            .as_ref()
+            .is_none_or(|owner| owner.is_empty())
+        {
+            let cur = self.snapshot();
+            let profile_available = !cur.input_methods.is_empty();
+            let fallback_im = if profile_available {
+                cur.active_im
+            } else {
+                String::new()
+            };
+            if self.apply_active_im(fallback_im, profile_available) {
+                on_change(self.snapshot());
+            }
+        } else {
+            refresh_fcitx5_from_dbus(self, proxy, on_change).await;
+        }
     }
 
     fn next_im_name(&self) -> Option<String> {
@@ -818,11 +798,11 @@ impl Fcitx5Service {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let short_label = ime_short_label(&active_im);
             let is_ime_active = is_ime_name(&active_im);
-            if guard.active_im != active_im
+            let changed = guard.active_im != active_im
                 || guard.short_label != short_label
                 || guard.is_ime_active != is_ime_active
-                || guard.available != available
-            {
+                || guard.available != available;
+            if changed {
                 guard.available = available;
                 guard.active_im = active_im;
                 guard.short_label = short_label;
@@ -861,13 +841,33 @@ impl Fcitx5Service {
     }
 }
 
+async fn signal_stream(
+    conn: &Connection,
+    rule: Option<MatchRule<'static>>,
+) -> Option<MessageStream> {
+    MessageStream::for_match_rule(rule?, conn, Some(32))
+        .await
+        .ok()
+}
+
+async fn next_signal<S: futures_util::Stream + Unpin>(stream: &mut Option<S>) -> Option<S::Item> {
+    match stream {
+        Some(s) => s.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn read_active_im(proxy: &Proxy<'_>) -> Option<String> {
+    let reply = proxy.call_method("CurrentInputMethod", &()).await.ok()?;
+    reply.body().deserialize().ok()
+}
+
 async fn refresh_fcitx5_from_dbus(
     service: &Fcitx5Service,
     proxy: &Proxy<'_>,
     on_change: &Arc<impl Fn(Fcitx5Snapshot) + Send + Sync + 'static>,
 ) {
-    if let Ok(reply) = proxy.call_method("CurrentInputMethod", &()).await
-        && let Ok(im) = reply.body().deserialize::<String>()
+    if let Some(im) = read_active_im(proxy).await
         && service.apply_active_im(im, true)
     {
         on_change(service.snapshot());

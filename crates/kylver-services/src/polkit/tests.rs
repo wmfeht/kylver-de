@@ -1,0 +1,585 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use super::*;
+
+fn write_executable_script(dir: &tempfile::TempDir, name: &str, body: &str) -> PathBuf {
+    let path = dir.path().join(name);
+    fs::write(&path, body).expect("write mock script");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    path
+}
+
+#[test]
+fn parses_helper_line_protocol_and_passwd_entries() {
+    for (line, expected) in [
+        (
+            "PAM_PROMPT_ECHO_OFF Password: \n",
+            HelperLine::PamPromptEchoOff("Password:".to_owned()),
+        ),
+        (
+            "PAM_PROMPT_ECHO_ON Verification code:",
+            HelperLine::PamPromptEchoOn("Verification code:".to_owned()),
+        ),
+        (
+            "PAM_ERROR_MSG Incorrect password",
+            HelperLine::PamErrorMsg("Incorrect password".to_owned()),
+        ),
+        (
+            "PAM_TEXT_INFO Touch sensor",
+            HelperLine::PamTextInfo("Touch sensor".to_owned()),
+        ),
+        ("SUCCESS\n", HelperLine::Success),
+        ("FAILURE\r\n", HelperLine::Failure),
+        (
+            "SOMETHING_ELSE\n",
+            HelperLine::Unknown("SOMETHING_ELSE".to_owned()),
+        ),
+    ] {
+        assert_eq!(parse_helper_line(line), expected);
+    }
+
+    let passwd = "+\nmalformed_nis_entry\nroot:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000:Alice:/home/alice:/bin/zsh\n";
+    assert_eq!(
+        parse_username_from_passwd(passwd, 1000).as_deref(),
+        Some("alice")
+    );
+    assert_eq!(parse_username_from_passwd(passwd, 9999), None);
+}
+
+#[test]
+fn zeroizes_secret_bytes_buffer_and_redacts_debug() {
+    let mut secret = SecretBytes::from_string("top-secret-passphrase".to_owned());
+    assert_eq!(secret.as_bytes(), b"top-secret-passphrase");
+    let dbg = format!("{secret:?}");
+    assert!(!dbg.contains("top-secret-passphrase"));
+    assert!(dbg.contains("REDACTED"));
+    secret.zeroize_now();
+    assert!(secret.as_bytes().is_empty());
+}
+
+#[test]
+fn resolves_multi_distro_helper_paths_and_validates_env_override() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let arch = dir.path().join("usr/lib/polkit-1/polkit-agent-helper-1");
+    let fedora = dir.path().join("usr/libexec/polkit-agent-helper-1");
+    let deb_x64 = dir
+        .path()
+        .join("usr/lib/x86_64-linux-gnu/polkit-1/polkit-agent-helper-1");
+    let deb_arm = dir
+        .path()
+        .join("usr/lib/aarch64-linux-gnu/polkit-1/polkit-agent-helper-1");
+    let candidates: Vec<&Path> = vec![&arch, &fedora, &deb_x64, &deb_arm];
+
+    // When no candidate exists and no env override is set, fall back to default constant.
+    assert_eq!(
+        resolve_polkit_helper_path_with(None, &candidates),
+        PathBuf::from(DEFAULT_POLKIT_HELPER_PATH)
+    );
+
+    // Create Debian aarch64 candidate first -> resolves to aarch64.
+    fs::create_dir_all(deb_arm.parent().expect("parent")).expect("mkdir");
+    fs::write(&deb_arm, "#!/bin/sh\n").expect("write");
+    assert_eq!(resolve_polkit_helper_path_with(None, &candidates), deb_arm);
+
+    // Create Debian x86_64 -> higher priority than aarch64.
+    fs::create_dir_all(deb_x64.parent().expect("parent")).expect("mkdir");
+    fs::write(&deb_x64, "#!/bin/sh\n").expect("write");
+    assert_eq!(resolve_polkit_helper_path_with(None, &candidates), deb_x64);
+
+    // Create Fedora /usr/libexec -> higher priority than Debian multiarch.
+    fs::create_dir_all(fedora.parent().expect("parent")).expect("mkdir");
+    fs::write(&fedora, "#!/bin/sh\n").expect("write");
+    assert_eq!(resolve_polkit_helper_path_with(None, &candidates), fedora);
+
+    // Create Arch /usr/lib/polkit-1 -> highest candidate priority.
+    fs::create_dir_all(arch.parent().expect("parent")).expect("mkdir");
+    fs::write(&arch, "#!/bin/sh\n").expect("write");
+    assert_eq!(resolve_polkit_helper_path_with(None, &candidates), arch);
+
+    // Valid absolute KYLVER_POLKIT_HELPER override beats all candidates.
+    assert_eq!(
+        resolve_polkit_helper_path_with(Some("/nix/store/abc/polkit-agent-helper-1"), &candidates),
+        PathBuf::from("/nix/store/abc/polkit-agent-helper-1")
+    );
+
+    // Invalid env overrides (empty, relative, traversal, dot/empty segments, control chars)
+    // are ignored.
+    for bad in [
+        "",
+        "   ",
+        "relative/polkit-agent-helper-1",
+        "/usr/lib/../bin/helper",
+        "/usr/./bin/helper",
+        "/usr//bin/helper",
+        "/usr/bin/helper/",
+        "/usr/lib/helper\n",
+        "/usr/lib/helper\0",
+        "/",
+    ] {
+        assert_eq!(
+            resolve_polkit_helper_path_with(Some(bad), &candidates),
+            arch,
+            "expected invalid env override {bad:?} to be ignored"
+        );
+    }
+}
+
+fn retry_agent(dir: &tempfile::TempDir) -> PolkitAgent {
+    let helper = write_executable_script(
+        dir,
+        "mock-polkit-helper.sh",
+        r#"#!/bin/sh
+IFS= read -r cookie
+echo "PAM_PROMPT_ECHO_OFF Password:"
+IFS= read -r password
+if [ "$cookie" = "cookie-1" ] && [ "$password" = "correct-horse" ]; then
+  echo "SUCCESS"
+  exit 0
+else
+  echo "PAM_ERROR_MSG Wrong password"
+  echo "FAILURE"
+  exit 1
+fi
+"#,
+    );
+
+    PolkitAgent::offline_with_helpers(PolkitHelperConfig {
+        polkit_helper_program: helper,
+        udisksctl_program: PathBuf::from(DEFAULT_UDISKSCTL_PROGRAM),
+    })
+}
+
+fn assert_prompt_priority(
+    agent: &PolkitAgent,
+    details: &BTreeMap<String, String>,
+    drive_cookie: &str,
+) {
+    let snap = agent.snapshot();
+    assert_eq!(snap.queue.len(), 3);
+    assert_eq!(snap.queue[0].cookie, "cookie-1");
+    assert_eq!(&snap.queue[0].details, details);
+    let queued = &snap.queue[1..];
+    assert_eq!(queued[0].cookie, "cookie-2");
+    assert_eq!(queued[1].cookie, drive_cookie);
+    assert_eq!(
+        snap.active.as_ref().map(|p| p.cookie.as_str()),
+        Some("cookie-1")
+    );
+}
+
+fn assert_retry_succeeds(
+    agent: &PolkitAgent,
+    rt: &tokio::runtime::Runtime,
+    reply1: oneshot::Receiver<Result<(), PolkitDbusError>>,
+) {
+    // Wrong password returns Failure and retains prompt in Error state for retry.
+    let wrong = rt
+        .block_on(agent.submit("cookie-1", "alice", "wrong-pass".to_owned()))
+        .expect("submit wrong");
+    assert_eq!(wrong, SubmitOutcome::Failed("Wrong password".to_owned()));
+    assert_eq!(
+        agent.snapshot().active.as_ref().map(|p| &p.status),
+        Some(&PolkitPromptStatus::Error("Wrong password".to_owned()))
+    );
+
+    // Retry with correct password succeeds and resolves BeginAuthentication reply.
+    let right = rt
+        .block_on(agent.submit("cookie-1", "alice", "correct-horse".to_owned()))
+        .expect("submit right");
+    assert_eq!(right, SubmitOutcome::Succeeded);
+    assert!(rt.block_on(reply1).expect("reply1 channel").is_ok());
+    assert_eq!(agent.snapshot().queue.len(), 2);
+}
+
+#[test]
+fn handles_polkit_retry_success_details_priority_and_cancellation_offline() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let agent = retry_agent(&dir);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    // Enqueue a DriveUnlock prompt first to verify Polkit prompts jump ahead in priority.
+    let drive_cookie = agent
+        .unlock_drive("/dev/nvme0n1p4", "Vault")
+        .expect("drive unlock");
+
+    let mut details = BTreeMap::new();
+    details.insert("program".to_owned(), "/usr/bin/pacman".to_owned());
+    details.insert("command_line".to_owned(), "/usr/bin/pacman -Syu".to_owned());
+
+    let reply1 = agent.enqueue_test_prompt_with_details(
+        "cookie-1",
+        "org.freedesktop.policykit.exec",
+        "Authentication is required to run /usr/bin/pacman",
+        "security-high",
+        details.clone(),
+        vec![PolkitIdentity {
+            kind: "unix-user".to_owned(),
+            uid: Some(1000),
+            username: "alice".to_owned(),
+        }],
+    );
+    let reply2 = agent.enqueue_test_prompt(
+        "cookie-2",
+        "org.freedesktop.policykit.exec",
+        "Second queued prompt",
+        "security-high",
+        vec![PolkitIdentity {
+            kind: "unix-user".to_owned(),
+            uid: Some(0),
+            username: "root".to_owned(),
+        }],
+    );
+
+    assert_prompt_priority(&agent, &details, &drive_cookie);
+    assert_retry_succeeds(&agent, &rt, reply1);
+
+    // Cancelling cookie-2 removes it and resolves BeginAuthentication with Cancelled error.
+    assert!(agent.cancel("cookie-2"));
+    let cancel_res = rt.block_on(reply2).expect("reply2 channel");
+    assert!(matches!(cancel_res, Err(PolkitDbusError::Cancelled(_))));
+    assert_eq!(agent.snapshot().queue.len(), 1);
+    assert_eq!(
+        agent.snapshot().active.as_ref().map(|p| p.cookie.as_str()),
+        Some(drive_cookie.as_str())
+    );
+}
+
+#[test]
+fn cancels_in_flight_helper_process_cleanly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let helper = write_executable_script(
+        &dir,
+        "slow-polkit-helper.sh",
+        "#!/bin/sh\nIFS= read -r _cookie\necho 'PAM_PROMPT_ECHO_OFF Password:'\nIFS= read -r _pw\nexec sleep 30\n",
+    );
+
+    let agent = Arc::new(PolkitAgent::offline_with_helpers(PolkitHelperConfig {
+        polkit_helper_program: helper,
+        udisksctl_program: PathBuf::from(DEFAULT_UDISKSCTL_PROGRAM),
+    }));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    let reply_rx = agent.enqueue_test_prompt(
+        "slow-cookie",
+        "org.freedesktop.policykit.exec",
+        "Slow auth",
+        "",
+        vec![PolkitIdentity {
+            kind: "unix-user".to_owned(),
+            uid: Some(1000),
+            username: "alice".to_owned(),
+        }],
+    );
+
+    let outcome = rt.block_on(async {
+        let a1 = Arc::clone(&agent);
+        let submit_fut =
+            tokio::spawn(async move { a1.submit("slow-cookie", "alice", "pw".to_owned()).await });
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert!(agent.cancel("slow-cookie"));
+        submit_fut.await.expect("join submit").expect("submit ok")
+    });
+
+    assert_eq!(outcome, SubmitOutcome::Cancelled);
+    assert!(matches!(
+        rt.block_on(reply_rx).expect("reply"),
+        Err(PolkitDbusError::Cancelled(_))
+    ));
+}
+
+fn recording_udisks(dir: &tempfile::TempDir, argv_dump: &Path, stdin_dump: &Path) -> PathBuf {
+    write_executable_script(
+        dir,
+        "mock-udisksctl.sh",
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" > '{}'
+cat > '{}'
+pw=$(cat '{}')
+if [ "$pw" = "luks-secret-123" ]; then
+  exit 0
+else
+  echo "Error unlocking: Incorrect passphrase" >&2
+  exit 1
+fi
+"#,
+            argv_dump.display(),
+            stdin_dump.display(),
+            stdin_dump.display()
+        ),
+    )
+}
+
+#[test]
+fn unlock_drive_passes_passphrase_strictly_over_stdin_never_argv() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let argv_dump = dir.path().join("argv.txt");
+    let stdin_dump = dir.path().join("stdin.txt");
+    let mock_udisks = recording_udisks(&dir, &argv_dump, &stdin_dump);
+    let agent = PolkitAgent::offline_with_helpers(PolkitHelperConfig {
+        polkit_helper_program: PathBuf::from(DEFAULT_POLKIT_HELPER_PATH),
+        udisksctl_program: mock_udisks,
+    });
+
+    let cookie = agent
+        .unlock_drive("/dev/nvme0n1p3", "Backup SSD · 1T")
+        .expect("valid device");
+    assert_eq!(
+        agent
+            .snapshot()
+            .active
+            .as_ref()
+            .map(|p| p.action_id.as_str()),
+        Some(DRIVE_UNLOCK_ACTION_ID)
+    );
+    // Duplicate queue for same device deduplicates cleanly.
+    assert_eq!(
+        agent
+            .unlock_drive("/dev/nvme0n1p3", "Backup SSD · 1T")
+            .expect("dedup device"),
+        cookie
+    );
+    assert_eq!(agent.snapshot().queue.len(), 1);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    // Wrong passphrase -> stays queued with Error for retry.
+    let fail = rt
+        .block_on(agent.submit(&cookie, "", "bad-pass".to_owned()))
+        .expect("submit bad");
+    assert!(matches!(fail, SubmitOutcome::Failed(_)));
+    assert_eq!(agent.snapshot().queue.len(), 1);
+
+    // Correct passphrase -> succeeds and never appears in argv!
+    let ok = rt
+        .block_on(agent.submit(&cookie, "", "luks-secret-123".to_owned()))
+        .expect("submit good");
+    assert_eq!(ok, SubmitOutcome::Succeeded);
+    assert!(agent.snapshot().queue.is_empty());
+
+    let argv_text = fs::read_to_string(&argv_dump).expect("read argv");
+    assert!(!argv_text.contains("luks-secret-123"));
+    for arg in [
+        "unlock",
+        "--block-device=/dev/nvme0n1p3",
+        "--key-file",
+        "/dev/stdin",
+    ] {
+        assert!(argv_text.contains(arg));
+    }
+
+    let stdin_text = fs::read_to_string(&stdin_dump).expect("read stdin");
+    assert_eq!(stdin_text, "luks-secret-123");
+}
+
+#[test]
+fn rejects_invalid_and_flag_like_block_device_paths() {
+    let agent = PolkitAgent::offline();
+    for bad in [
+        "",
+        "-b",
+        "--read-only",
+        "/tmp/fake-dev",
+        "/dev/",
+        "/dev/.",
+        "/dev//",
+        "/dev/./sda",
+        "/dev/sda/",
+        "/dev/../etc/passwd",
+        "/dev/sda 1",
+        "/dev/sda\n",
+        "/dev/sda\0",
+        "/dev/sda;rm",
+    ] {
+        assert!(
+            validate_block_device_path(bad).is_err(),
+            "expected validate_block_device_path to reject {bad:?}"
+        );
+        assert!(
+            matches!(
+                agent.unlock_drive(bad, "Bad Drive"),
+                Err(ServiceError::InvalidArgs(_))
+            ),
+            "expected unlock_drive to reject {bad:?}"
+        );
+    }
+    assert!(validate_block_device_path("/dev/mapper/luks-1").is_ok());
+    assert!(validate_block_device_path("/dev/nvme0n1p3").is_ok());
+}
+
+#[test]
+fn cancel_all_notifies_subscribers_when_prompts_are_cleared() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let agent = PolkitAgent::offline();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_cb = Arc::clone(&hits);
+    agent.subscribe(move |_| {
+        hits_cb.fetch_add(1, Ordering::AcqRel);
+    });
+
+    // Empty cancel_all is a no-op and does not fire notifications.
+    agent.cancel_all();
+    assert_eq!(hits.load(Ordering::Acquire), 0);
+
+    let mut rx = agent.enqueue_test_prompt(
+        "cancel-all-cookie",
+        "org.freedesktop.policykit.exec",
+        "Authenticate",
+        "security-high",
+        vec![PolkitIdentity {
+            kind: "unix-user".to_owned(),
+            uid: Some(1000),
+            username: "alice".to_owned(),
+        }],
+    );
+    assert_eq!(hits.load(Ordering::Acquire), 1);
+
+    agent.cancel_all();
+    assert_eq!(hits.load(Ordering::Acquire), 2);
+    assert!(agent.snapshot().queue.is_empty());
+    assert!(matches!(
+        rx.try_recv().expect("cancel_all reply"),
+        Err(PolkitDbusError::Cancelled(_))
+    ));
+}
+
+fn assert_nonzero_exit_fails(dir: &tempfile::TempDir, rt: &tokio::runtime::Runtime) {
+    // 2. Helper that prints SUCCESS but exits non-zero MUST fail!
+    let success_exit1 = write_executable_script(
+        dir,
+        "success-exit1.sh",
+        "#!/bin/sh\nIFS= read -r _c\necho 'PAM_PROMPT_ECHO_OFF Password:'\nIFS= read -r _p\necho SUCCESS\nexit 1\n",
+    );
+    let agent2 = PolkitAgent::offline_with_helpers(PolkitHelperConfig {
+        polkit_helper_program: success_exit1,
+        udisksctl_program: PathBuf::from(DEFAULT_UDISKSCTL_PROGRAM),
+    });
+    let _rx2 = agent2.enqueue_test_prompt(
+        "c2",
+        "org.freedesktop.policykit.exec",
+        "Auth",
+        "",
+        vec![PolkitIdentity {
+            kind: "unix-user".to_owned(),
+            uid: Some(1000),
+            username: "alice".to_owned(),
+        }],
+    );
+    let res2 = rt
+        .block_on(agent2.submit("c2", "alice", "pw".to_owned()))
+        .expect("submit");
+    assert!(
+        matches!(res2, SubmitOutcome::Failed(_)),
+        "SUCCESS with exit 1 must NOT succeed"
+    );
+}
+
+fn assert_overlapping_cancellation(dir: &tempfile::TempDir, rt: &tokio::runtime::Runtime) {
+    // 3. Overlapping submits: cancelled attempt 1 must NOT remove attempt 2's cancel handle!
+    let slow_helper = write_executable_script(
+        dir,
+        "slow-overlap.sh",
+        "#!/bin/sh\nIFS= read -r _c\necho 'PAM_PROMPT_ECHO_OFF Password:'\nIFS= read -r _p\nexec sleep 30\n",
+    );
+    let agent3 = Arc::new(PolkitAgent::offline_with_helpers(PolkitHelperConfig {
+        polkit_helper_program: slow_helper,
+        udisksctl_program: PathBuf::from(DEFAULT_UDISKSCTL_PROGRAM),
+    }));
+    let _rx3 = agent3.enqueue_test_prompt(
+        "c3",
+        "org.freedesktop.policykit.exec",
+        "Overlap",
+        "",
+        vec![PolkitIdentity {
+            kind: "unix-user".to_owned(),
+            uid: Some(1000),
+            username: "alice".to_owned(),
+        }],
+    );
+
+    let (out1, out2) = rt.block_on(async {
+        let a1 = Arc::clone(&agent3);
+        let t1 = tokio::spawn(async move { a1.submit("c3", "alice", "pw1".to_owned()).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let a2 = Arc::clone(&agent3);
+        let t2 = tokio::spawn(async move { a2.submit("c3", "alice", "pw2".to_owned()).await });
+        // Wait for attempt 1 to finish cancelling and attempt 2 to be running.
+        let out1 = t1.await.expect("join t1").expect("t1 ok");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // Now cancel("c3") MUST still cancel attempt 2 promptly!
+        assert!(agent3.cancel("c3"));
+        let out2 = t2.await.expect("join t2").expect("t2 ok");
+        (out1, out2)
+    });
+    assert_eq!(out1, SubmitOutcome::Cancelled);
+    assert_eq!(out2, SubmitOutcome::Cancelled);
+}
+
+#[test]
+fn validates_username_cookie_strict_success_and_attempt_tagged_cancels() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Helper that exits 0 WITHOUT printing SUCCESS MUST fail!
+    let exit0_no_success = write_executable_script(
+        &dir,
+        "exit0-no-success.sh",
+        "#!/bin/sh\nIFS= read -r _c\necho 'PAM_PROMPT_ECHO_OFF Password:'\nIFS= read -r _p\nexit 0\n",
+    );
+    let agent1 = PolkitAgent::offline_with_helpers(PolkitHelperConfig {
+        polkit_helper_program: exit0_no_success,
+        udisksctl_program: PathBuf::from(DEFAULT_UDISKSCTL_PROGRAM),
+    });
+    let _rx1 = agent1.enqueue_test_prompt(
+        "c1",
+        "org.freedesktop.policykit.exec",
+        "Auth",
+        "",
+        vec![PolkitIdentity {
+            kind: "unix-user".to_owned(),
+            uid: Some(1000),
+            username: "alice".to_owned(),
+        }],
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    // Malformed username / unauthorized user / newline cookie rejected with InvalidArgs.
+    assert!(matches!(
+        rt.block_on(agent1.submit("c1\ninjected", "alice", "pw".to_owned())),
+        Err(ServiceError::InvalidArgs(_))
+    ));
+    assert!(matches!(
+        rt.block_on(agent1.submit("c1", "root", "pw".to_owned())),
+        Err(ServiceError::InvalidArgs(_))
+    ));
+    assert!(matches!(
+        rt.block_on(agent1.submit("c1", "-alice", "pw".to_owned())),
+        Err(ServiceError::InvalidArgs(_))
+    ));
+
+    let res1 = rt
+        .block_on(agent1.submit("c1", "alice", "pw".to_owned()))
+        .expect("submit");
+    assert!(
+        matches!(res1, SubmitOutcome::Failed(_)),
+        "exit 0 without SUCCESS must NOT succeed"
+    );
+
+    assert_nonzero_exit_fails(&dir, &rt);
+    assert_overlapping_cancellation(&dir, &rt);
+}

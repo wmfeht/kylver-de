@@ -248,21 +248,17 @@ fn push_unique_theme(themes: &mut Vec<String>, candidate: &str) {
 }
 
 fn parse_gtk_icon_theme(contents: &str) -> Option<String> {
-    for line in contents.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
-            continue;
+    contents.lines().map(str::trim).find_map(|line| {
+        if line.is_empty() || line.starts_with(['#', '[']) {
+            return None;
         }
-        if let Some((key, value)) = trimmed.split_once('=')
-            && key.trim().eq_ignore_ascii_case("gtk-icon-theme-name")
-        {
-            let theme = value.trim().trim_matches(|c| c == '"' || c == '\'');
-            if !theme.is_empty() {
-                return Some(theme.to_owned());
-            }
+        let (key, value) = line.split_once('=')?;
+        if !key.trim().eq_ignore_ascii_case("gtk-icon-theme-name") {
+            return None;
         }
-    }
-    None
+        let theme = value.trim().trim_matches(['"', '\'']);
+        (!theme.is_empty()).then(|| theme.to_owned())
+    })
 }
 
 /// Detects active icon theme names from an explicit XDG config directory (`kylver/icons.theme`,
@@ -270,18 +266,19 @@ fn parse_gtk_icon_theme(contents: &str) -> Option<String> {
 #[must_use]
 pub fn detect_active_icon_themes_from(config_home: Option<&Path>) -> Vec<String> {
     let mut themes = Vec::new();
-    if let Some(cfg_dir) = config_home {
-        if let Ok(raw) = std::fs::read_to_string(cfg_dir.join("kylver/icons.theme"))
-            && let Some(first) = raw.lines().map(str::trim).find(|l| !l.is_empty())
+    let Some(cfg_dir) = config_home else {
+        return themes;
+    };
+    if let Ok(raw) = std::fs::read_to_string(cfg_dir.join("kylver/icons.theme"))
+        && let Some(first) = raw.lines().map(str::trim).find(|l| !l.is_empty())
+    {
+        push_unique_theme(&mut themes, first);
+    }
+    for rel in ["gtk-3.0/settings.ini", "gtk-4.0/settings.ini"] {
+        if let Ok(raw) = std::fs::read_to_string(cfg_dir.join(rel))
+            && let Some(theme) = parse_gtk_icon_theme(&raw)
         {
-            push_unique_theme(&mut themes, first);
-        }
-        for rel in ["gtk-3.0/settings.ini", "gtk-4.0/settings.ini"] {
-            if let Ok(raw) = std::fs::read_to_string(cfg_dir.join(rel))
-                && let Some(theme) = parse_gtk_icon_theme(&raw)
-            {
-                push_unique_theme(&mut themes, &theme);
-            }
+            push_unique_theme(&mut themes, &theme);
         }
     }
     themes
@@ -310,10 +307,13 @@ fn parse_index_theme_inherits(contents: &str) -> Vec<String> {
             in_icon_theme = trimmed.eq_ignore_ascii_case("[Icon Theme]");
             continue;
         }
-        if in_icon_theme
-            && let Some((key, value)) = trimmed.split_once('=')
-            && key.trim().eq_ignore_ascii_case("Inherits")
-        {
+        if !in_icon_theme {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("Inherits") {
             return value
                 .split(',')
                 .map(|part| part.trim().to_owned())
@@ -322,6 +322,31 @@ fn parse_index_theme_inherits(contents: &str) -> Vec<String> {
         }
     }
     Vec::new()
+}
+
+fn enqueue_theme(theme: &str, ordered: &mut Vec<String>, queue: &mut VecDeque<String>) {
+    if is_safe_theme_name(theme) && !ordered.iter().any(|existing| existing == theme) {
+        ordered.push(theme.to_owned());
+        queue.push_back(theme.to_owned());
+    }
+}
+
+fn inherited_themes(roots: &[PathBuf], theme: &Path) -> Vec<String> {
+    roots
+        .iter()
+        .find_map(|root| std::fs::read_to_string(root.join(theme).join("index.theme")).ok())
+        .map_or_else(Vec::new, |contents| parse_index_theme_inherits(&contents))
+}
+
+const MAX_THEMES: usize = 24;
+
+fn enqueue_parents(parents: Vec<String>, ordered: &mut Vec<String>, queue: &mut VecDeque<String>) {
+    for parent in parents {
+        if ordered.len() >= MAX_THEMES {
+            break;
+        }
+        enqueue_theme(&parent, ordered, queue);
+    }
 }
 
 fn expand_theme_search_order(active_themes: &[String], roots: &[PathBuf]) -> Vec<String> {
@@ -334,39 +359,18 @@ fn expand_theme_search_order(active_themes: &[String], roots: &[PathBuf]) -> Vec
         "breeze-dark",
         "breeze",
     ];
-    const MAX_THEMES: usize = 24;
 
     let mut ordered = Vec::new();
     let mut queue = VecDeque::new();
     for theme in active_themes {
-        let trimmed = theme.trim();
-        if is_safe_theme_name(trimmed) && !ordered.iter().any(|t: &String| t == trimmed) {
-            ordered.push(trimmed.to_owned());
-            queue.push_back(trimmed.to_owned());
-        }
+        enqueue_theme(theme.trim(), &mut ordered, &mut queue);
     }
-
     while let Some(theme) = queue.pop_front() {
         if ordered.len() >= MAX_THEMES {
             break;
         }
-        for root in roots {
-            let index_path = root.join(&theme).join("index.theme");
-            if let Ok(contents) = std::fs::read_to_string(&index_path) {
-                for parent in parse_index_theme_inherits(&contents) {
-                    if ordered.len() >= MAX_THEMES {
-                        break;
-                    }
-                    if is_safe_theme_name(&parent)
-                        && !ordered.iter().any(|existing| existing == &parent)
-                    {
-                        ordered.push(parent.clone());
-                        queue.push_back(parent);
-                    }
-                }
-                break;
-            }
-        }
+        let parents = inherited_themes(roots, Path::new(&theme));
+        enqueue_parents(parents, &mut ordered, &mut queue);
     }
 
     for &fallback in FALLBACK_THEMES {
@@ -375,18 +379,20 @@ fn expand_theme_search_order(active_themes: &[String], roots: &[PathBuf]) -> Vec
     ordered
 }
 
+fn percent_escape(bytes: &[u8]) -> Option<u8> {
+    let digits = bytes.strip_prefix(b"%")?.get(..2)?;
+    if !digits.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    u8::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+}
+
 pub(crate) fn percent_decode_path(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && bytes[i + 1].is_ascii_hexdigit()
-            && bytes[i + 2].is_ascii_hexdigit()
-            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(decoded) = u8::from_str_radix(hex_str, 16)
-        {
+        if let Some(decoded) = percent_escape(&bytes[i..]) {
             out.push(decoded);
             i += 3;
             continue;
@@ -428,16 +434,11 @@ fn is_nonempty_icon_file(path: &Path) -> bool {
 
 fn has_known_icon_extension(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.ends_with(".svg")
-        || lower.ends_with(".svgz")
-        || lower.ends_with(".png")
-        || lower.ends_with(".ico")
-        || lower.ends_with(".webp")
-        || lower.ends_with(".jpg")
-        || lower.ends_with(".jpeg")
-        || lower.ends_with(".bmp")
-        || lower.ends_with(".gif")
-        || lower.ends_with(".xpm")
+    [
+        ".svg", ".svgz", ".png", ".ico", ".webp", ".jpg", ".jpeg", ".bmp", ".gif", ".xpm",
+    ]
+    .iter()
+    .any(|suffix| lower.ends_with(suffix))
 }
 
 fn is_supported_icon_extension(path: &Path) -> bool {
@@ -450,75 +451,104 @@ fn is_supported_icon_extension(path: &Path) -> bool {
     )
 }
 
-fn find_icon_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
-    if !is_safe_relative_icon_name(name) {
-        return None;
-    }
-    if has_known_icon_extension(name) {
-        let exact = dir.join(name);
-        if is_supported_icon_extension(&exact) && is_nonempty_icon_file(&exact) {
-            return Some(exact);
-        }
-        let rel = Path::new(name);
-        for ext in ICON_EXTENSIONS {
-            let candidate = dir.join(rel.with_extension(ext));
-            if is_nonempty_icon_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-        return None;
-    }
-
-    for ext in ICON_EXTENSIONS {
-        let candidate = dir.join(format!("{name}.{ext}"));
-        if is_nonempty_icon_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    let exact = dir.join(name);
-    if is_supported_icon_extension(&exact) && is_nonempty_icon_file(&exact) {
-        return Some(exact);
-    }
-    None
+fn exact_icon(path: &Path) -> Option<PathBuf> {
+    (is_supported_icon_extension(path) && is_nonempty_icon_file(path)).then(|| path.to_owned())
 }
 
-fn find_icon_in_theme_root(theme_root: &Path, name: &str) -> Option<PathBuf> {
-    if !theme_root.is_dir() {
-        return None;
-    }
-    for sub in THEME_SUBDIRS {
-        let sub_dir = theme_root.join(sub);
-        if sub_dir.is_dir()
-            && let Some(found) = find_icon_in_dir(&sub_dir, name)
-        {
-            return Some(found);
-        }
-    }
-    find_icon_in_dir(theme_root, name)
+fn with_icon_extension(mut candidate: impl FnMut(&str) -> PathBuf) -> Option<PathBuf> {
+    ICON_EXTENSIONS
+        .iter()
+        .map(|ext| candidate(ext))
+        .find(|path| is_nonempty_icon_file(path))
 }
 
 fn resolve_direct_icon_path(path: &Path) -> Option<PathBuf> {
-    if is_supported_icon_extension(path) && is_nonempty_icon_file(path) {
-        return Some(path.to_path_buf());
-    }
-    if let Some(raw) = path.to_str() {
+    exact_icon(path).or_else(|| {
+        let raw = path.to_str()?;
         if has_known_icon_extension(raw) {
-            for ext in ICON_EXTENSIONS {
-                let candidate = path.with_extension(ext);
-                if is_nonempty_icon_file(&candidate) {
-                    return Some(candidate);
-                }
-            }
+            with_icon_extension(|ext| path.with_extension(ext))
         } else {
-            for ext in ICON_EXTENSIONS {
-                let candidate = PathBuf::from(format!("{raw}.{ext}"));
-                if is_nonempty_icon_file(&candidate) {
-                    return Some(candidate);
-                }
+            with_icon_extension(|ext| PathBuf::from(format!("{raw}.{ext}")))
+        }
+    })
+}
+
+struct RelativeIcon<'a>(&'a str);
+
+impl RelativeIcon<'_> {
+    fn in_dir(&self, dir: &Path) -> Option<PathBuf> {
+        let name = self.0;
+        if has_known_icon_extension(name) {
+            return exact_icon(&dir.join(name)).or_else(|| {
+                with_icon_extension(|ext| dir.join(Path::new(name).with_extension(ext)))
+            });
+        }
+        with_icon_extension(|ext| dir.join(format!("{name}.{ext}")))
+            .or_else(|| exact_icon(&dir.join(name)))
+    }
+
+    fn in_theme(&self, root: &Path) -> Option<PathBuf> {
+        if !root.is_dir() {
+            return None;
+        }
+        THEME_SUBDIRS
+            .iter()
+            .map(|sub| root.join(sub))
+            .filter(|dir| dir.is_dir())
+            .find_map(|dir| self.in_dir(&dir))
+            .or_else(|| self.in_dir(root))
+    }
+
+    fn in_app_root(&self, root: &Path, themes: &[String]) -> Option<PathBuf> {
+        if !root.is_dir() {
+            return None;
+        }
+        self.in_dir(root)
+            .or_else(|| self.in_theme(root))
+            .or_else(|| {
+                themes
+                    .iter()
+                    .find_map(|theme| self.in_theme(&root.join(theme)))
+            })
+    }
+
+    fn search(
+        &self,
+        app: Option<PathBuf>,
+        roots: &[PathBuf],
+        active: &[String],
+    ) -> Option<PathBuf> {
+        let all_roots: Vec<_> = app.iter().chain(roots).cloned().collect();
+        let themes = expand_theme_search_order(active, &all_roots);
+        if let Some(found) = app
+            .as_deref()
+            .and_then(|root| self.in_app_root(root, &themes))
+        {
+            return Some(found);
+        }
+        for theme in &themes {
+            let mut dirs = roots.iter().filter(|root| root.is_dir());
+            if let Some(found) = dirs.find_map(|root| self.in_theme(&root.join(theme))) {
+                return Some(found);
             }
         }
+        roots
+            .iter()
+            .filter(|root| root.is_dir())
+            .find_map(|root| self.in_theme(root))
     }
-    None
+}
+
+fn app_theme_root(raw: &str) -> Option<PathBuf> {
+    let path = raw.trim();
+    if path.is_empty() || path.contains('\0') {
+        return None;
+    }
+    if has_file_uri_prefix(path) {
+        parse_icon_file_uri(path)
+    } else {
+        Some(PathBuf::from(path))
+    }
 }
 
 /// Resolves an icon name against `icon_theme_path`, explicit `active_themes`, and XDG icon
@@ -547,63 +577,11 @@ pub fn resolve_xdg_icon_with_themes(
         return None;
     }
 
-    let mut all_roots = Vec::new();
-    let app_theme_root = icon_theme_path
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.contains('\0'))
-        .and_then(|s| {
-            if has_file_uri_prefix(s) {
-                parse_icon_file_uri(s)
-            } else {
-                Some(PathBuf::from(s))
-            }
-        });
-    if let Some(ref p) = app_theme_root {
-        all_roots.push(p.clone());
-    }
-    all_roots.extend(extra_roots.iter().cloned());
-
-    let themes = expand_theme_search_order(active_themes, &all_roots);
-
-    if let Some(ref theme_root) = app_theme_root
-        && theme_root.is_dir()
-    {
-        if let Some(found) = find_icon_in_dir(theme_root, trimmed) {
-            return Some(found);
-        }
-        if let Some(found) = find_icon_in_theme_root(theme_root, trimmed) {
-            return Some(found);
-        }
-        for theme in &themes {
-            let nested = theme_root.join(theme);
-            if let Some(found) = find_icon_in_theme_root(&nested, trimmed) {
-                return Some(found);
-            }
-        }
-    }
-
-    for theme in &themes {
-        for root in extra_roots {
-            if !root.is_dir() {
-                continue;
-            }
-            let theme_dir = root.join(theme);
-            if let Some(found) = find_icon_in_theme_root(&theme_dir, trimmed) {
-                return Some(found);
-            }
-        }
-    }
-
-    for root in extra_roots {
-        if !root.is_dir() {
-            continue;
-        }
-        if let Some(found) = find_icon_in_theme_root(root, trimmed) {
-            return Some(found);
-        }
-    }
-
-    None
+    RelativeIcon(trimmed).search(
+        icon_theme_path.and_then(app_theme_root),
+        extra_roots,
+        active_themes,
+    )
 }
 
 /// Resolves an icon name against `icon_theme_path`, active GTK/Kylver icon themes, and standard
@@ -630,6 +608,18 @@ struct IconCacheInner {
     entries: HashMap<CacheKey, Option<PathBuf>>,
     order: VecDeque<CacheKey>,
     active_themes: Option<Vec<String>>,
+}
+
+impl IconCacheInner {
+    fn make_room(&mut self) {
+        while self.entries.len() >= self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 /// Bounded in-memory cache of resolved XDG icon paths (default 128 entries), safe to share across
@@ -739,13 +729,7 @@ impl XdgIconCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.generation == lookup_gen && !guard.entries.contains_key(&key) {
-            while guard.entries.len() >= guard.capacity {
-                if let Some(oldest) = guard.order.pop_front() {
-                    guard.entries.remove(&oldest);
-                } else {
-                    break;
-                }
-            }
+            guard.make_room();
             guard.order.push_back(key.clone());
             guard.entries.insert(key, resolved.clone());
         }
