@@ -117,47 +117,49 @@ fn next_temp_suffix() -> String {
 }
 
 fn create_unique_temp_file(parent: &Path, stem: &str) -> Result<(PathBuf, fs::File)> {
+    create_staging(parent, &format!(".{stem}.tmp"), "file", |path| {
+        OpenOptions::new().write(true).create_new(true).open(path)
+    })
+}
+
+fn create_unique_temp_dir(parent: &Path, stem: &str, tag: &str) -> Result<PathBuf> {
+    let prefix = format!(".{stem}.{tag}");
+    let (path, ()) = create_staging(parent, &prefix, "directory", |path| fs::create_dir(path))?;
+    Ok(path)
+}
+
+fn create_staging<T>(
+    parent: &Path,
+    prefix: &str,
+    kind: &str,
+    create: impl Fn(&Path) -> std::io::Result<T>,
+) -> Result<(PathBuf, T)> {
     fs::create_dir_all(parent)
         .with_context(|| format!("create parent directory {}", parent.display()))?;
     for _ in 0..128 {
-        let candidate = parent.join(format!(".{stem}.tmp.{}", next_temp_suffix()));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => return Ok((candidate, file)),
+        let candidate = parent.join(format!("{prefix}.{}", next_temp_suffix()));
+        match create(&candidate) {
+            Ok(value) => return Ok((candidate, value)),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
             Err(err) => {
                 return Err(err)
-                    .with_context(|| format!("create staging file {}", candidate.display()));
+                    .with_context(|| format!("create staging {kind} {}", candidate.display()));
             }
         }
     }
     bail!(
-        "exhausted unique staging file attempts in {}",
+        "exhausted unique staging {kind} attempts in {}",
         parent.display()
     );
 }
 
-fn create_unique_temp_dir(parent: &Path, stem: &str, tag: &str) -> Result<PathBuf> {
-    fs::create_dir_all(parent)
-        .with_context(|| format!("create parent directory {}", parent.display()))?;
-    for _ in 0..128 {
-        let candidate = parent.join(format!(".{stem}.{tag}.{}", next_temp_suffix()));
-        match fs::create_dir(&candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("create staging directory {}", candidate.display()));
-            }
-        }
-    }
-    bail!(
-        "exhausted unique staging directory attempts in {}",
-        parent.display()
-    );
+fn regular_file_with_mode(target: &Path, mode: u32) -> bool {
+    let Ok(meta) = fs::symlink_metadata(target) else {
+        return false;
+    };
+    meta.is_file()
+        && !meta.file_type().is_symlink()
+        && (meta.permissions().mode() & 0o777) == (mode & 0o777)
 }
 
 /// Atomically writes `bytes` to `target` with exact POSIX `mode` (e.g. `0o644` or `0o755`).
@@ -165,12 +167,7 @@ fn create_unique_temp_dir(parent: &Path, stem: &str, tag: &str) -> Result<PathBu
 /// Returns `Ok(true)` if the file was written or replaced, or `Ok(false)` if an existing regular
 /// file at `target` already had identical contents and permissions.
 pub fn atomic_write_file(target: &Path, bytes: &[u8], mode: u32) -> Result<bool> {
-    if let Ok(meta) = fs::symlink_metadata(target)
-        && meta.is_file()
-        && !meta.file_type().is_symlink()
-        && (meta.permissions().mode() & 0o777) == (mode & 0o777)
-        && fs::read(target).ok().as_deref() == Some(bytes)
-    {
+    if regular_file_with_mode(target, mode) && fs::read(target).ok().as_deref() == Some(bytes) {
         return Ok(false);
     }
 
@@ -298,6 +295,25 @@ pub fn atomic_sync_dir(src: &Path, dst: &Path) -> Result<()> {
     atomic_sync_dir_with_rename(src, dst, |from, to| fs::rename(from, to))
 }
 
+fn backup_directory(
+    dst: &Path,
+    backup_parent: &Path,
+    rename: &mut impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<PathBuf> {
+    let previous = backup_parent.join("prev");
+    if let Err(err) = rename(dst, &previous) {
+        let _ = fs::remove_dir(backup_parent);
+        return Err(err).with_context(|| {
+            format!(
+                "move existing {} to backup {}",
+                dst.display(),
+                previous.display()
+            )
+        });
+    }
+    Ok(previous)
+}
+
 fn atomic_sync_dir_with_rename<F>(src: &Path, dst: &Path, mut rename: F) -> Result<()>
 where
     F: FnMut(&Path, &Path) -> std::io::Result<()>,
@@ -320,18 +336,7 @@ where
 
     if path_exists_or_symlink(dst) {
         let backup_parent = create_unique_temp_dir(parent, stem, "bak")?;
-        let backup_prev = backup_parent.join("prev");
-
-        if let Err(err) = rename(dst, &backup_prev) {
-            let _ = fs::remove_dir(&backup_parent);
-            return Err(err).with_context(|| {
-                format!(
-                    "move existing {} to backup {}",
-                    dst.display(),
-                    backup_prev.display()
-                )
-            });
-        }
+        let backup_prev = backup_directory(dst, &backup_parent, &mut rename)?;
 
         match rename(&staging, dst) {
             Ok(()) => {
