@@ -557,8 +557,6 @@ fn apply_planned_outputs_rolls_back_multi_head_enable_disable_swap_in_dependency
     // DP-1 independent enabled first, DP-3 mirroring DP-1 second, DP-2 disabled last.
     let dp1_after = comp.outputs.get(dp1_id).expect("DP-1");
     let dp2_after = comp.outputs.get(dp2_id).expect("DP-2");
-    assert!(dp1_after.enabled && dp1_after.mirror_of.is_none());
-    assert!(!dp2_after.enabled);
     let dp3_after = comp.outputs.get(dp3_id).expect("DP-3");
     assert!(dp1_after.enabled && dp1_after.mirror_of.is_none());
     assert!(!dp2_after.enabled);
