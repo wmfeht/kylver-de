@@ -12,7 +12,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    process::{Child, Stdio},
+    process::{Child, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
 
@@ -268,29 +268,36 @@ impl LockerSupervisorTracker {
             return;
         }
         if phase == SessionLockPhase::Unlocked {
-            self.consecutive_failures = 0;
+            self.reset_backoff(has_running_child);
             self.secure_since = None;
             self.unsecure_since = None;
-            if !has_running_child {
-                self.status = LockerSupervisorStatus::Idle;
-            }
             return;
         }
-        if has_running_child && !is_lock_secure && watchdog_eligible {
+        let awaiting_commit = has_running_child && !is_lock_secure;
+        if awaiting_commit && watchdog_eligible {
             let _ = self.unsecure_since.get_or_insert(now);
         } else {
             self.unsecure_since = None;
         }
-        if phase == SessionLockPhase::Locked && has_live_lock_client && is_lock_secure {
+        let confirmed = phase == SessionLockPhase::Locked && has_live_lock_client;
+        self.track_secure_window(confirmed && is_lock_secure, has_running_child, now);
+    }
+
+    fn track_secure_window(&mut self, secure: bool, has_running_child: bool, now: Instant) {
+        if secure {
             let since = *self.secure_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= self.policy.healthy_reset_window {
-                self.consecutive_failures = 0;
-                if !has_running_child {
-                    self.status = LockerSupervisorStatus::Idle;
-                }
+                self.reset_backoff(has_running_child);
             }
         } else {
             self.secure_since = None;
+        }
+    }
+
+    fn reset_backoff(&mut self, has_running_child: bool) {
+        self.consecutive_failures = 0;
+        if !has_running_child {
+            self.status = LockerSupervisorStatus::Idle;
         }
     }
 
@@ -304,7 +311,10 @@ impl LockerSupervisorTracker {
         is_lock_secure: bool,
         now: Instant,
     ) -> bool {
-        if self.shutting_down || !has_running_child || is_lock_secure {
+        if self.shutting_down || !has_running_child {
+            return false;
+        }
+        if is_lock_secure {
             return false;
         }
         self.unsecure_since.is_some_and(|since| {
@@ -372,10 +382,10 @@ impl LockerSupervisorTracker {
         has_running_child: bool,
         now: Instant,
     ) -> LockerDecision {
-        if self.shutting_down
-            || has_running_child
-            || !Self::needs_locker(phase, has_live_lock_client)
-        {
+        if self.shutting_down || has_running_child {
+            return LockerDecision::Idle;
+        }
+        if !Self::needs_locker(phase, has_live_lock_client) {
             return LockerDecision::Idle;
         }
 
@@ -434,6 +444,40 @@ pub struct LockerSupervisor {
     binary_hint: Option<PathBuf>,
     extra_args: Vec<String>,
     child: Option<Child>,
+}
+
+struct LockSnapshot {
+    phase: SessionLockPhase,
+    live: bool,
+    secure: bool,
+    client_pid: Option<u32>,
+    now: Instant,
+}
+
+impl LockSnapshot {
+    fn poll(state: &mut KylverState, now: Instant) -> Self {
+        let _ = state.poll_session_lock();
+        let phase = state.core.session_lock_phase();
+        let client = state.session_lock.active_client_id();
+        let live = client.is_some();
+        let secure = state.is_session_lock_secure();
+        let client_pid = client
+            .and_then(|cid| {
+                state
+                    .display_handle
+                    .backend_handle()
+                    .get_client_credentials(cid)
+                    .ok()
+            })
+            .and_then(|creds| u32::try_from(creds.pid).ok());
+        Self {
+            phase,
+            live,
+            secure,
+            client_pid,
+            now,
+        }
+    }
 }
 
 impl LockerSupervisor {
@@ -508,21 +552,51 @@ impl LockerSupervisor {
         extra_env: &[(String, String)],
         now: Instant,
     ) -> LockerPollOutcome {
-        let _ = state.poll_session_lock();
-        let phase = state.core.session_lock_phase();
-        let active_lock_client_id = state.session_lock.active_client_id();
-        let has_live_lock_client = active_lock_client_id.is_some();
-        let is_lock_secure = state.is_session_lock_secure();
-        let active_lock_client_pid = active_lock_client_id
-            .and_then(|cid| {
-                state
-                    .display_handle
-                    .backend_handle()
-                    .get_client_credentials(cid)
-                    .ok()
-            })
-            .and_then(|creds| u32::try_from(creds.pid).ok());
+        let lock = LockSnapshot::poll(state, now);
+        if let Some(exit) = self.reap_child() {
+            return self.handle_exit(state, &lock, exit);
+        }
 
+        let has_active_outputs = state.outputs.iter().any(|out| out.is_independent());
+        if self.sync_watchdog(&lock, has_active_outputs)
+            && let Some(mut child) = self.child.take()
+        {
+            let pid = child.id();
+            warn!(
+                pid,
+                phase = lock.phase.as_str(),
+                timeout_ms = self.tracker.policy().unhealthy_commit_timeout.as_millis(),
+                "supervised kylver-shell --locker failed to commit lock surfaces within timeout; terminating and scheduling respawn"
+            );
+            terminate_child(&mut child, Duration::from_millis(250));
+            let _ = state.poll_session_lock();
+            let outcome = self.tracker.record_failure(now);
+            state.needs_redraw = true;
+            return outcome;
+        }
+
+        match self
+            .tracker
+            .evaluate(lock.phase, lock.live, self.child.is_some(), now)
+        {
+            LockerDecision::Idle | LockerDecision::WaitBackoff { .. } => {
+                LockerPollOutcome::Unchanged
+            }
+            LockerDecision::SpawnNow => {
+                let result = spawn_locker_process(
+                    self.binary_hint.as_deref(),
+                    &self.extra_args,
+                    socket_name,
+                    extra_env,
+                );
+                let outcome = self.handle_spawn(result, &lock, has_active_outputs);
+                state.needs_redraw = true;
+                outcome
+            }
+        }
+    }
+
+    fn reap_child(&mut self) -> Option<(u32, ExitStatus)> {
         // Always reap exited child processes non-blockingly so zombies never accumulate.
         let mut child_exited = None;
         if let Some(child) = self.child.as_mut() {
@@ -540,111 +614,93 @@ impl LockerSupervisor {
             }
         }
 
-        if let Some((pid, exit_status)) = child_exited {
-            let treat_as_failure = LockerSupervisorTracker::should_treat_child_exit_as_failure(
-                phase,
-                has_live_lock_client,
-                pid,
-                exit_status.success(),
-                active_lock_client_pid,
-            );
-            if treat_as_failure {
-                warn!(
-                    pid,
-                    status = %exit_status,
-                    phase = phase.as_str(),
-                    "kylver-shell --locker exited while session remains locked; scheduling backoff respawn"
-                );
-                let outcome = self.tracker.record_failure(now);
-                state.needs_redraw = true;
-                return outcome;
-            }
-            debug!(
-                pid,
-                status = %exit_status,
-                phase = phase.as_str(),
-                active_lock_client_pid = ?active_lock_client_pid,
-                "reaped exited kylver-shell --locker child"
-            );
-            return self.tracker.note_clean_exit();
-        }
+        child_exited
+    }
 
-        let has_active_outputs = state.outputs.iter().any(|out| out.is_independent());
-        let child_owns_or_no_lock = active_lock_client_pid.is_none()
-            || active_lock_client_pid == self.child.as_ref().map(Child::id);
-        let watchdog_eligible = has_active_outputs && child_owns_or_no_lock;
-
-        self.tracker.sync_healthy_lock_state(
-            phase,
-            has_live_lock_client,
-            is_lock_secure,
-            self.child.is_some(),
-            watchdog_eligible,
-            now,
+    fn handle_exit(
+        &mut self,
+        state: &mut KylverState,
+        lock: &LockSnapshot,
+        (pid, exit_status): (u32, ExitStatus),
+    ) -> LockerPollOutcome {
+        let treat_as_failure = LockerSupervisorTracker::should_treat_child_exit_as_failure(
+            lock.phase,
+            lock.live,
+            pid,
+            exit_status.success(),
+            lock.client_pid,
         );
-
-        if watchdog_eligible
-            && self
-                .tracker
-                .is_running_child_unhealthy(self.child.is_some(), is_lock_secure, now)
-            && let Some(mut child) = self.child.take()
-        {
-            let pid = child.id();
+        if treat_as_failure {
             warn!(
                 pid,
-                phase = phase.as_str(),
-                timeout_ms = self.tracker.policy().unhealthy_commit_timeout.as_millis(),
-                "supervised kylver-shell --locker failed to commit lock surfaces within timeout; terminating and scheduling respawn"
+                status = %exit_status,
+                phase = lock.phase.as_str(),
+                "kylver-shell --locker exited while session remains locked; scheduling backoff respawn"
             );
-            terminate_child(&mut child, Duration::from_millis(250));
-            let _ = state.poll_session_lock();
-            let outcome = self.tracker.record_failure(now);
+            let outcome = self.tracker.record_failure(lock.now);
             state.needs_redraw = true;
             return outcome;
         }
+        debug!(
+            pid,
+            status = %exit_status,
+            phase = lock.phase.as_str(),
+            active_lock_client_pid = ?lock.client_pid,
+            "reaped exited kylver-shell --locker child"
+        );
+        self.tracker.note_clean_exit()
+    }
 
-        match self
-            .tracker
-            .evaluate(phase, has_live_lock_client, self.child.is_some(), now)
-        {
-            LockerDecision::Idle | LockerDecision::WaitBackoff { .. } => {
-                LockerPollOutcome::Unchanged
+    fn sync_watchdog(&mut self, lock: &LockSnapshot, has_active_outputs: bool) -> bool {
+        let child_owns_or_no_lock =
+            lock.client_pid.is_none() || lock.client_pid == self.child.as_ref().map(Child::id);
+        let watchdog_eligible = has_active_outputs && child_owns_or_no_lock;
+
+        self.tracker.sync_healthy_lock_state(
+            lock.phase,
+            lock.live,
+            lock.secure,
+            self.child.is_some(),
+            watchdog_eligible,
+            lock.now,
+        );
+
+        watchdog_eligible
+            && self
+                .tracker
+                .is_running_child_unhealthy(self.child.is_some(), lock.secure, lock.now)
+    }
+
+    fn handle_spawn(
+        &mut self,
+        result: std::io::Result<Child>,
+        lock: &LockSnapshot,
+        has_active_outputs: bool,
+    ) -> LockerPollOutcome {
+        match result {
+            Ok(child) => {
+                let pid = child.id();
+                self.child = Some(child);
+                let outcome = self.tracker.note_spawned(pid);
+                let spawned_child_owns_or_no_lock =
+                    lock.client_pid.is_none() || lock.client_pid == Some(pid);
+                self.tracker.sync_healthy_lock_state(
+                    lock.phase,
+                    lock.live,
+                    lock.secure,
+                    true,
+                    has_active_outputs && spawned_child_owns_or_no_lock,
+                    lock.now,
+                );
+                outcome
             }
-            LockerDecision::SpawnNow => {
-                match spawn_locker_process(
-                    self.binary_hint.as_deref(),
-                    &self.extra_args,
-                    socket_name,
-                    extra_env,
-                ) {
-                    Ok(child) => {
-                        let pid = child.id();
-                        self.child = Some(child);
-                        let outcome = self.tracker.note_spawned(pid);
-                        let spawned_child_owns_or_no_lock =
-                            active_lock_client_pid.is_none() || active_lock_client_pid == Some(pid);
-                        self.tracker.sync_healthy_lock_state(
-                            phase,
-                            has_live_lock_client,
-                            is_lock_secure,
-                            true,
-                            has_active_outputs && spawned_child_owns_or_no_lock,
-                            now,
-                        );
-                        state.needs_redraw = true;
-                        outcome
-                    }
-                    Err(err) => {
-                        warn!(
-                            error = %err,
-                            phase = phase.as_str(),
-                            "failed to spawn kylver-shell --locker; scheduling backoff retry"
-                        );
-                        let outcome = self.tracker.record_failure(now);
-                        state.needs_redraw = true;
-                        outcome
-                    }
-                }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    phase = lock.phase.as_str(),
+                    "failed to spawn kylver-shell --locker; scheduling backoff retry"
+                );
+                self.tracker.record_failure(lock.now)
             }
         }
     }
@@ -690,7 +746,10 @@ fn spawn_locker_process(
         .env_remove("DISPLAY");
 
     for (key, value) in extra_env {
-        if key != "WAYLAND_SOCKET" && key != "WAYLAND_DISPLAY" && key != "DISPLAY" {
+        if !matches!(
+            key.as_str(),
+            "WAYLAND_SOCKET" | "WAYLAND_DISPLAY" | "DISPLAY"
+        ) {
             cmd.env(key, value);
         }
     }
@@ -722,12 +781,31 @@ fn terminate_child(child: &mut Child, grace: Duration) {
         );
     }
 
+    if wait_for_exit(child, grace) {
+        return;
+    }
+    warn!(
+        pid = child.id(),
+        grace_ms = grace.as_millis(),
+        "kylver-shell --locker did not exit within grace period; escalating to SIGKILL"
+    );
+    if let Some(pid) = pid {
+        if kill_process(pid, Signal::KILL).is_err() {
+            let _ = child.kill();
+        }
+    } else {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+}
+
+fn wait_for_exit(child: &mut Child, grace: Duration) -> bool {
     let deadline = Instant::now()
         .checked_add(grace)
         .unwrap_or_else(Instant::now);
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return,
+            Ok(Some(_)) => return true,
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
@@ -747,19 +825,7 @@ fn terminate_child(child: &mut Child, grace: Duration) {
         }
     }
 
-    warn!(
-        pid = child.id(),
-        grace_ms = grace.as_millis(),
-        "kylver-shell --locker did not exit within grace period; escalating to SIGKILL"
-    );
-    if let Some(pid) = pid {
-        if kill_process(pid, Signal::KILL).is_err() {
-            let _ = child.kill();
-        }
-    } else {
-        let _ = child.kill();
-    }
-    let _ = child.wait();
+    false
 }
 
 #[cfg(test)]
@@ -781,14 +847,21 @@ mod tests {
     #[test]
     fn default_backoff_ladder_follows_200ms_500ms_1s_2s_capped_at_3s() {
         let policy = LockerSupervisorPolicy::default();
-        assert_eq!(policy.backoff_for_attempt(0), Duration::from_millis(200));
-        assert_eq!(policy.backoff_for_attempt(1), Duration::from_millis(200));
-        assert_eq!(policy.backoff_for_attempt(2), Duration::from_millis(500));
-        assert_eq!(policy.backoff_for_attempt(3), Duration::from_secs(1));
-        assert_eq!(policy.backoff_for_attempt(4), Duration::from_secs(2));
-        assert_eq!(policy.backoff_for_attempt(5), Duration::from_secs(3));
-        assert_eq!(policy.backoff_for_attempt(6), Duration::from_secs(3));
-        assert_eq!(policy.backoff_for_attempt(100), Duration::from_secs(3));
+        for (attempt, millis) in [
+            (0, 200),
+            (1, 200),
+            (2, 500),
+            (3, 1000),
+            (4, 2000),
+            (5, 3000),
+            (6, 3000),
+            (100, 3000),
+        ] {
+            assert_eq!(
+                policy.backoff_for_attempt(attempt),
+                Duration::from_millis(millis)
+            );
+        }
     }
 
     #[test]
@@ -796,22 +869,17 @@ mod tests {
         let tracker = LockerSupervisorTracker::new(LockerSupervisorPolicy::default());
         let now = Instant::now();
 
-        assert_eq!(
-            tracker.evaluate(SessionLockPhase::Unlocked, false, false, now),
-            LockerDecision::Idle
-        );
-        assert_eq!(
-            tracker.evaluate(SessionLockPhase::Locked, true, false, now),
-            LockerDecision::Idle
-        );
-        assert_eq!(
-            tracker.evaluate(SessionLockPhase::Locking, true, false, now),
-            LockerDecision::Idle
-        );
-        assert_eq!(
-            tracker.evaluate(SessionLockPhase::Locking, false, true, now),
-            LockerDecision::Idle
-        );
+        for (phase, live, running) in [
+            (SessionLockPhase::Unlocked, false, false),
+            (SessionLockPhase::Locked, true, false),
+            (SessionLockPhase::Locking, true, false),
+            (SessionLockPhase::Locking, false, true),
+        ] {
+            assert_eq!(
+                tracker.evaluate(phase, live, running, now),
+                LockerDecision::Idle
+            );
+        }
         assert_eq!(
             tracker.evaluate(SessionLockPhase::Locking, false, false, now),
             LockerDecision::SpawnNow
@@ -825,7 +893,11 @@ mod tests {
     #[test]
     fn tracker_backoff_progression_and_reset_on_unlock_and_confirmed_lock() {
         let mut tracker = LockerSupervisorTracker::new(LockerSupervisorPolicy::default());
-        let mut now = Instant::now();
+        let now = exercise_backoff_ladder(&mut tracker, Instant::now());
+        check_backoff_reset(&mut tracker, now);
+    }
+
+    fn exercise_backoff_ladder(tracker: &mut LockerSupervisorTracker, mut now: Instant) -> Instant {
         let expected = [
             Duration::from_millis(200),
             Duration::from_millis(500),
@@ -848,8 +920,9 @@ mod tests {
                     spawn_count: attempt_num,
                 }
             );
+            let failure = tracker.record_failure(now);
             assert_eq!(
-                tracker.record_failure(now),
+                failure,
                 LockerPollOutcome::ScheduledRetry {
                     attempt: attempt_num,
                     backoff: expected_backoff,
@@ -872,6 +945,10 @@ mod tests {
             );
         }
 
+        now
+    }
+
+    fn check_backoff_reset(tracker: &mut LockerSupervisorTracker, mut now: Instant) {
         // Confirmed lock before surface commit (`is_lock_secure == false`) must NOT reset backoff.
         tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, false, true, true, now);
         assert_eq!(tracker.consecutive_failures(), 6);
@@ -1034,15 +1111,14 @@ mod tests {
             None,
         ));
         // Clean unlock exit -> clean.
-        assert!(
-            !LockerSupervisorTracker::should_treat_child_exit_as_failure(
-                SessionLockPhase::Unlocked,
-                false,
-                1234,
-                true,
-                None,
-            )
+        let unlock_failure = LockerSupervisorTracker::should_treat_child_exit_as_failure(
+            SessionLockPhase::Unlocked,
+            false,
+            1234,
+            true,
+            None,
         );
+        assert!(!unlock_failure);
     }
 
     #[test]
@@ -1052,14 +1128,12 @@ mod tests {
         tracker.mark_shutdown();
         assert_eq!(tracker.status(), LockerSupervisorStatus::ShuttingDown);
         assert_eq!(tracker.status().as_str(), "shutting-down");
-        assert_eq!(
-            tracker.evaluate(SessionLockPhase::Locking, false, false, now),
-            LockerDecision::Idle
-        );
-        assert_eq!(
-            tracker.evaluate(SessionLockPhase::LockedCrashed, false, false, now),
-            LockerDecision::Idle
-        );
+        for phase in [SessionLockPhase::Locking, SessionLockPhase::LockedCrashed] {
+            assert_eq!(
+                tracker.evaluate(phase, false, false, now),
+                LockerDecision::Idle
+            );
+        }
         assert_eq!(tracker.record_failure(now), LockerPollOutcome::Unchanged);
         assert_eq!(tracker.next_deadline(now), None);
     }
@@ -1107,15 +1181,13 @@ mod tests {
         );
 
         // Polling before deadline does not retry prematurely.
-        assert_eq!(
-            supervisor.poll(
-                &mut state,
-                "wayland-locker-supervisor-test",
-                &[],
-                t0 + Duration::from_millis(100),
-            ),
-            LockerPollOutcome::Unchanged
+        let early = supervisor.poll(
+            &mut state,
+            "wayland-locker-supervisor-test",
+            &[],
+            t0 + Duration::from_millis(100),
         );
+        assert_eq!(early, LockerPollOutcome::Unchanged);
 
         // Polling at deadline retries and advances to 500 ms.
         let t1 = t0 + Duration::from_millis(200);
@@ -1342,15 +1414,13 @@ mod tests {
             assert!(supervisor.child_pid().is_some());
 
             // Before timeout: child stays running.
-            assert_eq!(
-                supervisor.poll(
-                    &mut state,
-                    "wayland-locker-unhealthy-test",
-                    &[],
-                    t0 + Duration::from_millis(50),
-                ),
-                LockerPollOutcome::Unchanged
+            let before_timeout = supervisor.poll(
+                &mut state,
+                "wayland-locker-unhealthy-test",
+                &[],
+                t0 + Duration::from_millis(50),
             );
+            assert_eq!(before_timeout, LockerPollOutcome::Unchanged);
             assert!(supervisor.child_pid().is_some());
 
             // At timeout with `is_session_lock_secure() == false`: supervisor terminates wedged
