@@ -2,22 +2,19 @@
 //! timers, bounded history ring buffer, and atomic `0600` persistence.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::fs;
-use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::ServiceError;
-use crate::config::{kylver_state_dir, write_file_atomic_private};
+use super::images::{NotificationImageData, RawImageData};
+use super::markup::MarkupSpan;
+use super::rules::strip_desktop_suffix;
+use super::{NotificationUrgency, NotificationsConfig};
 
-use super::images::{NotificationImageData, NotificationImageResolver, RawImageData};
-use super::markup::{MarkupSpan, parse_body};
-use super::rules::{RuleMatchContext, evaluate_rules, strip_desktop_suffix};
-use super::{
-    MAX_NOTIFICATION_TIMEOUT_MS, MIN_NOTIFICATION_TIMEOUT_MS, NotificationUrgency,
-    NotificationsConfig,
-};
+mod ingest;
+mod persistence;
+
+pub use persistence::{NotificationPaths, PersistenceBatch};
 
 /// Maximum UTF-8 byte length accepted for `app_name`.
 pub const MAX_APP_NAME_BYTES: usize = 256;
@@ -325,51 +322,6 @@ pub struct NotifyOutcome {
     pub evicted_ids: Vec<u32>,
 }
 
-/// Persistent file paths for DND state and history storage.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NotificationPaths {
-    /// Path to `notifications-state.json` (mode `0600`).
-    pub state_path: Option<PathBuf>,
-    /// Path to `notifications-history.json` (mode `0600`).
-    pub history_path: Option<PathBuf>,
-}
-
-impl NotificationPaths {
-    /// Default Kylver XDG state paths
-    /// (`$XDG_STATE_HOME/kylver/notifications-{state,history}.json`).
-    #[must_use]
-    pub fn default_live() -> Self {
-        let base = kylver_state_dir()
-            .unwrap_or_else(|| std::env::temp_dir().join(format!("kylver-{}", std::process::id())));
-        Self::from_dir(base)
-    }
-
-    /// Isolated state paths under `dir` (ideal for deterministic tests).
-    #[must_use]
-    pub fn from_dir(dir: impl Into<PathBuf>) -> Self {
-        let root = dir.into();
-        Self {
-            state_path: Some(root.join("notifications-state.json")),
-            history_path: Some(root.join("notifications-history.json")),
-        }
-    }
-
-    /// In-memory-only paths that never read or write the filesystem (ideal for `ServiceHub::offline()`).
-    #[must_use]
-    pub const fn in_memory() -> Self {
-        Self {
-            state_path: None,
-            history_path: None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct PersistedState {
-    #[serde(default)]
-    dnd: bool,
-}
-
 /// Safely truncates `s` to at most `max_bytes` on a valid UTF-8 character boundary.
 #[must_use]
 pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
@@ -381,69 +333,6 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     s[..end].to_owned()
-}
-
-fn parse_dbus_actions(raw: &[String], action_icons: bool) -> Vec<NotificationAction> {
-    let mut out = Vec::new();
-    let mut iter = raw.iter();
-    while let (Some(key), Some(label)) = (iter.next(), iter.next()) {
-        if out.len() >= MAX_ACTION_PAIRS {
-            break;
-        }
-        let clean_key = truncate_utf8(key.trim(), 128);
-        if clean_key.is_empty() || clean_key.contains('\0') {
-            continue;
-        }
-        let clean_label = truncate_utf8(label.trim(), 256);
-        let icon_name = (action_icons && clean_key != "default").then(|| clean_key.clone());
-        out.push(NotificationAction {
-            key: clean_key,
-            label: clean_label,
-            icon_name,
-        });
-    }
-    out
-}
-
-fn current_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-}
-
-/// Serialized dirty state/history payload ready to be written atomically outside the store lock.
-#[derive(Clone, Debug, Default)]
-pub struct PersistenceBatch {
-    state: Option<(PathBuf, Vec<u8>)>,
-    history: Option<(PathBuf, Vec<u8>)>,
-}
-
-impl PersistenceBatch {
-    /// Returns `true` when there are no files to write.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.state.is_none() && self.history.is_none()
-    }
-
-    /// Returns `(has_state, has_history)` for restoring dirty flags on write failure.
-    #[must_use]
-    pub const fn dirty_flags(&self) -> (bool, bool) {
-        (self.state.is_some(), self.history.is_some())
-    }
-
-    /// Persists all serialized payloads atomically (`0600`) with `sync_all()`.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if directory creation, write, sync, or rename fails.
-    pub fn write_atomic(self) -> Result<(), ServiceError> {
-        if let Some((path, bytes)) = self.state {
-            write_file_atomic_private(&path, &bytes)?;
-        }
-        if let Some((path, bytes)) = self.history {
-            write_file_atomic_private(&path, &bytes)?;
-        }
-        Ok(())
-    }
 }
 
 struct ActiveToastEntry {
@@ -495,36 +384,9 @@ impl NotificationStore {
         store
     }
 
-    fn load_persisted(&mut self) {
-        if let Some(state_path) = self.paths.state_path.as_deref()
-            && let Ok(raw) = fs::read_to_string(state_path)
-            && let Ok(state) = serde_json::from_str::<PersistedState>(&raw)
-        {
-            self.dnd = state.dnd;
-        }
-        if self.config.persist_history
-            && let Some(history_path) = self.paths.history_path.as_deref()
-            && let Ok(raw) = fs::read_to_string(history_path)
-            && let Ok(records) = serde_json::from_str::<Vec<NotificationRecord>>(&raw)
-        {
-            let limit = self.config.history_limit;
-            let mut max_id = 0u32;
-            for rec in records
-                .into_iter()
-                .filter(|r| !r.overlay.transient)
-                .take(limit)
-            {
-                max_id = max_id.max(rec.id);
-                if !rec.read {
-                    self.unread_count = self.unread_count.saturating_add(1);
-                }
-                self.history.push_back(rec);
-            }
-            if let Some(next) = max_id.checked_add(1)
-                && next > self.next_id
-            {
-                self.next_id = next;
-            }
+    fn advance_past_id(&mut self, id: u32) {
+        if let Some(next) = id.checked_add(1) {
+            self.next_id = self.next_id.max(next);
         }
     }
 
@@ -570,24 +432,26 @@ impl NotificationStore {
         let config_changed = self.config != clamped;
         let had_runtime_mutes = !self.runtime_muted_apps.is_empty();
         self.runtime_muted_apps.clear();
-        if !config_changed && !had_runtime_mutes {
-            return false;
+        if !config_changed {
+            return had_runtime_mutes;
         }
-        if config_changed {
-            self.config = clamped;
-            while self.history.len() > self.config.history_limit {
-                if let Some(dropped) = self.history.pop_back()
-                    && !dropped.read
-                {
-                    self.unread_count = self.unread_count.saturating_sub(1);
-                }
-                self.history_dirty = true;
-            }
-            if !self.config.pause_on_hover && self.timers_paused {
-                self.resume_timers(now);
-            }
+        self.config = clamped;
+        self.trim_history();
+        if !self.config.pause_on_hover && self.timers_paused {
+            self.resume_timers(now);
         }
         true
+    }
+
+    fn trim_history(&mut self) {
+        while self.history.len() > self.config.history_limit {
+            if let Some(dropped) = self.history.pop_back()
+                && !dropped.read
+            {
+                self.unread_count = self.unread_count.saturating_sub(1);
+            }
+            self.history_dirty = true;
+        }
     }
 
     /// Updates whether the focused monitor currently hosts a fullscreen window.
@@ -639,281 +503,6 @@ impl NotificationStore {
         }
     }
 
-    fn resolve_timeout_ms(
-        &self,
-        expire_timeout: i32,
-        urgency: NotificationUrgency,
-        rule_override_ms: Option<u32>,
-    ) -> Option<u32> {
-        if expire_timeout == 0 {
-            return None;
-        }
-        if let Some(override_ms) = rule_override_ms {
-            return if override_ms == 0 {
-                None
-            } else {
-                Some(override_ms.clamp(MIN_NOTIFICATION_TIMEOUT_MS, MAX_NOTIFICATION_TIMEOUT_MS))
-            };
-        }
-        if expire_timeout > 0 {
-            let raw = u32::try_from(expire_timeout).unwrap_or(MAX_NOTIFICATION_TIMEOUT_MS);
-            return Some(raw.clamp(MIN_NOTIFICATION_TIMEOUT_MS, MAX_NOTIFICATION_TIMEOUT_MS));
-        }
-        match urgency {
-            NotificationUrgency::Low => Some(
-                self.config
-                    .low_timeout_ms
-                    .clamp(MIN_NOTIFICATION_TIMEOUT_MS, MAX_NOTIFICATION_TIMEOUT_MS),
-            ),
-            NotificationUrgency::Normal => Some(
-                self.config
-                    .default_timeout_ms
-                    .clamp(MIN_NOTIFICATION_TIMEOUT_MS, MAX_NOTIFICATION_TIMEOUT_MS),
-            ),
-            NotificationUrgency::Critical => {
-                if self.config.critical_timeout_ms == 0 {
-                    None
-                } else {
-                    Some(
-                        self.config
-                            .critical_timeout_ms
-                            .clamp(MIN_NOTIFICATION_TIMEOUT_MS, MAX_NOTIFICATION_TIMEOUT_MS),
-                    )
-                }
-            }
-        }
-    }
-
-    /// Ingests an incoming notification, resolving markup, images, rules, replacement/dedup,
-    /// expiry deadlines, and history persistence.
-    pub fn ingest(
-        &mut self,
-        incoming: IncomingNotification,
-        resolver: &NotificationImageResolver,
-        now: Instant,
-    ) -> NotifyOutcome {
-        let app_name = truncate_utf8(incoming.app_name.trim(), MAX_APP_NAME_BYTES);
-        let summary = truncate_utf8(&incoming.summary, MAX_SUMMARY_BYTES);
-        let body_raw = truncate_utf8(&incoming.body, MAX_BODY_BYTES);
-        let desktop_entry = incoming
-            .desktop_entry
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| truncate_utf8(s, MAX_APP_NAME_BYTES));
-        let category = incoming
-            .category
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| truncate_utf8(s, 128));
-        let sync_tag = incoming
-            .sync_tag
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| truncate_utf8(s, 128));
-
-        let decision = evaluate_rules(
-            &self.config,
-            self.dnd,
-            self.fullscreen_active,
-            &self.runtime_muted_apps,
-            &RuleMatchContext {
-                app_name: &app_name,
-                desktop_entry: desktop_entry.as_deref(),
-                category: category.as_deref(),
-                urgency: incoming.urgency,
-                summary: &summary,
-            },
-        );
-
-        if decision.ignore {
-            let id = if incoming.replaces_id > 0 {
-                incoming.replaces_id
-            } else {
-                self.alloc_id()
-            };
-            return NotifyOutcome {
-                id,
-                ignored: true,
-                shown_toast: false,
-                should_play_sound: false,
-                sound_name: None,
-                sound_file: None,
-                evicted_ids: Vec::new(),
-            };
-        }
-
-        let parsed_body = parse_body(&body_raw, &app_name, desktop_entry.as_deref());
-        let resolved_images = resolver.resolve(
-            incoming.image_data.as_ref(),
-            incoming.image_path.as_deref(),
-            &incoming.app_icon,
-            desktop_entry.as_deref(),
-        );
-
-        let actions = parse_dbus_actions(&incoming.actions, incoming.action_icons);
-        let value = incoming.value.map(|v| v.clamp(0, 100) as u8);
-
-        let overlay = NotificationOverlayHint {
-            value,
-            action_icons: incoming.action_icons,
-            transient: incoming.transient,
-            resident: incoming.resident,
-            sync_tag: sync_tag.clone(),
-            sound_name: incoming.sound_name.clone(),
-            sound_file: incoming.sound_file.clone(),
-            suppress_sound: incoming.suppress_sound || decision.suppress_sound,
-        };
-
-        let timeout_ms = self.resolve_timeout_ms(
-            incoming.expire_timeout,
-            decision.effective_urgency,
-            decision.timeout_override_ms,
-        );
-        let (expires_at, remaining_ms) = match timeout_ms {
-            Some(ms) => {
-                let rem = u64::from(ms);
-                if self.timers_paused {
-                    (None, Some(rem))
-                } else {
-                    (Some(now + Duration::from_millis(rem)), Some(rem))
-                }
-            }
-            None => (None, None),
-        };
-
-        let existing_idx = if incoming.replaces_id > 0 {
-            self.active
-                .iter()
-                .position(|entry| entry.toast.record.id == incoming.replaces_id)
-        } else if let Some(ref tag) = sync_tag {
-            self.active.iter().position(|entry| {
-                entry.toast.record.app_name.eq_ignore_ascii_case(&app_name)
-                    && entry.toast.record.overlay.sync_tag.as_deref() == Some(tag.as_str())
-            })
-        } else {
-            self.find_live_duplicate(&app_name, &summary, &parsed_body.body_plain, &actions)
-        };
-
-        let is_replacement = existing_idx.is_some();
-        let id = if let Some(idx) = existing_idx {
-            self.active[idx].toast.record.id
-        } else if incoming.replaces_id > 0 {
-            if let Some(next) = incoming.replaces_id.checked_add(1)
-                && next > self.next_id
-            {
-                self.next_id = next;
-            }
-            incoming.replaces_id
-        } else {
-            self.alloc_id()
-        };
-
-        let record = NotificationRecord {
-            id,
-            app_name,
-            desktop_entry,
-            source_origin: parsed_body.source_origin,
-            category,
-            app_icon: truncate_utf8(incoming.app_icon.trim(), 512),
-            app_icon_path: resolved_images.app_icon_path,
-            app_icon_symbolic: resolved_images.app_icon_symbolic,
-            image_path: resolved_images.image_path,
-            summary,
-            body_spans: parsed_body.spans,
-            body_plain: parsed_body.body_plain,
-            urgency: decision.effective_urgency,
-            actions,
-            overlay: overlay.clone(),
-            sender_pid: incoming.sender_pid,
-            created_at_ms: current_unix_ms(),
-            silenced: decision.silenced,
-            read: false,
-        };
-
-        if !record.overlay.transient {
-            if let Some(pos) = self.history.iter().position(|h| h.id == id) {
-                let was_read = self.history[pos].read;
-                self.history[pos] = record.clone();
-                if was_read {
-                    self.unread_count = self.unread_count.saturating_add(1);
-                }
-            } else {
-                self.history.push_front(record.clone());
-                self.unread_count = self.unread_count.saturating_add(1);
-                while self.history.len() > self.config.history_limit {
-                    if let Some(dropped) = self.history.pop_back()
-                        && !dropped.read
-                    {
-                        self.unread_count = self.unread_count.saturating_sub(1);
-                    }
-                }
-            }
-            self.history_dirty = true;
-        } else {
-            let _ = self.remove_history(id);
-        }
-
-        let mut evicted_ids = Vec::new();
-        if decision.show_toast {
-            let toast = ActiveToast {
-                record,
-                image_data: resolved_images.image_data,
-                timeout_ms,
-                remaining_ms,
-            };
-            let entry = ActiveToastEntry { toast, expires_at };
-            if let Some(idx) = existing_idx {
-                self.active[idx] = entry;
-            } else {
-                self.active.push_front(entry);
-                while self.active.len() > MAX_LIVE_TOASTS {
-                    if let Some(evicted) = self.active.pop_back() {
-                        evicted_ids.push(evicted.toast.record.id);
-                    }
-                }
-            }
-        } else if let Some(idx) = existing_idx {
-            self.active.remove(idx);
-            self.clear_pause_if_empty();
-        }
-
-        let should_play_sound = decision.show_toast && !overlay.suppress_sound && !is_replacement;
-
-        NotifyOutcome {
-            id,
-            ignored: false,
-            shown_toast: decision.show_toast,
-            should_play_sound,
-            sound_name: overlay.sound_name,
-            sound_file: overlay.sound_file,
-            evicted_ids,
-        }
-    }
-
-    fn find_live_duplicate(
-        &self,
-        app_name: &str,
-        summary: &str,
-        body_plain: &str,
-        actions: &[NotificationAction],
-    ) -> Option<usize> {
-        self.active.iter().position(|entry| {
-            let rec = &entry.toast.record;
-            rec.app_name.eq_ignore_ascii_case(app_name)
-                && rec.summary == summary
-                && rec.body_plain == body_plain
-                && rec.actions.len() == actions.len()
-                && rec
-                    .actions
-                    .iter()
-                    .zip(actions.iter())
-                    .all(|(a, b)| a.key == b.key)
-        })
-    }
-
     fn clear_pause_if_empty(&mut self) {
         if self.active.is_empty() {
             self.timers_paused = false;
@@ -922,7 +511,10 @@ impl NotificationStore {
 
     /// Pauses all active toast expiry timers (e.g. while pointer hovers over the toast stack).
     pub fn pause_timers(&mut self, now: Instant) -> bool {
-        if !self.config.pause_on_hover || self.timers_paused || self.active.is_empty() {
+        if !self.config.pause_on_hover {
+            return false;
+        }
+        if self.timers_paused || self.active.is_empty() {
             return false;
         }
         self.timers_paused = true;
@@ -1149,62 +741,6 @@ impl NotificationStore {
         true
     }
 
-    /// Returns `true` if DND state or history has unflushed changes pending persistence.
-    #[must_use]
-    pub const fn has_pending_persistence(&self) -> bool {
-        self.state_dirty || self.history_dirty
-    }
-
-    /// Serializes any dirty state/history into a [`PersistenceBatch`] and clears the dirty flags.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::Json`] if JSON serialization fails.
-    pub fn take_dirty_persistence(&mut self) -> Result<PersistenceBatch, ServiceError> {
-        let mut batch = PersistenceBatch::default();
-        if self.state_dirty
-            && let Some(state_path) = self.paths.state_path.clone()
-        {
-            let payload = serde_json::to_vec_pretty(&PersistedState { dnd: self.dnd })?;
-            batch.state = Some((state_path, payload));
-        }
-        if self.history_dirty
-            && self.config.persist_history
-            && let Some(history_path) = self.paths.history_path.clone()
-        {
-            let records: Vec<&NotificationRecord> = self
-                .history
-                .iter()
-                .filter(|r| !r.overlay.transient)
-                .collect();
-            let payload = serde_json::to_vec_pretty(&records)?;
-            batch.history = Some((history_path, payload));
-        }
-        self.state_dirty = false;
-        self.history_dirty = false;
-        Ok(batch)
-    }
-
-    /// Re-marks dirty persistence flags if an out-of-lock atomic disk write fails.
-    pub fn restore_dirty_persistence(&mut self, state_dirty: bool, history_dirty: bool) {
-        self.state_dirty |= state_dirty;
-        self.history_dirty |= history_dirty;
-    }
-
-    /// Flushes dirty state (`0600`) and history (`0600`, excluding transient entries) atomically
-    /// to disk.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if serialization or atomic file I/O fails.
-    pub fn flush_persistence(&mut self) -> Result<(), ServiceError> {
-        let batch = self.take_dirty_persistence()?;
-        let (had_state, had_history) = batch.dirty_flags();
-        if let Err(err) = batch.write_atomic() {
-            self.restore_dirty_persistence(had_state, had_history);
-            return Err(err);
-        }
-        Ok(())
-    }
-
     /// Produces an immutable [`NotificationSnapshot`] suitable for reactive UI consumption.
     #[must_use]
     pub fn snapshot(&self) -> NotificationSnapshot {
@@ -1243,6 +779,7 @@ impl NotificationStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notifications::images::NotificationImageResolver;
 
     #[test]
     fn update_config_at_resumes_paused_timers_relative_to_virtual_now() {
