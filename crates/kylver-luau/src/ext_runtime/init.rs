@@ -1,5 +1,6 @@
 use super::require::register_sandboxed_require;
 use super::*;
+use crate::ext_api::{ShellMetadata, ShellRuntimeHandles};
 
 impl ExtensionManager {
     pub(super) fn instantiate_extension(
@@ -92,13 +93,17 @@ impl ExtensionManager {
         let ui_table = register_ui_module(lua).map_err(|e| split_lua_error(&e, false))?;
         let shell_table = register_shell_module_with_runtime(
             lua,
-            &manifest.id,
-            &manifest.capabilities,
-            &manifest.defaults,
-            self.host.clone(),
-            ext.bindings.clone(),
-            Arc::clone(&ext.interrupt_budget),
-            Arc::clone(&self.local_timers),
+            ShellMetadata {
+                ext_id: &manifest.id,
+                capabilities: &manifest.capabilities,
+                defaults: &manifest.defaults,
+            },
+            ShellRuntimeHandles {
+                host: self.host.clone(),
+                bindings: ext.bindings.clone(),
+                interrupt_budget: Arc::clone(&ext.interrupt_budget),
+                local_timers: Arc::clone(&self.local_timers),
+            },
         )
         .map_err(|e| split_lua_error(&e, false))?;
         let require_fn =
