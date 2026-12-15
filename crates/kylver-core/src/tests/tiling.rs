@@ -194,17 +194,13 @@ fn assert_gaps(state: &CompositorState, windows: [WindowId; 2], inner: f32, oute
     assert_eq!(stack.x + stack.width, 1000.0 - outer);
 }
 
-#[test]
-fn gap_updates_clamp_to_limits_and_reconfigure_both_tiles() {
+fn clamped_tiles() -> (CompositorState, [WindowId; 2], Vec<Effect>) {
     let mut state = CompositorState::new(Size::new(1000, 800));
     assert_eq!(state.inner_gap(), DEFAULT_INNER_GAP);
     assert_eq!(state.outer_gap(), DEFAULT_OUTER_GAP);
 
-    let w1 = WindowId(1);
-    let w2 = WindowId(2);
-    let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
-    let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
-    assert_gaps(&state, [w1, w2], 10.0, 12.0);
+    let windows = add_windows(&mut state);
+    assert_gaps(&state, windows, 10.0, 12.0);
     // Out-of-bounds clamping: -5 -> 0, 100 -> 64.
     let fx_clamped = reduce(
         &mut state,
@@ -215,22 +211,31 @@ fn gap_updates_clamp_to_limits_and_reconfigure_both_tiles() {
     );
     assert_eq!(state.inner_gap(), 0);
     assert_eq!(state.outer_gap(), MAX_WINDOW_GAP);
-    let configured_ids: Vec<WindowId> = fx_clamped
-        .iter()
-        .filter_map(|fx| match fx {
-            Effect::ConfigureWindow { id, .. } => Some(*id),
-            _ => None,
-        })
-        .collect();
-    assert!(configured_ids.contains(&w1));
-    assert!(configured_ids.contains(&w2));
-    assert_gaps(&state, [w1, w2], 0.0, 64.0);
+    (state, windows, fx_clamped)
+}
+
+fn assert_tiles_configured(effects: &[Effect], windows: [WindowId; 2]) {
+    for window in windows {
+        assert!(
+            effects
+                .iter()
+                .any(|fx| matches!(fx, Effect::ConfigureWindow { id, .. } if *id == window)),
+            "missing configure for {window:?}: {effects:?}"
+        );
+    }
+}
+
+#[test]
+fn gap_updates_clamp_to_limits_and_reconfigure_both_tiles() {
+    let (state, windows, effects) = clamped_tiles();
+    assert_tiles_configured(&effects, windows);
+    assert_gaps(&state, windows, 0.0, 64.0);
 }
 
 #[test]
 fn gapless_tiles_fill_viewport_and_repeating_update_does_not_configure() {
-    let (mut state, [w1, w2]) = desktop(Size::new(1000, 800));
-    // Gapless 0 px tiling fills viewport edge-to-edge with zero spacing.
+    let (mut state, windows @ [_, w2], _) = clamped_tiles();
+    // Only the outer gap changes; both tiles must still be reconfigured.
     let fx_zero = reduce(
         &mut state,
         Action::SetWindowGaps {
@@ -240,14 +245,8 @@ fn gapless_tiles_fill_viewport_and_repeating_update_does_not_configure() {
     );
     assert_eq!(state.inner_gap(), 0);
     assert_eq!(state.outer_gap(), 0);
-    for window in [w1, w2] {
-        assert!(
-            fx_zero
-                .iter()
-                .any(|fx| matches!(fx,Effect::ConfigureWindow {id,..} if *id==window))
-        );
-    }
-    assert_gaps(&state, [w1, w2], 0.0, 0.0);
+    assert_tiles_configured(&fx_zero, windows);
+    assert_gaps(&state, windows, 0.0, 0.0);
     let r2_zero = state.window(w2).expect("w2").desired_pose.rect;
     assert_eq!((r2_zero.y, r2_zero.height), (0.0, 800.0));
     // Idempotent update emits no spurious ConfigureWindow.

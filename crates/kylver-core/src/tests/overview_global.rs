@@ -56,9 +56,8 @@ fn cancelling_remote_selection_restores_origin_and_keeps_order() {
     assert_eq!(state.workspace_window_order(2), vec![w2, w3, f2]);
 }
 
-#[test]
-fn confirming_remote_tile_changes_output_without_reordering() {
-    let (mut state, [_, w2, w3, f2]) = two_outputs();
+fn confirmed_remote_tile() -> (CompositorState, [WindowId; 4]) {
+    let (mut state, windows @ [_, _, w3, _]) = two_outputs();
     let _ = reduce(&mut state, Action::OpenOverview);
     let _ = reduce(&mut state, Action::OverviewSwitchWorkspaceDelta(1));
     let _ = reduce(&mut state, Action::OverviewSelectWindow(w3));
@@ -71,12 +70,25 @@ fn confirming_remote_tile_changes_output_without_reordering() {
     super::multi_output::assert_output_focus(&state, &confirm_fx, OutputId(2));
     assert_eq!(state.active_workspace(), 2);
     assert_eq!(state.focused_window(), Some(w3));
+    (state, windows)
+}
+
+#[test]
+fn confirming_remote_tile_changes_output_without_reordering() {
+    let (state, [_, w2, w3, f2]) = confirmed_remote_tile();
     assert_eq!(state.workspace_window_order(2), vec![w2, w3, f2]);
 }
 
 #[test]
 fn pulling_remote_float_clamps_to_smaller_origin_output() {
-    let (mut state, [_, _, _, f2]) = two_outputs();
+    let (mut state, [w1, _, _, f2]) = confirmed_remote_tile();
+    let _ = reduce(
+        &mut state,
+        Action::FocusOutput {
+            id: OutputId::DEFAULT,
+        },
+    );
+    assert_origin(&state, w1);
     let _ = reduce(&mut state, Action::OpenOverview);
     let _ = reduce(&mut state, Action::OverviewSwitchWorkspaceDelta(1));
     let _ = reduce(&mut state, Action::OverviewSelectWindow(f2));

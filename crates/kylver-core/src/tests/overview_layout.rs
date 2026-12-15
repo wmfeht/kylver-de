@@ -10,8 +10,7 @@ enum Mode {
 
 struct CustomOverviewLayout {
     mode: Mode,
-    seen_item_ids: Vec<WindowId>,
-    seen_top_hud_inset: f32,
+    overview_calls: usize,
     rogue_id: WindowId,
 }
 
@@ -73,8 +72,7 @@ impl LayoutEngine for CustomOverviewLayout {
         _workspace: u32,
         input: &OverviewLayoutInput,
     ) -> Result<Option<OverviewLayout>, String> {
-        self.seen_item_ids = input.items.iter().map(|w| w.id).collect();
-        self.seen_top_hud_inset = input.top_hud_inset;
+        self.overview_calls += 1;
         match self.mode {
             Mode::MaliciousCustom => Ok(Some(self.manipulated_poses(input))),
             Mode::NonFiniteCoords => {
@@ -130,14 +128,13 @@ fn filtered_overview() -> (CompositorState, CustomOverviewLayout, [WindowId; 2])
     let original = window_sizes(&state, ids);
     let mut engine = CustomOverviewLayout {
         mode: Mode::MaliciousCustom,
-        seen_item_ids: Vec::new(),
-        seen_top_hud_inset: -1.0,
+        overview_calls: 0,
         rogue_id: w1,
     };
 
     let _ = reduce_with_layout(&mut state, Action::OpenOverview, Some(&mut engine));
     // Global overview uses native uniform-square grid (superseding plugin `compute_overview`).
-    assert!(engine.seen_item_ids.is_empty());
+    assert_eq!(engine.overview_calls, 0);
     assert_eq!(state.overview().cards.len(), 2);
 
     // Filter to `w2`: only `w2` remains visible while `w1` gets dismissed fade-out pose with
@@ -147,6 +144,7 @@ fn filtered_overview() -> (CompositorState, CustomOverviewLayout, [WindowId; 2])
         Action::OverviewSetFilter("firefox".to_owned()),
         Some(&mut engine),
     );
+    assert_eq!(engine.overview_calls, 0);
     assert_eq!(state.overview().cards.len(), 1);
     assert_eq!(state.overview().cards[0].window_id(), Some(w2));
     assert!(state.overview().sections.is_empty());
@@ -167,9 +165,8 @@ fn native_grid_prevents_plugin_from_overriding_size_visibility_or_input() {
 }
 
 #[test]
-fn invalid_or_failed_plugin_relayout_keeps_finite_filtered_card() {
+fn native_grid_relayouts_filtered_card_without_calling_plugin_overview() {
     let (mut state, mut engine, [_, w2]) = filtered_overview();
-    // Relayout under any plugin mode stays finite and consistent.
     for mode in [
         Mode::NonFiniteCoords,
         Mode::NonFiniteScale,
@@ -178,16 +175,11 @@ fn invalid_or_failed_plugin_relayout_keeps_finite_filtered_card() {
     ] {
         engine.mode = mode;
         let _ = reduce_with_layout(&mut state, Action::Relayout, Some(&mut engine));
+        assert_eq!(engine.overview_calls, 0);
         assert_eq!(state.overview().cards.len(), 1);
-        assert!(
-            state
-                .window(w2)
-                .expect("w2")
-                .desired_pose
-                .rect
-                .x
-                .is_finite()
-        );
-        assert!(state.window(w2).expect("w2").desired_pose.scale < 0.7);
+        assert_eq!(state.overview().cards[0].window_id(), Some(w2));
+        let pose = &state.window(w2).expect("w2").desired_pose;
+        assert!(pose.rect.x.is_finite());
+        assert!(pose.scale < 0.7);
     }
 }

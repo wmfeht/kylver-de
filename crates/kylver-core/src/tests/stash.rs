@@ -190,23 +190,21 @@ fn stashed_shell() -> (CompositorState, MockStatefulLayout, WindowId) {
     (state, engine, w2)
 }
 
+fn destroy_stashed_peer(state: &mut CompositorState, engine: &mut MockStatefulLayout) -> WindowId {
+    let w3 = state.allocate_window_id();
+    let _ = reduce_with_layout(state, Action::WindowAdded { id: w3 }, Some(engine));
+    let _ = reduce_with_layout(state, Action::StashWindow(w3), Some(engine));
+    assert!(state.is_window_stashed(w3));
+    engine.events.clear();
+    let _ = reduce_with_layout(state, Action::WindowRemoved { id: w3 }, Some(engine));
+    assert!(state.window(w3).is_none());
+    w3
+}
+
 #[test]
 fn destroying_another_stashed_window_does_not_duplicate_removal() {
     let (mut state, mut engine, _) = stashed_shell();
-    // Removing an already-stashed window must NOT re-emit WindowRemoved to the old workspace.
-    let w3 = state.allocate_window_id();
-    let _ = reduce_with_layout(
-        &mut state,
-        Action::WindowAdded { id: w3 },
-        Some(&mut engine),
-    );
-    let _ = reduce_with_layout(&mut state, Action::StashWindow(w3), Some(&mut engine));
-    engine.events.clear();
-    let _ = reduce_with_layout(
-        &mut state,
-        Action::WindowRemoved { id: w3 },
-        Some(&mut engine),
-    );
+    let w3 = destroy_stashed_peer(&mut state, &mut engine);
     assert!(
         !engine
             .events
@@ -217,8 +215,16 @@ fn destroying_another_stashed_window_does_not_duplicate_removal() {
 }
 
 #[test]
-fn unstash_delivers_window_metadata_and_focus_to_destination_layout() {
+fn unstashing_survivor_restores_metadata_and_focus_after_peer_destruction() {
     let (mut state, mut engine, w2) = stashed_shell();
+    destroy_stashed_peer(&mut state, &mut engine);
+    assert_eq!(state.stashed_window_order(), [w2]);
+    assert!(state.is_window_stashed(w2));
+    let shell = state.window(w2).expect("surviving shell");
+    assert_eq!(
+        (shell.app_id.as_str(), shell.title.as_str()),
+        ("foot", "Shell")
+    );
     // Unstashing w2 into ws 1 must deliver WindowAdded + WindowFocused to ws 1.
     engine.events.clear();
     let unstash_fx = reduce_with_layout(
@@ -229,12 +235,18 @@ fn unstash_delivers_window_metadata_and_focus_to_destination_layout() {
         },
         Some(&mut engine),
     );
+    assert!(!state.is_window_stashed(w2));
+    assert_eq!(state.focused_window(), Some(w2));
     assert!(unstash_fx.contains(&Effect::ResumeStashedWindow { id: w2 }));
+    assert_shell_rejoined_layout(&engine, w2);
+}
+
+fn assert_shell_rejoined_layout(engine: &MockStatefulLayout, shell: WindowId) {
     assert!(
         engine.events.contains(&(
             1,
             LayoutEvent::WindowAdded {
-                id: w2,
+                id: shell,
                 app_id: "foot".to_owned(),
                 title: "Shell".to_owned(),
             }
@@ -244,7 +256,7 @@ fn unstash_delivers_window_metadata_and_focus_to_destination_layout() {
     );
     assert!(
         engine.events.iter().any(|(ws, ev)| *ws == 1
-            && matches!(ev, LayoutEvent::WindowFocused { id: Some(id), .. } if *id == w2)),
+            && matches!(ev, LayoutEvent::WindowFocused { id: Some(id), .. } if *id == shell)),
         "unstashing must deliver WindowFocused for the unstashed window: {:?}",
         engine.events
     );

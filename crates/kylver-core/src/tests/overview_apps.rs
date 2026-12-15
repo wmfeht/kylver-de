@@ -107,19 +107,24 @@ fn strong_match_suppresses_ghost_until_filter_clears() {
     assert_eq!(state.overview().sections.len(), 2); // WS 1 + STASH
 }
 
+fn assert_ghost_launch(state: &mut CompositorState, mode: CloseOverviewMode) {
+    let _ = reduce(state, Action::OverviewSetFilter("gimp".to_owned()));
+    assert_ghost_selected(state);
+    let launch_fx = reduce(state, Action::CloseOverview { mode });
+    assert!(!state.is_overview_active());
+    assert!(launch_fx.contains(&Effect::LaunchDesktopApp {
+        desktop_id: "org.gimp.GIMP".to_owned(),
+        target_workspace: 1,
+        target_output: OutputId::DEFAULT,
+    }));
+}
+
 #[test]
-fn confirming_or_pulling_ghost_launches_app_on_origin() {
-    for mode in [CloseOverviewMode::Confirm, CloseOverviewMode::PullToCurrent] {
-        let (mut state, _) = search_overview();
-        let _ = reduce(&mut state, Action::OverviewSetFilter("gimp".to_owned()));
-        let launch_fx = reduce(&mut state, Action::CloseOverview { mode });
-        assert!(!state.is_overview_active());
-        assert!(launch_fx.contains(&Effect::LaunchDesktopApp {
-            desktop_id: "org.gimp.GIMP".to_owned(),
-            target_workspace: 1,
-            target_output: OutputId::DEFAULT,
-        }));
-    }
+fn confirming_then_pulling_ghost_after_reopening_launches_twice_on_origin() {
+    let (mut state, _) = search_overview();
+    assert_ghost_launch(&mut state, CloseOverviewMode::Confirm);
+    let _ = reduce(&mut state, Action::OpenOverview);
+    assert_ghost_launch(&mut state, CloseOverviewMode::PullToCurrent);
 }
 
 #[test]

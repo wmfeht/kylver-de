@@ -56,31 +56,37 @@ fn floating_layout() -> CompositorState {
     state
 }
 
+const FIXED_RECT: Rect = Rect::new(300.0, 200.0, 254.0, 284.0);
+const BOUNDED_START: Rect = Rect::new(200.0, 150.0, 600.0, 500.0);
+
+fn add_hinted_window(
+    state: &mut CompositorState,
+    rect: Rect,
+    (min_width, min_height): (i32, i32),
+    (max_width, max_height): (i32, i32),
+) -> WindowId {
+    let hints = WindowSizeHints {
+        min_width,
+        min_height,
+        max_width,
+        max_height,
+    };
+    let [id] = add_windows(state);
+    let _ = reduce(state, Action::SetFloatingRect { id, rect });
+    let _ = reduce(state, Action::SetWindowSizeHints { id, hints });
+    id
+}
+
+fn fixed_window() -> (CompositorState, WindowId) {
+    let mut state = floating_layout();
+    let size = (254, 284);
+    let fixed = add_hinted_window(&mut state, FIXED_RECT, size, size);
+    (state, fixed)
+}
+
 #[test]
 fn fixed_size_window_rejects_keyboard_and_pointer_resize() {
-    let mut state = floating_layout();
-    let fixed = state.allocate_window_id();
-    let _ = reduce(&mut state, Action::WindowAdded { id: fixed });
-    let fixed_rect = Rect::new(300.0, 200.0, 254.0, 284.0);
-    let _ = reduce(
-        &mut state,
-        Action::SetFloatingRect {
-            id: fixed,
-            rect: fixed_rect,
-        },
-    );
-    let _ = reduce(
-        &mut state,
-        Action::SetWindowSizeHints {
-            id: fixed,
-            hints: WindowSizeHints {
-                min_width: 254,
-                min_height: 284,
-                max_width: 254,
-                max_height: 284,
-            },
-        },
-    );
+    let (mut state, fixed) = fixed_window();
     let begin_fx = reduce(
         &mut state,
         Action::BeginResize {
@@ -103,7 +109,7 @@ fn fixed_size_window_rejects_keyboard_and_pointer_resize() {
     assert!(update_fx.is_empty());
     assert_eq!(
         state.window(fixed).expect("fixed").desired_pose.rect,
-        fixed_rect
+        FIXED_RECT
     );
     // Keyboard resize on fixed-size floating window must also be a no-op.
     let kb_fx = reduce(
@@ -116,132 +122,91 @@ fn fixed_size_window_rejects_keyboard_and_pointer_resize() {
     assert!(kb_fx.is_empty());
     assert_eq!(
         state.window(fixed).expect("fixed").desired_pose.rect,
-        fixed_rect
+        FIXED_RECT
     );
 }
 
-fn bounded_window() -> (CompositorState, WindowId, Rect) {
-    let mut state = floating_layout();
-    let bounded = state.allocate_window_id();
-    let _ = reduce(&mut state, Action::WindowAdded { id: bounded });
-    let start_rect = Rect::new(200.0, 150.0, 600.0, 500.0);
+fn bounded_window_with_fixed_peer() -> (CompositorState, [WindowId; 2]) {
+    let (mut state, fixed) = fixed_window();
+    let bounded = add_hinted_window(&mut state, BOUNDED_START, (504, 434), (704, 584));
+    (state, [fixed, bounded])
+}
+
+enum Corner {
+    BottomRight,
+    TopLeft,
+}
+
+fn drag_past_limits(state: &mut CompositorState, bounded: WindowId, corner: Corner) -> [Rect; 2] {
+    let (edges, pointer, pointers) = match corner {
+        Corner::BottomRight => (
+            ResizeEdges::BOTTOM_RIGHT,
+            (800.0, 650.0),
+            [(100.0, 100.0), (1400.0, 900.0)],
+        ),
+        Corner::TopLeft => (
+            ResizeEdges::TOP_LEFT,
+            (200.0, 150.0),
+            [(700.0, 600.0), (-300.0, -300.0)],
+        ),
+    };
     let _ = reduce(
-        &mut state,
-        Action::SetFloatingRect {
-            id: bounded,
-            rect: start_rect,
+        state,
+        Action::BeginResize {
+            window: bounded,
+            pointer,
+            edges: Some(edges),
         },
     );
-    let _ = reduce(
-        &mut state,
-        Action::SetWindowSizeHints {
-            id: bounded,
-            hints: WindowSizeHints {
-                min_width: 504,
-                min_height: 434,
-                max_width: 704,
-                max_height: 584,
-            },
-        },
-    );
-    (state, bounded, start_rect)
+    assert_eq!(state.grabbed_window(), Some(bounded));
+    let rects = pointers.map(|pointer| {
+        let _ = reduce(state, Action::UpdateGrab { pointer });
+        state.window(bounded).expect("bounded").desired_pose.rect
+    });
+    let _ = reduce(state, Action::EndGrab);
+    rects
 }
 
 #[test]
 fn bottom_right_resize_clamps_both_dimensions_at_size_hints() {
-    let (mut state, bounded, _) = bounded_window();
-    let _ = reduce(
-        &mut state,
-        Action::BeginResize {
-            window: bounded,
-            pointer: (800.0, 650.0),
-            edges: Some(ResizeEdges {
-                left: false,
-                right: true,
-                top: false,
-                bottom: true,
-            }),
-        },
-    );
-    let _ = reduce(
-        &mut state,
-        Action::UpdateGrab {
-            pointer: (100.0, 100.0),
-        },
-    );
-    let br_min = state.window(bounded).expect("bounded").desired_pose.rect;
+    let (mut state, [_, bounded]) = bounded_window_with_fixed_peer();
+    let [br_min, br_max] = drag_past_limits(&mut state, bounded, Corner::BottomRight);
     assert_eq!(br_min, Rect::new(200.0, 150.0, 504.0, 434.0));
-    // Bottom-right grow past max.
-    let _ = reduce(
-        &mut state,
-        Action::UpdateGrab {
-            pointer: (1400.0, 900.0),
-        },
-    );
-    let br_max = state.window(bounded).expect("bounded").desired_pose.rect;
     assert_eq!(br_max, Rect::new(200.0, 150.0, 704.0, 584.0));
-    let _ = reduce(&mut state, Action::EndGrab);
 }
 
 #[test]
 fn top_left_resize_honors_size_hints_without_moving_opposite_corner() {
-    let (mut state, bounded, start_rect) = bounded_window();
-    let _ = reduce(
-        &mut state,
-        Action::SetFloatingRect {
-            id: bounded,
-            rect: start_rect,
-        },
-    );
-    let anchor_right = start_rect.x + start_rect.width;
-    let anchor_bottom = start_rect.y + start_rect.height;
-    let _ = reduce(
-        &mut state,
-        Action::BeginResize {
-            window: bounded,
-            pointer: (200.0, 150.0),
-            edges: Some(ResizeEdges {
-                left: true,
-                right: false,
-                top: true,
-                bottom: false,
-            }),
-        },
-    );
-    // Drag top-left far inward (shrink past min): right & bottom edges stay anchored.
-    let _ = reduce(
-        &mut state,
-        Action::UpdateGrab {
-            pointer: (700.0, 600.0),
-        },
-    );
-    let tl_min = state.window(bounded).expect("bounded").desired_pose.rect;
+    let (mut state, [_, bounded]) = bounded_window_with_fixed_peer();
+    let anchor_right = BOUNDED_START.x + BOUNDED_START.width;
+    let anchor_bottom = BOUNDED_START.y + BOUNDED_START.height;
+    let [tl_min, tl_max] = drag_past_limits(&mut state, bounded, Corner::TopLeft);
     assert_eq!((tl_min.width, tl_min.height), (504.0, 434.0));
     assert_point(
         (tl_min.x + tl_min.width, tl_min.y + tl_min.height),
         (anchor_right, anchor_bottom),
     );
 
-    // Drag top-left far outward (grow past max): right & bottom edges still stay anchored.
-    let _ = reduce(
-        &mut state,
-        Action::UpdateGrab {
-            pointer: (-300.0, -300.0),
-        },
-    );
-    let tl_max = state.window(bounded).expect("bounded").desired_pose.rect;
     assert_eq!((tl_max.width, tl_max.height), (704.0, 584.0));
     assert_point(
         (tl_max.x + tl_max.width, tl_max.y + tl_max.height),
         (anchor_right, anchor_bottom),
     );
-    let _ = reduce(&mut state, Action::EndGrab);
 }
 
 #[test]
-fn keyboard_resize_stops_at_floating_size_hints() {
-    let (mut state, bounded, _) = bounded_window();
-    // Floating keyboard resize clamps cleanly against min and max.
+fn keyboard_resize_after_pointer_grabs_uses_bounded_windows_hints() {
+    let (mut state, [fixed, bounded]) = bounded_window_with_fixed_peer();
+    drag_past_limits(&mut state, bounded, Corner::BottomRight);
+    let _ = reduce(
+        &mut state,
+        Action::SetFloatingRect {
+            id: bounded,
+            rect: BOUNDED_START,
+        },
+    );
+    drag_past_limits(&mut state, bounded, Corner::TopLeft);
+    assert_eq!(state.focused_window(), Some(bounded));
     for _ in 0..10 {
         let _ = reduce(
             &mut state,
@@ -260,6 +225,10 @@ fn keyboard_resize_stops_at_floating_size_hints() {
     let kb_max = state.window(bounded).expect("bounded").desired_pose.rect;
     assert_eq!(kb_max.width, 704.0);
     assert_eq!(kb_max.height, 584.0);
+    assert_eq!(
+        state.window(fixed).expect("fixed").desired_pose.rect,
+        FIXED_RECT
+    );
 }
 
 fn set_minimum(state: &mut CompositorState, id: WindowId, min_width: i32, min_height: i32) {

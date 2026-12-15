@@ -131,6 +131,7 @@ fn inactive_workspace_rejects_move_and_resize() {
 fn overview_rejects_grabs_on_active_and_remote_windows() {
     let (mut state, mut engine, [w1, w2]) = windows_on_separate_workspaces();
     let _ = reduce_with_layout(&mut state, Action::OpenOverview, Some(&mut engine));
+    assert_eq!(state.focused_window(), Some(w2));
     assert!(state.is_overview_active());
     engine.events.clear();
     let pointer = (300.0, 300.0);
