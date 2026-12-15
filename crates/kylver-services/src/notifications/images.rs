@@ -77,7 +77,7 @@ pub struct ResolvedNotificationImages {
 /// Computes target thumbnail dimensions capped at `max_dim` while preserving aspect ratio.
 #[must_use]
 pub fn fit_dimensions(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
-    if width == 0 || height == 0 || max_dim == 0 {
+    if [width, height, max_dim].contains(&0) {
         return (1, 1);
     }
     if width <= max_dim && height <= max_dim {
@@ -106,24 +106,32 @@ pub(crate) struct ValidatedImageHeader {
     pub channels: usize,
 }
 
-#[must_use]
-pub(crate) fn validate_image_data_header(
-    width: i32,
-    height: i32,
-    rowstride: i32,
-    has_alpha: bool,
-    bits_per_sample: i32,
-    channels: i32,
-    data_len: usize,
-) -> Option<ValidatedImageHeader> {
-    if data_len > MAX_IMAGE_DATA_BYTES {
-        return None;
+impl RawImageData {
+    /// Accept a separate length so D-Bus can validate before copying the payload.
+    #[must_use]
+    pub(super) fn validate_header(&self, data_len: usize) -> Option<ValidatedImageHeader> {
+        if data_len > MAX_IMAGE_DATA_BYTES {
+            return None;
+        }
+        let width = u32::try_from(self.width).ok()?;
+        let height = u32::try_from(self.height).ok()?;
+        let dimensions = 1..=MAX_IMAGE_DATA_DIM;
+        if !dimensions.contains(&width) || !dimensions.contains(&height) {
+            return None;
+        }
+        let channels = validated_channels(self.bits_per_sample, self.channels, self.has_alpha)?;
+        let rowstride = usize::try_from(self.rowstride).ok()?;
+        let header = ValidatedImageHeader {
+            width,
+            height,
+            rowstride,
+            channels,
+        };
+        (data_len >= header.required_len()?).then_some(header)
     }
-    let width = u32::try_from(width).ok()?;
-    let height = u32::try_from(height).ok()?;
-    if width == 0 || height == 0 || width > MAX_IMAGE_DATA_DIM || height > MAX_IMAGE_DATA_DIM {
-        return None;
-    }
+}
+
+fn validated_channels(bits_per_sample: i32, channels: i32, has_alpha: bool) -> Option<usize> {
     if bits_per_sample != 8 {
         return None;
     }
@@ -134,26 +142,60 @@ pub(crate) fn validate_image_data_header(
     if has_alpha && channels != 4 {
         return None;
     }
-    let rowstride = usize::try_from(rowstride).ok()?;
-    let w_usize = usize::try_from(width).ok()?;
-    let h_usize = usize::try_from(height).ok()?;
-    let min_row_bytes = w_usize.checked_mul(channels)?;
-    if rowstride < min_row_bytes {
-        return None;
+    Some(channels)
+}
+
+impl ValidatedImageHeader {
+    fn required_len(self) -> Option<usize> {
+        let width = usize::try_from(self.width).ok()?;
+        let height = usize::try_from(self.height).ok()?;
+        let min_row_bytes = width.checked_mul(self.channels)?;
+        if self.rowstride < min_row_bytes {
+            return None;
+        }
+        // The last row need not include padding.
+        height
+            .checked_sub(1)?
+            .checked_mul(self.rowstride)?
+            .checked_add(min_row_bytes)
     }
-    let required_len = h_usize
-        .checked_sub(1)?
-        .checked_mul(rowstride)?
-        .checked_add(min_row_bytes)?;
-    if data_len < required_len {
-        return None;
+
+    fn pixel(self, raw: &RawImageData, x: usize, y: usize) -> [u8; 4] {
+        let start = y * self.rowstride + x * self.channels;
+        let rgb = &raw.data[start..];
+        let alpha = if raw.has_alpha && self.channels == 4 {
+            rgb[3]
+        } else {
+            255
+        };
+        [rgb[0], rgb[1], rgb[2], alpha]
     }
-    Some(ValidatedImageHeader {
-        width,
-        height,
-        rowstride,
-        channels,
-    })
+
+    fn average(
+        self,
+        raw: &RawImageData,
+        columns: std::ops::Range<usize>,
+        rows: std::ops::Range<usize>,
+    ) -> [u8; 4] {
+        let mut sums = [0u64; 4];
+        let mut count = 0u64;
+        for y in rows {
+            for x in columns.clone() {
+                for (sum, sample) in sums.iter_mut().zip(self.pixel(raw, x, y)) {
+                    *sum += u64::from(sample);
+                }
+                count += 1;
+            }
+        }
+        let denom = count.max(1);
+        sums.map(|sum| ((sum + denom / 2) / denom) as u8)
+    }
+}
+
+fn source_range(index: usize, src: usize, dst: usize) -> std::ops::Range<usize> {
+    let start = index * src / dst;
+    let end = ((index + 1) * src / dst).max(start + 1).min(src);
+    start..end
 }
 
 /// Validates a Freedesktop `image-data` payload against strict dimension, channel, stride, and
@@ -161,19 +203,9 @@ pub(crate) fn validate_image_data_header(
 /// `<= 128px` RGBA8888 [`NotificationImageData`].
 #[must_use]
 pub fn validate_and_downsample_image_data(raw: &RawImageData) -> Option<NotificationImageData> {
-    let hdr = validate_image_data_header(
-        raw.width,
-        raw.height,
-        raw.rowstride,
-        raw.has_alpha,
-        raw.bits_per_sample,
-        raw.channels,
-        raw.data.len(),
-    )?;
+    let hdr = raw.validate_header(raw.data.len())?;
     let width = hdr.width;
     let height = hdr.height;
-    let rowstride = hdr.rowstride;
-    let channels = hdr.channels;
     let w_usize = usize::try_from(width).ok()?;
     let h_usize = usize::try_from(height).ok()?;
 
@@ -183,58 +215,17 @@ pub fn validate_and_downsample_image_data(raw: &RawImageData) -> Option<Notifica
     let out_len = dst_w_u.checked_mul(dst_h_u)?.checked_mul(4)?;
     let mut out = vec![0u8; out_len];
 
-    if dst_w == width && dst_h == height {
-        for y in 0..h_usize {
-            let src_row = y * rowstride;
-            let dst_row = y * dst_w_u * 4;
-            for x in 0..w_usize {
-                let s = src_row + x * channels;
-                let d = dst_row + x * 4;
-                out[d] = raw.data[s];
-                out[d + 1] = raw.data[s + 1];
-                out[d + 2] = raw.data[s + 2];
-                out[d + 3] = if raw.has_alpha && channels == 4 {
-                    raw.data[s + 3]
-                } else {
-                    255
-                };
-            }
-        }
-    } else {
-        for dy in 0..dst_h_u {
-            let y0 = dy * h_usize / dst_h_u;
-            let y1 = ((dy + 1) * h_usize / dst_h_u).max(y0 + 1).min(h_usize);
-            for dx in 0..dst_w_u {
-                let x0 = dx * w_usize / dst_w_u;
-                let x1 = ((dx + 1) * w_usize / dst_w_u).max(x0 + 1).min(w_usize);
-                let mut r_sum: u64 = 0;
-                let mut g_sum: u64 = 0;
-                let mut b_sum: u64 = 0;
-                let mut a_sum: u64 = 0;
-                let mut count: u64 = 0;
-                for sy in y0..y1 {
-                    let row_off = sy * rowstride;
-                    for sx in x0..x1 {
-                        let s = row_off + sx * channels;
-                        r_sum += u64::from(raw.data[s]);
-                        g_sum += u64::from(raw.data[s + 1]);
-                        b_sum += u64::from(raw.data[s + 2]);
-                        let a = if raw.has_alpha && channels == 4 {
-                            raw.data[s + 3]
-                        } else {
-                            255
-                        };
-                        a_sum += u64::from(a);
-                        count += 1;
-                    }
-                }
-                let d = (dy * dst_w_u + dx) * 4;
-                let denom = count.max(1);
-                out[d] = ((r_sum + denom / 2) / denom) as u8;
-                out[d + 1] = ((g_sum + denom / 2) / denom) as u8;
-                out[d + 2] = ((b_sum + denom / 2) / denom) as u8;
-                out[d + 3] = ((a_sum + denom / 2) / denom) as u8;
-            }
+    let original_size = dst_w == width && dst_h == height;
+    for (y, row) in out.chunks_exact_mut(dst_w_u * 4).enumerate() {
+        let (pixels, _) = row.as_chunks_mut::<4>();
+        for (x, pixel) in pixels.iter_mut().enumerate() {
+            *pixel = if original_size {
+                hdr.pixel(raw, x, y)
+            } else {
+                let columns = source_range(x, w_usize, dst_w_u);
+                let rows = source_range(y, h_usize, dst_h_u);
+                hdr.average(raw, columns, rows)
+            };
         }
     }
 
@@ -268,48 +259,39 @@ pub fn is_safe_local_file_path(path: &Path) -> bool {
 
 fn is_forbidden_system_path(path: &Path) -> bool {
     const FORBIDDEN_PREFIXES: &[&str] = &["/proc", "/sys", "/dev", "/etc", "/boot", "/root"];
-    for prefix in FORBIDDEN_PREFIXES {
-        if path.starts_with(prefix) {
-            return true;
-        }
+    FORBIDDEN_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+        || (path.starts_with("/run") && !in_runtime_dir(path))
+}
+
+fn in_runtime_dir(path: &Path) -> bool {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .is_some_and(|dir| dir.is_absolute() && path.starts_with(dir))
+}
+
+fn local_path_candidate(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
     }
-    if path.starts_with("/run") {
-        if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            && runtime_dir.is_absolute()
-            && path.starts_with(&runtime_dir)
-        {
-            return false;
-        }
-        return true;
+    if trimmed.chars().any(char::is_control) || trimmed.len() > 4096 {
+        return None;
     }
-    false
+    if has_file_uri_prefix(trimmed) {
+        return parse_icon_file_uri(trimmed);
+    }
+    let path = Path::new(trimmed);
+    path.is_absolute().then(|| path.to_path_buf())
 }
 
 /// Validates a local `image-path` or `file://` URI, verifying path hygiene, symlink canonical
 /// target safety, regular-file type, and `<= 16 MiB` size bound.
 #[must_use]
 pub fn validate_local_image_path(raw: &str) -> Option<PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('\0')
-        || trimmed.chars().any(char::is_control)
-        || trimmed.len() > 4096
-    {
-        return None;
-    }
-
-    let candidate = if has_file_uri_prefix(trimmed) {
-        parse_icon_file_uri(trimmed)?
-    } else {
-        let p = Path::new(trimmed);
-        if !p.is_absolute() {
-            return None;
-        }
-        p.to_path_buf()
-    };
-
+    let candidate = local_path_candidate(raw)?;
     if !is_safe_local_file_path(&candidate) {
         return None;
     }
@@ -319,7 +301,7 @@ pub fn validate_local_image_path(raw: &str) -> Option<PathBuf> {
         return None;
     }
     let meta = fs::metadata(&canonical).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMAGE_DATA_BYTES as u64 {
+    if !meta.is_file() || !(1..=MAX_IMAGE_DATA_BYTES as u64).contains(&meta.len()) {
         return None;
     }
     Some(canonical)
@@ -418,6 +400,13 @@ fn snapshot_ephemeral_nonraster(cache_dir: &Path, src: &Path) -> Option<PathBuf>
     Some(dest)
 }
 
+fn cache_file(entry: fs::DirEntry) -> Option<(SystemTime, PathBuf)> {
+    let path = entry.path();
+    let meta = entry.metadata().ok()?;
+    meta.is_file()
+        .then(|| (meta.modified().unwrap_or(UNIX_EPOCH), path))
+}
+
 fn prune_ephemeral_cache(cache_dir: &Path, max_files: usize, keep: &Path) {
     if cache_dir.as_os_str().is_empty() {
         return;
@@ -425,17 +414,7 @@ fn prune_ephemeral_cache(cache_dir: &Path, max_files: usize, keep: &Path) {
     let Ok(rd) = fs::read_dir(cache_dir) else {
         return;
     };
-    let mut files: Vec<(SystemTime, PathBuf)> = rd
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let meta = entry.metadata().ok()?;
-            if !meta.is_file() {
-                return None;
-            }
-            Some((meta.modified().unwrap_or(UNIX_EPOCH), path))
-        })
-        .collect();
+    let mut files: Vec<_> = rd.flatten().filter_map(cache_file).collect();
     if files.len() <= max_files {
         return;
     }
@@ -459,6 +438,15 @@ fn prune_ephemeral_cache(cache_dir: &Path, max_files: usize, keep: &Path) {
 pub struct NotificationImageResolver {
     icon_cache: XdgIconCache,
     ephemeral_cache_dir: PathBuf,
+}
+
+enum Media {
+    Thumbnail(NotificationImageData),
+    Path(PathBuf),
+}
+
+fn is_local_reference(candidate: &str) -> bool {
+    has_file_uri_prefix(candidate) || Path::new(candidate).is_absolute()
 }
 
 impl NotificationImageResolver {
@@ -510,30 +498,15 @@ impl NotificationImageResolver {
         app_icon: &str,
         desktop_entry: Option<&str>,
     ) -> ResolvedNotificationImages {
-        let mut image_data = raw_image_data.and_then(validate_and_downsample_image_data);
-        let mut image_path: Option<String> = None;
-
-        if image_data.is_none()
-            && let Some(raw_path) = image_path_hint.map(str::trim).filter(|s| !s.is_empty())
-        {
-            if has_file_uri_prefix(raw_path) || Path::new(raw_path).is_absolute() {
-                if let Some(validated) = validate_local_image_path(raw_path) {
-                    if is_ephemeral_tmp_path(&validated) {
-                        if let Some(thumb) = decode_and_downsample_file(&validated) {
-                            image_data = Some(thumb);
-                        } else if let Some(cached) =
-                            snapshot_ephemeral_nonraster(&self.ephemeral_cache_dir, &validated)
-                        {
-                            image_path = Some(cached.to_string_lossy().into_owned());
-                        }
-                    } else {
-                        image_path = Some(validated.to_string_lossy().into_owned());
-                    }
-                }
-            } else if let Some(resolved_icon) = self.icon_cache.resolve(raw_path, None) {
-                image_path = Some(resolved_icon.to_string_lossy().into_owned());
-            }
-        }
+        let media = raw_image_data
+            .and_then(validate_and_downsample_image_data)
+            .map(Media::Thumbnail)
+            .or_else(|| self.resolve_media_hint(image_path_hint?));
+        let (image_data, image_path) = match media {
+            Some(Media::Thumbnail(data)) => (Some(data), None),
+            Some(Media::Path(path)) => (None, Some(path.to_string_lossy().into_owned())),
+            None => (None, None),
+        };
 
         let (app_icon_path, app_icon_symbolic) =
             self.resolve_app_badge_icon(app_icon, desktop_entry);
@@ -546,11 +519,25 @@ impl NotificationImageResolver {
         }
     }
 
-    fn resolve_app_badge_icon(
-        &self,
-        app_icon: &str,
-        desktop_entry: Option<&str>,
-    ) -> (Option<String>, bool) {
+    fn resolve_media_hint(&self, hint: &str) -> Option<Media> {
+        let hint = hint.trim();
+        if hint.is_empty() {
+            return None;
+        }
+        if !is_local_reference(hint) {
+            return self.icon_cache.resolve(hint, None).map(Media::Path);
+        }
+        let path = validate_local_image_path(hint)?;
+        if !is_ephemeral_tmp_path(&path) {
+            return Some(Media::Path(path));
+        }
+        if let Some(data) = decode_and_downsample_file(&path) {
+            return Some(Media::Thumbnail(data));
+        }
+        snapshot_ephemeral_nonraster(&self.ephemeral_cache_dir, &path).map(Media::Path)
+    }
+
+    fn badge_candidates(app_icon: &str, desktop_entry: Option<&str>) -> Vec<String> {
         let mut candidates: Vec<String> = Vec::with_capacity(3);
         let trimmed_app = app_icon.trim();
         if !trimmed_app.is_empty() {
@@ -567,18 +554,25 @@ impl NotificationImageResolver {
             }
         }
 
+        candidates
+    }
+
+    fn resolve_app_badge_icon(
+        &self,
+        app_icon: &str,
+        desktop_entry: Option<&str>,
+    ) -> (Option<String>, bool) {
+        let candidates = Self::badge_candidates(app_icon, desktop_entry);
         for candidate in &candidates {
-            if has_file_uri_prefix(candidate) || Path::new(candidate).is_absolute() {
-                if let Some(valid) = validate_local_image_path(candidate) {
-                    let path_str = valid.to_string_lossy().into_owned();
-                    let sym = is_symbolic_icon(candidate) || is_symbolic_icon(&path_str);
-                    return (Some(path_str), sym);
-                }
-            } else if let Some(found) = self.icon_cache.resolve(candidate, None) {
-                let path_str = found.to_string_lossy().into_owned();
-                let sym = is_symbolic_icon(candidate) || is_symbolic_icon(&path_str);
-                return (Some(path_str), sym);
-            }
+            let found = if is_local_reference(candidate) {
+                validate_local_image_path(candidate)
+            } else {
+                self.icon_cache.resolve(candidate, None)
+            };
+            let Some(path) = found else { continue };
+            let path_str = path.to_string_lossy().into_owned();
+            let sym = is_symbolic_icon(candidate) || is_symbolic_icon(&path_str);
+            return (Some(path_str), sym);
         }
 
         let fallback_sym = candidates.first().is_some_and(|c| is_symbolic_icon(c));
@@ -595,6 +589,41 @@ impl Default for NotificationImageResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn padded_rows_allow_unpadded_last_pixel_and_ignore_unused_alpha() {
+        let mut raw = RawImageData {
+            width: 1,
+            height: 2,
+            rowstride: 6,
+            has_alpha: false,
+            bits_per_sample: 8,
+            channels: 4,
+            data: vec![1, 2, 3, 4, 99, 99, 5, 6, 7, 8],
+        };
+        let thumb = validate_and_downsample_image_data(&raw).expect("padded rows");
+        assert_eq!(&*thumb.rgba, &[1, 2, 3, 255, 5, 6, 7, 255]);
+        raw.data.pop();
+        assert!(validate_and_downsample_image_data(&raw).is_none());
+    }
+
+    #[test]
+    fn uneven_downsampling_rounds_all_channels_and_includes_last_column() {
+        let mut raw = RawImageData {
+            width: 257,
+            height: 1,
+            rowstride: 257 * 4,
+            has_alpha: true,
+            bits_per_sample: 8,
+            channels: 4,
+            data: vec![0; 257 * 4],
+        };
+        raw.data[4..8].copy_from_slice(&[1, 3, 5, 7]);
+        raw.data[256 * 4..].copy_from_slice(&[3, 6, 9, 255]);
+        let thumb = validate_and_downsample_image_data(&raw).expect("downsample");
+        assert_eq!(&thumb.rgba[..4], &[1, 2, 3, 4]);
+        assert_eq!(&thumb.rgba[127 * 4..], &[1, 2, 3, 85]);
+    }
 
     #[test]
     fn empty_cache_dir_never_writes_ephemeral_svg_to_cwd() {
