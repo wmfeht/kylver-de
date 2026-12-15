@@ -171,8 +171,17 @@ impl CaptureOutput {
     }
 }
 
-fn supports_even_crop(sz: Size) -> bool {
-    sz.width >= 2 && sz.height >= 2
+// Keep the action's bounds independent of the Size passed to the resolver.
+struct RegionOutput {
+    out_w: i32,
+    out_h: i32,
+    sz: Size,
+}
+
+impl RegionOutput {
+    fn supports_even_crop(&self) -> bool {
+        self.out_w >= 2 && self.out_h >= 2
+    }
 }
 
 fn invalid_even_dimensions(w: i32, h: i32) -> bool {
@@ -181,12 +190,14 @@ fn invalid_even_dimensions(w: i32, h: i32) -> bool {
 
 fn check_region(
     target: RegionCase,
-    sz: Size,
+    (out_w, out_h): (i32, i32),
     even_dimensions: bool,
     wins: &[WindowSummary],
 ) -> Result<(), (String, String)> {
+    let sz = Size::new(out_w, out_h);
+    let output = RegionOutput { out_w, out_h, sz };
     let Ok((rect, _)) = resolve_target_region(to_target(target), sz, wins, even_dimensions) else {
-        if target == RegionCase::FullScreen && supports_even_crop(sz) {
+        if target == RegionCase::FullScreen && output.supports_even_crop() {
             return Err((
                 "fullscreen-valid".to_owned(),
                 format!("FullScreen failed on {sz:?}"),
@@ -195,8 +206,8 @@ fn check_region(
         return Ok(());
     };
     check_dimensions(rect, target, sz, even_dimensions)?;
-    check_crop(rect, target, sz, even_dimensions)?;
-    check_coverage(rect, target, sz, even_dimensions)
+    check_crop(rect, target, &output, even_dimensions)?;
+    check_coverage(rect, target, &output, even_dimensions)
 }
 
 fn check_dimensions(
@@ -228,10 +239,10 @@ fn check_dimensions(
 fn check_crop(
     [x, y, w, h]: [i32; 4],
     target: RegionCase,
-    sz: Size,
+    output: &RegionOutput,
     even_dimensions: bool,
 ) -> Result<(), (String, String)> {
-    let (out_w, out_h) = (sz.width, sz.height);
+    let RegionOutput { out_w, out_h, sz } = *output;
     // Invariant 3: resolved region MUST fit strictly inside the actual output_size
     // (so CaptureCropRect::validate((out_w, out_h)) succeeds!).
     if out_w > 0 && out_h > 0 {
@@ -251,10 +262,9 @@ fn check_crop(
 fn check_coverage(
     [x, y, w, h]: [i32; 4],
     target: RegionCase,
-    sz: Size,
+    output: &RegionOutput,
     even_dimensions: bool,
 ) -> Result<(), (String, String)> {
-    let out_w = sz.width;
     // Invariant 4: completely disjoint off-screen regions must be rejected, not silently clamped to a 1x1 corner!
     if matches!(
         target,
@@ -271,7 +281,8 @@ fn check_coverage(
     }
     // Invariant 5: HugeU32Width (x=-100, width=u32::MAX) spans [-100, ~4.29B)
     // which covers the entire output width 0..out_w (modulo even rounding).
-    if target == RegionCase::HugeU32Width && supports_even_crop(sz) {
+    if target == RegionCase::HugeU32Width && output.supports_even_crop() {
+        let RegionOutput { out_w, sz, .. } = *output;
         let expected_w = if even_dimensions { out_w & !1 } else { out_w };
         if x != 0 || w != expected_w {
             return Err((
@@ -444,13 +455,8 @@ impl Host for CaptureHost {
                 target,
                 even_dimensions,
             } => {
-                app.err = check_region(
-                    target,
-                    Size::new(out_w, out_h),
-                    even_dimensions,
-                    &output.windows,
-                )
-                .err();
+                app.err =
+                    check_region(target, (out_w, out_h), even_dimensions, &output.windows).err();
             }
             CaptureModelAction::QueueScreenshot(case) => app.queue_screenshot(&output, case),
             CaptureModelAction::StartRecording { target, fps } => {

@@ -152,8 +152,8 @@ impl Host for GpuPureHost {
                 h,
                 stride,
             } => {
-                let crop = CaptureCropRect::new(x, y, w, h);
-                app.err = check_crop(crop, (src_w, src_h), stride).err();
+                let input = CropInput { x, y, w, h };
+                app.err = check_crop(input, (src_w, src_h), stride).err();
             }
             GpuPureAction::CheckScissorAndBlurStats {
                 rx,
@@ -247,13 +247,16 @@ fn check_shm_formats() -> Result<(), (String, String)> {
     Ok(())
 }
 
-fn crop_fits(crop: &CaptureCropRect, (src_w, src_h): (u32, u32)) -> bool {
-    let CaptureCropRect {
-        x,
-        y,
-        width: w,
-        height: h,
-    } = *crop;
+// The oracle must not inherit any normalization by CaptureCropRect::new.
+struct CropInput {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+fn crop_fits(input: &CropInput, (src_w, src_h): (u32, u32)) -> bool {
+    let CropInput { x, y, w, h } = *input;
     src_w > 0
         && src_h > 0
         && w > 0
@@ -263,27 +266,28 @@ fn crop_fits(crop: &CaptureCropRect, (src_w, src_h): (u32, u32)) -> bool {
 }
 
 fn check_crop(
-    crop: CaptureCropRect,
+    input: CropInput,
     (src_w, src_h): (u32, u32),
     stride: u32,
 ) -> Result<(), (String, String)> {
+    let CropInput { x, y, w, h } = input;
+    let crop = CaptureCropRect::new(x, y, w, h);
     let val_ok = crop.validate((src_w, src_h)).is_ok();
-    let expected_ok = crop_fits(&crop, (src_w, src_h));
+    let expected_ok = crop_fits(&input, (src_w, src_h));
     if val_ok != expected_ok {
         return Err((
             "crop-validate".to_owned(),
             format!("crop {crop:?} validate(({src_w},{src_h})) = {val_ok}, expected {expected_ok}"),
         ));
     }
-    check_alignment(&crop)?;
-    if crop.width <= 32 && crop.height <= 32 {
-        check_copy(&crop, stride)?;
+    check_alignment(w)?;
+    if w <= 32 && h <= 32 {
+        check_copy(&input, stride)?;
     }
     Ok(())
 }
 
-fn check_alignment(crop: &CaptureCropRect) -> Result<(), (String, String)> {
-    let w = crop.width;
+fn check_alignment(w: u32) -> Result<(), (String, String)> {
     let Ok(aligned) = aligned_bytes_per_row(w) else {
         return Ok(());
     };
@@ -297,21 +301,21 @@ fn check_alignment(crop: &CaptureCropRect) -> Result<(), (String, String)> {
     Ok(())
 }
 
-fn valid_stride(crop: &CaptureCropRect, stride: u32) -> bool {
-    crop.width > 0 && crop.height > 0 && stride >= crop.width * 4
+fn valid_stride(input: &CropInput, stride: u32) -> bool {
+    input.w > 0 && input.h > 0 && stride >= input.w * 4
 }
 
-fn check_copy(crop: &CaptureCropRect, stride: u32) -> Result<(), (String, String)> {
-    let (w, h) = (crop.width, crop.height);
+fn check_copy(input: &CropInput, stride: u32) -> Result<(), (String, String)> {
+    let CropInput { w, h, .. } = *input;
     let src = vec![0xABu8; (w as usize) * (h as usize) * 4];
     let mut dst = vec![0u8; 4096];
     let res = copy_packed_pixels_to_strided(&src, w, h, &mut dst, stride);
-    let need_dst = if valid_stride(crop, stride) {
+    let need_dst = if valid_stride(input, stride) {
         ((h as usize) - 1) * (stride as usize) + (w as usize) * 4
     } else {
         usize::MAX
     };
-    let copy_expected = valid_stride(crop, stride) && dst.len() >= need_dst;
+    let copy_expected = valid_stride(input, stride) && dst.len() >= need_dst;
     if res.is_ok() != copy_expected {
         return Err((
             "copy-strided-validation".to_owned(),
