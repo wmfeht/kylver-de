@@ -161,6 +161,17 @@ impl OverviewFilterBarSpec {
         hasher.mix_u64(self.ghost_count as u64);
         hasher.mix_u32(self.workspace);
     }
+
+    fn match_count(&self) -> MatchCount {
+        if self.ghost_count > 0 {
+            MatchCount::Launch(self.ghost_count)
+        } else {
+            MatchCount::Windows {
+                matched: self.matched_count,
+                total: self.total_count,
+            }
+        }
+    }
 }
 
 /// Computes the deterministic 64-bit FNV-1a cache key for an [`OverviewEmptyStateSpec`] at
@@ -180,26 +191,15 @@ pub fn overview_empty_state_cache_key(spec: &OverviewEmptyStateSpec, theme_revis
 /// Builds the Rune [`El`] tree for the overview live-filter bar pill.
 pub(crate) fn build_filter_bar_el(
     look: &KylverLook,
-    query: &str,
-    matched_count: usize,
-    total_count: usize,
-    ghost_count: usize,
+    spec: &OverviewFilterBarSpec,
     height: u32,
 ) -> El {
     let pill_h = height as f32;
     let pill_radius = look.round(11.0).min(pill_h * 0.5);
     let bg_fill = look.transparency.panel_fill(look.bg_elevated);
 
-    let query_area = build_query_area(look, query);
-    let count = if ghost_count > 0 {
-        MatchCount::Launch(ghost_count)
-    } else {
-        MatchCount::Windows {
-            matched: matched_count,
-            total: total_count,
-        }
-    };
-    let count_badge = build_match_count_badge(look, count);
+    let query_area = build_query_area(look, &spec.query);
+    let count_badge = build_match_count_badge(look, spec.match_count());
 
     row()
         .w_full()
@@ -262,28 +262,33 @@ impl MatchCount {
             Self::Windows { matched, total } => format!("{matched} / {total}"),
         }
     }
+
+    fn badge_colors(&self, look: &KylverLook) -> (rune::Color, rune::Color, rune::Color) {
+        let kit = &look.kit;
+        match self {
+            Self::Launch(_) => (
+                kit.alpha(look.accent, 0.18),
+                kit.alpha(look.border_accent, 0.45),
+                look.text_accent,
+            ),
+            Self::Windows { matched: 0, .. } => (
+                kit.alpha(look.border_danger, 0.16),
+                kit.alpha(look.border_danger, 0.45),
+                look.text_danger,
+            ),
+            Self::Windows { .. } => (
+                panel_translucent(look.bg_raised, 0.85),
+                look.border_subtle.alpha(0.75),
+                look.text_muted,
+            ),
+        }
+    }
 }
 
 fn build_match_count_badge(look: &KylverLook, count: MatchCount) -> El {
     let kit = &look.kit;
     let label_text = count.label();
-    let (fill, border, fg) = match count {
-        MatchCount::Launch(_) => (
-            kit.alpha(look.accent, 0.18),
-            kit.alpha(look.border_accent, 0.45),
-            look.text_accent,
-        ),
-        MatchCount::Windows { matched: 0, .. } => (
-            kit.alpha(look.border_danger, 0.16),
-            kit.alpha(look.border_danger, 0.45),
-            look.text_danger,
-        ),
-        MatchCount::Windows { .. } => (
-            panel_translucent(look.bg_raised, 0.85),
-            look.border_subtle.alpha(0.75),
-            look.text_muted,
-        ),
-    };
+    let (fill, border, fg) = count.badge_colors(look);
 
     row()
         .h(22.0)

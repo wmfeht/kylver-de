@@ -99,7 +99,7 @@ pub fn overview_section_header_cache_key(
 ) -> u64 {
     let width = quantize_section_header_width(spec.width);
     let mut hasher = Fnv1a::new(b"kylver:overview-section-header:v1");
-    HeaderContent::from(spec).hash_text(&mut hasher);
+    spec.hash_text(&mut hasher);
     hasher.mix_u32(width);
     hasher.mix_u32(OVERVIEW_SECTION_HEADER_HEIGHT);
     let flags = u32::from(spec.accent) | (u32::from(spec.is_empty_placeholder) << 1);
@@ -125,17 +125,10 @@ pub fn overview_empty_workspace_hint_cache_key(width: u32, theme_revision: u64) 
 /// horizontal hairline rule stretching to the right edge (no collapse chevron).
 pub(crate) fn build_section_header_el(
     look: &KylverLook,
-    label: &str,
-    badge: Option<&str>,
-    accent: bool,
+    spec: &OverviewSectionHeaderSpec,
     height: u32,
 ) -> El {
-    let content = HeaderContent {
-        label,
-        badge,
-        accent,
-    };
-    let left_group = content.build_group(look);
+    let left_group = spec.build_group(look);
     let hairline = section_hairline(look);
 
     row()
@@ -155,26 +148,10 @@ fn section_hairline(look: &KylverLook) -> El {
         .a11y_hidden()
 }
 
-struct HeaderContent<'a> {
-    label: &'a str,
-    badge: Option<&'a str>,
-    accent: bool,
-}
-
-impl<'a> From<&'a OverviewSectionHeaderSpec> for HeaderContent<'a> {
-    fn from(spec: &'a OverviewSectionHeaderSpec) -> Self {
-        Self {
-            label: &spec.label,
-            badge: spec.badge.as_deref(),
-            accent: spec.accent,
-        }
-    }
-}
-
-impl HeaderContent<'_> {
+impl OverviewSectionHeaderSpec {
     fn hash_text(&self, hasher: &mut Fnv1a) {
         let badge = self.normalized_badge();
-        hasher.mix_str(self.label);
+        hasher.mix_str(&self.label);
         if let Some(b) = badge {
             hasher.mix_u32(1);
             hasher.mix_str(b);
@@ -184,7 +161,10 @@ impl HeaderContent<'_> {
     }
 
     fn normalized_badge(&self) -> Option<&str> {
-        self.badge.map(str::trim).filter(|s| !s.is_empty())
+        self.badge
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 
     fn foreground(&self, look: &KylverLook) -> rune::Color {
