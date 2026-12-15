@@ -39,12 +39,11 @@ impl ExtensionWatcher {
     /// Returns [`LuauError::Watcher`] if OS watcher setup fails.
     pub fn new(roots: impl IntoIterator<Item = PathBuf>) -> Result<Self, LuauError> {
         let (tx, rx) = mpsc::channel();
-        let mut watched_roots = Vec::new();
-        for root in roots {
-            if root.is_dir() {
-                watched_roots.push(std::fs::canonicalize(&root).unwrap_or(root));
-            }
-        }
+        let watched_roots: Vec<_> = roots
+            .into_iter()
+            .filter(|root| root.is_dir())
+            .map(|root| std::fs::canonicalize(&root).unwrap_or(root))
+            .collect();
 
         let roots_for_cb = watched_roots.clone();
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {

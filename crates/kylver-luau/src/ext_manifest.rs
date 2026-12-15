@@ -563,405 +563,60 @@ pub fn validate_settings_schema(
     plugin_id: &str,
     fields: &[SettingFieldSchema],
 ) -> Result<(), LuauError> {
-    validate_settings_schema_depth(plugin_id, fields, 0)
+    schema::validate(fields, 0).map_err(|message| LuauError::ManifestValidation {
+        extension_id: plugin_id.to_owned(),
+        message,
+    })
 }
 
-fn validate_settings_schema_depth(
-    plugin_id: &str,
-    fields: &[SettingFieldSchema],
-    depth: usize,
-) -> Result<(), LuauError> {
-    if depth > MAX_SCHEMA_DEPTH {
-        return Err(LuauError::ManifestValidation {
-            extension_id: plugin_id.to_owned(),
-            message: format!("settings_schema exceeded maximum nesting depth ({MAX_SCHEMA_DEPTH})"),
-        });
-    }
-    let mut seen_keys = HashSet::new();
-    for field in fields {
-        let trimmed_key = field.key.trim();
-        if trimmed_key.is_empty() || trimmed_key != field.key || field.key.contains('\0') {
-            return Err(LuauError::ManifestValidation {
-                extension_id: plugin_id.to_owned(),
-                message: format!(
-                    "settings_schema field key '{}' must be non-empty without leading/trailing whitespace or NUL bytes",
-                    field.key
-                ),
-            });
-        }
-        if !seen_keys.insert(field.key.as_str()) {
-            return Err(LuauError::ManifestValidation {
-                extension_id: plugin_id.to_owned(),
-                message: format!("duplicate settings_schema key '{}'", field.key),
-            });
-        }
-        if field.label.trim().is_empty() {
-            return Err(LuauError::ManifestValidation {
-                extension_id: plugin_id.to_owned(),
-                message: format!(
-                    "settings_schema field '{}' must have a non-empty 'label'",
-                    field.key
-                ),
-            });
-        }
+mod schema;
+mod settings;
+pub use settings::resolve_and_validate_settings;
 
-        match &field.kind {
-            SettingFieldKind::Int { min, max, step, .. } => {
-                if let (Some(min_val), Some(max_val)) = (min, max)
-                    && min_val > max_val
-                {
-                    return Err(LuauError::ManifestValidation {
-                        extension_id: plugin_id.to_owned(),
-                        message: format!(
-                            "settings_schema field '{}' has min ({min_val}) > max ({max_val})",
-                            field.key
-                        ),
-                    });
-                }
-                if let Some(step_val) = step
-                    && *step_val <= 0
-                {
-                    return Err(LuauError::ManifestValidation {
-                        extension_id: plugin_id.to_owned(),
-                        message: format!(
-                            "settings_schema field '{}' has non-positive step ({step_val})",
-                            field.key
-                        ),
-                    });
-                }
-            }
-            SettingFieldKind::Float { min, max, step, .. } => {
-                for (name, val) in [("min", min), ("max", max), ("step", step)] {
-                    if let Some(v) = val
-                        && !v.is_finite()
-                    {
-                        return Err(LuauError::ManifestValidation {
-                            extension_id: plugin_id.to_owned(),
-                            message: format!(
-                                "settings_schema field '{}' has non-finite {name} ({v})",
-                                field.key
-                            ),
-                        });
-                    }
-                }
-                if let (Some(min_val), Some(max_val)) = (min, max)
-                    && min_val > max_val
-                {
-                    return Err(LuauError::ManifestValidation {
-                        extension_id: plugin_id.to_owned(),
-                        message: format!(
-                            "settings_schema field '{}' has min ({min_val}) > max ({max_val})",
-                            field.key
-                        ),
-                    });
-                }
-                if let Some(step_val) = step
-                    && *step_val <= 0.0
-                {
-                    return Err(LuauError::ManifestValidation {
-                        extension_id: plugin_id.to_owned(),
-                        message: format!(
-                            "settings_schema field '{}' has non-positive step ({step_val})",
-                            field.key
-                        ),
-                    });
-                }
-            }
-            SettingFieldKind::Enum { options } => {
-                if options.is_empty() {
-                    return Err(LuauError::ManifestValidation {
-                        extension_id: plugin_id.to_owned(),
-                        message: format!(
-                            "settings_schema enum field '{}' must define at least one option",
-                            field.key
-                        ),
-                    });
-                }
-                let mut seen_values = HashSet::new();
-                for opt in options {
-                    if opt.value.trim().is_empty() {
-                        return Err(LuauError::ManifestValidation {
-                            extension_id: plugin_id.to_owned(),
-                            message: format!(
-                                "settings_schema enum field '{}' contains an option with an empty value",
-                                field.key
-                            ),
-                        });
-                    }
-                    if opt.label.trim().is_empty() {
-                        return Err(LuauError::ManifestValidation {
-                            extension_id: plugin_id.to_owned(),
-                            message: format!(
-                                "settings_schema enum field '{}' option '{}' must have a non-empty label",
-                                field.key, opt.value
-                            ),
-                        });
-                    }
-                    if !seen_values.insert(opt.value.as_str()) {
-                        return Err(LuauError::ManifestValidation {
-                            extension_id: plugin_id.to_owned(),
-                            message: format!(
-                                "settings_schema enum field '{}' contains duplicate option value '{}'",
-                                field.key, opt.value
-                            ),
-                        });
-                    }
-                }
-            }
-            SettingFieldKind::ObjectList { item_fields } => {
-                if item_fields.is_empty() {
-                    return Err(LuauError::ManifestValidation {
-                        extension_id: plugin_id.to_owned(),
-                        message: format!(
-                            "settings_schema object_list field '{}' must define at least one item_field",
-                            field.key
-                        ),
-                    });
-                }
-                validate_settings_schema_depth(plugin_id, item_fields, depth + 1)?;
-            }
-            SettingFieldKind::Bool
-            | SettingFieldKind::String { .. }
-            | SettingFieldKind::StringList => {}
+fn positive_dimension(value: f32) -> bool {
+    value.is_finite() && value > 0.0
+}
+
+fn valid_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    !trimmed.is_empty() && trimmed == cmd && !trimmed.chars().any(char::is_whitespace)
+}
+
+fn validate_modal_size(spec: &ModalSpec) -> Result<(), String> {
+    for (name, value) in [("width", spec.width), ("height", spec.height)] {
+        if let Some(size) = value
+            && !positive_dimension(size)
+        {
+            return Err(format!(
+                "modal '{name}' must be finite and > 0.0, got {size}"
+            ));
+        }
+    }
+    validate_modal_fractions(spec)
+}
+
+fn validate_modal_fractions(spec: &ModalSpec) -> Result<(), String> {
+    for (name, value) in [
+        ("max_width_fraction", spec.max_width_fraction),
+        ("max_height_fraction", spec.max_height_fraction),
+    ] {
+        if !positive_dimension(value) || value > 1.0 {
+            return Err(format!(
+                "modal '{name}' must be finite and in (0.0, 1.0], got {value}"
+            ));
         }
     }
     Ok(())
 }
 
-/// Merges user setting `overrides` over manifest `defaults` and validates/clamps every key
-/// described in `schema`.
-///
-/// - Keys not listed in `schema` are merged directly (`overrides` wins over `defaults`).
-/// - Keys listed in `schema` are type-checked and clamped (`min`/`max`, allowed enum values,
-///   string list element types, and depth-bounded recursive `object_list` item validation up to
-///   [`MAX_SCHEMA_DEPTH`]).
-/// - If a user override has an invalid type or disallowed enum value, resolution falls back
-///   cleanly to the validated default from `defaults` (or a type-appropriate zero/first-option
-///   fallback if `defaults` does not provide a valid value).
-#[must_use]
-pub fn resolve_and_validate_settings(
-    defaults: &serde_json::Map<String, serde_json::Value>,
-    schema: &[SettingFieldSchema],
-    overrides: &serde_json::Map<String, serde_json::Value>,
-) -> serde_json::Map<String, serde_json::Value> {
-    resolve_and_validate_settings_depth(defaults, schema, overrides, 0)
-}
-
-fn resolve_and_validate_settings_depth(
-    defaults: &serde_json::Map<String, serde_json::Value>,
-    schema: &[SettingFieldSchema],
-    overrides: &serde_json::Map<String, serde_json::Value>,
-    depth: usize,
-) -> serde_json::Map<String, serde_json::Value> {
-    let mut resolved = defaults.clone();
-    if depth > MAX_SCHEMA_DEPTH {
-        return resolved;
-    }
-
-    let schema_keys: HashSet<&str> = schema.iter().map(|f| f.key.as_str()).collect();
-
-    for (k, v) in overrides {
-        if !schema_keys.contains(k.as_str()) {
-            resolved.insert(k.clone(), v.clone());
-        }
-    }
-
-    for field in schema {
-        let validated_default = defaults
-            .get(&field.key)
-            .and_then(|v| sanitize_setting_value(v, &field.kind, depth))
-            .unwrap_or_else(|| fallback_value_for_kind(&field.kind));
-
-        let final_value = overrides
-            .get(&field.key)
-            .and_then(|v| sanitize_setting_value(v, &field.kind, depth))
-            .unwrap_or(validated_default);
-
-        resolved.insert(field.key.clone(), final_value);
-    }
-
-    resolved
-}
-
-fn sanitize_setting_value(
-    value: &serde_json::Value,
-    kind: &SettingFieldKind,
-    depth: usize,
-) -> Option<serde_json::Value> {
-    match kind {
-        SettingFieldKind::Bool => value.as_bool().map(serde_json::Value::Bool),
-        SettingFieldKind::Int { min, max, .. } => {
-            let raw = json_number_as_i64(value)?;
-            let mut clamped = raw;
-            if let Some(min_v) = min {
-                clamped = clamped.max(*min_v);
-            }
-            if let Some(max_v) = max {
-                clamped = clamped.min(*max_v);
-            }
-            Some(serde_json::Value::Number(serde_json::Number::from(clamped)))
-        }
-        SettingFieldKind::Float { min, max, .. } => {
-            let raw = value.as_f64().filter(|v| v.is_finite())?;
-            let mut clamped = raw;
-            if let Some(min_v) = min
-                && min_v.is_finite()
-            {
-                clamped = clamped.max(*min_v);
-            }
-            if let Some(max_v) = max
-                && max_v.is_finite()
-            {
-                clamped = clamped.min(*max_v);
-            }
-            serde_json::Number::from_f64(clamped).map(serde_json::Value::Number)
-        }
-        SettingFieldKind::Enum { options } => {
-            let raw = value.as_str()?;
-            if options.iter().any(|opt| opt.value == raw) {
-                Some(serde_json::Value::String(raw.to_owned()))
-            } else {
-                None
-            }
-        }
-        SettingFieldKind::String { .. } => value
-            .as_str()
-            .map(|s| serde_json::Value::String(s.to_owned())),
-        SettingFieldKind::StringList => {
-            let items = value.as_array()?;
-            if items.iter().all(serde_json::Value::is_string) {
-                Some(serde_json::Value::Array(items.clone()))
-            } else {
-                None
-            }
-        }
-        SettingFieldKind::ObjectList { item_fields } => {
-            if depth >= MAX_SCHEMA_DEPTH {
-                return None;
-            }
-            let items = value.as_array()?;
-            let empty_defaults = serde_json::Map::new();
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                let obj = item.as_object()?;
-                let sanitized_obj = resolve_and_validate_settings_depth(
-                    &empty_defaults,
-                    item_fields,
-                    obj,
-                    depth + 1,
-                );
-                out.push(serde_json::Value::Object(sanitized_obj));
-            }
-            Some(serde_json::Value::Array(out))
-        }
-    }
-}
-
-fn json_number_as_i64(value: &serde_json::Value) -> Option<i64> {
-    if let Some(i) = value.as_i64() {
-        return Some(i);
-    }
-    if let Some(u) = value.as_u64() {
-        return i64::try_from(u).ok();
-    }
-    if let Some(f) = value.as_f64()
-        && f.is_finite()
-        && f.fract() == 0.0
-        && f >= (i64::MIN as f64)
-        && f < (i64::MAX as f64)
-    {
-        return Some(f as i64);
-    }
-    None
-}
-
-fn fallback_value_for_kind(kind: &SettingFieldKind) -> serde_json::Value {
-    match kind {
-        SettingFieldKind::Bool => serde_json::Value::Bool(false),
-        SettingFieldKind::Int { min, max, .. } => {
-            let mut v = 0_i64;
-            if let Some(min_v) = min {
-                v = v.max(*min_v);
-            }
-            if let Some(max_v) = max {
-                v = v.min(*max_v);
-            }
-            serde_json::Value::Number(serde_json::Number::from(v))
-        }
-        SettingFieldKind::Float { min, max, .. } => {
-            let mut v = 0.0_f64;
-            if let Some(min_v) = min
-                && min_v.is_finite()
-            {
-                v = v.max(*min_v);
-            }
-            if let Some(max_v) = max
-                && max_v.is_finite()
-            {
-                v = v.min(*max_v);
-            }
-            serde_json::Number::from_f64(v)
-                .map(serde_json::Value::Number)
-                .unwrap_or_else(|| serde_json::Value::Number(serde_json::Number::from(0)))
-        }
-        SettingFieldKind::Enum { options } => serde_json::Value::String(
-            options
-                .first()
-                .map(|opt| opt.value.clone())
-                .unwrap_or_default(),
-        ),
-        SettingFieldKind::String { .. } => serde_json::Value::String(String::new()),
-        SettingFieldKind::StringList | SettingFieldKind::ObjectList { .. } => {
-            serde_json::Value::Array(Vec::new())
-        }
-    }
-}
-
 fn validate_modal_spec(extension_id: &str, spec: &ModalSpec) -> Result<(), LuauError> {
-    if let Some(width) = spec.width
-        && (!width.is_finite() || width <= 0.0)
-    {
-        return Err(LuauError::ManifestValidation {
-            extension_id: extension_id.to_owned(),
-            message: format!("modal 'width' must be finite and > 0.0, got {width}"),
-        });
-    }
-    if let Some(height) = spec.height
-        && (!height.is_finite() || height <= 0.0)
-    {
-        return Err(LuauError::ManifestValidation {
-            extension_id: extension_id.to_owned(),
-            message: format!("modal 'height' must be finite and > 0.0, got {height}"),
-        });
-    }
-    if !spec.max_width_fraction.is_finite()
-        || spec.max_width_fraction <= 0.0
-        || spec.max_width_fraction > 1.0
-    {
-        return Err(LuauError::ManifestValidation {
-            extension_id: extension_id.to_owned(),
-            message: format!(
-                "modal 'max_width_fraction' must be finite and in (0.0, 1.0], got {}",
-                spec.max_width_fraction
-            ),
-        });
-    }
-    if !spec.max_height_fraction.is_finite()
-        || spec.max_height_fraction <= 0.0
-        || spec.max_height_fraction > 1.0
-    {
-        return Err(LuauError::ManifestValidation {
-            extension_id: extension_id.to_owned(),
-            message: format!(
-                "modal 'max_height_fraction' must be finite and in (0.0, 1.0], got {}",
-                spec.max_height_fraction
-            ),
-        });
-    }
+    validate_modal_size(spec).map_err(|message| LuauError::ManifestValidation {
+        extension_id: extension_id.to_owned(),
+        message,
+    })?;
     let mut seen_commands = HashSet::new();
     for cmd in &spec.commands {
-        let trimmed = cmd.trim();
-        if trimmed.is_empty() || trimmed != cmd || trimmed.chars().any(char::is_whitespace) {
+        if !valid_command(cmd) {
             return Err(LuauError::ManifestValidation {
                 extension_id: extension_id.to_owned(),
                 message: format!(
@@ -969,7 +624,7 @@ fn validate_modal_spec(extension_id: &str, spec: &ModalSpec) -> Result<(), LuauE
                 ),
             });
         }
-        if !seen_commands.insert(trimmed) {
+        if !seen_commands.insert(cmd.as_str()) {
             return Err(LuauError::ManifestValidation {
                 extension_id: extension_id.to_owned(),
                 message: format!("duplicate modal command alias '{cmd}'"),
