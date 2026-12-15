@@ -1,0 +1,294 @@
+use kylver_kit::icons::IconName;
+use kylver_kit::look::KylverLook;
+use kylver_services::LauncherLayout;
+use kylver_services::launcher::{MenuKind, PowerActionKind};
+use kylver_shell_core::{ComponentHost, ShellAction};
+use rune::{Color, Cursor, El, Tx, col, el, row, spacer, text};
+use rune_kit::TableStyle;
+
+use super::{PANEL_RADIUS_BASE, badge_pill, omacast_footer_fill, radius_px, scaled_font};
+use crate::start_menu::state::{
+    FOOTER_POWER_ACTIONS, FooterPowerAction, SETTINGS_BUTTON_KEY, StartMenuState,
+    session_power_action_for,
+};
+
+const FOOTER_HEIGHT: f32 = 54.0;
+const OMACAST_FOOTER_HEIGHT: f32 = 46.0;
+
+fn footer_left_block(state: &StartMenuState, look: &KylverLook) -> El {
+    let kit = &look.kit;
+
+    let brand_badge = row()
+        .w(28.0)
+        .h(28.0)
+        .center()
+        .radius(radius_px(look, 5.0))
+        .fill(kit.c.bg_accent)
+        .a11y_hidden()
+        .child(look.icon_el(IconName::KylverLogo, 15.0, kit.c.text_inverse));
+
+    let count = state.current_item_count();
+    let count_text = if state.is_searching() {
+        if count == 1 {
+            "1 match".to_owned()
+        } else {
+            format!("{count} matches")
+        }
+    } else if count == 1 {
+        "1 item".to_owned()
+    } else {
+        format!("{count} items")
+    };
+
+    let legend = state.status_hint.clone().unwrap_or_else(|| {
+        if state.is_command_mode() {
+            "↵ Run · Shift+↵ Terminal · Tab Complete · Esc Clear".to_owned()
+        } else if state
+            .selected_search_row()
+            .is_some_and(|entry| entry.row.kind == MenuKind::Calculator)
+        {
+            "↵ Copy & Close · Ctrl+C Copy · Esc Clear".to_owned()
+        } else {
+            "↑↓ Navigate · ↵ Open · Alt+1–9 Pins · Esc Close".to_owned()
+        }
+    });
+
+    row()
+        .gap(10.0)
+        .items_center()
+        .shrink()
+        .min_w(0.0)
+        .child(brand_badge)
+        .child(
+            col()
+                .gap(1.0)
+                .shrink()
+                .min_w(0.0)
+                .child(
+                    row()
+                        .gap(6.0)
+                        .items_center()
+                        .child(
+                            text("Kylver")
+                                .font(scaled_font(look, kit.ty.small_medium))
+                                .color(kit.c.text_strong),
+                        )
+                        .child(badge_pill(&count_text, look, false)),
+                )
+                .child(
+                    text(legend)
+                        .font(scaled_font(look, kit.ty.small))
+                        .color(kit.c.text_weak)
+                        .truncate(),
+                ),
+        )
+}
+
+pub(crate) const FOOTER_SETTINGS_ICON: IconName = IconName::Settings;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FooterButtonStyle {
+    pub(crate) hover_fill: Color,
+    pub(crate) hover_border: Color,
+    pub(crate) press_fill: Color,
+    pub(crate) press_border: Color,
+    pub(crate) rest_icon: Color,
+    pub(crate) hover_icon: Color,
+}
+
+pub(crate) fn footer_button_style(look: &KylverLook, danger: bool) -> FooterButtonStyle {
+    let kit = &look.kit;
+    if danger {
+        FooterButtonStyle {
+            hover_fill: kit.alpha(kit.c.danger.fg, if kit.dark { 0.24 } else { 0.20 }),
+            hover_border: look.border_danger,
+            press_fill: kit.alpha(kit.c.danger.fg, if kit.dark { 0.32 } else { 0.28 }),
+            press_border: look.border_danger,
+            rest_icon: kit.c.danger.icon,
+            hover_icon: kit.c.danger.fg,
+        }
+    } else {
+        FooterButtonStyle {
+            hover_fill: TableStyle::from_kit(kit).selected,
+            hover_border: kit.c.border_focus,
+            press_fill: kit.c.pressed,
+            press_border: kit.c.border_focus,
+            rest_icon: kit.c.icon_muted,
+            hover_icon: kit.c.icon_accent,
+        }
+    }
+}
+
+pub(crate) const fn footer_power_icon(kind: PowerActionKind) -> IconName {
+    match kind {
+        PowerActionKind::Lock => IconName::Lock,
+        PowerActionKind::Suspend => IconName::Moon,
+        PowerActionKind::Logout => IconName::LogOut,
+        PowerActionKind::Reboot => IconName::Refresh,
+        PowerActionKind::Shutdown => IconName::Power,
+    }
+}
+
+const fn footer_action_size(layout: LauncherLayout) -> f32 {
+    match layout {
+        LauncherLayout::Omacast => 28.0,
+        LauncherLayout::StartMenu => 30.0,
+    }
+}
+
+struct FooterButton {
+    key: String,
+    label: &'static str,
+    icon: IconName,
+    danger: bool,
+}
+
+impl FooterButton {
+    fn settings() -> Self {
+        Self {
+            key: SETTINGS_BUTTON_KEY.into(),
+            label: "Settings (Ctrl+,)",
+            icon: FOOTER_SETTINGS_ICON,
+            danger: false,
+        }
+    }
+
+    fn power(idx: usize, action: &FooterPowerAction) -> Self {
+        Self {
+            key: format!("startmenu-power-{idx}"),
+            label: action.label,
+            icon: footer_power_icon(action.kind),
+            danger: action.danger,
+        }
+    }
+
+    fn render(self, action_size: f32, look: &KylverLook) -> El {
+        let Self {
+            key,
+            label,
+            icon,
+            danger,
+        } = self;
+        let style = footer_button_style(look, danger);
+        let label = label.to_owned();
+        row()
+            .key(key)
+            .role("button")
+            .label(label.clone())
+            .help(label)
+            .w(action_size)
+            .h(action_size)
+            .center()
+            .radius(radius_px(look, 4.0))
+            .fill(Color::TRANSPARENT)
+            .border(1.0, Color::TRANSPARENT)
+            .hover_group()
+            .hover_fill(style.hover_fill)
+            .hover_border(style.hover_border)
+            .press_fill(style.press_fill)
+            .press_border(style.press_border)
+            .press_scale(0.96)
+            .focus_fill(style.hover_fill)
+            .focus_border(style.hover_border)
+            .cursor(Cursor::Pointer)
+            .child(
+                look.icon_el(icon, 15.0, style.rest_icon)
+                    .group_color(style.hover_icon),
+            )
+    }
+}
+
+fn footer_bar_shell(state: &StartMenuState, look: &KylverLook, actions_row: El) -> El {
+    let is_omacast = state.config.layout == LauncherLayout::Omacast;
+    let base_footer_h = if is_omacast {
+        OMACAST_FOOTER_HEIGHT
+    } else {
+        FOOTER_HEIGHT
+    };
+    let footer_h = (base_footer_h * look.font_scale().max(1.0)).round();
+
+    let mut bar = row()
+        .key("startmenu-footer")
+        .w_full()
+        .min_h(footer_h)
+        .px(16.0)
+        .gap(12.0)
+        .items_center()
+        .child(footer_left_block(state, look))
+        .child(spacer())
+        .child(actions_row);
+
+    if is_omacast {
+        let r = radius_px(look, PANEL_RADIUS_BASE);
+        bar = bar
+            .fill(omacast_footer_fill(look))
+            .corners([0.0, 0.0, r, r]);
+    }
+
+    bar
+}
+
+pub(super) fn footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
+    let action_size = footer_action_size(state.config.layout);
+
+    let settings_btn = FooterButton::settings()
+        .render(action_size, look)
+        .on_press_tx(|s: &mut StartMenuState, tx: &mut Tx| {
+            s.trigger_open_settings(Some(tx));
+        });
+
+    let mut actions_row = row()
+        .gap(4.0)
+        .items_center()
+        .child(settings_btn)
+        .child(el().w(1.0).h(16.0).mx(4.0).fill(look.border_subtle));
+
+    for (idx, action) in FOOTER_POWER_ACTIONS.iter().enumerate() {
+        let kind = action.kind;
+        let btn = FooterButton::power(idx, action)
+            .render(action_size, look)
+            .on_press_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+                let skip_confirm = tx.mods().shift;
+                s.trigger_power_action_with_confirm(kind, skip_confirm, Some(tx));
+            });
+        actions_row = actions_row.child(btn);
+    }
+
+    footer_bar_shell(state, look, actions_row)
+}
+
+pub(super) fn component_footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
+    let action_size = footer_action_size(state.config.layout);
+
+    let settings_btn =
+        FooterButton::settings()
+            .render(action_size, look)
+            .on_press(|host: &mut ComponentHost| {
+                host.dispatch(ShellAction::OpenSettings(None));
+                host.dispatch(ShellAction::HideLauncher);
+            });
+
+    let mut actions_row = row()
+        .gap(4.0)
+        .items_center()
+        .child(settings_btn)
+        .child(el().w(1.0).h(16.0).mx(4.0).fill(look.border_subtle));
+
+    for (idx, action) in FOOTER_POWER_ACTIONS.iter().enumerate() {
+        let session_action = session_power_action_for(action.kind);
+        let default_skip =
+            matches!(action.kind, PowerActionKind::Lock) || !state.config.confirm_power_actions;
+        let btn = FooterButton::power(idx, action)
+            .render(action_size, look)
+            .on_press_tx(move |host: &mut ComponentHost, tx: &mut Tx| {
+                host.dispatch(ShellAction::HideLauncher);
+                host.dispatch(ShellAction::RequestSessionAction {
+                    action: session_action,
+                    skip_confirm: default_skip || tx.mods().shift,
+                });
+            });
+        actions_row = actions_row.child(btn);
+    }
+
+    footer_bar_shell(state, look, actions_row)
+}
