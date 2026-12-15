@@ -496,41 +496,36 @@ impl DpmsController {
         closed: bool,
     ) -> LidStateTransition {
         match source {
-            LidStateSource::LibinputFallback => {
-                if self.logind_lid_authoritative || self.lid_closed == closed {
-                    return LidStateTransition::Unchanged;
-                }
-                self.lid_closed = closed;
-                if closed {
-                    LidStateTransition::Closed
-                } else {
-                    LidStateTransition::Opened
-                }
+            LidStateSource::LibinputFallback if self.logind_lid_authoritative => {
+                return LidStateTransition::Unchanged;
             }
-            LidStateSource::LogindSignal => {
-                self.logind_lid_authoritative = true;
-                if self.lid_closed == closed {
-                    return LidStateTransition::Unchanged;
-                }
-                self.lid_closed = closed;
-                if closed {
-                    LidStateTransition::Closed
-                } else {
-                    LidStateTransition::Opened
-                }
-            }
+            LidStateSource::LibinputFallback => {}
+            LidStateSource::LogindSignal => self.logind_lid_authoritative = true,
             LidStateSource::LogindSync => {
                 self.logind_lid_authoritative = true;
-                let was_closed = self.lid_closed;
-                self.lid_closed = closed;
-                if closed {
-                    LidStateTransition::SyncedClosed
-                } else if was_closed {
-                    LidStateTransition::Opened
-                } else {
-                    LidStateTransition::Unchanged
-                }
+                return self.sync_lid_state(closed);
             }
+        }
+        if self.lid_closed == closed {
+            return LidStateTransition::Unchanged;
+        }
+        self.lid_closed = closed;
+        if closed {
+            LidStateTransition::Closed
+        } else {
+            LidStateTransition::Opened
+        }
+    }
+
+    const fn sync_lid_state(&mut self, closed: bool) -> LidStateTransition {
+        let was_closed = self.lid_closed;
+        self.lid_closed = closed;
+        if closed {
+            LidStateTransition::SyncedClosed
+        } else if was_closed {
+            LidStateTransition::Opened
+        } else {
+            LidStateTransition::Unchanged
         }
     }
 
@@ -539,19 +534,6 @@ impl DpmsController {
     pub fn apply_mode(&mut self, mode: DpmsMode, now: Instant) -> bool {
         let currently_on = self.any_on();
         let target = OutputPowerState::from_powered(mode.resolve(currently_on));
-
-        if self.outputs.is_empty() {
-            if self.global_state == target {
-                return false;
-            }
-            self.global_state = target;
-            self.pending_change = Some(target);
-            self.last_transition = Some(now);
-            if target.is_on() {
-                self.last_wake = Some(now);
-            }
-            return true;
-        }
 
         let mut changed = false;
         for (name, state) in &mut self.outputs {
@@ -1062,6 +1044,208 @@ mod tests {
     fn test_dpms_prop() -> property::Handle {
         property::Handle::from(NonZeroU32::new(2).expect("non-zero property"))
     }
+    fn dual_output_controller() -> DpmsController {
+        let mut ctrl = DpmsController::new();
+        ctrl.register_output("eDP-1", OutputPowerState::On);
+        ctrl.register_output("DP-1", OutputPowerState::On);
+        ctrl
+    }
+
+    fn assert_all_on(ctrl: &DpmsController) {
+        assert_eq!(ctrl.global_state(), OutputPowerState::On);
+        assert!(ctrl.any_on());
+        assert!(!ctrl.any_off());
+    }
+
+    fn assert_no_transition(ctrl: &DpmsController) {
+        assert_eq!(ctrl.pending_change(), None);
+        assert_eq!(ctrl.last_transition(), None);
+    }
+
+    fn assert_all_off(ctrl: &DpmsController) {
+        assert_eq!(ctrl.global_state(), OutputPowerState::Off);
+        assert!(ctrl.all_off());
+        for connector in ["eDP-1", "DP-1"] {
+            assert_eq!(ctrl.output_state(connector), OutputPowerState::Off);
+        }
+    }
+
+    fn drain_pending_power_off(ctrl: &mut DpmsController, t1: Instant) {
+        assert_eq!(ctrl.pending_change(), Some(OutputPowerState::Off));
+        assert_eq!(ctrl.last_transition(), Some(t1));
+        assert_eq!(ctrl.take_pending_change(), Some(OutputPowerState::Off));
+        let pending = ctrl.take_pending_output_changes();
+        assert_eq!(pending.get("eDP-1"), Some(&OutputPowerState::Off));
+        assert_eq!(pending.get("DP-1"), Some(&OutputPowerState::Off));
+    }
+
+    fn assert_only_external_on(ctrl: &DpmsController) {
+        assert_eq!(ctrl.output_state("eDP-1"), OutputPowerState::Off);
+        assert_eq!(ctrl.output_state("DP-1"), OutputPowerState::On);
+    }
+
+    fn assert_keyboard_and_pointer_do_not_wake(ctrl: &DpmsController) {
+        assert!(!ctrl.should_wake_on_input(InputWakeKind::Keyboard));
+        assert!(!ctrl.should_wake_on_input(InputWakeKind::Pointer));
+    }
+
+    fn assert_keyboard_targets_external_only(ctrl: &DpmsController) {
+        assert!(!ctrl.connector_eligible_for_wake("eDP-1", InputWakeKind::Keyboard));
+        assert!(ctrl.connector_eligible_for_wake("DP-1", InputWakeKind::Keyboard));
+    }
+
+    fn assert_lid_open_wakes_panel(ctrl: &DpmsController) {
+        // Opening the lid wakes the internal panel!
+        assert!(ctrl.should_wake_on_input(InputWakeKind::LidOpen));
+        assert!(ctrl.connector_eligible_for_wake("eDP-1", InputWakeKind::LidOpen));
+    }
+
+    fn assert_first_key_swallowed_once(ctrl: &mut DpmsController, t_wake: Instant) {
+        // First wake keystroke at t=0ms (e.g. 'a', evdev 30): swallowed.
+        assert!(ctrl.evaluate_wake_key_press(true, true, t_wake, 30));
+        assert!(!ctrl.has_pending_wake_key_swallow());
+        // Matching key release is also swallowed once.
+        let release_swallowed = ctrl.take_swallowed_wake_keycode(30);
+        assert!(release_swallowed);
+        assert!(!ctrl.take_swallowed_wake_keycode(30));
+    }
+
+    fn assert_unsupported_noop(drm: &FakeDrmDevice, conn: connector::Handle) {
+        // Unsupported helper is a strict zero-ioctl no-op.
+        let unsupported = DrmConnectorDpms::unsupported();
+        assert!(!unsupported.supported());
+        assert_eq!(unsupported.property(), None);
+        let applied = unsupported
+            .set_power(drm, conn, OutputPowerState::Off)
+            .expect("unsupported no-op");
+        assert!(!applied);
+        assert!(drm.state.borrow().set_calls.is_empty());
+    }
+
+    fn probed_connector(prop: property::Handle) -> DrmConnectorDpms {
+        let dpms = DrmConnectorDpms::from_probed_for_test(prop);
+        assert!(dpms.supported());
+        assert_eq!(dpms.property(), Some(prop));
+        dpms
+    }
+
+    fn close_via_libinput(ctrl: &mut DpmsController) {
+        assert_eq!(
+            ctrl.apply_lid_state(LidStateSource::LibinputFallback, true),
+            LidStateTransition::Closed
+        );
+        assert!(ctrl.is_lid_closed());
+    }
+
+    fn check_repeated_open(ctrl: &mut DpmsController) {
+        assert_eq!(
+            ctrl.apply_lid_state(LidStateSource::LibinputFallback, false),
+            LidStateTransition::Opened
+        );
+        assert!(!ctrl.is_lid_closed());
+        assert_eq!(
+            ctrl.apply_lid_state(LidStateSource::LibinputFallback, false),
+            LidStateTransition::Unchanged
+        );
+    }
+
+    fn sync_open_lid(ctrl: &mut DpmsController) {
+        assert_eq!(
+            ctrl.apply_lid_state(LidStateSource::LogindSync, false),
+            LidStateTransition::Opened
+        );
+        assert!(!ctrl.is_lid_closed());
+        assert!(ctrl.is_logind_lid_authoritative());
+    }
+
+    fn ignore_stale_close(ctrl: &mut DpmsController) {
+        // 3. While logind is authoritative, delayed/stale libinput events are ignored completely.
+        assert_eq!(
+            ctrl.apply_lid_state(LidStateSource::LibinputFallback, true),
+            LidStateTransition::Unchanged
+        );
+        assert!(!ctrl.is_lid_closed());
+    }
+
+    fn check_repeated_logind_close(ctrl: &mut DpmsController) {
+        // 4. Live logind `PropertiesChanged` transitions update lid state and deduplicate repeats.
+        assert_eq!(
+            ctrl.apply_lid_state(LidStateSource::LogindSignal, true),
+            LidStateTransition::Closed
+        );
+        assert!(ctrl.is_lid_closed());
+        assert_eq!(
+            ctrl.apply_lid_state(LidStateSource::LogindSignal, true),
+            LidStateTransition::Unchanged
+        );
+    }
+
+    fn ignore_stale_open(ctrl: &mut DpmsController) {
+        // Stale libinput open toggle while logind says closed is ignored.
+        assert_eq!(
+            ctrl.apply_lid_state(LidStateSource::LibinputFallback, false),
+            LidStateTransition::Unchanged
+        );
+        assert!(ctrl.is_lid_closed());
+    }
+
+    fn sync_closed_lid(ctrl: &mut DpmsController) {
+        // 5. Authoritative sync reporting closed (startup / resume / VT return) returns
+        //    `SyncedClosed` rather than `Closed` so clamshell policy reconciles without
+        //    re-triggering a suspend loop.
+        assert_eq!(
+            ctrl.apply_lid_state(LidStateSource::LogindSync, true),
+            LidStateTransition::SyncedClosed
+        );
+        assert!(ctrl.is_lid_closed());
+    }
+
+    fn restore_libinput(ctrl: &mut DpmsController) {
+        // 6. Losing logind monitoring cleanly restores libinput fallback while preserving state.
+        ctrl.clear_logind_lid_authority();
+        assert!(!ctrl.is_logind_lid_authoritative());
+        assert!(ctrl.is_lid_closed());
+        let transition = ctrl.apply_lid_state(LidStateSource::LibinputFallback, false);
+        assert_eq!(transition, LidStateTransition::Opened);
+        assert!(!ctrl.is_lid_closed());
+    }
+
+    fn assert_startup_clamshell(ctrl: &mut DpmsController) {
+        assert_eq!(
+            ctrl.apply_lid_state(LidStateSource::LogindSync, true),
+            LidStateTransition::SyncedClosed
+        );
+        assert!(should_keep_internal_clamshell_off(
+            ctrl.is_lid_closed(),
+            LidCloseAction::LockAndSuspend,
+            has_external_connected_display(ctrl.outputs().keys().map(String::as_str)),
+        ));
+    }
+
+    fn assert_resume_opened_lid(ctrl: &mut DpmsController) {
+        assert_eq!(
+            ctrl.apply_lid_state(LidStateSource::LogindSync, false),
+            LidStateTransition::Opened
+        );
+        assert!(!ctrl.is_lid_closed());
+        assert!(!should_keep_internal_clamshell_off(
+            ctrl.is_lid_closed(),
+            LidCloseAction::LockAndSuspend,
+            has_external_connected_display(ctrl.outputs().keys().map(String::as_str)),
+        ));
+    }
+
+    fn wake_internal_panel(ctrl: &mut DpmsController, t0: Instant) {
+        assert!(ctrl.apply_output_mode("eDP-1", DpmsMode::On, t0 + Duration::from_secs(30)));
+        assert_eq!(ctrl.output_state("eDP-1"), OutputPowerState::On);
+        assert_eq!(ctrl.output_state("DP-1"), OutputPowerState::On);
+    }
+
+    fn assert_keyboard_wakes_internal_panel(ctrl: &DpmsController) {
+        assert_eq!(ctrl.output_state("eDP-1"), OutputPowerState::Off);
+        assert!(ctrl.should_wake_on_input(InputWakeKind::Keyboard));
+        assert!(ctrl.connector_eligible_for_wake("eDP-1", InputWakeKind::Keyboard));
+    }
 
     #[test]
     fn dpms_controller_state_transitions_and_pending_changes() {
@@ -1070,50 +1254,37 @@ mod tests {
         let t2 = t0 + Duration::from_secs(20);
         let t3 = t0 + Duration::from_secs(30);
 
-        let mut ctrl = DpmsController::new();
-        ctrl.register_output("eDP-1", OutputPowerState::On);
-        ctrl.register_output("DP-1", OutputPowerState::On);
+        let mut ctrl = dual_output_controller();
 
-        assert_eq!(ctrl.global_state(), OutputPowerState::On);
-        assert!(ctrl.any_on());
-        assert!(!ctrl.any_off());
-        assert_eq!(ctrl.pending_change(), None);
-        assert_eq!(ctrl.last_transition(), None);
+        assert_all_on(&ctrl);
+        assert_no_transition(&ctrl);
 
         // Redundant `On` is a strict no-op (no KMS commit required).
         assert!(!ctrl.apply_mode(DpmsMode::On, t0));
-        assert_eq!(ctrl.pending_change(), None);
-        assert_eq!(ctrl.last_transition(), None);
+        assert_no_transition(&ctrl);
 
         // `Off` transitions every registered connector to Off and queues pending changes.
         assert!(ctrl.apply_mode(DpmsMode::Off, t1));
-        assert_eq!(ctrl.global_state(), OutputPowerState::Off);
-        assert!(ctrl.all_off());
-        assert_eq!(ctrl.output_state("eDP-1"), OutputPowerState::Off);
-        assert_eq!(ctrl.output_state("DP-1"), OutputPowerState::Off);
-        assert_eq!(ctrl.pending_change(), Some(OutputPowerState::Off));
-        assert_eq!(ctrl.last_transition(), Some(t1));
-        assert_eq!(ctrl.take_pending_change(), Some(OutputPowerState::Off));
-        let pending = ctrl.take_pending_output_changes();
-        assert_eq!(pending.get("eDP-1"), Some(&OutputPowerState::Off));
-        assert_eq!(pending.get("DP-1"), Some(&OutputPowerState::Off));
+        assert_all_off(&ctrl);
+        drain_pending_power_off(&mut ctrl, t1);
 
         // Redundant `Off` is a no-op.
         assert!(!ctrl.apply_mode(DpmsMode::Off, t2));
 
         // `Toggle` from Off wakes all connectors back to On.
         assert!(ctrl.apply_mode(DpmsMode::Toggle, t2));
-        assert_eq!(ctrl.global_state(), OutputPowerState::On);
-        assert!(ctrl.any_on());
-        assert!(!ctrl.any_off());
+        assert_all_on(&ctrl);
         assert_eq!(ctrl.last_transition(), Some(t2));
         assert_eq!(ctrl.last_wake(), Some(t2));
 
         // Per-connector clamshell off powers off ONLY `eDP-1` while keeping `DP-1` on.
         assert!(ctrl.apply_output_mode("eDP-1", DpmsMode::Off, t3));
-        assert_eq!(ctrl.output_state("eDP-1"), OutputPowerState::Off);
-        assert_eq!(ctrl.output_state("DP-1"), OutputPowerState::On);
+        assert_only_external_on(&ctrl);
         assert_eq!(ctrl.global_state(), OutputPowerState::On);
+        assert_mixed_power(&ctrl);
+    }
+
+    fn assert_mixed_power(ctrl: &DpmsController) {
         assert!(ctrl.any_on());
         assert!(ctrl.any_off());
         assert!(!ctrl.all_off());
@@ -1121,32 +1292,40 @@ mod tests {
 
     #[test]
     fn should_wake_on_input_classifies_wake_and_non_wake_events_and_clamshell() {
-        // Pure predicate checks.
-        assert!(should_wake_on_input(InputWakeKind::Keyboard));
-        assert!(should_wake_on_input(InputWakeKind::Pointer));
-        assert!(should_wake_on_input(InputWakeKind::Touch));
-        assert!(should_wake_on_input(InputWakeKind::Tablet));
-        assert!(should_wake_on_input(InputWakeKind::LidOpen));
-        assert!(!should_wake_on_input(InputWakeKind::LidClose));
-        assert!(!should_wake_on_input(InputWakeKind::PowerOffKey));
-        assert!(!should_wake_on_input(InputWakeKind::Other));
+        for kind in [
+            InputWakeKind::Keyboard,
+            InputWakeKind::Pointer,
+            InputWakeKind::Touch,
+            InputWakeKind::Tablet,
+            InputWakeKind::LidOpen,
+        ] {
+            assert!(should_wake_on_input(kind));
+        }
+        for kind in [
+            InputWakeKind::LidClose,
+            InputWakeKind::PowerOffKey,
+            InputWakeKind::Other,
+        ] {
+            assert!(!should_wake_on_input(kind));
+        }
 
         let t0 = Instant::now();
-        let mut ctrl = DpmsController::new();
-        ctrl.register_output("eDP-1", OutputPowerState::On);
-        ctrl.register_output("DP-1", OutputPowerState::On);
+        let mut ctrl = dual_output_controller();
 
         // When all outputs are On, no wake is needed.
-        assert!(!ctrl.should_wake_on_input(InputWakeKind::Keyboard));
-        assert!(!ctrl.should_wake_on_input(InputWakeKind::Pointer));
+        assert_keyboard_and_pointer_do_not_wake(&ctrl);
 
         // All outputs Off: key/pointer/lid-open wake; lid-close and power-off never wake.
         assert!(ctrl.apply_mode(DpmsMode::Off, t0));
-        assert!(ctrl.should_wake_on_input(InputWakeKind::Keyboard));
-        assert!(ctrl.should_wake_on_input(InputWakeKind::Pointer));
-        assert!(ctrl.should_wake_on_input(InputWakeKind::Touch));
-        assert!(ctrl.should_wake_on_input(InputWakeKind::Tablet));
-        assert!(ctrl.should_wake_on_input(InputWakeKind::LidOpen));
+        for kind in [
+            InputWakeKind::Keyboard,
+            InputWakeKind::Pointer,
+            InputWakeKind::Touch,
+            InputWakeKind::Tablet,
+            InputWakeKind::LidOpen,
+        ] {
+            assert!(ctrl.should_wake_on_input(kind));
+        }
         assert!(!ctrl.should_wake_on_input(InputWakeKind::LidClose));
         assert!(!ctrl.should_wake_on_input(InputWakeKind::PowerOffKey));
 
@@ -1155,19 +1334,14 @@ mod tests {
         assert!(ctrl.apply_mode(DpmsMode::On, t0));
         ctrl.set_lid_closed(true);
         assert!(ctrl.apply_output_mode("eDP-1", DpmsMode::Off, t0));
-        assert!(!ctrl.should_wake_on_input(InputWakeKind::Keyboard));
-        assert!(!ctrl.should_wake_on_input(InputWakeKind::Pointer));
-        assert!(!ctrl.connector_eligible_for_wake("eDP-1", InputWakeKind::Keyboard));
-        assert!(ctrl.connector_eligible_for_wake("DP-1", InputWakeKind::Keyboard));
-        // Opening the lid wakes the internal panel!
-        assert!(ctrl.should_wake_on_input(InputWakeKind::LidOpen));
-        assert!(ctrl.connector_eligible_for_wake("eDP-1", InputWakeKind::LidOpen));
+        assert_keyboard_and_pointer_do_not_wake(&ctrl);
+        assert_keyboard_targets_external_only(&ctrl);
+        assert_lid_open_wakes_panel(&ctrl);
 
         // If external DP-1 ALSO sleeps while lid is closed, keyboard wakes ONLY DP-1.
         assert!(ctrl.apply_output_mode("DP-1", DpmsMode::Off, t0));
         assert!(ctrl.should_wake_on_input(InputWakeKind::Keyboard));
-        assert!(!ctrl.connector_eligible_for_wake("eDP-1", InputWakeKind::Keyboard));
-        assert!(ctrl.connector_eligible_for_wake("DP-1", InputWakeKind::Keyboard));
+        assert_keyboard_targets_external_only(&ctrl);
     }
 
     #[test]
@@ -1175,45 +1349,23 @@ mod tests {
         let grace = DEFAULT_DPMS_WAKE_GRACE;
         assert_eq!(grace, Duration::from_millis(150));
 
-        // Unlocked: never swallow.
-        assert!(!should_swallow_wake_key(false, true, Duration::ZERO, grace));
-        assert!(!should_swallow_wake_key(
-            false,
-            false,
-            Duration::ZERO,
-            grace
-        ));
-
-        // Locked within 150 ms grace: swallow both printable and non-printable wake keys.
-        assert!(should_swallow_wake_key(true, true, Duration::ZERO, grace));
-        assert!(should_swallow_wake_key(true, false, Duration::ZERO, grace));
-        assert!(should_swallow_wake_key(
-            true,
-            true,
-            Duration::from_millis(149),
-            grace
-        ));
-
-        // Locked at or after 150 ms grace: explicit printable character passes through,
-        // non-printable wake key (e.g. Enter/Shift) is still swallowed once.
-        assert!(!should_swallow_wake_key(
-            true,
-            true,
-            Duration::from_millis(150),
-            grace
-        ));
-        assert!(!should_swallow_wake_key(
-            true,
-            true,
-            Duration::from_millis(500),
-            grace
-        ));
-        assert!(should_swallow_wake_key(
-            true,
-            false,
-            Duration::from_millis(200),
-            grace
-        ));
+        // Unlocked, locked within grace, and locked at or beyond the boundary.
+        for (locked, printable, elapsed, swallow) in [
+            (false, true, 0, false),
+            (false, false, 0, false),
+            (true, true, 0, true),
+            (true, false, 0, true),
+            (true, true, 149, true),
+            (true, true, 150, false),
+            (true, true, 500, false),
+            (true, false, 200, true),
+        ] {
+            assert_eq!(
+                should_swallow_wake_key(locked, printable, Duration::from_millis(elapsed), grace),
+                swallow,
+                "locked={locked}, printable={printable}, elapsed={elapsed}ms"
+            );
+        }
 
         // Stateful controller test: swallows first wake key + its matching release, then lets
         // subsequent typing flow cleanly into the password input.
@@ -1222,12 +1374,7 @@ mod tests {
         ctrl.record_wake(t_wake, true);
         assert!(ctrl.has_pending_wake_key_swallow());
 
-        // First wake keystroke at t=0ms (e.g. 'a', evdev 30): swallowed.
-        assert!(ctrl.evaluate_wake_key_press(true, true, t_wake, 30));
-        assert!(!ctrl.has_pending_wake_key_swallow());
-        // Matching key release is also swallowed once.
-        assert!(ctrl.take_swallowed_wake_keycode(30));
-        assert!(!ctrl.take_swallowed_wake_keycode(30));
+        assert_first_key_swallowed_once(&mut ctrl, t_wake);
         // Second keystroke immediately afterwards is NOT swallowed (user is typing password).
         assert!(!ctrl.evaluate_wake_key_press(true, true, t_wake + Duration::from_millis(20), 31));
 
@@ -1239,53 +1386,49 @@ mod tests {
 
     #[test]
     fn lid_close_policy_handles_clamshell_single_panel_lock_only_and_ignore() {
-        assert!(is_internal_connector("eDP-1"));
-        assert!(is_internal_connector("LVDS-1"));
-        assert!(is_internal_connector("DSI-1"));
-        assert!(!is_internal_connector("DP-1"));
-        assert!(!is_internal_connector("HDMI-A-1"));
+        for panel in ["eDP-1", "LVDS-1", "DSI-1"] {
+            assert!(is_internal_connector(panel));
+        }
+        for external in ["DP-1", "HDMI-A-1"] {
+            assert!(!is_internal_connector(external));
+        }
 
         assert!(!has_external_connected_display(["eDP-1"]));
         assert!(has_external_connected_display(["eDP-1", "DP-1"]));
         assert!(has_external_connected_display(["HDMI-A-1"]));
 
-        // LockAndSuspend: single-panel suspends; docked with external monitor uses clamshell.
-        assert_eq!(
-            evaluate_lid_close_policy(LidCloseAction::LockAndSuspend, false),
-            LidCloseOutcome::LockAndSuspend
-        );
-        assert_eq!(
-            evaluate_lid_close_policy(LidCloseAction::LockAndSuspend, true),
-            LidCloseOutcome::DisableInternalPanel
-        );
-
-        // DisableInternalPanel: clamshell when docked; safe LockOnly when undocked.
-        assert_eq!(
-            evaluate_lid_close_policy(LidCloseAction::DisableInternalPanel, true),
-            LidCloseOutcome::DisableInternalPanel
-        );
-        assert_eq!(
-            evaluate_lid_close_policy(LidCloseAction::DisableInternalPanel, false),
-            LidCloseOutcome::LockOnly
-        );
-
-        // LockOnly & Ignore are invariant to external display presence.
-        assert_eq!(
-            evaluate_lid_close_policy(LidCloseAction::LockOnly, false),
-            LidCloseOutcome::LockOnly
-        );
-        assert_eq!(
-            evaluate_lid_close_policy(LidCloseAction::LockOnly, true),
-            LidCloseOutcome::LockOnly
-        );
-        assert_eq!(
-            evaluate_lid_close_policy(LidCloseAction::Ignore, false),
-            LidCloseOutcome::Ignore
-        );
-        assert_eq!(
-            evaluate_lid_close_policy(LidCloseAction::Ignore, true),
-            LidCloseOutcome::Ignore
-        );
+        for (action, docked, expected) in [
+            (
+                LidCloseAction::LockAndSuspend,
+                false,
+                LidCloseOutcome::LockAndSuspend,
+            ),
+            (
+                LidCloseAction::LockAndSuspend,
+                true,
+                LidCloseOutcome::DisableInternalPanel,
+            ),
+            (
+                LidCloseAction::DisableInternalPanel,
+                true,
+                LidCloseOutcome::DisableInternalPanel,
+            ),
+            (
+                LidCloseAction::DisableInternalPanel,
+                false,
+                LidCloseOutcome::LockOnly,
+            ),
+            (LidCloseAction::LockOnly, false, LidCloseOutcome::LockOnly),
+            (LidCloseAction::LockOnly, true, LidCloseOutcome::LockOnly),
+            (LidCloseAction::Ignore, false, LidCloseOutcome::Ignore),
+            (LidCloseAction::Ignore, true, LidCloseOutcome::Ignore),
+        ] {
+            assert_eq!(
+                evaluate_lid_close_policy(action, docked),
+                expected,
+                "{action:?}, docked={docked}"
+            );
+        }
     }
 
     #[test]
@@ -1294,21 +1437,10 @@ mod tests {
         let conn = test_connector();
         let prop = test_dpms_prop();
 
-        // Unsupported helper is a strict zero-ioctl no-op.
-        let unsupported = DrmConnectorDpms::unsupported();
-        assert!(!unsupported.supported());
-        assert_eq!(unsupported.property(), None);
-        assert!(
-            !unsupported
-                .set_power(&drm, conn, OutputPowerState::Off)
-                .expect("unsupported no-op")
-        );
-        assert!(drm.state.borrow().set_calls.is_empty());
+        assert_unsupported_noop(&drm, conn);
 
         // Probed helper writes DRM_MODE_DPMS_OFF (3) and DRM_MODE_DPMS_ON (0).
-        let dpms = DrmConnectorDpms::from_probed_for_test(prop);
-        assert!(dpms.supported());
-        assert_eq!(dpms.property(), Some(prop));
+        let dpms = probed_connector(prop);
         assert!(
             dpms.set_power(&drm, conn, OutputPowerState::Off)
                 .expect("DPMS off ioctl")
@@ -1336,34 +1468,26 @@ mod tests {
 
     #[test]
     fn evdev_key_classification_distinguishes_power_printable_and_control_keys() {
-        assert_eq!(
-            classify_evdev_key_wake(116, false),
-            (InputWakeKind::PowerOffKey, false)
-        );
-        assert_eq!(
-            classify_evdev_key_wake(142, false),
-            (InputWakeKind::PowerOffKey, false)
-        );
-        assert_eq!(
-            classify_evdev_key_wake(30, false), // KEY_A
-            (InputWakeKind::Keyboard, true)
-        );
-        assert_eq!(
-            classify_evdev_key_wake(30, true), // Ctrl+A
-            (InputWakeKind::Keyboard, false)
-        );
-        assert_eq!(
-            classify_evdev_key_wake(57, false), // KEY_SPACE
-            (InputWakeKind::Keyboard, true)
-        );
-        assert_eq!(
-            classify_evdev_key_wake(28, false), // KEY_ENTER
-            (InputWakeKind::Keyboard, false)
-        );
-        assert_eq!(
-            classify_evdev_key_wake(42, false), // KEY_LEFTSHIFT
-            (InputWakeKind::Keyboard, false)
-        );
+        for code in [116, 142] {
+            assert_eq!(
+                classify_evdev_key_wake(code, false),
+                (InputWakeKind::PowerOffKey, false)
+            );
+        }
+        // A, Ctrl+A, space, enter, left shift.
+        for (code, modifier, printable) in [
+            (30, false, true),
+            (30, true, false),
+            (57, false, true),
+            (28, false, false),
+            (42, false, false),
+        ] {
+            assert_eq!(
+                classify_evdev_key_wake(code, modifier),
+                (InputWakeKind::Keyboard, printable),
+                "code={code}, modifier={modifier}"
+            );
+        }
     }
 
     #[test]
@@ -1396,102 +1520,39 @@ lid_close_action = "disable_internal_panel"
 
         // 1. Offline / non-systemd fallback: libinput `Switch::Lid` drives transitions and
         //    deduplicates redundant events so repeated `closed` toggles never re-trigger suspend.
-        assert_eq!(
-            ctrl.apply_lid_state(LidStateSource::LibinputFallback, true),
-            LidStateTransition::Closed
-        );
-        assert!(ctrl.is_lid_closed());
+        close_via_libinput(&mut ctrl);
         assert_eq!(
             ctrl.apply_lid_state(LidStateSource::LibinputFallback, true),
             LidStateTransition::Unchanged
         );
-        assert_eq!(
-            ctrl.apply_lid_state(LidStateSource::LibinputFallback, false),
-            LidStateTransition::Opened
-        );
-        assert!(!ctrl.is_lid_closed());
-        assert_eq!(
-            ctrl.apply_lid_state(LidStateSource::LibinputFallback, false),
-            LidStateTransition::Unchanged
-        );
+        check_repeated_open(&mut ctrl);
 
         // 2. Stale libinput state (`lid_closed == true` from a missed open toggle): authoritative
         //    logind sync overrides it and emits `Opened` so sleeping internal panels wake!
-        assert_eq!(
-            ctrl.apply_lid_state(LidStateSource::LibinputFallback, true),
-            LidStateTransition::Closed
-        );
-        assert!(ctrl.is_lid_closed());
+        close_via_libinput(&mut ctrl);
 
-        assert_eq!(
-            ctrl.apply_lid_state(LidStateSource::LogindSync, false),
-            LidStateTransition::Opened
-        );
-        assert!(!ctrl.is_lid_closed());
-        assert!(ctrl.is_logind_lid_authoritative());
+        sync_open_lid(&mut ctrl);
 
-        // 3. While logind is authoritative, delayed/stale libinput events are ignored completely.
-        assert_eq!(
-            ctrl.apply_lid_state(LidStateSource::LibinputFallback, true),
-            LidStateTransition::Unchanged
-        );
-        assert!(!ctrl.is_lid_closed());
+        ignore_stale_close(&mut ctrl);
 
-        // 4. Live logind `PropertiesChanged` transitions update lid state and deduplicate repeats.
-        assert_eq!(
-            ctrl.apply_lid_state(LidStateSource::LogindSignal, true),
-            LidStateTransition::Closed
-        );
-        assert!(ctrl.is_lid_closed());
-        assert_eq!(
-            ctrl.apply_lid_state(LidStateSource::LogindSignal, true),
-            LidStateTransition::Unchanged
-        );
-        // Stale libinput open toggle while logind says closed is ignored.
-        assert_eq!(
-            ctrl.apply_lid_state(LidStateSource::LibinputFallback, false),
-            LidStateTransition::Unchanged
-        );
-        assert!(ctrl.is_lid_closed());
+        check_repeated_logind_close(&mut ctrl);
+        ignore_stale_open(&mut ctrl);
 
-        // 5. Authoritative sync reporting closed (startup / resume / VT return) returns
-        //    `SyncedClosed` rather than `Closed` so clamshell policy reconciles without
-        //    re-triggering a suspend loop.
-        assert_eq!(
-            ctrl.apply_lid_state(LidStateSource::LogindSync, true),
-            LidStateTransition::SyncedClosed
-        );
-        assert!(ctrl.is_lid_closed());
+        sync_closed_lid(&mut ctrl);
 
-        // 6. Losing logind monitoring cleanly restores libinput fallback while preserving state.
-        ctrl.clear_logind_lid_authority();
-        assert!(!ctrl.is_logind_lid_authoritative());
-        assert!(ctrl.is_lid_closed());
-        assert_eq!(
-            ctrl.apply_lid_state(LidStateSource::LibinputFallback, false),
-            LidStateTransition::Opened
-        );
-        assert!(!ctrl.is_lid_closed());
+        restore_libinput(&mut ctrl);
     }
 
     #[test]
     fn clamshell_policy_integrates_with_logind_resume_resync_and_actions() {
         // Pure clamshell predicate honors `LidCloseAction::Ignore` and external display presence.
-        assert!(should_keep_internal_clamshell_off(
-            true,
+        for action in [
             LidCloseAction::LockAndSuspend,
-            true
-        ));
-        assert!(should_keep_internal_clamshell_off(
-            true,
             LidCloseAction::DisableInternalPanel,
-            true
-        ));
-        assert!(should_keep_internal_clamshell_off(
-            true,
             LidCloseAction::LockOnly,
-            true
-        ));
+        ] {
+            assert!(should_keep_internal_clamshell_off(true, action, true));
+        }
         assert!(!should_keep_internal_clamshell_off(
             true,
             LidCloseAction::Ignore,
@@ -1509,46 +1570,23 @@ lid_close_action = "disable_internal_panel"
         ));
 
         let t0 = Instant::now();
-        let mut ctrl = DpmsController::new();
-        ctrl.register_output("eDP-1", OutputPowerState::On);
-        ctrl.register_output("DP-1", OutputPowerState::On);
+        let mut ctrl = dual_output_controller();
 
         // Startup with lid already closed (`LogindSync(true)` -> `SyncedClosed`):
         // clamshell powers off internal `eDP-1` while keeping external `DP-1` active.
-        assert_eq!(
-            ctrl.apply_lid_state(LidStateSource::LogindSync, true),
-            LidStateTransition::SyncedClosed
-        );
-        assert!(should_keep_internal_clamshell_off(
-            ctrl.is_lid_closed(),
-            LidCloseAction::LockAndSuspend,
-            has_external_connected_display(ctrl.outputs().keys().map(String::as_str)),
-        ));
+        assert_startup_clamshell(&mut ctrl);
         assert!(ctrl.apply_output_mode("eDP-1", DpmsMode::Off, t0));
-        assert_eq!(ctrl.output_state("eDP-1"), OutputPowerState::Off);
-        assert_eq!(ctrl.output_state("DP-1"), OutputPowerState::On);
+        assert_only_external_on(&ctrl);
         assert!(!ctrl.connector_eligible_for_wake("eDP-1", InputWakeKind::Keyboard));
 
         // Simulate suspend -> lid opened while suspended (libinput misses toggle) -> resume
         // re-sync reports `LidClosed = false`:
         // `apply_lid_state(LogindSync, false)` returns `Opened`, clearing clamshell suppression
         // so `eDP-1` is re-enabled!
-        assert_eq!(
-            ctrl.apply_lid_state(LidStateSource::LogindSync, false),
-            LidStateTransition::Opened
-        );
-        assert!(!ctrl.is_lid_closed());
-        assert!(!should_keep_internal_clamshell_off(
-            ctrl.is_lid_closed(),
-            LidCloseAction::LockAndSuspend,
-            has_external_connected_display(ctrl.outputs().keys().map(String::as_str)),
-        ));
-        assert!(ctrl.should_wake_on_input(InputWakeKind::LidOpen));
-        assert!(ctrl.connector_eligible_for_wake("eDP-1", InputWakeKind::LidOpen));
+        assert_resume_opened_lid(&mut ctrl);
+        assert_lid_open_wakes_panel(&ctrl);
         assert!(ctrl.connector_eligible_for_wake("eDP-1", InputWakeKind::Keyboard));
-        assert!(ctrl.apply_output_mode("eDP-1", DpmsMode::On, t0 + Duration::from_secs(30)));
-        assert_eq!(ctrl.output_state("eDP-1"), OutputPowerState::On);
-        assert_eq!(ctrl.output_state("DP-1"), OutputPowerState::On);
+        wake_internal_panel(&mut ctrl, t0);
     }
 
     #[test]
@@ -1562,11 +1600,7 @@ lid_close_action = "disable_internal_panel"
         assert_eq!(ctrl.lid_close_action(), LidCloseAction::Ignore);
 
         // Lid reported closed (e.g. stuck-closed lid sensor) with external monitor attached.
-        assert_eq!(
-            ctrl.apply_lid_state(LidStateSource::LogindSync, true),
-            LidStateTransition::SyncedClosed
-        );
-        assert!(ctrl.is_lid_closed());
+        sync_closed_lid(&mut ctrl);
 
         // Idle DPMS powers off both outputs -> keyboard/pointer/touch/tablet input must wake
         // internal `eDP-1` as well as external `DP-1` when `LidCloseAction::Ignore` is active.
@@ -1584,9 +1618,7 @@ lid_close_action = "disable_internal_panel"
 
         // Even when only `eDP-1` is sleeping and `DP-1` is on, input wakes `eDP-1` under Ignore.
         assert!(ctrl.apply_output_mode("DP-1", DpmsMode::On, t0 + Duration::from_secs(1)));
-        assert_eq!(ctrl.output_state("eDP-1"), OutputPowerState::Off);
-        assert!(ctrl.should_wake_on_input(InputWakeKind::Keyboard));
-        assert!(ctrl.connector_eligible_for_wake("eDP-1", InputWakeKind::Keyboard));
+        assert_keyboard_wakes_internal_panel(&ctrl);
 
         // Switching back to a clamshell-enforcing action suppresses non-lid wake on `eDP-1`.
         ctrl.set_lid_close_action(LidCloseAction::LockAndSuspend);
