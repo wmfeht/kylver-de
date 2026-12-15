@@ -6,7 +6,7 @@
 //! without spawning external shell scripts or helper binaries.
 
 use kylver_services::{
-    PlaybackStatus, ServiceHub, SessionPowerAction,
+    MediaSnapshot, MprisPlayer, PlaybackStatus, ServiceHub, SessionPowerAction,
     pipewire::{clamp_volume, volume_to_percent},
 };
 use serde_json::{Value, json};
@@ -117,123 +117,110 @@ fn dispatch_audio(
     match action {
         "volume-step" | "volume_step" => {
             let delta_pct = parse_finite_step_f64(args.first(), "audio.volume-step")?;
-            let pw_snap = hub.pipewire().snapshot();
-            let sink = pw_snap
-                .default_sink()
-                .ok_or_else(|| "no default audio output sink available".to_owned())?;
-            let sink_id = sink.id;
-            let muted = sink.muted;
-            let raw_next = sink.volume + (delta_pct / 100.0);
-            let rounded = (raw_next * 10_000.0).round() / 10_000.0;
-            let next_vol = clamp_volume(rounded).min(volume_cap);
-            let next_pct = volume_to_percent(next_vol);
-
-            if hub.pipewire().is_live() {
-                let _ =
-                    hub.pipewire()
-                        .set_volume_optimistic(&hub.runtime_handle(), sink_id, next_vol);
-                hub.sync_service_snapshots();
-            } else {
-                let mut updated = pw_snap;
-                for dev in &mut updated.sinks {
-                    if dev.id == sink_id {
-                        dev.volume = next_vol;
-                        dev.volume_pct = next_pct;
-                    }
-                }
-                hub.pipewire().set_snapshot(updated);
-                hub.sync_service_snapshots();
-            }
-
-            Ok(json!({
-                "sink_id": sink_id,
-                "volume": next_vol,
-                "volume_pct": next_pct,
-                "muted": muted,
-            }))
+            step_volume(hub, delta_pct, volume_cap)
         }
-        "toggle-mute" | "toggle_mute" => {
-            let mut pw_snap = hub.pipewire().snapshot();
-            let sink = pw_snap
-                .default_sink()
-                .ok_or_else(|| "no default audio output sink available".to_owned())?;
-            let sink_id = sink.id;
-            let next_muted = !sink.muted;
-
-            if hub.pipewire().is_live() {
-                let pw = hub.pipewire().clone();
-                let hub_clone = hub.clone();
-                drop(hub.runtime_handle().spawn(async move {
-                    match pw.toggle_mute(sink_id).await {
-                        Ok(_) => hub_clone.sync_service_snapshots(),
-                        Err(err) => {
-                            tracing::debug!(
-                                sink_id,
-                                error = %err,
-                                "hardware audio toggle-mute failed; refreshing PipeWire snapshot"
-                            );
-                            let _ = pw.refresh_now().await;
-                            hub_clone.sync_service_snapshots();
-                        }
-                    }
-                }));
-            } else {
-                for dev in &mut pw_snap.sinks {
-                    if dev.id == sink_id {
-                        dev.muted = next_muted;
-                    }
-                }
-                hub.pipewire().set_snapshot(pw_snap);
-                hub.sync_service_snapshots();
-            }
-
-            Ok(json!({
-                "sink_id": sink_id,
-                "muted": next_muted,
-            }))
-        }
-        "toggle-mic-mute" | "toggle_mic_mute" => {
-            let mut pw_snap = hub.pipewire().snapshot();
-            let source = pw_snap
-                .default_source()
-                .ok_or_else(|| "no default audio input source available".to_owned())?;
-            let source_id = source.id;
-            let next_muted = !source.muted;
-
-            if hub.pipewire().is_live() {
-                let pw = hub.pipewire().clone();
-                let hub_clone = hub.clone();
-                drop(hub.runtime_handle().spawn(async move {
-                    match pw.toggle_mute(source_id).await {
-                        Ok(_) => hub_clone.sync_service_snapshots(),
-                        Err(err) => {
-                            tracing::debug!(
-                                source_id,
-                                error = %err,
-                                "hardware audio toggle-mic-mute failed; refreshing PipeWire snapshot"
-                            );
-                            let _ = pw.refresh_now().await;
-                            hub_clone.sync_service_snapshots();
-                        }
-                    }
-                }));
-            } else {
-                for dev in &mut pw_snap.sources {
-                    if dev.id == source_id {
-                        dev.muted = next_muted;
-                    }
-                }
-                hub.pipewire().set_snapshot(pw_snap);
-                hub.sync_service_snapshots();
-            }
-
-            Ok(json!({
-                "source_id": source_id,
-                "muted": next_muted,
-            }))
-        }
+        "toggle-mute" | "toggle_mute" => toggle_mute(hub, AudioEndpoint::Sink),
+        "toggle-mic-mute" | "toggle_mic_mute" => toggle_mute(hub, AudioEndpoint::Source),
         other => Err(format!("unsupported audio hardware action `{other}`")),
     }
+}
+
+fn step_volume(hub: &ServiceHub, delta_pct: f64, volume_cap: f64) -> Result<Value, String> {
+    let mut snapshot = hub.pipewire().snapshot();
+    let sink = snapshot
+        .default_sink()
+        .ok_or_else(|| "no default audio output sink available".to_owned())?;
+    let sink_id = sink.id;
+    let muted = sink.muted;
+    let raw_next = sink.volume + (delta_pct / 100.0);
+    let rounded = (raw_next * 10_000.0).round() / 10_000.0;
+    let next_vol = clamp_volume(rounded).min(volume_cap);
+    let next_pct = volume_to_percent(next_vol);
+
+    if hub.pipewire().is_live() {
+        let _ = hub
+            .pipewire()
+            .set_volume_optimistic(&hub.runtime_handle(), sink_id, next_vol);
+    } else {
+        for dev in &mut snapshot.sinks {
+            if dev.id == sink_id {
+                dev.volume = next_vol;
+                dev.volume_pct = next_pct;
+            }
+        }
+        hub.pipewire().set_snapshot(snapshot);
+    }
+    hub.sync_service_snapshots();
+
+    Ok(json!({
+        "sink_id": sink_id,
+        "volume": next_vol,
+        "volume_pct": next_pct,
+        "muted": muted,
+    }))
+}
+
+#[derive(Clone, Copy)]
+enum AudioEndpoint {
+    Sink,
+    Source,
+}
+
+fn toggle_mute(hub: &ServiceHub, endpoint: AudioEndpoint) -> Result<Value, String> {
+    let mut snapshot = hub.pipewire().snapshot();
+    let device = match endpoint {
+        AudioEndpoint::Sink => snapshot
+            .default_sink()
+            .ok_or_else(|| "no default audio output sink available".to_owned())?,
+        AudioEndpoint::Source => snapshot
+            .default_source()
+            .ok_or_else(|| "no default audio input source available".to_owned())?,
+    };
+    let id = device.id;
+    let next_muted = !device.muted;
+    if hub.pipewire().is_live() {
+        queue_mute_toggle(hub, endpoint, id);
+    } else {
+        let devices = match endpoint {
+            AudioEndpoint::Sink => &mut snapshot.sinks,
+            AudioEndpoint::Source => &mut snapshot.sources,
+        };
+        for dev in devices {
+            if dev.id == id {
+                dev.muted = next_muted;
+            }
+        }
+        hub.pipewire().set_snapshot(snapshot);
+        hub.sync_service_snapshots();
+    }
+
+    Ok(match endpoint {
+        AudioEndpoint::Sink => json!({ "sink_id": id, "muted": next_muted }),
+        AudioEndpoint::Source => json!({ "source_id": id, "muted": next_muted }),
+    })
+}
+
+fn queue_mute_toggle(hub: &ServiceHub, endpoint: AudioEndpoint, id: u32) {
+    let pw = hub.pipewire().clone();
+    let hub_clone = hub.clone();
+    drop(hub.runtime_handle().spawn(async move {
+        if let Err(err) = pw.toggle_mute(id).await {
+            match endpoint {
+                AudioEndpoint::Sink => tracing::debug!(
+                    sink_id = id,
+                    error = %err,
+                    "hardware audio toggle-mute failed; refreshing PipeWire snapshot"
+                ),
+                AudioEndpoint::Source => tracing::debug!(
+                    source_id = id,
+                    error = %err,
+                    "hardware audio toggle-mic-mute failed; refreshing PipeWire snapshot"
+                ),
+            }
+            let _ = pw.refresh_now().await;
+        }
+        hub_clone.sync_service_snapshots();
+    }));
 }
 
 fn dispatch_media(hub: &ServiceHub, action: &str) -> Result<Value, String> {
@@ -264,6 +251,22 @@ fn dispatch_media(hub: &ServiceHub, action: &str) -> Result<Value, String> {
         _ => active.playback_status,
     };
 
+    update_offline_playback(hub, media_snap, &active, next_status);
+    queue_media_transport(hub, canonical);
+
+    Ok(json!({
+        "action": canonical,
+        "player": active.key,
+        "status": next_status,
+    }))
+}
+
+fn update_offline_playback(
+    hub: &ServiceHub,
+    media_snap: MediaSnapshot,
+    active: &MprisPlayer,
+    next_status: PlaybackStatus,
+) {
     // Only mutate the in-memory player list in offline test mode; `MediaService::set_players`
     // clears `raw_players` and `bus_owners` on live sessions, where MPRIS `PropertiesChanged`
     // signals drive reactive updates after the async D-Bus transport call below.
@@ -277,7 +280,9 @@ fn dispatch_media(hub: &ServiceHub, action: &str) -> Result<Value, String> {
         let _ = hub.media().set_players(players, media_snap.available);
         hub.sync_service_snapshots();
     }
+}
 
+fn queue_media_transport(hub: &ServiceHub, canonical: &'static str) {
     let media = hub.media().clone();
     drop(hub.runtime_handle().spawn(async move {
         let res = match canonical {
@@ -297,12 +302,6 @@ fn dispatch_media(hub: &ServiceHub, action: &str) -> Result<Value, String> {
             );
         }
     }));
-
-    Ok(json!({
-        "action": canonical,
-        "player": active.key,
-        "status": next_status,
-    }))
 }
 
 fn dispatch_brightness(hub: &ServiceHub, action: &str, args: &[String]) -> Result<Value, String> {
@@ -462,33 +461,20 @@ mod tests {
     use std::fs;
     use std::sync::mpsc;
 
-    use kylver_services::{
-        AudioDevice, IncomingNotification, MprisPlayer, PipeWireSnapshot, ServiceSlice,
-    };
+    use kylver_services::{AudioDevice, IncomingNotification, PipeWireSnapshot, ServiceSlice};
     use tempfile::TempDir;
 
     use super::*;
 
-    fn sample_sink(id: u32, volume: f64, muted: bool) -> AudioDevice {
+    fn sample_device(endpoint: AudioEndpoint, id: u32, volume: f64, muted: bool) -> AudioDevice {
+        let (name, description) = match endpoint {
+            AudioEndpoint::Sink => (format!("alsa_output.sink_{id}"), "Built-in Speakers"),
+            AudioEndpoint::Source => (format!("alsa_input.source_{id}"), "Built-in Microphone"),
+        };
         AudioDevice {
             id,
-            name: format!("alsa_output.sink_{id}"),
-            description: "Built-in Speakers".to_owned(),
-            volume,
-            volume_pct: volume_to_percent(volume),
-            muted,
-            is_default: true,
-            active_port: None,
-            profile: None,
-            state: "running".to_owned(),
-        }
-    }
-
-    fn sample_source(id: u32, volume: f64, muted: bool) -> AudioDevice {
-        AudioDevice {
-            id,
-            name: format!("alsa_input.source_{id}"),
-            description: "Built-in Microphone".to_owned(),
+            name,
+            description: description.to_owned(),
             volume,
             volume_pct: volume_to_percent(volume),
             muted,
@@ -541,8 +527,8 @@ mod tests {
         let hub = ServiceHub::offline();
         hub.pipewire().set_snapshot(PipeWireSnapshot {
             available: true,
-            sinks: vec![sample_sink(42, 0.90, false)],
-            sources: vec![sample_source(77, 0.75, false)],
+            sinks: vec![sample_device(AudioEndpoint::Sink, 42, 0.90, false)],
+            sources: vec![sample_device(AudioEndpoint::Source, 77, 0.75, false)],
             default_sink_id: Some(42),
             default_source_id: Some(77),
             ..PipeWireSnapshot::default()
@@ -583,24 +569,18 @@ mod tests {
         );
 
         // Over-amplification ceiling permits stepping up to 1.5 (150%).
-        let _ = dispatch_hardware_command_with_volume_cap(
-            &hub,
-            &dispatcher,
-            "audio",
-            "volume-step",
-            &["100".to_owned()],
-            OVER_AMPLIFIED_MAX_VOLUME,
-        )
-        .expect("step to 100%");
-        let boosted = dispatch_hardware_command_with_volume_cap(
-            &hub,
-            &dispatcher,
-            "audio",
-            "volume-step",
-            &["80".to_owned()],
-            OVER_AMPLIFIED_MAX_VOLUME,
-        )
-        .expect("step to 150%");
+        let boost = |delta: &str| {
+            dispatch_hardware_command_with_volume_cap(
+                &hub,
+                &dispatcher,
+                "audio",
+                "volume-step",
+                &[delta.to_owned()],
+                OVER_AMPLIFIED_MAX_VOLUME,
+            )
+        };
+        let _ = boost("100").expect("step to 100%");
+        let boosted = boost("80").expect("step to 150%");
         assert_eq!(boosted["volume"], json!(1.5));
         assert_eq!(
             hub.snapshot().pipewire.default_sink().map(|s| s.volume_pct),
@@ -609,36 +589,13 @@ mod tests {
 
         // Invalid delta arguments are rejected cleanly.
         assert!(dispatch_hardware_command(&hub, &dispatcher, "audio", "volume-step", &[]).is_err());
-        assert!(
-            dispatch_hardware_command(
-                &hub,
-                &dispatcher,
-                "audio",
-                "volume-step",
-                &["NaN".to_owned()]
-            )
-            .is_err()
-        );
-        assert!(
-            dispatch_hardware_command(
-                &hub,
-                &dispatcher,
-                "audio",
-                "volume-step",
-                &["inf".to_owned()]
-            )
-            .is_err()
-        );
-        assert!(
-            dispatch_hardware_command(
-                &hub,
-                &dispatcher,
-                "audio",
-                "volume-step",
-                &["loud".to_owned()]
-            )
-            .is_err()
-        );
+        for delta in ["NaN", "inf", "loud"] {
+            let args = [delta.to_owned()];
+            assert!(
+                dispatch_hardware_command(&hub, &dispatcher, "audio", "volume-step", &args)
+                    .is_err()
+            );
+        }
     }
 
     #[test]
@@ -646,8 +603,8 @@ mod tests {
         let hub = ServiceHub::offline();
         hub.pipewire().set_snapshot(PipeWireSnapshot {
             available: true,
-            sinks: vec![sample_sink(10, 0.5, false)],
-            sources: vec![sample_source(20, 0.8, false)],
+            sinks: vec![sample_device(AudioEndpoint::Sink, 10, 0.5, false)],
+            sources: vec![sample_device(AudioEndpoint::Source, 20, 0.8, false)],
             default_sink_id: Some(10),
             default_source_id: Some(20),
             ..PipeWireSnapshot::default()
@@ -953,13 +910,13 @@ mod tests {
         });
 
         let init_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while hub
-            .snapshot()
-            .brightness_by_connector
-            .get("DP-1")
-            .is_none_or(|b| !b.available || b.percent != 50)
-            && std::time::Instant::now() < init_deadline
-        {
+        let initial_read_pending = || {
+            hub.snapshot()
+                .brightness_by_connector
+                .get("DP-1")
+                .is_none_or(|b| !b.available || b.percent != 50)
+        };
+        while initial_read_pending() && std::time::Instant::now() < init_deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert_eq!(transport.get_calls(), vec![7]);

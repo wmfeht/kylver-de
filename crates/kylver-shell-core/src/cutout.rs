@@ -182,27 +182,43 @@ impl DisplayCutouts {
 
 fn parse_value_into(value: &Value, out: &mut BTreeMap<String, NotchSpec>) -> Result<(), String> {
     match value {
-        Value::Array(items) => {
-            for item in items {
-                parse_entry(None, item, out)?;
-            }
-            Ok(())
-        }
-        Value::Object(map) => {
-            if let Some(inner) = map.get("cutouts").or_else(|| map.get("displays"))
-                && (inner.is_array() || inner.is_object())
-            {
-                return parse_value_into(inner, out);
-            }
-            for (connector, entry) in map {
-                if entry.is_object() || entry.is_number() {
-                    parse_entry(Some(connector), entry, out)?;
-                }
-            }
-            Ok(())
-        }
+        Value::Array(items) => items
+            .iter()
+            .try_for_each(|item| parse_entry(None, item, out)),
+        Value::Object(map) => parse_connector_map(map, out),
         _ => Err("display cutouts JSON must be an object or array".to_owned()),
     }
+}
+
+fn parse_connector_map(
+    map: &serde_json::Map<String, Value>,
+    out: &mut BTreeMap<String, NotchSpec>,
+) -> Result<(), String> {
+    let wrapper = map.get("cutouts").or_else(|| map.get("displays"));
+    if let Some(inner) = wrapper.filter(|v| v.is_array() || v.is_object()) {
+        return parse_value_into(inner, out);
+    }
+    for (connector, entry) in map {
+        if entry.is_object() || entry.is_number() {
+            parse_entry(Some(connector), entry, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_object_spec(entry: &Value) -> Result<NotchSpec, String> {
+    let mut spec: NotchSpec = serde_json::from_value(entry.clone())
+        .map_err(|err| format!("invalid notch spec: {err}"))?;
+    if spec.connector.is_empty()
+        && let Some(name) = entry
+            .get("connector")
+            .or_else(|| entry.get("output"))
+            .or_else(|| entry.get("name"))
+            .and_then(Value::as_str)
+    {
+        spec.connector = name.to_owned();
+    }
+    Ok(spec)
 }
 
 fn parse_entry(
@@ -218,22 +234,8 @@ fn parse_entry(
             edge: BarEdge::Top,
             notch_floor: None,
         }
-    } else if let Some(obj) = entry.as_object() {
-        let mut parsed: NotchSpec = serde_json::from_value(entry.clone())
-            .map_err(|err| format!("invalid notch spec: {err}"))?;
-        if parsed.connector.is_empty() {
-            if let Some(name) = obj
-                .get("connector")
-                .or_else(|| obj.get("output"))
-                .or_else(|| obj.get("name"))
-                .and_then(Value::as_str)
-            {
-                parsed.connector = name.to_owned();
-            } else if let Some(key) = key_connector {
-                parsed.connector = key.to_owned();
-            }
-        }
-        parsed
+    } else if entry.is_object() {
+        parse_object_spec(entry)?
     } else {
         return Err("each cutout entry must be an object or number".to_owned());
     };

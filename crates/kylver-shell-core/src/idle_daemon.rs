@@ -603,26 +603,23 @@ mod tests {
     }
 
     impl MockBacklight {
-        fn available(percent: u32) -> Arc<Self> {
+        fn with_device(device: Option<String>, percent: u32) -> Arc<Self> {
             Arc::new(Self {
                 state: Mutex::new(BacklightStatus {
-                    available: true,
+                    available: device.is_some(),
                     percent,
-                    device: Some("mock_bl0".to_owned()),
+                    device,
                 }),
                 writes: Mutex::new(Vec::new()),
             })
         }
 
+        fn available(percent: u32) -> Arc<Self> {
+            Self::with_device(Some("mock_bl0".to_owned()), percent)
+        }
+
         fn unavailable() -> Arc<Self> {
-            Arc::new(Self {
-                state: Mutex::new(BacklightStatus {
-                    available: false,
-                    percent: 100,
-                    device: None,
-                }),
-                writes: Mutex::new(Vec::new()),
-            })
+            Self::with_device(None, 100)
         }
 
         fn simulate_manual_change(&self, percent: u32) {
@@ -736,9 +733,7 @@ mod tests {
         assert!(bl.recorded_writes().is_empty());
     }
 
-    #[test]
-    fn idle_daemon_rearms_timers_on_config_hot_reload_and_runs_four_stages() {
-        let bl = MockBacklight::available(75);
+    fn arm_and_reload_timers(bl: &Arc<MockBacklight>) -> IdleDaemon {
         let initial_cfg = IdleConfig {
             screensaver_secs: 150,
             dim_percent: 20,
@@ -750,7 +745,7 @@ mod tests {
         let mut daemon = IdleDaemon::with_backlight(
             &initial_cfg,
             PathBuf::from("/tmp/stay-awake"),
-            Arc::clone(&bl) as Arc<dyn BacklightController>,
+            Arc::clone(bl) as Arc<dyn BacklightController>,
         );
         let mut timer_sink = RecordingTimerSink::default();
         daemon.arm_timers(&mut timer_sink);
@@ -787,6 +782,13 @@ mod tests {
                 (IdleNotificationKind::Suspend, 600_000),
             ]
         );
+        daemon
+    }
+
+    #[test]
+    fn idle_daemon_rearms_timers_on_config_hot_reload_and_runs_four_stages() {
+        let bl = MockBacklight::available(75);
+        let mut daemon = arm_and_reload_timers(&bl);
 
         // Execute 4 stages while on AC -> suspend suppressed; then switch to battery -> suspend fires.
         let mut cmd_sink = RecordingCommandSink::default();
