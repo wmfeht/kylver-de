@@ -51,27 +51,18 @@ fn clicking_workspace_pills_and_brand_button_dispatches_expected_actions() {
         ShellAction::ToggleLauncher(None)
     );
 
-    // 4. Right-hand layout chip and window count pill are no longer rendered.
-    assert!(
-        bar.cpu_runtime()
-            .runtime()
-            .state
-            .layout_rect("bar-layout-chip")
-            .is_none(),
-        "bar-layout-chip must not be rendered"
-    );
-    assert!(
-        bar.cpu_runtime()
-            .runtime()
-            .state
-            .layout_rect("bar-window-count")
-            .is_none(),
-        "bar-window-count must not be rendered"
-    );
-
-    // 5. Clicking floating indicator badge queues ShellAction::ToggleFloat(77).
-    click_rect_center(&mut bar, "bar-floating-indicator", &dispatcher);
-    assert_eq!(next_non_tooltip_action(&rx), ShellAction::ToggleFloat(77));
+    // 4. A focused floating window adds no right-hand badges.
+    let state = &bar.cpu_runtime().runtime().state;
+    for key in [
+        "bar-layout-chip",
+        "bar-window-count",
+        "bar-floating-indicator",
+    ] {
+        assert!(
+            state.layout_rect(key).is_none(),
+            "{key} must not be rendered"
+        );
+    }
 }
 
 #[test]
