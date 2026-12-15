@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -83,14 +83,26 @@ impl HostReloadRunner {
     }
 }
 
+fn invalid_reload_name(name: &str) -> bool {
+    name.trim().is_empty() || name.contains(['/', '\\', '\0'])
+}
+
+fn reload_signal(signal: SyncSignalKind) -> Signal {
+    match signal {
+        SyncSignalKind::Usr1 => Signal::USR1,
+        SyncSignalKind::Usr2 => Signal::USR2,
+        SyncSignalKind::Hup => Signal::HUP,
+    }
+}
+
+fn signal_target(pid: u32) -> Option<Pid> {
+    Pid::from_raw(i32::try_from(pid).ok()?)
+}
+
 impl ReloadRunner for HostReloadRunner {
     fn send_signal(&self, process: &str, signal: SyncSignalKind) -> Result<usize, ServiceError> {
         let trimmed = process.trim();
-        if trimmed.is_empty()
-            || trimmed.contains('/')
-            || trimmed.contains('\\')
-            || trimmed.contains('\0')
-        {
+        if invalid_reload_name(trimmed) {
             return Err(ServiceError::InvalidArgs(format!(
                 "invalid reload signal process name `{process}`"
             )));
@@ -101,18 +113,11 @@ impl ReloadRunner for HostReloadRunner {
         let my_pid = std::process::id();
         let matching_pids =
             find_matching_pids_with_uids_in(Path::new("/proc"), trimmed, my_uid, my_euid, my_pid)?;
-        let rustix_sig = match signal {
-            SyncSignalKind::Usr1 => Signal::USR1,
-            SyncSignalKind::Usr2 => Signal::USR2,
-            SyncSignalKind::Hup => Signal::HUP,
-        };
+        let rustix_sig = reload_signal(signal);
 
         let mut signaled = 0usize;
         for pid in matching_pids {
-            let Ok(raw_pid) = i32::try_from(pid) else {
-                continue;
-            };
-            let Some(target_pid) = Pid::from_raw(raw_pid) else {
+            let Some(target_pid) = signal_target(pid) else {
                 continue;
             };
             match kill_process(target_pid, rustix_sig) {
@@ -165,12 +170,7 @@ impl ReloadRunner for HostReloadRunner {
     }
 
     fn run_command(&self, program: &str, args: &[String]) -> Result<(), ServiceError> {
-        if program.trim().is_empty()
-            || program.contains('/')
-            || program.contains('\\')
-            || program.contains('\0')
-            || is_forbidden_shell_program(program)
-        {
+        if invalid_reload_name(program) || is_forbidden_shell_program(program) {
             return Err(ServiceError::PermissionDenied(format!(
                 "refusing to execute forbidden reload program `{program}`"
             )));
@@ -230,15 +230,9 @@ pub fn find_matching_pids_with_uids_in(
     let mut matched = Vec::new();
 
     for entry in entries.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+        let Some(pid) = candidate_pid(&entry, self_pid) else {
             continue;
         };
-        let Ok(pid) = name.parse::<u32>() else {
-            continue;
-        };
-        if pid == 0 || pid == self_pid {
-            continue;
-        }
 
         let pid_dir = entry.path();
         let Ok(comm_raw) = fs::read_to_string(pid_dir.join("comm")) else {
@@ -248,16 +242,23 @@ pub fn find_matching_pids_with_uids_in(
             continue;
         }
 
-        let Ok(status_raw) = fs::read_to_string(pid_dir.join("status")) else {
-            continue;
-        };
-        if parse_proc_status_uids(&status_raw) == Some((expected_real_uid, expected_euid)) {
+        if process_uids(&pid_dir) == Some((expected_real_uid, expected_euid)) {
             matched.push(pid);
         }
     }
 
     matched.sort_unstable();
     Ok(matched)
+}
+
+fn candidate_pid(entry: &fs::DirEntry, self_pid: u32) -> Option<u32> {
+    let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+    (pid != 0 && pid != self_pid).then_some(pid)
+}
+
+fn process_uids(pid_dir: &Path) -> Option<(u32, u32)> {
+    let status = fs::read_to_string(pid_dir.join("status")).ok()?;
+    parse_proc_status_uids(&status)
 }
 
 /// Parses the real UID (first column) and effective UID (second column) from the `Uid:` line of
@@ -285,7 +286,7 @@ pub fn parse_proc_status_real_uid(status: &str) -> Option<u32> {
 #[must_use]
 pub fn format_gsettings_value(value: &SyncScalar) -> String {
     match value {
-        SyncScalar::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
+        SyncScalar::Bool(b) => b.to_string(),
         SyncScalar::Int(i) => i.to_string(),
         SyncScalar::Float(f) => f.to_string(),
         SyncScalar::String(s) => {
@@ -360,29 +361,59 @@ fn unescape_gvariant_single_quoted(raw: &str) -> String {
     out
 }
 
+// Keep draining after reaching the capture limit so the child can finish writing.
+fn drain_pipe(reader: &mut impl Read, cap: usize) -> Vec<u8> {
+    let mut captured = Vec::new();
+    let mut chunk = [0u8; 8192];
+    while let Ok(n) = reader.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        if captured.len() < cap {
+            let take = (cap - captured.len()).min(n);
+            captured.extend_from_slice(&chunk[..take]);
+        }
+    }
+    captured
+}
+
 fn spawn_bounded_pipe_drainer<R: Read + Send + 'static>(
     mut reader: R,
     cap: usize,
 ) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut captured = Vec::new();
-        let mut chunk = [0u8; 8192];
-        loop {
-            match reader.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if captured.len() < cap {
-                        let take = (cap - captured.len()).min(n);
-                        captured.extend_from_slice(&chunk[..take]);
-                    }
-                }
-                Err(_) => break,
-            }
-        }
+        let captured = drain_pipe(&mut reader, cap);
         let _ = tx.send(captured);
     });
     rx
+}
+
+fn receive_output(pipe: Option<mpsc::Receiver<Vec<u8>>>, wait: Duration) -> Vec<u8> {
+    pipe.and_then(|rx| rx.recv_timeout(wait).ok())
+        .unwrap_or_default()
+}
+
+fn wait_for_exit(
+    child: &mut Child,
+    deadline: Instant,
+    program: &str,
+    timeout: Duration,
+) -> Result<ExitStatus, ServiceError> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ServiceError::Config(format!(
+                "command `{program}` timed out after {} ms",
+                timeout.as_millis()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 pub(crate) fn run_direct_command(
@@ -420,40 +451,21 @@ pub(crate) fn run_direct_command(
         .map(|pipe| spawn_bounded_pipe_drainer(pipe, MAX_RELOAD_PIPE_BYTES));
 
     let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait()? {
-            Some(status) => break status,
-            None => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(ServiceError::Config(format!(
-                        "command `{program}` timed out after {} ms",
-                        timeout.as_millis()
-                    )));
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-    };
+    let status = wait_for_exit(&mut child, deadline, program, timeout)?;
 
     let pipe_wait = deadline
         .saturating_duration_since(Instant::now())
         .min(PIPE_EOF_GRACE);
 
     if !status.success() {
-        let stderr_bytes = stderr_rx
-            .and_then(|rx| rx.recv_timeout(pipe_wait).ok())
-            .unwrap_or_default();
+        let stderr_bytes = receive_output(stderr_rx, pipe_wait);
         let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
         return Err(ServiceError::Config(format!(
             "command `{program}` exited with {status}: {stderr}"
         )));
     }
 
-    let stdout_bytes = stdout_rx
-        .and_then(|rx| rx.recv_timeout(pipe_wait).ok())
-        .unwrap_or_default();
+    let stdout_bytes = receive_output(stdout_rx, pipe_wait);
     Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
 }
 
