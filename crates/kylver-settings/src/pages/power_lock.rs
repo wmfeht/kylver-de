@@ -1,23 +1,22 @@
 //! Power & Lock page — power profiles, battery telemetry & charge limit, lid/button actions,
 //! 4-stage idle pipeline, and lock screen appearance.
 
-use std::borrow::Cow;
 use std::rc::Rc;
 
-use kylver_kit::{IconName, KylverLook};
-use kylver_services::{
-    BatteryState, IdleConfig, LidCloseAction, MAX_CHARGE_LIMIT_PERCENT, MIN_CHARGE_LIMIT_PERCENT,
-    PowerButtonAction, PowerTriggerAction,
-};
-use rune::{El, Tx, col, row, text};
+use kylver_kit::KylverLook;
+use kylver_services::{BatteryState, IdleConfig};
+use rune::{El, Tx};
 
 use crate::controls::{
-    BadgeTone, ChoiceOption, ChoiceSpec, DISABLED_OPACITY, OwnedSegmentChoice, PickHandler, Range,
-    RowSpec, badge_pill, battery_pill, card_surface, choice_menu, control_border, group_card,
-    keyed_slider_control, mono_font, option_row, panel_border, readable_accent_ink, row_desc_font,
-    section_heading, segmented_toggles_owned, small_medium_font, switch_row,
+    BadgeTone, OwnedSegmentChoice, PickHandler, RowSpec, badge_pill, group_card, option_row,
+    section_heading, segmented_toggles_owned, switch_row,
 };
+
 use crate::state::SettingsState;
+
+mod actions;
+mod battery;
+mod idle;
 
 /// Always-available searchable keywords for Power & Lock settings present on both desktops and
 /// laptops.
@@ -40,34 +39,24 @@ pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
     if needle.is_empty() || ALWAYS_SEARCH_KEYWORDS.contains(needle) {
         return true;
     }
-    let pl = &state.power_lock;
-    if pl.power.battery.is_present && BATTERY_SEARCH_KEYWORDS.contains(needle) {
-        return true;
-    }
-    if pl.power.battery.is_present
-        && pl.charge_limit_supported
-        && (CHARGE_LIMIT_SEARCH_KEYWORDS.contains(needle)
-            || pl
-                .power
-                .charge_limit
-                .device
-                .as_deref()
-                .is_some_and(|dev| dev.to_ascii_lowercase().contains(needle)))
-    {
-        return true;
-    }
-    if pl.power.power_profiles.profiles.iter().any(|p| {
-        p.to_ascii_lowercase().contains(needle)
-            || format_power_profile_label(p)
-                .to_ascii_lowercase()
-                .contains(needle)
-    }) {
-        return true;
-    }
-    pl.active_inhibitors.iter().any(|inh| {
-        inh.app.to_ascii_lowercase().contains(needle)
-            || inh.reason.to_ascii_lowercase().contains(needle)
-    })
+    battery::matches_search(state, needle)
+        || profile_matches(state, needle)
+        || idle::inhibitor_matches(state, needle)
+}
+
+fn profile_matches(state: &SettingsState, needle: &str) -> bool {
+    state
+        .power_lock
+        .power
+        .power_profiles
+        .profiles
+        .iter()
+        .any(|p| {
+            p.to_ascii_lowercase().contains(needle)
+                || format_power_profile_label(p)
+                    .to_ascii_lowercase()
+                    .contains(needle)
+        })
 }
 
 /// Builds visible Power & Lock page sections filtered by `state.search_query`.
@@ -81,41 +70,42 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     let matches = |keywords: &str| needle.is_empty() || keywords.contains(&needle);
 
     let mut out = Vec::new();
-    let mut first = true;
-
-    if let Some(card) = power_profile_section(state, look, &needle, &matches) {
-        out.push(section_heading(look, "POWER PROFILE", first).key("power-profile-heading"));
-        first = false;
-        out.push(card.key("power-profile-card"));
-    }
-
-    if state.power_lock.power.battery.is_present
-        && let Some(card) = battery_health_section(state, look, &needle, &matches)
-    {
-        out.push(section_heading(look, "BATTERY & HEALTH", first).key("power-battery-heading"));
-        first = false;
-        out.push(card.key("power-battery-card"));
-    }
-
-    if let Some(card) = button_lid_section(state, look, &matches, menu_layer) {
-        out.push(
-            section_heading(look, "POWER BUTTON & LID ACTIONS", first).key("power-actions-heading"),
-        );
-        first = false;
-        out.push(card.key("power-actions-card"));
-    }
-
-    if let Some(card) = idle_pipeline_section(state, look, &needle, &matches) {
-        out.push(section_heading(look, "IDLE PIPELINE", first).key("power-idle-heading"));
-        first = false;
-        out.push(card.key("power-idle-card"));
-    }
-
-    if let Some(card) = lock_appearance_section(state, look, &matches) {
-        out.push(section_heading(look, "LOCK SCREEN APPEARANCE", first).key("power-lock-heading"));
-        out.push(card.key("power-lock-card"));
-    }
-
+    let mut section = |title: &str, heading: &'static str, key: &'static str, card: Option<El>| {
+        if let Some(card) = card {
+            out.push(section_heading(look, title, out.is_empty()).key(heading));
+            out.push(card.key(key));
+        }
+    };
+    section(
+        "POWER PROFILE",
+        "power-profile-heading",
+        "power-profile-card",
+        power_profile_section(state, look, &needle, &matches),
+    );
+    section(
+        "BATTERY & HEALTH",
+        "power-battery-heading",
+        "power-battery-card",
+        battery::section(state, look, &needle, &matches),
+    );
+    section(
+        "POWER BUTTON & LID ACTIONS",
+        "power-actions-heading",
+        "power-actions-card",
+        actions::section(state, look, &matches, menu_layer),
+    );
+    section(
+        "IDLE PIPELINE",
+        "power-idle-heading",
+        "power-idle-card",
+        idle::section(state, look, &needle, &matches),
+    );
+    section(
+        "LOCK SCREEN APPEARANCE",
+        "power-lock-heading",
+        "power-lock-card",
+        lock_appearance_section(state, look, &matches),
+    );
     out
 }
 
@@ -203,21 +193,21 @@ pub fn format_idle_stage_duration(secs: u64) -> String {
 #[must_use]
 pub fn idle_pipeline_ordering_warnings(idle: &IdleConfig) -> Vec<String> {
     let mut warnings = Vec::new();
-    if idle.screensaver_secs > 0 && idle.dpms_secs > 0 && idle.dpms_secs < idle.screensaver_secs {
+    if triggers_early(idle.screensaver_secs, idle.dpms_secs) {
         warnings.push(format!(
             "Display Power Off ({}) triggers before Dim Screen ({}).",
             format_idle_stage_duration(idle.dpms_secs),
             format_idle_stage_duration(idle.screensaver_secs)
         ));
     }
-    if idle.screensaver_secs > 0 && idle.lock_secs > 0 && idle.lock_secs < idle.screensaver_secs {
+    if triggers_early(idle.screensaver_secs, idle.lock_secs) {
         warnings.push(format!(
             "Lock Screen ({}) triggers before Dim Screen ({}).",
             format_idle_stage_duration(idle.lock_secs),
             format_idle_stage_duration(idle.screensaver_secs)
         ));
     }
-    if idle.lock_secs > 0 && idle.suspend_secs > 0 && idle.suspend_secs < idle.lock_secs {
+    if triggers_early(idle.lock_secs, idle.suspend_secs) {
         warnings.push(format!(
             "Auto-Suspend ({}) triggers before Lock Screen ({}).",
             format_idle_stage_duration(idle.suspend_secs),
@@ -227,47 +217,8 @@ pub fn idle_pipeline_ordering_warnings(idle: &IdleConfig) -> Vec<String> {
     warnings
 }
 
-const fn lid_action_label(action: PowerTriggerAction) -> &'static str {
-    match action {
-        PowerTriggerAction::Suspend => "Suspend",
-        PowerTriggerAction::Lock => "Lock",
-        PowerTriggerAction::Nothing => "Do Nothing",
-        PowerTriggerAction::Shutdown => "Shutdown",
-        PowerTriggerAction::Hibernate => "Hibernate",
-        PowerTriggerAction::Ask => "Ask",
-    }
-}
-
-const fn power_button_label(action: PowerTriggerAction) -> &'static str {
-    match action {
-        PowerTriggerAction::Ask => "Ask",
-        PowerTriggerAction::Lock => "Lock",
-        PowerTriggerAction::Suspend => "Suspend",
-        PowerTriggerAction::Shutdown => "Shutdown",
-        PowerTriggerAction::Nothing => "Do Nothing",
-        PowerTriggerAction::Hibernate => "Hibernate",
-    }
-}
-
-const fn trigger_to_lid_close_action(action: PowerTriggerAction) -> LidCloseAction {
-    match action {
-        PowerTriggerAction::Lock => LidCloseAction::LockOnly,
-        PowerTriggerAction::Nothing => LidCloseAction::Ignore,
-        PowerTriggerAction::Suspend
-        | PowerTriggerAction::Hibernate
-        | PowerTriggerAction::Shutdown
-        | PowerTriggerAction::Ask => LidCloseAction::LockAndSuspend,
-    }
-}
-
-const fn trigger_to_power_button_action(action: PowerTriggerAction) -> PowerButtonAction {
-    match action {
-        PowerTriggerAction::Ask => PowerButtonAction::ShowPowerMenu,
-        PowerTriggerAction::Lock => PowerButtonAction::Lock,
-        PowerTriggerAction::Suspend | PowerTriggerAction::Hibernate => PowerButtonAction::Suspend,
-        PowerTriggerAction::Shutdown => PowerButtonAction::Shutdown,
-        PowerTriggerAction::Nothing => PowerButtonAction::Ignore,
-    }
+fn triggers_early(first: u64, next: u64) -> bool {
+    first > 0 && next > 0 && next < first
 }
 
 fn power_profile_section(
@@ -277,13 +228,7 @@ fn power_profile_section(
     matches: &impl Fn(&str) -> bool,
 ) -> Option<El> {
     let profiles = &state.power_lock.power.power_profiles;
-    let profile_dynamic_match = !needle.is_empty()
-        && profiles.profiles.iter().any(|p| {
-            p.to_ascii_lowercase().contains(needle)
-                || format_power_profile_label(p)
-                    .to_ascii_lowercase()
-                    .contains(needle)
-        });
+    let profile_dynamic_match = !needle.is_empty() && profile_matches(state, needle);
 
     if !matches("power profile balanced performance saver efficiency") && !profile_dynamic_match {
         return None;
@@ -327,712 +272,6 @@ fn power_profile_section(
     };
 
     group_card(look, vec![Some(row_el)])
-}
-
-fn battery_health_section(
-    state: &SettingsState,
-    look: &KylverLook,
-    needle: &str,
-    matches: &impl Fn(&str) -> bool,
-) -> Option<El> {
-    let pl = &state.power_lock;
-    let bat = &pl.power.battery;
-    let c = &look.kit.c;
-    let mut rows = Vec::new();
-
-    if matches("power battery status charging discharging percentage watts time remaining") {
-        let pct_u8 = if bat.percentage.is_finite() {
-            bat.percentage.round().clamp(0.0, 100.0) as u8
-        } else {
-            0
-        };
-        let charging = bat.state.is_charging_or_full();
-        let state_tone = match bat.state {
-            BatteryState::Charging | BatteryState::FullyCharged => BadgeTone::Accent,
-            BatteryState::Empty => BadgeTone::Danger,
-            _ => BadgeTone::Muted,
-        };
-
-        let mut telemetry = row()
-            .key("power-battery-telemetry")
-            .gap(8.0)
-            .items_center()
-            .child(battery_pill(look, pct_u8, charging).key("power-battery-pill"))
-            .child(
-                badge_pill(look, format_battery_state(bat.state), state_tone)
-                    .key("power-battery-state-pill"),
-            );
-
-        if bat.energy_rate.is_finite() && bat.energy_rate > 0.05 {
-            telemetry = telemetry.child(
-                text(format!("{:.1} W", bat.energy_rate))
-                    .key("power-battery-watts")
-                    .font(mono_font(look))
-                    .color(c.text_muted),
-            );
-        }
-
-        let time_label = if bat.state == BatteryState::Charging && bat.time_to_full > 0 {
-            Some(format!(
-                "{} to full",
-                format_duration_hm(bat.time_to_full as u64)
-            ))
-        } else if !charging && bat.time_to_empty > 0 {
-            Some(format!(
-                "{} left",
-                format_duration_hm(bat.time_to_empty as u64)
-            ))
-        } else {
-            None
-        };
-        if let Some(time_text) = time_label {
-            telemetry = telemetry.child(
-                text(time_text)
-                    .key("power-battery-time")
-                    .font(small_medium_font(look))
-                    .color(c.text_muted),
-            );
-        }
-
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new(
-                "power-battery-status",
-                "Battery status",
-                "Live charge percentage, power draw, and estimated runtime from UPower.",
-            ),
-            telemetry,
-        )));
-    }
-
-    if matches("power battery health capacity design wear wh") {
-        let health_pct =
-            compute_battery_health_pct(bat.capacity, bat.energy_full, bat.energy_full_design);
-        let mut health_controls = row()
-            .key("power-battery-health-controls")
-            .gap(8.0)
-            .items_center();
-
-        if let Some(pct) = health_pct {
-            let (fill, border, preferred) = if pct >= 80.0 {
-                (c.success.bg, c.success.border, c.success.fg)
-            } else if pct >= 60.0 {
-                (c.warning.bg, c.warning.border, c.warning.fg)
-            } else {
-                (c.danger.bg, c.danger.border, c.danger.fg)
-            };
-            let ink = readable_accent_ink(look, card_surface(look), fill, preferred);
-            let pill = row()
-                .key("power-battery-health-pill")
-                .px(8.0)
-                .py(2.0)
-                .items_center()
-                .radius(look.round(999.0).min(10.0))
-                .fill(fill)
-                .border(1.0, border)
-                .child(
-                    text(format!("{:.0}%", pct.round()))
-                        .font(small_medium_font(look))
-                        .color(ink),
-                );
-            health_controls = health_controls.child(pill);
-        } else {
-            health_controls = health_controls.child(
-                badge_pill(look, "Unknown", BadgeTone::Muted).key("power-battery-health-unknown"),
-            );
-        }
-
-        if bat.energy_full.is_finite()
-            && bat.energy_full > 0.0
-            && bat.energy_full_design.is_finite()
-            && bat.energy_full_design > 0.0
-        {
-            health_controls = health_controls.child(
-                text(format!(
-                    "{:.1} / {:.1} Wh",
-                    bat.energy_full, bat.energy_full_design
-                ))
-                .key("power-battery-energy-wh")
-                .font(mono_font(look))
-                .color(c.text_muted),
-            );
-        }
-
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new(
-                "power-battery-health",
-                "Battery health",
-                "Maximum full-charge capacity relative to original factory design capacity.",
-            ),
-            health_controls,
-        )));
-    }
-
-    let device_match = !needle.is_empty()
-        && pl
-            .power
-            .charge_limit
-            .device
-            .as_deref()
-            .is_some_and(|dev| dev.to_ascii_lowercase().contains(needle));
-    if pl.charge_limit_supported
-        && (matches("power battery charge limit threshold longevity cap percent") || device_match)
-    {
-        let (min_pct, max_pct) = resolve_charge_limit_bounds(
-            pl.power.charge_limit.min_percent,
-            pl.power.charge_limit.max_percent,
-        );
-        let clamped_pct = pl.charge_limit_pct.clamp(min_pct, max_pct);
-        let desc = match pl.power.charge_limit.device.as_deref() {
-            Some(dev) if !dev.is_empty() => format!(
-                "Stop charging {dev} at the configured threshold to preserve long-term battery health."
-            ),
-            _ => "Stop charging at the configured threshold to preserve long-term battery health."
-                .to_owned(),
-        };
-
-        rows.push(Some(switch_row(
-            look,
-            RowSpec::new("power-charge-limit-enabled", "Charge limit", &desc),
-            pl.charge_limit_enabled,
-            |s, on, _| {
-                let pct = s.power_lock.charge_limit_pct;
-                s.power_set_charge_limit(on, pct);
-            },
-        )));
-
-        let mut slider_control = keyed_slider_control(
-            state,
-            look,
-            "power-charge-limit-pct".to_owned(),
-            "Charge limit threshold".to_owned(),
-            f64::from(clamped_pct),
-            Range::new(f64::from(min_pct), f64::from(max_pct), 5.0),
-            "%",
-            move |s, v, _| {
-                let pct = v.round().clamp(f64::from(min_pct), f64::from(max_pct)) as u8;
-                let enabled = s.power_lock.charge_limit_enabled;
-                s.power_set_charge_limit(enabled, pct);
-            },
-        );
-        if !pl.charge_limit_enabled {
-            slider_control = slider_control.layer_opacity(DISABLED_OPACITY);
-        }
-        let slider_desc = format!(
-            "Stop charging at {clamped_pct}% ({min_pct}%–{max_pct}% supported by hardware)."
-        );
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new(
-                "power-charge-limit-pct",
-                "Charge limit threshold",
-                &slider_desc,
-            )
-            .indented()
-            .disabled(!pl.charge_limit_enabled),
-            slider_control,
-        )));
-    }
-
-    group_card(look, rows)
-}
-
-fn compute_battery_health_pct(
-    capacity: f64,
-    energy_full: f64,
-    energy_full_design: f64,
-) -> Option<f64> {
-    if capacity.is_finite() && capacity > 0.0 {
-        return Some(capacity.clamp(0.0, 100.0));
-    }
-    if energy_full.is_finite()
-        && energy_full > 0.0
-        && energy_full_design.is_finite()
-        && energy_full_design > 0.0
-    {
-        return Some((energy_full / energy_full_design * 100.0).clamp(0.0, 100.0));
-    }
-    None
-}
-
-fn resolve_charge_limit_bounds(raw_min: u8, raw_max: u8) -> (u8, u8) {
-    let min = if (MIN_CHARGE_LIMIT_PERCENT..MAX_CHARGE_LIMIT_PERCENT).contains(&raw_min) {
-        raw_min
-    } else {
-        MIN_CHARGE_LIMIT_PERCENT
-    };
-    let max = if raw_max > min && raw_max <= MAX_CHARGE_LIMIT_PERCENT {
-        raw_max
-    } else {
-        MAX_CHARGE_LIMIT_PERCENT
-    };
-    (min, max)
-}
-
-fn button_lid_section(
-    state: &SettingsState,
-    look: &KylverLook,
-    matches: &impl Fn(&str) -> bool,
-    menu_layer: &mut Vec<El>,
-) -> Option<El> {
-    let power_cfg = &state.shell_config.power;
-    let mut rows = Vec::new();
-
-    const LID_CHOICES: [PowerTriggerAction; 4] = [
-        PowerTriggerAction::Suspend,
-        PowerTriggerAction::Lock,
-        PowerTriggerAction::Nothing,
-        PowerTriggerAction::Shutdown,
-    ];
-
-    if matches("power lid close battery clamshell suspend lock shutdown nothing") {
-        let current = power_cfg.lid_close_battery;
-        let options: Vec<ChoiceOption> = LID_CHOICES
-            .into_iter()
-            .map(|action| {
-                ChoiceOption::new(lid_action_label(action), current == action, move |s, _| {
-                    s.update_shell_config(|cfg| {
-                        cfg.power.lid_close_battery = action;
-                        cfg.lock.lid_close_action = trigger_to_lid_close_action(action);
-                    });
-                })
-            })
-            .collect();
-        let control = choice_menu(
-            state,
-            look,
-            ChoiceSpec {
-                id: Cow::Borrowed("power-lid-close-battery"),
-                title: Cow::Borrowed("Lid close on battery"),
-                current: lid_action_label(current).to_owned(),
-                disabled: false,
-                options,
-            },
-            menu_layer,
-        );
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new(
-                "power-lid-close-battery",
-                "Lid close on battery",
-                "Action triggered when closing the laptop lid while running on battery.",
-            ),
-            control,
-        )));
-    }
-
-    if matches("power lid close ac plugged clamshell suspend lock shutdown nothing") {
-        let current = power_cfg.lid_close_ac;
-        let options: Vec<ChoiceOption> = LID_CHOICES
-            .into_iter()
-            .map(|action| {
-                ChoiceOption::new(lid_action_label(action), current == action, move |s, _| {
-                    s.update_shell_config(|cfg| {
-                        cfg.power.lid_close_ac = action;
-                    });
-                })
-            })
-            .collect();
-        let control = choice_menu(
-            state,
-            look,
-            ChoiceSpec {
-                id: Cow::Borrowed("power-lid-close-ac"),
-                title: Cow::Borrowed("Lid close on AC"),
-                current: lid_action_label(current).to_owned(),
-                disabled: false,
-                options,
-            },
-            menu_layer,
-        );
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new(
-                "power-lid-close-ac",
-                "Lid close on AC",
-                "Action triggered when closing the laptop lid while connected to AC power.",
-            ),
-            control,
-        )));
-    }
-
-    if matches("power button key hardware ask menu lock suspend shutdown nothing") {
-        const BUTTON_CHOICES: [PowerTriggerAction; 5] = [
-            PowerTriggerAction::Ask,
-            PowerTriggerAction::Lock,
-            PowerTriggerAction::Suspend,
-            PowerTriggerAction::Shutdown,
-            PowerTriggerAction::Nothing,
-        ];
-        let current = power_cfg.power_button;
-        let options: Vec<ChoiceOption> = BUTTON_CHOICES
-            .into_iter()
-            .map(|action| {
-                ChoiceOption::new(
-                    power_button_label(action),
-                    current == action,
-                    move |s, _| {
-                        s.update_shell_config(|cfg| {
-                            cfg.power.power_button = action;
-                            cfg.lock.power_button_action = trigger_to_power_button_action(action);
-                        });
-                    },
-                )
-            })
-            .collect();
-        let control = choice_menu(
-            state,
-            look,
-            ChoiceSpec {
-                id: Cow::Borrowed("power-button-action"),
-                title: Cow::Borrowed("Power button"),
-                current: power_button_label(current).to_owned(),
-                disabled: false,
-                options,
-            },
-            menu_layer,
-        );
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new(
-                "power-button-action",
-                "Power button",
-                "Action triggered when pressing the hardware power button.",
-            ),
-            control,
-        )));
-    }
-
-    group_card(look, rows)
-}
-
-fn idle_pipeline_section(
-    state: &SettingsState,
-    look: &KylverLook,
-    needle: &str,
-    matches: &impl Fn(&str) -> bool,
-) -> Option<El> {
-    let pl = &state.power_lock;
-    let idle = &state.shell_config.idle;
-    let c = &look.kit.c;
-    let mut rows = Vec::new();
-
-    let inhibitor_match = !needle.is_empty()
-        && pl.active_inhibitors.iter().any(|inh| {
-            inh.app.to_ascii_lowercase().contains(needle)
-                || inh.reason.to_ascii_lowercase().contains(needle)
-        });
-
-    if matches("power idle stay awake inhibit inhibitor caffeine sleep") || inhibitor_match {
-        rows.push(Some(switch_row(
-            look,
-            RowSpec::new(
-                "power-stay-awake",
-                "Stay awake",
-                "Inhibit automatic screen dimming, display power-off, locking, and suspend.",
-            ),
-            pl.stay_awake,
-            |s, on, _| s.power_set_stay_awake(on),
-        )));
-
-        if !pl.active_inhibitors.is_empty() {
-            let count = pl.active_inhibitors.len();
-            let count_label = if count == 1 {
-                "1 active inhibitor".to_owned()
-            } else {
-                format!("{count} active inhibitors")
-            };
-            let fill = look.kit.alpha(c.bg_accent, 0.14);
-            let border = look.kit.alpha(c.bg_accent, 0.40);
-            let ink = readable_accent_ink(look, card_surface(look), fill, c.text_accent);
-
-            let mut badges = row().gap(6.0).items_center().child(
-                row()
-                    .key("power-inhibitor-count-pill")
-                    .px(8.0)
-                    .py(2.0)
-                    .items_center()
-                    .radius(look.round(999.0).min(10.0))
-                    .fill(fill)
-                    .border(1.0, border)
-                    .child(text(count_label).font(small_medium_font(look)).color(ink)),
-            );
-
-            for (idx, inh) in pl.active_inhibitors.iter().take(4).enumerate() {
-                let label = if inh.reason.trim().is_empty() {
-                    inh.app.clone()
-                } else {
-                    format!("{} · {}", inh.app, inh.reason)
-                };
-                badges = badges.child(
-                    row()
-                        .key(format!("power-inhibitor-app-{idx}"))
-                        .px(8.0)
-                        .py(2.0)
-                        .items_center()
-                        .radius(look.round(999.0).min(10.0))
-                        .fill(look.fill.muted)
-                        .border(1.0, panel_border(look))
-                        .child(
-                            text(label)
-                                .font(small_medium_font(look))
-                                .color(c.text_muted),
-                        ),
-                );
-            }
-
-            rows.push(Some(option_row(
-                look,
-                RowSpec::new(
-                    "power-active-inhibitors",
-                    "Active app inhibitors",
-                    "Applications currently holding org.freedesktop.ScreenSaver inhibit leases.",
-                )
-                .indented(),
-                badges,
-            )));
-        }
-    }
-
-    if matches("power idle pipeline dim screensaver dpms display off lock suspend sleep timeout") {
-        rows.push(Some(idle_progression_row(look, idle)));
-    }
-
-    if matches("power idle pipeline dim screen screensaver timeout seconds") {
-        let dim_desc = if idle.screensaver_secs == 0 {
-            "Dim display brightness after inactivity (currently Disabled; 0 = Disabled).".to_owned()
-        } else {
-            format!(
-                "Dim display brightness after {} of inactivity (0 = Disabled).",
-                format_idle_stage_duration(idle.screensaver_secs)
-            )
-        };
-        let slider = keyed_slider_control(
-            state,
-            look,
-            "power-idle-dim-secs".to_owned(),
-            "Dim screen".to_owned(),
-            idle.screensaver_secs as f64,
-            Range::new(0.0, 3600.0, 15.0),
-            "s",
-            |s, v, _| s.set_screensaver_timeout_secs(v.round().max(0.0) as u64),
-        );
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new("power-idle-dim-secs", "Dim screen", &dim_desc),
-            slider,
-        )));
-    }
-
-    if matches("power idle pipeline dpms display power off blank timeout seconds") {
-        let dpms_desc = if idle.dpms_secs == 0 {
-            "Turn displays off via DPMS after inactivity (currently Disabled; 0 = Disabled)."
-                .to_owned()
-        } else {
-            format!(
-                "Turn displays off via DPMS after {} of inactivity (0 = Disabled).",
-                format_idle_stage_duration(idle.dpms_secs)
-            )
-        };
-        let slider = keyed_slider_control(
-            state,
-            look,
-            "power-idle-dpms-secs".to_owned(),
-            "Display power off (DPMS)".to_owned(),
-            idle.dpms_secs as f64,
-            Range::new(0.0, 3600.0, 15.0),
-            "s",
-            |s, v, _| s.set_dpms_timeout_secs(v.round().max(0.0) as u64),
-        );
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new(
-                "power-idle-dpms-secs",
-                "Display power off (DPMS)",
-                &dpms_desc,
-            ),
-            slider,
-        )));
-    }
-
-    if matches("power idle pipeline lock screen timeout seconds") {
-        let lock_desc = if idle.lock_secs == 0 {
-            "Lock the session automatically after inactivity (currently Disabled; 0 = Disabled)."
-                .to_owned()
-        } else {
-            format!(
-                "Lock the session automatically after {} of inactivity (0 = Disabled).",
-                format_idle_stage_duration(idle.lock_secs)
-            )
-        };
-        let slider = keyed_slider_control(
-            state,
-            look,
-            "power-idle-lock-secs".to_owned(),
-            "Lock screen".to_owned(),
-            idle.lock_secs as f64,
-            Range::new(0.0, 7200.0, 30.0),
-            "s",
-            |s, v, _| s.set_lock_timeout_secs(v.round().max(0.0) as u64),
-        );
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new("power-idle-lock-secs", "Lock screen", &lock_desc),
-            slider,
-        )));
-    }
-
-    if matches("power idle pipeline auto suspend sleep timeout seconds") {
-        let suspend_desc = if idle.suspend_secs == 0 {
-            "Suspend the system automatically after inactivity (currently Disabled; 0 = Disabled)."
-                .to_owned()
-        } else {
-            format!(
-                "Suspend the system automatically after {} of inactivity (0 = Disabled).",
-                format_idle_stage_duration(idle.suspend_secs)
-            )
-        };
-        let slider = keyed_slider_control(
-            state,
-            look,
-            "power-idle-suspend-secs".to_owned(),
-            "Auto-suspend".to_owned(),
-            idle.suspend_secs as f64,
-            Range::new(0.0, 14_400.0, 60.0),
-            "s",
-            |s, v, _| s.set_suspend_timeout_secs(v.round().max(0.0) as u64),
-        );
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new("power-idle-suspend-secs", "Auto-suspend", &suspend_desc),
-            slider,
-        )));
-
-        if pl.power.battery.is_present {
-            rows.push(Some(switch_row(
-                look,
-                RowSpec::new(
-                    "power-idle-suspend-battery-only",
-                    "Auto-suspend only on battery",
-                    "Skip automatic idle suspend while connected to AC power.",
-                )
-                .indented()
-                .disabled(idle.suspend_secs == 0),
-                idle.suspend_on_battery_only,
-                |s, on, _| s.set_suspend_on_battery_only(on),
-            )));
-        }
-    }
-
-    group_card(look, rows)
-}
-
-fn idle_progression_row(look: &KylverLook, idle: &IdleConfig) -> El {
-    let kit = &look.kit;
-    let c = &kit.c;
-    let stages = [
-        ("Dim", idle.screensaver_secs),
-        ("Display Off", idle.dpms_secs),
-        ("Lock", idle.lock_secs),
-        ("Suspend", idle.suspend_secs),
-    ];
-
-    let active_fill = kit.alpha(c.bg_accent, 0.16);
-    let active_border = kit.alpha(c.bg_accent, 0.45);
-    let active_ink = readable_accent_ink(look, card_surface(look), active_fill, c.text_accent);
-
-    let mut strip = row()
-        .key("power-idle-progression-strip")
-        .gap(6.0)
-        .items_center();
-
-    for (idx, (stage_label, secs)) in stages.iter().enumerate() {
-        if idx > 0 {
-            strip = strip.child(
-                text("\u{2192}")
-                    .key(format!("power-idle-stage-arrow-{idx}"))
-                    .font(small_medium_font(look))
-                    .color(c.text_muted),
-            );
-        }
-        let enabled = *secs > 0;
-        let pill_text = if enabled {
-            format!("{stage_label} {}", format_idle_stage_duration(*secs))
-        } else {
-            format!("{stage_label} Off")
-        };
-        let mut pill = row()
-            .key(format!("power-idle-stage-{idx}"))
-            .px(8.0)
-            .py(3.0)
-            .items_center()
-            .radius(look.round(999.0).min(10.0))
-            .fill(if enabled {
-                active_fill
-            } else {
-                look.fill.muted
-            })
-            .border(
-                1.0,
-                if enabled {
-                    active_border
-                } else {
-                    control_border(look)
-                },
-            )
-            .child(
-                text(pill_text)
-                    .font(small_medium_font(look))
-                    .color(if enabled { active_ink } else { c.text_muted }),
-            );
-        if !enabled {
-            pill = pill.layer_opacity(DISABLED_OPACITY);
-        }
-        strip = strip.child(pill);
-    }
-
-    let mut container = col()
-        .key("power-idle-progression-row")
-        .w_full()
-        .px(18.0)
-        .py(12.0)
-        .gap(8.0)
-        .child(
-            text("Idle progression")
-                .key("power-idle-progression-label")
-                .font(small_medium_font(look))
-                .color(c.text_muted),
-        )
-        .child(strip);
-
-    let warnings = idle_pipeline_ordering_warnings(idle);
-    if !warnings.is_empty() {
-        let warn_ink = readable_accent_ink(look, card_surface(look), c.warning.bg, c.warning.fg);
-        container = container.child(
-            row()
-                .key("power-idle-order-warning")
-                .w_full()
-                .px(12.0)
-                .py(8.0)
-                .gap(8.0)
-                .items_center()
-                .radius(look.round(8.0))
-                .fill(c.warning.bg)
-                .border(1.0, c.warning.border)
-                .child(look.icon_el(IconName::Warning, 14.0, warn_ink))
-                .child(
-                    text(warnings.join(" "))
-                        .font(row_desc_font(look))
-                        .color(warn_ink)
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(0.0),
-                ),
-        );
-    }
-
-    container
 }
 
 fn lock_appearance_section(
@@ -1280,37 +519,52 @@ mod tests {
             );
         }
 
+        assert_without_charge_limit(&mut state);
+        assert_desktop_search(&mut state);
+
+        // 4. Unrelated query returns false and empty build.
+        assert!(!matches_search(&state, "zzzz-nonexistent-power-999"));
+        state
+            .search_query
+            .replace_text("zzzz-nonexistent-power-999".to_owned());
+        let mut menu_layer = Vec::new();
+        assert!(build(&state, &mut menu_layer).is_empty());
+    }
+
+    fn assert_without_charge_limit(state: &mut SettingsState) {
         // 2. Laptop with battery but WITHOUT charge limit: battery/health match, charge-limit
         //    keywords and device do not, and matches_search agrees 100% with build().
         state.power_lock.charge_limit_supported = false;
         for query in ["battery", "health", "power button", "lock screen", "dpms"] {
             assert!(
-                matches_search(&state, query),
+                matches_search(state, query),
                 "laptop without charge limit must match `{query}`"
             );
             state.search_query.replace_text(query.to_owned());
             let mut menu_layer = Vec::new();
-            assert!(!build(&state, &mut menu_layer).is_empty());
+            assert!(!build(state, &mut menu_layer).is_empty());
         }
         for query in ["charge", "limit", "threshold", "charge limit", "bat0"] {
             assert!(
-                !matches_search(&state, query),
+                !matches_search(state, query),
                 "laptop without charge limit must NOT match `{query}`"
             );
             state.search_query.replace_text(query.to_owned());
             let mut menu_layer = Vec::new();
-            assert!(build(&state, &mut menu_layer).is_empty());
+            assert!(build(state, &mut menu_layer).is_empty());
         }
         for word in SEARCH_KEYWORDS.split_whitespace() {
             state.search_query.replace_text(word.to_owned());
             let mut menu_layer = Vec::new();
             assert_eq!(
-                matches_search(&state, word),
-                !build(&state, &mut menu_layer).is_empty(),
+                matches_search(state, word),
+                !build(state, &mut menu_layer).is_empty(),
                 "search consistency mismatch on laptop-without-limit for `{word}`"
             );
         }
+    }
 
+    fn assert_desktop_search(state: &mut SettingsState) {
         // 3. Desktop without battery: battery, health, and charge-limit queries all return false
         //    and build empty, while always-available queries match and render.
         state.power_lock.power.battery.is_present = false;
@@ -1325,12 +579,12 @@ mod tests {
             "bat0",
         ] {
             assert!(
-                !matches_search(&state, query),
+                !matches_search(state, query),
                 "desktop without battery must NOT match `{query}`"
             );
             state.search_query.replace_text(query.to_owned());
             let mut menu_layer = Vec::new();
-            assert!(build(&state, &mut menu_layer).is_empty());
+            assert!(build(state, &mut menu_layer).is_empty());
         }
         for query in [
             "power button",
@@ -1341,30 +595,22 @@ mod tests {
             "blur",
         ] {
             assert!(
-                matches_search(&state, query),
+                matches_search(state, query),
                 "desktop without battery must match `{query}`"
             );
             state.search_query.replace_text(query.to_owned());
             let mut menu_layer = Vec::new();
-            assert!(!build(&state, &mut menu_layer).is_empty());
+            assert!(!build(state, &mut menu_layer).is_empty());
         }
         for word in SEARCH_KEYWORDS.split_whitespace() {
             state.search_query.replace_text(word.to_owned());
             let mut menu_layer = Vec::new();
             assert_eq!(
-                matches_search(&state, word),
-                !build(&state, &mut menu_layer).is_empty(),
+                matches_search(state, word),
+                !build(state, &mut menu_layer).is_empty(),
                 "search consistency mismatch on desktop for `{word}`"
             );
         }
-
-        // 4. Unrelated query returns false and empty build.
-        assert!(!matches_search(&state, "zzzz-nonexistent-power-999"));
-        state
-            .search_query
-            .replace_text("zzzz-nonexistent-power-999".to_owned());
-        let mut menu_layer = Vec::new();
-        assert!(build(&state, &mut menu_layer).is_empty());
     }
 
     #[test]
