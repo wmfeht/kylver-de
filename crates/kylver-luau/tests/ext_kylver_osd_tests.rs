@@ -11,58 +11,14 @@ use kylver_luau::{
 };
 use serde_json::{Value, json};
 
-#[derive(Default)]
-struct OsdMockState {
-    seeded_initial: bool,
-    ui_commands: Vec<UiCommand>,
+enum Startup {
+    Offline,
+    Seeded,
 }
 
-#[derive(Default)]
-struct OsdMockBridge {
-    state: Mutex<OsdMockState>,
-}
-
-impl OsdMockBridge {
-    fn with_seeded_baselines() -> Self {
-        Self {
-            state: Mutex::new(OsdMockState {
-                seeded_initial: true,
-                ui_commands: Vec::new(),
-            }),
-        }
-    }
-
-    fn with_offline_startup() -> Self {
-        Self {
-            state: Mutex::new(OsdMockState {
-                seeded_initial: false,
-                ui_commands: Vec::new(),
-            }),
-        }
-    }
-
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, OsdMockState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-}
-
-impl HostBridge for OsdMockBridge {
-    fn ui_command(&self, _ext_id: &str, command: UiCommand) -> HostResult<Value> {
-        self.lock_state().ui_commands.push(command);
-        Ok(json!({ "ok": true }))
-    }
-
-    fn service_call(
-        &self,
-        _ext_id: &str,
-        domain: ServiceDomain,
-        method: &str,
-        _params: Value,
-    ) -> HostResult<Value> {
-        let seeded = self.lock_state().seeded_initial;
-        if !seeded {
+impl Startup {
+    fn snapshot(&self, domain: ServiceDomain, method: &str) -> HostResult<Value> {
+        if matches!(self, Self::Offline) {
             return match (domain, method) {
                 (ServiceDomain::PipeWire, "audio_status" | "snapshot" | "state") => Ok(json!({
                     "available": false,
@@ -112,7 +68,7 @@ impl HostBridge for OsdMockBridge {
                 "target_night_kelvin": 4000,
             })),
             (ServiceDomain::Compositor, "snapshot") => {
-                Ok(sample_compositor(0, "US", "English (US)", false, false))
+                Ok(sample_compositor((0, "US", "English (US)"), false, false))
             }
             (ServiceDomain::Power, "state") => Ok(sample_power("balanced")),
             _ => Ok(json!({ "ok": true })),
@@ -152,34 +108,25 @@ fn sample_pipewire(sink_pct: u32, sink_muted: bool, src_pct: u32, src_muted: boo
     })
 }
 
-fn sample_monitor(
-    display_avail: bool,
-    display_pct: u32,
-    kbd_avail: bool,
-    kbd_pct: u32,
-    nl_enabled: bool,
-    nl_kelvin: u32,
-) -> Value {
+fn sample_monitor(display: Option<u32>, keyboard: Option<u32>, night_light: Option<u32>) -> Value {
     json!({
         "display_backlight": {
-            "available": display_avail,
-            "percent": display_pct,
+            "available": display.is_some(),
+            "percent": display.unwrap_or(0),
             "device": "intel_backlight"
         },
         "kbd_backlight": {
-            "available": kbd_avail,
-            "percent": kbd_pct,
+            "available": keyboard.is_some(),
+            "percent": keyboard.unwrap_or(0),
             "device": "tpacpi::kbd_backlight"
         },
-        "night_light_enabled": nl_enabled,
-        "night_light_kelvin": nl_kelvin
+        "night_light_enabled": night_light.is_some(),
+        "night_light_kelvin": night_light.unwrap_or(4000)
     })
 }
 
 fn sample_compositor(
-    layout_idx: u32,
-    layout_short: &str,
-    layout_name: &str,
+    (layout_idx, layout_short, layout_name): (u32, &str, &str),
     caps_lock: bool,
     num_lock: bool,
 ) -> Value {
@@ -221,7 +168,36 @@ fn bundled_extensions_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions")
 }
 
-fn load_manager(bridge: Arc<OsdMockBridge>) -> ExtensionManager {
+struct OsdMockBridge {
+    startup: Startup,
+    ui_commands: Mutex<Vec<UiCommand>>,
+}
+
+impl HostBridge for OsdMockBridge {
+    fn ui_command(&self, _ext_id: &str, command: UiCommand) -> HostResult<Value> {
+        self.ui_commands
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(command);
+        Ok(json!({ "ok": true }))
+    }
+
+    fn service_call(
+        &self,
+        _ext_id: &str,
+        domain: ServiceDomain,
+        method: &str,
+        _params: Value,
+    ) -> HostResult<Value> {
+        self.startup.snapshot(domain, method)
+    }
+}
+
+fn load_manager(startup: Startup) -> ExtensionManager {
+    let bridge = Arc::new(OsdMockBridge {
+        startup,
+        ui_commands: Mutex::new(Vec::new()),
+    });
     let mut mgr = ExtensionManager::with_dirs(
         bridge as Arc<dyn HostBridge>,
         Some(bundled_extensions_dir()),
@@ -282,14 +258,13 @@ fn find_node_by_key<'a>(node: &'a ViewNode, target_key: &str) -> Option<&'a View
     }
 }
 
-fn assert_pill_parts<'a>(
-    tree: &'a ViewNode,
-    expected_glyph: &str,
-    expected_label: &str,
+#[track_caller]
+fn assert_pill_parts(
+    tree: &ViewNode,
+    (expected_glyph, expected_label): (&str, &str),
     expected_border: &str,
-    expected_readout: Option<&str>,
-    expected_bar_color: Option<&str>,
-) -> &'a ViewNode {
+    meter: Option<(&str, &str)>,
+) {
     let Some(pill) = find_node_by_key(tree, "osd-pill") else {
         panic!("expected osd-pill node in tree: {tree:?}");
     };
@@ -315,19 +290,22 @@ fn assert_pill_parts<'a>(
     };
     assert_eq!(label, expected_label);
 
-    match expected_readout {
-        Some(readout) => {
+    assert_meter(tree, expected_label, meter);
+}
+
+#[track_caller]
+fn assert_meter(tree: &ViewNode, expected_label: &str, meter: Option<(&str, &str)>) {
+    match meter {
+        Some((readout, want_bar_color)) => {
             let Some(ViewNode::Progress { color, .. }) = find_node_by_key(tree, "osd-progress")
             else {
                 panic!("expected Progress bar for `{expected_label}`");
             };
-            if let Some(want_bar_color) = expected_bar_color {
-                assert_eq!(
-                    color.as_deref(),
-                    Some(want_bar_color),
-                    "unexpected progress bar color for `{expected_label}`"
-                );
-            }
+            assert_eq!(
+                color.as_deref(),
+                Some(want_bar_color),
+                "unexpected progress bar color for `{expected_label}`"
+            );
             let Some(ViewNode::Text { text: pct_text, .. }) = find_node_by_key(tree, "osd-percent")
             else {
                 panic!("expected osd-percent readout for `{expected_label}`");
@@ -345,8 +323,24 @@ fn assert_pill_parts<'a>(
             );
         }
     }
+}
 
-    pill
+#[track_caller]
+fn assert_updates(mgr: &mut ExtensionManager, topic: &str, snapshot: Value) {
+    let updated = mgr.deliver_event(topic, snapshot);
+    assert!(
+        updated.iter().any(|id| id == "kylver.osd"),
+        "expected {topic} to update the OSD"
+    );
+}
+
+#[track_caller]
+fn assert_ignored(mgr: &mut ExtensionManager, topic: &str, snapshot: Value) {
+    let updated = mgr.deliver_event(topic, snapshot);
+    assert!(
+        !updated.iter().any(|id| id == "kylver.osd"),
+        "unexpected OSD update for {topic}"
+    );
 }
 
 fn assert_auto_dismisses(mgr: &mut ExtensionManager, ctx: &OverlayCtx) {
@@ -378,8 +372,7 @@ fn assert_osd_healthy(mgr: &ExtensionManager) {
 
 #[test]
 fn osd_manifest_declares_all_capabilities_defaults_and_settings_schema() {
-    let bridge = Arc::new(OsdMockBridge::with_seeded_baselines());
-    let mgr = load_manager(bridge);
+    let mgr = load_manager(Startup::Seeded);
 
     let Some(manifest) = mgr.extension_manifest("kylver.osd") else {
         panic!("kylver.osd manifest must exist");
@@ -423,150 +416,99 @@ fn osd_manifest_declares_all_capabilities_defaults_and_settings_schema() {
     assert_osd_healthy(&mgr);
 }
 
+fn check_silent_hydration_and_replay(mgr: &mut ExtensionManager, ctx: &OverlayCtx) {
+    // 1. Initial hydration across every single domain must emit ZERO OSD pills.
+    let initial = [
+        ("pipewire.changed", sample_pipewire(65, false, 75, false)),
+        ("monitor.changed", sample_monitor(Some(70), Some(50), None)),
+        (
+            "compositor.changed",
+            sample_compositor((0, "US", "English (US)"), false, false),
+        ),
+        ("power.changed", sample_power("balanced")),
+    ];
+    for (topic, snapshot) in &initial {
+        assert_ignored(mgr, topic, snapshot.clone());
+        assert!(mgr.render_hud("kylver.osd", ctx).is_none());
+    }
+
+    // 2. Identical duplicate snapshots must also emit ZERO OSD pills.
+    for (topic, snapshot) in initial {
+        assert_ignored(mgr, topic, snapshot);
+    }
+    assert!(mgr.render_hud("kylver.osd", ctx).is_none());
+}
+
 #[test]
 fn osd_initial_hydration_reconnect_and_duplicate_snapshots_suppress_spurious_pills() {
-    let bridge = Arc::new(OsdMockBridge::with_offline_startup());
-    let mut mgr = load_manager(bridge);
+    let mut mgr = load_manager(Startup::Offline);
     let ctx = default_overlay_ctx();
 
     assert!(
         mgr.render_hud("kylver.osd", &ctx).is_none(),
         "OSD must start hidden"
     );
-
-    // 1. Initial hydration across every single domain must emit ZERO OSD pills.
-    let pw_init = sample_pipewire(65, false, 75, false);
-    let mon_init = sample_monitor(true, 70, true, 50, false, 4000);
-    let comp_init = sample_compositor(0, "US", "English (US)", false, false);
-    let pow_init = sample_power("balanced");
-
-    assert!(
-        !mgr.deliver_event("pipewire.changed", pw_init.clone())
-            .iter()
-            .any(|id| id == "kylver.osd")
-    );
-    assert!(mgr.render_hud("kylver.osd", &ctx).is_none());
-
-    assert!(
-        !mgr.deliver_event("monitor.changed", mon_init.clone())
-            .iter()
-            .any(|id| id == "kylver.osd")
-    );
-    assert!(mgr.render_hud("kylver.osd", &ctx).is_none());
-
-    assert!(
-        !mgr.deliver_event("compositor.changed", comp_init.clone())
-            .iter()
-            .any(|id| id == "kylver.osd")
-    );
-    assert!(mgr.render_hud("kylver.osd", &ctx).is_none());
-
-    assert!(
-        !mgr.deliver_event("power.changed", pow_init.clone())
-            .iter()
-            .any(|id| id == "kylver.osd")
-    );
-    assert!(mgr.render_hud("kylver.osd", &ctx).is_none());
-
-    // 2. Identical duplicate snapshots must also emit ZERO OSD pills.
-    assert!(
-        !mgr.deliver_event("pipewire.changed", pw_init)
-            .iter()
-            .any(|id| id == "kylver.osd")
-    );
-    assert!(
-        !mgr.deliver_event("monitor.changed", mon_init)
-            .iter()
-            .any(|id| id == "kylver.osd")
-    );
-    assert!(
-        !mgr.deliver_event("compositor.changed", comp_init)
-            .iter()
-            .any(|id| id == "kylver.osd")
-    );
-    assert!(
-        !mgr.deliver_event("power.changed", pow_init)
-            .iter()
-            .any(|id| id == "kylver.osd")
-    );
-    assert!(mgr.render_hud("kylver.osd", &ctx).is_none());
+    check_silent_hydration_and_replay(&mut mgr, &ctx);
 
     // 3. Service disconnect (available: false / connected: false) followed by reconnect with
     //    changed baselines must suppress spurious reconnect OSD flashes across every domain.
-    assert!(
-        !mgr.deliver_event(
-            "pipewire.changed",
-            json!({ "available": false, "sinks": [], "sources": [] })
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
+    assert_ignored(
+        &mut mgr,
+        "pipewire.changed",
+        json!({ "available": false, "sinks": [], "sources": [] }),
     );
-    assert!(
-        !mgr.deliver_event("pipewire.changed", sample_pipewire(82, true, 40, true))
-            .iter()
-            .any(|id| id == "kylver.osd")
+    assert_ignored(
+        &mut mgr,
+        "pipewire.changed",
+        sample_pipewire(82, true, 40, true),
     );
     assert!(mgr.render_hud("kylver.osd", &ctx).is_none());
 
-    assert!(
-        !mgr.deliver_event(
-            "monitor.changed",
-            sample_monitor(false, 0, false, 0, false, 4000)
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
+    assert_ignored(
+        &mut mgr,
+        "monitor.changed",
+        sample_monitor(None, None, None),
     );
-    assert!(
-        !mgr.deliver_event(
-            "monitor.changed",
-            sample_monitor(true, 90, true, 25, false, 4000)
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
+    assert_ignored(
+        &mut mgr,
+        "monitor.changed",
+        sample_monitor(Some(90), Some(25), None),
     );
     assert!(mgr.render_hud("kylver.osd", &ctx).is_none());
 
-    assert!(
-        !mgr.deliver_event("compositor.changed", json!({ "connected": false }))
-            .iter()
-            .any(|id| id == "kylver.osd")
+    assert_ignored(
+        &mut mgr,
+        "compositor.changed",
+        json!({ "connected": false }),
     );
-    assert!(
-        !mgr.deliver_event(
-            "compositor.changed",
-            sample_compositor(1, "DE", "German", true, true)
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
+    assert_ignored(
+        &mut mgr,
+        "compositor.changed",
+        sample_compositor((1, "DE", "German"), true, true),
     );
     assert!(mgr.render_hud("kylver.osd", &ctx).is_none());
 
-    assert!(!mgr.deliver_event("power.changed", json!({ "available": true, "power_profiles": { "available": false, "active_profile": "", "profiles": [] } })).iter().any(|id| id == "kylver.osd"));
-    assert!(
-        !mgr.deliver_event("power.changed", sample_power("performance"))
-            .iter()
-            .any(|id| id == "kylver.osd")
+    assert_ignored(
+        &mut mgr,
+        "power.changed",
+        json!({ "available": true, "power_profiles": { "available": false, "active_profile": "", "profiles": [] } }),
     );
+    assert_ignored(&mut mgr, "power.changed", sample_power("performance"));
     assert!(mgr.render_hud("kylver.osd", &ctx).is_none());
 
     // 4. Subsequent real change after reconnect MUST now show an OSD pill cleanly.
-    assert!(
-        mgr.deliver_event("power.changed", sample_power("power-saver"))
-            .iter()
-            .any(|id| id == "kylver.osd")
-    );
+    assert_updates(&mut mgr, "power.changed", sample_power("power-saver"));
     let Some(tree) = mgr.render_hud("kylver.osd", &ctx) else {
         panic!("expected Power Saver pill after post-reconnect real change");
     };
-    assert_pill_parts(&tree, "󰌪", "Power Saver", "accent", None, None);
+    assert_pill_parts(&tree, ("󰌪", "Power Saver"), "accent", None);
 
     assert_osd_healthy(&mgr);
 }
 
 #[test]
 fn osd_reactive_domains_render_pills_and_auto_dismiss_after_timeout() {
-    let bridge = Arc::new(OsdMockBridge::with_seeded_baselines());
-    let mut mgr = load_manager(bridge);
+    let mut mgr = load_manager(Startup::Seeded);
     let ctx = default_overlay_ctx();
 
     assert!(
@@ -574,34 +516,38 @@ fn osd_reactive_domains_render_pills_and_auto_dismiss_after_timeout() {
         "seeded startup must keep OSD hidden"
     );
 
+    check_speaker(&mut mgr, &ctx);
+    check_microphone(&mut mgr, &ctx);
+    check_brightness(&mut mgr, &ctx);
+    check_layout_switches(&mut mgr, &ctx);
+    check_lock_keys(&mut mgr, &ctx);
+    check_power_profiles(&mut mgr, &ctx);
+    check_night_light(&mut mgr, &ctx);
+    assert_osd_healthy(&mgr);
+}
+
+fn check_speaker(mgr: &mut ExtensionManager, ctx: &OverlayCtx) {
     // 1. Default Sink (Speaker): normal, over-amp > 100% warning tint, and muted.
-    assert!(
-        mgr.deliver_event("pipewire.changed", sample_pipewire(45, false, 75, false))
-            .iter()
-            .any(|id| id == "kylver.osd")
+    assert_updates(
+        mgr,
+        "pipewire.changed",
+        sample_pipewire(45, false, 75, false),
     );
-    let Some(tree) = mgr.render_hud("kylver.osd", &ctx) else {
+    let Some(tree) = mgr.render_hud("kylver.osd", ctx) else {
         panic!("expected speaker volume pill");
     };
-    assert_pill_parts(&tree, "󰖀", "Volume", "accent", Some("45%"), Some("accent"));
-    assert_auto_dismisses(&mut mgr, &ctx);
+    assert_pill_parts(&tree, ("󰖀", "Volume"), "accent", Some(("45%", "accent")));
+    assert_auto_dismisses(mgr, ctx);
 
-    assert!(
-        mgr.deliver_event("pipewire.changed", sample_pipewire(125, false, 75, false))
-            .iter()
-            .any(|id| id == "kylver.osd")
+    assert_updates(
+        mgr,
+        "pipewire.changed",
+        sample_pipewire(125, false, 75, false),
     );
-    let Some(tree) = mgr.render_hud("kylver.osd", &ctx) else {
+    let Some(tree) = mgr.render_hud("kylver.osd", ctx) else {
         panic!("expected over-amp volume pill");
     };
-    assert_pill_parts(
-        &tree,
-        "󰕾",
-        "Volume",
-        "warning",
-        Some("125%"),
-        Some("warning"),
-    );
+    assert_pill_parts(&tree, ("󰕾", "Volume"), "warning", Some(("125%", "warning")));
     let Some(ViewNode::Progress { fraction, .. }) = find_node_by_key(&tree, "osd-progress") else {
         panic!("expected progress node for over-amp volume");
     };
@@ -609,276 +555,234 @@ fn osd_reactive_domains_render_pills_and_auto_dismiss_after_timeout() {
         (fraction - 1.0).abs() < 1e-4,
         "over-amp bar fraction must clamp to 1.0"
     );
-    assert_auto_dismisses(&mut mgr, &ctx);
+    assert_auto_dismisses(mgr, ctx);
 
-    assert!(
-        mgr.deliver_event("pipewire.changed", sample_pipewire(125, true, 75, false))
-            .iter()
-            .any(|id| id == "kylver.osd")
+    assert_updates(
+        mgr,
+        "pipewire.changed",
+        sample_pipewire(125, true, 75, false),
     );
-    let Some(tree) = mgr.render_hud("kylver.osd", &ctx) else {
+    let Some(tree) = mgr.render_hud("kylver.osd", ctx) else {
         panic!("expected muted volume pill");
     };
     assert_pill_parts(
         &tree,
-        "󰖁",
-        "Muted",
+        ("󰖁", "Muted"),
         "popup.border",
-        Some("125%"),
-        Some("muted"),
+        Some(("125%", "muted")),
     );
-    assert_auto_dismisses(&mut mgr, &ctx);
+    assert_auto_dismisses(mgr, ctx);
+}
 
+fn check_microphone(mgr: &mut ExtensionManager, ctx: &OverlayCtx) {
     // 2. Default Source (Microphone): mute and unmute + volume change.
-    assert!(
-        mgr.deliver_event("pipewire.changed", sample_pipewire(125, true, 75, true))
-            .iter()
-            .any(|id| id == "kylver.osd")
+    assert_updates(
+        mgr,
+        "pipewire.changed",
+        sample_pipewire(125, true, 75, true),
     );
-    let Some(tree) = mgr.render_hud("kylver.osd", &ctx) else {
+    let Some(tree) = mgr.render_hud("kylver.osd", ctx) else {
         panic!("expected mic muted pill");
     };
     assert_pill_parts(
         &tree,
-        "󰍭",
-        "Mic Muted",
+        ("󰍭", "Mic Muted"),
         "popup.border",
-        Some("75%"),
-        Some("muted"),
+        Some(("75%", "muted")),
     );
-    assert_auto_dismisses(&mut mgr, &ctx);
+    assert_auto_dismisses(mgr, ctx);
 
-    assert!(
-        mgr.deliver_event("pipewire.changed", sample_pipewire(125, true, 85, false))
-            .iter()
-            .any(|id| id == "kylver.osd")
+    assert_updates(
+        mgr,
+        "pipewire.changed",
+        sample_pipewire(125, true, 85, false),
     );
-    let Some(tree) = mgr.render_hud("kylver.osd", &ctx) else {
+    let Some(tree) = mgr.render_hud("kylver.osd", ctx) else {
         panic!("expected mic unmuted pill");
     };
     assert_pill_parts(
         &tree,
-        "󰍬",
-        "Microphone",
+        ("󰍬", "Microphone"),
         "accent",
-        Some("85%"),
-        Some("accent"),
+        Some(("85%", "accent")),
     );
-    assert_auto_dismisses(&mut mgr, &ctx);
+    assert_auto_dismisses(mgr, ctx);
+}
 
+fn check_brightness(mgr: &mut ExtensionManager, ctx: &OverlayCtx) {
     // 3. Display Brightness: dynamic sun glyphs (<= 33%, <= 66%, > 66%).
     for (pct, expected_glyph) in [(25_u32, "󰃞"), (55_u32, "󰃟"), (90_u32, "󰃠")] {
-        assert!(
-            mgr.deliver_event(
-                "monitor.changed",
-                sample_monitor(true, pct, true, 50, false, 4000)
-            )
-            .iter()
-            .any(|id| id == "kylver.osd")
+        assert_updates(
+            mgr,
+            "monitor.changed",
+            sample_monitor(Some(pct), Some(50), None),
         );
-        let Some(tree) = mgr.render_hud("kylver.osd", &ctx) else {
+        let Some(tree) = mgr.render_hud("kylver.osd", ctx) else {
             panic!("expected display brightness pill for {pct}%");
         };
         let readout = format!("{pct}%");
         assert_pill_parts(
             &tree,
-            expected_glyph,
-            "Brightness",
+            (expected_glyph, "Brightness"),
             "accent",
-            Some(&readout),
-            Some("accent"),
+            Some((&readout, "accent")),
         );
-        assert_auto_dismisses(&mut mgr, &ctx);
+        assert_auto_dismisses(mgr, ctx);
     }
 
     // 4. Keyboard Brightness.
-    assert!(
-        mgr.deliver_event(
-            "monitor.changed",
-            sample_monitor(true, 90, true, 75, false, 4000)
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
+    assert_updates(
+        mgr,
+        "monitor.changed",
+        sample_monitor(Some(90), Some(75), None),
     );
-    let Some(tree) = mgr.render_hud("kylver.osd", &ctx) else {
+    let Some(tree) = mgr.render_hud("kylver.osd", ctx) else {
         panic!("expected keyboard brightness pill");
     };
-    assert_pill_parts(
-        &tree,
-        "󰌌",
-        "Keyboard",
-        "accent",
-        Some("75%"),
-        Some("accent"),
-    );
-    assert_auto_dismisses(&mut mgr, &ctx);
+    assert_pill_parts(&tree, ("󰌌", "Keyboard"), "accent", Some(("75%", "accent")));
+    assert_auto_dismisses(mgr, ctx);
+}
 
+fn check_layout_switches(mgr: &mut ExtensionManager, ctx: &OverlayCtx) {
     // 5. XKB Keyboard Layout via compositor.changed + deduplication against
     //    compositor.keyboard_layout_changed, plus direct switch via keyboard_layout_changed.
-    assert!(
-        mgr.deliver_event(
-            "compositor.changed",
-            sample_compositor(1, "DE", "German", false, false)
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
+    assert_updates(
+        mgr,
+        "compositor.changed",
+        sample_compositor((1, "DE", "German"), false, false),
     );
-    let Some(tree) = mgr.render_hud("kylver.osd", &ctx) else {
+    let Some(tree) = mgr.render_hud("kylver.osd", ctx) else {
         panic!("expected XKB layout DE pill");
     };
-    assert_pill_parts(&tree, "󰌌", "DE · German", "accent", None, None);
+    assert_pill_parts(&tree, ("󰌌", "DE · German"), "accent", None);
 
     // Immediately delivering matching compositor.keyboard_layout_changed must NOT double-flash.
-    assert!(
-        !mgr.deliver_event(
-            "compositor.keyboard_layout_changed",
-            json!({
-                "active_index": 1,
-                "active_name": "German",
-                "active_short_code": "DE"
-            })
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
+    assert_ignored(
+        mgr,
+        "compositor.keyboard_layout_changed",
+        json!({
+            "active_index": 1,
+            "active_name": "German",
+            "active_short_code": "DE"
+        }),
     );
-    assert_auto_dismisses(&mut mgr, &ctx);
+    assert_auto_dismisses(mgr, ctx);
 
     // Direct switch on compositor.keyboard_layout_changed to French.
-    assert!(
-        mgr.deliver_event(
-            "compositor.keyboard_layout_changed",
-            json!({
-                "active_index": 2,
-                "active_name": "French",
-                "active_short_code": "FR"
-            })
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
+    assert_updates(
+        mgr,
+        "compositor.keyboard_layout_changed",
+        json!({
+            "active_index": 2,
+            "active_name": "French",
+            "active_short_code": "FR"
+        }),
     );
-    let Some(tree) = mgr.render_hud("kylver.osd", &ctx) else {
+    let Some(tree) = mgr.render_hud("kylver.osd", ctx) else {
         panic!("expected XKB layout FR pill");
     };
-    assert_pill_parts(&tree, "󰌌", "FR · French", "accent", None, None);
-    assert_auto_dismisses(&mut mgr, &ctx);
+    assert_pill_parts(&tree, ("󰌌", "FR · French"), "accent", None);
+    assert_auto_dismisses(mgr, ctx);
 
     // Plan fallback payload.xkb_layout shape on compositor.changed also works cleanly.
-    assert!(
-        mgr.deliver_event(
-            "compositor.changed",
-            json!({
-                "connected": true,
-                "xkb_layout": {
-                    "index": 3,
-                    "short": "JP",
-                    "name": "Japanese"
-                }
-            })
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
+    assert_updates(
+        mgr,
+        "compositor.changed",
+        json!({
+            "connected": true,
+            "xkb_layout": {
+                "index": 3,
+                "short": "JP",
+                "name": "Japanese"
+            }
+        }),
     );
-    let Some(tree) = mgr.render_hud("kylver.osd", &ctx) else {
+    let Some(tree) = mgr.render_hud("kylver.osd", ctx) else {
         panic!("expected XKB layout JP fallback pill");
     };
-    assert_pill_parts(&tree, "󰌌", "JP · Japanese", "accent", None, None);
-    assert_auto_dismisses(&mut mgr, &ctx);
+    assert_pill_parts(&tree, ("󰌌", "JP · Japanese"), "accent", None);
+    assert_auto_dismisses(mgr, ctx);
+}
 
+fn check_lock_keys(mgr: &mut ExtensionManager, ctx: &OverlayCtx) {
     // 6. Caps Lock & Num Lock tracked independently.
-    assert!(
-        mgr.deliver_event(
-            "compositor.changed",
-            sample_compositor(3, "JP", "Japanese", true, false)
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
+    assert_updates(
+        mgr,
+        "compositor.changed",
+        sample_compositor((3, "JP", "Japanese"), true, false),
     );
-    let Some(tree) = mgr.render_hud("kylver.osd", &ctx) else {
+    let Some(tree) = mgr.render_hud("kylver.osd", ctx) else {
         panic!("expected Caps Lock On pill");
     };
-    assert_pill_parts(&tree, "󰪛", "Caps Lock On", "accent", None, None);
-    assert_auto_dismisses(&mut mgr, &ctx);
+    assert_pill_parts(&tree, ("󰪛", "Caps Lock On"), "accent", None);
+    assert_auto_dismisses(mgr, ctx);
 
-    assert!(
-        mgr.deliver_event(
-            "compositor.changed",
-            sample_compositor(3, "JP", "Japanese", false, false)
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
+    assert_updates(
+        mgr,
+        "compositor.changed",
+        sample_compositor((3, "JP", "Japanese"), false, false),
     );
-    let Some(tree) = mgr.render_hud("kylver.osd", &ctx) else {
+    let Some(tree) = mgr.render_hud("kylver.osd", ctx) else {
         panic!("expected Caps Lock Off pill");
     };
-    assert_pill_parts(&tree, "󰪛", "Caps Lock Off", "popup.border", None, None);
-    assert_auto_dismisses(&mut mgr, &ctx);
+    assert_pill_parts(&tree, ("󰪛", "Caps Lock Off"), "popup.border", None);
+    assert_auto_dismisses(mgr, ctx);
 
-    assert!(
-        mgr.deliver_event(
-            "compositor.changed",
-            sample_compositor(3, "JP", "Japanese", false, true)
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
+    assert_updates(
+        mgr,
+        "compositor.changed",
+        sample_compositor((3, "JP", "Japanese"), false, true),
     );
-    let Some(tree) = mgr.render_hud("kylver.osd", &ctx) else {
+    let Some(tree) = mgr.render_hud("kylver.osd", ctx) else {
         panic!("expected Num Lock On pill");
     };
-    assert_pill_parts(&tree, "󰎠", "Num Lock On", "accent", None, None);
-    assert_auto_dismisses(&mut mgr, &ctx);
+    assert_pill_parts(&tree, ("󰎠", "Num Lock On"), "accent", None);
+    assert_auto_dismisses(mgr, ctx);
 
-    assert!(
-        mgr.deliver_event(
-            "compositor.changed",
-            sample_compositor(3, "JP", "Japanese", false, false)
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
+    assert_updates(
+        mgr,
+        "compositor.changed",
+        sample_compositor((3, "JP", "Japanese"), false, false),
     );
-    let Some(tree) = mgr.render_hud("kylver.osd", &ctx) else {
+    let Some(tree) = mgr.render_hud("kylver.osd", ctx) else {
         panic!("expected Num Lock Off pill");
     };
-    assert_pill_parts(&tree, "󰎠", "Num Lock Off", "popup.border", None, None);
-    assert_auto_dismisses(&mut mgr, &ctx);
+    assert_pill_parts(&tree, ("󰎠", "Num Lock Off"), "popup.border", None);
+    assert_auto_dismisses(mgr, ctx);
+}
 
+fn check_power_profiles(mgr: &mut ExtensionManager, ctx: &OverlayCtx) {
     // 7. Power Profile: performance, power-saver, balanced.
     for (profile, glyph, label) in [
         ("performance", "󰓅", "Performance"),
         ("power-saver", "󰌪", "Power Saver"),
         ("balanced", "󰾅", "Balanced"),
     ] {
-        assert!(
-            mgr.deliver_event("power.changed", sample_power(profile))
-                .iter()
-                .any(|id| id == "kylver.osd")
-        );
-        let Some(tree) = mgr.render_hud("kylver.osd", &ctx) else {
+        assert_updates(mgr, "power.changed", sample_power(profile));
+        let Some(tree) = mgr.render_hud("kylver.osd", ctx) else {
             panic!("expected power profile pill for `{profile}`");
         };
-        assert_pill_parts(&tree, glyph, label, "accent", None, None);
-        assert_auto_dismisses(&mut mgr, &ctx);
+        assert_pill_parts(&tree, (glyph, label), "accent", None);
+        assert_auto_dismisses(mgr, ctx);
     }
+}
 
+fn check_night_light(mgr: &mut ExtensionManager, ctx: &OverlayCtx) {
     // 8. Night Light: enabled with Kelvin progress readout, deduplicated across monitor +
     //    compositor snapshots, then disabled (muted, no progress bar).
-    assert!(
-        mgr.deliver_event(
-            "monitor.changed",
-            sample_monitor(true, 90, true, 75, true, 3600)
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
+    assert_updates(
+        mgr,
+        "monitor.changed",
+        sample_monitor(Some(90), Some(75), Some(3600)),
     );
-    let Some(tree) = mgr.render_hud("kylver.osd", &ctx) else {
+    let Some(tree) = mgr.render_hud("kylver.osd", ctx) else {
         panic!("expected Night Light 3600K pill");
     };
     assert_pill_parts(
         &tree,
-        "󰖔",
-        "Night Light",
+        ("󰖔", "Night Light"),
         "accent",
-        Some("3600K"),
-        Some("accent"),
+        Some(("3600K", "accent")),
     );
     let Some(ViewNode::Progress { fraction, .. }) = find_node_by_key(&tree, "osd-progress") else {
         panic!("expected Night Light progress bar");
@@ -887,50 +791,41 @@ fn osd_reactive_domains_render_pills_and_auto_dismiss_after_timeout() {
         (fraction - 0.36).abs() < 0.02,
         "3600K mapped across 2000..=6500K should be ~0.36, got {fraction}"
     );
-    assert_auto_dismisses(&mut mgr, &ctx);
+    assert_auto_dismisses(mgr, ctx);
 
     // Mirroring the exact same Night Light state on compositor.changed must deduplicate.
-    assert!(
-        !mgr.deliver_event(
-            "compositor.changed",
-            json!({
-                "connected": true,
-                "night_light": {
-                    "enabled": true,
-                    "active": true,
-                    "mode": "manual",
-                    "effective_kelvin": 3600,
-                    "target_night_kelvin": 3600
-                }
-            })
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
+    assert_ignored(
+        mgr,
+        "compositor.changed",
+        json!({
+            "connected": true,
+            "night_light": {
+                "enabled": true,
+                "active": true,
+                "mode": "manual",
+                "effective_kelvin": 3600,
+                "target_night_kelvin": 3600
+            }
+        }),
     );
-    assert!(mgr.render_hud("kylver.osd", &ctx).is_none());
+    assert!(mgr.render_hud("kylver.osd", ctx).is_none());
 
     // Disabling Night Light shows muted "Night Light Off" without a progress bar.
-    assert!(
-        mgr.deliver_event(
-            "monitor.changed",
-            sample_monitor(true, 90, true, 75, false, 4000)
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
+    assert_updates(
+        mgr,
+        "monitor.changed",
+        sample_monitor(Some(90), Some(75), None),
     );
-    let Some(tree) = mgr.render_hud("kylver.osd", &ctx) else {
+    let Some(tree) = mgr.render_hud("kylver.osd", ctx) else {
         panic!("expected Night Light Off pill");
     };
-    assert_pill_parts(&tree, "󰖔", "Night Light Off", "popup.border", None, None);
-    assert_auto_dismisses(&mut mgr, &ctx);
-
-    assert_osd_healthy(&mgr);
+    assert_pill_parts(&tree, ("󰖔", "Night Light Off"), "popup.border", None);
+    assert_auto_dismisses(mgr, ctx);
 }
 
 #[test]
 fn osd_settings_toggles_suppress_disabled_domains_without_affecting_others() {
-    let bridge = Arc::new(OsdMockBridge::with_seeded_baselines());
-    let mut mgr = load_manager(bridge);
+    let mut mgr = load_manager(Startup::Seeded);
     let ctx = default_overlay_ctx();
 
     if let Err(err) = mgr.on_config_changed(
@@ -944,71 +839,38 @@ fn osd_settings_toggles_suppress_disabled_domains_without_affecting_others() {
         panic!("on_config_changed failed: {err}");
     }
 
-    // Disabled domains must stay silent.
-    assert!(
-        !mgr.deliver_event(
-            "compositor.changed",
-            sample_compositor(0, "US", "English (US)", true, true)
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
-    );
-    assert!(mgr.render_hud("kylver.osd", &ctx).is_none());
-
-    assert!(
-        !mgr.deliver_event(
-            "monitor.changed",
-            sample_monitor(true, 70, true, 50, true, 3400)
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
-    );
-    assert!(mgr.render_hud("kylver.osd", &ctx).is_none());
-
-    assert!(
-        !mgr.deliver_event("pipewire.changed", sample_pipewire(65, false, 30, true))
-            .iter()
-            .any(|id| id == "kylver.osd")
-    );
-    assert!(mgr.render_hud("kylver.osd", &ctx).is_none());
+    check_disabled_domains(&mut mgr, &ctx);
 
     // Enabled domains (speaker volume & display brightness) continue working normally.
-    assert!(
-        mgr.deliver_event("pipewire.changed", sample_pipewire(80, false, 30, true))
-            .iter()
-            .any(|id| id == "kylver.osd")
+    assert_updates(
+        &mut mgr,
+        "pipewire.changed",
+        sample_pipewire(80, false, 30, true),
     );
     let Some(vol_tree) = mgr.render_hud("kylver.osd", &ctx) else {
         panic!("expected volume pill while lock keys/mic/night light are disabled");
     };
     assert_pill_parts(
         &vol_tree,
-        "󰕾",
-        "Volume",
+        ("󰕾", "Volume"),
         "accent",
-        Some("80%"),
-        Some("accent"),
+        Some(("80%", "accent")),
     );
     assert_auto_dismisses(&mut mgr, &ctx);
 
-    assert!(
-        mgr.deliver_event(
-            "monitor.changed",
-            sample_monitor(true, 45, true, 50, true, 3400)
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
+    assert_updates(
+        &mut mgr,
+        "monitor.changed",
+        sample_monitor(Some(45), Some(50), Some(3400)),
     );
     let Some(bri_tree) = mgr.render_hud("kylver.osd", &ctx) else {
         panic!("expected brightness pill while night light is disabled");
     };
     assert_pill_parts(
         &bri_tree,
-        "󰃟",
-        "Brightness",
+        ("󰃟", "Brightness"),
         "accent",
-        Some("45%"),
-        Some("accent"),
+        Some(("45%", "accent")),
     );
     assert_auto_dismisses(&mut mgr, &ctx);
 
@@ -1016,23 +878,42 @@ fn osd_settings_toggles_suppress_disabled_domains_without_affecting_others() {
     if let Err(err) = mgr.on_config_changed("kylver.osd", json!({ "show_lock_keys": true })) {
         panic!("re-enabling show_lock_keys failed: {err}");
     }
-    assert!(
-        !mgr.deliver_event(
-            "compositor.changed",
-            sample_compositor(0, "US", "English (US)", true, true)
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
+    assert_ignored(
+        &mut mgr,
+        "compositor.changed",
+        sample_compositor((0, "US", "English (US)"), true, true),
     );
     assert!(mgr.render_hud("kylver.osd", &ctx).is_none());
 
     assert_osd_healthy(&mgr);
 }
 
+fn check_disabled_domains(mgr: &mut ExtensionManager, ctx: &OverlayCtx) {
+    assert_ignored(
+        mgr,
+        "compositor.changed",
+        sample_compositor((0, "US", "English (US)"), true, true),
+    );
+    assert!(mgr.render_hud("kylver.osd", ctx).is_none());
+
+    assert_ignored(
+        mgr,
+        "monitor.changed",
+        sample_monitor(Some(70), Some(50), Some(3400)),
+    );
+    assert!(mgr.render_hud("kylver.osd", ctx).is_none());
+
+    assert_ignored(
+        mgr,
+        "pipewire.changed",
+        sample_pipewire(65, false, 30, true),
+    );
+    assert!(mgr.render_hud("kylver.osd", ctx).is_none());
+}
+
 #[test]
 fn osd_imperative_topics_ipc_and_rapid_update_timer_rescheduling() {
-    let bridge = Arc::new(OsdMockBridge::with_seeded_baselines());
-    let mut mgr = load_manager(bridge);
+    let mut mgr = load_manager(Startup::Seeded);
     let ctx = default_overlay_ctx();
 
     // IPC ping + show + state + close.
@@ -1069,40 +950,30 @@ fn osd_imperative_topics_ipc_and_rapid_update_timer_rescheduling() {
     assert!(mgr.render_hud("kylver.osd", &ctx).is_none());
 
     // Imperative osd.show + rapid update reschedules dismiss timer cleanly and ignores stale IDs.
-    assert!(
-        mgr.deliver_event(
-            "osd.show",
-            json!({ "icon": "volume", "label": "Volume", "percent": 50, "timeout_ms": 300 })
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
+    assert_updates(
+        &mut mgr,
+        "osd.show",
+        json!({ "icon": "volume", "label": "Volume", "percent": 50, "timeout_ms": 300 }),
     );
-    assert!(
-        mgr.deliver_event(
-            "osd.volume",
-            json!({ "label": "Volume", "percent": 55, "timeout_ms": 1200 })
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
+    assert_updates(
+        &mut mgr,
+        "osd.volume",
+        json!({ "label": "Volume", "percent": 55, "timeout_ms": 1200 }),
     );
 
     // Stale osd.hide timer_id must be ignored while the newer timer is active.
-    assert!(
-        !mgr.deliver_event("osd.hide", json!({ "timer_id": "stale-timer-id" }))
-            .iter()
-            .any(|id| id == "kylver.osd")
+    assert_ignored(
+        &mut mgr,
+        "osd.hide",
+        json!({ "timer_id": "stale-timer-id" }),
     );
     let Some(tree) = mgr.render_hud("kylver.osd", &ctx) else {
         panic!("OSD pill must remain visible when stale timer_id arrives");
     };
-    assert_pill_parts(&tree, "󰖀", "Volume", "accent", Some("55%"), Some("accent"));
+    assert_pill_parts(&tree, ("󰖀", "Volume"), "accent", Some(("55%", "accent")));
 
     // Explicit osd.close hides immediately.
-    assert!(
-        mgr.deliver_event("osd.close", Value::Null)
-            .iter()
-            .any(|id| id == "kylver.osd")
-    );
+    assert_updates(&mut mgr, "osd.close", Value::Null);
     assert!(mgr.render_hud("kylver.osd", &ctx).is_none());
 
     assert_osd_healthy(&mgr);
@@ -1110,124 +981,108 @@ fn osd_imperative_topics_ipc_and_rapid_update_timer_rescheduling() {
 
 #[test]
 fn osd_empty_default_keyboard_layout_and_offline_night_light_do_not_flash_on_startup() {
-    let bridge = Arc::new(OsdMockBridge::with_offline_startup());
-    let mut mgr = load_manager(bridge);
+    let mut mgr = load_manager(Startup::Offline);
     let ctx = default_overlay_ctx();
 
     assert!(mgr.render_hud("kylver.osd", &ctx).is_none());
 
-    // 1. Offline startup followed by first monitor.changed with Night Light ALREADY enabled
-    //    must hydrate silently with ZERO startup OSD flash (even though night_light_get()
-    //    returns default NightLightSnapshot { enabled: false, ... } with no `available` field).
-    assert!(
-        !mgr.deliver_event(
-            "monitor.changed",
-            sample_monitor(true, 70, true, 50, true, 3600)
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
-    );
-    assert!(
-        mgr.render_hud("kylver.osd", &ctx).is_none(),
-        "first monitor.changed with night_light_enabled=true after offline init must not flash"
-    );
+    check_offline_night_light(&mut mgr, &ctx);
+    check_empty_layout_hydration(&mut mgr, &ctx);
 
-    // Next real Night Light change DOES render cleanly.
-    assert!(
-        mgr.deliver_event(
-            "monitor.changed",
-            sample_monitor(true, 70, true, 50, true, 3200)
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
-    );
-    let Some(nl_tree) = mgr.render_hud("kylver.osd", &ctx) else {
-        panic!("expected Night Light 3200K pill after real temperature change");
-    };
-    assert_pill_parts(
-        &nl_tree,
-        "󰖔",
-        "Night Light",
-        "accent",
-        Some("3200K"),
-        Some("accent"),
-    );
-    assert_auto_dismisses(&mut mgr, &ctx);
-
-    // 2. Empty default KeyboardLayoutSnapshot (active_index: 0, active_name: "",
-    //    active_short_code: "", layouts: []) must NOT hydrate "0||", so the first real
-    //    layout ("US" / "English (US)") hydrates silently with ZERO startup flash.
-    assert!(
-        !mgr.deliver_event(
-            "compositor.changed",
-            json!({
-                "connected": true,
-                "shell_connected": true,
-                "input": {
-                    "keyboard": {
-                        "active_index": 0,
-                        "active_name": "",
-                        "active_short_code": "",
-                        "layouts": []
-                    }
-                }
-            })
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
-    );
-    assert!(mgr.render_hud("kylver.osd", &ctx).is_none());
-
-    assert!(
-        !mgr.deliver_event(
-            "compositor.changed",
-            sample_compositor(0, "US", "English (US)", false, false)
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
-    );
-    assert!(
-        mgr.render_hud("kylver.osd", &ctx).is_none(),
-        "first real keyboard layout after empty default must hydrate silently"
-    );
-
-    // Subsequent layout switch to German DOES render cleanly.
-    assert!(
-        mgr.deliver_event(
-            "compositor.changed",
-            sample_compositor(1, "DE", "German", false, false)
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
-    );
-    let Some(kb_tree) = mgr.render_hud("kylver.osd", &ctx) else {
-        panic!("expected DE · German pill after real layout switch");
-    };
-    assert_pill_parts(&kb_tree, "󰌌", "DE · German", "accent", None, None);
-    assert_auto_dismisses(&mut mgr, &ctx);
-
-    // 3. Display backlight percent clamps cleanly to 1..=100 (matching BacklightStatus).
-    assert!(
-        mgr.deliver_event(
-            "monitor.changed",
-            sample_monitor(true, 0, true, 50, true, 3200)
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
+    // Display backlight percent clamps cleanly to 1..=100 (matching BacklightStatus).
+    assert_updates(
+        &mut mgr,
+        "monitor.changed",
+        sample_monitor(Some(0), Some(50), Some(3200)),
     );
     let Some(bri_tree) = mgr.render_hud("kylver.osd", &ctx) else {
         panic!("expected clamped 1% display brightness pill");
     };
     assert_pill_parts(
         &bri_tree,
-        "󰃞",
-        "Brightness",
+        ("󰃞", "Brightness"),
         "accent",
-        Some("1%"),
-        Some("accent"),
+        Some(("1%", "accent")),
     );
 
     assert_osd_healthy(&mgr);
+}
+
+fn check_offline_night_light(mgr: &mut ExtensionManager, ctx: &OverlayCtx) {
+    // 1. Offline startup followed by first monitor.changed with Night Light ALREADY enabled
+    //    must hydrate silently with ZERO startup OSD flash (even though night_light_get()
+    //    returns default NightLightSnapshot { enabled: false, ... } with no `available` field).
+    assert_ignored(
+        mgr,
+        "monitor.changed",
+        sample_monitor(Some(70), Some(50), Some(3600)),
+    );
+    assert!(
+        mgr.render_hud("kylver.osd", ctx).is_none(),
+        "first monitor.changed with night_light_enabled=true after offline init must not flash"
+    );
+
+    // Next real Night Light change DOES render cleanly.
+    assert_updates(
+        mgr,
+        "monitor.changed",
+        sample_monitor(Some(70), Some(50), Some(3200)),
+    );
+    let Some(nl_tree) = mgr.render_hud("kylver.osd", ctx) else {
+        panic!("expected Night Light 3200K pill after real temperature change");
+    };
+    assert_pill_parts(
+        &nl_tree,
+        ("󰖔", "Night Light"),
+        "accent",
+        Some(("3200K", "accent")),
+    );
+    assert_auto_dismisses(mgr, ctx);
+}
+
+fn check_empty_layout_hydration(mgr: &mut ExtensionManager, ctx: &OverlayCtx) {
+    // 2. Empty default KeyboardLayoutSnapshot (active_index: 0, active_name: "",
+    //    active_short_code: "", layouts: []) must NOT hydrate "0||", so the first real
+    //    layout ("US" / "English (US)") hydrates silently with ZERO startup flash.
+    assert_ignored(
+        mgr,
+        "compositor.changed",
+        json!({
+            "connected": true,
+            "shell_connected": true,
+            "input": {
+                "keyboard": {
+                    "active_index": 0,
+                    "active_name": "",
+                    "active_short_code": "",
+                    "layouts": []
+                }
+            }
+        }),
+    );
+    assert!(mgr.render_hud("kylver.osd", ctx).is_none());
+
+    assert_ignored(
+        mgr,
+        "compositor.changed",
+        sample_compositor((0, "US", "English (US)"), false, false),
+    );
+    assert!(
+        mgr.render_hud("kylver.osd", ctx).is_none(),
+        "first real keyboard layout after empty default must hydrate silently"
+    );
+
+    // Subsequent layout switch to German DOES render cleanly.
+    assert_updates(
+        mgr,
+        "compositor.changed",
+        sample_compositor((1, "DE", "German"), false, false),
+    );
+    let Some(kb_tree) = mgr.render_hud("kylver.osd", ctx) else {
+        panic!("expected DE · German pill after real layout switch");
+    };
+    assert_pill_parts(&kb_tree, ("󰌌", "DE · German"), "accent", None);
+    assert_auto_dismisses(mgr, ctx);
 }
 
 #[test]
@@ -1246,7 +1101,7 @@ fn osd_multi_monitor_startup_seeds_from_compositor_monitor_snapshot_before_brigh
                 (ServiceDomain::Compositor, "snapshot") => Ok(json!({
                     "connected": true,
                     "shell_connected": true,
-                    "monitor": sample_monitor(true, 70, true, 50, true, 3800),
+                    "monitor": sample_monitor(Some(70), Some(50), Some(3800)),
                     "input": {
                         "keyboard": {
                             "active_index": 0,
@@ -1292,13 +1147,10 @@ fn osd_multi_monitor_startup_seeds_from_compositor_monitor_snapshot_before_brigh
 
     // First monitor.changed carrying the same display_backlight (70%) must NOT flash
     // even though brightness_get() returned 40% for an external DDC/CI monitor.
-    assert!(
-        !mgr.deliver_event(
-            "monitor.changed",
-            sample_monitor(true, 70, true, 50, true, 3800)
-        )
-        .iter()
-        .any(|id| id == "kylver.osd")
+    assert_ignored(
+        &mut mgr,
+        "monitor.changed",
+        sample_monitor(Some(70), Some(50), Some(3800)),
     );
     assert!(
         mgr.render_hud("kylver.osd", &ctx).is_none(),

@@ -127,26 +127,7 @@ impl SingleInstanceServer {
     pub fn bind_at(
         socket_path: PathBuf,
     ) -> std::io::Result<(Self, channel::Channel<FocusRequest>)> {
-        if let Some(parent) = socket_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-
-        // Remove stale socket file left by an unclean exit if nobody is listening on it.
-        if socket_path.exists() {
-            if UnixStream::connect(&socket_path).is_ok() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AddrInUse,
-                    format!(
-                        "another kylver-settings instance is already listening on {}",
-                        socket_path.display()
-                    ),
-                ));
-            }
-            let _ = fs::remove_file(&socket_path);
-        }
-
+        prepare_socket_path(&socket_path)?;
         let listener = UnixListener::bind(&socket_path)?;
         listener.set_nonblocking(true)?;
 
@@ -158,24 +139,7 @@ impl SingleInstanceServer {
         let thread = thread::Builder::new()
             .name("kylver-settings-instance".to_owned())
             .spawn(move || {
-                while !stop_thread.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((stream, _)) => handle_connection(stream, &tx),
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(25));
-                        }
-                        Err(err) => {
-                            if !stop_thread.load(Ordering::Relaxed) {
-                                tracing::debug!(
-                                    path = %path_for_log.display(),
-                                    error = %err,
-                                    "single-instance socket accept error"
-                                );
-                            }
-                            thread::sleep(Duration::from_millis(50));
-                        }
-                    }
-                }
+                accept_requests(&listener, &tx, &stop_thread, &path_for_log);
             })?;
 
         Ok((
@@ -192,6 +156,55 @@ impl SingleInstanceServer {
     #[must_use]
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+}
+
+fn prepare_socket_path(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    if !path.exists() {
+        return Ok(());
+    }
+    if UnixStream::connect(path).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            format!(
+                "another kylver-settings instance is already listening on {}",
+                path.display()
+            ),
+        ));
+    }
+    // Remove a stale socket left by an unclean exit.
+    let _ = fs::remove_file(path);
+    Ok(())
+}
+
+fn accept_requests(
+    listener: &UnixListener,
+    tx: &channel::Sender<FocusRequest>,
+    stop: &AtomicBool,
+    path: &Path,
+) {
+    while !stop.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _)) => handle_connection(stream, tx),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                if !stop.load(Ordering::Relaxed) {
+                    tracing::debug!(
+                        path = %path.display(),
+                        error = %err,
+                        "single-instance socket accept error"
+                    );
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
     }
 }
 

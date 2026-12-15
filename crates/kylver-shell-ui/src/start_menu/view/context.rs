@@ -1,0 +1,137 @@
+use kylver_kit::icons::{self, IconName};
+use kylver_kit::look::{BASE_RADIUS, KylverLook};
+use kylver_kit::panel_ui::scale_text_style;
+use rune::{El, Tx};
+use rune_kit::{Kit, MenuItem as KitMenuItem, Radius, context_menu};
+
+use super::radius_px;
+use crate::start_menu::state::{ContextMenuOrigin, QUERY_FIELD_KEY, StartMenuState};
+
+#[must_use]
+fn context_menu_kit(look: &KylverLook) -> Kit {
+    let mut kit = look.kit.clone();
+    let scale = look.font_scale();
+    kit.ty.ui = scale_text_style(kit.ty.ui, scale);
+    kit.ty.ui_medium = scale_text_style(kit.ty.ui_medium, scale);
+    kit.ty.ui_compact = scale_text_style(kit.ty.ui_compact, scale);
+    kit.ty.small = scale_text_style(kit.ty.small, scale);
+    kit.ty.small_medium = scale_text_style(kit.ty.small_medium, scale);
+    kit.ty.mono = scale_text_style(kit.ty.mono, scale);
+    kit.radius = Radius {
+        xs: radius_px(look, BASE_RADIUS.xs),
+        sm: radius_px(look, BASE_RADIUS.sm),
+        md: radius_px(look, BASE_RADIUS.md),
+        lg: radius_px(look, BASE_RADIUS.lg),
+        xl: radius_px(look, BASE_RADIUS.xl),
+    };
+    if look.transparency.enabled {
+        let cap = look.transparency.overlay_opacity.clamp(0.0, 1.0);
+        for slot in [
+            &mut kit.c.page,
+            &mut kit.c.bg_base,
+            &mut kit.c.bg_deep,
+            &mut kit.c.surface_raised,
+            &mut kit.c.surface_raised_base,
+            &mut kit.c.surface_weak,
+            &mut kit.c.layer_01,
+            &mut kit.c.layer_02,
+        ] {
+            slot.a = slot.a.min(cap);
+        }
+    } else {
+        for slot in [
+            &mut kit.c.page,
+            &mut kit.c.bg_base,
+            &mut kit.c.bg_deep,
+            &mut kit.c.surface_raised,
+            &mut kit.c.surface_raised_base,
+            &mut kit.c.surface_weak,
+            &mut kit.c.layer_01,
+            &mut kit.c.layer_02,
+        ] {
+            slot.a = 1.0;
+        }
+    }
+    kit
+}
+
+pub(super) fn attach_context_menu(
+    state: &StartMenuState,
+    look: &KylverLook,
+    trigger: El,
+    layer: &mut Vec<El>,
+) -> El {
+    let kit = context_menu_kit(look);
+    let active_ctx = state
+        .context_menu
+        .as_ref()
+        .filter(|ctx| state.is_context_menu_valid(ctx));
+    let point = active_ctx.map(|m| m.point);
+    let mut menu = context_menu("startmenu-ctx", trigger, point)
+        .label("Item actions")
+        .standard()
+        .min_width(184.0)
+        .modal_secondary_repost(true)
+        .on_close_tx(|s: &mut StartMenuState, tx: &mut Tx| {
+            s.close_context_menu();
+            tx.focus(QUERY_FIELD_KEY, true);
+        });
+
+    if let Some(ctx) = active_ctx {
+        let item_id = ctx.item_id.clone();
+        let label = ctx.label.clone();
+        let is_pinned = state.launcher.pins.is_pinned(&item_id);
+        let open_label = if ctx.is_container { "Open" } else { "Launch" };
+
+        menu = match ctx.origin {
+            ContextMenuOrigin::MenuItem => menu
+                .item(pin_action(item_id.clone(), label, is_pinned))
+                .separator()
+                .item(launch_action(item_id, open_label)),
+            ContextMenuOrigin::PinnedTile { .. } => menu
+                .item(launch_action(item_id.clone(), open_label))
+                .separator()
+                .item(pin_action(item_id, label, true)),
+        };
+    }
+
+    menu.build(&kit, layer)
+}
+
+fn pin_action(item_id: String, label: String, pinned: bool) -> KitMenuItem {
+    if pinned {
+        KitMenuItem::new("Unpin from Start")
+            .key("ctx-unpin")
+            .icon(icons::icon(IconName::PinOff))
+            .danger(true)
+            .on_select_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+                s.close_context_menu();
+                if s.unpin_item(&item_id) {
+                    s.status_hint = Some(format!("Unpinned {label}"));
+                }
+                tx.focus(QUERY_FIELD_KEY, true);
+            })
+    } else {
+        KitMenuItem::new("Pin to Start")
+            .key("ctx-pin")
+            .icon(icons::icon(IconName::Pin))
+            .on_select_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+                s.close_context_menu();
+                if s.pin_item(&item_id) {
+                    s.status_hint = Some(format!("Pinned {label}"));
+                }
+                tx.focus(QUERY_FIELD_KEY, true);
+            })
+    }
+}
+
+fn launch_action(launch_id: String, open_label: &'static str) -> KitMenuItem {
+    KitMenuItem::new(open_label)
+        .key("ctx-launch")
+        .icon(icons::icon(IconName::ChevronRight))
+        .on_select_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+            let skip_confirm = tx.mods().shift;
+            s.close_context_menu();
+            s.activate_item_by_id_with_confirm(&launch_id, skip_confirm, Some(tx));
+        })
+}

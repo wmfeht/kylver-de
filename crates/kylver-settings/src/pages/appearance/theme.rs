@@ -1,0 +1,509 @@
+use std::borrow::Cow;
+use std::rc::Rc;
+
+use kylver_kit::{IconName, KylverLook, bounded_scroll_with_bar, to_rune_color};
+use kylver_services::EditorTarget;
+use kylver_tokens::{SemanticTokens, SurfaceEffectsOverride, WallpaperFit, format_wallpaper_label};
+use rune::{Align, Color, Cursor, El, ScrollSpec, Tx, col, el, row, text};
+
+use crate::controls::{
+    BadgeTone, ChoiceOption, ChoiceSpec, PickHandler, RowSpec, action_button, badge_pill,
+    body_font, card_surface, choice_menu, group_card, icon_button, option_row, panel_border,
+    row_desc_font, row_title_font, search_field, section_heading_font, segmented_toggles,
+    settings_bar_look, switch_row,
+};
+
+use crate::host::{ThemeCatalogEntry, format_theme_display_name};
+use crate::state::{SettingsState, ThemeFilter};
+
+pub(super) fn catalog_matches(state: &SettingsState, needle: &str) -> bool {
+    needle.is_empty()
+        || "theme library palette colors dark light preset custom".contains(needle)
+        || state.theme_catalog.iter().any(|entry| {
+            entry.slug.to_ascii_lowercase().contains(needle)
+                || entry.name.to_ascii_lowercase().contains(needle)
+        })
+}
+
+pub(super) fn theme_card_section(
+    state: &SettingsState,
+    look: &KylverLook,
+    matches: &impl Fn(&str) -> bool,
+    menu_layer: &mut Vec<El>,
+) -> Option<El> {
+    let mut rows = Vec::new();
+    let tokens = &state.theme_snapshot.tokens;
+
+    if matches("current theme active palette swatch theme.toml edit") {
+        rows.push(Some(current_theme(state, look)));
+    }
+    if matches("desktop wallpaper background image fit cover contain stretch center picker clear") {
+        rows.push(Some(wallpaper(look, tokens)));
+    }
+    if matches("window decoration pack ssd chrome border titlebar luau") {
+        rows.push(Some(decoration(state, look, menu_layer)));
+    }
+
+    if matches(
+        "window decoration pack inherit shell surfaces panels popups modals hud start menu notifications floating bar borders glow shadow",
+    ) {
+        rows.push(Some(switch_row(
+            look,
+            RowSpec::new(
+                "shell-inherit-decorations",
+                "Apply decorations to shell surfaces",
+                "Inherit borders, glow, and drop shadow from the active window decoration pack on Start Menu, plugin popups, modals, HUDs, notifications, and floating bars.",
+            )
+            .indented(),
+            tokens.effects.shell_inherit_decorations,
+            |s, on, _| {
+                s.patch_effects(SurfaceEffectsOverride {
+                    shell_inherit_decorations: Some(on),
+                    ..SurfaceEffectsOverride::default()
+                });
+            },
+        )));
+    }
+
+    if matches(
+        "window decoration pack bar drop shadow glow effects top status bar docked floating inherit",
+    ) {
+        rows.push(Some(switch_row(
+            look,
+            RowSpec::new(
+                "appearance-bar-decoration-effects",
+                "Apply decoration shadow & glow to bar",
+                "Inherit drop shadow and glow effects from the active window decoration pack on docked and floating status bars.",
+            )
+            .indented(),
+            tokens.effects.bar_decoration_effects,
+            |s, on, _| {
+                s.patch_effects(SurfaceEffectsOverride {
+                    bar_decoration_effects: Some(on),
+                    ..SurfaceEffectsOverride::default()
+                });
+            },
+        )));
+    }
+
+    group_card(look, rows)
+}
+
+fn current_theme(state: &SettingsState, look: &KylverLook) -> El {
+    let tokens = &state.theme_snapshot.tokens;
+    let display_name = format_theme_display_name(&state.theme_snapshot.active_preset);
+    let theme_path = state.diagnostics.theme_path.clone();
+    let preview = row()
+        .gap(look.space.md)
+        .items_center()
+        .child(tokens_swatch(look, tokens, false))
+        .child(
+            text(display_name)
+                .font(body_font(look))
+                .color(look.kit.c.text_base),
+        )
+        .child(icon_button(
+            look,
+            "appearance-edit-theme-toml".to_owned(),
+            "Edit theme.toml",
+            IconName::ExternalLink,
+            false,
+            move |s, _| {
+                s.open_in_editor(&EditorTarget::File(theme_path.clone()));
+            },
+        ));
+    option_row(
+        look,
+        RowSpec::new(
+            "current-theme",
+            "Current theme",
+            "Active Kylver palette mirrored live to compositor SSD, shell chrome, and desktop portal.",
+        ),
+        preview,
+    )
+}
+
+fn wallpaper_fit(look: &KylverLook, fit: WallpaperFit) -> El {
+    segmented_toggles(
+        look,
+        "appearance-wallpaper-fit",
+        vec![
+            (
+                "Cover",
+                fit == WallpaperFit::Cover,
+                Rc::new(|s: &mut SettingsState, _: &mut Tx| {
+                    s.set_wallpaper_fit(WallpaperFit::Cover);
+                }) as PickHandler,
+            ),
+            (
+                "Contain",
+                fit == WallpaperFit::Contain,
+                Rc::new(|s: &mut SettingsState, _: &mut Tx| {
+                    s.set_wallpaper_fit(WallpaperFit::Contain);
+                }),
+            ),
+            (
+                "Stretch",
+                fit == WallpaperFit::Stretch,
+                Rc::new(|s: &mut SettingsState, _: &mut Tx| {
+                    s.set_wallpaper_fit(WallpaperFit::Stretch);
+                }),
+            ),
+            (
+                "Center",
+                fit == WallpaperFit::Center,
+                Rc::new(|s: &mut SettingsState, _: &mut Tx| {
+                    s.set_wallpaper_fit(WallpaperFit::Center);
+                }),
+            ),
+        ],
+    )
+}
+
+fn wallpaper(look: &KylverLook, tokens: &SemanticTokens) -> El {
+    let wp_label = tokens
+        .wallpaper
+        .as_deref()
+        .map(|p| format_wallpaper_label(std::path::Path::new(p)))
+        .unwrap_or_else(|| "Solid theme backdrop".to_owned());
+    let has_wp = tokens.wallpaper.is_some();
+    let fit_strip = wallpaper_fit(look, tokens.wallpaper_fit);
+    let controls = col()
+        .gap(8.0)
+        .items_end()
+        .child(
+            row()
+                .gap(8.0)
+                .items_center()
+                .child(badge_pill(look, wp_label, BadgeTone::Muted))
+                .child(action_button(
+                    look,
+                    "appearance-wallpaper-picker".to_owned(),
+                    "Open Picker",
+                    Some(IconName::Image),
+                    false,
+                    false,
+                    |s, _| s.open_wallpaper_picker(),
+                ))
+                .child(action_button(
+                    look,
+                    "appearance-wallpaper-clear".to_owned(),
+                    "Clear",
+                    Some(IconName::Trash),
+                    false,
+                    !has_wp,
+                    |s, _| s.clear_wallpaper(),
+                )),
+        )
+        .child(fit_strip);
+
+    option_row(
+        look,
+        RowSpec::new(
+            "desktop-wallpaper",
+            "Desktop wallpaper",
+            "Per-theme backdrop image and scaling mode (remembered per theme in wallpapers.toml).",
+        ),
+        controls,
+    )
+}
+
+fn decoration(state: &SettingsState, look: &KylverLook, menu_layer: &mut Vec<El>) -> El {
+    let tokens = &state.theme_snapshot.tokens;
+    let active_id = tokens.decoration.as_str();
+    let active_pack = state.decorations.iter().find(|d| d.id == active_id);
+    let current_label = active_pack
+        .map(|d| d.name.clone())
+        .unwrap_or_else(|| format_theme_display_name(active_id));
+
+    let options: Vec<ChoiceOption> = state
+        .decorations
+        .iter()
+        .map(|pack| {
+            let id = pack.id.clone();
+            ChoiceOption::new(
+                format!("{} ({})", pack.name, pack.id),
+                pack.id == active_id,
+                move |s, _| s.set_decoration(&id),
+            )
+        })
+        .collect();
+
+    let picker = choice_menu(
+        state,
+        look,
+        ChoiceSpec {
+            id: Cow::Borrowed("appearance-decoration-pack"),
+            title: Cow::Borrowed("Window decoration pack"),
+            current: current_label,
+            disabled: options.is_empty(),
+            options,
+        },
+        menu_layer,
+    );
+
+    let edit_target = active_pack.map(|p| p.editor_target.clone());
+    let control = row()
+        .gap(8.0)
+        .items_center()
+        .child(picker)
+        .child(icon_button(
+            look,
+            "appearance-edit-decoration".to_owned(),
+            "Edit decoration.luau",
+            IconName::Code,
+            edit_target.is_none(),
+            move |s, _| {
+                if let Some(target) = &edit_target {
+                    s.open_in_editor(target);
+                }
+            },
+        ));
+
+    option_row(
+        look,
+        RowSpec::new(
+            "decoration-pack",
+            "Window decoration pack",
+            "In-compositor Luau SSD pack drawing window titlebars, frames, and active highlights.",
+        ),
+        control,
+    )
+}
+
+pub(super) fn theme_library_section(state: &SettingsState, look: &KylverLook) -> El {
+    let toolbar = library_toolbar(state, look);
+    let list_body = library_list(state, look);
+    let radius = look.round(10.0);
+    let viewport = col()
+        .key("settings-theme-catalog-scroll")
+        .w_full()
+        .max_h(296.0)
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .on_scroll_offset(state.theme_bar.watch())
+        .child(list_body);
+    let scroller = bounded_scroll_with_bar::<SettingsState>(
+        viewport,
+        &state.theme_bar,
+        "settings-theme-catalog-scrollbar",
+        "settings-theme-catalog-scroll",
+        settings_bar_look(look, 3.0, 6.0),
+    )
+    .radius(radius)
+    .clip_soft(radius)
+    .fill(card_surface(look))
+    .border(1.0, panel_border(look));
+
+    col()
+        .w_full()
+        .pt(20.0)
+        .gap(10.0)
+        .child(toolbar)
+        .child(scroller)
+}
+
+fn library_toolbar(state: &SettingsState, look: &KylverLook) -> El {
+    let filter = state.theme_filter;
+
+    row()
+        .w_full()
+        .gap(look.space.md)
+        .items_center()
+        .child(
+            text("THEME LIBRARY")
+                .font(section_heading_font(look))
+                .color(look.kit.c.text_muted)
+                .grow(1.0),
+        )
+        .child(search_field(
+            state,
+            look,
+            "settings-theme-search",
+            "Search themes",
+            |s| &s.theme_query,
+            |s| &mut s.theme_query,
+            Some(190.0),
+        ))
+        .child(segmented_toggles(
+            look,
+            "settings-theme-filter",
+            vec![
+                (
+                    "All",
+                    filter == ThemeFilter::All,
+                    Rc::new(|s: &mut SettingsState, _| s.theme_filter = ThemeFilter::All),
+                ),
+                (
+                    "Light",
+                    filter == ThemeFilter::Light,
+                    Rc::new(|s: &mut SettingsState, _| s.theme_filter = ThemeFilter::Light),
+                ),
+                (
+                    "Dark",
+                    filter == ThemeFilter::Dark,
+                    Rc::new(|s: &mut SettingsState, _| s.theme_filter = ThemeFilter::Dark),
+                ),
+            ],
+        ))
+}
+
+fn library_list(state: &SettingsState, look: &KylverLook) -> El {
+    let active_slug = state.theme_snapshot.active_preset.as_str();
+    let query = state.theme_query.text.trim().to_ascii_lowercase();
+    let filter = state.theme_filter;
+
+    let divider = look
+        .kit
+        .alpha(look.kit.c.std_border, look.kit.c.std_border.a * 0.45);
+    let matching: Vec<&ThemeCatalogEntry> = state
+        .theme_catalog
+        .iter()
+        .filter(|entry| theme_matches(entry, filter, &query))
+        .collect();
+
+    if matching.is_empty() {
+        col()
+            .key("settings-theme-catalog-empty")
+            .w_full()
+            .px(look.space.lg)
+            .py(look.space.xl)
+            .items_center()
+            .child(
+                text("No matching themes")
+                    .font(body_font(look))
+                    .color(look.kit.c.text_muted)
+                    .align(Align::Center),
+            )
+    } else {
+        let mut inner = col().w_full().min_w(0.0).pb(look.space.xs);
+        for (idx, entry) in matching.into_iter().enumerate() {
+            let selected = entry.slug == active_slug;
+            let card = theme_card(look, entry, selected);
+            if idx == 0 {
+                inner = inner.child(card);
+            } else {
+                inner = inner.child(
+                    col()
+                        .w_full()
+                        .min_w(0.0)
+                        .border_sides([1.0, 0.0, 0.0, 0.0], divider)
+                        .child(card),
+                );
+            }
+        }
+        inner
+    }
+}
+
+fn theme_matches(entry: &ThemeCatalogEntry, filter: ThemeFilter, query: &str) -> bool {
+    let mode_ok = match filter {
+        ThemeFilter::All => true,
+        ThemeFilter::Light => entry.is_light,
+        ThemeFilter::Dark => !entry.is_light,
+    };
+    let name_ok = query.is_empty()
+        || entry.name.to_ascii_lowercase().contains(query)
+        || entry.slug.to_ascii_lowercase().contains(query);
+    mode_ok && name_ok
+}
+
+fn theme_card(look: &KylverLook, entry: &ThemeCatalogEntry, selected: bool) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let slug = entry.slug.clone();
+    let kind_text = if entry.is_light { "LIGHT" } else { "DARK" };
+    let fill = if selected {
+        kit.alpha(c.bg_accent, 0.10)
+    } else {
+        Color::TRANSPARENT
+    };
+
+    let mut right = row().gap(10.0).items_center();
+    if entry.is_custom {
+        right = right.child(badge_pill(look, "Custom", BadgeTone::Accent));
+        if let Some(custom_path) = entry.path.clone() {
+            right = right.child(icon_button(
+                look,
+                format!("settings-theme-edit-{}", entry.slug),
+                format!("Edit {}", entry.name),
+                IconName::ExternalLink,
+                false,
+                move |s, _| {
+                    s.open_theme_in_editor(&custom_path);
+                },
+            ));
+        }
+    }
+    right = right.child(
+        text(kind_text)
+            .font(row_desc_font(look))
+            .color(c.text_muted)
+            .a11y_hidden(),
+    );
+    if selected {
+        right = right.child(look.icon_el(IconName::Check, 14.0, c.icon_accent));
+    }
+
+    row()
+        .key(format!("settings-theme-card-{}", entry.slug))
+        .role("button")
+        .label(entry.name.clone())
+        .checked(selected)
+        .w_full()
+        .px(18.0)
+        .py(13.0)
+        .gap(16.0)
+        .items_center()
+        .fill(fill)
+        .hover(kit.alpha(c.bg_accent, 0.10))
+        .press(c.pressed)
+        .cursor(Cursor::Pointer)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .focusable(true)
+        .press_on_return()
+        .on_press_tx(move |s: &mut SettingsState, tx: &mut Tx| {
+            s.set_theme_preset(&slug, tx);
+        })
+        .child(tokens_swatch(look, &entry.tokens, selected))
+        .child(
+            text(entry.name.clone())
+                .font(row_title_font(look))
+                .color(c.text_base)
+                .grow(1.0)
+                .a11y_hidden(),
+        )
+        .child(right)
+}
+
+fn tokens_swatch(look: &KylverLook, tokens: &SemanticTokens, selected: bool) -> El {
+    let kit = &look.kit;
+    let (width, border) = if selected {
+        (2.0, kit.c.border_focus)
+    } else {
+        (1.0, kit.alpha(kit.c.std_border, kit.c.std_border.a * 0.6))
+    };
+    let pill_r = look.round(999.0).min(5.0);
+    let pills = [
+        (to_rune_color(tokens.surface.accent), 14.0),
+        (to_rune_color(tokens.text.danger), 14.0),
+        (to_rune_color(tokens.text.warning), 14.0),
+        (to_rune_color(tokens.text.muted), 6.0),
+    ]
+    .into_iter()
+    .map(|(color, w)| el().size(w, 10.0).radius(pill_r).fill(color));
+
+    row()
+        .size(82.0, 30.0)
+        .px(9.0)
+        .gap(4.0)
+        .items_center()
+        .radius(look.round(6.0))
+        .fill(to_rune_color(tokens.surface.base))
+        .border(width, border)
+        .a11y_hidden()
+        .children(pills)
+}

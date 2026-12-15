@@ -66,7 +66,7 @@ fn rail_section_font(look: &KylverLook) -> TextStyle {
     )
 }
 
-fn build_rail(state: &SettingsState, look: &KylverLook) -> El {
+fn navigation_items(state: &SettingsState, look: &KylverLook) -> El {
     let searching = !state.search_query.text.trim().is_empty();
     let mut nav_items = col()
         .w_full()
@@ -94,11 +94,15 @@ fn build_rail(state: &SettingsState, look: &KylverLook) -> El {
         nav_items = nav_items.child(header);
 
         for entry in group.entries {
-            let matched = state.page_matches_search(entry.page);
-            nav_items = nav_items.child(nav_button(state, look, entry, searching, matched));
+            nav_items = nav_items.child(nav_button(state, look, entry, searching));
         }
     }
 
+    nav_items
+}
+
+fn build_rail(state: &SettingsState, look: &KylverLook) -> El {
+    let nav_items = navigation_items(state, look);
     let nav_viewport = col()
         .key("settings-rail-scroll")
         .w_full()
@@ -150,13 +154,8 @@ fn build_rail(state: &SettingsState, look: &KylverLook) -> El {
         .child(nav_scroller)
 }
 
-fn nav_button(
-    state: &SettingsState,
-    look: &KylverLook,
-    entry: &NavEntry,
-    searching: bool,
-    matched: bool,
-) -> El {
+fn nav_button(state: &SettingsState, look: &KylverLook, entry: &NavEntry, searching: bool) -> El {
+    let matched = state.page_matches_search(entry.page);
     let kit = &look.kit;
     let c = &kit.c;
     let active = state.page == entry.page;
@@ -201,26 +200,7 @@ fn nav_button(
             s.navigate_to(page);
         })
         .child(look.icon_el(entry.icon, 17.0, icon_color))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(1.0)
-                .child(
-                    text(entry.label.to_owned())
-                        .font(row_title_font(look))
-                        .color(title_color)
-                        .truncate()
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(entry.subtitle.to_owned())
-                        .font(row_desc_font(look))
-                        .color(sub_color)
-                        .truncate()
-                        .a11y_hidden(),
-                ),
-        );
+        .child(nav_labels(look, entry, title_color, sub_color));
 
     if searching && matched {
         btn = btn.child(badge_pill(look, "Match", BadgeTone::Accent));
@@ -231,7 +211,28 @@ fn nav_button(
     btn
 }
 
-fn build_main_column(state: &SettingsState, look: &KylverLook, menu_layer: &mut Vec<El>) -> El {
+fn nav_labels(look: &KylverLook, entry: &NavEntry, title_color: Color, sub_color: Color) -> El {
+    col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(1.0)
+        .child(
+            text(entry.label.to_owned())
+                .font(row_title_font(look))
+                .color(title_color)
+                .truncate()
+                .a11y_hidden(),
+        )
+        .child(
+            text(entry.subtitle.to_owned())
+                .font(row_desc_font(look))
+                .color(sub_color)
+                .truncate()
+                .a11y_hidden(),
+        )
+}
+
+fn page_header(state: &SettingsState, look: &KylverLook) -> El {
     let kit = &look.kit;
     let c = &kit.c;
 
@@ -252,7 +253,7 @@ fn build_main_column(state: &SettingsState, look: &KylverLook, menu_layer: &mut 
         .on_press_tx(|s: &mut SettingsState, tx: &mut Tx| s.close(tx))
         .child(look.icon_el(IconName::Close, 18.0, kit.alpha(c.icon_accent, 0.65)));
 
-    let topbar = row()
+    row()
         .w_full()
         .pl(24.0)
         .pr(12.0)
@@ -266,9 +267,11 @@ fn build_main_column(state: &SettingsState, look: &KylverLook, menu_layer: &mut 
                 .color(c.text_base)
                 .grow(1.0),
         )
-        .child(close_btn);
+        .child(close_btn)
+}
 
-    let mut content = match state.page {
+fn page_content(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
+    match state.page {
         SettingsPage::Appearance => pages::appearance::build(state, menu_layer),
         SettingsPage::AppSync => pages::app_sync::build(state, menu_layer),
         SettingsPage::Bar => pages::bar::build(state, menu_layer),
@@ -285,8 +288,12 @@ fn build_main_column(state: &SettingsState, look: &KylverLook, menu_layer: &mut 
         SettingsPage::Startup => pages::startup::build(state, menu_layer),
         SettingsPage::System => pages::system::build(state),
         SettingsPage::About => pages::about::build(state),
-    };
+    }
+}
 
+fn prepend_banners(state: &SettingsState, look: &KylverLook, content: &mut Vec<El>) {
+    let kit = &look.kit;
+    let c = &kit.c;
     if let Some(banner) = &state.status_banner {
         content.insert(
             0,
@@ -326,8 +333,11 @@ fn build_main_column(state: &SettingsState, look: &KylverLook, menu_layer: &mut 
                 ),
         );
     }
+}
 
-    let body_inner = if content.is_empty() {
+fn page_body(state: &SettingsState, look: &KylverLook, content: Vec<El>) -> El {
+    let c = &look.kit.c;
+    if content.is_empty() {
         let other_matches: Vec<SettingsPage> = state
             .matching_pages()
             .into_iter()
@@ -358,8 +368,14 @@ fn build_main_column(state: &SettingsState, look: &KylverLook, menu_layer: &mut 
             .pt(24.0)
             .pb(40.0)
             .children(content)
-    };
+    }
+}
 
+fn build_main_column(state: &SettingsState, look: &KylverLook, menu_layer: &mut Vec<El>) -> El {
+    let topbar = page_header(state, look);
+    let mut content = page_content(state, menu_layer);
+    prepend_banners(state, look, &mut content);
+    let body_inner = page_body(state, look, content);
     let mut viewport = col()
         .key("settings-page-scroll")
         .w_full()

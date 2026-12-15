@@ -229,103 +229,14 @@ fn add_startup_app_card(
     let mut rows: Vec<Option<El>> = Vec::new();
 
     if !installed_apps.is_empty() {
-        let options: Vec<ChoiceOption> = installed_apps
-            .iter()
-            .take(MAX_INSTALLED_APP_PICKER_ITEMS)
-            .map(|app| {
-                let app_clone = app.clone();
-                let label = app.name.clone();
-                ChoiceOption::new(label, false, move |s, _| {
-                    apply_installed_app_to_draft(s, &app_clone);
-                })
-            })
-            .collect();
-        let picker = choice_menu(
+        rows.push(Some(installed_app_picker(
             state,
             look,
-            ChoiceSpec {
-                id: Cow::Borrowed("startup-pick-installed-app"),
-                title: Cow::Borrowed("Pick installed application"),
-                current: "Pick Installed App\u{2026}".to_owned(),
-                disabled: false,
-                options,
-            },
+            installed_apps,
             menu_layer,
-        );
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new(
-                "startup-pick-installed-app",
-                "Installed application",
-                "Prefill name, command, and description from an installed .desktop application.",
-            ),
-            picker,
         )));
     }
-
-    let name_field = keyed_draft_text_field_submit(
-        state,
-        look,
-        DRAFT_KEY_NAME.to_owned(),
-        "Application name".to_owned(),
-        "e.g. Syncthing".to_owned(),
-        260.0,
-        |s, _, _| {
-            let _ = submit_startup_add_form(s);
-        },
-    );
-    rows.push(Some(option_row(
-        look,
-        RowSpec::new(
-            "startup-add-name",
-            "Name",
-            "Display name written to Name= in the autostart .desktop file.",
-        ),
-        name_field,
-    )));
-
-    let exec_field = keyed_draft_text_field_submit(
-        state,
-        look,
-        DRAFT_KEY_EXEC.to_owned(),
-        "Launch command".to_owned(),
-        "e.g. syncthing serve --no-browser".to_owned(),
-        260.0,
-        |s, _, _| {
-            let _ = submit_startup_add_form(s);
-        },
-    );
-    rows.push(Some(option_row(
-        look,
-        RowSpec::new(
-            "startup-add-exec",
-            "Command",
-            "Executable path and arguments written to Exec=.",
-        ),
-        exec_field,
-    )));
-
-    let comment_field = keyed_draft_text_field_submit(
-        state,
-        look,
-        DRAFT_KEY_COMMENT.to_owned(),
-        "Comment (optional)".to_owned(),
-        "Optional short description".to_owned(),
-        260.0,
-        |s, _, _| {
-            let _ = submit_startup_add_form(s);
-        },
-    );
-    rows.push(Some(option_row(
-        look,
-        RowSpec::new(
-            "startup-add-comment",
-            "Comment",
-            "Optional description written to Comment=.",
-        ),
-        comment_field,
-    )));
-
+    rows.extend(startup_fields(state, look).map(Some));
     rows.push(Some(switch_row(
         look,
         RowSpec::new(
@@ -338,7 +249,104 @@ fn add_startup_app_card(
             s.startup_draft_terminal = on;
         },
     )));
+    rows.push(Some(startup_form_actions(state, look)));
+    group_card(look, rows)
+}
 
+fn installed_app_picker(
+    state: &SettingsState,
+    look: &KylverLook,
+    installed_apps: &[DesktopApp],
+    menu_layer: &mut Vec<El>,
+) -> El {
+    let options: Vec<ChoiceOption> = installed_apps
+        .iter()
+        .take(MAX_INSTALLED_APP_PICKER_ITEMS)
+        .map(|app| {
+            let app_clone = app.clone();
+            let label = app.name.clone();
+            ChoiceOption::new(label, false, move |s, _| {
+                apply_installed_app_to_draft(s, &app_clone);
+            })
+        })
+        .collect();
+    let picker = choice_menu(
+        state,
+        look,
+        ChoiceSpec {
+            id: Cow::Borrowed("startup-pick-installed-app"),
+            title: Cow::Borrowed("Pick installed application"),
+            current: "Pick Installed App\u{2026}".to_owned(),
+            disabled: false,
+            options,
+        },
+        menu_layer,
+    );
+    option_row(
+        look,
+        RowSpec::new(
+            "startup-pick-installed-app",
+            "Installed application",
+            "Prefill name, command, and description from an installed .desktop application.",
+        ),
+        picker,
+    )
+}
+
+fn startup_fields(state: &SettingsState, look: &KylverLook) -> [El; 3] {
+    let field = |key: &str, label: &str, placeholder: &str| {
+        keyed_draft_text_field_submit(
+            state,
+            look,
+            key.to_owned(),
+            label.to_owned(),
+            placeholder.to_owned(),
+            260.0,
+            |s, _, _| {
+                let _ = submit_startup_add_form(s);
+            },
+        )
+    };
+    [
+        option_row(
+            look,
+            RowSpec::new(
+                "startup-add-name",
+                "Name",
+                "Display name written to Name= in the autostart .desktop file.",
+            ),
+            field(DRAFT_KEY_NAME, "Application name", "e.g. Syncthing"),
+        ),
+        option_row(
+            look,
+            RowSpec::new(
+                "startup-add-exec",
+                "Command",
+                "Executable path and arguments written to Exec=.",
+            ),
+            field(
+                DRAFT_KEY_EXEC,
+                "Launch command",
+                "e.g. syncthing serve --no-browser",
+            ),
+        ),
+        option_row(
+            look,
+            RowSpec::new(
+                "startup-add-comment",
+                "Comment",
+                "Optional description written to Comment=.",
+            ),
+            field(
+                DRAFT_KEY_COMMENT,
+                "Comment (optional)",
+                "Optional short description",
+            ),
+        ),
+    ]
+}
+
+fn startup_form_actions(state: &SettingsState, look: &KylverLook) -> El {
     let has_name = !draft_text(state, DRAFT_KEY_NAME, &state.startup_draft_name)
         .trim()
         .is_empty();
@@ -368,20 +376,16 @@ fn add_startup_app_card(
         },
     );
 
-    rows.push(Some(
-        row()
-            .key("startup-add-actions")
-            .w_full()
-            .px(18.0)
-            .py(12.0)
-            .gap(8.0)
-            .justify_end()
-            .items_center()
-            .child(cancel_btn)
-            .child(submit_btn),
-    ));
-
-    group_card(look, rows)
+    row()
+        .key("startup-add-actions")
+        .w_full()
+        .px(18.0)
+        .py(12.0)
+        .gap(8.0)
+        .justify_end()
+        .items_center()
+        .child(cancel_btn)
+        .child(submit_btn)
 }
 
 fn autostart_entries_card(state: &SettingsState, look: &KylverLook, needle: &str) -> Option<El> {
@@ -447,7 +451,6 @@ fn autostart_entry_row(look: &KylverLook, entry: &AutostartEntry) -> El {
     };
 
     let exec_display = middle_truncate(&entry.exec, 48);
-    let id_toggle = entry.id.clone();
 
     let mut meta_col = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
         text(entry.name.clone())
@@ -475,6 +478,32 @@ fn autostart_entry_row(look: &KylverLook, entry: &AutostartEntry) -> El {
             .truncate(),
     );
 
+    let actions = entry_actions(look, entry);
+
+    let icon_tile = el()
+        .size(30.0, 30.0)
+        .center()
+        .radius(look.round(8.0))
+        .fill(look.fill.muted)
+        .border(1.0, panel_border(look))
+        .child(look.icon_el(icon, 16.0, icon_color))
+        .a11y_hidden();
+
+    row()
+        .key(format!("startup-entry-{}", entry.id))
+        .w_full()
+        .min_w(0.0)
+        .px(18.0)
+        .py(12.0)
+        .gap(12.0)
+        .items_center()
+        .child(icon_tile)
+        .child(meta_col)
+        .child(actions)
+}
+
+fn entry_actions(look: &KylverLook, entry: &AutostartEntry) -> El {
+    let id_toggle = entry.id.clone();
     let source_pill = render_source_pill(look, &entry.id, entry.source);
 
     let toggle = switch_control(
@@ -504,26 +533,7 @@ fn autostart_entry_row(look: &KylverLook, entry: &AutostartEntry) -> El {
         ));
     }
 
-    let icon_tile = el()
-        .size(30.0, 30.0)
-        .center()
-        .radius(look.round(8.0))
-        .fill(look.fill.muted)
-        .border(1.0, panel_border(look))
-        .child(look.icon_el(icon, 16.0, icon_color))
-        .a11y_hidden();
-
-    row()
-        .key(format!("startup-entry-{}", entry.id))
-        .w_full()
-        .min_w(0.0)
-        .px(18.0)
-        .py(12.0)
-        .gap(12.0)
-        .items_center()
-        .child(icon_tile)
-        .child(meta_col)
-        .child(actions)
+    actions
 }
 
 fn render_source_pill(look: &KylverLook, entry_id: &str, source: AutostartSource) -> El {
@@ -581,7 +591,12 @@ mod tests {
 
         let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
         let mut state = SettingsState::new(host, SettingsPage::Startup);
+        assert_initial_sources(&state);
+        check_system_override(&mut state);
+        check_user_app_lifecycle(&mut state);
+    }
 
+    fn assert_initial_sources(state: &SettingsState) {
         // Fixture has System (`polkit-agent`), SystemOverridden (`nm-applet`), and User (`syncthing`).
         assert_eq!(state.autostart_entries.len(), 3);
         assert!(
@@ -602,7 +617,9 @@ mod tests {
                 .iter()
                 .any(|e| e.source == AutostartSource::User)
         );
+    }
 
+    fn check_system_override(state: &mut SettingsState) {
         // Disable System entry -> transitions to SystemOverridden (`enabled == false`).
         state.set_autostart_enabled("polkit-agent", false);
         let polkit = state
@@ -622,7 +639,9 @@ mod tests {
             .expect("polkit-agent");
         assert!(polkit.enabled);
         assert_eq!(polkit.source, AutostartSource::System);
+    }
 
+    fn check_user_app_lifecycle(state: &mut SettingsState) {
         // Open inline add form, apply an installed desktop app, and submit.
         state.open_startup_add_form();
         assert!(state.startup_add_open);
@@ -643,7 +662,7 @@ mod tests {
             badge: AppBadge::None,
             desktop_file: PathBuf::from("/usr/share/applications/foot.desktop"),
         };
-        apply_installed_app_to_draft(&mut state, &sample_app);
+        apply_installed_app_to_draft(state, &sample_app);
         assert_eq!(
             state
                 .draft_edits
@@ -651,7 +670,7 @@ mod tests {
                 .map(|e| e.text.as_str()),
             Some("Foot Terminal")
         );
-        assert!(submit_startup_add_form(&mut state));
+        assert!(submit_startup_add_form(state));
         assert!(!state.startup_add_open);
         let created = state
             .autostart_entries

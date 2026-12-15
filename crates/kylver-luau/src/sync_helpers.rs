@@ -49,26 +49,12 @@ fn build_color_table(lua: &Lua) -> mlua::Result<Table> {
 
     tbl.set(
         "rgb",
-        lua.create_function(|lua, hex: String| {
-            let color = parse_hex(&hex)?;
-            let out = lua.create_table()?;
-            out.set("r", channel_u8(color.r))?;
-            out.set("g", channel_u8(color.g))?;
-            out.set("b", channel_u8(color.b))?;
-            Ok(out)
-        })?,
+        lua.create_function(|lua, hex: String| rgb_table(lua, parse_hex(&hex)?, channel_u8))?,
     )?;
 
     tbl.set(
         "rgb_f",
-        lua.create_function(|lua, hex: String| {
-            let color = parse_hex(&hex)?;
-            let out = lua.create_table()?;
-            out.set("r", f64::from(color.r))?;
-            out.set("g", f64::from(color.g))?;
-            out.set("b", f64::from(color.b))?;
-            Ok(out)
-        })?,
+        lua.create_function(|lua, hex: String| rgb_table(lua, parse_hex(&hex)?, f64::from))?,
     )?;
 
     tbl.set(
@@ -81,6 +67,25 @@ fn build_color_table(lua: &Lua) -> mlua::Result<Table> {
         lua.create_function(|_, (hex, alpha): (String, Option<f64>)| format_argb_hex(&hex, alpha))?,
     )?;
 
+    register_color_transforms(lua, &tbl)?;
+    register_contrast_helpers(lua, &tbl)?;
+    tbl.set_readonly(true);
+    Ok(tbl)
+}
+
+fn rgb_table<T: mlua::IntoLua>(
+    lua: &Lua,
+    color: Rgba,
+    channel: impl Fn(f32) -> T,
+) -> mlua::Result<Table> {
+    let out = lua.create_table()?;
+    out.set("r", channel(color.r))?;
+    out.set("g", channel(color.g))?;
+    out.set("b", channel(color.b))?;
+    Ok(out)
+}
+
+fn register_color_transforms(lua: &Lua, tbl: &Table) -> mlua::Result<()> {
     tbl.set(
         "blend",
         lua.create_function(|_, (a, b, t): (String, String, f64)| {
@@ -138,6 +143,10 @@ fn build_color_table(lua: &Lua) -> mlua::Result<Table> {
         })?,
     )?;
 
+    Ok(())
+}
+
+fn register_contrast_helpers(lua: &Lua, tbl: &Table) -> mlua::Result<()> {
     tbl.set(
         "luminance",
         lua.create_function(|_, hex: String| {
@@ -172,9 +181,7 @@ fn build_color_table(lua: &Lua) -> mlua::Result<Table> {
             },
         )?,
     )?;
-
-    tbl.set_readonly(true);
-    Ok(tbl)
+    Ok(())
 }
 
 fn build_template_table(lua: &Lua) -> mlua::Result<Table> {
@@ -217,19 +224,19 @@ fn format_css_alpha(alpha: f64) -> String {
     }
 }
 
+fn effective_alpha(color: Rgba, alpha: Option<f64>, format: &str) -> mlua::Result<f64> {
+    match alpha {
+        None => Ok(f64::from(color.a)),
+        Some(a) if a.is_finite() => Ok(a.clamp(0.0, 1.0)),
+        Some(_) => Err(mlua::Error::RuntimeError(format!(
+            "{format} `alpha` must be finite"
+        ))),
+    }
+}
+
 fn format_rgba_css(hex: &str, alpha: Option<f64>) -> mlua::Result<String> {
     let color = parse_hex(hex)?;
-    let eff_alpha = match alpha {
-        Some(a) => {
-            if !a.is_finite() {
-                return Err(mlua::Error::RuntimeError(
-                    "rgba_css `alpha` must be finite".to_owned(),
-                ));
-            }
-            a.clamp(0.0, 1.0)
-        }
-        None => f64::from(color.a),
-    };
+    let eff_alpha = effective_alpha(color, alpha, "rgba_css")?;
     let r = channel_u8(color.r);
     let g = channel_u8(color.g);
     let b = channel_u8(color.b);
@@ -239,17 +246,7 @@ fn format_rgba_css(hex: &str, alpha: Option<f64>) -> mlua::Result<String> {
 
 fn format_argb_hex(hex: &str, alpha: Option<f64>) -> mlua::Result<String> {
     let color = parse_hex(hex)?;
-    let eff_alpha = match alpha {
-        Some(a) => {
-            if !a.is_finite() {
-                return Err(mlua::Error::RuntimeError(
-                    "argb_hex `alpha` must be finite".to_owned(),
-                ));
-            }
-            a.clamp(0.0, 1.0) as f32
-        }
-        None => color.a,
-    };
+    let eff_alpha = effective_alpha(color, alpha, "argb_hex")? as f32;
     let a = channel_u8(eff_alpha);
     let r = channel_u8(color.r);
     let g = channel_u8(color.g);
@@ -360,7 +357,7 @@ fn evaluate_template_expr(raw_expr: &str, vars: &Table) -> mlua::Result<String> 
                 "kylver.template.render: empty filter in `{trimmed}`"
             )));
         }
-        rendered = apply_template_filter(&rendered, filter_expr)?;
+        rendered = Filter::parse(filter_expr)?.apply(&rendered)?;
     }
 
     Ok(rendered)
@@ -402,6 +399,10 @@ fn resolve_var_path(vars: &Table, path_expr: &str) -> mlua::Result<String> {
         current = next;
     }
 
+    render_scalar(current, path_expr)
+}
+
+fn render_scalar(current: Value, path_expr: &str) -> mlua::Result<String> {
     match current {
         Value::String(s) => Ok(s.to_str()?.to_owned()),
         Value::Integer(i) => Ok(i.to_string()),
@@ -421,75 +422,88 @@ fn resolve_var_path(vars: &Table, path_expr: &str) -> mlua::Result<String> {
     }
 }
 
-fn apply_template_filter(value: &str, filter_expr: &str) -> mlua::Result<String> {
-    let (name, arg) = if let Some(paren_idx) = filter_expr.find('(') {
-        let Some(rest) = filter_expr.strip_suffix(')') else {
-            return Err(mlua::Error::RuntimeError(format!(
-                "kylver.template.render: malformed filter `{filter_expr}` (missing closing `)`)"
-            )));
-        };
-        let fname = filter_expr[..paren_idx].trim();
-        let farg = rest[paren_idx + 1..].trim();
-        (fname, Some(farg))
-    } else {
-        (filter_expr, None)
-    };
-
-    match name {
-        "strip_hash" => {
-            ensure_no_filter_arg(name, arg)?;
-            Ok(strip_hash_str(value))
-        }
-        "rgb_csv" => {
-            ensure_no_filter_arg(name, arg)?;
-            format_rgb_csv(value)
-        }
-        "rgba_css" => {
-            let alpha = parse_optional_filter_alpha(name, arg)?;
-            format_rgba_css(value, alpha)
-        }
-        "hex_argb" | "argb_hex" => {
-            let alpha = parse_optional_filter_alpha(name, arg)?;
-            format_argb_hex(value, alpha)
-        }
-        "lower" => {
-            ensure_no_filter_arg(name, arg)?;
-            Ok(value.to_lowercase())
-        }
-        "upper" => {
-            ensure_no_filter_arg(name, arg)?;
-            Ok(value.to_uppercase())
-        }
-        unknown => Err(mlua::Error::RuntimeError(format!(
-            "kylver.template.render: unknown filter `{unknown}`"
-        ))),
-    }
+struct Filter<'a> {
+    name: &'a str,
+    arg: Option<&'a str>,
 }
 
-fn ensure_no_filter_arg(name: &str, arg: Option<&str>) -> mlua::Result<()> {
-    if let Some(a) = arg {
-        return Err(mlua::Error::RuntimeError(format!(
-            "kylver.template.render: filter `{name}` does not accept arguments (got `({a})`)"
-        )));
-    }
-    Ok(())
-}
-
-fn parse_optional_filter_alpha(name: &str, arg: Option<&str>) -> mlua::Result<Option<f64>> {
-    match arg {
-        None | Some("") => Ok(None),
-        Some(raw) => {
-            let parsed = raw.parse::<f64>().map_err(|_| {
-                mlua::Error::RuntimeError(format!(
-                    "kylver.template.render: filter `{name}` expects numeric alpha, got `{raw}`"
-                ))
-            })?;
-            if !parsed.is_finite() {
+impl<'a> Filter<'a> {
+    fn parse(filter_expr: &'a str) -> mlua::Result<Self> {
+        let (name, arg) = if let Some(paren_idx) = filter_expr.find('(') {
+            let Some(rest) = filter_expr.strip_suffix(')') else {
                 return Err(mlua::Error::RuntimeError(format!(
-                    "kylver.template.render: filter `{name}` alpha must be finite"
+                    "kylver.template.render: malformed filter `{filter_expr}` (missing closing `)`)"
                 )));
+            };
+            let fname = filter_expr[..paren_idx].trim();
+            let farg = rest[paren_idx + 1..].trim();
+            (fname, Some(farg))
+        } else {
+            (filter_expr, None)
+        };
+
+        Ok(Self { name, arg })
+    }
+
+    fn apply(&self, value: &str) -> mlua::Result<String> {
+        match self.name {
+            "strip_hash" => {
+                self.ensure_no_arg()?;
+                Ok(strip_hash_str(value))
             }
-            Ok(Some(parsed))
+            "rgb_csv" => {
+                self.ensure_no_arg()?;
+                format_rgb_csv(value)
+            }
+            "rgba_css" => {
+                let alpha = self.optional_alpha()?;
+                format_rgba_css(value, alpha)
+            }
+            "hex_argb" | "argb_hex" => {
+                let alpha = self.optional_alpha()?;
+                format_argb_hex(value, alpha)
+            }
+            "lower" => {
+                self.ensure_no_arg()?;
+                Ok(value.to_lowercase())
+            }
+            "upper" => {
+                self.ensure_no_arg()?;
+                Ok(value.to_uppercase())
+            }
+            unknown => Err(mlua::Error::RuntimeError(format!(
+                "kylver.template.render: unknown filter `{unknown}`"
+            ))),
+        }
+    }
+
+    fn ensure_no_arg(&self) -> mlua::Result<()> {
+        let Self { name, arg } = self;
+        if let Some(a) = arg {
+            return Err(mlua::Error::RuntimeError(format!(
+                "kylver.template.render: filter `{name}` does not accept arguments (got `({a})`)"
+            )));
+        }
+        Ok(())
+    }
+
+    fn optional_alpha(&self) -> mlua::Result<Option<f64>> {
+        let Self { name, arg } = *self;
+        match arg {
+            None | Some("") => Ok(None),
+            Some(raw) => {
+                let parsed = raw.parse::<f64>().map_err(|_| {
+                    mlua::Error::RuntimeError(format!(
+                        "kylver.template.render: filter `{name}` expects numeric alpha, got `{raw}`"
+                    ))
+                })?;
+                if !parsed.is_finite() {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "kylver.template.render: filter `{name}` alpha must be finite"
+                    )));
+                }
+                Ok(Some(parsed))
+            }
         }
     }
 }

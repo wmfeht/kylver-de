@@ -85,14 +85,13 @@ impl ConfigWatcher {
         let thread = thread::Builder::new()
             .name("kylver-settings-watcher".to_owned())
             .spawn(move || {
-                run_debounce_loop(
+                let watches = ConfigWatches {
+                    sync_dir: config_dir.join("sync"),
                     config_dir,
                     watcher,
                     sync_dir_watched,
-                    raw_rx,
-                    stop_rx,
-                    out_tx,
-                );
+                };
+                run_debounce_loop(watches, raw_rx, stop_rx, out_tx);
             })
             .map_err(notify::Error::io)?;
 
@@ -128,52 +127,87 @@ fn autostart_dir_for(config_dir: &Path) -> Option<PathBuf> {
     config_dir.parent().map(|parent| parent.join("autostart"))
 }
 
-fn run_debounce_loop(
+struct ConfigWatches {
+    sync_dir: PathBuf,
     config_dir: PathBuf,
-    mut watcher: RecommendedWatcher,
-    mut sync_dir_watched: bool,
-    raw_rx: mpsc::Receiver<notify::Result<Event>>,
-    stop_rx: mpsc::Receiver<()>,
-    out_tx: channel::Sender<ConfigChange>,
-) {
-    let sync_dir = config_dir.join("sync");
-    let mut pending: HashSet<ConfigChange> = HashSet::new();
-    let mut flush_at: Option<Instant> = None;
+    watcher: RecommendedWatcher,
+    sync_dir_watched: bool,
+}
 
-    loop {
-        if stop_rx.try_recv().is_ok() {
-            break;
+impl ConfigWatches {
+    fn collect(&mut self, event: &Event, pending: &mut PendingChanges) {
+        self.refresh_sync_watch(pending);
+        for path in &event.paths {
+            if let Some(change) = classify_path(&self.config_dir, path) {
+                pending.record(change);
+            }
         }
+    }
 
-        let timeout = match flush_at {
+    fn refresh_sync_watch(&mut self, pending: &mut PendingChanges) {
+        match (self.sync_dir_watched, self.sync_dir.is_dir()) {
+            (false, true) => {
+                self.sync_dir_watched = self
+                    .watcher
+                    .watch(&self.sync_dir, RecursiveMode::Recursive)
+                    .is_ok();
+                if self.sync_dir_watched {
+                    pending.record(ConfigChange::Sync);
+                }
+            }
+            (true, false) => {
+                let _ = self.watcher.unwatch(&self.sync_dir);
+                self.sync_dir_watched = false;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct PendingChanges {
+    changes: HashSet<ConfigChange>,
+    flush_at: Option<Instant>,
+}
+
+impl PendingChanges {
+    fn record(&mut self, change: ConfigChange) {
+        self.changes.insert(change);
+        self.flush_at = Some(Instant::now() + WATCH_DEBOUNCE);
+    }
+
+    fn timeout(&self) -> Duration {
+        match self.flush_at {
             Some(deadline) => deadline
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(50)),
             None => Duration::from_millis(100),
-        };
+        }
+    }
 
-        match raw_rx.recv_timeout(timeout) {
-            Ok(Ok(event)) => {
-                if !is_relevant_event_kind(event.kind) {
-                    continue;
-                }
-                if !sync_dir_watched && sync_dir.is_dir() {
-                    if watcher.watch(&sync_dir, RecursiveMode::Recursive).is_ok() {
-                        sync_dir_watched = true;
-                        pending.insert(ConfigChange::Sync);
-                        flush_at = Some(Instant::now() + WATCH_DEBOUNCE);
-                    }
-                } else if sync_dir_watched && !sync_dir.is_dir() {
-                    let _ = watcher.unwatch(&sync_dir);
-                    sync_dir_watched = false;
-                }
-                for path in &event.paths {
-                    if let Some(change) = classify_path(&config_dir, path) {
-                        pending.insert(change);
-                        flush_at = Some(Instant::now() + WATCH_DEBOUNCE);
-                    }
-                }
-            }
+    fn flush_due(&mut self, tx: &channel::Sender<ConfigChange>) -> bool {
+        if self
+            .flush_at
+            .is_none_or(|deadline| Instant::now() < deadline)
+        {
+            return true;
+        }
+        self.flush_at = None;
+        self.changes.drain().all(|change| tx.send(change).is_ok())
+    }
+}
+
+fn run_debounce_loop(
+    mut watches: ConfigWatches,
+    raw_rx: mpsc::Receiver<notify::Result<Event>>,
+    stop_rx: mpsc::Receiver<()>,
+    out_tx: channel::Sender<ConfigChange>,
+) {
+    let mut pending = PendingChanges::default();
+    while stop_rx.try_recv().is_err() {
+        match raw_rx.recv_timeout(pending.timeout()) {
+            Ok(Ok(event)) if !is_relevant_event_kind(event.kind) => continue,
+            Ok(Ok(event)) => watches.collect(&event, &mut pending),
             Ok(Err(err)) => {
                 tracing::debug!(error = %err, "config watcher notify error");
             }
@@ -181,15 +215,8 @@ fn run_debounce_loop(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
-        if let Some(deadline) = flush_at
-            && Instant::now() >= deadline
-        {
-            flush_at = None;
-            for change in pending.drain() {
-                if out_tx.send(change).is_err() {
-                    return;
-                }
-            }
+        if !pending.flush_due(&out_tx) {
+            return;
         }
     }
 }
@@ -206,22 +233,12 @@ const fn is_relevant_event_kind(kind: EventKind) -> bool {
 #[must_use]
 pub fn classify_path(config_dir: &Path, path: &Path) -> Option<ConfigChange> {
     let file_name = path.file_name().and_then(|n| n.to_str())?;
-    if file_name.starts_with('.') || file_name.ends_with(".tmp") || file_name.ends_with('~') {
+    if is_temporary(file_name) {
         return None;
     }
 
     if path.parent() == Some(config_dir) {
-        return match file_name {
-            "theme.toml" | "wallpapers.toml" => Some(ConfigChange::Theme),
-            "shell.toml" => Some(ConfigChange::ShellConfig),
-            "keybinds.toml" => Some(ConfigChange::Keybinds),
-            "pins.toml" => Some(ConfigChange::Pins),
-            "input.toml" => Some(ConfigChange::Input),
-            "monitors.toml" | "night_light.toml" => Some(ConfigChange::Monitors),
-            "sync.toml" => Some(ConfigChange::SyncConfig),
-            "sync" => Some(ConfigChange::Sync),
-            _ => None,
-        };
+        return classify_root_file(file_name);
     }
 
     let themes_dir = config_dir.join("themes");
@@ -236,19 +253,35 @@ pub fn classify_path(config_dir: &Path, path: &Path) -> Option<ConfigChange> {
         return Some(ConfigChange::Sync);
     }
 
-    let is_desktop = path.extension().and_then(|ext| ext.to_str()) == Some("desktop");
-    if is_desktop {
-        let nested_autostart = config_dir.join("autostart");
-        if path.parent() == Some(nested_autostart.as_path())
-            || autostart_dir_for(config_dir)
-                .as_deref()
-                .is_some_and(|dir| path.parent() == Some(dir))
-        {
-            return Some(ConfigChange::Autostart);
-        }
-    }
+    is_autostart_entry(config_dir, path).then_some(ConfigChange::Autostart)
+}
 
-    None
+fn is_temporary(name: &str) -> bool {
+    name.starts_with('.') || name.ends_with(".tmp") || name.ends_with('~')
+}
+
+fn classify_root_file(name: &str) -> Option<ConfigChange> {
+    match name {
+        "theme.toml" | "wallpapers.toml" => Some(ConfigChange::Theme),
+        "shell.toml" => Some(ConfigChange::ShellConfig),
+        "keybinds.toml" => Some(ConfigChange::Keybinds),
+        "pins.toml" => Some(ConfigChange::Pins),
+        "input.toml" => Some(ConfigChange::Input),
+        "monitors.toml" | "night_light.toml" => Some(ConfigChange::Monitors),
+        "sync.toml" => Some(ConfigChange::SyncConfig),
+        "sync" => Some(ConfigChange::Sync),
+        _ => None,
+    }
+}
+
+fn is_autostart_entry(config_dir: &Path, path: &Path) -> bool {
+    if path.extension().and_then(|ext| ext.to_str()) != Some("desktop") {
+        return false;
+    }
+    path.parent() == Some(config_dir.join("autostart").as_path())
+        || autostart_dir_for(config_dir)
+            .as_deref()
+            .is_some_and(|dir| path.parent() == Some(dir))
 }
 
 #[cfg(test)]
@@ -310,6 +343,13 @@ mod tests {
             ConfigWatcher::classify_path(root, &root.join("sync/kylver.kitty/.sync.luau.tmp")),
             None
         );
+        assert_eq!(classify_path(root, &root.join(".theme.toml.tmp.123")), None);
+        assert_eq!(classify_path(root, &root.join("unrelated.txt")), None);
+    }
+
+    #[test]
+    fn classifies_nested_and_sibling_autostart_entries() {
+        let root = Path::new("/tmp/test-config/kylver");
         assert_eq!(
             ConfigWatcher::classify_path(
                 root,
@@ -332,8 +372,6 @@ mod tests {
             ConfigWatcher::classify_path(root, Path::new("/tmp/test-config/autostart/notes.txt")),
             None
         );
-        assert_eq!(classify_path(root, &root.join(".theme.toml.tmp.123")), None);
-        assert_eq!(classify_path(root, &root.join("unrelated.txt")), None);
     }
 
     #[test]

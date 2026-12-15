@@ -122,6 +122,18 @@ impl MenuMockBridge {
     fn file_text(&self, path: &str) -> Option<String> {
         self.lock_state().files.get(path).cloned()
     }
+
+    fn dispatch(&self, domain: ServiceDomain, method: &str, params: &Value) -> Value {
+        let mut s = self.lock_state();
+        s.service_calls
+            .push((domain, method.to_owned(), params.clone()));
+        match (domain, method) {
+            (ServiceDomain::Compositor, "keybinds") => s.keybinds.clone(),
+            (ServiceDomain::Power, "capabilities") => s.power_capabilities.clone(),
+            (ServiceDomain::Power, "session_action") => json!({ "ok": true, "params": params }),
+            _ => json!({ "ok": true }),
+        }
+    }
 }
 
 impl HostBridge for MenuMockBridge {
@@ -141,12 +153,7 @@ impl HostBridge for MenuMockBridge {
     }
 
     fn fs_read(&self, _ext_id: &str, path: &str) -> HostResult<String> {
-        Ok(self
-            .lock_state()
-            .files
-            .get(path)
-            .cloned()
-            .unwrap_or_default())
+        Ok(self.file_text(path).unwrap_or_default())
     }
 
     fn process_run(
@@ -175,15 +182,7 @@ impl HostBridge for MenuMockBridge {
         method: &str,
         params: Value,
     ) -> HostResult<Value> {
-        let mut s = self.lock_state();
-        s.service_calls
-            .push((domain, method.to_owned(), params.clone()));
-        match (domain, method) {
-            (ServiceDomain::Compositor, "keybinds") => Ok(s.keybinds.clone()),
-            (ServiceDomain::Power, "capabilities") => Ok(s.power_capabilities.clone()),
-            (ServiceDomain::Power, "session_action") => Ok(json!({ "ok": true, "params": params })),
-            _ => Ok(json!({ "ok": true })),
-        }
+        Ok(self.dispatch(domain, method, &params))
     }
 }
 
@@ -192,11 +191,7 @@ fn bundled_extensions_dir() -> PathBuf {
 }
 
 fn load_manager(bridge: Arc<MenuMockBridge>) -> ExtensionManager {
-    let mut mgr = ExtensionManager::with_dirs(
-        bridge as Arc<dyn HostBridge>,
-        Some(bundled_extensions_dir()),
-        None,
-    );
+    let mut mgr = ExtensionManager::with_dirs(bridge, Some(bundled_extensions_dir()), None);
     let errs = mgr.discover_and_load();
     assert!(
         errs.is_empty(),
@@ -271,11 +266,65 @@ fn find_node_by_key<'a>(node: &'a ViewNode, target_key: &str) -> Option<&'a View
     }
 }
 
-#[test]
-fn menu_dialog_command_aliases_and_select_input_file_settlement_never_hang() {
-    let bridge = Arc::new(MenuMockBridge::default());
-    let mut mgr = load_manager(Arc::clone(&bridge));
+struct MenuDialog {
+    mgr: ExtensionManager,
+    bridge: Arc<MenuMockBridge>,
+    ctx: ModalCtx,
+}
 
+impl MenuDialog {
+    fn load(mock: MenuMockBridge) -> Self {
+        let bridge = Arc::new(mock);
+        Self {
+            mgr: load_manager(Arc::clone(&bridge)),
+            bridge,
+            ctx: default_modal_ctx(false),
+        }
+    }
+
+    fn open(&mut self, args: Value, context: &str) {
+        let _ = self
+            .mgr
+            .on_modal_open("kylver.menu-dialog", args, &self.ctx)
+            .expect(context);
+    }
+
+    #[track_caller]
+    fn press(&mut self, key: &str) {
+        assert!(
+            self.mgr
+                .on_modal_key("kylver.menu-dialog", json!({ "key": key })),
+            "menu must handle {key}"
+        );
+    }
+
+    #[track_caller]
+    fn type_char(&mut self, key: &str, text: &str) {
+        assert!(
+            self.mgr
+                .on_modal_key("kylver.menu-dialog", json!({ "key": key, "text": text })),
+            "menu must handle {key} with text {text}"
+        );
+    }
+
+    fn state(&mut self, context: &str) -> Value {
+        self.mgr
+            .on_ipc("kylver.menu-dialog", "state", Vec::new())
+            .expect(context)
+    }
+
+    fn rendered_texts(&mut self, context: &str) -> Vec<String> {
+        let tree = self
+            .mgr
+            .render_modal("kylver.menu-dialog", &self.ctx)
+            .expect(context);
+        let mut texts = Vec::new();
+        collect_all_strings(&tree, &mut texts);
+        texts
+    }
+}
+
+fn assert_command_aliases(mgr: &ExtensionManager) {
     for alias in [
         "menu-dialog",
         "menu.select",
@@ -290,161 +339,180 @@ fn menu_dialog_command_aliases_and_select_input_file_settlement_never_hang() {
             "command alias `{alias}` must resolve to kylver.menu-dialog"
         );
     }
+}
 
-    let ctx = default_modal_ctx(false);
+struct SettlementFiles {
+    selection: &'static str,
+    done: &'static str,
+}
 
-    // 1. Select mode submit writes selectionFile + doneFile.
-    let _ = mgr
-        .on_modal_open(
-            "kylver.menu-dialog",
-            json!({
-                "_command": "menu.select",
-                "prompt": "Pick Color",
-                "options": ["󰏘\tCrimson\tWarm red", "󰏘\tCobalt\tDeep blue", "󰏘\tEmerald\tFresh green"],
-                "selectionFile": "/tmp/sel-submit",
-                "doneFile": "/tmp/done-submit"
-            }),
-            &ctx,
-        )
-        .expect("open select");
-    assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "c", "text": "c" })));
-    assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "o", "text": "o" })));
-    assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "Enter" })));
-    assert_eq!(
-        bridge.file_text("/tmp/sel-submit").as_deref(),
-        Some("Cobalt\tDeep blue\n")
+impl SettlementFiles {
+    fn pending_input(&self) -> Value {
+        json!({ "mode": "input", "selectionFile": self.selection, "doneFile": self.done })
+    }
+
+    #[track_caller]
+    fn assert_settled(&self, bridge: &MenuMockBridge, expected: &str) {
+        assert_eq!(
+            bridge.file_text(self.selection).as_deref(),
+            Some(expected),
+            "{}",
+            self.selection
+        );
+        assert_eq!(
+            bridge.file_text(self.done).as_deref(),
+            Some(""),
+            "{}",
+            self.done
+        );
+    }
+}
+
+fn check_selection_settlement(dialog: &mut MenuDialog) {
+    let submit = SettlementFiles {
+        selection: "/tmp/sel-submit",
+        done: "/tmp/done-submit",
+    };
+    dialog.open(
+        json!({
+            "_command": "menu.select",
+            "prompt": "Pick Color",
+            "options": ["󰏘\tCrimson\tWarm red", "󰏘\tCobalt\tDeep blue", "󰏘\tEmerald\tFresh green"],
+            "selectionFile": submit.selection,
+            "doneFile": submit.done
+        }),
+        "open select",
     );
-    assert_eq!(bridge.file_text("/tmp/done-submit").as_deref(), Some(""));
+    dialog.type_char("c", "c");
+    dialog.type_char("o", "o");
+    dialog.press("Enter");
+    submit.assert_settled(&dialog.bridge, "Cobalt\tDeep blue\n");
 
-    // 2. Select mode Escape settles empty selectionFile + doneFile.
-    let _ = mgr
-        .on_modal_open(
-            "kylver.menu-dialog",
-            json!({
-                "mode": "select",
-                "options": ["Alpha", "Beta"],
-                "selectionFile": "/tmp/sel-esc",
-                "doneFile": "/tmp/done-esc"
-            }),
-            &ctx,
-        )
-        .expect("open select esc");
-    assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "Escape" })));
-    assert_eq!(bridge.file_text("/tmp/sel-esc").as_deref(), Some(""));
-    assert_eq!(bridge.file_text("/tmp/done-esc").as_deref(), Some(""));
+    let escape = SettlementFiles {
+        selection: "/tmp/sel-esc",
+        done: "/tmp/done-esc",
+    };
+    dialog.open(
+        json!({
+            "mode": "select",
+            "options": ["Alpha", "Beta"],
+            "selectionFile": escape.selection,
+            "doneFile": escape.done
+        }),
+        "open select esc",
+    );
+    dialog.press("Escape");
+    escape.assert_settled(&dialog.bridge, "");
+}
 
-    // 3. Input mode typing + UTF-8 backspace + password masking + submit.
-    let _ = mgr
-        .on_modal_open(
-            "kylver.menu-dialog",
-            json!({
-                "_command": "menu.input",
-                "prompt": "Wi-Fi Passphrase",
-                "password": true,
-                "selectionFile": "/tmp/sel-in",
-                "doneFile": "/tmp/done-in"
-            }),
-            &ctx,
-        )
-        .expect("open input");
+fn check_masked_input_submission(dialog: &mut MenuDialog) {
+    let input = SettlementFiles {
+        selection: "/tmp/sel-in",
+        done: "/tmp/done-in",
+    };
+    dialog.open(
+        json!({
+            "_command": "menu.input",
+            "prompt": "Wi-Fi Passphrase",
+            "password": true,
+            "selectionFile": input.selection,
+            "doneFile": input.done
+        }),
+        "open input",
+    );
     for ch in ["a", "b", "é", "🚀", "z"] {
-        assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "a", "text": ch })));
+        dialog.type_char("a", ch);
     }
     // Pop ASCII 'z', then 4-byte UTF-8 '🚀', then 2-byte UTF-8 'é' to exercise continuation-byte loop.
-    assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "Backspace" })));
-    assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "Backspace" })));
-    let tree_after_emoji_pop = mgr
-        .render_modal("kylver.menu-dialog", &ctx)
-        .expect("render masked input after popping 4-byte emoji");
-    let mut texts_mid = Vec::new();
-    collect_all_strings(&tree_after_emoji_pop, &mut texts_mid);
+    dialog.press("Backspace");
+    dialog.press("Backspace");
+    let texts_mid = dialog.rendered_texts("render masked input after popping 4-byte emoji");
     assert!(
         texts_mid.contains(&"•••".to_owned()),
         "password input must render 3 bullets for 'abé' after popping 4-byte emoji: {texts_mid:?}"
     );
-    assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "Backspace" })));
-    let tree_after_accent_pop = mgr
-        .render_modal("kylver.menu-dialog", &ctx)
-        .expect("render masked input after popping 2-byte char");
-    let mut texts = Vec::new();
-    collect_all_strings(&tree_after_accent_pop, &mut texts);
+    dialog.press("Backspace");
+    let texts = dialog.rendered_texts("render masked input after popping 2-byte char");
     assert!(
         texts.contains(&"••".to_owned()),
         "password input must render 2 bullets for 'ab' after popping 'é': {texts:?}"
     );
     assert!(texts.iter().all(|t| !t.contains("ab")));
-    assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "e", "text": "é" })));
-    assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "Enter" })));
-    assert_eq!(bridge.file_text("/tmp/sel-in").as_deref(), Some("abé\n"));
-    assert_eq!(bridge.file_text("/tmp/done-in").as_deref(), Some(""));
+    dialog.type_char("e", "é");
+    dialog.press("Enter");
+    input.assert_settled(&dialog.bridge, "abé\n");
+}
 
-    // 4. Outside-click (`on_modal_close`) settles pending request.
-    let _ = mgr
-        .on_modal_open(
-            "kylver.menu-dialog",
-            json!({
-                "mode": "input",
-                "selectionFile": "/tmp/sel-outside",
-                "doneFile": "/tmp/done-outside"
-            }),
-            &ctx,
-        )
-        .expect("open outside");
-    mgr.on_modal_close("kylver.menu-dialog", "outside_click");
-    assert_eq!(bridge.file_text("/tmp/sel-outside").as_deref(), Some(""));
-    assert_eq!(bridge.file_text("/tmp/done-outside").as_deref(), Some(""));
+#[test]
+fn menu_dialog_command_aliases_and_select_input_file_settlement_never_hang() {
+    let mut dialog = MenuDialog::load(MenuMockBridge::default());
+    assert_command_aliases(&dialog.mgr);
+    check_selection_settlement(&mut dialog);
+    check_masked_input_submission(&mut dialog);
 
-    // 5. Re-open settles prior unsettled request before adopting new request.
-    let _ = mgr
-        .on_modal_open(
-            "kylver.menu-dialog",
-            json!({
-                "mode": "input",
-                "selectionFile": "/tmp/sel-prior",
-                "doneFile": "/tmp/done-prior"
-            }),
-            &ctx,
-        )
-        .expect("open prior");
-    let _ = mgr
-        .on_modal_open(
-            "kylver.menu-dialog",
-            json!({
-                "mode": "input",
-                "selectionFile": "/tmp/sel-destroy",
-                "doneFile": "/tmp/done-destroy"
-            }),
-            &ctx,
-        )
-        .expect("re-open");
-    assert_eq!(bridge.file_text("/tmp/sel-prior").as_deref(), Some(""));
-    assert_eq!(bridge.file_text("/tmp/done-prior").as_deref(), Some(""));
+    let outside = SettlementFiles {
+        selection: "/tmp/sel-outside",
+        done: "/tmp/done-outside",
+    };
+    dialog.open(outside.pending_input(), "open outside");
+    dialog
+        .mgr
+        .on_modal_close("kylver.menu-dialog", "outside_click");
+    outside.assert_settled(&dialog.bridge, "");
 
-    // 6. Destroy (`set_enabled(..., false)`) settles remaining unsettled request.
-    mgr.set_enabled("kylver.menu-dialog", false)
+    // Re-opening settles the prior request; destroying settles its replacement.
+    let prior = SettlementFiles {
+        selection: "/tmp/sel-prior",
+        done: "/tmp/done-prior",
+    };
+    let replacement = SettlementFiles {
+        selection: "/tmp/sel-destroy",
+        done: "/tmp/done-destroy",
+    };
+    dialog.open(prior.pending_input(), "open prior");
+    dialog.open(replacement.pending_input(), "re-open");
+    prior.assert_settled(&dialog.bridge, "");
+    dialog
+        .mgr
+        .set_enabled("kylver.menu-dialog", false)
         .expect("disable menu-dialog triggers destroy");
-    assert_eq!(bridge.file_text("/tmp/sel-destroy").as_deref(), Some(""));
-    assert_eq!(bridge.file_text("/tmp/done-destroy").as_deref(), Some(""));
+    replacement.assert_settled(&dialog.bridge, "");
+}
+
+fn assert_category_order(texts: &[String]) {
+    let headers = [
+        "Shell & Apps",
+        "Windows & Layout",
+        "Workspaces & Session",
+        "Hardware & Media",
+        "System & Overlays",
+    ];
+    let positions = headers.map(|header| {
+        texts
+            .iter()
+            .position(|t| t == header)
+            .unwrap_or_else(|| panic!("{header} group header"))
+    });
+    for pair in positions.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "expected category order {headers:?}, got {texts:?}"
+        );
+    }
 }
 
 #[test]
 fn menu_dialog_keybindings_mode_uses_native_compositor_api_with_zero_process_spawns() {
-    let bridge = Arc::new(MenuMockBridge::default());
-    let mut mgr = load_manager(Arc::clone(&bridge));
-    let ctx = default_modal_ctx(false);
-
-    bridge.clear_records();
-    let _ = mgr
-        .on_modal_open(
-            "kylver.menu-dialog",
-            json!({ "_command": "menu.keybindings" }),
-            &ctx,
-        )
-        .expect("open keybindings");
+    let mut dialog = MenuDialog::load(MenuMockBridge::default());
+    dialog.bridge.clear_records();
+    dialog.open(
+        json!({ "_command": "menu.keybindings" }),
+        "open keybindings",
+    );
 
     // Must call shell.compositor.keybinds() and NEVER spawn any subprocess!
     {
-        let s = bridge.lock_state();
+        let s = dialog.bridge.lock_state();
         assert!(
             s.process_calls.is_empty(),
             "keybindings mode must make ZERO subprocess calls, got {:?}",
@@ -459,56 +527,19 @@ fn menu_dialog_keybindings_mode_uses_native_compositor_api_with_zero_process_spa
         );
     }
 
-    let state = mgr
-        .on_ipc("kylver.menu-dialog", "state", Vec::new())
-        .expect("ipc state");
+    let state = dialog.state("ipc state");
     assert_eq!(state["mode"], json!("keybindings"));
     assert_eq!(state["filtered_count"], json!(6));
 
-    // Render and verify canonical category group ordering ("Shell & Apps" before "System & Overlays").
-    let tree = mgr
-        .render_modal("kylver.menu-dialog", &ctx)
-        .expect("render keybindings");
-    let mut texts = Vec::new();
-    collect_all_strings(&tree, &mut texts);
-    let pos_shell = texts
-        .iter()
-        .position(|t| t == "Shell & Apps")
-        .expect("Shell & Apps group header");
-    let pos_windows = texts
-        .iter()
-        .position(|t| t == "Windows & Layout")
-        .expect("Windows & Layout group header");
-    let pos_workspaces = texts
-        .iter()
-        .position(|t| t == "Workspaces & Session")
-        .expect("Workspaces & Session group header");
-    let pos_hw = texts
-        .iter()
-        .position(|t| t == "Hardware & Media")
-        .expect("Hardware & Media group header");
-    let pos_sys = texts
-        .iter()
-        .position(|t| t == "System & Overlays")
-        .expect("System & Overlays group header");
-    assert!(pos_shell < pos_windows);
-    assert!(pos_windows < pos_workspaces);
-    assert!(pos_workspaces < pos_hw);
-    assert!(pos_hw < pos_sys);
+    assert_category_order(&dialog.rendered_texts("render keybindings"));
 
     // Filter live by query "volume" -> narrows to Hardware & Media / Volume Up.
     for ch in ["v", "o", "l", "u", "m", "e"] {
-        assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": ch, "text": ch })));
+        dialog.type_char(ch, ch);
     }
-    let filtered = mgr
-        .on_ipc("kylver.menu-dialog", "state", Vec::new())
-        .expect("filtered state");
+    let filtered = dialog.state("filtered state");
     assert_eq!(filtered["filtered_count"], json!(1));
-    let filtered_tree = mgr
-        .render_modal("kylver.menu-dialog", &ctx)
-        .expect("render filtered keybindings");
-    let mut filtered_texts = Vec::new();
-    collect_all_strings(&filtered_tree, &mut filtered_texts);
+    let filtered_texts = dialog.rendered_texts("render filtered keybindings");
     assert!(filtered_texts.iter().any(|t| t.contains("Volume Up")));
     assert!(
         filtered_texts
@@ -517,28 +548,36 @@ fn menu_dialog_keybindings_mode_uses_native_compositor_api_with_zero_process_spa
     );
 
     // Pressing Enter closes cleanly with ZERO process spawns.
-    assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "Enter" })));
-    assert!(bridge.lock_state().process_calls.is_empty());
+    dialog.press("Enter");
+    assert!(dialog.bridge.lock_state().process_calls.is_empty());
 }
 
-#[test]
-fn menu_dialog_power_mode_filters_capabilities_executes_lock_and_transitions_to_confirm() {
-    let bridge = Arc::new(MenuMockBridge::default());
-    // Suspend disabled; Reboot & PowerOff enabled.
-    bridge.set_capabilities(false, true, true);
-    let mut mgr = load_manager(Arc::clone(&bridge));
-    let ctx = default_modal_ctx(false);
+impl MenuMockState {
+    #[track_caller]
+    fn assert_session_action(&self, action: &str, context: &str) {
+        assert!(
+            self.service_calls.iter().any(|(d, m, p)| {
+                *d == ServiceDomain::Power
+                    && m == "session_action"
+                    && *p == json!({ "action": action, "skip_confirm": true })
+            }),
+            "{context}; calls={:?}",
+            self.service_calls
+        );
+    }
 
-    // 1. Open menu.power -> Suspend row greyed out and non-activatable.
-    let _ = mgr
-        .on_modal_open(
-            "kylver.menu-dialog",
-            json!({ "_command": "menu.power" }),
-            &ctx,
-        )
-        .expect("open power");
-    let power_tree = mgr
-        .render_modal("kylver.menu-dialog", &ctx)
+    fn has_close_command(&self) -> bool {
+        self.ui_commands
+            .iter()
+            .any(|c| matches!(c, UiCommand::CloseModal { .. }))
+    }
+}
+
+fn check_disabled_suspend(dialog: &mut MenuDialog) {
+    dialog.open(json!({ "_command": "menu.power" }), "open power");
+    let power_tree = dialog
+        .mgr
+        .render_modal("kylver.menu-dialog", &dialog.ctx)
         .expect("render power");
     let suspend_row =
         find_node_by_key(&power_tree, "menu-power-row:suspend").expect("suspend power row");
@@ -549,242 +588,169 @@ fn menu_dialog_power_mode_filters_capabilities_executes_lock_and_transitions_to_
     assert!(props.events.on_press.is_none());
 
     // Down lands on Suspend (index 2); Enter must be ignored because can_suspend == false!
-    assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "Down" })));
-    bridge.clear_records();
-    assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "Enter" })));
-    let st_blocked = mgr
-        .on_ipc("kylver.menu-dialog", "state", Vec::new())
-        .expect("state after blocked suspend");
+    dialog.press("Down");
+    dialog.bridge.clear_records();
+    dialog.press("Enter");
+    let st_blocked = dialog.state("state after blocked suspend");
     assert_eq!(st_blocked["mode"], json!("power"));
     assert_eq!(st_blocked["opened"], json!(true));
-    assert!(bridge.lock_state().service_calls.is_empty());
+    assert!(dialog.bridge.lock_state().service_calls.is_empty());
+}
 
-    // Up back to Lock (index 1) -> Enter executes shell.power.session_action("lock", true) immediately!
-    assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "Up" })));
-    assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "Enter" })));
-    {
-        let s = bridge.lock_state();
-        assert!(
-            s.service_calls.iter().any(|(d, m, p)| {
-                *d == ServiceDomain::Power
-                    && m == "session_action"
-                    && *p == json!({ "action": "lock", "skip_confirm": true })
-            }),
-            "Lock must call session_action(lock, true) immediately; calls={:?}",
-            s.service_calls
-        );
-    }
-
-    // 2. Enable all capabilities and verify power -> confirm via keyboard (Down, Enter, Enter).
-    bridge.set_capabilities(true, true, true);
-    bridge.clear_records();
-    let _ = mgr
-        .on_modal_open(
-            "kylver.menu-dialog",
-            json!({ "_command": "menu.power" }),
-            &ctx,
-        )
-        .expect("reopen power");
-    assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "Down" })));
-    assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "Enter" })));
-
-    // Must transition in-place to confirm WITHOUT closing the modal!
-    let st_confirm = mgr
-        .on_ipc("kylver.menu-dialog", "state", Vec::new())
-        .expect("state in confirm");
+fn assert_suspend_confirmation(dialog: &mut MenuDialog) {
+    let st_confirm = dialog.state("state in confirm");
     assert_eq!(st_confirm["mode"], json!("confirm"));
     assert_eq!(st_confirm["opened"], json!(true));
     assert_eq!(st_confirm["confirm_action"], json!("suspend"));
     assert_eq!(st_confirm["confirm_focus"], json!("confirm"));
     assert!(
-        !bridge
-            .lock_state()
-            .ui_commands
-            .iter()
-            .any(|c| matches!(c, UiCommand::CloseModal { .. })),
+        !dialog.bridge.lock_state().has_close_command(),
         "power -> confirm transition must not flicker/close modal"
     );
-
-    // Second Enter executes shell.power.session_action("suspend", true) and closes cleanly.
-    assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "Enter" })));
-    {
-        let s = bridge.lock_state();
-        assert!(
-            s.service_calls.iter().any(|(d, m, p)| {
-                *d == ServiceDomain::Power
-                    && m == "session_action"
-                    && *p == json!({ "action": "suspend", "skip_confirm": true })
-            }),
-            "Confirm Enter must call session_action(suspend, true); calls={:?}",
-            s.service_calls
-        );
-        assert!(
-            s.ui_commands
-                .iter()
-                .any(|c| matches!(c, UiCommand::CloseModal { .. }))
-        );
-    }
 }
 
 #[test]
-fn menu_dialog_confirm_focus_navigation_virtual_countdown_and_escape_cancellation() {
-    let bridge = Arc::new(MenuMockBridge::default());
-    let mut mgr = load_manager(Arc::clone(&bridge));
-    let ctx = default_modal_ctx(false);
+fn menu_dialog_power_mode_filters_capabilities_executes_lock_and_transitions_to_confirm() {
+    let mock = MenuMockBridge::default();
+    mock.set_capabilities(false, true, true);
+    let mut dialog = MenuDialog::load(mock);
+    check_disabled_suspend(&mut dialog);
 
-    // 1. Open confirm with default_focus = "cancel" -> immediate Enter cancels with ZERO session_action calls!
-    bridge.clear_records();
-    let _ = mgr
-        .on_modal_open(
-            "kylver.menu-dialog",
-            json!({
-                "_command": "menu.confirm",
-                "action": "logout",
-                "default_focus": "cancel",
-                "countdown_secs": 3,
-                "doneFile": "/tmp/done-confirm-enter-cancel"
-            }),
-            &ctx,
-        )
-        .expect("open confirm cancel-default immediate enter");
-    assert_eq!(
-        mgr.on_ipc("kylver.menu-dialog", "state", Vec::new())
-            .expect("initial cancel-default state")["confirm_focus"],
-        json!("cancel")
-    );
-    assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "Enter" })));
-    let st_enter_cancel = mgr
-        .on_ipc("kylver.menu-dialog", "state", Vec::new())
-        .expect("state after Enter on cancel focus");
-    assert_eq!(st_enter_cancel["opened"], json!(false));
-    assert_eq!(st_enter_cancel["confirm_timer_active"], json!(false));
-    assert_eq!(
-        bridge
-            .file_text("/tmp/done-confirm-enter-cancel")
-            .as_deref(),
-        Some("")
-    );
-    assert!(
-        bridge.lock_state().service_calls.is_empty(),
-        "Enter on default_focus=cancel must issue ZERO session_action calls; calls={:?}",
-        bridge.lock_state().service_calls
+    // Move back from disabled Suspend to Lock.
+    dialog.press("Up");
+    dialog.press("Enter");
+    dialog.bridge.lock_state().assert_session_action(
+        "lock",
+        "Lock must call session_action(lock, true) immediately",
     );
 
-    // 2. Open confirm with default_focus = "cancel" and countdown_secs = 3 for focus navigation & Escape.
-    let _ = mgr
-        .on_modal_open(
-            "kylver.menu-dialog",
-            json!({
-                "_command": "menu.confirm",
-                "action": "logout",
-                "default_focus": "cancel",
-                "countdown_secs": 3,
-                "doneFile": "/tmp/done-confirm-cancel"
-            }),
-            &ctx,
-        )
-        .expect("open confirm cancel-default");
+    dialog.bridge.set_capabilities(true, true, true);
+    dialog.bridge.clear_records();
+    dialog.open(json!({ "_command": "menu.power" }), "reopen power");
+    dialog.press("Down");
+    dialog.press("Enter");
+    assert_suspend_confirmation(&mut dialog);
 
-    let st0 = mgr
-        .on_ipc("kylver.menu-dialog", "state", Vec::new())
-        .expect("initial confirm state");
+    dialog.press("Enter");
+    let state = dialog.bridge.lock_state();
+    state.assert_session_action(
+        "suspend",
+        "Confirm Enter must call session_action(suspend, true)",
+    );
+    assert!(state.has_close_command());
+}
+
+fn logout_confirmation(done: &str) -> Value {
+    json!({
+        "_command": "menu.confirm",
+        "action": "logout",
+        "default_focus": "cancel",
+        "countdown_secs": 3,
+        "doneFile": done
+    })
+}
+
+fn assert_cancelled(dialog: &mut MenuDialog, context: &str, done: &str) {
+    let state = dialog.state(context);
+    assert_eq!(state["opened"], json!(false));
+    assert_eq!(state["confirm_timer_active"], json!(false));
+    assert_eq!(dialog.bridge.file_text(done).as_deref(), Some(""));
+}
+
+fn check_logout_focus_navigation(dialog: &mut MenuDialog) {
+    let st0 = dialog.state("initial confirm state");
     assert_eq!(st0["mode"], json!("confirm"));
     assert_eq!(st0["confirm_action"], json!("logout"));
     assert_eq!(st0["confirm_focus"], json!("cancel"));
     assert_eq!(st0["confirm_countdown"], json!(3));
     assert_eq!(st0["confirm_timer_active"], json!(true));
 
-    // Verify rendered copy includes title and countdown readout.
-    let tree = mgr
-        .render_modal("kylver.menu-dialog", &ctx)
-        .expect("render confirm");
-    let mut texts = Vec::new();
-    collect_all_strings(&tree, &mut texts);
+    let texts = dialog.rendered_texts("render confirm");
     assert!(texts.contains(&"Log Out of Kylver?".to_owned()));
     assert!(texts.contains(&"Proceeding automatically in 3s...".to_owned()));
 
-    // Tab switches focus cancel -> confirm; Left switches back confirm -> cancel; Right switches to confirm.
-    assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "Tab" })));
-    assert_eq!(
-        mgr.on_ipc("kylver.menu-dialog", "state", Vec::new())
-            .expect("after Tab")["confirm_focus"],
-        json!("confirm")
+    for (key, focus) in [("Tab", "confirm"), ("Left", "cancel"), ("Right", "confirm")] {
+        dialog.press(key);
+        let state = dialog.state(&format!("after {key}"));
+        assert_eq!(state["confirm_focus"], json!(focus), "after {key}");
+    }
+}
+
+fn check_reboot_countdown(dialog: &mut MenuDialog) {
+    dialog.bridge.clear_records();
+    dialog.open(
+        json!({
+            "mode": "confirm",
+            "session_action": "reboot",
+            "countdown_secs": 2
+        }),
+        "open confirm countdown",
     );
-    assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "Left" })));
+
+    let base = Instant::now();
+    // Tick 1: +1100ms -> countdown 2 -> 1 (not executed yet).
+    let fired1 = dialog.mgr.tick_timers(base + Duration::from_millis(1_100));
+    assert!(fired1.iter().any(|id| id == "kylver.menu-dialog"));
+    let st1 = dialog.state("state after tick 1");
+    assert_eq!(st1["confirm_countdown"], json!(1));
+    assert_eq!(st1["opened"], json!(true));
+    assert!(dialog.bridge.lock_state().service_calls.is_empty());
+
+    // Tick 2: +2200ms -> countdown 1 -> 0 -> auto-confirms reboot and stops timer!
+    let fired2 = dialog.mgr.tick_timers(base + Duration::from_millis(2_200));
+    assert!(fired2.iter().any(|id| id == "kylver.menu-dialog"));
+    let st2 = dialog.state("state after tick 2");
+    assert_eq!(st2["confirm_countdown"], json!(0));
+    assert_eq!(st2["opened"], json!(false));
+    assert_eq!(st2["confirm_timer_active"], json!(false));
+    dialog.bridge.lock_state().assert_session_action(
+        "reboot",
+        "countdown reaching 0 must auto-confirm session_action(reboot, true)",
+    );
+}
+
+#[test]
+fn menu_dialog_confirm_focus_navigation_virtual_countdown_and_escape_cancellation() {
+    let mut dialog = MenuDialog::load(MenuMockBridge::default());
+    dialog.bridge.clear_records();
+    dialog.open(
+        logout_confirmation("/tmp/done-confirm-enter-cancel"),
+        "open confirm cancel-default immediate enter",
+    );
     assert_eq!(
-        mgr.on_ipc("kylver.menu-dialog", "state", Vec::new())
-            .expect("after Left")["confirm_focus"],
+        dialog.state("initial cancel-default state")["confirm_focus"],
         json!("cancel")
     );
-    assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "Right" })));
-    assert_eq!(
-        mgr.on_ipc("kylver.menu-dialog", "state", Vec::new())
-            .expect("after Right")["confirm_focus"],
-        json!("confirm")
+    dialog.press("Enter");
+    assert_cancelled(
+        &mut dialog,
+        "state after Enter on cancel focus",
+        "/tmp/done-confirm-enter-cancel",
+    );
+    assert!(
+        dialog.bridge.lock_state().service_calls.is_empty(),
+        "Enter on default_focus=cancel must issue ZERO session_action calls; calls={:?}",
+        dialog.bridge.lock_state().service_calls
     );
 
-    // Escape cancels cleanly, settles doneFile, stops timer, and makes ZERO session_action calls.
-    bridge.clear_records();
-    assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "Escape" })));
-    let st_esc = mgr
-        .on_ipc("kylver.menu-dialog", "state", Vec::new())
-        .expect("after Escape");
-    assert_eq!(st_esc["opened"], json!(false));
-    assert_eq!(st_esc["confirm_timer_active"], json!(false));
-    assert_eq!(
-        bridge.file_text("/tmp/done-confirm-cancel").as_deref(),
-        Some("")
+    dialog.open(
+        logout_confirmation("/tmp/done-confirm-cancel"),
+        "open confirm cancel-default",
     );
+    check_logout_focus_navigation(&mut dialog);
+    dialog.bridge.clear_records();
+    dialog.press("Escape");
+    assert_cancelled(&mut dialog, "after Escape", "/tmp/done-confirm-cancel");
 
     // Advancing virtual timers after Escape must NOT fire or execute session_action!
-    let fired_after_esc = mgr.tick_timers(Instant::now() + Duration::from_secs(10));
+    let fired_after_esc = dialog
+        .mgr
+        .tick_timers(Instant::now() + Duration::from_secs(10));
     assert!(
         !fired_after_esc.iter().any(|id| id == "kylver.menu-dialog"),
         "cancelled confirm timer must not fire after Escape"
     );
-    assert!(bridge.lock_state().service_calls.is_empty());
+    assert!(dialog.bridge.lock_state().service_calls.is_empty());
 
-    // 2. Open confirm with session_action = "reboot" and countdown_secs = 2 -> ticks down & auto-confirms!
-    bridge.clear_records();
-    let _ = mgr
-        .on_modal_open(
-            "kylver.menu-dialog",
-            json!({
-                "mode": "confirm",
-                "session_action": "reboot",
-                "countdown_secs": 2
-            }),
-            &ctx,
-        )
-        .expect("open confirm countdown");
-
-    let base = Instant::now();
-    // Tick 1: +1100ms -> countdown 2 -> 1 (not executed yet).
-    let fired1 = mgr.tick_timers(base + Duration::from_millis(1_100));
-    assert!(fired1.iter().any(|id| id == "kylver.menu-dialog"));
-    let st1 = mgr
-        .on_ipc("kylver.menu-dialog", "state", Vec::new())
-        .expect("state after tick 1");
-    assert_eq!(st1["confirm_countdown"], json!(1));
-    assert_eq!(st1["opened"], json!(true));
-    assert!(bridge.lock_state().service_calls.is_empty());
-
-    // Tick 2: +2200ms -> countdown 1 -> 0 -> auto-confirms reboot and stops timer!
-    let fired2 = mgr.tick_timers(base + Duration::from_millis(2_200));
-    assert!(fired2.iter().any(|id| id == "kylver.menu-dialog"));
-    let st2 = mgr
-        .on_ipc("kylver.menu-dialog", "state", Vec::new())
-        .expect("state after tick 2");
-    assert_eq!(st2["confirm_countdown"], json!(0));
-    assert_eq!(st2["opened"], json!(false));
-    assert_eq!(st2["confirm_timer_active"], json!(false));
-    assert!(
-        bridge.lock_state().service_calls.iter().any(|(d, m, p)| {
-            *d == ServiceDomain::Power
-                && m == "session_action"
-                && *p == json!({ "action": "reboot", "skip_confirm": true })
-        }),
-        "countdown reaching 0 must auto-confirm session_action(reboot, true); calls={:?}",
-        bridge.lock_state().service_calls
-    );
+    check_reboot_countdown(&mut dialog);
 }

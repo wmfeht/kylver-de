@@ -77,6 +77,11 @@ impl ShellComponent for CaptureHudSurface {
         let arm_w = BRACKET_LEN.min(bw * 0.4);
         let arm_h = BRACKET_LEN.min(bh * 0.4);
         let t = BRACKET_THICKNESS;
+        let horizontal = (arm_w, t);
+        let vertical = (t, arm_h);
+        let right = raw_x + bw;
+        let bottom = raw_y + bh;
+        let bar = |tag, position, size| bracket_bar(tag, position, size, danger);
 
         el().key("capture-hud-root")
             .w(vw)
@@ -92,49 +97,26 @@ impl ShellComponent for CaptureHudSurface {
                     .instant_changes(),
             )
             // Top-left bracket
-            .child(bracket_bar("tl-h", raw_x, raw_y, arm_w, t, danger))
-            .child(bracket_bar("tl-v", raw_x, raw_y, t, arm_h, danger))
+            .child(bar("tl-h", (raw_x, raw_y), horizontal))
+            .child(bar("tl-v", (raw_x, raw_y), vertical))
             // Top-right bracket
-            .child(bracket_bar(
-                "tr-h",
-                raw_x + bw - arm_w,
-                raw_y,
-                arm_w,
-                t,
-                danger,
-            ))
-            .child(bracket_bar("tr-v", raw_x + bw - t, raw_y, t, arm_h, danger))
+            .child(bar("tr-h", (right - arm_w, raw_y), horizontal))
+            .child(bar("tr-v", (right - t, raw_y), vertical))
             // Bottom-left bracket
-            .child(bracket_bar("bl-h", raw_x, raw_y + bh - t, arm_w, t, danger))
-            .child(bracket_bar(
-                "bl-v",
-                raw_x,
-                raw_y + bh - arm_h,
-                t,
-                arm_h,
-                danger,
-            ))
+            .child(bar("bl-h", (raw_x, bottom - t), horizontal))
+            .child(bar("bl-v", (raw_x, bottom - arm_h), vertical))
             // Bottom-right bracket
-            .child(bracket_bar(
-                "br-h",
-                raw_x + bw - arm_w,
-                raw_y + bh - t,
-                arm_w,
-                t,
-                danger,
-            ))
-            .child(bracket_bar(
-                "br-v",
-                raw_x + bw - t,
-                raw_y + bh - arm_h,
-                t,
-                arm_h,
-                danger,
-            ))
+            .child(bar("br-h", (right - arm_w, bottom - t), horizontal))
+            .child(bar("br-v", (right - t, bottom - arm_h), vertical))
     }
 }
 
-fn bracket_bar(tag: &'static str, x: f32, y: f32, w: f32, h: f32, color: rune::Color) -> El {
+fn bracket_bar(
+    tag: &'static str,
+    (x, y): (f32, f32),
+    (w, h): (f32, f32),
+    color: rune::Color,
+) -> El {
     el().key(format!("capture-hud-{tag}"))
         .absolute(x, y)
         .w(w)
