@@ -233,6 +233,26 @@ mod tests {
         );
     }
 
+    fn activate_launcher_tooltip(mgr: &TooltipManager) {
+        let t0 = Instant::now();
+        let req = TooltipRequest {
+            owner_id: "bar-launcher-btn".to_owned(),
+            text: "Start Menu (Mod+Space)".to_owned(),
+            anchor_rect: LogicalRect {
+                x: 8.0,
+                y: 0.0,
+                width: 28.0,
+                height: 30.0,
+            },
+            bar_edge: BarEdge::Top,
+            is_panel: false,
+            monitor_size: (1920.0, 1080.0),
+            monitor_global_id: Some(1),
+        };
+        let _ = mgr.hover_enter(req, t0);
+        let _ = mgr.tick(t0 + TOOLTIP_INITIAL_DELAY);
+    }
+
     #[test]
     fn tooltip_surface_renders_empty_when_idle_and_non_zero_instances_when_active() {
         let mgr = Arc::new(TooltipManager::new());
@@ -271,23 +291,7 @@ mod tests {
         );
 
         // Activate a tooltip via TooltipManager and verify non-zero instances and glyph atlas rows.
-        let t0 = Instant::now();
-        let req = TooltipRequest {
-            owner_id: "bar-launcher-btn".to_owned(),
-            text: "Start Menu (Mod+Space)".to_owned(),
-            anchor_rect: LogicalRect {
-                x: 8.0,
-                y: 0.0,
-                width: 28.0,
-                height: 30.0,
-            },
-            bar_edge: BarEdge::Top,
-            is_panel: false,
-            monitor_size: (1920.0, 1080.0),
-            monitor_global_id: Some(1),
-        };
-        let _ = mgr.hover_enter(req, t0);
-        let _ = mgr.tick(t0 + TOOLTIP_INITIAL_DELAY);
+        activate_launcher_tooltip(&mgr);
 
         let rect = mgr.active_rect().expect("active tooltip rect");
         driver.set_viewport((rect.width, rect.height), 1.0);
@@ -361,104 +365,173 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tooltip_surface_renders_balanced_padding_across_variants_scales_and_fonts() {
+    struct MeasuredPads {
+        bg_w: f32,
+        bg_h: f32,
+        top: f32,
+        bottom: f32,
+        left: f32,
+        right: f32,
+        glyph_count: usize,
+    }
+
+    fn measure_rendered(
+        snap: &Arc<kylver_services::ShellSnapshot>,
+        text_str: &str,
+        scale: f32,
+    ) -> MeasuredPads {
         use kylver_shell_core::CpuPanelRuntime;
+        let mgr = Arc::new(TooltipManager::new());
+        mgr.set_style_from_tokens(&snap.theme.tokens);
+        let t0 = Instant::now();
+        let req = TooltipRequest {
+            owner_id: "bar-item".to_owned(),
+            text: text_str.to_owned(),
+            anchor_rect: LogicalRect {
+                x: 200.0,
+                y: 0.0,
+                width: 30.0,
+                height: 30.0,
+            },
+            bar_edge: BarEdge::Top,
+            is_panel: false,
+            monitor_size: (1920.0, 1080.0),
+            monitor_global_id: Some(1),
+        };
+        let _ = mgr.hover_enter(req, t0);
+        let _ = mgr.tick(t0 + TOOLTIP_INITIAL_DELAY);
+        let rect = mgr.active_rect().expect("active tooltip rect");
+
+        let ctx = SurfaceContext::new(
+            TOOLTIP_SURFACE_ID,
+            Arc::clone(snap),
+            None,
+            (rect.width, rect.height),
+            scale,
+            true,
+        );
+        let host = ComponentHost::new(
+            Box::new(TooltipSurface::new(Arc::clone(&mgr))),
+            ctx,
+            ShellDispatcher::noop(),
+        );
+        let mut rt = CpuPanelRuntime::new(
+            TOOLTIP_SURFACE_ID,
+            host,
+            |h, cx| h.component.view(&h.ctx, cx),
+            (rect.width, rect.height),
+            scale,
+        )
+        .expect("create tooltip CpuPanelRuntime");
+        let _ = rt
+            .step_frame(0.0, Default::default())
+            .expect("step tooltip frame");
+
+        measure_padding(rt.instances(), scale)
+    }
+
+    fn measure_padding(instances: &[rune::render::Instance], scale: f32) -> MeasuredPads {
         use rune::render::Kind;
 
-        struct MeasuredPads {
-            bg_w: f32,
-            bg_h: f32,
-            top: f32,
-            bottom: f32,
-            left: f32,
-            right: f32,
-            glyph_count: usize,
+        let mut bg_rect = None;
+        let mut glyph_min_x = f32::INFINITY;
+        let mut glyph_max_x = f32::NEG_INFINITY;
+        let mut glyph_min_y = f32::INFINITY;
+        let mut glyph_max_y = f32::NEG_INFINITY;
+        let mut glyph_count = 0usize;
+
+        for inst in instances {
+            let kind = inst.params[1] as u8;
+            if kind == Kind::Rect.as_u8() {
+                bg_rect = Some(inst.rect);
+            } else if kind == Kind::Glyph.as_u8() {
+                glyph_count += 1;
+                let [gx, gy, gw, gh] = inst.rect;
+                glyph_min_x = glyph_min_x.min(gx);
+                glyph_max_x = glyph_max_x.max(gx + gw);
+                glyph_min_y = glyph_min_y.min(gy);
+                glyph_max_y = glyph_max_y.max(gy + gh);
+            }
         }
 
-        let measure_rendered = |snap: &Arc<kylver_services::ShellSnapshot>,
-                                text_str: &str,
-                                scale: f32|
-         -> MeasuredPads {
-            let mgr = Arc::new(TooltipManager::new());
-            mgr.set_style_from_tokens(&snap.theme.tokens);
-            let t0 = Instant::now();
-            let req = TooltipRequest {
-                owner_id: "bar-item".to_owned(),
-                text: text_str.to_owned(),
-                anchor_rect: LogicalRect {
-                    x: 200.0,
-                    y: 0.0,
-                    width: 30.0,
-                    height: 30.0,
-                },
-                bar_edge: BarEdge::Top,
-                is_panel: false,
-                monitor_size: (1920.0, 1080.0),
-                monitor_global_id: Some(1),
-            };
-            let _ = mgr.hover_enter(req, t0);
-            let _ = mgr.tick(t0 + TOOLTIP_INITIAL_DELAY);
-            let rect = mgr.active_rect().expect("active tooltip rect");
+        let bg = bg_rect.expect("tooltip background rect instance");
+        MeasuredPads {
+            bg_w: bg[2] / scale,
+            bg_h: bg[3] / scale,
+            top: (glyph_min_y - bg[1]) / scale,
+            bottom: (bg[1] + bg[3] - glyph_max_y) / scale,
+            left: (glyph_min_x - bg[0]) / scale,
+            right: (bg[0] + bg[2] - glyph_max_x) / scale,
+            glyph_count,
+        }
+    }
 
-            let ctx = SurfaceContext::new(
-                TOOLTIP_SURFACE_ID,
-                Arc::clone(snap),
-                None,
-                (rect.width, rect.height),
-                scale,
-                true,
+    fn assert_balanced_padding(p: MeasuredPads, text_str: &str, font: (&str, f32), scale: f32) {
+        let (font_family, font_base) = font;
+        assert!(
+            p.glyph_count > 0,
+            "expected rendered glyphs for {text_str:?} ({font_family}, {font_base}pt, {scale}x)"
+        );
+        assert!(
+            p.top >= 6.0 && p.bottom >= 6.0,
+            "vertical padding clipped for {text_str:?} ({font_family}, {font_base}pt, {scale}x): top={:.2}, bottom={:.2}",
+            p.top,
+            p.bottom
+        );
+        assert!(
+            p.left >= 8.0 && p.right >= 8.0,
+            "horizontal padding clipped for {text_str:?} ({font_family}, {font_base}pt, {scale}x): left={:.2}, right={:.2}",
+            p.left,
+            p.right
+        );
+        assert!(
+            (p.bottom - p.top).abs() <= 3.5,
+            "unbalanced vertical padding for {text_str:?} ({font_family}, {font_base}pt, {scale}x): top={:.2}, bottom={:.2} (diff={:.2})",
+            p.top,
+            p.bottom,
+            p.bottom - p.top
+        );
+        assert!(
+            (p.right - p.left).abs() <= 2.5,
+            "unbalanced horizontal padding for {text_str:?} ({font_family}, {font_base}pt, {scale}x): left={:.2}, right={:.2}",
+            p.left,
+            p.right
+        );
+    }
+
+    fn assert_trimmed_padding(snap: &Arc<kylver_services::ShellSnapshot>, scale: f32) {
+        // Trailing newlines and outer blank lines must render identically to trimmed text
+        // (regression guard against excessive bottom padding from empty trailing rows).
+        for (dirty, clean) in [
+            (
+                "Audio · Built-in Speaker (65%)\n",
+                "Audio · Built-in Speaker (65%)",
+            ),
+            ("Line 1\nLine 2\n", "Line 1\nLine 2"),
+            ("A\n\n", "A"),
+        ] {
+            let p_dirty = measure_rendered(snap, dirty, scale);
+            let p_clean = measure_rendered(snap, clean, scale);
+            assert!(
+                (p_dirty.bg_w - p_clean.bg_w).abs() < 0.01
+                    && (p_dirty.bg_h - p_clean.bg_h).abs() < 0.01
+                    && (p_dirty.top - p_clean.top).abs() < 0.01
+                    && (p_dirty.bottom - p_clean.bottom).abs() < 0.01,
+                "dirty {dirty:?} must match clean {clean:?}: dirty=({:.1}x{:.1}, T={:.2}, B={:.2}) vs clean=({:.1}x{:.1}, T={:.2}, B={:.2})",
+                p_dirty.bg_w,
+                p_dirty.bg_h,
+                p_dirty.top,
+                p_dirty.bottom,
+                p_clean.bg_w,
+                p_clean.bg_h,
+                p_clean.top,
+                p_clean.bottom
             );
-            let host = ComponentHost::new(
-                Box::new(TooltipSurface::new(Arc::clone(&mgr))),
-                ctx,
-                ShellDispatcher::noop(),
-            );
-            let mut rt = CpuPanelRuntime::new(
-                TOOLTIP_SURFACE_ID,
-                host,
-                |h, cx| h.component.view(&h.ctx, cx),
-                (rect.width, rect.height),
-                scale,
-            )
-            .expect("create tooltip CpuPanelRuntime");
-            let _ = rt
-                .step_frame(0.0, Default::default())
-                .expect("step tooltip frame");
+        }
+    }
 
-            let mut bg_rect = None;
-            let mut glyph_min_x = f32::INFINITY;
-            let mut glyph_max_x = f32::NEG_INFINITY;
-            let mut glyph_min_y = f32::INFINITY;
-            let mut glyph_max_y = f32::NEG_INFINITY;
-            let mut glyph_count = 0usize;
-
-            for inst in rt.instances() {
-                let kind = inst.params[1] as u8;
-                if kind == Kind::Rect.as_u8() {
-                    bg_rect = Some(inst.rect);
-                } else if kind == Kind::Glyph.as_u8() {
-                    glyph_count += 1;
-                    let [gx, gy, gw, gh] = inst.rect;
-                    glyph_min_x = glyph_min_x.min(gx);
-                    glyph_max_x = glyph_max_x.max(gx + gw);
-                    glyph_min_y = glyph_min_y.min(gy);
-                    glyph_max_y = glyph_max_y.max(gy + gh);
-                }
-            }
-
-            let bg = bg_rect.expect("tooltip background rect instance");
-            MeasuredPads {
-                bg_w: bg[2] / scale,
-                bg_h: bg[3] / scale,
-                top: (glyph_min_y - bg[1]) / scale,
-                bottom: (bg[1] + bg[3] - glyph_max_y) / scale,
-                left: (glyph_min_x - bg[0]) / scale,
-                right: (bg[0] + bg[2] - glyph_max_x) / scale,
-                glyph_count,
-            }
-        };
-
+    #[test]
+    fn tooltip_surface_renders_balanced_padding_across_variants_scales_and_fonts() {
         let samples = [
             "Hello",
             "Volume 65%",
@@ -493,65 +566,9 @@ mod tests {
 
             for text_str in samples {
                 let p = measure_rendered(&snap, text_str, scale);
-                assert!(
-                    p.glyph_count > 0,
-                    "expected rendered glyphs for {text_str:?} ({font_family}, {font_base}pt, {scale}x)"
-                );
-                assert!(
-                    p.top >= 6.0 && p.bottom >= 6.0,
-                    "vertical padding clipped for {text_str:?} ({font_family}, {font_base}pt, {scale}x): top={:.2}, bottom={:.2}",
-                    p.top,
-                    p.bottom
-                );
-                assert!(
-                    p.left >= 8.0 && p.right >= 8.0,
-                    "horizontal padding clipped for {text_str:?} ({font_family}, {font_base}pt, {scale}x): left={:.2}, right={:.2}",
-                    p.left,
-                    p.right
-                );
-                assert!(
-                    (p.bottom - p.top).abs() <= 3.5,
-                    "unbalanced vertical padding for {text_str:?} ({font_family}, {font_base}pt, {scale}x): top={:.2}, bottom={:.2} (diff={:.2})",
-                    p.top,
-                    p.bottom,
-                    p.bottom - p.top
-                );
-                assert!(
-                    (p.right - p.left).abs() <= 2.5,
-                    "unbalanced horizontal padding for {text_str:?} ({font_family}, {font_base}pt, {scale}x): left={:.2}, right={:.2}",
-                    p.left,
-                    p.right
-                );
+                assert_balanced_padding(p, text_str, (font_family, font_base), scale);
             }
-
-            // Trailing newlines and outer blank lines must render identically to trimmed text
-            // (regression guard against excessive bottom padding from empty trailing rows).
-            for (dirty, clean) in [
-                (
-                    "Audio · Built-in Speaker (65%)\n",
-                    "Audio · Built-in Speaker (65%)",
-                ),
-                ("Line 1\nLine 2\n", "Line 1\nLine 2"),
-                ("A\n\n", "A"),
-            ] {
-                let p_dirty = measure_rendered(&snap, dirty, scale);
-                let p_clean = measure_rendered(&snap, clean, scale);
-                assert!(
-                    (p_dirty.bg_w - p_clean.bg_w).abs() < 0.01
-                        && (p_dirty.bg_h - p_clean.bg_h).abs() < 0.01
-                        && (p_dirty.top - p_clean.top).abs() < 0.01
-                        && (p_dirty.bottom - p_clean.bottom).abs() < 0.01,
-                    "dirty {dirty:?} must match clean {clean:?}: dirty=({:.1}x{:.1}, T={:.2}, B={:.2}) vs clean=({:.1}x{:.1}, T={:.2}, B={:.2})",
-                    p_dirty.bg_w,
-                    p_dirty.bg_h,
-                    p_dirty.top,
-                    p_dirty.bottom,
-                    p_clean.bg_w,
-                    p_clean.bg_h,
-                    p_clean.top,
-                    p_clean.bottom
-                );
-            }
+            assert_trimmed_padding(&snap, scale);
         }
     }
 
