@@ -1,0 +1,406 @@
+//! Per-tick DRM GPU maintenance, frame orchestration (Direct Scanout -> DMA-BUF composited ->
+//! CPU dumb-buffer fallback), and `GPU_LOST` recovery.
+
+use std::time::Instant;
+
+use kylver_core::{OutputId, Rect};
+use kylver_gpu::{
+    ClientBufferId, DirectScanoutFallbackReason, ExplicitSyncPool, GpuError,
+    MultiPlaneScanoutDecision, OutputScanoutCaps, ReclaimReport, SceneTextureKey,
+};
+use tracing::{debug, info, warn};
+
+use super::{
+    DRM_EBUSY_RETRY_DELAY,
+    cursor_sync::sync_all_hw_cursors,
+    direct_scanout::{DirectScanoutRequest, try_direct_scanout_frame_for_slot},
+    frame_callbacks::pointer_belongs_to_output,
+    render_composited::render_composited_dmabuf_frame_for_slot,
+    render_cpu::render_composited_cpu_fallback_frame_for_slot,
+    runtime::{CompositedFrameError, DrmOutputSlot, DrmRuntime},
+    scanout_eval::{
+        MultiPlaneScanoutEvalInput, evaluate_drm_multi_plane_scanout,
+        has_potential_direct_scanout_candidate_for_output,
+    },
+};
+
+/// Shared per-output rendering inputs passed to composited DMA-BUF and CPU fallback paths.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CompositedRenderContext {
+    pub(super) logical_rect: Rect,
+    pub(super) pointer_on_this_output: bool,
+    pub(super) desired_vrr: bool,
+    pub(super) render_started_at: Instant,
+}
+
+/// Evicts destroyed Wayland client buffers, dead client framebuffers, and removed shell/rune
+/// panels from DRM and Stage B GPU caches. Returns `true` if any GPU-backed cache entry was
+/// removed so deferred `wgpu-core` drops are reclaimed promptly.
+pub(super) fn drain_drm_evictions(rt: &mut DrmRuntime) -> bool {
+    let mut evicted_any = false;
+
+    let evicted = rt.state.take_evicted_client_buffers();
+    if !evicted.is_empty() {
+        rt.scene.evict_client_buffers(&evicted);
+        rt.client_fb_cache.evict(&evicted);
+        evicted_any = true;
+    }
+
+    let dead_ids = rt.client_fb_cache.prune_dead();
+    if !dead_ids.is_empty() {
+        rt.scene.evict_client_buffers(&dead_ids);
+        evicted_any = true;
+    }
+
+    for removed_id in rt
+        .state
+        .shell
+        .take_removed_panel_ids()
+        .into_iter()
+        .chain(rt.state.rune_surfaces.take_removed_panel_ids())
+    {
+        let _ = rt.panel_host.unregister_panel(removed_id);
+        let _ = rt
+            .scene
+            .compositor
+            .evict_texture(SceneTextureKey::ShellPanel(removed_id));
+        rt.overlay_fb_cache.remove(&removed_id);
+        evicted_any = true;
+    }
+
+    rt.overlay_fb_cache
+        .retain(|panel_id, _| rt.panel_host.panel(*panel_id).is_some());
+
+    evicted_any
+}
+
+/// Runs one non-blocking `wgpu` + explicit-sync maintenance pass (reclaiming completed semaphores,
+/// Vulkan fences, `wgpu-core` submission trackers, deferred GPU drops, and client release syncs)
+/// without blocking VSync or double-polling.
+pub(super) fn maintain_drm_wgpu_and_sync(rt: &mut DrmRuntime) -> ReclaimReport {
+    let report = rt
+        .wgpu_maintenance
+        .run_poll(rt.panel_host.context(), &mut rt.explicit_sync);
+    if !rt.pending_release_syncs.is_empty() {
+        let _ = rt.pending_release_syncs.poll_completed();
+    }
+    report
+}
+
+/// Flushes deferred `wgpu` maintenance at the end of a DRM event-loop turn when VBlank completed,
+/// GPU resources were evicted while idle, or explicit-sync batches remain in flight and
+/// [`prepare_drm_render_tick`] did not already poll this turn.
+pub(super) fn flush_drm_wgpu_maintenance_if_needed(rt: &mut DrmRuntime) -> Option<ReclaimReport> {
+    if drain_drm_evictions(rt) {
+        rt.wgpu_maintenance.mark_dirty();
+    }
+    if rt
+        .wgpu_maintenance
+        .should_poll_post_turn(rt.explicit_sync.in_flight_batch_count() > 0)
+    {
+        Some(maintain_drm_wgpu_and_sync(rt))
+    } else {
+        None
+    }
+}
+
+/// Shared per-tick maintenance executed once before rendering any ready DRM output slots.
+pub(super) fn prepare_drm_render_tick(rt: &mut DrmRuntime) {
+    if rt.panel_host.gpu_lost() {
+        recover_drm_gpu_lost(rt);
+    }
+
+    // Evict destroyed client buffers and closed panels BEFORE running the tick's single
+    // non-blocking `wgpu::Device::poll(PollType::Poll)` so deferred `wgpu-core` drops are
+    // reclaimed immediately on the same tick.
+    let _ = drain_drm_evictions(rt);
+    let _ = maintain_drm_wgpu_and_sync(rt);
+    sync_all_hw_cursors(rt);
+}
+
+pub(super) fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
+    let render_started_at = Instant::now();
+    let Some(mut slot) = rt.outputs.remove(&output_id) else {
+        return;
+    };
+    if !slot.is_active() {
+        rt.outputs.insert(output_id, slot);
+        return;
+    }
+
+    let logical_rect = slot.logical_rect(&rt.state);
+    let pointer_on_this_output =
+        slot.mirror_of.is_none() && pointer_belongs_to_output(&rt.state, output_id);
+    sync_slot_content_type(rt, &mut slot);
+
+    let desired_vrr = slot.desired_vrr(&rt.state);
+    let render_ctx = CompositedRenderContext {
+        logical_rect,
+        pointer_on_this_output,
+        desired_vrr,
+        render_started_at,
+    };
+
+    let decision = evaluate_slot_scanout_decision(rt, &slot, &render_ctx);
+    slot.scanout_stats.record_multi_plane(&decision);
+    rt.scene.scanout_stats.record_multi_plane(&decision);
+
+    if try_slot_direct_scanout_path(rt, &mut slot, decision, &render_ctx) {
+        reinsert_slot_and_sync_vrr(rt, output_id, slot);
+        return;
+    }
+
+    // Either Direct Scanout was not eligible or the fast path fell back at runtime; ensure shell
+    // panel updates are never suppressed on composited frames.
+    slot.last_frame_direct_scanout = false;
+    slot.clear_async_flip_state();
+    slot.last_direct_scanout_format = None;
+
+    let need_gpu_lost_recovery = render_slot_composited_with_fallback(rt, &mut slot, render_ctx);
+    reinsert_slot_and_sync_vrr(rt, output_id, slot);
+    if need_gpu_lost_recovery {
+        recover_drm_gpu_lost(rt);
+    }
+}
+
+fn sync_slot_content_type(rt: &DrmRuntime, slot: &mut DrmOutputSlot) {
+    // Sync DRM connector "content type" InfoFrame property (deduplicated: 0 ioctls on steady
+    // frames; degrades cleanly to a no-op when unsupported).
+    let content_type_output = slot.mirror_of.unwrap_or(slot.output_id);
+    let active_content_type = rt.state.active_output_content_type(content_type_output);
+    if let Err(err) = slot
+        .content_type
+        .apply(&rt.drm, slot.connector, active_content_type)
+    {
+        debug!(
+            output_id = ?slot.output_id,
+            connector = %slot.name,
+            ?active_content_type,
+            error = %err,
+            "failed to update DRM connector content type property"
+        );
+    }
+}
+
+fn evaluate_slot_scanout_decision(
+    rt: &DrmRuntime,
+    slot: &DrmOutputSlot,
+    ctx: &CompositedRenderContext,
+) -> MultiPlaneScanoutDecision {
+    if rt.state.core.is_locked() {
+        return MultiPlaneScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::SessionLocked,
+        };
+    }
+    let candidate_present = slot.mirror_of.is_none()
+        && has_potential_direct_scanout_candidate_for_output(
+            &rt.state,
+            slot.output_id,
+            ctx.logical_rect,
+        );
+    if !candidate_present {
+        return MultiPlaneScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::NotFullscreen,
+        };
+    }
+    let caps = OutputScanoutCaps {
+        output_size: slot.physical_size,
+        scale: slot.scale_f32(),
+        transform: slot.output_transform(),
+        primary_plane_formats: slot.primary_plane_formats.clone(),
+        supports_explicit_sync: slot.supports_in_fence && rt.explicit_sync.is_explicit(),
+        has_hardware_cursor: slot.hw_cursor.is_active(),
+        has_ctm_color_override: slot.has_ctm_color_override,
+        supports_async_flip: slot.async_flip_capable(rt.async_flip_caps),
+        tearing_policy: slot.tearing_policy,
+    };
+    evaluate_drm_multi_plane_scanout(MultiPlaneScanoutEvalInput {
+        state: &rt.state,
+        scene: &rt.scene,
+        panel_host: &rt.panel_host,
+        output_id: slot.output_id,
+        logical_rect: ctx.logical_rect,
+        pointer_on_this_output: ctx.pointer_on_this_output,
+        caps: &caps,
+        overlay_planes: &slot.overlay_plane_caps,
+    })
+}
+
+fn try_slot_direct_scanout_path(
+    rt: &mut DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    decision: MultiPlaneScanoutDecision,
+    ctx: &CompositedRenderContext,
+) -> bool {
+    if rt.state.core.is_locked() {
+        return false;
+    }
+    let MultiPlaneScanoutDecision::DirectScanout {
+        window_id,
+        buffer_id,
+        format,
+        overlays,
+        allow_async_flip,
+    } = decision
+    else {
+        return false;
+    };
+    let req = DirectScanoutRequest {
+        window_id,
+        buffer_id: ClientBufferId(buffer_id),
+        format,
+        overlays: &overlays,
+        allow_async_flip,
+        desired_vrr: ctx.desired_vrr,
+        pointer_on_this_output: ctx.pointer_on_this_output,
+        render_started_at: ctx.render_started_at,
+    };
+    match try_direct_scanout_frame_for_slot(rt, slot, req) {
+        Ok(()) => {
+            slot.last_frame_direct_scanout = true;
+            true
+        }
+        Err(fallback_reason) => {
+            slot.scanout_stats.record_fallback(fallback_reason);
+            rt.scene.scanout_stats.record_fallback(fallback_reason);
+            false
+        }
+    }
+}
+
+fn render_slot_composited_with_fallback(
+    rt: &mut DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    ctx: CompositedRenderContext,
+) -> bool {
+    let mut need_gpu_lost_recovery = false;
+    let mut handled = false;
+
+    if rt.panel_host.context().supports_dmabuf_export() {
+        let (dmabuf_handled, dmabuf_gpu_lost) = try_dmabuf_composited_path(rt, slot, ctx);
+        handled = dmabuf_handled;
+        need_gpu_lost_recovery = dmabuf_gpu_lost;
+    }
+
+    if !handled && let Err(err) = render_composited_cpu_fallback_frame_for_slot(rt, slot, ctx) {
+        if matches!(err, GpuError::DeviceLost) {
+            need_gpu_lost_recovery = true;
+        } else {
+            warn!(
+                output_id = ?slot.output_id,
+                connector = %slot.name,
+                error = %err,
+                "failed to render DRM CPU-fallback frame"
+            );
+            slot.needs_redraw = false;
+        }
+    }
+    need_gpu_lost_recovery
+}
+
+fn try_dmabuf_composited_path(
+    rt: &mut DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    ctx: CompositedRenderContext,
+) -> (bool, bool) {
+    match render_composited_dmabuf_frame_for_slot(rt, slot, ctx) {
+        Ok(()) => (true, false),
+        Err(CompositedFrameError::DeviceLost) => (true, true),
+        Err(CompositedFrameError::FallbackToCpu(reason)) => {
+            warn!(
+                output_id = ?slot.output_id,
+                connector = %slot.name,
+                reason = %reason,
+                "DMA-BUF scanout slot path unavailable; falling back to CPU dumb-buffer scanout"
+            );
+            (false, false)
+        }
+        Err(CompositedFrameError::Busy) => {
+            debug!(
+                output_id = ?slot.output_id,
+                connector = %slot.name,
+                "DRM commit returned EBUSY; keeping output dirty for short backoff retry"
+            );
+            slot.busy_retry_at = Some(Instant::now() + DRM_EBUSY_RETRY_DELAY);
+            slot.needs_redraw = true;
+            (true, false)
+        }
+        Err(CompositedFrameError::RetryLater(reason)) => {
+            warn!(
+                output_id = ?slot.output_id,
+                connector = %slot.name,
+                reason = %reason,
+                "failed to render composited DRM DMA-BUF frame"
+            );
+            slot.needs_redraw = false;
+            (true, false)
+        }
+    }
+}
+
+fn reinsert_slot_and_sync_vrr(rt: &mut DrmRuntime, output_id: OutputId, slot: DrmOutputSlot) {
+    let (vrr_capable, vrr_active) = (slot.vrr.is_capable(), slot.vrr.is_active());
+    rt.outputs.insert(output_id, slot);
+    let _ = rt
+        .state
+        .set_output_vrr_state(output_id, vrr_capable, vrr_active);
+}
+
+/// Full Stage B `GPU_LOST` recovery sequence: tears down all old Vulkan/`wgpu` resources across
+/// every [`DrmOutputSlot`] before recreating `VulkanHostContext`, rebuilds `ExplicitSyncPool`,
+/// re-advertises Vulkan DMA-BUF formats, resets GBM buffers, and notifies `kylver-shell` to
+/// re-upload full `R8` glyph atlases.
+pub(super) fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
+    warn!(
+        "GPU_LOST detected on DRM backend; running full Stage B Vulkan recovery across all outputs"
+    );
+    rt.pending_release_syncs.signal_all_and_clear();
+    rt.explicit_sync.reset_for_gpu_lost();
+    rt.client_fb_cache.clear();
+    rt.overlay_fb_cache.clear();
+    reset_all_slots_for_gpu_lost(rt);
+
+    if let Err(err) = rt.scene.reset_for_gpu_lost(&mut rt.panel_host) {
+        warn!(error = %err, "failed to recreate VulkanHostContext / StageBSceneHost after GPU_LOST");
+        return;
+    }
+
+    rt.explicit_sync = ExplicitSyncPool::new(rt.panel_host.context());
+    rt.wgpu_maintenance.reset();
+    let primary_formats = rt.primary_plane_formats_for_dmabuf();
+    let _ = rt.state.init_dmabuf_from_vulkan(
+        rt.panel_host.context().drm_format_modifiers(),
+        Some(&primary_formats),
+        Some(rt.render_node.dev_id()),
+    );
+    let _ = rt.state.update_drm_syncobj_device(rt.drm_fd.clone());
+    rt.state.shell.send_gpu_reset();
+    rt.state.rune_surfaces.send_gpu_reset();
+    rt.mark_all_enabled_outputs_dirty();
+    info!("Stage B DRM GPU_LOST recovery completed");
+}
+
+fn reset_all_slots_for_gpu_lost(rt: &mut DrmRuntime) {
+    let mut reset_vrr_ids: Vec<(OutputId, bool)> = Vec::new();
+    for (&output_id, slot) in &mut rt.outputs {
+        slot.discard_pending_feedbacks();
+        slot.scanout_swapchain.clear();
+        slot.cpu_fallback.clear();
+        slot.backdrop_blur.invalidate();
+        // Preserve `slot.active_overlay_planes` and `slot.primary_plane_has_damage_clips` so the
+        // next atomic commit disables any overlay planes still active on the CRTC and performs a
+        // synchronous flip that explicitly clears any pre-`GPU_LOST` `FB_DAMAGE_CLIPS` to `0`.
+        slot.gbm_swapchain.reset_buffers();
+        slot.damage_tracker.invalidate_full();
+        slot.last_frame_direct_scanout = false;
+        slot.clear_async_flip_state();
+        slot.last_direct_scanout_format = None;
+        slot.rejected_async_flip_formats.clear();
+        slot.scheduler.reset_vblank_phase();
+        slot.vrr.reset_committed_state();
+        reset_vrr_ids.push((output_id, slot.vrr.is_capable()));
+    }
+    for (output_id, capable) in reset_vrr_ids {
+        let _ = rt.state.set_output_vrr_state(output_id, capable, false);
+    }
+}

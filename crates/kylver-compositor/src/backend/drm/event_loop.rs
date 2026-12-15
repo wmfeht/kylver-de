@@ -1,0 +1,758 @@
+//! Main DRM `calloop` event loop: wait-timeout / late-latch scheduling, ready-subsystem dispatch,
+//! multi-output render tick, post-render captures, explicit-sync signaling, and idle frame
+//! callback pacing.
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use anyhow::Context;
+use kylver_core::OutputId;
+use smithay::reexports::wayland_server::Client;
+use tracing::{debug, warn};
+
+use super::{
+    PANEL_RENDERER_IDLE_RECLAIM_FRAMES,
+    dpms_lid::{
+        compute_drm_wait_timeout, poll_drm_logind, sync_drm_dpms_from_core,
+        sync_drm_locked_frame_submitted,
+    },
+    explicit_sync::{
+        register_pending_security_contexts, register_pending_syncobj_sources,
+        signal_all_surface_explicit_sync_points, signal_inactive_workspace_explicit_sync_points,
+    },
+    frame_callbacks::{
+        IdleFrameCallbackPacing, IdleFramePacingSources,
+        has_visible_pending_frame_callbacks_for_output, send_visible_frame_callbacks_for_output,
+    },
+    gamma::sync_drm_gamma_and_night_light,
+    input::{flush_pending_drm_keyboard_leds, sync_drm_device_registry},
+    output_changes::{apply_drm_output_change, order_pending_output_changes},
+    render::{
+        flush_drm_wgpu_maintenance_if_needed, prepare_drm_render_tick, render_drm_output_frame,
+    },
+    runtime::{
+        DrmOutputSlot, DrmRuntime, slot_bypass_late_latch, slot_direct_scanout_tearing_active,
+        slot_frame_interval,
+    },
+    session_events::sync_locked_frame_and_notify_logind,
+    startup::DrmSessionBundle,
+};
+use crate::{
+    LockerPollOutcome,
+    frame_scheduling::{
+        FrameSchedulingConfig, MultiOutputSchedulePlan, RenderScheduleDecision,
+        aggregate_output_schedule,
+    },
+    ipc::IpcServer,
+    poll_shell_supervisor,
+    shell_protocol::classify_accepted_client,
+    state::INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL,
+};
+
+struct OutputScheduleSummary {
+    any_active_output: bool,
+    any_render_work: bool,
+    any_vblank_pending: bool,
+    next_busy_retry: Option<Duration>,
+    multi_schedule: MultiOutputSchedulePlan,
+}
+
+struct RenderPassFlags {
+    shell_pending: bool,
+    global_scene_work: bool,
+}
+
+fn has_global_scene_work(rt: &DrmRuntime, animating: bool) -> bool {
+    let animation_active =
+        animating || rt.scene.has_active_crossfades() || rt.scene.has_active_wallpaper_animation();
+    animation_active
+        || rt.state.rune_surfaces.has_pending_commits()
+        || has_post_render_capture_work(rt)
+}
+
+fn slot_has_panel_commit_work(slot: &DrmOutputSlot, shell_has_commits: bool) -> bool {
+    shell_has_commits && (!slot.last_frame_direct_scanout || !slot.active_overlay_planes.is_empty())
+}
+
+fn slot_has_scheduled_work(
+    rt_state: &crate::state::KylverState,
+    slot: &DrmOutputSlot,
+    flags: &RenderPassFlags,
+) -> bool {
+    let scene_work = slot.needs_redraw || slot.first_frame || flags.global_scene_work;
+    scene_work
+        || slot_has_panel_commit_work(slot, flags.shell_pending)
+        || rt_state
+            .session_lock
+            .is_output_pending_locked(slot.output_id)
+}
+
+struct SlotScheduleScanCtx<'a> {
+    state: &'a crate::state::KylverState,
+    async_flip_caps: crate::presentation::DrmAsyncFlipCaps,
+    sched_cfg: FrameSchedulingConfig,
+    loop_now: Instant,
+    flags: RenderPassFlags,
+}
+
+enum SlotScheduleOutcome {
+    Deferred,
+    BusyRetry(Duration),
+    Planned(RenderScheduleDecision),
+}
+
+fn plan_single_slot_schedule(
+    slot: &mut DrmOutputSlot,
+    ctx: &SlotScheduleScanCtx<'_>,
+) -> SlotScheduleOutcome {
+    if slot.vblank_pending {
+        return SlotScheduleOutcome::Deferred;
+    }
+    if let Some(retry_at) = slot.busy_retry_at
+        && retry_at > ctx.loop_now
+    {
+        return SlotScheduleOutcome::BusyRetry(retry_at.saturating_duration_since(ctx.loop_now));
+    }
+    let frame_interval = slot_frame_interval(slot);
+    let bypass = slot_bypass_late_latch(ctx.state, slot, ctx.async_flip_caps);
+    SlotScheduleOutcome::Planned(slot.scheduler.plan_render_tracked(
+        ctx.loop_now,
+        frame_interval,
+        ctx.sched_cfg,
+        bypass,
+    ))
+}
+
+fn collect_output_schedule_summary(
+    rt: &mut DrmRuntime,
+    animating: bool,
+    loop_now: Instant,
+) -> OutputScheduleSummary {
+    let ctx = SlotScheduleScanCtx {
+        state: &rt.state,
+        async_flip_caps: rt.async_flip_caps,
+        sched_cfg: rt.effective_frame_scheduling_config(),
+        loop_now,
+        flags: RenderPassFlags {
+            global_scene_work: has_global_scene_work(rt, animating),
+            shell_pending: rt.state.shell.has_pending_commits(),
+        },
+    };
+    let mut any_active_output = false;
+    let mut any_render_work = false;
+    let mut any_vblank_pending = false;
+    let mut next_busy_retry: Option<Duration> = None;
+    let mut decisions: Vec<RenderScheduleDecision> = Vec::with_capacity(rt.outputs.len());
+
+    for slot in rt.outputs.values_mut() {
+        if !slot.is_active() {
+            continue;
+        }
+        any_active_output = true;
+        any_vblank_pending |= slot.vblank_pending;
+        if !slot_has_scheduled_work(ctx.state, slot, &ctx.flags) {
+            slot.scheduler.clear_deferred_target();
+            continue;
+        }
+        any_render_work = true;
+        match plan_single_slot_schedule(slot, &ctx) {
+            SlotScheduleOutcome::Deferred => {}
+            SlotScheduleOutcome::BusyRetry(remaining) => {
+                next_busy_retry =
+                    Some(next_busy_retry.map_or(remaining, |prev| prev.min(remaining)));
+            }
+            SlotScheduleOutcome::Planned(decision) => decisions.push(decision),
+        }
+    }
+
+    OutputScheduleSummary {
+        any_active_output,
+        any_render_work,
+        any_vblank_pending,
+        next_busy_retry,
+        multi_schedule: aggregate_output_schedule(decisions),
+    }
+}
+
+fn sync_late_latch_deadline(
+    rt: &mut DrmRuntime,
+    summary: &OutputScheduleSummary,
+    loop_now: Instant,
+) -> Option<Duration> {
+    let can_arm = rt.session_active && summary.any_active_output;
+    let late_latch_deadline = if can_arm {
+        match summary.multi_schedule {
+            MultiOutputSchedulePlan::WaitUntil(deadline) => Some(deadline),
+            MultiOutputSchedulePlan::Idle | MultiOutputSchedulePlan::RenderNow => None,
+        }
+    } else {
+        None
+    };
+    rt.late_latch_timer
+        .sync(&rt.loop_handle, late_latch_deadline, |rt| {
+            rt.late_latch_timer.clear_fired();
+        });
+    if rt.late_latch_timer.is_armed() {
+        None
+    } else {
+        late_latch_deadline.map(|deadline| deadline.saturating_duration_since(loop_now))
+    }
+}
+
+fn has_client_wait(rt: &DrmRuntime) -> bool {
+    rt.state.shell.any_wants_next_frame()
+        || rt.state.rune_surfaces.any_wants_next_frame()
+        || rt.ipc_server.as_ref().is_some_and(IpcServer::has_active_io)
+}
+
+fn has_async_background_wait(rt: &DrmRuntime, any_vblank_pending: bool) -> bool {
+    let has_pending_wgpu_drain = !any_vblank_pending
+        && (rt.explicit_sync.in_flight_batch_count() > 0 || rt.wgpu_maintenance.is_dirty());
+    let pending_io = has_client_wait(rt) || !rt.pending_release_syncs.is_empty();
+    pending_io || has_pending_wgpu_drain || rt.state.clipboard_persistence.has_pending_async_work()
+}
+
+fn inactive_wait_timeout(has_async_wait: bool) -> Duration {
+    if has_async_wait {
+        Duration::from_millis(16)
+    } else {
+        Duration::from_millis(500)
+    }
+}
+
+fn active_wait_timeout(summary: &OutputScheduleSummary, has_async_wait: bool) -> Duration {
+    if matches!(summary.multi_schedule, MultiOutputSchedulePlan::RenderNow) {
+        return Duration::ZERO;
+    }
+    if has_async_wait {
+        return Duration::from_millis(16);
+    }
+    if summary.any_render_work || summary.any_vblank_pending {
+        return Duration::from_millis(32);
+    }
+    Duration::from_millis(250)
+}
+
+fn compute_base_wait_timeout(rt: &DrmRuntime, summary: &OutputScheduleSummary) -> Duration {
+    let has_async_wait = has_async_background_wait(rt, summary.any_vblank_pending);
+    let session_presenting = rt.session_active && summary.any_active_output;
+    if !session_presenting {
+        return inactive_wait_timeout(has_async_wait);
+    }
+    let base_timeout = active_wait_timeout(summary, has_async_wait);
+    match rt.state.capture.next_recording_wait() {
+        Some(rec_wait) => base_timeout.min(rec_wait),
+        None => base_timeout,
+    }
+}
+
+fn idle_pacing_for_slot(
+    rt: &DrmRuntime,
+    output_id: OutputId,
+    slot: &DrmOutputSlot,
+) -> IdleFrameCallbackPacing {
+    let refresh_mhz = rt
+        .state
+        .outputs
+        .get(output_id)
+        .map_or(60_000, |o| o.info.refresh_mhz);
+    let sources = IdleFramePacingSources {
+        vrr_active: slot.vrr.is_active(),
+        vrr_post_flip_ready: slot.vrr.post_flip_idle_cb_ready(),
+        direct_scanout_tearing_active: slot_direct_scanout_tearing_active(
+            &rt.state,
+            slot,
+            rt.async_flip_caps,
+        ),
+        async_flip_post_flip_ready: slot.async_flip_idle_cb.is_ready(),
+    };
+    IdleFrameCallbackPacing::from_sources(refresh_mhz, sources)
+}
+
+fn slot_available_for_frame(slot: &DrmOutputSlot) -> bool {
+    slot.is_active() && !slot.vblank_pending
+}
+
+fn tighten_wait_for_frame_callbacks(
+    rt: &DrmRuntime,
+    summary: &OutputScheduleSummary,
+    mut wait_timeout: Duration,
+) -> Duration {
+    if !rt.session_active || !summary.any_active_output {
+        return wait_timeout;
+    }
+    for (&output_id, slot) in &rt.outputs {
+        if !slot_available_for_frame(slot) {
+            continue;
+        }
+        if has_visible_pending_frame_callbacks_for_output(&rt.state, output_id) {
+            let pacing = idle_pacing_for_slot(rt, output_id, slot);
+            wait_timeout = wait_timeout.min(pacing.wait(slot.last_client_frame_cb.elapsed()));
+        }
+    }
+    if rt.state.has_inactive_pending_frame_callbacks() {
+        let remaining = INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL
+            .saturating_sub(rt.last_inactive_frame_cb.elapsed());
+        wait_timeout = wait_timeout.min(remaining);
+    }
+    wait_timeout
+}
+
+fn plan_event_loop_wait(bundle: &mut DrmSessionBundle, animating: bool) -> Duration {
+    let loop_now = Instant::now();
+    let summary = collect_output_schedule_summary(&mut bundle.rt, animating, loop_now);
+    let fallback_late_latch_wait = sync_late_latch_deadline(&mut bundle.rt, &summary, loop_now);
+    let base_wait = compute_base_wait_timeout(&bundle.rt, &summary);
+    let wait_timeout = tighten_wait_for_frame_callbacks(&bundle.rt, &summary, base_wait);
+
+    let now = Instant::now();
+    compute_drm_wait_timeout(
+        wait_timeout,
+        &[
+            summary.next_busy_retry,
+            fallback_late_latch_wait,
+            bundle.shell_supervisor.next_wakeup(now),
+            bundle.xwayland.as_ref().and_then(|xw| xw.next_wakeup(now)),
+            bundle.rt.state.night_light.next_wakeup(now),
+            bundle.rt.state.next_idle_deadline(now),
+            bundle.rt.state.next_stash_freeze_deadline(now),
+            bundle.rt.state.next_key_repeat_deadline(now),
+            bundle.rt.logind.next_deadline(now),
+            bundle.locker_supervisor.next_deadline(now),
+        ],
+    )
+}
+
+fn accept_pending_wayland_clients(
+    bundle: &mut DrmSessionBundle,
+    clients: &mut Vec<Client>,
+) -> anyhow::Result<bool> {
+    let mut accepted = false;
+    while let Some(stream) = bundle
+        .listener
+        .accept()
+        .context("Wayland socket accept failed")?
+    {
+        let client_state = classify_accepted_client(
+            &stream,
+            bundle.shell_ownership,
+            bundle.external_trust.as_ref(),
+        );
+        match bundle
+            .display
+            .handle()
+            .insert_client(stream, Arc::new(client_state))
+        {
+            Ok(client) => {
+                clients.push(client);
+                accepted = true;
+            }
+            Err(err) => warn!(error = %err, "failed to insert Wayland client"),
+        }
+    }
+    Ok(accepted)
+}
+
+fn poll_ready_xwayland(
+    bundle: &mut DrmSessionBundle,
+    readiness: super::runtime::DrmLoopReadiness,
+    poll_now: Instant,
+) {
+    let Some(ref mut xw) = bundle.xwayland else {
+        return;
+    };
+    let should_dispatch = readiness.should_dispatch_xwayland(
+        bundle.rt.state.xwayland_needs_restart,
+        xw.supervisor().is_restart_due(poll_now),
+    );
+    if should_dispatch {
+        xw.dispatch(&mut bundle.rt.state);
+    }
+}
+
+fn poll_ready_ipc(rt: &mut DrmRuntime, readiness: super::runtime::DrmLoopReadiness) {
+    let Some(ref mut srv) = rt.ipc_server else {
+        return;
+    };
+    if readiness.should_poll_ipc(srv.has_active_io()) && srv.poll(&mut rt.state) {
+        rt.mark_all_enabled_outputs_dirty();
+    }
+}
+
+fn dispatch_ready_clients_and_bridges(
+    bundle: &mut DrmSessionBundle,
+    clients: &mut Vec<Client>,
+) -> anyhow::Result<()> {
+    let readiness = bundle.rt.loop_readiness.take();
+    let accepted_new_clients = if readiness.should_accept_wayland() {
+        accept_pending_wayland_clients(bundle, clients)?
+    } else {
+        false
+    };
+
+    if readiness.should_dispatch_wayland(accepted_new_clients) {
+        bundle
+            .display
+            .dispatch_clients(&mut bundle.rt.state)
+            .context("Wayland client dispatch failed")?;
+        register_pending_syncobj_sources(&mut bundle.rt);
+        register_pending_security_contexts(&mut bundle.rt);
+    }
+
+    let poll_now = Instant::now();
+    poll_ready_xwayland(bundle, readiness, poll_now);
+    let _ = bundle.rt.state.poll_clipboard_persistence();
+    poll_ready_ipc(&mut bundle.rt, readiness);
+    poll_supervisors_and_timers(bundle, poll_now);
+    Ok(())
+}
+
+fn poll_shell_and_dbus(bundle: &mut DrmSessionBundle) {
+    if poll_shell_supervisor(
+        &mut bundle.shell_supervisor,
+        &bundle.display.handle(),
+        &mut bundle.rt.state,
+        &bundle.socket_name,
+        &bundle.session_env_pairs,
+        true,
+    ) {
+        bundle.rt.loop_readiness.mark_wayland_ready();
+        bundle.rt.mark_all_enabled_outputs_dirty();
+    }
+    if bundle.rt.dbus_bridge.poll(&mut bundle.rt.state) {
+        bundle.rt.mark_all_enabled_outputs_dirty();
+    }
+}
+
+fn poll_supervisors_and_timers(bundle: &mut DrmSessionBundle, poll_now: Instant) {
+    poll_shell_and_dbus(bundle);
+    let mut dirty = bundle.rt.state.poll_session_lock();
+    bundle.rt.state.poll_idle_notifications(poll_now);
+    dirty |= bundle.rt.state.poll_key_repeat(poll_now);
+    sync_drm_locked_frame_submitted(&mut bundle.rt);
+    let locked_frame_submitted = bundle.rt.locked_frame_submitted;
+    dirty |= poll_drm_logind(&mut bundle.rt, locked_frame_submitted, poll_now);
+    dirty |= !matches!(
+        bundle.locker_supervisor.poll(
+            &mut bundle.rt.state,
+            &bundle.socket_name,
+            &bundle.session_env_pairs,
+            poll_now,
+        ),
+        LockerPollOutcome::Unchanged
+    );
+    if dirty {
+        bundle.rt.mark_all_enabled_outputs_dirty();
+    }
+}
+
+fn reapply_pending_device_config(rt: &mut DrmRuntime) {
+    if !rt.state.take_pending_device_reconfig() {
+        return;
+    }
+    let input_cfg = rt.state.input_config();
+    let reconfigured = rt.devices.reapply_all(&input_cfg);
+    debug!(
+        reconfigured,
+        "reapplied live input.toml settings across libinput devices"
+    );
+    sync_drm_device_registry(rt);
+}
+
+fn drain_pending_output_changes(rt: &mut DrmRuntime) {
+    let mut pending_output_changes = Vec::new();
+    while let Some(change) = rt.state.take_pending_output_change() {
+        pending_output_changes.push(change);
+    }
+    if pending_output_changes.is_empty() {
+        return;
+    }
+    order_pending_output_changes(&mut pending_output_changes);
+    for change in &pending_output_changes {
+        apply_drm_output_change(rt, change);
+    }
+}
+
+fn poll_runtime_reloads_and_outputs(rt: &mut DrmRuntime) {
+    rt.state.poll_plugin_reloads();
+    reapply_pending_device_config(rt);
+    let _ = rt.state.poll_capture_completions();
+    let stash_changed = rt.state.tick_stash_suspend(Instant::now());
+    let night_light_changed = rt.state.tick_night_light();
+    if stash_changed || night_light_changed {
+        rt.mark_all_enabled_outputs_dirty();
+    }
+    if rt.session_active {
+        flush_pending_drm_keyboard_leds(rt);
+        sync_drm_dpms_from_core(rt);
+        sync_drm_gamma_and_night_light(rt);
+    }
+    if !rt.pending_release_syncs.is_empty() {
+        let _ = rt.pending_release_syncs.poll_completed();
+    }
+    drain_pending_output_changes(rt);
+    if rt.state.take_needs_redraw() {
+        rt.mark_all_enabled_outputs_dirty();
+    }
+}
+
+fn advance_scene_animations(rt: &mut DrmRuntime, animating: &mut bool) {
+    let was_animating = *animating;
+    *animating = rt.state.tick_animations();
+    let state_needs_redraw = rt.state.take_needs_redraw();
+    let animation_finished = was_animating && !*animating;
+    if state_needs_redraw || animation_finished {
+        rt.mark_all_enabled_outputs_dirty();
+    }
+}
+
+fn sync_scene_assets(rt: &mut DrmRuntime) -> bool {
+    let deco_updated = rt.scene.sync_window_decorations(
+        rt.panel_host.context(),
+        rt.panel_host.context_generation(),
+        &mut rt.state,
+    );
+    if deco_updated {
+        rt.wgpu_maintenance.mark_dirty();
+    }
+    let wallpaper_updated = rt.scene.sync_wallpaper(&rt.state);
+    let assets_changed = deco_updated || wallpaper_updated;
+    if assets_changed {
+        // Persist one-shot dirty flags onto every active output slot so deferred late-latch
+        // renders never drop decoration or wallpaper updates.
+        rt.mark_all_enabled_outputs_dirty();
+    }
+    assets_changed
+}
+
+fn prepare_scene_for_render(rt: &mut DrmRuntime, animating: &mut bool) -> RenderPassFlags {
+    advance_scene_animations(rt, animating);
+    let assets_changed = sync_scene_assets(rt);
+    let rune_pending = rt.state.rune_surfaces.has_pending_commits();
+    let shell_pending = rt.state.shell.has_pending_commits();
+    let has_crossfades = rt.scene.has_active_crossfades();
+    let scene_changed = assets_changed || rune_pending || has_crossfades;
+    RenderPassFlags {
+        shell_pending,
+        global_scene_work: *animating || scene_changed,
+    }
+}
+
+fn slot_is_ready_to_render(
+    rt: &DrmRuntime,
+    slot: &DrmOutputSlot,
+    flags: &RenderPassFlags,
+    sched: (Instant, FrameSchedulingConfig),
+) -> bool {
+    let (render_now, sched_cfg) = sched;
+    if !slot_available_for_frame(slot) {
+        return false;
+    }
+    if slot
+        .busy_retry_at
+        .is_some_and(|retry_at| retry_at > render_now)
+    {
+        return false;
+    }
+    if !slot_has_scheduled_work(&rt.state, slot, flags) {
+        return false;
+    }
+    let frame_interval = slot_frame_interval(slot);
+    let bypass = slot_bypass_late_latch(&rt.state, slot, rt.async_flip_caps);
+    matches!(
+        slot.scheduler
+            .plan_render(render_now, frame_interval, sched_cfg, bypass),
+        RenderScheduleDecision::Immediate
+    )
+}
+
+fn render_ready_outputs(rt: &mut DrmRuntime, ready_output_ids: Vec<OutputId>) -> bool {
+    if ready_output_ids.is_empty() {
+        return false;
+    }
+    prepare_drm_render_tick(rt);
+    for output_id in ready_output_ids {
+        render_drm_output_frame(rt, output_id);
+    }
+    rt.panel_host.advance_frame();
+    if rt
+        .panel_host
+        .reclaim_idle_renderers(PANEL_RENDERER_IDLE_RECLAIM_FRAMES)
+        > 0
+    {
+        rt.wgpu_maintenance.mark_dirty();
+    }
+    sync_locked_frame_and_notify_logind(rt);
+    true
+}
+
+fn has_post_render_capture_work(rt: &DrmRuntime) -> bool {
+    rt.state.capture.has_work_due()
+        || rt.state.has_due_image_copy_captures()
+        || rt.scene.capture_readback.in_flight_count() > 0
+}
+
+fn run_post_render_captures_and_sync(rt: &mut DrmRuntime, rendered_any_output: bool) {
+    // Drain any remaining capture work bypassed by Direct Scanout, `RetryLater`, or multi-output
+    // VBlank skew (O(1) no-op when composited slots already fulfilled all due captures).
+    let mut ran_post_render_captures = false;
+    if has_post_render_capture_work(rt) {
+        let any_hw_cursor_active = rt
+            .outputs
+            .values()
+            .any(|s| s.is_active() && s.hw_cursor.is_active());
+        rt.state.process_wgpu_captures(
+            &mut rt.scene,
+            &mut rt.panel_host,
+            None,
+            !any_hw_cursor_active,
+        );
+        rt.wgpu_maintenance.mark_dirty();
+        ran_post_render_captures = true;
+    }
+
+    // Signal explicit-sync release points for inactive-workspace commits strictly AFTER composited
+    // renders and offscreen toplevel captures have sampled any committed buffers so captured Vulkan
+    // clients neither race with capture nor stall on `vkAcquireNextImageKHR`.
+    let had_inactive_sync_commit = rt.state.take_inactive_sync_commit();
+    let should_signal = rendered_any_output || ran_post_render_captures || had_inactive_sync_commit;
+    if should_signal {
+        signal_inactive_workspace_explicit_sync_points(&rt.state, true);
+    }
+}
+
+fn pace_single_output_idle_frame_callbacks(
+    rt: &mut DrmRuntime,
+    output_id: OutputId,
+    mirror_source: Option<OutputId>,
+) {
+    if !has_visible_pending_frame_callbacks_for_output(&rt.state, output_id) {
+        return;
+    }
+    let should_send = rt.outputs.get(&output_id).is_some_and(|slot| {
+        let pacing = idle_pacing_for_slot(rt, output_id, slot);
+        pacing.should_send(slot.last_client_frame_cb.elapsed())
+    });
+    if !should_send {
+        return;
+    }
+    send_visible_frame_callbacks_for_output(&rt.state, output_id, mirror_source);
+    if let Some(slot) = rt.outputs.get_mut(&output_id) {
+        slot.vrr.consume_post_flip_idle_cb();
+        slot.async_flip_idle_cb.consume();
+        slot.last_client_frame_cb = Instant::now();
+    }
+}
+
+fn pace_inactive_workspace_frame_callbacks(rt: &mut DrmRuntime) {
+    let inactive_due = rt.state.has_inactive_pending_frame_callbacks()
+        && rt.last_inactive_frame_cb.elapsed() >= INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL;
+    if !inactive_due {
+        return;
+    }
+    signal_inactive_workspace_explicit_sync_points(&rt.state, false);
+    rt.state.send_inactive_frame_callbacks();
+    rt.last_inactive_frame_cb = Instant::now();
+}
+
+fn pace_idle_client_frame_callbacks(rt: &mut DrmRuntime) {
+    // Pace empty-damage visible (and actively captured off-workspace) Wayland client
+    // `wl_surface.frame` callbacks per output at each output's native refresh rate so
+    // mixed-refresh monitors and off-workspace toplevel screencasts never stall.
+    let any_vblank_still_pending = rt
+        .outputs
+        .values()
+        .any(|s| s.is_active() && s.vblank_pending);
+    if !any_vblank_still_pending {
+        rt.state.shell.flush_frame_dones();
+        rt.state.rune_surfaces.flush_frame_dones();
+    }
+
+    let idle_output_ids: Vec<(OutputId, Option<OutputId>)> = rt
+        .outputs
+        .values()
+        .filter(|slot| slot_available_for_frame(slot))
+        .map(|s| (s.output_id, s.mirror_of))
+        .collect();
+    for (output_id, mirror_source) in idle_output_ids {
+        pace_single_output_idle_frame_callbacks(rt, output_id, mirror_source);
+    }
+    pace_inactive_workspace_frame_callbacks(rt);
+}
+
+fn drive_active_outputs_frame_pass(rt: &mut DrmRuntime, animating: &mut bool) {
+    if rt.outputs.values().any(slot_available_for_frame) {
+        let flags = prepare_scene_for_render(rt, animating);
+        let sched = (Instant::now(), rt.effective_frame_scheduling_config());
+        let ready_output_ids: Vec<OutputId> = rt
+            .outputs
+            .values()
+            .filter(|slot| slot_is_ready_to_render(rt, slot, &flags, sched))
+            .map(|slot| slot.output_id)
+            .collect();
+        let rendered_any_output = render_ready_outputs(rt, ready_output_ids);
+        run_post_render_captures_and_sync(rt, rendered_any_output);
+    } else if rt.state.has_inactive_sync_commit() {
+        // While all outputs are awaiting VBlank, offscreen capture has not run yet: signal only
+        // uncaptured inactive windows now and preserve `inactive_sync_commit` when a toplevel
+        // capture is active so captured off-workspace windows are signaled strictly after
+        // `process_wgpu_captures`.
+        if !rt.state.has_active_toplevel_captures() {
+            let _ = rt.state.take_inactive_sync_commit();
+        }
+        signal_inactive_workspace_explicit_sync_points(&rt.state, false);
+    }
+
+    pace_idle_client_frame_callbacks(rt);
+}
+
+fn flush_paused_or_headless_outputs(rt: &mut DrmRuntime) {
+    // While switched away to another VT, while all physical outputs are sleeping in DPMS off, or
+    // while unplugged (e.g. KVM switch), never leave `kylver-shell` or explicit-sync Wayland
+    // clients blocked on pending commits or release timeline points.
+    let _ = rt.state.take_inactive_sync_commit();
+    signal_all_surface_explicit_sync_points(&rt.state);
+    rt.state.ack_headless_shell_frames();
+    rt.state.shell.flush_frame_dones();
+    rt.state.rune_surfaces.flush_frame_dones();
+}
+
+/// Runs the DRM backend's main `calloop` event loop until `rt.state.should_quit` is set or a
+/// fatal dispatch/socket error occurs.
+pub(super) fn run_drm_event_loop(bundle: &mut DrmSessionBundle) -> anyhow::Result<()> {
+    let mut clients: Vec<Client> = Vec::new();
+    let mut animating = false;
+
+    while !bundle.rt.state.should_quit {
+        bundle.rt.wgpu_maintenance.begin_turn();
+        let wait_timeout = plan_event_loop_wait(bundle, animating);
+
+        bundle
+            .event_loop
+            .dispatch(Some(wait_timeout), &mut bundle.rt)
+            .context("DRM calloop dispatch failed")?;
+        if bundle.rt.state.should_quit {
+            break;
+        }
+
+        dispatch_ready_clients_and_bridges(bundle, &mut clients)?;
+        poll_runtime_reloads_and_outputs(&mut bundle.rt);
+
+        let has_active_output = bundle.rt.outputs.values().any(DrmOutputSlot::is_active);
+        if bundle.rt.session_active && has_active_output {
+            drive_active_outputs_frame_pass(&mut bundle.rt, &mut animating);
+        } else {
+            flush_paused_or_headless_outputs(&mut bundle.rt);
+        }
+
+        let _ = flush_drm_wgpu_maintenance_if_needed(&mut bundle.rt);
+        bundle
+            .rt
+            .state
+            .flush_display_clients(&mut bundle.display)
+            .context("Wayland client flush failed")?;
+    }
+    Ok(())
+}
