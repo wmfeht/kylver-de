@@ -1,0 +1,696 @@
+//! Single-pass Vulkan/`wgpu` composited rendering into pre-imported GBM DMA-BUF scanout slots,
+//! explicit-sync staging, post-capture release barriers, and atomic `FB_DAMAGE_CLIPS` KMS flip.
+
+use std::{
+    os::fd::{AsFd, OwnedFd},
+    time::Instant,
+};
+
+use kylver_core::Rect;
+use kylver_gpu::{
+    AcquireSyncHandle, GpuError, OutputTransform, ReleaseSyncHandle, ScanoutSlot,
+    encode_scanout_release,
+};
+use smithay::{
+    backend::{
+        allocator::{Slot, dmabuf::AsDmabuf, gbm::GbmBuffer},
+        drm::PlaneDamageClips,
+    },
+    reexports::drm::control::framebuffer,
+};
+use tracing::warn;
+
+use super::{
+    buffers::{
+        ensure_slot_framebuffer, import_dmabuf_into_scanout_swapchain,
+        restore_color_attachment_layout,
+    },
+    cursor_plan::is_drm_error_busy,
+    explicit_sync::{
+        attach_release_sync_fd_to_clients, collect_composited_explicit_sync_points_for_output,
+        prepare_composited_acquire_waits, signal_all_client_releases,
+    },
+    planes::{
+        CompositedPlanesSpec, PrimaryDamageClipTarget, build_primary_plane_damage_clips,
+        queue_composited_planes,
+    },
+    render::CompositedRenderContext,
+    runtime::{
+        CompositedFrameError, DrmOutputSlot, DrmRuntime, PresentedBuffer, PresentedFrame,
+        slot_frame_interval,
+    },
+    transforms::resolve_plane_transform_for_buffer,
+    vrr::VrrCommitPlan,
+};
+use crate::{
+    backend::{
+        damage::OutputFrameDamagePlan,
+        scene::{
+            OutputRenderTargetSpec, StageBDamageHook, StageBExplicitSyncBatch,
+            StageBExplicitSyncOutcome, StageBRenderOptions, StageBScanoutSubmission,
+        },
+    },
+    presentation::PendingPresentationFeedbacks,
+    syncobj::SurfaceSyncPoints,
+};
+
+pub(super) fn slot_capture_work_flags(rt: &DrmRuntime, slot: &DrmOutputSlot) -> (bool, bool) {
+    let is_primary_capture_slot = rt
+        .state
+        .primary_output()
+        .is_some_and(|p| p.id == slot.output_id);
+    let has_slot_screencopy = rt
+        .state
+        .capture
+        .has_pending_screencopy_for_output(slot.output_id)
+        || rt
+            .state
+            .has_due_image_copy_captures_for_output(slot.output_id);
+    let primary_global_work = is_primary_capture_slot && has_global_capture_work(rt);
+    (
+        is_primary_capture_slot,
+        has_slot_screencopy || primary_global_work,
+    )
+}
+
+fn has_global_capture_work(rt: &DrmRuntime) -> bool {
+    rt.state.capture.has_work_due()
+        || rt.state.has_due_image_copy_captures()
+        || rt.scene.capture_readback.in_flight_count() > 0
+}
+
+pub(super) fn slot_include_software_cursor(
+    slot: &DrmOutputSlot,
+    pointer_on_this_output: bool,
+) -> bool {
+    if slot.hw_cursor.is_active() {
+        false
+    } else if slot.mirror_of.is_some() {
+        true
+    } else {
+        pointer_on_this_output
+    }
+}
+
+pub(super) fn build_slot_render_target_spec(
+    slot: &DrmOutputSlot,
+    logical_rect: Rect,
+    physical_size: (u32, u32),
+) -> OutputRenderTargetSpec {
+    OutputRenderTargetSpec {
+        output_id: slot.output_id,
+        logical_rect,
+        physical_size,
+        scale: slot.scale_f32(),
+        transform: OutputTransform::from_quarter_turns(slot.transform),
+        mirror_source: slot.mirror_of,
+        color_matrix: slot.shader_ctm.map(|ctm| ctm.to_f32_array()),
+    }
+}
+
+pub(super) fn render_composited_dmabuf_frame_for_slot(
+    rt: &mut DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    ctx: CompositedRenderContext,
+) -> Result<(), CompositedFrameError> {
+    let (gbm_slot, fb_handle, slot_key) = acquire_gbm_slot_and_fb(rt, slot)?;
+    let output_u32 = slot.physical_size_u32();
+    ensure_scanout_slot_imported(rt, slot, (&gbm_slot, slot_key, output_u32))?;
+
+    let scene_output_id = slot.mirror_of.unwrap_or(slot.output_id);
+    let client_syncs = collect_composited_explicit_sync_points_for_output(
+        &rt.state,
+        scene_output_id,
+        ctx.pointer_on_this_output,
+    );
+    let (is_primary_capture_slot, had_capture_work) = slot_capture_work_flags(rt, slot);
+    let need_release_sync = rt.explicit_sync.is_explicit()
+        && (slot.supports_in_fence || client_syncs.iter().any(|pts| pts.release_point.is_some()));
+
+    let (acquire_waits, release_signal) =
+        prepare_dmabuf_sync_handles(rt, &client_syncs, need_release_sync, had_capture_work)?;
+
+    let include_cursor = slot_include_software_cursor(slot, ctx.pointer_on_this_output);
+    let (mut sync_outcome, damage_plan) = render_scene_into_scanout_slot(
+        rt,
+        slot,
+        &client_syncs,
+        SceneSlotRenderArgs {
+            slot_key,
+            output_u32,
+            logical_rect: ctx.logical_rect,
+            include_cursor,
+            had_capture_work,
+            acquire_waits,
+            release_signal,
+        },
+    )?;
+
+    if had_capture_work {
+        sync_outcome = run_post_capture_dmabuf_release(
+            rt,
+            slot,
+            &client_syncs,
+            PostCaptureArgs {
+                slot_key,
+                output_u32,
+                include_cursor,
+                is_primary_capture_slot,
+                need_release_sync,
+            },
+        )?;
+    }
+
+    let in_fence = resolve_dmabuf_in_fence(rt, slot, sync_outcome, client_syncs);
+    submit_and_finalize_dmabuf_slot(
+        rt,
+        slot,
+        ctx,
+        DmabufCommitArgs {
+            gbm_slot,
+            fb_handle,
+            output_u32,
+            in_fence,
+            damage_plan,
+        },
+    )
+}
+
+fn acquire_gbm_slot_and_fb(
+    rt: &DrmRuntime,
+    slot: &mut DrmOutputSlot,
+) -> Result<(Slot<GbmBuffer>, framebuffer::Handle, u64), CompositedFrameError> {
+    let gbm_slot = slot
+        .gbm_swapchain
+        .acquire()
+        .map_err(|err| {
+            CompositedFrameError::FallbackToCpu(format!("GBM swapchain acquire failed: {err}"))
+        })?
+        .ok_or_else(|| {
+            CompositedFrameError::RetryLater("all GBM scanout swapchain slots are busy".to_owned())
+        })?;
+    let fb_handle = ensure_slot_framebuffer(
+        &gbm_slot,
+        &rt.exporter,
+        &rt.drm_fd,
+        slot.scanout_config.use_opaque,
+    )
+    .map_err(|err| {
+        CompositedFrameError::FallbackToCpu(format!("GBM slot framebuffer export failed: {err}"))
+    })?;
+    let slot_key = u64::from(u32::from(fb_handle));
+    Ok((gbm_slot, fb_handle, slot_key))
+}
+
+fn ensure_scanout_slot_imported(
+    rt: &DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    target: (&Slot<GbmBuffer>, u64, (u32, u32)),
+) -> Result<(), CompositedFrameError> {
+    let (gbm_slot, slot_key, output_u32) = target;
+    let needs_import = slot
+        .scanout_swapchain
+        .get_slot(slot_key)
+        .is_none_or(|s| s.width() != output_u32.0 || s.height() != output_u32.1);
+    if !needs_import {
+        return Ok(());
+    }
+    slot.damage_tracker.invalidate_slot(slot_key);
+    let dmabuf = gbm_slot.export().map_err(|err| {
+        CompositedFrameError::FallbackToCpu(format!("GBM slot DMA-BUF export failed: {err}"))
+    })?;
+    import_dmabuf_into_scanout_swapchain(
+        &mut slot.scanout_swapchain,
+        rt.panel_host.context(),
+        slot_key,
+        &dmabuf,
+    )
+    .map(|_| ())
+    .map_err(|err| match err {
+        GpuError::DeviceLost => CompositedFrameError::DeviceLost,
+        other => {
+            CompositedFrameError::FallbackToCpu(format!("ScanoutSwapchain import failed: {other}"))
+        }
+    })
+}
+
+fn prepare_dmabuf_sync_handles(
+    rt: &mut DrmRuntime,
+    client_syncs: &[SurfaceSyncPoints],
+    need_release_sync: bool,
+    had_capture_work: bool,
+) -> Result<(Vec<AcquireSyncHandle>, Option<ReleaseSyncHandle>), CompositedFrameError> {
+    let acquire_waits = match prepare_composited_acquire_waits(&mut rt.explicit_sync, client_syncs)
+    {
+        Ok(waits) => waits,
+        Err(GpuError::DeviceLost) => {
+            signal_all_client_releases(client_syncs);
+            return Err(CompositedFrameError::DeviceLost);
+        }
+        Err(err) => {
+            warn!(
+                error = %err,
+                "failed to import composited explicit-sync acquire waits; continuing frame"
+            );
+            Vec::new()
+        }
+    };
+    if had_capture_work || !need_release_sync {
+        return Ok((acquire_waits, None));
+    }
+    match rt.explicit_sync.prepare_release_sync() {
+        Ok(handle) => Ok((acquire_waits, Some(handle))),
+        Err(GpuError::DeviceLost) => {
+            for handle in acquire_waits {
+                rt.explicit_sync.cancel_acquire(handle);
+            }
+            signal_all_client_releases(client_syncs);
+            Err(CompositedFrameError::DeviceLost)
+        }
+        Err(err) => {
+            warn!(
+                error = %err,
+                "prepare_release_sync failed; will fall back to device poll before KMS flip"
+            );
+            Ok((acquire_waits, None))
+        }
+    }
+}
+
+struct SceneSlotRenderArgs {
+    slot_key: u64,
+    output_u32: (u32, u32),
+    logical_rect: Rect,
+    include_cursor: bool,
+    had_capture_work: bool,
+    acquire_waits: Vec<AcquireSyncHandle>,
+    release_signal: Option<ReleaseSyncHandle>,
+}
+
+fn render_scene_into_scanout_slot(
+    rt: &mut DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    client_syncs: &[SurfaceSyncPoints],
+    args: SceneSlotRenderArgs,
+) -> Result<(StageBExplicitSyncOutcome, Option<OutputFrameDamagePlan>), CompositedFrameError> {
+    let scanout_slot = slot
+        .scanout_swapchain
+        .get_slot(args.slot_key)
+        .ok_or_else(|| {
+            CompositedFrameError::FallbackToCpu(
+                "ScanoutSwapchain slot missing after presence check".to_owned(),
+            )
+        })?;
+    let target_spec = build_slot_render_target_spec(slot, args.logical_rect, args.output_u32);
+    let scanout_source_key = Some((args.slot_key, scanout_slot.generation()));
+    let mut sync_outcome = StageBExplicitSyncOutcome::NotSignaled;
+    let mut damage_plan: Option<OutputFrameDamagePlan> = None;
+
+    std::mem::swap(&mut rt.scene.backdrop_blur, &mut slot.backdrop_blur);
+    let render_res = rt.scene.render_output_frame_into_view_with_scanout(
+        &mut rt.state,
+        &mut rt.panel_host,
+        scanout_slot.view(),
+        Some(scanout_slot.texture()),
+        scanout_slot.format(),
+        target_spec,
+        StageBRenderOptions {
+            include_cursor: args.include_cursor,
+            exclude_capture_ui: false,
+            only_window: None,
+            target_source_key: scanout_source_key,
+        },
+        StageBScanoutSubmission {
+            acquire_slot: Some(scanout_slot),
+            release_slot: (!args.had_capture_work).then_some(scanout_slot),
+            explicit_sync: Some(StageBExplicitSyncBatch {
+                pool: &mut rt.explicit_sync,
+                waits: args.acquire_waits,
+                signal: args.release_signal,
+                outcome: &mut sync_outcome,
+            }),
+            damage: Some(StageBDamageHook {
+                tracker: &slot.damage_tracker,
+                slot_key: args.slot_key,
+                plan_out: &mut damage_plan,
+            }),
+        },
+    );
+    std::mem::swap(&mut rt.scene.backdrop_blur, &mut slot.backdrop_blur);
+    rt.wgpu_maintenance.mark_dirty();
+
+    if let Err(err) = render_res {
+        return Err(handle_dmabuf_render_error(rt, slot, client_syncs, err));
+    }
+    Ok((sync_outcome, damage_plan))
+}
+
+fn handle_dmabuf_render_error(
+    rt: &DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    client_syncs: &[SurfaceSyncPoints],
+    err: GpuError,
+) -> CompositedFrameError {
+    slot.damage_tracker.invalidate_full();
+    match err {
+        GpuError::DeviceLost => {
+            signal_all_client_releases(client_syncs);
+            CompositedFrameError::DeviceLost
+        }
+        other => {
+            // `render_output_frame_into_view_with_scanout` may have already submitted `scene_cmd`
+            // (sampling client DMA-BUFs) before explicit-sync export failed; wait for GPU
+            // completion so clients cannot reuse buffers while the GPU is still reading them.
+            wait_wgpu_idle(rt);
+            signal_all_client_releases(client_syncs);
+            CompositedFrameError::RetryLater(format!("Stage B scene render failed: {other}"))
+        }
+    }
+}
+
+struct PostCaptureArgs {
+    slot_key: u64,
+    output_u32: (u32, u32),
+    include_cursor: bool,
+    is_primary_capture_slot: bool,
+    need_release_sync: bool,
+}
+
+fn run_post_capture_dmabuf_release(
+    rt: &mut DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    client_syncs: &[SurfaceSyncPoints],
+    args: PostCaptureArgs,
+) -> Result<StageBExplicitSyncOutcome, CompositedFrameError> {
+    let scanout_slot = slot
+        .scanout_swapchain
+        .get_slot(args.slot_key)
+        .ok_or_else(|| {
+            CompositedFrameError::FallbackToCpu(
+                "ScanoutSwapchain slot missing before post-capture release".to_owned(),
+            )
+        })?;
+    run_slot_wgpu_capture_pass(rt, slot.output_id, scanout_slot, &args);
+    let post_capture_release = encode_scanout_release(rt.panel_host.context(), scanout_slot);
+    let post_capture_signal =
+        prepare_post_capture_release_signal(rt, client_syncs, args.need_release_sync)?;
+    submit_post_capture_release(
+        rt,
+        slot,
+        client_syncs,
+        (post_capture_release, post_capture_signal),
+    )
+}
+
+fn run_slot_wgpu_capture_pass(
+    rt: &mut DrmRuntime,
+    output_id: kylver_core::OutputId,
+    scanout_slot: &ScanoutSlot,
+    args: &PostCaptureArgs,
+) {
+    let rendered_target = (scanout_slot.supports_copy_src() || scanout_slot.supports_sampling())
+        .then(|| {
+            (
+                scanout_slot.texture(),
+                scanout_slot.format(),
+                args.output_u32,
+            )
+        });
+    rt.state.process_wgpu_captures_for_output(
+        &mut rt.scene,
+        &mut rt.panel_host,
+        Some(output_id),
+        rendered_target,
+        args.include_cursor,
+        args.is_primary_capture_slot,
+    );
+    if rendered_target.is_some() {
+        // Ensure wgpu's layout tracker returns the slot to COLOR_ATTACHMENT_OPTIMAL if a
+        // COPY_SRC or TEXTURE_BINDING capture pass transitioned its Vulkan layout.
+        restore_color_attachment_layout(rt.panel_host.context(), scanout_slot.view());
+    }
+}
+
+fn prepare_post_capture_release_signal(
+    rt: &mut DrmRuntime,
+    client_syncs: &[SurfaceSyncPoints],
+    need_release_sync: bool,
+) -> Result<Option<ReleaseSyncHandle>, CompositedFrameError> {
+    if !need_release_sync {
+        return Ok(None);
+    }
+    match rt.explicit_sync.prepare_release_sync() {
+        Ok(handle) => Ok(Some(handle)),
+        Err(GpuError::DeviceLost) => {
+            signal_all_client_releases(client_syncs);
+            Err(CompositedFrameError::DeviceLost)
+        }
+        Err(err) => {
+            warn!(
+                error = %err,
+                "post-capture prepare_release_sync failed; falling back to device poll"
+            );
+            Ok(None)
+        }
+    }
+}
+
+fn submit_post_capture_release(
+    rt: &mut DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    client_syncs: &[SurfaceSyncPoints],
+    work: (Option<wgpu::CommandBuffer>, Option<ReleaseSyncHandle>),
+) -> Result<StageBExplicitSyncOutcome, CompositedFrameError> {
+    let (post_capture_release, post_capture_signal) = work;
+    let Some(sig_handle) = post_capture_signal else {
+        if let Some(cmd) = post_capture_release {
+            let _ = rt.panel_host.context().queue().submit([cmd]);
+        }
+        return Ok(StageBExplicitSyncOutcome::NotSignaled);
+    };
+
+    let requested_signal = !sig_handle.is_noop();
+    match rt.explicit_sync.submit_wgpu_with_sync(
+        rt.panel_host.context(),
+        post_capture_release,
+        Vec::new(),
+        Some(sig_handle),
+    ) {
+        Ok(res) => Ok(match res.release_sync_fd {
+            Some(fd) => StageBExplicitSyncOutcome::SyncFd(fd),
+            None if requested_signal => StageBExplicitSyncOutcome::AlreadySignaled,
+            None => StageBExplicitSyncOutcome::NotSignaled,
+        }),
+        Err(GpuError::DeviceLost) => {
+            slot.damage_tracker.invalidate_full();
+            signal_all_client_releases(client_syncs);
+            Err(CompositedFrameError::DeviceLost)
+        }
+        Err(err) => {
+            warn!(
+                error = %err,
+                "post-capture staged release sync submit failed; waiting for GPU before retrying frame"
+            );
+            slot.damage_tracker.invalidate_full();
+            wait_wgpu_idle(rt);
+            signal_all_client_releases(client_syncs);
+            Err(CompositedFrameError::RetryLater(format!(
+                "post-capture scanout release submit failed: {err}"
+            )))
+        }
+    }
+}
+
+fn resolve_dmabuf_in_fence(
+    rt: &mut DrmRuntime,
+    slot: &DrmOutputSlot,
+    sync_outcome: StageBExplicitSyncOutcome,
+    client_syncs: Vec<SurfaceSyncPoints>,
+) -> Option<OwnedFd> {
+    match sync_outcome {
+        StageBExplicitSyncOutcome::SyncFd(master_fd) => {
+            attach_release_sync_fd_to_clients(
+                &mut rt.pending_release_syncs,
+                client_syncs,
+                &master_fd,
+            );
+            if slot.supports_in_fence {
+                Some(master_fd)
+            } else {
+                wait_wgpu_idle(rt);
+                None
+            }
+        }
+        StageBExplicitSyncOutcome::AlreadySignaled => {
+            signal_all_client_releases(&client_syncs);
+            None
+        }
+        StageBExplicitSyncOutcome::NotSignaled => {
+            wait_wgpu_idle(rt);
+            signal_all_client_releases(&client_syncs);
+            None
+        }
+    }
+}
+
+fn wait_wgpu_idle(rt: &DrmRuntime) {
+    let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
+}
+
+struct DmabufCommitArgs {
+    gbm_slot: Slot<GbmBuffer>,
+    fb_handle: framebuffer::Handle,
+    output_u32: (u32, u32),
+    in_fence: Option<OwnedFd>,
+    damage_plan: Option<OutputFrameDamagePlan>,
+}
+
+fn submit_and_finalize_dmabuf_slot(
+    rt: &DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    ctx: CompositedRenderContext,
+    args: DmabufCommitArgs,
+) -> Result<(), CompositedFrameError> {
+    let output_transform = OutputTransform::from_quarter_turns(slot.transform);
+    let primary_plan = resolve_plane_transform_for_buffer(
+        output_transform,
+        output_transform,
+        &slot.primary_plane_supported_transforms,
+    );
+    let feedbacks = PendingPresentationFeedbacks::collect_for_output(
+        &rt.state,
+        slot.output_id,
+        slot.mirror_of,
+        ctx.pointer_on_this_output,
+        false,
+        false,
+    );
+    let damage_clips_blob = build_dmabuf_damage_clips_blob(
+        &rt.drm_fd,
+        slot,
+        (ctx.desired_vrr, args.output_u32),
+        args.damage_plan.as_ref(),
+    );
+    let cursor_failed = queue_composited_planes(
+        &slot.drm_surface,
+        &mut slot.vrr,
+        &mut slot.hw_cursor,
+        CompositedPlanesSpec {
+            connector_name: &slot.name,
+            desired_vrr: ctx.desired_vrr,
+            output_size: args.output_u32,
+            primary_fb: args.fb_handle,
+            primary_transform: primary_plan.kms_transform,
+            primary_fence: args.in_fence.as_ref().map(AsFd::as_fd),
+            primary_damage_clips: damage_clips_blob.as_ref().map(PlaneDamageClips::blob),
+            previously_active_overlays: &slot.active_overlay_planes,
+            first_frame: slot.first_frame,
+        },
+    )
+    .map_err(|err| {
+        // Conservatively reset damage history on failed/EBUSY commits so the rendered swapchain
+        // slot cannot desynchronize buffer ages or scanout state on retry.
+        slot.damage_tracker.invalidate_full();
+        if is_drm_error_busy(&err) {
+            CompositedFrameError::Busy
+        } else {
+            CompositedFrameError::RetryLater(format!(
+                "DRM commit/page_flip failed for composited GBM frame: {err}"
+            ))
+        }
+    })?;
+
+    record_composited_dmabuf_submitted(
+        rt,
+        slot,
+        ctx.render_started_at,
+        SubmittedDmabufFrame {
+            gbm_slot: args.gbm_slot,
+            feedbacks,
+            damage_clips_blob,
+            damage_plan: args.damage_plan,
+            cursor_failed,
+        },
+    );
+    Ok(())
+}
+
+fn build_dmabuf_damage_clips_blob(
+    drm_fd: &smithay::backend::drm::DrmDeviceFd,
+    slot: &DrmOutputSlot,
+    params: (bool, (u32, u32)),
+    damage_plan: Option<&OutputFrameDamagePlan>,
+) -> Option<PlaneDamageClips> {
+    let (desired_vrr, output_u32) = params;
+    // Attach atomic `FB_DAMAGE_CLIPS` property blob on steady-state partial updates when the
+    // primary plane advertises the property; modeset / first-frame / VRR-toggle / full-screen
+    // commits pass `None` so Smithay explicitly clears `FB_DAMAGE_CLIPS` to `Blob(0)`.
+    let vrr_unchanged = matches!(
+        slot.vrr.plan_commit(desired_vrr),
+        VrrCommitPlan::Unchanged { .. }
+    );
+    let steady_state = !slot.first_frame && !slot.drm_surface.commit_pending() && vrr_unchanged;
+    let scanout_clips = steady_state
+        .then(|| damage_plan.and_then(|plan| plan.scanout_damage_clips.as_deref()))
+        .flatten();
+    build_primary_plane_damage_clips(
+        drm_fd,
+        PrimaryDamageClipTarget {
+            is_legacy: slot.drm_surface.is_legacy(),
+            supports_fb_damage_clips: slot.primary_fb_damage_clips_prop.is_some(),
+            output_size: output_u32,
+        },
+        scanout_clips,
+    )
+}
+
+struct SubmittedDmabufFrame {
+    gbm_slot: Slot<GbmBuffer>,
+    feedbacks: PendingPresentationFeedbacks,
+    damage_clips_blob: Option<PlaneDamageClips>,
+    damage_plan: Option<OutputFrameDamagePlan>,
+    cursor_failed: bool,
+}
+
+fn record_composited_dmabuf_submitted(
+    rt: &DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    render_started_at: Instant,
+    frame: SubmittedDmabufFrame,
+) {
+    slot.primary_plane_has_damage_clips = frame.damage_clips_blob.is_some();
+    if let Some(plan) = frame.damage_plan {
+        slot.damage_tracker.commit(plan.pending_commit);
+    } else {
+        slot.damage_tracker.invalidate_full();
+    }
+    slot.active_overlay_planes.clear();
+    slot.gbm_swapchain.submitted(&frame.gbm_slot);
+    slot.pending_frame = Some(PresentedFrame::new_with_damage_clips(
+        PresentedBuffer::CompositedGbm {
+            _slot: frame.gbm_slot,
+        },
+        frame.feedbacks,
+        frame.damage_clips_blob,
+    ));
+    slot.vblank_pending = true;
+    slot.clear_async_flip_state();
+    let frame_interval = slot_frame_interval(slot);
+    let sched_cfg = rt.effective_frame_scheduling_config();
+    slot.scheduler.record_frame_submitted(
+        render_started_at,
+        Instant::now(),
+        frame_interval,
+        sched_cfg,
+        slot.vrr.is_active(),
+        false,
+    );
+    slot.busy_retry_at = None;
+    slot.first_frame = false;
+    slot.locked_frame_pending = rt.state.is_session_lock_secure();
+    slot.session_lock_frame_pending = rt.state.core.is_locked();
+    slot.needs_redraw = frame.cursor_failed;
+}
