@@ -8,8 +8,8 @@
 //!   [`ShellAction::CycleLayout`].
 //! - **Center zone:** Optional truncated active window title chip (`center_begin`) + live wall
 //!   clock (`center`) from [`kylver_services::ClockSnapshot`].
-//! - **Right zone:** Floating-window indicator badge (when a floating window is focused) and an
-//!   extensible hook for Slice 2 / Luau system indicators.
+//! - **Right zone:** System indicators supplied by an extension hook, or built-in capture
+//!   controls when no hook is installed.
 
 mod anchors;
 mod commands;
@@ -255,6 +255,25 @@ struct RenderBarParams<'a> {
     zone_indicators: Option<&'a ZoneIndicatorsHook>,
     bar_anchors: Option<&'a Arc<BarAnchorRegistry>>,
     local_rects: Option<&'a anchors::LocalRects>,
+    output_local_layout: bool,
+}
+
+impl RenderBarParams<'_> {
+    // Extension hooks receive these same metrics for widget and tooltip transforms.
+    fn with_cutout(mut self, ctx: &SurfaceContext) -> Self {
+        self.notch = self
+            .notch
+            .filter(|_| ctx.snapshot.config.bar.display_cutouts_enabled);
+        if let Some(notch) = self.notch {
+            let thickness = if self.edge.is_horizontal() {
+                &mut self.metrics.size_horizontal
+            } else {
+                &mut self.metrics.size_vertical
+            };
+            *thickness = notch.effective_bar_size(self.edge, *thickness);
+        }
+        self
+    }
 }
 
 fn view_metrics(ctx: &SurfaceContext, look: &KylverLook) -> BarMetrics {

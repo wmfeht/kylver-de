@@ -293,9 +293,12 @@ fn init_floating_geometry(win: &mut WindowState, usable: Rect) {
         } else {
             win.desired_pose.rect
         };
-        let rect = centered_scaled_rect(base, None, usable);
-        win.pre_maximize_floating_rect =
-            Some(floating::clamp_floating_rect_to_usable(rect, usable));
+        // A floating-layout member can already have restore bounds before becoming
+        // explicitly floating (for example, when promoted to a modal dialog).
+        win.pre_maximize_floating_rect.get_or_insert_with(|| {
+            let rect = centered_scaled_rect(base, None, usable);
+            floating::clamp_floating_rect_to_usable(rect, usable)
+        });
         win.floating_rect = Some(floating::clamp_floating_rect_to_usable(
             win.desired_pose.rect,
             usable,

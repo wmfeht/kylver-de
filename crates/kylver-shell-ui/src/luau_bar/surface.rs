@@ -5,7 +5,7 @@ use crate::bar::chrome::{
 };
 use kylver_shell_core::{
     ComponentHost, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, SurfacePlacement, SurfaceSpec,
-    bar_chrome_local_rect, compute_bar_bleed_insets, expand_bar_rect_with_bleed,
+    bar_chrome_local_rect, compute_bar_bleed_insets,
 };
 use rune::Cx;
 
@@ -167,38 +167,8 @@ impl ShellComponent for LuauStatusBar {
         output_size: (f32, f32),
         floating: bool,
     ) -> Option<LogicalRect> {
-        if !self.composer.has_bar_extensions() {
-            return self.fallback.desired_geometry(ctx, output_size, floating);
-        }
-        let look = crate::look_from_snapshot(&ctx.snapshot);
-        let bar_cfg = &ctx.snapshot.config.bar;
-        let edge = bar_cfg.position;
-        let metrics = BarMetrics::from_look(&look).with_height_scale(bar_cfg.bar_height_scale);
-        let thickness = metrics.bar_thickness(edge);
-        let fx = bar_cfg.floating_margin_x;
-        let fy = bar_cfg.floating_margin_y;
-        let base_rect = SurfacePlacement::Bar {
-            edge,
-            thickness: thickness.max(1.0),
-            floating_margin_x: fx,
-            floating_margin_y: fy,
-        }
-        .resolve_rect(output_size, floating);
-        let bleed_px = look.bar_shadow_bleed_px(
-            floating,
-            bar_cfg.background == crate::BarBackgroundMode::Transparent,
-        );
-        if bleed_px <= 0.0 {
-            return Some(base_rect);
-        }
-        let insets =
-            compute_bar_bleed_insets(edge, output_size, floating.then_some((fx, fy)), bleed_px);
-        Some(expand_bar_rect_with_bleed(
-            edge,
-            base_rect,
-            output_size,
-            insets,
-        ))
+        // Extensions replace the contents, not the bar's placement or shadow bleed.
+        self.fallback.desired_geometry(ctx, output_size, floating)
     }
 
     fn desired_exclusive_zone(
@@ -207,22 +177,6 @@ impl ShellComponent for LuauStatusBar {
         visible: bool,
         floating: bool,
     ) -> Option<Option<(BarEdge, u32)>> {
-        if !self.composer.has_bar_extensions() {
-            return self.fallback.desired_exclusive_zone(ctx, visible, floating);
-        }
-        if !visible || floating {
-            return Some(None);
-        }
-        let look = crate::look_from_snapshot(&ctx.snapshot);
-        let bar_cfg = &ctx.snapshot.config.bar;
-        let edge = bar_cfg.position;
-        let metrics = BarMetrics::from_look(&look).with_height_scale(bar_cfg.bar_height_scale);
-        let thickness = metrics.bar_thickness(edge);
-        let zone_px = if thickness.is_finite() && thickness > 0.0 {
-            thickness.ceil() as u32
-        } else {
-            30
-        };
-        Some(Some((edge, zone_px)))
+        self.fallback.desired_exclusive_zone(ctx, visible, floating)
     }
 }

@@ -55,7 +55,7 @@ struct Cli {
     #[arg(long, value_name = "SERVICE")]
     pam_service: Option<String>,
 
-    /// Force floating status bar mode (inset from monitor edges without an exclusive zone).
+    /// Inset the status bar and reserve its thickness plus the outer margin.
     #[arg(long, default_value_t = false)]
     floating: bool,
 

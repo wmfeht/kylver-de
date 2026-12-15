@@ -5,6 +5,8 @@ use tempfile::TempDir;
 
 use super::*;
 
+mod tray;
+
 #[test]
 fn luau_bar_extensions_returns_empty_hook_and_falls_back_when_no_extensions_loaded() {
     let mgr = Arc::new(Mutex::new(ExtensionManager::new(Arc::new(NoopHostBridge))));
@@ -276,6 +278,8 @@ return ext
     .expect("write script");
 }
 
+mod cutouts;
+
 #[test]
 fn status_bar_renders_luau_widgets_across_all_five_zones_via_bar_layout() {
     use kylver_shell_core::OutputInfo;
@@ -369,6 +373,7 @@ fn assert_widget_positions(anchors: &BarAnchorRegistry, widgets: [(&str, &str, B
 
 fn assert_opt_in_widgets_excluded(all_ids: &[String]) {
     for opt_in in [
+        "kylver.stay-awake",
         "kylver.perf",
         "kylver.monitor",
         "kylver.capture",
@@ -395,12 +400,12 @@ fn default_bar_config_with_all_bundled_extensions_matches_default_bundled_layout
     let errs = mgr.discover_and_load();
     assert!(
         errs.is_empty(),
-        "all 22 bundled extensions must load: {errs:?}"
+        "all 23 bundled extensions must load: {errs:?}"
     );
     assert_eq!(
         mgr.list_extensions().len(),
-        22,
-        "expected all 22 bundled extensions to be loaded"
+        23,
+        "expected all 23 bundled extensions to be loaded"
     );
 
     let default_cfg = kylver_services::BarConfig::default();

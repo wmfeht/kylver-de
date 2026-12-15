@@ -19,7 +19,8 @@ use tracing::info;
 use crate::{focus::FocusTarget, xwayland::ManagedWindow};
 
 use super::{
-    KylverState, PendingToplevelPlacement, UnmappedWaylandToplevel, managed_window_metadata,
+    KylverState, PendingToplevelPlacement, UnmappedWaylandToplevel, effects::set_xdg_modes,
+    managed_window_metadata,
 };
 
 struct PreAddWorkspaceSnapshot {
@@ -207,6 +208,7 @@ impl KylverState {
         }
         PendingToplevelPlacement {
             initial_workspace: ws,
+            client_maximize: false,
             prev_focus: pre.prev_focus,
             exited_fullscreen,
             prev_last_fullscreen_focus,
@@ -255,8 +257,54 @@ impl KylverState {
         }
         if !self.relocate_unmapped_child_to_parent_workspace(id) {
             let restored_maximized = was_focused && self.restore_pending_maximized_for_modal(id);
-            self.apply_modal_presentation_with_focus_hint(id, toplevel_handle, restored_maximized);
+            self.finish_child_placement(id, restored_maximized);
         }
+    }
+
+    pub(super) fn uses_floating_placement(&self, window: &kylver_core::WindowState) -> bool {
+        window.floating || self.core.is_workspace_floating_layout(window.workspace)
+    }
+
+    /// Only client requests are constrained by tiling. User actions and modal restoration
+    /// dispatch directly, and a client can always undo a user-initiated maximize.
+    pub(crate) fn request_client_maximized(&mut self, id: WindowId, maximized: bool) {
+        let Some(window) = self.core.window(id) else {
+            return;
+        };
+        if !maximized || self.uses_floating_placement(window) {
+            self.dispatch(Action::SetMaximized { id, maximized });
+        }
+    }
+
+    fn remap_will_float(&self, surface: &ToplevelSurface) -> bool {
+        let workspace = surface
+            .parent()
+            .and_then(|parent| self.surface_to_window.get(&parent.id()))
+            .and_then(|&id| self.core.window(id))
+            .map_or_else(|| self.core.active_workspace(), |parent| parent.workspace);
+        self.core.is_workspace_floating_layout(workspace) || is_surface_modal(surface.wl_surface())
+    }
+
+    pub(super) fn configure_remapping_toplevel(
+        &self,
+        surface: &ToplevelSurface,
+        requested_maximized: Option<bool>,
+    ) {
+        // A remap has no slot until buffer attach. Predict the state at configure time
+        // (set_parent may follow set_maximized), then check actual placement at registration.
+        if let Some(maximized) = requested_maximized {
+            let floating = self.remap_will_float(surface);
+            surface.with_pending_state(|pending| {
+                let fullscreen = pending.states.contains(xdg_toplevel::State::Fullscreen);
+                set_xdg_modes(
+                    &mut pending.states,
+                    !floating,
+                    maximized && floating,
+                    fullscreen,
+                );
+            });
+        }
+        surface.send_configure();
     }
 
     /// Registers a native Wayland `xdg_toplevel` as a managed window in `core`, `self.windows`,
@@ -301,16 +349,16 @@ impl KylverState {
         self.finalize_registered_toplevel_modal_state(id, &toplevel_handle, is_modal);
 
         if requested_maximized == Some(true) {
-            self.dispatch(Action::SetMaximized {
-                id,
-                maximized: true,
-            });
+            self.apply_wayland_client_maximize(id, true);
         }
         if requested_fullscreen == Some(true) {
             self.dispatch(Action::SetFullscreen {
                 id,
                 fullscreen: true,
             });
+        }
+        if requested_maximized.is_some() || requested_fullscreen.is_some() {
+            self.configure_xdg_placement(id, false);
         }
         id
     }
@@ -407,17 +455,8 @@ impl KylverState {
         toplevel.with_pending_state(|pending| {
             pending.size = None;
             pending.states.unset(xdg_toplevel::State::Activated);
-            pending.states.unset(xdg_toplevel::State::Fullscreen);
-            pending.states.unset(xdg_toplevel::State::Maximized);
             pending.states.unset(xdg_toplevel::State::Suspended);
-            for edge in [
-                xdg_toplevel::State::TiledLeft,
-                xdg_toplevel::State::TiledRight,
-                xdg_toplevel::State::TiledTop,
-                xdg_toplevel::State::TiledBottom,
-            ] {
-                pending.states.unset(edge);
-            }
+            set_xdg_modes(&mut pending.states, false, false, false);
         });
         toplevel.reset_initial_configure_sent();
         self.leave_surface_tree_all_outputs(surface);

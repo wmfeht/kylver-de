@@ -17,7 +17,7 @@ use rune::{Cx, El, KeyEvent, KeyModifierState, Mods, PointerButton, TouchPhase, 
 use serde::{Deserialize, Serialize};
 pub use spec::{
     CAPTURE_HUD_SURFACE_ID, CAPTURE_OVERLAY_SURFACE_ID, SurfacePlacement, SurfaceSpec,
-    TOOLTIP_SURFACE_ID,
+    TOOLTIP_SURFACE_ID, bar_edge_span, base_bar_thickness,
 };
 pub use wire::{
     BarEdge, DpmsMode, KeyboardMode, PanelRole, SurfaceLayer, bar_edge_to_protocol, parse_bar_edge,
@@ -351,17 +351,11 @@ pub trait PanelDriver: 'static {
         self.spec().resolve_geometry(output_size, floating)
     }
 
-    /// Returns the panel's desired exclusive zone reservation `(edge, size_px)`, or `None` when
-    /// hidden, floating, or non-bar.
+    /// Returns the visible panel's reservation `(edge, size_px)`, including a floating
+    /// bar's outer margin. Pass `false` for the bar thickness alone.
     fn desired_exclusive_zone(&self, floating: bool) -> Option<(BarEdge, u32)> {
-        if !self.is_visible() {
-            return None;
-        }
-        if self.spec().placement.is_bar() && floating {
-            None
-        } else {
-            self.spec().exclusive_zone
-        }
+        self.spec()
+            .resolve_exclusive_zone(self.is_visible(), floating)
     }
 
     /// Returns this panel's explicit `wl_surface` input region in surface-local logical
@@ -511,8 +505,8 @@ pub trait ShellComponent: 'static {
 
     /// Computes live exclusive zone reservation `(edge, thickness_px)`.
     ///
-    /// Defaults to `None` so standard components fall back to `self.spec().exclusive_zone` when
-    /// visible and not floating.
+    /// Defaults to `None` to use [`SurfaceSpec::resolve_exclusive_zone`].
+    /// Return `Some(None)` to explicitly release the reservation.
     fn desired_exclusive_zone(
         &self,
         _ctx: &SurfaceContext,

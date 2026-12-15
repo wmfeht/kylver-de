@@ -1,7 +1,7 @@
 //! Reactive Rune state, layout cache and live theme updates.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use kylver_kit::{fonts::ShellFonts, look::KylverLook};
 use kylver_protocol::shm_ring::PanelGlassSpec;
@@ -39,6 +39,7 @@ pub struct StatusBarState {
     visible: bool,
     /// Pending [`ShellAction`]s queued by Rune button handlers and drained into [`ShellDispatcher`].
     pub queued_actions: Vec<ShellAction>,
+    pending_tooltip_sync: Option<Arc<Mutex<Option<ShellAction>>>>,
     right_indicators: Option<RightIndicatorsHook>,
     zone_indicators: Option<ZoneIndicatorsHook>,
     bar_anchors: Option<Arc<BarAnchorRegistry>>,
@@ -85,6 +86,7 @@ impl StatusBarState {
             min_workspaces_override: None,
             visible,
             queued_actions: Vec::new(),
+            pending_tooltip_sync: None,
             right_indicators: None,
             zone_indicators: None,
             bar_anchors: None,
@@ -207,7 +209,7 @@ impl StatusBarState {
         let floating = self.ctx.snapshot.config.bar.floating;
         BarAnchorTransform::new(
             &self.ctx,
-            self.layout(),
+            Some(self.layout()),
             self.effective_shadow_bleed_px(floating),
         )
     }
@@ -316,14 +318,10 @@ impl StatusBarState {
         })
     }
 
-    /// Computes the live exclusive zone reservation `(edge, thickness_px)`, returning `None` when
-    /// hidden or floating.
+    /// Reserves the visible bar and its outer floating margin, or nothing when hidden.
     #[must_use]
     pub fn desired_exclusive_zone(&self, visible: bool, floating: bool) -> Option<(BarEdge, u32)> {
-        if !visible || floating {
-            return None;
-        }
-        Some(self.layout().exclusive_zone())
+        visible.then(|| self.layout().exclusive_zone(floating))
     }
 
     /// Returns the active [`BarEdge`] (explicit override or `config.bar.position`).
@@ -378,10 +376,36 @@ impl StatusBarState {
         self.layout_rects.get(key).copied()
     }
 
+    // A rebuild can update a label before its ShowTooltip leaves queued_actions.
+    // Keep only the latest update until the first drain, then dispatch directly.
+    pub(crate) fn defer_tooltip_sync(&mut self, dispatcher: ShellDispatcher) -> ShellDispatcher {
+        let pending = Arc::new(Mutex::new(None));
+        let slot = Arc::downgrade(&pending);
+        self.pending_tooltip_sync = Some(pending);
+        ShellDispatcher::new(move |action| {
+            if let Some(pending) = slot.upgrade() {
+                *pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(action);
+            } else {
+                dispatcher.dispatch(action);
+            }
+        })
+    }
+
     /// Drains all queued [`ShellAction`]s into `dispatcher`.
     pub fn drain_actions(&mut self, dispatcher: &ShellDispatcher) {
         for action in self.queued_actions.drain(..) {
             dispatcher.dispatch(action);
+        }
+        let sync = self.pending_tooltip_sync.take().and_then(|pending| {
+            pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        });
+        if let Some(sync) = sync {
+            dispatcher.dispatch(sync);
         }
     }
 
@@ -454,6 +478,8 @@ pub fn status_bar_view(state: &StatusBarState, _cx: &mut Cx<StatusBarState>) -> 
         zone_indicators: state.zone_indicators.as_ref(),
         bar_anchors: state.bar_anchors.as_ref(),
         local_rects: None,
-    };
+        output_local_layout: false,
+    }
+    .with_cutout(&state.ctx);
     render_status_bar::<StatusBarState>(&state.ctx, &state.look, &params)
 }

@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-use super::LogicalRect;
+use super::{BarEdge, LogicalRect};
 
 /// Logical bar zone / section used to group widgets for `Tab` / `Shift+Tab` panel cycling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -69,6 +69,7 @@ fn lookup_monitor<'a>(
 #[derive(Debug, Default)]
 pub struct BarAnchorRegistry {
     entries: Mutex<Anchors>,
+    zones: Mutex<BTreeMap<String, (BarEdge, u32)>>,
 }
 
 impl BarAnchorRegistry {
@@ -76,6 +77,27 @@ impl BarAnchorRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Keep popup clearance in sync with the actual per-output reservation, including cutouts.
+    pub fn set_bar_zone(&self, monitor: &str, zone: Option<(BarEdge, u32)>) {
+        let mut zones = self
+            .zones
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(zone) = zone {
+            zones.insert(monitor.to_owned(), zone);
+        } else {
+            zones.remove(monitor);
+        }
+    }
+
+    pub(crate) fn bar_zone(&self, monitor: &str) -> Option<(BarEdge, u32)> {
+        self.zones
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(monitor)
+            .copied()
     }
 
     /// Records or updates a widget's output-local anchor rectangle.
@@ -196,6 +218,7 @@ impl BarAnchorRegistry {
 
     /// Removes all anchors associated with connector `monitor_name`.
     pub fn clear_monitor(&self, monitor_name: &str) {
+        self.set_bar_zone(monitor_name, None);
         self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

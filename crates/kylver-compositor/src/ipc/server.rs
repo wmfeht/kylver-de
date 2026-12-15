@@ -147,12 +147,17 @@ impl IpcServer {
     ///
     /// Returns `true` if any control request or shell reply was processed.
     pub fn poll(&mut self, state: &mut KylverState) -> bool {
+        self.poll_with_accept_limit(state, usize::MAX)
+    }
+
+    /// Level-triggered callers can defer excess accepts without delaying existing streams.
+    pub(crate) fn poll_with_accept_limit(&mut self, state: &mut KylverState, limit: usize) -> bool {
         let now = Instant::now();
         let _ = state.poll_session_lock();
 
         let mut handled_any = self.complete_replies(state, now);
         handled_any |= self.expire_replies(state, now);
-        handled_any |= self.accept_connections(now);
+        handled_any |= self.accept_connections(now, limit);
         handled_any |= self.advance_readers(state, now);
         self.flush_writers(now);
         handled_any
@@ -208,9 +213,9 @@ impl IpcServer {
         handled_any
     }
 
-    fn accept_connections(&mut self, now: Instant) -> bool {
+    fn accept_connections(&mut self, now: Instant, limit: usize) -> bool {
         let mut handled_any = false;
-        loop {
+        for _ in 0..limit {
             match self.listener.accept() {
                 Ok((stream, _)) => handled_any |= self.accept_client(stream, now),
                 Err(err) if err.kind() == ErrorKind::WouldBlock => break,
@@ -419,4 +424,29 @@ fn flush_writer_once(writer: &mut PendingWriter) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    #[test]
+    fn bounded_accept_preserves_listener_readiness_until_the_backlog_drains() -> anyhow::Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("nested.sock");
+        let mut server = IpcServer::bind(path.clone())?;
+        let fd = server.poll_fd()?;
+        let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+        let _first = UnixStream::connect(&path)?;
+        let _second = UnixStream::connect(&path)?;
+        server.accept_connections(Instant::now(), 1);
+        assert_eq!(server.inflight_count(), 1);
+        assert_eq!(poll(&mut fds, Some(&Timespec::default()))?, 1);
+        server.accept_connections(Instant::now(), 1);
+        assert_eq!(server.inflight_count(), 2);
+        assert_eq!(poll(&mut fds, Some(&Timespec::default()))?, 0);
+        Ok(())
+    }
 }

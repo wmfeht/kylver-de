@@ -1,7 +1,7 @@
 use super::ShellCoreAction;
 use super::{ShellCoreApp, edge_from_u8};
 use kylver_shell_core::{
-    BarEdge, LogicalRect, OutputInfo, SurfacePlacement, TOOLTIP_OFFSET_PX,
+    BarEdge, LogicalRect, OutputInfo, SurfacePlacement, SurfaceSpec, TOOLTIP_OFFSET_PX,
     bar_surface_origin_with_bleed, compute_panel_tooltip_rect, compute_popup_rect,
     compute_tooltip_rect,
 };
@@ -54,14 +54,22 @@ impl BarPlacement {
             }
     }
 
-    fn resolve(&self) -> LogicalRect {
+    fn placement(&self) -> SurfacePlacement {
         SurfacePlacement::Bar {
             edge: self.e,
             thickness: self.thickness,
             floating_margin_x: self.fx,
             floating_margin_y: self.fy,
         }
-        .resolve_rect(self.output, self.floating)
+    }
+
+    fn occupied_span(&self, rect: LogicalRect) -> f32 {
+        match self.e {
+            BarEdge::Top => rect.y + rect.height,
+            BarEdge::Bottom => self.output.1 - rect.y,
+            BarEdge::Left => rect.x + rect.width,
+            BarEdge::Right => self.output.0 - rect.x,
+        }
     }
 
     fn origin(&self) -> (f32, f32) {
@@ -114,7 +122,7 @@ impl ShellCoreApp {
             output,
         } = bar;
         let (mon_w, mon_h) = output;
-        let rect = bar.resolve();
+        let rect = bar.placement().resolve_rect(output, floating);
         let invalid = !finite_rect(rect) || rect.width < 1.0 || rect.height < 1.0;
         if invalid {
             self.invariant_err = Some((
@@ -162,7 +170,24 @@ impl ShellCoreApp {
     }
 
     fn check_popup(&mut self, rect: LogicalRect, bar: &BarPlacement) {
-        let popup = compute_popup_rect(rect, (300.0, 200.0), bar.e, bar.thickness, 8.0, bar.output);
+        let mut spec = SurfaceSpec::bar("bar", bar.e, bar.thickness);
+        spec.placement = bar.placement();
+        let zone = spec.resolve_exclusive_zone(true, bar.floating);
+        let occupied = bar.occupied_span(rect);
+        let covers_bar =
+            zone.is_some_and(|(edge, px)| edge == bar.e && px as f32 + 1e-2 >= occupied);
+        let hidden = spec.resolve_exclusive_zone(false, bar.floating);
+        if !covers_bar || hidden.is_some() {
+            self.invariant_err = Some((
+                "bar-reserves-visible-span".to_owned(),
+                format!(
+                    "visible {zone:?}, hidden {hidden:?}, {:?} bar occupies {occupied}px",
+                    bar.e
+                ),
+            ));
+        }
+        let clearance = zone.map_or(0.0, |(_, px)| px as f32);
+        let popup = compute_popup_rect(rect, (300.0, 200.0), bar.e, clearance, 8.0, bar.output);
         if !finite_rect(popup) {
             self.invariant_err = Some((
                 "popup-rect-finite".to_owned(),

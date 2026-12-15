@@ -4,16 +4,32 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use kylver_luau::{HostResult, ModalCtx, ModalSpec, UiCommand};
+use kylver_services::{BarConfig, ShellSnapshot};
 use serde_json::{Value, json};
 
 use super::{
     DEFAULT_LUAU_PANEL_SIZE, LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID, RealHostBridge,
 };
 use crate::overlay_host::{
-    BarSection, LogicalRect, PopoutKind, PopoutTransition, PopupCardSpec,
+    BarAnchorRegistry, BarSection, PopoutKind, PopoutTransition, PopupCardSpec,
     fallback_anchor_for_section,
 };
-use crate::surface::{BarEdge, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, ShellAction};
+use crate::surface::{
+    DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, ShellAction, bar_edge_span, base_bar_thickness,
+};
+
+fn popup_monitor_size(output: &kylver_protocol::ipc::OutputSummary) -> (f32, f32) {
+    let scale = if output.scale_120 > 0 {
+        output.scale_120 as f32 / 120.0
+    } else {
+        1.0
+    };
+    let (w, h) = match output.transform {
+        1 | 3 => (output.height, output.width),
+        _ => (output.width, output.height),
+    };
+    ((w as f32 / scale).max(320.0), (h as f32 / scale).max(240.0))
+}
 
 /// Active standalone modal descriptor shared between [`RealHostBridge`], [`crate::ShellHost`],
 /// and the modal overlay surface.
@@ -141,23 +157,7 @@ impl RealHostBridge {
             Some(req) => (ext_id.to_owned(), Some(req)),
         };
 
-        let (anchor_rect, monitor_size, monitor_global_id, section, bar_edge, bar_thickness) =
-            self.resolve_panel_anchor(&owner, monitor.as_deref());
-
-        let spec = PopupCardSpec {
-            panel_id: LUAU_PANEL_SURFACE_ID.to_owned(),
-            owner_id: owner.clone(),
-            section,
-            anchor_rect,
-            size: DEFAULT_LUAU_PANEL_SIZE,
-            max_height: None,
-            bar_edge,
-            bar_thickness,
-            gaps_out: 8.0,
-            monitor_size,
-            monitor_global_id,
-            outside_click_dismiss: true,
-        };
+        let spec = self.panel_spec(&owner, monitor.as_deref());
 
         let transition = {
             let mut popups = self
@@ -189,76 +189,132 @@ impl RealHostBridge {
         }))
     }
 
-    fn resolve_panel_anchor(
-        &self,
-        owner: &str,
-        monitor: Option<&str>,
-    ) -> (
-        LogicalRect,
-        (f32, f32),
-        Option<u32>,
-        BarSection,
-        BarEdge,
-        f32,
-    ) {
+    fn panel_spec(&self, owner: &str, monitor: Option<&str>) -> PopupCardSpec {
         let snap = self.hub.snapshot();
-        let bar_edge = snap.config.bar.position;
-        let bar_thickness =
-            (snap.theme.tokens.space.bar_height * snap.config.bar.bar_height_scale).max(24.0);
-        let default_monitor = snap
+        // The global panel is mounted on the focused output. Never mix an
+        // anchor on another display with that output's logical dimensions.
+        let output = snap
             .compositor
             .focused_output()
-            .or_else(|| snap.compositor.outputs().first())
-            .map(|o| {
-                let scale = if o.scale_120 > 0 {
-                    (o.scale_120 as f32) / 120.0
-                } else {
-                    1.0
-                };
-                (
-                    (o.width as f32 / scale).max(320.0),
-                    (o.height as f32 / scale).max(240.0),
-                )
-            })
-            .unwrap_or((DEFAULT_OUTPUT_WIDTH, DEFAULT_OUTPUT_HEIGHT));
+            .or_else(|| snap.compositor.outputs().first());
+        let monitor_size = output.map_or(
+            (DEFAULT_OUTPUT_WIDTH, DEFAULT_OUTPUT_HEIGHT),
+            popup_monitor_size,
+        );
+        let name = output.map(|o| o.name.as_str()).or(monitor);
+        self.bar_anchors
+            .luau_panel_spec(owner, &snap, (name, monitor_size))
+    }
+}
 
-        let found_anchor = monitor
-            .and_then(|m| self.bar_anchors.get(Some(m), None, owner))
-            .or_else(|| self.bar_anchors.any_for_owner(owner));
+fn popup_bar(snap: &ShellSnapshot) -> (&BarConfig, f32) {
+    let config = &snap.config.bar;
+    let thickness = base_bar_thickness(config.position)
+        * (snap.theme.tokens.typography.base_size / 12.0)
+        * config.bar_height_scale;
+    (config, thickness)
+}
 
-        if let Some(anchor) = found_anchor {
-            (
-                anchor.rect,
-                default_monitor,
-                anchor.monitor_global_id,
-                anchor.section,
-                bar_edge,
-                bar_thickness,
-            )
-        } else {
-            let floating_margins = snap.config.bar.floating.then_some((
-                snap.config.bar.floating_margin_x,
-                snap.config.bar.floating_margin_y,
-            ));
-            let fallback = fallback_anchor_for_section(
-                BarSection::Right,
-                bar_edge,
-                bar_thickness,
-                floating_margins,
-                8.0,
-                default_monitor,
-            );
-            (
-                fallback,
-                default_monitor,
-                None,
-                BarSection::Right,
-                bar_edge,
-                bar_thickness,
-            )
-        }
+impl BarAnchorRegistry {
+    /// Resolve a Luau popup in the logical coordinate space of its host output.
+    #[must_use]
+    pub fn luau_panel_spec(
+        &self,
+        owner: &str,
+        snap: &ShellSnapshot,
+        output: (Option<&str>, (f32, f32)),
+    ) -> PopupCardSpec {
+        self.luau_panel_spec_for_bar(owner, popup_bar(snap), output)
     }
 
+    /// Resolve a popup for a host supplying the bar configuration and raw
+    /// chrome thickness directly, without a shell snapshot.
+    #[must_use]
+    pub fn luau_panel_spec_for_bar(
+        &self,
+        owner: &str,
+        bar: (&BarConfig, f32),
+        output: (Option<&str>, (f32, f32)),
+    ) -> PopupCardSpec {
+        let mut card = PopupCardSpec {
+            panel_id: LUAU_PANEL_SURFACE_ID.to_owned(),
+            owner_id: owner.to_owned(),
+            section: BarSection::Right,
+            anchor_rect: Default::default(),
+            size: DEFAULT_LUAU_PANEL_SIZE,
+            max_height: None,
+            bar_edge: bar.0.position,
+            bar_thickness: 0.0,
+            gaps_out: 8.0,
+            monitor_size: output.1,
+            monitor_global_id: None,
+            outside_click_dismiss: true,
+        };
+        self.place_card(&mut card, bar, output);
+        card
+    }
+
+    pub(crate) fn update_luau_panel(&self, card: &mut PopupCardSpec, ctx: &crate::SurfaceContext) {
+        self.place_card(
+            card,
+            popup_bar(&ctx.snapshot),
+            (ctx.output_name(), ctx.output_size()),
+        );
+    }
+
+    fn place_card(
+        &self,
+        card: &mut PopupCardSpec,
+        (config, thickness): (&BarConfig, f32),
+        (monitor, monitor_size): (Option<&str>, (f32, f32)),
+    ) {
+        let monitor = monitor.filter(|name| !name.is_empty());
+        let fallback_id = if monitor.is_none() {
+            card.monitor_global_id
+        } else {
+            None
+        };
+        let found_anchor = self.get(monitor, fallback_id, &card.owner_id);
+        let name = monitor.or_else(|| found_anchor.as_ref().map(|a| a.monitor_name.as_str()));
+        let margins = config
+            .floating
+            .then_some((config.floating_margin_x, config.floating_margin_y));
+        let bar_edge = config.position;
+        // Anchors use raw chrome thickness and margins separately. Popup offsets
+        // are measured from the screen edge, so consume the entire span once.
+        card.bar_thickness = name
+            .and_then(|name| self.bar_zone(name))
+            .filter(|(edge, _)| *edge == bar_edge)
+            .map_or_else(
+                || bar_edge_span(bar_edge, thickness, margins).ceil(),
+                |(_, px)| px as f32,
+            );
+        // Preserve explicitly supplied anchors while their coordinate space
+        // remains valid, even when there is no registered bar widget.
+        let moved = card.monitor_size != monitor_size || card.bar_edge != bar_edge;
+        if let Some(anchor) = found_anchor {
+            card.section = anchor.section;
+            card.anchor_rect = anchor.rect;
+            card.monitor_global_id = anchor
+                .monitor_global_id
+                .filter(|&id| id != 0)
+                .or(card.monitor_global_id);
+        } else if moved || card.anchor_rect.width <= 0.0 {
+            card.anchor_rect = fallback_anchor_for_section(
+                card.section,
+                bar_edge,
+                thickness,
+                margins,
+                card.gaps_out,
+                monitor_size,
+            );
+        }
+        card.monitor_size = monitor_size;
+        card.bar_edge = bar_edge;
+    }
+}
+
+impl RealHostBridge {
     fn close_panel_cmd(&self, ext_id: &str, panel_id: Option<&str>) -> HostResult<Value> {
         let closed = {
             let mut popups = self

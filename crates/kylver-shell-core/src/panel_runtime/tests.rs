@@ -315,6 +315,26 @@ impl ShellComponent for SimpleBarComponent {
 }
 
 #[test]
+fn review_floating_non_bar_component_suppresses_default_zone() {
+    let mut spec = SurfaceSpec::launcher("launcher");
+    spec.initially_visible = true;
+    spec.exclusive_zone = Some((BarEdge::Left, 17));
+    let snap = std::sync::Arc::new(kylver_services::ServiceHub::offline().snapshot());
+    let ctx = SurfaceContext::new("launcher", snap, None, (320.0, 240.0), 1.0, true);
+    let driver = ComponentPanelDriver::new(
+        Box::new(SimpleBarComponent { spec }),
+        ctx,
+        ShellDispatcher::noop(),
+    )
+    .expect("create launcher driver");
+    assert_eq!(
+        driver.desired_exclusive_zone(false),
+        Some((BarEdge::Left, 17))
+    );
+    assert_eq!(driver.desired_exclusive_zone(true), None);
+}
+
+#[test]
 fn component_panel_driver_renders_shell_component_to_memfd() {
     let hub = kylver_services::ServiceHub::offline();
     let snap = std::sync::Arc::new(hub.snapshot());

@@ -3,7 +3,8 @@
 use std::time::Instant;
 
 use crate::surface::{
-    DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, OutputChangeEvent, OutputInfo, TOOLTIP_SURFACE_ID,
+    DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, OutputChangeEvent, OutputInfo, PanelRole,
+    TOOLTIP_SURFACE_ID,
 };
 
 use super::panels::guard_panel_call;
@@ -119,6 +120,9 @@ impl<T: HostTransport> HostRuntime<T> {
         self.clear_hover(id);
         self.clear_panel_focus(id);
         if let Some(panel) = self.panels.remove(id) {
+            if panel.driver.spec().role == PanelRole::Bar {
+                self.notify_bar_unmounted(&panel);
+            }
             let surface_key = panel.wayland.surface_key();
             self.clear_held_repeat_for_surface(&surface_key);
             if panel.last_exclusive_zone.is_some() {
@@ -130,15 +134,27 @@ impl<T: HostTransport> HostRuntime<T> {
     }
 
     pub(super) fn handle_panel_configure(&mut self, panel_id: &str, configure: PanelConfigure<'_>) {
+        let Some(mut panel) = self.panels.remove(panel_id) else {
+            return;
+        };
+        let output = self.configured_output(&panel, configure);
+        let layout = PanelLayout {
+            output_size: output.logical_size(),
+            floating: self.latest_snapshot.config.bar.floating,
+        };
+        panel.scale = output.scale;
+        panel.output = Some(output);
+        self.configure_viewport(&mut panel, layout);
+        self.panels.insert(panel_id.to_owned(), panel);
+    }
+
+    fn configured_output(&self, panel: &MountedPanel, configure: PanelConfigure<'_>) -> OutputInfo {
         let PanelConfigure {
             width,
             height,
             scale_120,
             output_name,
         } = configure;
-        let Some(mut panel) = self.panels.remove(panel_id) else {
-            return;
-        };
         let scale = if scale_120 > 0 {
             (scale_120 as f32) / 120.0
         } else {
@@ -155,35 +171,25 @@ impl<T: HostTransport> HostRuntime<T> {
             DEFAULT_OUTPUT_HEIGHT
         };
 
-        let existing_gid = panel.output_global_name.unwrap_or(0);
-        let refresh_mhz = panel.output.as_ref().map_or(0, |o| o.refresh_mhz);
-        let updated_output = OutputInfo::new(
-            existing_gid,
-            if output_name.is_empty() {
-                panel
-                    .output
-                    .as_ref()
-                    .map_or_else(String::new, |o| o.connector_name.clone())
-            } else {
-                output_name.to_owned()
-            },
-            out_w,
-            out_h,
-            scale,
-            refresh_mhz,
-        );
-        panel.output = Some(updated_output);
-        panel.scale = scale;
-
-        let floating = self.latest_snapshot.config.bar.floating;
-        self.configure_viewport(
-            &mut panel,
-            PanelLayout {
-                output_size: (out_w, out_h),
-                floating,
-            },
-        );
-        self.panels.insert(panel_id.to_owned(), panel);
+        let connector = if output_name.is_empty() {
+            panel
+                .output
+                .as_ref()
+                .map_or("", |o| o.connector_name.as_str())
+        } else {
+            output_name
+        };
+        // An unpinned surface follows focus. Its configured output identifies
+        // popup ownership without changing the surface's Wayland binding.
+        let known = self
+            .outputs
+            .values()
+            .find(|o| !connector.is_empty() && o.connector_name == connector);
+        let gid = panel
+            .output_global_name
+            .or_else(|| known.map(|o| o.global_name));
+        let refresh = known.or(panel.output.as_ref()).map_or(0, |o| o.refresh_mhz);
+        OutputInfo::new(gid.unwrap_or(0), connector, out_w, out_h, scale, refresh)
     }
 
     fn configure_viewport(&self, panel: &mut MountedPanel, layout: PanelLayout) {

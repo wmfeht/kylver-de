@@ -7,6 +7,8 @@ use wayland_client::protocol::wl_shm::Format as ShmFormat;
 
 use super::*;
 
+mod rapid_focus;
+
 fn init_headless_host_pair() -> Option<(MemfdPanelHost, StageBSceneHost)> {
     let ctx = VulkanHostContext::new_headless_fallback().ok()?;
     let panel_host = MemfdPanelHost::new_internal_texture(ctx);

@@ -23,7 +23,8 @@ pub(super) fn render_status_bar<S: StatusBarActionSink>(
     params: &RenderBarParams<'_>,
 ) -> El {
     let config = &ctx.snapshot.config.bar;
-    let layout = BarLayout::configured(params.edge, params.metrics, params.notch, config);
+    let layout = (!params.output_local_layout)
+        .then(|| BarLayout::configured(params.edge, params.metrics, params.notch, config));
     let transparent = params.background == BarBackgroundMode::Transparent;
     let bleed = look.bar_shadow_bleed_px(config.floating, transparent);
     let transform = BarAnchorTransform::new(ctx, layout, bleed);
@@ -109,21 +110,13 @@ impl BarRenderCtx<'_> {
     }
 
     fn right_zone<S: StatusBarActionSink>(&self, extension: Vec<El>) -> Vec<El> {
-        let mut right = Vec::new();
-        right.extend(self.floating_indicator_badge::<S>());
         // Even an empty zone hook takes precedence over the right-only hook and fallback controls.
         if self.params.zone_indicators.is_some() {
-            right.extend(extension);
+            extension
         } else if let Some(hook) = self.params.right_indicators {
-            right.extend(hook(
-                self.ctx,
-                self.look,
-                self.params.edge,
-                self.params.metrics,
-            ));
+            hook(self.ctx, self.look, self.params.edge, self.params.metrics)
         } else {
-            right.push(self.fallback_capture_controls::<S>());
+            vec![self.fallback_capture_controls::<S>()]
         }
-        right
     }
 }

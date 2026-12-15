@@ -6,7 +6,7 @@
 //! `compute_overview(state, overview_ctx)` hooks with live hot-reload state preservation.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -83,7 +83,7 @@ pub struct LuauLayoutPlugin {
     budget: Duration,
     hooks: LayoutHooks,
     defaults_key: RegistryKey,
-    cached_ctx: Option<(LayoutInput, RegistryKey)>,
+    cached_contexts: VecDeque<(LayoutInput, Table)>,
     workspace_states: BTreeMap<u32, RegistryKey>,
     pending_snapshots: BTreeMap<u32, serde_json::Value>,
 }
@@ -162,7 +162,7 @@ impl LuauLayoutPlugin {
             budget,
             hooks,
             defaults_key,
-            cached_ctx: None,
+            cached_contexts: VecDeque::new(),
             workspace_states: BTreeMap::new(),
             pending_snapshots: BTreeMap::new(),
         })
@@ -242,13 +242,13 @@ impl LuauLayoutPlugin {
         let lua = &self.lua;
         let hooks = &self.hooks;
         let defaults_key = &self.defaults_key;
-        let cached_ctx = &mut self.cached_ctx;
+        let cached_contexts = &mut self.cached_contexts;
         let workspace_states = &mut self.workspace_states;
         let pending_snapshots = &mut self.pending_snapshots;
 
         run_with_budget(lua, plugin_id, budget, || {
             let compute: Function = lua.registry_value(&hooks.compute)?;
-            let ctx = get_or_build_layout_ctx(lua, input, defaults_key, cached_ctx)?;
+            let ctx = get_or_build_layout_ctx(lua, input, defaults_key, cached_contexts)?;
             let state_val = hooks.workspace(lua, plugin_id, workspace).ensure(
                 &ctx,
                 workspace_states,
@@ -313,13 +313,13 @@ impl LuauLayoutPlugin {
         let lua = &self.lua;
         let hooks = &self.hooks;
         let defaults_key = &self.defaults_key;
-        let cached_ctx = &mut self.cached_ctx;
+        let cached_contexts = &mut self.cached_contexts;
         let workspace_states = &mut self.workspace_states;
         let pending_snapshots = &mut self.pending_snapshots;
 
         run_with_budget(lua, plugin_id, budget, || {
             let hook: Function = lua.registry_value(key)?;
-            let ctx = get_or_build_layout_ctx(lua, input, defaults_key, cached_ctx)?;
+            let ctx = get_or_build_layout_ctx(lua, input, defaults_key, cached_contexts)?;
             let state_val = hooks.workspace(lua, plugin_id, workspace).ensure(
                 &ctx,
                 workspace_states,
@@ -365,13 +365,13 @@ impl LuauLayoutPlugin {
         let lua = &self.lua;
         let hooks = &self.hooks;
         let defaults_key = &self.defaults_key;
-        let cached_ctx = &mut self.cached_ctx;
+        let cached_contexts = &mut self.cached_contexts;
         let workspace_states = &mut self.workspace_states;
         let pending_snapshots = &mut self.pending_snapshots;
 
         run_with_budget(lua, plugin_id, budget, || {
             let hook: Function = lua.registry_value(overview_order_key)?;
-            let ctx = get_or_build_layout_ctx(lua, input, defaults_key, cached_ctx)?;
+            let ctx = get_or_build_layout_ctx(lua, input, defaults_key, cached_contexts)?;
             let state_val = hooks.workspace(lua, plugin_id, workspace).ensure(
                 &ctx,
                 workspace_states,
@@ -457,14 +457,8 @@ impl LuauLayoutPlugin {
         if workspace == 0 {
             self.pending_snapshots.remove(&0);
         }
-        if self
-            .cached_ctx
-            .as_ref()
-            .is_some_and(|(cached_input, _)| cached_input.workspace.max(1) == normalized)
-            && let Some((_, old_key)) = self.cached_ctx.take()
-        {
-            let _ = self.lua.remove_registry_value(old_key);
-        }
+        self.cached_contexts
+            .retain(|(input, _)| input.workspace.max(1) != normalized);
     }
 }
 

@@ -112,6 +112,7 @@ fn assert_default_right_zone(harness: &HeadlessHarness) {
         );
     }
     for opt_in in [
+        "kylver.stay-awake",
         "kylver.perf",
         "kylver.monitor",
         "kylver.capture",
@@ -124,6 +125,86 @@ fn assert_default_right_zone(harness: &HeadlessHarness) {
             "opt-in bundled widget `{opt_in}` must not render on the default bar"
         );
     }
+}
+
+fn placed_stay_awake() -> HeadlessHarness {
+    let mut harness = rich_harness();
+    let mut cfg = harness.hub().snapshot().config;
+    let mut layout = kylver_services::BarLayoutConfig::default_bundled();
+    let id = "kylver.stay-awake";
+    layout.add_to_zone(kylver_services::BarZone::Right, id);
+    cfg.bar.layout = Some(layout);
+    harness.hub().set_config(cfg);
+    harness.settle();
+    assert!(harness.anchor_rect(id).is_some(), "missing static widget");
+    harness
+}
+
+fn wait_for_tooltip(harness: &mut HeadlessHarness, expected: &str) {
+    // Service events arrive on the extension worker, independently of the virtual frame clock.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !visible_texts(harness).iter().any(|s| s == expected) {
+        assert!(std::time::Instant::now() < deadline, "missing {expected}");
+        std::thread::sleep(Duration::from_millis(5));
+        harness.settle();
+    }
+}
+
+#[test]
+fn stay_awake_tooltip_tracks_changes_under_a_stationary_pointer() {
+    let mut harness = placed_stay_awake();
+    assert!(harness.click_extension("kylver.stay-awake"));
+    let manual = "Stay Awake: On (Manual)";
+    assert!(visible_texts(&harness).iter().any(|s| s == manual));
+
+    // No further pointer events: the same hovered Rune node is rebuilt in place.
+    let released = harness.hub().snapshot().compositor.raw().clone();
+    let mut held = released.clone();
+    held.wayland_inhibitors.push("Game".to_owned());
+    harness.hub().update_compositor_snapshot(held);
+    let both = format!("{manual} · Idle inhibited by Game");
+    wait_for_tooltip(&mut harness, &both);
+    harness.hub().update_compositor_snapshot(released);
+    wait_for_tooltip(&mut harness, manual);
+    assert!(!visible_texts(&harness).contains(&both));
+
+    let updates = |h: &HeadlessHarness| {
+        h.telemetry()["dispatched_actions"]
+            .as_array()
+            .expect("actions")
+            .iter()
+            .filter(|a| a["kind"] == "SyncBarTooltip")
+            .count()
+    };
+    assert_eq!(updates(&harness), 3);
+    harness.trigger_event("idle.changed", json!({ "stay_awake": true }));
+    harness.advance(Duration::from_millis(250));
+    assert_eq!(updates(&harness), 3);
+}
+
+#[test]
+fn stay_awake_is_static_when_placed_and_clicks_only_toggle_manual_override() {
+    let mut harness = placed_stay_awake();
+    let id = "kylver.stay-awake";
+    assert!(harness.click_extension(id));
+    assert!(harness.hub().idle().snapshot().stay_awake);
+    assert!(harness.click_extension(id));
+    assert!(!harness.hub().idle().snapshot().stay_awake);
+
+    harness.hub().idle().set_local_screensaver_owned(true);
+    let iface = harness.hub().idle().screensaver_interface();
+    let cookie = iface
+        .inhibit_for_owner(":1.7", "mpv", "Video")
+        .expect("lease");
+    harness.hub().sync_service_snapshots();
+    harness.settle();
+    assert!(harness.click_extension(id));
+    assert!(harness.hub().idle().snapshot().stay_awake);
+    assert!(harness.click_extension(id));
+    let idle = harness.hub().idle().snapshot();
+    assert!(!idle.stay_awake);
+    assert_eq!(idle.app_inhibitors[0].app, "mpv");
+    assert!(iface.uninhibit_for_owner(":1.7", cookie));
 }
 
 #[test]
@@ -168,6 +249,34 @@ fn right_zone_bar_widgets_do_not_overlap_horizontally() {
                 "widgets `{id_a}` (right={a1:.1}) and `{id_b}` (left={b0:.1}) overlapped at width {width}"
             );
         }
+    }
+}
+
+#[test]
+fn review_floating_audio_card_leaves_one_gap_from_rendered_bar() {
+    for edge in [BarEdge::Right, BarEdge::Bottom, BarEdge::Left, BarEdge::Top] {
+        let mut cfg = offline_config(FixtureProfile::Rich);
+        cfg.edge = Some(edge);
+        cfg.floating = Some(true);
+        cfg.open_panel = Some("kylver.audio".into());
+        let harness = HeadlessHarness::new(cfg).expect("audio panel");
+        let [x, y, w, h] = harness.element_rect("status-bar-root").expect("bar");
+        let [cx, cy, cw, ch] = harness
+            .element_rect("luau-panel-card:kylver.audio")
+            .expect("audio");
+        let gap = match edge {
+            BarEdge::Top => cy - y - h,
+            BarEdge::Bottom => y - cy - ch,
+            BarEdge::Left => cx - x - w,
+            BarEdge::Right => x - cx - cw,
+        };
+        assert!((gap - 8.0).abs() < 0.51, "{edge:?} gap: {gap}");
+        let widget = harness
+            .element_rect("luau-bar-anchor:kylver.audio")
+            .expect("audio widget");
+        let anchor = harness.anchor_rect("kylver.audio").expect("audio anchor");
+        assert!((anchor.x - widget[0]).abs() < 0.51);
+        assert!((anchor.y - widget[1]).abs() < 0.51);
     }
 }
 

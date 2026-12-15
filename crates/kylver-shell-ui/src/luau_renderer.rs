@@ -85,6 +85,8 @@ pub struct RenderViewCtx<'a> {
     pub panel_style: PanelStyle,
     /// `true` when rendering inside a status bar surface.
     pub is_bar: bool,
+    /// Bar layout callbacks already include the surface origin in a shared output tree.
+    pub output_local_layout: bool,
     /// `true` when rendering inside an anchored popup/panel/modal surface (tooltips place below
     /// and flip above near the bottom monitor edge).
     pub is_panel: bool,
@@ -156,6 +158,7 @@ impl<'a> RenderViewCtx<'a> {
             monitor_global_id: None,
             panel_style: PanelStyle::from_look(look),
             is_bar,
+            output_local_layout: false,
             is_panel: !is_bar,
             panel_origin: (0.0, 0.0),
             key_prefix: format!("{prefix}:{id}"),
@@ -259,6 +262,11 @@ impl ScaledImagePool {
 pub trait LuauHostTarget: 'static {
     /// Emits a [`ShellAction`] to the shell event loop.
     fn emit_shell_action(&mut self, action: ShellAction);
+
+    /// Routes label changes after the current bar hover entry, even for queued hosts.
+    fn bar_tooltip_updates(&mut self, dispatcher: ShellDispatcher) -> ShellDispatcher {
+        dispatcher
+    }
 }
 
 impl LuauHostTarget for ComponentHost {
@@ -270,6 +278,10 @@ impl LuauHostTarget for ComponentHost {
 impl LuauHostTarget for StatusBarState {
     fn emit_shell_action(&mut self, action: ShellAction) {
         StatusBarActionSink::emit_action(self, action);
+    }
+
+    fn bar_tooltip_updates(&mut self, dispatcher: ShellDispatcher) -> ShellDispatcher {
+        self.defer_tooltip_sync(dispatcher)
     }
 }
 
@@ -461,6 +473,7 @@ impl NodeRenderCtx<'_> {
 
     fn style_control<S: LuauHostTarget>(self, node: El, key: &str) -> El {
         let node = apply_style_only(node, &self.props.style, self.ctx);
+        let node = events::attach_collapsed::<S>(node, &self.props.events, self.ctx);
         attach_hover_and_tooltip::<S>(node, &self.props.events, self.ctx, key)
     }
 }

@@ -43,6 +43,7 @@ impl<T: HostTransport> HostRuntime<T> {
             OpenSettings(page) => self.open_settings(page),
             DismissPopout => self.dismiss_popout(),
             overlay @ (ShowTooltip { .. }
+            | SyncBarTooltip { .. }
             | HideTooltip { .. }
             | OpenCaptureOverlay(_)
             | CloseCaptureOverlay

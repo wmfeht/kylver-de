@@ -17,7 +17,7 @@ pub(super) type LocalRects = Arc<Mutex<HashMap<String, LogicalRect>>>;
 
 #[derive(Clone)]
 pub(super) struct BarAnchorTransform {
-    layout: BarLayout,
+    surface_layout: Option<BarLayout>,
     floating: bool,
     output_size: (f32, f32),
     bleed_px: f32,
@@ -26,9 +26,13 @@ pub(super) struct BarAnchorTransform {
 }
 
 impl BarAnchorTransform {
-    pub(super) fn new(ctx: &SurfaceContext, layout: BarLayout, bleed_px: f32) -> Self {
+    pub(super) fn new(
+        ctx: &SurfaceContext,
+        surface_layout: Option<BarLayout>,
+        bleed_px: f32,
+    ) -> Self {
         Self {
-            layout,
+            surface_layout,
             floating: ctx.snapshot.config.bar.floating,
             output_size: ctx.output_size(),
             bleed_px,
@@ -38,11 +42,14 @@ impl BarAnchorTransform {
     }
 
     fn translate(&self, local: LogicalRect) -> LogicalRect {
+        let Some(layout) = self.surface_layout else {
+            return local;
+        };
         translate_bar_rect_to_monitor_with_bleed(
             local,
-            self.layout.edge,
-            self.layout.thickness,
-            self.floating.then_some(self.layout.margins),
+            layout.edge,
+            layout.thickness,
+            self.floating.then_some(layout.margins),
             self.output_size,
             self.bleed_px,
         )
@@ -84,7 +91,6 @@ fn builtin_bar_anchor_meta(key: &str) -> (BarSection, usize, bool) {
     match key {
         "bar-active-window" => (BarSection::CenterBegin, 0, false),
         "bar-clock" => (BarSection::Center, 0, false),
-        "bar-floating-indicator" => (BarSection::Right, 0, false),
         _ => (BarSection::Right, 100, false),
     }
 }

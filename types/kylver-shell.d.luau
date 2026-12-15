@@ -194,6 +194,8 @@ export type EventProps = {
 	on_double_press: ActionRef?,
 	on_wheel: ActionRef?,
 	on_hover_change: ActionRef?,
+	-- Fires on a settled layout report with zero width or height, including initial layout.
+	on_collapsed: ActionRef?,
 	on_drag: ActionRef?,
 	on_key: ActionRef?,
 	style: NodeStyle?,
@@ -1699,6 +1701,10 @@ export type ShellPipeWireModule = {
 	on_change: (cb: TopicCallback?) -> (),
 }
 
+-- status() and idle.changed share stay_awake (manual), active_inhibitors
+-- (ScreenSaver cookie count, possibly including our own), app_inhibitors
+-- ({app, reason} D-Bus leases), and wayland_inhibitors (active app labels).
+-- toggle() and set_inhibited() affect only stay_awake.
 export type ShellIdleModule = {
 	call: (method: string, params: JsonValue?) -> JsonValue,
 	status: () -> JsonValue,

@@ -21,6 +21,7 @@ use pills::{
 };
 
 const EXT_ID: &str = "kylver.indicators";
+const STAY_AWAKE: &str = "kylver.stay-awake";
 
 #[derive(Default)]
 struct IndicatorsMockBridge {
@@ -46,7 +47,7 @@ impl IndicatorsMockBridge {
 
 impl HostBridge for IndicatorsMockBridge {
     fn ipc_register(&self, ext_id: &str, target: &str) -> HostResult<()> {
-        if ext_id == EXT_ID {
+        if matches!(ext_id, EXT_ID | STAY_AWAKE) {
             self.lock_state()
                 .registered_ipc_targets
                 .push(target.to_owned());
@@ -74,7 +75,7 @@ impl HostBridge for IndicatorsMockBridge {
         params: Value,
     ) -> HostResult<Value> {
         let mut s = self.lock_state();
-        if ext_id == EXT_ID {
+        if matches!(ext_id, EXT_ID | STAY_AWAKE) {
             s.service_calls
                 .push((domain, method.to_owned(), params.clone()));
         }
@@ -139,6 +140,12 @@ fn manifest_declares_expected_metadata_defaults_capabilities_and_settings() {
     assert_eq!(manifest.entry, "init.luau");
     assert_bar_capabilities(manifest);
     assert_indicator_settings(manifest);
+    assert!(!manifest.has_capability(ExtensionCapability::Idle));
+    let widget = mgr.extension_manifest(STAY_AWAKE).expect("Stay Awake");
+    assert!(widget.has_kind(ExtensionKind::Bar));
+    assert!(widget.has_capability(ExtensionCapability::Idle));
+    assert!(widget.has_capability(ExtensionCapability::Ipc));
+    assert_eq!(widget.capabilities.len(), 2);
 
     let state = bridge.lock_state();
     for target in [EXT_ID, "idle", "nightlight"] {
@@ -158,7 +165,6 @@ fn assert_bar_capabilities(manifest: &ExtensionManifest) {
     assert_eq!(manifest.kinds.len(), 1);
 
     for cap in [
-        ExtensionCapability::Idle,
         ExtensionCapability::Notifications,
         ExtensionCapability::Compositor,
         ExtensionCapability::Capture,
@@ -193,8 +199,7 @@ fn assert_indicator_settings(manifest: &ExtensionManifest) {
             "screen_recording",
             "caps_lock",
             "night_light",
-            "dnd",
-            "stay_awake"
+            "dnd"
         ]))
     );
 
@@ -207,7 +212,7 @@ fn assert_indicator_settings(manifest: &ExtensionManifest) {
 }
 
 #[test]
-fn render_bar_returns_none_when_all_five_indicators_inactive_by_default() {
+fn render_bar_returns_none_when_all_indicators_inactive_by_default() {
     let bridge = Arc::new(IndicatorsMockBridge::default());
     let mut mgr = load_manager(Arc::clone(&bridge));
 
@@ -226,6 +231,23 @@ fn render_bar_returns_none_when_all_five_indicators_inactive_by_default() {
 }
 
 #[test]
+fn legacy_stay_awake_items_do_not_duplicate_the_standalone_widget() {
+    let mut mgr = load_manager(Arc::new(IndicatorsMockBridge::default()));
+    let config = json!({ "always_show": true, "items": ["stay_awake", "stayawake", "idle"] });
+    mgr.on_config_changed(EXT_ID, config).expect("old config");
+    let _ = mgr.deliver_event(
+        "idle.changed",
+        json!({ "stay_awake": true, "active_inhibitors": 1 }),
+    );
+    let ctx = horizontal_ctx();
+    assert!(mgr.render_bar(EXT_ID, &ctx).is_none());
+    let widget = mgr.render_bar(STAY_AWAKE, &ctx).expect("Stay Awake");
+    assert!(
+        matches!(widget, ViewNode::BarIconButton { active: true, color, .. } if color.as_deref() == Some("accent"))
+    );
+}
+
+#[test]
 fn each_active_indicator_renders_accurate_pill_in_horizontal_and_vertical_orientations() {
     let bridge = Arc::new(IndicatorsMockBridge::default());
     let mut mgr = load_manager(Arc::clone(&bridge));
@@ -233,11 +255,30 @@ fn each_active_indicator_renders_accurate_pill_in_horizontal_and_vertical_orient
     activate_all(&mut mgr);
     for (ctx, expect_vertical) in [(horizontal_ctx(), false), (vertical_ctx(), true)] {
         let Some(root) = mgr.render_bar(EXT_ID, &ctx) else {
-            panic!("expected ViewNode when all 5 indicators are active");
+            panic!("expected ViewNode when all indicators are active");
         };
 
         assert_orientation(&root, expect_vertical);
         assert_active_toggles(&root);
+        assert!(find_node_by_key(&root, "indicator.stay_awake").is_none());
+        let Some(ViewNode::BarIconButton {
+            glyph,
+            active,
+            props,
+            color,
+            ..
+        }) = mgr.render_bar(STAY_AWAKE, &ctx)
+        else {
+            panic!("missing Stay Awake")
+        };
+        assert_eq!(glyph.as_deref(), Some("\u{ef59}"));
+        assert!(active);
+        assert_eq!(color.as_deref(), Some("accent"));
+        assert_eq!(
+            props.events.tooltip.as_deref(),
+            Some("Stay Awake: On (Manual)")
+        );
+        assert!(props.events.on_press.is_some());
         assert_recording_pill(&root);
         assert_caps_lock_pill(&root, expect_vertical);
     }
@@ -248,7 +289,7 @@ fn each_active_indicator_renders_accurate_pill_in_horizontal_and_vertical_orient
         json!({ "xkb": { "caps_lock": false } }),
     );
     let Some(after_xkb_off) = mgr.render_bar(EXT_ID, &horizontal_ctx()) else {
-        panic!("expected other 4 pills to remain active");
+        panic!("expected other pills to remain active");
     };
     assert!(
         find_node_by_key(&after_xkb_off, "indicator.caps_lock").is_none(),
@@ -268,7 +309,7 @@ fn each_active_indicator_renders_accurate_pill_in_horizontal_and_vertical_orient
 }
 
 fn activate_all(mgr: &mut ExtensionManager) {
-    // Activate all 5 indicators via reactive host events.
+    // Activate the standalone widget and all four indicators via reactive host events.
     let _ = mgr.deliver_event("idle.changed", json!({ "stay_awake": true }));
     let _ = mgr.deliver_event("notifications.changed", json!({ "dnd": true }));
     let _ = mgr.deliver_event(
@@ -313,7 +354,9 @@ fn click_actions_invoke_exact_host_apis_and_caps_lock_is_non_clickable() {
     let mut mgr = load_manager(Arc::clone(&bridge));
     bridge.clear_calls();
 
-    for id in ["stay_awake", "dnd", "night_light", "screen_recording"] {
+    mgr.dispatch_action(STAY_AWAKE, "toggle", Value::Null)
+        .expect("Stay Awake");
+    for id in ["dnd", "night_light", "screen_recording"] {
         if let Err(err) = mgr.dispatch_action(EXT_ID, "indicator_click", json!({ "id": id })) {
             panic!("{id} click failed: {err}");
         }
@@ -450,7 +493,7 @@ fn night_light_avoids_falsely_marking_available_on_monitor_snapshot_false() {
         panic!("on_config_changed failed: {err}");
     }
     let Some(root_unavail) = mgr.render_bar(EXT_ID, &horizontal_ctx()) else {
-        panic!("expected dnd and stay_awake in always_show mode");
+        panic!("expected dnd in always_show mode");
     };
     assert!(
         find_node_by_key(&root_unavail, "indicator.night_light").is_none(),
@@ -497,7 +540,7 @@ fn always_show_and_hover_reveal_dimmed_toggles_collapse_timer_and_destroy_cancel
 }
 
 fn check_always_show(mgr: &mut ExtensionManager, bridge: &IndicatorsMockBridge) {
-    // 1. `always_show = true` renders the 3 revealable inactive toggles at 0.45 opacity,
+    // 1. `always_show = true` renders the 2 revealable inactive toggles at 0.45 opacity,
     //    excludes screen_recording and caps_lock, and schedules ZERO timers.
     if let Err(err) = mgr.on_config_changed(EXT_ID, json!({ "always_show": true })) {
         panic!("enable always_show failed: {err}");
@@ -513,14 +556,10 @@ fn check_always_show(mgr: &mut ExtensionManager, bridge: &IndicatorsMockBridge) 
     collect_bar_buttons(inactive_block, &mut buttons);
     assert_eq!(
         buttons.len(),
-        3,
-        "expected exactly 3 revealable toggles (night_light, dnd, stay_awake)"
+        2,
+        "expected exactly 2 revealable toggles (night_light, dnd)"
     );
-    for key in [
-        "indicator.night_light",
-        "indicator.dnd",
-        "indicator.stay_awake",
-    ] {
+    for key in ["indicator.night_light", "indicator.dnd"] {
         let Some(ViewNode::BarIconButton {
             opacity, active, ..
         }) = find_node_by_key(inactive_block, key)
@@ -732,7 +771,7 @@ fn check_indicators_ipc(mgr: &mut ExtensionManager, bridge: &IndicatorsMockBridg
     };
     assert_eq!(summary["ok"], json!(true));
     let indicators = &summary["indicators"];
-    assert_eq!(indicators["stay_awake"], json!(true));
+    assert!(indicators.get("stay_awake").is_none());
     assert_eq!(indicators["night_light"], json!(true));
     assert_eq!(indicators["dnd"], json!(false));
 

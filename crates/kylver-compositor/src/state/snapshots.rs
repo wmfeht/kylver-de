@@ -103,6 +103,7 @@ impl KylverState {
             dpms_on: self.core.is_dpms_on(),
             input: self.build_input_snapshot(),
             keyboard_locks: self.keyboard_locks,
+            wayland_inhibitors: self.wayland_inhibitors(),
         }
     }
 
@@ -123,6 +124,7 @@ impl KylverState {
     #[must_use]
     pub fn public_compositor_snapshot(&self) -> CompositorSnapshot {
         let mut snapshot = self.compositor_snapshot();
+        snapshot.wayland_inhibitors.clear();
         if self.core.is_locked() {
             snapshot.windows.clear();
             snapshot.focused_window_id = None;

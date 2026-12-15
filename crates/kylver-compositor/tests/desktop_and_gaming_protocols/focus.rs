@@ -5,6 +5,199 @@ use kylver_core::{Action, Rect, Size, WindowId};
 use smithay::backend::input::ButtonState;
 use wayland_protocols::xdg::shell::client::xdg_toplevel;
 
+fn assert_tiled_reply(desktop: &Desktop, win: &Toplevel, id: WindowId) {
+    let states = desktop.app.states(win);
+    let maximized = u32::from(xdg_toplevel::State::Maximized);
+    assert!(!states.contains(&maximized));
+    for edge in [
+        xdg_toplevel::State::TiledLeft,
+        xdg_toplevel::State::TiledRight,
+        xdg_toplevel::State::TiledTop,
+        xdg_toplevel::State::TiledBottom,
+    ] {
+        assert!(states.contains(&edge.into()));
+    }
+    let window = desktop.state.core.window(id).expect("tiled window");
+    assert!(!window.maximized && window.configured_tiled);
+    let content = desktop.insets(id).content_rect(desktop.frame(id));
+    assert_eq!(
+        desktop.app.last_configure(win),
+        Some((content.width.round() as i32, content.height.round() as i32))
+    );
+}
+
+#[test]
+fn client_maximize_before_map_keeps_the_tiled_slot() {
+    for layout in ["kylver.master", "kylver.dwindle", "kylver.scroll"] {
+        let (display, state) = Desktop::start(layout, Size::new(1600, 900), false, Some(layout));
+        let mut desktop = Desktop::connect(display, state);
+        let peer = desktop.app.toplevel();
+        desktop.map(&peer, (800, 600));
+        let win = desktop.app.titled("startup");
+        let before = desktop.app.client.configure_count;
+        win.role.set_maximized();
+        desktop.commit(&win);
+        assert!(desktop.app.client.configure_count > before);
+        let id = desktop.find_window_by_title("startup");
+        assert_tiled_reply(&desktop, &win, id);
+        desktop.attach(&win, desktop.app.last_configure(&win).expect("slot"));
+        assert!(!desktop.state.core.window(id).expect("mapped").maximized);
+    }
+}
+
+#[test]
+fn client_maximize_before_parent_moves_from_floating_to_tiled() {
+    check_late_parent("kylver.master", "kylver.floating");
+}
+
+#[test]
+fn client_maximize_before_parent_moves_from_tiled_to_floating() {
+    check_late_parent("kylver.floating", "kylver.dwindle");
+}
+
+fn check_late_parent(parent_layout: &str, active_layout: &str) {
+    let mut desktop = Desktop::with_layout(parent_layout);
+    let parent = desktop.app.toplevel();
+    desktop.map(&parent, (640, 480));
+    desktop.state.dispatch(Action::SwitchWorkspace(2));
+    desktop
+        .state
+        .dispatch(Action::SetWorkspaceLayout(active_layout.into()));
+    let child = desktop.app.titled("late-parent");
+    child.role.set_maximized();
+    child.role.set_parent(Some(&parent.role));
+    desktop.commit(&child);
+    let id = desktop.find_window_by_title("late-parent");
+    let floating = parent_layout == "kylver.floating";
+    let maximized = u32::from(xdg_toplevel::State::Maximized);
+    let tiled = u32::from(xdg_toplevel::State::TiledLeft);
+    assert_eq!(desktop.app.states(&child).contains(&maximized), floating);
+    assert_eq!(desktop.app.states(&child).contains(&tiled), !floating);
+    desktop.attach(&child, (640, 480));
+    let mapped = desktop.state.core.window(id).expect("child");
+    assert_eq!(mapped.workspace, 1);
+    assert_eq!(mapped.maximized, floating);
+    assert_eq!(desktop.app.states(&child).contains(&maximized), floating);
+    assert_eq!(desktop.state.core.active_workspace(), 2);
+}
+
+#[test]
+fn client_maximize_before_modal_uses_final_floating_placement() {
+    let mut desktop = Desktop::with_layout("kylver.master");
+    let parent = desktop.app.toplevel();
+    desktop.map(&parent, (640, 480));
+    let child = desktop.app.titled("late-modal");
+    child.role.set_maximized();
+    child.role.set_parent(Some(&parent.role));
+    let dialog = desktop.app.dialog(&child);
+    dialog.set_modal();
+    desktop.map(&child, (640, 480));
+    let id = desktop.find_window_by_title("late-modal");
+    let mapped = desktop.state.core.window(id).expect("modal");
+    assert!(mapped.floating && mapped.maximized);
+    let maximized = u32::from(xdg_toplevel::State::Maximized);
+    assert!(desktop.app.states(&child).contains(&maximized));
+}
+
+#[test]
+fn client_maximize_before_parent_does_not_override_a_later_user_action() {
+    let mut desktop = Desktop::with_layout("kylver.master");
+    let parent = desktop.app.toplevel();
+    desktop.map(&parent, (640, 480));
+    desktop.state.dispatch(Action::SwitchWorkspace(2));
+    let child = desktop.app.titled("user-maximized");
+    child.role.set_maximized();
+    desktop.pump();
+    let id = desktop.find_window_by_title("user-maximized");
+    desktop.state.dispatch(Action::ToggleMaximize);
+    child.role.set_parent(Some(&parent.role));
+    desktop.map(&child, (640, 480));
+    let child = desktop.state.core.window(id).expect("child");
+    assert_eq!(child.workspace, 1);
+    assert!(child.maximized);
+}
+
+#[test]
+fn client_maximize_hidden_replies_reflect_current_window_state() {
+    for layout in ["kylver.master", "kylver.floating"] {
+        let mut desktop = Desktop::with_layout(layout);
+        let win = desktop.app.titled("hidden");
+        desktop.map(&win, (640, 480));
+        let id = desktop.find_window_by_title("hidden");
+        desktop.state.dispatch(Action::ToggleMaximize);
+        desktop.state.dispatch(Action::SwitchWorkspace(2));
+        desktop.pump();
+        let maximized = u32::from(xdg_toplevel::State::Maximized);
+        assert!(desktop.app.states(&win).contains(&maximized));
+        let before = desktop.app.client.configure_count;
+        desktop.app.clear_configures(&win);
+        win.role.unset_maximized();
+        desktop.pump();
+        assert_eq!(desktop.app.client.configure_count, before + 1);
+        assert!(!desktop.state.core.window(id).expect("hidden").maximized);
+        assert!(!desktop.app.states(&win).contains(&maximized));
+
+        desktop.app.clear_configures(&win);
+        win.role.set_maximized();
+        desktop.pump();
+        assert_eq!(desktop.app.client.configure_count, before + 2);
+        let floating = layout == "kylver.floating";
+        assert_eq!(desktop.app.states(&win).contains(&maximized), floating);
+        let hidden = desktop.state.core.window(id).expect("hidden");
+        assert_eq!(hidden.maximized, floating);
+    }
+}
+
+#[test]
+fn client_maximize_after_map_replies_and_respects_user_maximize() {
+    let mut desktop = Desktop::with_layout("kylver.master");
+    let win = desktop.app.titled("mapped");
+    desktop.map(&win, (800, 600));
+    let id = desktop.find_window_by_title("mapped");
+    let before = desktop.app.client.configure_count;
+    desktop.app.clear_configures(&win);
+    win.role.set_maximized();
+    desktop.pump();
+    assert_eq!(desktop.app.client.configure_count, before + 1);
+    assert_tiled_reply(&desktop, &win, id);
+
+    desktop.state.dispatch(Action::ToggleMaximize);
+    desktop.pump();
+    let maximized = u32::from(xdg_toplevel::State::Maximized);
+    assert!(desktop.app.states(&win).contains(&maximized));
+    let before = desktop.app.client.configure_count;
+    win.role.set_maximized();
+    desktop.pump();
+    assert_eq!(desktop.app.client.configure_count, before + 1);
+    assert!(desktop.app.states(&win).contains(&maximized));
+    win.role.unset_maximized();
+    desktop.pump();
+    assert_tiled_reply(&desktop, &win, id);
+}
+
+#[test]
+fn client_maximize_on_floating_layout_before_and_after_map() {
+    let mut desktop = Desktop::with_layout("kylver.floating");
+    let win = desktop.app.titled("floating");
+    win.role.set_maximized();
+    desktop.commit(&win);
+    let id = desktop.find_window_by_title("floating");
+    let maximized = u32::from(xdg_toplevel::State::Maximized);
+    assert!(desktop.app.states(&win).contains(&maximized));
+    desktop.attach(&win, (1600, 900));
+    win.role.unset_maximized();
+    desktop.pump();
+    assert!(!desktop.app.states(&win).contains(&maximized));
+    let rect = desktop.frame(id);
+    win.role.set_maximized();
+    desktop.pump();
+    assert!(desktop.app.states(&win).contains(&maximized));
+    win.role.unset_maximized();
+    desktop.pump();
+    assert_eq!(desktop.frame(id), rect);
+    assert!(!desktop.state.core.window(id).expect("restored").maximized);
+}
+
 pub(super) fn maximize_and_restore() {
     let mut desktop = Desktop::new(Size::new(1600, 900));
     desktop.state.dispatch(Action::SetTopInset(36));
@@ -22,7 +215,7 @@ pub(super) fn maximize_and_restore() {
 
     let maximized_bit = u32::from(xdg_toplevel::State::Maximized);
     assert!(
-        !desktop.app.client.last_states.contains(&maximized_bit),
+        !desktop.app.states(&win).contains(&maximized_bit),
         "floating window must start unmaximized"
     );
 
@@ -34,7 +227,7 @@ pub(super) fn maximize_and_restore() {
 
     assert!(desktop.app.client.configure_count > cfg_before);
     assert!(
-        desktop.app.client.last_states.contains(&maximized_bit),
+        desktop.app.states(&win).contains(&maximized_bit),
         "xdg_toplevel::configure must advertise State::Maximized"
     );
     let win_max = desktop.state.core.window(win_id).expect("maximized window");
@@ -62,7 +255,7 @@ pub(super) fn maximize_and_restore() {
 
     assert!(desktop.app.client.configure_count > cfg_unmax);
     assert!(
-        !desktop.app.client.last_states.contains(&maximized_bit),
+        !desktop.app.states(&win).contains(&maximized_bit),
         "unset_maximized must remove State::Maximized from configure"
     );
     let win_restored = desktop.state.core.window(win_id).expect("restored window");
@@ -256,12 +449,12 @@ pub(super) fn check_maximized_visibility(layout_id: &str) {
 
     let mut desktop = Desktop::connect(display, state);
 
-    // Map window A and `set_maximized` it.
+    // The user can maximize A even on a tiling workspace.
     let a_window = desktop.app.titled("win-a");
     desktop.map(&a_window, (800, 600));
     let a_id = desktop.find_window_by_title("win-a");
 
-    maximize(&mut desktop, &a_window, a_id, layout_id);
+    maximize(&mut desktop, a_id, layout_id);
     assert_eq!(
         desktop.state.visual_pose(a_id).expect("a pose").rect,
         Rect::new(0.0, 0.0, 1600.0, 900.0),
@@ -269,16 +462,19 @@ pub(super) fn check_maximized_visibility(layout_id: &str) {
     );
 
     let _child = check_non_modal(&mut desktop, &a_window, a_id, layout_id);
-    maximize(&mut desktop, &a_window, a_id, layout_id);
+    maximize(&mut desktop, a_id, layout_id);
     let _plain = check_plain_window(&mut desktop, a_id, layout_id);
-    maximize(&mut desktop, &a_window, a_id, layout_id);
+    maximize(&mut desktop, a_id, layout_id);
     check_focus_cycle(&mut desktop, a_id, layout_id);
-    maximize(&mut desktop, &a_window, a_id, layout_id);
+    maximize(&mut desktop, a_id, layout_id);
     check_modal(&mut desktop, &a_window, a_id, layout_id);
 }
 
-fn maximize(desktop: &mut Desktop, a_window: &Toplevel, a_id: WindowId, layout_id: &str) {
-    a_window.role.set_maximized();
+fn maximize(desktop: &mut Desktop, a_id: WindowId, layout_id: &str) {
+    desktop.state.dispatch(Action::SetMaximized {
+        id: a_id,
+        maximized: true,
+    });
     desktop.pump();
     desktop.settle();
     assert!(

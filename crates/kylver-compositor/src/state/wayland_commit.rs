@@ -399,7 +399,7 @@ impl KylverState {
         false
     }
 
-    fn has_remap_live_buffer(&self, surface: &WlSurface, snap: &SurfaceCommitSnapshot) -> bool {
+    fn has_mapping_buffer(&self, surface: &WlSurface, snap: &SurfaceCommitSnapshot) -> bool {
         if snap.commit_info.kind == PendingBufferCommitKind::NewBuffer
             && self.surface_has_live_buffer(surface, snap)
         {
@@ -422,7 +422,7 @@ impl KylverState {
         if !self.unmapped_wayland_toplevels.contains_key(&surface.id()) {
             return false;
         }
-        if self.has_remap_live_buffer(surface, snap) {
+        if self.has_mapping_buffer(surface, snap) {
             if let Some(unmapped) = self.unmapped_wayland_toplevels.remove(&surface.id()) {
                 let _ = self.register_wayland_toplevel(
                     unmapped.surface,
@@ -435,7 +435,7 @@ impl KylverState {
         if let Some(unmapped) = self.unmapped_wayland_toplevels.get(&surface.id())
             && !unmapped.surface.is_initial_configure_sent()
         {
-            unmapped.surface.send_configure();
+            self.configure_remapping_toplevel(&unmapped.surface, unmapped.requested_maximized);
         }
         true
     }
@@ -564,11 +564,7 @@ impl KylverState {
         let Some(win) = self.core.window(win_id) else {
             return;
         };
-        let insets = crate::ssd_input::floating_window_ssd_insets(
-            self,
-            win_id,
-            kylver_ssd::SsdNegotiationPolicy::default(),
-        );
+        let insets = crate::ssd_input::floating_commit_insets(self, win);
         let usable = self.usable_rect_for_window(win_id);
         let target_outer_w =
             (client_size.0 as f32 + insets.left + insets.right).min(usable.width.max(1.0));
@@ -616,11 +612,20 @@ impl KylverState {
         }
     }
 
-    fn apply_committed_window_size(&mut self, win_id: WindowId, committed_size: Option<Size>) {
+    pub(crate) fn apply_committed_window_size(
+        &mut self,
+        win_id: WindowId,
+        committed_size: Option<Size>,
+        has_buffer: bool,
+    ) {
+        // Declared XDG geometry can have a positive size before map. Conversely, the
+        // first live buffer can have exactly that size, so check it before deduplication.
+        if has_buffer {
+            self.pending_toplevel_placement.remove(&win_id);
+        }
         let Some(size) = committed_size else {
             return;
         };
-        self.pending_toplevel_placement.remove(&win_id);
         if self
             .core
             .window(win_id)
@@ -649,7 +654,9 @@ impl KylverState {
             .map(|w| w.committed_size)
             .filter(|s| s.width > 0 && s.height > 0);
         let committed_size = self.resolve_window_committed_size(surface, snap);
-        self.apply_committed_window_size(win_id, committed_size);
+        let first_buffer = self.pending_toplevel_placement.contains_key(&win_id)
+            && self.has_mapping_buffer(surface, snap);
+        self.apply_committed_window_size(win_id, committed_size, first_buffer);
 
         let has_pending_resize =
             self.reconcile_pending_resize_state(win_id, surface, committed_size);

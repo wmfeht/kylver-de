@@ -1,0 +1,11 @@
+id = "kylver.stay-awake"
+name = "Stay Awake"
+version = "1.0.0"
+description = "Toggle Stay Awake and see which apps are keeping the session awake."
+entry = "init.luau"
+kinds = ["bar"]
+capabilities = ["idle", "ipc"]
+
+[defaults]
+section = "right"
+priority = 0

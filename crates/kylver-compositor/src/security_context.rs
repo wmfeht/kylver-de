@@ -277,6 +277,12 @@ pub struct SecurityContextHost {
 }
 
 impl SecurityContextHost {
+    /// Wake the outer loop for listener activity, including listeners added after startup.
+    pub(crate) fn poll_fd(&self) -> std::io::Result<std::os::fd::OwnedFd> {
+        use std::os::fd::AsFd;
+        self.event_loop.as_fd().try_clone_to_owned()
+    }
+
     /// Creates a new internal `calloop` event loop dedicated to security-context listeners.
     ///
     /// # Errors
@@ -634,6 +640,34 @@ mod tests {
             0,
             "broken listener must be unregistered and its accounting slot reclaimed"
         );
+    }
+
+    #[test]
+    fn host_fd_tracks_later_sandbox_listener_connections() {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut display = Display::new().expect("display");
+        let mut dh = display.handle();
+        let mut state = security_context_state(dh.clone(), "nested-sandbox");
+        let mut host = SecurityContextHost::new().expect("security context host");
+        let fd = host.poll_fd().expect("clone before registration");
+        let readable = || {
+            let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+            poll(&mut fds, Some(&Timespec::default())).expect("poll sandbox listeners") != 0
+        };
+        let mut creator = ConnectedSecClient::connect(&mut dh, &mut display, &mut state);
+        let path = tmp.path().join("sandbox.sock");
+        let _close = creator
+            .data
+            .request_listener(&path, &creator.queue.handle());
+        creator.pump(&mut display, &mut state);
+        host.poll(&mut state, &dh);
+        assert!(!readable());
+        let _client = UnixStream::connect(path).expect("connect to sandbox listener");
+        assert!(readable());
+        host.poll(&mut state, &dh);
+        assert!(!readable());
     }
 
     #[test]

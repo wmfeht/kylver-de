@@ -508,6 +508,40 @@ fn status_bar_clock_ticks_settle_in_one_frame_without_spring_storms() {
 }
 
 #[test]
+fn floating_bar_applies_cutout_before_margin_and_rounds_once() {
+    let mut snap = demo_snapshot(1, false, BarBackgroundMode::Opaque);
+    let config = &mut Arc::make_mut(&mut snap).config.bar;
+    config.position = BarEdge::Right;
+    config.floating = true;
+    config.floating_margin_x = 11.25;
+    let mut ctx = SurfaceContext::new("bar", snap, None, (1440.0, 900.0), 1.0, true);
+    let bar = StatusBar::new().with_notch(Some(NotchSpec {
+        connector: "eDP-1".to_owned(),
+        height: 40.25,
+        width: 200.0,
+        edge: BarEdge::Right,
+        notch_floor: None,
+    }));
+    let zone = Some((BarEdge::Right, 52));
+    assert_eq!(bar.desired_exclusive_zone(&ctx, true, true), Some(zone));
+    let mut driver = bar.into_rune_component(ctx.clone()).expect("mount bar");
+    assert_eq!(driver.desired_exclusive_zone(true), zone);
+    assert_eq!(
+        driver.desired_exclusive_zone(false),
+        Some((BarEdge::Right, 41))
+    );
+    Arc::make_mut(&mut ctx.snapshot)
+        .config
+        .bar
+        .display_cutouts_enabled = false;
+    driver.on_context(&ctx);
+    assert_eq!(
+        driver.desired_exclusive_zone(true),
+        Some((BarEdge::Right, 44))
+    );
+}
+
+#[test]
 fn status_bar_honors_floating_margins_and_scrollbar_hover_width_config() {
     let mut snap = (*demo_snapshot(1, true, BarBackgroundMode::Opaque)).clone();
     snap.config.bar.floating = true;

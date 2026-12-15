@@ -40,7 +40,7 @@ pub fn snapshot_domain_to_json(snap: &ShellSnapshot, domain: ServiceDomain) -> H
         ServiceDomain::Network => serialize_json(&snap.network),
         ServiceDomain::Power => serialize_json(&snap.power),
         ServiceDomain::PipeWire => serialize_json(&snap.pipewire),
-        ServiceDomain::Idle => serialize_json(&snap.idle),
+        ServiceDomain::Idle => idle_snapshot(snap, &snap.idle),
         ServiceDomain::Fcitx5 => serialize_json(&snap.fcitx5),
         ServiceDomain::Bluetooth => serialize_json(&snap.bluetooth),
         ServiceDomain::Clipboard => Ok(json!({
@@ -57,6 +57,16 @@ pub fn snapshot_domain_to_json(snap: &ShellSnapshot, domain: ServiceDomain) -> H
             "dpms_on": snap.compositor.raw().dpms_on,
         })),
     }
+}
+
+/// Add only active app labels to both idle.changed and live shell.idle.status().
+pub(super) fn idle_snapshot(
+    snap: &ShellSnapshot,
+    idle: &impl serde::Serialize,
+) -> HostResult<Value> {
+    let mut value = serialize_json(idle)?;
+    value["wayland_inhibitors"] = json!(snap.compositor.raw().wayland_inhibitors);
+    Ok(value)
 }
 
 fn compositor_snapshot(snap: &ShellSnapshot) -> Value {

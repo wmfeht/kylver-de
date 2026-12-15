@@ -2,6 +2,25 @@ use super::*;
 use kylver_services::{BarBackgroundMode, BarPosition, BarZone};
 
 #[test]
+fn stay_awake_is_available_to_place_move_and_remove() {
+    let (host, mut state) = page_state(SettingsPage::Bar);
+    let id = "kylver.stay-awake";
+    assert!(
+        state
+            .extensions
+            .iter()
+            .any(|ext| ext.id == id && ext.is_bar_widget && ext.enabled)
+    );
+    assert!(state.effective_bar_layout().contains(id).is_none());
+    assert!(state.add_widget_to_zone(BarZone::Right, id));
+    assert!(state.move_widget_to_zone_at(id, BarZone::CenterEnd, 0));
+    let placed = host.shell_config().bar.layout.expect("layout");
+    assert_eq!(placed.center_end, [id, "kylver.indicators"]);
+    assert!(state.remove_widget_from_zone(BarZone::CenterEnd, id));
+    assert!(state.effective_bar_layout().contains(id).is_none());
+}
+
+#[test]
 fn bar_five_zone_add_move_reorder_remove_and_duplicate_prevention() {
     let (_host, mut state) = page_state(SettingsPage::Bar);
 

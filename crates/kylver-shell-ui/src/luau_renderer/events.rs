@@ -1,4 +1,4 @@
-//! Pointer, wheel, drag and keyboard bindings and their Luau payloads.
+//! Input and layout event bindings and their Luau payloads.
 
 use kylver_luau::{ActionBinding, ActionRef};
 use rune::el::PointerPress;
@@ -113,6 +113,8 @@ pub(super) fn apply_events<S: LuauHostTarget>(
 
     node_el = attach_hover_and_tooltip::<S>(node_el, events, ctx, node_owner_key);
 
+    node_el = attach_collapsed::<S>(node_el, events, ctx);
+
     if let Some(action) = events.on_drag.clone() {
         let sink = Arc::clone(&ctx.action_sink);
         let ext_id = ctx.ext_id.clone();
@@ -150,6 +152,30 @@ pub(super) fn apply_events<S: LuauHostTarget>(
     }
 
     node_el
+}
+
+pub(super) fn attach_collapsed<S: LuauHostTarget>(
+    node: El,
+    events: &ActionBinding,
+    ctx: &RenderViewCtx<'_>,
+) -> El {
+    let Some(action) = events.on_collapsed.as_deref().cloned() else {
+        return node;
+    };
+    let sink = Arc::clone(&ctx.action_sink);
+    let ext_id = ctx.ext_id.clone();
+    // Unlike on_layout, this reports after the geometry spring has come to rest.
+    node.on_drawn_layout_tx(move |_: &mut S, [_, _, w, h], tx| {
+        if w == 0.0 || h == 0.0 {
+            sink.dispatch_action(
+                &ext_id,
+                &action.handler,
+                action.payload.clone().unwrap_or(Value::Null),
+            );
+        } else {
+            tx.live_only();
+        }
+    })
 }
 
 fn pointer_target(mut node_el: El, events: &ActionBinding) -> El {

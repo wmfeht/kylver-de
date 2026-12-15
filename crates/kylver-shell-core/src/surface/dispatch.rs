@@ -92,6 +92,15 @@ pub enum ShellAction {
         /// Whether this tooltip originated from an anchored popup/panel rather than the status bar.
         is_panel: bool,
     },
+    /// Refresh a pending or visible bar tooltip without entering hover or restarting its delay.
+    SyncBarTooltip {
+        /// Stable widget key from the hover request.
+        owner: String,
+        /// Updated label for the same widget.
+        text: String,
+        /// Output that rendered the widget.
+        monitor_global_id: Option<u32>,
+    },
     /// Hide an active or pending shell tooltip (scoped to `owner` when `Some`, or unconditionally
     /// when `None`).
     HideTooltip {

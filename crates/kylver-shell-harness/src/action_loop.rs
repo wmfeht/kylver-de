@@ -9,12 +9,12 @@ use std::time::Instant;
 
 use kylver_luau::{ExtensionManager, ModalCtx};
 use kylver_protocol::ipc::CompositorSnapshot;
-use kylver_services::ServiceHub;
+use kylver_services::{BarConfig, ServiceHub};
 use kylver_shell_core::{
-    ActiveModal, ActiveModalState, BarAnchorRegistry, BarEdge, BarSection, CAPTURE_HUD_SURFACE_ID,
+    ActiveModal, ActiveModalState, BarAnchorRegistry, BarEdge, CAPTURE_HUD_SURFACE_ID,
     DEFAULT_LAUNCHER_PANEL_ID, LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID,
     NOTIFICATION_TOAST_SURFACE_ID, PopoutKind, PopupCardSpec, PopupCoordinator, ShellAction,
-    ShellDispatcher, fallback_anchor_for_section,
+    ShellDispatcher,
 };
 use serde_json::{Value, json};
 
@@ -35,7 +35,7 @@ pub struct PanelOpenGeometry {
     pub output_size: (f32, f32),
     /// Active status bar edge.
     pub bar_edge: BarEdge,
-    /// Status bar thickness in logical points.
+    /// Status bar chrome thickness before any floating margin.
     pub bar_thickness: f32,
     /// Whether the bar is in floating mode.
     pub floating: bool,
@@ -112,8 +112,7 @@ impl HarnessActionLoop {
         changed
     }
 
-    /// Opens an anchored popup panel for `ext_id` using its recorded [`BarAnchorRegistry`] bounds
-    /// (falling back to the right bar section when layout anchors haven't been recorded yet).
+    /// Opens a popup with explicit geometry and the default floating margins.
     pub fn open_extension_panel(
         &mut self,
         ext_id: &str,
@@ -121,38 +120,25 @@ impl HarnessActionLoop {
         anchors: &BarAnchorRegistry,
         popups: &Arc<Mutex<PopupCoordinator>>,
     ) {
-        let anchor_entry = anchors.any_for_owner(ext_id);
-        let section = anchor_entry
-            .as_ref()
-            .map_or(BarSection::Right, |a| a.section);
-        let anchor_rect = anchor_entry.map_or_else(
-            || {
-                fallback_anchor_for_section(
-                    section,
-                    geometry.bar_edge,
-                    geometry.bar_thickness,
-                    geometry.floating.then_some((8.0, 6.0)),
-                    8.0,
-                    geometry.output_size,
-                )
-            },
-            |a| a.rect,
-        );
-
-        let spec = PopupCardSpec {
-            panel_id: LUAU_PANEL_SURFACE_ID.to_owned(),
-            owner_id: ext_id.to_owned(),
-            section,
-            anchor_rect,
-            size: (360.0, 420.0),
-            max_height: None,
-            bar_edge: geometry.bar_edge,
-            bar_thickness: geometry.bar_thickness,
-            gaps_out: 8.0,
-            monitor_size: geometry.output_size,
-            monitor_global_id: Some(1),
-            outside_click_dismiss: true,
+        let config = BarConfig {
+            position: geometry.bar_edge,
+            floating: geometry.floating,
+            ..BarConfig::default()
         };
+        let spec = anchors.luau_panel_spec_for_bar(
+            ext_id,
+            (&config, geometry.bar_thickness),
+            (None, geometry.output_size),
+        );
+        self.open_panel_spec(spec, popups);
+    }
+
+    /// Opens an anchored popup using the same resolved spec as the shell.
+    pub(super) fn open_panel_spec(
+        &mut self,
+        spec: PopupCardSpec,
+        popups: &Arc<Mutex<PopupCoordinator>>,
+    ) {
         let mut guard = popups
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -270,6 +256,7 @@ impl HarnessActionLoop {
             }
             DismissPopout => self.dismiss_popout(modal.popups),
             ShowTooltip { owner, text, .. } => self.active_tooltip = Some((owner, text)),
+            SyncBarTooltip { owner, text, .. } => self.sync_bar_tooltip(&owner, text),
             HideTooltip { owner } => self.hide_tooltip(owner.as_deref()),
             PinItem(item_id) => {
                 let _ = hub.pin_item(&item_id);
@@ -304,6 +291,14 @@ impl HarnessActionLoop {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .dismiss();
         self.panel_visible = false;
+    }
+
+    fn sync_bar_tooltip(&mut self, owner: &str, text: String) {
+        if let Some((current, label)) = &mut self.active_tooltip
+            && current == owner
+        {
+            *label = text;
+        }
     }
 
     fn hide_tooltip(&mut self, owner: Option<&str>) {
@@ -387,6 +382,7 @@ fn action_to_json(action: &ShellAction) -> Value {
         | OpenModal { .. }
         | DismissPopout
         | ShowTooltip { .. }
+        | SyncBarTooltip { .. }
         | HideTooltip { .. }
         | OpenCaptureOverlay(_)
         | CloseCaptureOverlay
@@ -415,6 +411,9 @@ fn overlay_action_json(action: &ShellAction) -> Value {
             json!({ "kind": "OpenModal", "id": modal_id, "args": args })
         }
         DismissPopout => json!({ "kind": "DismissPopout" }),
+        SyncBarTooltip { owner, text, .. } => {
+            json!({ "kind": "SyncBarTooltip", "owner": owner, "text": text })
+        }
         HideTooltip { owner } => {
             json!({ "kind": "HideTooltip", "owner": owner })
         }

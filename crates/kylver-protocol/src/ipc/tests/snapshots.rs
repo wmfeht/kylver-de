@@ -52,6 +52,7 @@ fn active_snapshot() -> CompositorSnapshot {
         locked: true,
         dpms_on: false,
         input: configured_input(),
+        wayland_inhibitors: vec!["Game".to_owned()],
         keyboard_locks: KeyboardLockState {
             caps_lock: true,
             num_lock: false,
@@ -162,6 +163,7 @@ fn compositor_snapshot_serde_round_trip() {
     assert_round_trip(&snapshot);
 
     let inactive = CompositorSnapshot {
+        wayland_inhibitors: Vec::new(),
         overview: None,
         night_light: None,
         shell_ownership_mode: None,
@@ -176,6 +178,7 @@ fn compositor_snapshot_serde_round_trip() {
         "inactive overview must be omitted from JSON"
     );
     for omitted_key in [
+        "\"wayland_inhibitors\"",
         "\"night_light\"",
         "\"shell_ownership_mode\"",
         "\"shell_supervisor_state\"",

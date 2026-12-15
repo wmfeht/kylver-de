@@ -576,6 +576,8 @@ pub struct CachedGhostAppMeta {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PendingToplevelPlacement {
     pub(super) initial_workspace: u32,
+    /// The client requested maximize before parent/modal placement settled.
+    pub(super) client_maximize: bool,
     pub(super) prev_focus: Option<WindowId>,
     pub(super) exited_fullscreen: Vec<WindowId>,
     pub(super) prev_last_fullscreen_focus: Option<WindowId>,

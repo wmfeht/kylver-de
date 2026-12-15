@@ -340,6 +340,27 @@ Fifteen left-rail navigation pages organized into **4 logical sections** (`NAV_G
 | **BAR LAYOUT (5 ZONES)** | 5 zone cards: `Left`, `Center Begin`, `Center`, `Center End`, `Right` | Per-zone count pill + `"+ Add widget"` dropdown; per-widget `"Move…"` zone picker, `↑`/`↓` reorder, `⚙` jump to Extensions page, `🗑` remove | Installed `ExtensionKind::Bar` extensions | `shell.toml` `[bar.layout]` |
 | *(Footer)* | Reset bar layout to defaults | Action button | Restores `[bar]` defaults | `shell.toml` |
 
+Tiled and maximized windows stop at the inner edge of a visible bar. A floating bar
+reserves its thickness plus `floating_margin_y` on the top or bottom edge, or
+`floating_margin_x` on the left or right. A matching display cutout can increase
+the thickness before the margin is added. The shell rounds the sum up to whole
+logical pixels and excludes shadow and glow. Hiding the bar releases this space.
+
+#### Stay Awake
+
+Choose **Bar → Add widget → Stay Awake**, or add `"kylver.stay-awake"` to a
+zone in `shell.toml` under `[bar.layout]` (for example,
+`center_end = ["kylver.indicators", "kylver.stay-awake"]`). The widget is
+opt-in. It replaces the old `stay_awake` item in `kylver.indicators`; old item
+lists can drop that entry. Removing the widget from a zone leaves the `idle`
+IPC target available while the extension is enabled.
+
+The cup stays visible. It is muted when idle is allowed, accent-colored for a
+manual override, and amber when an app is keeping the session awake. The accent
+line marks a manual override even when the cup is amber. Hover for app names
+and available reasons. Clicking toggles only the manual override, as does
+`kylverctl shell dispatch idle toggle`.
+
 ### Page 3: Launcher (`launcher`)
 
 | Section | Setting Row | Control | Range / Options | Persistence / IPC |

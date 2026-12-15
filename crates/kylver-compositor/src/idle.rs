@@ -176,6 +176,8 @@ pub struct IdleTracker {
     clock: IdleClockCore,
     notifications: HashMap<IdleNotificationId, ExtIdleNotificationV1>,
     inhibiting_surfaces: HashMap<ObjectId, (WlSurface, usize)>,
+    /// Last effective roots, used to detect membership changes even while still inhibited.
+    pub(crate) active_roots: Vec<ObjectId>,
 }
 
 impl IdleTracker {
@@ -680,6 +682,7 @@ mod test_client {
         pub(super) manager: Option<KylverShellManagerV1>,
         pub(super) dpms_events: Vec<(String, bool)>,
         pub(super) lock_events: Vec<(bool, bool)>,
+        pub(super) idle_apps: Vec<String>,
     }
 
     impl Dispatch<wl_registry::WlRegistry, ()> for HeadlessShellClient {
@@ -715,6 +718,17 @@ mod test_client {
             _: &QueueHandle<Self>,
         ) {
             match event {
+                ShellMgrEvent::StateSnapshot { json_payload } => {
+                    state.read_snapshot(json_payload.as_bytes());
+                }
+                ShellMgrEvent::StateSnapshotFd { memfd, byte_size } => {
+                    use std::os::unix::fs::FileExt;
+                    let mut payload = vec![0; byte_size as usize];
+                    std::fs::File::from(memfd)
+                        .read_exact_at(&mut payload, 0)
+                        .expect("snapshot");
+                    state.read_snapshot(&payload);
+                }
                 ShellMgrEvent::DpmsChanged {
                     output_name,
                     powered,
@@ -724,6 +738,14 @@ mod test_client {
                 }
                 _ => {}
             }
+        }
+    }
+
+    impl HeadlessShellClient {
+        fn read_snapshot(&mut self, payload: &[u8]) {
+            let snapshot: kylver_protocol::ipc::CompositorSnapshot =
+                serde_json::from_slice(payload).expect("snapshot");
+            self.idle_apps = snapshot.wayland_inhibitors;
         }
     }
 }
