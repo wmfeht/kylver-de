@@ -1,0 +1,452 @@
+use super::*;
+use kylver_protocol::ipc::{SyncTargetMode, SyncTargetState, SyncToneOverride};
+use kylver_settings::{ConfigChange, SchemaFormTarget, state::is_safe_sync_target_id};
+use kylver_tokens::ThemeTone;
+use std::path::PathBuf;
+
+#[test]
+fn app_sync_page_renders_across_dark_and_light_themes_and_global_tones() {
+    let (_host, mut rt) = open_page(SettingsPage::Appearance);
+
+    // Navigate to AppSync from sidebar state and verify dark + light rendering across all 4 tones.
+    let _ = rt.update_state(|state, _| {
+        state.navigate_to(SettingsPage::AppSync);
+        true
+    });
+    assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::AppSync);
+
+    for preset in ["kylver-dark", "kylver-light"] {
+        let _ = rt.update_state(|state, tx| {
+            state.set_theme_preset(preset, tx);
+            true
+        });
+
+        let default_swatches = rt.inspect_state(|s| {
+            pages::app_sync::tone_preview_swatches(&s.theme_snapshot.tokens, ThemeTone::Default)
+        });
+
+        for tone in ThemeTone::ALL {
+            let _ = rt.update_state(|state, _| {
+                state.set_sync_global_tone(tone);
+                true
+            });
+            assert_eq!(rt.inspect_state(|s| s.sync_global_tone), tone);
+
+            let current_swatches = rt.inspect_state(|s| {
+                pages::app_sync::tone_preview_swatches(&s.theme_snapshot.tokens, s.sync_global_tone)
+            });
+            if tone != ThemeTone::Default {
+                assert_ne!(
+                    current_swatches, default_swatches,
+                    "{preset}/{tone:?}: live 5-swatch preview must reflect OKLab tone shift"
+                );
+            }
+
+            let ctx = format!("app-sync/{preset}/{tone:?}");
+            let _ = step_expect_frame(&mut rt, &ctx);
+            assert!(
+                rt.runtime().find("app-sync-tone-swatches").is_some(),
+                "{ctx}: 5-swatch tone preview strip must be mounted"
+            );
+            for slug in ["base", "raised", "border", "text", "accent"] {
+                assert!(
+                    rt.runtime()
+                        .find(&format!("app-sync-swatch-{slug}"))
+                        .is_some(),
+                    "{ctx}: swatch `{slug}` must be mounted"
+                );
+            }
+        }
+    }
+
+    // Master sync enabled + auto-sync toggles update cleanly and redraw without panics.
+    let _ = rt.update_state(|state, _| {
+        state.set_sync_auto(false);
+        state.set_sync_enabled(false);
+        true
+    });
+    assert!(!rt.inspect_state(|s| s.sync_auto));
+    assert!(!rt.inspect_state(|s| s.sync_enabled));
+    let _ = step_expect_frame(&mut rt, "app-sync disabled state");
+
+    let _ = rt.update_state(|state, _| {
+        state.set_sync_enabled(true);
+        state.set_sync_auto(true);
+        true
+    });
+    assert!(rt.inspect_state(|s| s.sync_enabled));
+    assert!(rt.inspect_state(|s| s.sync_auto));
+    let _ = step_expect_frame(&mut rt, "app-sync re-enabled state");
+}
+
+#[test]
+fn app_sync_schema_mutations_mode_tone_preview_conflict_revert_and_customize() {
+    let (host, mut rt) = open_page(SettingsPage::AppSync);
+    step_expect_frame(&mut rt, "app-sync initial");
+
+    edit_kitty_settings(&mut rt);
+    reset_kitty_settings(&mut rt);
+    override_and_restore_kitty_tone(&mut rt);
+    preview_kitty_then_all(&mut rt);
+    resolve_ghostty_conflict(&mut rt);
+    customize_kitty_reducer(&mut rt, &host);
+
+    let _ = rt.update_state(|state, _| {
+        state.search_query.replace_text("ghostty");
+        true
+    });
+    assert!(rt.inspect_state(|s| s.page_matches_search(SettingsPage::AppSync)));
+    step_expect_frame(&mut rt, "app-sync filtered search");
+}
+
+fn kitty(state: &SettingsState) -> &kylver_services::SyncPluginDescriptor {
+    state
+        .sync_targets
+        .iter()
+        .find(|t| t.id == "kylver.kitty")
+        .expect("kylver.kitty fixture")
+}
+
+fn edit_kitty_settings(rt: &mut Panel) {
+    let _ = rt.update_state(|state, _| {
+        state.select_sync_target("kylver.kitty");
+        state.update_sync_target_setting("kylver.kitty", "sync_font", json!(false));
+        state.update_sync_target_setting("kylver.kitty", "opacity_override", json!(0.85));
+        state.update_sync_target_setting("kylver.kitty", "font_size_delta", json!(2));
+        state.update_sync_target_setting("kylver.kitty", "palette_style", json!("muted"));
+        state.add_sync_target_string_list_item("kylver.kitty", "extra_includes", "local.conf");
+        state.add_sync_target_string_list_item("kylver.kitty", "extra_includes", "extra.conf");
+        state.remove_sync_target_string_list_item("kylver.kitty", "extra_includes", 0);
+        true
+    });
+
+    rt.inspect_state(|s| {
+        let target = kitty(s);
+        let settings = &target.resolved_settings;
+        for (key, expected) in [
+            ("sync_font", json!(false)),
+            ("opacity_override", json!(0.85)),
+            ("font_size_delta", json!(2)),
+            ("palette_style", json!("muted")),
+            ("extra_includes", json!(["extra.conf"])),
+        ] {
+            assert_eq!(settings[key], expected, "resolved kitty setting {key}");
+        }
+        assert!(!target.user_settings.is_empty());
+    });
+    step_expect_frame(rt, "app-sync kitty schema mutated");
+}
+
+fn reset_kitty_settings(rt: &mut Panel) {
+    let _ = rt.update_state(|state, _| {
+        state.reset_sync_target_settings("kylver.kitty");
+        true
+    });
+    rt.inspect_state(|s| {
+        let target = kitty(s);
+        assert!(target.user_settings.is_empty());
+        assert_eq!(target.resolved_settings["sync_font"], json!(true));
+        assert_eq!(target.resolved_settings["palette_style"], json!("semantic"));
+    });
+    step_expect_frame(rt, "app-sync kitty settings reset");
+}
+
+fn override_and_restore_kitty_tone(rt: &mut Panel) {
+    let _ = rt.update_state(|state, _| {
+        state.set_sync_target_mode("kylver.kitty", SyncTargetMode::Disabled);
+        state.set_sync_target_tone("kylver.kitty", SyncToneOverride::Contrast);
+        true
+    });
+    rt.inspect_state(|s| {
+        let target = kitty(s);
+        assert_eq!(target.mode, SyncTargetMode::Disabled);
+        assert_eq!(target.status, SyncTargetState::Disabled);
+        assert_contrast_override(target);
+    });
+
+    let _ = rt.update_state(|state, _| {
+        state.set_sync_target_mode("kylver.kitty", SyncTargetMode::Auto);
+        state.set_sync_target_tone("kylver.kitty", SyncToneOverride::Inherit);
+        true
+    });
+    rt.inspect_state(|s| {
+        let target = kitty(s);
+        assert_eq!(target.mode, SyncTargetMode::Auto);
+        assert_eq!(target.tone_override, None);
+    });
+}
+
+fn assert_contrast_override(target: &kylver_services::SyncPluginDescriptor) {
+    assert_eq!(target.tone_override, Some(ThemeTone::Contrast));
+    assert_eq!(target.effective_tone, ThemeTone::Contrast);
+}
+
+fn preview_kitty_then_all(rt: &mut Panel) {
+    let _ = rt.update_state(|state, _| {
+        state.preview_sync_target(Some("kylver.kitty".to_owned()));
+        true
+    });
+    assert!(rt.inspect_state(|s| s.sync_preview_modal_open));
+    assert!(rt.inspect_state(|s| {
+        s.sync_preview
+            .as_ref()
+            .is_some_and(|rep| rep.targets.len() == 1 && rep.targets[0].target_id == "kylver.kitty")
+    }));
+    step_expect_frame(rt, "app-sync preview modal open");
+    assert!(
+        rt.runtime().find("app-sync-preview-panel").is_some(),
+        "preview panel must be mounted while open"
+    );
+
+    let _ = rt.update_state(|state, tx| {
+        assert!(state.handle_key(&KeyEvent::from(Key::Escape), tx));
+        true
+    });
+    assert!(!rt.inspect_state(|s| s.sync_preview_modal_open));
+    assert!(
+        !rt.inspect_state(|s| s.should_close),
+        "Escape while diff preview is open must close preview, not Settings window"
+    );
+    step_expect_frame(rt, "app-sync preview closed via Escape");
+
+    // Preview All + explicit close_sync_preview().
+    let _ = rt.update_state(|state, _| {
+        state.preview_sync_target(None);
+        true
+    });
+    step_expect_frame(rt, "app-sync preview all open");
+    let _ = rt.update_state(|state, _| {
+        state.close_sync_preview();
+        true
+    });
+    assert!(!rt.inspect_state(|s| s.sync_preview_modal_open));
+}
+
+fn resolve_ghostty_conflict(rt: &mut Panel) {
+    let _ = rt.update_state(|state, _| {
+        state.select_sync_target("kylver.ghostty");
+        true
+    });
+    step_expect_frame(rt, "app-sync ghostty conflict selected");
+    assert!(
+        rt.runtime()
+            .find("app-sync-conflict-banner-kylver.ghostty")
+            .is_some(),
+        "conflict banner must render for conflicting target"
+    );
+    assert!(
+        rt.runtime().find("app-sync-force-kylver.ghostty").is_some(),
+        "Force Overwrite action must render when target has conflicts"
+    );
+
+    for (force, expected) in [
+        (false, SyncTargetState::Conflict),
+        (true, SyncTargetState::Ok),
+    ] {
+        let _ = rt.update_state(|state, _| {
+            state.run_sync_now(Some("kylver.ghostty".to_owned()), force);
+            true
+        });
+        let status = rt.inspect_state(|s| {
+            s.sync_targets
+                .iter()
+                .find(|t| t.id == "kylver.ghostty")
+                .map(|t| t.status)
+        });
+        assert_eq!(status, Some(expected));
+    }
+    step_expect_frame(rt, "app-sync ghostty force-resolved");
+}
+
+fn customize_kitty_reducer(rt: &mut Panel, host: &InMemorySettingsHost) {
+    let _ = rt.update_state(|state, _| {
+        state.revert_sync_target("kylver.kitty");
+        state.customize_sync_reducer("kylver.kitty");
+        state.reload_for_change(ConfigChange::Sync);
+        true
+    });
+    assert_eq!(host.sync_revert_calls(), vec!["kylver.kitty".to_owned()]);
+    assert!(matches!(
+        host.recorded_editor_opens().last(),
+        Some(EditorTarget::BundledPlugin { entry_file, .. }) if entry_file == "sync.luau"
+    ));
+    assert!(host.sync_reload_calls() >= 2);
+}
+
+#[test]
+fn app_sync_rejects_path_traversal_ids_in_customize_sync_reducer() {
+    for bad_id in [
+        "..",
+        ".",
+        "../escape",
+        "a/b",
+        "a\\b",
+        "",
+        "foo..bar",
+        "x\0y",
+    ] {
+        assert!(
+            !is_safe_sync_target_id(bad_id),
+            "expected `{bad_id}` to be rejected as unsafe sync target id"
+        );
+    }
+    for good_id in ["kylver.kitty", "my-app_1", "zed"] {
+        assert!(
+            is_safe_sync_target_id(good_id),
+            "expected `{good_id}` to be accepted as safe sync target id"
+        );
+    }
+
+    let (host, mut rt) = open_page(SettingsPage::AppSync);
+    let _ = step_expect_frame(&mut rt, "app-sync initial before traversal checks");
+
+    // Inject a corrupted descriptor with id ".." to prove the guard blocks even a matching entry.
+    let _ = rt.update_state(|state, _| {
+        if let Some(mut bogus) = state.sync_targets.first().cloned() {
+            bogus.id = "..".to_owned();
+            state.sync_targets.push(bogus);
+        }
+        state.customize_sync_reducer("..");
+        true
+    });
+    assert!(
+        host.recorded_editor_opens().is_empty(),
+        "customize_sync_reducer(\"..\") must never open an editor"
+    );
+    assert!(
+        rt.inspect_state(|s| s.save_error.is_some()),
+        "customize_sync_reducer(\"..\") must record an error"
+    );
+    assert!(
+        rt.inspect_state(|s| s.sync_feedback.is_none() && s.status_banner.is_none()),
+        "error must not duplicate into sync_feedback or status_banner"
+    );
+
+    let _ = rt.update_state(|state, _| {
+        state.customize_sync_reducer(".");
+        true
+    });
+    assert!(
+        host.recorded_editor_opens().is_empty(),
+        "customize_sync_reducer(\".\") must never open an editor"
+    );
+    assert!(rt.inspect_state(|s| s.save_error.is_some()));
+}
+
+#[test]
+fn schema_form_object_list_on_sync_target_routes_through_customize_sync_reducer() {
+    let (host, mut state) = page_state(SettingsPage::AppSync);
+
+    let reloads_before = host.sync_reload_calls();
+    let target = SchemaFormTarget::SyncTarget("kylver.kitty".to_owned());
+    // Pass an explicit generic File target to prove `SyncTarget` ignores it and routes via
+    // `customize_sync_reducer` (copying bundled plugin & reloading plugins).
+    let decoy = EditorTarget::File(PathBuf::from("/tmp/should-not-open.toml"));
+    target.open_object_list_editor(&mut state, Some(&decoy));
+
+    assert_eq!(
+        host.sync_reload_calls(),
+        reloads_before + 1,
+        "ObjectList editor on SyncTarget must trigger plugin reload via customize_sync_reducer"
+    );
+    assert!(
+        matches!(
+            host.recorded_editor_opens().last(),
+            Some(EditorTarget::BundledPlugin { entry_file, .. }) if entry_file == "sync.luau"
+        ),
+        "ObjectList editor on SyncTarget must open sync.luau via customize_sync_reducer, got {:?}",
+        host.recorded_editor_opens()
+    );
+}
+
+#[test]
+fn app_sync_renders_single_banner_without_duplicates_and_skips_reload_on_sync_config() {
+    let (host, mut rt) = open_page(SettingsPage::AppSync);
+    let _ = step_expect_frame(&mut rt, "app-sync initial banner check");
+
+    // 1. Trigger an App Sync error: only `settings-error-banner` should mount (no duplicate
+    //    `app-sync-feedback-banner` or `settings-status-banner`).
+    let _ = rt.update_state(|state, _| {
+        state.revert_sync_target("does.not.exist");
+        true
+    });
+    assert!(rt.inspect_state(|s| s.save_error.is_some()));
+    assert!(rt.inspect_state(|s| s.sync_feedback.is_none()));
+    assert!(rt.inspect_state(|s| s.status_banner.is_none()));
+    let _ = step_expect_frame(&mut rt, "app-sync error banner");
+    assert!(rt.runtime().find("settings-error-banner").is_some());
+    assert!(rt.runtime().find("app-sync-feedback-banner").is_none());
+    assert!(rt.runtime().find("settings-status-banner").is_none());
+
+    // 2. Trigger an App Sync success: only `app-sync-feedback-banner` should mount (no duplicate
+    //    `settings-status-banner`, and previous error is cleared).
+    let _ = rt.update_state(|state, _| {
+        state.run_sync_now(Some("kylver.kitty".to_owned()), false);
+        true
+    });
+    assert!(rt.inspect_state(|s| s.save_error.is_none()));
+    assert!(rt.inspect_state(|s| s.status_banner.is_none()));
+    assert!(rt.inspect_state(|s| s.sync_feedback.is_some()));
+    let _ = step_expect_frame(&mut rt, "app-sync success banner");
+    assert!(rt.runtime().find("app-sync-feedback-banner").is_some());
+    assert!(rt.runtime().find("settings-status-banner").is_none());
+    assert!(rt.runtime().find("settings-error-banner").is_none());
+
+    // 3. `ConfigChange::SyncConfig` refreshes state without redundantly invoking
+    //    `sync_reload_plugins`, while `ConfigChange::Sync` (plugin dir change) DOES reload.
+    let reloads_before = host.sync_reload_calls();
+    let _ = rt.update_state(|state, _| {
+        state.reload_for_change(ConfigChange::SyncConfig);
+        true
+    });
+    assert_eq!(
+        host.sync_reload_calls(),
+        reloads_before,
+        "ConfigChange::SyncConfig must not redundantly reload plugins"
+    );
+    let _ = rt.update_state(|state, _| {
+        state.reload_for_change(ConfigChange::Sync);
+        true
+    });
+    assert_eq!(
+        host.sync_reload_calls(),
+        reloads_before + 1,
+        "ConfigChange::Sync must reload sync plugins"
+    );
+}
+
+#[test]
+fn app_sync_summary_counts_do_not_double_count_force_enabled_undetected_targets() {
+    let (_host, mut state) = page_state(SettingsPage::AppSync);
+
+    let (active_before, not_detected_before, conflicts_before) =
+        pages::app_sync::summarize_sync_targets(&state.sync_targets);
+    // Initial fixture has 4 active targets (gtk, kitty, ghostty, btop), 1 undetected inactive
+    // (zed), 1 disabled (neovim), and 1 conflict (ghostty).
+    assert_eq!(active_before, 4);
+    assert_eq!(not_detected_before, 1);
+    assert_eq!(conflicts_before, 1);
+    assert_disjoint_sync_counts(&state, active_before, not_detected_before);
+
+    // Force-enable undetected `kylver.zed`: it becomes active, so `active` increases by 1 and
+    // `not_detected` decreases by 1 rather than double-counting it in both buckets.
+    state.set_sync_target_mode("kylver.zed", SyncTargetMode::Enabled);
+    let zed = state
+        .sync_targets
+        .iter()
+        .find(|t| t.id == "kylver.zed")
+        .expect("kylver.zed fixture");
+    assert!(!zed.detected);
+    assert!(zed.active);
+
+    let (active_after, not_detected_after, conflicts_after) =
+        pages::app_sync::summarize_sync_targets(&state.sync_targets);
+    assert_eq!(active_after, active_before + 1);
+    assert_eq!(not_detected_after, not_detected_before - 1);
+    assert_eq!(conflicts_after, conflicts_before);
+    assert_disjoint_sync_counts(&state, active_after, not_detected_after);
+}
+
+fn assert_disjoint_sync_counts(state: &SettingsState, active: usize, not_detected: usize) {
+    assert!(active + not_detected <= state.sync_targets.len());
+}
