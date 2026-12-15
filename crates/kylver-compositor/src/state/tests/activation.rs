@@ -52,6 +52,7 @@ fn input_serial_ring_bounds_capacity_and_checks_client_and_age() {
         .recent_input_serials
         .push_back((expired_serial, client_a.clone(), stale_ts));
     assert!(!state.is_recent_input_serial(expired_serial, &client_a, Instant::now()));
+    assert_eq!(state.xdg_activation_state.tokens().count(), 0);
 }
 
 #[test]

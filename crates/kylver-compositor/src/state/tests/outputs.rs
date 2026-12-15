@@ -224,8 +224,8 @@ fn apply_monitor_set_rejects_self_mirroring_and_allows_other_connector() {
         },
     );
 
-    monitor.check_mirror(" HDMI-A-1 ", Some("HDMI-A-1"));
-    monitor.check_mirror(" ", None);
+    monitor.check_mirror("  HDMI-A-1  ", Some("HDMI-A-1"));
+    monitor.check_mirror("   ", None);
 }
 
 #[test]

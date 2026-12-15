@@ -179,6 +179,30 @@ fn assert_confirm_keys(state: &KylverState) {
     );
 }
 
+fn select_gimp_ghost(state: &mut KylverState) {
+    state.dispatch(Action::SyncAppCatalog(vec![kylver_core::AppCatalogEntry {
+        desktop_id: "org.gimp.GIMP".to_owned(),
+        name: "GIMP".to_owned(),
+        exec_basename: "gimp".to_owned(),
+        ..kylver_core::AppCatalogEntry::default()
+    }]));
+    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+    assert_eq!(
+        state.core.overview().selected_item,
+        Some(OverviewItemId::GhostApp("org.gimp.GIMP".to_owned()))
+    );
+    assert_eq!(state.core.overview().selected, None);
+}
+
+fn filter_out_selected_ghost(state: &mut KylverState) {
+    select_gimp_ghost(state);
+    state.dispatch(Action::OverviewSetFilter("zzznomatch".to_owned()));
+    let overview = state.core.overview();
+    assert!(overview.items.is_empty());
+    assert_eq!(overview.selected, None);
+    assert_eq!(overview.selected_item, None);
+}
+
 #[test]
 fn overview_commands_confirm_windows_and_ghosts_but_cannot_close_ghosts() {
     let (_display, mut state, _, _) = keymap_scene();
@@ -205,18 +229,7 @@ fn overview_commands_confirm_windows_and_ghosts_but_cannot_close_ghosts() {
     );
     // Ghost app items: Return/Shift+Return/Home/End operate on `filtered_items` /
     // `selected_item` even when `selected` (window-only) is None, while Mod+W/Delete swallow.
-    state.dispatch(Action::SyncAppCatalog(vec![kylver_core::AppCatalogEntry {
-        desktop_id: "org.gimp.GIMP".to_owned(),
-        name: "GIMP".to_owned(),
-        exec_basename: "gimp".to_owned(),
-        ..kylver_core::AppCatalogEntry::default()
-    }]));
-    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
-    assert_eq!(
-        state.core.overview().selected_item,
-        Some(OverviewItemId::GhostApp("org.gimp.GIMP".to_owned()))
-    );
-    assert_eq!(state.core.overview().selected, None);
+    select_gimp_ghost(&mut state);
     assert_confirm_keys(&state);
     for key in ["Home", "End"] {
         let ghost = OverviewItemId::GhostApp("org.gimp.GIMP".to_owned());
@@ -229,9 +242,7 @@ fn overview_commands_confirm_windows_and_ghosts_but_cannot_close_ghosts() {
 fn empty_search_allows_editing_but_swallows_selection_and_close_commands() {
     let (_display, mut state, _, _) = keymap_scene();
     // Non-empty filter with 0 matches: Space appends ' ', Escape clears filter first.
-    state.dispatch(Action::OverviewSetFilter("zzznomatch".to_owned()));
-    assert!(state.core.overview().items.is_empty());
-    assert_eq!(state.core.overview().selected, None);
+    filter_out_selected_ghost(&mut state);
     assert_appends(&state, "space", ' ');
     assert_actions(&state, &[("Escape", PLAIN, Action::OverviewFilterClear)]);
     assert_swallowed(
@@ -249,7 +260,7 @@ fn empty_search_allows_editing_but_swallows_selection_and_close_commands() {
 #[test]
 fn cancel_empty_search_restores_focus_and_stash_blocks_workspace_switch() {
     let (_display, mut state, _, w2) = keymap_scene();
-    state.dispatch(Action::OverviewSetFilter("zzznomatch".to_owned()));
+    filter_out_selected_ghost(&mut state);
     state.dispatch(Action::CloseOverview {
         mode: CloseOverviewMode::Cancel,
     });
