@@ -232,10 +232,7 @@ struct WindowLabelView {
 enum LabelViewKind {
     WindowLabel(WindowLabelView),
     OverviewFilterBar {
-        query: String,
-        matched_count: usize,
-        total_count: usize,
-        ghost_count: usize,
+        spec: OverviewFilterBarSpec,
         height: u32,
     },
     OverviewEmptyState {
@@ -244,9 +241,7 @@ enum LabelViewKind {
         height: u32,
     },
     OverviewSectionHeader {
-        label: String,
-        badge: Option<String>,
-        accent: bool,
+        spec: OverviewSectionHeaderSpec,
         height: u32,
     },
     OverviewEmptyWorkspaceHint {
@@ -334,10 +329,7 @@ impl OverviewView<'_> {
     fn into_kind(self, height: u32) -> LabelViewKind {
         match self {
             Self::FilterBar(spec) => LabelViewKind::OverviewFilterBar {
-                query: spec.query.clone(),
-                matched_count: spec.matched_count,
-                total_count: spec.total_count,
-                ghost_count: spec.ghost_count,
+                spec: spec.clone(),
                 height,
             },
             Self::EmptyState(spec) => LabelViewKind::OverviewEmptyState {
@@ -346,9 +338,7 @@ impl OverviewView<'_> {
                 height,
             },
             Self::SectionHeader(spec) => LabelViewKind::OverviewSectionHeader {
-                label: spec.label.clone(),
-                badge: spec.badge.clone(),
-                accent: spec.accent,
+                spec: spec.clone(),
                 height,
             },
             Self::EmptyWorkspaceHint(_) => LabelViewKind::OverviewEmptyWorkspaceHint { height },
@@ -763,31 +753,17 @@ impl LabelCompiler {
 fn render_label_view(state: &LabelViewState, _cx: &mut Cx<LabelViewState>) -> El {
     match &state.kind {
         LabelViewKind::WindowLabel(label) => render_window_label_el(&state.look, label),
-        LabelViewKind::OverviewFilterBar {
-            query,
-            matched_count,
-            total_count,
-            ghost_count,
-            height,
-        } => build_filter_bar_el(
-            &state.look,
-            query,
-            *matched_count,
-            *total_count,
-            *ghost_count,
-            *height,
-        ),
+        LabelViewKind::OverviewFilterBar { spec, height } => {
+            build_filter_bar_el(&state.look, spec, *height)
+        }
         LabelViewKind::OverviewEmptyState {
             query,
             workspace,
             height,
         } => build_empty_state_el(&state.look, query, *workspace, *height),
-        LabelViewKind::OverviewSectionHeader {
-            label,
-            badge,
-            accent,
-            height,
-        } => build_section_header_el(&state.look, label, badge.as_deref(), *accent, *height),
+        LabelViewKind::OverviewSectionHeader { spec, height } => {
+            build_section_header_el(&state.look, spec, *height)
+        }
         LabelViewKind::OverviewEmptyWorkspaceHint { height } => {
             build_empty_workspace_hint_el(&state.look, *height)
         }
