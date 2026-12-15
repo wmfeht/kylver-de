@@ -37,6 +37,53 @@ impl PortalMockBridge {
     }
 }
 
+impl PortalMockState {
+    fn remove_request(&mut self, id: Option<&str>) -> Value {
+        if let Some(id) = id
+            && let Some(pos) = self
+                .queue
+                .iter()
+                .position(|r| r["request_id"].as_str() == Some(id))
+        {
+            self.queue.remove(pos);
+            return Value::Bool(true);
+        }
+        Value::Bool(false)
+    }
+
+    fn dispatch(&mut self, domain: ServiceDomain, method: &str, params: &Value) -> Value {
+        self.calls.push((domain, method.to_owned(), params.clone()));
+        if domain != ServiceDomain::Portal {
+            return json!({ "ok": true });
+        }
+
+        match method {
+            "active" => self.queue.front().cloned().unwrap_or(Value::Null),
+            "snapshot" | "state" | "status" => json!({
+                "active": self.queue.front().cloned(),
+                "queue_len": self.queue.len(),
+            }),
+            "confirm" => {
+                let req_id = params
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str);
+                self.remove_request(req_id)
+            }
+            "cancel" => {
+                let req_id = params.as_str().map(str::to_owned).or_else(|| {
+                    self.queue
+                        .front()
+                        .and_then(|r| r["request_id"].as_str())
+                        .map(str::to_owned)
+                });
+                self.remove_request(req_id.as_deref())
+            }
+            _ => Value::Null,
+        }
+    }
+}
+
 impl HostBridge for PortalMockBridge {
     fn ui_command(&self, _ext_id: &str, command: UiCommand) -> HostResult<Value> {
         self.lock_state().ui_commands.push(command);
@@ -50,56 +97,7 @@ impl HostBridge for PortalMockBridge {
         method: &str,
         params: Value,
     ) -> HostResult<Value> {
-        let mut s = self.lock_state();
-        s.calls.push((domain, method.to_owned(), params.clone()));
-
-        if domain != ServiceDomain::Portal {
-            return Ok(json!({ "ok": true }));
-        }
-
-        match method {
-            "active" => Ok(s.queue.front().cloned().unwrap_or(Value::Null)),
-            "snapshot" | "state" | "status" => Ok(json!({
-                "active": s.queue.front().cloned(),
-                "queue_len": s.queue.len(),
-            })),
-            "confirm" => {
-                let req_id = params
-                    .as_array()
-                    .and_then(|a| a.first())
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                if let Some(id) = req_id
-                    && let Some(pos) = s
-                        .queue
-                        .iter()
-                        .position(|r| r["request_id"].as_str() == Some(&id))
-                {
-                    s.queue.remove(pos);
-                    return Ok(Value::Bool(true));
-                }
-                Ok(Value::Bool(false))
-            }
-            "cancel" => {
-                let req_id = params.as_str().map(str::to_owned).or_else(|| {
-                    s.queue
-                        .front()
-                        .and_then(|r| r["request_id"].as_str())
-                        .map(str::to_owned)
-                });
-                if let Some(id) = req_id
-                    && let Some(pos) = s
-                        .queue
-                        .iter()
-                        .position(|r| r["request_id"].as_str() == Some(&id))
-                {
-                    s.queue.remove(pos);
-                    return Ok(Value::Bool(true));
-                }
-                Ok(Value::Bool(false))
-            }
-            _ => Ok(Value::Null),
-        }
+        Ok(self.lock_state().dispatch(domain, method, &params))
     }
 }
 
@@ -108,11 +106,7 @@ fn bundled_extensions_dir() -> PathBuf {
 }
 
 fn load_manager(bridge: Arc<PortalMockBridge>) -> ExtensionManager {
-    let mut mgr = ExtensionManager::with_dirs(
-        bridge as Arc<dyn HostBridge>,
-        Some(bundled_extensions_dir()),
-        None,
-    );
+    let mut mgr = ExtensionManager::with_dirs(bridge, Some(bundled_extensions_dir()), None);
     let errs = mgr.discover_and_load();
     assert!(
         errs.is_empty(),
@@ -173,18 +167,23 @@ fn find_node_by_key<'a>(node: &'a ViewNode, target_key: &str) -> Option<&'a View
     }
 }
 
+enum Sources {
+    Monitors,
+    Windows,
+    Both,
+}
+
 fn sample_request(
     request_id: &str,
-    allow_monitors: bool,
-    allow_windows: bool,
+    sources: Sources,
     multiple: bool,
     allow_persist: bool,
 ) -> Value {
     json!({
         "request_id": request_id,
         "app_id": "com.obsproject.Studio",
-        "allow_monitors": allow_monitors,
-        "allow_windows": allow_windows,
+        "allow_monitors": matches!(sources, Sources::Monitors | Sources::Both),
+        "allow_windows": matches!(sources, Sources::Windows | Sources::Both),
         "multiple": multiple,
         "allow_persist": allow_persist,
         "cursor_mode": 2,
@@ -221,12 +220,20 @@ fn sample_request(
     })
 }
 
-#[test]
-fn portal_picker_single_select_keyboard_nav_thumbnails_and_persist_payload() {
-    let bridge = Arc::new(PortalMockBridge::default());
-    bridge.push_request(sample_request("req-single", true, true, false, true));
-    let mut mgr = load_manager(Arc::clone(&bridge));
+#[track_caller]
+fn press_key(mgr: &mut ExtensionManager, key: &str) {
+    assert!(
+        mgr.on_modal_key("kylver.portal-picker", json!({ "key": key })),
+        "picker must handle {key}"
+    );
+}
 
+fn assert_window_cards(tree: &ViewNode) {
+    assert!(find_node_by_key(tree, "portal-card:win:101").is_some());
+    assert!(find_node_by_key(tree, "portal-card:mon:DP-1").is_none());
+}
+
+fn assert_picker_spec(mgr: &ExtensionManager) {
     assert_eq!(
         mgr.resolve_modal_id("portal-picker").as_deref(),
         Some("kylver.portal-picker")
@@ -237,7 +244,14 @@ fn portal_picker_single_select_keyboard_nav_thumbnails_and_persist_payload() {
     assert_eq!(spec.width, Some(560.0));
     assert!(!spec.dismiss_on_escape);
     assert!(spec.dismiss_on_outside_click);
+}
 
+#[test]
+fn portal_picker_single_select_keyboard_nav_thumbnails_and_persist_payload() {
+    let bridge = Arc::new(PortalMockBridge::default());
+    bridge.push_request(sample_request("req-single", Sources::Both, false, true));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    assert_picker_spec(&mgr);
     let ctx = default_modal_ctx();
     let _ = mgr
         .on_modal_open("kylver.portal-picker", json!({}), &ctx)
@@ -262,7 +276,7 @@ fn portal_picker_single_select_keyboard_nav_thumbnails_and_persist_payload() {
     // Share button disabled until at least 1 source is selected; Enter does nothing yet.
     let share_btn = find_node_by_key(&tree, "portal-share-btn").expect("share button");
     assert!(matches!(share_btn, ViewNode::Button { disabled: true, .. }));
-    assert!(mgr.on_modal_key("kylver.portal-picker", json!({ "key": "Enter" })));
+    press_key(&mut mgr, "Enter");
     assert!(
         !bridge
             .lock_state()
@@ -273,8 +287,8 @@ fn portal_picker_single_select_keyboard_nav_thumbnails_and_persist_payload() {
     );
 
     // ArrowRight moves focus to second monitor (HDMI-A-1), Space selects it.
-    assert!(mgr.on_modal_key("kylver.portal-picker", json!({ "key": "ArrowRight" })));
-    assert!(mgr.on_modal_key("kylver.portal-picker", json!({ "key": "Space" })));
+    press_key(&mut mgr, "ArrowRight");
+    press_key(&mut mgr, "Space");
 
     // Toggle "Remember this selection" ON.
     mgr.on_action(
@@ -285,7 +299,7 @@ fn portal_picker_single_select_keyboard_nav_thumbnails_and_persist_payload() {
     .expect("toggle_persist");
 
     // Enter confirms with selected_ids = ["mon:HDMI-A-1"] and persist = true.
-    assert!(mgr.on_modal_key("kylver.portal-picker", json!({ "key": "Enter" })));
+    press_key(&mut mgr, "Enter");
     let s = bridge.lock_state();
     assert!(
         s.calls.iter().any(|(dom, method, params)| {
@@ -301,7 +315,7 @@ fn portal_picker_single_select_keyboard_nav_thumbnails_and_persist_payload() {
 #[test]
 fn portal_picker_multi_select_tab_switching_and_tab_filtering() {
     let bridge = Arc::new(PortalMockBridge::default());
-    bridge.push_request(sample_request("req-multi", true, true, true, false));
+    bridge.push_request(sample_request("req-multi", Sources::Both, true, false));
     let mut mgr = load_manager(Arc::clone(&bridge));
     let ctx = default_modal_ctx();
 
@@ -317,16 +331,15 @@ fn portal_picker_multi_select_tab_switching_and_tab_filtering() {
     assert!(find_node_by_key(&tree, "portal-card-check:mon:DP-1").is_some());
 
     // Select first monitor with Space, switch to Windows tab with Tab, select window with Space.
-    assert!(mgr.on_modal_key("kylver.portal-picker", json!({ "key": "Space" })));
-    assert!(mgr.on_modal_key("kylver.portal-picker", json!({ "key": "Tab" })));
+    press_key(&mut mgr, "Space");
+    press_key(&mut mgr, "Tab");
     let win_tree = mgr
         .render_modal("kylver.portal-picker", &ctx)
         .expect("render windows tab");
-    assert!(find_node_by_key(&win_tree, "portal-card:win:101").is_some());
-    assert!(find_node_by_key(&win_tree, "portal-card:mon:DP-1").is_none());
+    assert_window_cards(&win_tree);
 
-    assert!(mgr.on_modal_key("kylver.portal-picker", json!({ "key": "Space" })));
-    assert!(mgr.on_modal_key("kylver.portal-picker", json!({ "key": "Enter" })));
+    press_key(&mut mgr, "Space");
+    press_key(&mut mgr, "Enter");
 
     assert!(
         bridge
@@ -343,7 +356,12 @@ fn portal_picker_multi_select_tab_switching_and_tab_filtering() {
     );
 
     // Windows-only request hides tab switcher and shows only window cards.
-    bridge.push_request(sample_request("req-win-only", false, true, false, false));
+    bridge.push_request(sample_request(
+        "req-win-only",
+        Sources::Windows,
+        false,
+        false,
+    ));
     let _ = mgr
         .on_modal_open("kylver.portal-picker", json!({}), &ctx)
         .expect("open win-only");
@@ -351,11 +369,10 @@ fn portal_picker_multi_select_tab_switching_and_tab_filtering() {
         .render_modal("kylver.portal-picker", &ctx)
         .expect("render win-only");
     assert!(find_node_by_key(&win_only_tree, "portal-source-tabs").is_none());
-    assert!(find_node_by_key(&win_only_tree, "portal-card:win:101").is_some());
-    assert!(find_node_by_key(&win_only_tree, "portal-card:mon:DP-1").is_none());
+    assert_window_cards(&win_only_tree);
 
     // Escape cancels cleanly via shell.portal.cancel(request_id).
-    assert!(mgr.on_modal_key("kylver.portal-picker", json!({ "key": "Escape" })));
+    press_key(&mut mgr, "Escape");
     assert!(
         bridge
             .lock_state()
@@ -383,7 +400,12 @@ fn portal_picker_outside_click_cancels_request_and_closed_modal_ignores_events()
     assert!(bridge.lock_state().calls.is_empty());
 
     // Open with active request, then simulate outside_click close -> must call shell.portal.cancel!
-    bridge.push_request(sample_request("req-outside", true, false, false, false));
+    bridge.push_request(sample_request(
+        "req-outside",
+        Sources::Monitors,
+        false,
+        false,
+    ));
     let _ = mgr
         .on_modal_open("kylver.portal-picker", json!({}), &ctx)
         .expect("open");
