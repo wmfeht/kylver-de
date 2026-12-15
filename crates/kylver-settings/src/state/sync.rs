@@ -1,0 +1,286 @@
+use std::path::Path;
+
+use kylver_luau::ManifestSource;
+use kylver_protocol::ipc::{SyncTargetMode, SyncTargetState, SyncToneOverride};
+use kylver_services::EditorTarget;
+use kylver_tokens::ThemeTone;
+use serde_json::Value;
+
+use super::SettingsState;
+use super::extensions::{PluginSetting, StringListEdit};
+
+impl SettingsState {
+    /// Refreshes external app sync configuration, tone, and discovered target descriptors from
+    /// [`Self::host`].
+    pub fn refresh_sync(&mut self) {
+        let status = self.host.sync_status();
+        self.sync_enabled = status.enabled;
+        self.sync_auto = status.auto_sync_on_change;
+        self.sync_global_tone = status.global_tone;
+        self.sync_targets = self.host.sync_plugin_descriptors();
+        if self
+            .selected_sync_target
+            .as_deref()
+            .is_none_or(|id| !self.sync_targets.iter().any(|t| t.id == id))
+        {
+            self.selected_sync_target = self.sync_targets.first().map(|t| t.id.clone());
+        }
+    }
+
+    /// Selects sync target `id` to inspect its mode, tone override, actions, and schema settings.
+    pub fn select_sync_target(&mut self, id: &str) {
+        self.selected_sync_target = Some(id.to_owned());
+    }
+
+    fn record_sync_ok(&mut self, feedback: Option<String>) {
+        self.save_error = None;
+        self.status_banner = None;
+        if let Some(msg) = feedback {
+            self.sync_feedback = Some(msg);
+        }
+    }
+
+    fn record_sync_err(&mut self, err: String) {
+        self.save_error = Some(err);
+        self.status_banner = None;
+        self.sync_feedback = None;
+    }
+
+    fn finish_sync_change(
+        &mut self,
+        result: Result<(), String>,
+        feedback: impl FnOnce() -> Option<String>,
+    ) {
+        match result {
+            Ok(()) => self.record_sync_ok(feedback()),
+            Err(err) => self.record_sync_err(err),
+        }
+        self.refresh_sync();
+    }
+
+    /// Updates the master external app sync enabled toggle.
+    pub fn set_sync_enabled(&mut self, enabled: bool) {
+        self.finish_sync_change(self.host.sync_set_enabled(enabled), || {
+            Some(if enabled {
+                "External app sync enabled".to_owned()
+            } else {
+                "External app sync paused".to_owned()
+            })
+        });
+    }
+
+    /// Updates whether theme, wallpaper, input, and setting edits auto-sync external apps.
+    pub fn set_sync_auto(&mut self, auto_sync: bool) {
+        self.finish_sync_change(self.host.sync_set_auto(auto_sync), || {
+            Some(if auto_sync {
+                "Auto-sync on theme and setting changes enabled".to_owned()
+            } else {
+                "Auto-sync disabled — use Sync Now to apply changes manually".to_owned()
+            })
+        });
+    }
+
+    /// Updates the global Strata-style [`ThemeTone`] applied to synced app palettes.
+    pub fn set_sync_global_tone(&mut self, tone: ThemeTone) {
+        self.finish_sync_change(self.host.sync_set_global_tone(tone), || {
+            Some(format!("Global theme tone set to {}", tone.as_str()))
+        });
+    }
+
+    /// Updates the activation mode (`auto`, `enabled`, or `disabled`) for sync target `id`.
+    pub fn set_sync_target_mode(&mut self, id: &str, mode: SyncTargetMode) {
+        self.finish_sync_change(self.host.sync_set_target_mode(id, mode), || {
+            Some(format!("Set `{id}` mode to {}", mode.as_str()))
+        });
+    }
+
+    /// Updates or clears (`SyncToneOverride::Inherit`) the tone override for sync target `id`.
+    pub fn set_sync_target_tone(&mut self, id: &str, tone: SyncToneOverride) {
+        self.finish_sync_change(self.host.sync_set_target_tone(id, tone), || {
+            Some(format!("Set `{id}` tone to {}", tone.as_str()))
+        });
+    }
+
+    /// Updates a single RuneShell-style setting value for sync target `id`.
+    pub fn update_sync_target_setting(&mut self, id: &str, key: &str, value: Value) {
+        self.finish_sync_change(self.host.sync_set_target_setting(id, key, value), || None);
+    }
+
+    /// Appends a non-empty string item to a `StringList` setting on sync target `id`.
+    pub fn add_sync_target_string_list_item(&mut self, id: &str, key: &str, raw_item: &str) {
+        let Some(edit) = StringListEdit::append(raw_item) else {
+            return;
+        };
+        self.edit_plugin_strings(PluginSetting::SyncTarget { id, key }, edit);
+    }
+
+    /// Removes the element at `index` from a `StringList` setting on sync target `id`.
+    pub fn remove_sync_target_string_list_item(&mut self, id: &str, key: &str, index: usize) {
+        self.edit_plugin_strings(
+            PluginSetting::SyncTarget { id, key },
+            StringListEdit::Remove(index),
+        );
+    }
+
+    /// Resets all user setting overrides for sync target `id` back to manifest `[defaults]`.
+    pub fn reset_sync_target_settings(&mut self, id: &str) {
+        match self.host.sync_reset_target_settings(id) {
+            Ok(()) => {
+                self.clear_cached_editors();
+                self.record_sync_ok(Some(format!("Reset settings for `{id}` to defaults")));
+            }
+            Err(err) => self.record_sync_err(err),
+        }
+        self.refresh_sync();
+    }
+
+    /// Executes external app sync immediately for all active targets (`target = None`) or a single
+    /// target (`target = Some(id)`), optionally force-overwriting conflicting files.
+    pub fn run_sync_now(&mut self, target: Option<String>, force: bool) {
+        match self.host.sync_run(target.as_deref(), force) {
+            Ok(report) => {
+                let total = report.targets.len();
+                let written: usize = report.targets.iter().map(|t| t.files_written).sum();
+                let reloads: usize = report.targets.iter().map(|t| t.reloads_fired).sum();
+                let conflicts = report
+                    .targets
+                    .iter()
+                    .filter(|t| t.status == SyncTargetState::Conflict)
+                    .count();
+                let errors = report
+                    .targets
+                    .iter()
+                    .filter(|t| t.status == SyncTargetState::Error)
+                    .count();
+                let summary = if errors > 0 {
+                    format!(
+                        "Sync completed with {errors} error(s) across {total} target(s) ({written} file(s) written)"
+                    )
+                } else if conflicts > 0 {
+                    format!(
+                        "Sync paused on {conflicts} conflict(s) — review Preview Diff or use Force Overwrite"
+                    )
+                } else if total == 0 {
+                    "No active sync targets to update".to_owned()
+                } else if force {
+                    format!(
+                        "Force-synced {total} target(s) ({written} file(s) written, {reloads} reload(s))"
+                    )
+                } else {
+                    format!(
+                        "Synced {total} target(s) ({written} file(s) written, {reloads} reload(s))"
+                    )
+                };
+                self.record_sync_ok(Some(summary));
+            }
+            Err(err) => self.record_sync_err(err),
+        }
+        self.refresh_sync();
+    }
+
+    /// Evaluates dry-run unified diffs, planned GSettings mutations, and reload hooks without
+    /// modifying disk, opening the diff preview panel.
+    pub fn preview_sync_target(&mut self, target: Option<String>) {
+        match self.host.sync_preview(target.as_deref()) {
+            Ok(report) => {
+                self.record_sync_ok(None);
+                self.sync_preview = Some(report);
+                self.sync_preview_modal_open = true;
+                self.sync_preview_bar.release();
+            }
+            Err(err) => self.record_sync_err(err),
+        }
+    }
+
+    /// Closes the dry-run diff preview panel.
+    pub fn close_sync_preview(&mut self) {
+        self.sync_preview_modal_open = false;
+        self.sync_preview_bar.release();
+    }
+
+    /// Cleanly reverts all Kylver-managed files and blocks for sync target `id`.
+    pub fn revert_sync_target(&mut self, id: &str) {
+        match self.host.sync_revert(id) {
+            Ok(outcome) => self.record_sync_ok(Some(format!(
+                "Reverted `{}` ({} file(s) restored or removed)",
+                outcome.target_id, outcome.files_written
+            ))),
+            Err(err) => self.record_sync_err(err),
+        }
+        self.refresh_sync();
+    }
+
+    /// Opens sync target `id`'s `sync.luau` reducer in the native text editor, safely copying a
+    /// bundled plugin directory into `~/.config/kylver/sync/<id>/` on first edit.
+    pub fn customize_sync_reducer(&mut self, id: &str) {
+        if !is_safe_sync_target_id(id) {
+            self.record_sync_err(format!("Invalid sync target ID `{id}`"));
+            return;
+        }
+        let Some(desc) = self.sync_targets.iter().find(|t| t.id == id).cloned() else {
+            self.record_sync_err(format!("Unknown sync target `{id}`"));
+            return;
+        };
+        if !is_safe_sync_target_id(&desc.id) {
+            self.record_sync_err(format!("Invalid sync target ID `{}`", desc.id));
+            return;
+        }
+
+        let entry_file = desc
+            .entry_path
+            .strip_prefix(&desc.plugin_dir)
+            .ok()
+            .and_then(|rel| rel.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("sync.luau")
+            .to_owned();
+
+        let target = if desc.source == ManifestSource::Bundled {
+            EditorTarget::BundledPlugin {
+                bundled_dir: desc.plugin_dir,
+                user_dir: self.diagnostics.sync_dir.join(&desc.id),
+                entry_file,
+            }
+        } else {
+            EditorTarget::File(desc.entry_path)
+        };
+
+        match self.host.open_in_editor(&target) {
+            Ok(msg) => {
+                self.record_sync_ok(Some(msg));
+                let _ = self.host.sync_reload_plugins();
+                self.refresh_sync();
+            }
+            Err(err) => self.record_sync_err(err),
+        }
+    }
+
+    /// Re-discovers sync plugins from disk and refreshes the App Sync page state.
+    pub fn reload_sync_plugins(&mut self) {
+        match self.host.sync_reload_plugins() {
+            Ok(()) => self.record_sync_ok(Some("Reloaded external sync plugins".to_owned())),
+            Err(err) => self.record_sync_err(err),
+        }
+        self.refresh_sync();
+    }
+
+    /// Dismisses any visible App Sync status feedback banner.
+    pub fn dismiss_sync_feedback(&mut self) {
+        self.sync_feedback = None;
+    }
+}
+
+/// Validates that a sync target plugin `id` is a single normal path segment safe to join onto
+/// `~/.config/kylver/sync/` (rejecting empty strings, `.`, `..`, path separators, NUL bytes, or
+/// any `..` substring).
+#[must_use]
+pub fn is_safe_sync_target_id(id: &str) -> bool {
+    if id.is_empty() || ["/", "\\", "..", "\0"].iter().any(|part| id.contains(part)) {
+        return false;
+    }
+    let mut components = Path::new(id).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
