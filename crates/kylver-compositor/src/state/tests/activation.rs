@@ -1,20 +1,9 @@
 use super::*;
 
 #[test]
-fn input_serial_ring_bounds_capacity_and_spawn_mints_external_activation_token() {
-    let display: Display<KylverState> = Display::new().expect("display");
+fn input_serial_ring_bounds_capacity_and_checks_client_and_age() {
+    let (display, mut state) = test_state("kylver-serial-ring", Size::new(1280, 720));
     let mut dh = display.handle();
-    let mut state = KylverState::new(
-        dh.clone(),
-        "kylver-serial-ring".to_owned(),
-        Size::new(1280, 720),
-        false,
-        None,
-        None,
-        None,
-    )
-    .expect("init state");
-
     let (srv_a, _cli_a) = UnixStream::pair().expect("pair a");
     let client_a = dh
         .insert_client(srv_a, Arc::new(ClientState::default()))
@@ -63,7 +52,11 @@ fn input_serial_ring_bounds_capacity_and_spawn_mints_external_activation_token()
         .recent_input_serials
         .push_back((expired_serial, client_a.clone(), stale_ts));
     assert!(!state.is_recent_input_serial(expired_serial, &client_a, Instant::now()));
+}
 
+#[test]
+fn spawn_mints_external_activation_token_and_cleans_up_after_failure() {
+    let (_display, mut state) = test_state("kylver-spawn-token", Size::new(1280, 720));
     // Effect::SpawnProcess mints an external activation token (`client_id: None`).
     assert_eq!(state.xdg_activation_state.tokens().count(), 0);
     state.dispatch(Action::Spawn {
@@ -93,829 +86,388 @@ fn input_serial_ring_bounds_capacity_and_spawn_mints_external_activation_token()
     );
 }
 
-#[test]
-fn xdg_activation_hardening_enforces_serial_focus_staleness_single_use_and_token_cap() {
-    use wayland_client::{
-        Connection, Dispatch, QueueHandle,
-        protocol::{
-            wl_compositor::{self, WlCompositor},
-            wl_registry::{self, WlRegistry},
-            wl_seat::{self, WlSeat},
-            wl_surface::{self, WlSurface as ClientWlSurface},
-        },
-    };
-    use wayland_protocols::xdg::{
-        activation::v1::client::{
-            xdg_activation_token_v1::{self, XdgActivationTokenV1},
-            xdg_activation_v1::{self, XdgActivationV1},
-        },
-        shell::client::{
-            xdg_surface::{self, XdgSurface},
-            xdg_toplevel::{self, XdgToplevel},
-            xdg_wm_base::{self, XdgWmBase},
-        },
-    };
+struct Activator {
+    client: DesktopClient,
+    seat: WlSeat,
+    activation: XdgActivationV1,
+}
 
-    #[derive(Default)]
-    struct ActClient {
-        compositor: Option<WlCompositor>,
-        wm_base: Option<XdgWmBase>,
-        seat: Option<WlSeat>,
-        activation: Option<XdgActivationV1>,
-        tokens: Vec<String>,
-    }
-
-    impl Dispatch<WlRegistry, ()> for ActClient {
-        fn event(
-            state: &mut Self,
-            registry: &WlRegistry,
-            event: wl_registry::Event,
-            _: &(),
-            _: &Connection,
-            qh: &QueueHandle<Self>,
-        ) {
-            if let wl_registry::Event::Global {
-                name,
-                interface,
-                version,
-            } = event
-            {
-                match interface.as_str() {
-                    "wl_compositor" => {
-                        state.compositor =
-                            Some(registry.bind::<WlCompositor, _, _>(name, version.min(5), qh, ()));
-                    }
-                    "xdg_wm_base" => {
-                        state.wm_base =
-                            Some(registry.bind::<XdgWmBase, _, _>(name, version.min(3), qh, ()));
-                    }
-                    "wl_seat" => {
-                        state.seat =
-                            Some(registry.bind::<WlSeat, _, _>(name, version.min(7), qh, ()));
-                    }
-                    "xdg_activation_v1" => {
-                        state.activation = Some(registry.bind::<XdgActivationV1, _, _>(
-                            name,
-                            version.min(1),
-                            qh,
-                            (),
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    impl Dispatch<WlCompositor, ()> for ActClient {
-        fn event(
-            _: &mut Self,
-            _: &WlCompositor,
-            _: wl_compositor::Event,
-            _: &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-        }
-    }
-    impl Dispatch<ClientWlSurface, ()> for ActClient {
-        fn event(
-            _: &mut Self,
-            _: &ClientWlSurface,
-            _: wl_surface::Event,
-            _: &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-        }
-    }
-    impl Dispatch<XdgWmBase, ()> for ActClient {
-        fn event(
-            _: &mut Self,
-            wm_base: &XdgWmBase,
-            event: xdg_wm_base::Event,
-            _: &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-            if let xdg_wm_base::Event::Ping { serial } = event {
-                wm_base.pong(serial);
-            }
-        }
-    }
-    impl Dispatch<XdgSurface, ()> for ActClient {
-        fn event(
-            _: &mut Self,
-            xdg_surface: &XdgSurface,
-            event: xdg_surface::Event,
-            _: &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-            if let xdg_surface::Event::Configure { serial } = event {
-                xdg_surface.ack_configure(serial);
-            }
-        }
-    }
-    impl Dispatch<XdgToplevel, ()> for ActClient {
-        fn event(
-            _: &mut Self,
-            _: &XdgToplevel,
-            _: xdg_toplevel::Event,
-            _: &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-        }
-    }
-    impl Dispatch<WlSeat, ()> for ActClient {
-        fn event(
-            _: &mut Self,
-            _: &WlSeat,
-            _: wl_seat::Event,
-            _: &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-        }
-    }
-    impl Dispatch<XdgActivationV1, ()> for ActClient {
-        fn event(
-            _: &mut Self,
-            _: &XdgActivationV1,
-            _: xdg_activation_v1::Event,
-            _: &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-        }
-    }
-    impl Dispatch<XdgActivationTokenV1, ()> for ActClient {
-        fn event(
-            state: &mut Self,
-            _: &XdgActivationTokenV1,
-            event: xdg_activation_token_v1::Event,
-            _: &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-            if let xdg_activation_token_v1::Event::Done { token } = event {
-                state.tokens.push(token);
-            }
+impl Activator {
+    fn connect(
+        display: &mut Display<KylverState>,
+        state: &mut KylverState,
+        data: ClientState,
+    ) -> Self {
+        let client = DesktopClient::connect(display, state, data);
+        let seat = client.bind(7);
+        let activation = client.bind(1);
+        Self {
+            client,
+            seat,
+            activation,
         }
     }
 
-    let mut display: Display<KylverState> = Display::new().expect("display");
-    let mut dh = display.handle();
-    let mut state = KylverState::new(
-        dh.clone(),
-        "kylver-xdg-activation-hardened".to_owned(),
-        Size::new(1280, 720),
-        false,
-        None,
-        None,
-        None,
-    )
-    .expect("init state");
-
-    let connect_client = |dh: &mut DisplayHandle,
-                          display: &mut Display<KylverState>,
-                          state: &mut KylverState,
-                          cs: ClientState| {
-        let (srv, cli) = UnixStream::pair().expect("pair");
-        let server_client = dh.insert_client(srv, Arc::new(cs)).expect("insert client");
-        let conn = Connection::from_socket(cli).expect("client conn");
-        let mut q = conn.new_event_queue::<ActClient>();
-        let qh = q.handle();
-        let mut c = ActClient::default();
-        let _reg = conn.display().get_registry(&qh, ());
-        conn.flush().expect("flush");
-        for _ in 0..4 {
-            display.dispatch_clients(state).expect("dispatch");
-            display.flush_clients().expect("flush server");
-            if let Some(guard) = q.prepare_read() {
-                let _ = guard.read();
-            }
-            q.dispatch_pending(&mut c).expect("dispatch client");
-            let _ = conn.flush();
+    fn submit(&self, surface: Option<&ClientSurface>, serial: Option<u32>) {
+        let token = self
+            .activation
+            .get_activation_token(&self.client.queue.handle(), ());
+        if let Some(serial) = serial {
+            token.set_serial(serial, &self.seat);
         }
-        (server_client.id(), conn, q, c)
-    };
-
-    let pump = |display: &mut Display<KylverState>,
-                state: &mut KylverState,
-                clients: &mut [(
-        &Connection,
-        &mut wayland_client::EventQueue<ActClient>,
-        &mut ActClient,
-    )]| {
-        for _ in 0..4 {
-            for (conn, _, _) in clients.iter() {
-                let _ = conn.flush();
-            }
-            display.dispatch_clients(state).expect("dispatch");
-            display.flush_clients().expect("flush server");
-            for (conn, q, c) in clients.iter_mut() {
-                if let Some(guard) = q.prepare_read() {
-                    let _ = guard.read();
-                }
-                q.dispatch_pending(*c).expect("dispatch client");
-                let _ = conn.flush();
-            }
+        if let Some(surface) = surface {
+            token.set_surface(surface);
         }
-    };
+        token.commit();
+    }
 
-    // Connect Client A (regular, window 1 on ws 1), Client B (regular, window 2 on ws 2),
-    // and Trusted Shell client.
-    let (cid_a, conn_a, mut q_a, mut c_a) =
-        connect_client(&mut dh, &mut display, &mut state, ClientState::default());
-    let (_cid_b, conn_b, mut q_b, mut c_b) =
-        connect_client(&mut dh, &mut display, &mut state, ClientState::default());
-    let (_cid_sh, conn_sh, mut q_sh, mut c_sh) = connect_client(
-        &mut dh,
-        &mut display,
-        &mut state,
-        ClientState::trusted_shell(),
-    );
+    fn receive(&mut self, display: &mut Display<KylverState>, state: &mut KylverState) -> String {
+        self.client.pump(display, state);
+        self.client
+            .events
+            .tokens
+            .pop()
+            .expect("activation token done")
+    }
 
-    // Create window 1 on workspace 1 (Client A).
-    let qh_a = q_a.handle();
-    let surf_a = c_a
-        .compositor
-        .as_ref()
-        .expect("comp A")
-        .create_surface(&qh_a, ());
-    let xdg_a = c_a
-        .wm_base
-        .as_ref()
-        .expect("wm A")
-        .get_xdg_surface(&surf_a, &qh_a, ());
-    let _top_a = xdg_a.get_toplevel(&qh_a, ());
-    surf_a.commit();
-    pump(
-        &mut display,
-        &mut state,
-        &mut [(&conn_a, &mut q_a, &mut c_a)],
-    );
-    let w1 = state.core.focused_window().expect("w1 mapped & focused");
-    assert_eq!(state.core.active_workspace(), 1);
+    fn flood(&mut self, display: &mut Display<KylverState>, state: &mut KylverState, count: usize) {
+        for _ in 0..count {
+            self.submit(None, None);
+        }
+        self.client.pump(display, state);
+        self.client.events.tokens.clear();
+    }
+}
 
-    // Switch to workspace 2 and create window 2 (Client B).
-    state.dispatch(Action::SwitchWorkspace(2));
-    let qh_b = q_b.handle();
-    let surf_b = c_b
-        .compositor
-        .as_ref()
-        .expect("comp B")
-        .create_surface(&qh_b, ());
-    let xdg_b = c_b
-        .wm_base
-        .as_ref()
-        .expect("wm B")
-        .get_xdg_surface(&surf_b, &qh_b, ());
-    let _top_b = xdg_b.get_toplevel(&qh_b, ());
-    surf_b.commit();
-    pump(
-        &mut display,
-        &mut state,
-        &mut [(&conn_b, &mut q_b, &mut c_b)],
-    );
-    let w2 = state.core.focused_window().expect("w2 mapped & focused");
-    assert_ne!(w1, w2);
-    assert_eq!(state.core.window(w2).expect("w2").workspace, 2);
+struct App {
+    owner: Activator,
+    window: ClientWindow,
+    id: WindowId,
+}
 
-    // Return to workspace 1 so w1 (Client A) is focused and w2 (Client B) is on hidden ws 2.
-    state.dispatch(Action::SwitchWorkspace(1));
-    state.dispatch(Action::FocusWindow { id: w1 });
-    assert_eq!(state.core.active_workspace(), 1);
-    assert_eq!(state.core.focused_window(), Some(w1));
+impl App {
+    fn map(display: &mut Display<KylverState>, state: &mut KylverState) -> Self {
+        let mut owner = Activator::connect(display, state, ClientState::default());
+        let window = owner.client.shell(5, 3).window();
+        let id = owner.client.map(display, state, &window);
+        assert_eq!(state.core.focused_window(), Some(id));
+        Self { owner, window, id }
+    }
 
-    let qh_sh = q_sh.handle();
+    fn token(
+        &mut self,
+        display: &mut Display<KylverState>,
+        state: &mut KylverState,
+        serial: Option<u32>,
+    ) -> String {
+        self.owner.submit(Some(&self.window.surface), serial);
+        self.owner.receive(display, state)
+    }
+}
 
-    // 1. REJECT (missing serial): Client B requests token without serial -> marks w2 urgent,
-    //    does NOT switch workspace or steal focus.
-    let tok_missing = c_b
-        .activation
-        .as_ref()
-        .expect("act B")
-        .get_activation_token(&qh_b, ());
-    tok_missing.set_surface(&surf_b);
-    tok_missing.commit();
-    pump(
-        &mut display,
-        &mut state,
-        &mut [(&conn_b, &mut q_b, &mut c_b)],
-    );
-    let tok_str = c_b.tokens.pop().expect("token done");
-    let verdict = state
-        .xdg_activation_state
-        .data_for_token(&XdgActivationToken::from(tok_str.clone()))
-        .and_then(|d| d.user_data.get::<ActivationTokenVerdict>())
-        .copied();
-    assert_eq!(verdict, Some(ActivationTokenVerdict { trusted: false }));
-    c_b.activation
-        .as_ref()
-        .expect("act B")
-        .activate(tok_str.clone(), &surf_b);
-    pump(
-        &mut display,
-        &mut state,
-        &mut [(&conn_b, &mut q_b, &mut c_b)],
-    );
-    assert_eq!(state.core.active_workspace(), 1);
-    assert_eq!(state.core.focused_window(), Some(w1));
-    assert!(state.core.window(w2).expect("w2").urgent);
-    // Token must have been consumed (single-use).
-    assert!(
-        state
+struct Activation {
+    display: Display<KylverState>,
+    state: KylverState,
+    source: App,
+    target: App,
+    shell: Activator,
+}
+
+impl Activation {
+    fn new() -> Self {
+        let (mut display, mut state) =
+            test_state("kylver-xdg-activation-hardened", Size::new(1280, 720));
+        let source = App::map(&mut display, &mut state);
+        assert_eq!(state.core.active_workspace(), 1);
+        state.dispatch(Action::SwitchWorkspace(2));
+        let target = App::map(&mut display, &mut state);
+        assert_ne!(source.id, target.id);
+        assert_eq!(state.core.window(target.id).expect("target").workspace, 2);
+        let shell = Activator::connect(&mut display, &mut state, ClientState::trusted_shell());
+        let mut scene = Self {
+            display,
+            state,
+            source,
+            target,
+            shell,
+        };
+        scene.focus_source();
+        scene
+    }
+
+    fn focus_source(&mut self) {
+        self.state.dispatch(Action::SwitchWorkspace(1));
+        self.state
+            .dispatch(Action::FocusWindow { id: self.source.id });
+        self.assert_source_focused();
+    }
+
+    fn assert_source_focused(&self) {
+        assert_eq!(self.state.core.active_workspace(), 1);
+        assert_eq!(self.state.core.focused_window(), Some(self.source.id));
+    }
+
+    fn source_serial(&mut self) -> u32 {
+        let serial = SERIAL_COUNTER.next_serial();
+        self.state.record_input_serial(
+            serial,
+            self.source.owner.client.server.id(),
+            Instant::now(),
+        );
+        serial.into()
+    }
+
+    fn present(&mut self, token: String) {
+        self.target
+            .owner
+            .activation
+            .activate(token, &self.target.window.surface);
+        self.target
+            .owner
+            .client
+            .pump(&mut self.display, &mut self.state);
+    }
+
+    fn expect_urgent(&mut self, token: String) {
+        self.present(token);
+        self.assert_source_focused();
+        assert!(
+            self.state
+                .core
+                .window(self.target.id)
+                .expect("target")
+                .urgent
+        );
+        self.state.dispatch(Action::SetUrgent {
+            id: self.target.id,
+            urgent: false,
+        });
+    }
+
+    fn expect_focus_switch(&mut self, token: String) {
+        self.present(token);
+        assert_eq!(self.state.core.active_workspace(), 2);
+        assert_eq!(self.state.core.focused_window(), Some(self.target.id));
+    }
+
+    fn hover_target(&mut self) {
+        let surface = self.state.windows[&self.target.id]
+            .wl_surface()
+            .expect("target surface");
+        let pointer = self.state.pointer.clone();
+        pointer.motion(
+            &mut self.state,
+            Some((FocusTarget::Wayland(surface), (0.0, 0.0).into())),
+            &MotionEvent {
+                location: (10.0, 10.0).into(),
+                serial: SERIAL_COUNTER.next_serial(),
+                time: 10,
+            },
+        );
+        pointer.frame(&mut self.state);
+    }
+
+    fn clear_hover(&mut self) {
+        let pointer = self.state.pointer.clone();
+        pointer.motion(
+            &mut self.state,
+            None,
+            &MotionEvent {
+                location: (0.0, 0.0).into(),
+                serial: SERIAL_COUNTER.next_serial(),
+                time: 11,
+            },
+        );
+        pointer.frame(&mut self.state);
+    }
+
+    fn assert_trusted(&self, token: &str, trusted: bool) {
+        let verdict = self
+            .state
             .xdg_activation_state
-            .data_for_token(&XdgActivationToken::from(tok_str))
-            .is_none()
-    );
+            .data_for_token(&XdgActivationToken::from(token.to_owned()))
+            .and_then(|data| data.user_data.get::<ActivationTokenVerdict>())
+            .copied();
+        assert_eq!(verdict, Some(ActivationTokenVerdict { trusted }));
+    }
 
-    // Clear urgency for next case.
-    state.dispatch(Action::SetUrgent {
-        id: w2,
-        urgent: false,
-    });
+    fn contains(&self, token: &str) -> bool {
+        self.state
+            .xdg_activation_state
+            .data_for_token(&XdgActivationToken::from(token.to_owned()))
+            .is_some()
+    }
 
-    // 2. REJECT (bogus serial from focused Client A): marks w2 urgent, no focus steal.
-    let tok_bogus = c_a
-        .activation
-        .as_ref()
-        .expect("act A")
-        .get_activation_token(&qh_a, ());
-    tok_bogus.set_serial(999_999, c_a.seat.as_ref().expect("seat A"));
-    tok_bogus.set_surface(&surf_a);
-    tok_bogus.commit();
-    pump(
-        &mut display,
-        &mut state,
-        &mut [(&conn_a, &mut q_a, &mut c_a)],
-    );
-    let bogus_str = c_a.tokens.pop().expect("bogus token");
-    c_b.activation
-        .as_ref()
-        .expect("act B")
-        .activate(bogus_str, &surf_b);
-    pump(
-        &mut display,
-        &mut state,
-        &mut [(&conn_b, &mut q_b, &mut c_b)],
-    );
-    assert_eq!(state.core.active_workspace(), 1);
-    assert_eq!(state.core.focused_window(), Some(w1));
-    assert!(state.core.window(w2).expect("w2").urgent);
-    state.dispatch(Action::SetUrgent {
-        id: w2,
-        urgent: false,
-    });
+    fn token_count(&self) -> usize {
+        self.state.xdg_activation_state.tokens().count()
+    }
 
-    // 3. REJECT (unfocused Client B presenting a valid recent seat input serial owned by A):
-    //    must be rejected -> urgent, no focus steal.
-    let fresh_serial = SERIAL_COUNTER.next_serial();
-    state.record_input_serial(fresh_serial, cid_a.clone(), Instant::now());
-    let tok_unfocused = c_b
-        .activation
-        .as_ref()
-        .expect("act B")
-        .get_activation_token(&qh_b, ());
-    tok_unfocused.set_serial(u32::from(fresh_serial), c_b.seat.as_ref().expect("seat B"));
-    tok_unfocused.set_surface(&surf_b);
-    tok_unfocused.commit();
-    pump(
-        &mut display,
-        &mut state,
-        &mut [(&conn_b, &mut q_b, &mut c_b)],
-    );
-    let unfoc_str = c_b.tokens.pop().expect("unfocused token");
-    c_b.activation
-        .as_ref()
-        .expect("act B")
-        .activate(unfoc_str, &surf_b);
-    pump(
-        &mut display,
-        &mut state,
-        &mut [(&conn_b, &mut q_b, &mut c_b)],
-    );
-    assert_eq!(state.core.active_workspace(), 1);
-    assert_eq!(state.core.focused_window(), Some(w1));
-    assert!(state.core.window(w2).expect("w2").urgent);
-    state.dispatch(Action::SetUrgent {
-        id: w2,
-        urgent: false,
-    });
+    fn untrusted_count(&self) -> usize {
+        self.state
+            .xdg_activation_state
+            .tokens()
+            .filter(|(_, data)| KylverState::token_is_untrusted_client(data))
+            .count()
+    }
 
-    // 3b. REJECT (cross-client serial theft via pointer hover): even if pointer focus hovers
-    //     over Client B's surface while Client A owns `fresh_serial`, submitting Client A's
-    //     serial from Client B MUST still be rejected and marked urgent (never steal focus).
-    let w2_server_surf = state
-        .windows
-        .get(&w2)
-        .and_then(|w| match w {
-            ManagedWindow::Wayland(t) => Some(t.wl_surface().clone()),
-            ManagedWindow::X11(_) => None,
-        })
-        .expect("w2 server surface");
-    let pointer_handle = state.pointer.clone();
-    let hover_serial = SERIAL_COUNTER.next_serial();
-    pointer_handle.motion(
-        &mut state,
-        Some((FocusTarget::Wayland(w2_server_surf), (0.0, 0.0).into())),
-        &MotionEvent {
-            location: (10.0, 10.0).into(),
-            serial: hover_serial,
-            time: 10,
-        },
-    );
-    pointer_handle.frame(&mut state);
-    let tok_stolen = c_b
-        .activation
-        .as_ref()
-        .expect("act B")
-        .get_activation_token(&qh_b, ());
-    tok_stolen.set_serial(u32::from(fresh_serial), c_b.seat.as_ref().expect("seat B"));
-    tok_stolen.set_surface(&surf_b);
-    tok_stolen.commit();
-    pump(
-        &mut display,
-        &mut state,
-        &mut [(&conn_b, &mut q_b, &mut c_b)],
-    );
-    let stolen_str = c_b.tokens.pop().expect("stolen-serial token");
-    let stolen_verdict = state
-        .xdg_activation_state
-        .data_for_token(&XdgActivationToken::from(stolen_str.clone()))
-        .and_then(|d| d.user_data.get::<ActivationTokenVerdict>())
-        .copied();
-    assert_eq!(
-        stolen_verdict,
-        Some(ActivationTokenVerdict { trusted: false }),
-        "hovered Client B submitting Client A's serial must receive trusted=false"
-    );
-    c_b.activation
-        .as_ref()
-        .expect("act B")
-        .activate(stolen_str, &surf_b);
-    pump(
-        &mut display,
-        &mut state,
-        &mut [(&conn_b, &mut q_b, &mut c_b)],
-    );
-    assert_eq!(state.core.active_workspace(), 1);
-    assert_eq!(state.core.focused_window(), Some(w1));
-    assert!(state.core.window(w2).expect("w2").urgent);
-    state.dispatch(Action::SetUrgent {
-        id: w2,
-        urgent: false,
-    });
-    // Clear pointer hover before proceeding.
-    pointer_handle.motion(
-        &mut state,
-        None,
-        &MotionEvent {
-            location: (0.0, 0.0).into(),
-            serial: SERIAL_COUNTER.next_serial(),
-            time: 11,
-        },
-    );
-    pointer_handle.frame(&mut state);
+    fn shell_token(&mut self) -> String {
+        self.shell.submit(None, None);
+        self.shell.receive(&mut self.display, &mut self.state)
+    }
+}
 
-    // 4. ACCEPT (focused Client A presenting a valid recent seat input serial):
-    //    switches to ws 2 and focuses w2!
-    let tok_valid = c_a
-        .activation
-        .as_ref()
-        .expect("act A")
-        .get_activation_token(&qh_a, ());
-    tok_valid.set_serial(u32::from(fresh_serial), c_a.seat.as_ref().expect("seat A"));
-    tok_valid.set_surface(&surf_a);
-    tok_valid.commit();
-    pump(
-        &mut display,
-        &mut state,
-        &mut [(&conn_a, &mut q_a, &mut c_a)],
-    );
-    let valid_str = c_a.tokens.pop().expect("valid token");
-    let valid_verdict = state
-        .xdg_activation_state
-        .data_for_token(&XdgActivationToken::from(valid_str.clone()))
-        .and_then(|d| d.user_data.get::<ActivationTokenVerdict>())
-        .copied();
-    assert_eq!(
-        valid_verdict,
-        Some(ActivationTokenVerdict { trusted: true })
-    );
-    c_b.activation
-        .as_ref()
-        .expect("act B")
-        .activate(valid_str.clone(), &surf_b);
-    pump(
-        &mut display,
-        &mut state,
-        &mut [(&conn_b, &mut q_b, &mut c_b)],
-    );
-    assert_eq!(state.core.active_workspace(), 2);
-    assert_eq!(state.core.focused_window(), Some(w2));
+#[test]
+fn missing_or_bogus_activation_serial_only_marks_target_urgent() {
+    let mut scene = Activation::new();
+    let missing = scene
+        .target
+        .token(&mut scene.display, &mut scene.state, None);
+    scene.assert_trusted(&missing, false);
+    scene.expect_urgent(missing.clone());
+    assert!(!scene.contains(&missing), "rejected token must be consumed");
 
-    // 5. SINGLE-USE REPLAY: switch back to ws 1 and replay `valid_str` -> ignored!
-    state.dispatch(Action::SwitchWorkspace(1));
-    state.dispatch(Action::FocusWindow { id: w1 });
-    c_b.activation
-        .as_ref()
-        .expect("act B")
-        .activate(valid_str, &surf_b);
-    pump(
-        &mut display,
-        &mut state,
-        &mut [(&conn_b, &mut q_b, &mut c_b)],
-    );
-    assert_eq!(state.core.active_workspace(), 1);
-    assert_eq!(state.core.focused_window(), Some(w1));
-    assert!(!state.core.window(w2).expect("w2").urgent);
+    let bogus = scene
+        .source
+        .token(&mut scene.display, &mut scene.state, Some(999_999));
+    scene.expect_urgent(bogus);
+}
 
-    // 6. ACCEPT (trusted shell without serial): switches to ws 2 and focuses w2!
-    let tok_shell = c_sh
-        .activation
-        .as_ref()
-        .expect("act shell")
-        .get_activation_token(&qh_sh, ());
-    tok_shell.commit();
-    pump(
-        &mut display,
-        &mut state,
-        &mut [(&conn_sh, &mut q_sh, &mut c_sh)],
-    );
-    let shell_str = c_sh.tokens.pop().expect("shell token");
-    c_b.activation
-        .as_ref()
-        .expect("act B")
-        .activate(shell_str, &surf_b);
-    pump(
-        &mut display,
-        &mut state,
-        &mut [(&conn_b, &mut q_b, &mut c_b)],
-    );
-    assert_eq!(state.core.active_workspace(), 2);
-    assert_eq!(state.core.focused_window(), Some(w2));
+#[test]
+fn only_the_focused_serial_owner_can_activate_and_only_once() {
+    let mut scene = Activation::new();
+    let serial = scene.source_serial();
+    let unfocused = scene
+        .target
+        .token(&mut scene.display, &mut scene.state, Some(serial));
+    scene.expect_urgent(unfocused);
 
-    // 7. ACCEPT (compositor external token via `mint_external_activation_token`):
-    state.dispatch(Action::SwitchWorkspace(1));
-    state.dispatch(Action::FocusWindow { id: w1 });
-    let ext_token = state.mint_external_activation_token(Some("org.example.App".to_owned()));
-    c_b.activation
-        .as_ref()
-        .expect("act B")
-        .activate(ext_token, &surf_b);
-    pump(
-        &mut display,
-        &mut state,
-        &mut [(&conn_b, &mut q_b, &mut c_b)],
-    );
-    assert_eq!(state.core.active_workspace(), 2);
-    assert_eq!(state.core.focused_window(), Some(w2));
+    // Pointer focus alone cannot authorize a serial delivered to another client.
+    scene.hover_target();
+    let stolen = scene
+        .target
+        .token(&mut scene.display, &mut scene.state, Some(serial));
+    scene.assert_trusted(&stolen, false);
+    scene.expect_urgent(stolen);
+    scene.clear_hover();
 
-    // 8. REJECT (stale token older than MAX_ACTIVATION_TOKEN_AGE): marks w2 urgent!
-    state.dispatch(Action::SwitchWorkspace(1));
-    state.dispatch(Action::FocusWindow { id: w1 });
+    let valid = scene
+        .source
+        .token(&mut scene.display, &mut scene.state, Some(serial));
+    scene.assert_trusted(&valid, true);
+    scene.expect_focus_switch(valid.clone());
+    scene.focus_source();
+    scene.present(valid);
+    scene.assert_source_focused();
+    assert!(
+        !scene
+            .state
+            .core
+            .window(scene.target.id)
+            .expect("target")
+            .urgent
+    );
+}
+
+#[test]
+fn shell_and_fresh_external_tokens_switch_focus_without_a_serial() {
+    let mut scene = Activation::new();
+    let shell = scene.shell_token();
+    scene.expect_focus_switch(shell);
+    scene.focus_source();
+    let external = scene
+        .state
+        .mint_external_activation_token(Some("org.example.App".to_owned()));
+    scene.expect_focus_switch(external);
+    scene.focus_source();
     let stale_data = XdgActivationTokenData {
         timestamp: Instant::now()
             .checked_sub(MAX_ACTIVATION_TOKEN_AGE + Duration::from_secs(2))
             .expect("stale timestamp"),
         ..XdgActivationTokenData::default()
     };
-    let stale_tok = state
+    let stale_tok = scene
+        .state
         .xdg_activation_state
         .create_external_token(stale_data)
         .0
         .as_str()
         .to_owned();
-    c_b.activation
-        .as_ref()
-        .expect("act B")
-        .activate(stale_tok, &surf_b);
-    pump(
-        &mut display,
-        &mut state,
-        &mut [(&conn_b, &mut q_b, &mut c_b)],
-    );
-    assert_eq!(state.core.active_workspace(), 1);
-    assert_eq!(state.core.focused_window(), Some(w1));
-    assert!(state.core.window(w2).expect("w2").urgent);
-    state.dispatch(Action::SetUrgent {
-        id: w2,
-        urgent: false,
-    });
+    scene.expect_urgent(stale_tok);
+}
 
-    // 9. SESSION LOCK RESPECT: external token while locked must NOT switch workspace or focus.
-    state.dispatch(Action::LockSession);
-    assert!(state.core.is_locked());
-    let lock_ext_tok = state.mint_external_activation_token(None);
-    c_b.activation
-        .as_ref()
-        .expect("act B")
-        .activate(lock_ext_tok.clone(), &surf_b);
-    pump(
-        &mut display,
-        &mut state,
-        &mut [(&conn_b, &mut q_b, &mut c_b)],
-    );
-    assert_eq!(state.core.active_workspace(), 1);
-    assert_eq!(state.core.focused_window(), None);
+#[test]
+fn session_lock_consumes_external_token_without_switching_focus() {
+    let mut scene = Activation::new();
+    scene.state.dispatch(Action::LockSession);
+    assert!(scene.state.core.is_locked());
+    let token = scene.state.mint_external_activation_token(None);
+    scene.present(token.clone());
+    assert_eq!(scene.state.core.active_workspace(), 1);
+    assert_eq!(scene.state.core.focused_window(), None);
     assert!(
-        state
-            .xdg_activation_state
-            .data_for_token(&XdgActivationToken::from(lock_ext_tok))
-            .is_none(),
+        !scene.contains(&token),
         "token used while locked must still be consumed"
     );
-    state.dispatch(Action::SessionUnlocked);
-    assert_eq!(state.core.active_workspace(), 1);
-    assert_eq!(state.core.focused_window(), Some(w1));
+    scene.state.dispatch(Action::SessionUnlocked);
+    scene.assert_source_focused();
+}
 
-    // 10. QUOTAS & ANTI-STARVATION:
-    //     (a) Single client spamming untrusted tokens is bounded to MAX_ACTIVATION_TOKENS_PER_CLIENT.
-    //     (b) Multi-client 128-token untrusted flood is bounded to MAX_UNTRUSTED_ACTIVATION_TOKENS
-    //         and NEVER evicts a SpawnProcess external token or starves focused Client A.
-    //     (c) Even when the full MAX_ACTIVATION_TOKENS (128) pool is saturated, focused Client A,
-    //         trusted shell, and mint_external_activation_token all evict oldest untrusted
-    //         tokens first while preserving the SpawnProcess external token.
-    state.xdg_activation_state.retain_tokens(|_, _| false);
-    let protected_ext = state.mint_external_activation_token(Some("org.kylver.App".to_owned()));
-
-    // (a) Single spamming client (Client B) capped at MAX_ACTIVATION_TOKENS_PER_CLIENT (16).
-    for _ in 0..(MAX_ACTIVATION_TOKENS_PER_CLIENT + 12) {
-        let tok = c_b
-            .activation
-            .as_ref()
-            .expect("act B")
-            .get_activation_token(&qh_b, ());
-        tok.commit();
-    }
-    pump(
-        &mut display,
-        &mut state,
-        &mut [(&conn_b, &mut q_b, &mut c_b)],
+fn flood_untrusted_clients(scene: &mut Activation, protected: &str) -> Vec<Activator> {
+    scene.target.owner.flood(
+        &mut scene.display,
+        &mut scene.state,
+        MAX_ACTIVATION_TOKENS_PER_CLIENT + 12,
     );
-    assert_eq!(
-        state.xdg_activation_state.tokens().count(),
-        1 + MAX_ACTIVATION_TOKENS_PER_CLIENT,
-        "single regular client must be capped at MAX_ACTIVATION_TOKENS_PER_CLIENT plus external token"
-    );
-    assert!(
-        state
-            .xdg_activation_state
-            .data_for_token(&XdgActivationToken::from(protected_ext.clone()))
-            .is_some(),
-        "single-client spam must never evict SpawnProcess external token"
-    );
-
-    // (b) 8 additional untrusted spamming clients x 16 = 128 more untrusted tokens ->
-    //     total untrusted tokens capped at MAX_UNTRUSTED_ACTIVATION_TOKENS (64).
-    let mut flood_clients = Vec::new();
+    assert_eq!(scene.token_count(), 1 + MAX_ACTIVATION_TOKENS_PER_CLIENT);
+    assert!(scene.contains(protected));
+    let mut clients = Vec::new();
     for _ in 0..8 {
-        let (_, conn_f, mut q_f, mut c_f) =
-            connect_client(&mut dh, &mut display, &mut state, ClientState::default());
-        let qh_f = q_f.handle();
-        for _ in 0..MAX_ACTIVATION_TOKENS_PER_CLIENT {
-            let tok = c_f
-                .activation
-                .as_ref()
-                .expect("act flood")
-                .get_activation_token(&qh_f, ());
-            tok.commit();
-        }
-        pump(
-            &mut display,
-            &mut state,
-            &mut [(&conn_f, &mut q_f, &mut c_f)],
+        let mut client =
+            Activator::connect(&mut scene.display, &mut scene.state, ClientState::default());
+        client.flood(
+            &mut scene.display,
+            &mut scene.state,
+            MAX_ACTIVATION_TOKENS_PER_CLIENT,
         );
-        flood_clients.push((conn_f, q_f, c_f));
+        clients.push(client);
     }
-    let untrusted_after_flood = state
-        .xdg_activation_state
-        .tokens()
-        .filter(|(_, d)| KylverState::token_is_untrusted_client(d))
-        .count();
-    assert_eq!(
-        untrusted_after_flood, MAX_UNTRUSTED_ACTIVATION_TOKENS,
-        "coordinated untrusted flood must be capped at MAX_UNTRUSTED_ACTIVATION_TOKENS"
-    );
-    assert!(
-        state
-            .xdg_activation_state
-            .data_for_token(&XdgActivationToken::from(protected_ext.clone()))
-            .is_some(),
-        "coordinated 128-token untrusted flood must never evict SpawnProcess external token"
-    );
+    assert_eq!(scene.untrusted_count(), MAX_UNTRUSTED_ACTIVATION_TOKENS);
+    assert!(scene.contains(protected));
+    clients
+}
 
-    // (c) Saturate the remaining slots with trusted shell tokens so the pool hits 128,
-    //     then verify focused Client A with a valid serial AND trusted shell AND
-    //     mint_external_activation_token all succeed by evicting untrusted tokens first.
-    while state.xdg_activation_state.tokens().count() < MAX_ACTIVATION_TOKENS {
-        let tok = c_sh
-            .activation
-            .as_ref()
-            .expect("act shell")
-            .get_activation_token(&qh_sh, ());
-        tok.commit();
-        pump(
-            &mut display,
-            &mut state,
-            &mut [(&conn_sh, &mut q_sh, &mut c_sh)],
-        );
+#[test]
+fn activation_caps_evict_untrusted_tokens_before_external_tokens() {
+    let mut scene = Activation::new();
+    scene.state.xdg_activation_state.retain_tokens(|_, _| false);
+    let protected = scene
+        .state
+        .mint_external_activation_token(Some("org.kylver.App".to_owned()));
+    let _flood_clients = flood_untrusted_clients(&mut scene, &protected);
+
+    // Bound the fill so a regression in trusted admission fails rather than hanging.
+    for _ in scene.token_count()..MAX_ACTIVATION_TOKENS {
+        scene.shell_token();
     }
-    assert_eq!(
-        state.xdg_activation_state.tokens().count(),
-        MAX_ACTIVATION_TOKENS
-    );
+    assert_eq!(scene.token_count(), MAX_ACTIVATION_TOKENS);
 
-    let flood_serial_a = SERIAL_COUNTER.next_serial();
-    state.record_input_serial(flood_serial_a, cid_a.clone(), Instant::now());
-    let tok_focused_at_cap = c_a
-        .activation
-        .as_ref()
-        .expect("act A")
-        .get_activation_token(&qh_a, ());
-    tok_focused_at_cap.set_serial(
-        u32::from(flood_serial_a),
-        c_a.seat.as_ref().expect("seat A"),
-    );
-    tok_focused_at_cap.set_surface(&surf_a);
-    tok_focused_at_cap.commit();
-    pump(
-        &mut display,
-        &mut state,
-        &mut [(&conn_a, &mut q_a, &mut c_a)],
-    );
-    let focused_cap_str = c_a.tokens.pop().expect("focused client A token at cap");
-    assert_eq!(
-        state.xdg_activation_state.tokens().count(),
-        MAX_ACTIVATION_TOKENS
-    );
-    assert_eq!(
-        state
-            .xdg_activation_state
-            .data_for_token(&XdgActivationToken::from(focused_cap_str))
-            .and_then(|d| d.user_data.get::<ActivationTokenVerdict>())
-            .copied(),
-        Some(ActivationTokenVerdict { trusted: true }),
-        "focused regular client must not be starved by untrusted flood at global cap"
-    );
-    assert!(
-        state
-            .xdg_activation_state
-            .data_for_token(&XdgActivationToken::from(protected_ext.clone()))
-            .is_some(),
-        "focused client eviction must evict untrusted tokens before SpawnProcess external tokens"
-    );
+    let serial = scene.source_serial();
+    let focused = scene
+        .source
+        .token(&mut scene.display, &mut scene.state, Some(serial));
+    scene.assert_trusted(&focused, true);
+    assert_eq!(scene.token_count(), MAX_ACTIVATION_TOKENS);
+    assert!(scene.contains(&protected));
 
-    let second_ext = state.mint_external_activation_token(Some("org.kylver.Second".to_owned()));
-    assert_eq!(
-        state.xdg_activation_state.tokens().count(),
-        MAX_ACTIVATION_TOKENS
-    );
-    assert!(
-        state
-            .xdg_activation_state
-            .data_for_token(&XdgActivationToken::from(second_ext))
-            .is_some()
-    );
-    assert!(
-        state
-            .xdg_activation_state
-            .data_for_token(&XdgActivationToken::from(protected_ext.clone()))
-            .is_some(),
-        "mint_external_activation_token must evict untrusted tokens before existing external tokens"
-    );
+    let external = scene
+        .state
+        .mint_external_activation_token(Some("org.kylver.Second".to_owned()));
+    assert_eq!(scene.token_count(), MAX_ACTIVATION_TOKENS);
+    assert!(scene.contains(&external));
+    assert!(scene.contains(&protected));
 
-    let tok_shell_at_cap = c_sh
-        .activation
-        .as_ref()
-        .expect("act shell")
-        .get_activation_token(&qh_sh, ());
-    tok_shell_at_cap.commit();
-    pump(
-        &mut display,
-        &mut state,
-        &mut [(&conn_sh, &mut q_sh, &mut c_sh)],
-    );
-    let shell_cap_str = c_sh.tokens.pop().expect("shell token at cap");
-    assert_eq!(
-        state.xdg_activation_state.tokens().count(),
-        MAX_ACTIVATION_TOKENS
-    );
-    assert!(
-        state
-            .xdg_activation_state
-            .data_for_token(&XdgActivationToken::from(shell_cap_str))
-            .is_some(),
-        "trusted shell token must evict oldest untrusted token when pool is saturated"
-    );
-    assert!(
-        state
-            .xdg_activation_state
-            .data_for_token(&XdgActivationToken::from(protected_ext))
-            .is_some()
-    );
-    drop(flood_clients);
+    let shell = scene.shell_token();
+    assert_eq!(scene.token_count(), MAX_ACTIVATION_TOKENS);
+    assert!(scene.contains(&shell));
+    assert!(scene.contains(&protected));
 }
