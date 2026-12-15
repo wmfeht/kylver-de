@@ -4,11 +4,12 @@
 
 use kylver_tokens::{SemanticTokens, SurfaceEffectsTokens, TransparencyTokens, clamp_roundness};
 use rune::{Color, El, Shadow, TextStyle};
-use rune_kit::{Kit, PaletteFocus, PaletteSeed, Radius, StateColors};
+use rune_kit::{Kit, Radius};
 
 use crate::clamp_unit;
 use crate::icons::{self, IconName};
-use crate::to_rune_color;
+
+mod palette;
 
 #[inline]
 const fn finite_or(value: f32, fallback: f32) -> f32 {
@@ -284,7 +285,7 @@ impl Transparency {
     /// are configured.
     #[must_use]
     pub fn apply_backdrop(self, el: El) -> El {
-        if self.frosted_glass && self.backdrop_blur.is_finite() && self.backdrop_blur > 0.0 {
+        if self.frosted_glass && finite_non_neg(self.backdrop_blur) > 0.0 {
             el.backdrop_blur(self.backdrop_blur)
         } else {
             el
@@ -408,25 +409,29 @@ impl ShellBorderSpec {
             return el;
         }
         el = match self.paint {
+            ShellBorderPaint::Solid(color) if self.is_uniform() => el.border(max_w, color),
             ShellBorderPaint::Solid(color) => {
-                if self.is_uniform() {
-                    el.border(max_w, color)
-                } else {
-                    el.border_sides(self.widths.map(finite_non_neg), color)
-                }
+                el.border_sides(self.widths.map(finite_non_neg), color)
             }
             ShellBorderPaint::Gradient { top, bottom } => el.border_gradient(max_w, top, bottom),
         };
-        if let Some(dash) = self.dash {
-            let d = finite_non_neg(dash.dash);
-            let g = finite_non_neg(dash.gap);
-            if d > 0.0 && g > 0.0 {
-                el = el
-                    .border_dash(d, g)
-                    .border_dash_phase(finite_or(dash.phase, 0.0));
-            }
+        match self.dash {
+            Some(dash) => dash.apply_to(el),
+            None => el,
         }
-        el
+    }
+}
+
+impl ShellBorderDash {
+    fn apply_to(self, el: El) -> El {
+        let dash = finite_non_neg(self.dash);
+        let gap = finite_non_neg(self.gap);
+        if dash > 0.0 && gap > 0.0 {
+            el.border_dash(dash, gap)
+                .border_dash_phase(finite_or(self.phase, 0.0))
+        } else {
+            el
+        }
     }
 }
 
@@ -470,12 +475,14 @@ impl ShellShadowSpec {
         if self.inset || clamp_unit(self.color.a, 0.0) <= 1e-4 {
             return 0.0;
         }
-        let b = finite_non_neg(self.blur);
-        let s = finite_non_neg(self.spread);
-        let ox = finite_or(self.x, 0.0).abs();
-        let oy = finite_or(self.y, 0.0).abs();
-        (b * 1.5 + s + ox.max(oy)).max(0.0)
+        shadow_extent(self.blur, self.spread, self.x, self.y).max(0.0)
     }
+}
+
+fn shadow_extent(blur: f32, spread: f32, x: f32, y: f32) -> f32 {
+    let ox = finite_or(x, 0.0).abs();
+    let oy = finite_or(y, 0.0).abs();
+    finite_non_neg(blur) * 1.5 + finite_non_neg(spread) + ox.max(oy)
 }
 
 /// Resolved window-decoration chrome spec attached to [`KylverLook`] for shell surfaces
@@ -602,29 +609,10 @@ impl SurfaceEffects {
         if !self.glow_on && !self.shadow_on {
             return 0.0;
         }
-        let extent = |blur: f32, spread: f32, offset_x: f32, offset_y: f32| -> f32 {
-            let b = if blur.is_finite() { blur.max(0.0) } else { 0.0 };
-            let s = if spread.is_finite() {
-                spread.max(0.0)
-            } else {
-                0.0
-            };
-            let ox = if offset_x.is_finite() {
-                offset_x.abs()
-            } else {
-                0.0
-            };
-            let oy = if offset_y.is_finite() {
-                offset_y.abs()
-            } else {
-                0.0
-            };
-            b * 1.5 + s + ox.max(oy)
-        };
 
         let mut max_ext = 0.0_f32;
         if self.glow_on {
-            max_ext = max_ext.max(extent(
+            max_ext = max_ext.max(shadow_extent(
                 self.glow_blur,
                 self.glow_spread,
                 self.glow_offset_x,
@@ -632,7 +620,7 @@ impl SurfaceEffects {
             ));
         }
         if self.shadow_on {
-            max_ext = max_ext.max(extent(
+            max_ext = max_ext.max(shadow_extent(
                 self.shadow_blur,
                 self.shadow_spread,
                 self.shadow_offset_x,
@@ -756,141 +744,6 @@ impl KylverLook {
         Self::from_tokens_with_focus(tokens, true)
     }
 
-    /// Derives a complete [`KylverLook`] from [`SemanticTokens`] and explicit window focus state.
-    #[must_use]
-    pub fn from_tokens_with_focus(tokens: &SemanticTokens, focused: bool) -> Self {
-        let norm = tokens.clone().normalized();
-        let roundness = clamp_roundness(norm.roundness);
-
-        let bg_base = to_rune_color(norm.surface.base);
-        let bg_raised = to_rune_color(norm.surface.raised);
-        let bg_bar = to_rune_color(norm.surface.bar);
-        let bg_elevated = to_rune_color(norm.surface.elevated);
-        let bg_overlay = to_rune_color(norm.surface.overlay);
-        let bg_scrim = to_rune_color(norm.surface.scrim);
-        let accent = to_rune_color(norm.surface.accent);
-
-        let border_subtle = to_rune_color(norm.border.subtle);
-        let border_base = to_rune_color(norm.border.base);
-        let border_accent = to_rune_color(norm.border.accent);
-        let border_danger = to_rune_color(norm.border.danger);
-
-        let text_strong = to_rune_color(norm.text.strong);
-        let text_base = to_rune_color(norm.text.base);
-        let text_muted = to_rune_color(norm.text.muted);
-        let text_accent = to_rune_color(norm.text.accent);
-        let text_danger = to_rune_color(norm.text.danger);
-        let text_warning = to_rune_color(norm.text.warning);
-        let text_success = to_rune_color(norm.text.success);
-
-        let mut kit = map_kit(
-            &norm,
-            bg_base,
-            bg_raised,
-            bg_elevated,
-            bg_scrim,
-            accent,
-            border_subtle,
-            border_base,
-            border_accent,
-            border_danger,
-            text_strong,
-            text_base,
-            text_muted,
-            text_accent,
-            text_danger,
-            text_warning,
-            text_success,
-        );
-        kit.radius = scale_radii(BASE_RADIUS, roundness);
-
-        let transparency = Transparency::from_tokens(&norm.transparency, norm.is_light, focused);
-        if transparency.enabled {
-            apply_transparency(&mut kit, transparency);
-        }
-
-        // Canonical unscaled base ramp matching `kit.ty` so callers scaling via
-        // `PanelStyle::font_scale` (or `look.font_scale()`) scale each style exactly once.
-        let ty = Ramp {
-            title: TextStyle {
-                size: 14.0,
-                weight: 600.0,
-                ..kit.ty.ui
-            }
-            .lh(20.0),
-            heading: TextStyle {
-                size: 11.0,
-                weight: 600.0,
-                tracking: 1.2,
-                ..kit.ty.small_medium
-            }
-            .lh(16.0),
-        };
-
-        let space = Space {
-            xxs: (norm.space.xs * 0.5).max(1.0),
-            xs: norm.space.xs,
-            sm: norm.space.sm,
-            md: norm.space.md,
-            lg: norm.space.lg,
-            xl: norm.space.xl,
-            xxl: norm.space.xl * 1.5,
-            bar_height: norm.space.bar_height,
-        };
-
-        let tile_alpha = if transparency.enabled {
-            (0.72 * transparency.overlay_opacity).clamp(0.0, 1.0)
-        } else {
-            0.72
-        };
-        let fill = Fills {
-            muted: bg_elevated,
-            highlight: kit.alpha(accent, 0.18),
-            panel_scrim: bg_scrim,
-            tile: kit.alpha(bg_elevated, tile_alpha),
-            folder_header: kit.alpha(accent, 0.11),
-        };
-
-        let effects = SurfaceEffects::from_tokens(&norm.effects, accent, norm.is_light);
-        let families = Families::new(norm.typography.sans, norm.typography.mono);
-
-        Self {
-            name: norm.name,
-            is_light: norm.is_light,
-            kit,
-            bg_base,
-            bg_raised,
-            bg_bar,
-            bg_elevated,
-            bg_overlay,
-            bg_scrim,
-            accent,
-            border_subtle,
-            border_base,
-            border_accent,
-            border_danger,
-            text_strong,
-            text_base,
-            text_muted,
-            text_accent,
-            text_danger,
-            text_warning,
-            text_success,
-            families,
-            base_font_size: norm.typography.base_size,
-            base_radius: norm.base_radius,
-            roundness,
-            animations: norm.motion.animations_enabled,
-            space,
-            ty,
-            fill,
-            effects,
-            transparency,
-            scrollbar_hover_width: Some(8.0),
-            decoration: None,
-        }
-    }
-
     /// Scales a base corner radius by [`Self::roundness`] (`0–200%`), clamping negative or
     /// non-finite values to `0.0`.
     #[must_use]
@@ -962,12 +815,10 @@ impl KylverLook {
     ///   (#63) or `effects.shell_inherit_decorations` (#92) is enabled.
     #[must_use]
     pub fn active_bar_decoration_effects(&self, floating: bool) -> Option<&ShellDecorationChrome> {
-        if self.effects.bar_decoration_effects
-            || (floating && self.effects.shell_inherit_decorations)
-        {
+        if self.effects.bar_decoration_effects {
             self.decoration.as_ref()
         } else {
-            None
+            self.active_bar_decoration_border(floating)
         }
     }
 
@@ -1036,183 +887,6 @@ impl KylverLook {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "maps pre-converted linear SemanticTokens channels onto rune_kit::Palette"
-)]
-fn map_kit(
-    tokens: &SemanticTokens,
-    bg_base: Color,
-    bg_raised: Color,
-    bg_elevated: Color,
-    bg_scrim: Color,
-    accent: Color,
-    border_subtle: Color,
-    border_base: Color,
-    border_accent: Color,
-    border_danger: Color,
-    text_strong: Color,
-    text_base: Color,
-    text_muted: Color,
-    text_accent: Color,
-    text_danger: Color,
-    text_warning: Color,
-    text_success: Color,
-) -> Kit {
-    let mut kit = Kit::from_palette_focus(
-        PaletteSeed {
-            bg: bg_base,
-            fg: text_base,
-            accent,
-        },
-        PaletteFocus::Accent,
-    );
-    let raised = Kit::from_palette(PaletteSeed {
-        bg: bg_raised,
-        fg: text_base,
-        accent,
-    })
-    .c;
-
-    let a = |c: Color, alpha: f32| kit.alpha(c, clamp_unit(c.a, 1.0) * clamp_unit(alpha, 1.0));
-    let mut p = kit.c;
-
-    p.page = bg_base;
-    p.bg_base = bg_base;
-    p.bg_deep = bg_raised;
-    p.layer_01 = bg_raised;
-    p.layer_02 = bg_elevated;
-    p.layer_03 = raised.layer_02;
-    p.layer_04 = raised.layer_03;
-    p.surface_raised = bg_raised;
-    p.surface_raised_base = bg_raised;
-    p.surface_weak = bg_raised;
-
-    p.bg_button_neutral = bg_elevated;
-    p.surface_base = bg_elevated;
-    p.surface_disabled = a(bg_elevated, 0.35);
-    p.scrim = bg_scrim;
-
-    p.bg_accent = accent;
-    p.text_accent = text_accent;
-    p.icon_accent = text_accent;
-    p.border_active = border_accent;
-    p.border_focus = border_accent;
-    p.hover = a(accent, 0.14);
-    p.surface_hover = p.hover;
-    p.surface_raised_hover = p.hover;
-    p.pressed = a(accent, 0.22);
-
-    p.border_muted = border_subtle;
-    p.border_base = border_base;
-    p.border_strong = border_base;
-    p.border_weak = border_base;
-    p.border_disabled = a(border_subtle, 0.45);
-    p.border_hover = a(border_accent, 0.68);
-    p.std_border = border_base;
-
-    p.text_strong = text_strong;
-    p.text_base = text_base;
-    p.std_text = text_base;
-    p.icon_base = text_base;
-    p.std_icon_strong = text_strong;
-
-    p.text_muted = text_muted;
-    p.text_weak = text_muted;
-    p.text_faint = a(text_muted, 0.72);
-    p.icon_muted = text_muted;
-    p.icon_faint = a(text_muted, 0.72);
-    p.icon_weaker = a(text_muted, 0.58);
-    p.std_icon = text_muted;
-
-    let inverse = contrasting_ink(accent, bg_base, text_strong);
-    for c in [
-        &mut p.text_inverse,
-        &mut p.text_contrast,
-        &mut p.text_invert_strong,
-        &mut p.icon_inverse,
-        &mut p.icon_contrast,
-        &mut p.std_icon_invert,
-        &mut p.submit_fg,
-        &mut p.submit_icon,
-    ] {
-        *c = inverse;
-    }
-
-    p.danger = StateColors {
-        bg: a(text_danger, 0.14),
-        fg: text_danger,
-        border: a(border_danger, 0.48),
-        icon: text_danger,
-    };
-    p.warning = StateColors {
-        bg: a(text_warning, 0.14),
-        fg: text_warning,
-        border: a(text_warning, 0.42),
-        icon: text_warning,
-    };
-    p.success = StateColors {
-        bg: a(text_success, 0.14),
-        fg: text_success,
-        border: a(text_success, 0.42),
-        icon: text_success,
-    };
-    p.info = StateColors {
-        bg: a(accent, 0.12),
-        fg: text_accent,
-        border: a(border_accent, 0.42),
-        icon: text_accent,
-    };
-
-    kit.dark = !tokens.is_light;
-    kit.c = p;
-    kit
-}
-
-fn contrasting_ink(surface: Color, candidate_a: Color, candidate_b: Color) -> Color {
-    let contrast = |x: Color, y: Color| {
-        let lx = x.luminance();
-        let ly = y.luminance();
-        let (hi, lo) = if lx >= ly { (lx, ly) } else { (ly, lx) };
-        (hi + 0.05) / (lo + 0.05)
-    };
-    let best_theme = if contrast(surface, candidate_a) >= contrast(surface, candidate_b) {
-        candidate_a
-    } else {
-        candidate_b
-    };
-    if contrast(surface, best_theme) >= 4.5 {
-        return best_theme;
-    }
-    if contrast(surface, Color::BLACK) >= contrast(surface, Color::WHITE) {
-        Color::BLACK
-    } else {
-        Color::WHITE
-    }
-}
-
-fn scale_alpha(color: Color, factor: f32) -> Color {
-    Color {
-        a: clamp_unit(clamp_unit(color.a, 1.0) * clamp_unit(factor, 1.0), 1.0),
-        ..color
-    }
-}
-
-fn apply_transparency(kit: &mut Kit, transparency: Transparency) {
-    let p = &mut kit.c;
-    p.page = scale_alpha(p.page, transparency.surface_opacity);
-    p.bg_base = scale_alpha(p.bg_base, transparency.surface_opacity);
-
-    p.bg_deep = scale_alpha(p.bg_deep, transparency.raised_opacity);
-    p.surface_raised = scale_alpha(p.surface_raised, transparency.raised_opacity);
-    p.surface_raised_base = scale_alpha(p.surface_raised_base, transparency.raised_opacity);
-    p.surface_weak = scale_alpha(p.surface_weak, transparency.raised_opacity);
-    p.layer_01 = scale_alpha(p.layer_01, transparency.raised_opacity);
-    p.layer_02 = scale_alpha(p.layer_02, transparency.raised_opacity);
-    p.layer_03 = scale_alpha(p.layer_03, transparency.raised_opacity);
-    p.layer_04 = scale_alpha(p.layer_04, transparency.raised_opacity);
-}
-
 fn scale_radius(base: f32, factor: f32) -> f32 {
     if !base.is_finite() || base <= 0.0 {
         return 0.0;
@@ -1232,423 +906,4 @@ fn scale_radii(base: Radius, factor: f32) -> Radius {
 }
 
 #[cfg(test)]
-mod tests {
-    use kylver_tokens::{bundled_presets, kylver_light, tokyo_night};
-    use rune::el;
-
-    use super::*;
-
-    #[test]
-    fn from_tokens_maps_palette_kit_families_and_roundness() {
-        let mut tokens = tokyo_night();
-        tokens.roundness = 1.5;
-        tokens.typography.sans = "IBM Plex Sans".to_owned();
-        tokens.typography.mono = "FiraCode Nerd Font".to_owned();
-        tokens.typography.base_size = 15.0;
-
-        let look = KylverLook::from_tokens(&tokens);
-        assert_eq!(look.name, "tokyo-night");
-        assert!(!look.is_light);
-        assert!(look.kit.dark);
-        assert_eq!(look.bg_base, to_rune_color(tokens.surface.base));
-        assert_eq!(look.bg_raised, to_rune_color(tokens.surface.raised));
-        assert_eq!(look.bg_bar, to_rune_color(tokens.surface.bar));
-        assert_eq!(look.bg_elevated, to_rune_color(tokens.surface.elevated));
-        assert_eq!(look.bg_overlay, to_rune_color(tokens.surface.overlay));
-        assert_eq!(look.bg_scrim, to_rune_color(tokens.surface.scrim));
-        assert_eq!(look.accent, to_rune_color(tokens.surface.accent));
-        assert_eq!(look.border_subtle, to_rune_color(tokens.border.subtle));
-        assert_eq!(look.border_base, to_rune_color(tokens.border.base));
-        assert_eq!(look.border_accent, to_rune_color(tokens.border.accent));
-        assert_eq!(look.border_danger, to_rune_color(tokens.border.danger));
-        assert_eq!(look.text_strong, to_rune_color(tokens.text.strong));
-        assert_eq!(look.text_base, to_rune_color(tokens.text.base));
-        assert_eq!(look.text_muted, to_rune_color(tokens.text.muted));
-        assert_eq!(look.text_accent, to_rune_color(tokens.text.accent));
-        assert_eq!(look.text_danger, to_rune_color(tokens.text.danger));
-        assert_eq!(look.text_warning, to_rune_color(tokens.text.warning));
-        assert_eq!(look.text_success, to_rune_color(tokens.text.success));
-
-        assert_eq!(look.families.sans, "IBM Plex Sans");
-        assert_eq!(look.families.mono, "FiraCode Nerd Font");
-        assert_eq!(
-            look.font_families(),
-            ("IBM Plex Sans", "FiraCode Nerd Font")
-        );
-        assert!((look.font_scale() - 1.25).abs() < 1e-6);
-
-        // Parametric roundness and concentric math
-        assert!((look.round(8.0) - 12.0).abs() < 1e-4);
-        assert!((look.concentric_round(8.0, 4.0) - 8.0).abs() < 1e-4);
-        assert_eq!(look.concentric_round(4.0, 20.0), 0.0);
-        assert_eq!(look.round(-5.0), 0.0);
-        assert_eq!(look.round(f32::NAN), 0.0);
-        assert!((look.kit.radius.md - 9.0).abs() < 1e-4);
-    }
-
-    #[test]
-    fn from_tokens_supports_all_bundled_presets_and_light_polarity() {
-        for preset in bundled_presets() {
-            let look = KylverLook::from_tokens(&preset);
-            assert_eq!(look.is_light, preset.is_light);
-            assert_eq!(look.kit.dark, !preset.is_light);
-            assert_eq!(look.kit.c.bg_accent, to_rune_color(preset.surface.accent));
-            assert_eq!(look.kit.c.danger.fg, to_rune_color(preset.text.danger));
-            assert_eq!(look.kit.c.warning.fg, to_rune_color(preset.text.warning));
-            assert_eq!(look.kit.c.success.fg, to_rune_color(preset.text.success));
-        }
-
-        let light = KylverLook::from_tokens(&kylver_light());
-        assert!(light.is_light);
-        assert!(!light.kit.dark);
-        assert!(!light.effects.glow_on);
-        assert!(light.effects.shadow_on);
-    }
-
-    #[test]
-    fn transparency_and_surface_effects_helpers_behave_consistently() {
-        let mut tokens = SemanticTokens::dark_default();
-        tokens.transparency.surface_opacity = 0.80;
-        tokens.transparency.raised_opacity = 0.85;
-        tokens.transparency.frosted_glass = true;
-        tokens.transparency.backdrop_blur = 20.0;
-        tokens.transparency.unfocused_multiplier = 1.5;
-
-        let focused = KylverLook::from_tokens_with_focus(&tokens, true);
-        assert!(focused.transparency.enabled);
-        assert!(focused.transparency.frosted_glass);
-        assert!((focused.transparency.surface_opacity - 0.80).abs() < 1e-4);
-        assert!((focused.transparency.raised_opacity - 0.85).abs() < 1e-4);
-        assert!((focused.transparency.overlay_opacity - 0.80).abs() < 1e-4);
-
-        let unfocused = KylverLook::from_tokens_with_focus(&tokens, false);
-        // 20% * 1.5 = 30% transparency -> 0.70 alpha
-        assert!((unfocused.transparency.surface_opacity - 0.70).abs() < 1e-4);
-
-        let frosted = focused.transparency.frosted_border(focused.border_subtle);
-        assert!(frosted.to_oklab()[0] >= focused.border_subtle.to_oklab()[0]);
-        assert!(frosted.a >= focused.transparency.frost_border.a);
-
-        let fill = focused.transparency.panel_fill(focused.bg_base);
-        assert!((fill.a - focused.transparency.overlay_opacity).abs() < 1e-4);
-
-        // SurfaceEffects bleed and apply_to smoke test
-        assert!(focused.effects.glow_on);
-        assert!(focused.effects.shadow_on);
-        assert!(focused.effects.max_bleed_px() > 0.0);
-        let bar_fx = focused.effects.for_bar();
-        assert!(!bar_fx.glow_on);
-        assert!(!bar_fx.shadow_on);
-        assert_eq!(bar_fx.max_bleed_px(), 0.0);
-        let _panel = focused.effects.apply_to(el().size(320.0, 200.0));
-    }
-
-    #[test]
-    fn transparency_and_effects_sanitize_non_finite_and_out_of_range_inputs() {
-        let mut t = Transparency {
-            enabled: true,
-            surface_opacity: f32::NAN,
-            raised_opacity: f32::INFINITY,
-            overlay_opacity: f32::NAN,
-            frosted_glass: true,
-            backdrop_blur: f32::INFINITY,
-            frost_border: Color {
-                r: 1.0,
-                g: 1.0,
-                b: 1.0,
-                a: 5.0,
-            },
-        };
-
-        let border = t.frosted_border(Color {
-            r: 0.2,
-            g: 0.3,
-            b: 0.4,
-            a: f32::NAN,
-        });
-        assert!(border.a.is_finite() && (0.0..=1.0).contains(&border.a));
-
-        let fill = t.panel_fill(Color {
-            r: 0.1,
-            g: 0.1,
-            b: 0.1,
-            a: f32::INFINITY,
-        });
-        assert!(fill.a.is_finite() && (0.0..=1.0).contains(&fill.a));
-
-        let ov = t.overlay_color(Color::WHITE);
-        assert!(ov.a.is_finite() && (0.0..=1.0).contains(&ov.a));
-
-        t.overlay_opacity = -2.0;
-        assert_eq!(t.overlay_color(Color::WHITE).a, 0.0);
-        t.overlay_opacity = 4.0;
-        assert_eq!(t.overlay_color(Color::WHITE).a, 1.0);
-
-        // Non-finite backdrop blur does not panic or emit invalid blur.
-        let _card = t.apply_backdrop(el().size(100.0, 100.0));
-        t.backdrop_blur = f32::NAN;
-        let _card2 = t.apply_backdrop(el().size(100.0, 100.0));
-
-        let mut fx = KylverLook::default().effects;
-        fx.shadow_blur = f32::NAN;
-        fx.shadow_spread = f32::INFINITY;
-        fx.shadow_offset_x = f32::NEG_INFINITY;
-        fx.shadow_offset_y = f32::NAN;
-        fx.shadow_opacity = f32::NAN;
-        fx.glow_blur = -10.0;
-        fx.glow_spread = f32::NAN;
-        fx.glow_offset_x = f32::INFINITY;
-        fx.glow_offset_y = f32::NEG_INFINITY;
-        fx.glow_opacity = 3.0;
-        let _sanitized = fx.apply_to(el().size(200.0, 120.0));
-    }
-
-    #[test]
-    fn surface_effects_from_tokens_honors_explicit_toggle_and_border_flags() {
-        let accent = Color::WHITE;
-
-        // Default derived behavior (`None`) preserves dark glow and disables light glow.
-        let mut tokens = SurfaceEffectsTokens::dark_default();
-        let derived_dark = SurfaceEffects::from_tokens(&tokens, accent, false);
-        assert!(derived_dark.glow_on);
-        assert!(derived_dark.shadow_on);
-        assert!(!derived_dark.bar_glow);
-        assert!(!derived_dark.bar_shadow);
-        assert!(derived_dark.panel_border);
-        assert!(derived_dark.bar_border);
-
-        let derived_light = SurfaceEffects::from_tokens(&tokens, accent, true);
-        assert!(!derived_light.glow_on);
-        assert!(derived_light.shadow_on);
-
-        // Explicit `glow_enabled: Some(false)` disables glow without erasing `glow_blur`.
-        tokens.glow_enabled = Some(false);
-        tokens.shadow_enabled = Some(false);
-        let disabled = SurfaceEffects::from_tokens(&tokens, accent, false);
-        assert!(!disabled.glow_on);
-        assert_eq!(disabled.glow_blur, 18.0);
-        assert!(!disabled.shadow_on);
-        assert_eq!(disabled.shadow_blur, 20.0);
-
-        // Explicit `glow_enabled: Some(true)` enables glow even on light themes, and bar/border
-        // flags propagate cleanly.
-        tokens.glow_enabled = Some(true);
-        tokens.shadow_enabled = Some(true);
-        tokens.bar_glow = true;
-        tokens.bar_shadow = true;
-        tokens.panel_border = false;
-        tokens.bar_border = false;
-        let explicit_light = SurfaceEffects::from_tokens(&tokens, accent, true);
-        assert!(explicit_light.glow_on);
-        assert!(explicit_light.shadow_on);
-        assert!(explicit_light.bar_glow);
-        assert!(explicit_light.bar_shadow);
-        assert!(!explicit_light.panel_border);
-        assert!(!explicit_light.bar_border);
-
-        let bar_fx = explicit_light.for_bar();
-        assert!(bar_fx.glow_on);
-        assert!(bar_fx.shadow_on);
-    }
-
-    #[test]
-    fn kylver_look_with_scrollbar_hover_width_sanitizes_and_clamps() {
-        let base = KylverLook::default();
-        assert_eq!(base.scrollbar_hover_width, Some(8.0));
-
-        assert_eq!(
-            base.clone()
-                .with_scrollbar_hover_width(Some(12.0))
-                .scrollbar_hover_width,
-            Some(12.0)
-        );
-        assert_eq!(
-            base.clone()
-                .with_scrollbar_hover_width(Some(2.0))
-                .scrollbar_hover_width,
-            Some(6.0)
-        );
-        assert_eq!(
-            base.clone()
-                .with_scrollbar_hover_width(Some(40.0))
-                .scrollbar_hover_width,
-            Some(24.0)
-        );
-        assert_eq!(
-            base.clone()
-                .with_scrollbar_hover_width(None)
-                .scrollbar_hover_width,
-            None
-        );
-        for invalid in [0.0, -4.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            assert_eq!(
-                base.clone()
-                    .with_scrollbar_hover_width(Some(invalid))
-                    .scrollbar_hover_width,
-                None,
-                "invalid width {invalid} must normalize to None"
-            );
-        }
-    }
-
-    #[test]
-    fn transparency_honors_disabled_and_low_medium_high_opacity_without_high_floors() {
-        // 1. Disabled transparency produces fully opaque panel fills and zero blur.
-        let mut disabled_tokens = SemanticTokens::dark_default();
-        disabled_tokens.transparency.surface_opacity = 1.0;
-        disabled_tokens.transparency.raised_opacity = 1.0;
-        disabled_tokens.transparency.frosted_glass = false;
-        disabled_tokens.transparency.backdrop_blur = 24.0;
-        let disabled = KylverLook::from_tokens(&disabled_tokens);
-        assert!(!disabled.transparency.enabled);
-        assert!(!disabled.transparency.frosted_glass);
-        assert_eq!(disabled.transparency.backdrop_blur, 0.0);
-        assert!((disabled.transparency.overlay_opacity - 1.0).abs() < 1e-6);
-        // Even though `surface.overlay` carries alpha < 1.0, disabled transparency forces 1.0.
-        assert!((disabled.transparency.panel_fill(disabled.bg_overlay).a - 1.0).abs() < 1e-6);
-
-        // 2. Low, medium, and high opacities propagate faithfully with frosted blur on AND off.
-        for frosted in [false, true] {
-            for level in [0.20_f32, 0.55_f32, 0.90_f32] {
-                let mut tokens = SemanticTokens::dark_default();
-                tokens.transparency.surface_opacity = level;
-                tokens.transparency.raised_opacity = 0.96;
-                tokens.transparency.frosted_glass = frosted;
-                tokens.transparency.backdrop_blur = 18.0;
-
-                let look = KylverLook::from_tokens(&tokens);
-                assert!(look.transparency.enabled);
-                assert_eq!(look.transparency.frosted_glass, frosted);
-                assert!(
-                    (look.transparency.overlay_opacity - level).abs() < 1e-4,
-                    "frosted={frosted} level={level}: expected overlay_opacity={level}, got {}",
-                    look.transparency.overlay_opacity
-                );
-                let expected_blur = if frosted { 18.0 } else { 0.0 };
-                assert!((look.transparency.backdrop_blur - expected_blur).abs() < 1e-4);
-
-                let expected_panel_a = look.bg_overlay.a * level;
-                assert!(
-                    (look.transparency.panel_fill(look.bg_overlay).a - expected_panel_a).abs()
-                        < 1e-4
-                );
-                assert!(
-                    (look.fill.tile.a - (0.72 * level)).abs() < 1e-4,
-                    "tile fill alpha must track overlay_opacity"
-                );
-            }
-        }
-
-        // 3. Lowering raised_opacity alone also lowers overlay_opacity cleanly.
-        let mut raised_only = SemanticTokens::dark_default();
-        raised_only.transparency.surface_opacity = 0.95;
-        raised_only.transparency.raised_opacity = 0.35;
-        raised_only.transparency.frosted_glass = false;
-        let raised_look = KylverLook::from_tokens(&raised_only);
-        assert!((raised_look.transparency.overlay_opacity - 0.35).abs() < 1e-4);
-    }
-
-    #[test]
-    fn shell_decoration_chrome_gating_separates_docked_bar_floating_bar_and_panels() {
-        let chrome = ShellDecorationChrome {
-            pack_id: "kylver.neon".to_owned(),
-            corner_radius: Some(10.0),
-            border: Some(ShellBorderSpec {
-                widths: [2.5; 4],
-                paint: ShellBorderPaint::Gradient {
-                    top: Color::WHITE,
-                    bottom: Color::BLACK,
-                },
-                dash: None,
-            }),
-            shadows: vec![ShellShadowSpec {
-                x: 0.0,
-                y: 10.0,
-                blur: 24.0,
-                spread: 0.0,
-                color: Color::BLACK.alpha(0.45),
-                inset: false,
-            }],
-            glows: vec![
-                ShellShadowSpec {
-                    x: 0.0,
-                    y: 0.0,
-                    blur: 24.0,
-                    spread: 2.0,
-                    color: Color::WHITE.alpha(0.34),
-                    inset: false,
-                },
-                ShellShadowSpec {
-                    x: 0.0,
-                    y: 0.0,
-                    blur: 6.0,
-                    spread: 0.0,
-                    color: Color::WHITE.alpha(0.20),
-                    inset: true,
-                },
-            ],
-            reduced_motion: false,
-        };
-        assert_eq!(chrome.max_bleed_px(), 46.0);
-        assert!(chrome.has_visible_effects());
-
-        // Default flags (both false): neither panels nor bars inherit decoration chrome.
-        let base_tokens = SemanticTokens::dark_default();
-        let look_off = KylverLook::from_tokens(&base_tokens).with_decoration(Some(chrome.clone()));
-        assert!(look_off.active_panel_decoration().is_none());
-        assert!(look_off.active_bar_decoration_effects(false).is_none());
-        assert!(look_off.active_bar_decoration_effects(true).is_none());
-        assert!(look_off.active_bar_decoration_border(false).is_none());
-        assert!(look_off.active_bar_decoration_border(true).is_none());
-        assert_eq!(look_off.bar_shadow_bleed_px(false, false), 0.0);
-        assert_eq!(look_off.bar_shadow_bleed_px(true, false), 0.0);
-
-        // #63 only (`bar_decoration_effects = true`): docked & floating bars get shadow/glow bleed,
-        // neither gets 4-sided window borders, panels stay on default styling.
-        let mut bar_only_tokens = SemanticTokens::dark_default();
-        bar_only_tokens.effects.bar_decoration_effects = true;
-        let look_bar =
-            KylverLook::from_tokens(&bar_only_tokens).with_decoration(Some(chrome.clone()));
-        assert!(look_bar.active_panel_decoration().is_none());
-        assert!(look_bar.active_bar_decoration_effects(false).is_some());
-        assert!(look_bar.active_bar_decoration_effects(true).is_some());
-        assert!(look_bar.active_bar_decoration_border(false).is_none());
-        assert!(look_bar.active_bar_decoration_border(true).is_none());
-        assert_eq!(look_bar.bar_shadow_bleed_px(false, false), 46.0);
-        assert_eq!(look_bar.bar_shadow_bleed_px(true, false), 46.0);
-        // Transparent bar suppresses bleed even when bar_decoration_effects is true.
-        assert_eq!(look_bar.bar_shadow_bleed_px(false, true), 0.0);
-        assert_eq!(look_bar.bar_shadow_bleed_px(true, true), 0.0);
-
-        // #92 only (`shell_inherit_decorations = true`): panels & floating bar inherit full
-        // borders + effects, while docked bar gets NEITHER 4-sided borders NOR decoration bleed.
-        let mut shell_only_tokens = SemanticTokens::dark_default();
-        shell_only_tokens.effects.shell_inherit_decorations = true;
-        let look_shell =
-            KylverLook::from_tokens(&shell_only_tokens).with_decoration(Some(chrome.clone()));
-        assert!(look_shell.active_panel_decoration().is_some());
-        assert!(look_shell.active_bar_decoration_effects(false).is_none());
-        assert!(look_shell.active_bar_decoration_effects(true).is_some());
-        assert!(look_shell.active_bar_decoration_border(false).is_none());
-        assert!(look_shell.active_bar_decoration_border(true).is_some());
-        assert_eq!(look_shell.bar_shadow_bleed_px(false, false), 0.0);
-        assert_eq!(look_shell.bar_shadow_bleed_px(true, false), 46.0);
-        assert_eq!(look_shell.bar_shadow_bleed_px(true, true), 0.0);
-        assert_eq!(look_shell.panel_corner_radius(12.0), 10.0);
-        assert_eq!(look_shell.panel_corner_radius(0.0), 0.0);
-
-        // Both enabled: docked bar gets shadow/glow bleed (#63) without 4-sided borders, floating
-        // bar gets full borders + effects (#92).
-        let mut both_tokens = SemanticTokens::dark_default();
-        both_tokens.effects.bar_decoration_effects = true;
-        both_tokens.effects.shell_inherit_decorations = true;
-        let look_both = KylverLook::from_tokens(&both_tokens).with_decoration(Some(chrome));
-        assert!(look_both.active_panel_decoration().is_some());
-        assert!(look_both.active_bar_decoration_effects(false).is_some());
-        assert!(look_both.active_bar_decoration_border(false).is_none());
-        assert!(look_both.active_bar_decoration_effects(true).is_some());
-        assert!(look_both.active_bar_decoration_border(true).is_some());
-        assert_eq!(look_both.bar_shadow_bleed_px(false, false), 46.0);
-        assert_eq!(look_both.bar_shadow_bleed_px(true, false), 46.0);
-    }
-}
+mod tests;

@@ -421,124 +421,18 @@ pub fn resolve_app_icon(
         return AppIconSpec::branded(IconName::KylverLogo);
     }
 
-    let name = if contains_any(
-        &haystack,
-        &[
-            "terminal",
-            "ghostty",
-            "alacritty",
-            "kitty",
-            "foot",
-            "wezterm",
-            "tmux",
-            "shell",
-            "bash",
-        ],
-    ) {
-        IconName::Terminal
-    } else if contains_any(&haystack, &["keybinding", "keyboard", "hotkey"]) {
-        IconName::Keyboard
-    } else if contains_any(&haystack, &["about", "info", "manual"]) {
-        IconName::Info
-    } else if contains_any(&haystack, &["help", "learn"]) && is_container {
-        IconName::Help
-    } else if contains_any(&haystack, &["trigger", "toggle", "slider"]) && is_container {
-        IconName::Sliders
-    } else if contains_any(&haystack, &["remove", "uninstall", "trash"]) {
-        IconName::Trash
-    } else if contains_any(&haystack, &["clock", "time", "date", "recent"]) {
-        IconName::Clock
-    } else if contains_any(&haystack, &["wifi", "wi-fi", "wireless"]) {
-        IconName::Wifi
-    } else if contains_any(&haystack, &["bluetooth", "bluez"]) {
-        IconName::Bluetooth
-    } else if contains_any(&haystack, &["network", "vpn", "dns", "ethernet"]) {
-        IconName::Network
-    } else if contains_any(
-        &haystack,
-        &["display", "monitor", "screen", "top-bar", "bar"],
-    ) {
-        IconName::Monitor
-    } else if contains_any(&haystack, &["audio", "volume", "sound", "pipewire"]) {
-        IconName::Volume
-    } else if contains_any(&haystack, &["k9s", "kubernetes", "kubectl", "server"]) {
-        IconName::Server
-    } else if contains_any(&haystack, &["docker", "lazydocker", "podman", "container"]) {
-        IconName::Apps
-    } else if contains_any(&haystack, &["btop", "htop", "activity", "system monitor"]) {
-        IconName::Activity
-    } else if contains_any(&haystack, &["notify", "notification", "alert"]) {
-        IconName::Bell
-    } else if contains_any(
-        &haystack,
-        &[
-            "firefox", "chromium", "chrome", "brave", "browser", "zen", "vivaldi",
-        ],
-    ) {
-        IconName::Globe
-    } else if contains_any(
-        &haystack,
-        &[
-            "neovim", "nvim", "vim", "vscode", "code", "zed", "cursor", "opencode", "helix",
-            "emacs", "ide",
-        ],
-    ) {
-        IconName::Code
-    } else if contains_any(
-        &haystack,
-        &["obsidian", "notes", "markdown", "notion", "docs"],
-    ) {
-        IconName::FileText
-    } else if contains_any(&haystack, &["calendar", "schedule"]) {
-        IconName::Calendar
-    } else if contains_any(&haystack, &["calculator", "calc", "qalculate"]) {
-        IconName::Calculator
-    } else if contains_any(
-        &haystack,
-        &[
-            "discord",
-            "slack",
-            "signal",
-            "whatsapp",
-            "telegram",
-            "messages",
-            "comms",
-            "mail",
-            "thunderbird",
-        ],
-    ) {
-        IconName::MessageSquare
-    } else if contains_any(&haystack, &["spotify", "music", "cider", "mpd"]) {
-        IconName::Music
-    } else if contains_any(&haystack, &["youtube", "mpv", "vlc", "video", "obs"]) {
-        IconName::Video
-    } else if contains_any(
-        &haystack,
-        &["photos", "imv", "gimp", "image", "screenshot", "wallpaper"],
-    ) {
-        IconName::Image
-    } else if contains_any(&haystack, &["lock"]) {
-        IconName::Lock
-    } else if contains_any(&haystack, &["suspend", "sleep", "hibernate"]) {
-        IconName::Moon
-    } else if contains_any(&haystack, &["logout", "log out"]) {
-        IconName::LogOut
-    } else if contains_any(&haystack, &["reboot", "restart", "reload"]) {
-        IconName::Refresh
-    } else if contains_any(&haystack, &["shutdown", "power"]) {
-        IconName::Power
-    } else if contains_any(&haystack, &["appearance", "theme", "style"]) {
-        IconName::Palette
-    } else if contains_any(&haystack, &["setup", "config", "settings"]) {
-        IconName::Settings
-    } else if contains_any(&haystack, &["git", "lazygit", "github"]) {
-        IconName::GitBranch
-    } else if is_container
+    if let Some(name) = APP_ICON_RULES
+        .iter()
+        .find_map(|rule| rule.match_icon(&haystack, is_container))
+    {
+        return AppIconSpec::new(name);
+    }
+
+    let name = if is_container
         || contains_any(
             &haystack,
             &["files", "strata", "nautilus", "dolphin", "thunar"],
-        )
-    {
+        ) {
         IconName::Folder
     } else if is_web_app {
         IconName::Globe
@@ -550,6 +444,118 @@ pub fn resolve_app_icon(
 
     AppIconSpec::new(name)
 }
+
+enum KeywordRule {
+    Any(IconName, &'static [&'static str]),
+    Container(IconName, &'static [&'static str]),
+}
+
+impl KeywordRule {
+    fn match_icon(&self, haystack: &str, is_container: bool) -> Option<IconName> {
+        match *self {
+            Self::Any(name, words) => contains_any(haystack, words).then_some(name),
+            Self::Container(name, words) => {
+                (contains_any(haystack, words) && is_container).then_some(name)
+            }
+        }
+    }
+}
+
+// First match wins, including overlaps like "clock"/"lock" and "obsidian"/"obs".
+const APP_ICON_RULES: &[KeywordRule] = {
+    use KeywordRule::{Any, Container};
+
+    &[
+        Any(
+            IconName::Terminal,
+            &[
+                "terminal",
+                "ghostty",
+                "alacritty",
+                "kitty",
+                "foot",
+                "wezterm",
+                "tmux",
+                "shell",
+                "bash",
+            ],
+        ),
+        Any(IconName::Keyboard, &["keybinding", "keyboard", "hotkey"]),
+        Any(IconName::Info, &["about", "info", "manual"]),
+        Container(IconName::Help, &["help", "learn"]),
+        Container(IconName::Sliders, &["trigger", "toggle", "slider"]),
+        Any(IconName::Trash, &["remove", "uninstall", "trash"]),
+        Any(IconName::Clock, &["clock", "time", "date", "recent"]),
+        Any(IconName::Wifi, &["wifi", "wi-fi", "wireless"]),
+        Any(IconName::Bluetooth, &["bluetooth", "bluez"]),
+        Any(IconName::Network, &["network", "vpn", "dns", "ethernet"]),
+        Any(
+            IconName::Monitor,
+            &["display", "monitor", "screen", "top-bar", "bar"],
+        ),
+        Any(IconName::Volume, &["audio", "volume", "sound", "pipewire"]),
+        Any(
+            IconName::Server,
+            &["k9s", "kubernetes", "kubectl", "server"],
+        ),
+        Any(
+            IconName::Apps,
+            &["docker", "lazydocker", "podman", "container"],
+        ),
+        Any(
+            IconName::Activity,
+            &["btop", "htop", "activity", "system monitor"],
+        ),
+        Any(IconName::Bell, &["notify", "notification", "alert"]),
+        Any(
+            IconName::Globe,
+            &[
+                "firefox", "chromium", "chrome", "brave", "browser", "zen", "vivaldi",
+            ],
+        ),
+        Any(
+            IconName::Code,
+            &[
+                "neovim", "nvim", "vim", "vscode", "code", "zed", "cursor", "opencode", "helix",
+                "emacs", "ide",
+            ],
+        ),
+        Any(
+            IconName::FileText,
+            &["obsidian", "notes", "markdown", "notion", "docs"],
+        ),
+        Any(IconName::Calendar, &["calendar", "schedule"]),
+        Any(IconName::Calculator, &["calculator", "calc", "qalculate"]),
+        Any(
+            IconName::MessageSquare,
+            &[
+                "discord",
+                "slack",
+                "signal",
+                "whatsapp",
+                "telegram",
+                "messages",
+                "comms",
+                "mail",
+                "thunderbird",
+            ],
+        ),
+        Any(IconName::Music, &["spotify", "music", "cider", "mpd"]),
+        Any(IconName::Video, &["youtube", "mpv", "vlc", "video", "obs"]),
+        Any(
+            IconName::Image,
+            &["photos", "imv", "gimp", "image", "screenshot", "wallpaper"],
+        ),
+        Any(IconName::Lock, &["lock"]),
+        Any(IconName::Moon, &["suspend", "sleep", "hibernate"]),
+        Any(IconName::LogOut, &["logout", "log out"]),
+        Any(IconName::Refresh, &["reboot", "restart", "reload"]),
+        Any(IconName::Power, &["shutdown", "power"]),
+        Any(IconName::Palette, &["appearance", "theme", "style"]),
+        Any(IconName::Settings, &["setup", "config", "settings"]),
+        Any(IconName::GitBranch, &["git", "lazygit", "github"]),
+    ]
+};
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| haystack.contains(needle))
@@ -642,6 +648,23 @@ mod tests {
 
         let web = resolve_app_icon("apps.portal", "portal", "Custom Portal", false, false, true);
         assert_eq!(web.name, IconName::Globe);
+    }
+
+    #[test]
+    fn app_icon_priority_respects_overlaps_and_container_gates() {
+        for (label, container, expected) in [
+            ("Clock", false, IconName::Clock),
+            ("Obsidian", false, IconName::FileText),
+            ("Help Settings", true, IconName::Help),
+            ("Help Settings", false, IconName::Settings),
+            ("Toggle Wifi", true, IconName::Sliders),
+            ("Toggle Wifi", false, IconName::Wifi),
+            ("Custom", true, IconName::Folder),
+            ("Custom", false, IconName::Globe),
+        ] {
+            let spec = resolve_app_icon("", "", label, container, true, true);
+            assert_eq!(spec.name, expected, "{label}, container={container}");
+        }
     }
 
     #[test]
