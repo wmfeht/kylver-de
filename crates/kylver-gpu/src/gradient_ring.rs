@@ -245,11 +245,23 @@ impl GradientRingPipeline {
             cache: None,
         });
 
+        let (uniform_buffers, bind_groups) = Self::create_slots(device, &bind_group_layout);
+        Ok(Self {
+            pipeline,
+            uniform_buffers,
+            bind_groups,
+        })
+    }
+
+    fn create_slots(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+    ) -> (Vec<wgpu::Buffer>, Vec<wgpu::BindGroup>) {
         let mut uniform_buffers = Vec::with_capacity(MAX_EFFECTS_PER_PASS);
         let mut bind_groups = Vec::with_capacity(MAX_EFFECTS_PER_PASS);
         let buf_size = std::mem::size_of::<GradientRingUniform>() as u64;
 
-        for idx in 0..MAX_EFFECTS_PER_PASS {
+        for _ in 0..MAX_EFFECTS_PER_PASS {
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("kylver-gradient-ring-uniform"),
                 size: buf_size,
@@ -258,22 +270,17 @@ impl GradientRingPipeline {
             });
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("kylver-gradient-ring-bg"),
-                layout: &bind_group_layout,
+                layout,
                 entries: &[wgpu::BindGroupEntry {
                     binding: 0,
                     resource: buffer.as_entire_binding(),
                 }],
             });
-            let _ = idx;
             uniform_buffers.push(buffer);
             bind_groups.push(bg);
         }
 
-        Ok(Self {
-            pipeline,
-            uniform_buffers,
-            bind_groups,
-        })
+        (uniform_buffers, bind_groups)
     }
 
     /// Uploads uniform blocks for all `effects` in the current pass before opening the render pass.
