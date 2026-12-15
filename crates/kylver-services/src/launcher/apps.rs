@@ -69,78 +69,20 @@ pub fn parse_desktop_file(
     icon_cache: Option<&XdgIconCache>,
 ) -> Option<DesktopApp> {
     let content = fs::read_to_string(path).ok()?;
-    let mut in_entry = false;
-    let mut name = None;
-    let mut generic_name = None;
-    let mut comment = None;
-    let mut icon = None;
-    let mut exec = None;
-    let mut entry_type = None;
-    let mut keywords: Vec<String> = Vec::new();
-    let mut categories: Vec<String> = Vec::new();
-    let mut hidden = false;
-    let mut no_display = false;
-    let mut terminal = false;
-    let mut startup_wm_class = None;
-
-    for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            in_entry = line == "[Desktop Entry]";
-            continue;
-        }
-        if !in_entry {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        let value = value.trim();
-        match key {
-            "Type" => entry_type = Some(value.to_owned()),
-            "Name" => name = Some(value.to_owned()),
-            "GenericName" => generic_name = Some(value.to_owned()),
-            "Comment" => comment = Some(value.to_owned()),
-            "Icon" => icon = Some(value.to_owned()),
-            "Exec" => exec = Some(value.to_owned()),
-            "StartupWMClass" => startup_wm_class = Some(value.to_owned()),
-            "Keywords" => {
-                keywords = split_semicolon_list(value);
-            }
-            "Categories" => {
-                categories = split_semicolon_list(value);
-            }
-            "Hidden" => hidden = value.eq_ignore_ascii_case("true"),
-            "NoDisplay" => no_display = value.eq_ignore_ascii_case("true"),
-            "Terminal" => terminal = value.eq_ignore_ascii_case("true"),
-            _ => {}
-        }
-    }
-
-    if hidden || no_display {
-        return None;
-    }
-    if entry_type.as_deref() != Some("Application") {
-        return None;
-    }
-    let name = name.filter(|s| !s.is_empty())?;
-    let raw_exec = exec.filter(|s| !s.is_empty())?;
-    let cleaned_exec = strip_desktop_field_codes(&raw_exec);
+    let entry = DesktopEntry::parse(&content);
+    let (name, raw_exec) = entry.launch_fields()?;
+    let cleaned_exec = strip_desktop_field_codes(raw_exec);
     if cleaned_exec.is_empty() {
         return None;
     }
 
     let badge = classify_app_badge(
         &cleaned_exec,
-        terminal,
-        startup_wm_class.as_deref(),
-        &categories,
+        entry.terminal,
+        entry.startup_wm_class,
+        &entry.categories,
     );
-    let icon_name = icon.unwrap_or_default();
+    let icon_name = entry.icon.to_owned();
     let icon_path = if icon_name.is_empty() {
         None
     } else {
@@ -150,20 +92,85 @@ pub fn parse_desktop_file(
     Some(DesktopApp {
         id: format!("apps.{desktop_id}"),
         desktop_id: desktop_id.to_owned(),
-        name,
-        generic_name: generic_name.unwrap_or_default(),
-        comment: comment.unwrap_or_default(),
+        name: name.to_owned(),
+        generic_name: entry.generic_name.to_owned(),
+        comment: entry.comment.to_owned(),
         exec: cleaned_exec,
-        raw_exec,
+        raw_exec: raw_exec.to_owned(),
         icon_name,
         icon_path,
-        keywords,
-        categories,
-        terminal,
-        startup_wm_class,
+        keywords: entry.keywords,
+        categories: entry.categories,
+        terminal: entry.terminal,
+        startup_wm_class: entry.startup_wm_class.map(str::to_owned),
         badge,
         desktop_file: path.to_path_buf(),
     })
+}
+
+#[derive(Default)]
+struct DesktopEntry<'a> {
+    entry_type: &'a str,
+    name: &'a str,
+    generic_name: &'a str,
+    comment: &'a str,
+    icon: &'a str,
+    exec: &'a str,
+    startup_wm_class: Option<&'a str>,
+    keywords: Vec<String>,
+    categories: Vec<String>,
+    hidden: bool,
+    no_display: bool,
+    terminal: bool,
+}
+
+impl<'a> DesktopEntry<'a> {
+    fn parse(content: &'a str) -> Self {
+        let mut entry = Self::default();
+        let mut in_entry = false;
+        for line in content.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                in_entry = line == "[Desktop Entry]";
+            } else if in_entry && let Some((key, value)) = line.split_once('=') {
+                entry.set(key.trim(), value.trim());
+            }
+        }
+        entry
+    }
+
+    fn set(&mut self, key: &str, value: &'a str) {
+        match key {
+            "Type" => self.entry_type = value,
+            "Name" => self.name = value,
+            "GenericName" => self.generic_name = value,
+            "Comment" => self.comment = value,
+            "Icon" => self.icon = value,
+            "Exec" => self.exec = value,
+            "StartupWMClass" => self.startup_wm_class = Some(value),
+            "Keywords" => self.keywords = split_semicolon_list(value),
+            "Categories" => self.categories = split_semicolon_list(value),
+            "Hidden" => self.hidden = value.eq_ignore_ascii_case("true"),
+            "NoDisplay" => self.no_display = value.eq_ignore_ascii_case("true"),
+            "Terminal" => self.terminal = value.eq_ignore_ascii_case("true"),
+            _ => {}
+        }
+    }
+
+    fn launch_fields(&self) -> Option<(&'a str, &'a str)> {
+        if self.hidden || self.no_display {
+            return None;
+        }
+        if self.entry_type != "Application" {
+            return None;
+        }
+        if self.name.is_empty() || self.exec.is_empty() {
+            return None;
+        }
+        Some((self.name, self.exec))
+    }
 }
 
 fn split_semicolon_list(value: &str) -> Vec<String> {
@@ -184,22 +191,17 @@ pub fn classify_app_badge(
     categories: &[String],
 ) -> AppBadge {
     let lower_exec = exec.to_ascii_lowercase();
-    if lower_exec.contains("--app=")
-        || lower_exec.contains("--app-url=")
-        || lower_exec.contains("webapp")
-        || wm_class.is_some_and(|wm| {
-            let lower = wm.to_ascii_lowercase();
-            lower.starts_with("chrome-")
-                || lower.starts_with("brave-")
-                || lower.starts_with("msedge-")
-                || lower.starts_with("webapp-")
-        })
-    {
+    let web_exec = ["--app=", "--app-url=", "webapp"]
+        .iter()
+        .any(|pattern| lower_exec.contains(pattern));
+    if web_exec || wm_class.is_some_and(is_web_app_class) {
         return AppBadge::WebApp;
     }
-    if terminal
-        || lower_exec.contains("xdg-terminal-exec")
-        || lower_exec.contains("-tui")
+    let tui = terminal
+        || ["xdg-terminal-exec", "-tui"]
+            .iter()
+            .any(|pattern| lower_exec.contains(pattern));
+    if tui
         || categories
             .iter()
             .any(|cat| cat.eq_ignore_ascii_case("ConsoleOnly"))
@@ -207,6 +209,13 @@ pub fn classify_app_badge(
         return AppBadge::Tui;
     }
     AppBadge::None
+}
+
+fn is_web_app_class(wm: &str) -> bool {
+    let lower = wm.to_ascii_lowercase();
+    ["chrome-", "brave-", "msedge-", "webapp-"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
 }
 
 /// Returns `true` when `code` is a Freedesktop Desktop Entry `Exec=` field code letter.
@@ -223,131 +232,67 @@ const fn is_desktop_field_code(code: char) -> bool {
 /// tokens that consisted solely of stripped field codes (such as `"%u"` or `'%F'`).
 #[must_use]
 pub fn strip_desktop_field_codes(exec: &str) -> String {
-    let mut tokens: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let mut in_token = false;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut saw_field_code = false;
-    let mut has_non_quote_content = false;
+    let mut tokens = Vec::new();
+    let mut token = ExecToken::default();
     let mut chars = exec.chars().peekable();
-
-    let flush_token = |tokens: &mut Vec<String>,
-                       current: &mut String,
-                       in_token: &mut bool,
-                       saw_field_code: &mut bool,
-                       has_non_quote_content: &mut bool| {
-        if *in_token {
-            let tok = std::mem::take(current);
-            // Drop tokens whose entire payload came from stripped field codes (e.g. `%u`, `"%F"`).
-            if !(*saw_field_code && !*has_non_quote_content) {
-                tokens.push(tok);
-            }
-            *in_token = false;
-            *saw_field_code = false;
-            *has_non_quote_content = false;
-        }
-    };
-
     while let Some(ch) = chars.next() {
-        if ch == '%' {
-            if let Some(&next) = chars.peek() {
-                if next == '%' {
-                    chars.next();
-                    current.push('%');
-                    in_token = true;
-                    has_non_quote_content = true;
-                    continue;
-                }
-                if is_desktop_field_code(next) {
-                    chars.next();
-                    in_token = true;
-                    saw_field_code = true;
-                    continue;
-                }
-            }
-            current.push('%');
-            in_token = true;
-            has_non_quote_content = true;
-            continue;
+        match (token.quote, ch) {
+            (_, '%') => token.percent(&mut chars),
+            (Some(q), c) if q == c => token.delimiter(c, None),
+            (None, '\'' | '"') => token.delimiter(ch, Some(ch)),
+            (None | Some('"'), '\\') => token.escape(chars.next()),
+            (None, c) if c.is_whitespace() => token.flush(&mut tokens),
+            _ => token.literal(ch),
         }
+    }
+    token.flush(&mut tokens);
+    tokens.join(" ")
+}
 
-        if in_single {
-            current.push(ch);
-            if ch == '\'' {
-                in_single = false;
-            } else {
-                has_non_quote_content = true;
-            }
-            continue;
-        }
+#[derive(Default)]
+struct ExecToken {
+    text: String,
+    quote: Option<char>,
+    stripped: bool,
+    has_content: bool,
+}
 
-        if in_double {
-            match ch {
-                '"' => {
-                    current.push('"');
-                    in_double = false;
-                }
-                '\\' => {
-                    current.push('\\');
-                    if let Some(next) = chars.next() {
-                        current.push(next);
-                        has_non_quote_content = true;
-                    }
-                }
-                _ => {
-                    current.push(ch);
-                    has_non_quote_content = true;
-                }
-            }
-            continue;
-        }
+impl ExecToken {
+    fn literal(&mut self, ch: char) {
+        self.text.push(ch);
+        self.has_content = true;
+    }
 
-        match ch {
-            '\'' => {
-                in_single = true;
-                in_token = true;
-                current.push('\'');
-            }
-            '"' => {
-                in_double = true;
-                in_token = true;
-                current.push('"');
-            }
-            '\\' => {
-                in_token = true;
-                current.push('\\');
-                if let Some(next) = chars.next() {
-                    current.push(next);
-                    has_non_quote_content = true;
-                }
-            }
-            c if c.is_whitespace() => {
-                flush_token(
-                    &mut tokens,
-                    &mut current,
-                    &mut in_token,
-                    &mut saw_field_code,
-                    &mut has_non_quote_content,
-                );
-            }
-            _ => {
-                in_token = true;
-                has_non_quote_content = true;
-                current.push(ch);
-            }
+    fn delimiter(&mut self, ch: char, quote: Option<char>) {
+        self.text.push(ch);
+        self.quote = quote;
+    }
+
+    fn escape(&mut self, next: Option<char>) {
+        self.text.push('\\');
+        if let Some(ch) = next {
+            self.literal(ch);
         }
     }
 
-    flush_token(
-        &mut tokens,
-        &mut current,
-        &mut in_token,
-        &mut saw_field_code,
-        &mut has_non_quote_content,
-    );
+    fn percent(&mut self, chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+        if chars.next_if(|&ch| is_desktop_field_code(ch)).is_some() {
+            self.stripped = true;
+        } else {
+            chars.next_if_eq(&'%');
+            self.literal('%');
+        }
+    }
 
-    tokens.join(" ")
+    fn flush(&mut self, tokens: &mut Vec<String>) {
+        let token = std::mem::take(self);
+        // Keep explicit empty quotes, but not quotes left behind by a field code.
+        let field_only = token.stripped && !token.has_content;
+        if token.text.is_empty() || field_only {
+            return;
+        }
+        tokens.push(token.text);
+    }
 }
 
 /// Returns the standard XDG application directories ordered from highest to lowest priority.

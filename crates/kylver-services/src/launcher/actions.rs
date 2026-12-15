@@ -68,71 +68,44 @@ const FALLBACK_TERMINALS: &[(&str, &[&str])] = &[
 #[must_use]
 pub fn parse_exec_argv(exec: &str) -> Vec<String> {
     let mut argv = Vec::new();
-    let mut current = String::new();
-    let mut in_token = false;
-    let mut in_single = false;
-    let mut in_double = false;
+    // An empty quoted argument is distinct from no argument.
+    let mut current: Option<String> = None;
     let mut chars = exec.chars().peekable();
 
     while let Some(ch) = chars.next() {
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            } else {
-                current.push(ch);
-            }
-            continue;
-        }
-        if in_double {
-            match ch {
-                '"' => in_double = false,
-                '\\' => {
-                    if let Some(&next) = chars.peek()
-                        && matches!(next, '"' | '\\' | '$' | '`')
-                    {
-                        chars.next();
-                        current.push(next);
-                    } else {
-                        current.push('\\');
-                    }
-                }
-                _ => current.push(ch),
-            }
-            continue;
-        }
-
         match ch {
             '\'' => {
-                in_single = true;
-                in_token = true;
+                current
+                    .get_or_insert_default()
+                    .extend(chars.by_ref().take_while(|&c| c != '\''));
             }
-            '"' => {
-                in_double = true;
-                in_token = true;
-            }
+            '"' => read_double_quoted(&mut chars, current.get_or_insert_default()),
             '\\' => {
                 if let Some(next) = chars.next() {
-                    current.push(next);
-                    in_token = true;
+                    current.get_or_insert_default().push(next);
                 }
             }
-            c if c.is_whitespace() => {
-                if in_token {
-                    argv.push(std::mem::take(&mut current));
-                    in_token = false;
-                }
-            }
-            _ => {
-                current.push(ch);
-                in_token = true;
-            }
+            c if c.is_whitespace() => argv.extend(current.take()),
+            _ => current.get_or_insert_default().push(ch),
         }
     }
 
-    if in_token {
-        argv.push(current);
-    }
+    argv.extend(current);
     argv
+}
+
+fn read_double_quoted(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, arg: &mut String) {
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => break,
+            '\\' => arg.push(
+                chars
+                    .next_if(|c| matches!(c, '"' | '\\' | '$' | '`'))
+                    .unwrap_or('\\'),
+            ),
+            _ => arg.push(ch),
+        }
+    }
 }
 
 fn default_terminal_exec_flags(program: &str) -> &'static [&'static str] {
@@ -148,26 +121,27 @@ fn default_terminal_exec_flags(program: &str) -> &'static [&'static str] {
     &["-e"]
 }
 
+fn configured_terminal(value: &str) -> Option<(String, Vec<String>)> {
+    let mut parts = parse_exec_argv(value).into_iter();
+    let program = parts.next().filter(|p| !p.trim().is_empty())?;
+    let mut args: Vec<_> = parts.collect();
+    if !args.iter().any(|a| a == "-e" || a == "--") {
+        let flags = default_terminal_exec_flags(&program);
+        if flags == ["start", "--"] && args.iter().any(|a| a == "start") {
+            args.push("--".to_owned());
+        } else {
+            args.extend(flags.iter().map(|flag| (*flag).to_owned()));
+        }
+    }
+    Some((program, args))
+}
+
 fn resolve_terminal_command_with_env(
     terminal_env: Option<&str>,
     path_var: Option<&std::ffi::OsStr>,
 ) -> Option<(String, Vec<String>)> {
-    if let Some(env_term) = terminal_env {
-        let parts = parse_exec_argv(env_term);
-        if let Some((program, rest)) = parts.split_first()
-            && !program.trim().is_empty()
-        {
-            let mut args = rest.to_vec();
-            if !args.iter().any(|a| a == "-e" || a == "--") {
-                let default_flags = default_terminal_exec_flags(program);
-                if default_flags == ["start", "--"] && args.iter().any(|a| a == "start") {
-                    args.push("--".to_owned());
-                } else {
-                    args.extend(default_flags.iter().map(|flag| (*flag).to_owned()));
-                }
-            }
-            return Some((program.clone(), args));
-        }
+    if let Some(terminal) = terminal_env.and_then(configured_terminal) {
+        return Some(terminal);
     }
 
     let path_var = path_var?;
@@ -364,20 +338,31 @@ pub fn open_recent_file_with_env(
     Ok(())
 }
 
+struct CompositorEnv<'a> {
+    activation_token: Option<&'a str>,
+    wayland_display: Option<&'a str>,
+    xwayland_display: Option<&'a str>,
+}
+
 fn build_command_line_with_env_inner(
     command: &str,
     terminal: bool,
-    activation_token: Option<&str>,
-    wayland_display: Option<&str>,
-    xwayland_display: Option<&str>,
+    env: CompositorEnv<'_>,
     terminal_override: Option<(&str, &[&str])>,
 ) -> Result<Command, ServiceError> {
-    let clean_token = activation_token.map(str::trim).filter(|s| !s.is_empty());
+    let clean_token = env
+        .activation_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let mut cmd = build_exec_command(command, terminal, clean_token, terminal_override)?;
-    if let Some(wd) = wayland_display.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(wd) = env.wayland_display.map(str::trim).filter(|s| !s.is_empty()) {
         cmd.env("WAYLAND_DISPLAY", wd);
     }
-    if let Some(xd) = xwayland_display.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(xd) = env
+        .xwayland_display
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         cmd.env("DISPLAY", xd);
     }
     Ok(cmd)
@@ -401,14 +386,12 @@ pub fn build_command_line_with_env(
     wayland_display: Option<&str>,
     xwayland_display: Option<&str>,
 ) -> Result<Command, ServiceError> {
-    build_command_line_with_env_inner(
-        command,
-        terminal,
+    let env = CompositorEnv {
         activation_token,
         wayland_display,
         xwayland_display,
-        None,
-    )
+    };
+    build_command_line_with_env_inner(command, terminal, env, None)
 }
 
 /// Spawns an arbitrary command-runner command line detached from the shell process with clean
@@ -517,54 +500,35 @@ mod tests {
 
         let missing = Path::new("/nonexistent/kylver-test-file-does-not-exist");
         assert!(open_recent_file(missing, None).is_err());
-        assert!(build_exec_command("   ", false, None, None).is_err());
-        assert!(build_exec_command(r#""""#, false, None, None).is_err());
-        assert!(build_exec_command(r#"'' --flag"#, false, None, None).is_err());
+        for invalid in ["   ", r#""""#, r#"'' --flag"#] {
+            assert!(build_exec_command(invalid, false, None, None).is_err());
+        }
     }
 
     #[test]
     fn resolves_terminal_env_wrapper_flags_by_basename() {
-        assert_eq!(
-            resolve_terminal_command_with_env(Some("/usr/bin/foot"), None),
-            Some(("/usr/bin/foot".to_owned(), Vec::new()))
-        );
-        assert_eq!(
-            resolve_terminal_command_with_env(Some("ghostty"), None),
-            Some(("ghostty".to_owned(), vec!["-e".to_owned()]))
-        );
-        assert_eq!(
-            resolve_terminal_command_with_env(Some("/usr/bin/kitty"), None),
-            Some(("/usr/bin/kitty".to_owned(), vec!["--".to_owned()]))
-        );
-        assert_eq!(
-            resolve_terminal_command_with_env(Some("wezterm"), None),
-            Some((
-                "wezterm".to_owned(),
-                vec!["start".to_owned(), "--".to_owned()]
-            ))
-        );
-        assert_eq!(
-            resolve_terminal_command_with_env(Some("wezterm start"), None),
-            Some((
-                "wezterm".to_owned(),
-                vec!["start".to_owned(), "--".to_owned()]
-            ))
-        );
-        assert_eq!(
-            resolve_terminal_command_with_env(Some("xdg-terminal-exec"), None),
-            Some(("xdg-terminal-exec".to_owned(), Vec::new()))
-        );
-        assert_eq!(
-            resolve_terminal_command_with_env(Some("/opt/my-term --title x"), None),
-            Some((
-                "/opt/my-term".to_owned(),
-                vec!["--title".to_owned(), "x".to_owned(), "-e".to_owned()]
-            ))
-        );
-        assert_eq!(
-            resolve_terminal_command_with_env(Some("/opt/my-term --"), None),
-            Some(("/opt/my-term".to_owned(), vec!["--".to_owned()]))
-        );
+        let cases: &[(&str, &str, &[&str])] = &[
+            ("/usr/bin/foot", "/usr/bin/foot", &[]),
+            ("ghostty", "ghostty", &["-e"]),
+            ("/usr/bin/kitty", "/usr/bin/kitty", &["--"]),
+            ("wezterm", "wezterm", &["start", "--"]),
+            ("wezterm start", "wezterm", &["start", "--"]),
+            ("xdg-terminal-exec", "xdg-terminal-exec", &[]),
+            (
+                "/opt/my-term --title x",
+                "/opt/my-term",
+                &["--title", "x", "-e"],
+            ),
+            ("/opt/my-term --", "/opt/my-term", &["--"]),
+        ];
+        for &(value, program, flags) in cases {
+            let args = flags.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(
+                resolve_terminal_command_with_env(Some(value), None),
+                Some((program.to_owned(), args)),
+                "{value}"
+            );
+        }
     }
 
     static REAP_TEST_GUARD: Mutex<()> = Mutex::new(());
@@ -609,18 +573,21 @@ mod tests {
                 .any(|(k, v)| k == OsStr::new("WAYLAND_SOCKET") && v.is_none()),
             "WAYLAND_SOCKET must be stripped"
         );
-        assert!(cmd.get_envs().any(|(k, v)| {
-            k == OsStr::new("WAYLAND_DISPLAY") && v == Some(OsStr::new("wayland-1"))
-        }));
-        assert!(
-            cmd.get_envs()
-                .any(|(k, v)| k == OsStr::new("DISPLAY") && v == Some(OsStr::new(":0")))
-        );
-        assert!(cmd.get_envs().any(|(k, v)| {
-            k == OsStr::new("XDG_ACTIVATION_TOKEN") && v == Some(OsStr::new("act-tok-42"))
-        }));
+        for (key, value) in [
+            ("WAYLAND_DISPLAY", "wayland-1"),
+            ("DISPLAY", ":0"),
+            ("XDG_ACTIVATION_TOKEN", "act-tok-42"),
+        ] {
+            assert!(
+                cmd.get_envs()
+                    .any(|(k, v)| k == OsStr::new(key) && v == Some(OsStr::new(value))),
+                "{key}"
+            );
+        }
+    }
 
-        // Blank/empty optional env values must not be injected.
+    #[test]
+    fn blank_compositor_values_are_not_injected() {
         let clean = build_command_line_with_env("htop", false, Some("   "), Some(""), Some("  "))
             .expect("build clean command");
         assert!(
@@ -634,14 +601,18 @@ mod tests {
                 .get_envs()
                 .any(|(k, _)| k == OsStr::new("XDG_ACTIVATION_TOKEN"))
         );
+    }
 
-        // Terminal-wrapped execution preserves parsed argv without shell injection.
+    #[test]
+    fn terminal_wrapper_preserves_parsed_argv_without_shell_injection() {
         let term_cmd = build_command_line_with_env_inner(
             "htop -d 10",
             true,
-            Some("tok-term"),
-            Some("wayland-2"),
-            None,
+            CompositorEnv {
+                activation_token: Some("tok-term"),
+                wayland_display: Some("wayland-2"),
+                xwayland_display: None,
+            },
             Some(("ghostty", &["-e"])),
         )
         .expect("build terminal command");
@@ -664,12 +635,13 @@ mod tests {
                 .get_envs()
                 .any(|(k, v)| k == OsStr::new("WAYLAND_SOCKET") && v.is_none())
         );
+    }
 
-        // Reject empty and blank program names cleanly.
-        assert!(build_command_line_with_env("", false, None, None, None).is_err());
-        assert!(build_command_line_with_env("   \t ", false, None, None, None).is_err());
-        assert!(build_command_line_with_env(r#""""#, false, None, None, None).is_err());
-        assert!(build_command_line_with_env("'' --flag", false, None, None, None).is_err());
+    #[test]
+    fn command_line_rejects_empty_and_blank_program_names() {
+        for invalid in ["", "   \t ", r#""""#, "'' --flag"] {
+            assert!(build_command_line_with_env(invalid, false, None, None, None).is_err());
+        }
     }
 
     #[test]

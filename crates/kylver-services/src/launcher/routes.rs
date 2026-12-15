@@ -81,6 +81,19 @@ pub fn build_kylver_menu_tree<S: AsRef<str>>(apps: &[DesktopApp], preset_names: 
         cur
     };
 
+    add_navigation(&mut tree, &mut next_order);
+    add_appearance(&mut tree, &mut next_order);
+    add_themes(&mut tree, &mut next_order, preset_names);
+    add_utilities(&mut tree, &mut next_order);
+    add_system_menus(&mut tree, &mut next_order);
+    add_power_actions(&mut tree, &mut next_order);
+    for app in apps {
+        tree.insert(app.to_menu_item(next_order()));
+    }
+    tree
+}
+
+fn add_navigation(tree: &mut MenuTree, next_order: &mut impl FnMut() -> usize) {
     tree.insert(MenuItem {
         id: "root".to_owned(),
         parent: String::new(),
@@ -145,8 +158,9 @@ pub fn build_kylver_menu_tree<S: AsRef<str>>(apps: &[DesktopApp], preset_names: 
         order: next_order(),
         ..MenuItem::default()
     });
+}
 
-    // Top-level: Appearance -> Themes
+fn add_appearance(tree: &mut MenuTree, next_order: &mut impl FnMut() -> usize) {
     tree.insert(MenuItem {
         id: "appearance".to_owned(),
         parent: "root".to_owned(),
@@ -204,7 +218,13 @@ pub fn build_kylver_menu_tree<S: AsRef<str>>(apps: &[DesktopApp], preset_names: 
         order: next_order(),
         ..MenuItem::default()
     });
+}
 
+fn add_themes<S: AsRef<str>>(
+    tree: &mut MenuTree,
+    next_order: &mut impl FnMut() -> usize,
+    preset_names: &[S],
+) {
     tree.insert(MenuItem {
         id: "appearance.themes".to_owned(),
         parent: "appearance".to_owned(),
@@ -239,8 +259,9 @@ pub fn build_kylver_menu_tree<S: AsRef<str>>(apps: &[DesktopApp], preset_names: 
             ..MenuItem::default()
         });
     }
+}
 
-    // Top-level: Utilities -> Clipboard History & Emoji Picker
+fn add_utilities(tree: &mut MenuTree, next_order: &mut impl FnMut() -> usize) {
     tree.insert(MenuItem {
         id: "utilities".to_owned(),
         parent: "root".to_owned(),
@@ -298,7 +319,9 @@ pub fn build_kylver_menu_tree<S: AsRef<str>>(apps: &[DesktopApp], preset_names: 
         order: next_order(),
         ..MenuItem::default()
     });
+}
 
+fn add_system_menus(tree: &mut MenuTree, next_order: &mut impl FnMut() -> usize) {
     // Top-level: Settings
     tree.insert(MenuItem {
         id: "settings".to_owned(),
@@ -339,7 +362,9 @@ pub fn build_kylver_menu_tree<S: AsRef<str>>(apps: &[DesktopApp], preset_names: 
         order: next_order(),
         ..MenuItem::default()
     });
+}
 
+fn add_power_actions(tree: &mut MenuTree, next_order: &mut impl FnMut() -> usize) {
     struct PowerItemSpec {
         id: &'static str,
         icon: &'static str,
@@ -406,13 +431,6 @@ pub fn build_kylver_menu_tree<S: AsRef<str>>(apps: &[DesktopApp], preset_names: 
             ..MenuItem::default()
         });
     }
-
-    // Populate installed apps under `apps`.
-    for app in apps {
-        tree.insert(app.to_menu_item(next_order()));
-    }
-
-    tree
 }
 
 fn format_preset_label(slug: &str) -> String {
@@ -440,27 +458,26 @@ pub fn parse_route_input(raw: &str) -> Option<String> {
 
     if trimmed.starts_with('{') {
         let parsed: Value = serde_json::from_str(trimmed).ok()?;
-        let obj = parsed.as_object()?;
-        for key in ["route", "menu", "mode"] {
-            if let Some(value) = obj.get(key).and_then(Value::as_str) {
-                let candidate = value.trim();
-                if !candidate.is_empty() {
-                    return Some(candidate.to_owned());
-                }
-            }
-        }
-        return None;
+        return route_from_object(&parsed);
     }
 
-    if trimmed.starts_with('"')
-        && trimmed.ends_with('"')
-        && let Ok(unwrapped) = serde_json::from_str::<String>(trimmed)
-    {
+    let quoted = trimmed.starts_with('"') && trimmed.ends_with('"');
+    if quoted && let Ok(unwrapped) = serde_json::from_str::<String>(trimmed) {
         let candidate = unwrapped.trim();
         return (!candidate.is_empty()).then(|| candidate.to_owned());
     }
 
     Some(trimmed.to_owned())
+}
+
+fn route_from_object(parsed: &Value) -> Option<String> {
+    let obj = parsed.as_object()?;
+    ["route", "menu", "mode"]
+        .into_iter()
+        .filter_map(|key| obj.get(key)?.as_str())
+        .map(str::trim)
+        .find(|candidate| !candidate.is_empty())
+        .map(str::to_owned)
 }
 
 /// Resolves a route string or JSON payload against `tree`.
@@ -512,9 +529,8 @@ fn parse_route_args(raw: &str) -> Value {
     let trimmed = raw.trim();
     if trimmed.starts_with('{')
         && let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(trimmed)
-        && let Some(args) = obj.remove("args")
     {
-        return args;
+        return obj.remove("args").unwrap_or_else(|| serde_json::json!({}));
     }
     serde_json::json!({})
 }
@@ -537,7 +553,7 @@ fn normalize_label(label: &str) -> String {
     let mut out = String::with_capacity(label.len());
     let mut prev_dash = false;
     for ch in label.trim().chars() {
-        if ch.is_whitespace() || ch == '_' || ch == '-' {
+        if ch.is_whitespace() || matches!(ch, '_' | '-') {
             if !prev_dash {
                 out.push('-');
                 prev_dash = true;
@@ -564,33 +580,31 @@ fn builtin_route_for_token(token: &str) -> Option<BuiltInMenuRoute> {
     }
 }
 
+fn route_items(tree: &MenuTree) -> impl Iterator<Item = &MenuItem> {
+    tree.order
+        .iter()
+        .filter_map(|id| tree.get(id))
+        .filter(|entry| entry.kind != MenuKind::App)
+}
+
 fn resolve_exact_id<'a>(tree: &'a MenuTree, normalized: &str) -> Option<&'a MenuItem> {
     if let Some(entry) = tree.get(normalized)
         && entry.kind != MenuKind::App
     {
         return Some(entry);
     }
-    tree.order.iter().find_map(|id| {
-        let entry = tree.get(id)?;
-        if entry.kind == MenuKind::App {
-            return None;
-        }
-        (normalize_token(&entry.id) == normalized).then_some(entry)
-    })
+    route_items(tree).find(|entry| normalize_token(&entry.id) == normalized)
 }
 
 fn resolve_explicit_alias<'a>(tree: &'a MenuTree, normalized: &str) -> Option<&'a MenuItem> {
-    tree.order.iter().find_map(|id| {
-        let entry = tree.get(id)?;
-        if entry.kind == MenuKind::App {
-            return None;
-        }
-        entry
-            .aliases
-            .iter()
-            .any(|alias| normalize_token(alias) == normalized)
-            .then_some(entry)
-    })
+    route_items(tree).find(|entry| matches_alias(entry, normalized))
+}
+
+fn matches_alias(entry: &MenuItem, normalized: &str) -> bool {
+    entry
+        .aliases
+        .iter()
+        .any(|alias| normalize_token(alias) == normalized)
 }
 
 fn resolve_dotted_path<'a>(tree: &'a MenuTree, normalized: &str) -> Option<&'a MenuItem> {
@@ -625,50 +639,17 @@ fn find_direct_child_matching<'a>(
         format!("{parent_id}.{segment}")
     };
 
-    for id in &tree.order {
-        let Some(child) = tree.get(id) else {
-            continue;
-        };
-        if child.parent != parent_id || child.kind == MenuKind::App {
-            continue;
-        }
-        if normalize_token(&child.id) == expected_id
-            || normalize_token(leaf_id_for(&child.id)) == segment
-        {
-            return Some(child);
-        }
-    }
-
-    for id in &tree.order {
-        let Some(child) = tree.get(id) else {
-            continue;
-        };
-        if child.parent != parent_id || child.kind == MenuKind::App {
-            continue;
-        }
-        if child
-            .aliases
-            .iter()
-            .any(|alias| normalize_token(alias) == segment)
-        {
-            return Some(child);
-        }
-    }
-
-    let normalized_segment = normalize_label(segment);
-    for id in &tree.order {
-        let Some(child) = tree.get(id) else {
-            continue;
-        };
-        if child.parent != parent_id || child.kind == MenuKind::App {
-            continue;
-        }
-        if normalize_label(&child.label) == normalized_segment {
-            return Some(child);
-        }
-    }
-
-    None
+    let children = || route_items(tree).filter(|child| child.parent == parent_id);
+    children()
+        .find(|child| {
+            normalize_token(&child.id) == expected_id
+                || normalize_token(leaf_id_for(&child.id)) == segment
+        })
+        .or_else(|| children().find(|child| matches_alias(child, segment)))
+        .or_else(|| {
+            let normalized_segment = normalize_label(segment);
+            children().find(|child| normalize_label(&child.label) == normalized_segment)
+        })
 }
 
 fn resolve_short_name<'a>(tree: &'a MenuTree, normalized: &str) -> Option<&'a MenuItem> {
@@ -676,32 +657,26 @@ fn resolve_short_name<'a>(tree: &'a MenuTree, normalized: &str) -> Option<&'a Me
         return None;
     }
     let normalized_label = normalize_label(normalized);
-    let mut best: Option<(u8, usize, usize, &'a MenuItem)> = None;
-    for (order_idx, id) in tree.order.iter().enumerate() {
-        let Some(entry) = tree.get(id) else {
-            continue;
-        };
-        if entry.id == "root" || entry.kind == MenuKind::App {
-            continue;
-        }
-        let match_tier = if normalize_token(leaf_id_for(&entry.id)) == normalized {
-            0_u8
-        } else if normalize_label(&entry.label) == normalized_label {
-            1_u8
-        } else {
-            continue;
-        };
-        let container_rank: u8 = u8::from(!entry.is_container());
-        let rank = (
-            match_tier * 2 + container_rank,
-            tree.depth_for(&entry.id),
-            order_idx,
-        );
-        if best.is_none_or(|(b_tier, b_depth, b_ord, _)| rank < (b_tier, b_depth, b_ord)) {
-            best = Some((rank.0, rank.1, rank.2, entry));
-        }
-    }
-    best.map(|(_, _, _, entry)| entry)
+    // min_by_key keeps the first item in declaration order on equal ranks.
+    route_items(tree)
+        .filter(|entry| entry.id != "root")
+        .filter_map(|entry| {
+            let match_tier = if normalize_token(leaf_id_for(&entry.id)) == normalized {
+                0_u8
+            } else if normalize_label(&entry.label) == normalized_label {
+                1_u8
+            } else {
+                return None;
+            };
+            let container_rank: u8 = u8::from(!entry.is_container());
+            Some((
+                match_tier * 2 + container_rank,
+                tree.depth_for(&entry.id),
+                entry,
+            ))
+        })
+        .min_by_key(|&(tier, depth, _)| (tier, depth))
+        .map(|(_, _, entry)| entry)
 }
 
 fn classify_matched_item(tree: &MenuTree, entry: &MenuItem) -> ResolvedRoute {
