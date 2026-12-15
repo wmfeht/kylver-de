@@ -1,0 +1,232 @@
+use super::*;
+use kylver_tokens::{kylver_light, tokyo_night};
+
+#[test]
+fn start_menu_inherits_fonts_base_size_borders_corner_roundness_and_theme_colors() {
+    check_live_font_families();
+    check_base_size_scaling();
+    check_panel_border();
+    check_corner_radii();
+    check_theme_fills();
+}
+
+fn check_live_font_families() {
+    let hub = ServiceHub::offline();
+    let mut snap1 = hub.snapshot();
+    snap1.theme.tokens = tokyo_night();
+    snap1.theme.tokens.typography.sans = "IBM Plex Sans".to_owned();
+    snap1.theme.tokens.typography.mono = "FiraCode Nerd Font".to_owned();
+    snap1.slices.theme = 1;
+
+    let mut panel = StartMenu::from_snapshot(&snap1)
+        .with_shell_fonts(crate::bar::status_bar::embedded_shell_fonts())
+        .into_rune_panel()
+        .expect("panel with custom fonts");
+    let (tx, _rx) = mpsc::channel();
+    let dispatcher = ShellDispatcher::from_mpsc(tx);
+    panel.set_viewport(VIEWPORT, 1.0);
+    panel.set_visible(true);
+    let (init_sans, init_mono) = panel.cpu_runtime().runtime().state.resolved_font_families();
+    assert!(
+        init_sans.contains("IBM Plex Sans"),
+        "initial sans stack must include configured sans font: {init_sans}"
+    );
+    assert!(
+        init_mono.contains("FiraCode Nerd Font"),
+        "initial mono stack must include configured mono font: {init_mono}"
+    );
+
+    let mut snap2 = snap1.clone();
+    snap2.theme.tokens.typography.sans = "Ubuntu".to_owned();
+    snap2.theme.tokens.typography.mono = "DejaVu Sans Mono".to_owned();
+    snap2.slices.theme = 2;
+    let ctx2 = context(snap2, true);
+    panel.on_context(&ctx2);
+    let _ = panel
+        .step_frame(FRAME, &dispatcher)
+        .expect("step after font family change");
+    let (updated_sans, updated_mono) = panel.cpu_runtime().runtime().state.resolved_font_families();
+    assert!(
+        updated_sans.contains("Ubuntu"),
+        "live theme update must propagate sans family: {updated_sans}"
+    );
+    assert!(
+        updated_mono.contains("DejaVu Sans Mono"),
+        "live theme update must propagate mono family: {updated_mono}"
+    );
+}
+
+fn check_base_size_scaling() {
+    let mut small_tokens = SemanticTokens::dark_default();
+    small_tokens.typography.base_size = 12.0;
+    let (small_panel, _, _) = render_panel_with_tokens(small_tokens, LauncherLayout::StartMenu);
+
+    let mut large_tokens = SemanticTokens::dark_default();
+    large_tokens.typography.base_size = 18.0;
+    let (large_panel, _, _) = render_panel_with_tokens(large_tokens, LauncherLayout::StartMenu);
+
+    for key in ["startmenu-search-box", "startmenu-footer"] {
+        let small = presented(small_panel.cpu_runtime(), key);
+        let large = presented(large_panel.cpu_runtime(), key);
+        assert!(
+            large[3] > small[3],
+            "18pt base_size must grow {key} height: 12pt={}, 18pt={}",
+            small[3],
+            large[3]
+        );
+    }
+}
+
+fn check_panel_border() {
+    let mut bordered_tokens = SemanticTokens::dark_default();
+    bordered_tokens.effects.panel_border = true;
+    let (bordered_panel, _, _) =
+        render_panel_with_tokens(bordered_tokens, LauncherLayout::StartMenu);
+    assert!(
+        bordered_panel
+            .cpu_runtime()
+            .runtime()
+            .presented("startmenu-panel-border")
+            .is_some(),
+        "startmenu-panel-border must render when panel_border = true"
+    );
+
+    let mut borderless_tokens = SemanticTokens::dark_default();
+    borderless_tokens.effects.panel_border = false;
+    let (borderless_panel, _, _) =
+        render_panel_with_tokens(borderless_tokens, LauncherLayout::StartMenu);
+    assert!(
+        borderless_panel
+            .cpu_runtime()
+            .runtime()
+            .presented("startmenu-panel-border")
+            .is_none(),
+        "startmenu-panel-border must be omitted when panel_border = false"
+    );
+}
+
+fn check_corner_radii() {
+    for (roundness, base_radius, expected_radius) in [
+        (0.0_f32, 4.0_f32, 0.0_f32),
+        (1.0_f32, 0.0_f32, 0.0_f32),
+        (1.0_f32, 4.0_f32, 12.0_f32),
+        (1.5_f32, 4.0_f32, 18.0_f32),
+        (1.0_f32, 8.0_f32, 24.0_f32),
+    ] {
+        let mut tokens = SemanticTokens::dark_default();
+        tokens.roundness = roundness;
+        tokens.base_radius = base_radius;
+        let (p, _, _) = render_panel_with_tokens(tokens, LauncherLayout::StartMenu);
+        let inst = painted_rect(p.cpu_runtime(), "startmenu-panel");
+        for corner in inst.radii {
+            assert!(
+                (corner - expected_radius).abs() < 0.05,
+                "roundness={roundness} base_radius={base_radius}: expected corner {expected_radius}, got {:?}",
+                inst.radii
+            );
+        }
+    }
+}
+
+fn check_theme_fills() {
+    for theme in [tokyo_night(), kylver_light()] {
+        let (p, _, look) = render_panel_with_tokens(theme, LauncherLayout::StartMenu);
+        let srgb = p.cpu_runtime().runtime().srgb_blend();
+        let inst = filled_rect(p.cpu_runtime(), "startmenu-panel");
+        let expected = expected_premul(look.transparency.panel_fill(look.bg_overlay), srgb);
+        assert!(
+            approx_rgba(inst.fill, expected, 0.02),
+            "theme {} panel fill {:?} != expected {:?}",
+            look.name,
+            inst.fill,
+            expected
+        );
+    }
+}
+
+fn check_branded_glyph(rt: &CpuPanelRuntime<StartMenuState>, key: &str, expected: [f32; 4]) {
+    let rect = presented(rt, key);
+    let glyph = rt
+        .instances()
+        .iter()
+        .find(|inst| is_icon_inside(inst, rect) && approx_rgba(inst.fill, expected, 0.02))
+        .unwrap_or_else(|| panic!("{key} branded glyph must render with opaque bg_base fill"));
+    assert!(
+        (glyph.fill[3] - 1.0).abs() < 0.02,
+        "{key} branded glyph alpha must stay opaque at surface_opacity=0.0, got {:?}",
+        glyph.fill
+    );
+}
+
+#[test]
+fn start_menu_branded_app_icon_glyphs_stay_opaque_at_zero_surface_opacity() {
+    let mut tokens = SemanticTokens::dark_default();
+    tokens.transparency.surface_opacity = 0.0;
+    tokens.transparency.raised_opacity = 0.0;
+    tokens.transparency.frosted_glass = false;
+    let look = KylverLook::from_tokens(&tokens);
+    // Sanity check: `kit.c.bg_base` has alpha 0.0 under `surface_opacity = 0.0`, while
+    // `look.transparency.opaque(look.bg_base)` stays opaque (`a = 1.0`).
+    assert!(look.kit.c.bg_base.a.abs() < 1e-4);
+    assert!((look.transparency.opaque(look.bg_base).a - 1.0).abs() < 1e-6);
+
+    let mut launcher = fixture_launcher();
+    launcher.apps.push(sample_app(
+        "kylver",
+        "Kylver Settings",
+        "kylver-settings",
+        &["settings"],
+    ));
+    launcher.menu_tree =
+        build_kylver_menu_tree(&launcher.apps, kylver_services::bundled_preset_names());
+    launcher.pins = PinStore::from_ids(["apps.kylver".to_owned()]);
+
+    let state = StartMenuState::new(look.clone(), launcher, LauncherConfig::default());
+    let mut panel = StartMenu::from_state(state)
+        .with_shell_fonts(crate::bar::status_bar::embedded_shell_fonts())
+        .into_rune_panel()
+        .expect("create start menu panel");
+    let (tx, _rx) = mpsc::channel();
+    let dispatcher = ShellDispatcher::from_mpsc(tx);
+    panel.set_viewport(VIEWPORT, 1.0);
+    panel.set_visible(true);
+    panel.cpu_runtime_mut().runtime_mut().settle_all();
+    let meta = panel
+        .step_frame(0.0, &dispatcher)
+        .expect("render home")
+        .expect("commit home");
+    assert_eq!(meta.glass.blur_px, 0);
+    assert_eq!(meta.glass.opacity_u8, 0);
+
+    // 1. Pinned tile (`pinned_tile_visual` branded_tile branch) glyph must remain opaque.
+    let srgb = panel.cpu_runtime().runtime().srgb_blend();
+    let expected_glyph = expected_premul(look.transparency.opaque(look.bg_base), srgb);
+    check_branded_glyph(
+        panel.cpu_runtime(),
+        &pinned_tile_key("apps.kylver"),
+        expected_glyph,
+    );
+
+    // 2. Browse Apps row (`app_icon_tile` branded_tile branch) glyph must remain opaque.
+    panel.cpu_runtime_mut().update_state(|s, _tx| {
+        s.open_all_apps(None);
+        true
+    });
+    panel.cpu_runtime_mut().runtime_mut().settle_all();
+    let _ = panel
+        .step_frame(FRAME, &dispatcher)
+        .expect("render browse apps");
+    let row_idx = panel
+        .cpu_runtime()
+        .runtime()
+        .state
+        .browse_rows
+        .iter()
+        .position(|r| r.item_id == "apps.kylver")
+        .expect("apps.kylver row in browse apps");
+    check_branded_glyph(
+        panel.cpu_runtime(),
+        &row_element_key(row_idx),
+        expected_glyph,
+    );
+}
