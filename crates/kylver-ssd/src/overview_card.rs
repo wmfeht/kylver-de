@@ -173,19 +173,22 @@ pub(crate) fn build_card_frame_el(
     }
 
     if spec.stashed {
-        let bar_color = match spec.suspend_state {
-            StashSuspendState::ProcessFrozen => kit.alpha(look.accent, 0.42),
-            StashSuspendState::WaylandSuspended => look.border_subtle.alpha(0.55),
-            StashSuspendState::StashedExempt | StashSuspendState::Active => {
-                kit.alpha(look.text_success, 0.45)
-            }
-        };
-        card = card
-            .child(spacer())
-            .child(el().w_full().h(2.0).fill(bar_color).a11y_hidden());
+        let bar = stash_status_bar(look, spec.suspend_state);
+        card = card.child(spacer()).child(bar);
     }
 
     card
+}
+
+fn stash_status_bar(look: &KylverLook, state: StashSuspendState) -> El {
+    let color = match state {
+        StashSuspendState::ProcessFrozen => look.kit.alpha(look.accent, 0.42),
+        StashSuspendState::WaylandSuspended => look.border_subtle.alpha(0.55),
+        StashSuspendState::StashedExempt | StashSuspendState::Active => {
+            look.kit.alpha(look.text_success, 0.45)
+        }
+    };
+    el().w_full().h(2.0).fill(color).a11y_hidden()
 }
 
 struct Fnv1a {

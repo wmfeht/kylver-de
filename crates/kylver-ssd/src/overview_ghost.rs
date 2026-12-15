@@ -131,54 +131,8 @@ pub(crate) fn build_ghost_card_el(
         )
     };
 
-    let (chip_fill, chip_border, chip_fg) = if spec.selected {
-        (
-            kit.alpha(look.accent, 0.20),
-            kit.alpha(look.border_accent, 0.55),
-            look.text_accent,
-        )
-    } else if spec.hovered {
-        (
-            look.fill.muted,
-            look.border_subtle.alpha(0.80),
-            look.text_base,
-        )
-    } else {
-        (
-            look.fill.muted,
-            look.border_subtle.alpha(0.60),
-            look.text_muted,
-        )
-    };
-
-    let launch_chip = row()
-        .h(22.0)
-        .px(8.0)
-        .gap(4.0)
-        .items_center()
-        .radius(look.round(6.0))
-        .fill(chip_fill)
-        .border(1.0, chip_border)
-        .a11y_hidden()
-        .child(look.icon_el(IconName::Plus, 11.0, chip_fg))
-        .child(
-            text("Launch")
-                .font(TextStyle {
-                    size: 11.0,
-                    weight: 600.0,
-                    ..kit.ty.small_medium
-                })
-                .color(chip_fg),
-        );
-
-    let icon_side = OVERVIEW_GHOST_ICON_SIZE.min((side - 56.0).max(24.0));
-    let center_slot = if spec.has_external_icon_texture {
-        // Leave a clean transparent center slot for the compositor's decoded PNG icon quad.
-        el().w(icon_side).h(icon_side).a11y_hidden()
-    } else {
-        build_fallback_ghost_icon(look, spec, icon_side)
-    };
-
+    let launch_chip = build_launch_chip(look, spec);
+    let center_slot = build_icon_slot(look, spec, side);
     let header_bar_h = 26.0_f32;
     let top_row = row()
         .w_full()
@@ -217,6 +171,59 @@ pub(crate) fn build_ghost_card_el(
         .fill(bg_fill)
         .border(outer_border_w, outer_border_color)
         .child(inner_ring)
+}
+
+fn build_launch_chip(look: &KylverLook, spec: &OverviewGhostCardSpec) -> El {
+    let kit = &look.kit;
+    let (chip_fill, chip_border, chip_fg) = if spec.selected {
+        (
+            kit.alpha(look.accent, 0.20),
+            kit.alpha(look.border_accent, 0.55),
+            look.text_accent,
+        )
+    } else if spec.hovered {
+        (
+            look.fill.muted,
+            look.border_subtle.alpha(0.80),
+            look.text_base,
+        )
+    } else {
+        (
+            look.fill.muted,
+            look.border_subtle.alpha(0.60),
+            look.text_muted,
+        )
+    };
+
+    row()
+        .h(22.0)
+        .px(8.0)
+        .gap(4.0)
+        .items_center()
+        .radius(look.round(6.0))
+        .fill(chip_fill)
+        .border(1.0, chip_border)
+        .a11y_hidden()
+        .child(look.icon_el(IconName::Plus, 11.0, chip_fg))
+        .child(
+            text("Launch")
+                .font(TextStyle {
+                    size: 11.0,
+                    weight: 600.0,
+                    ..kit.ty.small_medium
+                })
+                .color(chip_fg),
+        )
+}
+
+fn build_icon_slot(look: &KylverLook, spec: &OverviewGhostCardSpec, side: f32) -> El {
+    let icon_side = OVERVIEW_GHOST_ICON_SIZE.min((side - 56.0).max(24.0));
+    if spec.has_external_icon_texture {
+        // Leave a clean transparent center slot for the compositor's decoded PNG icon quad.
+        el().w(icon_side).h(icon_side).a11y_hidden()
+    } else {
+        build_fallback_ghost_icon(look, spec, icon_side)
+    }
 }
 
 fn build_fallback_ghost_icon(look: &KylverLook, spec: &OverviewGhostCardSpec, side: f32) -> El {
