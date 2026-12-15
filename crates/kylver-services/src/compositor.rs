@@ -169,16 +169,11 @@ impl KylverCompositorSnapshot {
     /// Returns the currently focused non-stashed top-level window, if any.
     #[must_use]
     pub fn focused_window(&self) -> Option<&WindowSummary> {
-        if let Some(focused_id) = self.raw.focused_window_id
-            && let Some(win) = self
-                .raw
-                .windows
-                .iter()
-                .find(|w| w.id == focused_id && !w.stashed)
-        {
-            return Some(win);
-        }
-        self.raw.windows.iter().find(|w| w.focused && !w.stashed)
+        let windows = &self.raw.windows;
+        self.raw
+            .focused_window_id
+            .and_then(|id| windows.iter().find(|w| w.id == id && !w.stashed))
+            .or_else(|| windows.iter().find(|w| w.focused && !w.stashed))
     }
 
     /// Returns the active layout plugin ID (falling back to the active workspace's `layout_id`).
@@ -302,9 +297,8 @@ pub fn layout_icon_for(layout_id: &str) -> &'static str {
 mod tests {
     use super::*;
 
-    #[test]
-    fn queries_active_workspace_focused_window_layout_and_outputs() {
-        let proto = CompositorSnapshot {
+    fn two_workspace_snapshot() -> CompositorSnapshot {
+        CompositorSnapshot {
             wayland_display: "wayland-1".to_owned(),
             xwayland_display: None,
             active_workspace: 2,
@@ -339,10 +333,6 @@ mod tests {
                     title: "Docs".to_owned(),
                     workspace_id: 1,
                     focused: false,
-                    floating: false,
-                    fullscreen: false,
-                    maximized: false,
-                    urgent: false,
                     geometry: [0, 30, 1280, 1410],
                     ..WindowSummary::default()
                 },
@@ -352,10 +342,6 @@ mod tests {
                     title: "nvim".to_owned(),
                     workspace_id: 2,
                     focused: true,
-                    floating: false,
-                    fullscreen: false,
-                    maximized: false,
-                    urgent: false,
                     geometry: [1280, 30, 1280, 1410],
                     ..WindowSummary::default()
                 },
@@ -375,9 +361,12 @@ mod tests {
             compositor_fps: 144,
             compositor_cpu_tenths: 28,
             ..CompositorSnapshot::default()
-        };
+        }
+    }
 
-        let snap = KylverCompositorSnapshot::from_protocol(proto);
+    #[test]
+    fn queries_active_workspace_focused_window_layout_and_outputs() {
+        let snap = KylverCompositorSnapshot::from_protocol(two_workspace_snapshot());
         assert!(snap.is_connected());
         assert_eq!(snap.active_workspace_id(), 2);
         assert_eq!(

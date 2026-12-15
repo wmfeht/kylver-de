@@ -9,13 +9,15 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, oneshot};
+
 use zbus::Connection;
-use zbus::fdo::{DBusProxy, RequestNameFlags};
-use zbus::names::{BusName, WellKnownName};
+use zbus::fdo::DBusProxy;
+use zbus::names::BusName;
+
+mod bus;
 
 /// Well-known session D-Bus service name exported by `kylver-shell` for ScreenCast source picking.
 pub const PORTAL_PICKER_BUS_NAME: &str = "org.kylver.Shell.PortalPicker";
@@ -163,9 +165,8 @@ pub type PortalPickerReply = Result<(bool, String, bool), PortalPickerDbusError>
 /// Returns [`PortalPickerDbusError::InvalidArgs`] if `request_id` is empty, oversized, or contains
 /// control characters.
 pub fn validate_request_id(request_id: &str) -> Result<&str, PortalPickerDbusError> {
-    if request_id.is_empty()
-        || request_id.len() > MAX_REQUEST_ID_BYTES
-        || request_id.chars().any(|c| c == '\0' || c.is_control())
+    if !(1..=MAX_REQUEST_ID_BYTES).contains(&request_id.len())
+        || request_id.chars().any(char::is_control)
     {
         return Err(PortalPickerDbusError::InvalidArgs(
             "invalid portal picker request_id".to_owned(),
@@ -236,6 +237,35 @@ pub fn parse_pick_sources_payload(
 }
 
 type Subscriber = Arc<dyn Fn(&PortalPickerSnapshot) + Send + Sync>;
+
+impl PortalPickerRequest {
+    fn allows_candidate(&self, id: &str) -> bool {
+        let Some(candidate) = self.candidates.iter().find(|c| c.id == id) else {
+            return false;
+        };
+        match candidate.kind {
+            PortalSourceKind::Monitor => self.allow_monitors,
+            PortalSourceKind::Window => self.allow_windows,
+        }
+    }
+
+    fn normalize_selection(&self, selected_ids: Vec<String>) -> Vec<String> {
+        let mut normalized = Vec::new();
+        for id in selected_ids {
+            if id.is_empty() || normalized.contains(&id) {
+                continue;
+            }
+            if !self.allows_candidate(&id) {
+                continue;
+            }
+            normalized.push(id);
+            if !self.multiple {
+                break;
+            }
+        }
+        normalized
+    }
+}
 
 struct RequestEntry {
     request: PortalPickerRequest,
@@ -327,26 +357,7 @@ impl PortalPickerInner {
             };
 
             let req = &st.queue[pos].request;
-            let mut normalized: Vec<String> = Vec::new();
-            for id in selected_ids {
-                if id.is_empty() || normalized.contains(&id) {
-                    continue;
-                }
-                let Some(cand) = req.candidates.iter().find(|c| c.id == id) else {
-                    continue;
-                };
-                let kind_allowed = match cand.kind {
-                    PortalSourceKind::Monitor => req.allow_monitors,
-                    PortalSourceKind::Window => req.allow_windows,
-                };
-                if !kind_allowed {
-                    continue;
-                }
-                normalized.push(id);
-                if !req.multiple {
-                    break;
-                }
-            }
+            let normalized = req.normalize_selection(selected_ids);
             if normalized.is_empty() {
                 return false;
             }
@@ -545,85 +556,7 @@ impl PortalPickerService {
         self.inner.stopped.store(false, Ordering::Release);
         self.subscribe(move |snap| on_change(snap.clone()));
         let inner = Arc::clone(&self.inner);
-
-        rt.spawn(async move {
-            if !running.load(Ordering::Acquire) || inner.stopped.load(Ordering::Acquire) {
-                return;
-            }
-            let conn = match Connection::session().await {
-                Ok(c) => c,
-                Err(err) => {
-                    tracing::debug!(
-                        error = %err,
-                        "session D-Bus unavailable; org.kylver.Shell.PortalPicker offline"
-                    );
-                    return;
-                }
-            };
-            if !running.load(Ordering::Acquire) || inner.stopped.load(Ordering::Acquire) {
-                return;
-            }
-
-            let iface = PortalPickerDbusInterface {
-                inner: Arc::clone(&inner),
-            };
-            if let Err(err) = conn
-                .object_server()
-                .at(PORTAL_PICKER_OBJECT_PATH, iface)
-                .await
-            {
-                tracing::warn!(
-                    error = %err,
-                    "failed to export /org/kylver/Shell/PortalPicker on session D-Bus"
-                );
-                return;
-            }
-
-            let claimed_name = if let (Ok(dbus), Ok(well_known)) = (
-                DBusProxy::new(&conn).await,
-                WellKnownName::try_from(PORTAL_PICKER_BUS_NAME),
-            ) {
-                let flags = RequestNameFlags::ReplaceExisting | RequestNameFlags::AllowReplacement;
-                match dbus.request_name(well_known.clone(), flags).await {
-                    Ok(_) => {
-                        tracing::info!(
-                            "exported {PORTAL_PICKER_BUS_NAME} at {PORTAL_PICKER_OBJECT_PATH}"
-                        );
-                        Some(well_known)
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            "failed to claim {PORTAL_PICKER_BUS_NAME} on session D-Bus"
-                        );
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-
-            while running.load(Ordering::Acquire) && !inner.stopped.load(Ordering::Acquire) {
-                let notified = inner.stop_notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if inner.stopped.load(Ordering::Acquire) {
-                    break;
-                }
-                tokio::select! {
-                    () = &mut notified => break,
-                    () = tokio::time::sleep(Duration::from_millis(250)) => {}
-                }
-            }
-
-            if let (Some(well_known), Ok(dbus)) = (claimed_name, DBusProxy::new(&conn).await) {
-                let _ = dbus.release_name(well_known).await;
-            }
-            let _ = conn
-                .object_server()
-                .remove::<PortalPickerDbusInterface, _>(PORTAL_PICKER_OBJECT_PATH)
-                .await;
-        })
+        rt.spawn(bus::serve(inner, running))
     }
 
     /// Confirms the request identified by `request_id` with `selected_ids` and `persist`,
@@ -670,259 +603,4 @@ impl PortalPickerService {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_candidate(id: &str, kind: PortalSourceKind, title: &str) -> PortalCandidate {
-        PortalCandidate {
-            id: id.to_owned(),
-            kind,
-            title: title.to_owned(),
-            subtitle: "2560x1440".to_owned(),
-            app_id: (kind == PortalSourceKind::Window).then(|| "org.example.App".to_owned()),
-            width: 2560,
-            height: 1440,
-            thumbnail_path: None,
-        }
-    }
-
-    fn sample_request(id: &str, multiple: bool, allow_persist: bool) -> PortalPickerRequest {
-        PortalPickerRequest {
-            request_id: id.to_owned(),
-            app_id: "org.mozilla.firefox".to_owned(),
-            allow_monitors: true,
-            allow_windows: true,
-            multiple,
-            allow_persist,
-            cursor_mode: 2,
-            candidates: vec![
-                sample_candidate("DP-1", PortalSourceKind::Monitor, "DP-1"),
-                sample_candidate("eDP-1", PortalSourceKind::Monitor, "eDP-1"),
-                sample_candidate("win-42", PortalSourceKind::Window, "Terminal"),
-            ],
-        }
-    }
-
-    #[test]
-    fn queues_requests_in_fifo_order_and_confirms_single_and_multi_select() {
-        let svc = PortalPickerService::offline();
-        assert!(svc.snapshot().active.is_none());
-        assert_eq!(svc.snapshot().queue_len, 0);
-
-        let mut rx1 = svc.enqueue_test_request(sample_request("req-1", false, false));
-        let mut rx2 = svc.enqueue_test_request(sample_request("req-2", true, true));
-
-        let snap = svc.snapshot();
-        assert_eq!(snap.queue_len, 2);
-        assert_eq!(
-            snap.active.as_ref().map(|r| r.request_id.as_str()),
-            Some("req-1")
-        );
-
-        // Empty or unknown-only candidate selection is rejected and leaves request active.
-        assert!(!svc.confirm("req-1", Vec::new(), false));
-        assert!(!svc.confirm("req-1", vec!["nonexistent".to_owned()], false));
-        assert_eq!(svc.snapshot().queue_len, 2);
-
-        // Single-select truncates extra IDs and clamps persist to false when allow_persist=false.
-        assert!(svc.confirm("req-1", vec!["DP-1".to_owned(), "eDP-1".to_owned()], true));
-        let (accepted1, ids_json1, persist1) = rx1
-            .try_recv()
-            .expect("req-1 reply ready")
-            .expect("req-1 ok");
-        assert!(accepted1);
-        assert_eq!(ids_json1, r#"["DP-1"]"#);
-        assert!(!persist1);
-
-        // Queue advances to req-2.
-        let snap2 = svc.snapshot();
-        assert_eq!(snap2.queue_len, 1);
-        assert_eq!(
-            snap2.active.as_ref().map(|r| r.request_id.as_str()),
-            Some("req-2")
-        );
-
-        // Multi-select deduplicates and preserves order + persist=true.
-        assert!(svc.confirm(
-            "req-2",
-            vec![
-                "DP-1".to_owned(),
-                "win-42".to_owned(),
-                "DP-1".to_owned(),
-                "invalid".to_owned(),
-            ],
-            true,
-        ));
-        let (accepted2, ids_json2, persist2) = rx2
-            .try_recv()
-            .expect("req-2 reply ready")
-            .expect("req-2 ok");
-        assert!(accepted2);
-        assert_eq!(ids_json2, r#"["DP-1","win-42"]"#);
-        assert!(persist2);
-        assert!(svc.snapshot().active.is_none());
-        assert_eq!(svc.snapshot().queue_len, 0);
-    }
-
-    #[test]
-    fn cancels_active_and_queued_requests_cleanly() {
-        let svc = PortalPickerService::offline();
-        let mut rx1 = svc.enqueue_test_request(sample_request("req-1", false, false));
-        let mut rx2 = svc.enqueue_test_request(sample_request("req-2", false, false));
-
-        // Cancel second (queued) request first -> first stays active.
-        assert!(svc.cancel("req-2"));
-        let (accepted2, ids2, persist2) = rx2
-            .try_recv()
-            .expect("req-2 cancel ready")
-            .expect("req-2 cancel ok");
-        assert!(!accepted2);
-        assert_eq!(ids2, "[]");
-        assert!(!persist2);
-        assert_eq!(svc.snapshot().queue_len, 1);
-        assert_eq!(
-            svc.snapshot()
-                .active
-                .as_ref()
-                .map(|r| r.request_id.as_str()),
-            Some("req-1")
-        );
-
-        // Unknown request_id returns false.
-        assert!(!svc.cancel("missing"));
-        assert!(!svc.cancel(""));
-
-        // Cancel active request.
-        assert!(svc.cancel("req-1"));
-        let (accepted1, ids1, persist1) = rx1
-            .try_recv()
-            .expect("req-1 cancel ready")
-            .expect("req-1 cancel ok");
-        assert!(!accepted1);
-        assert_eq!(ids1, "[]");
-        assert!(!persist1);
-        assert_eq!(svc.snapshot().queue_len, 0);
-        assert!(svc.snapshot().active.is_none());
-    }
-
-    #[test]
-    fn resolves_pending_requests_on_stop_and_drop_shutdown() {
-        // 1. Explicit stop().
-        let svc = PortalPickerService::offline();
-        let mut rx = svc.enqueue_test_request(sample_request("req-stop", false, false));
-        svc.stop();
-        assert_eq!(svc.snapshot().queue_len, 0);
-        let res = rx.try_recv().expect("stop reply ready");
-        assert!(matches!(res, Err(PortalPickerDbusError::Cancelled(_))));
-
-        // 2. Drop-on-shutdown without calling stop().
-        let mut drop_rx = {
-            let ephemeral = PortalPickerService::offline();
-            ephemeral.enqueue_test_request(sample_request("req-drop", false, false))
-        };
-        let drop_res = drop_rx.try_recv().expect("drop reply ready");
-        assert!(matches!(drop_res, Err(PortalPickerDbusError::Cancelled(_))));
-    }
-
-    #[test]
-    fn parses_and_validates_pick_sources_payload() {
-        let opts = r#"{"allow_monitors":true,"allow_windows":false,"multiple":true,"allow_persist":true,"cursor_mode":4}"#;
-        let candidates = r#"[{"id":"DP-1","kind":"monitor","title":"DP-1","subtitle":"3840x2160","width":3840,"height":2160}]"#;
-        let req = parse_pick_sources_payload(
-            "req-42".to_owned(),
-            "com.obsproject.Studio".to_owned(),
-            opts,
-            candidates,
-        )
-        .expect("valid payload");
-        assert_eq!(req.request_id, "req-42");
-        assert_eq!(req.app_id, "com.obsproject.Studio");
-        assert!(req.allow_monitors);
-        assert!(!req.allow_windows);
-        assert!(req.multiple);
-        assert!(req.allow_persist);
-        assert_eq!(req.cursor_mode, 4);
-        assert_eq!(req.candidates.len(), 1);
-        assert_eq!(req.candidates[0].kind, PortalSourceKind::Monitor);
-
-        // Empty options/candidates use defaults.
-        let defaulted = parse_pick_sources_payload("req-default".to_owned(), String::new(), "", "")
-            .expect("default payload");
-        assert!(defaulted.allow_monitors);
-        assert!(defaulted.allow_windows);
-        assert!(!defaulted.multiple);
-        assert_eq!(defaulted.cursor_mode, 1);
-
-        // Reject invalid request_id, malformed JSON, and empty candidate IDs.
-        assert!(parse_pick_sources_payload(String::new(), String::new(), "{}", "[]").is_err());
-        assert!(
-            parse_pick_sources_payload("bad\nid".to_owned(), String::new(), "{}", "[]").is_err()
-        );
-        assert!(
-            parse_pick_sources_payload("req-bad-json".to_owned(), String::new(), "{", "[]")
-                .is_err()
-        );
-        assert!(
-            parse_pick_sources_payload(
-                "req-empty-cand".to_owned(),
-                String::new(),
-                "{}",
-                r#"[{"id":"","kind":"monitor","title":"bad"}]"#,
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn rejects_empty_candidates_and_disallowed_source_kinds() {
-        let svc = PortalPickerService::offline();
-
-        // 1. Empty candidates list must reject all confirm attempts (never accept arbitrary IDs).
-        let mut empty_req = sample_request("req-empty", true, true);
-        empty_req.candidates.clear();
-        let _rx_empty = svc.enqueue_test_request(empty_req);
-        assert!(!svc.confirm("req-empty", vec!["DP-1".to_owned()], true));
-        assert_eq!(svc.snapshot().queue_len, 1);
-        assert!(svc.cancel("req-empty"));
-
-        // 2. allow_monitors = false must reject Monitor candidates while allowing Window candidates.
-        let mut windows_only = sample_request("req-win-only", true, false);
-        windows_only.allow_monitors = false;
-        let mut rx_win = svc.enqueue_test_request(windows_only);
-        assert!(!svc.confirm(
-            "req-win-only",
-            vec!["DP-1".to_owned(), "eDP-1".to_owned()],
-            false
-        ));
-        assert_eq!(svc.snapshot().queue_len, 1);
-        assert!(svc.confirm(
-            "req-win-only",
-            vec!["DP-1".to_owned(), "win-42".to_owned()],
-            false,
-        ));
-        let (accepted_win, ids_win, _) = rx_win
-            .try_recv()
-            .expect("win-only reply")
-            .expect("win-only ok");
-        assert!(accepted_win);
-        assert_eq!(ids_win, r#"["win-42"]"#);
-
-        // 3. allow_windows = false must reject Window candidates while allowing Monitor candidates.
-        let mut monitors_only = sample_request("req-mon-only", true, false);
-        monitors_only.allow_windows = false;
-        let mut rx_mon = svc.enqueue_test_request(monitors_only);
-        assert!(!svc.confirm("req-mon-only", vec!["win-42".to_owned()], false));
-        assert_eq!(svc.snapshot().queue_len, 1);
-        assert!(svc.confirm(
-            "req-mon-only",
-            vec!["win-42".to_owned(), "DP-1".to_owned()],
-            false,
-        ));
-        let (accepted_mon, ids_mon, _) = rx_mon
-            .try_recv()
-            .expect("mon-only reply")
-            .expect("mon-only ok");
-        assert!(accepted_mon);
-        assert_eq!(ids_mon, r#"["DP-1"]"#);
-    }
-}
+mod tests;
