@@ -161,7 +161,10 @@ fn emit_single_overview_card_frame(
     card: &OverviewCardGeometry,
     plan: &OverviewCardRenderPlan,
 ) {
-    if plan.frame.is_none() {
+    let Some((surf_id, ..)) = plan.frame else {
+        return;
+    };
+    if !ctx.deco_view_ids.contains_key(&surf_id) {
         return;
     }
     let cell_rect = Rect::new(
