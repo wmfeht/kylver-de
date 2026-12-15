@@ -378,7 +378,7 @@ pub fn namespace_matches_any(namespace: &str, patterns: &[String]) -> bool {
         return true;
     }
     patterns.iter().any(|pattern| {
-        if pattern.is_empty() || pattern == "*" || pattern == namespace {
+        if matches!(pattern.as_str(), "" | "*") || pattern == namespace {
             return true;
         }
         if let Some(prefix_with_dot) = pattern.strip_suffix('*')
@@ -596,6 +596,30 @@ impl Drop for SettingsSyncHandle {
     }
 }
 
+async fn compositor_appearance_proxy(connection: &Connection) -> zbus::Result<Proxy<'static>> {
+    zbus::proxy::Builder::<Proxy<'static>>::new(connection)
+        .destination(COMPOSITOR_BUS_NAME)
+        .and_then(|b| b.path(COMPOSITOR_OBJECT_PATH))
+        .and_then(|b| b.interface(COMPOSITOR_INTERFACE_NAME))
+        .inspect_err(|err| {
+            warn!(
+                bus_name = COMPOSITOR_BUS_NAME,
+                error = %err,
+                "invalid org.kylver.Compositor proxy coordinates"
+            );
+        })?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
+        .inspect_err(|err| {
+            warn!(
+                bus_name = COMPOSITOR_BUS_NAME,
+                error = %err,
+                "failed to build org.kylver.Compositor proxy for appearance sync"
+            );
+        })
+}
+
 async fn run_compositor_sync_task(
     connection: Connection,
     settings: Arc<RwLock<PortalSettings>>,
@@ -631,30 +655,8 @@ async fn run_compositor_sync_task(
         }
     };
 
-    let compositor_proxy = match zbus::proxy::Builder::<Proxy<'static>>::new(&connection)
-        .destination(COMPOSITOR_BUS_NAME)
-        .and_then(|b| b.path(COMPOSITOR_OBJECT_PATH))
-        .and_then(|b| b.interface(COMPOSITOR_INTERFACE_NAME))
-    {
-        Ok(builder) => match builder.cache_properties(CacheProperties::No).build().await {
-            Ok(proxy) => proxy,
-            Err(err) => {
-                warn!(
-                    bus_name = COMPOSITOR_BUS_NAME,
-                    error = %err,
-                    "failed to build org.kylver.Compositor proxy for appearance sync"
-                );
-                return;
-            }
-        },
-        Err(err) => {
-            warn!(
-                bus_name = COMPOSITOR_BUS_NAME,
-                error = %err,
-                "invalid org.kylver.Compositor proxy coordinates"
-            );
-            return;
-        }
+    let Ok(compositor_proxy) = compositor_appearance_proxy(&connection).await else {
+        return;
     };
 
     // Subscribe to AppearanceChanged BEFORE querying GetAppearanceSettings so no transition
@@ -675,73 +677,111 @@ async fn run_compositor_sync_task(
         }
     };
 
-    if let Some(initial) = query_compositor_appearance(&compositor_proxy, &mut shutdown_rx).await {
-        apply_and_emit_changes(&connection, &settings, initial).await;
+    let sync = AppearanceSync {
+        connection: &connection,
+        settings: &settings,
+        proxy: &compositor_proxy,
+    };
+    sync.refresh(&mut shutdown_rx).await;
+    sync.listen(&mut shutdown_rx, &mut appearance_stream, &mut owner_stream)
+        .await;
+}
+
+struct AppearanceSync<'a> {
+    connection: &'a Connection,
+    settings: &'a Arc<RwLock<PortalSettings>>,
+    proxy: &'a Proxy<'static>,
+}
+
+impl AppearanceSync<'_> {
+    async fn refresh(&self, shutdown_rx: &mut watch::Receiver<bool>) {
+        if let Some(next) = query_compositor_appearance(self.proxy, shutdown_rx).await {
+            apply_and_emit_changes(self.connection, self.settings, next).await;
+        }
     }
 
-    loop {
-        if *shutdown_rx.borrow() {
-            debug!("shutting down compositor appearance settings sync task");
-            break;
-        }
+    async fn listen(
+        &self,
+        shutdown_rx: &mut watch::Receiver<bool>,
+        appearance_stream: &mut zbus::proxy::SignalStream<'_>,
+        owner_stream: &mut zbus::fdo::NameOwnerChangedStream,
+    ) {
+        loop {
+            if *shutdown_rx.borrow() {
+                debug!("shutting down compositor appearance settings sync task");
+                break;
+            }
 
-        tokio::select! {
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    debug!("shutting down compositor appearance settings sync task");
-                    break;
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        debug!("shutting down compositor appearance settings sync task");
+                        break;
+                    }
+                }
+                maybe_signal = appearance_stream.next() => {
+                    let Some(signal_msg) = maybe_signal else {
+                        debug!("AppearanceChanged signal stream ended; stopping appearance sync task");
+                        break;
+                    };
+                    self.appearance_changed(&signal_msg).await;
+                }
+                maybe_owner = owner_stream.next() => {
+                    let Some(owner_msg) = maybe_owner else {
+                        debug!("NameOwnerChanged stream ended; stopping appearance sync task");
+                        break;
+                    };
+                    self.owner_changed(&owner_msg, shutdown_rx).await;
                 }
             }
-            maybe_signal = appearance_stream.next() => {
-                let Some(signal_msg) = maybe_signal else {
-                    debug!("AppearanceChanged signal stream ended; stopping appearance sync task");
-                    break;
-                };
-                match signal_msg.body().deserialize::<(u32, (f64, f64, f64), u32)>() {
-                    Ok((color_scheme, accent_color, contrast)) => {
-                        let next = PortalSettings::from_raw(color_scheme, accent_color, contrast);
-                        apply_and_emit_changes(&connection, &settings, next).await;
-                    }
-                    Err(err) => {
-                        debug!(
-                            error = %err,
-                            "failed to deserialize org.kylver.Compositor.AppearanceChanged payload"
-                        );
-                    }
+        }
+    }
+
+    async fn appearance_changed(&self, signal_msg: &zbus::Message) {
+        match signal_msg
+            .body()
+            .deserialize::<(u32, (f64, f64, f64), u32)>()
+        {
+            Ok((color_scheme, accent_color, contrast)) => {
+                let next = PortalSettings::from_raw(color_scheme, accent_color, contrast);
+                apply_and_emit_changes(self.connection, self.settings, next).await;
+            }
+            Err(err) => {
+                debug!(
+                    error = %err,
+                    "failed to deserialize org.kylver.Compositor.AppearanceChanged payload"
+                );
+            }
+        }
+    }
+
+    async fn owner_changed(
+        &self,
+        owner_msg: &zbus::fdo::NameOwnerChanged,
+        shutdown_rx: &mut watch::Receiver<bool>,
+    ) {
+        match owner_msg.args() {
+            Ok(args) if args.name().as_str() == COMPOSITOR_BUS_NAME => {
+                let new_owner = args.new_owner().as_ref().map(|u| u.as_str());
+                if let Some(owner) = new_owner
+                    && !owner.is_empty()
+                {
+                    debug!(
+                        bus_name = COMPOSITOR_BUS_NAME,
+                        new_owner = owner,
+                        "compositor bus name appeared; re-syncing appearance settings"
+                    );
+                    self.refresh(shutdown_rx).await;
+                } else {
+                    debug!(
+                        bus_name = COMPOSITOR_BUS_NAME,
+                        "compositor bus name released; retaining last known appearance settings"
+                    );
                 }
             }
-            maybe_owner = owner_stream.next() => {
-                let Some(owner_msg) = maybe_owner else {
-                    debug!("NameOwnerChanged stream ended; stopping appearance sync task");
-                    break;
-                };
-                match owner_msg.args() {
-                    Ok(args) if args.name().as_str() == COMPOSITOR_BUS_NAME => {
-                        let new_owner = args.new_owner().as_ref().map(|u| u.as_str());
-                        if let Some(owner) = new_owner && !owner.is_empty() {
-                            debug!(
-                                bus_name = COMPOSITOR_BUS_NAME,
-                                new_owner = owner,
-                                "compositor bus name appeared; re-syncing appearance settings"
-                            );
-                            if let Some(updated) =
-                                query_compositor_appearance(&compositor_proxy, &mut shutdown_rx)
-                                    .await
-                            {
-                                apply_and_emit_changes(&connection, &settings, updated).await;
-                            }
-                        } else {
-                            debug!(
-                                bus_name = COMPOSITOR_BUS_NAME,
-                                "compositor bus name released; retaining last known appearance settings"
-                            );
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        debug!(error = %err, "failed to parse NameOwnerChanged signal arguments");
-                    }
-                }
+            Ok(_) => {}
+            Err(err) => {
+                debug!(error = %err, "failed to parse NameOwnerChanged signal arguments");
             }
         }
     }
@@ -967,12 +1007,7 @@ mod tests {
         let scheme = dark_portal
             .read(APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY)
             .expect("read color-scheme");
-        assert_eq!(
-            scheme.value_signature(),
-            "u",
-            "org.freedesktop.impl.portal.Settings.Read must return single variant (u), not double-wrapped (v)"
-        );
-        assert_ne!(scheme.value_signature(), "v");
+        assert_single_variant(&scheme, "u");
         assert!(
             matches!(&*scheme, Value::U32(COLOR_SCHEME_PREFER_DARK)),
             "color-scheme must directly wrap Value::U32, not nested Value::Value"
@@ -983,12 +1018,7 @@ mod tests {
         let contrast = dark_portal
             .read(APPEARANCE_NAMESPACE, CONTRAST_KEY)
             .expect("read contrast");
-        assert_eq!(
-            contrast.value_signature(),
-            "u",
-            "org.freedesktop.impl.portal.Settings.Read must return single variant (u)"
-        );
-        assert_ne!(contrast.value_signature(), "v");
+        assert_single_variant(&contrast, "u");
         assert!(
             matches!(&*contrast, Value::U32(CONTRAST_NO_PREFERENCE)),
             "contrast must directly wrap Value::U32, not nested Value::Value"
@@ -999,12 +1029,7 @@ mod tests {
         let accent = dark_portal
             .read(APPEARANCE_NAMESPACE, ACCENT_COLOR_KEY)
             .expect("read accent-color");
-        assert_eq!(
-            accent.value_signature(),
-            "(ddd)",
-            "org.freedesktop.impl.portal.Settings.Read must return single variant ((ddd)), not double-wrapped (v)"
-        );
-        assert_ne!(accent.value_signature(), "v");
+        assert_single_variant(&accent, "(ddd)");
         assert!(
             matches!(&*accent, Value::Structure(_)),
             "accent-color must directly wrap Value::Structure, not nested Value::Value"
@@ -1028,6 +1053,15 @@ mod tests {
                 "D-Bus error name must match org.freedesktop.portal.Error.NotFound"
             );
         }
+    }
+
+    fn assert_single_variant(value: &OwnedValue, signature: &str) {
+        assert_eq!(
+            value.value_signature(),
+            signature,
+            "org.freedesktop.impl.portal.Settings.Read must return single variant ({signature}), not double-wrapped (v)"
+        );
+        assert_ne!(value.value_signature(), "v");
     }
 
     #[test]
@@ -1064,6 +1098,10 @@ mod tests {
             .expect_err("interface Read unknown key must return NotFound");
         assert_eq!(err.name().as_str(), "org.freedesktop.portal.Error.NotFound");
 
+        assert_settings_introspection(&iface);
+    }
+
+    fn assert_settings_introspection(iface: &PortalSettingsInterface) {
         let mut xml = String::new();
         iface.introspect_to_writer(&mut xml, 0);
         assert!(xml.contains("ReadAll"), "missing ReadAll in XML: {xml}");
@@ -1088,10 +1126,7 @@ mod tests {
 
         // Only accent-color changed (dark -> tokyo-night).
         let tokyo = portal_settings_from_tokens(&tokyo_night());
-        let accent_only = backend.update(tokyo.clone());
-        assert_eq!(accent_only.len(), 1);
-        assert_eq!(accent_only[0].namespace, APPEARANCE_NAMESPACE);
-        assert_eq!(accent_only[0].key, ACCENT_COLOR_KEY);
+        assert_accent_only(&backend.update(tokyo.clone()));
         assert_eq!(backend.snapshot(), tokyo);
 
         // Re-applying identical settings emits nothing.
@@ -1127,6 +1162,12 @@ mod tests {
         );
     }
 
+    fn assert_accent_only(changes: &[PortalSettingChange]) {
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].namespace, APPEARANCE_NAMESPACE);
+        assert_eq!(changes[0].key, ACCENT_COLOR_KEY);
+    }
+
     #[test]
     fn offline_theme_store_seeding_high_contrast_and_defensive_clamping() {
         // 1. Missing disk theme falls back cleanly to built-in dark defaults.
@@ -1153,7 +1194,11 @@ mod tests {
         assert!((g - (128.0 / 255.0)).abs() < 1e-3);
         assert!(b.abs() < 1e-6);
 
-        // 3. High-contrast preset name detection.
+        assert_contrast_presets();
+        assert_accent_clamping();
+    }
+
+    fn assert_contrast_presets() {
         for hc in [
             "high-contrast",
             "kylver-high-contrast",
@@ -1185,8 +1230,10 @@ mod tests {
                 "unexpected high-contrast detection for `{normal}`"
             );
         }
+    }
 
-        // 4. Token-based NaN / Inf / out-of-range accent clamping.
+    fn assert_accent_clamping() {
+        // Token-based NaN / Inf / out-of-range accent clamping.
         let mut wild_tokens = kylver_dark();
         wild_tokens.surface.accent = Rgba {
             r: 2.5,
@@ -1199,7 +1246,7 @@ mod tests {
             (1.0, 0.0, 0.0)
         );
 
-        // 5. Wire-level defensive sanitization via PortalSettings::from_raw.
+        // Wire-level defensive sanitization via PortalSettings::from_raw.
         let sanitized = PortalSettings::from_raw(99, (f64::NAN, f64::INFINITY, -0.5), 7);
         assert_eq!(sanitized.color_scheme(), COLOR_SCHEME_NO_PREFERENCE);
         assert_eq!(sanitized.accent_color(), (0.0, 0.0, 0.0));

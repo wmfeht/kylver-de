@@ -218,13 +218,56 @@ pub async fn run(cli: &Cli) -> Result<()> {
     // Register all four XDG Desktop Portal backend interfaces at /org/freedesktop/portal/desktop
     // BEFORE claiming org.freedesktop.impl.portal.desktop.kylver so early callers never race a
     // missing object or interface.
+    let backends = register_backends(&connection).await?;
+    claim_bus_name(&dbus_proxy, cli).await?;
+
+    // Duplicate launches must exit without touching PipeWire global state.
+    pipewire::init();
+    debug!(
+        capture_protocols = ?required_capture_protocols(),
+        compositor_socket = %compositor_ipc_socket_path().display(),
+        "initialized libpipewire for kylver-portal"
+    );
+
+    let mut sigterm =
+        signal(SignalKind::terminate()).context("failed to register SIGTERM signal handler")?;
+    let mut sigint =
+        signal(SignalKind::interrupt()).context("failed to register SIGINT signal handler")?;
+
+    let sync_handle = backends.settings.spawn_sync_task(connection.clone());
+    let session_watcher = backends
+        .sessions
+        .spawn_owner_disconnect_watcher(connection.clone());
+
+    wait_for_shutdown(&mut sigterm, &mut sigint, &mut name_lost_stream).await;
+
+    backends.requests.cancel_all();
+    backends.sessions.close_all().await;
+    session_watcher.shutdown().await;
+    sync_handle.shutdown().await;
+    backends.screencast.shutdown_media();
+    Ok(())
+}
+
+// Keep all registrations alive through shutdown, dropping in reverse startup order.
+struct RegisteredBackends {
+    _shortcuts: GlobalShortcutsBackend,
+    _screenshot: ScreenshotBackend,
+    screencast: ScreenCastBackend,
+    settings: PortalSettingsBackend,
+    _media: Arc<LiveScreenCastMediaBackend>,
+    sessions: SessionRegistry,
+    requests: RequestRegistry,
+}
+
+async fn register_backends(connection: &Connection) -> Result<RegisteredBackends> {
     let request_registry = RequestRegistry::new();
     let session_registry = SessionRegistry::new();
     let live_media = Arc::new(LiveScreenCastMediaBackend::new());
 
     let settings_backend = PortalSettingsBackend::from_default_theme_store();
     settings_backend
-        .register(&connection)
+        .register(connection)
         .await
         .with_context(|| {
             format!("failed to register {PORTAL_SETTINGS_INTERFACE} at {PORTAL_OBJECT_PATH}")
@@ -237,7 +280,7 @@ pub async fn run(cli: &Cli) -> Result<()> {
         Arc::clone(&live_media),
     );
     screencast_backend
-        .register(&connection)
+        .register(connection)
         .await
         .with_context(|| {
             format!("failed to register {PORTAL_SCREENCAST_INTERFACE} at {PORTAL_OBJECT_PATH}")
@@ -246,7 +289,7 @@ pub async fn run(cli: &Cli) -> Result<()> {
     let screenshot_backend =
         ScreenshotBackend::live(request_registry.clone(), Arc::clone(&live_media));
     screenshot_backend
-        .register(&connection)
+        .register(connection)
         .await
         .with_context(|| {
             format!("failed to register {PORTAL_SCREENSHOT_INTERFACE} at {PORTAL_OBJECT_PATH}")
@@ -255,7 +298,7 @@ pub async fn run(cli: &Cli) -> Result<()> {
     let global_shortcuts_backend =
         GlobalShortcutsBackend::live(request_registry.clone(), session_registry.clone());
     global_shortcuts_backend
-        .register(&connection)
+        .register(connection)
         .await
         .with_context(|| {
             format!(
@@ -263,6 +306,18 @@ pub async fn run(cli: &Cli) -> Result<()> {
             )
         })?;
 
+    Ok(RegisteredBackends {
+        _shortcuts: global_shortcuts_backend,
+        _screenshot: screenshot_backend,
+        screencast: screencast_backend,
+        settings: settings_backend,
+        _media: live_media,
+        sessions: session_registry,
+        requests: request_registry,
+    })
+}
+
+async fn claim_bus_name(dbus_proxy: &DBusProxy<'_>, cli: &Cli) -> Result<()> {
     let well_known = WellKnownName::try_from(PORTAL_BUS_NAME)
         .context("invalid portal well-known bus name constant")?;
 
@@ -289,23 +344,14 @@ pub async fn run(cli: &Cli) -> Result<()> {
         }
     }
 
-    // Initialize libpipewire only after claiming the bus name so failed/duplicate launches exit
-    // cleanly without touching PipeWire global state.
-    pipewire::init();
-    debug!(
-        capture_protocols = ?required_capture_protocols(),
-        compositor_socket = %compositor_ipc_socket_path().display(),
-        "initialized libpipewire for kylver-portal"
-    );
+    Ok(())
+}
 
-    let mut sigterm =
-        signal(SignalKind::terminate()).context("failed to register SIGTERM signal handler")?;
-    let mut sigint =
-        signal(SignalKind::interrupt()).context("failed to register SIGINT signal handler")?;
-
-    let sync_handle = settings_backend.spawn_sync_task(connection.clone());
-    let session_watcher = session_registry.spawn_owner_disconnect_watcher(connection.clone());
-
+async fn wait_for_shutdown(
+    sigterm: &mut tokio::signal::unix::Signal,
+    sigint: &mut tokio::signal::unix::Signal,
+    name_lost_stream: &mut zbus::fdo::NameLostStream,
+) {
     loop {
         tokio::select! {
             _ = sigterm.recv() => {
@@ -341,13 +387,6 @@ pub async fn run(cli: &Cli) -> Result<()> {
             }
         }
     }
-
-    request_registry.cancel_all();
-    session_registry.close_all().await;
-    session_watcher.shutdown().await;
-    sync_handle.shutdown().await;
-    screencast_backend.shutdown_media();
-    Ok(())
 }
 
 #[cfg(test)]
@@ -375,17 +414,11 @@ mod tests {
         for (index, raw_line) in content.lines().enumerate() {
             let line_no = index + 1;
             let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            if line.is_empty() || line.starts_with(['#', ';']) {
                 continue;
             }
             if line.starts_with('[') {
-                if !line.ends_with(']') || line.len() <= 2 {
-                    return Err(format!("line {line_no}: malformed section header `{line}`"));
-                }
-                let section = line[1..line.len() - 1].trim();
-                if section.is_empty() {
-                    return Err(format!("line {line_no}: empty section header"));
-                }
+                let section = parse_section_header(line, line_no)?;
                 sections.entry(section.to_owned()).or_default();
                 current_section = Some(section.to_owned());
                 continue;
@@ -393,19 +426,7 @@ mod tests {
             let Some(section) = current_section.as_deref() else {
                 return Err(format!("line {line_no}: key-value pair before any section"));
             };
-            let Some((key, value)) = line.split_once('=') else {
-                return Err(format!(
-                    "line {line_no}: expected `Key=Value`, got `{line}`"
-                ));
-            };
-            let key = key.trim();
-            let value = value.trim();
-            if key.is_empty() {
-                return Err(format!("line {line_no}: empty key"));
-            }
-            if value.is_empty() {
-                return Err(format!("line {line_no}: empty value for key `{key}`"));
-            }
+            let (key, value) = parse_key_value(line, line_no)?;
             let table = sections
                 .get_mut(section)
                 .ok_or_else(|| format!("line {line_no}: missing section `{section}`"))?;
@@ -420,6 +441,34 @@ mod tests {
             return Err("INI file contained no sections".to_owned());
         }
         Ok(sections)
+    }
+
+    fn parse_section_header(line: &str, line_no: usize) -> Result<&str, String> {
+        if !line.ends_with(']') || line.len() <= 2 {
+            return Err(format!("line {line_no}: malformed section header `{line}`"));
+        }
+        let section = line[1..line.len() - 1].trim();
+        if section.is_empty() {
+            return Err(format!("line {line_no}: empty section header"));
+        }
+        Ok(section)
+    }
+
+    fn parse_key_value(line: &str, line_no: usize) -> Result<(&str, &str), String> {
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(format!(
+                "line {line_no}: expected `Key=Value`, got `{line}`"
+            ));
+        };
+        let key = key.trim();
+        let value = value.trim();
+        if key.is_empty() {
+            return Err(format!("line {line_no}: empty key"));
+        }
+        if value.is_empty() {
+            return Err(format!("line {line_no}: empty value for key `{key}`"));
+        }
+        Ok((key, value))
     }
 
     fn workspace_root() -> PathBuf {
@@ -533,7 +582,13 @@ mod tests {
     fn portal_config_and_activation_ini_files_are_valid_and_consistent() {
         let root = workspace_root();
 
-        // 1. data/kylver.portal
+        assert_portal_interfaces(&root);
+        assert_portal_routing(&root);
+        assert_dbus_activation(&root);
+        assert_systemd_unit(&root);
+    }
+
+    fn assert_portal_interfaces(root: &Path) {
         let portal_raw =
             std::fs::read_to_string(root.join("data/kylver.portal")).expect("read kylver.portal");
         let portal_ini = parse_ini_strict(&portal_raw).expect("parse data/kylver.portal");
@@ -550,8 +605,9 @@ mod tests {
             .filter(|entry| !entry.is_empty())
             .collect();
         assert_eq!(declared_interfaces, PORTAL_INTERFACES);
+    }
 
-        // 2. data/kylver-portals.conf
+    fn assert_portal_routing(root: &Path) {
         let conf_raw = std::fs::read_to_string(root.join("data/kylver-portals.conf"))
             .expect("read kylver-portals.conf");
         let conf_ini = parse_ini_strict(&conf_raw).expect("parse data/kylver-portals.conf");
@@ -577,8 +633,9 @@ mod tests {
                 "expected {delegated} to delegate to gtk"
             );
         }
+    }
 
-        // 3. data/org.freedesktop.impl.portal.desktop.kylver.service
+    fn assert_dbus_activation(root: &Path) {
         let dbus_raw = std::fs::read_to_string(
             root.join("data/org.freedesktop.impl.portal.desktop.kylver.service"),
         )
@@ -599,8 +656,9 @@ mod tests {
             dbus_svc.get("SystemdService").map(String::as_str),
             Some("xdg-desktop-portal-kylver.service")
         );
+    }
 
-        // 4. systemd/xdg-desktop-portal-kylver.service
+    fn assert_systemd_unit(root: &Path) {
         let systemd_raw =
             std::fs::read_to_string(root.join("systemd/xdg-desktop-portal-kylver.service"))
                 .expect("read systemd user unit");
