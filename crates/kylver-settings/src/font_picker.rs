@@ -365,13 +365,18 @@ fn apply_loaded_families(
     true
 }
 
-fn select_font(
-    state: &mut SettingsState,
+struct FontChoice {
     slot: FontSlot,
     family: Option<String>,
+}
+
+fn select_font(
+    state: &mut SettingsState,
+    choice: FontChoice,
     return_focus_ring: bool,
     tx: &mut Tx,
 ) {
+    let FontChoice { slot, family } = choice;
     let next = family
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
@@ -425,45 +430,54 @@ fn activate_highlighted(state: &mut SettingsState, slot: FontSlot, tx: &mut Tx) 
         .active
         .filter(|&i| i < filtered.len())
         .unwrap_or(0);
-    let chosen = filtered[idx].clone();
-    select_font(state, slot, chosen, true, tx);
+    let choice = FontChoice {
+        slot,
+        family: filtered[idx].clone(),
+    };
+    select_font(state, choice, true, tx);
+}
+
+fn has_shortcut_modifier(ev: &KeyEvent) -> bool {
+    let m = ev.mods;
+    m.ctrl || m.alt || m.cmd || m.logo
+}
+
+fn navigation_step(ev: &KeyEvent) -> Option<isize> {
+    match ev.key {
+        Key::Down if !ev.mods.shift => Some(1),
+        Key::Up if !ev.mods.shift => Some(-1),
+        Key::Tab => Some(if ev.mods.shift { -1 } else { 1 }),
+        _ => None,
+    }
 }
 
 fn handle_key(state: &mut SettingsState, slot: FontSlot, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if slot.picker(state).query.is_composing() {
         return false;
     }
-    let m = ev.mods;
     if ev.key == Key::Escape && !tx.key_repeat() {
         slot.picker_mut(state).close_open_popover(true, tx);
         return true;
     }
-    if m.ctrl || m.alt || m.cmd || m.logo {
+    if has_shortcut_modifier(ev) {
         return false;
     }
-    match ev.key {
-        Key::Down if !m.shift => {
-            step_active(state, slot, 1, tx);
-            true
-        }
-        Key::Up if !m.shift => {
-            step_active(state, slot, -1, tx);
-            true
-        }
-        Key::Tab => {
-            step_active(state, slot, if m.shift { -1 } else { 1 }, tx);
-            true
-        }
-        Key::Enter if !m.shift => {
-            let clear_key = slot.clear_key();
-            if tx.focused() == Some(clear_key.as_str()) {
-                return false;
-            }
-            activate_highlighted(state, slot, tx);
-            true
-        }
-        _ => false,
+    if let Some(delta) = navigation_step(ev) {
+        step_active(state, slot, delta, tx);
+        return true;
     }
+    handle_enter(state, slot, ev, tx)
+}
+
+fn handle_enter(state: &mut SettingsState, slot: FontSlot, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key != Key::Enter || ev.mods.shift {
+        return false;
+    }
+    if tx.focused() == Some(slot.clear_key().as_str()) {
+        return false;
+    }
+    activate_highlighted(state, slot, tx);
+    true
 }
 
 /// Builds the font picker toggle button for `slot` and pushes its anchored popover into
@@ -480,9 +494,13 @@ pub fn build(
     let current_label = current_custom.unwrap_or(DEFAULT_LABEL);
     let toggle = toggle_button(look, slot, current_label, is_open);
     if is_open {
-        build_popover(state, look, slot, current_custom, menu_layer);
+        menu_layer.push(build_popover(state, look, slot, current_custom));
     }
     toggle
+}
+
+fn opens_picker(ev: &KeyEvent) -> bool {
+    ev.key == Key::Down && !ev.mods.shift && !has_shortcut_modifier(ev)
 }
 
 fn toggle_button(look: &KylverLook, slot: FontSlot, current: &str, is_open: bool) -> El {
@@ -518,11 +536,7 @@ fn toggle_button(look: &KylverLook, slot: FontSlot, current: &str, is_open: bool
         .press_on_return()
         .on_press_tx(move |s: &mut SettingsState, tx: &mut Tx| toggle_popover(s, slot, tx))
         .on_key(move |s: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx| {
-            let m = ev.mods;
-            if !slot.picker(s).open
-                && ev.key == Key::Down
-                && !(m.shift || m.ctrl || m.alt || m.cmd || m.logo)
-            {
+            if !slot.picker(s).open && opens_picker(ev) {
                 open_popover(s, slot, tx);
                 return true;
             }
@@ -545,8 +559,7 @@ fn build_popover(
     look: &KylverLook,
     slot: FontSlot,
     current_font: Option<&str>,
-    menu_layer: &mut Vec<El>,
-) {
+) -> El {
     let kit = &look.kit;
     let c = &kit.c;
     let picker = slot.picker(state);
@@ -599,13 +612,13 @@ fn build_popover(
         surface = surface.fill(look.bg_overlay).border(1.0, c.border_base);
     }
 
-    menu_layer.push(popover::anchored(
+    popover::anchored(
         kit,
         surface,
         &slot.toggle_key(),
         Placement::Bottom,
         look.space.xs,
-    ));
+    )
 }
 
 fn search_bar(
@@ -660,26 +673,7 @@ fn search_bar(
         .child(field);
 
     if has_text {
-        input_box = input_box.child(
-            row()
-                .key(slot.clear_key())
-                .role("button")
-                .label("Clear search")
-                .size(20.0, 20.0)
-                .center()
-                .radius(look.round(4.0))
-                .hover(c.hover)
-                .cursor(Cursor::Pointer)
-                .focusable(true)
-                .focus_ring(2.0, -2.0, c.border_focus)
-                .press_on_return()
-                .on_press_tx(move |s: &mut SettingsState, tx: &mut Tx| {
-                    slot.picker_mut(s).query.replace_text("");
-                    on_query_changed(s, slot, tx);
-                    tx.focus(slot.search_key(), true);
-                })
-                .child(look.icon_el(IconName::Close, 12.0, c.icon_muted)),
-        );
+        input_box = input_box.child(clear_search_button(look, slot));
     }
 
     row()
@@ -688,6 +682,28 @@ fn search_bar(
         .items_center()
         .border_sides([0.0, 0.0, 1.0, 0.0], divider)
         .child(input_box)
+}
+
+fn clear_search_button(look: &KylverLook, slot: FontSlot) -> El {
+    let c = &look.kit.c;
+    row()
+        .key(slot.clear_key())
+        .role("button")
+        .label("Clear search")
+        .size(20.0, 20.0)
+        .center()
+        .radius(look.round(4.0))
+        .hover(c.hover)
+        .cursor(Cursor::Pointer)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .press_on_return()
+        .on_press_tx(move |s: &mut SettingsState, tx: &mut Tx| {
+            slot.picker_mut(s).query.replace_text("");
+            on_query_changed(s, slot, tx);
+            tx.focus(slot.search_key(), true);
+        })
+        .child(look.icon_el(IconName::Close, 12.0, c.icon_muted))
 }
 
 fn empty_state(look: &KylverLook, slot: FontSlot) -> El {
@@ -813,8 +829,10 @@ fn build_option_row(data: &FontListData, idx: usize) -> El {
         .on_press_tx(move |s: &mut SettingsState, tx: &mut Tx| {
             select_font(
                 s,
-                slot,
-                family.clone(),
+                FontChoice {
+                    slot,
+                    family: family.clone(),
+                },
                 tx.focus_visible() || tx.by_keys(),
                 tx,
             );
