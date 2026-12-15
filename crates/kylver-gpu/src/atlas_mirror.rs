@@ -136,63 +136,19 @@ impl MirrorAtlas {
         reader.layout().validate_commit(commit)?;
 
         let ring_width = reader.layout().atlas_width();
-        if ring_width > ATLAS_PAGE_WIDTH {
-            return Err(GpuError::AtlasWidthUnsupported {
-                width: ring_width,
-                max: ATLAS_PAGE_WIDTH,
-            });
-        }
-        if commit.atlas_width > ATLAS_PAGE_WIDTH {
-            return Err(GpuError::AtlasWidthUnsupported {
-                width: commit.atlas_width,
-                max: ATLAS_PAGE_WIDTH,
-            });
-        }
-
+        Self::validate_width(ring_width)?;
+        Self::validate_width(commit.atlas_width)?;
+        Self::validate_height(commit.atlas_height)?;
+        Self::validate_height(commit.atlas_dirty_y_end)?;
         let y0 = commit.atlas_dirty_y_start;
         let y1 = commit.atlas_dirty_y_end;
         let declared_height = commit.atlas_height;
-        if declared_height > ATLAS_PAGE_MAX_HEIGHT {
-            return Err(GpuError::AtlasHeightExceeded {
-                rows: declared_height,
-                max: ATLAS_PAGE_MAX_HEIGHT,
-            });
-        }
-        if y1 > ATLAS_PAGE_MAX_HEIGHT {
-            return Err(GpuError::AtlasHeightExceeded {
-                rows: y1,
-                max: ATLAS_PAGE_MAX_HEIGHT,
-            });
-        }
 
         let needed_rows = declared_height.max(y1).max(self.max_seen_row);
         self.ensure_backing_rows(needed_rows);
 
         if y0 < y1 {
-            let slot_idx = usize::try_from(commit.slot_idx).unwrap_or(0);
-            if ring_width == ATLAS_PAGE_WIDTH {
-                let start_byte = (y0 as usize) * (ATLAS_PAGE_WIDTH as usize);
-                let end_byte = (y1 as usize) * (ATLAS_PAGE_WIDTH as usize);
-                reader.read_slot_atlas_rows_into(
-                    slot_idx,
-                    y0,
-                    y1,
-                    &mut self.atlas.data[start_byte..end_byte],
-                )?;
-            } else {
-                reader.read_slot_atlas_rows(slot_idx, y0, y1, &mut self.row_scratch)?;
-                let src_stride = ring_width as usize;
-                let dst_stride = ATLAS_PAGE_WIDTH as usize;
-                for (row_idx, y) in (y0..y1).enumerate() {
-                    let src_start = row_idx * src_stride;
-                    let src_end = src_start + src_stride;
-                    let dst_start = (y as usize) * dst_stride;
-                    let dst_end = dst_start + src_stride;
-                    self.atlas.data[dst_start..dst_end]
-                        .copy_from_slice(&self.row_scratch[src_start..src_end]);
-                }
-            }
-
+            self.read_dirty_rows(reader, commit, ring_width)?;
             self.max_seen_row = self.max_seen_row.max(y1);
             self.atlas.dirty = Some(match self.atlas.dirty {
                 Some((prev0, prev1)) => (prev0.min(y0), prev1.max(y1)),
@@ -200,6 +156,63 @@ impl MirrorAtlas {
             });
         }
 
+        self.schedule_upload(declared_height);
+        Ok(self.atlas.dirty.is_some())
+    }
+
+    fn validate_width(width: u32) -> Result<(), GpuError> {
+        if width > ATLAS_PAGE_WIDTH {
+            return Err(GpuError::AtlasWidthUnsupported {
+                width,
+                max: ATLAS_PAGE_WIDTH,
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_height(rows: u32) -> Result<(), GpuError> {
+        if rows > ATLAS_PAGE_MAX_HEIGHT {
+            return Err(GpuError::AtlasHeightExceeded {
+                rows,
+                max: ATLAS_PAGE_MAX_HEIGHT,
+            });
+        }
+        Ok(())
+    }
+
+    fn read_dirty_rows(
+        &mut self,
+        reader: &ShmRingReader,
+        commit: &FrameCommitMeta,
+        ring_width: u32,
+    ) -> Result<(), GpuError> {
+        let slot_idx = usize::try_from(commit.slot_idx).unwrap_or(0);
+        let y0 = commit.atlas_dirty_y_start;
+        let y1 = commit.atlas_dirty_y_end;
+        let dst_stride = ATLAS_PAGE_WIDTH as usize;
+        if ring_width == ATLAS_PAGE_WIDTH {
+            let start_byte = (y0 as usize) * dst_stride;
+            let end_byte = (y1 as usize) * dst_stride;
+            reader.read_slot_atlas_rows_into(
+                slot_idx,
+                y0,
+                y1,
+                &mut self.atlas.data[start_byte..end_byte],
+            )?;
+        } else {
+            reader.read_slot_atlas_rows(slot_idx, y0, y1, &mut self.row_scratch)?;
+            let src_stride = ring_width as usize;
+            for (row_idx, y) in (y0..y1).enumerate() {
+                let src_start = row_idx * src_stride;
+                let dst_start = (y as usize) * dst_stride;
+                self.atlas.data[dst_start..dst_start + src_stride]
+                    .copy_from_slice(&self.row_scratch[src_start..src_start + src_stride]);
+            }
+        }
+        Ok(())
+    }
+
+    fn schedule_upload(&mut self, declared_height: u32) {
         let current_dirty_end = self.atlas.dirty.map_or(0, |(_, end)| end);
         let effective_rows = declared_height
             .max(self.max_seen_row)
@@ -229,15 +242,16 @@ impl MirrorAtlas {
             self.atlas.dirty = Some((0, upload_end));
             self.gpu_atlas_height = target_gpu_height;
             self.force_full_upload = false;
-        } else if self.force_full_upload {
-            let end = self.max_seen_row.max(current_dirty_end);
-            if end > 0 {
-                self.atlas.dirty = Some((0, end));
-            }
-            self.force_full_upload = false;
+            return;
         }
-
-        Ok(self.atlas.dirty.is_some())
+        if !self.force_full_upload {
+            return;
+        }
+        let end = self.max_seen_row.max(current_dirty_end);
+        if end > 0 {
+            self.atlas.dirty = Some((0, end));
+        }
+        self.force_full_upload = false;
     }
 
     fn ensure_backing_rows(&mut self, needed_rows: u32) {
