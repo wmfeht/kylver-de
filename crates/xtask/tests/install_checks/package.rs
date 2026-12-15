@@ -1,0 +1,252 @@
+use super::*;
+
+pub(crate) fn binaries(pkgdir: &Path) {
+    // 1. All 5 binaries in <pkgdir>/usr/bin (0755)
+    assert_eq!(BINARIES.len(), 5);
+    assert!(BINARIES.contains(&"kylver-portal"));
+    for bin in BINARIES {
+        let path = pkgdir.join("usr/bin").join(bin);
+        assert!(path.is_file(), "missing FHS binary {}", path.display());
+        assert_eq!(file_mode(&path), MODE_EXECUTABLE);
+    }
+}
+
+pub(crate) fn assets(pkgdir: &Path) {
+    // 2. All 7 asset subtrees + reference `input.toml` in <pkgdir>/usr/share/kylver/
+    for (_, subdir) in BUNDLED_ASSET_DIRS {
+        let dir = pkgdir.join("usr/share/kylver").join(subdir);
+        assert!(dir.is_dir(), "missing FHS data dir {}", dir.display());
+    }
+    assert!(
+        pkgdir
+            .join("usr/share/kylver/types/kylver-shell.d.luau")
+            .is_file()
+    );
+    assert!(
+        pkgdir
+            .join("usr/share/kylver/themes/default.toml")
+            .is_file()
+    );
+    assert!(
+        pkgdir.join("usr/share/kylver/emojis/emojis.json").is_file(),
+        "missing staged emoji dataset /usr/share/kylver/emojis/emojis.json"
+    );
+    let staged_input_toml = pkgdir.join("usr/share/kylver/input.toml");
+    assert!(
+        staged_input_toml.is_file(),
+        "missing staged reference /usr/share/kylver/input.toml"
+    );
+    assert_eq!(file_mode(&staged_input_toml), MODE_DATA_FILE);
+    assert_eq!(
+        fs::read(&staged_input_toml).expect("read staged input.toml"),
+        fs::read(repo_root().join("data/input.toml")).expect("read repo input.toml")
+    );
+}
+
+pub(crate) fn extensions(pkgdir: &Path) {
+    for ext_id in [
+        "kylver.audio",
+        "kylver.bluetooth",
+        "kylver.capture",
+        "kylver.clipboard",
+        "kylver.clock",
+        "kylver.emojis",
+        "kylver.indicators",
+        "kylver.keyboard-layout",
+        "kylver.media",
+        "kylver.menu-dialog",
+        "kylver.monitor",
+        "kylver.network",
+        "kylver.notifications",
+        "kylver.osd",
+        "kylver.perf",
+        "kylver.polkit",
+        "kylver.portal-picker",
+        "kylver.power",
+        "kylver.theme-picker",
+        "kylver.tray",
+        "kylver.wallpaper-picker",
+        "kylver.workspaces",
+    ] {
+        let manifest = pkgdir
+            .join("usr/share/kylver/extensions")
+            .join(ext_id)
+            .join("manifest.toml");
+        assert!(
+            manifest.is_file(),
+            "missing staged bundled extension manifest {}",
+            manifest.display()
+        );
+    }
+}
+
+pub(crate) fn desktop(pkgdir: &Path) {
+    // 3. Desktop entries (0644) pointing to /usr/bin/* (never leaking pkgdir!)
+    let wayland_desktop = pkgdir.join("usr/share/wayland-sessions/kylver.desktop");
+    let settings_desktop = pkgdir.join("usr/share/applications/kylver-settings.desktop");
+    assert_eq!(file_mode(&wayland_desktop), MODE_DATA_FILE);
+    assert_eq!(file_mode(&settings_desktop), MODE_DATA_FILE);
+
+    let wayland_text = fs::read_to_string(&wayland_desktop).expect("read wayland desktop");
+    assert!(wayland_text.contains("Exec=/usr/bin/kylver --session"));
+    assert!(wayland_text.contains("TryExec=/usr/bin/kylver"));
+    assert!(!wayland_text.contains(&pkgdir.display().to_string()));
+
+    let settings_text = fs::read_to_string(&settings_desktop).expect("read settings desktop");
+    assert!(settings_text.contains("Exec=/usr/bin/kylver-settings"));
+    assert!(!settings_text.contains(&pkgdir.display().to_string()));
+}
+
+pub(crate) fn units(pkgdir: &Path) {
+    // 4. All 4 systemd units in <pkgdir>/usr/lib/systemd/user/ (0644)
+    for unit in [
+        "kylver-session.target",
+        "kylver.service",
+        "kylver-shell.service",
+        "xdg-desktop-portal-kylver.service",
+    ] {
+        let path = pkgdir.join("usr/lib/systemd/user").join(unit);
+        assert!(path.is_file(), "missing staged unit {unit}");
+        assert_eq!(file_mode(&path), MODE_DATA_FILE);
+        let text = fs::read_to_string(&path).expect("read staged unit");
+        assert!(text.contains(MANAGED_MARKER));
+        assert!(!text.contains(&pkgdir.display().to_string()));
+    }
+    let staged_comp_unit = fs::read_to_string(pkgdir.join("usr/lib/systemd/user/kylver.service"))
+        .expect("read staged kylver.service");
+    assert!(staged_comp_unit.contains("ExecStart=/usr/bin/kylver --external-shell"));
+    let staged_shell_unit =
+        fs::read_to_string(pkgdir.join("usr/lib/systemd/user/kylver-shell.service"))
+            .expect("read staged kylver-shell.service");
+    assert!(staged_shell_unit.contains("ExecStart=/usr/bin/kylver-shell"));
+    let staged_portal_unit =
+        fs::read_to_string(pkgdir.join("usr/lib/systemd/user/xdg-desktop-portal-kylver.service"))
+            .expect("read staged xdg-desktop-portal-kylver.service");
+    assert!(staged_portal_unit.contains("ExecStart=/usr/bin/kylver-portal"));
+}
+
+pub(crate) fn activation(pkgdir: &Path) {
+    // 5. All 3 D-Bus activation files in <pkgdir>/usr/share/dbus-1/services/ (0644)
+    let staged_notif_dbus =
+        pkgdir.join("usr/share/dbus-1/services/org.kylver.Notifications.service");
+    let staged_comp_dbus = pkgdir.join("usr/share/dbus-1/services/org.kylver.Compositor.service");
+    let staged_portal_dbus =
+        pkgdir.join("usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.kylver.service");
+    assert_eq!(file_mode(&staged_notif_dbus), MODE_DATA_FILE);
+    assert_eq!(file_mode(&staged_comp_dbus), MODE_DATA_FILE);
+    assert_eq!(file_mode(&staged_portal_dbus), MODE_DATA_FILE);
+    let staged_notif_text = fs::read_to_string(&staged_notif_dbus).expect("read notif dbus");
+    assert!(staged_notif_text.contains("[D-BUS Service]"));
+    assert!(staged_notif_text.contains("Exec=/usr/bin/kylver-shell"));
+    assert!(!staged_notif_text.contains(&pkgdir.display().to_string()));
+    let staged_portal_dbus_text =
+        fs::read_to_string(&staged_portal_dbus).expect("read portal dbus");
+    assert!(staged_portal_dbus_text.contains(MANAGED_MARKER));
+    assert!(staged_portal_dbus_text.contains("[D-BUS Service]"));
+    assert!(!staged_portal_dbus_text.contains("[D-Bus Service]"));
+    assert!(staged_portal_dbus_text.contains("Exec=/usr/bin/kylver-portal"));
+    assert!(!staged_portal_dbus_text.contains(&pkgdir.display().to_string()));
+}
+
+pub(crate) fn portal(pkgdir: &Path) {
+    // 6. XDG Desktop Portal descriptors in <pkgdir>/usr/share/xdg-desktop-portal/ (0644)
+    let staged_portal_desc = pkgdir.join("usr/share/xdg-desktop-portal/portals/kylver.portal");
+    let staged_portal_conf = pkgdir.join("usr/share/xdg-desktop-portal/kylver-portals.conf");
+    assert!(staged_portal_desc.is_file());
+    assert!(staged_portal_conf.is_file());
+    assert_eq!(file_mode(&staged_portal_desc), MODE_DATA_FILE);
+    assert_eq!(file_mode(&staged_portal_conf), MODE_DATA_FILE);
+    let staged_portal_desc_text =
+        fs::read_to_string(&staged_portal_desc).expect("read staged kylver.portal");
+    assert!(staged_portal_desc_text.contains("[portal]"));
+    assert!(
+        staged_portal_desc_text.contains("DBusName=org.freedesktop.impl.portal.desktop.kylver")
+    );
+    let staged_portal_conf_text =
+        fs::read_to_string(&staged_portal_conf).expect("read staged kylver-portals.conf");
+    assert!(staged_portal_conf_text.contains("[preferred]"));
+    assert!(staged_portal_conf_text.contains("org.freedesktop.impl.portal.ScreenCast=kylver"));
+}
+
+pub(crate) fn pam(pkgdir: &Path) {
+    // 7. PAM lock-screen policy in <pkgdir>/etc/pam.d/kylver-lock (0644)
+    let staged_pam = pkgdir.join("etc/pam.d/kylver-lock");
+    assert!(
+        staged_pam.is_file(),
+        "missing staged /etc/pam.d/kylver-lock"
+    );
+    assert_eq!(file_mode(&staged_pam), MODE_DATA_FILE);
+    let staged_pam_text = fs::read_to_string(&staged_pam).expect("read staged pam policy");
+    assert!(staged_pam_text.starts_with("#%PAM-1.0\n"));
+    assert_eq!(
+        staged_pam_text,
+        fs::read_to_string(repo_root().join("data/pam/kylver-lock")).expect("read repo pam policy")
+    );
+}
+
+pub(crate) fn custom_prefix(pkgdir_local: &Path) {
+    let local_wayland =
+        fs::read_to_string(pkgdir_local.join("usr/local/share/wayland-sessions/kylver.desktop"))
+            .expect("read /usr/local wayland desktop");
+    assert!(local_wayland.contains("Exec=/usr/local/bin/kylver --session"));
+    assert!(local_wayland.contains("TryExec=/usr/local/bin/kylver"));
+    let local_portal_unit = fs::read_to_string(
+        pkgdir_local.join("usr/local/lib/systemd/user/xdg-desktop-portal-kylver.service"),
+    )
+    .expect("read /usr/local portal systemd unit");
+    assert!(local_portal_unit.contains("ExecStart=/usr/local/bin/kylver-portal"));
+    let local_portal_dbus = fs::read_to_string(pkgdir_local.join(
+        "usr/local/share/dbus-1/services/org.freedesktop.impl.portal.desktop.kylver.service",
+    ))
+    .expect("read /usr/local portal D-Bus service");
+    assert!(local_portal_dbus.contains("[D-BUS Service]"));
+    assert!(local_portal_dbus.contains("Exec=/usr/local/bin/kylver-portal"));
+    assert!(
+        pkgdir_local
+            .join("usr/local/share/xdg-desktop-portal/portals/kylver.portal")
+            .is_file()
+    );
+    assert!(
+        pkgdir_local
+            .join("usr/local/share/xdg-desktop-portal/kylver-portals.conf")
+            .is_file()
+    );
+    assert!(
+        pkgdir_local
+            .join("usr/local/share/kylver/input.toml")
+            .is_file()
+    );
+    assert!(pkgdir_local.join("etc/pam.d/kylver-lock").is_file());
+}
+
+pub(crate) fn chroot_files(pkgdir: &Path) {
+    assert_files(
+        pkgdir,
+        &[
+            "usr/bin/kylver",
+            "usr/bin/kylver-portal",
+            "usr/share/wayland-sessions/kylver.desktop",
+            "usr/lib/systemd/user/kylver.service",
+            "usr/lib/systemd/user/xdg-desktop-portal-kylver.service",
+            "usr/share/xdg-desktop-portal/portals/kylver.portal",
+            "usr/share/xdg-desktop-portal/kylver-portals.conf",
+            "usr/share/kylver/input.toml",
+            "etc/pam.d/kylver-lock",
+        ],
+    );
+}
+
+pub(crate) fn install_preview(stdout: &str) {
+    assert_contains(
+        stdout,
+        &[
+            "wayland-sessions/kylver.desktop",
+            "share/kylver/input.toml",
+            "xdg-desktop-portal-kylver.service",
+            "org.freedesktop.impl.portal.desktop.kylver.service",
+            "share/xdg-desktop-portal/portals/kylver.portal",
+            "share/xdg-desktop-portal/kylver-portals.conf",
+            "etc/pam.d/kylver-lock",
+        ],
+    );
+}
