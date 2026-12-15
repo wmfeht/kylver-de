@@ -191,7 +191,7 @@ impl LuauBarExtensions {
     }
 
     /// Builds a [`RightIndicatorsHook`] targeting an arbitrary [`LuauHostTarget`] runtime state `S`
-    /// (for example [`ComponentHost`] when hosting [`crate::bar::StatusBar`] via
+    /// (for example [`ComponentHost`](kylver_shell_core::ComponentHost) when hosting [`crate::bar::StatusBar`] via
     /// [`ShellComponent`]).
     #[must_use]
     pub fn right_indicators_hook_for<S: LuauHostTarget>(&self) -> RightIndicatorsHook {
