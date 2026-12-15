@@ -59,6 +59,10 @@ pub fn list_zones() -> Vec<&'static str> {
 pub fn zone_info_at(iana: &str, unix_secs: i64) -> Option<TimezoneInfo> {
     let tz = parse_zone(iana)?;
     let utc = DateTime::<Utc>::from_timestamp(unix_secs, 0)?;
+    Some(timezone_info(tz, utc))
+}
+
+fn timezone_info(tz: Tz, utc: DateTime<Utc>) -> TimezoneInfo {
     let local = utc.with_timezone(&tz);
     let offset = local.offset();
     let base_offset_secs = offset.base_utc_offset().num_seconds() as i32;
@@ -66,14 +70,14 @@ pub fn zone_info_at(iana: &str, unix_secs: i64) -> Option<TimezoneInfo> {
     let utc_offset_secs = offset.fix().local_minus_utc();
     let abbreviation = offset.abbreviation().unwrap_or("").to_owned();
 
-    Some(TimezoneInfo {
+    TimezoneInfo {
         name: tz.name().to_owned(),
         utc_offset_secs,
         base_offset_secs,
         dst_offset_secs,
         is_dst: dst_offset_secs != 0,
         abbreviation,
-    })
+    }
 }
 
 /// Returns the UTC offset in seconds for `iana` at `unix_secs`.
@@ -147,15 +151,21 @@ pub struct LunarPhase {
 #[must_use]
 pub fn lunar_phase(unix_secs: i64) -> LunarPhase {
     let solar_ecliptic_lon_deg = kylver_core::astronomy::solar_ecliptic_longitude_deg(unix_secs);
+    let moon_lon_deg = lunar_ecliptic_longitude_deg(unix_secs);
+    phase_from_elongation(wrap_360(moon_lon_deg - solar_ecliptic_lon_deg))
+}
+
+fn lunar_ecliptic_longitude_deg(unix_secs: i64) -> f64 {
     let jd = (unix_secs as f64) / SECS_PER_DAY + UNIX_EPOCH_JD;
     let n = jd - J2000_JD;
 
     // Meeus low-precision geocentric ecliptic longitude of the Moon.
     let moon_mean_lon = wrap_360(218.316 + 13.176_396 * n);
     let moon_mean_anom = wrap_360(134.963 + 13.064_993 * n).to_radians();
-    let moon_lon_deg = wrap_360(moon_mean_lon + 6.289 * moon_mean_anom.sin());
+    wrap_360(moon_mean_lon + 6.289 * moon_mean_anom.sin())
+}
 
-    let elongation_deg = wrap_360(moon_lon_deg - solar_ecliptic_lon_deg);
+fn phase_from_elongation(elongation_deg: f64) -> LunarPhase {
     let phase = elongation_deg / 360.0;
     let illumination = (0.5 * (1.0 - elongation_deg.to_radians().cos())).clamp(0.0, 1.0);
     let age_days = phase * SYNODIC_MONTH_DAYS;
@@ -202,15 +212,25 @@ mod tests {
 
     use super::*;
 
+    fn assert_chicago_offsets(info: &TimezoneInfo, total: i32, dst: i32) {
+        assert_eq!(info.utc_offset_secs, total);
+        assert_eq!(info.base_offset_secs, -6 * 3600);
+        assert_eq!(info.dst_offset_secs, dst);
+    }
+
     #[test]
     fn lists_and_resolves_iana_timezones_with_dst_awareness() {
         let zones = list_zones();
         assert!(zones.len() > 400);
-        assert!(zones.contains(&"America/Chicago"));
-        assert!(zones.contains(&"America/Sao_Paulo"));
-        assert!(zones.contains(&"Europe/London"));
-        assert!(zones.contains(&"Asia/Dubai"));
-        assert!(zones.contains(&"Asia/Tokyo"));
+        for zone in [
+            "America/Chicago",
+            "America/Sao_Paulo",
+            "Europe/London",
+            "Asia/Dubai",
+            "Asia/Tokyo",
+        ] {
+            assert!(zones.contains(&zone), "missing {zone}");
+        }
 
         assert_eq!(
             parse_zone("america/chicago"),
@@ -226,9 +246,7 @@ mod tests {
             .expect("winter")
             .timestamp();
         let chi_winter = zone_info_at("America/Chicago", winter).expect("chicago winter");
-        assert_eq!(chi_winter.utc_offset_secs, -6 * 3600);
-        assert_eq!(chi_winter.base_offset_secs, -6 * 3600);
-        assert_eq!(chi_winter.dst_offset_secs, 0);
+        assert_chicago_offsets(&chi_winter, -6 * 3600, 0);
         assert!(!chi_winter.is_dst);
         assert_eq!(chi_winter.abbreviation, "CST");
 
@@ -239,9 +257,7 @@ mod tests {
             .expect("summer")
             .timestamp();
         let chi_summer = zone_info_at("America/Chicago", summer).expect("chicago summer");
-        assert_eq!(chi_summer.utc_offset_secs, -5 * 3600);
-        assert_eq!(chi_summer.base_offset_secs, -6 * 3600);
-        assert_eq!(chi_summer.dst_offset_secs, 3600);
+        assert_chicago_offsets(&chi_summer, -5 * 3600, 3600);
         assert!(chi_summer.is_dst);
         assert_eq!(chi_summer.abbreviation, "CDT");
 
@@ -253,14 +269,18 @@ mod tests {
             relative_offset_secs("Asia/Tokyo", "America/Chicago", summer),
             Some(14 * 3600)
         );
+        assert_tokyo_formatting(winter);
+    }
+
+    fn assert_tokyo_formatting(winter: i64) {
         assert_eq!(
             format_in_zone("Asia/Tokyo", winter, "%Y-%m-%d %H:%M"),
             Some("2025-01-15 21:00".to_owned())
         );
         // Malformed strftime specifiers return None instead of panicking.
-        assert_eq!(format_in_zone("Asia/Tokyo", winter, "%Q"), None);
-        assert_eq!(format_in_zone("Asia/Tokyo", winter, "%"), None);
-        assert_eq!(format_in_zone("Asia/Tokyo", winter, "%Y %#"), None);
+        for fmt in ["%Q", "%", "%Y %#"] {
+            assert_eq!(format_in_zone("Asia/Tokyo", winter, fmt), None);
+        }
     }
 
     #[test]
@@ -306,6 +326,11 @@ mod tests {
         assert!((dec_pos.declination_deg + 23.44).abs() < 0.2);
     }
 
+    fn assert_no_sunrise_or_sunset(times: &DaylightTimes) {
+        assert!(times.sunrise_unix.is_none());
+        assert!(times.sunset_unix.is_none());
+    }
+
     #[test]
     fn computes_daylight_times_for_mid_latitudes_and_polar_regimes() {
         let equinox = Utc
@@ -320,14 +345,16 @@ mod tests {
         let dawn = london.civil_dawn_unix.expect("dawn");
         let dusk = london.civil_dusk_unix.expect("dusk");
         assert!(dawn < sunrise);
-        assert!(sunrise < london.solar_noon_unix);
-        assert!(london.solar_noon_unix < sunset);
+        let noon = london.solar_noon_unix;
+        assert!(sunrise < noon);
+        assert!(noon < sunset);
         assert!(sunset < dusk);
-        assert!((43_000..=44_500).contains(&london.daylight_secs));
+        let equinox_day_length = 43_000..=44_500;
+        assert!(equinox_day_length.contains(&london.daylight_secs));
 
         let tokyo = daylight_times(equinox, 35.6762, 139.6503);
         assert_eq!(tokyo.kind, DaylightKind::Normal);
-        assert!((43_000..=44_500).contains(&tokyo.daylight_secs));
+        assert!(equinox_day_length.contains(&tokyo.daylight_secs));
         assert!((tokyo.solar_noon_unix - equinox).abs() < 12 * 3600);
 
         let june = Utc
@@ -338,8 +365,7 @@ mod tests {
         let tromso_summer = daylight_times(june, 69.6492, 18.9553);
         assert_eq!(tromso_summer.kind, DaylightKind::PolarDay);
         assert_eq!(tromso_summer.daylight_secs, 86_400);
-        assert!(tromso_summer.sunrise_unix.is_none());
-        assert!(tromso_summer.sunset_unix.is_none());
+        assert_no_sunrise_or_sunset(&tromso_summer);
 
         let dec = Utc
             .with_ymd_and_hms(2025, 12, 21, 12, 0, 0)
@@ -349,8 +375,7 @@ mod tests {
         let tromso_winter = daylight_times(dec, 69.6492, 18.9553);
         assert_eq!(tromso_winter.kind, DaylightKind::PolarNight);
         assert_eq!(tromso_winter.daylight_secs, 0);
-        assert!(tromso_winter.sunrise_unix.is_none());
-        assert!(tromso_winter.sunset_unix.is_none());
+        assert_no_sunrise_or_sunset(&tromso_winter);
     }
 
     #[test]
@@ -378,6 +403,19 @@ mod tests {
         assert_eq!(first_q.name, LunarPhaseName::FirstQuarter);
         assert!((first_q.illumination - 0.5).abs() < 0.12);
         assert!(first_q.age_days > 5.0 && first_q.age_days < 10.0);
+    }
+
+    fn assert_horizontal_coordinates(pos: &SolarPosition, lat: f64, lon: f64) {
+        assert!(
+            pos.altitude_deg.is_finite() && (-90.0..=90.0).contains(&pos.altitude_deg),
+            "invalid altitude_deg {} for ({lat}, {lon})",
+            pos.altitude_deg
+        );
+        assert!(
+            pos.azimuth_deg.is_finite() && (0.0..360.0).contains(&pos.azimuth_deg),
+            "invalid azimuth_deg {} for ({lat}, {lon})",
+            pos.azimuth_deg
+        );
     }
 
     #[test]
@@ -420,16 +458,7 @@ mod tests {
                     pos.equation_of_time_min.is_finite(),
                     "non-finite equation_of_time_min for ({lat}, {lon})"
                 );
-                assert!(
-                    pos.altitude_deg.is_finite() && (-90.0..=90.0).contains(&pos.altitude_deg),
-                    "invalid altitude_deg {} for ({lat}, {lon})",
-                    pos.altitude_deg
-                );
-                assert!(
-                    pos.azimuth_deg.is_finite() && (0.0..360.0).contains(&pos.azimuth_deg),
-                    "invalid azimuth_deg {} for ({lat}, {lon})",
-                    pos.azimuth_deg
-                );
+                assert_horizontal_coordinates(&pos, lat, lon);
             }
         }
 
