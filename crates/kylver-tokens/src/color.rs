@@ -101,22 +101,39 @@ impl Rgba {
         }
     }
 
+    pub(crate) fn sanitized(self) -> Self {
+        Self {
+            r: self.r.unit_or_zero(),
+            g: self.g.unit_or_zero(),
+            b: self.b.unit_or_zero(),
+            a: self.a.unit_or_opaque(),
+        }
+    }
+
+    fn rgb_bytes(self) -> [u8; 3] {
+        [self.r, self.g, self.b].map(Channel::byte)
+    }
+
+    fn canonical_hex(self) -> String {
+        if self.a.byte() == 255 {
+            self.to_hex_rgb()
+        } else {
+            self.to_hex_rgba()
+        }
+    }
+
     /// Formats the RGB channels as lowercase `#rrggbb`.
     #[must_use]
     pub fn to_hex_rgb(self) -> String {
-        let r = channel_to_u8(self.r);
-        let g = channel_to_u8(self.g);
-        let b = channel_to_u8(self.b);
+        let [r, g, b] = self.rgb_bytes();
         format!("#{r:02x}{g:02x}{b:02x}")
     }
 
     /// Formats all four RGBA channels as lowercase `#rrggbbaa`.
     #[must_use]
     pub fn to_hex_rgba(self) -> String {
-        let r = channel_to_u8(self.r);
-        let g = channel_to_u8(self.g);
-        let b = channel_to_u8(self.b);
-        let a = channel_to_u8(self.a);
+        let [r, g, b] = self.rgb_bytes();
+        let a = self.a.byte();
         format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
     }
 
@@ -126,11 +143,7 @@ impl Rgba {
     /// are treated as `0.0`.
     #[must_use]
     pub fn blend(self, over: Self, alpha: f32) -> Self {
-        let t = if alpha.is_finite() {
-            alpha.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let t = alpha.unit_or_zero();
         Self {
             r: self.r + (over.r - self.r) * t,
             g: self.g + (over.g - self.g) * t,
@@ -139,12 +152,21 @@ impl Rgba {
         }
     }
 
+    fn linear_rgb(self) -> [f32; 3] {
+        [self.r, self.g, self.b].map(|channel| {
+            let c = channel.unit_or_zero();
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    }
+
     /// Computes the WCAG 2.1 relative luminance of the sRGB channels in `[0.0, 1.0]`.
     #[must_use]
     pub fn luminance(self) -> f32 {
-        let r = srgb_to_linear(self.r);
-        let g = srgb_to_linear(self.g);
-        let b = srgb_to_linear(self.b);
+        let [r, g, b] = self.linear_rgb();
         0.2126 * r + 0.7152 * g + 0.0722 * b
     }
 
@@ -166,11 +188,7 @@ impl Rgba {
 
 impl fmt::Display for Rgba {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if channel_to_u8(self.a) == 255 {
-            f.write_str(&self.to_hex_rgb())
-        } else {
-            f.write_str(&self.to_hex_rgba())
-        }
+        f.write_str(&self.canonical_hex())
     }
 }
 
@@ -184,11 +202,7 @@ impl FromStr for Rgba {
 
 impl Serialize for Rgba {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if channel_to_u8(self.a) == 255 {
-            serializer.serialize_str(&self.to_hex_rgb())
-        } else {
-            serializer.serialize_str(&self.to_hex_rgba())
-        }
+        serializer.serialize_str(&self.canonical_hex())
     }
 }
 
@@ -225,16 +239,13 @@ impl<'de> Deserialize<'de> for Rgba {
                     }
                 }
 
-                let r = r.ok_or_else(|| de::Error::missing_field("r"))?;
-                let g = g.ok_or_else(|| de::Error::missing_field("g"))?;
-                let b = b.ok_or_else(|| de::Error::missing_field("b"))?;
-                let a = a.unwrap_or(1.0);
                 Ok(Rgba {
-                    r: clamp_unit(r, 0.0),
-                    g: clamp_unit(g, 0.0),
-                    b: clamp_unit(b, 0.0),
-                    a: clamp_unit(a, 1.0),
-                })
+                    r: r.ok_or_else(|| de::Error::missing_field("r"))?,
+                    g: g.ok_or_else(|| de::Error::missing_field("g"))?,
+                    b: b.ok_or_else(|| de::Error::missing_field("b"))?,
+                    a: a.unwrap_or(1.0),
+                }
+                .sanitized())
             }
         }
 
@@ -242,26 +253,33 @@ impl<'de> Deserialize<'de> for Rgba {
     }
 }
 
-fn clamp_unit(value: f32, fallback: f32) -> f32 {
-    if value.is_finite() {
-        value.clamp(0.0, 1.0)
-    } else {
-        fallback
-    }
+pub(crate) trait Channel {
+    fn unit_or_zero(self) -> f32;
+    fn unit_or_opaque(self) -> f32;
+    fn byte(self) -> u8;
 }
 
-fn channel_to_u8(value: f32) -> u8 {
-    if !value.is_finite() {
-        return 0;
+impl Channel for f32 {
+    fn unit_or_zero(self) -> f32 {
+        if self.is_finite() {
+            self.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
     }
-    (value.clamp(0.0, 1.0) * 255.0).round() as u8
-}
 
-fn srgb_to_linear(channel: f32) -> f32 {
-    let c = clamp_unit(channel, 0.0);
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
+    fn unit_or_opaque(self) -> f32 {
+        if self.is_finite() {
+            self.clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    fn byte(self) -> u8 {
+        if !self.is_finite() {
+            return 0;
+        }
+        (self.clamp(0.0, 1.0) * 255.0).round() as u8
     }
 }
