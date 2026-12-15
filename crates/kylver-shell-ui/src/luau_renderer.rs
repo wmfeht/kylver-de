@@ -259,6 +259,11 @@ impl ScaledImagePool {
 pub trait LuauHostTarget: 'static {
     /// Emits a [`ShellAction`] to the shell event loop.
     fn emit_shell_action(&mut self, action: ShellAction);
+
+    /// Routes label changes after the current bar hover entry, even for queued hosts.
+    fn bar_tooltip_updates(&mut self, dispatcher: ShellDispatcher) -> ShellDispatcher {
+        dispatcher
+    }
 }
 
 impl LuauHostTarget for ComponentHost {
@@ -270,6 +275,10 @@ impl LuauHostTarget for ComponentHost {
 impl LuauHostTarget for StatusBarState {
     fn emit_shell_action(&mut self, action: ShellAction) {
         StatusBarActionSink::emit_action(self, action);
+    }
+
+    fn bar_tooltip_updates(&mut self, dispatcher: ShellDispatcher) -> ShellDispatcher {
+        self.defer_tooltip_sync(dispatcher)
     }
 }
 

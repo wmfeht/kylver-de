@@ -104,6 +104,7 @@ struct HoverBarResult {
 
 struct TooltipHarness {
     bar: RunePanelComponent<StatusBarState>,
+    extensions: Extensions,
     tooltip_driver: ComponentPanelDriver,
     tooltips: Arc<TooltipManager>,
     dispatcher: ShellDispatcher,
@@ -113,21 +114,21 @@ struct TooltipHarness {
 }
 
 impl TooltipHarness {
-    fn mount(tmp: &TempDir, hub: &ServiceHub, bar_anchors: &Arc<BarAnchorRegistry>) -> Self {
+    fn load_extensions(
+        dir: &Path,
+        hub: &ServiceHub,
+        bar_anchors: &Arc<BarAnchorRegistry>,
+        dispatcher: ShellDispatcher,
+    ) -> Extensions {
         let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
-        let tooltips = Arc::new(TooltipManager::new());
-
-        let (action_tx, action_rx) = mpsc::channel();
-        let dispatcher = ShellDispatcher::from_mpsc(action_tx);
-
         let bridge = Arc::new(
-            RealHostBridge::new(hub.clone(), dispatcher.clone(), Arc::clone(&popups))
+            RealHostBridge::new(hub.clone(), dispatcher, popups)
                 .with_bar_anchors(Arc::clone(bar_anchors))
                 .with_offline_io_sandbox(true),
         );
         let ext_mgr = Arc::new(Mutex::new(ExtensionManager::with_dirs(
             Arc::clone(&bridge) as Arc<dyn HostBridge>,
-            Some(tmp.path().to_path_buf()),
+            Some(dir.to_path_buf()),
             None,
         )));
         bridge.attach_extensions(&ext_mgr);
@@ -136,8 +137,19 @@ impl TooltipHarness {
             let errs = mgr.discover_and_load();
             assert!(errs.is_empty(), "unexpected Luau load errors: {errs:?}");
         }
+        ext_mgr
+    }
 
-        let composer = LuauBarExtensions::new(ext_mgr, Arc::clone(bar_anchors), dispatcher.clone());
+    fn mount(dir: &Path, hub: &ServiceHub, bar_anchors: &Arc<BarAnchorRegistry>) -> Self {
+        let tooltips = Arc::new(TooltipManager::new());
+        let (action_tx, action_rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(action_tx);
+        let ext_mgr = Self::load_extensions(dir, hub, bar_anchors, dispatcher.clone());
+        let composer = LuauBarExtensions::new(
+            Arc::clone(&ext_mgr),
+            Arc::clone(bar_anchors),
+            dispatcher.clone(),
+        );
 
         let output = OutputInfo::new(7, "DP-1", 1920.0, 1080.0, 1.0, 60_000);
         let mut snap = hub.snapshot();
@@ -176,6 +188,7 @@ impl TooltipHarness {
         .expect("create TooltipSurface driver");
         Self {
             bar,
+            extensions: ext_mgr,
             tooltip_driver,
             tooltips,
             dispatcher,
@@ -507,7 +520,7 @@ pub(super) fn exercise_hover_transitions() {
     write_bar_extensions(&tmp);
     let hub = ServiceHub::offline();
     let anchors = Arc::new(BarAnchorRegistry::new());
-    let mut harness = TooltipHarness::mount(&tmp, &hub, &anchors);
+    let mut harness = TooltipHarness::mount(tmp.path(), &hub, &anchors);
     harness.layout();
     let audio_anchor = check_anchors(&anchors);
     let shown = harness.cold_hover();
@@ -515,4 +528,176 @@ pub(super) fn exercise_hover_transitions() {
     let workspace = harness.switch_workspace(shown);
     let (audio, request) = harness.switch_to_audio(workspace, audio_anchor);
     harness.check_dismissals(audio, request);
+}
+
+fn mount_stay_awake() -> (TooltipHarness, LogicalRect) {
+    let hub = ServiceHub::offline();
+    let mut config = hub.snapshot().config;
+    let mut layout = kylver_services::BarLayoutConfig::default_bundled();
+    layout.add_to_zone(kylver_services::BarZone::Right, "kylver.stay-awake");
+    config.bar.layout = Some(layout);
+    hub.set_config(config);
+    let anchors = Arc::new(BarAnchorRegistry::new());
+    let mut harness = TooltipHarness::mount(&bundled_extensions_dir(), &hub, &anchors);
+    harness.layout();
+    let rect = anchors
+        .get(Some("DP-1"), Some(7), "kylver.stay-awake")
+        .expect("Stay Awake anchor")
+        .rect;
+    (harness, rect)
+}
+
+#[test]
+fn stay_awake_same_frame_hover_and_inhibitor_change_reveal_current_text() {
+    let (mut harness, rect) = mount_stay_awake();
+
+    // The pointer enters the previous view; the frame rebuild sees the new idle state.
+    harness
+        .bar
+        .on_pointer_move(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
+    set_inhibitors(&mut harness, &["Game"]);
+    let now = Instant::now();
+    let actions = replay_hover_frame(&mut harness, now);
+    let reveal = now + TOOLTIP_INITIAL_DELAY;
+    let TooltipCommand::Show(request) = harness.tooltips.tick(reveal) else {
+        panic!("expected a tooltip at the original reveal deadline after {actions:?}");
+    };
+    assert_eq!(request.text, "Idle inhibited by Game");
+
+    // After the first drain the stationary hover still receives live updates.
+    set_inhibitors(&mut harness, &[]);
+    replay_hover_frame(&mut harness, reveal);
+    let visible = harness.tooltips.visible_request().expect("still visible");
+    assert_eq!(visible.text, "Stay Awake: Off (click to enable)");
+    assert_eq!(
+        harness.tooltips.dismiss(reveal, false),
+        TooltipCommand::Hide
+    );
+    set_inhibitors(&mut harness, &["Game"]);
+    replay_hover_frame(&mut harness, reveal);
+    assert!(harness.tooltips.pending_or_visible_request().is_none());
+}
+
+fn set_inhibitors(harness: &mut TooltipHarness, apps: &[&str]) {
+    harness
+        .extensions
+        .lock()
+        .expect("extensions")
+        .deliver_event(
+            "idle.changed",
+            json!({ "stay_awake": false, "wayland_inhibitors": apps }),
+        );
+    // A host context push invalidates the Rune view even without pointer input.
+    let ctx = harness.bar.cpu_runtime().runtime().state.ctx.clone();
+    harness.bar.on_context(&ctx);
+}
+
+#[test]
+fn same_frame_launcher_to_stay_awake_reveals_stay_awake() {
+    let request = cross_bar_in_one_frame(true);
+    assert_eq!(request.text, "Stay Awake: Off (click to enable)");
+}
+
+#[test]
+fn same_frame_stay_awake_to_launcher_reveals_launcher() {
+    let request = cross_bar_in_one_frame(false);
+    assert_eq!(request.owner_id, "bar-launcher-btn");
+}
+
+fn cross_bar_in_one_frame(launcher_first: bool) -> TooltipRequest {
+    let (mut harness, stay_awake) = mount_stay_awake();
+    let launcher = harness
+        .bar
+        .cpu_runtime()
+        .runtime()
+        .state
+        .layout_rect("bar-launcher-btn")
+        .expect("launcher anchor");
+    let path = if launcher_first {
+        [launcher, stay_awake]
+    } else {
+        [stay_awake, launcher]
+    };
+    for rect in path {
+        harness
+            .bar
+            .on_pointer_move(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
+    }
+    let now = Instant::now();
+    let actions = replay_hover_frame(&mut harness, now);
+    let TooltipCommand::Show(request) = harness.tooltips.tick(now + TOOLTIP_INITIAL_DELAY) else {
+        panic!("expected the final hovered widget to reveal after {actions:?}");
+    };
+    let shows: Vec<_> = actions
+        .iter()
+        .filter_map(|action| match action {
+            ShellAction::ShowTooltip { owner, .. } => Some(owner.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        shows.len(),
+        2,
+        "both widgets must receive hover: {actions:?}"
+    );
+    assert_eq!(shows[1], request.owner_id);
+    assert!(actions.iter().any(|action| matches!(
+        action, ShellAction::HideTooltip { owner: Some(owner) } if owner == shows[0]
+    )));
+    request
+}
+
+fn replay_hover_frame(harness: &mut TooltipHarness, now: Instant) -> Vec<ShellAction> {
+    let _ = harness
+        .bar
+        .step_frame(0.016, &harness.dispatcher)
+        .expect("hover frame");
+    let actions: Vec<_> = harness.action_rx.try_iter().collect();
+    for action in &actions {
+        apply_tooltip_action(&harness.tooltips, action.clone(), now);
+    }
+    actions
+}
+
+fn apply_tooltip_action(tooltips: &TooltipManager, action: ShellAction, now: Instant) {
+    match action {
+        ShellAction::ShowTooltip {
+            owner,
+            text,
+            anchor_rect,
+            monitor_global_id,
+            is_panel,
+            ..
+        } => {
+            let request = TooltipRequest {
+                owner_id: owner,
+                text,
+                anchor_rect: anchor_rect.expect("bar anchor"),
+                bar_edge: BarEdge::Top,
+                is_panel,
+                monitor_size: (1920.0, 1080.0),
+                monitor_global_id,
+            };
+            let _ = tooltips.hover_enter(request, now);
+        }
+        ShellAction::SyncBarTooltip {
+            owner,
+            text,
+            monitor_global_id,
+        } => {
+            let _ = tooltips.sync_owner_texts_for_surface(
+                monitor_global_id,
+                false,
+                &[(owner, text)],
+                now,
+            );
+        }
+        ShellAction::HideTooltip { owner: Some(owner) } => {
+            let _ = tooltips.hover_leave(&owner, now);
+        }
+        ShellAction::HideTooltip { owner: None } => {
+            let _ = tooltips.dismiss(now, false);
+        }
+        _ => {}
+    }
 }
