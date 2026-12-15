@@ -28,39 +28,36 @@ pub struct SoundRequest {
 #[must_use]
 pub fn validate_sound_name(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_SOUND_NAME_LEN || trimmed.starts_with('-') {
+    if !(1..=MAX_SOUND_NAME_LEN).contains(&trimmed.len()) || trimmed.starts_with('-') {
         return None;
     }
-    if !trimmed
+    trimmed
         .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        .then(|| trimmed.to_owned())
+}
+
+fn local_sound_path(raw: &str) -> Option<&Path> {
+    let trimmed = raw.trim();
+    if !(1..=4096).contains(&trimmed.len()) {
         return None;
     }
-    Some(trimmed.to_owned())
+    if trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    is_safe_local_file_path(path).then_some(path)
 }
 
 /// Validates a local audio file path from a `sound-file` hint against traversal and system paths.
 #[must_use]
 pub fn validate_sound_file(raw: &str) -> Option<PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 4096
-        || trimmed.contains('\0')
-        || trimmed.chars().any(char::is_control)
-    {
-        return None;
-    }
-    let path = Path::new(trimmed);
-    if !is_safe_local_file_path(path) {
-        return None;
-    }
-    let canonical = fs::canonicalize(path).ok()?;
+    let canonical = fs::canonicalize(local_sound_path(raw)?).ok()?;
     if !is_safe_local_file_path(&canonical) {
         return None;
     }
     let meta = fs::metadata(&canonical).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_SOUND_FILE_BYTES {
+    if !meta.is_file() || !(1..=MAX_SOUND_FILE_BYTES).contains(&meta.len()) {
         return None;
     }
     Some(canonical)
@@ -76,15 +73,11 @@ pub fn resolve_freedesktop_sound_file(sound_name: &str) -> Option<PathBuf> {
         Path::new("/usr/local/share/sounds/freedesktop/stereo"),
     ];
     let exts = ["oga", "ogg", "wav"];
-    for dir in search_dirs {
-        for ext in exts {
-            let candidate = dir.join(format!("{valid_name}.{ext}"));
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    search_dirs.into_iter().find_map(|dir| {
+        exts.into_iter()
+            .map(|ext| dir.join(format!("{valid_name}.{ext}")))
+            .find(|candidate| candidate.is_file())
+    })
 }
 
 type MockSoundHook = Arc<dyn Fn(&SoundRequest) + Send + Sync>;
@@ -154,17 +147,8 @@ impl SoundPlayer {
             return false;
         }
 
-        {
-            let mut last = self
-                .last_played
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(prev) = *last
-                && now.saturating_duration_since(prev) < self.cooldown
-            {
-                return false;
-            }
-            *last = Some(now);
+        if !self.reserve_chime(now) {
+            return false;
         }
 
         let validated_file = sound_file.and_then(validate_sound_file);
@@ -179,7 +163,25 @@ impl SoundPlayer {
             sound_file: validated_file,
         };
 
-        match &self.backend {
+        self.backend.dispatch(req)
+    }
+
+    fn reserve_chime(&self, now: Instant) -> bool {
+        let mut last = self
+            .last_played
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.is_some_and(|prev| now.saturating_duration_since(prev) < self.cooldown) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+}
+
+impl SoundBackend {
+    fn dispatch(&self, req: SoundRequest) -> bool {
+        match self {
             SoundBackend::Disabled => false,
             SoundBackend::Mock(hook) => {
                 hook(&req);
