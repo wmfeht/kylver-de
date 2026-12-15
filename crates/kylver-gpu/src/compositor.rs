@@ -59,6 +59,36 @@ struct PassTarget<'a> {
     target_format: wgpu::TextureFormat,
 }
 
+impl<'a> PassTarget<'a> {
+    fn new(
+        ctx: &'a VulkanHostContext,
+        encoder: &'a mut wgpu::CommandEncoder,
+        target_view: &'a wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+    ) -> Self {
+        Self {
+            ctx,
+            encoder,
+            target_view,
+            target_format,
+        }
+    }
+
+    fn scene<'r>(
+        self,
+        frame: &'a SceneFrame<'a>,
+        resources: &'a mut SceneResources<'r>,
+        load_op: SceneLoadOp,
+    ) -> EncodePassCtx<'a, 'r> {
+        EncodePassCtx {
+            target: self,
+            frame,
+            resources,
+            load_op,
+        }
+    }
+}
+
 impl ColorMatrixPass {
     /// Encodes a fullscreen post-composite 3×3 RGB color-matrix pass from `source_view` into
     /// `target_view`.
@@ -79,12 +109,7 @@ impl ColorMatrixPass {
         matrix: [f32; 9],
     ) -> Result<bool, GpuError> {
         self.encode_into(
-            PassTarget {
-                ctx,
-                encoder,
-                target_view,
-                target_format,
-            },
+            PassTarget::new(ctx, encoder, target_view, target_format),
             source_view,
             matrix,
         )
@@ -306,16 +331,8 @@ impl SceneCompositor {
         resources: &mut SceneResources<'_>,
         load_op: SceneLoadOp,
     ) -> Result<(), GpuError> {
-        self.encode_pass_with_damage(
-            ctx,
-            encoder,
-            target_view,
-            target_format,
-            frame,
-            resources,
-            load_op,
-            None,
-        )
+        let target = PassTarget::new(ctx, encoder, target_view, target_format);
+        self.record_pass(target.scene(frame, resources, load_op), None)
     }
 
     /// Encodes a scene pass into `encoder` with optional physical-pixel scissor-clipped partial
@@ -353,19 +370,18 @@ impl SceneCompositor {
         load_op: SceneLoadOp,
         damage_rects: Option<&[PhysicalRect]>,
     ) -> Result<(), GpuError> {
-        frame.physical_size().validate(ctx)?;
-        let mut pass = EncodePassCtx {
-            target: PassTarget {
-                ctx,
-                encoder,
-                target_view,
-                target_format,
-            },
-            frame,
-            resources,
-            load_op,
-        };
-        match (load_op, frame.color_matrix) {
+        let target = PassTarget::new(ctx, encoder, target_view, target_format);
+        self.record_pass(target.scene(frame, resources, load_op), damage_rects)
+    }
+
+    fn record_pass(
+        &mut self,
+        mut pass: EncodePassCtx<'_, '_>,
+        damage_rects: Option<&[PhysicalRect]>,
+    ) -> Result<(), GpuError> {
+        pass.frame.physical_size().validate(pass.target.ctx)?;
+        let target_view = pass.target.target_view;
+        match (pass.load_op, pass.frame.color_matrix) {
             // The post-composite transform reads the entire intermediate texture.
             (SceneLoadOp::Clear, Some(matrix)) if !is_identity_color_matrix(matrix) => {
                 pass.encode_color_corrected(self, matrix)
