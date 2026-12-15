@@ -23,7 +23,7 @@ pub struct PopupCardSpec {
     pub max_height: Option<f32>,
     /// Edge where the host bar is attached.
     pub bar_edge: BarEdge,
-    /// Thickness of the host bar in logical pixels.
+    /// Clearance from the output edge, including the bar's outer floating margin.
     pub bar_thickness: f32,
     /// Outer margin between the card and output/bar edges.
     pub gaps_out: f32,
@@ -47,6 +47,35 @@ impl PopupCardSpec {
     }
 }
 
+impl super::PopupCoordinator {
+    /// Keep hit testing and rendering on the same live output, even after the
+    /// global Luau panel moves or the bar's edge or reservation changes.
+    pub fn refresh_luau_panel(
+        &mut self,
+        ctx: &crate::SurfaceContext,
+        anchors: &super::BarAnchorRegistry,
+    ) -> Option<&ActivePopout> {
+        let active = self.active.as_mut()?;
+        if let PopoutKind::Card(card) = &mut active.kind {
+            // A configure can arrive before the output registry is populated.
+            // Zero is the host's unknown-output sentinel, never a Wayland ID.
+            let configured = ctx
+                .output
+                .as_ref()
+                .map(|o| o.global_name)
+                .filter(|&id| id != 0);
+            if let (Some(old), Some(new)) = (card.monitor_global_id, configured)
+                && old != new
+            {
+                card.anchor_rect = LogicalRect::default();
+            }
+            anchors.update_luau_panel(card, ctx);
+            card.monitor_global_id = configured.or(card.monitor_global_id);
+        }
+        Some(active)
+    }
+}
+
 /// Specification for a keyboard-navigable anchored panel with focus priming.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeyboardPanelSpec {
@@ -62,7 +91,7 @@ pub struct KeyboardPanelSpec {
     pub card_size: (f32, f32),
     /// Edge where the host bar is attached.
     pub bar_edge: BarEdge,
-    /// Thickness of the host bar in logical pixels.
+    /// Clearance from the output edge, including the bar's outer floating margin.
     pub bar_thickness: f32,
     /// Outer margin between the card and output/bar edges.
     pub gaps_out: f32,
@@ -142,7 +171,7 @@ impl PopoutKind {
         }
     }
 
-    /// Returns the host bar edge, thickness, and output logical size.
+    /// Returns the host bar edge, clearance, and output logical size.
     #[must_use]
     pub const fn bar_geometry(&self) -> (BarEdge, f32, (f32, f32)) {
         match self {

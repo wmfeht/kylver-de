@@ -378,7 +378,8 @@ impl ShellComponent for StatusBar {
             zone_indicators: self.zone_indicators.as_ref(),
             bar_anchors: self.bar_anchors.as_ref(),
             local_rects: Some(&self.local_rects),
-        };
+        }
+        .with_cutout(ctx);
         render_status_bar::<ComponentHost>(ctx, &look, &params)
     }
 
@@ -427,11 +428,11 @@ impl ShellComponent for StatusBar {
         visible: bool,
         floating: bool,
     ) -> Option<Option<(BarEdge, u32)>> {
-        if !visible || floating {
+        if !visible {
             return Some(None);
         }
         let look = crate::look_from_snapshot(&ctx.snapshot);
-        Some(Some(self.layout(ctx, &look).exclusive_zone()))
+        Some(Some(self.layout(ctx, &look).exclusive_zone(floating)))
     }
 
     fn on_command(

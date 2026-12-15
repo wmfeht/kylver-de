@@ -276,6 +276,8 @@ return ext
     .expect("write script");
 }
 
+mod cutouts;
+
 #[test]
 fn status_bar_renders_luau_widgets_across_all_five_zones_via_bar_layout() {
     use kylver_shell_core::OutputInfo;

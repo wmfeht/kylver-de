@@ -11,6 +11,16 @@ use super::panels::{guard_panel_call, sync_panel_input_region};
 use super::transport::HostTransport;
 use super::{HostRuntime, MountedPanel, PanelLayout};
 
+fn outer_gap(edge: BarEdge, rect: LogicalRect, output: &OutputInfo) -> f32 {
+    match edge {
+        BarEdge::Top => rect.y,
+        BarEdge::Bottom => output.logical_height - rect.y - rect.height,
+        BarEdge::Left => rect.x,
+        BarEdge::Right => output.logical_width - rect.x - rect.width,
+    }
+    .max(0.0)
+}
+
 impl<T: HostTransport> HostRuntime<T> {
     pub(super) fn compute_panel_rect(
         &self,
@@ -65,6 +75,31 @@ impl<T: HostTransport> HostRuntime<T> {
         }
     }
 
+    fn panel_zone(&self, panel: &MountedPanel, rect: LogicalRect) -> Option<(BarEdge, u32)> {
+        let config = &self.latest_snapshot.config.bar;
+        let (edge, size) = guard_panel_call(&panel.panel_id, "desired_exclusive_zone", || {
+            panel.driver.desired_exclusive_zone(config.floating)
+        })??;
+        let Some(output) = panel
+            .output
+            .as_ref()
+            .filter(|_| config.display_cutouts_enabled)
+        else {
+            return Some((edge, size));
+        };
+        // The driver may already include the cutout and margin. Raise only the
+        // minimum span needed by adjust_for_cutout, never the entire shadow surface.
+        let floor = self
+            .cutouts
+            .effective_bar_size(&output.connector_name, edge, 0.0);
+        let gap = if config.floating && panel.driver.spec().role == PanelRole::Bar {
+            outer_gap(edge, rect, output)
+        } else {
+            0.0
+        };
+        Some((edge, size.max((floor + gap).ceil() as u32)))
+    }
+
     pub(super) fn sync_panel_properties(&self, panel: &mut MountedPanel, rect: LogicalRect) {
         let geom = rect.to_protocol_geometry();
         if panel.last_geometry != Some(geom) {
@@ -72,24 +107,15 @@ impl<T: HostTransport> HostRuntime<T> {
             panel.last_geometry = Some(geom);
         }
 
-        let floating = self.latest_snapshot.config.bar.floating;
-        let mut zone = guard_panel_call(&panel.panel_id, "desired_exclusive_zone", || {
-            panel.driver.desired_exclusive_zone(floating)
-        })
-        .flatten();
-        if self.latest_snapshot.config.bar.display_cutouts_enabled
-            && let (Some((edge, size)), Some(output)) = (zone, panel.output.as_ref())
-        {
-            let connector = &output.connector_name;
-            let raised = self
-                .cutouts
-                .effective_bar_size(connector, edge, size as f32)
-                .ceil() as u32;
-            zone = Some((edge, raised));
-        }
+        let zone = self.panel_zone(panel, rect);
         if panel.last_exclusive_zone != zone {
             panel.wayland.set_exclusive_zone(zone);
             panel.last_exclusive_zone = zone;
+            if panel.driver.spec().role == PanelRole::Bar
+                && let Some(output) = &panel.output
+            {
+                self.bar_anchors.set_bar_zone(&output.connector_name, zone);
+            }
         }
 
         let visible = panel.driver.is_visible();

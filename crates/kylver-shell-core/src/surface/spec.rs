@@ -13,6 +13,21 @@ pub const CAPTURE_HUD_SURFACE_ID: &str = "capture-hud";
 /// Canonical `panel_id` used for the click-through floating bar/panel tooltip surface.
 pub const TOOLTIP_SURFACE_ID: &str = "bar-tooltip";
 
+/// Unscaled chrome thickness shared by the renderer and pre-layout popup anchors.
+#[must_use]
+pub const fn base_bar_thickness(edge: BarEdge) -> f32 {
+    if edge.is_horizontal() { 30.0 } else { 32.0 }
+}
+
+/// Distance from the output edge to the inner edge of the visible bar. Apply any
+/// cutout floor to `thickness` first and round only the final span for the protocol.
+#[must_use]
+pub fn bar_edge_span(edge: BarEdge, thickness: f32, margins: Option<(f32, f32)>) -> f32 {
+    let (x, y) = margins.unwrap_or_default();
+    let margin = if edge.is_horizontal() { y } else { x };
+    positive_or(thickness, 30.0) + positive_or(margin, 0.0)
+}
+
 fn centered_span(extent: f32, margin: f32) -> (f32, f32) {
     let size = (extent - 2.0 * margin).clamp(1.0, extent);
     let spare = extent - size;
@@ -147,7 +162,8 @@ pub struct SurfaceSpec {
     pub layer: SurfaceLayer,
     /// Edge or geometric placement strategy on its assigned output.
     pub placement: SurfacePlacement,
-    /// Optional exclusive zone reservation `(edge, thickness_px)`.
+    /// Optional docked reservation `(edge, thickness_px)`. Floating bars reserve
+    /// their placement's full edge span; `None` opts out in both modes.
     pub exclusive_zone: Option<(BarEdge, u32)>,
     /// Keyboard focus policy while the panel is visible.
     pub keyboard_mode: KeyboardMode,
@@ -293,5 +309,27 @@ impl SurfaceSpec {
     #[must_use]
     pub fn resolve_geometry(&self, output_size: (f32, f32), floating: bool) -> LogicalRect {
         self.placement.resolve_rect(output_size, floating)
+    }
+
+    /// Resolves the default reservation without including transparent shadow bleed.
+    #[must_use]
+    pub fn resolve_exclusive_zone(&self, visible: bool, floating: bool) -> Option<(BarEdge, u32)> {
+        if !visible {
+            return None;
+        }
+        let zone = self.exclusive_zone?;
+        if floating
+            && let SurfacePlacement::Bar {
+                edge,
+                thickness,
+                floating_margin_x,
+                floating_margin_y,
+            } = self.placement
+        {
+            let margins = Some((floating_margin_x, floating_margin_y));
+            let span = bar_edge_span(edge, thickness, margins);
+            return Some((edge, span.ceil() as u32));
+        }
+        Some(zone)
     }
 }

@@ -54,13 +54,10 @@ impl BarLayout {
         }
     }
 
-    pub(super) fn exclusive_zone(self) -> (BarEdge, u32) {
-        let zone_px = if self.thickness.is_finite() && self.thickness > 0.0 {
-            self.thickness.ceil() as u32
-        } else {
-            30
-        };
-        (self.edge, zone_px)
+    pub(super) fn exclusive_zone(self, floating: bool) -> (BarEdge, u32) {
+        let margins = floating.then_some(self.margins);
+        let span = kylver_shell_core::surface::bar_edge_span(self.edge, self.thickness, margins);
+        (self.edge, span.ceil() as u32)
     }
 
     pub(super) fn surface(

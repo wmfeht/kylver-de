@@ -316,14 +316,10 @@ impl StatusBarState {
         })
     }
 
-    /// Computes the live exclusive zone reservation `(edge, thickness_px)`, returning `None` when
-    /// hidden or floating.
+    /// Reserves the visible bar and its outer floating margin, or nothing when hidden.
     #[must_use]
     pub fn desired_exclusive_zone(&self, visible: bool, floating: bool) -> Option<(BarEdge, u32)> {
-        if !visible || floating {
-            return None;
-        }
-        Some(self.layout().exclusive_zone())
+        visible.then(|| self.layout().exclusive_zone(floating))
     }
 
     /// Returns the active [`BarEdge`] (explicit override or `config.bar.position`).
@@ -454,6 +450,7 @@ pub fn status_bar_view(state: &StatusBarState, _cx: &mut Cx<StatusBarState>) -> 
         zone_indicators: state.zone_indicators.as_ref(),
         bar_anchors: state.bar_anchors.as_ref(),
         local_rects: None,
-    };
+    }
+    .with_cutout(&state.ctx);
     render_status_bar::<StatusBarState>(&state.ctx, &state.look, &params)
 }

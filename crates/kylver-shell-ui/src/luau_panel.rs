@@ -13,7 +13,6 @@ use kylver_shell_core::{
     BarAnchorRegistry, ComponentHost, KeyboardMode, LUAU_HUD_SURFACE_ID, LUAU_PANEL_SURFACE_ID,
     LogicalRect, PanelRole, PopoutKind, PopupCardSpec, PopupCoordinator, ShellAction,
     ShellComponent, ShellDispatcher, SurfaceContext, SurfaceLayer, SurfacePlacement, SurfaceSpec,
-    fallback_anchor_for_section,
 };
 use rune::{Cx, El, Key, KeyEvent, Tx, el};
 
@@ -63,75 +62,20 @@ impl LuauPanelSurface {
         }
     }
 
-    fn active_owner_and_rect(
-        &self,
-        ctx: &SurfaceContext,
-    ) -> Option<(String, Option<String>, LogicalRect)> {
-        let popups = self
+    fn active_panel(&self, ctx: &SurfaceContext) -> Option<(String, Option<String>, PanelLayout)> {
+        let mut popups = self
             .popups
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let active = popups.active()?;
+        let active = popups.refresh_luau_panel(ctx, &self.bar_anchors)?;
         let owner = active.kind.owner_id().to_owned();
         let content_panel_id = active.content_panel_id.clone();
-        let mut rect = active.kind.card_rect();
-        if !rect.width.is_finite() || rect.width < 120.0 {
-            let raw_output = ctx.output_size();
-            let output_size = (
-                if raw_output.0.is_finite() && raw_output.0 > 0.0 {
-                    raw_output.0
-                } else {
-                    kylver_shell_core::DEFAULT_OUTPUT_WIDTH
-                },
-                if raw_output.1.is_finite() && raw_output.1 > 0.0 {
-                    raw_output.1
-                } else {
-                    kylver_shell_core::DEFAULT_OUTPUT_HEIGHT
-                },
-            );
-            let bar_cfg = &ctx.snapshot.config.bar;
-            let bar_edge = bar_cfg.position;
-            let bar_h = effective_bar_clearance(ctx);
-            let anchor = self
-                .bar_anchors
-                .any_for_owner(&owner)
-                .map(|a| a.rect)
-                .unwrap_or_else(|| {
-                    fallback_anchor_for_section(
-                        kylver_shell_core::BarSection::Right,
-                        bar_edge,
-                        bar_h,
-                        None,
-                        8.0,
-                        output_size,
-                    )
-                });
-            let default_y = match bar_edge {
-                kylver_shell_core::BarEdge::Bottom => {
-                    (output_size.1 - bar_h - 8.0 - 420.0).max(8.0)
-                }
-                _ => bar_h + 8.0,
-            };
-            rect = LogicalRect {
-                x: (anchor.x + anchor.width - 360.0).clamp(8.0, (output_size.0 - 368.0).max(8.0)),
-                y: default_y,
-                width: 360.0,
-                height: 420.0,
-            };
-        }
-        Some((owner, content_panel_id, rect))
+        let (edge, clearance, _) = active.kind.bar_geometry();
+        let rect = active.kind.card_rect();
+        drop(popups);
+        let layout = PanelLayout::new(ctx, rect, edge, clearance);
+        Some((owner, content_panel_id, layout))
     }
-}
-
-fn effective_bar_clearance(ctx: &SurfaceContext) -> f32 {
-    let bar_cfg = &ctx.snapshot.config.bar;
-    let base = (ctx.snapshot.theme.tokens.space.bar_height * bar_cfg.bar_height_scale).max(24.0);
-    let floating_gap_y = if bar_cfg.floating && bar_cfg.floating_margin_y.is_finite() {
-        bar_cfg.floating_margin_y.max(0.0)
-    } else {
-        0.0
-    };
-    base + floating_gap_y
 }
 
 /// Computes sanitized `(card_y, available_outer_height, inner_max_height)` for a popup panel so
@@ -180,12 +124,18 @@ struct PanelLayout {
     card_x: f32,
     card_y: f32,
     available_outer_height: f32,
+    bottom_aligned: bool,
     inner_content_width: f32,
     inner_max_height: f32,
 }
 
 impl PanelLayout {
-    fn new(ctx: &SurfaceContext, card_rect: LogicalRect) -> Self {
+    fn new(
+        ctx: &SurfaceContext,
+        card_rect: LogicalRect,
+        bar_edge: kylver_shell_core::BarEdge,
+        bar_clearance: f32,
+    ) -> Self {
         let raw_output_size = ctx.output_size();
         let safe_output_w = if raw_output_size.0.is_finite() && raw_output_size.0 > 0.0 {
             raw_output_size.0
@@ -198,33 +148,35 @@ impl PanelLayout {
             kylver_shell_core::DEFAULT_OUTPUT_HEIGHT
         };
         let output_size = (safe_output_w, safe_output_h);
-        let outer_width = if card_rect.width.is_finite() {
-            card_rect.width.clamp(220.0, 2400.0)
+        let left = if bar_edge == kylver_shell_core::BarEdge::Left {
+            bar_clearance
         } else {
-            360.0
+            0.0
         };
-        let card_x = if card_rect.x.is_finite() {
-            card_rect.x.max(0.0)
+        let right = if bar_edge == kylver_shell_core::BarEdge::Right {
+            bar_clearance
         } else {
-            8.0
+            0.0
         };
+        let available_width = (safe_output_w - left - right - 16.0).max(0.0);
+        let outer_width = card_rect.width.max(0.0).min(available_width).min(2400.0);
+        let card_x = card_rect
+            .x
+            .max(left + 8.0)
+            .min(left + 8.0 + available_width - outer_width);
         // `panel_card_frame_with_effects` applies 14px padding + 1px border on each side (30px
         // total); compute sanitized vertical bounds accounting for `BarEdge::Bottom` clearance
         // and tiny/non-finite viewports so Luau panel rows never clip or overflow the viewport.
-        let inner_content_width = (outer_width - 30.0).max(190.0);
-        let bar_clearance = effective_bar_clearance(ctx);
-        let (card_y, available_outer_height, inner_max_height) = compute_panel_vertical_bounds(
-            card_rect.y,
-            raw_output_size.1,
-            ctx.snapshot.config.bar.position,
-            bar_clearance,
-        );
+        let inner_content_width = (outer_width - 30.0).max(0.0);
+        let (card_y, available_outer_height, inner_max_height) =
+            compute_panel_vertical_bounds(card_rect.y, raw_output_size.1, bar_edge, bar_clearance);
         Self {
             output_size,
             outer_width,
             card_x,
             card_y,
             available_outer_height,
+            bottom_aligned: bar_edge == kylver_shell_core::BarEdge::Bottom,
             inner_content_width,
             inner_max_height,
         }
@@ -238,7 +190,8 @@ impl LuauPanelSurface {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let next = popups.cycle_same_section_panel(forward).cloned();
-        if let Some(target) = &next {
+        if let (Some(target), Some(active)) = (&next, popups.active()) {
+            let (bar_edge, bar_thickness, monitor_size) = active.kind.bar_geometry();
             let spec = PopupCardSpec {
                 panel_id: LUAU_PANEL_SURFACE_ID.to_owned(),
                 owner_id: target.owner_id.clone(),
@@ -246,13 +199,10 @@ impl LuauPanelSurface {
                 anchor_rect: target.rect,
                 size: (360.0, 420.0),
                 max_height: None,
-                bar_edge: kylver_shell_core::BarEdge::Top,
-                bar_thickness: 30.0,
+                bar_edge,
+                bar_thickness,
                 gaps_out: 8.0,
-                monitor_size: (
-                    kylver_shell_core::DEFAULT_OUTPUT_WIDTH,
-                    kylver_shell_core::DEFAULT_OUTPUT_HEIGHT,
-                ),
+                monitor_size,
                 monitor_global_id: target.monitor_global_id,
                 outside_click_dismiss: true,
             };
@@ -380,13 +330,12 @@ impl ShellComponent for LuauPanelSurface {
     }
 
     fn view(&self, ctx: &SurfaceContext, _cx: &mut Cx<ComponentHost>) -> El {
-        let Some((owner_id, content_panel_id, card_rect)) = self.active_owner_and_rect(ctx) else {
+        let Some((owner_id, content_panel_id, layout)) = self.active_panel(ctx) else {
             return self.empty_panel(ctx);
         };
 
         let look = crate::look_from_snapshot(&ctx.snapshot);
         let panel_style = PanelStyle::from_look(&look);
-        let layout = PanelLayout::new(ctx, card_rect);
         let panel_ctx = PanelCtx {
             monitor_name: ctx.output_name().unwrap_or("primary").to_owned(),
             panel_id: Some(content_panel_id.unwrap_or_else(|| owner_id.clone())),
@@ -425,6 +374,7 @@ impl ShellComponent for LuauPanelSurface {
             Some(&look.effects),
             [body],
         )
+        .motion(rune::Spring::NONE)
         .max_h(layout.available_outer_height)
         .on_background_press(|_host: &mut ComponentHost| {});
 
@@ -434,15 +384,23 @@ impl ShellComponent for LuauPanelSurface {
             },
         );
 
+        let position = rune::col()
+            .key(format!("luau-panel-pos:{owner_id}"))
+            .motion(rune::Spring::NONE)
+            .absolute(layout.card_x, layout.card_y)
+            .w(layout.outer_width);
+        // The requested height bounds a card, but short content must still
+        // end one gap above the bottom bar.
+        let position = if layout.bottom_aligned {
+            position.h(layout.available_outer_height).justify_end()
+        } else {
+            position
+        };
         el().key("luau-panel-root")
             .w_full()
             .h_full()
             .child(backdrop)
-            .child(
-                el().key(format!("luau-panel-pos:{owner_id}"))
-                    .absolute(layout.card_x, layout.card_y)
-                    .child(card),
-            )
+            .child(position.child(card))
     }
 
     fn has_custom_input_region(&self) -> bool {

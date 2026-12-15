@@ -1,10 +1,7 @@
 //! Compose the bar, interactive overlays, HUDs and tooltip in paint order.
 use super::{BarMode, ShellHarnessComponent};
 use kylver_kit::look::KylverLook;
-use kylver_shell_core::{
-    BarEdge, ComponentHost, LogicalRect, ShellComponent, SurfaceContext, SurfacePlacement,
-    compute_bar_bleed_insets,
-};
+use kylver_shell_core::{ComponentHost, ShellComponent, SurfaceContext};
 use kylver_shell_ui::notification_toasts_should_be_visible;
 use rune::{Color, Cx, El, SurfaceFit, TextStyle, el, text};
 use std::sync::Arc;
@@ -25,21 +22,23 @@ impl ShellHarnessComponent {
     }
 
     fn bar_layer(&self, ctx: &SurfaceContext, cx: &mut Cx<ComponentHost>, look: &KylverLook) -> El {
-        let (bar_rect, _edge, _thickness, _floating) = self.current_bar_geometry(ctx);
+        let bar: &dyn ShellComponent = match (self.bar_mode, &self.luau_status_bar) {
+            (BarMode::LuauStatusBar, Some(bar)) => bar,
+            _ => &self.status_bar,
+        };
+        let floating = ctx.snapshot.config.bar.floating;
+        let output = ctx.output_size();
+        let bar_rect = bar
+            .desired_geometry(ctx, output, floating)
+            .unwrap_or_else(|| bar.spec().resolve_geometry(output, floating));
+        let zone = bar.desired_exclusive_zone(ctx, true, floating).flatten();
+        self.bar_anchors
+            .set_bar_zone(ctx.output_name().unwrap_or("DP-1"), zone);
 
         let mut bar_ctx = ctx.clone();
         bar_ctx.logical_size = (bar_rect.width, bar_rect.height);
 
-        let bar_content = match self.bar_mode {
-            BarMode::StatusBar => self.status_bar.view(&bar_ctx, cx),
-            BarMode::LuauStatusBar => {
-                if let Some(bar) = self.luau_status_bar.as_ref() {
-                    bar.view(&bar_ctx, cx)
-                } else {
-                    self.status_bar.view(&bar_ctx, cx)
-                }
-            }
-        };
+        let bar_content = bar.view(&bar_ctx, cx);
 
         el().key("harness-root")
             .w_full()
@@ -118,58 +117,6 @@ impl ShellHarnessComponent {
             );
         }
         root_el
-    }
-
-    fn current_bar_geometry(&self, ctx: &SurfaceContext) -> (LogicalRect, BarEdge, f32, bool) {
-        let look = KylverLook::from_tokens(&ctx.snapshot.theme.tokens);
-        let bar_cfg = &ctx.snapshot.config.bar;
-        let edge = bar_cfg.position;
-        let floating = bar_cfg.floating;
-        let thickness =
-            (ctx.snapshot.theme.tokens.space.bar_height * bar_cfg.bar_height_scale).max(24.0);
-        let output_size = ctx.output_size();
-        let bar_fx = look.effects.for_bar();
-        let bleed = compute_bar_bleed_insets(
-            edge,
-            output_size,
-            floating.then_some((10.0, 6.0)),
-            bar_fx.max_bleed_px(),
-        );
-        let base_rect = SurfacePlacement::Bar {
-            edge,
-            thickness,
-            floating_margin_x: 10.0,
-            floating_margin_y: 6.0,
-        }
-        .resolve_rect(output_size, floating);
-
-        let expanded = match edge {
-            BarEdge::Top => LogicalRect {
-                x: (base_rect.x - bleed.side).max(0.0),
-                y: (base_rect.y - bleed.outer).max(0.0),
-                width: (base_rect.width + 2.0 * bleed.side).min(output_size.0),
-                height: (base_rect.height + bleed.outer + bleed.inward).min(output_size.1),
-            },
-            BarEdge::Bottom => LogicalRect {
-                x: (base_rect.x - bleed.side).max(0.0),
-                y: (base_rect.y - bleed.inward).max(0.0),
-                width: (base_rect.width + 2.0 * bleed.side).min(output_size.0),
-                height: (base_rect.height + bleed.outer + bleed.inward).min(output_size.1),
-            },
-            BarEdge::Left => LogicalRect {
-                x: (base_rect.x - bleed.outer).max(0.0),
-                y: (base_rect.y - bleed.side).max(0.0),
-                width: (base_rect.width + bleed.outer + bleed.inward).min(output_size.0),
-                height: (base_rect.height + 2.0 * bleed.side).min(output_size.1),
-            },
-            BarEdge::Right => LogicalRect {
-                x: (base_rect.x - bleed.inward).max(0.0),
-                y: (base_rect.y - bleed.side).max(0.0),
-                width: (base_rect.width + bleed.outer + bleed.inward).min(output_size.0),
-                height: (base_rect.height + 2.0 * bleed.side).min(output_size.1),
-            },
-        };
-        (expanded, edge, thickness, floating)
     }
 
     fn effective_context(&self, base: &SurfaceContext) -> SurfaceContext {

@@ -238,7 +238,7 @@ fn start_menu_respects_pinned_layout_top_inset_backdrop_dim_and_scrollbars() {
 
 fn assert_list_with_auto_inset(state: &StartMenuState) {
     assert_eq!(state.pinned_cols(), 1);
-    assert!(state.effective_top_inset() >= 36.0);
+    assert_eq!(state.effective_top_inset(), 30.0 + 12.0);
     assert_eq!(state.look.scrollbar_hover_width, Some(14.0));
 }
 

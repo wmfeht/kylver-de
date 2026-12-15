@@ -1,5 +1,41 @@
 use super::*;
 
+mod placement;
+
+#[test]
+fn floating_bar_popup_clears_each_edge_by_one_gap() {
+    use crate::BarEdge;
+
+    let (bridge, hub, _rx) = make_bridge();
+    for edge in [BarEdge::Top, BarEdge::Bottom, BarEdge::Left, BarEdge::Right] {
+        let mut cfg = hub.snapshot().config;
+        cfg.bar.position = edge;
+        cfg.bar.floating = true;
+        cfg.bar.floating_margin_x = 20.0;
+        cfg.bar.floating_margin_y = 12.0;
+        hub.set_config(cfg);
+        bridge
+            .ui_command(
+                "clock",
+                UiCommand::OpenPopup {
+                    popup_id: None,
+                    monitor: None,
+                },
+            )
+            .expect("open popup");
+        let popups = bridge.popups().lock().expect("popups lock");
+        let kind = &popups.active().expect("active popup").kind;
+        let rect = kind.card_rect();
+        let (_, _, (w, h)) = kind.bar_geometry();
+        match edge {
+            BarEdge::Top => assert_eq!(rect.y, 30.0 + 12.0 + 8.0),
+            BarEdge::Bottom => assert_eq!(h - rect.y - rect.height, 30.0 + 12.0 + 8.0),
+            BarEdge::Left => assert_eq!(rect.x, 32.0 + 20.0 + 8.0),
+            BarEdge::Right => assert_eq!(w - rect.x - rect.width, 32.0 + 20.0 + 8.0),
+        }
+    }
+}
+
 fn check_panel_toggle(bridge: &RealHostBridge, rx: &mpsc::Receiver<ShellAction>) {
     let open_res = bridge
         .ui_command(
@@ -312,6 +348,11 @@ fn check_popup_anchor(bridge: &RealHostBridge) {
         assert_eq!(popups.active_popout_owner(), Some("kylver.tray"));
         assert_eq!(popups.active_content_panel_id(), Some("manage"));
         assert_eq!(
+            popups.active().expect("tray popup").kind.card_rect().y,
+            52.0 + 8.0,
+            "the output's cutout-adjusted zone already includes the floating margin"
+        );
+        assert_eq!(
             popups.active().and_then(|a| a.kind.monitor_global_id()),
             Some(7),
             "popup must inherit kylver.tray's registered bar anchor on DP-1"
@@ -448,13 +489,18 @@ fn sub_popup_commands_preserve_extension_owner_anchor_and_targeted_close() {
         RealHostBridge::new(hub.clone(), dispatcher, popups).with_bar_anchors(anchors.clone());
 
     // Register a bar anchor for `kylver.tray` on DP-1.
+    let mut cfg = hub.snapshot().config;
+    cfg.bar.floating = true;
+    cfg.bar.floating_margin_y = 12.0;
+    hub.set_config(cfg);
+    anchors.set_bar_zone("DP-1", Some((crate::BarEdge::Top, 52)));
     anchors.record(crate::overlay_host::BarWidgetAnchor {
         owner_id: "kylver.tray".to_owned(),
         monitor_name: "DP-1".to_owned(),
         monitor_global_id: Some(7),
         section: BarSection::Right,
         order: 2,
-        rect: LogicalRect::from_array([1240.0, 0.0, 48.0, 30.0]),
+        rect: LogicalRect::from_array([1240.0, 12.0, 48.0, 40.0]),
         has_panel: true,
     });
 

@@ -44,6 +44,7 @@ pub struct LuauBarExtensions {
     tooltip_anchors: Arc<TooltipAnchorCache>,
     image_pool: Arc<ScaledImagePool>,
     dispatcher: ShellDispatcher,
+    output_local_layout: bool,
 }
 
 impl std::fmt::Debug for LuauBarExtensions {
@@ -69,6 +70,7 @@ impl LuauBarExtensions {
             tooltip_anchors: Arc::new(TooltipAnchorCache::for_bar(dispatcher.clone())),
             image_pool: default_image_cache(),
             dispatcher,
+            output_local_layout: false,
         }
     }
 
@@ -180,6 +182,14 @@ impl LuauBarExtensions {
             ordered.extend(self.extension_ids_for_section_with_layout(section, layout));
         }
         ordered
+    }
+
+    /// Use when the bar shares a full-output Rune tree with the overlays.
+    /// Its layout callbacks already include the bar surface origin.
+    #[must_use]
+    pub const fn with_output_local_layout(mut self) -> Self {
+        self.output_local_layout = true;
+        self
     }
 
     /// Builds a [`RightIndicatorsHook`] that renders active `right`-section Luau bar extensions
@@ -346,7 +356,7 @@ impl SectionRender<'_> {
     fn widget<S: LuauHostTarget>(&self, order_idx: usize, ext_id: String) -> Option<El> {
         let monitor_ctx = self.monitor_context(&ext_id);
         let view_node = self.composer.render_node(&ext_id, &monitor_ctx)?;
-        let render_ctx = RenderViewCtx::bar(
+        let mut render_ctx = RenderViewCtx::bar(
             self.look,
             self.edge,
             self.metrics,
@@ -362,6 +372,8 @@ impl SectionRender<'_> {
             self.bleed_px,
         )
         .with_tooltip_anchors(Arc::clone(&self.composer.tooltip_anchors));
+        // Only a separate bar surface needs a local-to-output tooltip transform.
+        render_ctx.is_bar = !self.composer.output_local_layout;
 
         let rendered = render_view_node_for::<S>(&view_node, &render_ctx);
         Some(self.anchor::<S>(ext_id, order_idx, rendered))
@@ -380,17 +392,23 @@ impl SectionRender<'_> {
         let anchors = Arc::clone(&self.composer.bar_anchors);
         let anchor_mon = self.monitor_name.clone();
         let section = self.filter_section.unwrap_or(BarSection::Right);
+        let output_local = self.composer.output_local_layout;
 
         el().key(format!("luau-bar-anchor:{ext_id}"))
             .on_layout(move |_state: &mut S, rect: [f32; 4]| {
-                let translated = translate_bar_rect_to_monitor_with_bleed(
-                    LogicalRect::from_array(rect),
-                    edge,
-                    bar_thickness,
-                    floating_margins,
-                    output_size,
-                    bleed_px,
-                );
+                let local = LogicalRect::from_array(rect);
+                let translated = if output_local {
+                    local
+                } else {
+                    translate_bar_rect_to_monitor_with_bleed(
+                        local,
+                        edge,
+                        bar_thickness,
+                        floating_margins,
+                        output_size,
+                        bleed_px,
+                    )
+                };
                 anchors.record(BarWidgetAnchor {
                     owner_id: ext_id.clone(),
                     monitor_name: anchor_mon.clone(),

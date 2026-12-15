@@ -37,7 +37,7 @@ use kylver_shell_ui::{
 use rune::{App, AppSpec, Cx, El, Env, FontSmoothing, Key, KeyEvent, Mods, Pixels, Runtime, Tx};
 use serde_json::{Value, json};
 
-use crate::action_loop::{HarnessActionLoop, PanelOpenGeometry};
+use crate::action_loop::HarnessActionLoop;
 use crate::fixtures::FixtureProfile;
 use crate::host::{build_host_with_hub, service_hub};
 use crate::scenes::SCENES;
@@ -302,22 +302,12 @@ impl ShellHarnessComponent {
             return true;
         }
         self.pending_open_panel = None;
-        let snap = self.hub.snapshot();
-        let edge = snap.config.bar.position;
-        let floating = snap.config.bar.floating;
-        let thickness =
-            (snap.theme.tokens.space.bar_height * snap.config.bar.bar_height_scale).max(24.0);
-        self.action_loop.open_extension_panel(
+        let spec = self.bar_anchors.luau_panel_spec(
             &ext_id,
-            PanelOpenGeometry {
-                output_size: self.config.viewport_size,
-                bar_edge: edge,
-                bar_thickness: thickness,
-                floating,
-            },
-            &self.bar_anchors,
-            &self.popups,
+            &self.hub.snapshot(),
+            (Some("DP-1"), self.config.viewport_size),
         );
+        self.action_loop.open_panel_spec(spec, &self.popups);
         true
     }
 
@@ -913,6 +903,42 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
+
+    #[test]
+    fn floating_bar_hover_reports_rendered_audio_bounds() {
+        for edge in [BarEdge::Bottom, BarEdge::Right] {
+            let cfg = HarnessConfig {
+                mode: HarnessMode::Offline(FixtureProfile::Rich),
+                edge: Some(edge),
+                floating: Some(true),
+                extensions_dir: Some(
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions"),
+                ),
+                embedded_fonts: true,
+                install_tree_hook: false,
+                ..HarnessConfig::default()
+            };
+            let mut harness = HeadlessHarness::new(cfg).expect("floating bar");
+            let button = harness
+                .element_rect("luau-bar:kylver.audio:audio_bar_btn")
+                .expect("audio button");
+            let [x, y, w, h] = button;
+            harness.runtime.pointer_move(x + 0.5 * w, y + 0.5 * h);
+            harness.settle();
+            let telemetry = harness.telemetry();
+            let action = telemetry["dispatched_actions"]
+                .as_array()
+                .expect("actions")
+                .iter()
+                .rev()
+                .find(|a| a["kind"] == "ShowTooltip")
+                .expect("hover tooltip");
+            assert_eq!(action["is_panel"], false);
+            let anchor: LogicalRect =
+                serde_json::from_value(action["anchor_rect"].clone()).expect("tooltip bounds");
+            assert_eq!(anchor.to_array(), button, "{edge:?}");
+        }
+    }
 
     #[test]
     fn render_software_png_at_2x_scale_rasterizes_real_glyphs_across_full_width() {

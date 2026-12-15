@@ -165,7 +165,8 @@ impl HostSetup {
             Arc::clone(&ext_mgr),
             Arc::clone(bar_anchors),
             dispatcher.clone(),
-        );
+        )
+        .with_output_local_layout();
         let right_indicators = Some(composer.right_indicators_hook_for::<ComponentHost>());
         let status_bar = Some(LuauStatusBar::new("bar:DP-1", composer));
         let panel = Some(LuauPanelSurface::new(

@@ -744,9 +744,9 @@ impl<S: 'static> PanelDriver for RunePanelComponent<S> {
                 self.is_visible(),
                 floating,
             ),
-            None if !self.is_visible() => None,
-            None if self.spec().placement.is_bar() && floating => None,
-            None => self.spec().exclusive_zone,
+            None => self
+                .spec()
+                .resolve_exclusive_zone(self.is_visible(), floating),
         }
     }
 
@@ -997,17 +997,15 @@ impl PanelDriver for ComponentPanelDriver {
 
     fn desired_exclusive_zone(&self, floating: bool) -> Option<(crate::surface::BarEdge, u32)> {
         let host = &self.runtime.runtime().state;
-        if let Some(custom) =
-            host.component
-                .desired_exclusive_zone(&host.ctx, self.is_visible(), floating)
-        {
-            return custom;
-        }
-        if self.is_visible() && !floating {
-            self.spec().exclusive_zone
-        } else {
-            None
-        }
+        let visible = self.is_visible();
+        host.component
+            .desired_exclusive_zone(&host.ctx, visible, floating)
+            .unwrap_or_else(|| {
+                if floating && !self.spec().placement.is_bar() {
+                    return None;
+                }
+                self.spec().resolve_exclusive_zone(visible, floating)
+            })
     }
 }
 
