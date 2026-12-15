@@ -1,12 +1,15 @@
 //! Pure Rust intermediate representation (`SyncContextInput`, `SyncPlan`, `SyncOp`, `ReloadAction`)
 //! and manifest-capability validation for sandboxed `.luau` external sync reducers.
 
+mod json_budget;
+
 use std::{
     collections::{BTreeMap, HashSet},
     fmt,
     path::{Component, Path},
 };
 
+use json_budget::JsonBudget;
 use kylver_tokens::{
     DEFAULT_CURSOR_SIZE, InputConfig, Rgba, SemanticTokens, ThemeTone, WallpaperFit,
     normalize_theme_slug,
@@ -17,9 +20,9 @@ use crate::{
     error::LuauError,
     host_bridge::XdgPaths,
     sync_manifest::{
-        MAX_COMMAND_ARGS, SyncManifest, SyncSignalKind, is_forbidden_sync_path,
-        normalize_sync_logical_path, validate_command_program_str, validate_dbus_identifiers,
-        validate_gsettings_schema_str, validate_signal_process_str,
+        DbusCall, MAX_COMMAND_ARGS, SyncManifest, SyncSignalKind, is_forbidden_sync_path,
+        normalize_sync_logical_path, validate_command_program_str, validate_gsettings_schema_str,
+        validate_signal_process_str,
     },
 };
 
@@ -549,6 +552,28 @@ fn validate_plan_impl(
     plan: &SyncPlan,
     manifest: &SyncManifest,
 ) -> Result<Vec<Option<String>>, LuauError> {
+    validate_plan_size(plan, manifest)?;
+    let allowed_writes = declared_writes(manifest)?;
+    let mut total = 0;
+    let mut normalized_paths = Vec::with_capacity(plan.ops.len());
+    for (idx, op) in plan.ops.iter().enumerate() {
+        let entry = PlanEntry { manifest, idx };
+        let path = op
+            .file_path()
+            .map(|raw| entry.write_path(raw, &allowed_writes))
+            .transpose()?;
+        let bytes = entry.operation_bytes(op, path.as_deref(), &allowed_writes)?;
+        add_payload(manifest, &mut total, bytes)?;
+        normalized_paths.push(path);
+    }
+    for (idx, action) in plan.reload.iter().enumerate() {
+        let bytes = PlanEntry { manifest, idx }.reload_bytes(action)?;
+        add_payload(manifest, &mut total, bytes)?;
+    }
+    Ok(normalized_paths)
+}
+
+fn validate_plan_size(plan: &SyncPlan, manifest: &SyncManifest) -> Result<(), LuauError> {
     if plan.ops.len() > MAX_SYNC_OPS {
         return Err(LuauError::InvalidOutput {
             plugin_id: manifest.id.clone(),
@@ -567,7 +592,10 @@ fn validate_plan_impl(
             ),
         });
     }
+    Ok(())
+}
 
+fn declared_writes(manifest: &SyncManifest) -> Result<HashSet<String>, LuauError> {
     let mut allowed_writes = HashSet::with_capacity(manifest.permissions.writes.len());
     for declared in &manifest.permissions.writes {
         let normalized = normalize_sync_logical_path(declared, false).map_err(|reason| {
@@ -578,409 +606,483 @@ fn validate_plan_impl(
         })?;
         allowed_writes.insert(normalized);
     }
+    Ok(allowed_writes)
+}
 
-    let mut total_plan_bytes: usize = 0;
-    let mut normalized_paths = Vec::with_capacity(plan.ops.len());
+fn add_payload(manifest: &SyncManifest, total: &mut usize, bytes: usize) -> Result<(), LuauError> {
+    *total = total.saturating_add(bytes);
+    if *total > MAX_TOTAL_PLAN_BYTES {
+        return Err(LuauError::InvalidOutput {
+            plugin_id: manifest.id.clone(),
+            message: format!(
+                "plan cumulative payload size exceeded maximum of {MAX_TOTAL_PLAN_BYTES} bytes"
+            ),
+        });
+    }
+    Ok(())
+}
 
-    for (idx, op) in plan.ops.iter().enumerate() {
-        let normalized_path = if let Some(raw_path) = op.file_path() {
-            let normalized = normalize_sync_logical_path(raw_path, false).map_err(|reason| {
-                LuauError::InvalidOutput {
-                    plugin_id: manifest.id.clone(),
-                    message: format!("ops[{idx}] has invalid target path: {reason}"),
-                }
-            })?;
-            if !allowed_writes.contains(&normalized) {
-                return Err(LuauError::InvalidOutput {
-                    plugin_id: manifest.id.clone(),
-                    message: format!(
-                        "ops[{idx}] targets undeclared write path `{raw_path}` (normalized `{normalized}`)"
-                    ),
-                });
-            }
-            Some(normalized)
-        } else {
-            None
-        };
+struct PlanEntry<'a> {
+    manifest: &'a SyncManifest,
+    idx: usize,
+}
 
-        let op_bytes = match op {
-            SyncOp::Write { content, mode, .. } => {
-                if content.len() > MAX_CONTENT_BYTES {
-                    return Err(LuauError::InvalidOutput {
-                        plugin_id: manifest.id.clone(),
-                        message: format!(
-                            "ops[{idx}] write content is {} bytes, exceeding maximum of {MAX_CONTENT_BYTES}",
-                            content.len()
-                        ),
-                    });
-                }
-                if let Some(bits) = mode
-                    && ((*bits & !0o644) != 0 || (*bits & 0o600) != 0o600)
-                {
-                    return Err(LuauError::InvalidOutput {
-                        plugin_id: manifest.id.clone(),
-                        message: format!(
-                            "ops[{idx}] file mode `0o{bits:o}` is forbidden (must have owner rw and no execute or group/world write bits)"
-                        ),
-                    });
-                }
-                content.len()
-            }
+impl PlanEntry<'_> {
+    fn op_error(&self, message: impl fmt::Display) -> LuauError {
+        LuauError::InvalidOutput {
+            plugin_id: self.manifest.id.clone(),
+            message: format!("ops[{}] {message}", self.idx),
+        }
+    }
+
+    fn write_path(
+        &self,
+        raw_path: &str,
+        allowed_writes: &HashSet<String>,
+    ) -> Result<String, LuauError> {
+        let normalized = normalize_sync_logical_path(raw_path, false)
+            .map_err(|reason| self.op_error(format_args!("has invalid target path: {reason}")))?;
+        if !allowed_writes.contains(&normalized) {
+            return Err(self.op_error(format_args!(
+                "targets undeclared write path `{raw_path}` (normalized `{normalized}`)"
+            )));
+        }
+        Ok(normalized)
+    }
+
+    fn operation_bytes(
+        &self,
+        op: &SyncOp,
+        path: Option<&str>,
+        allowed_writes: &HashSet<String>,
+    ) -> Result<usize, LuauError> {
+        match op {
+            SyncOp::Write { content, mode, .. } => self.write_bytes(content, *mode),
             SyncOp::ManagedBlock {
                 marker,
                 comment,
                 content,
                 ..
-            } => {
-                if marker.trim().is_empty()
-                    || marker.contains('\n')
-                    || marker.contains('\r')
-                    || marker.contains('\0')
-                {
-                    return Err(LuauError::InvalidOutput {
-                        plugin_id: manifest.id.clone(),
-                        message: format!(
-                            "ops[{idx}] managed_block `marker` must be a non-empty single-line string"
-                        ),
-                    });
-                }
-                if comment.trim().is_empty()
-                    || comment.contains('\n')
-                    || comment.contains('\r')
-                    || comment.contains('\0')
-                {
-                    return Err(LuauError::InvalidOutput {
-                        plugin_id: manifest.id.clone(),
-                        message: format!(
-                            "ops[{idx}] managed_block `comment` must be a non-empty single-line string"
-                        ),
-                    });
-                }
-                if content.len() > MAX_CONTENT_BYTES {
-                    return Err(LuauError::InvalidOutput {
-                        plugin_id: manifest.id.clone(),
-                        message: format!(
-                            "ops[{idx}] managed_block content is {} bytes, exceeding maximum of {MAX_CONTENT_BYTES}",
-                            content.len()
-                        ),
-                    });
-                }
-                if content.contains('\0') {
-                    return Err(LuauError::InvalidOutput {
-                        plugin_id: manifest.id.clone(),
-                        message: format!(
-                            "ops[{idx}] managed_block content must not contain NUL bytes"
-                        ),
-                    });
-                }
-                for line in content.lines() {
-                    let upper = line.to_ascii_uppercase();
-                    if upper.contains("BEGIN KYLVER SYNC") || upper.contains("END KYLVER SYNC") {
-                        return Err(LuauError::InvalidOutput {
-                            plugin_id: manifest.id.clone(),
-                            message: format!(
-                                "ops[{idx}] managed_block content must not contain KYLVER SYNC marker directives"
-                            ),
-                        });
-                    }
-                }
-                marker.len() + comment.len() + content.len()
-            }
-            SyncOp::MergeJson { patch, .. } => {
-                validate_json_object_budget(&manifest.id, &format!("ops[{idx}].patch"), patch)?
-            }
+            } => self.block_bytes(marker, comment, content),
+            SyncOp::MergeJson { patch, .. } => self.patch_bytes(patch),
             SyncOp::MergeToml {
                 patch,
                 append_arrays,
                 ..
             } => {
-                if append_arrays.len() > MAX_APPEND_ARRAYS {
-                    return Err(LuauError::InvalidOutput {
-                        plugin_id: manifest.id.clone(),
-                        message: format!(
-                            "ops[{idx}] merge_toml has {} append_arrays entries, exceeding maximum of {MAX_APPEND_ARRAYS}",
-                            append_arrays.len()
-                        ),
-                    });
-                }
-                let mut append_bytes: usize = 0;
-                for key_path in append_arrays {
-                    let trimmed = key_path.trim();
-                    if trimmed.is_empty()
-                        || trimmed != key_path
-                        || key_path.contains(['\0', '\n', '\r'])
-                        || key_path.split('.').any(|seg| seg.trim().is_empty())
-                    {
-                        return Err(LuauError::InvalidOutput {
-                            plugin_id: manifest.id.clone(),
-                            message: format!(
-                                "ops[{idx}] merge_toml append_arrays entry `{key_path}` must be a valid non-empty dot-separated key path"
-                            ),
-                        });
-                    }
-                    append_bytes = append_bytes.saturating_add(key_path.len());
-                }
-                let patch_bytes =
-                    validate_json_object_budget(&manifest.id, &format!("ops[{idx}].patch"), patch)?;
-                patch_bytes.saturating_add(append_bytes)
+                let append_bytes = self.append_bytes(append_arrays)?;
+                Ok(self.patch_bytes(patch)?.saturating_add(append_bytes))
             }
-            SyncOp::MergeIni { sections, .. } => {
-                let mut entry_count: usize = 0;
-                let mut bytes: usize = 0;
-                for (section, entries) in sections {
-                    if section.trim().is_empty() || section.contains(['\n', '\r', '\0', '[', ']']) {
-                        return Err(LuauError::InvalidOutput {
-                            plugin_id: manifest.id.clone(),
-                            message: format!(
-                                "ops[{idx}] merge_ini section `{section}` is empty or contains forbidden characters"
-                            ),
-                        });
-                    }
-                    bytes = bytes.saturating_add(section.len());
-                    for (k, v) in entries {
-                        entry_count = entry_count.saturating_add(1);
-                        if entry_count > MAX_INI_ENTRIES {
-                            return Err(LuauError::InvalidOutput {
-                                plugin_id: manifest.id.clone(),
-                                message: format!(
-                                    "ops[{idx}] merge_ini exceeded maximum of {MAX_INI_ENTRIES} entries"
-                                ),
-                            });
-                        }
-                        if k.trim().is_empty() || k.contains(['\n', '\r', '\0', '=', '[', ']']) {
-                            return Err(LuauError::InvalidOutput {
-                                plugin_id: manifest.id.clone(),
-                                message: format!(
-                                    "ops[{idx}] merge_ini key `{k}` in section `{section}` is invalid"
-                                ),
-                            });
-                        }
-                        match v {
-                            SyncScalar::String(s) => {
-                                if s.contains(['\n', '\r', '\0']) {
-                                    return Err(LuauError::InvalidOutput {
-                                        plugin_id: manifest.id.clone(),
-                                        message: format!(
-                                            "ops[{idx}] merge_ini string value for `{section}.{k}` must not contain newlines or NUL bytes"
-                                        ),
-                                    });
-                                }
-                            }
-                            SyncScalar::Float(f) if !f.is_finite() => {
-                                return Err(LuauError::InvalidOutput {
-                                    plugin_id: manifest.id.clone(),
-                                    message: format!(
-                                        "ops[{idx}] merge_ini value for `{section}.{k}` must be finite"
-                                    ),
-                                });
-                            }
-                            SyncScalar::Bool(_) | SyncScalar::Int(_) | SyncScalar::Float(_) => {}
-                        }
-                        bytes = bytes.saturating_add(k.len() + v.estimated_bytes());
-                        if bytes > MAX_CONTENT_BYTES {
-                            return Err(LuauError::InvalidOutput {
-                                plugin_id: manifest.id.clone(),
-                                message: format!(
-                                    "ops[{idx}] merge_ini payload exceeded maximum of {MAX_CONTENT_BYTES} bytes"
-                                ),
-                            });
-                        }
-                    }
-                }
-                bytes
-            }
+            SyncOp::MergeIni { sections, .. } => self.ini_bytes(sections),
             SyncOp::Symlink { target, .. } => {
-                let link_norm = normalized_path.as_deref().unwrap_or("");
-                validate_symlink_target(&manifest.id, idx, link_norm, target, &allowed_writes)?;
-                target.len()
+                self.validate_symlink_target(path.unwrap_or(""), target, allowed_writes)?;
+                Ok(target.len())
             }
-            SyncOp::Remove { path } => path.len(),
-            SyncOp::GSettings { schema, key, value } => {
-                validate_gsettings_schema_str(schema).map_err(|reason| {
-                    LuauError::InvalidOutput {
-                        plugin_id: manifest.id.clone(),
-                        message: format!("ops[{idx}] {reason}"),
-                    }
-                })?;
-                if !manifest.permissions.gsettings_schemas.contains(schema) {
-                    return Err(LuauError::InvalidOutput {
-                        plugin_id: manifest.id.clone(),
-                        message: format!(
-                            "ops[{idx}] gsettings schema `{schema}` is not declared in permissions.gsettings_schemas"
-                        ),
-                    });
-                }
-                if !is_valid_gsettings_key(key) {
-                    return Err(LuauError::InvalidOutput {
-                        plugin_id: manifest.id.clone(),
-                        message: format!(
-                            "ops[{idx}] gsettings key `{key}` must match [a-z0-9][a-z0-9-]*"
-                        ),
-                    });
-                }
-                match value {
-                    SyncScalar::String(s) => {
-                        if s.contains('\0') {
-                            return Err(LuauError::InvalidOutput {
-                                plugin_id: manifest.id.clone(),
-                                message: format!(
-                                    "ops[{idx}] gsettings string value for `{schema}.{key}` must not contain NUL bytes"
-                                ),
-                            });
-                        }
-                        if s.len() > MAX_CONTENT_BYTES {
-                            return Err(LuauError::InvalidOutput {
-                                plugin_id: manifest.id.clone(),
-                                message: format!(
-                                    "ops[{idx}] gsettings value exceeded maximum of {MAX_CONTENT_BYTES} bytes"
-                                ),
-                            });
-                        }
-                    }
-                    SyncScalar::Float(f) if !f.is_finite() => {
-                        return Err(LuauError::InvalidOutput {
-                            plugin_id: manifest.id.clone(),
-                            message: format!(
-                                "ops[{idx}] gsettings float value for `{schema}.{key}` must be finite"
-                            ),
-                        });
-                    }
-                    SyncScalar::Bool(_) | SyncScalar::Int(_) | SyncScalar::Float(_) => {}
-                }
-                schema.len() + key.len() + value.estimated_bytes()
-            }
-        };
-
-        total_plan_bytes = total_plan_bytes.saturating_add(op_bytes);
-        if total_plan_bytes > MAX_TOTAL_PLAN_BYTES {
-            return Err(LuauError::InvalidOutput {
-                plugin_id: manifest.id.clone(),
-                message: format!(
-                    "plan cumulative payload size exceeded maximum of {MAX_TOTAL_PLAN_BYTES} bytes"
-                ),
-            });
+            SyncOp::Remove { path } => Ok(path.len()),
+            SyncOp::GSettings { schema, key, value } => self.gsettings_bytes(schema, key, value),
         }
-
-        normalized_paths.push(normalized_path);
     }
 
-    for (idx, action) in plan.reload.iter().enumerate() {
-        let action_bytes = match action {
-            ReloadAction::Signal { process, signal } => {
-                validate_signal_process_str(process).map_err(|reason| {
-                    LuauError::InvalidOutput {
-                        plugin_id: manifest.id.clone(),
-                        message: format!("reload[{idx}] {reason}"),
-                    }
-                })?;
-                let permitted = manifest
-                    .permissions
-                    .signals
-                    .iter()
-                    .any(|rule| rule.process == *process && rule.signal == *signal);
-                if !permitted {
-                    return Err(LuauError::InvalidOutput {
-                        plugin_id: manifest.id.clone(),
-                        message: format!(
-                            "reload[{idx}] signal `{signal}` for process `{process}` is not declared in permissions.signals"
-                        ),
-                    });
-                }
-                process.len()
+    fn write_bytes(&self, content: &str, mode: Option<u32>) -> Result<usize, LuauError> {
+        if content.len() > MAX_CONTENT_BYTES {
+            return Err(self.op_error(format_args!(
+                "write content is {} bytes, exceeding maximum of {MAX_CONTENT_BYTES}",
+                content.len()
+            )));
+        }
+        if let Some(bits) = mode.filter(|bits| forbidden_mode(*bits)) {
+            return Err(self.op_error(format_args!(
+                "file mode `0o{bits:o}` is forbidden (must have owner rw and no execute or group/world write bits)"
+            )));
+        }
+        Ok(content.len())
+    }
+
+    fn block_bytes(&self, marker: &str, comment: &str, content: &str) -> Result<usize, LuauError> {
+        if invalid_block_field(marker) {
+            return Err(
+                self.op_error("managed_block `marker` must be a non-empty single-line string")
+            );
+        }
+        if invalid_block_field(comment) {
+            return Err(
+                self.op_error("managed_block `comment` must be a non-empty single-line string")
+            );
+        }
+        if content.len() > MAX_CONTENT_BYTES {
+            return Err(self.op_error(format_args!(
+                "managed_block content is {} bytes, exceeding maximum of {MAX_CONTENT_BYTES}",
+                content.len()
+            )));
+        }
+        if content.contains('\0') {
+            return Err(self.op_error("managed_block content must not contain NUL bytes"));
+        }
+        if content.lines().any(is_sync_directive) {
+            return Err(self
+                .op_error("managed_block content must not contain KYLVER SYNC marker directives"));
+        }
+        Ok(marker.len() + comment.len() + content.len())
+    }
+
+    fn patch_bytes(
+        &self,
+        patch: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<usize, LuauError> {
+        JsonBudget::patch(
+            &self.manifest.id,
+            &format!("ops[{}].patch", self.idx),
+            patch,
+        )
+    }
+
+    fn append_bytes(&self, append_arrays: &[String]) -> Result<usize, LuauError> {
+        if append_arrays.len() > MAX_APPEND_ARRAYS {
+            return Err(self.op_error(format_args!(
+                "merge_toml has {} append_arrays entries, exceeding maximum of {MAX_APPEND_ARRAYS}",
+                append_arrays.len()
+            )));
+        }
+        let mut append_bytes: usize = 0;
+        for key_path in append_arrays {
+            if invalid_key_path(key_path) {
+                return Err(self.op_error(format_args!(
+                    "merge_toml append_arrays entry `{key_path}` must be a valid non-empty dot-separated key path"
+                )));
             }
-            ReloadAction::Command { program, args } => {
-                validate_command_program_str(program).map_err(|reason| {
-                    LuauError::InvalidOutput {
-                        plugin_id: manifest.id.clone(),
-                        message: format!("reload[{idx}] {reason}"),
-                    }
-                })?;
-                if args.len() > MAX_COMMAND_ARGS {
-                    return Err(LuauError::InvalidOutput {
-                        plugin_id: manifest.id.clone(),
-                        message: format!(
-                            "reload[{idx}] command `{program}` has {} args, exceeding maximum of {MAX_COMMAND_ARGS}",
-                            args.len()
-                        ),
-                    });
+            append_bytes = append_bytes.saturating_add(key_path.len());
+        }
+        Ok(append_bytes)
+    }
+
+    fn ini_bytes(
+        &self,
+        sections: &BTreeMap<String, BTreeMap<String, SyncScalar>>,
+    ) -> Result<usize, LuauError> {
+        let mut entry_count: usize = 0;
+        let mut bytes: usize = 0;
+        for (section, entries) in sections {
+            self.validate_ini_section(section)?;
+            bytes = bytes.saturating_add(section.len());
+            for (k, v) in entries {
+                entry_count = entry_count.saturating_add(1);
+                if entry_count > MAX_INI_ENTRIES {
+                    return Err(self.op_error(format_args!(
+                        "merge_ini exceeded maximum of {MAX_INI_ENTRIES} entries"
+                    )));
                 }
-                if args.iter().any(|arg| arg.contains('\0')) {
-                    return Err(LuauError::InvalidOutput {
-                        plugin_id: manifest.id.clone(),
-                        message: format!(
-                            "reload[{idx}] command `{program}` argument contains NUL byte"
-                        ),
-                    });
+                self.validate_ini_entry(section, k, v)?;
+                bytes = bytes.saturating_add(k.len() + v.estimated_bytes());
+                if bytes > MAX_CONTENT_BYTES {
+                    return Err(self.op_error(format_args!(
+                        "merge_ini payload exceeded maximum of {MAX_CONTENT_BYTES} bytes"
+                    )));
                 }
-                let permitted = manifest
-                    .permissions
-                    .commands
-                    .iter()
-                    .any(|rule| rule.matches(program, args));
-                if !permitted {
-                    return Err(LuauError::InvalidOutput {
-                        plugin_id: manifest.id.clone(),
-                        message: format!(
-                            "reload[{idx}] command `{program}` with args {args:?} does not match any rule in permissions.commands"
-                        ),
-                    });
-                }
-                program.len() + args.iter().map(String::len).sum::<usize>()
             }
+        }
+        Ok(bytes)
+    }
+
+    fn validate_ini_section(&self, section: &str) -> Result<(), LuauError> {
+        if section.trim().is_empty() || section.contains(['\n', '\r', '\0', '[', ']']) {
+            return Err(self.op_error(format_args!(
+                "merge_ini section `{section}` is empty or contains forbidden characters"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_ini_entry(&self, section: &str, k: &str, v: &SyncScalar) -> Result<(), LuauError> {
+        if k.trim().is_empty() || k.contains(['\n', '\r', '\0', '=', '[', ']']) {
+            return Err(self.op_error(format_args!(
+                "merge_ini key `{k}` in section `{section}` is invalid"
+            )));
+        }
+        match v {
+            SyncScalar::String(s) => {
+                if s.contains(['\n', '\r', '\0']) {
+                    return Err(self.op_error(format_args!(
+                        "merge_ini string value for `{section}.{k}` must not contain newlines or NUL bytes"
+                    )));
+                }
+            }
+            SyncScalar::Float(f) if !f.is_finite() => {
+                return Err(self.op_error(format_args!(
+                    "merge_ini value for `{section}.{k}` must be finite"
+                )));
+            }
+            SyncScalar::Bool(_) | SyncScalar::Int(_) | SyncScalar::Float(_) => {}
+        }
+        Ok(())
+    }
+
+    fn gsettings_bytes(
+        &self,
+        schema: &str,
+        key: &str,
+        value: &SyncScalar,
+    ) -> Result<usize, LuauError> {
+        validate_gsettings_schema_str(schema).map_err(|reason| self.op_error(reason))?;
+        if !self
+            .manifest
+            .permissions
+            .gsettings_schemas
+            .iter()
+            .any(|s| s == schema)
+        {
+            return Err(self.op_error(format_args!(
+                "gsettings schema `{schema}` is not declared in permissions.gsettings_schemas"
+            )));
+        }
+        if !is_valid_gsettings_key(key) {
+            return Err(self.op_error(format_args!(
+                "gsettings key `{key}` must match [a-z0-9][a-z0-9-]*"
+            )));
+        }
+        self.validate_gsettings_value(schema, key, value)?;
+        Ok(schema.len() + key.len() + value.estimated_bytes())
+    }
+
+    fn validate_gsettings_value(
+        &self,
+        schema: &str,
+        key: &str,
+        value: &SyncScalar,
+    ) -> Result<(), LuauError> {
+        match value {
+            SyncScalar::String(s) => {
+                if s.contains('\0') {
+                    return Err(self.op_error(format_args!(
+                        "gsettings string value for `{schema}.{key}` must not contain NUL bytes"
+                    )));
+                }
+                if s.len() > MAX_CONTENT_BYTES {
+                    return Err(self.op_error(format_args!(
+                        "gsettings value exceeded maximum of {MAX_CONTENT_BYTES} bytes"
+                    )));
+                }
+            }
+            SyncScalar::Float(f) if !f.is_finite() => {
+                return Err(self.op_error(format_args!(
+                    "gsettings float value for `{schema}.{key}` must be finite"
+                )));
+            }
+            SyncScalar::Bool(_) | SyncScalar::Int(_) | SyncScalar::Float(_) => {}
+        }
+        Ok(())
+    }
+
+    fn reload_error(&self, message: impl fmt::Display) -> LuauError {
+        LuauError::InvalidOutput {
+            plugin_id: self.manifest.id.clone(),
+            message: format!("reload[{}] {message}", self.idx),
+        }
+    }
+
+    fn reload_bytes(&self, action: &ReloadAction) -> Result<usize, LuauError> {
+        match action {
+            ReloadAction::Signal { process, signal } => self.signal_bytes(process, *signal),
+            ReloadAction::Command { program, args } => self.command_bytes(program, args),
             ReloadAction::Dbus {
                 destination,
                 path,
                 interface,
                 method,
                 args,
-            } => {
-                validate_dbus_identifiers(destination, path, interface, method).map_err(
-                    |reason| LuauError::InvalidOutput {
-                        plugin_id: manifest.id.clone(),
-                        message: format!("reload[{idx}] {reason}"),
-                    },
-                )?;
-                let permitted = manifest.permissions.dbus.iter().any(|rule| {
-                    rule.destination == *destination
-                        && rule.path == *path
-                        && rule.interface == *interface
-                        && rule.method == *method
-                });
-                if !permitted {
-                    return Err(LuauError::InvalidOutput {
-                        plugin_id: manifest.id.clone(),
-                        message: format!(
-                            "reload[{idx}] dbus call `{destination}` {path} `{interface}.{method}` is not declared in permissions.dbus"
-                        ),
-                    });
-                }
-                if args.len() > MAX_COMMAND_ARGS {
-                    return Err(LuauError::InvalidOutput {
-                        plugin_id: manifest.id.clone(),
-                        message: format!(
-                            "reload[{idx}] dbus call has {} args, exceeding maximum of {MAX_COMMAND_ARGS}",
-                            args.len()
-                        ),
-                    });
-                }
-                let args_bytes =
-                    validate_json_slice_budget(&manifest.id, &format!("reload[{idx}].args"), args)?;
-                destination.len() + path.len() + interface.len() + method.len() + args_bytes
-            }
-        };
-
-        total_plan_bytes = total_plan_bytes.saturating_add(action_bytes);
-        if total_plan_bytes > MAX_TOTAL_PLAN_BYTES {
-            return Err(LuauError::InvalidOutput {
-                plugin_id: manifest.id.clone(),
-                message: format!(
-                    "plan cumulative payload size exceeded maximum of {MAX_TOTAL_PLAN_BYTES} bytes"
-                ),
-            });
+            } => self.dbus_bytes(
+                DbusCall {
+                    destination,
+                    path,
+                    interface,
+                    method,
+                },
+                args,
+            ),
         }
     }
 
-    Ok(normalized_paths)
+    fn signal_bytes(&self, process: &str, signal: SyncSignalKind) -> Result<usize, LuauError> {
+        validate_signal_process_str(process).map_err(|reason| self.reload_error(reason))?;
+        let permitted = self
+            .manifest
+            .permissions
+            .signals
+            .iter()
+            .any(|rule| rule.process == process && rule.signal == signal);
+        if !permitted {
+            return Err(self.reload_error(format_args!(
+                "signal `{signal}` for process `{process}` is not declared in permissions.signals"
+            )));
+        }
+        Ok(process.len())
+    }
+
+    fn command_bytes(&self, program: &str, args: &[String]) -> Result<usize, LuauError> {
+        validate_command_program_str(program).map_err(|reason| self.reload_error(reason))?;
+        if args.len() > MAX_COMMAND_ARGS {
+            return Err(self.reload_error(format_args!(
+                "command `{program}` has {} args, exceeding maximum of {MAX_COMMAND_ARGS}",
+                args.len()
+            )));
+        }
+        if args.iter().any(|arg| arg.contains('\0')) {
+            return Err(self.reload_error(format_args!(
+                "command `{program}` argument contains NUL byte"
+            )));
+        }
+        let permitted = self
+            .manifest
+            .permissions
+            .commands
+            .iter()
+            .any(|rule| rule.matches(program, args));
+        if !permitted {
+            return Err(self.reload_error(format_args!(
+                "command `{program}` with args {args:?} does not match any rule in permissions.commands"
+            )));
+        }
+        Ok(program.len() + args.iter().map(String::len).sum::<usize>())
+    }
+
+    fn dbus_bytes(
+        &self,
+        call: DbusCall<'_>,
+        args: &[serde_json::Value],
+    ) -> Result<usize, LuauError> {
+        call.validate()
+            .map_err(|reason| self.reload_error(reason))?;
+        let permitted = self
+            .manifest
+            .permissions
+            .dbus
+            .iter()
+            .any(|rule| DbusCall::from(rule) == call);
+        let DbusCall {
+            destination,
+            path,
+            interface,
+            method,
+        } = call;
+        if !permitted {
+            return Err(self.reload_error(format_args!(
+                "dbus call `{destination}` {path} `{interface}.{method}` is not declared in permissions.dbus"
+            )));
+        }
+        if args.len() > MAX_COMMAND_ARGS {
+            return Err(self.reload_error(format_args!(
+                "dbus call has {} args, exceeding maximum of {MAX_COMMAND_ARGS}",
+                args.len()
+            )));
+        }
+        let args_bytes = JsonBudget::args(
+            &self.manifest.id,
+            &format!("reload[{}].args", self.idx),
+            args,
+        )?;
+        Ok(destination.len() + path.len() + interface.len() + method.len() + args_bytes)
+    }
+
+    fn validate_symlink_target(
+        &self,
+        normalized_link_path: &str,
+        target: &str,
+        allowed_writes: &HashSet<String>,
+    ) -> Result<(), LuauError> {
+        self.validate_target_syntax(target)?;
+        let resolved_target = self.resolve_target(normalized_link_path, target)?;
+        if is_forbidden_sync_path(&resolved_target) {
+            return Err(self.op_error(format_args!(
+                "symlink target `{target}` resolves to forbidden path `{resolved_target}`"
+            )));
+        }
+
+        if allowed_writes.contains(&resolved_target) {
+            return Ok(());
+        }
+
+        if let Some(app_dir_prefix) = logical_app_dir_prefix(normalized_link_path)
+            && resolved_target.starts_with(&app_dir_prefix)
+        {
+            return Ok(());
+        }
+
+        Err(self.op_error(format_args!(
+            "symlink target `{target}` (resolved `{resolved_target}`) escapes declared write scope of `{normalized_link_path}`"
+        )))
+    }
+
+    fn validate_target_syntax(&self, target: &str) -> Result<(), LuauError> {
+        if target.trim().is_empty() || target.contains(['\0', '\\']) {
+            return Err(self.op_error(format_args!(
+                "symlink target `{target}` is empty or contains invalid characters"
+            )));
+        }
+
+        if target.starts_with('/') {
+            return Err(self.op_error(format_args!(
+                "symlink target `{target}` must not be a raw absolute `/` path"
+            )));
+        }
+
+        if target.starts_with('~') {
+            return Err(self.op_error(format_args!("symlink target `{target}` must not use `~`")));
+        }
+
+        if target.split('/').any(|seg| seg == "..")
+            || Path::new(target)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(self.op_error(format_args!(
+                "symlink target `{target}` must not contain `..`"
+            )));
+        }
+        Ok(())
+    }
+
+    fn resolve_target(
+        &self,
+        normalized_link_path: &str,
+        target: &str,
+    ) -> Result<String, LuauError> {
+        if target.starts_with('$') {
+            return normalize_sync_logical_path(target, false).map_err(|reason| {
+                self.op_error(format_args!("symlink target is invalid: {reason}"))
+            });
+        }
+        let parent = logical_parent_dir(normalized_link_path).ok_or_else(|| {
+            self.op_error(format_args!(
+                "symlink path `{normalized_link_path}` has no valid parent anchor"
+            ))
+        })?;
+        let joined = format!("{parent}/{target}");
+        normalize_sync_logical_path(&joined, false).map_err(|reason| {
+            self.op_error(format_args!(
+                "relative symlink target `{target}` is invalid: {reason}"
+            ))
+        })
+    }
+}
+
+fn forbidden_mode(bits: u32) -> bool {
+    (bits & !0o644) != 0 || (bits & 0o600) != 0o600
+}
+
+fn invalid_block_field(field: &str) -> bool {
+    field.trim().is_empty() || field.contains(['\n', '\r', '\0'])
+}
+
+fn is_sync_directive(line: &str) -> bool {
+    let upper = line.to_ascii_uppercase();
+    upper.contains("BEGIN KYLVER SYNC") || upper.contains("END KYLVER SYNC")
+}
+
+fn invalid_key_path(key_path: &str) -> bool {
+    let trimmed = key_path.trim();
+    trimmed.is_empty()
+        || trimmed != key_path
+        || key_path.contains(['\0', '\n', '\r'])
+        || key_path.split('.').any(|seg| seg.trim().is_empty())
 }
 
 fn is_valid_gsettings_key(key: &str) -> bool {
@@ -992,183 +1094,6 @@ fn is_valid_gsettings_key(key: &str) -> bool {
         return false;
     }
     bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
-
-fn validate_json_object_budget(
-    plugin_id: &str,
-    loc: &str,
-    map: &serde_json::Map<String, serde_json::Value>,
-) -> Result<usize, LuauError> {
-    let mut nodes: usize = 1;
-    let mut bytes: usize = 0;
-    for (k, v) in map {
-        if k.contains('\0') {
-            return Err(LuauError::InvalidOutput {
-                plugin_id: plugin_id.to_owned(),
-                message: format!("{loc} key must not contain NUL bytes"),
-            });
-        }
-        bytes = bytes.saturating_add(k.len());
-        walk_json_value(plugin_id, loc, v, &mut nodes, &mut bytes)?;
-    }
-    Ok(bytes)
-}
-
-fn validate_json_slice_budget(
-    plugin_id: &str,
-    loc: &str,
-    values: &[serde_json::Value],
-) -> Result<usize, LuauError> {
-    let mut nodes: usize = 0;
-    let mut bytes: usize = 0;
-    for v in values {
-        walk_json_value(plugin_id, loc, v, &mut nodes, &mut bytes)?;
-    }
-    Ok(bytes)
-}
-
-fn walk_json_value(
-    plugin_id: &str,
-    loc: &str,
-    value: &serde_json::Value,
-    nodes: &mut usize,
-    bytes: &mut usize,
-) -> Result<(), LuauError> {
-    *nodes = nodes.saturating_add(1);
-    if *nodes > MAX_JSON_NODES {
-        return Err(LuauError::InvalidOutput {
-            plugin_id: plugin_id.to_owned(),
-            message: format!("{loc} exceeded maximum of {MAX_JSON_NODES} JSON nodes"),
-        });
-    }
-    match value {
-        serde_json::Value::Null => *bytes = bytes.saturating_add(4),
-        serde_json::Value::Bool(_) => *bytes = bytes.saturating_add(5),
-        serde_json::Value::Number(n) => *bytes = bytes.saturating_add(n.to_string().len()),
-        serde_json::Value::String(s) => {
-            if s.contains('\0') {
-                return Err(LuauError::InvalidOutput {
-                    plugin_id: plugin_id.to_owned(),
-                    message: format!("{loc} string value must not contain NUL bytes"),
-                });
-            }
-            *bytes = bytes.saturating_add(s.len());
-        }
-        serde_json::Value::Array(arr) => {
-            for item in arr {
-                walk_json_value(plugin_id, loc, item, nodes, bytes)?;
-            }
-        }
-        serde_json::Value::Object(obj) => {
-            for (k, v) in obj {
-                if k.contains('\0') {
-                    return Err(LuauError::InvalidOutput {
-                        plugin_id: plugin_id.to_owned(),
-                        message: format!("{loc} key must not contain NUL bytes"),
-                    });
-                }
-                *bytes = bytes.saturating_add(k.len());
-                walk_json_value(plugin_id, loc, v, nodes, bytes)?;
-            }
-        }
-    }
-    if *bytes > MAX_CONTENT_BYTES {
-        return Err(LuauError::InvalidOutput {
-            plugin_id: plugin_id.to_owned(),
-            message: format!("{loc} exceeded maximum of {MAX_CONTENT_BYTES} bytes"),
-        });
-    }
-    Ok(())
-}
-
-fn validate_symlink_target(
-    plugin_id: &str,
-    idx: usize,
-    normalized_link_path: &str,
-    target: &str,
-    allowed_writes: &HashSet<String>,
-) -> Result<(), LuauError> {
-    if target.trim().is_empty() || target.contains('\0') || target.contains('\\') {
-        return Err(LuauError::InvalidOutput {
-            plugin_id: plugin_id.to_owned(),
-            message: format!(
-                "ops[{idx}] symlink target `{target}` is empty or contains invalid characters"
-            ),
-        });
-    }
-
-    if target.starts_with('/') {
-        return Err(LuauError::InvalidOutput {
-            plugin_id: plugin_id.to_owned(),
-            message: format!(
-                "ops[{idx}] symlink target `{target}` must not be a raw absolute `/` path"
-            ),
-        });
-    }
-
-    if target.starts_with('~') {
-        return Err(LuauError::InvalidOutput {
-            plugin_id: plugin_id.to_owned(),
-            message: format!("ops[{idx}] symlink target `{target}` must not use `~`"),
-        });
-    }
-
-    if target.split('/').any(|seg| seg == "..")
-        || Path::new(target)
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-    {
-        return Err(LuauError::InvalidOutput {
-            plugin_id: plugin_id.to_owned(),
-            message: format!("ops[{idx}] symlink target `{target}` must not contain `..`"),
-        });
-    }
-
-    let resolved_target = if target.starts_with('$') {
-        normalize_sync_logical_path(target, false).map_err(|reason| LuauError::InvalidOutput {
-            plugin_id: plugin_id.to_owned(),
-            message: format!("ops[{idx}] symlink target is invalid: {reason}"),
-        })?
-    } else {
-        let parent =
-            logical_parent_dir(normalized_link_path).ok_or_else(|| LuauError::InvalidOutput {
-                plugin_id: plugin_id.to_owned(),
-                message: format!(
-                    "ops[{idx}] symlink path `{normalized_link_path}` has no valid parent anchor"
-                ),
-            })?;
-        let joined = format!("{parent}/{target}");
-        normalize_sync_logical_path(&joined, false).map_err(|reason| LuauError::InvalidOutput {
-            plugin_id: plugin_id.to_owned(),
-            message: format!("ops[{idx}] relative symlink target `{target}` is invalid: {reason}"),
-        })?
-    };
-
-    if is_forbidden_sync_path(&resolved_target) {
-        return Err(LuauError::InvalidOutput {
-            plugin_id: plugin_id.to_owned(),
-            message: format!(
-                "ops[{idx}] symlink target `{target}` resolves to forbidden path `{resolved_target}`"
-            ),
-        });
-    }
-
-    if allowed_writes.contains(&resolved_target) {
-        return Ok(());
-    }
-
-    if let Some(app_dir_prefix) = logical_app_dir_prefix(normalized_link_path)
-        && resolved_target.starts_with(&app_dir_prefix)
-    {
-        return Ok(());
-    }
-
-    Err(LuauError::InvalidOutput {
-        plugin_id: plugin_id.to_owned(),
-        message: format!(
-            "ops[{idx}] symlink target `{target}` (resolved `{resolved_target}`) escapes declared write scope of `{normalized_link_path}`"
-        ),
-    })
 }
 
 fn logical_parent_dir(normalized_path: &str) -> Option<&str> {
