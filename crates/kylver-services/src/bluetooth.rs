@@ -225,45 +225,77 @@ impl BluetoothState {
     ) -> bool {
         match interface {
             BLUEZ_ADAPTER_INTERFACE => {
-                if let Some(adapter) = self.adapters.get_mut(path) {
-                    apply_adapter_props(adapter, changed);
-                    true
-                } else {
-                    false
-                }
+                let Some(adapter) = self.adapters.get_mut(path) else {
+                    return false;
+                };
+                apply_adapter_props(adapter, changed);
+                true
             }
             BLUEZ_DEVICE_INTERFACE => {
-                if let Some(device) = self.devices.get_mut(path) {
-                    apply_device_props(device, changed);
-                    for inv in invalidated {
-                        if inv == "RSSI" {
-                            device.rssi = None;
-                        }
-                    }
-                    true
-                } else {
-                    false
+                let Some(device) = self.devices.get_mut(path) else {
+                    return false;
+                };
+                apply_device_props(device, changed);
+                if invalidated.iter().any(|key| key == "RSSI") {
+                    device.rssi = None;
                 }
+                true
             }
-            BLUEZ_BATTERY_INTERFACE => {
-                if let Some(pct) = prop_u8(changed, "Percentage") {
-                    self.batteries.insert(path.to_owned(), pct);
-                    if let Some(device) = self.devices.get_mut(path) {
-                        device.battery_pct = Some(pct);
-                    }
-                    return true;
-                }
-                if invalidated.iter().any(|k| k == "Percentage") {
-                    self.batteries.remove(path);
-                    if let Some(device) = self.devices.get_mut(path) {
-                        device.battery_pct = None;
-                    }
-                    return true;
-                }
-                false
-            }
+            BLUEZ_BATTERY_INTERFACE => self.update_battery(path, changed, invalidated),
             _ => false,
         }
+    }
+
+    fn update_battery(
+        &mut self,
+        path: &str,
+        changed: &InterfaceProperties,
+        invalidated: &[String],
+    ) -> bool {
+        let percentage = prop_u8(changed, "Percentage");
+        if let Some(pct) = percentage {
+            self.batteries.insert(path.to_owned(), pct);
+        } else if invalidated.iter().any(|key| key == "Percentage") {
+            self.batteries.remove(path);
+        } else {
+            return false;
+        }
+        if let Some(device) = self.devices.get_mut(path) {
+            device.battery_pct = percentage;
+        }
+        true
+    }
+
+    fn apply_added_signal(&mut self, sig: &zbus::fdo::InterfacesAdded) -> bool {
+        let Ok(args) = sig.args() else { return false };
+        let converted = convert_added_interfaces(args.interfaces_and_properties);
+        self.apply_interfaces_added(args.object_path.as_str(), &converted);
+        true
+    }
+
+    fn apply_removed_signal(&mut self, sig: &zbus::fdo::InterfacesRemoved) -> bool {
+        let Ok(args) = sig.args() else { return false };
+        let ifaces: Vec<String> = args
+            .interfaces
+            .iter()
+            .map(|i| i.as_str().to_owned())
+            .collect();
+        self.apply_interfaces_removed(args.object_path.as_str(), &ifaces);
+        true
+    }
+
+    fn apply_property_signal(&mut self, msg: &zbus::Message) -> bool {
+        let header = msg.header();
+        let Some(path) = header.path() else {
+            return false;
+        };
+        let Ok((iface, changed, invalidated)) =
+            msg.body()
+                .deserialize::<(String, InterfaceProperties, Vec<String>)>()
+        else {
+            return false;
+        };
+        self.apply_properties_changed(path.as_str(), &iface, &changed, &invalidated)
     }
 
     /// Produces a canonically sorted [`BluetoothSnapshot`] (`connected` -> `paired/trusted` ->
@@ -331,6 +363,10 @@ fn apply_device_props(device: &mut BluetoothDevice, props: &InterfaceProperties)
     if let Some(v) = prop_str(props, "Icon") {
         device.icon = if v.is_empty() { None } else { Some(v) };
     }
+    apply_device_status(device, props);
+}
+
+fn apply_device_status(device: &mut BluetoothDevice, props: &InterfaceProperties) {
     if let Some(v) = prop_bool(props, "Paired") {
         device.paired = v;
     }
@@ -422,6 +458,55 @@ pub struct BluetoothService {
     inner: Arc<BluetoothServiceInner>,
 }
 
+async fn bluez_manager(conn: &Connection) -> Option<ObjectManagerProxy<'static>> {
+    let obj_mgr = match ObjectManagerProxy::builder(conn)
+        .destination(BLUEZ_BUS_NAME)
+        .and_then(|b| b.path(BLUEZ_ROOT_PATH))
+    {
+        Ok(builder) => match builder.build().await {
+            Ok(proxy) => proxy,
+            Err(err) => {
+                tracing::debug!(error = %err, "BlueZ ObjectManager proxy build failed");
+                return None;
+            }
+        },
+        Err(err) => {
+            tracing::debug!(error = %err, "BlueZ ObjectManager builder failed");
+            return None;
+        }
+    };
+    Some(obj_mgr)
+}
+
+async fn property_signals(conn: &Connection) -> Option<MessageStream> {
+    let props_rule = match MatchRule::builder()
+        .msg_type(MessageType::Signal)
+        .sender(BLUEZ_BUS_NAME)
+        .and_then(|b| b.interface(DBUS_PROPERTIES_INTERFACE))
+        .and_then(|b| b.member("PropertiesChanged"))
+    {
+        Ok(builder) => builder.build(),
+        Err(err) => {
+            tracing::debug!(error = %err, "BlueZ PropertiesChanged rule failed");
+            return None;
+        }
+    };
+    MessageStream::for_match_rule(props_rule, conn, None)
+        .await
+        .ok()
+}
+
+async fn initial_devices(obj_mgr: &ObjectManagerProxy<'_>) -> Option<ManagedObjectMap> {
+    let initial_objects = match obj_mgr.get_managed_objects().await {
+        Ok(objs) => convert_zbus_managed_objects(objs),
+        Err(err) => {
+            tracing::debug!(error = %err, "BlueZ GetManagedObjects failed; staying offline");
+            return None;
+        }
+    };
+    Some(initial_objects)
+}
+
 impl BluetoothService {
     /// Creates an offline [`BluetoothService`] without opening the system D-Bus.
     #[must_use]
@@ -491,108 +576,46 @@ impl BluetoothService {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(conn.clone());
 
-            let obj_mgr = match ObjectManagerProxy::builder(&conn)
-                .destination(BLUEZ_BUS_NAME)
-                .and_then(|b| b.path(BLUEZ_ROOT_PATH))
-            {
-                Ok(builder) => match builder.build().await {
-                    Ok(proxy) => proxy,
-                    Err(err) => {
-                        tracing::debug!(error = %err, "BlueZ ObjectManager proxy build failed");
-                        return;
-                    }
-                },
-                Err(err) => {
-                    tracing::debug!(error = %err, "BlueZ ObjectManager builder failed");
-                    return;
-                }
-            };
-
-            let Ok(mut added_stream) = obj_mgr.receive_interfaces_added().await else {
-                return;
-            };
-            let Ok(mut removed_stream) = obj_mgr.receive_interfaces_removed().await else {
-                return;
-            };
-            let props_rule = match MatchRule::builder()
-                .msg_type(MessageType::Signal)
-                .sender(BLUEZ_BUS_NAME)
-                .and_then(|b| b.interface(DBUS_PROPERTIES_INTERFACE))
-                .and_then(|b| b.member("PropertiesChanged"))
-            {
-                Ok(builder) => builder.build(),
-                Err(err) => {
-                    tracing::debug!(error = %err, "BlueZ PropertiesChanged rule failed");
-                    return;
-                }
-            };
-            let Ok(mut props_stream) = MessageStream::for_match_rule(props_rule, &conn, None).await
-            else {
-                return;
-            };
-
-            let initial_objects = match obj_mgr.get_managed_objects().await {
-                Ok(objs) => convert_zbus_managed_objects(objs),
-                Err(err) => {
-                    tracing::debug!(error = %err, "BlueZ GetManagedObjects failed; staying offline");
-                    return;
-                }
-            };
-            if !is_active() {
-                return;
-            }
-
-            let mut state = BluetoothState::from_managed_objects(&initial_objects, true);
-            service.publish_if_changed(&state.snapshot(), &on_change);
-
-            while is_active() {
-                let stop_fut = service.inner.stop_notify.notified();
-                tokio::pin!(stop_fut);
-                stop_fut.as_mut().enable();
-                if !is_active() {
-                    break;
-                }
-                tokio::select! {
-                    () = &mut stop_fut => break,
-                    maybe_added = added_stream.next() => {
-                        let Some(sig) = maybe_added else { break };
-                        if let Ok(args) = sig.args() {
-                            let path = args.object_path.as_str().to_owned();
-                            let converted = convert_added_interfaces(args.interfaces_and_properties);
-                            state.apply_interfaces_added(&path, &converted);
-                            service.publish_if_changed(&state.snapshot(), &on_change);
-                        }
-                    }
-                    maybe_removed = removed_stream.next() => {
-                        let Some(sig) = maybe_removed else { break };
-                        if let Ok(args) = sig.args() {
-                            let path = args.object_path.as_str().to_owned();
-                            let ifaces: Vec<String> = args
-                                .interfaces
-                                .iter()
-                                .map(|i| i.as_str().to_owned())
-                                .collect();
-                            state.apply_interfaces_removed(&path, &ifaces);
-                            service.publish_if_changed(&state.snapshot(), &on_change);
-                        }
-                    }
-                    maybe_prop = props_stream.next() => {
-                        let Some(msg_res) = maybe_prop else { break };
-                        let Ok(msg) = msg_res else { continue };
-                        let Some(path) = msg.header().path().map(|p| p.as_str().to_owned()) else {
-                            continue;
-                        };
-                        if let Ok((iface, changed, invalidated)) = msg
-                            .body()
-                            .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
-                            && state.apply_properties_changed(&path, &iface, &changed, &invalidated)
-                        {
-                            service.publish_if_changed(&state.snapshot(), &on_change);
-                        }
-                    }
-                }
-            }
+            service.watch_bluez(&conn, is_active, &on_change).await;
         })
+    }
+
+    async fn watch_bluez(
+        &self,
+        conn: &Connection,
+        is_active: impl Fn() -> bool,
+        on_change: &Arc<dyn Fn(BluetoothSnapshot) + Send + Sync>,
+    ) -> Option<()> {
+        let obj_mgr = bluez_manager(conn).await?;
+        let mut added_stream = obj_mgr.receive_interfaces_added().await.ok()?;
+        let mut removed_stream = obj_mgr.receive_interfaces_removed().await.ok()?;
+        let mut props_stream = property_signals(conn).await?;
+        let initial_objects = initial_devices(&obj_mgr).await?;
+        if !is_active() {
+            return None;
+        }
+
+        let mut state = BluetoothState::from_managed_objects(&initial_objects, true);
+        self.publish_if_changed(&state.snapshot(), on_change);
+
+        while is_active() {
+            let stop_fut = self.inner.stop_notify.notified();
+            tokio::pin!(stop_fut);
+            stop_fut.as_mut().enable();
+            if !is_active() {
+                break;
+            }
+            let changed = tokio::select! {
+                () = &mut stop_fut => break,
+                added = added_stream.next() => state.apply_added_signal(&added?),
+                removed = removed_stream.next() => state.apply_removed_signal(&removed?),
+                msg = props_stream.next() => msg?.is_ok_and(|m| state.apply_property_signal(&m)),
+            };
+            if changed {
+                self.publish_if_changed(&state.snapshot(), on_change);
+            }
+        }
+        Some(())
     }
 
     /// Signals the reactive monitor loop to stop and clears the cached D-Bus connection.
