@@ -49,10 +49,61 @@ fn is_surface_modal(wl_surface: &WlSurface) -> bool {
     })
 }
 
+/// Client-initiated maximize is granted for a floating window or a floating workspace.
+///
+/// Tiled windows on a tiling layout keep their slot. User actions (`SetMaximized`,
+/// `ToggleMaximize`) do not consult this predicate.
+#[must_use]
+pub(crate) const fn client_maximize_granted(
+    window_floating: bool,
+    workspace_floating: bool,
+) -> bool {
+    window_floating || workspace_floating
+}
+
 impl KylverState {
     /// Maximum parent-chain traversal depth when resolving a surface's root across alternating
     /// `wl_subsurface` and `xdg_popup` ancestors.
     const MAX_SURFACE_PARENT_DEPTH: usize = 64;
+
+    /// Whether a mapped window should accept a client `xdg_toplevel.set_maximized` or X11
+    /// maximize request. Unset requests are always applied by the caller.
+    pub(crate) fn honors_client_maximize(&self, id: WindowId) -> bool {
+        let Some(win) = self.core.window(id) else {
+            return false;
+        };
+        client_maximize_granted(
+            win.floating,
+            self.core.is_workspace_floating_layout(win.workspace),
+        )
+    }
+
+    /// Whether an unmapped toplevel's `set_maximized` should be stored and advertised.
+    ///
+    /// Modals float on every layout. Other toplevels follow their parent's workspace when one
+    /// is mapped, otherwise the active workspace.
+    pub(crate) fn unmapped_client_maximize_honored(&self, surface: &ToplevelSurface) -> bool {
+        if is_surface_modal(surface.wl_surface()) {
+            return true;
+        }
+        self.core
+            .is_workspace_floating_layout(self.unmapped_toplevel_workspace(surface))
+    }
+
+    fn unmapped_toplevel_workspace(&self, surface: &ToplevelSurface) -> u32 {
+        surface
+            .parent()
+            .as_ref()
+            .and_then(|parent| self.workspace_of_wl_surface(parent))
+            .unwrap_or_else(|| self.core.active_workspace())
+    }
+
+    fn workspace_of_wl_surface(&self, surface: &WlSurface) -> Option<u32> {
+        self.surface_to_window
+            .get(&surface.id())
+            .copied()
+            .and_then(|id| self.core.window(id).map(|win| win.workspace))
+    }
 
     pub(super) fn focused_window_target(&self) -> Option<FocusTarget> {
         self.core
@@ -300,7 +351,7 @@ impl KylverState {
         self.thaw_frozen_unit_for_new_wayland_window(id);
         self.finalize_registered_toplevel_modal_state(id, &toplevel_handle, is_modal);
 
-        if requested_maximized == Some(true) {
+        if requested_maximized == Some(true) && self.honors_client_maximize(id) {
             self.dispatch(Action::SetMaximized {
                 id,
                 maximized: true,

@@ -129,28 +129,46 @@ impl KylverState {
 
     fn handle_maximize_state_request(&mut self, surface: ToplevelSurface, maximized: bool) {
         let wl_id = surface.wl_surface().id();
-        if let Some(unmapped) = self.unmapped_wayland_toplevels.get_mut(&wl_id) {
-            unmapped.requested_maximized = Some(maximized);
-            surface.with_pending_state(|pending| {
-                if maximized {
-                    pending.states.set(xdg_toplevel::State::Maximized);
-                } else {
-                    pending.states.unset(xdg_toplevel::State::Maximized);
-                }
-            });
-            if surface.is_initial_configure_sent() {
-                surface.send_configure();
-            }
+        if self.unmapped_wayland_toplevels.contains_key(&wl_id) {
+            self.record_unmapped_maximize(&surface, maximized);
             return;
         }
-        let configured = if let Some(&id) = self.surface_to_window.get(&wl_id) {
-            let before = self.window_configure_key(id);
-            self.dispatch(Action::SetMaximized { id, maximized });
-            before != self.window_configure_key(id)
-        } else {
-            false
+        self.apply_mapped_client_maximize(&surface, maximized);
+    }
+
+    fn record_unmapped_maximize(&mut self, surface: &ToplevelSurface, maximized: bool) {
+        let show_maximized = maximized && self.unmapped_client_maximize_honored(surface);
+        let wl_id = surface.wl_surface().id();
+        if let Some(unmapped) = self.unmapped_wayland_toplevels.get_mut(&wl_id) {
+            unmapped.requested_maximized = Some(show_maximized);
+        }
+        surface.with_pending_state(|pending| {
+            if show_maximized {
+                pending.states.set(xdg_toplevel::State::Maximized);
+            } else {
+                pending.states.unset(xdg_toplevel::State::Maximized);
+            }
+        });
+        if surface.is_initial_configure_sent() {
+            surface.send_configure();
+        }
+    }
+
+    fn apply_mapped_client_maximize(&mut self, surface: &ToplevelSurface, maximized: bool) {
+        let wl_id = surface.wl_surface().id();
+        let Some(&id) = self.surface_to_window.get(&wl_id) else {
+            surface.send_configure();
+            return;
         };
-        if !configured {
+        if maximized && !self.honors_client_maximize(id) {
+            // Tiled on a tiling workspace: resend the current tiled configure with no
+            // `State::Maximized` so the client does not stall waiting for a reply.
+            surface.send_configure();
+            return;
+        }
+        let before = self.window_configure_key(id);
+        self.dispatch(Action::SetMaximized { id, maximized });
+        if before == self.window_configure_key(id) {
             surface.send_configure();
         }
     }

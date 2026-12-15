@@ -261,7 +261,7 @@ pub(super) fn check_maximized_visibility(layout_id: &str) {
     desktop.map(&a_window, (800, 600));
     let a_id = desktop.find_window_by_title("win-a");
 
-    maximize(&mut desktop, &a_window, a_id, layout_id);
+    maximize(&mut desktop, a_id, layout_id);
     assert_eq!(
         desktop.state.visual_pose(a_id).expect("a pose").rect,
         Rect::new(0.0, 0.0, 1600.0, 900.0),
@@ -269,16 +269,21 @@ pub(super) fn check_maximized_visibility(layout_id: &str) {
     );
 
     let _child = check_non_modal(&mut desktop, &a_window, a_id, layout_id);
-    maximize(&mut desktop, &a_window, a_id, layout_id);
+    maximize(&mut desktop, a_id, layout_id);
     let _plain = check_plain_window(&mut desktop, a_id, layout_id);
-    maximize(&mut desktop, &a_window, a_id, layout_id);
+    maximize(&mut desktop, a_id, layout_id);
     check_focus_cycle(&mut desktop, a_id, layout_id);
-    maximize(&mut desktop, &a_window, a_id, layout_id);
+    maximize(&mut desktop, a_id, layout_id);
     check_modal(&mut desktop, &a_window, a_id, layout_id);
 }
 
-fn maximize(desktop: &mut Desktop, a_window: &Toplevel, a_id: WindowId, layout_id: &str) {
-    a_window.role.set_maximized();
+fn maximize(desktop: &mut Desktop, a_id: WindowId, layout_id: &str) {
+    // User/compositor maximize (keybind and SSD button dispatch the same action). Client
+    // `set_maximized` is declined for tiled windows on these tiling layouts.
+    desktop.state.dispatch(Action::SetMaximized {
+        id: a_id,
+        maximized: true,
+    });
     desktop.pump();
     desktop.settle();
     assert!(

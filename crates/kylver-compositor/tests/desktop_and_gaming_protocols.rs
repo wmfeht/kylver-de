@@ -25,6 +25,8 @@ mod foreign;
 mod gaming;
 #[path = "desktop_and_gaming_protocols/geometry.rs"]
 mod geometry;
+#[path = "desktop_and_gaming_protocols/maximize_policy.rs"]
+mod maximize_policy;
 #[path = "desktop_and_gaming_protocols/remap.rs"]
 mod remap;
 #[path = "desktop_and_gaming_protocols/size_hints.rs"]
@@ -457,6 +459,31 @@ fn xdg_toplevel_initial_empty_commit_and_renderer_buffer_unmap_remap_preserve_mo
 #[test]
 fn xdg_toplevel_unmapped_maximize_and_fullscreen_advertise_state_and_send_configure() {
     remap::pre_remap_requests();
+}
+
+#[test]
+fn client_set_maximized_before_map_is_declined_on_tiling_layouts() {
+    maximize_policy::decline_pre_map_on_tiling();
+}
+
+#[test]
+fn client_set_maximized_after_map_is_declined_on_tiling_layouts() {
+    maximize_policy::decline_post_map_on_tiling();
+}
+
+#[test]
+fn client_set_maximized_before_and_after_map_is_honored_on_floating_workspace() {
+    maximize_policy::honor_on_floating_workspace();
+}
+
+#[test]
+fn user_maximize_on_tiled_window_still_works_and_client_unset_restores_tiling() {
+    maximize_policy::user_maximize_then_client_unset();
+}
+
+#[test]
+fn unmapped_remap_set_maximized_stays_tiled_on_tiling_workspace() {
+    maximize_policy::decline_unmapped_remap_on_tiling();
 }
 
 /// Regression test for issue #164: `xdg_surface.set_window_geometry` must be clamped to the

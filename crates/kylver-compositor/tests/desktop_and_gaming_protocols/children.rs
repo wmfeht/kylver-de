@@ -488,7 +488,10 @@ pub(super) fn preserve_maximized() {
     let w2_window = desktop.app.titled("ws2-maximized");
     desktop.map(&w2_window, (1600, 900));
     let w2_id = desktop.find_window_by_title("ws2-maximized");
-    w2_window.role.set_maximized();
+    desktop.state.dispatch(Action::SetMaximized {
+        id: w2_id,
+        maximized: true,
+    });
     desktop.pump();
     assert!(desktop.state.core.window(w2_id).expect("w2").maximized);
     assert_eq!(desktop.state.core.focused_window(), Some(w2_id));

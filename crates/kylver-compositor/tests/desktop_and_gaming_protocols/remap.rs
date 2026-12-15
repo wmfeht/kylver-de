@@ -264,7 +264,9 @@ fn assert_modal_restored(state: &KylverState, m_remapped: WindowId) {
 }
 
 pub(super) fn pre_remap_requests() {
-    let mut desktop = Desktop::new(Size::new(1600, 900));
+    // Client maximize is advertised while unmapped only on a floating workspace. Tiling
+    // layouts decline it and keep the window tiled.
+    let mut desktop = Desktop::with_layout("kylver.floating");
 
     // Map then unmap a toplevel via null-buffer commit.
     let win = desktop.app.titled("remap-state-win");

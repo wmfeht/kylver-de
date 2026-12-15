@@ -74,6 +74,43 @@ fn assert_maximized_content(state: &KylverState, win_id: WindowId, client: &Desk
 }
 
 #[test]
+fn client_maximize_follows_floating_window_or_floating_workspace() {
+    let (_display, mut state) = test_state("kylver-client-maximize-policy", Size::new(800, 600));
+    assert_eq!(state.core.active_layout_id(), "kylver.master");
+    let id = state.core.allocate_window_id();
+    state.dispatch(Action::WindowAdded { id });
+    assert!(
+        !state.honors_client_maximize(id),
+        "tiled window on kylver.master must decline client maximize"
+    );
+
+    state.dispatch(Action::SetFloatingRect {
+        id,
+        rect: Rect::new(40.0, 40.0, 320.0, 240.0),
+    });
+    assert!(
+        state.honors_client_maximize(id),
+        "floating window on a tiling workspace must accept client maximize"
+    );
+
+    state.dispatch(Action::ToggleFloating { id });
+    assert!(!state.honors_client_maximize(id));
+
+    state.dispatch(Action::SetWorkspaceLayout("kylver.floating".to_owned()));
+    assert!(
+        state.honors_client_maximize(id),
+        "kylver.floating must accept client maximize for every window"
+    );
+    for layout in ["kylver.dwindle", "kylver.scroll", "kylver.master"] {
+        state.dispatch(Action::SetWorkspaceLayout(layout.to_owned()));
+        assert!(
+            !state.honors_client_maximize(id),
+            "{layout} must decline client maximize for a tiled window"
+        );
+    }
+}
+
+#[test]
 fn wayland_toplevel_maximize_and_unmaximize_configure_state_and_restore_rect() {
     let (mut display, mut state, mut client) =
         desktop("kylver-wayland-maximize-test", Size::new(1600, 900));
