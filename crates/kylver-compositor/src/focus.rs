@@ -92,6 +92,87 @@ impl WaylandFocus for FocusTarget {
     }
 }
 
+struct SeatInput<'a> {
+    target: &'a FocusTarget,
+    seat: &'a Seat<KylverState>,
+    data: &'a mut KylverState,
+}
+
+impl SeatInput<'_> {
+    // Smithay targets are not object-safe. Dispatch on the original surface so X11
+    // retains its focus handling and synchronization with the paired wl_surface.
+    fn send<E>(
+        self,
+        event: E,
+        native: impl FnOnce(&WlSurface, &Seat<KylverState>, &mut KylverState, E),
+        x11: impl FnOnce(&X11Surface, &Seat<KylverState>, &mut KylverState, E),
+    ) {
+        match self.target {
+            FocusTarget::Wayland(s) | FocusTarget::ShellPanel(s) | FocusTarget::LockSurface(s) => {
+                native(s, self.seat, self.data, event);
+            }
+            FocusTarget::X11(x) => x11(x, self.seat, self.data, event),
+        }
+    }
+
+    fn send_sequenced<E>(
+        self,
+        (event, serial): (E, Serial),
+        native: impl FnOnce(&WlSurface, &Seat<KylverState>, &mut KylverState, E, Serial),
+        x11: impl FnOnce(&X11Surface, &Seat<KylverState>, &mut KylverState, E, Serial),
+    ) {
+        self.send(
+            event,
+            |s, seat, data, e| native(s, seat, data, e, serial),
+            |x, seat, data, e| x11(x, seat, data, e, serial),
+        );
+    }
+}
+
+impl FocusTarget {
+    fn input<'a>(
+        &'a self,
+        seat: &'a Seat<KylverState>,
+        data: &'a mut KylverState,
+    ) -> SeatInput<'a> {
+        SeatInput {
+            target: self,
+            seat,
+            data,
+        }
+    }
+
+    fn pointer_scale(&self, data: &KylverState) -> Option<(f64, f64)> {
+        match self {
+            Self::X11(x) => data.xwayland_pointer_scale_for_x11(x),
+            _ => None,
+        }
+    }
+
+    fn scaled_event<'a, E: Clone>(
+        &self,
+        data: &KylverState,
+        event: &'a E,
+        scale: impl FnOnce(&mut E, (f64, f64)),
+    ) -> Cow<'a, E> {
+        let mut event = Cow::Borrowed(event);
+        if let Some(factors) = self.pointer_scale(data) {
+            scale(event.to_mut(), factors);
+        }
+        event
+    }
+
+    fn pointer_motion<'a>(
+        &self,
+        data: &KylverState,
+        event: &'a MotionEvent,
+    ) -> Cow<'a, MotionEvent> {
+        self.scaled_event(data, event, |e, (sx, sy)| {
+            e.location = (e.location.x * sx, e.location.y * sy).into();
+        })
+    }
+}
+
 impl KeyboardTarget<KylverState> for FocusTarget {
     fn enter(
         &self,
@@ -153,12 +234,11 @@ impl KeyboardTarget<KylverState> for FocusTarget {
         serial: Serial,
         time: u32,
     ) {
-        match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
-                KeyboardTarget::key(s, seat, data, key, state, serial, time);
-            }
-            Self::X11(x) => KeyboardTarget::key(x, seat, data, key, state, serial, time),
-        }
+        self.input(seat, data).send(
+            key,
+            |s, seat, data, key| KeyboardTarget::key(s, seat, data, key, state, serial, time),
+            |x, seat, data, key| KeyboardTarget::key(x, seat, data, key, state, serial, time),
+        );
     }
 
     fn modifiers(
@@ -168,48 +248,25 @@ impl KeyboardTarget<KylverState> for FocusTarget {
         modifiers: ModifiersState,
         serial: Serial,
     ) {
-        match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
-                KeyboardTarget::modifiers(s, seat, data, modifiers, serial);
-            }
-            Self::X11(x) => KeyboardTarget::modifiers(x, seat, data, modifiers, serial),
-        }
+        self.input(seat, data).send_sequenced(
+            (modifiers, serial),
+            KeyboardTarget::modifiers,
+            KeyboardTarget::modifiers,
+        );
     }
 }
 
 impl PointerTarget<KylverState> for FocusTarget {
     fn enter(&self, seat: &Seat<KylverState>, data: &mut KylverState, event: &MotionEvent) {
-        match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
-                PointerTarget::enter(s, seat, data, event);
-            }
-            Self::X11(x) => {
-                if let Some((sx, sy)) = data.xwayland_pointer_scale_for_x11(x) {
-                    let mut scaled = event.clone();
-                    scaled.location = (event.location.x * sx, event.location.y * sy).into();
-                    PointerTarget::enter(x, seat, data, &scaled);
-                } else {
-                    PointerTarget::enter(x, seat, data, event);
-                }
-            }
-        }
+        let event = self.pointer_motion(data, event);
+        self.input(seat, data)
+            .send(event.as_ref(), PointerTarget::enter, PointerTarget::enter);
     }
 
     fn motion(&self, seat: &Seat<KylverState>, data: &mut KylverState, event: &MotionEvent) {
-        match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
-                PointerTarget::motion(s, seat, data, event);
-            }
-            Self::X11(x) => {
-                if let Some((sx, sy)) = data.xwayland_pointer_scale_for_x11(x) {
-                    let mut scaled = event.clone();
-                    scaled.location = (event.location.x * sx, event.location.y * sy).into();
-                    PointerTarget::motion(x, seat, data, &scaled);
-                } else {
-                    PointerTarget::motion(x, seat, data, event);
-                }
-            }
-        }
+        let event = self.pointer_motion(data, event);
+        self.input(seat, data)
+            .send(event.as_ref(), PointerTarget::motion, PointerTarget::motion);
     }
 
     fn relative_motion(
@@ -218,46 +275,29 @@ impl PointerTarget<KylverState> for FocusTarget {
         data: &mut KylverState,
         event: &RelativeMotionEvent,
     ) {
-        match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
-                PointerTarget::relative_motion(s, seat, data, event);
-            }
-            Self::X11(x) => {
-                if let Some((sx, sy)) = data.xwayland_pointer_scale_for_x11(x) {
-                    let mut scaled = event.clone();
-                    scaled.delta = (event.delta.x * sx, event.delta.y * sy).into();
-                    scaled.delta_unaccel =
-                        (event.delta_unaccel.x * sx, event.delta_unaccel.y * sy).into();
-                    PointerTarget::relative_motion(x, seat, data, &scaled);
-                } else {
-                    PointerTarget::relative_motion(x, seat, data, event);
-                }
-            }
-        }
+        let event = self.scaled_event(data, event, |e, (sx, sy)| {
+            e.delta = (e.delta.x * sx, e.delta.y * sy).into();
+            e.delta_unaccel = (e.delta_unaccel.x * sx, e.delta_unaccel.y * sy).into();
+        });
+        self.input(seat, data).send(
+            event.as_ref(),
+            PointerTarget::relative_motion,
+            PointerTarget::relative_motion,
+        );
     }
 
     fn button(&self, seat: &Seat<KylverState>, data: &mut KylverState, event: &ButtonEvent) {
-        match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
-                PointerTarget::button(s, seat, data, event);
-            }
-            Self::X11(x) => PointerTarget::button(x, seat, data, event),
-        }
+        self.input(seat, data)
+            .send(event, PointerTarget::button, PointerTarget::button);
     }
 
     fn axis(&self, seat: &Seat<KylverState>, data: &mut KylverState, mut frame: AxisFrame) {
-        match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
-                PointerTarget::axis(s, seat, data, frame);
-            }
-            Self::X11(x) => {
-                if let Some((sx, sy)) = data.xwayland_pointer_scale_for_x11(x) {
-                    frame.axis.0 *= sx;
-                    frame.axis.1 *= sy;
-                }
-                PointerTarget::axis(x, seat, data, frame);
-            }
+        if let Some((sx, sy)) = self.pointer_scale(data) {
+            frame.axis.0 *= sx;
+            frame.axis.1 *= sy;
         }
+        self.input(seat, data)
+            .send(frame, PointerTarget::axis, PointerTarget::axis);
     }
 
     fn frame(&self, seat: &Seat<KylverState>, data: &mut KylverState) {
@@ -275,12 +315,11 @@ impl PointerTarget<KylverState> for FocusTarget {
         data: &mut KylverState,
         event: &GestureSwipeBeginEvent,
     ) {
-        match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
-                PointerTarget::gesture_swipe_begin(s, seat, data, event);
-            }
-            Self::X11(x) => PointerTarget::gesture_swipe_begin(x, seat, data, event),
-        }
+        self.input(seat, data).send(
+            event,
+            PointerTarget::gesture_swipe_begin,
+            PointerTarget::gesture_swipe_begin,
+        );
     }
 
     fn gesture_swipe_update(
@@ -289,20 +328,14 @@ impl PointerTarget<KylverState> for FocusTarget {
         data: &mut KylverState,
         event: &GestureSwipeUpdateEvent,
     ) {
-        match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
-                PointerTarget::gesture_swipe_update(s, seat, data, event);
-            }
-            Self::X11(x) => {
-                if let Some((sx, sy)) = data.xwayland_pointer_scale_for_x11(x) {
-                    let mut scaled = event.clone();
-                    scaled.delta = (event.delta.x * sx, event.delta.y * sy).into();
-                    PointerTarget::gesture_swipe_update(x, seat, data, &scaled);
-                } else {
-                    PointerTarget::gesture_swipe_update(x, seat, data, event);
-                }
-            }
-        }
+        let event = self.scaled_event(data, event, |e, (sx, sy)| {
+            e.delta = (e.delta.x * sx, e.delta.y * sy).into();
+        });
+        self.input(seat, data).send(
+            event.as_ref(),
+            PointerTarget::gesture_swipe_update,
+            PointerTarget::gesture_swipe_update,
+        );
     }
 
     fn gesture_swipe_end(
@@ -311,12 +344,11 @@ impl PointerTarget<KylverState> for FocusTarget {
         data: &mut KylverState,
         event: &GestureSwipeEndEvent,
     ) {
-        match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
-                PointerTarget::gesture_swipe_end(s, seat, data, event);
-            }
-            Self::X11(x) => PointerTarget::gesture_swipe_end(x, seat, data, event),
-        }
+        self.input(seat, data).send(
+            event,
+            PointerTarget::gesture_swipe_end,
+            PointerTarget::gesture_swipe_end,
+        );
     }
 
     fn gesture_pinch_begin(
@@ -325,12 +357,11 @@ impl PointerTarget<KylverState> for FocusTarget {
         data: &mut KylverState,
         event: &GesturePinchBeginEvent,
     ) {
-        match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
-                PointerTarget::gesture_pinch_begin(s, seat, data, event);
-            }
-            Self::X11(x) => PointerTarget::gesture_pinch_begin(x, seat, data, event),
-        }
+        self.input(seat, data).send(
+            event,
+            PointerTarget::gesture_pinch_begin,
+            PointerTarget::gesture_pinch_begin,
+        );
     }
 
     fn gesture_pinch_update(
@@ -339,20 +370,14 @@ impl PointerTarget<KylverState> for FocusTarget {
         data: &mut KylverState,
         event: &GesturePinchUpdateEvent,
     ) {
-        match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
-                PointerTarget::gesture_pinch_update(s, seat, data, event);
-            }
-            Self::X11(x) => {
-                if let Some((sx, sy)) = data.xwayland_pointer_scale_for_x11(x) {
-                    let mut scaled = event.clone();
-                    scaled.delta = (event.delta.x * sx, event.delta.y * sy).into();
-                    PointerTarget::gesture_pinch_update(x, seat, data, &scaled);
-                } else {
-                    PointerTarget::gesture_pinch_update(x, seat, data, event);
-                }
-            }
-        }
+        let event = self.scaled_event(data, event, |e, (sx, sy)| {
+            e.delta = (e.delta.x * sx, e.delta.y * sy).into();
+        });
+        self.input(seat, data).send(
+            event.as_ref(),
+            PointerTarget::gesture_pinch_update,
+            PointerTarget::gesture_pinch_update,
+        );
     }
 
     fn gesture_pinch_end(
@@ -361,12 +386,11 @@ impl PointerTarget<KylverState> for FocusTarget {
         data: &mut KylverState,
         event: &GesturePinchEndEvent,
     ) {
-        match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
-                PointerTarget::gesture_pinch_end(s, seat, data, event);
-            }
-            Self::X11(x) => PointerTarget::gesture_pinch_end(x, seat, data, event),
-        }
+        self.input(seat, data).send(
+            event,
+            PointerTarget::gesture_pinch_end,
+            PointerTarget::gesture_pinch_end,
+        );
     }
 
     fn gesture_hold_begin(
@@ -375,12 +399,11 @@ impl PointerTarget<KylverState> for FocusTarget {
         data: &mut KylverState,
         event: &GestureHoldBeginEvent,
     ) {
-        match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
-                PointerTarget::gesture_hold_begin(s, seat, data, event);
-            }
-            Self::X11(x) => PointerTarget::gesture_hold_begin(x, seat, data, event),
-        }
+        self.input(seat, data).send(
+            event,
+            PointerTarget::gesture_hold_begin,
+            PointerTarget::gesture_hold_begin,
+        );
     }
 
     fn gesture_hold_end(
@@ -389,21 +412,19 @@ impl PointerTarget<KylverState> for FocusTarget {
         data: &mut KylverState,
         event: &GestureHoldEndEvent,
     ) {
-        match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
-                PointerTarget::gesture_hold_end(s, seat, data, event);
-            }
-            Self::X11(x) => PointerTarget::gesture_hold_end(x, seat, data, event),
-        }
+        self.input(seat, data).send(
+            event,
+            PointerTarget::gesture_hold_end,
+            PointerTarget::gesture_hold_end,
+        );
     }
 
     fn leave(&self, seat: &Seat<KylverState>, data: &mut KylverState, serial: Serial, time: u32) {
-        match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
-                PointerTarget::leave(s, seat, data, serial, time);
-            }
-            Self::X11(x) => PointerTarget::leave(x, seat, data, serial, time),
-        }
+        self.input(seat, data).send(
+            serial,
+            |s, seat, data, serial| PointerTarget::leave(s, seat, data, serial, time),
+            |x, seat, data, serial| PointerTarget::leave(x, seat, data, serial, time),
+        );
     }
 }
 
@@ -415,29 +436,19 @@ impl TouchTarget<KylverState> for FocusTarget {
         event: &DownEvent,
         seq: Serial,
     ) {
-        match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
-                TouchTarget::down(s, seat, data, event, seq);
-            }
-            Self::X11(x) => {
-                if let Some((sx, sy)) = data.xwayland_pointer_scale_for_x11(x) {
-                    let mut scaled = event.clone();
-                    scaled.location = (event.location.x * sx, event.location.y * sy).into();
-                    TouchTarget::down(x, seat, data, &scaled, seq);
-                } else {
-                    TouchTarget::down(x, seat, data, event, seq);
-                }
-            }
-        }
+        let event = self.scaled_event(data, event, |e, (sx, sy)| {
+            e.location = (e.location.x * sx, e.location.y * sy).into();
+        });
+        self.input(seat, data).send_sequenced(
+            (event.as_ref(), seq),
+            TouchTarget::down,
+            TouchTarget::down,
+        );
     }
 
     fn up(&self, seat: &Seat<KylverState>, data: &mut KylverState, event: &UpEvent, seq: Serial) {
-        match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
-                TouchTarget::up(s, seat, data, event, seq);
-            }
-            Self::X11(x) => TouchTarget::up(x, seat, data, event, seq),
-        }
+        self.input(seat, data)
+            .send_sequenced((event, seq), TouchTarget::up, TouchTarget::up);
     }
 
     fn motion(
@@ -447,38 +458,24 @@ impl TouchTarget<KylverState> for FocusTarget {
         event: &TouchMotionEvent,
         seq: Serial,
     ) {
-        match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
-                TouchTarget::motion(s, seat, data, event, seq);
-            }
-            Self::X11(x) => {
-                if let Some((sx, sy)) = data.xwayland_pointer_scale_for_x11(x) {
-                    let mut scaled = event.clone();
-                    scaled.location = (event.location.x * sx, event.location.y * sy).into();
-                    TouchTarget::motion(x, seat, data, &scaled, seq);
-                } else {
-                    TouchTarget::motion(x, seat, data, event, seq);
-                }
-            }
-        }
+        let event = self.scaled_event(data, event, |e, (sx, sy)| {
+            e.location = (e.location.x * sx, e.location.y * sy).into();
+        });
+        self.input(seat, data).send_sequenced(
+            (event.as_ref(), seq),
+            TouchTarget::motion,
+            TouchTarget::motion,
+        );
     }
 
     fn frame(&self, seat: &Seat<KylverState>, data: &mut KylverState, seq: Serial) {
-        match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
-                TouchTarget::frame(s, seat, data, seq);
-            }
-            Self::X11(x) => TouchTarget::frame(x, seat, data, seq),
-        }
+        self.input(seat, data)
+            .send(seq, TouchTarget::frame, TouchTarget::frame);
     }
 
     fn cancel(&self, seat: &Seat<KylverState>, data: &mut KylverState, seq: Serial) {
-        match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
-                TouchTarget::cancel(s, seat, data, seq);
-            }
-            Self::X11(x) => TouchTarget::cancel(x, seat, data, seq),
-        }
+        self.input(seat, data)
+            .send(seq, TouchTarget::cancel, TouchTarget::cancel);
     }
 
     fn shape(
@@ -488,12 +485,8 @@ impl TouchTarget<KylverState> for FocusTarget {
         event: &ShapeEvent,
         seq: Serial,
     ) {
-        match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
-                TouchTarget::shape(s, seat, data, event, seq);
-            }
-            Self::X11(x) => TouchTarget::shape(x, seat, data, event, seq),
-        }
+        self.input(seat, data)
+            .send_sequenced((event, seq), TouchTarget::shape, TouchTarget::shape);
     }
 
     fn orientation(
@@ -503,11 +496,10 @@ impl TouchTarget<KylverState> for FocusTarget {
         event: &OrientationEvent,
         seq: Serial,
     ) {
-        match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
-                TouchTarget::orientation(s, seat, data, event, seq);
-            }
-            Self::X11(x) => TouchTarget::orientation(x, seat, data, event, seq),
-        }
+        self.input(seat, data).send_sequenced(
+            (event, seq),
+            TouchTarget::orientation,
+            TouchTarget::orientation,
+        );
     }
 }
