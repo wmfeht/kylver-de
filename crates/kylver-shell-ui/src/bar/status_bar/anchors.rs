@@ -84,7 +84,6 @@ fn builtin_bar_anchor_meta(key: &str) -> (BarSection, usize, bool) {
     match key {
         "bar-active-window" => (BarSection::CenterBegin, 0, false),
         "bar-clock" => (BarSection::Center, 0, false),
-        "bar-floating-indicator" => (BarSection::Right, 0, false),
         _ => (BarSection::Right, 100, false),
     }
 }

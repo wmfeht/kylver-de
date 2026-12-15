@@ -8,8 +8,8 @@
 //!   [`ShellAction::CycleLayout`].
 //! - **Center zone:** Optional truncated active window title chip (`center_begin`) + live wall
 //!   clock (`center`) from [`kylver_services::ClockSnapshot`].
-//! - **Right zone:** Floating-window indicator badge (when a floating window is focused) and an
-//!   extensible hook for Slice 2 / Luau system indicators.
+//! - **Right zone:** System indicators supplied by an extension hook, or built-in capture
+//!   controls when no hook is installed.
 
 mod anchors;
 mod commands;

@@ -77,129 +77,65 @@ fn assert_glassy_commit(meta: &kylver_protocol::shm_ring::FrameCommitMeta) {
 }
 
 #[test]
-fn floating_indicator_renders_cleanly_without_layout_chip_or_window_count_pill() {
+fn horizontal_bar_omits_window_badges_when_focused_window_floats() {
+    assert_no_badges_when_floating(BarEdge::Top, (1440.0, BAR_HEIGHT));
+}
+
+#[test]
+fn vertical_bar_omits_window_badges_when_focused_window_floats() {
+    assert_no_badges_when_floating(BarEdge::Left, (32.0, 900.0));
+}
+
+fn assert_no_badges_when_floating(edge: BarEdge, size: (f32, f32)) {
     let anchors = Arc::new(BarAnchorRegistry::new());
     let output = OutputInfo::new(9, "DP-1", 1440.0, 900.0, 1.0, 60_000);
-    let snap = demo_snapshot(1, true, BarBackgroundMode::Opaque);
-    let ctx = SurfaceContext::new(
+    let mut ctx = SurfaceContext::new(
         bar_panel_id(&output.connector_name),
-        snap,
+        demo_snapshot(1, false, BarBackgroundMode::Opaque),
         Some(output.clone()),
-        (1440.0, BAR_HEIGHT),
+        size,
         1.0,
         true,
     );
     let mut bar = StatusBar::for_output(&output)
+        .with_edge(edge)
         .with_bar_anchors(Arc::clone(&anchors))
         .with_shell_fonts(embedded_shell_fonts())
-        .into_rune_component(ctx)
-        .expect("create floating-window status bar");
-    let (tx, rx) = mpsc::channel();
-    let dispatcher = ShellDispatcher::from_mpsc(tx);
+        .into_rune_component(ctx.clone())
+        .expect("create status bar");
+    let dispatcher = ShellDispatcher::noop();
 
     settle_layout(&mut bar, &dispatcher);
-    assert_removed_pills(&bar);
-    assert_removed_anchors(&anchors);
+    assert_no_window_badges(&bar, &anchors);
 
-    // Floating indicator badge must be laid out at the start of the right zone.
-    let float_anchor = anchors
-        .get(Some("DP-1"), Some(9), "bar-floating-indicator")
-        .expect("bar-floating-indicator anchor must be recorded");
-    assert_eq!(float_anchor.section, BarSection::Right);
-    assert_eq!(float_anchor.order, 0);
-    assert!(
-        float_anchor.rect.width > 10.0 && float_anchor.rect.height > 10.0,
-        "floating indicator anchor must have positive dimensions: {:?}",
-        float_anchor.rect
-    );
-
-    // Clicking the floating badge dispatches ToggleFloat for the focused window (77).
-    click_rect_center(&mut bar, "bar-floating-indicator", &dispatcher);
-    assert_eq!(next_non_tooltip_action(&rx), ShellAction::ToggleFloat(77));
-
-    assert_vertical_badge(&output, &dispatcher);
-    assert_tiled_bar(&dispatcher);
+    ctx.snapshot = demo_snapshot(1, true, BarBackgroundMode::Opaque);
+    bar.on_context(&ctx);
+    settle_layout(&mut bar, &dispatcher);
+    let state = &bar.cpu_runtime().runtime().state;
+    let focused = state
+        .ctx
+        .snapshot
+        .compositor
+        .focused_window()
+        .expect("focus");
+    assert_eq!(focused.id, 77);
+    assert!(focused.floating);
+    assert_no_window_badges(&bar, &anchors);
 }
 
-fn assert_removed_pills(bar: &TestBar) {
-    // Neither layout chip nor window count pill may be present.
-    assert!(
-        bar.cpu_runtime()
-            .runtime()
-            .state
-            .layout_rect("bar-layout-chip")
-            .is_none()
-    );
-    assert!(
-        bar.cpu_runtime()
-            .runtime()
-            .state
-            .layout_rect("bar-window-count")
-            .is_none()
-    );
-}
-
-fn assert_removed_anchors(anchors: &BarAnchorRegistry) {
-    assert!(
-        anchors
-            .get(Some("DP-1"), Some(9), "bar-layout-chip")
-            .is_none()
-    );
-    assert!(
-        anchors
-            .get(Some("DP-1"), Some(9), "bar-window-count")
-            .is_none()
-    );
-}
-
-fn assert_vertical_badge(output: &OutputInfo, dispatcher: &ShellDispatcher) {
-    // Vertical edge with a focused floating window also renders cleanly without panicking.
-    let v_snap = demo_snapshot(1, true, BarBackgroundMode::Opaque);
-    let v_ctx = SurfaceContext::new(
-        bar_panel_id(&output.connector_name),
-        v_snap,
-        Some(output.clone()),
-        (32.0, 900.0),
-        1.0,
-        true,
-    );
-    let mut v_bar = StatusBar::for_output(output)
-        .with_edge(BarEdge::Left)
-        .with_shell_fonts(embedded_shell_fonts())
-        .into_rune_component(v_ctx)
-        .expect("create vertical floating-window status bar");
-    let _ = v_bar.step_frame(0.0, dispatcher).expect("v frame 1");
-    v_bar.cpu_runtime_mut().mark_dirty();
-    let _ = v_bar.step_frame(1.0 / 60.0, dispatcher).expect("v frame 2");
-    assert!(
-        v_bar
-            .cpu_runtime()
-            .runtime()
-            .state
-            .layout_rect("bar-floating-indicator")
-            .is_some(),
-        "vertical bar must render floating indicator when focused window is floating"
-    );
-    assert_removed_pills(&v_bar);
-}
-
-fn assert_tiled_bar(dispatcher: &ShellDispatcher) {
-    // Non-floating focused window omits bar-floating-indicator as well as the removed pills.
-    let mut tiled_bar = make_test_bar(1, false, BarBackgroundMode::Opaque);
-    let _ = tiled_bar.step_frame(0.0, dispatcher).expect("t frame 1");
-    tiled_bar.cpu_runtime_mut().mark_dirty();
-    let _ = tiled_bar
-        .step_frame(1.0 / 60.0, dispatcher)
-        .expect("t frame 2");
-    assert!(
-        tiled_bar
-            .cpu_runtime()
-            .runtime()
-            .state
-            .layout_rect("bar-floating-indicator")
-            .is_none()
-    );
-    assert_removed_pills(&tiled_bar);
+fn assert_no_window_badges(bar: &TestBar, anchors: &BarAnchorRegistry) {
+    let state = &bar.cpu_runtime().runtime().state;
+    let anchor = |key| anchors.get(Some("DP-1"), Some(9), key);
+    assert!(state.layout_rect("bar-launcher-btn").is_some());
+    assert!(anchor("bar-launcher-btn").is_some());
+    for key in [
+        "bar-layout-chip",
+        "bar-window-count",
+        "bar-floating-indicator",
+    ] {
+        assert!(state.layout_rect(key).is_none(), "unexpected layout: {key}");
+        assert!(anchor(key).is_none(), "unexpected anchor: {key}");
+    }
 }
 
 #[test]

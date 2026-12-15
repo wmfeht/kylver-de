@@ -153,64 +153,6 @@ impl BarRenderCtx<'_> {
         self.anchor::<S>(chip, "bar-clock", None)
     }
 
-    pub(super) fn floating_indicator_badge<S: StatusBarActionSink>(&self) -> Option<El> {
-        let (ctx, look, edge, metrics) =
-            (self.ctx, self.look, self.params.edge, self.params.metrics);
-        let focused = ctx.snapshot.compositor.focused_window()?;
-        if !focused.floating {
-            return None;
-        }
-        let win_id = focused.id;
-        let kit = &look.kit;
-        let font_badge = TextStyle::new(10.5 * metrics.font_scale, 600.0);
-
-        let badge = if edge.is_horizontal() {
-            row()
-                .key("bar-floating-indicator")
-                .role("button")
-                .label("Focused window is floating — click to tile")
-                .h((metrics.size_horizontal - 6.0).max(18.0))
-                .px(6.0 * metrics.font_scale)
-                .gap(4.0 * metrics.font_scale)
-                .items_center()
-                .radius(metrics.corner_radius)
-                .fill(kit.alpha(look.text_warning, 0.18))
-                .hover_fill(kit.alpha(look.text_warning, 0.28))
-                .press_fill(kit.alpha(look.text_warning, 0.36))
-                .cursor(Cursor::Pointer)
-                .child(icon_el(
-                    IconName::LayoutFloating,
-                    12.0 * metrics.font_scale,
-                    look.text_warning,
-                ))
-                .child(text("FLT").font(font_badge).color(look.text_warning))
-        } else {
-            el().key("bar-floating-indicator")
-                .role("button")
-                .label("Focused window is floating — click to tile")
-                .w(metrics.size_vertical)
-                .h(metrics.status_slot)
-                .center()
-                .radius(metrics.corner_radius)
-                .fill(kit.alpha(look.text_warning, 0.18))
-                .cursor(Cursor::Pointer)
-                .child(icon_el(
-                    IconName::LayoutFloating,
-                    12.5 * metrics.font_scale,
-                    look.text_warning,
-                ))
-        }
-        .on_press(move |sink: &mut S| {
-            sink.emit_action(ShellAction::ToggleFloat(win_id));
-        });
-
-        Some(self.anchor::<S>(
-            badge,
-            "bar-floating-indicator",
-            Some("Focused window is floating — Click to tile".to_owned()),
-        ))
-    }
-
     pub(super) fn fallback_capture_controls<S: StatusBarActionSink>(&self) -> El {
         let shot_btn = self.capture_button::<S>(CaptureButton::Screenshot);
         let rec_el = if self.ctx.snapshot.capture.status.recording {
