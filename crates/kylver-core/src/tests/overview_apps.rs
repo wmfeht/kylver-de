@@ -1,0 +1,156 @@
+use super::*;
+
+fn search_overview() -> (CompositorState, WindowId) {
+    let (mut state, [w_weak]) = desktop(Size::new(1600, 900));
+    let _ = reduce(
+        &mut state,
+        metadata(w_weak, "org.mozilla.firefox", "GitHub - issue merge pr"),
+    );
+    let [w_stash] = add_windows(&mut state);
+    let _ = reduce(&mut state, metadata(w_stash, "foot", "Terminal"));
+    let _ = reduce(&mut state, Action::StashWindow(w_stash));
+
+    let catalog = vec![
+        AppCatalogEntry {
+            desktop_id: "org.gimp.GIMP".to_owned(),
+            name: "GIMP".to_owned(),
+            generic_name: "Image Editor".to_owned(),
+            app_id: "gimp".to_owned(),
+            keywords: vec!["photo".to_owned()],
+            exec_basename: "gimp".to_owned(),
+            icon_name: "gimp".to_owned(),
+            icon_path: None,
+            pinned: false,
+            recent_rank: 10,
+        },
+        AppCatalogEntry {
+            desktop_id: "firefox".to_owned(),
+            name: "Firefox".to_owned(),
+            generic_name: "Web Browser".to_owned(),
+            app_id: "org.mozilla.firefox".to_owned(),
+            keywords: vec!["browser".to_owned()],
+            exec_basename: "firefox".to_owned(),
+            icon_name: "firefox".to_owned(),
+            icon_path: None,
+            pinned: true,
+            recent_rank: 50,
+        },
+    ];
+    let _ = reduce(&mut state, Action::SyncAppCatalog(catalog));
+    assert_eq!(state.app_catalog().len(), 2);
+
+    let _ = reduce(&mut state, Action::OpenOverview);
+    assert!(!state.overview().sections.is_empty());
+    (state, w_weak)
+}
+
+#[test]
+fn weak_match_follows_selected_ghost_and_stash_ignores_ghost() {
+    let (mut state, w_weak) = search_overview();
+    // The weak title match ranks below the app's ghost card.
+    let filter_fx = reduce(&mut state, Action::OverviewSetFilter("gimp".to_owned()));
+    assert_no_configure(&filter_fx);
+    assert!(state.overview().sections.is_empty());
+    assert_eq!(
+        state.overview().filtered_items,
+        vec![
+            OverviewItemId::GhostApp("org.gimp.GIMP".to_owned()),
+            OverviewItemId::Window(w_weak),
+        ]
+    );
+    assert_ghost_selected(&state);
+
+    // ToggleStashSelectedInOverview is a strict no-op on a ghost card.
+    let stash_noop = reduce(&mut state, Action::ToggleStashSelectedInOverview);
+    assert!(stash_noop.is_empty());
+
+    // Down steps to the weak window match; Up returns to the ghost.
+    let _ = reduce(
+        &mut state,
+        Action::OverviewMoveSelection(OverviewDirection::Down),
+    );
+    assert_eq!(state.overview().selected, Some(w_weak));
+    let _ = reduce(
+        &mut state,
+        Action::OverviewMoveSelection(OverviewDirection::Up),
+    );
+    assert_ghost_selected(&state);
+}
+
+fn assert_ghost_selected(state: &CompositorState) {
+    assert_eq!(
+        state.overview().selected_item,
+        Some(OverviewItemId::GhostApp("org.gimp.GIMP".to_owned()))
+    );
+    assert_eq!(state.overview().selected, None);
+}
+
+#[test]
+fn strong_match_suppresses_ghost_until_filter_clears() {
+    let (mut state, w_weak) = search_overview();
+    let filter_fx = reduce(&mut state, Action::OverviewSetFilter("gimp".to_owned()));
+    assert_no_configure(&filter_fx);
+    // Strong window match ("firefox" >= 300) suppresses ghost cards completely!
+    let _ = reduce(&mut state, Action::OverviewSetFilter("firefox".to_owned()));
+    assert_eq!(
+        state.overview().filtered_items,
+        vec![OverviewItemId::Window(w_weak)]
+    );
+    assert_eq!(state.overview().selected, Some(w_weak));
+    assert_eq!(
+        state.overview().cards[0].origin_badge.as_deref(),
+        Some("WS 1")
+    );
+
+    // Clearing filter restores multi-workspace vertical grid with dividers.
+    let _ = reduce(&mut state, Action::OverviewFilterClear);
+    assert_eq!(state.overview().sections.len(), 2); // WS 1 + STASH
+}
+
+#[test]
+fn confirming_or_pulling_ghost_launches_app_on_origin() {
+    for mode in [CloseOverviewMode::Confirm, CloseOverviewMode::PullToCurrent] {
+        let (mut state, _) = search_overview();
+        let _ = reduce(&mut state, Action::OverviewSetFilter("gimp".to_owned()));
+        let launch_fx = reduce(&mut state, Action::CloseOverview { mode });
+        assert!(!state.is_overview_active());
+        assert!(launch_fx.contains(&Effect::LaunchDesktopApp {
+            desktop_id: "org.gimp.GIMP".to_owned(),
+            target_workspace: 1,
+            target_output: OutputId::DEFAULT,
+        }));
+    }
+}
+
+#[test]
+fn sync_app_catalog_deduplicates_by_desktop_id_and_skips_empty_ids() {
+    let mut state = CompositorState::new(Size::new(1280, 720));
+    let entry = |id: &str, name: &str| AppCatalogEntry {
+        desktop_id: id.to_owned(),
+        name: name.to_owned(),
+        generic_name: String::new(),
+        app_id: id.to_owned(),
+        keywords: Vec::new(),
+        exec_basename: id.to_owned(),
+        icon_name: id.to_owned(),
+        icon_path: None,
+        pinned: false,
+        recent_rank: 0,
+    };
+    let _ = reduce(
+        &mut state,
+        Action::SyncAppCatalog(vec![
+            entry("", "Blank"),
+            entry("gimp", "GIMP Primary"),
+            entry("gimp", "GIMP Duplicate"),
+            entry("firefox", "Firefox"),
+        ]),
+    );
+    let catalog = state.app_catalog();
+    let ids: Vec<_> = catalog
+        .iter()
+        .map(|entry| entry.desktop_id.as_str())
+        .collect();
+    assert_eq!(ids, ["gimp", "firefox"]);
+    assert_eq!(catalog[0].name, "GIMP Primary");
+}

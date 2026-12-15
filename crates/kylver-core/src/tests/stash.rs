@@ -1,23 +1,18 @@
 use super::*;
 
-#[test]
-fn stash_and_unstash_lifecycle_clears_fullscreen_transfers_focus_and_excludes_from_queries() {
-    let mut state = CompositorState::new(Size::new(1280, 720));
-    let w1 = state.allocate_window_id();
-    let w2 = state.allocate_window_id();
-    let w3 = state.allocate_window_id();
-
-    let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
-    let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
-    let _ = reduce(&mut state, Action::WindowAdded { id: w3 });
+fn stash_fullscreen() -> (CompositorState, [WindowId; 3], Vec<Effect>) {
+    let (mut state, ids @ [_, _, w3]) = desktop(Size::new(1280, 720));
     let _ = reduce(&mut state, Action::ToggleFullscreen);
     assert!(state.window(w3).expect("w3").fullscreen);
     assert!(state.has_active_fullscreen());
     assert_eq!(state.focused_window(), Some(w3));
-
-    // Stashing focused fullscreen w3 clears fullscreen, transfers focus, excludes from queries,
-    // and emits EvaluateWindowStashSuspend.
     let stash_fx = reduce(&mut state, Action::StashFocused);
+    (state, ids, stash_fx)
+}
+
+#[test]
+fn stashing_fullscreen_transfers_focus_and_excludes_window_from_queries() {
+    let (state, [w1, w2, w3], stash_fx) = stash_fullscreen();
     let w3_state = state.window(w3).expect("w3");
     assert!(w3_state.stashed);
     assert!(!w3_state.fullscreen);
@@ -41,8 +36,11 @@ fn stash_and_unstash_lifecycle_clears_fullscreen_transfers_focus_and_excludes_fr
     );
     let summaries = state.workspace_summaries(3);
     assert_eq!(summaries[0].window_count, 2);
+}
 
-    // Normal focus navigation & direct focus/fullscreen/float/grab ignore stashed w3.
+#[test]
+fn focus_navigation_and_direct_actions_ignore_stashed_windows() {
+    let (mut state, [w1, w2, w3], _) = stash_fullscreen();
     let _ = reduce(&mut state, Action::FocusNext);
     assert_eq!(state.focused_window(), Some(w1));
     let _ = reduce(&mut state, Action::FocusNext);
@@ -61,10 +59,12 @@ fn stash_and_unstash_lifecycle_clears_fullscreen_transfers_focus_and_excludes_fr
     assert!(!state.window(w3).expect("w3").fullscreen);
     let _ = reduce(&mut state, Action::ToggleFloating { id: w3 });
     assert!(!state.window(w3).expect("w3").floating);
+}
 
+fn freeze_while_locked(state: &mut CompositorState, w1: WindowId, w3: WindowId) {
     // Host suspend state feedback updates mirror + configured_suspended, even while locked.
     let _ = reduce(
-        &mut state,
+        state,
         Action::WindowSuspendStateChanged {
             id: w3,
             state: StashSuspendState::WaylandSuspended,
@@ -77,12 +77,12 @@ fn stash_and_unstash_lifecycle_clears_fullscreen_transfers_focus_and_excludes_fr
     assert!(state.window(w3).expect("w3").configured_suspended);
 
     // Locked session blocks stash/unstash mutations while allowing suspend state feedback.
-    let _ = reduce(&mut state, Action::LockSession);
-    assert!(reduce(&mut state, Action::StashFocused).is_empty());
-    assert!(reduce(&mut state, Action::StashWindow(w1)).is_empty());
+    let _ = reduce(state, Action::LockSession);
+    assert!(reduce(state, Action::StashFocused).is_empty());
+    assert!(reduce(state, Action::StashWindow(w1)).is_empty());
     assert!(
         reduce(
-            &mut state,
+            state,
             Action::UnstashWindow {
                 id: w3,
                 target_workspace: 1,
@@ -91,7 +91,7 @@ fn stash_and_unstash_lifecycle_clears_fullscreen_transfers_focus_and_excludes_fr
         .is_empty()
     );
     let _ = reduce(
-        &mut state,
+        state,
         Action::WindowSuspendStateChanged {
             id: w3,
             state: StashSuspendState::ProcessFrozen,
@@ -101,8 +101,14 @@ fn stash_and_unstash_lifecycle_clears_fullscreen_transfers_focus_and_excludes_fr
         state.window(w3).expect("w3").stash_suspend_state,
         StashSuspendState::ProcessFrozen
     );
-    let _ = reduce(&mut state, Action::SessionUnlocked);
+    let _ = reduce(state, Action::SessionUnlocked);
+}
 
+#[test]
+fn unstash_after_unlock_resumes_frozen_window_in_primary_slot() {
+    let (mut state, [w1, w2, w3], _) = stash_fullscreen();
+    let _ = reduce(&mut state, Action::FocusWindow { id: w1 });
+    freeze_while_locked(&mut state, w1, w3);
     // Unstash w3 into workspace 1: removes from stash_order, inserts at primary slot 0
     // (shifting w1 from slot 0 -> slot 1, preserving w2 at slot 2), emits ResumeStashedWindow
     // and ConfigureWindow with suspended: false, and focuses w3.
@@ -143,8 +149,7 @@ fn stash_and_unstash_lifecycle_clears_fullscreen_transfers_focus_and_excludes_fr
     assert!(state.window(w2).is_none());
 }
 
-#[test]
-fn stash_emits_window_removed_and_unstash_emits_window_added_to_layout_engine() {
+fn stashed_shell() -> (CompositorState, MockStatefulLayout, WindowId) {
     let mut state = CompositorState::new(Size::new(1280, 720));
     let mut engine = MockStatefulLayout::default();
     let w1 = state.allocate_window_id();
@@ -182,6 +187,12 @@ fn stash_emits_window_removed_and_unstash_emits_window_added_to_layout_engine() 
         engine.events
     );
 
+    (state, engine, w2)
+}
+
+#[test]
+fn destroying_another_stashed_window_does_not_duplicate_removal() {
+    let (mut state, mut engine, _) = stashed_shell();
     // Removing an already-stashed window must NOT re-emit WindowRemoved to the old workspace.
     let w3 = state.allocate_window_id();
     let _ = reduce_with_layout(
@@ -203,7 +214,11 @@ fn stash_emits_window_removed_and_unstash_emits_window_added_to_layout_engine() 
         "destroying a stashed window must not duplicate WindowRemoved: {:?}",
         engine.events
     );
+}
 
+#[test]
+fn unstash_delivers_window_metadata_and_focus_to_destination_layout() {
+    let (mut state, mut engine, w2) = stashed_shell();
     // Unstashing w2 into ws 1 must deliver WindowAdded + WindowFocused to ws 1.
     engine.events.clear();
     let unstash_fx = reduce_with_layout(
@@ -235,8 +250,7 @@ fn stash_emits_window_removed_and_unstash_emits_window_added_to_layout_engine() 
     );
 }
 
-#[test]
-fn confirm_focuses_normal_window_in_place_while_pull_and_stash_confirm_promote_slot_zero() {
+fn dwindle_after_pull() -> (CompositorState, [WindowId; 3]) {
     let mut state = CompositorState::new(Size::new(1280, 720));
     let _ = reduce(
         &mut state,
@@ -250,23 +264,9 @@ fn confirm_focuses_normal_window_in_place_while_pull_and_stash_confirm_promote_s
             default_layout: "kylver.dwindle".to_owned(),
         },
     );
-    let w1 = state.allocate_window_id();
-    let w2 = state.allocate_window_id();
-    let w3 = state.allocate_window_id();
-    let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
-    let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
-    let _ = reduce(&mut state, Action::WindowAdded { id: w3 });
+    let ids @ [w1, w2, w3] = add_windows(&mut state);
     assert_eq!(state.workspace_window_order(1), vec![w1, w2, w3]);
-
-    // 1. Enter (Confirm) on normal window w3 focuses w3 IN PLACE without rearranging slot 0!
-    let _ = reduce(&mut state, Action::OpenOverview);
-    let _ = reduce(&mut state, Action::OverviewSelectWindow(w2));
-    let _ = reduce(
-        &mut state,
-        Action::CloseOverview {
-            mode: CloseOverviewMode::Confirm,
-        },
-    );
+    let _ = select_in_overview(&mut state, w2, CloseOverviewMode::Confirm);
     assert_eq!(state.focused_window(), Some(w2));
     assert_eq!(
         state.workspace_window_order(1),
@@ -274,36 +274,22 @@ fn confirm_focuses_normal_window_in_place_while_pull_and_stash_confirm_promote_s
         "Confirm on normal window must focus in place without promoting to slot 0"
     );
 
-    // 2. Shift+Enter (PullToCurrent) on normal window w3 inserts w3 at slot 0, shifting old
-    // slot 0 (w1) to slot 1 and preserving relative order of remaining tiled windows (w2).
-    let _ = reduce(&mut state, Action::OpenOverview);
-    let _ = reduce(&mut state, Action::OverviewSelectWindow(w3));
-    let _ = reduce(
-        &mut state,
-        Action::CloseOverview {
-            mode: CloseOverviewMode::PullToCurrent,
-        },
-    );
+    let _ = select_in_overview(&mut state, w3, CloseOverviewMode::PullToCurrent);
     assert_eq!(state.focused_window(), Some(w3));
     assert_eq!(
         state.workspace_window_order(1),
         vec![w3, w1, w2],
         "PullToCurrent must insert at slot 0 shifting previous primary to slot 1"
     );
+    (state, ids)
+}
 
-    // 3. Stash w2, then Confirm (Enter) on stashed w2 in overview: unstashes, emits
-    // ResumeStashedWindow, pulls into origin_workspace, and promotes to slot 0!
+#[test]
+fn confirming_stashed_window_promotes_it_ahead_of_pulled_tile() {
+    let (mut state, [w1, w2, w3]) = dwindle_after_pull();
     let _ = reduce(&mut state, Action::StashWindow(w2));
     assert_eq!(state.workspace_window_order(1), vec![w3, w1]);
-    let _ = reduce(&mut state, Action::OpenOverview);
-    assert!(state.overview().items.contains(&w2));
-    let _ = reduce(&mut state, Action::OverviewSelectWindow(w2));
-    let stash_confirm_fx = reduce(
-        &mut state,
-        Action::CloseOverview {
-            mode: CloseOverviewMode::Confirm,
-        },
-    );
+    let stash_confirm_fx = select_in_overview(&mut state, w2, CloseOverviewMode::Confirm);
     assert!(stash_confirm_fx.contains(&Effect::ResumeStashedWindow { id: w2 }));
     assert!(!state.is_window_stashed(w2));
     assert_eq!(state.focused_window(), Some(w2));
@@ -312,9 +298,13 @@ fn confirm_focuses_normal_window_in_place_while_pull_and_stash_confirm_promote_s
         vec![w2, w3, w1],
         "Confirm on stashed window must unstash, pull, and promote to slot 0"
     );
+}
 
-    // 4. Floating windows remain floating == true and raise to top of floating z-order without
-    // disturbing tiled slot ordering on both Confirm and PullToCurrent / Unstash.
+#[test]
+fn confirming_floating_window_preserves_unstashed_tile_order() {
+    let (mut state, [w1, w2, w3]) = dwindle_after_pull();
+    let _ = reduce(&mut state, Action::StashWindow(w2));
+    let _ = select_in_overview(&mut state, w2, CloseOverviewMode::Confirm);
     let f1 = state.allocate_window_id();
     let f2 = state.allocate_window_id();
     let _ = reduce(&mut state, Action::WindowAdded { id: f1 });
@@ -333,14 +323,7 @@ fn confirm_focuses_normal_window_in_place_while_pull_and_stash_confirm_promote_s
             rect: Rect::new(150.0, 150.0, 400.0, 300.0),
         },
     );
-    let _ = reduce(&mut state, Action::OpenOverview);
-    let _ = reduce(&mut state, Action::OverviewSelectWindow(f1));
-    let _ = reduce(
-        &mut state,
-        Action::CloseOverview {
-            mode: CloseOverviewMode::Confirm,
-        },
-    );
+    let _ = select_in_overview(&mut state, f1, CloseOverviewMode::Confirm);
     assert!(state.window(f1).expect("f1").floating);
     assert_eq!(state.focused_window(), Some(f1));
     assert!(
