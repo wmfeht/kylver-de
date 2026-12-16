@@ -371,6 +371,59 @@ fn check_wheel_steps() {
     }
 }
 
+#[test]
+fn slider_places_mixed_ticks_in_the_numeric_range_and_keeps_labels_in_bounds() {
+    let tick = |value, label: Option<&str>| kylver_luau::SliderTick {
+        value,
+        label: label.map(str::to_owned),
+    };
+    let state = TestRuntimeState {
+        tree: Some(ViewNode::Slider {
+            props: NodeProps::default(),
+            label: Some("Warmth".into()),
+            min: 2500.0,
+            max: 6500.0,
+            step: Some(100.0),
+            value: 4000.0,
+            unit: Some("K".into()),
+            ticks: vec![
+                tick(6500.0, Some("Day")),
+                tick(3000.0, None),
+                tick(4000.0, Some("Warm")),
+            ],
+            disabled: false,
+            on_change: None,
+            on_commit: None,
+        }),
+        ..Default::default()
+    };
+    let mut rt = CpuPanelRuntime::new("ticks", state, render_audio, (220.0, 80.0), 1.0)
+        .expect("slider runtime");
+    rt.step_frame(0.0, Default::default()).expect("layout");
+    let elements = rt.runtime().elements();
+    let mut centers: Vec<_> = elements
+        .iter()
+        .filter(|e| e.key.as_deref().is_some_and(|k| k.contains("-tick-")))
+        .filter(|e| e.text.is_none())
+        .map(|e| e.rect[0] + e.rect[2] / 2.0)
+        .collect();
+    centers.sort_by(f32::total_cmp);
+    assert_eq!(centers.len(), 3);
+    for (x, expected) in centers.iter().zip([27.5, 82.5, 220.0]) {
+        assert!(
+            (x - expected).abs() <= 1.0,
+            "tick at {x}, expected {expected}"
+        );
+    }
+    for text in ["Warmth", "4000K", "Day", "Warm"] {
+        let el = elements
+            .iter()
+            .find(|e| e.text.as_deref() == Some(text))
+            .expect("label");
+        assert!(el.rect[0] >= 0.0 && el.rect[0] + el.rect[2] <= 220.0);
+    }
+}
+
 fn check_slider_drag() {
     // 2. Slider dragging left -> right increases values and emits `on_commit` on release.
     let slider_sink = Arc::new(RecordingSink::default());
@@ -383,6 +436,7 @@ fn check_slider_drag() {
                 },
                 events: ActionBinding {
                     key: Some("vol-slider".to_owned()),
+                    tooltip: Some("Output volume".to_owned()),
                     ..ActionBinding::default()
                 },
             },
@@ -412,18 +466,24 @@ fn check_slider_drag() {
         .step_frame(0.0, Default::default())
         .expect("slider layout");
 
-    // Click at left (x=40 -> ~20%), drag right to (x=160 -> ~80%), release.
-    // Track sits below the slider header row (~14px) + 4px gap, centered near y=28.
-    slider_rt.pointer_move(40.0, 28.0);
-    slider_rt.pointer_button(40.0, 28.0, PointerButton::Primary, true);
+    let items: Vec<Value> =
+        serde_json::from_str(&slider_rt.runtime().a11y_json()).expect("accessibility tree");
+    let track = items.iter().find(|v| v["o"] == "slider").expect("slider");
+    assert_eq!(track["t"], "Output volume");
+    assert_eq!(track["rg"], json!([0.0, 100.0, 50.0]));
+    assert_eq!(track["vt"], "50");
+
+    // A tooltip names the slider without reserving a header or gap above the track.
+    slider_rt.pointer_move(40.0, 10.0);
+    slider_rt.pointer_button(40.0, 10.0, PointerButton::Primary, true);
     let _ = slider_rt
         .step_frame(1.0 / 60.0, Default::default())
         .expect("slider down");
-    slider_rt.pointer_move(160.0, 28.0);
+    slider_rt.pointer_move(160.0, 10.0);
     let _ = slider_rt
         .step_frame(1.0 / 60.0, Default::default())
         .expect("slider move");
-    slider_rt.pointer_button(160.0, 28.0, PointerButton::Primary, false);
+    slider_rt.pointer_button(160.0, 10.0, PointerButton::Primary, false);
     let _ = slider_rt
         .step_frame(1.0 / 60.0, Default::default())
         .expect("slider up");
