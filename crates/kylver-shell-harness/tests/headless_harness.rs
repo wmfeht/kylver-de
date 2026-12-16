@@ -10,6 +10,8 @@ use kylver_shell_harness::{BarMode, HarnessConfig, HarnessMode, HeadlessHarness}
 use rune::Key;
 use serde_json::json;
 
+#[path = "headless_harness/perf.rs"]
+mod perf;
 #[path = "headless_harness/rendering.rs"]
 mod rendering;
 #[path = "headless_harness/widgets.rs"]
