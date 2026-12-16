@@ -7,7 +7,8 @@ use kylver_kit::panel_ui::scale_text_style;
 use kylver_luau::{BarSlotKind as LuauBarSlotKind, ViewNode};
 use rune::{Color, Cursor, El, Family, TextStyle, row, text};
 
-use super::{LuauHostTarget, NodeRenderCtx, RenderViewCtx, resolve_color, resolve_named_icon};
+use super::content::map_font_weight;
+use super::{LuauHostTarget, NodeRenderCtx, resolve_color, resolve_named_icon};
 
 struct BarButton<'a> {
     glyph: Option<&'a str>,
@@ -41,7 +42,7 @@ pub(super) fn render_bar_icon_button<S: LuauHostTarget>(
         color: color.as_deref(),
     };
     let mut btn = if let Some(label) = label.as_deref().filter(|s| !s.is_empty()) {
-        button.pill(render.ctx, &key, label)
+        button.pill(render, &key, label)
     } else {
         button.icon(render, &key, *slot)
     };
@@ -54,7 +55,8 @@ pub(super) fn render_bar_icon_button<S: LuauHostTarget>(
 }
 
 impl BarButton<'_> {
-    fn pill(&self, ctx: &RenderViewCtx<'_>, key: &str, lbl: &str) -> El {
+    fn pill(&self, render: NodeRenderCtx<'_>, key: &str, lbl: &str) -> El {
+        let NodeRenderCtx { ctx, props, .. } = render;
         let look = ctx.look;
         let Self { color, active, .. } = *self;
 
@@ -86,12 +88,16 @@ impl BarButton<'_> {
 
         let pill = self.add_icon(pill, fg);
 
+        let mut font = look.kit.ty.ui_compact;
+        if let Some(size) = props.style.font_size.filter(|s| s.is_finite() && *s > 0.0) {
+            font.size = size.clamp(6.0, 200.0);
+        }
+        if let Some(weight) = props.style.font_weight {
+            font.weight = map_font_weight(weight);
+        }
         pill.child(
             text(lbl)
-                .font(scale_text_style(
-                    look.kit.ty.ui_compact,
-                    ctx.panel_style.font_scale,
-                ))
+                .font(scale_text_style(font, ctx.panel_style.font_scale))
                 .color(fg),
         )
     }

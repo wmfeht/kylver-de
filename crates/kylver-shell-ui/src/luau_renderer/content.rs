@@ -213,7 +213,7 @@ pub(super) fn render_inline_glyph(raw: &str, size: f32, color: Color) -> El {
     }
 }
 
-const fn map_font_weight(weight: FontWeight) -> f32 {
+pub(super) const fn map_font_weight(weight: FontWeight) -> f32 {
     match weight {
         FontWeight::Thin => 100.0,
         FontWeight::Light => 300.0,

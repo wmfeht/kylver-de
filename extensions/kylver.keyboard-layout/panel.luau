@@ -392,6 +392,8 @@ function Panel.render_bar(state: KeyboardLayoutState, monitor_ctx: MonitorCtx): 
 		color = if resolved.ime_active then "accent" else "bar.fg",
 		width = if vertical then math.max(24, bar_thickness - 6) else nil,
 		height = if vertical then 24 else nil,
+		padding = if vertical then 0 else nil,
+		justify = "center",
 		font_size = if vertical then 10 else 11,
 		font_weight = "semibold",
 		tooltip = Panel.bar_tooltip(state, resolved),
@@ -403,10 +405,6 @@ end
 
 function Panel.render(state: KeyboardLayoutState, panel_ctx: PanelCtx): ViewNode
 	local width = if type(panel_ctx.width) == "number" and panel_ctx.width > 0 then panel_ctx.width else 260
-	local max_height = if type(panel_ctx.max_height) == "number" and panel_ctx.max_height > 0
-		then panel_ctx.max_height
-		else 380
-
 	local resolved = Panel.resolve_indicator(state)
 	local hero_trailing: ViewNode? = nil
 	if resolved.label ~= "" then
@@ -534,10 +532,10 @@ function Panel.render(state: KeyboardLayoutState, panel_ctx: PanelCtx): ViewNode
 		end
 	end
 
+	-- Let the popup viewport measure the complete list and scroll only on overflow.
 	return ui.col({
 		key = EXT_ID .. ".panel",
 		width = width,
-		max_height = max_height,
 		padding = 12,
 		gap = 8,
 	}, {
@@ -548,10 +546,8 @@ function Panel.render(state: KeyboardLayoutState, panel_ctx: PanelCtx): ViewNode
 			subtitle = if resolved.name ~= "" then resolved.name else "No layout configured",
 			trailing = hero_trailing,
 		}),
-		ui.scroll({
-			key = EXT_ID .. ".scroll",
-			axis = "vertical",
-			flex = 1,
+		ui.col({
+			key = EXT_ID .. ".sources",
 			gap = 6,
 		}, body_children),
 	})
