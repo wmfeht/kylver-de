@@ -2,6 +2,28 @@ use super::*;
 use kylver_core::Direction;
 
 #[test]
+fn keyboard_height_resize_moves_the_horizontal_divider_on_both_split_layouts() {
+    let mut layouts = Layouts::discover(None);
+    for layout in SPLIT {
+        let mut desk = layouts.fresh_workspace(layout, FULL_HD);
+        let [left, top, bottom] = desk.add_windows();
+        desk.apply(Action::FocusWindow { id: top });
+        desk.apply(Action::ResizeFocused { dx: 0.0, dy: 64.0 });
+        assert_eq!(desk.rect(left), LEFT, "{layout}");
+        assert!(
+            (desk.rect(top).height - TOP_RIGHT.height - 64.0).abs() <= 1.0,
+            "{layout}"
+        );
+        assert!(
+            (desk.rect(bottom).height - BOTTOM_RIGHT.height + 64.0).abs() <= 1.0,
+            "{layout}"
+        );
+        desk.apply(Action::ResizeFocused { dx: 0.0, dy: -64.0 });
+        assert_tiled_slots(&desk, [left, top, bottom], layout);
+    }
+}
+
+#[test]
 fn bundled_layouts_focus_and_move_direction_are_spatial() {
     let mut layouts = Layouts::discover(None);
     for layout_id in SPLIT {

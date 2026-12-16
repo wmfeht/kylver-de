@@ -86,6 +86,36 @@ fn catalog_shortcuts_reach_the_same_actions_on_scroll_and_master() {
 }
 
 #[test]
+fn explicit_shortcuts_win_over_new_defaults_and_release_old_aliases() {
+    let overrides = KeybindOverrides {
+        bindings: BTreeMap::from([
+            ("window_close".into(), "Mod+BackSpace".into()),
+            ("window_focus_left".into(), "Mod+Shift+BackSpace".into()),
+            ("window_resize_width_up".into(), "Mod+F3".into()),
+        ]),
+        ..KeybindOverrides::default()
+    };
+    let registry = WorkflowRegistry::discover_with_overrides(
+        vec![super::bundled_root().join("workflows")],
+        overrides,
+    );
+    let ctx = master_context();
+    for (key, action) in [
+        ("Mod+BackSpace", Action::CloseFocused),
+        (
+            "Mod+Shift+BackSpace",
+            Action::FocusDirection(Direction::Left),
+        ),
+        ("Mod+F3", Action::ResizeFocused { dx: 64.0, dy: 0.0 }),
+    ] {
+        assert_dispatch(&registry, &ctx, key, Some(action));
+    }
+    for key in ["Mod+W", "Mod+Q", "Mod+Left", "Mod+Equal", "Mod+Shift+L"] {
+        assert_dispatch(&registry, &ctx, key, None);
+    }
+}
+
+#[test]
 fn workflow_registry_rebinds_chords_and_resize_step_via_keybind_overrides() {
     let workflows_root = super::bundled_root().join("workflows");
     let tmp = TempDir::new().expect("tempdir");

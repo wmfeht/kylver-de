@@ -216,7 +216,7 @@ impl KylverState {
         modifiers: &ModifiersState,
         keysym_handle: &KeysymHandle<'_>,
     ) -> OverviewKeyOutcome {
-        let Some(key_mods) = self.shortcut_modifiers(modifiers, false) else {
+        let Some(key_mods) = self.shortcut_modifiers(modifiers) else {
             return OverviewKeyOutcome::Swallow;
         };
         let mod_sym = keysym_handle.modified_sym();

@@ -75,6 +75,7 @@ const fn is_reserved_hardware_key(raw: u32) -> bool {
     matches!(
         raw,
         xkb::keysyms::KEY_Print
+            | xkb::keysyms::KEY_XF86Display
             | xkb::keysyms::KEY_XF86AudioRaiseVolume
             | xkb::keysyms::KEY_XF86AudioLowerVolume
             | xkb::keysyms::KEY_XF86AudioMute

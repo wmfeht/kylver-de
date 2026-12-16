@@ -18,6 +18,17 @@ pub(super) struct WorkflowKeyQuery<'a> {
     pub(super) is_repeat: bool,
 }
 
+impl WorkflowKeyQuery<'_> {
+    fn accepts(&self, key: &str, actions: &[Action]) -> bool {
+        // Let nested users exit fullscreen with the same binding that entered it.
+        // Other Alt shortcuts still belong to the fullscreen client.
+        !self.has_active_fullscreen
+            || !self.modifiers.alt
+            || is_xf86_hardware_key_name(key)
+            || matches!(actions, [Action::ToggleFullscreen])
+    }
+}
+
 fn is_xf86_hardware_key_name(key_name: &str) -> bool {
     key_name
         .as_bytes()
@@ -67,14 +78,9 @@ impl KylverState {
         mods.logo || (self.nested_alt_mod && mods.alt)
     }
 
-    pub(super) fn shortcut_modifiers(
-        &self,
-        mods: &ModifiersState,
-        fullscreen: bool,
-    ) -> Option<KeyModifiers> {
+    pub(super) fn shortcut_modifiers(&self, mods: &ModifiersState) -> Option<KeyModifiers> {
         // An unrecognized Alt chord must not fall through to a bare or Ctrl-only binding.
-        let allow_alt = self.nested_alt_mod && !fullscreen;
-        if mods.alt && !allow_alt {
+        if mods.alt && !self.nested_alt_mod {
             return None;
         }
         Some(KeyModifiers {
@@ -89,7 +95,7 @@ impl KylverState {
         if is_xf86_hardware_key_name(key) {
             mods.alt = false;
         }
-        let modifiers = self.shortcut_modifiers(&mods, query.has_active_fullscreen)?;
+        let modifiers = self.shortcut_modifiers(&mods)?;
         Some(KeyChord::new(modifiers, key))
     }
 
@@ -135,7 +141,8 @@ impl KylverState {
                 &ctx,
                 query.locked,
                 query.is_repeat,
-            ) {
+            ) && query.accepts(&key_name, &actions)
+            {
                 return Some((chord, sym, actions));
             }
             tried_chords[tried_len] = Some(chord);

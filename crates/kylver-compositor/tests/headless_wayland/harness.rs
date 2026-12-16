@@ -11,7 +11,20 @@ impl TestHarness {
     }
 
     pub(super) fn start_with_layout(size: Size, active_layout: Option<&str>) -> Self {
+        Self::start_configured(size, active_layout, None)
+    }
+
+    pub(super) fn start_configured(
+        size: Size,
+        active_layout: Option<&str>,
+        bindings: Option<&str>,
+    ) -> Self {
         let tmp = TempDir::new().expect("create temp dir for headless Wayland socket");
+        let keybinds_path = bindings.map(|toml| {
+            let path = tmp.path().join("keybinds.toml");
+            std::fs::write(&path, toml).expect("write test keybinds");
+            path
+        });
         let sock = tmp.path().join("kylver-test.sock");
         let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
         let workflows_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
@@ -21,6 +34,7 @@ impl TestHarness {
             initial_size: size,
             layouts_dir: Some(layouts_dir),
             workflows_dir: Some(workflows_dir),
+            keybinds_path,
             active_layout: active_layout.map(ToOwned::to_owned),
             user_theme_path: Some(tmp.path().join("theme.toml")),
             ..CompositorConfig::default()

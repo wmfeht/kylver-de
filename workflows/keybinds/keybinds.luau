@@ -123,42 +123,42 @@ function Keybinds.setup(kylver: KylverApi)
 	bind_defaults("window_close", { "Mod+W", "Mod+Q" }, function(_ctx)
 		return { kylver.action.close_focused() }
 	end)
-	kylver.bind(kylver.chord("overview_toggle", "Mod+O"), function(_ctx)
+	bind_defaults("overview_toggle", { "Mod+O" }, function(_ctx)
 		return { kylver.action.toggle_overview() }
 	end)
-	kylver.bind(kylver.chord("window_stash_toggle", "Mod+S"), function(_ctx)
+	bind_defaults("window_stash_toggle", { "Mod+S" }, function(_ctx)
 		return { kylver.action.stash_focused() }
 	end)
 
 	-- Application launcher (Rune Start Menu)
-	kylver.bind(kylver.chord("launcher_toggle", "Mod+Space"), function(_ctx)
+	bind_defaults("launcher_toggle", { "Mod+Space" }, function(_ctx)
 		return { kylver.action.toggle_launcher() }
 	end)
 
 	-- Wallpaper switcher modal and quick cycle
-	kylver.bind(kylver.chord("wallpaper_picker", "Mod+Shift+W"), function(_ctx)
+	bind_defaults("wallpaper_picker", { "Mod+Shift+W" }, function(_ctx)
 		return { kylver.action.open_wallpaper_picker() }
 	end)
-	kylver.bind(kylver.chord("wallpaper_next", "Mod+Ctrl+Space"), function(_ctx)
+	bind_defaults("wallpaper_next", { "Mod+Ctrl+Space" }, function(_ctx)
 		return { kylver.action.next_wallpaper() }
 	end)
 
 	-- Screen & video capture overlay and quick recording toggle
-	kylver.bind(kylver.chord("capture_screenshot", "Print"), function(_ctx)
+	bind_defaults("capture_screenshot", { "Print" }, function(_ctx)
 		return { kylver.action.open_capture_overlay("screenshot") }
 	end)
-	kylver.bind(kylver.chord("capture_screenshot_alt", "Mod+Shift+S"), function(_ctx)
+	bind_defaults("capture_screenshot_alt", { "Mod+Shift+S" }, function(_ctx)
 		return { kylver.action.open_capture_overlay("screenshot") }
 	end)
-	kylver.bind(kylver.chord("capture_record_toggle", "Mod+Shift+R"), function(_ctx)
+	bind_defaults("capture_record_toggle", { "Mod+Shift+R" }, function(_ctx)
 		return { kylver.action.toggle_recording() }
 	end)
 
 	-- Terminal & settings launchers (emit Effect::SpawnProcess)
-	kylver.bind(kylver.chord("terminal_open", "Mod+Return"), function(ctx)
+	bind_defaults("terminal_open", { "Mod+Return" }, function(ctx)
 		return { kylver.action.spawn(ctx.terminal) }
 	end)
-	kylver.bind(kylver.chord("settings_open", "Mod+Comma"), function(_ctx)
+	bind_defaults("settings_open", { "Mod+Comma" }, function(_ctx)
 		return { kylver.action.open_settings() }
 	end)
 
@@ -169,9 +169,8 @@ function Keybinds.setup(kylver: KylverApi)
 		local function move(_ctx: WorkflowContext)
 			return { kylver.action.move_direction(dir) }
 		end
-		kylver.bind_if_unbound("Mod+" .. arrow, focus)
-		kylver.bind_if_unbound("Mod+Shift+" .. arrow, move)
-		kylver.bind_if_unbound("Mod+Ctrl+" .. vim, move)
+		bind_defaults("window_focus_" .. dir, { "Mod+" .. arrow }, focus)
+		bind_defaults("window_move_" .. dir, { "Mod+Shift+" .. arrow, "Mod+Ctrl+" .. vim }, move)
 	end
 	direction("Left", "H", "left")
 	direction("Right", "L", "right")
@@ -182,20 +181,20 @@ function Keybinds.setup(kylver: KylverApi)
 		return { kylver.action.cycle_workspace_layout() }
 	end)
 
-	local function resize(key: string, vim: string, dx: number, dy: number)
+	local function resize(axis: string, key: string, vim: string, dx: number, dy: number)
 		local function adjust(_ctx: WorkflowContext)
 			return { kylver.action.resize_focused(dx, dy) }
 		end
-		kylver.bind_if_unbound("Mod+" .. key, adjust)
-		kylver.bind_if_unbound("Mod+Shift+" .. vim, adjust)
-		kylver.bind_if_unbound("Mod+Ctrl+" .. key, function(_ctx)
+		local id = "window_resize_" .. axis
+		bind_defaults(id, { "Mod+" .. key, "Mod+Shift+" .. vim }, adjust)
+		bind_defaults(id .. "_large", { "Mod+Ctrl+" .. key }, function(_ctx)
 			return { kylver.action.resize_focused(dx * 3, dy * 3) }
 		end)
 	end
-	resize("Minus", "H", -step, 0)
-	resize("Equal", "L", step, 0)
-	resize("Shift+Minus", "K", 0, -step)
-	resize("Shift+Equal", "J", 0, step)
+	resize("width_down", "Minus", "H", -step, 0)
+	resize("width_up", "Equal", "L", step, 0)
+	resize("height_down", "Shift+Minus", "K", 0, -step)
+	resize("height_up", "Shift+Equal", "J", 0, step)
 
 	-- Column operations use keys that are free on the other layouts.
 	bind_scroll_cmd("Mod+Home", "focus_column_first")
@@ -214,13 +213,13 @@ function Keybinds.setup(kylver: KylverApi)
 	bind_scroll_cmd("Mod+Ctrl+M", "maximize_column")
 
 	-- Focus, master promotion, fullscreen, floating, and session exit
-	kylver.bind(kylver.chord("window_focus_next", "Mod+BackSpace"), function(_ctx)
+	bind_defaults("window_focus_next", { "Mod+BackSpace" }, function(_ctx)
 		return { kylver.action.focus_next() }
 	end)
-	kylver.bind(kylver.chord("window_focus_prev", "Mod+Shift+BackSpace"), function(_ctx)
+	bind_defaults("window_focus_prev", { "Mod+Shift+BackSpace" }, function(_ctx)
 		return { kylver.action.focus_prev() }
 	end)
-	kylver.bind(kylver.chord("window_swap_master", "Mod+Shift+Return"), function(_ctx)
+	bind_defaults("window_swap_master", { "Mod+Shift+Return" }, function(_ctx)
 		return { kylver.action.swap_master() }
 	end)
 	bind_defaults("window_toggle_float", { "Mod+T", "Mod+V" }, function(_ctx)
@@ -229,7 +228,7 @@ function Keybinds.setup(kylver: KylverApi)
 	bind_defaults("window_toggle_fullscreen", { "Mod+F", "Mod+Shift+F" }, function(_ctx)
 		return { kylver.action.toggle_fullscreen() }
 	end)
-	kylver.bind(kylver.chord("window_switch_float_tile", "Mod+Ctrl+V"), function(_ctx)
+	bind_defaults("window_switch_float_tile", { "Mod+Ctrl+V" }, function(_ctx)
 		return { kylver.action.switch_focus_floating_tiling() }
 	end)
 
@@ -264,80 +263,80 @@ function Keybinds.setup(kylver: KylverApi)
 	end
 
 	-- Hardware audio, MPRIS2 media transport, and display/keyboard backlight keys
-	kylver.bind(kylver.chord("audio_volume_up", "XF86AudioRaiseVolume"), function(_ctx)
+	bind_defaults("audio_volume_up", { "XF86AudioRaiseVolume" }, function(_ctx)
 		return { kylver.action.audio_volume_step(5) }
 	end)
-	kylver.bind(kylver.chord("audio_volume_down", "XF86AudioLowerVolume"), function(_ctx)
+	bind_defaults("audio_volume_down", { "XF86AudioLowerVolume" }, function(_ctx)
 		return { kylver.action.audio_volume_step(-5) }
 	end)
-	kylver.bind(kylver.chord("audio_mute_toggle", "XF86AudioMute"), function(_ctx)
+	bind_defaults("audio_mute_toggle", { "XF86AudioMute" }, function(_ctx)
 		return { kylver.action.audio_toggle_mute() }
 	end)
-	kylver.bind(kylver.chord("audio_mic_mute_toggle", "XF86AudioMicMute"), function(_ctx)
+	bind_defaults("audio_mic_mute_toggle", { "XF86AudioMicMute" }, function(_ctx)
 		return { kylver.action.audio_toggle_mic_mute() }
 	end)
-	kylver.bind(kylver.chord("media_play_pause", "XF86AudioPlay"), function(_ctx)
+	bind_defaults("media_play_pause", { "XF86AudioPlay" }, function(_ctx)
 		return { kylver.action.media_play_pause() }
 	end)
-	kylver.bind(kylver.chord("media_pause", "XF86AudioPause"), function(_ctx)
+	bind_defaults("media_pause", { "XF86AudioPause" }, function(_ctx)
 		return { kylver.action.media_pause() }
 	end)
-	kylver.bind(kylver.chord("media_next", "XF86AudioNext"), function(_ctx)
+	bind_defaults("media_next", { "XF86AudioNext" }, function(_ctx)
 		return { kylver.action.media_next() }
 	end)
-	kylver.bind(kylver.chord("media_prev", "XF86AudioPrev"), function(_ctx)
+	bind_defaults("media_prev", { "XF86AudioPrev" }, function(_ctx)
 		return { kylver.action.media_prev() }
 	end)
-	kylver.bind("XF86AudioStop", function(_ctx)
+	kylver.bind_if_unbound("XF86AudioStop", function(_ctx)
 		return { kylver.action.media_stop() }
 	end)
-	kylver.bind(kylver.chord("brightness_up", "XF86MonBrightnessUp"), function(_ctx)
+	bind_defaults("brightness_up", { "XF86MonBrightnessUp" }, function(_ctx)
 		return { kylver.action.brightness_step(5) }
 	end)
-	kylver.bind(kylver.chord("brightness_down", "XF86MonBrightnessDown"), function(_ctx)
+	bind_defaults("brightness_down", { "XF86MonBrightnessDown" }, function(_ctx)
 		return { kylver.action.brightness_step(-5) }
 	end)
-	kylver.bind(kylver.chord("kbd_brightness_up", "XF86KbdBrightnessUp"), function(_ctx)
+	bind_defaults("kbd_brightness_up", { "XF86KbdBrightnessUp" }, function(_ctx)
 		return { kylver.action.kbd_brightness_step(5) }
 	end)
-	kylver.bind(kylver.chord("kbd_brightness_down", "XF86KbdBrightnessDown"), function(_ctx)
+	bind_defaults("kbd_brightness_down", { "XF86KbdBrightnessDown" }, function(_ctx)
 		return { kylver.action.kbd_brightness_step(-5) }
 	end)
 
 	-- System overlays, notifications, power menu, bar toggle, and keybind cheatsheet
-	kylver.bind(kylver.chord("clipboard_open", "Mod+Shift+V"), function(_ctx)
+	bind_defaults("clipboard_open", { "Mod+Shift+V" }, function(_ctx)
 		return { kylver.action.open_shell_modal("kylver.clipboard") }
 	end)
-	kylver.bind(kylver.chord("emoji_picker", "Mod+Period"), function(_ctx)
+	bind_defaults("emoji_picker", { "Mod+Period" }, function(_ctx)
 		return { kylver.action.open_shell_modal("kylver.emoji") }
 	end)
-	kylver.bind(kylver.chord("theme_picker", "Mod+Shift+T"), function(_ctx)
+	bind_defaults("theme_picker", { "Mod+Shift+T" }, function(_ctx)
 		return { kylver.action.open_shell_modal("kylver.theme-picker") }
 	end)
-	kylver.bind(kylver.chord("notifications_dnd_toggle", "Mod+Shift+N"), function(_ctx)
+	bind_defaults("notifications_dnd_toggle", { "Mod+Shift+N" }, function(_ctx)
 		return { kylver.action.notifications_toggle_dnd() }
 	end)
-	kylver.bind(kylver.chord("notifications_dismiss", "Mod+Ctrl+N"), function(_ctx)
+	bind_defaults("notifications_dismiss", { "Mod+Ctrl+N" }, function(_ctx)
 		return { kylver.action.notifications_dismiss() }
 	end)
-	kylver.bind(kylver.chord("power_menu", "Mod+Shift+P"), function(_ctx)
+	bind_defaults("power_menu", { "Mod+Shift+P" }, function(_ctx)
 		return { kylver.action.open_power_menu() }
 	end)
-	kylver.bind(kylver.chord("bar_toggle", "Mod+Shift+B"), function(_ctx)
+	bind_defaults("bar_toggle", { "Mod+Shift+B" }, function(_ctx)
 		return { kylver.action.toggle_bar() }
 	end)
-	kylver.bind(kylver.chord("keybinds_cheatsheet", "Mod+Slash"), function(_ctx)
+	bind_defaults("keybinds_cheatsheet", { "Mod+Slash" }, function(_ctx)
 		return { kylver.action.open_shell_modal("menu.keybindings") }
 	end)
 
 	-- Session lock and logout/quit
-	kylver.bind(kylver.chord("session_lock", "Mod+Escape"), function(_ctx)
+	bind_defaults("session_lock", { "Mod+Escape" }, function(_ctx)
 		return { kylver.action.lock_session() }
 	end)
-	kylver.bind(kylver.chord("session_lock_hw", "XF86ScreenSaver"), function(_ctx)
+	bind_defaults("session_lock_hw", { "XF86ScreenSaver" }, function(_ctx)
 		return { kylver.action.lock_session() }
 	end)
-	kylver.bind(kylver.chord("session_quit", "Mod+Shift+E"), function(ctx)
+	bind_defaults("session_quit", { "Mod+Shift+E" }, function(ctx)
 		if ctx.defaults.confirm_session_quit == false then
 			return { kylver.action.quit() }
 		end

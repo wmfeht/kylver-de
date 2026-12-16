@@ -112,7 +112,7 @@ fn overview_scroll_tabs_never_close_the_selection_and_close_can_be_rebound() {
     let mut overrides = kylver_luau::KeybindOverrides::default();
     overrides
         .bindings
-        .insert("window_close".into(), "Mod+X".into());
+        .insert("window_close".into(), "Ctrl+X".into());
     state.workflow_registry.set_overrides(overrides);
     for key in ["w", "q"] {
         assert!(matches!(
@@ -121,9 +121,26 @@ fn overview_scroll_tabs_never_close_the_selection_and_close_can_be_rebound() {
         ));
     }
     assert!(matches!(
-        chord_outcome(&state, MOD, "x"),
+        chord_outcome(&state, CTRL, "x"),
         OverviewKeyOutcome::CloseWindow(_)
     ));
+}
+
+#[test]
+fn overview_accepts_function_key_close_but_keeps_printable_keys_for_search() {
+    let (_display, mut state, _, _) = keymap_scene();
+    for key in ["F2", "x"] {
+        let mut overrides = kylver_luau::KeybindOverrides::default();
+        overrides.bindings.insert("window_close".into(), key.into());
+        state.workflow_registry.set_overrides(overrides);
+        let result = chord_outcome(&state, PLAIN, key);
+        if key == "F2" {
+            assert!(matches!(result, OverviewKeyOutcome::CloseWindow(_)));
+        } else {
+            assert!(matches!(result, OverviewKeyOutcome::Actions(actions)
+                if actions == [Action::OverviewFilterAppend("x".into())]));
+        }
+    }
 }
 
 #[test]

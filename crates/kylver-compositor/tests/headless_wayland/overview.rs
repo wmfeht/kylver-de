@@ -8,6 +8,29 @@ const KEY_LEFT: u32 = 105;
 const KEY_RIGHT: u32 = 106;
 
 #[test]
+fn physical_ctrl_close_override_targets_overview_selection() {
+    let harness = TestHarness::start_configured(
+        Size::new(1280, 720),
+        None,
+        Some("[bindings]\nwindow_close = \"Ctrl+X\"\n"),
+    );
+    let mut session = harness.connect();
+    let window = session.map(1);
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+O").expect("parse overview"))
+        .expect("open overview");
+    const CTRL: u32 = 29;
+    const X: u32 = 45;
+    for (key, pressed) in [(CTRL, true), (X, true), (X, false), (CTRL, false)] {
+        harness.handle.send_key(key, pressed).expect("send Ctrl+X");
+    }
+    session.wait(|s| s.windows.get(&1).is_some_and(|w| w.closed));
+    window.destroy();
+    harness.handle.stop().expect("stop compositor");
+}
+
+#[test]
 fn overview_mod_o_zero_reflow_keyboard_click_label_and_escape_cancel() {
     let harness = TestHarness::start_with_layout(Size::new(1280, 720), Some("kylver.scroll"));
     let mut session = harness.connect();

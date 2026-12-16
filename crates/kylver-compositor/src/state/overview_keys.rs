@@ -5,8 +5,18 @@ use kylver_core::{
     OverviewState,
 };
 use kylver_luau::WorkflowContext;
+use smithay::input::keyboard::xkb;
 
 use super::{KylverState, OverviewKeyOutcome};
+
+fn overview_command_chord(chord: &KeyChord) -> bool {
+    if chord.modifiers.mod_key || chord.modifiers.ctrl {
+        return true;
+    }
+    // Text, including named keysyms such as "space", belongs to the search filter.
+    let sym = xkb::keysym_from_name(&chord.key, xkb::KEYSYM_CASE_INSENSITIVE);
+    sym.raw() != xkb::keysyms::KEY_NoSymbol && sym.key_char().is_none_or(char::is_control)
+}
 
 fn typed_char_from_chord(chord: &KeyChord) -> Option<char> {
     if chord.modifiers.ctrl || chord.modifiers.mod_key {
@@ -280,7 +290,7 @@ impl KylverState {
     }
 
     pub(super) fn overview_chord_outcome(&self, chord: &KeyChord) -> OverviewKeyOutcome {
-        if chord.modifiers.mod_key {
+        if overview_command_chord(chord) {
             let actions = self
                 .workflow_registry
                 .dispatch_key(chord, &self.workflow_context());
@@ -291,13 +301,13 @@ impl KylverState {
         self.overview_key_outcome(&chord.key, chord.modifiers, typed_char_from_chord(chord))
     }
 
-    // Retarget only the active Mod+close binding. Plain keys belong to the search filter.
+    // Retarget the active close binding to the selected card, not the focused client.
     pub(super) fn overview_close_binding(
         &self,
         chord: &KeyChord,
         actions: &[Action],
     ) -> Option<OverviewKeyOutcome> {
-        (chord.modifiers.mod_key && matches!(actions, [Action::CloseFocused]))
+        (matches!(actions, [Action::CloseFocused]) && overview_command_chord(chord))
             .then(|| overview_close_selected_window(self.core.overview()))
     }
 

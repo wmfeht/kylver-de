@@ -250,6 +250,30 @@ fn alt_is_only_a_compositor_modifier_in_nested_sessions() {
 }
 
 #[test]
+fn nested_fullscreen_toggle_round_trips_and_follows_rebindings() {
+    let (_display, mut state) = keyboard_state("nested-fullscreen", Size::new(1280, 720));
+    state.nested_alt_mod = true;
+    let id = state.core.allocate_window_id();
+    state.dispatch(Action::WindowAdded { id });
+    chord(&mut state, 10, &[EV_LEFTALT, EV_F]);
+    assert!(state.core.has_active_fullscreen());
+    chord(&mut state, 20, &[EV_LEFTALT, EV_F]);
+    assert!(!state.core.has_active_fullscreen());
+
+    let mut overrides = kylver_luau::KeybindOverrides::default();
+    overrides
+        .bindings
+        .insert("window_toggle_fullscreen".into(), "Mod+F2".into());
+    state.workflow_registry.set_overrides(overrides);
+    chord(&mut state, 30, &[EV_LEFTALT, EV_F2]);
+    assert!(state.core.has_active_fullscreen());
+    chord(&mut state, 40, &[EV_LEFTALT, EV_F]);
+    assert!(state.core.has_active_fullscreen());
+    chord(&mut state, 50, &[EV_LEFTALT, EV_F2]);
+    assert!(!state.core.has_active_fullscreen());
+}
+
+#[test]
 fn shift_chords_and_fullscreen_alt_policy_preserved() {
     let (_display, mut state) =
         keyboard_state("kylver-shift-fullscreen-keybind-test", Size::new(1280, 720));

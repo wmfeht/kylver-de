@@ -79,6 +79,35 @@ pub struct KeybindSpec {
     pub repeatable: bool,
 }
 
+const fn window_key(
+    id: &'static str,
+    label: &'static str,
+    default_chord: &'static str,
+    description: &'static str,
+) -> KeybindSpec {
+    KeybindSpec {
+        id,
+        category: KeybindCategory::WindowsLayout,
+        label,
+        description,
+        default_chord,
+        allow_when_locked: false,
+        repeatable: false,
+    }
+}
+
+const fn resize_key(id: &'static str, label: &'static str, chord: &'static str) -> KeybindSpec {
+    KeybindSpec {
+        repeatable: true,
+        ..window_key(
+            id,
+            label,
+            chord,
+            "Resize the focused window or its tiled split.",
+        )
+    }
+}
+
 /// Canonical catalog of standard built-in keybinds exposed for declarative chord rebinding.
 ///
 /// Each primary chord mirrors the bundled workflow across all layouts.
@@ -202,6 +231,86 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         allow_when_locked: false,
         repeatable: false,
     },
+    window_key(
+        "window_focus_left",
+        "Focus Left",
+        "Mod+Left",
+        "Focus the window to the left.",
+    ),
+    window_key(
+        "window_focus_right",
+        "Focus Right",
+        "Mod+Right",
+        "Focus the window to the right.",
+    ),
+    window_key(
+        "window_focus_up",
+        "Focus Up",
+        "Mod+Up",
+        "Focus the window above.",
+    ),
+    window_key(
+        "window_focus_down",
+        "Focus Down",
+        "Mod+Down",
+        "Focus the window below.",
+    ),
+    window_key(
+        "window_move_left",
+        "Move Left",
+        "Mod+Shift+Left",
+        "Move the tile or column left.",
+    ),
+    window_key(
+        "window_move_right",
+        "Move Right",
+        "Mod+Shift+Right",
+        "Move the tile or column right.",
+    ),
+    window_key(
+        "window_move_up",
+        "Move Up",
+        "Mod+Shift+Up",
+        "Move the tile up.",
+    ),
+    window_key(
+        "window_move_down",
+        "Move Down",
+        "Mod+Shift+Down",
+        "Move the tile down.",
+    ),
+    resize_key("window_resize_width_down", "Reduce Width", "Mod+Minus"),
+    resize_key("window_resize_width_up", "Increase Width", "Mod+Equal"),
+    resize_key(
+        "window_resize_height_down",
+        "Reduce Height",
+        "Mod+Shift+Minus",
+    ),
+    resize_key(
+        "window_resize_height_up",
+        "Increase Height",
+        "Mod+Shift+Equal",
+    ),
+    resize_key(
+        "window_resize_width_down_large",
+        "Reduce Width (3×)",
+        "Mod+Ctrl+Minus",
+    ),
+    resize_key(
+        "window_resize_width_up_large",
+        "Increase Width (3×)",
+        "Mod+Ctrl+Equal",
+    ),
+    resize_key(
+        "window_resize_height_down_large",
+        "Reduce Height (3×)",
+        "Mod+Ctrl+Shift+Minus",
+    ),
+    resize_key(
+        "window_resize_height_up_large",
+        "Increase Height (3×)",
+        "Mod+Ctrl+Shift+Equal",
+    ),
     KeybindSpec {
         id: "window_focus_next",
         category: KeybindCategory::WindowsLayout,
