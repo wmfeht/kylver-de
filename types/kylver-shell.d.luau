@@ -186,6 +186,7 @@ export type NodeStyle = NodeStyleBase & {
 
 export type EventProps = {
 	key: string?,
+	a11y_label: string?,
 	tooltip: string?,
 	hit_region: boolean?,
 	on_press: ActionRef?,

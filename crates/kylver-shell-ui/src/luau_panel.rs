@@ -24,6 +24,10 @@ use crate::luau_renderer::{
 /// Slices subscribed to by [`LuauPanelSurface`] and [`LuauHudSurface`].
 pub const LUAU_OVERLAY_SLICES: &[ServiceSlice] = &ServiceSlice::ALL;
 
+// Rune paints borders over the padding. Include the 1px border in the 15px inset
+// so the frame and the dimensions advertised to Luau agree on all four sides.
+const CARD_INSET: f32 = 15.0;
+
 /// Anchored popup panel overlay surface (`panel_id = "luau-panel"`) backed by
 /// [`ExtensionManager::render_panel`] and [`PopupCoordinator`].
 pub struct LuauPanelSurface {
@@ -106,15 +110,18 @@ fn compute_panel_vertical_bounds(
     let max_usable_height = (max_bottom - top_margin).max(0.0);
     let min_outer_height = 60.0_f32.min(max_usable_height);
     let max_card_y = (max_bottom - min_outer_height).max(top_margin);
-    let initial_y = if raw_card_y.is_finite() {
+    // A bottom anchor's y is derived from the requested (provisional) height.
+    // Lay out from the top margin and align the measured card to the bottom.
+    let initial_y = if bar_edge == kylver_shell_core::BarEdge::Bottom {
+        top_margin
+    } else if raw_card_y.is_finite() {
         raw_card_y.max(0.0)
     } else {
         38.0
     };
     let card_y = initial_y.clamp(top_margin, max_card_y);
     let available_outer_height = (max_bottom - card_y).max(min_outer_height);
-    let inner_max_height =
-        (available_outer_height - 30.0).max(30.0_f32.min(available_outer_height));
+    let inner_max_height = (available_outer_height - 2.0 * CARD_INSET).max(0.0);
     (card_y, available_outer_height, inner_max_height)
 }
 
@@ -130,6 +137,16 @@ struct PanelLayout {
 }
 
 impl PanelLayout {
+    fn viewport(&self, owner_id: &str, body: El) -> El {
+        rune::col()
+            .key(format!("luau-panel-scroll:{owner_id}"))
+            .w(self.inner_content_width)
+            .min_h(0.0)
+            .max_h(self.inner_max_height)
+            .scroll(rune::el::ScrollSpec::default())
+            .child(body)
+    }
+
     fn new(
         ctx: &SurfaceContext,
         card_rect: LogicalRect,
@@ -164,10 +181,7 @@ impl PanelLayout {
             .x
             .max(left + 8.0)
             .min(left + 8.0 + available_width - outer_width);
-        // `panel_card_frame_with_effects` applies 14px padding + 1px border on each side (30px
-        // total); compute sanitized vertical bounds accounting for `BarEdge::Bottom` clearance
-        // and tiny/non-finite viewports so Luau panel rows never clip or overflow the viewport.
-        let inner_content_width = (outer_width - 30.0).max(0.0);
+        let inner_content_width = (outer_width - 2.0 * CARD_INSET).max(0.0);
         let (card_y, available_outer_height, inner_max_height) =
             compute_panel_vertical_bounds(card_rect.y, raw_output_size.1, bar_edge, bar_clearance);
         Self {
@@ -372,8 +386,9 @@ impl ShellComponent for LuauPanelSurface {
             1.0,
             &look,
             Some(&look.effects),
-            [body],
+            [layout.viewport(&owner_id, body)],
         )
+        .padding(CARD_INSET)
         .motion(rune::Spring::NONE)
         .max_h(layout.available_outer_height)
         .on_background_press(|_host: &mut ComponentHost| {});
@@ -389,8 +404,7 @@ impl ShellComponent for LuauPanelSurface {
             .motion(rune::Spring::NONE)
             .absolute(layout.card_x, layout.card_y)
             .w(layout.outer_width);
-        // The requested height bounds a card, but short content must still
-        // end one gap above the bottom bar.
+        // Short content must still end one gap above the bottom bar.
         let position = if layout.bottom_aligned {
             position.h(layout.available_outer_height).justify_end()
         } else {

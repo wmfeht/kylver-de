@@ -230,12 +230,12 @@ pub(super) fn assert_read_only_controls(panel: &ViewNode) {
             top_up_toggle,
             ViewNode::Toggle {
                 disabled: true,
-                description: Some(desc),
+                description: None,
                 on_change: None,
                 ..
-            } if desc == expected_hint
+            }
         ),
-        "read-only top_up_once_toggle must be disabled with udev hint, got {top_up_toggle:?}"
+        "read-only top up must be disabled without repeating the udev hint, got {top_up_toggle:?}"
     );
 }
 

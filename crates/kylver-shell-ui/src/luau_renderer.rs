@@ -488,7 +488,7 @@ fn render_node_inner<S: LuauHostTarget>(
         props: node_props(node),
         path,
     };
-    match node {
+    let element = match node {
         ViewNode::Row { .. }
         | ViewNode::Col { .. }
         | ViewNode::Box { .. }
@@ -524,7 +524,7 @@ fn render_node_inner<S: LuauHostTarget>(
             width, height, ops, ..
         } => render.apply::<S>(canvas::render(*width, *height, ops, ctx.look)),
 
-        ViewNode::Button { .. } => buttons::button::<S>(render, node),
+        ViewNode::Button { disabled, .. } => buttons::button::<S>(render, node).disabled(*disabled),
         ViewNode::Toggle { .. } => buttons::toggle::<S>(render, node),
         ViewNode::Slider { .. } => slider::slider::<S>(render, node),
         ViewNode::Dropdown { .. } => choices::dropdown::<S>(render, node),
@@ -533,6 +533,11 @@ fn render_node_inner<S: LuauHostTarget>(
         ViewNode::NumberField { .. } => fields::number_field::<S>(render, node),
         ViewNode::Progress { .. } => progress::progress::<S>(render, node),
         ViewNode::MenuRow { .. } => menu::menu_row::<S>(render, node),
+    };
+    if let Some(label) = &render.props.events.a11y_label {
+        element.label(label)
+    } else {
+        element
     }
 }
 

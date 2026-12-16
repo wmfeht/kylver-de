@@ -270,7 +270,7 @@ pub(super) fn toggle<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNo
         },
     );
     if disabled {
-        sw = sw.opacity(0.5);
+        sw = sw.disabled(true).opacity(0.5);
     }
 
     let wrapped = if let Some(desc) = description
@@ -278,6 +278,8 @@ pub(super) fn toggle<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNo
     {
         col().w_full().gap(2.0).child(sw).child(
             text(desc)
+                .w_full()
+                .wrap()
                 .font(scale_text_style(
                     look.kit.ty.small,
                     ctx.panel_style.font_scale,

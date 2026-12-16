@@ -26,6 +26,7 @@ pub(super) fn lower_props(
     let style = lower_style(s, path, align)?;
     let events = ActionBinding {
         key: field(table, "key", path).opt_string()?,
+        a11y_label: field(table, "a11y_label", path).opt_string()?,
         tooltip: field(table, "tooltip", path).opt_string()?,
         hit_region: field(table, "hit_region", path)
             .opt_bool()?

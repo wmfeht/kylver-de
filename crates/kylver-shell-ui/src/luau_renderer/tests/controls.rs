@@ -128,6 +128,59 @@ fn profile_selector() -> ViewNode {
     }
 }
 
+#[test]
+fn switch_and_radio_accessibility_matches_checked_and_disabled_state() {
+    use rune::rune_a11y::{Action, Role, Toggled};
+
+    let mut picker = profile_selector();
+    let ViewNode::Segmented { options, .. } = &mut picker else {
+        unreachable!()
+    };
+    options[0].disabled = true;
+    let switch = |name: &str, checked, disabled| ViewNode::Toggle {
+        props: NodeProps::default(),
+        label: name.into(),
+        description: None,
+        checked,
+        disabled,
+        on_change: Some(ActionRef::new("toggle")),
+    };
+    let state = TestRuntimeState {
+        tree: Some(ViewNode::Col {
+            props: NodeProps::default(),
+            children: vec![
+                picker,
+                switch("Limit", true, true),
+                switch("Top up", false, false),
+            ],
+        }),
+        ..Default::default()
+    };
+    let mut rt = rune::Runtime::new(
+        state,
+        render_audio,
+        (360.0, 180.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.016);
+    let tree = rt.accessibility_tree();
+    for (label, role, checked, disabled) in [
+        ("Saver", Role::RadioButton, Toggled::False, true),
+        ("Balanced", Role::RadioButton, Toggled::True, false),
+        ("Limit", Role::Switch, Toggled::True, true),
+        ("Top up", Role::Switch, Toggled::False, false),
+    ] {
+        let (_, node) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == role && node.label() == Some(label))
+            .unwrap_or_else(|| panic!("missing {label}"));
+        assert_eq!(node.toggled(), Some(checked), "{label}");
+        assert_eq!(node.is_disabled(), disabled, "{label}");
+        assert_eq!(node.supports_action(Action::Click), !disabled, "{label}");
+    }
+}
+
 fn audio_menu() -> ViewNode {
     ViewNode::Scroll {
         props: NodeProps {

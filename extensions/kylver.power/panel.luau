@@ -368,9 +368,10 @@ function Panel.build_usage_chart(state: PowerState, width: number, height: numbe
 end
 
 function Panel.build_session_footer(state: PowerState, panel_width: number): ViewNode
-	local btn_gap = 6
 	local btn_count = #SESSION_ACTIONS
-	local btn_w = math.max(36, math.floor((panel_width - btn_gap * (btn_count - 1)) / btn_count))
+	-- Tighten gaps before shrinking the square icon targets on narrow outputs.
+	local btn_gap = math.clamp(math.floor((panel_width - btn_count * 32) / (btn_count - 1)), 0, 6)
+	local btn_w = math.floor((panel_width - btn_gap * (btn_count - 1)) / btn_count)
 	local buttons: { ViewNode } = {}
 
 	for _, item in ipairs(SESSION_ACTIONS) do
@@ -384,6 +385,7 @@ function Panel.build_session_footer(state: PowerState, panel_width: number): Vie
 			buttons,
 			ui.button({
 				key = "power_session_" .. item.action,
+				a11y_label = item.label,
 				label = "",
 				icon = item.glyph,
 				variant = variant,
@@ -425,11 +427,10 @@ local function build_charge_limit_preset_options(min_pct: number, max_pct: numbe
 end
 
 function Panel.render(state: PowerState, panel_ctx: PanelCtx): ViewNode
-	local raw_width = if type(panel_ctx.width) == "number" and panel_ctx.width > 0 then panel_ctx.width else 330
-	local panel_width = math.max(220, raw_width)
+	local panel_width = if type(panel_ctx.width) == "number" and panel_ctx.width > 0 then panel_ctx.width else 330
 	local chart_width = panel_width
 	local stat_gap = 8
-	local half_w = math.floor((panel_width - stat_gap) / 2)
+	local half_w = math.max(0, math.floor((panel_width - stat_gap) / 2))
 
 	local has_profiles = state.profiles_available or #state.profiles > 0
 	local available_profiles = if #state.profiles > 0
@@ -530,7 +531,7 @@ function Panel.render(state: PowerState, panel_ctx: PanelCtx): ViewNode
 			else CHARGE_LIMIT_READONLY_HINT
 		local top_up_desc = if writable
 			then "Temporarily charge to 100% for the current cycle"
-			else CHARGE_LIMIT_READONLY_HINT
+			else nil
 		local can_toggle_top_up = writable and (state.charge_limit_enabled or state.top_up_once)
 
 		table.insert(children, ui.separator({ key = "charge_limit_separator", width = panel_width }))
