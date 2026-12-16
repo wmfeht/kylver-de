@@ -3,12 +3,10 @@
 -- Interactive XDG Desktop Portal ScreenCast monitor and window source picker modal.
 
 local MODAL_ID = "kylver.portal-picker"
-local INNER_WIDTH = 530
+local FRAME_INSET = 15 -- 14px card padding plus a pixel for the border.
 local GRID_COLUMNS = 2
 local GRID_GAP = 12
-local CARD_WIDTH = 259
-local THUMB_WIDTH = 241
-local THUMB_HEIGHT = 136
+local SECTION_GAP = 12
 
 export type PortalCandidateItem = {
 	id: string,
@@ -80,27 +78,37 @@ local function parse_candidates(raw: any): { PortalCandidateItem }
 	return out
 end
 
+local function permitted(state: PortalPickerState, cand: PortalCandidateItem): boolean
+	return if cand.kind == "monitor" then state.allow_monitors else state.allow_windows
+end
+
 local function visible_candidates(state: PortalPickerState): { PortalCandidateItem }
 	local out: { PortalCandidateItem } = {}
 	for _, cand in ipairs(state.candidates) do
-		if cand.kind == state.active_tab then
-			if (cand.kind == "monitor" and state.allow_monitors) or (cand.kind == "window" and state.allow_windows) then
-				table.insert(out, cand)
-			end
+		if cand.kind == state.active_tab and permitted(state, cand) then
+			table.insert(out, cand)
 		end
 	end
 	return out
 end
 
-local function clamp_focus(state: PortalPickerState)
-	local vis = visible_candidates(state)
-	if #vis == 0 then
-		state.focused_index = 0
-	elseif state.focused_index < 1 then
-		state.focused_index = 1
-	elseif state.focused_index > #vis then
-		state.focused_index = #vis
+-- A refresh can remove a source, revoke a kind or force a tab change.
+local function reconcile_selection(state: PortalPickerState)
+	local allowed: { [string]: boolean } = {}
+	for _, cand in ipairs(state.candidates) do
+		allowed[cand.id] = permitted(state, cand) and (state.multiple or cand.kind == state.active_tab)
 	end
+	local kept: { string } = {}
+	for _, id in ipairs(state.selected_ids) do
+		if allowed[id] then
+			table.insert(kept, id)
+		end
+	end
+	state.selected_ids = kept
+end
+
+local function clamp_focus(state: PortalPickerState, count: number)
+	state.focused_index = if count == 0 then 0 else math.clamp(state.focused_index, 1, count)
 end
 
 local function is_selected(state: PortalPickerState, id: string): boolean
@@ -174,7 +182,11 @@ local function apply_request(state: PortalPickerState, req: any)
 	if not state.allow_monitors and not state.allow_windows then
 		state.allow_monitors = true
 	end
-	state.multiple = req.multiple == true
+	local multiple = req.multiple == true
+	if state.multiple ~= multiple then
+		state.selected_ids = {}
+	end
+	state.multiple = multiple
 	state.allow_persist = req.allow_persist == true
 	state.cursor_mode = if type(req.cursor_mode) == "number" then req.cursor_mode else 1
 	state.candidates = parse_candidates(req.candidates)
@@ -200,9 +212,10 @@ local function apply_request(state: PortalPickerState, req: any)
 		elseif state.active_tab == "window" and not state.allow_windows then
 			state.active_tab = "monitor"
 		end
+		reconcile_selection(state)
 	end
 
-	clamp_focus(state)
+	clamp_focus(state, #visible_candidates(state))
 end
 
 local function extract_active_from_payload(payload: any): (boolean, any)
@@ -232,9 +245,12 @@ local function switch_tab(state: PortalPickerState, target: "monitor" | "window"
 		return
 	end
 	if state.active_tab ~= target then
+		if not state.multiple then
+			state.selected_ids = {}
+		end
 		state.active_tab = target
 		state.focused_index = 1
-		clamp_focus(state)
+		clamp_focus(state, #visible_candidates(state))
 	end
 end
 
@@ -407,57 +423,50 @@ function M.on_event(state: PortalPickerState, topic: string, payload: any): bool
 	return false
 end
 
-function M.on_key(state: PortalPickerState, ev: any): boolean
+local ARROW_DELTA: { [string]: number? } = {
+	ArrowLeft = -1,
+	Left = -1,
+	ArrowRight = 1,
+	Right = 1,
+	ArrowUp = -GRID_COLUMNS,
+	Up = -GRID_COLUMNS,
+	ArrowDown = GRID_COLUMNS,
+	Down = GRID_COLUMNS,
+}
+
+function M.on_key(state: PortalPickerState, ev: any): (boolean, string?)
 	if type(ev) ~= "table" then
-		return false
+		return false, nil
 	end
 	local key = if type(ev.key) == "string" then ev.key else ""
-	local text = if type(ev.text) == "string" then ev.text else nil
+	local space = key == "Space" or key == " " or ev.text == " "
+	local delta = ARROW_DELTA[key]
 
 	if key == "Escape" or key == "Esc" then
 		cancel_and_close(state, "escape")
-		return true
+		return true, nil
+	elseif key == "Enter" or key == "Return" or key == "KP_Enter" then
+		confirm_and_close(state)
+		return true, nil
 	elseif key == "Tab" or key == "ISO_Left_Tab" then
 		toggle_tab(state)
-		return true
-	elseif key == "Enter" or key == "Return" or key == "KP_Enter" then
-		if #state.selected_ids >= 1 then
-			confirm_and_close(state)
-		end
-		return true
-	elseif key == "Space" or key == " " or text == " " then
-		local vis = visible_candidates(state)
-		if state.focused_index >= 1 and state.focused_index <= #vis then
-			toggle_selection(state, vis[state.focused_index].id)
-		end
-		return true
-	elseif key == "ArrowLeft" or key == "Left" then
-		local vis = visible_candidates(state)
-		if #vis > 0 then
-			state.focused_index = math.max(1, state.focused_index - 1)
-		end
-		return true
-	elseif key == "ArrowRight" or key == "Right" then
-		local vis = visible_candidates(state)
-		if #vis > 0 then
-			state.focused_index = math.min(#vis, math.max(1, state.focused_index + 1))
-		end
-		return true
-	elseif key == "ArrowUp" or key == "Up" then
-		local vis = visible_candidates(state)
-		if #vis > 0 then
-			state.focused_index = math.max(1, state.focused_index - GRID_COLUMNS)
-		end
-		return true
-	elseif key == "ArrowDown" or key == "Down" then
-		local vis = visible_candidates(state)
-		if #vis > 0 then
-			state.focused_index = math.min(#vis, math.max(1, state.focused_index + GRID_COLUMNS))
-		end
-		return true
+	elseif not delta and not space then
+		return false, nil
 	end
 
-	return false
+	local vis = visible_candidates(state)
+	if delta then
+		state.focused_index += delta
+		clamp_focus(state, #vis)
+	end
+	local focused = vis[state.focused_index]
+	if focused == nil then
+		return true, nil
+	end
+	if space then
+		toggle_selection(state, focused.id)
+	end
+	return true, "portal-card:" .. focused.id
 end
 
 function M.on_action(state: PortalPickerState, action_id: string, payload: any)
@@ -481,18 +490,23 @@ function M.on_action(state: PortalPickerState, action_id: string, payload: any)
 		elseif val == "window" then
 			switch_tab(state, "window")
 		end
-	elseif action_id == "select_candidate" then
-		if type(payload) == "table" and type(payload.id) == "string" then
-			if type(payload.index) == "number" then
-				state.focused_index = math.floor(payload.index)
-			end
-			select_single(state, payload.id)
+	elseif action_id == "select_candidate" or action_id == "confirm_candidate" then
+		-- Consecutive requests can offer identical source IDs.
+		if type(payload) ~= "table" or payload.request_id ~= state.request_id or state.request_id == "" then
+			return
 		end
-	elseif action_id == "confirm_candidate" then
-		if type(payload) == "table" and type(payload.id) == "string" then
-			if not state.multiple then
-				state.selected_ids = { payload.id }
-				confirm_and_close(state)
+		if action_id == "confirm_candidate" and state.multiple then
+			return
+		end
+		-- Ignore queued pointer events for cards no longer on this tab.
+		for index, cand in ipairs(visible_candidates(state)) do
+			if cand.id == payload.id then
+				state.focused_index = index
+				select_single(state, cand.id)
+				if action_id == "confirm_candidate" then
+					confirm_and_close(state)
+				end
+				return
 			end
 		end
 	elseif action_id == "toggle_persist" then
@@ -531,24 +545,48 @@ local function format_candidate_labels(cand: PortalCandidateItem): (string, stri
 	end
 end
 
+-- Keep a single choice visible even when navigating or scrolling away from it.
+local function selection_subtitle(state: PortalPickerState): string
+	if #state.selected_ids == 1 then
+		for _, cand in ipairs(state.candidates) do
+			if cand.id == state.selected_ids[1] then
+				local prefix = if cand.kind == "monitor" then "Selected monitor: " else "Selected window: "
+				return prefix .. cand.title
+			end
+		end
+	end
+	return if state.multiple then "Choose one or more sources to share" else "Choose a screen or window to share"
+end
+
 function M.render_modal(state: PortalPickerState, modal_ctx: any): any
-	local corner_radius: number = if type(modal_ctx) == "table" and type(modal_ctx.corner_radius) == "number"
-		then modal_ctx.corner_radius
-		else 12
+	local ctx: any = if type(modal_ctx) == "table" then modal_ctx else {}
+	local corner_radius: number = if type(ctx.corner_radius) == "number" then ctx.corner_radius else 12
 	local radius = math.min(math.max(0, corner_radius), 12)
 	local card_radius = math.min(radius, 8)
 	local thumb_radius = math.max(0, card_radius - 2)
 
+	-- Match the manifest constraints in logical pixels, including the host card insets.
+	local width = math.floor(math.min(560, math.max(320, ctx.monitor_width or 1920) * 0.90)) - 2 * FRAME_INSET
+	local height = math.floor(math.max(240, ctx.monitor_height or 1080) * 0.82) - 2 * FRAME_INSET
+	local scale = math.max(1, ctx.font_scale or 1)
+	local tabs = state.allow_monitors and state.allow_windows
+	local header_height = math.max(40, math.ceil(33 * scale) + 2)
+	-- Header, divider and footer plus optional tab and persistence rows.
+	local fixed = header_height + 1 + 32 + 3 * SECTION_GAP
+		+ (if tabs then 30 + SECTION_GAP else 0)
+		+ (if state.allow_persist then 30 + SECTION_GAP else 0)
+	local grid_height = math.clamp(height - fixed, 48, 420)
+	local card_width = math.floor((width - GRID_GAP) / GRID_COLUMNS)
+	local thumb_width = card_width - 18
+	local thumb_height = math.min(math.ceil(thumb_width * 9 / 16), math.max(16, grid_height - 26 - math.ceil(28 * scale)))
+
 	local header_title = if state.app_id ~= ""
 		then (state.app_id .. " wants to share your screen")
 		else "Select a screen or window to share"
-	local header_subtitle = if state.multiple
-		then "Choose one or more sources to share"
-		else "Choose a screen or window to share"
 
 	local header = ui.row({
 		key = "portal-header",
-		width = INNER_WIDTH,
+		width = width,
 		align = "center",
 		gap = 12,
 	}, {
@@ -583,7 +621,7 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 				font_weight = "semibold",
 				ellipsize = true,
 			}),
-			ui.text(header_subtitle, {
+			ui.text(selection_subtitle(state), {
 				key = "portal-subtitle",
 				color = "text.muted",
 				font_size = 11,
@@ -595,14 +633,15 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 	local body_children: { any } = { header }
 
 	-- Segmented tab switcher (only shown when both Monitors and Windows are permitted)
-	if state.allow_monitors and state.allow_windows then
+	if tabs then
 		local mon_count = count_by_kind(state.candidates, "monitor")
 		local win_count = count_by_kind(state.candidates, "window")
 		table.insert(
 			body_children,
 			ui.segmented({
 				key = "portal-source-tabs",
-				width = INNER_WIDTH,
+				width = width,
+				bg = "surface.opaque",
 				selected = state.active_tab,
 				options = {
 					{ value = "monitor", label = "Monitors (" .. tostring(mon_count) .. ")" },
@@ -623,8 +662,8 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 			body_children,
 			ui.box({
 				key = "portal-empty-state",
-				width = INNER_WIDTH,
-				height = 180,
+				width = width,
+				height = math.min(180, grid_height),
 				bg = "surface.raised",
 				border_color = "border",
 				border_width = 1,
@@ -634,7 +673,7 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 			}, {
 				ui.text(empty_msg, {
 					key = "portal-empty-label",
-					color = "text.muted",
+					color = "text.base",
 					font_size = 13,
 				}),
 			})
@@ -651,8 +690,8 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 				preview_node = ui.image({
 					key = "portal-thumb-img:" .. cand.id,
 					source = cand.thumbnail_path,
-					width = THUMB_WIDTH,
-					height = THUMB_HEIGHT,
+					width = thumb_width,
+					height = thumb_height,
 					fit = "cover",
 					radius = thumb_radius,
 					placeholder_bg = "surface.raised",
@@ -660,8 +699,8 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 			else
 				preview_node = ui.box({
 					key = "portal-thumb-fallback:" .. cand.id,
-					width = THUMB_WIDTH,
-					height = THUMB_HEIGHT,
+					width = thumb_width,
+					height = thumb_height,
 					bg = "surface.raised",
 					radius = thumb_radius,
 					align = "center",
@@ -692,14 +731,14 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 					}),
 					ui.text(secondary_lbl, {
 						key = "portal-card-subtitle:" .. cand.id,
-						color = "text.muted",
+						color = "text.base",
 						font_size = 10,
 						ellipsize = true,
 					}),
 				}),
 			}
 
-			if state.multiple then
+			if state.multiple or selected then
 				table.insert(
 					meta_row_children,
 					ui.box({
@@ -707,7 +746,7 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 						width = 20,
 						height = 20,
 						radius = 6,
-						bg = if selected then "accent" else "surface.raised",
+						bg = "surface.opaque",
 						border_color = if selected then "accent" else "border",
 						border_width = 1,
 						align = "center",
@@ -715,7 +754,7 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 					}, {
 						ui.text(if selected then "✓" else "", {
 							key = "portal-card-check-glyph:" .. cand.id,
-							color = "accent.fg",
+							color = "text.strong",
 							font_size = 11,
 							font_weight = "bold",
 						}),
@@ -723,23 +762,24 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 				)
 			end
 
+			local source = { id = cand.id, request_id = state.request_id }
 			local card = ui.col({
 				key = "portal-card:" .. cand.id,
-				width = CARD_WIDTH,
+				width = card_width,
 				padding = 8,
 				gap = 8,
 				radius = card_radius,
-				bg = if selected then "accent.bg" elseif focused then "surface.raised" else "surface",
-				border_color = if selected then "accent" elseif focused then "accent" else "border",
-				border_width = if selected then 2 else 1,
+				bg = if selected then "accent.bg" elseif focused then "surface.raised" else "surface.opaque",
+				border_color = if selected or focused then "accent" else "border",
+				border_width = if focused then 2 else 1,
 				hover_border = "accent",
-				on_press = ui.action("select_candidate", { id = cand.id, index = idx }),
-				on_double_press = ui.action("confirm_candidate", { id = cand.id }),
+				on_press = ui.action("select_candidate", source),
+				on_double_press = ui.action("confirm_candidate", source),
 			}, {
 				preview_node,
 				ui.row({
 					key = "portal-card-footer:" .. cand.id,
-					width = THUMB_WIDTH,
+					width = thumb_width,
 					align = "center",
 					gap = 8,
 				}, meta_row_children),
@@ -751,13 +791,13 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 			body_children,
 			ui.scroll({
 				key = "portal-candidate-scroll",
-				width = INNER_WIDTH,
-				max_height = 420,
+				width = width,
+				max_height = grid_height,
 				axis = "vertical",
 			}, {
 				ui.grid({
 					key = "portal-candidate-grid",
-					width = INNER_WIDTH,
+					width = width,
 					columns = GRID_COLUMNS,
 					row_gap = GRID_GAP,
 					col_gap = GRID_GAP,
@@ -772,7 +812,7 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 			body_children,
 			ui.toggle({
 				key = "portal-persist-toggle",
-				width = INNER_WIDTH,
+				width = width,
 				label = "Remember this selection",
 				checked = state.persist,
 				on_change = ui.action("toggle_persist"),
@@ -780,19 +820,19 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 		)
 	end
 
-	table.insert(body_children, ui.separator({ key = "portal-footer-sep", width = INNER_WIDTH }))
+	table.insert(body_children, ui.separator({ key = "portal-footer-sep", width = width }))
 
 	local can_share = #state.selected_ids >= 1
 	local share_label = if state.multiple and #state.selected_ids > 1
 		then ("Share (" .. tostring(#state.selected_ids) .. ")")
 		else "Share"
-	local hint_text = if state.allow_monitors and state.allow_windows
-		then "Arrows navigate · Space select · Tab switch · Enter share · Esc cancel"
+	local hint_text = if width < 440 * scale then "Space select · Enter share"
+		elseif tabs then "Arrows navigate · Space select · Tab switch · Enter share · Esc cancel"
 		else "Arrows navigate · Space select · Enter share · Esc cancel"
 
 	local footer = ui.row({
 		key = "portal-footer",
-		width = INNER_WIDTH,
+		width = width,
 		align = "center",
 		justify = "space-between",
 		gap = 12,
@@ -821,8 +861,13 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 			ui.button({
 				key = "portal-share-btn",
 				label = share_label,
-				variant = "primary",
+				-- Keep the neutral button's high-contrast ink; indicate readiness with the fill and border.
+				variant = "default",
 				disabled = not can_share,
+				bg = if can_share then "accent.bg" else "surface.opaque",
+				border_color = if can_share then "accent" else "border.subtle",
+				hover_bg = "surface.raised",
+				opacity = if can_share then 1 else 0.85,
 				padding = { v = 6, h = 14 },
 				font_size = 12,
 				on_press = ui.action("confirm"),
@@ -833,8 +878,8 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 
 	return ui.col({
 		key = "kylver-portal-picker-modal",
-		width = INNER_WIDTH,
-		gap = 12,
+		width = width,
+		gap = SECTION_GAP,
 	}, body_children)
 end
 

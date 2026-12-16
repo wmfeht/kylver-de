@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use kylver_luau::{
-    ExtensionManager, HostBridge, HostResult, ModalCtx, ServiceDomain, UiCommand, ViewNode,
+    ActionRef, ExtensionManager, HostBridge, HostResult, ModalCtx, ServiceDomain, UiCommand,
+    ViewNode,
 };
 use serde_json::{Value, json};
 
@@ -310,6 +311,92 @@ fn portal_picker_single_select_keyboard_nav_thumbnails_and_persist_payload() {
         "expected portal.confirm(['req-single', ['mon:HDMI-A-1'], true]), calls={:?}",
         s.calls
     );
+}
+
+#[test]
+fn portal_picker_single_select_rejects_hidden_and_stale_card_actions() {
+    let bridge = Arc::new(PortalMockBridge::default());
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+    let id = "kylver.portal-picker";
+    let request = sample_request("req-tabs", Sources::Both, false, false);
+    mgr.on_modal_open(id, request, &ctx).expect("open");
+    press_key(&mut mgr, "Space");
+    press_key(&mut mgr, "Tab");
+    let tree = mgr.render_modal(id, &ctx).expect("windows tab");
+    assert_window_cards(&tree);
+    assert!(matches!(
+        find_node_by_key(&tree, "portal-share-btn"),
+        Some(ViewNode::Button { disabled: true, .. })
+    ));
+
+    // A queued click or double-click from the previous tab must not restore its selection.
+    for action in ["select_candidate", "confirm_candidate"] {
+        mgr.on_action(
+            id,
+            action,
+            json!({"request_id": "req-tabs", "id": "mon:DP-1"}),
+        )
+        .expect("deliver stale action");
+        press_key(&mut mgr, "Enter");
+    }
+    press_key(&mut mgr, "Space");
+    mgr.on_action(id, "confirm", json!({})).expect("share");
+    let state = bridge.lock_state();
+    let confirmations: Vec<_> = state
+        .calls
+        .iter()
+        .filter(|(domain, method, _)| *domain == ServiceDomain::Portal && method == "confirm")
+        .map(|(_, _, params)| params)
+        .collect();
+    assert_eq!(confirmations, [&json!(["req-tabs", ["win:101"], false])]);
+}
+
+#[test]
+fn portal_picker_queued_card_actions_cannot_approve_the_next_request() {
+    let bridge = Arc::new(PortalMockBridge::default());
+    for id in ["first", "next"] {
+        bridge.push_request(sample_request(id, Sources::Both, false, false));
+    }
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+    let id = "kylver.portal-picker";
+    mgr.on_modal_open(id, json!({}), &ctx).expect("open");
+    let first = mgr.render_modal(id, &ctx).expect("first request");
+    let [click, double_click] = monitor_actions(&first);
+    press_key(&mut mgr, "Escape");
+    for event in [click, double_click] {
+        mgr.on_action(id, &event.handler, event.payload.clone().expect("payload"))
+            .expect("replay queued action");
+        press_key(&mut mgr, "Enter");
+        let confirmed = bridge
+            .lock_state()
+            .calls
+            .iter()
+            .any(|(_, method, _)| method == "confirm");
+        assert!(!confirmed, "stale {} approved next request", event.handler);
+    }
+    let next = mgr.render_modal(id, &ctx).expect("second request");
+    let [_, current] = monitor_actions(&next);
+    mgr.on_action(
+        id,
+        &current.handler,
+        current.payload.clone().expect("payload"),
+    )
+    .expect("current double click");
+    assert!(bridge.lock_state().calls.iter().any(|(_, method, params)| {
+        method == "confirm" && *params == json!(["next", ["mon:DP-1"], false])
+    }));
+}
+
+fn monitor_actions(tree: &ViewNode) -> [&ActionRef; 2] {
+    let Some(ViewNode::Col { props, .. }) = find_node_by_key(tree, "portal-card:mon:DP-1") else {
+        panic!("missing monitor card");
+    };
+    [
+        props.events.on_press.as_ref().expect("select"),
+        props.events.on_double_press.as_ref().expect("confirm"),
+    ]
 }
 
 #[test]

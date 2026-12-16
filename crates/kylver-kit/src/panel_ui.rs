@@ -718,6 +718,11 @@ pub fn segmented_control_styled<S: 'static>(
 
     for (idx, opt) in options.iter().enumerate() {
         let active = idx == selected_index;
+        let ink = match (active, opt.disabled) {
+            (true, _) => active_ink,
+            (false, true) => c.text_muted,
+            (false, false) => c.text_base,
+        };
         let seg = el()
             .key(format!("{key}-{}", opt.id))
             .role("radio")
@@ -734,12 +739,7 @@ pub fn segmented_control_styled<S: 'static>(
             } else {
                 Color::TRANSPARENT
             })
-            .child(
-                text(opt.label)
-                    .font(seg_font)
-                    .color(if active { active_ink } else { c.text_muted })
-                    .truncate(),
-            );
+            .child(text(opt.label).font(seg_font).color(ink).truncate());
         let seg = if opt.disabled {
             seg.disabled(true)
         } else {
