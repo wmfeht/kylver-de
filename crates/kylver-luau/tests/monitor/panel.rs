@@ -69,29 +69,38 @@ fn monitor_changed_and_toggle_panel_sync_state() {
 }
 
 #[test]
+fn empty_canvas_and_orphan_drag_events_do_not_move_displays() {
+    assert_no_layout_change([
+        json!({ "phase": "move", "dx": 30, "dy": 10 }),
+        json!({ "phase": "up", "dx": 30, "dy": 10 }),
+        json!({ "phase": "down", "x": 2, "y": 2 }),
+        json!({ "phase": "move", "dx": 40, "dy": 58 }),
+        json!({ "phase": "up", "dx": 40, "dy": 58 }),
+    ]);
+}
+
+#[test]
 fn cancelled_arrangement_drag_does_not_apply_monitor_positions() {
+    assert_no_layout_change([
+        json!({ "phase": "down", "x": 40, "y": 60 }),
+        json!({ "phase": "move", "dx": 40, "dy": 30 }),
+        json!({ "phase": "up", "dx": 40, "dy": 30, "cancelled": true }),
+    ]);
+}
+
+fn assert_no_layout_change(events: impl IntoIterator<Item = Value>) {
     let bridge = Arc::new(MonitorMockBridge::new(
         MonitorMockState::mixed_three_outputs(),
     ));
     let mut mgr = load_monitor_extension(Arc::clone(&bridge));
     let before = render_panel_or_panic(&mut mgr, "eDP-1");
     bridge.clear_records();
-    for event in [
-        json!({ "phase": "down", "x": 40, "y": 60 }),
-        json!({ "phase": "move", "dx": 40, "dy": 30 }),
-        json!({ "phase": "up", "dx": 40, "dy": 30, "cancelled": true }),
-    ] {
+    for event in events {
         dispatch_or_panic(&mut mgr, "layout_drag", event);
     }
+    assert_eq!(monitor_writes(&bridge.lock_state()).next(), None);
     let after = render_panel_or_panic(&mut mgr, "eDP-1");
-    assert_eq!(after, before);
-    assert!(
-        bridge
-            .lock_state()
-            .service_calls
-            .iter()
-            .all(|(_, method, _)| method != "set_monitor")
-    );
+    assert!(after == before, "arrangement preview changed");
 }
 
 #[test]
@@ -139,15 +148,7 @@ fn existing_resolution_refresh_scale_rotation_and_layout_map_regression_free() {
     );
 
     let s = bridge.lock_state();
-    check_resolution_and_refresh(&s);
-
-    check_scale_and_rotation(&s);
-    assert!(s.service_calls.iter().any(|(dom, method, p)| {
-        *dom == ServiceDomain::Compositor
-            && method == "set_monitor"
-            && p.get("x").is_some()
-            && p.get("y").is_some()
-    }));
+    check_monitor_writes(&s);
     assert!(
         s.ui_commands
             .iter()
@@ -179,29 +180,18 @@ fn check_display_sections(mgr: &mut ExtensionManager) {
     assert!(has_key(&panel, "monitor_layout_canvas"));
 }
 
-fn check_resolution_and_refresh(s: &MonitorMockState) {
-    assert!(s.service_calls.iter().any(|(dom, method, p)| {
-        *dom == ServiceDomain::Compositor
-            && method == "set_monitor"
-            && p.get("width") == Some(&json!(1920))
-            && p.get("height") == Some(&json!(1200))
-    }));
-    assert!(s.service_calls.iter().any(|(dom, method, p)| {
-        *dom == ServiceDomain::Compositor
-            && method == "set_monitor"
-            && p.get("refresh_mhz") == Some(&json!(60_000))
-    }));
+fn monitor_writes(state: &MonitorMockState) -> impl Iterator<Item = &Value> {
+    state
+        .service_calls
+        .iter()
+        .filter(|(dom, method, _)| *dom == ServiceDomain::Compositor && method == "set_monitor")
+        .map(|(_, _, params)| params)
 }
 
-fn check_scale_and_rotation(s: &MonitorMockState) {
-    assert!(s.service_calls.iter().any(|(dom, method, p)| {
-        *dom == ServiceDomain::Compositor
-            && method == "set_monitor"
-            && p.get("scale_120") == Some(&json!(150))
-    }));
-    assert!(s.service_calls.iter().any(|(dom, method, p)| {
-        *dom == ServiceDomain::Compositor
-            && method == "set_monitor"
-            && p.get("transform") == Some(&json!(1))
-    }));
+fn check_monitor_writes(state: &MonitorMockState) {
+    assert!(monitor_writes(state).any(|p| p["width"] == 1920 && p["height"] == 1200));
+    assert!(monitor_writes(state).any(|p| p["refresh_mhz"] == 60_000));
+    assert!(monitor_writes(state).any(|p| p["scale_120"] == 150));
+    assert!(monitor_writes(state).any(|p| p["transform"] == 1));
+    assert!(monitor_writes(state).any(|p| p["x"].is_number() && p["y"].is_number()));
 }

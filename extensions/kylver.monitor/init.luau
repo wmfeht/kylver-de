@@ -885,8 +885,9 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 	end
 
 	if action_id == "select_monitor" and type(payload) == "table" and type(payload.index) == "number" then
-		state.selected_index = math.clamp(math.floor(payload.index), 1, math.max(1, #state.monitors))
-		state.rotate_menu_open = false
+		local index = math.clamp(math.floor(payload.index), 1, math.max(1, #state.monitors))
+		state.rotate_menu_open = payload.rotate == true and (index ~= state.selected_index or not state.rotate_menu_open)
+		state.selected_index = index
 		local mon = selected_monitor(state)
 		if mon ~= nil then
 			local ok_list, list: any = pcall(shell.compositor.brightness_list)
@@ -1250,57 +1251,37 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 		return
 	end
 
-	if action_id == "layout_press" and type(payload) == "table" then
-		if type(payload.x) == "number" and type(payload.y) == "number" then
-			local hit = LayoutMap.hit_test(state.monitors, state.canvas_width, state.canvas_height, payload.x, payload.y)
-			if hit ~= nil then
-				state.selected_index = hit
-				local mon = selected_monitor(state)
-				if mon ~= nil then
-					local ok_list, list: any = pcall(shell.compositor.brightness_list)
-					if not (ok_list and apply_brightness_list(state, list)) then
-						refresh_connector_brightness(state, mon.name)
-					end
-					sync_selected_brightness(state)
-				end
-			end
-		end
-		return
-	end
-
 	if action_id == "layout_drag" and type(payload) == "table" then
 		local phase = if type(payload.phase) == "string" then payload.phase else "move"
+		local session = state.drag_session
 		if phase == "down" or phase == "start" then
-			local session, next_idx = LayoutMap.begin_drag(
+			local started = LayoutMap.begin_drag(
 				state.monitors,
-				state.selected_index,
 				state.canvas_width,
 				state.canvas_height,
 				payload.x,
 				payload.y
 			)
-			state.drag_session = session
-			state.selected_index = next_idx
+			state.drag_session = started
+			if started ~= nil then
+				state.selected_index = started.monitor_index
+				sync_selected_brightness(state)
+			end
+		elseif session == nil then
+			return
 		elseif payload.cancelled == true or phase == "cancel" then
-			LayoutMap.cancel_drag(state.monitors, state.drag_session)
+			LayoutMap.cancel_drag(state.monitors, session)
 			state.drag_session = nil
 		else
 			local dx = if type(payload.dx) == "number" then payload.dx else 0
 			local dy = if type(payload.dy) == "number" then payload.dy else 0
 			local finalize = phase == "up" or phase == "end"
-			LayoutMap.apply_drag_session(
-				state.monitors,
-				state.drag_session,
-				state.selected_index,
-				state.canvas_width,
-				state.canvas_height,
-				dx,
-				dy,
-				finalize
-			)
+			local applied = LayoutMap.apply_drag_session(state.monitors, session, dx, dy, finalize)
 			if finalize then
 				state.drag_session = nil
-				apply_layout_positions(state)
+				if applied then
+					apply_layout_positions(state)
+				end
 			end
 		end
 		return

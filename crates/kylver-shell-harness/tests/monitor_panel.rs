@@ -55,7 +55,7 @@ fn check_scroll(mut harness: HeadlessHarness, edge: BarEdge, height: f32) {
         |panel: &mut HeadlessHarness| panel.scroll_point(x + w / 2.0, y + h / 2.0, 0.0, -420.0);
     scroll(&mut harness);
     assert_visible(&harness, "monitor_layout_canvas");
-    assert!(harness.secondary_click_key("luau:kylver.monitor:monitor_layout_canvas"));
+    assert!(harness.secondary_click_key("luau:kylver.monitor:monitor_layout_box_2"));
     scroll(&mut harness);
     assert_eq!(card(&harness), [x, y, w, h]);
     assert_eq!(element(&harness, "monitor_hero").visible[3], 0.0);
@@ -68,6 +68,10 @@ fn check_scroll(mut harness: HeadlessHarness, edge: BarEdge, height: f32) {
         assert_visible(&harness, key);
     }
     assert!(harness.click_key("luau:kylver.monitor:rotate:3"));
+    let snapshot = harness.hub().snapshot();
+    let outputs = snapshot.compositor.outputs();
+    assert_eq!(outputs[0].transform, 0);
+    assert_eq!(outputs[1].transform, 3);
     assert!(
         harness
             .element_rect("luau:kylver.monitor:rotation_menu")
@@ -89,6 +93,21 @@ fn scroll_to_arrangement_and_open_rotation_on_either_edge() {
 }
 
 #[test]
+fn dragging_from_canvas_padding_onto_a_display_leaves_the_fixture_intact() {
+    let mut harness = popup(FixtureProfile::Stress, BarEdge::Top, (1280.0, 720.0));
+    let [x, y, w, h] = card(&harness);
+    harness.scroll_point(x + w / 2.0, y + h / 2.0, 0.0, -420.0);
+    let [left, top, _, _] = element(&harness, "monitor_layout_canvas").rect;
+    let [bx, by, bw, bh] = element(&harness, "monitor_layout_box_2").rect;
+    let before = harness.hub().snapshot();
+    harness.drag_points(left + 4.0, top + 4.0, bx + bw / 2.0, by + bh / 2.0);
+    assert_eq!(
+        harness.hub().snapshot().compositor.outputs(),
+        before.compositor.outputs()
+    );
+}
+
+#[test]
 fn dragging_the_second_display_in_the_scrolled_canvas_selects_and_moves_it() {
     let mut harness = popup(FixtureProfile::Stress, BarEdge::Bottom, (1280.0, 720.0));
     let [x, y, w, h] = card(&harness);
@@ -96,7 +115,12 @@ fn dragging_the_second_display_in_the_scrolled_canvas_selects_and_moves_it() {
     let [left, top, width, height] = element(&harness, "monitor_layout_box_2").rect;
     let cx = left + width / 2.0;
     let cy = top + height / 2.0;
+    let before = harness.hub().snapshot();
     harness.drag_points(cx, cy, cx, cy + 32.0);
+    let after = harness.hub().snapshot();
+    let outputs = after.compositor.outputs();
+    assert_eq!(outputs[0], before.compositor.outputs()[0]);
+    assert!(outputs[1].y > before.compositor.outputs()[1].y);
     assert!(element(&harness, "monitor_layout_box_2").rect[1] > top);
     assert!(
         harness
