@@ -1,5 +1,6 @@
 mod appearance;
 mod footer;
+mod layout;
 mod swatches;
 mod transparency;
 
@@ -76,13 +77,14 @@ fn render_component(
     dispatcher: ShellDispatcher,
 ) -> CpuPanelRuntime<ComponentHost> {
     comp.on_context(&ctx);
+    let (size, scale) = (ctx.logical_size, ctx.scale);
     let host = ComponentHost::new(Box::new(comp), ctx, dispatcher);
     let mut rt = CpuPanelRuntime::new(
         START_MENU_ID,
         host,
         |host, cx| host.component.view(&host.ctx, cx),
-        VIEWPORT,
-        1.0,
+        size,
+        scale,
     )
     .expect("component host runtime");
     let _ = rt

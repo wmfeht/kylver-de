@@ -3,13 +3,12 @@ use kylver_kit::look::KylverLook;
 use kylver_kit::scrollbar::bounded_scroll_with_bar;
 use kylver_services::LauncherLayout;
 use kylver_services::launcher::{AppBadge, LauncherActionKind, RecentFile};
-use rune::{
-    Cursor, El, PointerEvent, PointerPress, ScrollSpec, TextStyle, Tx, col, row, spacer, text,
-};
+use rune::{Cursor, El, PointerEvent, PointerPress, TextStyle, Tx, col, row, spacer, text};
 
 use super::{
-    RenderMode, app_icon_tile, apply_row_selection, badge_pill, control_surface_fill, radius_px,
-    recent_file_icon, scaled_font, short_badge_label, startmenu_bar_look, theme_palette_swatch_el,
+    RenderMode, app_icon_tile, apply_row_selection, badge_pill, content_viewport,
+    control_surface_fill, radius_px, recent_file_icon, scaled_font, short_badge_label,
+    startmenu_bar_look, theme_palette_swatch_el,
 };
 use crate::start_menu::state::{
     ContextMenuOrigin, HomeFocus, MENU_VIEWPORT_KEY, StartMenuState, TreeRow, TreeRowKind,
@@ -28,7 +27,7 @@ pub(super) fn menu_column(state: &StartMenuState, look: &KylverLook, mode: Rende
     let list_col = menu_rows(state, look, mode);
     let scrolled = match mode {
         RenderMode::Interactive => menu_viewport(state, look, list_col),
-        RenderMode::Component => list_col,
+        RenderMode::Component => content_viewport(MENU_VIEWPORT_KEY, list_col),
     };
     let col_width = match state.config.layout {
         LauncherLayout::StartMenu => MENU_COL_WIDTH,
@@ -78,14 +77,10 @@ fn folder_header(state: &StartMenuState, look: &KylverLook) -> El {
         format!("{count} items")
     };
 
-    row()
-        .w_full()
+    super::column_header(look)
         .pl(10.0)
         .pr(16.0)
-        .pt(12.0)
-        .pb(9.0)
         .gap(8.0)
-        .items_center()
         .child(back_btn)
         .child(spacer())
         .child(
@@ -123,14 +118,11 @@ fn menu_header(look: &KylverLook, mode: RenderMode) -> El {
         )
         .child(look.icon_el(IconName::ChevronRight, 12.0, kit.c.icon_muted));
 
-    row()
-        .w_full()
+    super::column_header(look)
         .px(16.0)
-        .pt(14.0)
-        .pb(10.0)
-        .items_center()
         .child(
             text("KYLVER")
+                .key("startmenu-menu-heading")
                 .font(scaled_font(look, look.ty.heading))
                 .color(kit.c.text_weak),
         )
@@ -140,11 +132,12 @@ fn menu_header(look: &KylverLook, mode: RenderMode) -> El {
 
 fn menu_rows(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El {
     let kit = &look.kit;
-    let mut list_col = col().key("startmenu-menu-rows").w_full();
-    if mode == RenderMode::Component {
-        list_col = list_col.grow(1.0).shrink().min_h(0.0);
-    }
-    list_col = list_col.px(8.0).pb(12.0).gap(2.0);
+    let mut list_col = col()
+        .key("startmenu-menu-rows")
+        .w_full()
+        .px(8.0)
+        .pb(12.0)
+        .gap(2.0);
 
     if state.tree_rows.is_empty() {
         list_col = list_col.child(
@@ -169,20 +162,11 @@ fn menu_rows(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El 
 }
 
 fn menu_viewport(state: &StartMenuState, look: &KylverLook, list_col: El) -> El {
-    let viewport = col()
-        .key(MENU_VIEWPORT_KEY)
+    let viewport = content_viewport(MENU_VIEWPORT_KEY, list_col)
         .role("listbox")
         .label("Kylver menu")
-        .w_full()
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
         .on_scroll_offset(state.menu_bar.watch())
-        .preserve_focus_on_press(true)
-        .child(list_col);
+        .preserve_focus_on_press(true);
 
     bounded_scroll_with_bar::<StartMenuState>(
         viewport,

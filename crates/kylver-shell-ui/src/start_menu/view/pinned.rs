@@ -3,15 +3,12 @@ use kylver_kit::look::KylverLook;
 use kylver_kit::scrollbar::bounded_scroll_with_bar;
 use kylver_services::PinnedLayout;
 use kylver_services::launcher::{AppBadge, MenuKind};
-use rune::{
-    Color, Cursor, El, PointerEvent, PointerPress, ScrollSpec, TextStyle, Tx, col, row, spacer,
-    text,
-};
+use rune::{Color, Cursor, El, PointerEvent, PointerPress, TextStyle, Tx, col, row, spacer, text};
 use rune_kit::TableStyle;
 
 use super::{
-    RenderMode, app_icon_tile, apply_row_selection, muted_pill_fill, radius_px, scaled_font,
-    startmenu_bar_look,
+    RenderMode, app_icon_tile, apply_row_selection, content_viewport, muted_pill_fill, radius_px,
+    scaled_font, startmenu_bar_look,
 };
 use crate::start_menu::state::{
     ContextMenuOrigin, HomeFocus, PINNED_VIEWPORT_KEY, PinnedTile, StartMenuState, monogram_for,
@@ -27,7 +24,7 @@ pub(super) fn pinned_column(state: &StartMenuState, look: &KylverLook, mode: Ren
     let body_area = if state.pinned_tiles.is_empty() {
         empty_pins(look)
     } else if mode == RenderMode::Component {
-        pinned_grid(state, look, mode)
+        content_viewport(PINNED_VIEWPORT_KEY, pinned_grid(state, look, mode))
     } else if state.config.pinned_layout == PinnedLayout::List {
         pinned_viewport(state, look, "listbox", pinned_list(state, look))
     } else {
@@ -54,14 +51,11 @@ fn pinned_header(state: &StartMenuState, look: &KylverLook) -> El {
         format!("{pin_count} · Alt 1-9")
     };
 
-    row()
-        .w_full()
+    super::column_header(look)
         .px(16.0)
-        .pt(14.0)
-        .pb(10.0)
-        .items_center()
         .child(
             text("PINNED")
+                .key("startmenu-pinned-heading")
                 .font(scaled_font(look, look.ty.heading))
                 .color(kit.c.text_weak),
         )
@@ -126,20 +120,11 @@ fn pinned_viewport(
     role: &'static str,
     content: El,
 ) -> El {
-    let viewport = col()
-        .key(PINNED_VIEWPORT_KEY)
+    let viewport = content_viewport(PINNED_VIEWPORT_KEY, content)
         .role(role)
         .label("Pinned applications and shortcuts")
-        .w_full()
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
         .on_scroll_offset(state.pinned_bar.watch())
-        .preserve_focus_on_press(true)
-        .child(content);
+        .preserve_focus_on_press(true);
 
     bounded_scroll_with_bar::<StartMenuState>(
         viewport,
@@ -152,17 +137,19 @@ fn pinned_viewport(
 }
 
 fn pinned_grid(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El {
-    let mut grid_col = col().key("startmenu-pinned-rows").w_full();
-    if mode == RenderMode::Component {
-        grid_col = grid_col.grow(1.0).shrink().min_h(0.0);
-    }
-    grid_col = grid_col.px(16.0).pb(8.0).gap(PIN_TILE_GAP);
+    let mut grid_col = col()
+        .key("startmenu-pinned-rows")
+        .w_full()
+        .px(16.0)
+        .pb(8.0)
+        .gap(PIN_TILE_GAP);
 
     let cols = state.pinned_cols();
     for (row_idx, chunk) in state.pinned_tiles.chunks(cols).enumerate() {
         let mut tile_row = row()
             .key(format!("startmenu-pinned-row-{row_idx}"))
             .w_full()
+            .justify_center()
             .gap(PIN_TILE_GAP);
 
         for (col_idx, tile) in chunk.iter().enumerate() {

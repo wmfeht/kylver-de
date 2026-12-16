@@ -3,15 +3,12 @@ use kylver_kit::look::KylverLook;
 use kylver_kit::scrollbar::bounded_scroll_with_bar;
 use kylver_services::ThemePaletteSummary;
 use kylver_services::launcher::{AppBadge, DisplayRow, LauncherActionKind, MenuKind};
-use rune::{
-    Cursor, El, Family, PointerEvent, PointerPress, ScrollSpec, TextStyle, Tx, col, row, spacer,
-    text,
-};
+use rune::{Cursor, El, Family, PointerEvent, PointerPress, TextStyle, Tx, col, row, spacer, text};
 
 use super::{
-    RenderMode, app_icon_tile, apply_row_selection, badge_pill, control_surface_fill,
-    muted_pill_fill, radius_px, recent_file_icon, scaled_font, short_badge_label,
-    startmenu_bar_look, theme_palette_swatch_el,
+    RenderMode, app_icon_tile, apply_row_selection, badge_pill, content_viewport,
+    control_surface_fill, muted_pill_fill, radius_px, recent_file_icon, scaled_font,
+    short_badge_label, startmenu_bar_look, theme_palette_swatch_el,
 };
 use crate::readable_accent_ink;
 use crate::start_menu::state::{
@@ -38,12 +35,8 @@ impl Lists<'_> {
         }
     }
 
-    fn rows(&self, key: &'static str) -> El {
-        let list = col().key(key).w_full();
-        match self.mode {
-            RenderMode::Component => list.grow(1.0).shrink().min_h(0.0),
-            RenderMode::Interactive => list,
-        }
+    fn rows(key: &'static str) -> El {
+        col().key(key).w_full().px(12.0).gap(2.0)
     }
 
     pub(super) fn browse(&self, breadcrumbs: &[String]) -> El {
@@ -76,11 +69,7 @@ impl Lists<'_> {
             );
         }
 
-        let mut list_col = self
-            .rows("startmenu-browse-rows")
-            .px(12.0)
-            .pb(12.0)
-            .gap(2.0);
+        let mut list_col = Self::rows("startmenu-browse-rows").pb(12.0);
         for (idx, item) in self.visible_rows(&state.browse_rows).iter().enumerate() {
             list_col = list_col.child(self.display_row(item, idx, ListRowTarget::Browse));
         }
@@ -101,7 +90,7 @@ impl Lists<'_> {
             return search_empty_state(state.is_command_mode(), look);
         }
 
-        let mut list_col = self.rows("startmenu-search-rows").px(12.0).py(8.0).gap(2.0);
+        let mut list_col = Self::rows("startmenu-search-rows").py(8.0);
         let mut last_section: Option<SearchSection> = None;
         for (idx, SearchRow { section, row }) in
             self.visible_rows(&state.search_rows).iter().enumerate()
@@ -117,26 +106,16 @@ impl Lists<'_> {
     }
 
     fn viewport(&self, label: &'static str, content: El) -> El {
+        let key = LIST_VIEWPORT_KEY;
+        let viewport = content_viewport(key, content).role("listbox").label(label);
         if self.mode == RenderMode::Component {
-            return content;
+            return viewport;
         }
         let state = self.state;
         let look = self.look;
-        let key = LIST_VIEWPORT_KEY;
-        let viewport = col()
-            .key(key)
-            .role("listbox")
-            .label(label)
-            .w_full()
-            .grow(1.0)
-            .shrink()
-            .min_h(0.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
+        let viewport = viewport
             .on_scroll_offset(state.list_bar.watch())
-            .preserve_focus_on_press(true)
-            .child(content);
+            .preserve_focus_on_press(true);
 
         bounded_scroll_with_bar::<StartMenuState>(
             viewport,
