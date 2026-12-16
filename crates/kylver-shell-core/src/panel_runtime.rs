@@ -52,7 +52,8 @@ pub enum PanelRuntimeError {
 /// glyph atlas and RGBA8 image atlas dirty-row tracking.
 pub struct CpuPanelRuntime<S: 'static> {
     panel_id: String,
-    runtime: Runtime<S>,
+    // Mounting multiple panels can otherwise exhaust a default thread stack.
+    runtime: Box<Runtime<S>>,
     ring: ShmRingWriter,
     ring_needs_reattach: bool,
     next_slot: usize,
@@ -115,7 +116,7 @@ impl<S: 'static> CpuPanelRuntime<S> {
         let panel_id = panel_id.into();
         let viewport = Viewport::INITIAL.updated(logical_size, scale);
         let env = Env::new(true, viewport.scale);
-        let mut runtime = Runtime::new(state, view, viewport.logical_size, env);
+        let mut runtime = Box::new(Runtime::new(state, view, viewport.logical_size, env));
         // Keep glyph rasterization 100% CPU-side (`rt.text.atlas.data`), zero GPU init.
         runtime.set_font_smoothing(FontSmoothing::Off);
         runtime.set_transparent(true);

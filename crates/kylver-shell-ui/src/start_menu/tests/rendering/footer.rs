@@ -233,8 +233,8 @@ fn check_hover_and_press(menu: &mut MenuPanel, key: &str, style: FooterButtonSty
     menu.panel
         .on_pointer_button(cx, cy, PointerButton::Primary, true);
     settle_button(menu);
-    let pressed = find_rect_instance(menu.panel.cpu_runtime().instances(), rect)
-        .expect("pressed footer button must paint pressed rect");
+    // The press scale changes the presented bounds relative to the resting button.
+    let pressed = painted_rect(menu.panel.cpu_runtime(), key);
     check_color(
         pressed.fill,
         style.press_fill,

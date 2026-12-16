@@ -421,7 +421,11 @@ mod tests {
         assert_eq!(atlas.pages[0].height, IMAGE_ATLAS_SIZE);
         assert!(atlas.pages[2].is_active());
         assert_eq!(atlas.pages[2].width, IMAGE_ATLAS_SIZE);
-        assert_eq!(atlas.pages[2].height, 64);
+        // Rune reserves a full shelf after the first page fills. Check the
+        // mirrored rows independently of that allocation policy.
+        let rows = IMAGE_ATLAS_SIZE as usize * 64 * 4;
+        assert!(atlas.pages[2].height >= 64);
+        assert!(atlas.pages[2].data()[..rows].iter().all(|&b| b == 0x55));
 
         // Clearing all pages empties the atlas cleanly.
         assert!(
