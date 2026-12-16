@@ -487,12 +487,13 @@ local function apply_monitor_snapshot(state: MonitorState, raw: any)
 			for _, mon in ipairs(state.monitors) do
 				local existing = state.brightness_by_output[mon.name]
 				if mon.internal or (existing ~= nil and existing.backend == "sysfs") then
-					store_output_brightness(state, mon.name, {
-						available = bl.available,
-						percent = bl.percent,
-						backend = if bl.available then "sysfs" else "unavailable",
-						device = bl.device,
-					})
+					-- Night Light updates can lack a primary backlight even when this
+					-- connector is controllable. Keep the slider under the pointer.
+					if not bl.available and existing ~= nil and existing.available then
+						refresh_connector_brightness(state, mon.name)
+					else
+						store_output_brightness(state, mon.name, bl)
+					end
 					matched_internal = true
 				end
 			end
@@ -1269,7 +1270,7 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 
 	if action_id == "layout_drag" and type(payload) == "table" then
 		local phase = if type(payload.phase) == "string" then payload.phase else "move"
-		if phase == "start" then
+		if phase == "down" or phase == "start" then
 			local session, next_idx = LayoutMap.begin_drag(
 				state.monitors,
 				state.selected_index,
@@ -1280,13 +1281,13 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 			)
 			state.drag_session = session
 			state.selected_index = next_idx
-		elseif phase == "cancel" then
+		elseif payload.cancelled == true or phase == "cancel" then
 			LayoutMap.cancel_drag(state.monitors, state.drag_session)
 			state.drag_session = nil
 		else
 			local dx = if type(payload.dx) == "number" then payload.dx else 0
 			local dy = if type(payload.dy) == "number" then payload.dy else 0
-			local finalize = (phase == "end")
+			local finalize = phase == "up" or phase == "end"
 			LayoutMap.apply_drag_session(
 				state.monitors,
 				state.drag_session,

@@ -53,6 +53,8 @@ export type MonitorState = {
 
 local Panel = {}
 
+local SECTION_INSET = 8
+
 Panel.TEXT_SIZE_STOPS = { 9, 10, 11, 12, 14, 16, 20 }
 Panel.NIGHT_LIGHT_MIN_K = 2500
 Panel.NIGHT_LIGHT_MAX_K = 6500
@@ -326,8 +328,8 @@ end
 
 function Panel.render(state: MonitorState, panel_ctx: any): any
 	local mon = state.monitors[state.selected_index] or state.monitors[1]
-	local raw_width = if panel_ctx and panel_ctx.width and panel_ctx.width > 0 then panel_ctx.width else 336
-	local inner_width = math.max(200, raw_width)
+	local inner_width = if panel_ctx and panel_ctx.width and panel_ctx.width > 0 then panel_ctx.width else 336
+	local section_width = math.max(0, inner_width - 2 * SECTION_INSET)
 	state.canvas_width = inner_width
 
 	if mon == nil then
@@ -467,6 +469,7 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 				}),
 				ui.slider({
 					key = "brightness_slider:" .. mon.name,
+					tooltip = "Brightness for " .. mon.name,
 					width = inner_width,
 					min = 0,
 					max = 100,
@@ -503,9 +506,8 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 		end
 
 		if #controllable >= 2 then
-			local multi_inner_w = math.max(160, inner_width - 18)
 			local multi_rows: { any } = {
-				ui.row({ width = multi_inner_w, align = "center", justify = "space-between" }, {
+				ui.row({ width = section_width, align = "center", justify = "space-between" }, {
 					ui.text("All Displays", { font_size = 11, font_weight = "medium" }),
 					ui.text(string.format("%d controllable", #controllable), {
 						font_size = 10,
@@ -536,8 +538,8 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 				end
 				table.insert(
 					multi_rows,
-					ui.col({ key = "multi_brightness_row:" .. item.mon.name, width = multi_inner_w, gap = 2 }, {
-						ui.row({ width = multi_inner_w, align = "center", justify = "space-between" }, {
+					ui.col({ key = "multi_brightness_row:" .. item.mon.name, width = section_width, gap = 2 }, {
+						ui.row({ width = section_width, align = "center", justify = "space-between" }, {
 							ui.row({ align = "center", gap = 6 }, label_parts),
 							ui.text(string.format("%d%%", item.percent), {
 								key = "multi_brightness_value:" .. item.mon.name,
@@ -547,7 +549,8 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 						}),
 						ui.slider({
 							key = "multi_brightness_slider:" .. item.mon.name,
-							width = multi_inner_w,
+							tooltip = "All Displays: Brightness for " .. item.mon.name,
+							width = section_width,
 							min = 0,
 							max = 100,
 							step = 1,
@@ -563,7 +566,7 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 				ui.col({
 					key = "multi_monitor_brightness_section",
 					width = inner_width,
-					padding = { v = 6, h = 8 },
+					padding = { v = 6, h = SECTION_INSET },
 					gap = 6,
 					bg = "surface.raised",
 					border_color = "border.muted",
@@ -605,19 +608,15 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 			else "Off"
 		local nl_desc = if is_yielded
 			then string.format("%s · Yielded to gamma client", mode_tag)
-			elseif nl_enabled and nl.active then string.format("%s · %dK", mode_tag, eff_k)
-			elseif nl_enabled and (nl.mode == "auto-solar" or nl.mode == "schedule") then string.format(
-				"%s · Standby",
-				mode_tag
-			)
-			elseif nl_enabled then string.format("%s · %dK", mode_tag, target_k)
-			else "Off · 6500K"
+			elseif not nl_enabled then "Off · 6500K"
+			elseif nl.active and eff_k ~= target_k then string.format("%s · %dK", mode_tag, eff_k)
+			elseif not nl.active and (nl.mode == "auto-solar" or nl.mode == "schedule") then mode_tag .. " · Standby"
+			else mode_tag
 
-		local nl_inner_w = math.max(160, inner_width - 18)
 		local nl_children: { any } = {
 			ui.toggle({
 				key = "night_light_toggle",
-				width = nl_inner_w,
+				width = section_width,
 				label = "Night Light",
 				description = nl_desc,
 				checked = nl_enabled,
@@ -628,7 +627,7 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 		if nl_enabled then
 			table.insert(
 				nl_children,
-				ui.row({ width = nl_inner_w, align = "center", justify = "space-between" }, {
+				ui.row({ width = section_width, align = "center", justify = "space-between" }, {
 					ui.text(
 						if nl.mode == "auto-solar" then "Warmth · Auto Solar" else "Warmth",
 						{ font_size = 11, font_weight = "medium", color = "text.muted" }
@@ -644,12 +643,12 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 				nl_children,
 				ui.slider({
 					key = "night_light_temp_slider",
-					width = nl_inner_w,
+					tooltip = "Night Light temperature",
+					width = section_width,
 					min = Panel.NIGHT_LIGHT_MIN_K,
 					max = Panel.NIGHT_LIGHT_MAX_K,
 					step = Panel.NIGHT_LIGHT_STEP_K,
 					value = target_k,
-					unit = "K",
 					ticks = NIGHT_LIGHT_TICKS,
 					on_change = "night_light_temp_change",
 					on_commit = "night_light_temp_commit",
@@ -657,7 +656,7 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 			)
 
 			local preset_gap = 6
-			local preset_w = (nl_inner_w - preset_gap * (#NIGHT_LIGHT_PRESETS - 1)) / #NIGHT_LIGHT_PRESETS
+			local preset_w = (section_width - preset_gap * (#NIGHT_LIGHT_PRESETS - 1)) / #NIGHT_LIGHT_PRESETS
 			local preset_btns: { any } = {}
 			for _, preset in ipairs(NIGHT_LIGHT_PRESETS) do
 				table.insert(
@@ -678,7 +677,7 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 			end
 			table.insert(
 				nl_children,
-				ui.row({ key = "night_light_presets", width = nl_inner_w, gap = preset_gap }, preset_btns)
+				ui.row({ key = "night_light_presets", width = section_width, gap = preset_gap }, preset_btns)
 			)
 		end
 
@@ -687,7 +686,7 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 			ui.col({
 				key = "night_light_section",
 				width = inner_width,
-				padding = { v = 6, h = 8 },
+				padding = { v = 6, h = SECTION_INSET },
 				gap = 6,
 				bg = "surface.raised",
 				border_color = if nl_enabled and nl.active then "accent" else "border.muted",
@@ -715,6 +714,7 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 			}),
 			ui.slider({
 				key = "text_size_slider",
+				tooltip = "Text Size",
 				width = inner_width,
 				min = 1,
 				max = #Panel.TEXT_SIZE_STOPS,
@@ -922,10 +922,10 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 		)
 	end
 
+	-- The popup viewport clips and scrolls this column at its natural height.
 	return ui.col({
 		key = "monitor_panel_root",
 		width = inner_width,
-		max_height = 860,
 		gap = 10,
 		on_key = "panel_key",
 	}, children)

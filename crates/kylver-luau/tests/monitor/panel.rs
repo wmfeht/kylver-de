@@ -69,6 +69,32 @@ fn monitor_changed_and_toggle_panel_sync_state() {
 }
 
 #[test]
+fn cancelled_arrangement_drag_does_not_apply_monitor_positions() {
+    let bridge = Arc::new(MonitorMockBridge::new(
+        MonitorMockState::mixed_three_outputs(),
+    ));
+    let mut mgr = load_monitor_extension(Arc::clone(&bridge));
+    let before = render_panel_or_panic(&mut mgr, "eDP-1");
+    bridge.clear_records();
+    for event in [
+        json!({ "phase": "down", "x": 40, "y": 60 }),
+        json!({ "phase": "move", "dx": 40, "dy": 30 }),
+        json!({ "phase": "up", "dx": 40, "dy": 30, "cancelled": true }),
+    ] {
+        dispatch_or_panic(&mut mgr, "layout_drag", event);
+    }
+    let after = render_panel_or_panic(&mut mgr, "eDP-1");
+    assert_eq!(after, before);
+    assert!(
+        bridge
+            .lock_state()
+            .service_calls
+            .iter()
+            .all(|(_, method, _)| method != "set_monitor")
+    );
+}
+
+#[test]
 fn existing_resolution_refresh_scale_rotation_and_layout_map_regression_free() {
     let bridge = Arc::new(MonitorMockBridge::new(
         MonitorMockState::mixed_three_outputs(),
@@ -94,7 +120,7 @@ fn existing_resolution_refresh_scale_rotation_and_layout_map_regression_free() {
     dispatch_or_panic(
         &mut mgr,
         "layout_drag",
-        json!({ "phase": "start", "x": 40, "y": 60 }),
+        json!({ "phase": "down", "x": 40, "y": 60 }),
     );
     dispatch_or_panic(
         &mut mgr,
@@ -104,7 +130,7 @@ fn existing_resolution_refresh_scale_rotation_and_layout_map_regression_free() {
     dispatch_or_panic(
         &mut mgr,
         "layout_drag",
-        json!({ "phase": "end", "dx": 20, "dy": 0 }),
+        json!({ "phase": "up", "dx": 20, "dy": 0 }),
     );
     dispatch_or_panic(
         &mut mgr,
