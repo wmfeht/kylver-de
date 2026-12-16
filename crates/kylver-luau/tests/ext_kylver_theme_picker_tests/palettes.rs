@@ -40,16 +40,16 @@ fn assert_bar_widget(node: &ViewNode, expect_vertical: bool) {
     assert_eq!(props.events.key.as_deref(), Some("theme-picker-bar-widget"));
     assert_eq!(
         props.events.tooltip.as_deref(),
-        Some("Theme Picker — Tokyo Night")
+        Some("Theme Picker — Tokyo Night, active")
     );
     assert!(props.events.on_press.is_some());
 
     match find_node_by_key(node, "theme-picker-bar-icon") {
         Some(ViewNode::Icon {
-            source: IconSource::Glyph(glyph),
+            source: IconSource::Named(name),
             ..
-        }) => assert_eq!(glyph, "󰏘"),
-        other => panic!("expected palette glyph icon in bar widget, got {other:?}"),
+        }) => assert_eq!(name, "palette"),
+        other => panic!("expected palette icon in bar widget, got {other:?}"),
     }
 }
 
@@ -192,6 +192,35 @@ fn palette_themes() -> Vec<Value> {
             }
         }),
     ]
+}
+
+#[test]
+fn printable_navigation_letters_start_filters_and_enter_applies_the_indicated_theme() {
+    let bridge = Arc::new(ThemeMockBridge::new(palette_themes()));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+    open_theme_picker(&mut mgr, &ctx);
+    type_filter(&mut mgr, &["h"]);
+    assert_eq!(ipc_status(&mut mgr, "theme-picker")["filter"], "h");
+    press(&mut mgr, "ArrowRight");
+    assert_selected(&mut mgr, "kylver-light");
+    press(&mut mgr, "Escape");
+    press(&mut mgr, "Home");
+
+    type_filter(&mut mgr, &["l", "i", "g", "h", "t"]);
+    let status = ipc_status(&mut mgr, "theme-picker");
+    assert_eq!(status["filter"], "light");
+    assert_eq!(status["filtered"], 1);
+    assert_eq!(status["selected_slug"], "kylver-light");
+    let tree = render_theme_modal(&mut mgr, &ctx);
+    assert!(find_node_by_key(&tree, "theme-card:kylver-light").is_some());
+    assert!(find_node_by_key(&tree, "theme-card:tokyo-night").is_none());
+    press(&mut mgr, "Enter");
+    assert_eq!(
+        bridge.theme_calls("apply"),
+        vec![status["selected_slug"].clone()]
+    );
+    assert_closed(&bridge, "apply");
 }
 
 #[test]

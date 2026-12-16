@@ -12,6 +12,22 @@ use super::{
     resolve_named_icon,
 };
 
+// Custom controls such as picker cards have no text label field. Use their
+// tooltip just like bar icon buttons, including passive marks in a dot rail.
+fn label_container(node: El, render: NodeRenderCtx<'_>, children: &[ViewNode]) -> El {
+    let events = &render.props.events;
+    let Some(label) = events.tooltip.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return node;
+    };
+    if events.on_press.is_some() {
+        node.label(label)
+    } else if children.is_empty() {
+        node.role("img").label(label)
+    } else {
+        node
+    }
+}
+
 pub(super) fn container<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNode) -> El {
     let (mut container, children, suffix) = match node {
         ViewNode::Row { children, .. } => (row(), children, "r"),
@@ -44,7 +60,7 @@ pub(super) fn container<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &Vie
         container = container.child(render_node_inner::<S>(child, ctx, &child_path));
     }
 
-    render.apply::<S>(container)
+    render.apply::<S>(label_container(container, render, children))
 }
 
 pub(super) fn stack<S: LuauHostTarget>(render: NodeRenderCtx<'_>, children: &[ViewNode]) -> El {
@@ -62,7 +78,7 @@ pub(super) fn stack<S: LuauHostTarget>(render: NodeRenderCtx<'_>, children: &[Vi
         }
         container = container.child(child_el);
     }
-    render.apply::<S>(container)
+    render.apply::<S>(label_container(container, render, children))
 }
 
 pub(super) fn grid<S: LuauHostTarget>(

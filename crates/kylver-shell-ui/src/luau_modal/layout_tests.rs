@@ -175,6 +175,15 @@ fn check_picker_layout(harness: &mut ModalLayoutHarness, tag: &str, size: (f32, 
         harness.settle_and_step();
         let frame_rect = harness.element_rect(frame_key);
         let stage_rect = harness.element_rect(stage_key);
+        if tag == "1080p@1x" {
+            let instances = &harness.runtime.runtime().instances;
+            assert!(
+                instances.iter().any(|instance| {
+                    rune::render::unpack_fade(instance.fade).0 == [96.0, 0.0, 96.0, 0.0]
+                }),
+                "{modal_id} must paint both horizontal fades"
+            );
+        }
 
         assert_centered_in_viewport(&format!("{modal_id} frame ({tag})"), frame_rect, size, 1.5);
         assert!(
@@ -248,6 +257,56 @@ fn wallpaper_and_theme_pickers_are_centered_across_standard_and_hidpi_viewports(
     }
 
     hub.stop();
+}
+
+#[test]
+fn compact_theme_picker_keeps_named_choices_and_rail_inside_its_height_budget() {
+    let bridge = Arc::new(PickerMockBridge::populated());
+    let mut mgr = ExtensionManager::with_dirs(bridge, Some(bundled_extensions_dir()), None);
+    assert!(mgr.discover_and_load().is_empty());
+    let (tx, _rx) = mpsc::channel();
+    let dispatcher = ShellDispatcher::from_mpsc(tx);
+    let surface = LuauModalSurface::new(
+        Arc::new(Mutex::new(mgr)),
+        ActiveModalState::new(),
+        dispatcher.clone(),
+    );
+    let hub = ServiceHub::offline();
+    let output = kylver_shell_core::OutputInfo::new(1, "DP-1", 640.0, 360.0, 1.0, 60_000);
+    let ctx = SurfaceContext::new(
+        LUAU_MODAL_SURFACE_ID,
+        Arc::new(hub.snapshot()),
+        Some(output),
+        (640.0, 360.0),
+        1.0,
+        true,
+    );
+    let mut harness = ModalLayoutHarness::new(surface, ctx, dispatcher);
+    harness.open_modal(&["kylver.theme-picker".into(), r#"{"filter":"o"}"#.into()]);
+    harness.step(1.0 / 60.0);
+    harness.settle_and_step();
+    assert_compact_theme_layout(&harness);
+    let names = harness.runtime.runtime().a11y_json();
+    for label in [
+        "Apply gruvbox, selected",
+        "Select nord, not selected",
+        "\"gruvbox, selected\"",
+        "Go to nord, not selected",
+    ] {
+        assert!(names.contains(label), "missing {label}: {names}");
+    }
+    hub.stop();
+}
+
+fn assert_compact_theme_layout(harness: &ModalLayoutHarness) {
+    let mut bottom = 27.0; // the centered 85% of 360px is [27, 333]
+    for part in ["filter-pill", "card:gruvbox", "dot-rail"] {
+        let key = format!("luau:kylver.theme-picker:theme-{part}");
+        let [_, y, _, h] = harness.element_rect(&key);
+        assert!(h > 0.0 && y >= bottom, "{part} overlaps previous content");
+        bottom = y + h;
+        assert!(bottom <= 333.0, "{part} extends to {bottom}");
+    }
 }
 
 fn assert_hide_dispatched(rx: &mpsc::Receiver<ShellAction>, modal_id: &str, side: &str) {

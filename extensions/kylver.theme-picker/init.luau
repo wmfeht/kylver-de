@@ -611,8 +611,8 @@ function M.on_key(state: ThemePickerState, ev: any): boolean
 		return true
 	end
 
-	-- Vim h/l step the carousel when no filter is active (or when sent without printable text)
-	if not ctrl and not alt and not super_mod and not shift and (state.filter == "" or text == nil) then
+	-- Printable text always starts a filter. Keep h/l navigation for key-only events.
+	if not ctrl and not alt and not super_mod and not shift and (text == nil or text == "") then
 		if key == "h" then
 			step_selection(state, -1)
 			return true
@@ -870,12 +870,13 @@ function M.render_bar(state: ThemePickerState, monitor_ctx: any): ViewNode
 		swatch_accent = Card.palette_color(active.palette, "accent", is_light)
 		swatch_fg = Card.palette_color(active.palette, "foreground", is_light)
 		swatch_border = if is_light then "#00000033" else "#ffffff33"
-		tooltip = "Theme Picker — " .. active.name
+		local status = if state.preview_active then ", preview" elseif active.is_active then ", active" else ""
+		tooltip = "Theme Picker — " .. active.name .. status
 	end
 
 	local palette_icon = ui.icon({
 		key = "theme-picker-bar-icon",
-		glyph = "󰏘",
+		name = "palette",
 		size = 14,
 		color = if state.opened then "accent.fg" else "bar.fg",
 	})
