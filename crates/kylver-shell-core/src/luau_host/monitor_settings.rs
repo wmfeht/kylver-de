@@ -104,6 +104,11 @@ fn update_fixture(
         output.mirror_of = (!target.is_empty()).then_some(target);
     }
     let response = json!({"ok": true, "monitor": output});
+    // Offline Night Light controls update the monitor service independently.
+    if let Some(light) = &mut compositor.night_light {
+        light.enabled = snap.monitor.night_light_enabled;
+        light.effective_kelvin = snap.monitor.night_light_kelvin;
+    }
     hub.update_compositor_snapshot(compositor);
     Ok(response)
 }

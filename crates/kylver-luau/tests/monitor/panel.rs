@@ -89,7 +89,21 @@ fn releasing_at_the_origin_restores_the_preview_without_writing() {
 }
 
 #[test]
-fn replacing_a_connector_invalidates_pending_drag_events() {
+fn changing_a_display_invalidates_pending_drag_events() {
+    for (field, value) in [
+        ("name", json!("eDP-2")),
+        ("y", json!(400)),
+        ("serial", json!("replacement")),
+        ("enabled", json!(false)),
+    ] {
+        let mut replacement = laptop();
+        replacement[field] = value;
+        check_invalidated_drag(replacement);
+    }
+}
+
+fn check_invalidated_drag(replacement: serde_json::Value) {
+    let name = replacement["name"].as_str().expect("connector");
     for phase in ["up", "cancel"] {
         let bridge = Arc::new(MonitorMockBridge::new(
             MonitorMockState::mixed_three_outputs(),
@@ -100,15 +114,12 @@ fn replacing_a_connector_invalidates_pending_drag_events() {
             "layout_drag",
             json!({ "phase": "down", "x": 40, "y": 60 }),
         );
-        let mut replacement = laptop();
-        replacement["name"] = json!("eDP-2");
-        replacement["y"] = json!(400);
         let _ = mgr.deliver_event(
             "compositor.changed",
             json!({ "outputs": [replacement, studio_display(), projector()] }),
         );
-        let before = render_panel_or_panic(&mut mgr, "eDP-2");
-        assert!(has_key(&before, "select_monitor:eDP-2"));
+        let before = render_panel_or_panic(&mut mgr, name);
+        assert!(has_key(&before, &format!("select_monitor:{name}")));
         for event in ["move", phase] {
             dispatch_or_panic(
                 &mut mgr,
@@ -116,7 +127,7 @@ fn replacing_a_connector_invalidates_pending_drag_events() {
                 json!({ "phase": event, "dx": 30, "dy": 20 }),
             );
             assert_eq!(monitor_writes(&bridge.lock_state()).next(), None);
-            assert!(render_panel_or_panic(&mut mgr, "eDP-2") == before);
+            assert!(render_panel_or_panic(&mut mgr, name) == before);
         }
     }
 }

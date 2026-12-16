@@ -427,12 +427,19 @@ local function refresh_text_size(state: MonitorState)
 	end
 end
 
-local function same_connectors(previous: { MonitorInfo }, current: { MonitorInfo }): boolean
+local function same_layout(previous: { MonitorInfo }, current: { MonitorInfo }): boolean
 	if #previous ~= #current then
 		return false
 	end
 	for i, mon in ipairs(previous) do
-		if mon.name ~= current[i].name then
+		local next_mon = current[i]
+		if mon.name ~= next_mon.name or mon.make ~= next_mon.make or mon.model ~= next_mon.model
+			or mon.serial ~= next_mon.serial or mon.description ~= next_mon.description
+			or mon.enabled ~= next_mon.enabled or mon.mirror_of ~= next_mon.mirror_of
+			or mon.x ~= next_mon.x or mon.y ~= next_mon.y
+			or mon.width ~= next_mon.width or mon.height ~= next_mon.height
+			or mon.scale_120 ~= next_mon.scale_120 or mon.transform ~= next_mon.transform
+		then
 			return false
 		end
 	end
@@ -447,9 +454,17 @@ local function apply_outputs(state: MonitorState, raw_outputs: any)
 		state.brightness_available,
 		state.brightness_percent
 	)
-	-- Both the drag target and the cancellation snapshot use connector indices.
-	if state.drag_session ~= nil and not same_connectors(state.monitors, monitors) then
-		state.drag_session = nil
+	-- Compare against the committed layout, not the drag preview. A connector
+	-- can be reused by a different screen without changing its name.
+	local drag = state.drag_session
+	if drag ~= nil then
+		if same_layout(drag.snapshot, monitors) then
+			local preview = state.monitors[drag.monitor_index]
+			monitors[drag.monitor_index].x = preview.x
+			monitors[drag.monitor_index].y = preview.y
+		else
+			state.drag_session = nil
+		end
 	end
 	state.monitors = monitors
 

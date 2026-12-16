@@ -63,7 +63,7 @@ export type DragSession = {
 	inv_scale: number,
 	origin_x: number,
 	origin_y: number,
-	snapshot: { { x: number, y: number } },
+	snapshot: { MonitorInfo },
 }
 
 local LayoutMap = {}
@@ -292,9 +292,9 @@ function LayoutMap.begin_drag(
 	end
 	local target = monitors[target_idx]
 	local inv_scale = if proj.scale > 0 then (1 / proj.scale) else 1
-	local snapshot: { { x: number, y: number } } = {}
+	local snapshot: { MonitorInfo } = {}
 	for i, mon in ipairs(monitors) do
-		snapshot[i] = { x = mon.x or 0, y = mon.y or 0 }
+		snapshot[i] = table.clone(mon)
 	end
 	return {
 		monitor_index = target_idx,

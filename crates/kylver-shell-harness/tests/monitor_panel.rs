@@ -42,7 +42,7 @@ fn assert_visible(harness: &HeadlessHarness, key: &str) {
     assert_eq!(el.visible, el.rect, "{key} clipped");
 }
 
-fn check_scroll(mut harness: HeadlessHarness, edge: BarEdge, height: f32) {
+fn check_scroll(mut harness: HeadlessHarness, edge: BarEdge, height: f32) -> HeadlessHarness {
     let [x, y, w, h] = card(&harness);
     let clearance = if edge == BarEdge::Top {
         y
@@ -78,6 +78,7 @@ fn check_scroll(mut harness: HeadlessHarness, edge: BarEdge, height: f32) {
             .is_none()
     );
     assert_visible(&harness, "monitor_layout_canvas");
+    harness
 }
 
 #[test]
@@ -202,4 +203,11 @@ fn night_light_ticks_and_pointer_drags_agree_on_kelvin() {
             el.rect[1] == readout.rect[1] && el.text.as_deref() == Some(label.as_str())
         }));
     }
+    harness.drag_points(x + w / 2.0, mid, x + w * 0.375, mid);
+    assert_eq!(harness.hub().snapshot().monitor.night_light_kelvin, 4000);
+    let harness = check_scroll(harness, BarEdge::Top, 720.0);
+    let snap = harness.hub().snapshot();
+    assert_eq!(snap.monitor.night_light_kelvin, 4000);
+    let light = snap.compositor.raw().night_light.as_ref().expect("light");
+    assert_eq!(light.effective_kelvin, 4000);
 }
