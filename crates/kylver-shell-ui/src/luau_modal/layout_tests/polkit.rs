@@ -85,6 +85,18 @@ fn assert_layout(h: &ModalLayoutHarness, submit: &str, hint: &str) {
 }
 
 #[test]
+fn empty_authenticate_fits_at_both_card_widths() {
+    for size in [(1440.0, 900.0), (400.0, 800.0)] {
+        for scale in [1.0, 2.0] {
+            let mut h = prompt(size, scale, json!({}));
+            assert_layout(&h, "Authenticate", "Enter submit · Esc cancel");
+            click(&mut h, "submit-btn");
+            assert_eq!(texts_in(&h, "error-text"), ["Password is required"]);
+        }
+    }
+}
+
+#[test]
 fn multi_user_shortcuts_and_actions_fit_the_password_field() {
     for size in [(1440.0, 900.0), (400.0, 800.0)] {
         for scale in [1.0, 2.0] {

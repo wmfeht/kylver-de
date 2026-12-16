@@ -215,6 +215,18 @@ local function fetch_active_prompt(): any
 	return nil
 end
 
+local function matching_drive_prompt(device: string, cookie: string): any
+	local active = fetch_active_prompt()
+	if active == nil or (cookie ~= "" and active.cookie ~= cookie) then
+		return nil
+	end
+	local kind = active.kind
+	if type(kind) ~= "table" or kind.device ~= device then
+		return nil
+	end
+	return if kind.kind == "drive-unlock" or kind.kind == "drive_unlock" then active else nil
+end
+
 local function build_detail_entries(state: PolkitState): { DetailEntry }
 	local entries: { DetailEntry } = {}
 	if state.action_id ~= "" then
@@ -628,16 +640,13 @@ function M.on_open(state: PolkitState, args: any, _modal_ctx: any): any
 		local cookie = if type(tbl.cookie) == "string" then trim(tbl.cookie) else ""
 		local action_id = drive_action_id(tbl.action_id, device)
 
-		-- If a matching DriveUnlock prompt is already queued in PolkitAgent, adopt its cookie.
-		if cookie == "" then
-			local active = fetch_active_prompt()
-			if active ~= nil and type(active.kind) == "table" then
-				local k = active.kind
-				if (k.kind == "drive-unlock" or k.kind == "drive_unlock") and k.device == device then
-					cookie = active.cookie
-					if action_id == "" then
-						action_id = drive_action_id(active.action_id, device)
-					end
+		-- Direct unlock commands can supply the cookie without the agent's action ID.
+		if cookie == "" or action_id == "" then
+			local active = matching_drive_prompt(device, cookie)
+			if active ~= nil then
+				cookie = active.cookie
+				if action_id == "" then
+					action_id = drive_action_id(active.action_id, device)
 				end
 			end
 		end
