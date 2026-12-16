@@ -423,6 +423,77 @@ fn workspace_pill_click_switches_workspace_and_active_click_cycles_layout() {
 }
 
 #[test]
+fn osd_volume_keeps_the_meter_still_and_aligns_the_actual_text() {
+    let mut harness = rich_harness();
+    let mut baseline = None;
+    for (percent, glyph) in [
+        (1, "󰕿"),
+        (33, "󰕿"),
+        (34, "󰖀"),
+        (66, "󰖀"),
+        (67, "󰕾"),
+        (100, "󰕾"),
+    ] {
+        harness.trigger_event(
+            "osd.show",
+            json!({ "icon": "volume", "label": "Volume", "percent": percent }),
+        );
+        let pill = osd_rect(&harness, "pill");
+        let icon = osd_rect(&harness, "icon");
+        let label = osd_rect(&harness, "label");
+        let track = osd_rect(&harness, "progress");
+        let layout = [pill, icon, label, track].map(|[x, _, width, _]| (x, width));
+        assert_eq!(*baseline.get_or_insert(layout), layout, "{percent}%");
+
+        let [x, _, w, _] = osd_text_rect(&harness, glyph);
+        assert!((x + w / 2.0 - icon[0] - icon[2] / 2.0).abs() < 0.1);
+        let [x, _, w, _] = osd_text_rect(&harness, &format!("{percent}%"));
+        let inset = pill[0] + pill[2] - (x + w);
+        assert!((inset - 18.0).abs() < 0.1, "{percent}% inset: {inset}");
+    }
+}
+
+fn osd_rect(harness: &HeadlessHarness, part: &str) -> [f32; 4] {
+    harness
+        .element_rect(&format!("luau:kylver.osd:osd-{part}"))
+        .unwrap_or_else(|| panic!("missing OSD {part}"))
+}
+
+fn osd_text_rect(harness: &HeadlessHarness, text: &str) -> [f32; 4] {
+    let top = osd_rect(harness, "pill")[1];
+    harness
+        .elements()
+        .into_iter()
+        .find(|el| el.rect[1] >= top && el.text.as_deref() == Some(text))
+        .unwrap_or_else(|| panic!("missing OSD text {text}"))
+        .rect
+}
+
+#[test]
+fn osd_shrinks_the_track_before_the_microphone_label() {
+    let mut cfg = offline_config(FixtureProfile::Rich);
+    cfg.viewport_size = (320.0, 640.0);
+    let mut narrow = HeadlessHarness::new(cfg).expect("narrow OSD harness");
+    let mut wide = rich_harness();
+    for harness in [&mut narrow, &mut wide] {
+        harness.trigger_event(
+            "osd.show",
+            json!({ "icon": "mic", "label": "Microphone", "percent": 100 }),
+        );
+    }
+    let [x, _, width, _] = osd_rect(&narrow, "pill");
+    assert!(x >= 16.0 && x + width <= 304.0, "pill: {x}..{}", x + width);
+    let track = osd_rect(&narrow, "progress");
+    let full_width = osd_rect(&wide, "progress")[2];
+    assert!(track[2] > 0.0 && track[2] < full_width);
+    for text in ["Microphone", "100%"] {
+        let rendered = osd_text_rect(&narrow, text);
+        assert_eq!(rendered[2], osd_text_rect(&wide, text)[2]);
+        assert!(rendered[0] + rendered[2] <= track[0] || rendered[0] >= track[0] + track[2]);
+    }
+}
+
+#[test]
 fn osd_hud_renders_on_event_and_auto_dismisses_on_virtual_clock() {
     let mut harness = rich_harness();
 

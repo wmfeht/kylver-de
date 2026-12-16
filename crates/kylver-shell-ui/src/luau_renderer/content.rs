@@ -5,7 +5,7 @@ use kylver_kit::icons::{IconName, icon_el};
 use kylver_kit::look::KylverLook;
 use kylver_kit::panel_ui::clamp_font_scale;
 use kylver_luau::{FontWeight, IconSource, NodeStyle, TextAlign, ViewNode};
-use rune::{Color, Easing, El, Family, LoopSpec, TextStyle, el, text};
+use rune::{Color, Easing, El, Family, LoopSpec, TextStyle, el, row, text};
 
 use super::{
     LuauHostTarget, NodeRenderCtx, RenderViewCtx, finite_clamped, finite_non_neg, resolve_color,
@@ -21,8 +21,13 @@ pub(super) fn render_content<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node:
             text: s,
             align,
         } => {
-            let text_el = build_styled_text(s, &props.style, *align, ctx);
-            let mut wrapper = el().child(text_el);
+            // The wrapper owns the styled width; the text leaf only measures its glyphs.
+            let mut wrapper = match align {
+                TextAlign::Left => el(),
+                TextAlign::Center => row().justify_center(),
+                TextAlign::Right => row().justify_end(),
+            }
+            .child(build_styled_text(s, &props.style, ctx));
             if props.style.flex.is_some() {
                 wrapper = wrapper.min_w(0.0);
             }
@@ -84,7 +89,7 @@ fn marquee<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNode) -> El 
         unreachable!("marquee")
     };
 
-    let text_el = build_styled_text(content, &props.style, TextAlign::Left, ctx);
+    let text_el = build_styled_text(content, &props.style, ctx);
     let mut container = marquee_viewport(&props.style);
     if let Some(mw) = max_width.filter(|v| v.is_finite() && *v > 0.0) {
         container = container.max_w(mw);
@@ -137,12 +142,7 @@ fn dot<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNode) -> El {
     render.apply::<S>(dot)
 }
 
-fn build_styled_text(
-    content: &str,
-    style: &NodeStyle,
-    align: TextAlign,
-    ctx: &RenderViewCtx<'_>,
-) -> El {
+fn build_styled_text(content: &str, style: &NodeStyle, ctx: &RenderViewCtx<'_>) -> El {
     let look = ctx.look;
     let font_scale = clamp_font_scale(ctx.panel_style.font_scale);
 
@@ -168,11 +168,7 @@ fn build_styled_text(
     } else if style.wrap {
         t = t.wrap();
     }
-    match align {
-        TextAlign::Left => t,
-        TextAlign::Center => t.center(),
-        TextAlign::Right => t.items_end(),
-    }
+    t
 }
 
 fn render_icon_source(

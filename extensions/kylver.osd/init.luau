@@ -12,8 +12,14 @@ local TOPIC_BRIGHTNESS = "osd.brightness"
 local TOPIC_CLOSE = "osd.close"
 local TOPIC_HIDE = "osd.hide"
 
-local NIGHT_LIGHT_MIN_K = 2000
+-- Match kylver_core::night_light::clamp_kelvin.
+local NIGHT_LIGHT_MIN_K = 1700
 local NIGHT_LIGHT_MAX_K = 6500
+local SCREEN_MARGIN = 16
+local PILL_PADDING = 18
+local PILL_GAP = 12
+local TRACK_MIN = 28
+local TRACK_WIDTH = 148
 
 type OsdConfig = {
 	timeout_ms: number,
@@ -448,22 +454,17 @@ local function handle_night_light_reading(
 		return false
 	end
 	local kelvin_num = parse_number(kelvin_raw)
-	local kelvin = if kelvin_num ~= nil then math.clamp(math.floor(kelvin_num + 0.5), 1000, 10000) else 4000
+	local kelvin = if kelvin_num ~= nil
+		then math.clamp(math.floor(kelvin_num + 0.5), NIGHT_LIGHT_MIN_K, NIGHT_LIGHT_MAX_K)
+		else 4000
 	local fp = if enabled then string.format("on:%d", kelvin) else "off"
 	if update_domain(state.trackers.night_light, true, fp) and emit and state.config.show_night_light then
 		if enabled then
-			local clamped_k = math.clamp(kelvin, NIGHT_LIGHT_MIN_K, NIGHT_LIGHT_MAX_K)
-			local pct = math.clamp(
-				math.floor(
-					((clamped_k - NIGHT_LIGHT_MIN_K) * 100 / (NIGHT_LIGHT_MAX_K - NIGHT_LIGHT_MIN_K)) + 0.5
-				),
-				0,
-				100
-			)
+			local fraction = (kelvin - NIGHT_LIGHT_MIN_K) / (NIGHT_LIGHT_MAX_K - NIGHT_LIGHT_MIN_K)
 			show_osd(state, {
 				icon = "night-light",
 				label = "Night Light",
-				percent = pct,
+				percent = fraction * 100,
 				progress_text = string.format("%dK", kelvin),
 				muted = false,
 			}, "night-light")
@@ -998,6 +999,19 @@ function M.render_hud(state: OsdState, overlay_ctx: OverlayCtx): ViewNode?
 		then overlay_ctx.height
 		else 1080
 	local reduce_motion: boolean = overlay_ctx.reduce_motion == true
+	local font_scale = math.clamp(overlay_ctx.font_scale, 0.5, 2.5)
+	local available = math.max(0, screen_w - 2 * SCREEN_MARGIN)
+	local icon_width = 24 * font_scale
+	local readout_width = (if state.progress_text == "" then 40 else 48) * font_scale
+	local label_space = available - 2 * PILL_PADDING - icon_width - PILL_GAP
+	local meter_width: number? = nil
+	if state.has_progress then
+		-- Size for an 80 px label at normal scale, then let the track flex to
+		-- the actual label. Only ellipsize once the track reaches its minimum.
+		local fixed = 2 * PILL_PADDING + 3 * PILL_GAP + icon_width + readout_width
+		meter_width = math.min(available, fixed + 80 * font_scale + TRACK_WIDTH)
+		label_space = meter_width - fixed - TRACK_MIN
+	end
 
 	local is_overamp = state.has_progress and state.percent > 100 and not state.muted
 	local bar_color = if state.muted then "muted" elseif is_overamp then "warning" else "accent"
@@ -1008,6 +1022,8 @@ function M.render_hud(state: OsdState, overlay_ctx: OverlayCtx): ViewNode?
 			key = "osd-icon",
 			color = if state.muted then "muted" else "popup.fg",
 			font_size = 20,
+			width = icon_width,
+			align = "center",
 		}),
 	}
 
@@ -1019,7 +1035,7 @@ function M.render_hud(state: OsdState, overlay_ctx: OverlayCtx): ViewNode?
 				color = if state.muted then "muted" else "popup.fg",
 				font_size = 14,
 				font_weight = "semibold",
-				max_width = 240,
+				max_width = math.clamp(label_space, 0, 240),
 				ellipsize = true,
 			})
 		)
@@ -1031,7 +1047,8 @@ function M.render_hud(state: OsdState, overlay_ctx: OverlayCtx): ViewNode?
 			ui.progress({
 				key = "osd-progress",
 				fraction = math.clamp(state.percent / 100, 0, 1),
-				width = 148,
+				flex = 1,
+				min_width = 0,
 				height = 6,
 				color = bar_color,
 				track_color = "border",
@@ -1048,7 +1065,7 @@ function M.render_hud(state: OsdState, overlay_ctx: OverlayCtx): ViewNode?
 				color = if state.muted then "muted" else "popup.fg",
 				font_size = 13,
 				font_weight = "semibold",
-				min_width = 40,
+				min_width = readout_width,
 				align = "right",
 			})
 		)
@@ -1056,12 +1073,14 @@ function M.render_hud(state: OsdState, overlay_ctx: OverlayCtx): ViewNode?
 
 	local pill_props: ContainerProps = {
 		key = "osd-pill",
+		width = meter_width,
+		max_width = available,
 		bg = "popup.bg",
 		border_color = pill_border,
 		border_width = 2,
 		radius = 16,
-		padding = { v = 12, h = 18 },
-		gap = 12,
+		padding = { v = 12, h = PILL_PADDING },
+		gap = PILL_GAP,
 		align = "center",
 		surface_effects = "panel",
 		motion = if reduce_motion then "none" else "snap",
@@ -1083,8 +1102,8 @@ function M.render_hud(state: OsdState, overlay_ctx: OverlayCtx): ViewNode?
 		justify = "end",
 		padding = {
 			bottom = state.config.bottom_margin,
-			left = 16,
-			right = 16,
+			left = SCREEN_MARGIN,
+			right = SCREEN_MARGIN,
 		},
 	}, {
 		ui.spacer(),
