@@ -228,12 +228,14 @@ function Carousel.render(state: WallpaperPickerState, modal_ctx: any): any
 		)
 	end
 
+	-- Fade the side cards only, even when the selected wallpaper fills the stage.
+	local fade = math.max(0, math.min(96, math.floor((stage_w - hero_w) / 2)))
 	local stage_el = ui.stack({
 		key = "wp-carousel-stage",
 		width = stage_w,
 		height = stage_h,
 		clip = true,
-		clip_fade = { 96, 0, 96, 0 },
+		clip_fade = { fade, 0, fade, 0 },
 		z_index = 10,
 		on_wheel = "carousel_wheel",
 		on_drag = "carousel_drag",

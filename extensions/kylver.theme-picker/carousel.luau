@@ -12,6 +12,8 @@ local Carousel = {}
 
 local VISIBLE_RADIUS = 4
 local MAX_DOTS = 15
+local LAYOUT_GAP = 12
+local RAIL_HEIGHT = 14
 
 local function resolve_radius(corner_radius: number, max_radius: number): number
 	if corner_radius <= 0 then
@@ -20,20 +22,37 @@ local function resolve_radius(corner_radius: number, max_radius: number): number
 	return math.min(corner_radius, max_radius)
 end
 
-function Carousel.compute_metrics(modal_ctx: any): (number, number, number, number)
-	local mon_w: number = if type(modal_ctx) == "table"
-			and type(modal_ctx.monitor_width) == "number"
-			and modal_ctx.monitor_width > 0
-		then modal_ctx.monitor_width
-		else 1920
-	local hero_w = math.clamp(math.floor(mon_w * 0.34), 400, 580)
-	local hero_h = math.floor(hero_w * 0.68)
-	local stage_w = math.floor(math.min(mon_w * 0.94, hero_w * 2.55))
-	local stage_h = hero_h + 72
-	return hero_w, hero_h, stage_w, stage_h
+local function positive(value: any, fallback: number): number
+	return if type(value) == "number" and value > 0 then value else fallback
 end
 
-local function card_transform(delta: number, hero_w: number, stage_w: number): CardTransform
+local function compute_metrics(modal_ctx: any)
+	local ctx = if type(modal_ctx) == "table" then modal_ctx else {}
+	local mon_w = positive(ctx.monitor_width, 1920)
+	local mon_h = positive(ctx.monitor_height, 1080)
+	local filter_h = 16 + math.ceil(20 * math.max(1, positive(ctx.font_scale, 1)))
+	-- Reserve both controls even before typing so narrowing the results never resizes the preview.
+	local stage_limit = math.floor(mon_h * 0.85) - filter_h - RAIL_HEIGHT - 2 * LAYOUT_GAP
+	local stage_w = math.floor(mon_w * 0.94)
+	local hero_w = math.min(math.clamp(math.floor(mon_w * 0.34), 400, 580), math.floor(stage_w * 0.8))
+	local natural_h = math.floor(hero_w * 0.68)
+	-- Collapse the shadow margins first, keeping twice as much space below as above.
+	local inset = math.clamp(math.floor((stage_limit - natural_h) / 3), 8, 24)
+	local hero_h = math.max(1, math.min(natural_h, stage_limit - 3 * inset))
+	return {
+		hero_w = hero_w,
+		hero_h = hero_h,
+		stage_w = math.min(stage_w, math.floor(hero_w * 2.55)),
+		stage_h = hero_h + 3 * inset,
+		inset = inset,
+		filter_h = filter_h,
+	}
+end
+
+type Metrics = typeof(compute_metrics(nil))
+
+local function card_transform(delta: number, metrics: Metrics): CardTransform
+	local hero_w = metrics.hero_w
 	local abs_d = math.abs(delta)
 	local sign = if delta < 0 then -1 elseif delta > 0 then 1 else 0
 
@@ -70,8 +89,8 @@ local function card_transform(delta: number, hero_w: number, stage_w: number): C
 	end
 
 	return {
-		x = math.floor((stage_w - hero_w) * 0.5),
-		y = 24,
+		x = math.floor((metrics.stage_w - hero_w) * 0.5),
+		y = metrics.inset,
 		translate_x = tx,
 		translate_y = ty,
 		scale = scale,
@@ -82,15 +101,10 @@ local function card_transform(delta: number, hero_w: number, stage_w: number): C
 	}
 end
 
-local function render_diffuse_backdrop(
-	hero_w: number,
-	hero_h: number,
-	stage_w: number,
-	modal_ctx: any
-): ViewNode
+local function render_diffuse_backdrop(metrics: Metrics, modal_ctx: any): ViewNode
 	local is_light: boolean = type(modal_ctx) == "table" and modal_ctx.is_light == true
-	local backdrop_w = math.floor(hero_w * 0.92)
-	local backdrop_h = math.floor(hero_h * 0.82)
+	local backdrop_w = math.floor(metrics.hero_w * 0.92)
+	local backdrop_h = math.floor(metrics.hero_h * 0.82)
 	local backdrop_r = math.floor(backdrop_h * 0.5)
 	local shadows: { BoxShadowSpec } = if is_light
 		then {
@@ -103,8 +117,8 @@ local function render_diffuse_backdrop(
 		}
 	return ui.box({
 		key = "theme-carousel-diffuse-backdrop",
-		x = math.floor((stage_w - backdrop_w) * 0.5),
-		y = math.floor(24 + (hero_h - backdrop_h) * 0.5),
+		x = math.floor((metrics.stage_w - backdrop_w) * 0.5),
+		y = math.floor(metrics.inset + (metrics.hero_h - backdrop_h) * 0.5),
 		width = backdrop_w,
 		height = backdrop_h,
 		radius = backdrop_r,
@@ -113,7 +127,7 @@ local function render_diffuse_backdrop(
 	})
 end
 
-local function render_filter_pill(state: ThemePickerState, modal_ctx: any): ViewNode
+local function render_filter_pill(state: ThemePickerState, metrics: Metrics, modal_ctx: any): ViewNode
 	local corner_radius: number = if type(modal_ctx) == "table" and type(modal_ctx.corner_radius) == "number"
 		then modal_ctx.corner_radius
 		else 12
@@ -136,6 +150,8 @@ local function render_filter_pill(state: ThemePickerState, modal_ctx: any): View
 
 	return ui.row({
 		key = "theme-filter-pill",
+		height = metrics.filter_h,
+		max_width = metrics.stage_w,
 		padding = { v = 8, h = 16 },
 		gap = 10,
 		align = "center",
@@ -149,12 +165,14 @@ local function render_filter_pill(state: ThemePickerState, modal_ctx: any): View
 	}, {
 		ui.icon({
 			key = "theme-filter-icon",
-			glyph = "󰍉",
+			name = "search",
 			size = 14,
 			color = "accent.fg",
 		}),
 		ui.text(state.filter, {
 			key = "theme-filter-text",
+			max_width = math.max(1, metrics.stage_w - 160),
+			ellipsize = true,
 			font_size = 13,
 			font_weight = "medium",
 			color = "text.strong",
@@ -167,7 +185,9 @@ local function render_filter_pill(state: ThemePickerState, modal_ctx: any): View
 	})
 end
 
-local function render_dot_rail(count: number, selected: number, modal_ctx: any): ViewNode?
+local function render_dot_rail(state: ThemePickerState, modal_ctx: any): ViewNode?
+	local count = #state.filtered
+	local selected = state.selected
 	if count <= 1 then
 		return nil
 	end
@@ -193,6 +213,7 @@ local function render_dot_rail(count: number, selected: number, modal_ctx: any):
 				dots,
 				ui.box({
 					key = "theme-dot-active",
+					tooltip = state.filtered[i].name .. ", selected",
 					width = 22,
 					height = 6,
 					radius = dot_radius,
@@ -207,6 +228,7 @@ local function render_dot_rail(count: number, selected: number, modal_ctx: any):
 				dots,
 				ui.box({
 					key = "theme-dot:" .. tostring(i),
+					tooltip = "Go to " .. state.filtered[i].name .. ", not selected",
 					width = 6,
 					height = 6,
 					radius = dot_radius,
@@ -220,6 +242,7 @@ local function render_dot_rail(count: number, selected: number, modal_ctx: any):
 
 	return ui.row({
 		key = "theme-dot-rail",
+		height = RAIL_HEIGHT,
 		gap = 6,
 		align = "center",
 		justify = "center",
@@ -228,7 +251,9 @@ local function render_dot_rail(count: number, selected: number, modal_ctx: any):
 end
 
 function Carousel.render(state: ThemePickerState, modal_ctx: any): ViewNode
-	local hero_w, hero_h, stage_w, stage_h = Carousel.compute_metrics(modal_ctx)
+	local metrics = compute_metrics(modal_ctx)
+	local hero_w, hero_h = metrics.hero_w, metrics.hero_h
+	local stage_w, stage_h = metrics.stage_w, metrics.stage_h
 	state.last_hero_w = hero_w
 
 	local corner_radius: number = if type(modal_ctx) == "table" and type(modal_ctx.corner_radius) == "number"
@@ -245,7 +270,7 @@ function Carousel.render(state: ThemePickerState, modal_ctx: any): ViewNode
 		for idx = first_idx, last_idx do
 			local entry = state.filtered[idx]
 			local delta = idx - selected
-			local transform = card_transform(delta, hero_w, stage_w)
+			local transform = card_transform(delta, metrics)
 			local safe_preview = Card.sanitize_local_image_path(entry.preview_path)
 			local allow_fallback = safe_preview ~= nil and state.allow_direct_fallback[safe_preview] == true
 			table.insert(
@@ -255,8 +280,8 @@ function Carousel.render(state: ThemePickerState, modal_ctx: any): ViewNode
 		end
 	else
 		local empty_msg = if state.filter ~= "" then "No matching themes" else "No themes found"
-		local empty_w = 320
-		local empty_h = 110
+		local empty_w = math.min(320, hero_w)
+		local empty_h = math.min(110, stage_h)
 		table.insert(
 			stage_children,
 			ui.col({
@@ -286,15 +311,16 @@ function Carousel.render(state: ThemePickerState, modal_ctx: any): ViewNode
 
 	local column_children: { ViewNode } = {}
 	if state.filter ~= "" then
-		table.insert(column_children, render_filter_pill(state, modal_ctx))
+		table.insert(column_children, render_filter_pill(state, metrics, modal_ctx))
 	end
 
+	local fade = math.min(96, math.floor((stage_w - hero_w) / 2))
 	local stage_el = ui.stack({
 		key = "theme-carousel-stage",
 		width = stage_w,
 		height = stage_h,
 		clip = true,
-		clip_fade = { 96, 0, 96, 0 },
+		clip_fade = { fade, 0, fade, 0 },
 		z_index = 10,
 		on_wheel = "carousel_wheel",
 		on_drag = "carousel_drag",
@@ -308,7 +334,7 @@ function Carousel.render(state: ThemePickerState, modal_ctx: any): ViewNode
 				width = stage_w,
 				height = stage_h,
 			}, {
-				render_diffuse_backdrop(hero_w, hero_h, stage_w, modal_ctx),
+				render_diffuse_backdrop(metrics, modal_ctx),
 				stage_el,
 			})
 		)
@@ -316,7 +342,7 @@ function Carousel.render(state: ThemePickerState, modal_ctx: any): ViewNode
 		table.insert(column_children, stage_el)
 	end
 
-	local dot_rail = render_dot_rail(total, state.selected, modal_ctx)
+	local dot_rail = render_dot_rail(state, modal_ctx)
 	if dot_rail ~= nil then
 		table.insert(column_children, dot_rail)
 	end
@@ -326,7 +352,7 @@ function Carousel.render(state: ThemePickerState, modal_ctx: any): ViewNode
 			key = "theme-picker-layout",
 			align = "center",
 			justify = "center",
-			gap = 12,
+			gap = LAYOUT_GAP,
 		}, column_children),
 	}
 

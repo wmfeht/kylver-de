@@ -450,7 +450,8 @@ function Card.render(
 	local swatch_radius = resolve_radius(corner_radius, 4)
 	local badge_radius = if corner_radius <= 0 then 0 else 999
 
-	local media_h = math.floor(hero_h * 0.76)
+	-- The name and swatches need a full footer even when the preview is height-limited.
+	local media_h = math.max(1, math.min(math.floor(hero_h * 0.76), hero_h - 60))
 	local footer_h = hero_h - media_h
 	local vignette_h = math.floor(media_h * 0.42)
 
@@ -693,6 +694,9 @@ function Card.render(
 
 	return ui.stack({
 		key = "theme-card:" .. entry.slug,
+		tooltip = if transform.is_active
+			then "Apply " .. entry.name .. ", selected"
+			else "Select " .. entry.name .. ", not selected",
 		x = transform.x,
 		y = transform.y,
 		width = hero_w,

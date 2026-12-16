@@ -1,7 +1,7 @@
 id = "kylver.theme-picker"
 name = "Theme Picker"
 version = "1.0.0"
-description = "Frameless 3D depth-cascade coverflow theme picker with live color preview, mini-desktop palette swatches, and type-to-filter"
+description = "Preview themes and palette swatches. Type to filter, navigate with Left/Right or Tab/Shift+Tab, and press Enter to apply."
 entry = "init.luau"
 kinds = ["bar", "modal"]
 capabilities = ["theme", "ui", "ipc", "timer"]
