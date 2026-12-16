@@ -92,11 +92,33 @@ fn scroll_to_arrangement_and_open_rotation_on_either_edge() {
     }
 }
 
-#[test]
-fn dragging_from_canvas_padding_onto_a_display_leaves_the_fixture_intact() {
-    let mut harness = popup(FixtureProfile::Stress, BarEdge::Top, (1280.0, 720.0));
+fn arrangement(edge: BarEdge) -> HeadlessHarness {
+    let mut harness = popup(FixtureProfile::Stress, edge, (1280.0, 720.0));
     let [x, y, w, h] = card(&harness);
     harness.scroll_point(x + w / 2.0, y + h / 2.0, 0.0, -420.0);
+    harness
+}
+
+#[test]
+fn clicking_a_display_selects_it_without_snapping_its_offset() {
+    let mut harness = arrangement(BarEdge::Top);
+    let before = harness.hub().snapshot();
+    assert_eq!(before.compositor.outputs()[1].y, 120);
+    assert!(harness.click_key("luau:kylver.monitor:monitor_layout_box_2"));
+    assert!(
+        harness
+            .element_rect("luau:kylver.monitor:brightness_slider:eDP-1")
+            .is_some()
+    );
+    assert_eq!(
+        harness.hub().snapshot().compositor.outputs(),
+        before.compositor.outputs()
+    );
+}
+
+#[test]
+fn dragging_from_canvas_padding_onto_a_display_leaves_the_fixture_intact() {
+    let mut harness = arrangement(BarEdge::Top);
     let [left, top, _, _] = element(&harness, "monitor_layout_canvas").rect;
     let [bx, by, bw, bh] = element(&harness, "monitor_layout_box_2").rect;
     let before = harness.hub().snapshot();
@@ -109,9 +131,7 @@ fn dragging_from_canvas_padding_onto_a_display_leaves_the_fixture_intact() {
 
 #[test]
 fn dragging_the_second_display_in_the_scrolled_canvas_selects_and_moves_it() {
-    let mut harness = popup(FixtureProfile::Stress, BarEdge::Bottom, (1280.0, 720.0));
-    let [x, y, w, h] = card(&harness);
-    harness.scroll_point(x + w / 2.0, y + h / 2.0, 0.0, -420.0);
+    let mut harness = arrangement(BarEdge::Bottom);
     let [left, top, width, height] = element(&harness, "monitor_layout_box_2").rect;
     let cx = left + width / 2.0;
     let cy = top + height / 2.0;

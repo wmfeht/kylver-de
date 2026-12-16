@@ -80,6 +80,48 @@ fn empty_canvas_and_orphan_drag_events_do_not_move_displays() {
 }
 
 #[test]
+fn releasing_at_the_origin_restores_the_preview_without_writing() {
+    assert_no_layout_change([
+        json!({ "phase": "down", "x": 40, "y": 60 }),
+        json!({ "phase": "move", "dx": 40, "dy": 30 }),
+        json!({ "phase": "up", "dx": 0, "dy": 0 }),
+    ]);
+}
+
+#[test]
+fn replacing_a_connector_invalidates_pending_drag_events() {
+    for phase in ["up", "cancel"] {
+        let bridge = Arc::new(MonitorMockBridge::new(
+            MonitorMockState::mixed_three_outputs(),
+        ));
+        let mut mgr = load_monitor_extension(Arc::clone(&bridge));
+        dispatch_or_panic(
+            &mut mgr,
+            "layout_drag",
+            json!({ "phase": "down", "x": 40, "y": 60 }),
+        );
+        let mut replacement = laptop();
+        replacement["name"] = json!("eDP-2");
+        replacement["y"] = json!(400);
+        let _ = mgr.deliver_event(
+            "compositor.changed",
+            json!({ "outputs": [replacement, studio_display(), projector()] }),
+        );
+        let before = render_panel_or_panic(&mut mgr, "eDP-2");
+        assert!(has_key(&before, "select_monitor:eDP-2"));
+        for event in ["move", phase] {
+            dispatch_or_panic(
+                &mut mgr,
+                "layout_drag",
+                json!({ "phase": event, "dx": 30, "dy": 20 }),
+            );
+            assert_eq!(monitor_writes(&bridge.lock_state()).next(), None);
+            assert!(render_panel_or_panic(&mut mgr, "eDP-2") == before);
+        }
+    }
+}
+
+#[test]
 fn cancelled_arrangement_drag_does_not_apply_monitor_positions() {
     assert_no_layout_change([
         json!({ "phase": "down", "x": 40, "y": 60 }),

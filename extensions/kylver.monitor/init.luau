@@ -427,6 +427,18 @@ local function refresh_text_size(state: MonitorState)
 	end
 end
 
+local function same_connectors(previous: { MonitorInfo }, current: { MonitorInfo }): boolean
+	if #previous ~= #current then
+		return false
+	end
+	for i, mon in ipairs(previous) do
+		if mon.name ~= current[i].name then
+			return false
+		end
+	end
+	return true
+end
+
 local function apply_outputs(state: MonitorState, raw_outputs: any)
 	local prev_name = if state.monitors[state.selected_index] then state.monitors[state.selected_index].name else nil
 	local monitors = normalize_outputs(
@@ -435,6 +447,10 @@ local function apply_outputs(state: MonitorState, raw_outputs: any)
 		state.brightness_available,
 		state.brightness_percent
 	)
+	-- Both the drag target and the cancellation snapshot use connector indices.
+	if state.drag_session ~= nil and not same_connectors(state.monitors, monitors) then
+		state.drag_session = nil
+	end
 	state.monitors = monitors
 
 	local has_mirror = false

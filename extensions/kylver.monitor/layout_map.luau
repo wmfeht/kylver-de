@@ -334,6 +334,10 @@ function LayoutMap.apply_drag_session(
 	target.x = math.floor(session.origin_x + dx_px * session.inv_scale + 0.5)
 	target.y = math.floor(session.origin_y + dy_px * session.inv_scale + 0.5)
 
+	-- Reset any preview first, then treat a release at the origin as selection only.
+	if target.x == session.origin_x and target.y == session.origin_y then
+		return false
+	end
 	if finalize then
 		snap_target_edges(monitors, target_idx)
 	end
