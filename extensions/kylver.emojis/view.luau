@@ -60,9 +60,12 @@ end
 type Layout = {
 	width: number,
 	cell: number,
+	glyph_size: number,
 	rows: number,
 	empty_height: number,
 	tab_count: number,
+	stack_footer: boolean,
+	short_hint: boolean,
 }
 
 function View.layout(config: EmojiConfig, modal_ctx: any): Layout
@@ -73,15 +76,22 @@ function View.layout(config: EmojiConfig, modal_ctx: any): Layout
 	local height = math.max(240, ctx.monitor_height or 1080) * 0.85 - 2 * CARD_PADDING
 	local cols = config.columns
 	local cell = math.min(54, math.floor((width - (cols - 1) * GRID_GAP) / cols))
-	-- Reserve the taller search state (clear button), tabs, divider and two-line preview.
-	local chrome = 46 + 30 + 1 + math.ceil(42 * scale) + 4 * SECTION_GAP
+	local stack_footer = width < 380 * scale
+	-- Budget the taller search state, tabs, divider, preview and any separate hint line.
+	local search = 16 + math.max(30, math.ceil(18 * scale))
+	local footer = math.ceil(42 * scale) + (if stack_footer then 4 + math.ceil(14 * scale) else 0)
+	local chrome = search + 30 + 1 + footer + 4 * SECTION_GAP
 	local available = height - chrome
 	return {
 		width = width,
 		cell = cell,
+		-- Rune scales font_size before laying out the glyph and its line box.
+		glyph_size = math.min(24, math.floor(cell * 0.75) / scale),
 		rows = math.clamp(math.floor((available + GRID_GAP) / (cell + GRID_GAP)), 1, MAX_VISIBLE_ROWS),
 		empty_height = math.clamp(available, 64, 220),
 		tab_count = if width >= 440 * scale then 3 else 1,
+		stack_footer = stack_footer,
+		short_hint = width < 220 * scale,
 	}
 end
 
@@ -217,6 +227,8 @@ function View.render_modal(state: EmojiState, modal_ctx: any, layout: Layout): V
 			}),
 			ui.text(empty_msg, {
 				key = "emoji-empty-label",
+				max_width = inner_w,
+				ellipsize = true,
 				color = "text.muted",
 				font_size = 13,
 			}),
@@ -252,7 +264,7 @@ function View.render_modal(state: EmojiState, modal_ctx: any, layout: Layout): V
 				}, {
 					ui.text(item.glyph, {
 						key = "emoji-glyph:" .. tostring(idx),
-						font_size = math.min(24, cell_size * 0.8),
+						font_size = layout.glyph_size,
 						align = "center",
 					}),
 				})
@@ -287,20 +299,23 @@ function View.render_modal(state: EmojiState, modal_ctx: any, layout: Layout): V
 		else "Type to search across all categories"
 
 	local copy_hint = if cur ~= nil then "Enter copy · " else ""
+	local tab_hint = if layout.short_hint then "" else "Tab category · "
 	local escape_hint = if has_query then "Esc clear" else "Esc close"
-	local footer = ui.row({
+	local footer_container = if layout.stack_footer then ui.col else ui.row
+	local footer = footer_container({
 		key = "emoji-footer",
 		width = inner_w,
 		align = "center",
 		justify = "space-between",
 		padding = { top = 4 },
-		gap = 10,
+		gap = if layout.stack_footer then 4 else 10,
 	}, {
 		ui.row({
 			key = "emoji-footer-preview",
 			align = "center",
 			gap = 10,
-			flex = 1,
+			width = if layout.stack_footer then inner_w else nil,
+			flex = if layout.stack_footer then nil else 1,
 			min_width = 0,
 		}, {
 			ui.text(if cur ~= nil then cur.glyph else "", {
@@ -328,7 +343,7 @@ function View.render_modal(state: EmojiState, modal_ctx: any, layout: Layout): V
 				}),
 			}),
 		}),
-		ui.text(copy_hint .. "Tab category · " .. escape_hint, {
+		ui.text(copy_hint .. tab_hint .. escape_hint, {
 			key = "emoji-footer-hint",
 			color = "text.muted",
 			font_size = 10,

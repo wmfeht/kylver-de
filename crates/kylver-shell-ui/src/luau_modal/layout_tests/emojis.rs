@@ -2,7 +2,25 @@ use super::*;
 
 const CARD: &str = "luau-modal-card:kylver.emojis";
 
-fn picker(size: (f32, f32), args: serde_json::Value) -> ModalLayoutHarness {
+fn viewport(size: (f32, f32), font_scale: f32) -> SurfaceContext {
+    let hub = ServiceHub::offline();
+    let mut snap = hub.snapshot();
+    snap.theme.tokens.motion.animations_enabled = false;
+    snap.theme.tokens.typography.base_size = 12.0 * font_scale;
+    hub.stop();
+    SurfaceContext::new(
+        LUAU_MODAL_SURFACE_ID,
+        Arc::new(snap),
+        Some(kylver_shell_core::OutputInfo::new(
+            1, "DP-1", size.0, size.1, 1.0, 60_000,
+        )),
+        size,
+        1.0,
+        true,
+    )
+}
+
+fn picker(ctx: SurfaceContext, args: serde_json::Value) -> ModalLayoutHarness {
     let bridge = Arc::new(PickerMockBridge::default());
     let mut mgr = ExtensionManager::with_dirs(bridge, Some(bundled_extensions_dir()), None);
     assert!(mgr.discover_and_load().is_empty());
@@ -12,20 +30,6 @@ fn picker(size: (f32, f32), args: serde_json::Value) -> ModalLayoutHarness {
         Arc::new(Mutex::new(mgr)),
         ActiveModalState::new(),
         dispatcher.clone(),
-    );
-    let hub = ServiceHub::offline();
-    let mut snap = hub.snapshot();
-    snap.theme.tokens.motion.animations_enabled = false;
-    hub.stop();
-    let ctx = SurfaceContext::new(
-        LUAU_MODAL_SURFACE_ID,
-        Arc::new(snap),
-        Some(kylver_shell_core::OutputInfo::new(
-            1, "DP-1", size.0, size.1, 1.0, 60_000,
-        )),
-        size,
-        1.0,
-        true,
     );
     let mut harness = ModalLayoutHarness::new(surface, ctx, dispatcher);
     harness.open_modal(&["kylver.emojis".to_owned(), args.to_string()]);
@@ -63,7 +67,7 @@ fn assert_inside(harness: &ModalLayoutHarness, key: &str, bounds: [f32; 4]) {
 
 #[test]
 fn tab_and_shift_tab_reveal_categories_through_both_wraps() {
-    let mut harness = picker((1440.0, 900.0), json!({}));
+    let mut harness = picker(viewport((1440.0, 900.0), 1.0), json!({}));
     for (shift, key) in [
         (false, "tab:3:Smileys & Emotion"),
         (false, "tab:4:People & Body"),
@@ -84,21 +88,28 @@ fn tab_and_shift_tab_reveal_categories_through_both_wraps() {
     }
 }
 
+fn page_size_after_resize(harness: &mut ModalLayoutHarness, height: f32) -> usize {
+    harness.set_viewport_and_context(viewport((1024.0, height), 1.0));
+    harness.settle_and_step();
+    harness
+        .runtime
+        .runtime()
+        .elements()
+        .iter()
+        .filter(|el| !el.exiting)
+        .filter_map(|el| el.key.as_deref())
+        .filter(|key| key.starts_with("luau:kylver.emojis:emoji-cell:"))
+        .count()
+}
+
 #[test]
 fn compact_grid_keeps_selection_and_footer_in_centered_card() {
     let emojis: Vec<_> = ('😀'..='🙏')
         .map(|glyph| json!({"glyph": glyph, "name": "cat"}))
         .collect();
-    let mut harness = picker((1024.0, 600.0), json!({"emojis": emojis}));
+    let mut harness = picker(viewport((1440.0, 900.0), 1.0), json!({"emojis": emojis}));
     press(&mut harness, Key::Text("cat".into()), false);
-    let page_size = harness
-        .runtime
-        .runtime()
-        .elements()
-        .iter()
-        .filter_map(|el| el.key.as_deref())
-        .filter(|key| key.starts_with("luau:kylver.emojis:emoji-cell:"))
-        .count();
+    let page_size = page_size_after_resize(&mut harness, 600.0);
     assert!((8..56).contains(&page_size), "compact page: {page_size}");
     press(&mut harness, Key::PageDown, false);
     let preview = text_in(&harness, "footer-glyph");
@@ -114,6 +125,28 @@ fn compact_grid_keeps_selection_and_footer_in_centered_card() {
         let right = card[0] + card[2] - x - w;
         assert!((left - right).abs() <= 1.0, "{key}: {left} vs {right}");
     }
+    let smaller_page = page_size_after_resize(&mut harness, 480.0);
+    assert!((8..page_size).contains(&smaller_page));
+    press(&mut harness, Key::PageUp, false);
+    let preview = text_in(&harness, "footer-glyph");
+    assert_eq!(preview, emojis[emojis.len() - 1 - smaller_page]["glyph"]);
+}
+
+#[test]
+fn narrow_card_keeps_scaled_glyphs_and_shortcuts_in_bounds() {
+    let harness = picker(viewport((320.0, 600.0), 2.0), json!({}));
+    let card = harness.element_rect(CARD);
+    for index in [1, 2, 8, 9] {
+        let cell = rect(&harness, &format!("cell:{index}"));
+        assert_inside(&harness, &format!("glyph:{index}"), cell);
+    }
+    for key in ["footer-preview", "footer-glyph", "footer-hint"] {
+        assert_inside(&harness, key, card);
+    }
+    let [_, y, _, h] = rect(&harness, "footer-preview");
+    assert!(rect(&harness, "footer-hint")[1] >= y + h);
+    let hint = text_in(&harness, "footer-hint");
+    assert!(hint.contains("Enter copy") && hint.contains("Esc close"));
 }
 
 // Luau keys the wrapper, while Rune exposes the actual string on its text child.
@@ -136,10 +169,19 @@ fn text_in(harness: &ModalLayoutHarness, key: &str) -> String {
 
 #[test]
 fn search_bounds_unmatched_text_and_advertises_only_available_actions() {
-    let mut harness = picker((1440.0, 900.0), json!({}));
+    let mut harness = picker(viewport((1440.0, 900.0), 1.0), json!({}));
     press(&mut harness, Key::Text("w".repeat(60)), false);
     assert_inside(&harness, "search-query", rect(&harness, "search-bar"));
     assert_inside(&harness, "empty-label", rect(&harness, "empty"));
+    let query = harness
+        .runtime
+        .runtime()
+        .elements()
+        .into_iter()
+        .find(|el| el.text.as_deref().is_some_and(|s| s.starts_with("www")))
+        .expect("rendered query text");
+    let [x, _, w, _] = rect(&harness, "search-query");
+    assert!(query.rect[0] >= x && query.rect[0] + query.rect[2] <= x + w);
     let hint = text_in(&harness, "footer-hint");
     assert!(hint.contains("Esc clear"));
     assert!(!hint.contains("Enter"));
