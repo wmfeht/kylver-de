@@ -342,6 +342,46 @@ fn compact_theme_picker_keeps_named_choices_and_rail_inside_its_height_budget() 
     hub.stop();
 }
 
+#[test]
+fn compact_theme_footer_fits_enlarged_name_above_swatches() {
+    let hub = ServiceHub::offline();
+    let mut harness = compact_picker(
+        &hub,
+        (640.0, 360.0),
+        &["kylver.theme-picker".into(), r#"{"filter":"o"}"#.into()],
+    );
+    let _ = harness.runtime.update_state(|host, _| {
+        let snap = Arc::make_mut(&mut host.ctx.snapshot);
+        snap.theme.tokens.typography.base_size = 12.0 * 2.5;
+        host.component.on_context(&host.ctx);
+        true
+    });
+    harness.settle_and_step();
+    assert_compact_theme_layout(&harness);
+
+    let part = |id| harness.element_info(&format!("luau:kylver.theme-picker:theme-{id}:gruvbox"));
+    let [_, top, _, height] = part("footer").rect;
+    let name = part("name");
+    let [_, y, _, h] = name.rect;
+    let style = harness
+        .runtime
+        .runtime()
+        .elements()
+        .into_iter()
+        .filter(|el| el.path.starts_with(&name.path) && !el.exiting)
+        .find_map(|el| el.text_style)
+        .expect("theme name typography");
+    let [_, swatches, _, strip] = part("swatches").rect;
+    assert_eq!(style.size, 37.5);
+    assert!(h >= style.line_height, "name height {h} clips {style:?}");
+    assert!(
+        y >= top && y + h <= swatches,
+        "name outside footer or overlapping swatches"
+    );
+    assert!(strip > 0.0 && swatches + strip <= top + height);
+    hub.stop();
+}
+
 fn assert_compact_theme_layout(harness: &ModalLayoutHarness) {
     let mut bottom = 27.0; // the centered 85% of 360px is [27, 333]
     for part in ["filter-pill", "card:gruvbox", "dot-rail"] {
