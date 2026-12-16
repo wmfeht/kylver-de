@@ -188,6 +188,13 @@ function DwindleLayout.compute(ctx: LayoutContext): { [number]: WindowPose }
 				rw = rest_w
 			else
 				local avail_h = math.max(2, rh - inner)
+				-- The reducer transfers weight between neighboring stack entries
+				-- when a horizontal divider moves. Equal weights keep the preset.
+				if i > 1 then
+					local upper = math.max(0.1, win.weight)
+					local lower = math.max(0.1, tiled[i + 1].weight)
+					ratio = clamp(subsplit + upper / (upper + lower) - 0.5, min_ratio, max_ratio)
+				end
 				local first_h = clamp(round(avail_h * ratio), 1, avail_h - 1)
 				if i == 1 then
 					local first_min_h = if type(win.min_height) == "number" and win.min_height > 0

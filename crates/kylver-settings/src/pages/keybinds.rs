@@ -186,7 +186,7 @@ fn numbered_workspaces_row(look: &KylverLook) -> El {
         RowSpec::new(
             "keybinds-numbered-workspaces",
             "Numbered workspaces (1–10)",
-            "Switch to workspace 1–10 (Mod+0 for 10) or move the focused window with Shift. Customize in keybinds.luau.",
+            "Mod+1–0 switches workspace. Add Shift to move a window or, on scroll, Ctrl to move a column.",
         ),
         summary,
     )

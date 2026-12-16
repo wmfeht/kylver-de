@@ -55,11 +55,63 @@ fn bundled_keybinds_workflow_handles_close_terminal_and_resize() {
     for (chord, action) in [
         ("Mod+W", Action::CloseFocused),
         ("Mod+Return", spawn_terminal()),
-        ("Mod+Right", Action::ResizeFocused { dx: 64.0, dy: 0.0 }),
+        ("Mod+Right", Action::FocusDirection(Direction::Right)),
+        ("Mod+Equal", Action::ResizeFocused { dx: 64.0, dy: 0.0 }),
         ("Mod+Comma", Action::OpenSettings { page: None }),
         ("Mod+Grave", Action::FocusWorkspacePrevious),
     ] {
         assert_binding(&plugin, &ctx, chord, action);
+    }
+}
+
+#[test]
+fn catalog_shortcuts_reach_the_same_actions_on_scroll_and_master() {
+    let registry = WorkflowRegistry::discover(vec![super::bundled_root().join("workflows")]);
+    let master = master_context();
+    let scroll = WorkflowContext {
+        active_layout: DEFAULT_SCROLL_LAYOUT_ID.to_owned(),
+        ..master.clone()
+    };
+    for spec in BUILTIN_KEYBINDS {
+        let chord = KeyChord::parse(spec.default_chord).expect("default chord");
+        let expected = registry.dispatch_key(&chord, &master);
+        assert!(expected.is_some(), "unbound action {}", spec.id);
+        assert_eq!(
+            registry.dispatch_key(&chord, &scroll),
+            expected,
+            "{}",
+            spec.id
+        );
+    }
+}
+
+#[test]
+fn explicit_shortcuts_win_over_new_defaults_and_release_old_aliases() {
+    let overrides = KeybindOverrides {
+        bindings: BTreeMap::from([
+            ("window_close".into(), "Mod+BackSpace".into()),
+            ("window_focus_left".into(), "Mod+Shift+BackSpace".into()),
+            ("window_resize_width_up".into(), "Mod+F3".into()),
+        ]),
+        ..KeybindOverrides::default()
+    };
+    let registry = WorkflowRegistry::discover_with_overrides(
+        vec![super::bundled_root().join("workflows")],
+        overrides,
+    );
+    let ctx = master_context();
+    for (key, action) in [
+        ("Mod+BackSpace", Action::CloseFocused),
+        (
+            "Mod+Shift+BackSpace",
+            Action::FocusDirection(Direction::Left),
+        ),
+        ("Mod+F3", Action::ResizeFocused { dx: 64.0, dy: 0.0 }),
+    ] {
+        assert_dispatch(&registry, &ctx, key, Some(action));
+    }
+    for key in ["Mod+W", "Mod+Q", "Mod+Left", "Mod+Equal", "Mod+Shift+L"] {
+        assert_dispatch(&registry, &ctx, key, None);
     }
 }
 
@@ -94,7 +146,7 @@ fn workflow_registry_rebinds_chords_and_resize_step_via_keybind_overrides() {
     assert_dispatch(
         &registry,
         &ctx,
-        "Mod+Right",
+        "Mod+Equal",
         Some(Action::ResizeFocused { dx: 96.0, dy: 0.0 }),
     );
     // Updating keybinds.toml on disk and calling rescan_and_reload picks up changes live.

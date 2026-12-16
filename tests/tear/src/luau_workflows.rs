@@ -120,12 +120,12 @@ impl WorkflowApp {
             .unwrap_or(64) as f32;
 
         let (name, expected) = match (chord, is_scroll) {
-            ("Mod+Left", true) => (
+            ("Mod+Left", _) => (
                 "dispatch-mod-left",
                 Some(vec![Action::FocusDirection(Direction::Left)]),
             ),
-            ("Mod+Left", false) => (
-                "dispatch-mod-left",
+            ("Mod+Minus", _) => (
+                "dispatch-mod-minus",
                 Some(vec![Action::ResizeFocused { dx: -step, dy: 0.0 }]),
             ),
             ("Mod+R", true) => (
@@ -136,14 +136,7 @@ impl WorkflowApp {
                 }]),
             ),
             ("Mod+R", false) => ("dispatch-mod-r", None),
-            ("Mod+F", true) => (
-                "dispatch-mod-f",
-                Some(vec![Action::LayoutCommand {
-                    command: "maximize_column".to_owned(),
-                    args: BTreeMap::new(),
-                }]),
-            ),
-            ("Mod+F", false) => ("dispatch-mod-f", Some(vec![Action::ToggleFocusedFloating])),
+            ("Mod+F", _) => ("dispatch-mod-f", Some(vec![Action::ToggleFullscreen])),
             ("Mod+Return", _) => (
                 "dispatch-mod-return",
                 Some(vec![Action::Spawn {
@@ -603,6 +596,7 @@ impl Test for LuauWorkflowsTest {
             "Mod+Space",
             "Mod+Return",
             "Mod+Left",
+            "Mod+Minus",
             "Mod+Right",
             "Mod+Up",
             "Mod+Down",

@@ -79,10 +79,38 @@ pub struct KeybindSpec {
     pub repeatable: bool,
 }
 
+const fn window_key(
+    id: &'static str,
+    label: &'static str,
+    default_chord: &'static str,
+    description: &'static str,
+) -> KeybindSpec {
+    KeybindSpec {
+        id,
+        category: KeybindCategory::WindowsLayout,
+        label,
+        description,
+        default_chord,
+        allow_when_locked: false,
+        repeatable: false,
+    }
+}
+
+const fn resize_key(id: &'static str, label: &'static str, chord: &'static str) -> KeybindSpec {
+    KeybindSpec {
+        repeatable: true,
+        ..window_key(
+            id,
+            label,
+            chord,
+            "Resize the focused window or its tiled split.",
+        )
+    }
+}
+
 /// Canonical catalog of standard built-in keybinds exposed for declarative chord rebinding.
 ///
-/// Every `id` and `default_chord` mirrors the corresponding `kylver.chord("<id>", "<default>")`
-/// registration in `workflows/keybinds/keybinds.luau`.
+/// Each primary chord mirrors the bundled workflow across all layouts.
 pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
     // Shell & Apps
     KeybindSpec {
@@ -142,7 +170,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
     KeybindSpec {
         id: "capture_screenshot_alt",
         category: KeybindCategory::ShellApps,
-        label: "Screenshot Overlay (Alt)",
+        label: "Screenshot Overlay (Secondary)",
         description: "Secondary shortcut for the screenshot capture overlay.",
         default_chord: "Mod+Shift+S",
         allow_when_locked: false,
@@ -162,7 +190,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         id: "window_close",
         category: KeybindCategory::WindowsLayout,
         label: "Close Focused Window",
-        description: "Request the focused window to close.",
+        description: "Request the focused window to close (also Mod+Q by default).",
         default_chord: "Mod+W",
         allow_when_locked: false,
         repeatable: false,
@@ -189,8 +217,8 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         id: "window_toggle_float",
         category: KeybindCategory::WindowsLayout,
         label: "Toggle Floating",
-        description: "Toggle floating mode (or maximize column on scroll layout).",
-        default_chord: "Mod+F",
+        description: "Toggle floating mode for the focused window.",
+        default_chord: "Mod+T",
         allow_when_locked: false,
         repeatable: false,
     },
@@ -199,16 +227,96 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         category: KeybindCategory::WindowsLayout,
         label: "Toggle Fullscreen",
         description: "Toggle fullscreen state for the focused window.",
-        default_chord: "Mod+Shift+F",
+        default_chord: "Mod+F",
         allow_when_locked: false,
         repeatable: false,
     },
+    window_key(
+        "window_focus_left",
+        "Focus Left",
+        "Mod+Left",
+        "Focus the window to the left.",
+    ),
+    window_key(
+        "window_focus_right",
+        "Focus Right",
+        "Mod+Right",
+        "Focus the window to the right.",
+    ),
+    window_key(
+        "window_focus_up",
+        "Focus Up",
+        "Mod+Up",
+        "Focus the window above.",
+    ),
+    window_key(
+        "window_focus_down",
+        "Focus Down",
+        "Mod+Down",
+        "Focus the window below.",
+    ),
+    window_key(
+        "window_move_left",
+        "Move Left",
+        "Mod+Shift+Left",
+        "Move the tile or column left.",
+    ),
+    window_key(
+        "window_move_right",
+        "Move Right",
+        "Mod+Shift+Right",
+        "Move the tile or column right.",
+    ),
+    window_key(
+        "window_move_up",
+        "Move Up",
+        "Mod+Shift+Up",
+        "Move the tile up.",
+    ),
+    window_key(
+        "window_move_down",
+        "Move Down",
+        "Mod+Shift+Down",
+        "Move the tile down.",
+    ),
+    resize_key("window_resize_width_down", "Reduce Width", "Mod+Minus"),
+    resize_key("window_resize_width_up", "Increase Width", "Mod+Equal"),
+    resize_key(
+        "window_resize_height_down",
+        "Reduce Height",
+        "Mod+Shift+Minus",
+    ),
+    resize_key(
+        "window_resize_height_up",
+        "Increase Height",
+        "Mod+Shift+Equal",
+    ),
+    resize_key(
+        "window_resize_width_down_large",
+        "Reduce Width (3×)",
+        "Mod+Ctrl+Minus",
+    ),
+    resize_key(
+        "window_resize_width_up_large",
+        "Increase Width (3×)",
+        "Mod+Ctrl+Equal",
+    ),
+    resize_key(
+        "window_resize_height_down_large",
+        "Reduce Height (3×)",
+        "Mod+Ctrl+Shift+Minus",
+    ),
+    resize_key(
+        "window_resize_height_up_large",
+        "Increase Height (3×)",
+        "Mod+Ctrl+Shift+Equal",
+    ),
     KeybindSpec {
         id: "window_focus_next",
         category: KeybindCategory::WindowsLayout,
         label: "Focus Next Window",
         description: "Move keyboard focus to the next window.",
-        default_chord: "Mod+Tab",
+        default_chord: "Mod+BackSpace",
         allow_when_locked: false,
         repeatable: false,
     },
@@ -217,7 +325,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         category: KeybindCategory::WindowsLayout,
         label: "Focus Previous Window",
         description: "Move keyboard focus to the previous window.",
-        default_chord: "Mod+Shift+Tab",
+        default_chord: "Mod+Shift+BackSpace",
         allow_when_locked: false,
         repeatable: false,
     },
@@ -239,13 +347,22 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         allow_when_locked: false,
         repeatable: false,
     },
+    KeybindSpec {
+        id: "workspace_cycle_layout",
+        category: KeybindCategory::WindowsLayout,
+        label: "Cycle Workspace Layout",
+        description: "Switch the current workspace to the next layout.",
+        default_chord: "Mod+L",
+        allow_when_locked: false,
+        repeatable: false,
+    },
     // Workspaces & Session
     KeybindSpec {
         id: "workspace_prev",
         category: KeybindCategory::WorkspacesSession,
         label: "Previous Workspace",
         description: "Switch back to the previously visited workspace.",
-        default_chord: "Mod+Grave",
+        default_chord: "Mod+Ctrl+Tab",
         allow_when_locked: false,
         repeatable: false,
     },
@@ -254,7 +371,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         category: KeybindCategory::WorkspacesSession,
         label: "Workspace Up",
         description: "Switch to the previous workspace in order.",
-        default_chord: "Mod+Prior",
+        default_chord: "Mod+Shift+Tab",
         allow_when_locked: false,
         repeatable: false,
     },
@@ -263,7 +380,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         category: KeybindCategory::WorkspacesSession,
         label: "Workspace Down",
         description: "Switch to the next workspace in order.",
-        default_chord: "Mod+Next",
+        default_chord: "Mod+Tab",
         allow_when_locked: false,
         repeatable: false,
     },

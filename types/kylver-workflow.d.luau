@@ -43,6 +43,7 @@ export type KylverActions = {
 	toggle_overview: () -> ActionSpec,
 	stash_focused: () -> ActionSpec,
 	focus_direction: (dir: Direction) -> ActionSpec,
+	cycle_workspace_layout: () -> ActionSpec,
 	move_direction: (dir: Direction) -> ActionSpec,
 	toggle_fullscreen: () -> ActionSpec,
 	switch_focus_floating_tiling: () -> ActionSpec,

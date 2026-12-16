@@ -29,7 +29,7 @@ mod selection;
 mod shortcuts;
 
 use home::augment_menu_tree;
-pub use shortcuts::{alt_digit_to_pin_index, physical_digit_to_pin_index};
+pub use shortcuts::{digit_to_pin_index, physical_digit_to_pin_index};
 
 /// Canonical `kylver_shell_panel_v1` panel identifier for the Start Menu launcher.
 pub const START_MENU_ID: &str = DEFAULT_LAUNCHER_PANEL_ID;
@@ -89,7 +89,7 @@ pub const fn panel_size(layout: LauncherLayout) -> (f32, f32) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ViewMode {
     /// Two-column Start Menu: left Menu/Apps tree (with collapsible Recent folder) + right
-    /// 3×3 or 4×4 Pinned quick-launch tile grid with `Alt+1..9` shortcuts.
+    /// 3×3 or 4×4 Pinned quick-launch tile grid with `Ctrl+1..9` shortcuts.
     Home,
     /// Full-width submenu / category browser with clickable breadcrumb navigation.
     Browse {
@@ -176,7 +176,7 @@ pub struct PinnedTile {
     pub detail: String,
     /// Typed action triggered on activation.
     pub action_kind: LauncherActionKind,
-    /// Single-digit `Alt+1..9` shortcut badge for the first 9 pinned tiles.
+    /// Single-digit `Ctrl+1..9` shortcut badge for the first 9 pinned tiles.
     pub shortcut: Option<&'static str>,
 }
 

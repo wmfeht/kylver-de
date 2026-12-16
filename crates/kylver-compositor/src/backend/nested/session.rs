@@ -155,7 +155,7 @@ impl Session {
             active_layout = %state.layout_registry.active_id(),
             luau_layout_loaded = state.layout_registry.is_plugin_loaded(),
             workflows = ?state.workflow_registry.loaded_ids(),
-            "kylver Stage B nested dev compositor started (Mod+Return: terminal, Mod+W: close, Mod+Arrows/Mod+Shift+HJKL: resize, Mod+LeftDrag: move/swap, Mod+RightDrag: resize, Mod+F: float, Mod+Tab: focus, Mod+Shift+E: quit)"
+            "kylver Stage B nested dev compositor started (Mod: Super or Alt, Mod+Return: terminal, Mod+Arrows: focus, Mod+Minus/Equal: resize, Mod+Slash: shortcuts, Mod+Shift+E: quit)"
         );
     }
 

@@ -73,7 +73,7 @@ impl StartMenuState {
         }
     }
 
-    /// Activates the pinned quick-launch tile at `idx` (`0..=8` correspond to `Alt+1..9`).
+    /// Activates the pinned quick-launch tile at `idx` (`0..=8` correspond to `Ctrl+1..9`).
     pub fn activate_pinned_tile(&mut self, idx: usize, tx: Option<&mut Tx>) {
         self.activate_pinned_tile_with_confirm(idx, false, tx);
     }

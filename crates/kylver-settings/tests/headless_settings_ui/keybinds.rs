@@ -238,7 +238,7 @@ fn check_alt_and_shift_chords() {
             ..Mods::default()
         },
     };
-    assert_eq!(key_event_to_chord(&alt_d).as_deref(), Some("Mod+D"));
+    assert_eq!(key_event_to_chord(&alt_d), None);
 
     let super_shift_1 = KeyEvent {
         key: Key::Text("!".to_owned()),

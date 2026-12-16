@@ -4,7 +4,7 @@ use kylver_core::{Direction, KeyChord};
 use kylver_luau::{LuauWorkflowPlugin, WorkflowContext};
 
 #[test]
-fn bundled_keybinds_workflow_dispatches_niri_scroll_and_preserves_master_bindings() {
+fn bundled_keybinds_are_consistent_across_layouts() {
     let keybinds_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows/keybinds");
     let plugin = LuauWorkflowPlugin::load_dir(&keybinds_dir).expect("load bundled keybinds");
 
@@ -17,21 +17,26 @@ fn bundled_keybinds_workflow_dispatches_niri_scroll_and_preserves_master_binding
         active_layout: "kylver.scroll".to_owned(),
         overview_active: false,
     };
-    let master_ctx = WorkflowContext {
-        active_layout: "kylver.master".to_owned(),
-        ..scroll_ctx.clone()
-    };
-
-    // Global across all layouts
-    for ctx in [&scroll_ctx, &master_ctx] {
-        global_window_keys(&plugin, ctx);
-        global_shell_keys(&plugin, ctx);
-        global_workspace_keys(&plugin, ctx);
+    for layout in [
+        "kylver.master",
+        "kylver.dwindle",
+        "kylver.floating",
+        "kylver.scroll",
+    ] {
+        let ctx = WorkflowContext {
+            active_layout: layout.to_owned(),
+            ..scroll_ctx.clone()
+        };
+        global_window_keys(&plugin, &ctx);
+        global_shell_keys(&plugin, &ctx);
+        global_workspace_keys(&plugin, &ctx);
+        standard_keys(&plugin, &ctx);
+        if layout != "kylver.scroll" {
+            passthrough_keys(&plugin, &ctx);
+        }
     }
-    layout_keys(&plugin, &scroll_ctx, &master_ctx);
-    vim_keys(&plugin, &scroll_ctx);
     scroll_keys(&plugin, &scroll_ctx);
-    passthrough_keys(&plugin, &master_ctx);
+    scroll_column_keys(&plugin, &scroll_ctx);
 }
 
 fn trigger(plugin: &LuauWorkflowPlugin, spec: &str, ctx: &WorkflowContext) -> Vec<Action> {
@@ -53,19 +58,14 @@ fn layout_cmd(command: &str, pairs: &[(&str, &str)]) -> Action {
 
 fn global_window_keys(plugin: &LuauWorkflowPlugin, ctx: &WorkflowContext) {
     for (chord, expected) in [
-        ("Mod+W", Action::CloseFocused),
+        ("Mod+Left", Action::FocusDirection(Direction::Left)),
+        ("Mod+Right", Action::FocusDirection(Direction::Right)),
+        ("Mod+Up", Action::FocusDirection(Direction::Up)),
+        ("Mod+Down", Action::FocusDirection(Direction::Down)),
         ("Mod+O", Action::ToggleOverview),
         ("Mod+S", Action::StashFocused),
         ("Mod+Shift+F", Action::ToggleFullscreen),
         ("Mod+V", Action::ToggleFocusedFloating),
-        ("Mod+Ctrl+V", Action::SwitchFocusBetweenFloatingAndTiling),
-        (
-            "Mod+Shift+V",
-            Action::OpenShellModal {
-                modal_id: "kylver.clipboard".to_owned(),
-                args_json: None,
-            },
-        ),
         ("Mod+Prior", Action::FocusWorkspaceDelta(-1)),
         ("Mod+U", Action::FocusWorkspaceDelta(-1)),
         ("Mod+Next", Action::FocusWorkspaceDelta(1)),
@@ -92,7 +92,6 @@ fn global_shell_keys(plugin: &LuauWorkflowPlugin, ctx: &WorkflowContext) {
                 mode: Some("screenshot".to_owned()),
             },
         ),
-        ("Mod+Shift+R", Action::ToggleScreenRecording),
         (
             "Mod+Return",
             Action::Spawn {
@@ -113,8 +112,8 @@ fn global_workspace_keys(plugin: &LuauWorkflowPlugin, ctx: &WorkflowContext) {
         ("Mod+Shift+3", Action::MoveFocusedToWorkspace(3)),
         ("Mod+Shift+9", Action::MoveFocusedToWorkspace(9)),
         ("Mod+Shift+0", Action::MoveFocusedToWorkspace(10)),
-        ("Mod+Tab", Action::FocusNext),
-        ("Mod+Shift+Tab", Action::FocusPrev),
+        ("Mod+BackSpace", Action::FocusNext),
+        ("Mod+Shift+BackSpace", Action::FocusPrev),
         ("Mod+Shift+Return", Action::SwapMaster),
         (
             "Mod+Shift+E",
@@ -128,71 +127,61 @@ fn global_workspace_keys(plugin: &LuauWorkflowPlugin, ctx: &WorkflowContext) {
     }
 }
 
-fn layout_keys(
-    plugin: &LuauWorkflowPlugin,
-    scroll_ctx: &WorkflowContext,
-    master_ctx: &WorkflowContext,
-) {
-    // Layout-aware arrows & Mod+F
-    for (chord, context, expected) in [
+fn standard_keys(plugin: &LuauWorkflowPlugin, ctx: &WorkflowContext) {
+    for (chord, expected) in [
+        ("Mod+W", Action::CloseFocused),
+        ("Mod+Q", Action::CloseFocused),
+        ("Mod+L", Action::CycleWorkspaceLayout),
+        ("XF86Display", Action::CycleWorkspaceLayout),
+        ("Mod+T", Action::ToggleFocusedFloating),
+        ("Mod+F", Action::ToggleFullscreen),
+        ("Mod+Shift+Left", Action::MoveDirection(Direction::Left)),
+        ("Mod+Shift+Right", Action::MoveDirection(Direction::Right)),
+        ("Mod+Shift+Up", Action::MoveDirection(Direction::Up)),
+        ("Mod+Shift+Down", Action::MoveDirection(Direction::Down)),
+        ("Mod+Minus", Action::ResizeFocused { dx: -64.0, dy: 0.0 }),
+        ("Mod+Equal", Action::ResizeFocused { dx: 64.0, dy: 0.0 }),
         (
-            "Mod+Left",
-            scroll_ctx,
-            Action::FocusDirection(Direction::Left),
+            "Mod+Ctrl+Equal",
+            Action::ResizeFocused { dx: 192.0, dy: 0.0 },
         ),
+        ("Mod+Shift+H", Action::ResizeFocused { dx: -64.0, dy: 0.0 }),
         (
-            "Mod+Right",
-            scroll_ctx,
-            Action::FocusDirection(Direction::Right),
-        ),
-        ("Mod+Up", scroll_ctx, Action::FocusDirection(Direction::Up)),
-        (
-            "Mod+Down",
-            scroll_ctx,
-            Action::FocusDirection(Direction::Down),
-        ),
-        (
-            "Mod+Left",
-            master_ctx,
-            Action::ResizeFocused { dx: -64.0, dy: 0.0 },
-        ),
-        (
-            "Mod+Right",
-            master_ctx,
-            Action::ResizeFocused { dx: 64.0, dy: 0.0 },
-        ),
-        (
-            "Mod+Up",
-            master_ctx,
+            "Mod+Shift+Minus",
             Action::ResizeFocused { dx: 0.0, dy: -64.0 },
         ),
         (
-            "Mod+Down",
-            master_ctx,
+            "Mod+Shift+Equal",
             Action::ResizeFocused { dx: 0.0, dy: 64.0 },
         ),
-        ("Mod+F", scroll_ctx, layout_cmd("maximize_column", &[])),
-        ("Mod+F", master_ctx, Action::ToggleFocusedFloating),
+        ("Mod+Tab", Action::FocusWorkspaceDelta(1)),
+        ("Mod+Shift+Tab", Action::FocusWorkspaceDelta(-1)),
+        ("Mod+Ctrl+Tab", Action::FocusWorkspacePrevious),
+        ("Mod+Shift+R", Action::ToggleScreenRecording),
+        ("Mod+Ctrl+V", Action::SwitchFocusBetweenFloatingAndTiling),
+        ("Mod+Comma", Action::OpenSettings { page: None }),
     ] {
-        assert_eq!(trigger(plugin, chord, context), vec![expected], "{chord}");
+        assert_eq!(trigger(plugin, chord, ctx), vec![expected], "{chord}");
     }
 }
 
-fn vim_keys(plugin: &LuauWorkflowPlugin, scroll_ctx: &WorkflowContext) {
-    // Vim directional focus & Ctrl directional move
+fn scroll_keys(plugin: &LuauWorkflowPlugin, scroll_ctx: &WorkflowContext) {
     for (chord, expected) in [
-        ("Mod+H", Action::FocusDirection(Direction::Left)),
-        ("Mod+L", Action::FocusDirection(Direction::Right)),
-        ("Mod+J", Action::FocusDirection(Direction::Down)),
-        ("Mod+K", Action::FocusDirection(Direction::Up)),
-        ("Mod+Ctrl+H", Action::MoveDirection(Direction::Left)),
-        ("Mod+Ctrl+L", Action::MoveDirection(Direction::Right)),
-        ("Mod+Ctrl+J", Action::MoveDirection(Direction::Down)),
-        ("Mod+Ctrl+K", Action::MoveDirection(Direction::Up)),
-        ("Mod+Ctrl+Left", Action::MoveDirection(Direction::Left)),
-        ("Mod+Ctrl+Right", Action::MoveDirection(Direction::Right)),
-        ("Mod+Ctrl+Down", Action::MoveDirection(Direction::Down)),
-        ("Mod+Ctrl+Up", Action::MoveDirection(Direction::Up)),
+        ("Mod+Ctrl+M", layout_cmd("maximize_column", &[])),
+        ("Mod+Ctrl+Home", layout_cmd("move_column_to_first", &[])),
+        ("Mod+Ctrl+End", layout_cmd("move_column_to_last", &[])),
+        ("Mod+Ctrl+R", layout_cmd("reset_window_height", &[])),
+        (
+            "Mod+Ctrl+Shift+R",
+            layout_cmd("switch_preset_window_height", &[]),
+        ),
+        (
+            "Mod+Ctrl+3",
+            Action::LayoutCommand {
+                command: "move_column_to_workspace".to_owned(),
+                args: [("target".to_owned(), LayoutValue::Int(3))].into(),
+            },
+        ),
     ] {
         assert_eq!(
             trigger(plugin, chord, scroll_ctx),
@@ -202,8 +191,7 @@ fn vim_keys(plugin: &LuauWorkflowPlugin, scroll_ctx: &WorkflowContext) {
     }
 }
 
-fn scroll_keys(plugin: &LuauWorkflowPlugin, scroll_ctx: &WorkflowContext) {
-    // Niri-ergonomic scroll commands (active on kylver.scroll, empty on master)
+fn scroll_column_keys(plugin: &LuauWorkflowPlugin, scroll_ctx: &WorkflowContext) {
     for (chord, expected) in [
         ("Mod+Home", layout_cmd("focus_column_first", &[])),
         ("Mod+End", layout_cmd("focus_column_last", &[])),
@@ -214,28 +202,12 @@ fn scroll_keys(plugin: &LuauWorkflowPlugin, scroll_ctx: &WorkflowContext) {
         ),
         ("Mod+R", layout_cmd("switch_preset_column_width", &[])),
         (
-            "Mod+minus",
-            layout_cmd("set_column_width", &[("spec", "-10%")]),
-        ),
-        (
-            "Mod+equal",
-            layout_cmd("set_column_width", &[("spec", "+10%")]),
-        ),
-        (
-            "Mod+Shift+minus",
-            layout_cmd("set_window_height", &[("spec", "-10%")]),
-        ),
-        (
-            "Mod+Shift+equal",
-            layout_cmd("set_window_height", &[("spec", "+10%")]),
-        ),
-        (
             "Mod+Ctrl+F",
             layout_cmd("expand_column_to_available_width", &[]),
         ),
         ("Mod+C", layout_cmd("center_column", &[])),
         ("Mod+Ctrl+C", layout_cmd("center_visible_columns", &[])),
-        ("Mod+T", layout_cmd("toggle_column_tabbed_display", &[])),
+        ("Mod+G", layout_cmd("toggle_column_tabbed_display", &[])),
         (
             "Mod+Ctrl+Prior",
             layout_cmd("move_column_to_workspace", &[("target", "up")]),
@@ -262,14 +234,13 @@ fn passthrough_keys(plugin: &LuauWorkflowPlugin, master_ctx: &WorkflowContext) {
         "Mod+bracketleft",
         "Mod+bracketright",
         "Mod+R",
-        "Mod+minus",
-        "Mod+equal",
-        "Mod+Shift+minus",
-        "Mod+Shift+equal",
+        "Mod+Ctrl+3",
+        "Mod+Ctrl+Home",
+        "Mod+Ctrl+M",
+        "Mod+G",
         "Mod+Ctrl+F",
         "Mod+C",
         "Mod+Ctrl+C",
-        "Mod+T",
         "Mod+Ctrl+Prior",
         "Mod+Ctrl+Next",
     ] {

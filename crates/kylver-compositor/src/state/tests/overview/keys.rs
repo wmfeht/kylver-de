@@ -65,12 +65,21 @@ fn assert_appends(state: &KylverState, key: &str, typed: char) {
     );
 }
 
+fn chord_outcome(state: &KylverState, modifiers: KeyModifiers, key: &str) -> OverviewKeyOutcome {
+    state.overview_chord_outcome(&kylver_core::KeyChord::new(modifiers, key))
+}
+
 #[test]
 fn overview_delete_closes_only_outside_filter_and_mod_w_closes_in_both() {
     let (_display, mut state, _, selected) = keymap_scene();
-    for (key, modifiers) in [("w", MOD), ("Delete", PLAIN), ("KP_Delete", PLAIN)] {
+    for (key, modifiers) in [
+        ("w", MOD),
+        ("q", MOD),
+        ("Delete", PLAIN),
+        ("KP_Delete", PLAIN),
+    ] {
         assert!(
-            matches!(state.overview_key_outcome(key,modifiers,None),OverviewKeyOutcome::CloseWindow(id) if id == selected),
+            matches!(chord_outcome(&state, modifiers, key), OverviewKeyOutcome::CloseWindow(id) if id == selected),
             "{key}"
         );
     }
@@ -78,8 +87,60 @@ fn overview_delete_closes_only_outside_filter_and_mod_w_closes_in_both() {
     assert_eq!(state.core.overview().selected, Some(selected));
     assert_swallowed(&state, &[("Delete", PLAIN), ("KP_Delete", PLAIN)]);
     assert!(
-        matches!(state.overview_key_outcome("w",MOD,None),OverviewKeyOutcome::CloseWindow(id) if id == selected)
+        matches!(chord_outcome(&state, MOD, "w"), OverviewKeyOutcome::CloseWindow(id) if id == selected)
     );
+}
+
+#[test]
+fn overview_scroll_tabs_never_close_the_selection_and_close_can_be_rebound() {
+    let (_display, mut state, _, _) = keymap_scene();
+    // Apply an in-memory layout map without persisting it in the shared test config.
+    state.dispatch(Action::SetWorkspaceLayouts(
+        [(1, "kylver.scroll".into())].into(),
+    ));
+    assert!(matches!(
+        chord_outcome(&state, MOD, "g"),
+        OverviewKeyOutcome::Swallow
+    ));
+    for key in ["w", "q"] {
+        assert!(matches!(
+            chord_outcome(&state, MOD, key),
+            OverviewKeyOutcome::CloseWindow(_)
+        ));
+    }
+
+    let mut overrides = kylver_luau::KeybindOverrides::default();
+    overrides
+        .bindings
+        .insert("window_close".into(), "Ctrl+X".into());
+    state.workflow_registry.set_overrides(overrides);
+    for key in ["w", "q"] {
+        assert!(matches!(
+            chord_outcome(&state, MOD, key),
+            OverviewKeyOutcome::Swallow
+        ));
+    }
+    assert!(matches!(
+        chord_outcome(&state, CTRL, "x"),
+        OverviewKeyOutcome::CloseWindow(_)
+    ));
+}
+
+#[test]
+fn overview_accepts_function_key_close_but_keeps_printable_keys_for_search() {
+    let (_display, mut state, _, _) = keymap_scene();
+    for key in ["F2", "x"] {
+        let mut overrides = kylver_luau::KeybindOverrides::default();
+        overrides.bindings.insert("window_close".into(), key.into());
+        state.workflow_registry.set_overrides(overrides);
+        let result = chord_outcome(&state, PLAIN, key);
+        if key == "F2" {
+            assert!(matches!(result, OverviewKeyOutcome::CloseWindow(_)));
+        } else {
+            assert!(matches!(result, OverviewKeyOutcome::Actions(actions)
+                if actions == [Action::OverviewFilterAppend("x".into())]));
+        }
+    }
 }
 
 #[test]

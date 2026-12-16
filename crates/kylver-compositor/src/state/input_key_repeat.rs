@@ -18,27 +18,22 @@ pub(super) struct WorkflowKeyQuery<'a> {
     pub(super) is_repeat: bool,
 }
 
+impl WorkflowKeyQuery<'_> {
+    fn accepts(&self, key: &str, actions: &[Action]) -> bool {
+        // Let nested users exit fullscreen with the same binding that entered it.
+        // Other Alt shortcuts still belong to the fullscreen client.
+        !self.has_active_fullscreen
+            || !self.modifiers.alt
+            || is_xf86_hardware_key_name(key)
+            || matches!(actions, [Action::ToggleFullscreen])
+    }
+}
+
 fn is_xf86_hardware_key_name(key_name: &str) -> bool {
     key_name
         .as_bytes()
         .get(..4)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"xf86"))
-}
-
-fn build_key_chord_from_xkb(
-    modifiers: &ModifiersState,
-    key_name: &str,
-    has_active_fullscreen: bool,
-) -> KeyChord {
-    let allow_alt_mod = !has_active_fullscreen && !is_xf86_hardware_key_name(key_name);
-    KeyChord::new(
-        KeyModifiers {
-            mod_key: modifiers.logo || (allow_alt_mod && modifiers.alt),
-            shift: modifiers.shift,
-            ctrl: modifiers.ctrl,
-        },
-        key_name,
-    )
 }
 
 fn push_unique_keysym(syms: &mut [Keysym; 3], len: &mut usize, sym: Keysym) {
@@ -74,14 +69,36 @@ fn repeat_schedule_from_kb(
     ))
 }
 
-fn modifiers_satisfy_chord(mods: &ModifiersState, req: KeyModifiers) -> bool {
-    let mod_ok = !req.mod_key || mods.logo || mods.alt;
-    let shift_ok = !req.shift || mods.shift;
-    let ctrl_ok = !req.ctrl || mods.ctrl;
-    mod_ok && shift_ok && ctrl_ok
-}
-
 impl KylverState {
+    pub(crate) fn is_mod_held(&self) -> bool {
+        self.mod_pressed(&self.modifiers)
+    }
+
+    fn mod_pressed(&self, mods: &ModifiersState) -> bool {
+        mods.logo || (self.nested_alt_mod && mods.alt)
+    }
+
+    pub(super) fn shortcut_modifiers(&self, mods: &ModifiersState) -> Option<KeyModifiers> {
+        // An unrecognized Alt chord must not fall through to a bare or Ctrl-only binding.
+        if mods.alt && !self.nested_alt_mod {
+            return None;
+        }
+        Some(KeyModifiers {
+            mod_key: self.mod_pressed(mods),
+            shift: mods.shift,
+            ctrl: mods.ctrl,
+        })
+    }
+
+    fn workflow_chord(&self, query: &WorkflowKeyQuery<'_>, key: &str) -> Option<KeyChord> {
+        let mut mods = *query.modifiers;
+        if is_xf86_hardware_key_name(key) {
+            mods.alt = false;
+        }
+        let modifiers = self.shortcut_modifiers(&mods)?;
+        Some(KeyChord::new(modifiers, key))
+    }
+
     pub(super) fn dispatch_workflow_key_candidates(
         &self,
         keysym_handle: &KeysymHandle<'_>,
@@ -109,8 +126,9 @@ impl KylverState {
             if key_name.is_empty() {
                 continue;
             }
-            let chord =
-                build_key_chord_from_xkb(query.modifiers, &key_name, query.has_active_fullscreen);
+            let Some(chord) = self.workflow_chord(query, &key_name) else {
+                continue;
+            };
             if tried_chords[..tried_len]
                 .iter()
                 .flatten()
@@ -123,7 +141,8 @@ impl KylverState {
                 &ctx,
                 query.locked,
                 query.is_repeat,
-            ) {
+            ) && query.accepts(&key_name, &actions)
+            {
                 return Some((chord, sym, actions));
             }
             tried_chords[tried_len] = Some(chord);
@@ -239,7 +258,12 @@ impl KylverState {
             return;
         };
         let mods = self.keyboard.modifier_state();
-        if !modifiers_satisfy_chord(&mods, repeat.chord.modifiers) {
+        let req = repeat.chord.modifiers;
+        let mod_ok = !req.mod_key || self.mod_pressed(&mods);
+        let shift_ok = !req.shift || mods.shift;
+        let ctrl_ok = !req.ctrl || mods.ctrl;
+        let satisfied = mod_ok && shift_ok && ctrl_ok;
+        if !satisfied {
             self.active_key_repeat = None;
         }
     }

@@ -188,7 +188,7 @@ fn neo_layer4_modified_sym_triggers_mod_left_bind() {
     let w2 = state.core.allocate_window_id();
     state.dispatch(Action::WindowAdded { id: w1 });
     state.dispatch(Action::WindowAdded { id: w2 });
-    let start_ratio = state.core.master_ratio();
+    assert_eq!(state.core.focused_window(), Some(w2));
     let start_workspace = state.core.active_workspace();
 
     let keyboard = state.keyboard.clone();
@@ -204,30 +204,24 @@ fn neo_layer4_modified_sym_triggers_mod_left_bind() {
         .expect("compile de(neo) XKB keymap");
 
     // In de(neo), physical S is `i` on layer 1 and `Left` on layer 4 (Right Alt / Mod4).
-    // Super + Right Alt + S must match `Mod+Left` (resize) via modified_sym(), NOT raw `Mod+I`
+    // Super + Right Alt + S must match `Mod+Left` (focus) via modified_sym(), NOT raw `Mod+I`
     // (workspace switch).
     chord(&mut state, 10, &[EV_LEFTMETA, EV_RIGHTALT, EV_S]);
 
-    let ratio_after_neo = state.core.master_ratio();
     assert_eq!(
         state.core.active_workspace(),
         start_workspace,
         "Neo layer-4 S (modified `Left`) must not fire raw `Mod+I` workspace switch"
     );
-    assert!(
-        ratio_after_neo < start_ratio,
-        "Neo layer-4 Super+RightAlt+S must trigger Mod+Left resize (start={start_ratio}, after={ratio_after_neo})"
-    );
+    assert_eq!(state.core.focused_window(), Some(w1));
 
-    // Control check: real Mod+Left produces the same resize step direction.
+    // Control check: real Mod+Left produces the same focus change.
+    state.dispatch(Action::FocusNext);
     chord(&mut state, 20, &[EV_LEFTMETA, EV_LEFT]);
-    let ratio_after_arrow = state.core.master_ratio();
-    assert!(
-        ratio_after_arrow < ratio_after_neo,
-        "real Mod+Left arrow should continue decreasing master_ratio"
-    );
+    assert_eq!(state.core.focused_window(), Some(w1));
 
     // Also verify Neo layer-4 RightAlt+S (`Left`) navigates selection in overview.
+    state.dispatch(Action::FocusNext);
     state.dispatch(Action::OpenOverview);
     let before_sel = state.core.overview().selected;
     chord(&mut state, 30, &[EV_RIGHTALT, EV_S]);
@@ -236,6 +230,47 @@ fn neo_layer4_modified_sym_triggers_mod_left_bind() {
         before_sel,
         "Neo layer-4 RightAlt+S (`Left`) must navigate overview selection"
     );
+}
+
+#[test]
+fn alt_is_only_a_compositor_modifier_in_nested_sessions() {
+    let (_display, mut state) = keyboard_state("kylver-alt-policy", Size::new(1280, 720));
+    chord(&mut state, 10, &[EV_LEFTALT, EV_O]);
+    assert!(!state.core.is_overview_active());
+    chord(&mut state, 20, &[EV_LEFTMETA, EV_O]);
+    assert!(state.core.is_overview_active());
+    chord(&mut state, 30, &[EV_LEFTALT, EV_O]);
+    assert!(state.core.is_overview_active());
+
+    state.nested_alt_mod = true;
+    chord(&mut state, 40, &[EV_LEFTALT, EV_O]);
+    assert!(!state.core.is_overview_active());
+    chord(&mut state, 50, &[EV_LEFTALT, EV_O]);
+    assert!(state.core.is_overview_active());
+}
+
+#[test]
+fn nested_fullscreen_toggle_round_trips_and_follows_rebindings() {
+    let (_display, mut state) = keyboard_state("nested-fullscreen", Size::new(1280, 720));
+    state.nested_alt_mod = true;
+    let id = state.core.allocate_window_id();
+    state.dispatch(Action::WindowAdded { id });
+    chord(&mut state, 10, &[EV_LEFTALT, EV_F]);
+    assert!(state.core.has_active_fullscreen());
+    chord(&mut state, 20, &[EV_LEFTALT, EV_F]);
+    assert!(!state.core.has_active_fullscreen());
+
+    let mut overrides = kylver_luau::KeybindOverrides::default();
+    overrides
+        .bindings
+        .insert("window_toggle_fullscreen".into(), "Mod+F2".into());
+    state.workflow_registry.set_overrides(overrides);
+    chord(&mut state, 30, &[EV_LEFTALT, EV_F2]);
+    assert!(state.core.has_active_fullscreen());
+    chord(&mut state, 40, &[EV_LEFTALT, EV_F]);
+    assert!(state.core.has_active_fullscreen());
+    chord(&mut state, 50, &[EV_LEFTALT, EV_F2]);
+    assert!(!state.core.has_active_fullscreen());
 }
 
 #[test]
@@ -261,7 +296,8 @@ fn shift_chords_and_fullscreen_alt_policy_preserved() {
     chord(&mut state, 30, &[EV_LEFTMETA, EV_LEFTSHIFT, EV_F]);
     assert!(state.core.has_active_fullscreen());
 
-    // While fullscreen is active, Alt+O must NOT be stolen as Mod+O (`allow_alt_mod = false`).
+    // Even with the nested override, leave fullscreen clients their Alt shortcuts.
+    state.nested_alt_mod = true;
     chord(&mut state, 40, &[EV_LEFTALT, EV_O]);
     assert!(
         !state.core.is_overview_active(),

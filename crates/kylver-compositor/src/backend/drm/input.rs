@@ -616,7 +616,7 @@ fn can_route_ssd_button_press(rt: &DrmRuntime, btn_state: ButtonState) -> bool {
     if btn_state != ButtonState::Pressed {
         return false;
     }
-    let mod_held = rt.state.modifiers.alt || rt.state.modifiers.logo;
+    let mod_held = rt.state.is_mod_held();
     if mod_held || rt.state.core.active_grab().is_some() {
         return false;
     }

@@ -4,7 +4,7 @@
 //! `SurfaceLayer::Overlay`, `KeyboardMode::Exclusive` while visible) supporting:
 //! - Two-column [`ViewMode::Home`] layout (Kylver menu tree with collapsible Recent folder +
 //!   3×3 [`kylver_services::LauncherLayout::StartMenu`] or 4×4
-//!   [`kylver_services::LauncherLayout::Omacast`] Pinned quick-launch grid with `Alt+1..9`
+//!   [`kylver_services::LauncherLayout::Omacast`] Pinned quick-launch grid with `Ctrl+1..9`
 //!   shortcuts).
 //! - Full-width [`ViewMode::Browse`] submenu browser with clickable breadcrumbs (`Apps`,
 //!   `Open Windows`, `Recent`, `Appearance › Themes`, `Session`).
@@ -33,7 +33,7 @@ pub use state::{
     PAGE_STEP, PIN_GRID_COLS, PINNED_VIEWPORT_KEY, PinnedTile, QUERY_FIELD_KEY, RECENT_FOLDER_ID,
     RELOAD_THEME_ITEM_ID, SETTINGS_BUTTON_KEY, START_MENU_HEIGHT, START_MENU_ID, START_MENU_SLICES,
     START_MENU_WIDTH, SearchRow, SearchSection, StartMenuState, TreeRow, TreeRowKind, ViewMode,
-    alt_digit_to_pin_index, monogram_for, panel_size, physical_digit_to_pin_index, pinned_tile_key,
+    digit_to_pin_index, monogram_for, panel_size, physical_digit_to_pin_index, pinned_tile_key,
     row_element_key, session_power_action_for, tree_row_key,
 };
 pub use view::{component_view, view};

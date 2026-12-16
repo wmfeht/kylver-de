@@ -301,6 +301,8 @@ pub struct KylverState {
     pub last_output_refresh_mhz: i32,
     /// Latest keyboard modifier state (used for `Mod+LeftClick` / `Mod+RightClick` grabs).
     pub modifiers: ModifiersState,
+    /// The nested backend accepts Alt when the host owns Super.
+    pub(crate) nested_alt_mod: bool,
     /// Latest XKB locked modifier flags (`Caps Lock`, `Num Lock`) mirrored into
     /// [`kylver_protocol::ipc::CompositorSnapshot::keyboard_locks`].
     pub keyboard_locks: KeyboardLockState,
@@ -616,7 +618,7 @@ pub struct KylverState {
     /// Queue of [`ClientBufferId`]s whose backing `wl_buffer` was destroyed and must be evicted
     /// from GPU caches (`DmabufImportCache` / `ShmTextureCache`).
     evicted_client_buffers: Vec<ClientBufferId>,
-    /// Terminal executable used by `Alt+Return` in interactive dev sessions.
+    /// Terminal executable used by the terminal shortcut.
     pub terminal_cmd: String,
     /// Whether a right-button drag pan is currently active inside overview mode.
     overview_pan_drag: bool,

@@ -187,9 +187,10 @@ fn ime_popup_surface_destroy_prunes_tracked_popups_and_marks_redraw() {
 }
 
 fn assert_xf86_bypass() {
-    // 1. Unit-check all 13 audio/media/brightness XF86 keysyms in `should_bypass_ime_grab`.
+    // Check hardware keysyms in `should_bypass_ime_grab`.
     let plain = ModifiersState::default();
     for raw_key in [
+        xkb::keysyms::KEY_XF86Display,
         xkb::keysyms::KEY_XF86AudioRaiseVolume,
         xkb::keysyms::KEY_XF86AudioLowerVolume,
         xkb::keysyms::KEY_XF86AudioMute,
@@ -219,7 +220,7 @@ fn xf86_hardware_keys_bypass_active_ime_keyboard_grab_and_dispatch_to_shell() {
     let workflows_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
     let mut display: Display<KylverState> = Display::new().expect("display");
     let mut dh = display.handle();
-    let mut state = KylverState::new(
+    let mut state = KylverState::new_with_theme_store(
         dh.clone(),
         "kylver-ime-xf86-bypass-test".to_owned(),
         CoreSize::new(1280, 720),
@@ -227,6 +228,7 @@ fn xf86_hardware_keys_bypass_active_ime_keyboard_grab_and_dispatch_to_shell() {
         None,
         Some(&workflows_root),
         None,
+        kylver_tokens::ThemeStore::load_from_paths(None, None),
     )
     .expect("init state");
     state.headless_mode = true;
@@ -250,6 +252,11 @@ fn xf86_hardware_keys_bypass_active_ime_keyboard_grab_and_dispatch_to_shell() {
     state.handle_key_event(Keycode::new(115 + 8), KeyState::Released, 21);
     state.handle_key_event(Keycode::new(225 + 8), KeyState::Pressed, 22);
     state.handle_key_event(Keycode::new(225 + 8), KeyState::Released, 23);
+
+    let layout = state.core.active_layout_id().to_owned();
+    state.handle_key_event(Keycode::new(227 + 8), KeyState::Pressed, 24);
+    state.handle_key_event(Keycode::new(227 + 8), KeyState::Released, 25);
+    assert_ne!(state.core.active_layout_id(), layout, "XF86Display");
 
     shell.pump(&mut display, &mut state);
     assert_eq!(

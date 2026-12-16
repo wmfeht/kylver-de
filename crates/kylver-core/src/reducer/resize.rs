@@ -4,7 +4,8 @@ use crate::geometry::{Rect, WindowId, WindowSizeHints};
 use crate::layout_contract::LayoutEvent;
 use crate::layout_engine::LayoutWindow;
 use crate::state::{
-    CompositorState, MIN_WINDOW_HEIGHT, MasterRatioClamp, ResizeEdges, StackDividerGrab,
+    CompositorState, DWINDLE_LAYOUT_ID, MIN_WINDOW_HEIGHT, MasterRatioClamp, ResizeEdges,
+    StackDividerGrab,
 };
 
 use super::ctx::ReduceCtx;
@@ -313,11 +314,7 @@ fn apply_tiled_vertical_keyboard_delta(
     let Some(div) = compute_stack_divider_grab(state, req.id, req.start_rect, probe_y) else {
         return false;
     };
-    let stack_count_i32 = i32::try_from(div.stack_count).unwrap_or(2);
-    let inner_total = state
-        .inner_gap
-        .saturating_mul(stack_count_i32.saturating_sub(1));
-    let avail_h = (usable_h - inner_total).max(stack_count_i32) as f32;
+    let avail_h = stack_divider_height(state, div, usable_h);
     let pair_sum = div.start_upper_weight + div.start_lower_weight;
     let upper_hints = state
         .windows
@@ -368,6 +365,56 @@ pub(crate) const fn tiled_vertical_upper_sign(is_upper: bool, edges: ResizeEdges
     if is_upper { dir } else { -dir }
 }
 
+pub(super) fn stack_divider_height(
+    state: &CompositorState,
+    div: StackDividerGrab,
+    usable_h: i32,
+) -> f32 {
+    if let Some(upper) = state.windows.get(&div.upper)
+        && state.workspace_layout_id(upper.workspace) == DWINDLE_LAYOUT_ID
+    {
+        // Dwindle splits the remaining region, not an evenly stacked column.
+        // Its lower subtree reaches the bottom of the usable workspace.
+        let area = state.usable_rect_for_workspace(upper.workspace);
+        let bottom = area.y + area.height - state.outer_gap as f32;
+        return (bottom - upper.desired_pose.rect.y - state.inner_gap as f32).max(2.0);
+    }
+    let count = i32::try_from(div.stack_count).unwrap_or(2);
+    let gaps = state.inner_gap.saturating_mul(count.saturating_sub(1));
+    (usable_h - gaps).max(count) as f32
+}
+
+fn dwindle_divider(
+    state: &CompositorState,
+    stack: &[LayoutWindow],
+    index: usize,
+    pointer_y: f32,
+) -> Option<StackDividerGrab> {
+    // A side-by-side pair has no horizontal divider. Walk towards the root
+    // and choose the nearest horizontal boundary along the focused tile's path.
+    let pair = stack
+        .windows(2)
+        .take(index + 1)
+        .filter_map(|pair| {
+            let upper = state.windows.get(&pair[0].id)?.desired_pose.rect;
+            let lower = state.windows.get(&pair[1].id)?.desired_pose.rect;
+            let boundary = upper.y + upper.height;
+            (lower.y >= boundary).then_some((pair, (boundary - pointer_y).abs()))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))?
+        .0;
+    let upper = pair[0].weight.max(0.1);
+    let lower = pair[1].weight.max(0.1);
+    Some(StackDividerGrab {
+        upper: pair[0].id,
+        lower: pair[1].id,
+        start_upper_weight: upper,
+        start_lower_weight: lower,
+        total_stack_weight: upper + lower,
+        stack_count: 2,
+    })
+}
+
 pub(crate) fn compute_stack_divider_grab(
     state: &CompositorState,
     window: WindowId,
@@ -387,6 +434,9 @@ pub(crate) fn compute_stack_divider_grab(
     }
     let stack = &tiled[1..];
     let stack_idx = stack.iter().position(|w| w.id == window)?;
+    if state.workspace_layout_id(ws) == DWINDLE_LAYOUT_ID {
+        return dwindle_divider(state, stack, stack_idx, pointer_y);
+    }
     let (upper_idx, lower_idx) = select_stack_pair(stack_idx, stack.len(), start_rect, pointer_y);
 
     let upper = &stack[upper_idx];

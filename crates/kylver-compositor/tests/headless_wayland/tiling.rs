@@ -64,12 +64,12 @@ fn luau_keybinds_resize_and_close_real_wayland_clients() {
                 .is_some_and(|w| w.last_size == Some((435, 576)) && w.activated)
     });
 
-    // Mod+Right via bundled `workflows/keybinds/keybinds.luau` -> ResizeFocused(+64, 0) ->
+    // Mod+Equal via bundled `workflows/keybinds/keybinds.luau` -> ResizeFocused(+64, 0) ->
     // re-runs `layouts/master/layout.luau` -> sends updated configure (+64 on master, -64 on stack).
     harness
         .handle
-        .send_key_chord(KeyChord::parse("Mod+Right").expect("parse Mod+Right"))
-        .expect("send Mod+Right");
+        .send_key_chord(KeyChord::parse("Mod+Equal").expect("parse Mod+Equal"))
+        .expect("send Mod+Equal");
     session.wait(|s| {
         s.windows
             .get(&1)

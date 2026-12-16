@@ -213,6 +213,7 @@ impl ActionBindings<'_> {
         self.simple(&["toggle_overview", "stash_focused"])?;
         self.field::<String>("focus_direction", "dir")?;
         self.field::<String>("move_direction", "dir")?;
+        self.simple(&["cycle_workspace_layout"])?;
         self.simple(&["toggle_fullscreen", "switch_focus_floating_tiling"])?;
         self.field::<i32>("focus_workspace_delta", "delta")?;
         self.simple(&["focus_workspace_previous"])?;

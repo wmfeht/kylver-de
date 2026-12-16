@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use kylver_core::{Action, KeyChord, KeyModifiers, WindowId};
+use kylver_core::{Action, KeyChord, WindowId};
 use kylver_protocol::ipc::KeyboardLockState;
 use smithay::{
     backend::input::{KeyState, Keycode},
@@ -216,13 +216,11 @@ impl KylverState {
         modifiers: &ModifiersState,
         keysym_handle: &KeysymHandle<'_>,
     ) -> OverviewKeyOutcome {
-        let mod_sym = keysym_handle.modified_sym();
-        let key_mods = KeyModifiers {
-            mod_key: modifiers.logo || modifiers.alt,
-            shift: modifiers.shift,
-            ctrl: modifiers.ctrl,
+        let Some(key_mods) = self.shortcut_modifiers(modifiers) else {
+            return OverviewKeyOutcome::Swallow;
         };
-        let no_cmd_mods = !modifiers.ctrl && !modifiers.logo && !modifiers.alt;
+        let mod_sym = keysym_handle.modified_sym();
+        let no_cmd_mods = !key_mods.ctrl && !key_mods.mod_key;
         let typed_char = no_cmd_mods
             .then(|| mod_sym.key_char())
             .flatten()
@@ -257,14 +255,17 @@ impl KylverState {
             locked: false,
             is_repeat: input.is_repeat,
         };
-        if let Some((chord, _, actions)) =
-            self.dispatch_workflow_key_candidates(keysym_handle, &query)
-            && is_capture_only_action_set(&actions)
-        {
-            outcome.matched_chord = Some(chord);
-            return FilterResult::Intercept(actions);
-        }
-        match self.resolve_overview_key_press_outcome(input.modifiers, keysym_handle) {
+        let binding = self.dispatch_workflow_key_candidates(keysym_handle, &query);
+        let workflow_outcome = binding.and_then(|(chord, _, actions)| {
+            if is_capture_only_action_set(&actions) {
+                outcome.matched_chord = Some(chord);
+                return Some(OverviewKeyOutcome::Actions(actions));
+            }
+            self.overview_close_binding(&chord, &actions)
+        });
+        match workflow_outcome.unwrap_or_else(|| {
+            self.resolve_overview_key_press_outcome(input.modifiers, keysym_handle)
+        }) {
             OverviewKeyOutcome::Actions(actions) => FilterResult::Intercept(actions),
             OverviewKeyOutcome::CloseWindow(win_id) => {
                 outcome.overview_close_window = Some(win_id);

@@ -39,7 +39,7 @@ impl SettingsState {
             }
             RecordedKey::NeedsModifier => {
                 self.status_banner = Some(
-                        "Shortcut requires Mod (Super/Alt) or Ctrl for printable keys \u{2014} press Escape to cancel"
+                        "Shortcut requires Mod (Super) or Ctrl for printable keys \u{2014} press Escape to cancel"
                             .to_owned(),
                     );
             }
@@ -212,9 +212,11 @@ enum RecordedKey {
 }
 
 fn classify_key_event(ev: &KeyEvent) -> RecordedKey {
-    // On Wayland, `ev.mods.cmd` mirrors `ev.mods.ctrl` for Rune text-editing commands, so `Mod`
-    // must only map from `logo` (Super) or `alt` — never `cmd`.
-    let has_mod = ev.mods.logo || ev.mods.alt;
+    // The nested Alt override is local to compositor input, not a portable chord.
+    if ev.mods.alt {
+        return RecordedKey::Ignore;
+    }
+    let has_mod = ev.mods.logo;
     let has_ctrl = ev.mods.ctrl;
     let has_primary_mod = has_mod || has_ctrl;
 

@@ -71,6 +71,7 @@ fn create_test_state(output_size: Size) -> (Display<KylverState>, KylverState) {
         None,
     )
     .expect("init KylverState");
+    state.nested_alt_mod = true;
     state.monitor_store = crate::monitors::MonitorConfigStore::in_memory();
     state.night_light = crate::night_light::NightLightManager::in_memory();
     (display, state)

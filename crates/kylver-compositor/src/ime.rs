@@ -214,7 +214,7 @@ pub fn clear_ime_for_session_lock(state: &mut KylverState) {
 /// - Hardware audio, MPRIS2 media transport, display/keyboard brightness, lock, and power/sleep
 ///   keys (`XF86Audio*`, `XF86MonBrightness*`, `XF86KbdBrightness*`, `XF86ScreenSaver`,
 ///   `XF86PowerOff`/`Sleep`/`Suspend`/`Hibernate`) ALWAYS bypass IME grabs.
-/// - Compositor `Super` (`Logo`) chords and `Alt+Tab` / `Alt+Shift+Tab` ALWAYS execute.
+/// - Compositor `Super` (`Logo`) chords ALWAYS execute. Nested routing also checks its Mod override.
 #[must_use]
 pub const fn should_bypass_ime_grab(
     modifiers: &ModifiersState,

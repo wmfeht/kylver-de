@@ -1,9 +1,9 @@
 use super::*;
 
 const EV_LEFTMETA: u32 = 125;
-const EV_RIGHT: u32 = 106;
+const EV_EQUAL: u32 = 13;
 const EV_A: u32 = 30;
-const EV_TAB: u32 = 15;
+const EV_BACKSPACE: u32 = 14;
 const EV_O: u32 = 24;
 const EV_ESC: u32 = 1;
 
@@ -59,20 +59,20 @@ fn bound_key_release_without_press() {
 }
 
 fn resize_focused(harness: &TestHarness, session: &mut Session) {
-    // Mod+Right triggers ResizeFocused(+64, 0) without changing focus.
-    // Right's press is swallowed by the compositor, so its release must NOT leak to the client.
+    // Mod+Equal triggers ResizeFocused(+64, 0) without changing focus.
+    // The press is swallowed by the compositor, so its release must NOT leak to the client.
     harness
         .handle
         .send_key(EV_LEFTMETA, true)
         .expect("press Mod");
     harness
         .handle
-        .send_key(EV_RIGHT, true)
-        .expect("press Right");
+        .send_key(EV_EQUAL, true)
+        .expect("press Equal");
     harness
         .handle
-        .send_key(EV_RIGHT, false)
-        .expect("release Right");
+        .send_key(EV_EQUAL, false)
+        .expect("release Equal");
     harness
         .handle
         .send_key(EV_LEFTMETA, false)
@@ -89,27 +89,18 @@ fn resize_focused(harness: &TestHarness, session: &mut Session) {
     let _ = harness
         .handle
         .compositor_snapshot()
-        .expect("barrier after Mod+Right");
-    session.sync("roundtrip after Mod+Right");
+        .expect("barrier after Mod+Equal");
+    session.sync("roundtrip after Mod+Equal");
 }
 
 fn check_resize_events(session: &Session) {
-    let right_presses = session
-        .state
-        .keyboard_events
-        .iter()
-        .filter(|&&(k, st)| k == EV_RIGHT && st == wl_keyboard::KeyState::Pressed)
-        .count();
-    let right_releases = session
-        .state
-        .keyboard_events
-        .iter()
-        .filter(|&&(k, st)| k == EV_RIGHT && st == wl_keyboard::KeyState::Released)
-        .count();
-    assert_eq!(
-        (right_presses, right_releases),
-        (0, 0),
-        "intercepted Mod+Right must deliver neither press nor release of key {EV_RIGHT}, got {:?}",
+    assert!(
+        session
+            .state
+            .keyboard_events
+            .iter()
+            .all(|&(key, _)| key != EV_EQUAL),
+        "intercepted Mod+Equal must deliver neither press nor release, got {:?}",
         session.state.keyboard_events
     );
 
@@ -171,7 +162,7 @@ fn bound_key_release_after_focus_change() {
     b.state.keyboard_enter_keys.clear();
     b.state.keyboard_modifiers.clear();
 
-    release_tab_first(&harness, &mut a, &mut b);
+    release_focus_key_first(&harness, &mut a, &mut b);
     release_modifier_first(&harness, &mut a, &mut b);
     // Verify normal unbound key still works on newly focused client B.
     b.state.keyboard_events.clear();
@@ -198,23 +189,28 @@ fn bound_key_release_after_focus_change() {
     harness.handle.stop().expect("clean headless shutdown");
 }
 
-fn release_tab_first(harness: &TestHarness, a: &mut Session, b: &mut Session) {
-    // Mod+Tab switches focus from B -> A.
+fn release_focus_key_first(harness: &TestHarness, a: &mut Session, b: &mut Session) {
+    // Mod+Backspace switches focus from B -> A.
     harness
         .handle
         .send_key(EV_LEFTMETA, true)
         .expect("press Mod");
-    harness.handle.send_key(EV_TAB, true).expect("press Tab");
+    harness
+        .handle
+        .send_key(EV_BACKSPACE, true)
+        .expect("press Backspace");
 
     a.wait(|s| s.keyboard_entered && s.windows.get(&1).is_some_and(|w| w.activated));
     assert_eq!(
         a.state.keyboard_enter_keys.last().map(Vec::as_slice),
         Some(&[EV_LEFTMETA][..]),
-        "client A wl_keyboard.enter keys must contain only forwarded Mod ({EV_LEFTMETA}), not intercepted Tab"
+        "client A wl_keyboard.enter keys must contain only forwarded Mod ({EV_LEFTMETA})"
     );
 
-    // Release Tab while A has focus, then release Mod.
-    harness.handle.send_key(EV_TAB, false).expect("release Tab");
+    harness
+        .handle
+        .send_key(EV_BACKSPACE, false)
+        .expect("release Backspace");
     harness
         .handle
         .send_key(EV_LEFTMETA, false)
@@ -222,28 +218,11 @@ fn release_tab_first(harness: &TestHarness, a: &mut Session, b: &mut Session) {
     let _ = harness
         .handle
         .compositor_snapshot()
-        .expect("barrier after Mod+Tab");
+        .expect("barrier after Mod+Backspace");
     a.sync("roundtrip A");
     b.sync("roundtrip B");
 
-    let tab_events_a: Vec<_> = a
-        .state
-        .keyboard_events
-        .iter()
-        .copied()
-        .filter(|&(k, _)| k == EV_TAB)
-        .collect();
-    let tab_events_b: Vec<_> = b
-        .state
-        .keyboard_events
-        .iter()
-        .copied()
-        .filter(|&(k, _)| k == EV_TAB)
-        .collect();
-    assert!(
-        tab_events_a.is_empty() && tab_events_b.is_empty(),
-        "stray Tab key event leaked after Mod+Tab focus change: client_a={tab_events_a:?}, client_b={tab_events_b:?}"
-    );
+    assert_no_focus_key_leak(a, b);
     assert!(
         a.state
             .keyboard_events
@@ -259,14 +238,17 @@ fn release_tab_first(harness: &TestHarness, a: &mut Session, b: &mut Session) {
 }
 
 fn release_modifier_first(harness: &TestHarness, a: &mut Session, b: &mut Session) {
-    // Now test releasing Mod BEFORE releasing Tab (Mod+Tab A -> B, release Mod, then release Tab).
+    // Reverse the release order as focus moves from A to B.
     a.state.keyboard_events.clear();
     b.state.keyboard_events.clear();
     harness
         .handle
         .send_key(EV_LEFTMETA, true)
         .expect("press Mod");
-    harness.handle.send_key(EV_TAB, true).expect("press Tab");
+    harness
+        .handle
+        .send_key(EV_BACKSPACE, true)
+        .expect("press Backspace");
     b.wait(|s| s.keyboard_entered && s.windows.get(&2).is_some_and(|w| w.activated));
     harness
         .handle
@@ -274,8 +256,8 @@ fn release_modifier_first(harness: &TestHarness, a: &mut Session, b: &mut Sessio
         .expect("release Mod first");
     harness
         .handle
-        .send_key(EV_TAB, false)
-        .expect("release Tab second");
+        .send_key(EV_BACKSPACE, false)
+        .expect("release Backspace second");
     let _ = harness
         .handle
         .compositor_snapshot()
@@ -283,10 +265,17 @@ fn release_modifier_first(harness: &TestHarness, a: &mut Session, b: &mut Sessio
     a.sync("roundtrip A");
     b.sync("roundtrip B");
 
+    assert_no_focus_key_leak(a, b);
+}
+
+fn assert_no_focus_key_leak(a: &Session, b: &Session) {
     assert!(
-        a.state.keyboard_events.iter().all(|&(k, _)| k != EV_TAB)
-            && b.state.keyboard_events.iter().all(|&(k, _)| k != EV_TAB),
-        "releasing Mod before Tab must still suppress Tab release: a={:?}, b={:?}",
+        a.state
+            .keyboard_events
+            .iter()
+            .chain(&b.state.keyboard_events)
+            .all(|&(k, _)| k != EV_BACKSPACE),
+        "intercepted Backspace leaked during focus change: a={:?}, b={:?}",
         a.state.keyboard_events,
         b.state.keyboard_events
     );

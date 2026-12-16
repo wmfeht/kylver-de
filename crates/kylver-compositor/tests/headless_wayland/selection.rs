@@ -244,12 +244,12 @@ fn restore_primary(
     a: &mut Session,
     b: &mut Session,
 ) -> zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1 {
-    // 4. Focus back to A via Mod+Tab, set source_a2, then focus B via Mod+Tab
+    // 4. Cycle focus back to A, set source_a2, then cycle back to B.
     //    and disconnect A -> B receives primary selection(None).
     harness
         .handle
-        .send_key_chord(KeyChord::parse("Mod+Tab").expect("parse Mod+Tab"))
-        .expect("focus A via Mod+Tab");
+        .send_key_chord(KeyChord::parse("Mod+BackSpace").expect("parse focus cycle"))
+        .expect("focus A");
     a.wait(|s| s.keyboard_entered);
     // Drain Client B's keyboard Leave before focusing back onto B.
     b.wait(|s| !s.keyboard_entered);
@@ -258,11 +258,11 @@ fn restore_primary(
     let source_a2 = set_primary(a, serial_a2, "psm A", "psd A");
     a.sync("roundtrip A primary2");
 
-    // Focus B via Mod+Tab.
+    // Focus B.
     harness
         .handle
-        .send_key_chord(KeyChord::parse("Mod+Tab").expect("parse Mod+Tab"))
-        .expect("focus B via Mod+Tab");
+        .send_key_chord(KeyChord::parse("Mod+BackSpace").expect("parse focus cycle"))
+        .expect("focus B");
     b.wait(|s| s.keyboard_entered && s.primary_selection_events.last() == Some(&true));
     source_a2
 }
@@ -305,11 +305,11 @@ fn take_primary_from_c(
     harness: &TestHarness,
     b: &mut Session,
 ) -> zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1 {
-    // Focus B via Mod+Tab (toggles focus from C back to B).
+    // Cycle focus from C back to B.
     harness
         .handle
-        .send_key_chord(KeyChord::parse("Mod+Tab").expect("parse Mod+Tab"))
-        .expect("focus B via Mod+Tab");
+        .send_key_chord(KeyChord::parse("Mod+BackSpace").expect("parse focus cycle"))
+        .expect("focus B");
     b.wait(|s| s.keyboard_entered && s.last_keyboard_enter_serial.is_some());
     let serial_b = b.state.last_keyboard_enter_serial.expect("serial B");
     let source_b = set_primary(b, serial_b, "psm B", "psd B");
