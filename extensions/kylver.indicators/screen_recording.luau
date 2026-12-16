@@ -1,11 +1,13 @@
 --!strict
 -- kylver.indicators/screen_recording.luau
 -- Transient Screen Recording indicator wired to native `shell.capture` and `shell.pipewire`.
--- Overlays urgent recording glyph on a reactive mic-level pulsing `ui.dot`.
+-- Overlays a high-contrast recording glyph on a reactive mic-level pulsing `ui.dot`.
 
 export type RenderCtx = {
 	vertical: boolean,
 	reduce_motion: boolean,
+	font_scale: number,
+	bar_thickness: number,
 }
 
 export type SubState = {
@@ -142,7 +144,7 @@ function M.render(sub: SubState, opacity: number, render_ctx: RenderCtx): ViewNo
 		glyph = M.glyph,
 		slot = "status",
 		active = sub.active,
-		color = if sub.active then "urgent" else nil,
+		color = if sub.active then "bar.fg" else nil,
 		opacity = opacity,
 		tooltip = if sub.active then "Recording screen (click to stop)" else "Screen recording",
 		on_press = ui.action("indicator_click", payload),
@@ -154,26 +156,26 @@ function M.render(sub: SubState, opacity: number, render_ctx: RenderCtx): ViewNo
 	end
 
 	local level = math.clamp(sub.mic_level, 0, 1)
-	local pulse_diameter = 8 + level * 10
+	local slot = 24 * render_ctx.font_scale
+	local thickness = render_ctx.bar_thickness
+	local pulse_diameter = math.min((8 + level * 10) * render_ctx.font_scale, thickness)
 	local pulse_opacity = if sub.mic_active or level > 0 then (0.25 + level * 0.55) else 0.2
 	local dot_motion: SpringSpec = if render_ctx.reduce_motion then "none" else "snap"
-	local halo_offset = (21 - pulse_diameter) / 2
+	local along = (slot - pulse_diameter) / 2
+	local across = (thickness - pulse_diameter) / 2
 
+	-- Only the button participates in layout; the absolute pulse follows its center.
 	return ui.stack({
 		key = "indicator.screen_recording",
-		width = 21,
-		height = 21,
-		align = "center",
-		justify = "center",
 	}, {
 		ui.dot({
 			key = "indicator.screen_recording.mic_pulse",
 			diameter = pulse_diameter,
-			fill = "urgent",
+			fill = "urgent.bg",
 			opacity = pulse_opacity,
 			motion = dot_motion,
-			x = halo_offset,
-			y = halo_offset,
+			x = if render_ctx.vertical then across else along,
+			y = if render_ctx.vertical then along else across,
 		}),
 		btn,
 	})

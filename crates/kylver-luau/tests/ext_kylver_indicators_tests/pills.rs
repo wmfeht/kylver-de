@@ -140,7 +140,7 @@ pub(super) fn assert_recording_pill(root: &ViewNode) {
     else {
         panic!("missing mic_pulse Dot");
     };
-    assert_eq!(fill.as_deref(), Some("urgent"));
+    assert_eq!(fill.as_deref(), Some("urgent.bg"));
     let Some(ViewNode::BarIconButton {
         glyph,
         color,
@@ -152,7 +152,7 @@ pub(super) fn assert_recording_pill(root: &ViewNode) {
         panic!("missing screen_recording button");
     };
     assert_eq!(glyph.as_deref(), Some("\u{f0ec2}"));
-    assert_eq!(color.as_deref(), Some("urgent"));
+    assert_eq!(color.as_deref(), Some("bar.fg"));
     assert!(*active);
     assert_clickable(props, "Recording screen (click to stop)");
 }
@@ -216,7 +216,7 @@ impl MicPulse {
             "normalized={normalized}: expected diameter {expected_diameter}, got {diameter}"
         );
         self.assert_centered(props);
-        assert_eq!(fill.as_deref(), Some("urgent"));
+        assert_eq!(fill.as_deref(), Some("urgent.bg"));
         assert_eq!(
             props.style.motion,
             Some(SpringSpec::Preset("snap".to_owned())),
@@ -229,17 +229,17 @@ impl MicPulse {
             normalized,
             expected_diameter,
         } = *self;
-        let expected_offset = (21.0 - expected_diameter) / 2.0;
-        assert!(
-            matches!(props.style.x, Some(x) if (x - expected_offset).abs() < 1e-4),
-            "normalized={normalized}: expected mic_pulse x={expected_offset}, got {:?}",
-            props.style.x
-        );
-        assert!(
-            matches!(props.style.y, Some(y) if (y - expected_offset).abs() < 1e-4),
-            "normalized={normalized}: expected mic_pulse y={expected_offset}, got {:?}",
-            props.style.y
-        );
+        let ctx = horizontal_ctx();
+        for (offset, span) in [
+            (props.style.x, 24.0 * ctx.font_scale),
+            (props.style.y, ctx.bar_thickness),
+        ] {
+            let center = offset.expect("absolute mic pulse") + expected_diameter / 2.0;
+            assert!(
+                (center - span / 2.0).abs() < 1e-4,
+                "normalized={normalized}: pulse center {center} off axis in {span}px"
+            );
+        }
     }
 
     pub(super) fn check_reduced_motion(&self, mgr: &mut ExtensionManager) {

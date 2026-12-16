@@ -178,15 +178,18 @@ pub(super) fn attach_collapsed<S: LuauHostTarget>(
     })
 }
 
+pub(super) fn has_press_action(events: &ActionBinding) -> bool {
+    events.on_press.is_some()
+        || events.on_secondary_press.is_some()
+        || events.on_middle_press.is_some()
+        || events.on_double_press.is_some()
+}
+
 fn pointer_target(mut node_el: El, events: &ActionBinding) -> El {
     if events.hit_region {
         node_el = node_el.hit();
     }
-    let has_pointer_action = events.on_press.is_some()
-        || events.on_secondary_press.is_some()
-        || events.on_middle_press.is_some()
-        || events.on_double_press.is_some();
-    if has_pointer_action {
+    if has_press_action(events) {
         node_el = node_el.cursor(Cursor::Pointer);
     }
 

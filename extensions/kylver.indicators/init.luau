@@ -11,6 +11,8 @@ local dnd = require("dnd")
 type RenderCtx = {
 	vertical: boolean,
 	reduce_motion: boolean,
+	font_scale: number,
+	bar_thickness: number,
 }
 
 type IndicatorModule = {
@@ -313,6 +315,8 @@ function M.render_bar(state: State, monitor_ctx: MonitorCtx): ViewNode?
 	local render_ctx: RenderCtx = {
 		vertical = vertical,
 		reduce_motion = reduce_motion,
+		font_scale = monitor_ctx.font_scale,
+		bar_thickness = monitor_ctx.bar_thickness,
 	}
 	local show_inactive = state.config.always_show or (state.config.hover_reveal and state.revealed)
 
