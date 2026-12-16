@@ -58,6 +58,7 @@ export type DialogState = {
 	password: boolean,
 	width: number,
 	max_height: number,
+	open_generation: number,
 	first_row: number,
 	page_size: number,
 
@@ -1234,6 +1235,7 @@ function M.init(_ctx: any): DialogState
 		password = false,
 		width = 460,
 		max_height = 460,
+		open_generation = 0,
 		first_row = 1,
 		page_size = PAGE_STEP,
 		options = {},
@@ -1271,6 +1273,8 @@ function M.on_open(state: DialogState, args: any, modal_ctx: any): any
 	state.mode = mode
 	state.query = ""
 	state.selected_index = 1
+	-- A new request can replace a still-visible dialog. Reset Rune's keyed scroll offset too.
+	state.open_generation = modal_ctx.open_generation
 
 	local default_prompt = if mode == "input"
 		then "Input"
@@ -1835,7 +1839,7 @@ local function render_select_mode(state: DialogState, radius: number): ViewNode
 		end
 
 		list_node = ui.scroll({
-			key = "menu-select-scroll",
+			key = "menu-select-scroll:" .. tostring(state.open_generation),
 			axis = "vertical",
 			max_height = state.max_height,
 			on_wheel = wheel,
@@ -2053,7 +2057,7 @@ local function render_keybindings_mode(state: DialogState, radius: number): View
 		end
 
 		table_node = ui.scroll({
-			key = "menu-kb-scroll",
+			key = "menu-kb-scroll:" .. tostring(state.open_generation),
 			axis = "vertical",
 			max_height = state.max_height,
 			on_wheel = wheel,

@@ -132,8 +132,19 @@ fn contains_row(bounds: [f32; 4], row: [f32; 4]) -> bool {
     top >= y - 0.5 && top + size <= y + height + 0.5
 }
 
+fn list_bounds(h: &ModalLayoutHarness, viewport: &str) -> [f32; 4] {
+    let prefix = format!("luau:kylver.menu-dialog:menu-{viewport}");
+    h.runtime
+        .runtime()
+        .elements()
+        .into_iter()
+        .find(|el| !el.exiting && el.key.as_ref().is_some_and(|k| k.starts_with(&prefix)))
+        .expect("active scroll viewport")
+        .rect
+}
+
 fn check_scroll(h: &mut ModalLayoutHarness, viewport: &str, row: &str) {
-    let bounds = rect(h, viewport);
+    let bounds = list_bounds(h, viewport);
     let visible = |h: &ModalLayoutHarness, index| {
         contains_row(bounds, rect(h, &format!("{row}-row:{index}")))
     };
@@ -172,22 +183,76 @@ fn wheel(h: &mut ModalLayoutHarness, bounds: [f32; 4], delta: f32) {
     h.settle_and_step();
 }
 
+fn list_args(count: usize) -> Value {
+    let rows: Vec<_> = (1..=count)
+        .map(|n| json!({"label": format!("Item {n:04}"), "keys": "Super+X"}))
+        .collect();
+    json!({"multiple": true, "options": rows})
+}
+
+#[test]
+fn reopening_a_visible_list_after_end_reveals_the_first_row() {
+    let args = list_args(15);
+    for (mode, viewport, first) in [
+        ("select", "select-scroll", "opt-row:1"),
+        ("keybindings", "kb-scroll", "kb-row:1"),
+    ] {
+        let mut h = open(1.0, mode, args.clone());
+        navigate(&mut h, Key::End);
+        assert!(!contains_row(list_bounds(&h, viewport), rect(&h, first)));
+        h.open_modal(&[format!("menu.{mode}"), args.to_string()]);
+        h.settle_and_step();
+        assert!(contains_row(list_bounds(&h, viewport), rect(&h, first)));
+    }
+}
+
+#[test]
+fn smooth_wheel_deltas_accumulate_across_frames_but_not_across_opens() {
+    let args = list_args(300);
+    let mut h = open(1.0, "select", args.clone());
+    let bounds = list_bounds(&h, "select-scroll");
+    wheel(&mut h, bounds, -4.0);
+    h.open_modal(&["menu.select".into(), args.to_string()]);
+    h.settle_and_step();
+    let first_option = |h: &ModalLayoutHarness| {
+        h.runtime
+            .runtime()
+            .elements()
+            .into_iter()
+            .filter(|el| !el.exiting)
+            .filter_map(|el| {
+                el.key?
+                    .strip_prefix("luau:kylver.menu-dialog:menu-opt-row:")?
+                    .parse::<usize>()
+                    .ok()
+            })
+            .min()
+    };
+    for _ in 0..2 {
+        wheel(&mut h, bounds, -4.0);
+        assert_eq!(first_option(&h), Some(1));
+    }
+    wheel(&mut h, bounds, -4.0);
+    assert_eq!(first_option(&h), Some(2));
+}
+
 #[test]
 fn oversized_lists_keep_wheel_and_keyboard_access_within_the_node_budget() {
     // Five nodes per item already exceed the sandbox's 16,384-node budget.
-    let rows: Vec<_> = (1..=3300)
-        .map(|n| json!({"label": format!("Item {n:04}"), "keys": "Super+X"}))
-        .collect();
+    let args = list_args(3300);
     for (mode, viewport, row) in [
         ("select", "select-scroll", "opt"),
         ("keybindings", "kb-scroll", "kb"),
     ] {
-        let mut h = open(1.0, mode, json!({"multiple": true, "options": rows}));
+        let mut h = open(1.0, mode, args.clone());
         let visible = |h: &ModalLayoutHarness, index| {
-            contains_row(rect(h, viewport), rect(h, &format!("{row}-row:{index}")))
+            contains_row(
+                list_bounds(h, viewport),
+                rect(h, &format!("{row}-row:{index}")),
+            )
         };
         assert!(visible(&h, 1));
-        let bounds = rect(&h, viewport);
+        let bounds = list_bounds(&h, viewport);
         wheel(&mut h, bounds, -50.0 * crate::DEFAULT_WHEEL_STEP_PX);
         assert!(visible(&h, 51));
         wheel(&mut h, bounds, -50000.0);

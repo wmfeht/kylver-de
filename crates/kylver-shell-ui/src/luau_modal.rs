@@ -17,8 +17,8 @@ use kylver_shell_core::{
 use rune::{Color, Cx, El, Key, KeyEvent, Tx, el};
 
 use crate::luau_renderer::{
-    ExtensionActionSink, LuauActionSink, RenderViewCtx, ScaledImagePool, default_image_cache,
-    key_event_to_json, render_view_node,
+    ExtensionActionSink, LuauActionSink, RenderViewCtx, ScaledImagePool, WheelState,
+    default_image_cache, key_event_to_json, render_view_node,
 };
 
 /// Slices subscribed to by [`LuauModalSurface`].
@@ -62,6 +62,7 @@ pub struct LuauModalSurface {
     extensions: Arc<Mutex<ExtensionManager>>,
     active_modal: ActiveModalState,
     image_pool: Arc<ScaledImagePool>,
+    wheel_state: WheelState,
     last_active_ext: Arc<Mutex<Option<String>>>,
     dispatcher: ShellDispatcher,
     open_generation: u64,
@@ -89,6 +90,7 @@ impl LuauModalSurface {
             extensions,
             active_modal,
             image_pool: default_image_cache(),
+            wheel_state: WheelState::default(),
             last_active_ext: Arc::new(Mutex::new(None)),
             dispatcher,
             open_generation: 0,
@@ -411,12 +413,14 @@ impl ShellComponent for LuauModalSurface {
             Arc::clone(&self.extensions),
             self.dispatcher.clone(),
         ));
-        let render_ctx = RenderViewCtx::panel(&look, modal.ext_id.clone(), action_sink)
+        let mut render_ctx = RenderViewCtx::panel(&look, modal.ext_id.clone(), action_sink)
             .with_image_pool(Arc::clone(&self.image_pool))
             .with_panel_style(panel_style);
+        render_ctx.wheel_state = Some(&self.wheel_state);
 
         let (dock_margin, constraints) = dock_bounds(modal.spec.placement, constraints);
         let body = render_view_node(&view_node, &render_ctx);
+        self.wheel_state.finish_frame();
         let framed = frame_modal(&modal, constraints, &render_ctx, body);
         let backdrop = self.backdrop(&modal.spec, &look);
         position_modal(&modal, dock_margin, framed, backdrop)

@@ -4,6 +4,7 @@ use kylver_luau::{ActionBinding, ActionRef};
 use rune::el::PointerPress;
 use rune::{Cursor, Drag, El, Key, KeyEvent, Phase, Tx, WheelEvent};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use super::{LuauHostTarget, RenderViewCtx, finite_or, tooltip::attach_hover_and_tooltip};
@@ -101,6 +102,38 @@ impl WheelAccumulator {
     }
 }
 
+/// Fractional wheel motion for one surface, keyed by the rendered element identity.
+#[derive(Default)]
+pub struct WheelState {
+    slots: Mutex<HashMap<String, WheelSlot>>,
+}
+
+#[derive(Default)]
+struct WheelSlot {
+    accumulator: Arc<Mutex<WheelAccumulator>>,
+    mounted: bool,
+}
+
+impl WheelState {
+    fn bind(&self, key: &str) -> Arc<Mutex<WheelAccumulator>> {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = slots.entry(key.to_owned()).or_default();
+        slot.mounted = true;
+        Arc::clone(&slot.accumulator)
+    }
+
+    /// Drop remainders for handlers that disappeared, including previous modal generations.
+    pub fn finish_frame(&self) {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, slot| std::mem::take(&mut slot.mounted));
+    }
+}
+
 pub(super) fn apply_events<S: LuauHostTarget>(
     mut node_el: El,
     events: &ActionBinding,
@@ -109,7 +142,7 @@ pub(super) fn apply_events<S: LuauHostTarget>(
 ) -> El {
     node_el = pointer_target(node_el, events);
     node_el = attach_presses::<S>(node_el, events, ctx);
-    node_el = attach_wheel::<S>(node_el, events, ctx);
+    node_el = attach_wheel::<S>(node_el, events, ctx, node_owner_key);
 
     node_el = attach_hover_and_tooltip::<S>(node_el, events, ctx, node_owner_key);
 
@@ -254,11 +287,15 @@ fn attach_wheel<S: LuauHostTarget>(
     mut node_el: El,
     events: &ActionBinding,
     ctx: &RenderViewCtx<'_>,
+    key: &str,
 ) -> El {
     if let Some(action) = events.on_wheel.clone() {
         let sink = Arc::clone(&ctx.action_sink);
         let ext_id = ctx.ext_id.clone();
-        let acc = Arc::new(Mutex::new(WheelAccumulator::default()));
+        let acc = ctx
+            .wheel_state
+            .map(|state| state.bind(key))
+            .unwrap_or_default();
         node_el = node_el.on_wheel(move |_s: &mut S, ev: WheelEvent, _tx: &mut Tx| -> bool {
             let dx = finite_or(ev.dx, 0.0);
             let dy = finite_or(ev.dy, 0.0);

@@ -40,7 +40,7 @@ mod tooltip;
 pub use canvas::{CanvasLayer, build_canvas_shape, partition_canvas_layers};
 pub use content::build_marquee_loop_spec;
 pub use events::{
-    DEFAULT_WHEEL_STEP_PX, WheelAccumulator, describe_key, key_event_to_json,
+    DEFAULT_WHEEL_STEP_PX, WheelAccumulator, WheelState, describe_key, key_event_to_json,
     key_event_to_json_with_repeat, merge_event_payload,
 };
 pub use image_pool::{
@@ -96,6 +96,8 @@ pub struct RenderViewCtx<'a> {
     pub ext_id: String,
     /// Action sink invoked when interactive controls fire.
     pub action_sink: Arc<dyn LuauActionSink>,
+    /// Optional per-surface wheel remainders. Call [`WheelState::finish_frame`] after rendering.
+    pub wheel_state: Option<&'a WheelState>,
     /// Optional bounded raster image cache.
     pub image_pool: Option<Arc<ScaledImagePool>>,
     /// Optional bounded LRU cache of raw panel-local tooltip anchor rectangles persisting across
@@ -164,6 +166,7 @@ impl<'a> RenderViewCtx<'a> {
             key_prefix: format!("{prefix}:{id}"),
             ext_id: id,
             action_sink,
+            wheel_state: None,
             image_pool: None,
             tooltip_anchors: None,
             reduce_motion: !look.animations,
