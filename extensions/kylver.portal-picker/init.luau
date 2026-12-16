@@ -3,12 +3,10 @@
 -- Interactive XDG Desktop Portal ScreenCast monitor and window source picker modal.
 
 local MODAL_ID = "kylver.portal-picker"
-local INNER_WIDTH = 530
+local FRAME_INSET = 15 -- 14px card padding plus a pixel for the border.
 local GRID_COLUMNS = 2
 local GRID_GAP = 12
-local CARD_WIDTH = 259
-local THUMB_WIDTH = 241
-local THUMB_HEIGHT = 136
+local SECTION_GAP = 12
 
 export type PortalCandidateItem = {
 	id: string,
@@ -493,7 +491,11 @@ function M.on_action(state: PortalPickerState, action_id: string, payload: any)
 			switch_tab(state, "window")
 		end
 	elseif action_id == "select_candidate" or action_id == "confirm_candidate" then
-		if type(payload) ~= "table" or (action_id == "confirm_candidate" and state.multiple) then
+		-- Consecutive requests can offer identical source IDs.
+		if type(payload) ~= "table" or payload.request_id ~= state.request_id or state.request_id == "" then
+			return
+		end
+		if action_id == "confirm_candidate" and state.multiple then
 			return
 		end
 		-- Ignore queued pointer events for cards no longer on this tab.
@@ -557,12 +559,26 @@ local function selection_subtitle(state: PortalPickerState): string
 end
 
 function M.render_modal(state: PortalPickerState, modal_ctx: any): any
-	local corner_radius: number = if type(modal_ctx) == "table" and type(modal_ctx.corner_radius) == "number"
-		then modal_ctx.corner_radius
-		else 12
+	local ctx: any = if type(modal_ctx) == "table" then modal_ctx else {}
+	local corner_radius: number = if type(ctx.corner_radius) == "number" then ctx.corner_radius else 12
 	local radius = math.min(math.max(0, corner_radius), 12)
 	local card_radius = math.min(radius, 8)
 	local thumb_radius = math.max(0, card_radius - 2)
+
+	-- Match the manifest constraints in logical pixels, including the host card insets.
+	local width = math.floor(math.min(560, math.max(320, ctx.monitor_width or 1920) * 0.90)) - 2 * FRAME_INSET
+	local height = math.floor(math.max(240, ctx.monitor_height or 1080) * 0.82) - 2 * FRAME_INSET
+	local scale = math.max(1, ctx.font_scale or 1)
+	local tabs = state.allow_monitors and state.allow_windows
+	local header_height = math.max(40, math.ceil(33 * scale) + 2)
+	-- Header, divider and footer plus optional tab and persistence rows.
+	local fixed = header_height + 1 + 32 + 3 * SECTION_GAP
+		+ (if tabs then 30 + SECTION_GAP else 0)
+		+ (if state.allow_persist then 30 + SECTION_GAP else 0)
+	local grid_height = math.clamp(height - fixed, 48, 420)
+	local card_width = math.floor((width - GRID_GAP) / GRID_COLUMNS)
+	local thumb_width = card_width - 18
+	local thumb_height = math.min(math.ceil(thumb_width * 9 / 16), math.max(16, grid_height - 26 - math.ceil(28 * scale)))
 
 	local header_title = if state.app_id ~= ""
 		then (state.app_id .. " wants to share your screen")
@@ -570,7 +586,7 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 
 	local header = ui.row({
 		key = "portal-header",
-		width = INNER_WIDTH,
+		width = width,
 		align = "center",
 		gap = 12,
 	}, {
@@ -617,14 +633,14 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 	local body_children: { any } = { header }
 
 	-- Segmented tab switcher (only shown when both Monitors and Windows are permitted)
-	if state.allow_monitors and state.allow_windows then
+	if tabs then
 		local mon_count = count_by_kind(state.candidates, "monitor")
 		local win_count = count_by_kind(state.candidates, "window")
 		table.insert(
 			body_children,
 			ui.segmented({
 				key = "portal-source-tabs",
-				width = INNER_WIDTH,
+				width = width,
 				bg = "surface.opaque",
 				selected = state.active_tab,
 				options = {
@@ -646,8 +662,8 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 			body_children,
 			ui.box({
 				key = "portal-empty-state",
-				width = INNER_WIDTH,
-				height = 180,
+				width = width,
+				height = math.min(180, grid_height),
 				bg = "surface.raised",
 				border_color = "border",
 				border_width = 1,
@@ -674,8 +690,8 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 				preview_node = ui.image({
 					key = "portal-thumb-img:" .. cand.id,
 					source = cand.thumbnail_path,
-					width = THUMB_WIDTH,
-					height = THUMB_HEIGHT,
+					width = thumb_width,
+					height = thumb_height,
 					fit = "cover",
 					radius = thumb_radius,
 					placeholder_bg = "surface.raised",
@@ -683,8 +699,8 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 			else
 				preview_node = ui.box({
 					key = "portal-thumb-fallback:" .. cand.id,
-					width = THUMB_WIDTH,
-					height = THUMB_HEIGHT,
+					width = thumb_width,
+					height = thumb_height,
 					bg = "surface.raised",
 					radius = thumb_radius,
 					align = "center",
@@ -746,9 +762,10 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 				)
 			end
 
+			local source = { id = cand.id, request_id = state.request_id }
 			local card = ui.col({
 				key = "portal-card:" .. cand.id,
-				width = CARD_WIDTH,
+				width = card_width,
 				padding = 8,
 				gap = 8,
 				radius = card_radius,
@@ -756,13 +773,13 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 				border_color = if selected or focused then "accent" else "border",
 				border_width = if focused then 2 else 1,
 				hover_border = "accent",
-				on_press = ui.action("select_candidate", { id = cand.id }),
-				on_double_press = ui.action("confirm_candidate", { id = cand.id }),
+				on_press = ui.action("select_candidate", source),
+				on_double_press = ui.action("confirm_candidate", source),
 			}, {
 				preview_node,
 				ui.row({
 					key = "portal-card-footer:" .. cand.id,
-					width = THUMB_WIDTH,
+					width = thumb_width,
 					align = "center",
 					gap = 8,
 				}, meta_row_children),
@@ -774,13 +791,13 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 			body_children,
 			ui.scroll({
 				key = "portal-candidate-scroll",
-				width = INNER_WIDTH,
-				max_height = 420,
+				width = width,
+				max_height = grid_height,
 				axis = "vertical",
 			}, {
 				ui.grid({
 					key = "portal-candidate-grid",
-					width = INNER_WIDTH,
+					width = width,
 					columns = GRID_COLUMNS,
 					row_gap = GRID_GAP,
 					col_gap = GRID_GAP,
@@ -795,7 +812,7 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 			body_children,
 			ui.toggle({
 				key = "portal-persist-toggle",
-				width = INNER_WIDTH,
+				width = width,
 				label = "Remember this selection",
 				checked = state.persist,
 				on_change = ui.action("toggle_persist"),
@@ -803,19 +820,19 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 		)
 	end
 
-	table.insert(body_children, ui.separator({ key = "portal-footer-sep", width = INNER_WIDTH }))
+	table.insert(body_children, ui.separator({ key = "portal-footer-sep", width = width }))
 
 	local can_share = #state.selected_ids >= 1
 	local share_label = if state.multiple and #state.selected_ids > 1
 		then ("Share (" .. tostring(#state.selected_ids) .. ")")
 		else "Share"
-	local hint_text = if state.allow_monitors and state.allow_windows
-		then "Arrows navigate · Space select · Tab switch · Enter share · Esc cancel"
+	local hint_text = if width < 440 * scale then "Space select · Enter share"
+		elseif tabs then "Arrows navigate · Space select · Tab switch · Enter share · Esc cancel"
 		else "Arrows navigate · Space select · Enter share · Esc cancel"
 
 	local footer = ui.row({
 		key = "portal-footer",
-		width = INNER_WIDTH,
+		width = width,
 		align = "center",
 		justify = "space-between",
 		gap = 12,
@@ -861,8 +878,8 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 
 	return ui.col({
 		key = "kylver-portal-picker-modal",
-		width = INNER_WIDTH,
-		gap = 12,
+		width = width,
+		gap = SECTION_GAP,
 	}, body_children)
 end
 

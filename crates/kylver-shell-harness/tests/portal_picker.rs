@@ -11,8 +11,13 @@ use std::time::Duration;
 const SETTLE: Duration = Duration::from_millis(600);
 
 fn picker() -> HeadlessHarness {
+    picker_at((1440.0, 900.0), 1.0)
+}
+
+fn picker_at(viewport_size: (f32, f32), scale: f32) -> HeadlessHarness {
     HeadlessHarness::new(HarnessConfig {
-        viewport_size: (1440.0, 900.0),
+        viewport_size,
+        scale,
         extensions_dir: Some(concat!(env!("CARGO_MANIFEST_DIR"), "/../../extensions").into()),
         embedded_fonts: true,
         open_modal: Some("kylver.portal-picker".into()),
@@ -71,6 +76,41 @@ fn assert_card_visible(h: &mut HeadlessHarness, index: usize) {
     let elements = h.elements();
     let card = element(&elements, &format!("card:win{index}"));
     assert_inside(card, element(&elements, "candidate-scroll"));
+}
+
+fn assert_narrow_layout(h: &mut HeadlessHarness, share: &str) {
+    h.advance(SETTLE);
+    let elements = h.elements();
+    let frame = elements
+        .iter()
+        .find(|el| el.key.as_deref() == Some("luau-modal-card:kylver.portal-picker"))
+        .expect("modal frame");
+    assert!(frame.rect[2] <= 432.0);
+    for name in [
+        "header",
+        "source-tabs",
+        "candidate-scroll",
+        "persist-toggle",
+        "footer",
+    ] {
+        assert_inside(element(&elements, name), frame);
+    }
+    check_actions(&elements, share);
+}
+
+#[test]
+fn narrow_picker_keeps_both_actions_inside_the_modal_at_both_scales() {
+    for scale in [1.0, 2.0] {
+        let mut h = picker_at((480.0, 720.0), scale);
+        h.hub().set_text_size(15.0).expect("larger text");
+        h.trigger_event("portal.changed", json!(request(true)));
+        assert_narrow_layout(&mut h, "Share");
+        h.press_key(Key::Text(" ".into()));
+        h.press_key(Key::Tab);
+        h.press_key(Key::Text(" ".into()));
+        assert_narrow_layout(&mut h, "Share (2)");
+        assert_card_visible(&mut h, 2);
+    }
 }
 
 #[test]
@@ -193,9 +233,15 @@ fn assert_picker_labels(h: &HeadlessHarness, share: &str) {
             .expect("picker label");
         assert_contrast(&image, label);
     }
-    for (name, caption) in [("cancel-btn", "Cancel"), ("share-btn", share)] {
-        let button = element(&elements, name);
-        assert_inside(button, element(&elements, "footer"));
+    for label in check_actions(&elements, share) {
+        assert_contrast(&image, label);
+    }
+}
+
+fn check_actions<'a>(elements: &'a [ElementInfo], share: &str) -> [&'a ElementInfo; 2] {
+    [("cancel-btn", "Cancel"), ("share-btn", share)].map(|(name, caption)| {
+        let button = element(elements, name);
+        assert_inside(button, element(elements, "footer"));
         let label = elements
             .iter()
             .find(|el| el.text.as_deref() == Some(caption))
@@ -203,8 +249,8 @@ fn assert_picker_labels(h: &HeadlessHarness, share: &str) {
         assert_inside(label, button);
         let center = |el: &ElementInfo| el.rect[0] + el.rect[2] / 2.0;
         assert!((center(label) - center(button)).abs() <= 0.5);
-        assert_contrast(&image, label);
-    }
+        label
+    })
 }
 
 fn render(h: &HeadlessHarness) -> image::RgbImage {
