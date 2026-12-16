@@ -23,7 +23,7 @@ impl NotificationService {
         Some((conn, rt))
     }
 
-    fn spawn_emit_closed(&self, ids: Vec<u32>, reason: NotificationCloseReason) {
+    pub(super) fn spawn_emit_closed(&self, ids: Vec<u32>, reason: NotificationCloseReason) {
         if ids.is_empty() {
             return;
         }
