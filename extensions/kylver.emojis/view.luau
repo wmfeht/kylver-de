@@ -41,6 +41,7 @@ local MAX_VISIBLE_ROWS = 7
 local GRID_GAP = 6
 local CARD_PADDING = 14
 local SECTION_GAP = 10
+local COMPACT_GAP = 4
 
 local BAR_EMOJI_GLYPH = "󰞅"
 local SEARCH_GLYPH = ""
@@ -66,6 +67,7 @@ type Layout = {
 	tab_count: number,
 	stack_footer: boolean,
 	short_hint: boolean,
+	compact: boolean,
 }
 
 function View.layout(config: EmojiConfig, modal_ctx: any): Layout
@@ -79,16 +81,23 @@ function View.layout(config: EmojiConfig, modal_ctx: any): Layout
 	local stack_footer = width < 380 * scale
 	-- Budget the taller search state, tabs, divider, preview and any separate hint line.
 	local search = 16 + math.max(30, math.ceil(18 * scale))
-	local footer = math.ceil(42 * scale) + (if stack_footer then 4 + math.ceil(14 * scale) else 0)
-	local chrome = search + 30 + 1 + footer + 4 * SECTION_GAP
-	local available = height - chrome
+	local hints = if stack_footer then 4 + math.ceil(14 * scale) else 0
+	local body = height - search - 30 - 1 - hints
+	local available = body - math.ceil(42 * scale) - 4 * SECTION_GAP
+	-- On short displays trade the keywords and empty-state icon for a complete row.
+	local compact = available < math.max(cell, math.ceil(56 * scale))
+	if compact then
+		available = body - math.ceil(21 * scale) - 4 * COMPACT_GAP
+		cell = math.min(cell, math.max(16, math.floor(available)))
+	end
 	return {
+		compact = compact,
 		width = width,
 		cell = cell,
 		-- Rune scales font_size before laying out the glyph and its line box.
 		glyph_size = math.min(24, math.floor(cell * 0.75) / scale),
 		rows = math.clamp(math.floor((available + GRID_GAP) / (cell + GRID_GAP)), 1, MAX_VISIBLE_ROWS),
-		empty_height = math.clamp(available, 64, 220),
+		empty_height = math.clamp(available, math.ceil(17 * scale), 220),
 		tab_count = if width >= 440 * scale then 3 else 1,
 		stack_footer = stack_footer,
 		short_hint = width < 220 * scale,
@@ -212,6 +221,13 @@ function View.render_modal(state: EmojiState, modal_ctx: any, layout: Layout): V
 			then "No matching emojis"
 			elseif state.active_category == "Recent" then "No recent emojis yet"
 			else "No emojis available"
+		local label = ui.text(empty_msg, {
+			key = "emoji-empty-label",
+			max_width = inner_w,
+			ellipsize = true,
+			color = "text.muted",
+			font_size = 13,
+		})
 		grid_content = ui.col({
 			key = "emoji-empty",
 			width = inner_w,
@@ -219,19 +235,13 @@ function View.render_modal(state: EmojiState, modal_ctx: any, layout: Layout): V
 			align = "center",
 			justify = "center",
 			gap = 8,
-		}, {
+		}, if layout.compact then { label } else {
 			ui.text(EMPTY_GLYPH, {
 				key = "emoji-empty-icon",
 				color = "text.muted",
 				font_size = 28,
 			}),
-			ui.text(empty_msg, {
-				key = "emoji-empty-label",
-				max_width = inner_w,
-				ellipsize = true,
-				color = "text.muted",
-				font_size = 13,
-			}),
+			label,
 		})
 	else
 		local sel = math.clamp(state.selected, 1, total)
@@ -320,7 +330,7 @@ function View.render_modal(state: EmojiState, modal_ctx: any, layout: Layout): V
 		}, {
 			ui.text(if cur ~= nil then cur.glyph else "", {
 				key = "emoji-footer-glyph",
-				font_size = 26,
+				font_size = if layout.compact then 14 else 26,
 			}),
 			ui.col({
 				key = "emoji-footer-meta",
@@ -335,7 +345,7 @@ function View.render_modal(state: EmojiState, modal_ctx: any, layout: Layout): V
 					font_weight = "semibold",
 					ellipsize = true,
 				}),
-				ui.text(footer_keywords, {
+				if layout.compact then nil else ui.text(footer_keywords, {
 					key = "emoji-footer-keywords",
 					color = "text.muted",
 					font_size = 11,
@@ -353,7 +363,7 @@ function View.render_modal(state: EmojiState, modal_ctx: any, layout: Layout): V
 	return ui.col({
 		key = "kylver-emojis-modal",
 		width = inner_w,
-		gap = SECTION_GAP,
+		gap = if layout.compact then COMPACT_GAP else SECTION_GAP,
 	}, {
 		search_bar,
 		category_tabs(state, inner_w, layout.tab_count),
