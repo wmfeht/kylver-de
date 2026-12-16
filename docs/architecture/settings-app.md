@@ -291,6 +291,7 @@ Fifteen left-rail navigation pages organized into **4 logical sections** (`NAV_G
 | Section | Setting Row | Control | Range / Options | Persistence Target |
 | :--- | :--- | :--- | :--- | :--- |
 | **THEME** | Current theme | `82×30` 4-pill swatch + name + `"Edit theme.toml"` icon button | Live active theme | Read-only + Editor launch |
+| | Shell theme variant | Segmented buttons | Default / Darker / Lighter / Contrast, remembered per theme for shell surfaces, lock screen and Settings. App Sync uses the base palette and its own tone. | `shell.toml` `[theme_variants]`, e.g. `nord = "darker"` |
 | | Theme Library | Search (`190px`) + `All / Light / Dark` + scrollable swatch cards (`max_h: 296px`) | 6 built-in presets + `~/.config/kylver/themes/*.toml` + `/usr/share/kylver/themes/*.toml` | `theme.toml` `preset = "<slug>"` |
 | | Desktop wallpaper | Filename readout + fit mode (`Cover / Contain / Stretch / Center`) + `"Open Picker"` + `"Clear"` | `WallpaperFit` | `wallpapers.toml` via `WallpaperCommand` |
 | | Window decoration pack | `choice_menu` + `"Edit"` icon button | Discovered packs (`kylver.default`, `kylver.neon`, `kylver.minimal`, user packs) | `theme.toml` `decoration` / `DecorationCommand::Set` |

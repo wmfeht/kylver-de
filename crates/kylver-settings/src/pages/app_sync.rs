@@ -3,19 +3,18 @@
 //! category-grouped targets, dry-run unified diff preview, conflict/revert actions, and shared
 //! RuneShell `[[settings_schema]]` controls.
 
-use std::rc::Rc;
-
 use kylver_kit::{IconName, KylverLook, to_rune_color};
 use kylver_luau::{ManifestSource, SyncCategory};
 use kylver_protocol::ipc::SyncTargetState;
 use kylver_services::{EditorTarget, SyncPluginDescriptor};
 use kylver_tokens::{Rgba, SemanticTokens, ThemeTone};
-use rune::{Color, Cursor, El, Tx, col, el, row, text};
+use rune::{Color, Cursor, El, col, el, row, text};
 
+use super::tone::{tone_label, tone_selector};
 use crate::controls::{
-    BadgeTone, PickHandler, RowSpec, action_button, badge_pill, control_border, group_card,
-    icon_button, option_row, panel_border, row_desc_font, row_title_font, section_heading,
-    segmented_toggles, small_medium_font, switch_row,
+    BadgeTone, RowSpec, action_button, badge_pill, control_border, group_card, icon_button,
+    option_row, panel_border, row_desc_font, row_title_font, section_heading, small_medium_font,
+    switch_row,
 };
 use crate::schema_form::schema_matches_search;
 use crate::state::{SettingsState, is_safe_sync_target_id};
@@ -103,15 +102,6 @@ const fn category_title(category: SyncCategory) -> &'static str {
         SyncCategory::Cli => "CLI",
         SyncCategory::Browser => "Browsers",
         SyncCategory::Desktop => "Desktop",
-    }
-}
-
-const fn tone_label(tone: ThemeTone) -> &'static str {
-    match tone {
-        ThemeTone::Default => "Default",
-        ThemeTone::Darker => "Darker",
-        ThemeTone::Lighter => "Lighter",
-        ThemeTone::Contrast => "Contrast",
     }
 }
 
@@ -373,39 +363,11 @@ fn top_controls_card(
 
 fn global_tone_row(state: &SettingsState, look: &KylverLook) -> El {
     let tone = state.sync_global_tone;
-    let tone_strip = segmented_toggles(
+    let tone_strip = tone_selector(
         look,
         "app-sync-global-tone",
-        vec![
-            (
-                "Default",
-                tone == ThemeTone::Default,
-                Rc::new(|s: &mut SettingsState, _: &mut Tx| {
-                    s.set_sync_global_tone(ThemeTone::Default);
-                }) as PickHandler,
-            ),
-            (
-                "Darker",
-                tone == ThemeTone::Darker,
-                Rc::new(|s: &mut SettingsState, _: &mut Tx| {
-                    s.set_sync_global_tone(ThemeTone::Darker);
-                }) as PickHandler,
-            ),
-            (
-                "Lighter",
-                tone == ThemeTone::Lighter,
-                Rc::new(|s: &mut SettingsState, _: &mut Tx| {
-                    s.set_sync_global_tone(ThemeTone::Lighter);
-                }) as PickHandler,
-            ),
-            (
-                "Contrast",
-                tone == ThemeTone::Contrast,
-                Rc::new(|s: &mut SettingsState, _: &mut Tx| {
-                    s.set_sync_global_tone(ThemeTone::Contrast);
-                }) as PickHandler,
-            ),
-        ],
+        tone,
+        SettingsState::set_sync_global_tone,
     );
 
     let swatch_strip = tone_swatch_strip(look, &state.theme_snapshot.tokens, tone);

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use super::{ServiceHub, ServiceHubInner, ServiceSlice, ShellDecorationSnapshot};
+use super::{ServiceHub, ServiceHubInner, ServiceSlice, ShellDecorationSnapshot, ShellSnapshot};
 use crate::{
     ServiceError, ThemeCatalogEntry, ThemeCurrentInfo, ThemePaletteSummary, ThemeSnapshot,
     ThumbnailReady, WallpaperCatalogEntry, WallpaperFit, launcher,
@@ -9,39 +9,58 @@ use crate::{
 
 use super::decorations::decoration_content_changed;
 
+impl ShellSnapshot {
+    /// Use a fresh base every time: applying a variant to the previous shell palette would
+    /// compound the adjustment. Config-only changes also need a new revision for cached looks.
+    pub(super) fn next_theme(&self, base: ThemeSnapshot) -> ThemeSnapshot {
+        let mut next = self.config.shell_theme(base);
+        next.revision = next.revision.max(self.theme.revision.saturating_add(1));
+        next
+    }
+}
+
 impl ServiceHubInner {
     fn reload_theme(&self) -> ThemeSnapshot {
         self.reload_theme_with_changed().0
     }
 
     pub(super) fn reload_theme_with_changed(&self) -> (ThemeSnapshot, bool) {
-        let next = self.theme.reload();
-        let next_dec = self.resolve_decoration_for_theme(&next);
-        let mut theme_changed = false;
-        self.mutate_slice(ServiceSlice::Theme, |snap| {
-            let tokens_changed =
-                snap.theme.tokens != next.tokens || snap.theme.active_preset != next.active_preset;
-            let decoration_changed = decoration_content_changed(&snap.decoration, &next_dec);
-            if tokens_changed || decoration_changed {
-                snap.theme = next.clone();
-                if decoration_changed {
-                    snap.decoration = next_dec.clone();
-                }
-                theme_changed = true;
-                true
-            } else {
-                false
-            }
-        });
+        // A committed change can match an active preview or be hidden by the shell tone.
+        let previous = self.theme.committed_snapshot();
+        let base = self.theme.reload();
+        let committed_changed =
+            previous.active_preset != base.active_preset || previous.tokens != base.tokens;
+        let (next, theme_changed) = self.publish_shell_theme(base, false);
         if theme_changed {
             self.icon_cache.invalidate();
             self.notifications.invalidate_icon_cache();
         }
         self.refresh_launcher_themes();
-        if theme_changed {
+        if committed_changed {
             self.request_sync(false);
         }
         (next, theme_changed)
+    }
+
+    fn publish_shell_theme(&self, base: ThemeSnapshot, force: bool) -> (ThemeSnapshot, bool) {
+        let decoration = self.resolve_decoration_for_theme(&base);
+        let mut changed = false;
+        let mut next = base;
+        self.mutate_slice(ServiceSlice::Theme, |snap| {
+            next = snap.next_theme(next.clone());
+            changed = force
+                || snap.theme.tokens != next.tokens
+                || snap.theme.active_preset != next.active_preset
+                || decoration_content_changed(&snap.decoration, &decoration);
+            if changed {
+                snap.theme = next.clone();
+                snap.decoration = decoration;
+            } else {
+                next.revision = snap.theme.revision;
+            }
+            changed
+        });
+        (next, changed)
     }
 
     fn refresh_launcher_themes(&self) {
@@ -64,45 +83,21 @@ impl ServiceHubInner {
     }
 
     fn apply_theme(&self, next: ThemeSnapshot) -> ThemeSnapshot {
-        let next_dec = self.resolve_decoration_for_theme(&next);
         self.icon_cache.invalidate();
         self.notifications.invalidate_icon_cache();
-        self.mutate_slice(ServiceSlice::Theme, |snap| {
-            snap.theme = next.clone();
-            snap.decoration = next_dec.clone();
-            true
-        });
+        let (next, _) = self.publish_shell_theme(next, true);
         self.request_sync(false);
         next
     }
 
     fn preview_theme_preset(&self, slug: Option<&str>) -> Result<ThemeSnapshot, ServiceError> {
         let next = self.theme.preview_theme_preset(slug)?;
-        let next_dec = self.resolve_decoration_for_theme(&next);
-        self.mutate_slice(ServiceSlice::Theme, |snap| {
-            let dec_changed = decoration_content_changed(&snap.decoration, &next_dec);
-            if snap.theme != next || dec_changed {
-                snap.theme = next.clone();
-                if dec_changed {
-                    snap.decoration = next_dec.clone();
-                }
-                true
-            } else {
-                false
-            }
-        });
-        Ok(next)
+        Ok(self.publish_shell_theme(next, false).0)
     }
 
     fn remove_user_theme(&self, slug: &str) -> Result<(), ServiceError> {
         self.theme.remove_user_theme(slug)?;
-        let next = self.theme.snapshot();
-        let next_dec = self.resolve_decoration_for_theme(&next);
-        self.mutate_slice(ServiceSlice::Theme, |snap| {
-            snap.theme = next.clone();
-            snap.decoration = next_dec.clone();
-            true
-        });
+        self.publish_shell_theme(self.theme.snapshot(), true);
         self.refresh_launcher();
         Ok(())
     }
@@ -242,10 +237,7 @@ impl ServiceHub {
     }
 
     fn publish_theme(&self, next: ThemeSnapshot) -> ThemeSnapshot {
-        self.inner.mutate_slice(ServiceSlice::Theme, |snap| {
-            snap.theme = next.clone();
-            true
-        });
+        let (next, _) = self.inner.publish_shell_theme(next, true);
         self.inner.request_sync(false);
         next
     }

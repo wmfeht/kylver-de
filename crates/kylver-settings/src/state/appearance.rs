@@ -1,12 +1,20 @@
 use kylver_tokens::{
-    MotionOverride, SpaceOverride, SurfaceEffectsOverride, ThemeOverride, TransparencyOverride,
-    TypeOverride, WallpaperFit,
+    MotionOverride, SpaceOverride, SurfaceEffectsOverride, ThemeOverride, ThemeTone,
+    TransparencyOverride, TypeOverride, WallpaperFit,
 };
 use rune::Tx;
 
 use super::SettingsState;
 
 impl SettingsState {
+    /// Remembers the shell and Settings variant for the active preset.
+    pub fn set_theme_variant(&mut self, tone: ThemeTone) {
+        let slug = &self.theme_snapshot.active_preset;
+        self.record_host_result(self.host.save_theme_variant(slug, tone), None);
+        self.shell_config = self.host.shell_config();
+        self.rebuild_look();
+    }
+
     /// Switches active theme preset and rebuilds [`Self::look`] immediately.
     pub fn set_theme_preset(&mut self, slug: &str, tx: &mut Tx) {
         let prev_families = self.look.families.clone();

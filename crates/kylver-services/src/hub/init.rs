@@ -195,7 +195,7 @@ impl Startup {
         paths: &ServicePaths,
         seed: ShellSeed,
     ) -> (ShellSnapshot, kylver_luau::DecorationPluginRegistry) {
-        let initial_theme = self.theme.snapshot();
+        let initial_theme = seed.config.shell_theme(self.theme.snapshot());
         let mut decorations = kylver_luau::DecorationPluginRegistry::discover(
             paths.decoration_dirs.clone(),
             Some(initial_theme.tokens.decoration.as_str()),

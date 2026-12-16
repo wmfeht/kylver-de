@@ -2,7 +2,6 @@
 
 use std::path::Path;
 
-use kylver_kit::look::KylverLook;
 use kylver_services::launcher::actions::parse_exec_argv;
 use kylver_services::launcher::{LauncherActionKind, PowerActionKind};
 use kylver_shell_core::{ShellAction, ShellDispatcher};
@@ -142,12 +141,8 @@ impl StartMenuState {
     }
 
     fn switch_theme(&mut self, preset: String) {
+        // Wait for the hub's resolved look so the menu never flashes the untoned preset.
         self.active_theme_name = preset.clone();
-        if let Some((_, tokens)) = kylver_services::resolve_theme_default(&preset) {
-            let prev_hover_width = self.look.scrollbar_hover_width;
-            self.look =
-                KylverLook::from_tokens(&tokens).with_scrollbar_hover_width(prev_hover_width);
-        }
         self.status_hint = Some(format!("Applied theme {preset}"));
         self.rebuild_tree_rows();
         self.queue_action(ShellAction::ApplyThemePreset(preset));

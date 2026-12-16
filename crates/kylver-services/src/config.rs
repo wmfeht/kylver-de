@@ -1,7 +1,7 @@
 //! Kylver shell configuration (`~/.config/kylver/shell.toml`) with atomic persistence and safe
 //! defaults.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -9,7 +9,7 @@ pub use kylver_core::{
     DEFAULT_WORKSPACE_COUNT, LidCloseAction, MAX_WORKSPACE_COUNT, MIN_WORKSPACE_COUNT,
     PowerButtonAction, clamp_workspace_count,
 };
-use kylver_tokens::{XdgEnv, kylver_data_file_candidates};
+use kylver_tokens::{ThemeSnapshot, ThemeTone, XdgEnv, kylver_data_file_candidates};
 use serde::{Deserialize, Serialize};
 
 use crate::ServiceError;
@@ -270,6 +270,9 @@ pub struct ShellConfig {
     /// `kylver.workspaces` bar widget.
     #[serde(default = "default_workspace_count")]
     pub workspace_count: u32,
+    /// Shell and Settings palette variants keyed by canonical theme slug.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub theme_variants: BTreeMap<String, ThemeTone>,
     /// General shell preferences (such as preferred text editor).
     pub general: GeneralConfig,
     /// Status bar behavior and visual configuration.
@@ -296,6 +299,7 @@ impl Default for ShellConfig {
     fn default() -> Self {
         Self {
             workspace_count: DEFAULT_WORKSPACE_COUNT,
+            theme_variants: BTreeMap::new(),
             general: GeneralConfig::default(),
             bar: BarConfig::default(),
             launcher: LauncherConfig::default(),
@@ -311,6 +315,51 @@ impl Default for ShellConfig {
 }
 
 impl ShellConfig {
+    /// Returns the remembered shell variant, falling back to the authored palette.
+    #[must_use]
+    pub fn theme_variant(&self, slug: &str) -> ThemeTone {
+        self.theme_variants.get(slug).copied().unwrap_or_default()
+    }
+
+    /// Updates just one user preference, preserving inherited defaults and compositor tables.
+    ///
+    /// # Errors
+    /// Returns an error for an immutable path, invalid configuration, or failed file operation.
+    pub fn save_theme_variant(
+        path: &Path,
+        slug: &str,
+        tone: ThemeTone,
+    ) -> Result<(), ServiceError> {
+        check_user_config_path(path)?;
+        let mut doc = match fs::read_to_string(path) {
+            Ok(raw) => raw
+                .parse::<toml_edit::DocumentMut>()
+                .map_err(|err| ServiceError::Config(err.to_string()))?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => toml_edit::DocumentMut::new(),
+            Err(err) => return Err(err.into()),
+        };
+        let variants = doc
+            .entry("theme_variants")
+            .or_insert(toml_edit::table())
+            .as_table_like_mut()
+            .ok_or_else(|| ServiceError::Config("theme_variants must be a table".to_owned()))?;
+        variants.insert(slug, toml_edit::value(tone.as_str()));
+        let text = doc.to_string();
+        Self::from_toml_str(&text)?;
+        write_file_atomic(path, text.as_bytes())
+    }
+
+    /// Derives a presentation snapshot from the unmodified theme (including live previews).
+    /// App Sync always works from the original committed tokens.
+    #[must_use]
+    pub fn shell_theme(&self, mut base: ThemeSnapshot) -> ThemeSnapshot {
+        let tone = self.theme_variant(&base.active_preset);
+        if tone != ThemeTone::Default {
+            base.tokens = base.tokens.with_tone(tone);
+        }
+        base
+    }
+
     /// Resolves the default user configuration path: `$XDG_CONFIG_HOME/kylver/shell.toml` or
     /// `~/.config/kylver/shell.toml`.
     #[must_use]
@@ -443,12 +492,7 @@ impl ShellConfig {
     /// Returns [`ServiceError::Config`] if `path` targets an immutable system/data layer, or
     /// [`ServiceError`] if serialization, temp-file creation, sync, or rename fails.
     pub fn save_atomic(&self, path: &Path) -> Result<(), ServiceError> {
-        if is_immutable_data_config_path(path) {
-            return Err(ServiceError::Config(format!(
-                "refusing to write shell.toml to immutable data layer `{}`; persist only to user config path",
-                path.display()
-            )));
-        }
+        check_user_config_path(path)?;
         let toml_text = self.clone().normalized().to_toml_string_pretty()?;
         write_file_atomic(path, toml_text.as_bytes())
     }
@@ -458,6 +502,7 @@ impl ShellConfig {
     pub fn normalized(self) -> Self {
         Self {
             workspace_count: clamp_workspace_count(self.workspace_count),
+            theme_variants: self.theme_variants,
             general: self.general.normalized(),
             bar: self.bar.normalized(),
             launcher: self.launcher.normalized(),
@@ -527,6 +572,16 @@ pub fn shell_config_layers_for_env(env: &XdgEnv) -> Vec<PathBuf> {
         layers.push(user_path);
     }
     layers
+}
+
+fn check_user_config_path(path: &Path) -> Result<(), ServiceError> {
+    if is_immutable_data_config_path(path) {
+        return Err(ServiceError::Config(format!(
+            "refusing to write shell.toml to immutable data layer `{}`; persist only to user config path",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn is_immutable_data_config_path(path: &Path) -> bool {

@@ -1,5 +1,50 @@
 use super::*;
-use kylver_tokens::{TypeOverride, WallpaperFit};
+use kylver_tokens::{ThemeTone, TypeOverride, WallpaperFit};
+
+#[test]
+fn shell_theme_variant_is_live_per_preset_and_independent_of_app_sync() {
+    let (host, mut rt) = open_page_at_size(SettingsPage::Appearance, (MIN_WIDTH, MIN_HEIGHT));
+    let _ = rt.update_state(|s, tx| {
+        s.set_theme_preset("kylver-dark", tx);
+        s.set_sync_global_tone(ThemeTone::Lighter);
+        s.search_query.replace_text("theme variant");
+        true
+    });
+    let original = host.theme_snapshot();
+    assert!(rt.inspect_state(|s| s.page_matches_search(SettingsPage::Appearance)));
+    step_expect_frame(&mut rt, "filtered variants");
+    for (idx, tone) in ThemeTone::ALL.into_iter().enumerate().skip(1) {
+        click_control(
+            &mut rt,
+            &format!("appearance-theme-variant-{idx}"),
+            "variant",
+        );
+        let expected = kylver_kit::KylverLook::from_tokens(&original.tokens.with_tone(tone));
+        rt.inspect_state(|s| {
+            assert_eq!(s.look.bg_base, expected.bg_base);
+            assert_eq!(s.look.text_base, expected.text_base);
+            assert_eq!(s.sync_global_tone, ThemeTone::Lighter);
+            assert_eq!(s.theme_snapshot, original);
+        });
+    }
+    let contrast = rt.inspect_state(|s| s.look.bg_base);
+    let _ = rt.update_state(|s, tx| {
+        s.set_theme_preset("kylver-light", tx);
+        assert_eq!(
+            s.look.bg_base,
+            kylver_kit::KylverLook::from_tokens(&s.theme_snapshot.tokens).bg_base
+        );
+        s.set_theme_preset("kylver-dark", tx);
+        true
+    });
+    assert_eq!(rt.inspect_state(|s| s.look.bg_base), contrast);
+    step_expect_frame(&mut rt, "restored variant");
+    click_control(&mut rt, "appearance-theme-variant-0", "default");
+    assert_eq!(
+        rt.inspect_state(|s| s.look.bg_base),
+        kylver_kit::KylverLook::from_tokens(&original.tokens).bg_base
+    );
+}
 
 #[test]
 fn appearance_live_theme_switch_updates_look_colors_polarity_roundness_and_fonts() {

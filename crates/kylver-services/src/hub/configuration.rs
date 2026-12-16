@@ -34,15 +34,21 @@ impl ServiceHubInner {
     fn apply_config(&self, next: &ShellConfig) {
         let mut max_recent_changed = false;
         let mut notifications_changed = false;
-        self.mutate_slice(ServiceSlice::Config, |snap| {
-            if snap.config != *next {
-                max_recent_changed = snap.config.launcher.max_recent != next.launcher.max_recent;
-                notifications_changed = snap.config.notifications != next.notifications;
-                snap.config = next.clone();
-                true
-            } else {
-                false
+        self.mutate_slices(|snap| {
+            if snap.config == *next {
+                return Vec::new();
             }
+            max_recent_changed = snap.config.launcher.max_recent != next.launcher.max_recent;
+            notifications_changed = snap.config.notifications != next.notifications;
+            let slug = &snap.theme.active_preset;
+            let variant_changed = snap.config.theme_variant(slug) != next.theme_variant(slug);
+            snap.config = next.clone();
+            let mut changed = vec![ServiceSlice::Config];
+            if variant_changed {
+                snap.theme = snap.next_theme(self.theme.snapshot());
+                changed.push(ServiceSlice::Theme);
+            }
+            changed
         });
         if notifications_changed {
             self.notifications.update_config(next.notifications.clone());
@@ -63,8 +69,7 @@ impl ServiceHub {
     /// Replaces the in-memory [`ShellConfig`] snapshot directly (without touching disk) and wakes
     /// [`ServiceSlice::Config`] subscribers when values change.
     pub fn set_config(&self, config: ShellConfig) {
-        self.inner
-            .set_slice(ServiceSlice::Config, |snap| &mut snap.config, config);
+        self.inner.apply_config(&config);
     }
 
     /// Mutates the active [`ShellConfig`], persists it atomically to `shell.toml` when a config

@@ -16,3 +16,4 @@ pub mod notifications;
 pub mod power_lock;
 pub mod startup;
 pub mod system;
+mod tone;

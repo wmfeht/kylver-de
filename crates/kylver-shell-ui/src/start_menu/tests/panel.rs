@@ -249,6 +249,32 @@ fn assert_tiles_with_fixed_inset(state: &StartMenuState) {
 }
 
 #[test]
+fn selecting_a_theme_keeps_the_menu_toned_until_the_hub_publishes_its_variant() {
+    let hub = ServiceHub::offline();
+    hub.update_config(|cfg| {
+        cfg.theme_variants
+            .insert("nord".into(), kylver_tokens::ThemeTone::Contrast);
+    })
+    .expect("select variant");
+    let mut state = StartMenuState::from_snapshot(&hub.snapshot());
+    state.open_route("themes", None);
+    let index = state
+        .browse_rows
+        .iter()
+        .position(|row| row.item_id == "appearance.themes.nord")
+        .expect("nord row");
+    let previous = state.look.bg_base;
+    state.activate_browse_index(index, None);
+    assert_eq!(state.look.bg_base, previous);
+    let theme = hub.apply_theme_preset("nord").expect("apply");
+    assert!(state.apply_context(&context(hub.snapshot(), true)));
+    assert_eq!(
+        state.look.bg_base,
+        KylverLook::from_tokens(&theme.tokens).bg_base
+    );
+}
+
+#[test]
 fn scrollbars_only_config_change_marks_dirty_and_switch_theme_preserves_hover_width() {
     let hub = ServiceHub::offline();
     let mut snap = hub.snapshot();

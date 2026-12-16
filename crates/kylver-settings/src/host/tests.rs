@@ -192,6 +192,33 @@ fn shell_extension_payload() -> Value {
     ])
 }
 #[test]
+fn shell_variant_only_patches_the_selected_user_preference() {
+    use kylver_tokens::ThemeTone;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = ServicePaths::in_dir(tmp.path());
+    let user = tmp.path().join("config/shell.toml");
+    fs::create_dir_all(tmp.path().join("config")).expect("mkdir");
+    let existing = "# custom settings\n[compositor]\nlate_latching = true\n";
+    fs::write(&user, existing).expect("user config");
+    let host = LiveSettingsHost::with_service_paths(paths, None, tmp.path().join("no.sock"), None);
+    host.save_theme_variant("nord", ThemeTone::Contrast)
+        .expect("set nord");
+    host.save_theme_variant("kylver-light", ThemeTone::Darker)
+        .expect("set light");
+    let written = fs::read_to_string(&user).expect("read user config");
+    assert!(written.contains(existing));
+    assert!(!written.contains("[bar]"));
+    let config = host.shell_config();
+    assert_eq!(config.theme_variant("nord"), ThemeTone::Contrast);
+    assert_eq!(config.theme_variant("kylver-light"), ThemeTone::Darker);
+
+    fs::write(&user, "[broken").expect("malformed config");
+    assert!(host.save_theme_variant("nord", ThemeTone::Default).is_err());
+    assert_eq!(fs::read_to_string(user).expect("read config"), "[broken");
+}
+
+#[test]
 fn live_settings_host_loads_layered_shell_config_and_saves_only_user_path() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let paths = ServicePaths::in_dir(tmp.path());

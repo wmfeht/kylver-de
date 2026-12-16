@@ -58,6 +58,8 @@ fn set_theme_and_roundness(
     let parsed_after_set: SemanticTokens =
         toml::from_str(after_set_toml).expect("valid SemanticTokens TOML after Set");
     assert_eq!(parsed_after_set.name, "tokyo-night");
+    let payload = kylver_tokens::ThemeOverride::from_toml_str(after_set_toml).expect("payload");
+    assert_eq!(payload.preset.as_deref(), Some("tokyo-night"));
 
     // Theme::Roundness -> must broadcast updated theme_changed(toml) with `roundness == 1.6`.
     let count_after_set = shell.theme_payloads.len();

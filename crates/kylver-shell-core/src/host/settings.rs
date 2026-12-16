@@ -102,6 +102,10 @@ impl<T: HostTransport> HostRuntime<T> {
     ) -> Result<serde_json::Value, String> {
         let request = SettingsRequest { action, args };
         match action {
+            "reload-shell-config" => {
+                self.hub.reload_config();
+                Ok(serde_json::json!({ "ok": true }))
+            }
             "list-extensions" => self.list_extensions(),
             "set-extension-enabled" => self.set_extension_enabled(args),
             "reload-extension" => self.reload_extension(args),

@@ -13,9 +13,24 @@ use tracing::{debug, info, warn};
 
 use super::{KylverState, managed_window_metadata};
 
+// The display name can differ from the slug used for per-theme shell preferences.
+fn shell_theme_payload(snap: &ThemeSnapshot) -> String {
+    #[derive(serde::Serialize)]
+    struct Payload<'a> {
+        preset: &'a str,
+        #[serde(flatten)]
+        tokens: &'a kylver_tokens::SemanticTokens,
+    }
+    toml::to_string_pretty(&Payload {
+        preset: &snap.active_preset,
+        tokens: &snap.tokens,
+    })
+    .unwrap_or_default()
+}
+
 impl KylverState {
     fn broadcast_theme_snapshot(&mut self, snap: &ThemeSnapshot) {
-        let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
+        let payload = shell_theme_payload(snap);
         self.shell.broadcast_theme_changed(&payload);
         self.push_shell_state_snapshot();
         self.decorations_dirty = true;
@@ -34,8 +49,7 @@ impl KylverState {
     /// `kylver_shell_manager_v1.theme_changed`.
     #[must_use]
     pub fn theme_toml_payload(&self) -> String {
-        let snap = self.theme_store.snapshot();
-        toml::to_string_pretty(&snap.tokens).unwrap_or_default()
+        shell_theme_payload(&self.theme_store.snapshot())
     }
 
     /// Synchronizes motion tokens (such as `motion.workspace_slide_gap`) from the active theme

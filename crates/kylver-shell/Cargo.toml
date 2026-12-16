@@ -17,8 +17,6 @@ kylver-luau.workspace = true
 kylver-services.workspace = true
 kylver-shell-core.workspace = true
 kylver-shell-ui.workspace = true
+tempfile.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true

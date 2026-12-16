@@ -5,6 +5,26 @@ use std::os::unix::net::UnixListener;
 use tempfile::TempDir;
 
 #[test]
+fn settings_variant_reload_updates_the_active_preview_in_place() {
+    use kylver_tokens::ThemeTone;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let hub = ServiceHub::with_paths(ServicePaths::in_dir(tmp.path()));
+    let preview = hub.preview_theme_preset(Some("nord")).expect("preview");
+    let (mut host, _) =
+        new_test_host_with_hub(hub, DisplayCutouts::empty(), tmp.path().join("awake"));
+    let path = tmp.path().join("config/shell.toml");
+    ShellConfig::save_theme_variant(&path, "nord", ThemeTone::Contrast).expect("save");
+    host.handle_settings_command("reload-shell-config", &[])
+        .expect("reload shell config");
+    assert_eq!(host.hub.preview_theme_slug().as_deref(), Some("nord"));
+    assert_eq!(
+        host.hub.snapshot().theme.tokens,
+        preview.tokens.with_tone(ThemeTone::Contrast)
+    );
+}
+
+#[test]
 fn settings_shell_commands_cover_all_ten_contract_actions_and_persist_shell_toml() {
     let tmp = TempDir::new().expect("tempdir");
     let ext_mgr = load_extensions(&tmp);

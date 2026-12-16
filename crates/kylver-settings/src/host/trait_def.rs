@@ -124,6 +124,12 @@ settings_host! {
         /// Returns a human-readable error string if saving fails.
         fn save_shell_config(&self, cfg: &ShellConfig) -> Result<(), String>;
 
+        /// Persists a single shell variant without reloading the committed theme.
+        ///
+        /// # Errors
+        /// Returns a human-readable error string if saving fails.
+        fn save_theme_variant(&self, slug: &str, tone: ThemeTone) -> Result<(), String>;
+
         /// Returns live pinned launcher items from `pins.toml`.
         fn pinned_items(&self) -> Vec<PinnedItemSummary>;
 
