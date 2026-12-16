@@ -1,9 +1,10 @@
 //! Slider display and drag-phase action dispatch.
 
 use kylver_kit::panel_ui::{PanelSliderSpec, panel_slider_styled_with_phase};
-use kylver_luau::{ActionRef, ViewNode};
+use kylver_luau::{ActionBinding, ActionRef, SliderTick, ViewNode};
 use rune::{El, Phase, Tx};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use super::{
@@ -30,7 +31,8 @@ pub(super) fn slider<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNo
     };
     let ctx = render.ctx;
     let props = render.props;
-    let label = label.as_deref();
+    let label = label.as_deref().filter(|s| !s.trim().is_empty());
+    let name = slider_name(label, &props.events);
     let unit = unit.as_deref();
     let disabled = *disabled;
 
@@ -39,10 +41,10 @@ pub(super) fn slider<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNo
 
     let range = SliderRange::new(*min, *max, *step);
     let clamped_val = finite_f64_clamped(*value, range.lo, range.lo, range.hi);
-    let norm = range.fraction(clamped_val);
+    let ticks = range.ticks(ticks);
 
-    let show_header = label.is_some_and(|l| !l.is_empty()) || unit.is_some_and(|u| !u.is_empty());
-    let val_label = format_slider_value(clamped_val, unit);
+    let show_header = label.is_some() || unit.is_some_and(|u| !u.is_empty());
+    let val_label = show_header.then(|| format_slider_value(clamped_val, unit));
     let track_width = finite_clamped(props.style.width.unwrap_or(220.0), 220.0, 80.0, 2000.0);
 
     let actions = SliderActions {
@@ -56,10 +58,14 @@ pub(super) fn slider<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNo
         PanelSliderSpec {
             key: &key,
             label: label.unwrap_or(""),
-            value: norm,
-            value_label: show_header.then_some(val_label.as_str()),
+            a11y_label: &name,
+            value: clamped_val,
+            min: range.lo,
+            max: range.hi,
+            step: range.step,
+            value_label: val_label.as_deref(),
             track_width,
-            ticks: ticks.len(),
+            ticks: &ticks,
         },
         look,
         ctx.panel_style,
@@ -72,10 +78,24 @@ pub(super) fn slider<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNo
         },
     );
     if disabled {
-        slider_el = slider_el.opacity(0.5);
+        slider_el = slider_el.disabled(true).opacity(0.5);
     }
 
     render.style_control::<S>(slider_el, &key)
+}
+
+fn slider_name<'a>(label: Option<&'a str>, events: &'a ActionBinding) -> Cow<'a, str> {
+    let tooltip = events.tooltip.as_deref().filter(|s| !s.trim().is_empty());
+    if let Some(name) = label.or(tooltip) {
+        return Cow::Borrowed(name);
+    }
+    let key = events.key.as_deref().unwrap_or_default();
+    let name = key.replace(['-', '_', ':'], " ").replace(" slider", "");
+    if name.trim().is_empty() {
+        Cow::Borrowed("Slider")
+    } else {
+        Cow::Owned(name)
+    }
 }
 
 struct SliderRange {
@@ -88,18 +108,25 @@ struct SliderRange {
 impl SliderRange {
     fn new(min: f64, max: f64, step: Option<f64>) -> Self {
         let lo = if min.is_finite() { min } else { 0.0 };
-        let hi = if max.is_finite() && max > lo {
+        let hi = if max.is_finite() && max >= lo {
             max
         } else {
             lo + 1.0
         };
         let span = hi - lo;
+        let step = step.filter(|s| s.is_finite() && *s > 0.0);
 
         Self { lo, hi, span, step }
     }
 
-    fn fraction(&self, value: f64) -> f32 {
-        finite_clamped(((value - self.lo) / self.span) as f32, 0.0, 0.0, 1.0)
+    fn ticks<'a>(&self, ticks: &'a [SliderTick]) -> Vec<(f64, Option<&'a str>)> {
+        let mut positions: Vec<_> = ticks
+            .iter()
+            .filter(|tick| (self.lo..=self.hi).contains(&tick.value))
+            .map(|tick| (tick.value, tick.label.as_deref()))
+            .collect();
+        positions.sort_by(|a, b| a.0.total_cmp(&b.0));
+        positions
     }
 
     fn event(&self, frac: f32, phase: Phase) -> Value {

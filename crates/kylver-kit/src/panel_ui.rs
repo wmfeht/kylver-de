@@ -751,14 +751,22 @@ pub fn segmented_control_styled<S: 'static>(
 pub struct PanelSliderSpec<'a> {
     /// Stable Rune element key.
     pub key: &'a str,
-    /// Leading slider label.
+    /// Leading header label, or empty when the surrounding panel supplies one.
     pub label: &'a str,
+    /// Name of the interactive track, independent of the optional visible header.
+    pub a11y_label: &'a str,
     /// Optional trailing formatted value readout (e.g. `"75%"`).
     pub value_label: Option<&'a str>,
-    /// Normalized slider value in `0.0..=1.0`.
-    pub value: f32,
-    /// Optional number of evenly spaced tick marks along the track.
-    pub ticks: usize,
+    /// Current value in the control's own units.
+    pub value: f64,
+    /// Lower bound of the slider range.
+    pub min: f64,
+    /// Upper bound of the slider range.
+    pub max: f64,
+    /// Optional numeric increment.
+    pub step: Option<f64>,
+    /// Tick values and optional captions in ascending order, in the same units as `value`.
+    pub ticks: &'a [(f64, Option<&'a str>)],
     /// Visual track width in logical points (used for thumb placement).
     pub track_width: f32,
 }
@@ -796,26 +804,29 @@ pub fn panel_slider_styled<S: 'static>(
     })
 }
 
-fn slider_header(spec: PanelSliderSpec<'_>, look: &KylverLook, style: PanelStyle) -> El {
+fn slider_header(spec: PanelSliderSpec<'_>, look: &KylverLook, style: PanelStyle) -> Option<El> {
     let kit = &look.kit;
-    let mut header = row()
-        .w_full()
-        .items_center()
-        .child(
+    let readout = spec.value_label.filter(|s| !s.is_empty());
+    if spec.label.is_empty() && readout.is_none() {
+        return None;
+    }
+    let mut header = row().w_full().items_center().mb(4.0);
+    if !spec.label.is_empty() {
+        header = header.child(
             text(spec.label)
                 .font(scale_text_style(kit.ty.small_medium, style.font_scale))
                 .color(kit.c.text_base),
-        )
-        .child(spacer());
-    if let Some(val_txt) = spec.value_label {
-        header = header.child(
+        );
+    }
+    if let Some(val_txt) = readout {
+        header = header.child(spacer()).child(
             text(val_txt)
                 .font(scale_text_style(kit.ty.small, style.font_scale))
                 .color(kit.c.text_muted),
         );
     }
 
-    header
+    Some(header)
 }
 
 fn slider_track_width(requested: f32) -> f32 {
@@ -826,13 +837,87 @@ fn slider_track_width(requested: f32) -> f32 {
     }
 }
 
-fn slider_tick_positions(ticks: usize, track_w: f32) -> impl Iterator<Item = f32> {
-    let count = if ticks >= 2 { ticks } else { 0 };
-    (0..count).map(move |idx| {
-        let frac = idx as f32 / (ticks - 1) as f32;
-        (frac * (track_w - 2.0)).clamp(0.0, track_w - 2.0)
-    })
+impl PanelSliderSpec<'_> {
+    fn position(&self, value: f64) -> f32 {
+        let fraction = (value - self.min) / (self.max - self.min);
+        crate::clamp_unit(fraction as f32, 0.0) * self.track_width
+    }
+
+    fn accessible_track(&self) -> El {
+        let mut track = el()
+            .key(format!("{}-track", self.key))
+            .role("slider")
+            .label(self.a11y_label)
+            .a11y_value(
+                self.value_label
+                    .map_or_else(|| self.value.to_string(), str::to_owned),
+            )
+            .range_value(self.value, self.min, self.max);
+        if let Some(step) = self.step {
+            track = track.range_step(step);
+        }
+        track
+    }
+
+    fn with_ticks(&self, mut track: El, look: &KylverLook, style: PanelStyle) -> El {
+        let radius = resolve_pill_radius(1.0, style.corner_radius);
+        // Below the thumb's travel, even at an exact tick value.
+        for (index, &(value, _)) in self.ticks.iter().enumerate() {
+            let x = (self.position(value) - 1.0).clamp(0.0, self.track_width - 2.0);
+            track = track.child(
+                el().key(format!("{}-tick-{index}", self.key))
+                    .absolute(x, SLIDER_HIT_HEIGHT - 3.0)
+                    .size(2.0, 3.0)
+                    .radius(radius)
+                    .fill(look.kit.c.text_muted)
+                    .a11y_hidden(),
+            );
+        }
+        track
+    }
+
+    // Confine each caption between the midpoints to its neighbors. At the
+    // ends, shift only the caption inward, keeping the mark at the actual value.
+    fn caption_bounds(&self, index: usize, x: f32, desired: f32) -> (f32, f32) {
+        let midpoint = |&(v, _): &(f64, Option<&str>)| (self.position(v) + x) * 0.5;
+        let left = self.ticks[..index].last().map_or(0.0, midpoint);
+        let right = self.ticks.get(index + 1).map_or(self.track_width, midpoint);
+        let width = desired.min((right - left).max(0.0));
+        ((x - width * 0.5).min(right - width).max(left), width)
+    }
+
+    fn tick_captions(&self, look: &KylverLook, style: PanelStyle) -> Option<El> {
+        let font = scale_text_style(look.kit.ty.small, style.font_scale);
+        let height = font.line_height.max(font.size * 1.3);
+        let mut labels = None;
+        for (index, &(value, label)) in self.ticks.iter().enumerate() {
+            let Some(label) = label.filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let desired = font.size * label.chars().count() as f32;
+            let (x, width) = self.caption_bounds(index, self.position(value), desired);
+            let caption = text(label)
+                .key(format!("{}-tick-label-{index}", self.key))
+                .font(font)
+                .color(look.kit.c.text_muted)
+                .max_w(width)
+                .truncate()
+                .a11y_hidden();
+            let row = labels.unwrap_or_else(|| el().size(self.track_width, height));
+            labels = Some(
+                row.child(
+                    el().absolute(x, 0.0)
+                        .size(width, height)
+                        .center()
+                        .child(caption),
+                ),
+            );
+        }
+        labels
+    }
 }
+
+const SLIDER_HIT_HEIGHT: f32 = 20.0;
 
 /// Horizontal slider respecting [`PanelStyle`] corner rounding and font scaling, forwarding the
 /// Rune drag [`Phase`] (`Down`, `Move`, `Up`) so callers can distinguish live scrubbing from final
@@ -845,24 +930,23 @@ pub fn panel_slider_styled_with_phase<S: 'static>(
     on_change: impl Fn(&mut S, f32, Phase, &mut Tx) + 'static,
 ) -> El {
     let kit = &look.kit;
-    let clamped = crate::clamp_unit(spec.value, 0.0);
     let track_w = slider_track_width(spec.track_width);
+    let spec = PanelSliderSpec {
+        track_width: track_w,
+        ..spec
+    };
     let track_h = 6.0;
-    let hit_h = 20.0;
+    let hit_h = SLIDER_HIT_HEIGHT;
     let knob_d = 12.0;
-    let fill_w = (track_w * clamped).clamp(0.0, track_w);
+    let fill_w = spec.position(spec.value);
     let knob_x = (fill_w - knob_d * 0.5).clamp(0.0, (track_w - knob_d).max(0.0));
     let track_r = resolve_pill_radius(track_h * 0.5, style.corner_radius);
-    let tick_r = resolve_pill_radius(1.0, style.corner_radius);
     let knob_r = resolve_pill_radius(knob_d * 0.5, style.corner_radius);
 
-    let header = slider_header(spec, look, style);
     let track_fill = kit.alpha(look.fill.muted, look.fill.muted.a * 0.72);
     let track_border = kit.alpha(kit.c.std_border, kit.c.std_border.a * 0.68);
-    let mut track = el()
-        .key(format!("{}-track", spec.key))
-        .role("slider")
-        .label(spec.label)
+    let track = spec
+        .accessible_track()
         .w(track_w)
         .h(hit_h)
         .cursor(Cursor::Pointer)
@@ -885,29 +969,25 @@ pub fn panel_slider_styled_with_phase<S: 'static>(
                 .fill(kit.c.bg_accent),
         );
 
-    for x in slider_tick_positions(spec.ticks, track_w) {
-        track = track.child(
-            el().absolute(x, (hit_h - 2.0) * 0.5)
-                .size(2.0, 2.0)
-                .radius(tick_r)
-                .fill(kit.alpha(kit.c.text_muted, 0.5)),
-        );
-    }
-
-    track = track.child(
-        el().absolute(knob_x, (hit_h - knob_d) * 0.5)
+    let track = spec.with_ticks(track, look, style).child(
+        el().key(format!("{}-thumb", spec.key))
+            .absolute(knob_x, (hit_h - knob_d) * 0.5)
             .size(knob_d, knob_d)
             .radius(knob_r)
             .fill(look.transparency.opaque(kit.c.surface_raised))
-            .border(2.0, kit.c.border_active),
+            .border(2.0, kit.c.border_active)
+            .a11y_hidden(),
     );
 
-    col()
-        .key(spec.key)
-        .w_full()
-        .gap(4.0)
-        .child(header)
-        .child(track)
+    let mut slider = col().key(spec.key).w_full();
+    if let Some(header) = slider_header(spec, look, style) {
+        slider = slider.child(header);
+    }
+    slider = slider.child(track);
+    if let Some(captions) = spec.tick_captions(look, style) {
+        slider = slider.child(captions);
+    }
+    slider
 }
 
 /// Panel action button supporting [`ActionTone`], optional leading glyph, and hover/press feedback.
@@ -1155,9 +1235,13 @@ mod tests {
             PanelSliderSpec {
                 key: "test-slider",
                 label: "Volume",
+                a11y_label: "Volume",
                 value_label: Some("50%"),
-                value: s.slider_value,
-                ticks: 5,
+                value: f64::from(s.slider_value),
+                min: 0.0,
+                max: 1.0,
+                step: None,
+                ticks: &[(0.0, None), (0.5, None), (1.0, None)],
                 track_width: 280.0,
             },
             &s.look,

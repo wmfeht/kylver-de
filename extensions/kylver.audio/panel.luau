@@ -127,10 +127,8 @@ function Panel.volume_glyph(pct: number, muted: boolean): string
 	return "󰕾"
 end
 
-function Panel.sink_icon(sink: AudioDeviceEntry): string
-	local haystack = string.lower(
-		(sink.name or "") .. " " .. (sink.description or "") .. " " .. (sink.active_port or "")
-	)
+local function connector_icon(info: string?): string?
+	local haystack = string.lower(info or "")
 	if
 		string.find(haystack, "headphone", 1, true) ~= nil
 		or string.find(haystack, "headset", 1, true) ~= nil
@@ -142,11 +140,25 @@ function Panel.sink_icon(sink: AudioDeviceEntry): string
 	elseif
 		string.find(haystack, "hdmi", 1, true) ~= nil
 		or string.find(haystack, "displayport", 1, true) ~= nil
-		or string.find(haystack, "monitor", 1, true) ~= nil
 	then
 		return "󰡁"
+	elseif
+		string.find(haystack, "analog", 1, true) ~= nil
+		or string.find(haystack, "line[%s%-_]*out") ~= nil
+		or string.find(haystack, "speaker", 1, true) ~= nil
+	then
+		return "󰓃"
 	end
-	return "󰓃"
+	return nil
+end
+
+function Panel.sink_icon(sink: AudioDeviceEntry): string
+	-- A studio monitor is a speaker, not necessarily a display connector.
+	return connector_icon(sink.active_port)
+		or connector_icon(sink.profile)
+		or connector_icon(sink.name)
+		or connector_icon(sink.description)
+		or "󰓃"
 end
 
 function Panel.source_icon(src: AudioDeviceEntry): string
@@ -408,7 +420,7 @@ local function build_stream_row(st: AudioStreamEntry, row_w: number): ViewNode
 		ui.slider({
 			key = "stream_volume:" .. tostring(st.id),
 			width = slider_w,
-			margin = { top = -16 },
+			tooltip = Panel.stream_label(st) .. " volume (%)",
 			min = 0,
 			max = 150,
 			step = 1,
@@ -593,7 +605,7 @@ function Panel.render(state: AudioState, panel_ctx: PanelCtx): ViewNode
 			ui.slider({
 				key = "output_volume_slider",
 				width = out_slider_w,
-				margin = { top = -16 },
+				tooltip = "Output volume (%)",
 				min = 0,
 				max = 150,
 				step = 1,
@@ -670,7 +682,7 @@ function Panel.render(state: AudioState, panel_ctx: PanelCtx): ViewNode
 			ui.slider({
 				key = "input_volume_slider",
 				width = out_slider_w,
-				margin = { top = -16 },
+				tooltip = "Input volume (%)",
 				min = 0,
 				max = 100,
 				step = 1,
