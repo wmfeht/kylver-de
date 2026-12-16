@@ -3,7 +3,9 @@ use serde_json::Value;
 
 fn open(scale: f32, mode: &str, args: Value) -> ModalLayoutHarness {
     let bridge = Arc::new(PickerMockBridge::default());
-    let mut mgr = ExtensionManager::with_dirs(bridge, Some(bundled_extensions_dir()), None);
+    // The large fixtures exercise the ViewNode limit, not the CPU speed of the test host.
+    let mut mgr = ExtensionManager::with_dirs(bridge, Some(bundled_extensions_dir()), None)
+        .with_interrupt_budget(std::time::Duration::from_secs(2));
     assert!(mgr.discover_and_load().is_empty());
     let dispatcher = ShellDispatcher::noop();
     let surface = LuauModalSurface::new(
@@ -66,20 +68,29 @@ fn compact_actions_leave_space_for_shortcuts() {
         ("input", json!({}), "input-submit", "OK"),
         ("select", options(), "select-apply-btn", "Apply"),
     ] {
-        let h = open(1.0, mode, args);
-        let [x, _, width, _] = rect(&h, button);
-        let [left, _, available, _] = rect(&h, &format!("{mode}-footer"));
-        let [hint, _, text_width, _] = rect(&h, &format!("{mode}-hint"));
-        assert!(
-            x + width <= left + available + 0.5,
-            "{label} outside footer"
-        );
-        assert!(
-            width < 100.0 && text_width > 120.0,
-            "{label}: {width}, hint: {text_width}"
-        );
-        assert!(hint + text_width + 7.5 <= x);
-        centered(&h, button, label);
+        let mut narrow = args.clone();
+        narrow["width"] = json!(240);
+        for (input, min_hint) in [(args, 120.0), (narrow, 75.0)] {
+            let h = open(1.0, mode, input);
+            let [x, _, width, _] = rect(&h, button);
+            let [left, _, available, _] = rect(&h, &format!("{mode}-footer"));
+            let [hint, _, text_width, _] = rect(&h, &format!("{mode}-hint"));
+            let actions_start = if mode == "input" {
+                rect(&h, "input-cancel")[0]
+            } else {
+                x
+            };
+            assert!(
+                x + width <= left + available + 0.5,
+                "{label} outside footer"
+            );
+            assert!(
+                width < 100.0 && text_width > min_hint,
+                "{label}: {width}, hint: {text_width}"
+            );
+            assert!(hint + text_width + 7.5 <= actions_start);
+            centered(&h, button, label);
+        }
     }
 }
 
@@ -127,9 +138,7 @@ fn check_scroll(h: &mut ModalLayoutHarness, viewport: &str, row: &str) {
         contains_row(bounds, rect(h, &format!("{row}-row:{index}")))
     };
     assert!(visible(h, 1));
-    h.runtime
-        .pointer_scroll(center(bounds, 0), center(bounds, 1), 0.0, -1000.0);
-    h.settle_and_step();
+    wheel(h, bounds, -1000.0);
     assert!(!visible(h, 1), "{viewport}: wheel did not move the list");
     assert!(visible(h, 15), "{viewport}: wheel did not reach last row");
     navigate(h, Key::Home);
@@ -155,4 +164,43 @@ fn wheel_and_keyboard_reach_last_binding() {
         .collect();
     let mut h = open(1.0, "keybindings", json!({"keybindings": rows}));
     check_scroll(&mut h, "kb-scroll", "kb");
+}
+
+fn wheel(h: &mut ModalLayoutHarness, bounds: [f32; 4], delta: f32) {
+    h.runtime
+        .pointer_scroll(center(bounds, 0), center(bounds, 1), 0.0, delta);
+    h.settle_and_step();
+}
+
+#[test]
+fn oversized_lists_keep_wheel_and_keyboard_access_within_the_node_budget() {
+    // Five nodes per item already exceed the sandbox's 16,384-node budget.
+    let rows: Vec<_> = (1..=3300)
+        .map(|n| json!({"label": format!("Item {n:04}"), "keys": "Super+X"}))
+        .collect();
+    for (mode, viewport, row) in [
+        ("select", "select-scroll", "opt"),
+        ("keybindings", "kb-scroll", "kb"),
+    ] {
+        let mut h = open(1.0, mode, json!({"multiple": true, "options": rows}));
+        let visible = |h: &ModalLayoutHarness, index| {
+            contains_row(rect(h, viewport), rect(h, &format!("{row}-row:{index}")))
+        };
+        assert!(visible(&h, 1));
+        let bounds = rect(&h, viewport);
+        wheel(&mut h, bounds, -50.0 * crate::DEFAULT_WHEEL_STEP_PX);
+        assert!(visible(&h, 51));
+        wheel(&mut h, bounds, -50000.0);
+        assert!(visible(&h, 3300));
+        navigate(&mut h, Key::Down);
+        assert!(visible(&h, 2), "wheel must not move the keyboard cursor");
+        navigate(&mut h, Key::End);
+        assert!(visible(&h, 3300));
+        wheel(&mut h, bounds, 50000.0);
+        assert!(visible(&h, 1));
+        navigate(&mut h, Key::Up);
+        assert!(visible(&h, 3299));
+        navigate(&mut h, Key::Home);
+        assert!(visible(&h, 1));
+    }
 }
