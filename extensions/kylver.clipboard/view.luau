@@ -628,7 +628,7 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 			table.insert(
 				preview_children,
 				ui.scroll({
-					key = "clipboard-preview-text-scroll",
+					key = "clipboard-preview-text-scroll:" .. active.id,
 					width = content_width,
 					axis = "vertical",
 					max_height = pane_height - 114,

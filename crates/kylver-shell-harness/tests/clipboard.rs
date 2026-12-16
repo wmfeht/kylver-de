@@ -106,6 +106,9 @@ fn clear_confirmation_leaves_room_for_search_and_count() {
         assert!(rect(&h, "search-query")[2] > 180.0);
         let count = h.hub().clipboard().list().len();
         assert!(h.click_key(&key("clear-cancel-btn")));
+        assert!(h.element_rect(&key("clear-cancel-btn")).is_none());
+        assert!(h.element_rect(&key("clear-all-btn")).is_none());
+        check_buttons(&h, "header", &[("clear-btn", "Clear")]);
         assert_eq!(h.hub().clipboard().list().len(), count);
         assert!(h.click_key(&key("preview-delete-btn")));
         assert_eq!(h.hub().clipboard().list().len(), count - 1);
@@ -175,12 +178,21 @@ fn keyboard_reveals_the_highlighted_preview() {
     }
 }
 
+fn preview_viewport(h: &HeadlessHarness) -> [f32; 4] {
+    let prefix = key("preview-text-scroll");
+    h.elements()
+        .into_iter()
+        .find(|el| !el.exiting && el.key.as_ref().is_some_and(|k| k.starts_with(&prefix)))
+        .expect("active preview scroller")
+        .rect
+}
+
 #[test]
 fn long_detail_wraps_inside_the_preview() {
     for scale in [1.0, 2.0] {
         let mut h = stress(scale);
         h.press_key(Key::End);
-        let viewport = rect(&h, "preview-text-scroll");
+        let viewport = preview_viewport(&h);
         let body = label_in(&h, viewport);
         let text = body.text.expect("detail");
         assert!(text.starts_with("Stress clipboard snippet"));
@@ -189,13 +201,16 @@ fn long_detail_wraps_inside_the_preview() {
 }
 
 #[test]
-fn unbroken_detail_scrolls_to_the_end_without_moving_actions() {
+fn unbroken_detail_scrolls_independently_for_each_entry() {
     let mut h = stress(2.0);
     h.trigger_event(
         "clipboard.changed",
-        serde_json::json!({"entries": [{"id": "url", "text": "w".repeat(1100)}]}),
+        serde_json::json!({"entries": [
+            {"id": "url", "text": "w".repeat(1100)},
+            {"id": "next", "text": "second entry ".repeat(90)}
+        ]}),
     );
-    let [x, y, w, height] = rect(&h, "preview-text-scroll");
+    let [x, y, w, height] = preview_viewport(&h);
     let body = rect(&h, "preview-text-body");
     assert!(body[2] <= w && body[3] > height);
     let actions = rect(&h, "preview-actions");
@@ -204,6 +219,17 @@ fn unbroken_detail_scrolls_to_the_end_without_moving_actions() {
     let [_, top, _, size] = rect(&h, "preview-text-body");
     assert!(top + size <= y + height + 0.5);
     assert_eq!(actions, rect(&h, "preview-actions"));
+
+    h.press_key(Key::Down);
+    let next = rect(&h, "preview-text-body");
+    let viewport = preview_viewport(&h);
+    assert!(next[3] > viewport[3]);
+    assert!(
+        (next[1] - viewport[1]).abs() < 0.5,
+        "{next:?} in {viewport:?}"
+    );
+    let text = label_in(&h, next).text.expect("second detail");
+    assert!(text.starts_with("second entry"));
 }
 
 #[test]
