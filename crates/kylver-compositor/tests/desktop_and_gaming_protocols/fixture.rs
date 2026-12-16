@@ -196,7 +196,9 @@ impl Desktop {
         let display = Display::new().expect("display");
         let layouts_root =
             layout.map(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts"));
-        let mut state = KylverState::new(
+        // Keep workspace layout changes local to this desktop. Parallel scenarios
+        // otherwise restore one another's layouts.toml from the shared test HOME.
+        let mut state = KylverState::new_with_theme_store(
             display.handle(),
             name.to_owned(),
             size,
@@ -204,6 +206,7 @@ impl Desktop {
             layouts_root.as_deref(),
             None,
             layout,
+            kylver_tokens::ThemeStore::load_from_paths(None, None),
         )
         .expect("KylverState");
         state.headless_mode = true;
