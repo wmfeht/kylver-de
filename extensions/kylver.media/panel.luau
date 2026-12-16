@@ -242,6 +242,7 @@ local function render_seek_section(active: MediaPlayer, inner_w: number, opts: P
 	}, {
 		ui.slider({
 			key = "media-seek-slider",
+			tooltip = "Seek",
 			width = inner_w,
 			min = 0,
 			max = length_s,
@@ -296,6 +297,7 @@ function Panel.render(
 		else 290
 
 	local playing = Panel.is_playing(active)
+	local toggle_label = if playing then "Pause" else "Play"
 	local can_control = active.can_control ~= false
 	local can_prev = can_control and (active.can_go_previous ~= false)
 	local can_next = can_control and (active.can_go_next ~= false)
@@ -369,6 +371,7 @@ function Panel.render(
 		}, {
 			ui.button({
 				key = "media-btn-previous",
+				a11y_label = "Previous",
 				label = "",
 				icon = "󰒮",
 				width = 36,
@@ -381,6 +384,7 @@ function Panel.render(
 			}),
 			ui.button({
 				key = "media-btn-play-pause",
+				a11y_label = toggle_label,
 				label = "",
 				icon = if playing then "󰏤" else "󰐊",
 				width = 40,
@@ -389,11 +393,12 @@ function Panel.render(
 				active = playing,
 				disabled = not can_toggle,
 				opacity = if can_toggle then 1.0 else 0.4,
-				tooltip = if playing then "Pause" else "Play",
+				tooltip = toggle_label,
 				on_press = if can_toggle then ui.action("play_pause") else nil,
 			}),
 			ui.button({
 				key = "media-btn-next",
+				a11y_label = "Next",
 				label = "",
 				icon = "󰒭",
 				width = 36,

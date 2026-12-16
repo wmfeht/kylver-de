@@ -677,53 +677,56 @@ function M.render_bar(state: MediaState, monitor_ctx: MonitorCtx): ViewNode?
 		state.hovered = false
 	end
 
-	local running = state.marquee_enabled
-		and playing
-		and (not state.hovered)
-		and (not is_vertical)
-		and (not panel_open)
-		and (not bar_hidden)
-		and (not under_fullscreen)
-		and (not reduce_motion)
-
-	local label = format_bar_label(player)
-	local tooltip = format_tooltip(player)
+	local glyph = if playing then "󰏤" else "󰐊"
 	local toggle_payload: JsonObject = if mon ~= nil then { monitor = mon } else {}
-
-	local container_props: ContainerProps = {
+	local props: ContainerProps & BarIconButtonProps = {
 		key = "media-bar",
-		align = "center",
-		gap = 6,
-		padding = { h = 6 },
-		tooltip = tooltip,
+		tooltip = format_tooltip(player),
 		on_hover_change = ui.action("hover_change"),
 		on_press = ui.action("toggle_panel", toggle_payload),
 		on_middle_press = ui.action("play_pause"),
 		on_wheel = ui.action("wheel"),
 	}
-	local container_children: { ViewNode } = {
+	if is_vertical then
+		props.glyph = glyph
+		props.active = mon_open
+		props.opacity = if playing then 1.0 else 0.55
+		return ui.bar_icon_button(props)
+	end
+
+	local running = state.marquee_enabled
+		and playing
+		and (not state.hovered)
+		and (not panel_open)
+		and (not bar_hidden)
+		and (not under_fullscreen)
+		and (not reduce_motion)
+
+	-- Put spacing on the children so even a collapsed anchor can shrink the hit region to zero.
+	props.flex = 1
+	props.min_width = 0
+	props.align = "center"
+	props.gap = 6
+	return ui.row(props, {
 		ui.icon({
 			key = "media-status-icon",
-			glyph = if playing then "󰏤" else "󰐊",
+			margin = { left = 6 },
+			glyph = glyph,
 			size = 12,
 			color = "bar.fg",
 			opacity = if playing then 1.0 else 0.55,
 		}),
 		ui.marquee({
 			key = "media-marquee",
-			text = label,
+			margin = { right = 6 },
+			text = format_bar_label(player),
 			max_width = state.max_label_width,
 			speed_px_per_sec = 28,
 			paused = not running,
 			gap = 28,
 			opacity = if playing then 1.0 else 0.75,
 		}),
-	}
-
-	if is_vertical then
-		return ui.col(container_props, container_children)
-	end
-	return ui.row(container_props, container_children)
+	})
 end
 
 function M.render_panel(state: MediaState, panel_ctx: PanelCtx): ViewNode?
