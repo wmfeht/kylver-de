@@ -8,15 +8,16 @@ use kylver_luau::{ManifestSource, SyncCategory};
 use kylver_protocol::ipc::SyncTargetState;
 use kylver_services::{EditorTarget, SyncPluginDescriptor};
 use kylver_tokens::{Rgba, SemanticTokens, ThemeTone};
-use rune::{Color, Cursor, El, col, el, row, text};
+use rune::{El, col, el, row, text};
 
+use super::plugin_drawer::{PluginRow, expanded_id};
 use super::tone::{tone_label, tone_selector};
 use crate::controls::{
     BadgeTone, RowSpec, action_button, badge_pill, control_border, group_card, icon_button,
     option_row, panel_border, row_desc_font, row_title_font, section_heading, small_medium_font,
     switch_row,
 };
-use crate::schema_form::schema_matches_search;
+use crate::schema_form::{SchemaFormTarget, schema_matches_search};
 use crate::state::{SettingsState, is_safe_sync_target_id};
 
 mod detail;
@@ -166,29 +167,13 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
             sections.push("SYNC TARGETS", empty);
         }
     } else {
-        sections.push_categories(state, &visible_targets);
-    }
-
-    let selected = selected_target(state, &visible_targets)
-        .filter(|target| detail_matches(target, &needle, list_keywords_match));
-    if let Some(target) = selected
-        && let Some(card) = detail::card(state, target, &needle, menu_layer)
-    {
-        sections.push(
-            &format!("{} CONFIGURATION", target.name.to_ascii_uppercase()),
-            card,
-        );
+        let filter = if list_keywords_match { "" } else { &needle };
+        sections.push_categories(state, &visible_targets, |target| {
+            detail::card(state, target, filter, menu_layer)
+        });
     }
 
     sections.items
-}
-
-fn detail_matches(target: &SyncPluginDescriptor, needle: &str, list_keywords_match: bool) -> bool {
-    needle.is_empty()
-        || list_keywords_match
-        || target_matches(target, needle)
-        || "mode tone override preview diff sync now revert reset customize reducer"
-            .contains(needle)
 }
 
 struct Sections<'a> {
@@ -213,23 +198,43 @@ impl Sections<'_> {
     }
 
     fn push(&mut self, title: &str, card: El) {
-        self.items
-            .push(section_heading(self.look, title, self.first));
+        self.items.push(
+            section_heading(self.look, title, self.first).key(format!("app-sync-heading-{title}")),
+        );
         self.first = false;
+        let card = if card.key_ref().is_some() {
+            card
+        } else {
+            card.key(format!("app-sync-card-{title}"))
+        };
         self.items.push(card);
     }
 
-    fn push_categories(&mut self, state: &SettingsState, targets: &[&SyncPluginDescriptor]) {
+    fn push_categories(
+        &mut self,
+        state: &SettingsState,
+        targets: &[&SyncPluginDescriptor],
+        mut settings: impl FnMut(&SyncPluginDescriptor) -> Option<El>,
+    ) {
+        let expanded = expanded_id(
+            targets.iter().map(|target| target.id.as_str()),
+            state.selected_sync_target.as_deref(),
+            &state.search_query,
+            state.collapsed_sync_search,
+        );
         for category in CATEGORY_ORDER {
-            let group: Vec<_> = targets
+            let rows = targets
                 .iter()
                 .copied()
-                .filter(|t| t.category == category)
+                .filter(|target| target.category == category)
+                .map(|target| {
+                    let open = expanded == Some(target.id.as_str());
+                    Some(sync_target_row(self.look, target, open, || {
+                        settings(target)
+                    }))
+                })
                 .collect();
-            if group.is_empty() {
-                continue;
-            }
-            if let Some(card) = category_targets_card(state, self.look, &group) {
+            if let Some(card) = group_card(self.look, rows) {
                 self.push(&category_title(category).to_ascii_uppercase(), card);
             }
         }
@@ -269,19 +274,6 @@ fn empty_targets_card(look: &KylverLook) -> Option<El> {
                     ),
             )],
         )
-}
-
-// An empty query includes every target in discovery order. Otherwise only a
-// visible target can have a detail card, including the first-target fallback.
-fn selected_target<'a>(
-    state: &SettingsState,
-    visible_targets: &[&'a SyncPluginDescriptor],
-) -> Option<&'a SyncPluginDescriptor> {
-    state
-        .selected_sync_target
-        .as_deref()
-        .and_then(|id| visible_targets.iter().copied().find(|t| t.id == id))
-        .or_else(|| visible_targets.first().copied())
 }
 
 fn feedback_banner(look: &KylverLook, message: &str) -> El {
@@ -475,18 +467,6 @@ fn tone_swatch_strip(look: &KylverLook, tokens: &SemanticTokens, tone: ThemeTone
     strip
 }
 
-fn category_targets_card(
-    state: &SettingsState,
-    look: &KylverLook,
-    targets: &[&SyncPluginDescriptor],
-) -> Option<El> {
-    let rows: Vec<Option<El>> = targets
-        .iter()
-        .map(|target| Some(sync_target_master_row(state, look, target)))
-        .collect();
-    group_card(look, rows)
-}
-
 fn target_header(look: &KylverLook, target: &SyncPluginDescriptor, is_selected: bool) -> El {
     let c = &look.kit.c;
     let (source_label, source_tone) = match target.source {
@@ -497,10 +477,11 @@ fn target_header(look: &KylverLook, target: &SyncPluginDescriptor, is_selected: 
 
     let mut header = row()
         .gap(6.0)
-        .wrap()
+        .flex_wrap()
         .items_center()
         .child(
             text(target.name.clone())
+                .truncate()
                 .font(row_title_font(look))
                 .color(if is_selected {
                     c.text_accent
@@ -525,65 +506,21 @@ fn target_header(look: &KylverLook, target: &SyncPluginDescriptor, is_selected: 
     header
 }
 
-fn sync_target_master_row(
-    state: &SettingsState,
+fn sync_target_row(
     look: &KylverLook,
     target: &SyncPluginDescriptor,
+    open: bool,
+    settings: impl FnOnce() -> Option<El>,
 ) -> El {
-    let kit = &look.kit;
-    let c = &kit.c;
-    let is_selected = state.selected_sync_target.as_deref() == Some(target.id.as_str());
-    let header = target_header(look, target, is_selected);
-    let desc_line = if target.description.trim().is_empty() {
-        target.id.clone()
-    } else {
-        format!("{} \u{00B7} {}", target.description.trim(), target.id)
-    };
-
-    let select_id = target.id.clone();
-    row()
-        .key(format!("app-sync-target-row-{}", target.id))
-        .role("button")
-        .label(format!("Select {} sync target", target.name))
-        .w_full()
-        .min_w(0.0)
-        .px(18.0)
-        .py(13.0)
-        .gap(look.space.md)
-        .items_center()
-        .fill(if is_selected {
-            kit.alpha(c.bg_accent, 0.10)
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover(kit.alpha(c.bg_accent, 0.08))
-        .press(c.pressed)
-        .cursor(Cursor::Pointer)
-        .focusable(true)
-        .focus_ring(2.0, -2.0, c.border_focus)
-        .press_on_return()
-        .on_press(move |s: &mut SettingsState| s.select_sync_target(&select_id))
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(3.0)
-                .child(header)
-                .child(
-                    text(desc_line)
-                        .font(row_desc_font(look))
-                        .color(c.text_muted)
-                        .wrap(),
-                ),
-        )
-        .child(look.icon_el(
-            IconName::ChevronRight,
-            15.0,
-            if is_selected {
-                c.icon_accent
-            } else {
-                c.text_muted
-            },
-        ))
+    let (trigger, drawer) = PluginRow {
+        target: SchemaFormTarget::SyncTarget(target.id.clone()),
+        name: &target.name,
+        description: &target.description,
+        expanded: open,
+    }
+    .parts(look, target_header(look, target, open), settings);
+    PluginRow::container(look, open)
+        .key(format!("app-sync-target-{}", target.id))
+        .child(trigger.w_full())
+        .children(drawer)
 }

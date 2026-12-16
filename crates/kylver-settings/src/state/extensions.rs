@@ -7,9 +7,9 @@ impl SettingsState {
         if self
             .selected_extension_id
             .as_deref()
-            .is_none_or(|id| !self.extensions.iter().any(|e| e.id == id))
+            .is_some_and(|id| !self.extensions.iter().any(|e| e.id == id))
         {
-            self.selected_extension_id = self.extensions.first().map(|e| e.id.clone());
+            self.selected_extension_id = None;
         }
     }
 
@@ -36,6 +36,7 @@ impl SettingsState {
 
     /// Selects extension `id` to show its declarative settings schema panel.
     pub fn select_extension(&mut self, id: &str) {
+        self.collapsed_extension_search = None;
         self.selected_extension_id = Some(id.to_owned());
     }
 

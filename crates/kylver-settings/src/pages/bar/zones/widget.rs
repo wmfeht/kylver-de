@@ -173,8 +173,9 @@ impl WidgetRow<'_> {
             format!("Configure {ext_label}"),
             IconName::Settings,
             !has_ext,
-            move |s, _| {
+            move |s, tx| {
                 s.open_extension_settings(&id_settings);
+                crate::pages::plugin_drawer::reveal_extension(&id_settings, tx);
             },
         );
         let id_remove = widget_id.to_owned();

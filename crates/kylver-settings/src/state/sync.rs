@@ -21,14 +21,15 @@ impl SettingsState {
         if self
             .selected_sync_target
             .as_deref()
-            .is_none_or(|id| !self.sync_targets.iter().any(|t| t.id == id))
+            .is_some_and(|id| !self.sync_targets.iter().any(|t| t.id == id))
         {
-            self.selected_sync_target = self.sync_targets.first().map(|t| t.id.clone());
+            self.selected_sync_target = None;
         }
     }
 
     /// Selects sync target `id` to inspect its mode, tone override, actions, and schema settings.
     pub fn select_sync_target(&mut self, id: &str) {
+        self.collapsed_sync_search = None;
         self.selected_sync_target = Some(id.to_owned());
     }
 

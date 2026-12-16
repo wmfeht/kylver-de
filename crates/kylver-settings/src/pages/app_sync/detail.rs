@@ -1,4 +1,4 @@
-use super::{SEARCH_KEYWORDS, sync_editor_target, tone_label};
+use super::{category_matches, sync_editor_target, tone_label};
 use crate::controls::{
     OwnedSegmentChoice, PickHandler, RowSpec, action_button, group_card, mono_font, option_row,
     row_desc_font, row_title_font, segmented_toggles_owned,
@@ -182,7 +182,7 @@ fn sync_actions(look: &KylverLook, target: &SyncPluginDescriptor, has_conflict: 
 
     let mut action_strip = row()
         .w_full()
-        .wrap()
+        .flex_wrap()
         .gap(8.0)
         .items_center()
         .child(action_button(
@@ -311,7 +311,8 @@ fn schema_rows(
         let target_matches_all = needle.is_empty()
             || target.name.to_ascii_lowercase().contains(needle)
             || target.id.to_ascii_lowercase().contains(needle)
-            || SEARCH_KEYWORDS.contains(needle);
+            || target.description.to_ascii_lowercase().contains(needle)
+            || category_matches(target.category, needle);
         let visible_fields: Vec<&SettingFieldSchema> = target
             .settings_schema
             .iter()

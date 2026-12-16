@@ -73,6 +73,25 @@ fn step_expect_frame(rt: &mut Panel, context: &str) -> u32 {
     commit.instance_count
 }
 
+fn settle_drawer(rt: &mut Panel) {
+    rt.runtime_mut().settle_all();
+    rt.mark_dirty();
+    step_expect_frame(rt, "settled drawer layout");
+}
+
+fn assert_inline(rt: &Panel, keys: [&str; 3]) {
+    let [trigger, field, next] = keys.map(|key| {
+        rt.runtime()
+            .find(key)
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .1
+    });
+    assert!(
+        trigger < field && field < next,
+        "{keys:?} out of order: {trigger}, {field}, {next}"
+    );
+}
+
 fn click_control(rt: &mut Panel, key: &str, context: &str) {
     let (x, y) = rt
         .runtime()
@@ -241,21 +260,6 @@ fn pages_five_through_eight_search_keywords_always_render_matching_sections() {
             );
         }
     }
-
-    // Searching a schema field on a NON-selected extension (`kylver.clock` while `kylver.workspaces`
-    // is selected) must surface `kylver.clock`'s settings section cleanly.
-    state.navigate_to(SettingsPage::Extensions);
-    state.select_extension("kylver.workspaces");
-    state.search_query.replace_text("world clocks");
-    assert!(state.page_matches_search(SettingsPage::Extensions));
-    let mut menu_layer = Vec::new();
-    let built = pages::extensions::build(&state, &mut menu_layer);
-    // Expect both INSTALLED SHELL EXTENSIONS (heading + card) AND CLOCK SETTINGS (heading + card).
-    assert!(
-        built.len() >= 4,
-        "searching a non-selected extension's schema field must render its settings section, got {} elements",
-        built.len()
-    );
 }
 
 #[test]

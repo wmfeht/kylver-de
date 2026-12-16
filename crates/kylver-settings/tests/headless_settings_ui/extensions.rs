@@ -195,3 +195,189 @@ fn pathological_bounds() -> Vec<SettingFieldSchema> {
         numeric_field("inverted_float", "Inverted Float", float(50.0, 10.0, -1.0)),
     ]
 }
+
+#[test]
+fn extension_drawer_toggles_in_place_and_leaves_row_actions_independent() {
+    let (host, mut rt) = open_page_at_size(SettingsPage::Extensions, (SETTINGS_WIDTH, 1500.0));
+    step_expect_frame(&mut rt, "collapsed extensions");
+    let clock = "extensions-select-kylver.clock";
+    let seconds = "settings-switch-ext-kylver.clock-show_seconds";
+    let workspaces = "extensions-select-kylver.workspaces";
+    let editor = "extensions-empty-schema-open-kylver.workspaces";
+    assert!(rt.runtime().find(editor).is_none());
+    assert!(rt.runtime().find(seconds).is_none());
+
+    click_control(&mut rt, workspaces, "open extension with no schema");
+    assert!(rt.runtime().find(editor).is_some());
+    click_control(
+        &mut rt,
+        "extensions-reload-kylver.clock",
+        "reload a sibling",
+    );
+    assert_eq!(host.reloaded_extensions(), ["kylver.clock"]);
+    assert!(rt.runtime().find(editor).is_some());
+    click_control(&mut rt, clock, "switch drawers");
+    assert!(rt.runtime().find(editor).is_none());
+    settle_drawer(&mut rt);
+    assert_inline(&rt, [clock, seconds, "extensions-select-kylver.indicators"]);
+
+    click_control(&mut rt, seconds, "edit the clock in place");
+    rt.inspect_state(|s| assert_eq!(extension(s, "kylver.clock").values["show_seconds"], true));
+    assert!(rt.runtime().find(seconds).is_some());
+    click_control(&mut rt, clock, "collapse clock");
+    assert!(rt.runtime().find(seconds).is_none());
+
+    for (key, open) in [(Key::Enter, true), (Key::Text(" ".into()), false)] {
+        let _ = rt.key_event(KeyEvent::from(key), true, false);
+        step_expect_frame(&mut rt, "keyboard drawer toggle");
+        assert_eq!(rt.runtime().find(seconds).is_some(), open);
+    }
+    click_control(&mut rt, "extensions-toggle-kylver.clock", "disable clock");
+    assert!(!rt.inspect_state(|s| extension(s, "kylver.clock").enabled));
+    assert!(rt.runtime().find(seconds).is_none());
+}
+
+#[test]
+fn extension_drawer_respects_search_collapse_until_the_query_changes() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Extensions, (MIN_WIDTH, MIN_HEIGHT));
+    let _ = rt.update_state(|s, _| {
+        s.select_extension("kylver.workspaces");
+        s.search_query.replace_text("world clocks");
+        true
+    });
+    step_expect_frame(&mut rt, "field-only search");
+    let field = "settings-row-ext-kylver.clock-world_clocks";
+    assert!(rt.runtime().find(field).is_some());
+    assert!(
+        rt.runtime()
+            .find("extensions-select-kylver.workspaces")
+            .is_none()
+    );
+    rt.inspect_state(|s| {
+        assert!(s.page_matches_search(SettingsPage::Extensions));
+        assert_eq!(pages::extensions::build(s, &mut Vec::new()).len(), 2);
+    });
+    click_control(
+        &mut rt,
+        "extensions-select-kylver.clock",
+        "close search result",
+    );
+    assert!(rt.runtime().find(field).is_none());
+    let _ = rt.update_state(|s, _| {
+        s.refresh_from_host();
+        true
+    });
+    step_expect_frame(&mut rt, "refresh collapsed search");
+    assert!(rt.runtime().find(field).is_none());
+    let _ = rt.update_state(|s, _| {
+        s.search_query.replace_text("show_seconds");
+        true
+    });
+    step_expect_frame(&mut rt, "changed search");
+    assert!(
+        rt.runtime()
+            .find("settings-switch-ext-kylver.clock-show_seconds")
+            .is_some()
+    );
+    assert!(rt.runtime().find(field).is_none());
+}
+
+#[test]
+fn bar_gear_opens_and_focuses_the_widget_drawer() {
+    let (_host, mut rt) = open_page(SettingsPage::Bar);
+    let _ = rt.update_state(|s, _| {
+        s.select_extension("kylver.clock");
+        s.search_query.replace_text("kylver.media");
+        true
+    });
+    step_expect_frame(&mut rt, "filtered bar");
+    click_control(&mut rt, "bar-zone-center_begin-0-settings", "Bar gear jump");
+    settle_drawer(&mut rt);
+    assert!(
+        rt.runtime()
+            .elements()
+            .iter()
+            .any(|e| { e.focused && e.key.as_deref() == Some("extensions-select-kylver.media") })
+    );
+    assert!(
+        rt.runtime()
+            .find("extensions-select-kylver.clock")
+            .is_some()
+    );
+    assert!(
+        rt.runtime()
+            .find("extensions-drawer-kylver.media")
+            .is_some()
+    );
+    assert!(
+        rt.runtime()
+            .find("extensions-drawer-kylver.clock")
+            .is_none()
+    );
+}
+
+#[test]
+fn switching_past_a_tall_drawer_keeps_the_new_header_visible() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Extensions, (MIN_WIDTH, MIN_HEIGHT));
+    step_expect_frame(&mut rt, "compact plugin list");
+    let clock = "extensions-select-kylver.clock";
+    let next = "extensions-select-kylver.indicators";
+    for key in [clock, next] {
+        let _ = rt.update_state(|_, tx| {
+            tx.scroll_center_in_instant("settings-page-scroll", key);
+            true
+        });
+        step_expect_frame(&mut rt, "scroll to plugin header");
+        click_control(&mut rt, key, "open compact plugin drawer");
+        settle_drawer(&mut rt);
+
+        let elements = rt.runtime().elements();
+        let header = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .expect("header");
+        assert!(header.focused);
+        assert_eq!(header.expanded, Some(true));
+        let viewport = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("settings-page-scroll"))
+            .expect("page viewport");
+        let [_, y, _, height] = header.rect;
+        let [_, top, _, shown] = viewport.rect;
+        assert!(
+            y >= top - 1.0 && y + height < top + shown - 30.0,
+            "{key}: header {:?}, viewport {:?}",
+            header.rect,
+            viewport.rect
+        );
+    }
+}
+
+#[test]
+fn compact_drawer_keeps_the_last_world_clock_removable() {
+    for last in ["Europe/Amsterdam", &"x".repeat(120)] {
+        remove_last_world_clock(last);
+    }
+}
+
+fn remove_last_world_clock(last: &str) {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Extensions, (MIN_WIDTH, MIN_HEIGHT));
+    let _ = rt.update_state(|s, _| {
+        s.search_query.replace_text("world clocks");
+        s.update_extension_setting(
+            "kylver.clock",
+            "world_clocks",
+            json!(["UTC", "America/New_York", "Asia/Tokyo", last]),
+        );
+        true
+    });
+    step_expect_frame(&mut rt, "compact world clocks");
+    let remove = "settings-strlist-ext-kylver.clock-world_clocks-rm-3";
+    click_control(&mut rt, remove, "remove final world clock");
+    rt.inspect_state(|s| {
+        assert_eq!(
+            extension(s, "kylver.clock").values["world_clocks"],
+            json!(["UTC", "America/New_York", "Asia/Tokyo"])
+        );
+    });
+}

@@ -450,3 +450,37 @@ fn app_sync_summary_counts_do_not_double_count_force_enabled_undetected_targets(
 fn assert_disjoint_sync_counts(state: &SettingsState, active: usize, not_detected: usize) {
     assert!(active + not_detected <= state.sync_targets.len());
 }
+
+#[test]
+fn sync_drawer_keeps_actions_and_fields_under_their_target() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::AppSync, (SETTINGS_WIDTH, 1600.0));
+    step_expect_frame(&mut rt, "collapsed sync targets");
+    let kitty = "app-sync-target-row-kylver.kitty";
+    let ghostty = "app-sync-target-row-kylver.ghostty";
+    let force = "app-sync-force-kylver.ghostty";
+    let font = "settings-switch-sync-kylver.kitty-sync_font";
+    assert!(rt.runtime().find("app-sync-actions-kylver.gtk").is_none());
+    click_control(&mut rt, ghostty, "open conflicting sync target");
+    assert!(rt.runtime().find(force).is_some());
+    click_control(&mut rt, kitty, "switch sync targets");
+    assert!(rt.runtime().find(force).is_none());
+    settle_drawer(&mut rt);
+    assert_inline(&rt, [kitty, "app-sync-actions-kylver.kitty", ghostty]);
+    assert_inline(&rt, [kitty, font, ghostty]);
+    click_control(&mut rt, kitty, "close sync target");
+    assert!(rt.runtime().find(font).is_none());
+    let _ = rt.update_state(|s, _| {
+        s.refresh_sync();
+        true
+    });
+    step_expect_frame(&mut rt, "refresh collapsed targets");
+    assert!(rt.runtime().find("app-sync-actions-kylver.gtk").is_none());
+    let _ = rt.update_state(|s, _| {
+        s.search_query.replace_text("sync monospace font");
+        true
+    });
+    step_expect_frame(&mut rt, "search sync schema");
+    assert!(rt.runtime().find(font).is_some());
+    click_control(&mut rt, kitty, "close filtered sync target");
+    assert!(rt.runtime().find(font).is_none());
+}
