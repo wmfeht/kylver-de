@@ -490,7 +490,7 @@ fn theme_card(look: &KylverLook, entry: &ThemeCatalogEntry, selected: bool) -> E
         .focus_ring(2.0, -2.0, c.border_focus)
         .focusable(true)
         .press_on_return()
-        .on_press_tx(move |s: &mut SettingsState, tx: &mut Tx| {
+        .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
             s.set_theme_preset(&slug, tx);
         })
         .child(tokens_swatch(look, &entry.tokens, selected))

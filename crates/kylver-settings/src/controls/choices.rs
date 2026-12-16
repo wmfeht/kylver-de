@@ -109,7 +109,7 @@ impl Menu<'_> {
                 .hover(c.hover)
                 .press(look.fill.highlight)
                 .press_on_return()
-                .on_press_tx(move |s: &mut SettingsState, _tx: &mut Tx| {
+                .on_press(move |s: &mut SettingsState| {
                     s.close_font_pickers();
                     s.open_choice = if s.open_choice.as_deref() == Some(id_toggle.as_str()) {
                         None
@@ -150,7 +150,7 @@ impl Menu<'_> {
                     .focusable(true)
                     .focus_ring(2.0, -2.0, c.border_focus)
                     .press_on_return()
-                    .on_press_tx(move |s: &mut SettingsState, tx: &mut Tx| {
+                    .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
                         s.open_choice = None;
                         on_pick(s, tx);
                         tx.focus(anchor.clone(), true);
@@ -312,7 +312,7 @@ pub fn segmented_toggles_owned(
             .focusable(true)
             .focus_ring(2.0, -2.0, c.border_focus)
             .press_on_return()
-            .on_press_tx(move |s: &mut SettingsState, tx: &mut Tx| on_pick(s, tx))
+            .on_press(move |s: &mut SettingsState, tx: &mut Tx| on_pick(s, tx))
             .child(
                 text(label)
                     .font(small_medium_font(look))

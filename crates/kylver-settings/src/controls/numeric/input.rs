@@ -174,7 +174,7 @@ impl NumberInput {
                 .hover(c.hover)
                 .press(c.pressed)
                 .focusable(false)
-                .on_press_tx(move |s: &mut SettingsState, tx: &mut Tx| {
+                .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
                     self.step(s, step, tx);
                 });
         }

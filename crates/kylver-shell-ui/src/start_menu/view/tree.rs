@@ -59,7 +59,7 @@ fn folder_header(state: &StartMenuState, look: &KylverLook) -> El {
         .cursor(Cursor::Pointer)
         .shrink()
         .min_w(0.0)
-        .on_press_tx(|s: &mut StartMenuState, tx: &mut Tx| {
+        .on_press(|s: &mut StartMenuState, tx: &mut Tx| {
             s.leave_menu_folder(Some(tx));
         })
         .child(look.icon_el(IconName::ChevronLeft, 13.0, kit.c.icon_accent))
@@ -112,7 +112,7 @@ fn menu_header(look: &KylverLook, mode: RenderMode) -> El {
         RenderMode::Interactive => all_apps_btn
             .hover(kit.c.hover)
             .cursor(Cursor::Pointer)
-            .on_press_tx(|s: &mut StartMenuState, tx: &mut Tx| s.open_all_apps(Some(tx))),
+            .on_press(|s: &mut StartMenuState, tx: &mut Tx| s.open_all_apps(Some(tx))),
         RenderMode::Component => all_apps_btn,
     };
     let all_apps_btn = all_apps_btn
@@ -426,7 +426,7 @@ fn bind_tree_row(mut row_el: El, item: &TreeRow, idx: usize, look: &KylverLook) 
                 }
             },
         )
-        .on_press_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+        .on_press(move |s: &mut StartMenuState, tx: &mut Tx| {
             let skip_confirm = tx.mods().shift;
             s.home_focus = HomeFocus::Menu;
             s.tree_selected = idx;

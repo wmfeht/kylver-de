@@ -228,7 +228,7 @@ struct LoopData {
 }
 
 /// Dispatches a pointer button event to `runtime`, arming post-frame outside-click cancellation
-/// on pointer release (so Rune's `on_press_tx` handlers run first during `step_frame`) and
+/// on pointer release (so Rune's `on_press` handlers run first during `step_frame`) and
 /// cancelling immediately on press if a text input already holds focus.
 pub fn dispatch_pointer_button(
     runtime: &mut CpuPanelRuntime<SettingsState>,

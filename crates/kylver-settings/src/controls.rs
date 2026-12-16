@@ -401,7 +401,7 @@ pub fn icon_button(
             .hover(c.hover)
             .press(c.pressed)
             .press_on_return()
-            .on_press_tx(on_press)
+            .on_press(on_press)
     }
 }
 

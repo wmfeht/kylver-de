@@ -125,7 +125,7 @@ flowchart TD
 - **Owns:** `Cargo.toml`, `Cargo.lock`
 - **Depends on:** None
 - **Tasks:**
-  - Pin `rune-kit` to `anomalyco/rune` rev `8e6cdc0de7ca666721a72689acdd41b33cf7a297` alongside `rune` (enable `rune` features `["embedded-fonts", "svg"]`; add `accesskit_*` patches only if `"accessibility"` is enabled).
+  - Pin `rune-kit` to the same `anomalyco/rune` revision as `rune` in the root `Cargo.toml` (enable `rune` features `["embedded-fonts", "svg"]`; add `accesskit_*` patches only if `"accessibility"` is enabled).
   - Register internal workspace entries in `[workspace.dependencies]`: `kylver-protocol`, `kylver-services`, `kylver-shell-core`, `kylver-shell-ui`.
   - Add Slice 1 shared external dependencies (`ash`, `wgpu`, `wgpu-hal`, `wayland-server`, `wayland-scanner`, `wayland-backend`, `calloop`, `calloop-wayland-source`, `xkbcommon`, `serde_json`, `tokio`, `chrono`, `image`) as needed (avoiding unused-dep warnings or landing alongside WP-01/WP-02).
 - **Done criteria:** `cargo check --workspace` passes with zero warnings; `Cargo.lock` updated once so Wave 1–2 branches don't churn lockfiles.

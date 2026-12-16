@@ -297,7 +297,7 @@ fn bind_pin(row_el: El, tile: &PinnedTile, idx: usize, is_container: bool) -> El
                 }
             },
         )
-        .on_press_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+        .on_press(move |s: &mut StartMenuState, tx: &mut Tx| {
             let skip_confirm = tx.mods().shift;
             s.home_focus = HomeFocus::Pinned;
             s.pinned_selected = idx;

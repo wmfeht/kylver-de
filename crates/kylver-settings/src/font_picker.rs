@@ -534,7 +534,7 @@ fn toggle_button(look: &KylverLook, slot: FontSlot, current: &str, is_open: bool
         .hover(c.hover)
         .press(look.fill.highlight)
         .press_on_return()
-        .on_press_tx(move |s: &mut SettingsState, tx: &mut Tx| toggle_popover(s, slot, tx))
+        .on_press(move |s: &mut SettingsState, tx: &mut Tx| toggle_popover(s, slot, tx))
         .on_key(move |s: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx| {
             if !slot.picker(s).open && opens_picker(ev) {
                 open_popover(s, slot, tx);
@@ -698,7 +698,7 @@ fn clear_search_button(look: &KylverLook, slot: FontSlot) -> El {
         .focusable(true)
         .focus_ring(2.0, -2.0, c.border_focus)
         .press_on_return()
-        .on_press_tx(move |s: &mut SettingsState, tx: &mut Tx| {
+        .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
             slot.picker_mut(s).query.replace_text("");
             on_query_changed(s, slot, tx);
             tx.focus(slot.search_key(), true);
@@ -826,7 +826,7 @@ fn build_option_row(data: &FontListData, idx: usize) -> El {
         .label(label.clone())
         .checked(selected)
         .focus_selected(is_active)
-        .on_press_tx(move |s: &mut SettingsState, tx: &mut Tx| {
+        .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
             select_font(
                 s,
                 FontChoice {

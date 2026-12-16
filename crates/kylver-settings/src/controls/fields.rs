@@ -67,7 +67,7 @@ pub(super) fn search(
                 .radius(look.round(4.0))
                 .hover(c.hover)
                 .cursor(Cursor::Pointer)
-                .on_press_tx(move |s: &mut SettingsState, _tx: &mut Tx| get_mut(s).clear())
+                .on_press(move |s: &mut SettingsState| get_mut(s).clear())
                 .child(look.icon_el(IconName::Close, 12.0, c.icon_muted)),
         );
     }

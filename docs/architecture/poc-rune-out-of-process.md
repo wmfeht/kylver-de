@@ -61,7 +61,7 @@ Measured via `./scripts/run-bench.sh 200` (200 measured frames + 15 warmup per w
 1. **Glyph Atlas Texture Growth (`ATLAS_START_ROWS = 256`):** When Rune's GPU page-0 atlas grows in powers of two (`256 → 512 → 1024 → 2048`), `Renderer` recreates an empty texture and calls `atlas.resend_page(0)`. Because Process 1's mirror `Atlas` has no internal shelf entries, `PanelSurface::sync_atlas_from_shm` tracks `gpu_atlas_height` and `max_seen_row` and marks `0..max_seen_row` dirty on texture growth.
 2. **CPU Glyph Rasterization (`FontSmoothing::Off`):** Required in Process 2 because Rune defaults to GPU-filled `FontSmoothing::WindfoilChromium` on Linux.
 3. **Explicit Sync Extension Injection:** `wgpu-hal` does not enable `VK_KHR_external_semaphore_fd` or `VK_KHR_external_fence_fd` by default; `hal_adapter.open_with_callback(...)` enables them cleanly on the same `VkDevice` without forking `wgpu`.
-4. **Workspace `[patch.crates-io]` Mirroring:** Downstream workspaces depending on `anomalyco/rune` must mirror Rune's `wgpu-hal`, `naga`, `winit`, and `parley_engine` patches in their root `Cargo.toml`.
+4. **Workspace `[patch.crates-io]` Mirroring:** Downstream workspaces depending on `anomalyco/rune` must mirror Rune's `wgpu`, `wgpu-hal`, and `naga` patches in their root `Cargo.toml`.
 
 ## 5. Proposed Production Optimizations (Prioritized)
 

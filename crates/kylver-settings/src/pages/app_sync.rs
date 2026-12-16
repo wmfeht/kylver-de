@@ -562,7 +562,7 @@ fn sync_target_master_row(
         .focusable(true)
         .focus_ring(2.0, -2.0, c.border_focus)
         .press_on_return()
-        .on_press_tx(move |s: &mut SettingsState, _| s.select_sync_target(&select_id))
+        .on_press(move |s: &mut SettingsState| s.select_sync_target(&select_id))
         .child(
             col()
                 .grow(1.0)

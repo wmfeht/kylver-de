@@ -241,7 +241,7 @@ pub(super) fn toggle(
             .cursor(Cursor::Pointer)
             .hover(track_hover)
             .press_on_return()
-            .on_press_tx(move |s: &mut SettingsState, tx: &mut Tx| {
+            .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
                 on_toggle(s, !checked, tx);
             });
     }

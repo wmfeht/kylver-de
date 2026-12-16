@@ -1,6 +1,44 @@
 use super::*;
 
 #[test]
+fn top_bar_media_marquee_matches_full_paint_on_runes_loop_only_path() {
+    let mut panel = CpuPanelRuntime::new(
+        "media",
+        TestRuntimeState::default(),
+        |_, _| {
+            let look = KylverLook::default();
+            let ctx = RenderViewCtx::bar(
+                &look,
+                BarEdge::Top,
+                BarMetrics::from_look(&look),
+                "kylver.media",
+                Arc::new(NoopActionSink),
+            );
+            let marquee = ViewNode::Marquee {
+                props: NodeProps::default(),
+                text: "An artist - A track title wider than the bar widget".into(),
+                max_width: Some(160.0),
+                speed_px_per_sec: Some(28.0),
+                paused: false,
+                gap: Some(28.0),
+            };
+            rune::row().child(render_view_node_for::<TestRuntimeState>(&marquee, &ctx))
+        },
+        (320.0, 30.0),
+        1.0,
+    )
+    .expect("media runtime");
+    let rt = panel.runtime_mut();
+    assert!(rt.frame(0.0));
+    for _ in 0..12 {
+        let (differences, _) = rt
+            .loop_step_checked_headless(1.0 / 60.0)
+            .expect("marquee should advance without a full paint");
+        assert_eq!(differences, 0);
+    }
+}
+
+#[test]
 fn resolves_hex_and_semantic_colors_and_named_icons() {
     let look = KylverLook::default();
 

@@ -231,11 +231,11 @@ fn footer_bar_shell(state: &StartMenuState, look: &KylverLook, actions_row: El) 
 pub(super) fn footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
     let action_size = footer_action_size(state.config.layout);
 
-    let settings_btn = FooterButton::settings()
-        .render(action_size, look)
-        .on_press_tx(|s: &mut StartMenuState, tx: &mut Tx| {
+    let settings_btn = FooterButton::settings().render(action_size, look).on_press(
+        |s: &mut StartMenuState, tx: &mut Tx| {
             s.trigger_open_settings(Some(tx));
-        });
+        },
+    );
 
     let mut actions_row = row()
         .gap(4.0)
@@ -247,7 +247,7 @@ pub(super) fn footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
         let kind = action.kind;
         let btn = FooterButton::power(idx, action)
             .render(action_size, look)
-            .on_press_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+            .on_press(move |s: &mut StartMenuState, tx: &mut Tx| {
                 let skip_confirm = tx.mods().shift;
                 s.trigger_power_action_with_confirm(kind, skip_confirm, Some(tx));
             });
@@ -280,7 +280,7 @@ pub(super) fn component_footer_bar(state: &StartMenuState, look: &KylverLook) ->
             matches!(action.kind, PowerActionKind::Lock) || !state.config.confirm_power_actions;
         let btn = FooterButton::power(idx, action)
             .render(action_size, look)
-            .on_press_tx(move |host: &mut ComponentHost, tx: &mut Tx| {
+            .on_press(move |host: &mut ComponentHost, tx: &mut Tx| {
                 host.dispatch(ShellAction::HideLauncher);
                 host.dispatch(ShellAction::RequestSessionAction {
                     action: session_action,
