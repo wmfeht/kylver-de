@@ -156,6 +156,7 @@ fn default_test_monitor_ctx(panel_open: bool) -> MonitorCtx {
         scale: 1.0,
         bar_position: "top".to_owned(),
         bar_thickness: 30.0,
+        available_bar_span: None,
         font_scale: 1.0,
         vertical: false,
         panel_open,

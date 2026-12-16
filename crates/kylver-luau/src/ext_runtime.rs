@@ -60,6 +60,9 @@ pub struct MonitorCtx {
     pub bar_position: String,
     /// Bar thickness along its exclusive axis in logical pixels.
     pub bar_thickness: f32,
+    /// Main-axis space for a resizable widget, including its current allocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_bar_span: Option<f32>,
     /// Active UI font scale multiplier.
     pub font_scale: f32,
     /// `true` when the bar is oriented vertically.
@@ -81,6 +84,7 @@ impl Default for MonitorCtx {
             scale: 1.0,
             bar_position: "top".to_owned(),
             bar_thickness: 28.0,
+            available_bar_span: None,
             font_scale: 1.0,
             vertical: false,
             panel_open: false,

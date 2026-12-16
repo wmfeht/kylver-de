@@ -191,6 +191,7 @@ fn default_monitor_ctx() -> MonitorCtx {
         scale: 1.0,
         bar_position: "top".to_owned(),
         bar_thickness: 32.0,
+        available_bar_span: None,
         font_scale: 1.0,
         vertical: false,
         panel_open: false,

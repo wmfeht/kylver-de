@@ -5,7 +5,11 @@ const CHEVRON: &str = "luau-bar:kylver.tray:tray-chevron";
 const ITEM: &str = "luau-bar:kylver.tray:tray-item:";
 
 fn bar(edge: BarEdge, height: f32) -> HeadlessHarness {
-    HeadlessHarness::new(HarnessConfig {
+    HeadlessHarness::new(config(edge, height)).expect("tray bar")
+}
+
+fn config(edge: BarEdge, height: f32) -> HarnessConfig {
+    HarnessConfig {
         mode: HarnessMode::Offline(FixtureProfile::Stress),
         bar_mode: BarMode::LuauStatusBar,
         viewport_size: (1280.0, height),
@@ -13,8 +17,7 @@ fn bar(edge: BarEdge, height: f32) -> HeadlessHarness {
         embedded_fonts: true,
         extensions_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions")),
         ..HarnessConfig::default()
-    })
-    .expect("tray bar")
+    }
 }
 
 fn hover(harness: &mut HeadlessHarness, key: &str) {
@@ -190,4 +193,30 @@ fn short_bar_can_activate_overflow_from_the_manager() {
     assert_eq!(harness.telemetry()["active_popout"], "kylver.tray");
     assert!(harness.click_key(&apps[5]));
     assert!(harness.telemetry()["active_popout"].is_null());
+}
+
+#[test]
+fn sparse_short_bar_keeps_pins_and_all_drawer_items_at_larger_scales() {
+    for (edge, scale, font) in [(BarEdge::Left, 1.0, 12.0), (BarEdge::Right, 1.5, 15.0)] {
+        let mut cfg = config(edge, 540.0);
+        cfg.only_extensions = Some(vec!["kylver.tray".into()]);
+        cfg.bar_height_scale = Some(scale);
+        let mut harness = HeadlessHarness::new(cfg).expect("tray only");
+        harness.hub().set_text_size(font).expect("text size");
+        harness.settle();
+        assert!(harness.click_key(CHEVRON));
+        harness.advance(Duration::from_millis(500));
+        let pins = keys(&harness, "tray-manage-pin:");
+        assert!(harness.click_key(&pins[0]));
+        harness.press_key(Key::Escape);
+        harness.runtime.pointer_move(600.0, 300.0);
+        harness.advance(Duration::from_millis(500));
+        let [_, y, _, h] = harness.element_rect(CHEVRON).expect("chevron");
+        let items = keys(&harness, ITEM);
+        assert_eq!(items.len(), 6, "{edge:?}");
+        let discord = items.iter().find(|k| k.ends_with("/discord")).expect("pin");
+        assert!(harness.element_rect(discord).expect("pin")[1] >= y + h);
+        hover(&mut harness, discord);
+        assert_names(&harness, &["Discord", "OBS Studio", "Dropbox"]);
+    }
 }

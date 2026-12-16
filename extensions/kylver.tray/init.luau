@@ -149,15 +149,15 @@ local function tray_slot_extent(bar_thickness: number): number
 	return math.max(27, tray_icon_size(bar_thickness) + 8)
 end
 
-local function slot_limit(ctx: MonitorCtx, stride: number): number
+local function slot_limit(ctx: MonitorCtx, stride: number, gap: number): number
 	if not ctx.vertical then
 		return math.huge
 	end
-	-- Match the workspace strip's 40% budget. Allow nine standard icon slots
-	-- for the seven trailing controls, badges and margins, and three more
-	-- for media, clock and indicators. Budget pins and drawer together.
-	local icon_slot = 30 * (ctx.font_scale or 1)
-	local available = ctx.height * 0.6 - (9 + 3) * icon_slot
+	-- The measured span includes the status-slot chevron and its leading gap.
+	-- Budget pins and drawer together; standalone Luau hosts may omit the hint.
+	-- Leave one pixel of slack. If a neighbour grows until the track is full,
+	-- release a slot on the next layout rather than preserving a clipped sibling.
+	local available = (ctx.available_bar_span or ctx.height) - 24 * ctx.font_scale - gap - 1
 	return math.max(0, math.floor(available / stride))
 end
 
@@ -389,7 +389,7 @@ function M.render_bar(state: TrayState, monitor_ctx: MonitorCtx): ViewNode
 	local drawer_open = state.hovered_by_monitor[mon] == true or (state.popup_mode ~= nil) or any_open
 	local gap = 2
 	local stride = tray_slot_extent(thickness) + gap
-	local limit = slot_limit(monitor_ctx, stride)
+	local limit = slot_limit(monitor_ctx, stride, gap)
 
 	for _, item in ipairs(managed) do
 		if not list_contains(state.hidden, item.id) then
