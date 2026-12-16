@@ -792,6 +792,44 @@ mod tests {
     use super::*;
     use crate::notifications::images::NotificationImageResolver;
 
+    fn running_toast(config: NotificationsConfig, start: Instant) -> (NotificationStore, u32) {
+        let mut store = NotificationStore::new(config, NotificationPaths::in_memory());
+        let toast = store.ingest(
+            IncomingNotification {
+                app_name: "Mail".into(),
+                summary: "New message".into(),
+                expire_timeout: 5_000,
+                ..IncomingNotification::default()
+            },
+            &NotificationImageResolver::new(),
+            start,
+        );
+        assert!(toast.shown_toast);
+        assert_eq!(
+            store.next_expiry_deadline(),
+            Some(start + Duration::from_secs(5))
+        );
+        (store, toast.id)
+    }
+
+    #[test]
+    fn deferring_a_running_toast_preserves_only_its_unspent_lifetime() {
+        let start = Instant::now();
+        let (mut store, id) = running_toast(NotificationsConfig::default(), start);
+        assert!(store.defer_toasts(&[id], start + Duration::from_secs(1)));
+        assert!(!store.snapshot().timers_paused);
+        assert!(store.next_expiry_deadline().is_none());
+
+        let promoted = start + Duration::from_secs(30);
+        assert!(store.expire_due(promoted).is_empty());
+        assert!(store.defer_toasts(&[], promoted));
+        let deadline = promoted + Duration::from_secs(4);
+        assert_eq!(store.next_expiry_deadline(), Some(deadline));
+        let before = deadline - Duration::from_millis(1);
+        assert!(store.expire_due(before).is_empty());
+        assert_eq!(store.expire_due(deadline), vec![id]);
+    }
+
     #[test]
     fn update_config_at_resumes_paused_timers_relative_to_virtual_now() {
         let mut cfg = NotificationsConfig {
@@ -799,25 +837,8 @@ mod tests {
             default_timeout_ms: 5_000,
             ..NotificationsConfig::default()
         };
-        let mut store = NotificationStore::new(cfg.clone(), NotificationPaths::in_memory());
-        let resolver = NotificationImageResolver::new();
-
         let t0 = Instant::now();
-        let outcome = store.ingest(
-            IncomingNotification {
-                app_name: "Mail".to_owned(),
-                summary: "Hello".to_owned(),
-                expire_timeout: 5_000,
-                ..IncomingNotification::default()
-            },
-            &resolver,
-            t0,
-        );
-        assert!(outcome.shown_toast);
-        assert_eq!(
-            store.next_expiry_deadline(),
-            Some(t0 + Duration::from_secs(5))
-        );
+        let (mut store, id) = running_toast(cfg.clone(), t0);
 
         // Pause 2s into the 5s timeout -> 3s remaining.
         let t_pause = t0 + Duration::from_secs(2);
@@ -852,7 +873,7 @@ mod tests {
 
         // Expires deterministically at `t_resume + 3s`.
         let expired = store.expire_due(t_resume + Duration::from_secs(3));
-        assert_eq!(expired, vec![outcome.id]);
+        assert_eq!(expired, vec![id]);
         assert!(store.snapshot().active_toasts.is_empty());
     }
 

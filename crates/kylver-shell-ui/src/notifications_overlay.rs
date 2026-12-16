@@ -31,8 +31,9 @@ use rune::{Cx, El, col, el};
 use crate::luau_renderer::{ScaledImagePool, create_image_cache};
 
 /// Slices subscribed to by [`NotificationToastSurface`].
-pub const NOTIFICATION_TOAST_SLICES: [ServiceSlice; 3] = [
+pub const NOTIFICATION_TOAST_SLICES: [ServiceSlice; 4] = [
     ServiceSlice::Notifications,
+    ServiceSlice::Compositor,
     ServiceSlice::Theme,
     ServiceSlice::Config,
 ];
