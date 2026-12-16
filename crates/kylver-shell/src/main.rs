@@ -183,7 +183,10 @@ impl PanelMounts<'_> {
     fn mount_builtins(&mut self) -> Result<()> {
         self.mount(
             NOTIFICATION_TOAST_SURFACE_ID,
-            Box::new(NotificationToastSurface::new(self.hub.clone())),
+            Box::new(
+                NotificationToastSurface::new(self.hub.clone())
+                    .with_bar_anchors(self.host.bar_anchors()),
+            ),
         )?;
         let capture_overlay = CaptureOverlay::new(self.dispatcher.clone())
             .context("failed to initialize capture overlay panel runtime")?;

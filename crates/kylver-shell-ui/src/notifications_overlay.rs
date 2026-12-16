@@ -1,7 +1,8 @@
 //! Live desktop notification toast overlay surface ([`NotificationToastSurface`]) driven by
 //! [`kylver_services::notifications::NotificationService`] and [`ShellSnapshot::notifications`].
 //!
-//! Renders stacked notification toast cards in any of the six [`NotificationAnchor`] screen
+//! Renders stacked notification toast cards in any of the six
+//! [`NotificationAnchor`](kylver_services::notifications::NotificationAnchor) screen
 //! positions with:
 //! - Urgency accent rails (`Low`, `Normal`, `Critical`)
 //! - Bounded raster/inline thumbnail decoding via [`ScaledImagePool`] with Lucide icon fallbacks
@@ -11,34 +12,32 @@
 //!   and pointer-hover timer pause/resume
 
 mod card;
+mod placement;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use card::ToastRenderer;
-use kylver_kit::panel_ui::{PanelStyle, scale_text_style};
+use kylver_kit::panel_ui::PanelStyle;
 use kylver_protocol::shm_ring::PanelGlassSpec;
-use kylver_services::notifications::{ActiveToast, NotificationAnchor};
+use kylver_services::notifications::ActiveToast;
 use kylver_services::{ServiceHub, ServiceSlice, ShellSnapshot};
 use kylver_shell_core::{
-    ComponentHost, KeyboardMode, LogicalRect, NOTIFICATION_TOAST_SURFACE_ID, PanelRole,
-    ShellComponent, SurfaceContext, SurfaceLayer, SurfacePlacement, SurfaceSpec,
+    BarAnchorRegistry, ComponentHost, KeyboardMode, LogicalRect, NOTIFICATION_TOAST_SURFACE_ID,
+    PanelRole, ShellComponent, SurfaceContext, SurfaceLayer, SurfacePlacement, SurfaceSpec,
 };
-use rune::{Cx, El, col, el, row, spacer, text};
+use rune::{Cx, El, col, el};
 
 use crate::luau_renderer::{ScaledImagePool, create_image_cache};
 
 /// Slices subscribed to by [`NotificationToastSurface`].
-pub const NOTIFICATION_TOAST_SLICES: [ServiceSlice; 3] = [
+pub const NOTIFICATION_TOAST_SLICES: [ServiceSlice; 4] = [
     ServiceSlice::Notifications,
+    ServiceSlice::Compositor,
     ServiceSlice::Theme,
     ServiceSlice::Config,
 ];
 
-/// Default inset from monitor edges in logical pixels.
-const TOAST_EDGE_MARGIN: f32 = 14.0;
-/// Extra vertical offset clearing a docked status bar.
-const TOAST_BAR_CLEARANCE: f32 = 38.0;
 /// Vertical gap between stacked toast cards.
 const TOAST_STACK_GAP: f32 = 10.0;
 /// Capacity of the bounded notification icon/thumbnail image cache.
@@ -54,6 +53,7 @@ pub fn notification_toasts_should_be_visible(snapshot: &ShellSnapshot) -> bool {
 /// [`PanelRole::Notification`], [`SurfaceLayer::Overlay`], [`KeyboardMode::None`]).
 pub struct NotificationToastSurface {
     hub: ServiceHub,
+    bar_anchors: Option<Arc<BarAnchorRegistry>>,
     image_pool: Arc<ScaledImagePool>,
 }
 
@@ -70,8 +70,16 @@ impl NotificationToastSurface {
     pub fn new(hub: ServiceHub) -> Self {
         Self {
             hub,
+            bar_anchors: None,
             image_pool: create_image_cache(NOTIFICATION_IMAGE_POOL_CAPACITY),
         }
+    }
+
+    /// Share the host's per-output bar reservations, including cutouts and floating margins.
+    #[must_use]
+    pub fn with_bar_anchors(mut self, anchors: Arc<BarAnchorRegistry>) -> Self {
+        self.bar_anchors = Some(anchors);
+        self
     }
 }
 
@@ -105,6 +113,7 @@ impl ShellComponent for NotificationToastSurface {
     }
 
     fn on_hide(&mut self) {
+        self.hub.notifications().defer_toasts(&[]);
         self.hub.notifications().resume_timers();
         self.image_pool.clear();
     }
@@ -118,45 +127,41 @@ impl ShellComponent for NotificationToastSurface {
         let look = crate::look_from_snapshot(&ctx.snapshot);
         let panel_style = PanelStyle::from_look(&look);
         let cfg = &notif.config;
-        let width = (cfg.width as f32).clamp(300.0, 440.0);
+        let area = self.work_area(ctx, crate::BarMetrics::from_look(&look));
+        let width = (cfg.width as f32).clamp(300.0, 440.0).min(area.width);
         let max_visible = cfg.max_visible.clamp(1, 8);
-
-        let visible_toasts = group_visible_toasts(&notif.active_toasts, max_visible);
-        let mut stack = col()
-            .key("notifications-toast-stack")
-            .w(width)
-            .gap(TOAST_STACK_GAP);
 
         let renderer = ToastRenderer {
             surface: self,
             look: &look,
             panel_style,
+            compact: false,
         };
-        for (toast, extra_count) in visible_toasts {
-            let mut card = renderer.render_card(toast, width, cfg.pause_on_hover);
-            if extra_count > 0 {
-                card = col().w(width).gap(4.0).child(card).child(
-                    row().w_full().px(10.0).child(spacer()).child(
-                        text(format!("+{extra_count} more from {}", toast.app_name()))
-                            .font(scale_text_style(look.kit.ty.small, panel_style.font_scale))
-                            .color(look.text_muted),
-                    ),
-                );
+        let mut stack = col()
+            .key("notifications-toast-stack")
+            .w(width)
+            .gap(TOAST_STACK_GAP);
+        let mut deferred = Vec::new();
+        let mut remaining = area.height;
+        let mut shown = 0;
+        for group in group_toasts(&notif.active_toasts) {
+            let fit = renderer
+                .fit_group(&group, width, area.height)
+                .filter(|(_, height)| shown < max_visible && *height <= remaining);
+            if let Some((layout, height)) = fit {
+                stack = stack.child(layout.render_group(&group, width, cfg.pause_on_hover));
+                remaining -= height + TOAST_STACK_GAP;
+                shown += 1;
+            } else {
+                deferred.extend(group.iter().map(|toast| toast.id()));
             }
-            stack = stack.child(card);
         }
-
-        let output_size = ctx.output_size();
-        let (x, y) = anchor_toast_stack(cfg.anchor, width, output_size, notif.active_toasts.len());
+        self.hub.notifications().defer_toasts(&deferred);
 
         el().key("notifications-toast-root")
             .w_full()
             .h_full()
-            .child(
-                el().key("notifications-toast-pos")
-                    .absolute(x, y)
-                    .child(stack),
-            )
+            .child(placement::anchor_stack(cfg.anchor, width, area).child(stack))
     }
 
     fn has_custom_input_region(&self) -> bool {
@@ -189,8 +194,7 @@ impl ShellComponent for NotificationToastSurface {
 
 impl Drop for NotificationToastSurface {
     fn drop(&mut self) {
-        self.hub.notifications().resume_timers();
-        self.image_pool.clear();
+        self.on_hide();
     }
 }
 
@@ -203,59 +207,19 @@ fn valid_input_rect(rect: &LogicalRect) -> bool {
         && rect.height > 0.0
 }
 
-/// Groups active toasts into per-app representatives (returning `(head_toast, extra_in_group)`)
-/// capped at `max_visible`, preserving newest-first arrival order.
-fn group_visible_toasts(toasts: &[ActiveToast], max_visible: usize) -> Vec<(&ActiveToast, usize)> {
-    let mut order: Vec<String> = Vec::new();
-    let mut groups: BTreeMap<String, Vec<&ActiveToast>> = BTreeMap::new();
+/// Preserve newest-first arrival order both within and across applications.
+fn group_toasts(toasts: &[ActiveToast]) -> Vec<Vec<&ActiveToast>> {
+    let mut indices = BTreeMap::new();
+    let mut groups: Vec<Vec<&ActiveToast>> = Vec::new();
     for toast in toasts {
         let key = toast.record.display_source().to_ascii_lowercase();
-        if !groups.contains_key(&key) {
-            order.push(key.clone());
-        }
-        groups.entry(key).or_default().push(toast);
+        let index = indices.entry(key).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[*index].push(toast);
     }
-
-    order
-        .into_iter()
-        .take(max_visible)
-        .filter_map(|key| {
-            let items = groups.get(&key)?;
-            Some((*items.first()?, items.len().saturating_sub(1)))
-        })
-        .collect()
-}
-
-fn anchor_toast_stack(
-    anchor: NotificationAnchor,
-    width: f32,
-    output_size: (f32, f32),
-    toast_count: usize,
-) -> (f32, f32) {
-    let mon_w = output_size.0.max(width + TOAST_EDGE_MARGIN * 2.0);
-    let mon_h = output_size.1.max(240.0);
-    let est_stack_h = (toast_count.clamp(1, 5) as f32) * 96.0;
-
-    let x = match anchor {
-        NotificationAnchor::TopLeft | NotificationAnchor::BottomLeft => TOAST_EDGE_MARGIN,
-        NotificationAnchor::TopCenter | NotificationAnchor::BottomCenter => {
-            ((mon_w - width) * 0.5).max(TOAST_EDGE_MARGIN)
-        }
-        NotificationAnchor::TopRight | NotificationAnchor::BottomRight => {
-            (mon_w - width - TOAST_EDGE_MARGIN).max(TOAST_EDGE_MARGIN)
-        }
-    };
-    let y = match anchor {
-        NotificationAnchor::TopLeft
-        | NotificationAnchor::TopCenter
-        | NotificationAnchor::TopRight => TOAST_BAR_CLEARANCE + TOAST_EDGE_MARGIN,
-        NotificationAnchor::BottomLeft
-        | NotificationAnchor::BottomCenter
-        | NotificationAnchor::BottomRight => {
-            (mon_h - est_stack_h - TOAST_EDGE_MARGIN).max(TOAST_BAR_CLEARANCE)
-        }
-    };
-    (x, y)
+    groups
 }
 
 #[cfg(test)]
