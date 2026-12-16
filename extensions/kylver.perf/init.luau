@@ -70,17 +70,36 @@ function M.on_event(state: PerfState, topic: string, payload: any)
 	end
 end
 
+-- build_styled_text clamps the scaled font to at least six logical pixels.
+local MIN_FONT_SIZE = 6
+
 -- Allow a little over the embedded mono font's 0.6 em advance per cell.
 local function vertical_size(width: number, cells: number): number
 	return math.min(10, width / (0.625 * cells))
 end
 
-local function vertical_metric(key: string, first: string, second: string, width: number): ViewNode
+local function vertical_metric(
+	key: string,
+	first: string,
+	second: string,
+	width: number,
+	font_scale: number
+): ViewNode
+	local size = vertical_size(width, math.max(#first, #second))
+	-- Keep the digits together. Move the percent sign down before shrinking the label.
+	if size * font_scale < MIN_FONT_SIZE and #second > #first and string.sub(second, -1) == "%" then
+		local number = string.sub(second, 1, -2)
+		second = number .. "\n%"
+		size = vertical_size(width, #number)
+	end
+	-- At 8pt even three cells can exceed the bar. Fit the minimum-size glyphs as a group.
+	local scale = size * font_scale / MIN_FONT_SIZE
 	return ui.text(first .. "\n" .. second, {
 		key = key,
 		align = "center",
 		font_family = "mono",
-		font_size = vertical_size(width, math.max(#first, #second)),
+		font_size = size,
+		scale = if scale < 1 then scale else nil,
 		font_weight = "medium",
 		color = "bar.fg",
 	})
@@ -111,16 +130,17 @@ function M.render_bar(state: PerfState, ctx: any): any
 		local width = (thickness - 1) / font_scale
 		local rows: { any } = {}
 		if show_fps then
-			table.insert(rows, vertical_metric("perf_fps_v", tostring(state.fps), "FPS", width))
+			table.insert(rows, vertical_metric("perf_fps_v", tostring(state.fps), "FPS", width, font_scale))
 		end
 		if show_cpu then
 			local cpu = if vertical_size(width, #cpu_str) < 8
 				then string.format("%d%%", math.round(state.cpu_tenths / 10))
 				else cpu_str
-			table.insert(rows, vertical_metric("perf_cpu_v", "CPU", cpu, width))
+			table.insert(rows, vertical_metric("perf_cpu_v", "CPU", cpu, width, font_scale))
 		end
 		return ui.col({
 			key = "kylver_perf_bar_v",
+			width = thickness - 1,
 			align = "center",
 			gap = 3,
 			padding = { v = 2, h = 0 },

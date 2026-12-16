@@ -9,6 +9,8 @@ use serde_json::json;
 
 use super::{offline_config, visible_texts, wait_for_tooltip};
 
+const TEXT_SIZES: [f32; 4] = [8.0, 10.0, 12.0, 15.0];
+
 fn placed_perf(edge: BarEdge, scale: f32, text_size: f32) -> HeadlessHarness {
     let mut cfg = offline_config(FixtureProfile::Stress);
     cfg.edge = Some(edge);
@@ -28,7 +30,7 @@ fn placed_perf(edge: BarEdge, scale: f32, text_size: f32) -> HeadlessHarness {
 #[test]
 fn horizontal_pill_clears_the_border_at_minimum_thickness() {
     for edge in [BarEdge::Top, BarEdge::Bottom] {
-        for text_size in [12.0, 15.0] {
+        for text_size in TEXT_SIZES {
             let harness = placed_perf(edge, 0.5, text_size);
             let [_, top, _, height] = harness.element_rect("status-bar-root").expect("bar");
             let [_, y, _, h] = harness
@@ -70,7 +72,7 @@ fn cpu_text_contrasts_with_the_default_pill() {
 #[test]
 fn vertical_metrics_fit_both_edges_at_compact_and_normal_widths() {
     for edge in [BarEdge::Left, BarEdge::Right] {
-        for text_size in [12.0, 15.0] {
+        for text_size in TEXT_SIZES {
             check_readings(edge, text_size);
         }
     }
@@ -91,14 +93,21 @@ fn check_readings(edge: BarEdge, text_size: f32) {
 
 fn check_vertical(harness: &mut HeadlessHarness, cpu: &str, reading: &str) {
     let [left, _, width, _] = harness.element_rect("status-bar-root").expect("bar");
+    let anchor = harness.anchor_rect("kylver.perf").expect("perf anchor");
+    assert!(anchor.x >= left && anchor.x + anchor.width <= left + width);
     for label in [format!("CPU\n{reading}"), "144\nFPS".to_owned()] {
         let metric = harness
             .elements()
             .into_iter()
-            .find(|el| el.text.as_ref() == Some(&label))
+            .find(|el| {
+                el.text
+                    .as_ref()
+                    .is_some_and(|s| s.replace("\n%", "%") == label)
+            })
             .unwrap_or_else(|| panic!("missing {label:?} in {:?}", visible_texts(harness)));
         let [x, _, w, _] = metric.rect;
-        assert_eq!(metric.accessible_name.as_deref(), Some(label.as_str()));
+        assert_eq!(metric.accessible_name, metric.text);
+        assert!(!metric.text_cut);
         assert!(
             x >= left && x + w <= left + width,
             "{label:?} {x} + {w} outside bar {left} + {width}"
@@ -111,11 +120,14 @@ fn check_vertical(harness: &mut HeadlessHarness, cpu: &str, reading: &str) {
 
 #[test]
 fn single_metric_accessible_name_keeps_the_unit() {
-    for (disabled, tooltip, expected) in [
-        ("show_cpu", "Compositor: 144 FPS", "144\nFPS"),
-        ("show_fps", "kylver CPU: 14.8%", "CPU\n15%"),
+    for (size, disabled, tooltip, expected) in [
+        (8.0, "show_cpu", "Compositor: 144 FPS", "144\nFPS"),
+        (8.0, "show_fps", "kylver CPU: 100.0%", "CPU\n100\n%"),
+        (10.0, "show_fps", "kylver CPU: 100.0%", "CPU\n100\n%"),
+        (15.0, "show_fps", "kylver CPU: 100.0%", "CPU\n100%"),
     ] {
-        let mut harness = placed_perf(BarEdge::Left, 0.5, 15.0);
+        let mut harness = placed_perf(BarEdge::Left, 0.5, size);
+        harness.trigger_event("compositor.changed", json!({"compositor_cpu_tenths": 1000}));
         // Hover near the trailing edge so the pointer stays inside when one metric disappears.
         let rect = harness.anchor_rect("kylver.perf").expect("perf anchor");
         harness.click_point(rect.x + rect.width / 2.0, rect.y + rect.height - 4.0);
