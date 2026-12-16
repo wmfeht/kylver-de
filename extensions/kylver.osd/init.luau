@@ -1001,16 +1001,27 @@ function M.render_hud(state: OsdState, overlay_ctx: OverlayCtx): ViewNode?
 	local reduce_motion: boolean = overlay_ctx.reduce_motion == true
 	local font_scale = math.clamp(overlay_ctx.font_scale, 0.5, 2.5)
 	local available = math.max(0, screen_w - 2 * SCREEN_MARGIN)
-	local icon_width = 24 * font_scale
-	local readout_width = (if state.progress_text == "" then 40 else 48) * font_scale
-	local label_space = available - 2 * PILL_PADDING - icon_width - PILL_GAP
+	local inner = math.max(0, available - 2 * PILL_PADDING)
+	local icon_width = math.min(24 * font_scale, inner)
+	local readout_width = math.min(
+		(if state.progress_text == "" then 40 else 48) * font_scale,
+		math.max(0, inner - PILL_GAP - TRACK_MIN)
+	)
+	local label_space = inner - icon_width - PILL_GAP
 	local meter_width: number? = nil
+	local compact = false
 	if state.has_progress then
 		-- Size for an 80 px label at normal scale, then let the track flex to
 		-- the actual label. Only ellipsize once the track reaches its minimum.
 		local fixed = 2 * PILL_PADDING + 3 * PILL_GAP + icon_width + readout_width
 		meter_width = math.min(available, fixed + 80 * font_scale + TRACK_WIDTH)
-		label_space = meter_width - fixed - TRACK_MIN
+		local inline_space = meter_width - fixed - TRACK_MIN
+		-- Keep large type legible by moving the meter below the title when
+		-- there isn't room for even an ellipsis beside the minimum track.
+		compact = inline_space < 14 * font_scale
+		if not compact then
+			label_space = inline_space
+		end
 	end
 
 	local is_overamp = state.has_progress and state.percent > 100 and not state.muted
@@ -1024,10 +1035,11 @@ function M.render_hud(state: OsdState, overlay_ctx: OverlayCtx): ViewNode?
 			font_size = 20,
 			width = icon_width,
 			align = "center",
+			ellipsize = true,
 		}),
 	}
 
-	if state.label ~= "" then
+	if state.label ~= "" and label_space > 0 then
 		table.insert(
 			pill_children,
 			ui.text(state.label, {
@@ -1041,9 +1053,10 @@ function M.render_hud(state: OsdState, overlay_ctx: OverlayCtx): ViewNode?
 		)
 	end
 
+	local meter_children: { ViewNode } = if compact then {} else pill_children
 	if state.has_progress then
 		table.insert(
-			pill_children,
+			meter_children,
 			ui.progress({
 				key = "osd-progress",
 				fraction = math.clamp(state.percent / 100, 0, 1),
@@ -1059,14 +1072,15 @@ function M.render_hud(state: OsdState, overlay_ctx: OverlayCtx): ViewNode?
 			then state.progress_text
 			else string.format("%d%%", state.percent)
 		table.insert(
-			pill_children,
+			meter_children,
 			ui.text(readout, {
 				key = "osd-percent",
 				color = if state.muted then "muted" else "popup.fg",
 				font_size = 13,
 				font_weight = "semibold",
-				min_width = readout_width,
+				width = readout_width,
 				align = "right",
+				ellipsize = true,
 			})
 		)
 	end
@@ -1094,6 +1108,17 @@ function M.render_hud(state: OsdState, overlay_ctx: OverlayCtx): ViewNode?
 			else nil,
 	}
 
+	local pill: ViewNode
+	if compact then
+		local line: ContainerProps = { width = inner, gap = PILL_GAP, align = "center" }
+		pill = ui.col(pill_props, {
+			ui.row(line, pill_children),
+			ui.row(line, meter_children),
+		})
+	else
+		pill = ui.row(pill_props, pill_children)
+	end
+
 	return ui.col({
 		key = "osd-overlay-root",
 		width = screen_w,
@@ -1107,7 +1132,7 @@ function M.render_hud(state: OsdState, overlay_ctx: OverlayCtx): ViewNode?
 		},
 	}, {
 		ui.spacer(),
-		ui.row(pill_props, pill_children),
+		pill,
 	})
 end
 
