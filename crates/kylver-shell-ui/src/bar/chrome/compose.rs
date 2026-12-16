@@ -3,7 +3,7 @@ use super::{
     BarBackgroundMode, BarChromePalette, BarEdge, FiveZoneBarOptions, FiveZoneSlots, KylverLook,
     bar_border_sides, finite_non_neg,
 };
-use rune::{El, col, row};
+use rune::{El, col, row, spacer};
 
 /// Composes a horizontal (`Top`/`Bottom`) or vertical (`Left`/`Right`) 5-zone bar element tree.
 ///
@@ -121,8 +121,7 @@ impl Tracks<'_> {
     }
 
     fn middle(&self, [begin, center, end]: [Vec<El>; 3], beside_right: bool) -> El {
-        let occupied = [!begin.is_empty(), !end.is_empty()];
-        let begin = self.flexible(self.compact_zone("center-begin", begin));
+        let begin = self.compact_zone("center-begin", begin);
         let center = self.bounded(self.compact_zone("center", center));
         let end = self.flexible(self.compact_zone("center-end", end));
         let track = self.track(format!("{}-middle", self.key));
@@ -137,50 +136,37 @@ impl Tracks<'_> {
             } else {
                 cluster.pb(self.margin)
             };
-            return cluster.child(begin).child(center).child(end);
+            return cluster.child(self.flexible(begin)).child(center).child(end);
         }
-        self.centered(track, [begin, center, end], occupied)
+        self.centered(track, [begin, center, end])
     }
 
-    fn centered(&self, track: El, [begin, center, end]: [El; 3], occupied: [bool; 2]) -> El {
+    fn centered(&self, track: El, [begin, center, end]: [El; 3]) -> El {
         let spare = (self.span("middle") - self.span("zone-center")).max(0.0);
-        let bias = (self.span("zone-right") - self.span("zone-left")).clamp(-spare, spare);
-        // A lone neighbour gets its intrinsic size first. Only leftover space may
-        // push the clock towards the output midpoint from the empty side.
-        let bias = match occupied {
-            [false, true] => {
-                let pad = self.padding_track(begin, (spare + bias) * 0.5);
-                return track.child(pad).child(center).child(end);
-            }
-            [true, false] => {
-                let pad = self.padding_track(end, (spare - bias) * 0.5);
-                return track.justify_end().child(begin).child(center).child(pad);
-            }
-            [true, true] => self.compact_bias(spare, bias),
-            [false, false] => bias,
-        };
-        track
-            .child(begin.grow(1.0).flex_basis(bias.max(0.0)).justify_end())
-            .child(center)
-            .child(end.grow(1.0).flex_basis((-bias).max(0.0)))
-    }
-
-    fn padding_track(&self, empty: El, limit: f32) -> El {
-        let pad = empty.grow(1.0);
-        if self.horizontal {
-            pad.max_w(limit)
+        // Both neighbours keep their intrinsic flex bases. Under extreme pressure
+        // prefer one usable leading control to two slivers, still reserving the clock.
+        let begin = if spare > 0.0 && spare < 2.0 * self.slot {
+            self.capped(begin, spare)
         } else {
-            pad.max_h(limit)
-        }
+            self.flexible(begin)
+        };
+        // Only the spacer grows, so centering can never take space from a widget.
+        // Stop when the clock reaches the output midpoint, accounting for unequal edges.
+        let bias = self.span("zone-right") - self.span("zone-left");
+        let padding = (spare + bias) * 0.5 - self.span("zone-center-begin");
+        track
+            .child(self.capped(spacer(), padding.max(0.0)))
+            .child(begin)
+            .child(center)
+            .child(end)
     }
 
-    fn compact_bias(&self, spare: f32, bias: f32) -> f32 {
-        if spare < 2.0 * self.slot {
-            // Prefer one usable control to two slivers.
-            return spare;
+    fn capped(&self, el: El, limit: f32) -> El {
+        if self.horizontal {
+            el.max_w(limit)
+        } else {
+            el.max_h(limit)
         }
-        let limit = spare - 2.0 * self.slot;
-        bias.clamp(-limit, limit)
     }
 
     fn span(&self, name: &str) -> f32 {

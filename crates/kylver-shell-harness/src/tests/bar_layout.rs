@@ -1,5 +1,5 @@
 use super::*;
-use kylver_services::BarLayoutConfig;
+use kylver_services::{BarLayoutConfig, BarZone};
 
 fn stress_bar(edge: BarEdge) -> HeadlessHarness {
     HeadlessHarness::new(HarnessConfig {
@@ -14,13 +14,26 @@ fn stress_bar(edge: BarEdge) -> HeadlessHarness {
     .expect("stress bar")
 }
 
-fn check_workspace_strip(layout: BarLayoutConfig) {
-    let mut harness = stress_bar(BarEdge::Left);
+fn control_sizes(harness: &HeadlessHarness, edge: BarEdge) -> [f32; 3] {
+    ["kylver.workspaces", "kylver.clock", "kylver.power"].map(|id| {
+        let rect = harness.anchor_rect(id).expect("visible control");
+        if edge.is_vertical() {
+            rect.height
+        } else {
+            rect.width
+        }
+    })
+}
+
+fn check_workspace_strip(edge: BarEdge, layout: BarLayoutConfig) -> HeadlessHarness {
+    let mut harness = stress_bar(edge);
+    let natural = control_sizes(&harness, edge);
     let mut config = harness.live_state.hub.snapshot().config;
     config.bar.layout = Some(layout);
     harness.live_state.hub.set_config(config);
     harness.settle();
 
+    assert_eq!(control_sizes(&harness, edge), natural, "{edge:?}");
     let strip = harness.anchor_rect("kylver.workspaces").expect("strip");
     assert!(harness.click_key("luau-bar:kylver.workspaces:ws-8"));
     assert_eq!(harness.telemetry()["active_workspace"], 8, "{strip:?}");
@@ -29,28 +42,60 @@ fn check_workspace_strip(layout: BarLayoutConfig) {
     let after = harness.telemetry();
     assert_ne!(after["active_layout"], before, "{strip:?}");
     assert!(after["active_popout"].is_null());
+    harness
 }
 
-#[test]
-fn center_end_workspaces_fit_between_clock_and_tray() {
+fn workspace_layout() -> BarLayoutConfig {
     let defaults = BarLayoutConfig::default_bundled();
-    check_workspace_strip(BarLayoutConfig {
+    BarLayoutConfig {
         center: defaults.center,
         center_end: defaults.left,
         right: defaults.right,
         ..Default::default()
-    });
+    }
+}
+
+fn mirrored(mut layout: BarLayoutConfig) -> BarLayoutConfig {
+    std::mem::swap(&mut layout.left, &mut layout.right);
+    std::mem::swap(&mut layout.center_begin, &mut layout.center_end);
+    layout
+}
+
+#[test]
+fn center_end_workspaces_fit_between_clock_and_tray() {
+    check_workspace_strip(BarEdge::Left, workspace_layout());
 }
 
 #[test]
 fn center_begin_workspaces_fit_between_tray_and_clock() {
-    let defaults = BarLayoutConfig::default_bundled();
-    check_workspace_strip(BarLayoutConfig {
-        left: defaults.right,
-        center_begin: defaults.left,
-        center: defaults.center,
-        ..Default::default()
-    });
+    check_workspace_strip(BarEdge::Left, mirrored(workspace_layout()));
+}
+
+fn check_both_neighbors(layout: BarLayoutConfig) {
+    for edge in [BarEdge::Left, BarEdge::Top] {
+        let mut harness = check_workspace_strip(edge, layout.clone());
+        for id in ["kylver.power", "kylver.clock"] {
+            assert!(harness.click_extension(id));
+            assert_eq!(harness.telemetry()["active_popout"], id, "{edge:?}");
+            harness.press_key(rune::Key::Escape);
+        }
+    }
+}
+
+fn power_and_workspaces() -> BarLayoutConfig {
+    let mut layout = workspace_layout();
+    assert!(layout.move_to_zone("kylver.power", BarZone::CenterBegin));
+    layout
+}
+
+#[test]
+fn power_before_clock_leaves_room_for_workspace_strip() {
+    check_both_neighbors(power_and_workspaces());
+}
+
+#[test]
+fn power_after_clock_leaves_room_for_workspace_strip() {
+    check_both_neighbors(mirrored(power_and_workspaces()));
 }
 
 #[test]
