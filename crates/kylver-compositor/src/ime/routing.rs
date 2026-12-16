@@ -10,10 +10,89 @@ use smithay::{
     utils::Serial,
     wayland::{input_method::InputMethodKeyboardGrab, seat::WaylandFocus},
 };
-use std::sync::{
-    Arc,
-    atomic::{AtomicU32, Ordering},
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
 };
+
+/// Smithay tracks keys forwarded to the grab, even when the IME consumes them.
+/// Only a press actually delivered to the current focus needs a matching release.
+#[derive(Debug, Default)]
+pub(crate) struct ClientKeys {
+    down: HashSet<Keycode>,
+    pending: Vec<PendingRelease>,
+    // A quick tap can be physically over before the IME echoes even its press.
+    // Consumed taps never get an echo, so keep only a bounded history.
+    taps: Vec<(ImeGrabbedKey, PendingRelease)>,
+}
+
+#[derive(Debug)]
+pub(crate) struct PendingRelease {
+    keycode: Keycode,
+    time: u32,
+    pub(crate) modifiers: Option<ModifiersState>,
+}
+
+impl ClientKeys {
+    pub(crate) fn reset(&mut self, keys: &[KeysymHandle<'_>]) {
+        self.pending.clear();
+        self.taps.clear();
+        self.down.clear();
+        self.down.extend(keys.iter().map(KeysymHandle::raw_code));
+    }
+
+    pub(crate) fn record(&mut self, keycode: Keycode, state: KeyState) {
+        match state {
+            KeyState::Pressed => {
+                self.down.insert(keycode);
+            }
+            KeyState::Released => {
+                self.down.remove(&keycode);
+                self.pending.retain(|release| release.keycode != keycode);
+            }
+        }
+    }
+
+    fn released(&mut self, release: PendingRelease, press: Option<ImeGrabbedKey>) {
+        // If the previous up is still in flight, the visible press belongs
+        // to the previous tap, not this one.
+        if self.down.contains(&release.keycode) && self.pending_release(release.keycode).is_none() {
+            self.queue(release);
+        } else if let Some(press) = press {
+            if self.taps.len() == MAX_TRACKED_IME_GRABBED_KEYS {
+                self.taps.remove(0);
+            }
+            self.taps.push((press, release));
+        }
+    }
+
+    fn queue(&mut self, release: PendingRelease) {
+        if !self.pending.iter().any(|r| r.keycode == release.keycode) {
+            self.pending.push(release);
+        }
+    }
+
+    pub(crate) fn delayed_press(&mut self, keycode: Keycode, time: u32) -> Option<ImeGrabbedKey> {
+        // Fcitx uses the original event timestamp. Allow echoes stamped during
+        // the tap, including across the u32 millisecond clock wrap.
+        let index = self.taps.iter().position(|(press, release)| {
+            press.keycode == keycode
+                && time.wrapping_sub(press.time) <= release.time.wrapping_sub(press.time)
+        })?;
+        let (press, release) = self.taps.remove(index);
+        self.queue(release);
+        Some(press)
+    }
+
+    pub(crate) fn pending_release(&self, keycode: Keycode) -> Option<&PendingRelease> {
+        self.pending
+            .iter()
+            .find(|release| release.keycode == keycode)
+    }
+}
 
 /// RAII re-entrancy guard incrementing and decrementing `virtual_keyboard_dispatch_depth` around
 /// `zwp_virtual_keyboard_v1` dispatch so depth can never leak on early returns or panics.
@@ -45,6 +124,7 @@ const MAX_TRACKED_IME_GRABBED_KEYS: usize = 64;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ImeGrabbedKey {
     pub(crate) keycode: Keycode,
+    time: u32,
     pub(crate) modifiers: ModifiersState,
     pub(crate) mod_sym: Keysym,
     pub(crate) raw_sym: Keysym,
@@ -118,11 +198,39 @@ pub fn unset_ime_keyboard_grab(state: &mut KylverState) -> bool {
     if has_ime_keyboard_grab(state) {
         let keyboard = state.keyboard.clone();
         keyboard.unset_grab(state);
-        state.ime.clear_grabbed_physical_keys();
-        crate::virtual_keyboard::on_ime_keyboard_grab_ended(state);
+        finish_keyboard_grab(state);
         true
     } else {
         false
+    }
+}
+
+pub(super) fn finish_keyboard_grab(state: &mut KylverState) {
+    state.ime.clear_grabbed_physical_keys();
+    state.ime.client_keys.taps.clear();
+    crate::virtual_keyboard::on_ime_keyboard_grab_ended(state);
+    // The old grab can no longer echo releases already sent to it. Keys still
+    // physically held stay down until the hardware releases them.
+    for release in std::mem::take(&mut state.ime.client_keys.pending) {
+        // A second press can arrive while the first up is in flight. If the
+        // client saw no transition, the next hardware up closes the pair.
+        if state
+            .xkb_runtime
+            .pressed_keycodes()
+            .contains(&release.keycode)
+        {
+            continue;
+        }
+        if state.ime.client_keys.down.contains(&release.keycode)
+            && !state.virtual_keyboards.any_holds_key(release.keycode)
+        {
+            // The grab is gone; reconcile modifiers with the final live seat.
+            state.handle_ime_echoed_release(
+                release.keycode,
+                release.time,
+                release.modifiers.is_some(),
+            );
+        }
     }
 }
 
@@ -221,6 +329,7 @@ impl KeyEvent {
         } = *self;
         let wl_state: WlKeyState = key_state.into();
         let evdev = keycode.raw().saturating_sub(8);
+        state.ime.client_keys.record(keycode, key_state);
         for kbd in keyboard.client_keyboards(&client) {
             kbd.key(serial.into(), time, evdev, wl_state);
         }
@@ -347,6 +456,7 @@ impl KeyEvent {
             KeyState::Pressed => {
                 state.ime.record_grabbed_physical_key(ImeGrabbedKey {
                     keycode,
+                    time: self.time,
                     modifiers: snapshot.modifiers,
                     mod_sym: snapshot.mod_sym,
                     raw_sym: snapshot.raw_sym,
@@ -355,7 +465,16 @@ impl KeyEvent {
                 });
             }
             KeyState::Released => {
+                let press = state.ime.grabbed_physical_key(keycode);
                 state.ime.remove_grabbed_physical_key(keycode);
+                // Even a key held across a re-grab must wait its turn: sending
+                // Ctrl-up here can overtake a V-down still being processed.
+                let release = PendingRelease {
+                    keycode,
+                    time: self.time,
+                    modifiers: mods_changed.then_some(snapshot.modifiers),
+                };
+                state.ime.client_keys.released(release, press);
             }
         }
         self.forward(state, mods_changed);

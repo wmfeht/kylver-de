@@ -116,6 +116,8 @@ pub struct ImeState {
     /// Physically held keys that were forwarded to the active `zwp_input_method_keyboard_grab_v2`
     /// rather than directly to the focused client.
     grabbed_physical_keys: Vec<ImeGrabbedKey>,
+    /// Client-visible keys survive text-input deactivation on the same focused surface.
+    pub(crate) client_keys: routing::ClientKeys,
     /// Object ID of the last `wl_surface` synced into `zwp_text_input_v3` focus so stale cursor
     /// rectangles are cleared even when Smithay's `WlSurface::enter` updated `TextInputHandle`
     /// before `SeatHandler::focus_changed` ran.
@@ -461,8 +463,7 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, InputMethodKeyboardUserData<Self>> f
             InputMethodKeyboardUserData<Self>,
             Self,
         >>::destroyed(state, client, resource, data);
-        state.ime.clear_grabbed_physical_keys();
-        crate::virtual_keyboard::on_ime_keyboard_grab_ended(state);
+        routing::finish_keyboard_grab(state);
     }
 }
 

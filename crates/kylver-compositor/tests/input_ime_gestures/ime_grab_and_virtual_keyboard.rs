@@ -1,23 +1,271 @@
-//! The IME echoes keys while they are still physically held, as fcitx5 does.
+//! Fcitx-style keyboard echoes, including asynchronous releases and grab changes.
 use crate::harness::*;
 use kylver_compositor::ime::has_ime_keyboard_grab;
 use smithay::{backend::input::KeyState, input::keyboard::xkb};
 use std::os::unix::net::UnixStream;
 
-pub(super) fn check_forwarding(mut server: Server) {
-    let mut im_cli = connect_forwarding_ime(&mut server);
-    // Upload `us` XKB keymap to Mock-IME's `zwp_virtual_keyboard_v1` (id=7).
-    let xkb_ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-    let us_keymap = compile_keymap(&xkb_ctx, "us", "compile us XKB keymap");
+const EVDEV_KEY_V: u32 = 47;
+const EVDEV_KEY_Z: u32 = 44;
 
-    let _vk_file = VirtualKeymap::new(&us_keymap).upload(
+#[test]
+fn delayed_paste_press_precedes_ctrl_release_after_regrab() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let mut server = Server::standard(&tmp, "kylver-ime-delayed-paste");
+    let (mut ime, mut editor) = grabbed_editor(&mut server);
+    let app = &mut editor.app;
+    mirror_key(
         &mut server,
-        &mut im_cli,
-        VirtualDevice::ForwardingIme,
+        &mut ime,
+        (EVDEV_KEY_LEFTCTRL, KeyState::Pressed, 100),
+        Some([4, 0, 0, 0]),
     );
-    let _ = drain_raw_events(&mut im_cli);
-    let mut editor = TextApp::connect(&mut server, false);
-    install_grab(&mut server, &mut editor, &mut im_cli);
+    server.send(&mut ime, &wl_msg_u32s(8, 0, &[]));
+    server.send(&mut ime, &wl_msg_u32s(6, 5, &[9]));
+
+    // The compositor processes both physical events before receiving either echo.
+    server
+        .state
+        .handle_key_event(xkb_keycode(EVDEV_KEY_V), KeyState::Pressed, 110);
+    server
+        .state
+        .handle_key_event(xkb_keycode(EVDEV_KEY_LEFTCTRL), KeyState::Released, 120);
+    server.send(&mut ime, &wl_msg_u32s(7, 1, &[110, EVDEV_KEY_V, 1]));
+    server.send(&mut ime, &wl_msg_u32s(7, 1, &[120, EVDEV_KEY_LEFTCTRL, 0]));
+    server.send(&mut ime, &wl_msg_u32s(7, 2, &[0; 4]));
+    mirror_key(
+        &mut server,
+        &mut ime,
+        (EVDEV_KEY_V, KeyState::Released, 130),
+        None,
+    );
+    app.pump(&mut server);
+    assert_shortcut_released(app, EVDEV_KEY_V);
+    let letter = &app.events.keys[1];
+    assert_eq!((letter.key, letter.mods_depressed), (EVDEV_KEY_V, 4));
+}
+
+#[test]
+fn delayed_press_after_physical_release_is_completed_on_teardown() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let mut server = Server::standard(&tmp, "kylver-ime-delayed-release");
+    let (mut ime, mut editor) = grabbed_editor(&mut server);
+    let code = xkb_keycode(EVDEV_KEY_V);
+    server.state.handle_key_event(code, KeyState::Pressed, 110);
+    server.state.handle_key_event(code, KeyState::Released, 120);
+    server.send(&mut ime, &wl_msg_u32s(7, 1, &[110, EVDEV_KEY_V, 1]));
+    server.send(&mut ime, &wl_msg_u32s(8, 0, &[]));
+    editor.app.pump(&mut server);
+    let events: Vec<_> = editor
+        .app
+        .events
+        .keys
+        .iter()
+        .map(|event| (event.key, event.pressed))
+        .collect();
+    assert_eq!(events, [(EVDEV_KEY_V, true), (EVDEV_KEY_V, false)]);
+    assert!(!server.state.keyboard.pressed_keys().contains(&code));
+    assert!(!server.state.virtual_keyboards.any_holds_key(code));
+}
+
+#[test]
+fn delayed_shift_release_keeps_ctrl_for_paste() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let mut server = Server::standard(&tmp, "kylver-ime-delayed-modifiers");
+    let (mut ime, mut editor) = grabbed_editor(&mut server);
+    let events = [
+        (100, EVDEV_KEY_LEFTCTRL, KeyState::Pressed),
+        (110, EVDEV_KEY_LEFTSHIFT, KeyState::Pressed),
+        (120, EVDEV_KEY_LEFTSHIFT, KeyState::Released),
+        (130, EVDEV_KEY_V, KeyState::Pressed),
+        (140, EVDEV_KEY_V, KeyState::Released),
+        (150, EVDEV_KEY_LEFTCTRL, KeyState::Released),
+    ];
+    for (time, key, state) in events {
+        server.state.handle_key_event(xkb_keycode(key), state, time);
+    }
+    // No explicit VK masks: use each transition's state, not the final seat mask.
+    for (time, key, state) in events {
+        let pressed = u32::from(state == KeyState::Pressed);
+        server.send(&mut ime, &wl_msg_u32s(7, 1, &[time, key, pressed]));
+    }
+    editor.app.pump(&mut server);
+    assert_shortcut_released(&editor.app, EVDEV_KEY_V);
+    let letter = &editor.app.events.keys[3];
+    assert_eq!((letter.key, letter.mods_depressed), (EVDEV_KEY_V, 4));
+}
+
+#[test]
+fn two_fast_taps_keep_separate_release_pairs() {
+    let (mut server, mut ime, mut editor, _tmp) = second_z_down();
+    server
+        .state
+        .handle_key_event(xkb_keycode(EVDEV_KEY_Z), KeyState::Released, 130);
+
+    // Only the first pair completes through the IME before deactivation.
+    server.send(&mut ime, &wl_msg_u32s(7, 1, &[110, EVDEV_KEY_Z, 0]));
+    server.send(&mut ime, &wl_msg_u32s(7, 1, &[120, EVDEV_KEY_Z, 1]));
+    server.send(&mut ime, &wl_msg_u32s(8, 0, &[]));
+    editor.app.pump(&mut server);
+    assert_eq!(z_transitions(&editor.app), [true, false, true, false]);
+}
+
+#[test]
+fn teardown_with_second_z_held_does_not_duplicate_release() {
+    let (mut server, mut ime, mut editor, _tmp) = second_z_down();
+    // Neither the first up nor the second down reached the client.
+    server.send(&mut ime, &wl_msg_u32s(8, 0, &[]));
+    editor.app.pump(&mut server);
+    assert_eq!(z_transitions(&editor.app), [true]);
+    server
+        .state
+        .handle_key_event(xkb_keycode(EVDEV_KEY_Z), KeyState::Released, 130);
+    editor.app.pump(&mut server);
+    assert_eq!(z_transitions(&editor.app), [true, false]);
+}
+
+fn second_z_down() -> (Server, UnixStream, TextApp, tempfile::TempDir) {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let mut server = Server::standard(&tmp, "kylver-ime-fast-taps");
+    let (mut ime, editor) = grabbed_editor(&mut server);
+    mirror_key(
+        &mut server,
+        &mut ime,
+        (EVDEV_KEY_Z, KeyState::Pressed, 100),
+        None,
+    );
+    let code = xkb_keycode(EVDEV_KEY_Z);
+    server.state.handle_key_event(code, KeyState::Released, 110);
+    server.state.handle_key_event(code, KeyState::Pressed, 120);
+    (server, ime, editor, tmp)
+}
+
+fn z_transitions(app: &App) -> Vec<bool> {
+    app.events
+        .keys
+        .iter()
+        .filter(|event| event.key == EVDEV_KEY_Z)
+        .map(|event| event.pressed)
+        .collect()
+}
+
+#[test]
+fn ctrl_v_survives_ime_reactivation_while_held() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let mut server = Server::standard(&tmp, "kylver-ime-regrab");
+    let (mut ime, mut editor) = grabbed_editor(&mut server);
+    let app = &mut editor.app;
+    press_shortcut(&mut server, app, &mut ime, EVDEV_KEY_V);
+
+    // Fcitx drops the grab before sending its cleanup release. The same surface
+    // can reactivate text input before either physical key comes up.
+    server.send(&mut ime, &wl_msg_u32s(8, 0, &[]));
+    server.send(&mut ime, &wl_msg_u32s(7, 1, &[110, EVDEV_KEY_V, 0]));
+    server.send(&mut ime, &wl_msg_u32s(6, 5, &[9]));
+    assert!(has_ime_keyboard_grab(&server.state));
+    app.pump(&mut server);
+    assert!(app.events.keys.iter().all(|event| event.pressed));
+    mirror_key(
+        &mut server,
+        &mut ime,
+        (EVDEV_KEY_V, KeyState::Released, 120),
+        None,
+    );
+    mirror_key(
+        &mut server,
+        &mut ime,
+        (EVDEV_KEY_LEFTCTRL, KeyState::Released, 130),
+        Some([0; 4]),
+    );
+    app.pump(&mut server);
+    assert_shortcut_released(app, EVDEV_KEY_V);
+}
+
+#[test]
+fn ctrl_z_survives_ime_teardown_with_releases_in_flight() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let mut server = Server::standard(&tmp, "kylver-ime-teardown");
+    let (mut ime, mut editor) = grabbed_editor(&mut server);
+    let app = &mut editor.app;
+    press_shortcut(&mut server, app, &mut ime, EVDEV_KEY_Z);
+
+    // Both physical releases went to the old grab, but the IME deactivated
+    // before it could echo them. No further hardware event will stop repeat.
+    for key in [EVDEV_KEY_Z, EVDEV_KEY_LEFTCTRL] {
+        server
+            .state
+            .handle_key_event(xkb_keycode(key), KeyState::Released, 120);
+    }
+    server.send(&mut ime, &wl_msg_u32s(8, 0, &[]));
+    server.send(&mut ime, &wl_msg_u32s(7, 1, &[110, EVDEV_KEY_Z, 0]));
+    app.pump(&mut server);
+    assert_shortcut_released(app, EVDEV_KEY_Z);
+}
+
+#[test]
+fn ime_teardown_skips_consumed_keys_and_completed_pairs() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let mut server = Server::standard(&tmp, "kylver-ime-consumed");
+    let (mut ime, mut editor) = grabbed_editor(&mut server);
+    let app = &mut editor.app;
+    press_shortcut(&mut server, app, &mut ime, EVDEV_KEY_V);
+    mirror_key(
+        &mut server,
+        &mut ime,
+        (EVDEV_KEY_LEFTCTRL, KeyState::Released, 115),
+        Some([0; 4]),
+    );
+    // The IME consumes A, then drops the grab with only V awaiting an echo.
+    for (key, state) in [
+        (EVDEV_KEY_A, KeyState::Pressed),
+        (EVDEV_KEY_A, KeyState::Released),
+        (EVDEV_KEY_V, KeyState::Released),
+    ] {
+        server.state.handle_key_event(xkb_keycode(key), state, 120);
+    }
+    server.send(&mut ime, &wl_msg_u32s(8, 0, &[]));
+    app.pump(&mut server);
+    assert_shortcut_released(app, EVDEV_KEY_V);
+    assert!(app.events.keys.iter().all(|event| event.key != EVDEV_KEY_A));
+}
+
+fn press_shortcut(server: &mut Server, app: &mut App, ime: &mut UnixStream, key: u32) {
+    app.events.keys.clear();
+    mirror_key(
+        server,
+        ime,
+        (EVDEV_KEY_LEFTCTRL, KeyState::Pressed, 100),
+        Some([4, 0, 0, 0]),
+    );
+    mirror_key(server, ime, (key, KeyState::Pressed, 110), None);
+    app.pump(server);
+    let letter = app.events.keys.last().expect("shortcut delivered");
+    assert_eq!(
+        (letter.key, letter.pressed, letter.mods_depressed),
+        (key, true, 4)
+    );
+}
+
+fn assert_shortcut_released(app: &App, letter: u32) {
+    for key in [letter, EVDEV_KEY_LEFTCTRL] {
+        let transitions: Vec<_> = app
+            .events
+            .keys
+            .iter()
+            .filter(|event| event.key == key)
+            .map(|event| event.pressed)
+            .collect();
+        assert_eq!(
+            transitions,
+            [true, false],
+            "evdev {key}: {:?}",
+            app.events.keys
+        );
+    }
+    assert_eq!(app.events.last_mods.depressed, 0);
+}
+
+pub(super) fn check_forwarding(mut server: Server) {
+    let (mut im_cli, mut editor) = grabbed_editor(&mut server);
     let app = &mut editor.app;
     press_while_grabbed(&mut server, app, &mut im_cli);
     forward_held_key(&mut server, app, &mut im_cli);
@@ -26,6 +274,20 @@ pub(super) fn check_forwarding(mut server: Server) {
     release_shift_a(&mut server, app, &mut im_cli);
     check_caps_lock(&mut server, app, &mut im_cli);
     release_grab_before_super(&mut server, &mut im_cli);
+}
+
+fn grabbed_editor(server: &mut Server) -> (UnixStream, TextApp) {
+    let mut im_cli = connect_forwarding_ime(server);
+    // Upload `us` XKB keymap to Mock-IME's `zwp_virtual_keyboard_v1` (id=7).
+    let xkb_ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let us_keymap = compile_keymap(&xkb_ctx, "us", "compile us XKB keymap");
+
+    let _vk_file =
+        VirtualKeymap::new(&us_keymap).upload(server, &mut im_cli, VirtualDevice::ForwardingIme);
+    let _ = drain_raw_events(&mut im_cli);
+    let mut editor = TextApp::connect(server, false);
+    install_grab(server, &mut editor, &mut im_cli);
+    (im_cli, editor)
 }
 
 fn connect_forwarding_ime(server: &mut Server) -> UnixStream {

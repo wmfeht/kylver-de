@@ -6,7 +6,7 @@ use std::time::Instant;
 use kylver_core::Action;
 use smithay::{
     backend::input::{KeyState, Keycode},
-    input::keyboard::{KeyboardTarget, Keysym, xkb},
+    input::keyboard::{KeyboardTarget, Keysym, ModifiersState, xkb},
     reexports::wayland_server::{
         Resource, backend::ClientId, protocol::wl_keyboard::KeyState as WlKeyState,
     },
@@ -21,7 +21,7 @@ struct EchoedKeyDelivery {
     key_state: KeyState,
     time: u32,
     serial: Serial,
-    sync_modifiers: bool,
+    modifiers: Option<ModifiersState>,
 }
 
 fn collect_snapshot_candidate_syms(snap: &crate::ime::ImeGrabbedKey) -> ([Keysym; 3], usize) {
@@ -48,14 +48,16 @@ impl KylverState {
         let focus = keyboard.current_focus()?;
         let surface = focus.wl_surface()?;
         let client = surface.client()?;
+        self.ime
+            .client_keys
+            .record(delivery.keycode, delivery.key_state);
         let wl_state: WlKeyState = delivery.key_state.into();
         let evdev = delivery.keycode.raw().saturating_sub(8);
         for kbd in keyboard.client_keyboards(&client) {
             kbd.key(delivery.serial.into(), delivery.time, evdev, wl_state);
         }
-        if delivery.sync_modifiers {
+        if let Some(mods) = delivery.modifiers {
             let seat = self.seat.clone();
-            let mods = keyboard.modifier_state();
             KeyboardTarget::modifiers(&focus, &seat, self, mods, delivery.serial);
         }
         Some(client.id())
@@ -129,7 +131,10 @@ impl KylverState {
             key_state: KeyState::Pressed,
             time,
             serial: SERIAL_COUNTER.next_serial(),
-            sync_modifiers: snapshot.is_some_and(|snap| snap.mods_changed),
+            // The physical modifier may already have come up before this echo.
+            modifiers: snapshot
+                .filter(|snap| snap.mods_changed)
+                .map(|snap| snap.modifiers),
         };
         if snapshot.is_some_and(|snap| self.try_intercept_ime_echoed_press(snap, &delivery)) {
             return;
@@ -149,12 +154,17 @@ impl KylverState {
         if self.core.is_locked() {
             return;
         }
+        // An echoed Shift-up must not reflect a later Ctrl-up still in flight.
+        let modifiers = match self.ime.client_keys.pending_release(keycode) {
+            Some(release) => release.modifiers,
+            None => mods_changed_on_press.then(|| self.keyboard.modifier_state()),
+        };
         let delivery = EchoedKeyDelivery {
             keycode,
             key_state: KeyState::Released,
             time,
             serial: SERIAL_COUNTER.next_serial(),
-            sync_modifiers: mods_changed_on_press,
+            modifiers,
         };
         if !self.suppressed_keys.remove(&keycode) {
             let _ = self.deliver_ime_echoed_key_to_focused_client(&delivery);
