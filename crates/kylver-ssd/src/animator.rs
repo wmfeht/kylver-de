@@ -33,44 +33,32 @@ pub(crate) struct StepOutcome {
     pub changed: bool,
 }
 
-enum Transition {
-    Settled,
-    Spring { progress: SpringScalar, omega: f32 },
-    FocusFade { elapsed: f32 },
+struct DecorationSpring {
+    from: ResolvedDecoration,
+    progress: SpringScalar,
+    omega: f32,
 }
 
-impl Transition {
-    /// Return the blend fraction, or `None` to land exactly on the target.
-    fn advance(&mut self, dt: f32) -> Option<f32> {
-        match self {
-            Self::Settled => None,
-            Self::Spring { progress, omega } => progress
-                .step(1.0, *omega, dt, PROGRESS_EPS, VELOCITY_EPS)
-                .then_some(progress.value.clamp(0.0, 1.0)),
-            Self::FocusFade { elapsed } => {
-                *elapsed += dt;
-                let t = *elapsed / FOCUS_FADE_SECS;
-                (t < 1.0).then_some(t * (2.0 - t))
-            }
-        }
-    }
+struct FocusFade {
+    from: Vec<ResolvedGlowLayer>,
+    elapsed: f32,
 }
 
 struct WindowAnimState {
-    from: ResolvedDecoration,
     target: ResolvedDecoration,
     last_resolved: ResolvedDecoration,
-    transition: Transition,
+    spring: Option<DecorationSpring>,
+    fade: Option<FocusFade>,
     focus: Option<bool>,
 }
 
 impl WindowAnimState {
     fn new(initial: ResolvedDecoration, focus: Option<bool>) -> Self {
         Self {
-            from: initial.clone(),
             target: initial.clone(),
             last_resolved: initial,
-            transition: Transition::Settled,
+            spring: None,
+            fade: None,
             focus,
         }
     }
@@ -92,46 +80,79 @@ impl WindowAnimState {
             return false;
         }
 
-        self.target = next;
         if snap {
-            self.settle();
+            *self = Self::new(next, focus);
         } else {
-            self.start_transition(previous_focus);
+            self.retarget(next, previous_focus);
         }
         true
     }
 
-    fn start_transition(&mut self, previous_focus: Option<bool>) {
-        let focus_changed = previous_focus.zip(self.focus).is_some_and(|(a, b)| a != b);
-        // Focus is input feedback. Publish both borders before even a zero-dt frame,
-        // and start any remaining fade from the currently visible glow.
-        if focus_changed {
-            self.last_resolved.borders.clone_from(&self.target.borders);
+    fn retarget(&mut self, next: ResolvedDecoration, previous_focus: Option<bool>) {
+        if previous_focus.zip(self.focus).is_some_and(|(a, b)| a != b) {
+            self.switch_focus(&next);
+        } else if self.target.glows != next.glows {
+            self.fade = None;
         }
-        if self.last_resolved == self.target {
-            self.transition = Transition::Settled;
-        } else {
-            self.from.clone_from(&self.last_resolved);
-            self.transition = self.transition_for(focus_changed);
-        }
-    }
 
-    fn transition_for(&self, focus_changed: bool) -> Transition {
-        let same_frame =
-            self.from.shadows == self.target.shadows && self.from.radii == self.target.radii;
-        if focus_changed && same_frame {
-            Transition::FocusFade { elapsed: 0.0 }
-        } else {
-            Transition::Spring {
-                progress: SpringScalar::new(0.0),
-                omega: omega_from_stiffness(self.target.spring_stiffness),
+        // Only restart the spring if its own target changed, not on every focus reversal.
+        if self.target != next {
+            let mut from = self.last_resolved.clone();
+            if self.fade.is_some() {
+                from.glows.clone_from(&next.glows);
             }
+            self.spring = (from != next).then(|| DecorationSpring {
+                from,
+                progress: SpringScalar::new(0.0),
+                omega: omega_from_stiffness(next.spring_stiffness),
+            });
+            self.target = next;
         }
     }
 
-    fn settle(&mut self) {
-        self.last_resolved.clone_from(&self.target);
-        self.transition = Transition::Settled;
+    fn switch_focus(&mut self, next: &ResolvedDecoration) {
+        self.last_resolved.borders.clone_from(&next.borders);
+        self.fade = (self.last_resolved.glows != next.glows).then(|| FocusFade {
+            from: self.last_resolved.glows.clone(),
+            elapsed: 0.0,
+        });
+        // Remove focus feedback from both ends of any ongoing shadow/radius spring.
+        self.target.borders.clone_from(&next.borders);
+        self.target.glows.clone_from(&next.glows);
+        if let Some(spring) = &mut self.spring {
+            spring.from.borders.clone_from(&next.borders);
+            spring.from.glows.clone_from(&next.glows);
+        }
+    }
+
+    fn step_spring(&mut self, dt: f32) {
+        let Some(spring) = &mut self.spring else {
+            return;
+        };
+        if spring
+            .progress
+            .step(1.0, spring.omega, dt, PROGRESS_EPS, VELOCITY_EPS)
+        {
+            let t = spring.progress.value.clamp(0.0, 1.0);
+            self.last_resolved = blend_decoration(&spring.from, &self.target, t);
+        } else {
+            self.last_resolved.clone_from(&self.target);
+            self.spring = None;
+        }
+    }
+
+    fn step_fade(&mut self, dt: f32) {
+        let Some(fade) = &mut self.fade else {
+            return;
+        };
+        fade.elapsed += dt;
+        if fade.elapsed >= FOCUS_FADE_SECS {
+            self.last_resolved.glows.clone_from(&self.target.glows);
+            self.fade = None;
+        } else {
+            let t = fade.elapsed / FOCUS_FADE_SECS;
+            self.last_resolved.glows = Blend(t * (2.0 - t)).glows(&fade.from, &self.target.glows);
+        }
     }
 
     fn step(&mut self, dt_secs: f32) -> WindowStepOutcome {
@@ -141,11 +162,8 @@ impl WindowAnimState {
                 changed: false,
             };
         }
-        if let Some(t) = self.transition.advance(dt_secs) {
-            self.last_resolved = blend_decoration(&self.from, &self.target, t);
-        } else {
-            self.settle();
-        }
+        self.step_spring(dt_secs);
+        self.step_fade(dt_secs);
         WindowStepOutcome {
             still_moving: self.is_transitioning(),
             changed: true,
@@ -153,7 +171,7 @@ impl WindowAnimState {
     }
 
     fn is_transitioning(&self) -> bool {
-        !matches!(self.transition, Transition::Settled)
+        self.spring.is_some() || self.fade.is_some()
     }
 }
 
@@ -346,11 +364,7 @@ fn blend_decoration(a: &ResolvedDecoration, b: &ResolvedDecoration, t: f32) -> R
         |x, y| Some(blend.shadow(x, y)),
         |s| &mut s.opacity,
     );
-    let glows = blend.layers(
-        (&a.glows, &b.glows),
-        |x, y| blend.glow(x, y),
-        |g| &mut g.opacity,
-    );
+    let glows = blend.glows(&a.glows, &b.glows);
 
     ResolvedDecoration {
         enabled: b.enabled,
@@ -369,6 +383,10 @@ fn blend_decoration(a: &ResolvedDecoration, b: &ResolvedDecoration, t: f32) -> R
 struct Blend(f32);
 
 impl Blend {
+    fn glows(self, from: &[ResolvedGlowLayer], to: &[ResolvedGlowLayer]) -> Vec<ResolvedGlowLayer> {
+        self.layers((from, to), |x, y| self.glow(x, y), |g| &mut g.opacity)
+    }
+
     // Pair layers by index. Incompatible pairs fade out then in, in paint order.
     fn layers<L: Clone>(
         self,

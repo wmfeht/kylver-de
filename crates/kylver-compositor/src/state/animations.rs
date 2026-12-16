@@ -74,15 +74,18 @@ impl KylverState {
             snap.tokens.motion.animations_enabled,
         );
         let slide_state_changed = slide_was_active != self.reconciler.is_workspace_sliding();
+        // The elapsed interval belongs to the previous scene. A new focus fade must
+        // start on this frame, even when the previous frame was before a long idle.
+        let mut ssd_anim = self
+            .ssd_engine
+            .tick(dt, snap.tokens.motion.animations_enabled);
         if self.needs_decoration_resync(scale_was_animating, slide_state_changed) {
             self.sync_window_decorations_state(&snap);
+            ssd_anim = self.ssd_engine.is_animating();
         }
         if slide_state_changed {
             self.sync_x11_hidden_states();
         }
-        let ssd_anim = self
-            .ssd_engine
-            .tick(dt, snap.tokens.motion.animations_enabled);
         if self.reconciler.geometry_revision() != prev_geom_rev {
             self.sync_pointer_focus_if_changed(self.elapsed_ms());
         }

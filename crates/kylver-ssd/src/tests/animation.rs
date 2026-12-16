@@ -42,6 +42,43 @@ fn focus_swaps_borders_immediately_and_reverses_the_visible_glow() {
 }
 
 #[test]
+fn focus_fade_finishes_while_the_floating_shadow_keeps_moving() {
+    let tokens = SemanticTokens::dark_default();
+    let mut set = CompiledDecorationSet::builtin_default();
+    let mut engine = SsdEngine::new(&tokens, 1);
+    let mut ctx = WindowDecorationContext::default();
+    let id = ctx.window_id;
+    engine.update_window(&mut set, &ctx, &tokens, 1);
+    ctx.floating = true;
+    engine.update_window(&mut set, &ctx, &tokens, 1);
+    assert!(engine.tick(0.016, true));
+    let before = engine
+        .animator
+        .current(id)
+        .expect("floating")
+        .shadows
+        .clone();
+
+    ctx.focused = true;
+    engine.update_window(&mut set, &ctx, &tokens, 1);
+    let active = focus_targets().1;
+    assert!(engine.tick(0.090, true));
+    let current = engine.animator.current(id).expect("focused");
+    assert_eq!(current.borders, active.borders);
+    assert_eq!(current.glows, active.glows);
+    assert_ne!(current.shadows, before);
+
+    ctx.focused = false;
+    engine.update_window(&mut set, &ctx, &tokens, 1);
+    assert!(engine.tick(0.090, true));
+    assert!(engine.animator.current(id).expect("idle").glows.is_empty());
+    for _ in 0..3 {
+        engine.tick(0.1, true);
+    }
+    assert!(!engine.is_animating(), "focus must not restart the spring");
+}
+
+#[test]
 fn border_only_focus_settles_immediately_but_grabbing_still_uses_the_spring() {
     let tokens = SemanticTokens::dark_default();
     let mut set = CompiledDecorationSet::builtin_default();
