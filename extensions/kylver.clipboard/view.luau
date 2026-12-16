@@ -201,11 +201,22 @@ end
 -- 680px Framed-Card Modal Renderer
 --------------------------------------------------------------------------------
 
+function View.row_key(index: number, id: string): string
+	return "clipboard-row:" .. tostring(index) .. ":" .. id
+end
+
 function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
-	local corner_radius: number = if type(modal_ctx) == "table"
-			and type(modal_ctx.corner_radius) == "number"
-		then modal_ctx.corner_radius
-		else 12
+	-- Match the manifest's card envelope, less the frame padding and border.
+	local ctx: any = if type(modal_ctx) == "table" then modal_ctx else {}
+	local width = math.min(680, math.max(320, ctx.monitor_width or 1920) * 0.90) - 30
+	local height = math.max(240, ctx.monitor_height or 1080) * 0.85 - 30
+	local stacked = width < 490
+	-- Reserve the search row, footer, separator and gaps above/below the panes.
+	local pane_height = math.clamp(height - 100, 160, 380)
+	local preview_width = if stacked then width else 264
+	local content_width = preview_width - 24
+	local list_width = if stacked then width else width - preview_width - 12
+	local corner_radius: number = if type(ctx.corner_radius) == "number" then ctx.corner_radius else 12
 	local radius = math.min(math.max(0, corner_radius), 12)
 	local item_radius = math.min(radius, 8)
 	local decode_px = state.config.decode_max_px
@@ -223,6 +234,7 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 		}),
 		ui.text(if has_query then state.query else "Search clipboard history...", {
 			key = "clipboard-search-query",
+			motion = "none",
 			flex = 1,
 			min_width = 0,
 			color = if has_query then "text.strong" else "text.muted",
@@ -236,6 +248,7 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 			search_children,
 			ui.button({
 				key = "clipboard-search-clear",
+				motion = "none",
 				label = "×",
 				variant = "ghost",
 				padding = { v = 1, h = 6 },
@@ -250,25 +263,29 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 		search_children,
 		ui.text(string.format("%d / %d", total_filtered, total_entries), {
 			key = "clipboard-match-count",
+			motion = "none",
 			color = "text.muted",
 			font_size = 11,
 		})
 	)
 
-	local header_children: { ViewNode } = {
-		ui.row({
-			key = "clipboard-search-bar",
-			flex = 1,
-			min_width = 0,
-			bg = "surface.raised",
-			border_color = if has_query then "accent" else "border",
-			border_width = 1,
-			radius = item_radius,
-			padding = { v = 8, h = 12 },
-			gap = 8,
-			align = "center",
-		}, search_children),
-	}
+	local separate_search = stacked and state.clear_confirm
+	local search = ui.row({
+		key = "clipboard-search-bar",
+		-- Resize together with the confirmation buttons, never through them.
+		motion = "none",
+		flex = if separate_search then nil else 1,
+		width = if separate_search then width else nil,
+		min_width = 0,
+		bg = "surface.raised",
+		border_color = if has_query then "accent" else "border",
+		border_width = 1,
+		radius = item_radius,
+		padding = { v = 8, h = 12 },
+		gap = 8,
+		align = "center",
+	}, search_children)
+	local header_children: { ViewNode } = if separate_search then {} else { search }
 
 	if total_entries > 0 then
 		if state.clear_confirm then
@@ -278,7 +295,7 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 					key = "clipboard-clear-cancel-btn",
 					label = "Cancel",
 					variant = "ghost",
-					padding = { v = 7, h = 10 },
+					padding = { v = 7, h = if stacked then 6 else 10 },
 					font_size = 12,
 					tooltip = "Cancel clear (Esc)",
 					on_press = ui.action("cancel_clear"),
@@ -289,6 +306,7 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 					header_children,
 					ui.button({
 						key = "clipboard-clear-btn",
+						motion = "none",
 						label = "Confirm Clear All?",
 						variant = "danger",
 						padding = { v = 7, h = 12 },
@@ -302,6 +320,7 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 					header_children,
 					ui.button({
 						key = "clipboard-clear-btn",
+						motion = "none",
 						label = "Confirm Clear?",
 						variant = "danger",
 						padding = { v = 7, h = 12 },
@@ -318,7 +337,7 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 							label = "Clear All",
 							variant = "ghost",
 							color = "danger",
-							padding = { v = 7, h = 10 },
+							padding = { v = 7, h = if stacked then 6 else 10 },
 							font_size = 12,
 							tooltip = "Clear all entries including pinned",
 							on_press = ui.action("clear_all"),
@@ -331,6 +350,7 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 				header_children,
 				ui.button({
 					key = "clipboard-clear-btn",
+					motion = "none",
 					label = if pinned_count > 0 then "Clear" else "Clear All",
 					variant = "ghost",
 					padding = { v = 7, h = 12 },
@@ -346,18 +366,22 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 
 	local header = ui.row({
 		key = "clipboard-header",
-		width = 650,
+		width = width,
+		clip = true,
 		align = "center",
 		gap = 8,
 	}, header_children)
+	if separate_search then
+		header = ui.col({ width = width, gap = 8 }, { search, header })
+	end
 
 	-- Two-pane body (or empty state)
 	local body: ViewNode
 	if total_filtered == 0 then
 		body = ui.col({
 			key = "clipboard-empty",
-			width = 650,
-			height = 320,
+			width = width,
+			height = math.min(320, pane_height),
 			align = "center",
 			justify = "center",
 			gap = 8,
@@ -367,16 +391,13 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 				color = "text.muted",
 				font_size = 30,
 			}),
-			ui.text(
-				if has_query
-					then string.format('No clipboard entries matching "%s"', state.query)
-					else "Clipboard history is empty",
-				{
-					key = "clipboard-empty-label",
-					color = "text.muted",
-					font_size = 13,
-				}
-			),
+			ui.text(if has_query then "No matching clipboard entries" else "Clipboard history is empty", {
+				key = "clipboard-empty-label",
+				color = "text.muted",
+				font_size = 13,
+				max_width = width,
+				ellipsize = true,
+			}),
 		})
 	else
 		local sel = math.clamp(state.selected, 1, total_filtered)
@@ -514,8 +535,8 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 			table.insert(
 				row_nodes,
 				ui.row({
-					key = "clipboard-row:" .. tostring(idx) .. ":" .. entry.id,
-					width = 358,
+					key = View.row_key(idx, entry.id),
+					width = list_width - 16,
 					align = "center",
 					gap = 8,
 					padding = { v = 8, h = 10 },
@@ -531,9 +552,9 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 
 		local list_pane = ui.scroll({
 			key = "clipboard-list-scroll",
-			width = 374,
+			width = list_width,
 			axis = "vertical",
-			max_height = 380,
+			max_height = if stacked then 160 else pane_height,
 			clip = true,
 			padding = { right = 16, bottom = 4 },
 			gap = 6,
@@ -547,14 +568,15 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 
 		if active.entry_type == "image" then
 			local safe_preview_path = View.sanitize_image_path(active.path)
+			local image_height = math.clamp(pane_height - 146, 32, 190)
 			if safe_preview_path ~= nil then
 				table.insert(
 					preview_children,
 					ui.image({
 						key = "clipboard-preview-image:" .. active.id,
 						source = safe_preview_path,
-						width = 240,
-						height = 190,
+						width = content_width,
+						height = image_height,
 						fit = "contain",
 						decode_width = decode_px,
 						decode_height = decode_px,
@@ -567,8 +589,8 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 					preview_children,
 					ui.box({
 						key = "clipboard-preview-image-placeholder:" .. active.id,
-						width = 240,
-						height = 190,
+						width = content_width,
+						height = image_height,
 						align = "center",
 						justify = "center",
 						bg = "surface.opaque",
@@ -607,14 +629,15 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 				preview_children,
 				ui.scroll({
 					key = "clipboard-preview-text-scroll",
-					width = 238,
+					width = content_width,
 					axis = "vertical",
-					max_height = 266,
+					max_height = pane_height - 114,
 					clip = true,
 					padding = { right = 12, bottom = 4 },
 				}, {
 					ui.text(detail_text, {
 						key = "clipboard-preview-text-body",
+						width = content_width - 12,
 						color = "text.strong",
 						font_size = 12,
 						wrap = true,
@@ -642,6 +665,7 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 			ui.row({
 				key = "clipboard-preview-actions",
 				align = "center",
+				clip = true,
 				gap = 6,
 			}, {
 				ui.button({
@@ -677,8 +701,8 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 
 		local preview_pane = ui.col({
 			key = "clipboard-preview-pane",
-			width = 264,
-			max_height = 380,
+			width = preview_width,
+			max_height = pane_height,
 			padding = 12,
 			radius = item_radius,
 			bg = "surface.raised",
@@ -687,9 +711,10 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 			gap = 8,
 		}, preview_children)
 
-		body = ui.row({
+		local split = if stacked then ui.col else ui.row
+		body = split({
 			key = "clipboard-split",
-			width = 650,
+			width = width,
 			gap = 12,
 			align = "stretch",
 		}, {
@@ -719,7 +744,7 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 
 	local footer = ui.row({
 		key = "clipboard-footer",
-		width = 650,
+		width = width,
 		align = "center",
 		justify = "space-between",
 		padding = { top = 4 },
@@ -740,14 +765,17 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 		}),
 	})
 
-	return ui.col({
+	local container = if stacked or height < 260 then ui.scroll else ui.col
+	return container({
 		key = "kylver-clipboard-modal",
-		width = 650,
+		width = width,
+		max_height = height,
+		clip = true,
 		gap = 10,
 	}, {
 		header,
 		body,
-		ui.separator({ key = "clipboard-footer-sep", width = 650 }),
+		ui.separator({ key = "clipboard-footer-sep", width = width }),
 		footer,
 	})
 end
