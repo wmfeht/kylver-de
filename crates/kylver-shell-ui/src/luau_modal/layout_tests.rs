@@ -259,8 +259,7 @@ fn wallpaper_and_theme_pickers_are_centered_across_standard_and_hidpi_viewports(
     hub.stop();
 }
 
-#[test]
-fn compact_theme_picker_keeps_named_choices_and_rail_inside_its_height_budget() {
+fn compact_picker(hub: &ServiceHub, size: (f32, f32), args: &[String]) -> ModalLayoutHarness {
     let bridge = Arc::new(PickerMockBridge::populated());
     let mut mgr = ExtensionManager::with_dirs(bridge, Some(bundled_extensions_dir()), None);
     assert!(mgr.discover_and_load().is_empty());
@@ -271,29 +270,74 @@ fn compact_theme_picker_keeps_named_choices_and_rail_inside_its_height_budget() 
         ActiveModalState::new(),
         dispatcher.clone(),
     );
-    let hub = ServiceHub::offline();
-    let output = kylver_shell_core::OutputInfo::new(1, "DP-1", 640.0, 360.0, 1.0, 60_000);
+    let output = kylver_shell_core::OutputInfo::new(1, "DP-1", size.0, size.1, 1.0, 60_000);
     let ctx = SurfaceContext::new(
         LUAU_MODAL_SURFACE_ID,
         Arc::new(hub.snapshot()),
         Some(output),
-        (640.0, 360.0),
+        size,
         1.0,
         true,
     );
     let mut harness = ModalLayoutHarness::new(surface, ctx, dispatcher);
-    harness.open_modal(&["kylver.theme-picker".into(), r#"{"filter":"o"}"#.into()]);
+    harness.open_modal(args);
     harness.step(1.0 / 60.0);
     harness.settle_and_step();
+    harness
+}
+
+#[test]
+fn narrow_wallpaper_fades_stop_before_the_selected_card() {
+    let hub = ServiceHub::offline();
+    let harness = compact_picker(&hub, (480.0, 480.0), &["kylver.wallpaper-picker".into()]);
+    let [x, _, width, _] = harness.element_rect("luau:kylver.wallpaper-picker:wp-carousel-stage");
+    let [left, _, card_width, _] =
+        harness.element_rect("luau:kylver.wallpaper-picker:wp-card:/nonexistent/wallpaper-3.png");
+    let margin = (left - x).min(x + width - left - card_width);
+    let fades = harness
+        .runtime
+        .runtime()
+        .instances
+        .iter()
+        .map(|instance| rune::render::unpack_fade(instance.fade).0);
+    let mut saw_fade = false;
+    for [l, _, r, _] in fades {
+        assert!(
+            l <= margin && r <= margin,
+            "fades {l}/{r} exceed {margin}px"
+        );
+        saw_fade |= l > 0.0 && r > 0.0;
+    }
+    assert!(saw_fade, "narrow stage lost its edge fades");
+    hub.stop();
+}
+
+#[test]
+fn compact_theme_picker_keeps_named_choices_and_rail_inside_its_height_budget() {
+    let hub = ServiceHub::offline();
+    let harness = compact_picker(
+        &hub,
+        (640.0, 360.0),
+        &["kylver.theme-picker".into(), r#"{"filter":"o"}"#.into()],
+    );
     assert_compact_theme_layout(&harness);
     let names = harness.runtime.runtime().a11y_json();
-    for label in [
-        "Apply gruvbox, selected",
-        "Select nord, not selected",
-        "\"gruvbox, selected\"",
-        "Go to nord, not selected",
+    for (part, label) in [
+        ("card:gruvbox", "Apply gruvbox, selected"),
+        ("card:nord", "Select nord, not selected"),
+        ("dot-active", "gruvbox, selected"),
+        ("dot:3", "Go to nord, not selected"),
     ] {
-        assert!(names.contains(label), "missing {label}: {names}");
+        let key = format!("luau:kylver.theme-picker:theme-{part}");
+        assert_eq!(
+            harness.element_info(&key).label.as_deref(),
+            Some(label),
+            "{key}"
+        );
+        assert!(
+            names.contains(&format!("\"{label}\"")),
+            "missing {label}: {names}"
+        );
     }
     hub.stop();
 }

@@ -611,7 +611,8 @@ function M.on_key(state: ThemePickerState, ev: any): boolean
 		return true
 	end
 
-	-- Printable text always starts a filter. Keep h/l navigation for key-only events.
+	-- Navigate with Left/Right or Tab/Shift+Tab. Rune sends typed h/l as text,
+	-- so only synthetic key-only events use the legacy h/l navigation shortcuts.
 	if not ctrl and not alt and not super_mod and not shift and (text == nil or text == "") then
 		if key == "h" then
 			step_selection(state, -1)
