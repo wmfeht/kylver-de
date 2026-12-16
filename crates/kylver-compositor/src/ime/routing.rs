@@ -10,10 +10,48 @@ use smithay::{
     utils::Serial,
     wayland::{input_method::InputMethodKeyboardGrab, seat::WaylandFocus},
 };
-use std::sync::{
-    Arc,
-    atomic::{AtomicU32, Ordering},
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
 };
+
+/// Smithay tracks keys forwarded to the grab, even when the IME consumes them.
+/// Only a press actually delivered to the current focus needs a matching release.
+#[derive(Debug, Default)]
+pub(crate) struct ClientKeys {
+    down: HashSet<Keycode>,
+    pending: Vec<PendingRelease>,
+}
+
+#[derive(Debug)]
+struct PendingRelease {
+    keycode: Keycode,
+    time: u32,
+    mods_changed: bool,
+}
+
+impl ClientKeys {
+    pub(crate) fn reset(&mut self, keys: &[KeysymHandle<'_>]) {
+        self.pending.clear();
+        self.down.clear();
+        self.down.extend(keys.iter().map(KeysymHandle::raw_code));
+    }
+
+    pub(crate) fn record(&mut self, keycode: Keycode, state: KeyState) {
+        self.pending.retain(|release| release.keycode != keycode);
+        match state {
+            KeyState::Pressed => {
+                self.down.insert(keycode);
+            }
+            KeyState::Released => {
+                self.down.remove(&keycode);
+            }
+        }
+    }
+}
 
 /// RAII re-entrancy guard incrementing and decrementing `virtual_keyboard_dispatch_depth` around
 /// `zwp_virtual_keyboard_v1` dispatch so depth can never leak on early returns or panics.
@@ -122,11 +160,22 @@ pub fn unset_ime_keyboard_grab(state: &mut KylverState) -> bool {
     if has_ime_keyboard_grab(state) {
         let keyboard = state.keyboard.clone();
         keyboard.unset_grab(state);
-        state.ime.clear_grabbed_physical_keys();
-        crate::virtual_keyboard::on_ime_keyboard_grab_ended(state);
+        finish_keyboard_grab(state);
         true
     } else {
         false
+    }
+}
+
+pub(super) fn finish_keyboard_grab(state: &mut KylverState) {
+    state.ime.clear_grabbed_physical_keys();
+    crate::virtual_keyboard::on_ime_keyboard_grab_ended(state);
+    // The old grab can no longer echo releases already sent to it. Keys still
+    // physically held stay down until the hardware releases them.
+    for release in std::mem::take(&mut state.ime.client_keys.pending) {
+        if !state.virtual_keyboards.any_holds_key(release.keycode) {
+            state.handle_ime_echoed_release(release.keycode, release.time, release.mods_changed);
+        }
     }
 }
 
@@ -225,6 +274,7 @@ impl KeyEvent {
         } = *self;
         let wl_state: WlKeyState = key_state.into();
         let evdev = keycode.raw().saturating_sub(8);
+        state.ime.client_keys.record(keycode, key_state);
         for kbd in keyboard.client_keyboards(&client) {
             kbd.key(serial.into(), time, evdev, wl_state);
         }
@@ -359,9 +409,30 @@ impl KeyEvent {
             }
             KeyState::Released => {
                 state.ime.remove_grabbed_physical_key(keycode);
+                self.pair_client_release(state, mods_changed);
             }
         }
         self.forward(state, mods_changed);
+    }
+
+    fn pair_client_release(&self, state: &mut KylverState, mods_changed: bool) {
+        let keycode = self.keycode;
+        if !state.ime.client_keys.down.remove(&keycode) {
+            return;
+        }
+        if state.virtual_keyboards.any_holds_key(keycode) {
+            // Keep normal echo ordering, but retain the release until the IME
+            // acknowledges it or tears down the grab.
+            state.ime.client_keys.pending.push(PendingRelease {
+                keycode,
+                time: self.time,
+                mods_changed,
+            });
+        } else {
+            // The press predates this grab. Its virtual keyboard has no press
+            // to pair with an echo, so complete the client's pair directly.
+            self.send_to_client(state, mods_changed);
+        }
     }
 
     fn forward(&self, state: &mut KylverState, mods_changed: bool) {

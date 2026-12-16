@@ -4,20 +4,127 @@ use kylver_compositor::ime::has_ime_keyboard_grab;
 use smithay::{backend::input::KeyState, input::keyboard::xkb};
 use std::os::unix::net::UnixStream;
 
-pub(super) fn check_forwarding(mut server: Server) {
-    let mut im_cli = connect_forwarding_ime(&mut server);
-    // Upload `us` XKB keymap to Mock-IME's `zwp_virtual_keyboard_v1` (id=7).
-    let xkb_ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-    let us_keymap = compile_keymap(&xkb_ctx, "us", "compile us XKB keymap");
+const EVDEV_KEY_V: u32 = 47;
+const EVDEV_KEY_Z: u32 = 44;
 
-    let _vk_file = VirtualKeymap::new(&us_keymap).upload(
+#[test]
+fn ctrl_v_survives_ime_reactivation_while_held() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let mut server = Server::standard(&tmp, "kylver-ime-regrab");
+    let (mut ime, mut editor) = grabbed_editor(&mut server);
+    let app = &mut editor.app;
+    press_shortcut(&mut server, app, &mut ime, EVDEV_KEY_V);
+
+    // Fcitx drops the grab before sending its cleanup release. The same surface
+    // can reactivate text input before either physical key comes up.
+    server.send(&mut ime, &wl_msg_u32s(8, 0, &[]));
+    server.send(&mut ime, &wl_msg_u32s(7, 1, &[110, EVDEV_KEY_V, 0]));
+    server.send(&mut ime, &wl_msg_u32s(6, 5, &[9]));
+    assert!(has_ime_keyboard_grab(&server.state));
+    app.pump(&mut server);
+    assert!(app.events.keys.iter().all(|event| event.pressed));
+    mirror_key(
         &mut server,
-        &mut im_cli,
-        VirtualDevice::ForwardingIme,
+        &mut ime,
+        (EVDEV_KEY_V, KeyState::Released, 120),
+        None,
     );
-    let _ = drain_raw_events(&mut im_cli);
-    let mut editor = TextApp::connect(&mut server, false);
-    install_grab(&mut server, &mut editor, &mut im_cli);
+    mirror_key(
+        &mut server,
+        &mut ime,
+        (EVDEV_KEY_LEFTCTRL, KeyState::Released, 130),
+        Some([0; 4]),
+    );
+    app.pump(&mut server);
+    assert_shortcut_released(app, EVDEV_KEY_V);
+}
+
+#[test]
+fn ctrl_z_survives_ime_teardown_with_releases_in_flight() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let mut server = Server::standard(&tmp, "kylver-ime-teardown");
+    let (mut ime, mut editor) = grabbed_editor(&mut server);
+    let app = &mut editor.app;
+    press_shortcut(&mut server, app, &mut ime, EVDEV_KEY_Z);
+
+    // Both physical releases went to the old grab, but the IME deactivated
+    // before it could echo them. No further hardware event will stop repeat.
+    for key in [EVDEV_KEY_Z, EVDEV_KEY_LEFTCTRL] {
+        server
+            .state
+            .handle_key_event(xkb_keycode(key), KeyState::Released, 120);
+    }
+    server.send(&mut ime, &wl_msg_u32s(8, 0, &[]));
+    server.send(&mut ime, &wl_msg_u32s(7, 1, &[110, EVDEV_KEY_Z, 0]));
+    app.pump(&mut server);
+    assert_shortcut_released(app, EVDEV_KEY_Z);
+}
+
+#[test]
+fn ime_teardown_skips_consumed_keys_and_completed_pairs() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let mut server = Server::standard(&tmp, "kylver-ime-consumed");
+    let (mut ime, mut editor) = grabbed_editor(&mut server);
+    let app = &mut editor.app;
+    press_shortcut(&mut server, app, &mut ime, EVDEV_KEY_V);
+    mirror_key(
+        &mut server,
+        &mut ime,
+        (EVDEV_KEY_LEFTCTRL, KeyState::Released, 115),
+        Some([0; 4]),
+    );
+    // The IME consumes A, then drops the grab with only V awaiting an echo.
+    for (key, state) in [
+        (EVDEV_KEY_A, KeyState::Pressed),
+        (EVDEV_KEY_A, KeyState::Released),
+        (EVDEV_KEY_V, KeyState::Released),
+    ] {
+        server.state.handle_key_event(xkb_keycode(key), state, 120);
+    }
+    server.send(&mut ime, &wl_msg_u32s(8, 0, &[]));
+    app.pump(&mut server);
+    assert_shortcut_released(app, EVDEV_KEY_V);
+    assert!(app.events.keys.iter().all(|event| event.key != EVDEV_KEY_A));
+}
+
+fn press_shortcut(server: &mut Server, app: &mut App, ime: &mut UnixStream, key: u32) {
+    app.events.keys.clear();
+    mirror_key(
+        server,
+        ime,
+        (EVDEV_KEY_LEFTCTRL, KeyState::Pressed, 100),
+        Some([4, 0, 0, 0]),
+    );
+    mirror_key(server, ime, (key, KeyState::Pressed, 110), None);
+    app.pump(server);
+    let letter = app.events.keys.last().expect("shortcut delivered");
+    assert_eq!(
+        (letter.key, letter.pressed, letter.mods_depressed),
+        (key, true, 4)
+    );
+}
+
+fn assert_shortcut_released(app: &App, letter: u32) {
+    for key in [letter, EVDEV_KEY_LEFTCTRL] {
+        let transitions: Vec<_> = app
+            .events
+            .keys
+            .iter()
+            .filter(|event| event.key == key)
+            .map(|event| event.pressed)
+            .collect();
+        assert_eq!(
+            transitions,
+            [true, false],
+            "evdev {key}: {:?}",
+            app.events.keys
+        );
+    }
+    assert_eq!(app.events.last_mods.depressed, 0);
+}
+
+pub(super) fn check_forwarding(mut server: Server) {
+    let (mut im_cli, mut editor) = grabbed_editor(&mut server);
     let app = &mut editor.app;
     press_while_grabbed(&mut server, app, &mut im_cli);
     forward_held_key(&mut server, app, &mut im_cli);
@@ -26,6 +133,20 @@ pub(super) fn check_forwarding(mut server: Server) {
     release_shift_a(&mut server, app, &mut im_cli);
     check_caps_lock(&mut server, app, &mut im_cli);
     release_grab_before_super(&mut server, &mut im_cli);
+}
+
+fn grabbed_editor(server: &mut Server) -> (UnixStream, TextApp) {
+    let mut im_cli = connect_forwarding_ime(server);
+    // Upload `us` XKB keymap to Mock-IME's `zwp_virtual_keyboard_v1` (id=7).
+    let xkb_ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let us_keymap = compile_keymap(&xkb_ctx, "us", "compile us XKB keymap");
+
+    let _vk_file =
+        VirtualKeymap::new(&us_keymap).upload(server, &mut im_cli, VirtualDevice::ForwardingIme);
+    let _ = drain_raw_events(&mut im_cli);
+    let mut editor = TextApp::connect(server, false);
+    install_grab(server, &mut editor, &mut im_cli);
+    (im_cli, editor)
 }
 
 fn connect_forwarding_ime(server: &mut Server) -> UnixStream {

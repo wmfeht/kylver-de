@@ -48,6 +48,9 @@ impl KylverState {
         let focus = keyboard.current_focus()?;
         let surface = focus.wl_surface()?;
         let client = surface.client()?;
+        self.ime
+            .client_keys
+            .record(delivery.keycode, delivery.key_state);
         let wl_state: WlKeyState = delivery.key_state.into();
         let evdev = delivery.keycode.raw().saturating_sub(8);
         for kbd in keyboard.client_keyboards(&client) {

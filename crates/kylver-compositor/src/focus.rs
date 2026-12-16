@@ -181,6 +181,7 @@ impl KeyboardTarget<KylverState> for FocusTarget {
         keys: Vec<KeysymHandle<'_>>,
         serial: Serial,
     ) {
+        data.ime.client_keys.reset(&keys);
         match self {
             Self::Wayland(s) | Self::ShellPanel(s) => {
                 KeyboardTarget::enter(s, seat, data, keys, serial);
@@ -206,6 +207,7 @@ impl KeyboardTarget<KylverState> for FocusTarget {
     }
 
     fn leave(&self, seat: &Seat<KylverState>, data: &mut KylverState, serial: Serial) {
+        data.ime.client_keys.reset(&[]);
         match self {
             Self::Wayland(s) | Self::ShellPanel(s) => {
                 KeyboardTarget::leave(s, seat, data, serial);
@@ -234,6 +236,7 @@ impl KeyboardTarget<KylverState> for FocusTarget {
         serial: Serial,
         time: u32,
     ) {
+        data.ime.client_keys.record(key.raw_code(), state);
         self.input(seat, data).send(
             key,
             |s, seat, data, key| KeyboardTarget::key(s, seat, data, key, state, serial, time),
