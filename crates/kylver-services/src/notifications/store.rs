@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use super::images::{NotificationImageData, RawImageData};
 use super::markup::MarkupSpan;
-use super::rules::strip_desktop_suffix;
 use super::{NotificationUrgency, NotificationsConfig};
 
 mod ingest;
+mod muting;
 mod persistence;
 
 pub use persistence::{NotificationPaths, PersistenceBatch};
@@ -128,6 +128,9 @@ pub struct NotificationRecord {
     pub body_plain: String,
     /// Effective urgency after rule evaluation.
     pub urgency: NotificationUrgency,
+    /// Preserve the matching input when a rule changed the displayed urgency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_urgency: Option<NotificationUrgency>,
     /// Attached interactive actions.
     #[serde(default)]
     pub actions: Vec<NotificationAction>,
@@ -180,7 +183,7 @@ pub struct ActiveToast {
     /// Effective auto-expiry timeout in milliseconds (`None` = never auto-expires).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u32>,
-    /// Remaining milliseconds before expiry (frozen while hover-paused).
+    /// Remaining milliseconds before expiry (frozen while hover-paused or deferred).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remaining_ms: Option<u64>,
 }
@@ -225,7 +228,7 @@ pub struct NotificationSnapshot {
     pub fullscreen_quiet_active: bool,
     /// Whether toast auto-expiry countdowns are currently paused (e.g. pointer hover).
     pub timers_paused: bool,
-    /// Currently visible toast cards (newest first).
+    /// Live toast queue, including groups waiting for space (newest first).
     pub active_toasts: Vec<ActiveToast>,
     /// Persistent Notification Center history (newest first).
     pub history: Vec<NotificationRecord>,
@@ -338,6 +341,25 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
 struct ActiveToastEntry {
     toast: ActiveToast,
     expires_at: Option<Instant>,
+    deferred: bool,
+}
+
+impl ActiveToastEntry {
+    fn freeze(&mut self, now: Instant) {
+        if let Some(deadline) = self.expires_at.take() {
+            let rem = deadline.saturating_duration_since(now).as_millis();
+            self.toast.remaining_ms = Some(u64::try_from(rem).unwrap_or(u64::MAX).max(1));
+        }
+    }
+
+    fn resume(&mut self, now: Instant) {
+        if !self.deferred {
+            self.expires_at = self
+                .toast
+                .remaining_ms
+                .map(|ms| now + Duration::from_millis(ms));
+        }
+    }
 }
 
 /// Core in-memory state machine backing [`super::NotificationService`].
@@ -428,19 +450,32 @@ impl NotificationStore {
     /// enforcing updated history limit), resuming any paused expiry timers relative to `now`
     /// when `pause_on_hover` is disabled.
     pub fn update_config_at(&mut self, next: NotificationsConfig, now: Instant) -> bool {
+        self.apply_config(next, now).is_some()
+    }
+
+    /// A changed policy returns the IDs of any toasts it dismissed.
+    pub(super) fn apply_config(
+        &mut self,
+        next: NotificationsConfig,
+        now: Instant,
+    ) -> Option<Vec<u32>> {
         let clamped = next.clamped();
-        let config_changed = self.config != clamped;
-        let had_runtime_mutes = !self.runtime_muted_apps.is_empty();
-        self.runtime_muted_apps.clear();
-        if !config_changed {
-            return had_runtime_mutes;
+        if self.config == clamped {
+            return None;
         }
+        let mutes_changed =
+            self.config.muted_apps != clamped.muted_apps || self.config.rules != clamped.rules;
         self.config = clamped;
+        let dismissed = if mutes_changed {
+            self.reconcile_app_mutes()
+        } else {
+            Vec::new()
+        };
         self.trim_history();
         if !self.config.pause_on_hover && self.timers_paused {
             self.resume_timers(now);
         }
-        true
+        Some(dismissed)
     }
 
     fn trim_history(&mut self) {
@@ -483,30 +518,28 @@ impl NotificationStore {
         self.dnd
     }
 
-    /// Adds or removes an application from the runtime mute set.
-    pub fn set_app_muted(&mut self, app_name: &str, muted: bool) -> bool {
-        let key = strip_desktop_suffix(app_name).to_ascii_lowercase();
-        if key.is_empty() {
-            return false;
-        }
-        if muted {
-            self.runtime_muted_apps.insert(key)
-        } else {
-            let before_rt = self.runtime_muted_apps.len();
-            self.runtime_muted_apps
-                .retain(|m| !strip_desktop_suffix(m).eq_ignore_ascii_case(&key));
-            let before_cfg = self.config.muted_apps.len();
-            self.config
-                .muted_apps
-                .retain(|m| !strip_desktop_suffix(m).eq_ignore_ascii_case(&key));
-            self.runtime_muted_apps.len() != before_rt || self.config.muted_apps.len() != before_cfg
-        }
-    }
-
     fn clear_pause_if_empty(&mut self) {
         if self.active.is_empty() {
             self.timers_paused = false;
         }
+    }
+
+    pub(super) fn defer_toasts(&mut self, ids: &[u32], now: Instant) -> bool {
+        let mut changed = false;
+        for entry in &mut self.active {
+            let deferred = ids.contains(&entry.toast.id());
+            if entry.deferred == deferred {
+                continue;
+            }
+            entry.deferred = deferred;
+            changed = true;
+            if deferred {
+                entry.freeze(now);
+            } else if !self.timers_paused {
+                entry.resume(now);
+            }
+        }
+        changed
     }
 
     /// Pauses all active toast expiry timers (e.g. while pointer hovers over the toast stack).
@@ -519,10 +552,7 @@ impl NotificationStore {
         }
         self.timers_paused = true;
         for entry in &mut self.active {
-            if let Some(deadline) = entry.expires_at.take() {
-                let rem = deadline.saturating_duration_since(now).as_millis();
-                entry.toast.remaining_ms = Some(u64::try_from(rem).unwrap_or(u64::MAX).max(1));
-            }
+            entry.freeze(now);
         }
         true
     }
@@ -534,9 +564,7 @@ impl NotificationStore {
         }
         self.timers_paused = false;
         for entry in &mut self.active {
-            if let Some(rem) = entry.toast.remaining_ms {
-                entry.expires_at = Some(now + Duration::from_millis(rem));
-            }
+            entry.resume(now);
         }
         true
     }
@@ -744,23 +772,6 @@ impl NotificationStore {
     /// Produces an immutable [`NotificationSnapshot`] suitable for reactive UI consumption.
     #[must_use]
     pub fn snapshot(&self) -> NotificationSnapshot {
-        let mut muted_set: BTreeSet<String> = self
-            .config
-            .muted_apps
-            .iter()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !strip_desktop_suffix(s).is_empty())
-            .collect();
-        for rt in &self.runtime_muted_apps {
-            let rt_stem = strip_desktop_suffix(rt);
-            if !rt_stem.is_empty()
-                && !muted_set
-                    .iter()
-                    .any(|m| strip_desktop_suffix(m).eq_ignore_ascii_case(rt_stem))
-            {
-                muted_set.insert(rt.clone());
-            }
-        }
         NotificationSnapshot {
             dbus_owned: self.dbus_owned,
             owner_name: self.owner_name.clone(),
@@ -770,7 +781,7 @@ impl NotificationStore {
             active_toasts: self.active.iter().map(|e| e.toast.clone()).collect(),
             history: self.history.iter().cloned().collect(),
             unread_count: self.unread_count,
-            muted_apps: muted_set.into_iter().collect(),
+            muted_apps: self.muted_apps(),
             config: self.config.clone(),
         }
     }
@@ -781,6 +792,44 @@ mod tests {
     use super::*;
     use crate::notifications::images::NotificationImageResolver;
 
+    fn running_toast(config: NotificationsConfig, start: Instant) -> (NotificationStore, u32) {
+        let mut store = NotificationStore::new(config, NotificationPaths::in_memory());
+        let toast = store.ingest(
+            IncomingNotification {
+                app_name: "Mail".into(),
+                summary: "New message".into(),
+                expire_timeout: 5_000,
+                ..IncomingNotification::default()
+            },
+            &NotificationImageResolver::new(),
+            start,
+        );
+        assert!(toast.shown_toast);
+        assert_eq!(
+            store.next_expiry_deadline(),
+            Some(start + Duration::from_secs(5))
+        );
+        (store, toast.id)
+    }
+
+    #[test]
+    fn deferring_a_running_toast_preserves_only_its_unspent_lifetime() {
+        let start = Instant::now();
+        let (mut store, id) = running_toast(NotificationsConfig::default(), start);
+        assert!(store.defer_toasts(&[id], start + Duration::from_secs(1)));
+        assert!(!store.snapshot().timers_paused);
+        assert!(store.next_expiry_deadline().is_none());
+
+        let promoted = start + Duration::from_secs(30);
+        assert!(store.expire_due(promoted).is_empty());
+        assert!(store.defer_toasts(&[], promoted));
+        let deadline = promoted + Duration::from_secs(4);
+        assert_eq!(store.next_expiry_deadline(), Some(deadline));
+        let before = deadline - Duration::from_millis(1);
+        assert!(store.expire_due(before).is_empty());
+        assert_eq!(store.expire_due(deadline), vec![id]);
+    }
+
     #[test]
     fn update_config_at_resumes_paused_timers_relative_to_virtual_now() {
         let mut cfg = NotificationsConfig {
@@ -788,25 +837,8 @@ mod tests {
             default_timeout_ms: 5_000,
             ..NotificationsConfig::default()
         };
-        let mut store = NotificationStore::new(cfg.clone(), NotificationPaths::in_memory());
-        let resolver = NotificationImageResolver::new();
-
         let t0 = Instant::now();
-        let outcome = store.ingest(
-            IncomingNotification {
-                app_name: "Mail".to_owned(),
-                summary: "Hello".to_owned(),
-                expire_timeout: 5_000,
-                ..IncomingNotification::default()
-            },
-            &resolver,
-            t0,
-        );
-        assert!(outcome.shown_toast);
-        assert_eq!(
-            store.next_expiry_deadline(),
-            Some(t0 + Duration::from_secs(5))
-        );
+        let (mut store, id) = running_toast(cfg.clone(), t0);
 
         // Pause 2s into the 5s timeout -> 3s remaining.
         let t_pause = t0 + Duration::from_secs(2);
@@ -841,7 +873,7 @@ mod tests {
 
         // Expires deterministically at `t_resume + 3s`.
         let expired = store.expire_due(t_resume + Duration::from_secs(3));
-        assert_eq!(expired, vec![outcome.id]);
+        assert_eq!(expired, vec![id]);
         assert!(store.snapshot().active_toasts.is_empty());
     }
 

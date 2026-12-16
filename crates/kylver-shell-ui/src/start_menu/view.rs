@@ -8,7 +8,7 @@ use kylver_kit::scrollbar::ScrollBarLook;
 use kylver_services::ThemePaletteSummary;
 use kylver_services::launcher::AppBadge;
 use kylver_shell_core::{ComponentHost, ShellAction, SurfaceContext};
-use rune::{Color, Cx, El, TextStyle, Tx, col, el, row, text};
+use rune::{Color, Cx, El, ScrollSpec, TextStyle, Tx, col, el, row, text};
 use rune_kit::{TableStyle, root};
 
 use crate::luau_renderer::parse_hex_color;
@@ -201,7 +201,10 @@ impl PanelFrame {
             .role("dialog")
             .label("Kylver Start Menu")
             .w(self.size.0)
+            // The stage reserves the bar inset; let the body absorb any shortfall.
             .h(self.size.1)
+            .shrink()
+            .min_h(0.0)
             .radius(self.radius)
             .fill(self.fill)
     }
@@ -261,6 +264,20 @@ fn startmenu_bar_look(look: &KylverLook) -> ScrollBarLook {
     ScrollBarLook::from_look(look).with_insets(2.0, 4.0)
 }
 
+// Only the content scrolls, even in the component preview without interactive scrollbars.
+fn content_viewport(key: &'static str, content: El) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(content)
+}
+
 fn menu_body(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El {
     let lists = Lists { state, look, mode };
     if state.is_searching() {
@@ -268,37 +285,29 @@ fn menu_body(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El 
     }
     match &state.mode {
         ViewMode::Browse { breadcrumbs, .. } => lists.browse(breadcrumbs),
-        ViewMode::Home => match mode {
-            RenderMode::Interactive => home_body(state, look),
-            RenderMode::Component => component_home_body(state, look),
-        },
+        ViewMode::Home => home_body(state, look, mode),
     }
 }
 
-fn home_body(state: &StartMenuState, look: &KylverLook) -> El {
+fn home_body(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El {
     row()
         .key("startmenu-home-body")
         .w_full()
         .grow(1.0)
         .shrink()
         .min_h(0.0)
-        .child(menu_column(state, look, RenderMode::Interactive))
+        .child(menu_column(state, look, mode))
         .child(v_hairline(look.border_subtle))
-        .child(pinned_column(state, look, RenderMode::Interactive))
+        .child(pinned_column(state, look, mode))
 }
 
-fn component_home_body(state: &StartMenuState, look: &KylverLook) -> El {
-    let menu_col = menu_column(state, look, RenderMode::Component);
-    let pinned_col = pinned_column(state, look, RenderMode::Component);
+// Reserve the same line for both columns, independent of the All apps button's padding.
+fn column_header(look: &KylverLook) -> El {
     row()
-        .key("startmenu-home-body")
         .w_full()
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        .child(menu_col)
-        .child(v_hairline(look.border_subtle))
-        .child(pinned_col)
+        .h((48.0 * look.font_scale().max(1.0)).round())
+        .pt(4.0)
+        .items_center()
 }
 
 fn theme_palette_swatch_el(

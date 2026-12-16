@@ -10,10 +10,7 @@ use kylver_gpu::{
 };
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
 
-use crate::{
-    capture::{CAPTURE_HUD_PANEL_KEY, CAPTURE_OVERLAY_PANEL_KEY},
-    state::KylverState,
-};
+use crate::{capture::CAPTURE_OVERLAY_PANEL_KEY, state::KylverState};
 
 use super::{
     FrameRenderTarget, StageBSceneHost,
@@ -98,11 +95,9 @@ fn push_live_capture_panels(
     let mut panels_btf = state.shell.visible_panels_front_to_back();
     panels_btf.reverse();
     for panel in panels_btf {
-        let is_capture = matches!(
-            panel.panel_key.as_str(),
-            CAPTURE_OVERLAY_PANEL_KEY | CAPTURE_HUD_PANEL_KEY
-        );
-        if !is_capture {
+        // Foreground panels are baked into the frozen image. Only the selector
+        // belongs above them; the recording HUD resumes with the live scene.
+        if panel.panel_key != CAPTURE_OVERLAY_PANEL_KEY {
             continue;
         }
         if !panel_belongs_to_output(

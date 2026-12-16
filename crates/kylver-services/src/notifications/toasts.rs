@@ -23,7 +23,7 @@ impl NotificationService {
         Some((conn, rt))
     }
 
-    fn spawn_emit_closed(&self, ids: Vec<u32>, reason: NotificationCloseReason) {
+    pub(super) fn spawn_emit_closed(&self, ids: Vec<u32>, reason: NotificationCloseReason) {
         if ids.is_empty() {
             return;
         }
@@ -169,6 +169,15 @@ impl NotificationService {
         } else if target.dismissed_toast {
             self.spawn_emit_closed(vec![target.id], NotificationCloseReason::DismissedByUser);
         }
+    }
+
+    /// Freeze just the groups waiting for space on the overlay. Previously deferred
+    /// notifications resume with their remaining time once they fit and hover ends.
+    pub fn defer_toasts(&self, ids: &[u32]) {
+        self.update_store(
+            |store| store.defer_toasts(ids, Instant::now()),
+            Some(&self.inner.timer_wakeup),
+        );
     }
 
     /// Pauses active expiry countdowns (when `config.pause_on_hover` is enabled).

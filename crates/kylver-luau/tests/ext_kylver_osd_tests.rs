@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use kylver_core::night_light::{MAX_NIGHT_LIGHT_TEMP_K as MAX_K, MIN_NIGHT_LIGHT_TEMP_K as MIN_K};
 use kylver_luau::{
     ExtensionCapability, ExtensionKind, ExtensionManager, ExtensionStatus, HostBridge, HostResult,
     OverlayCtx, ServiceDomain, UiCommand, ViewNode,
@@ -767,31 +768,35 @@ fn check_power_profiles(mgr: &mut ExtensionManager, ctx: &OverlayCtx) {
     }
 }
 
-fn check_night_light(mgr: &mut ExtensionManager, ctx: &OverlayCtx) {
-    // 8. Night Light: enabled with Kelvin progress readout, deduplicated across monitor +
-    //    compositor snapshots, then disabled (muted, no progress bar).
+fn assert_night_light_reading(mgr: &mut ExtensionManager, ctx: &OverlayCtx, kelvin: u32) {
     assert_updates(
         mgr,
         "monitor.changed",
-        sample_monitor(Some(90), Some(75), Some(3600)),
+        sample_monitor(Some(90), Some(75), Some(kelvin)),
     );
     let Some(tree) = mgr.render_hud("kylver.osd", ctx) else {
-        panic!("expected Night Light 3600K pill");
+        panic!("expected Night Light {kelvin}K pill");
     };
-    assert_pill_parts(
-        &tree,
-        ("󰖔", "Night Light"),
-        "accent",
-        Some(("3600K", "accent")),
-    );
+    let readout = format!("{kelvin}K");
+    let meter = Some((readout.as_str(), "accent"));
+    assert_pill_parts(&tree, ("󰖔", "Night Light"), "accent", meter);
     let Some(ViewNode::Progress { fraction, .. }) = find_node_by_key(&tree, "osd-progress") else {
         panic!("expected Night Light progress bar");
     };
+    let expected = (kelvin - MIN_K) as f32 / (MAX_K - MIN_K) as f32;
+    // The OSD rounds to the nearest whole percent.
     assert!(
-        (fraction - 0.36).abs() < 0.02,
-        "3600K mapped across 2000..=6500K should be ~0.36, got {fraction}"
+        (fraction - expected).abs() <= 0.005,
+        "{kelvin}K: {fraction}"
     );
     assert_auto_dismisses(mgr, ctx);
+}
+
+fn check_night_light(mgr: &mut ExtensionManager, ctx: &OverlayCtx) {
+    // 8. Night Light: cover both service endpoints and the warm end of the range.
+    for kelvin in [MIN_K, 1900, 2000, MAX_K, 3600] {
+        assert_night_light_reading(mgr, ctx, kelvin);
+    }
 
     // Mirroring the exact same Night Light state on compositor.changed must deduplicate.
     assert_ignored(

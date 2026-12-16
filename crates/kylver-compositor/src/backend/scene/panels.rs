@@ -650,7 +650,7 @@ pub(super) fn build_panel_draw_spec(
 
     PanelDrawSpec {
         panel_id: panel.id,
-        layer: panel.layer,
+        layer: panel.paint_layer(),
         rect,
         blur_region,
     }

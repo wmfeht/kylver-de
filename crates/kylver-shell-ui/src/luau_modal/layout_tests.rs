@@ -8,6 +8,9 @@ use tempfile::TempDir;
 use super::picker_fixture::PickerMockBridge;
 use super::*;
 
+mod menu_dialog;
+mod polkit;
+
 fn test_component_host_view(host: &ComponentHost, cx: &mut Cx<ComponentHost>) -> El {
     host.component.view(&host.ctx, cx)
 }
@@ -175,6 +178,15 @@ fn check_picker_layout(harness: &mut ModalLayoutHarness, tag: &str, size: (f32, 
         harness.settle_and_step();
         let frame_rect = harness.element_rect(frame_key);
         let stage_rect = harness.element_rect(stage_key);
+        if tag == "1080p@1x" {
+            let instances = &harness.runtime.runtime().instances;
+            assert!(
+                instances.iter().any(|instance| {
+                    rune::render::unpack_fade(instance.fade).0 == [96.0, 0.0, 96.0, 0.0]
+                }),
+                "{modal_id} must paint both horizontal fades"
+            );
+        }
 
         assert_centered_in_viewport(&format!("{modal_id} frame ({tag})"), frame_rect, size, 1.5);
         assert!(
@@ -248,6 +260,140 @@ fn wallpaper_and_theme_pickers_are_centered_across_standard_and_hidpi_viewports(
     }
 
     hub.stop();
+}
+
+fn compact_picker(hub: &ServiceHub, size: (f32, f32), args: &[String]) -> ModalLayoutHarness {
+    let bridge = Arc::new(PickerMockBridge::populated());
+    let mut mgr = ExtensionManager::with_dirs(bridge, Some(bundled_extensions_dir()), None);
+    assert!(mgr.discover_and_load().is_empty());
+    let (tx, _rx) = mpsc::channel();
+    let dispatcher = ShellDispatcher::from_mpsc(tx);
+    let surface = LuauModalSurface::new(
+        Arc::new(Mutex::new(mgr)),
+        ActiveModalState::new(),
+        dispatcher.clone(),
+    );
+    let output = kylver_shell_core::OutputInfo::new(1, "DP-1", size.0, size.1, 1.0, 60_000);
+    let ctx = SurfaceContext::new(
+        LUAU_MODAL_SURFACE_ID,
+        Arc::new(hub.snapshot()),
+        Some(output),
+        size,
+        1.0,
+        true,
+    );
+    let mut harness = ModalLayoutHarness::new(surface, ctx, dispatcher);
+    harness.open_modal(args);
+    harness.step(1.0 / 60.0);
+    harness.settle_and_step();
+    harness
+}
+
+#[test]
+fn narrow_wallpaper_fades_stop_before_the_selected_card() {
+    let hub = ServiceHub::offline();
+    let harness = compact_picker(&hub, (480.0, 480.0), &["kylver.wallpaper-picker".into()]);
+    let [x, _, width, _] = harness.element_rect("luau:kylver.wallpaper-picker:wp-carousel-stage");
+    let [left, _, card_width, _] =
+        harness.element_rect("luau:kylver.wallpaper-picker:wp-card:/nonexistent/wallpaper-3.png");
+    let margin = (left - x).min(x + width - left - card_width);
+    let fades = harness
+        .runtime
+        .runtime()
+        .instances
+        .iter()
+        .map(|instance| rune::render::unpack_fade(instance.fade).0);
+    let mut saw_fade = false;
+    for [l, _, r, _] in fades {
+        assert!(
+            l <= margin && r <= margin,
+            "fades {l}/{r} exceed {margin}px"
+        );
+        saw_fade |= l > 0.0 && r > 0.0;
+    }
+    assert!(saw_fade, "narrow stage lost its edge fades");
+    hub.stop();
+}
+
+#[test]
+fn compact_theme_picker_keeps_named_choices_and_rail_inside_its_height_budget() {
+    let hub = ServiceHub::offline();
+    let harness = compact_picker(
+        &hub,
+        (640.0, 360.0),
+        &["kylver.theme-picker".into(), r#"{"filter":"o"}"#.into()],
+    );
+    assert_compact_theme_layout(&harness);
+    let names = harness.runtime.runtime().a11y_json();
+    for (part, label) in [
+        ("card:gruvbox", "Apply gruvbox, selected"),
+        ("card:nord", "Select nord, not selected"),
+        ("dot-active", "gruvbox, selected"),
+        ("dot:3", "Go to nord, not selected"),
+    ] {
+        let key = format!("luau:kylver.theme-picker:theme-{part}");
+        assert_eq!(
+            harness.element_info(&key).label.as_deref(),
+            Some(label),
+            "{key}"
+        );
+        assert!(
+            names.contains(&format!("\"{label}\"")),
+            "missing {label}: {names}"
+        );
+    }
+    hub.stop();
+}
+
+#[test]
+fn compact_theme_footer_fits_enlarged_name_above_swatches() {
+    let hub = ServiceHub::offline();
+    let mut harness = compact_picker(
+        &hub,
+        (640.0, 360.0),
+        &["kylver.theme-picker".into(), r#"{"filter":"o"}"#.into()],
+    );
+    let _ = harness.runtime.update_state(|host, _| {
+        let snap = Arc::make_mut(&mut host.ctx.snapshot);
+        snap.theme.tokens.typography.base_size = 12.0 * 2.5;
+        host.component.on_context(&host.ctx);
+        true
+    });
+    harness.settle_and_step();
+    assert_compact_theme_layout(&harness);
+
+    let part = |id| harness.element_info(&format!("luau:kylver.theme-picker:theme-{id}:gruvbox"));
+    let [_, top, _, height] = part("footer").rect;
+    let name = part("name");
+    let [_, y, _, h] = name.rect;
+    let style = harness
+        .runtime
+        .runtime()
+        .elements()
+        .into_iter()
+        .filter(|el| el.path.starts_with(&name.path) && !el.exiting)
+        .find_map(|el| el.text_style)
+        .expect("theme name typography");
+    let [_, swatches, _, strip] = part("swatches").rect;
+    assert_eq!(style.size, 37.5);
+    assert!(h >= style.line_height, "name height {h} clips {style:?}");
+    assert!(
+        y >= top && y + h <= swatches,
+        "name outside footer or overlapping swatches"
+    );
+    assert!(strip > 0.0 && swatches + strip <= top + height);
+    hub.stop();
+}
+
+fn assert_compact_theme_layout(harness: &ModalLayoutHarness) {
+    let mut bottom = 27.0; // the centered 85% of 360px is [27, 333]
+    for part in ["filter-pill", "card:gruvbox", "dot-rail"] {
+        let key = format!("luau:kylver.theme-picker:theme-{part}");
+        let [_, y, _, h] = harness.element_rect(&key);
+        assert!(h > 0.0 && y >= bottom, "{part} overlaps previous content");
+        bottom = y + h;
+        assert!(bottom <= 333.0, "{part} extends to {bottom}");
+    }
 }
 
 fn assert_hide_dispatched(rx: &mpsc::Receiver<ShellAction>, modal_id: &str, side: &str) {
@@ -598,4 +744,5 @@ fn explicit_sized_and_docked_modal_placements_and_resolve_modal_rect() {
     hub.stop();
 }
 
+mod emojis;
 mod wallpaper;

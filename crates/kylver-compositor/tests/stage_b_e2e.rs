@@ -311,6 +311,8 @@ fn stage_b_wgpu_capture_excludes_capture_overlay_and_hud_preserving_scene_and_ss
     let bar = capture::top_bar(server.size.0);
     let _normal_bar = shell.mount(&mut server, bar);
     let _overlay = shell.mount(&mut server, capture::OVERLAY);
+    let popup = capture::popover((220, 96, 60, 48), [0.08, 0.14, 0.96, 1.0], "");
+    let _popup = shell.mount(&mut server, popup);
     let _hud = shell.mount(&mut server, capture::HUD);
     let mut gpu = Gpu::new();
     let target = gpu.target(server.size);
@@ -451,6 +453,13 @@ fn stage_b_frozen_screenshot_preserves_dismissed_popover_and_releases_on_complet
     let overlay = shell.mount(&mut server, scrim);
     let magenta = capture::popover((60, 40, 200, 120), [0.94, 0.08, 0.88, 1.0], "POPOVER");
     let popover = shell.mount(&mut server, magenta);
+    let hud = PanelSpec {
+        geom: (180, 90, 70, 60),
+        bg: [0.05, 0.95, 0.05, 1.0],
+        label: "",
+        ..capture::HUD
+    };
+    let _hud = shell.mount(&mut server, hud);
     let mut gpu = Gpu::new();
     let target = gpu.target(server.size);
 
@@ -459,6 +468,11 @@ fn stage_b_frozen_screenshot_preserves_dismissed_popover_and_releases_on_complet
     gpu.render(&mut server, &target, DISPLAY_WITHOUT_CURSOR)
         .expect("render frozen display frame");
     let frozen_display = gpu.read(&target).expect("readback frozen display");
+    let frozen_hud = pixel_at(&frozen_display, server.size.0, 210, 120);
+    assert!(
+        frozen_hud[0] > 140 && frozen_hud[1] < 80,
+        "the live HUD must not cover the frozen popover: {frozen_hud:?}"
+    );
     let frozen_center = pixel_at(&frozen_display, server.size.0, 160, 100);
     assert!(
         frozen_center[0] > 140 && frozen_center[2] > 130 && frozen_center[1] < 80,
@@ -474,6 +488,11 @@ fn stage_b_frozen_screenshot_preserves_dismissed_popover_and_releases_on_complet
         .read(&target)
         .expect("readback live frame after unfreeze");
     let live_center = pixel_at(&live_after, server.size.0, 160, 100);
+    let live_hud = pixel_at(&live_after, server.size.0, 210, 120);
+    assert!(
+        live_hud[1] > 220 && live_hud[0] < 80,
+        "the recording HUD must return after unfreeze: {live_hud:?}"
+    );
     assert!(
         live_center[0] < 100 && live_center[2] < 100,
         "live display after screenshot completion must be unfrozen (no dismissed magenta popover), got {live_center:?}"

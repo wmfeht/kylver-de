@@ -304,7 +304,7 @@ impl NotificationService {
 
     /// Mutes or unmutes notifications from `app_name` at runtime.
     pub fn set_app_muted(&self, app_name: &str, muted: bool) -> bool {
-        self.update_store(|store| store.set_app_muted(app_name, muted), None)
+        self.update_policy(|store| store.apply_app_mute(app_name, muted))
     }
 
     /// Updates fullscreen quiet state from the compositor's focused window state.
@@ -319,19 +319,27 @@ impl NotificationService {
 
     /// Applies updated [`NotificationsConfig`] at an explicit monotonic instant `now`.
     pub fn update_config_at(&self, config: NotificationsConfig, now: Instant) {
-        let (snap, dirty) = {
+        self.update_policy(|store| store.apply_config(config, now));
+    }
+
+    fn update_policy(
+        &self,
+        change: impl FnOnce(&mut NotificationStore) -> Option<Vec<u32>>,
+    ) -> bool {
+        let (snap, dismissed, dirty) = {
             let mut store = self.store();
-            let changed = store.update_config_at(config, now);
-            let dirty = store.has_pending_persistence();
-            (changed.then(|| store.snapshot()), dirty)
+            let Some(dismissed) = change(&mut store) else {
+                return false;
+            };
+            (store.snapshot(), dismissed, store.has_pending_persistence())
         };
-        if let Some(s) = snap {
-            self.inner.timer_wakeup.notify_one();
-            if dirty {
-                self.inner.persist_wakeup.notify_one();
-            }
-            self.emit_snapshot(&s);
+        self.inner.timer_wakeup.notify_one();
+        if dirty {
+            self.inner.persist_wakeup.notify_one();
         }
+        self.spawn_emit_closed(dismissed, NotificationCloseReason::DismissedByUser);
+        self.emit_snapshot(&snap);
+        true
     }
 
     /// Invalidates the bounded XDG icon lookup cache (call on theme reload).

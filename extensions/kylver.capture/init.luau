@@ -47,13 +47,22 @@ type CaptureState = {
 
 local M = {}
 
-local function clamp_num(v: number, lo: number, hi: number): number
-	if v < lo then
-		return lo
-	elseif v > hi then
-		return hi
+local function mic_level(peak: any): number
+	if type(peak) ~= "table" or peak.active == false then
+		return 0
 	end
-	return v
+	if type(peak.normalized) == "number" then
+		return math.clamp(peak.normalized, 0, 1)
+	end
+	if type(peak.dbfs) == "number" then
+		-- Match the service's -45..-15 dBFS curve for dBFS-only updates.
+		return math.clamp((peak.dbfs + 45) / 30, 0, 1)
+	end
+	return 0
+end
+
+local function recording_mic(state: CaptureState): boolean
+	return state.recording and (state.audio == "mic" or state.audio == "both")
 end
 
 local function normalize_audio(raw: any): string
@@ -131,7 +140,6 @@ local function sync_recording_timer(state: CaptureState)
 			pcall(shell.timer.cancel, state.tick_timer_id)
 			state.tick_timer_id = nil
 		end
-		state.mic_level = 0.0
 	end
 end
 
@@ -141,6 +149,7 @@ local function apply_capture_payload(state: CaptureState, payload: any): boolean
 	end
 	local status = if type(payload.status) == "table" then payload.status else payload
 	local was_recording = state.recording
+	local had_mic = recording_mic(state)
 	state.recording = status.recording == true
 	state.encoder = if type(status.encoder) == "string" then status.encoder else ""
 	state.audio = normalize_audio(status.audio)
@@ -163,6 +172,12 @@ local function apply_capture_payload(state: CaptureState, payload: any): boolean
 	if state.recording ~= was_recording then
 		sync_recording_timer(state)
 	end
+	if not recording_mic(state) then
+		state.mic_level = 0
+	elseif not had_mic then
+		local ok, peak = pcall(shell.pipewire.peak_level)
+		state.mic_level = if ok then mic_level(peak) else 0
+	end
 	return true
 end
 
@@ -170,41 +185,6 @@ local function refresh_capture_status(state: CaptureState): boolean
 	local ok, data = pcall(shell.capture.status)
 	if ok and type(data) == "table" then
 		return apply_capture_payload(state, data)
-	end
-	return false
-end
-
-local function refresh_mic_level(state: CaptureState, payload: any?): boolean
-	if not state.recording then
-		if state.mic_level > 0.0 then
-			state.mic_level = 0.0
-			return true
-		end
-		return false
-	end
-	local raw = payload
-	if type(raw) ~= "table" then
-		local ok, snap = pcall(shell.pipewire.status)
-		if ok and type(snap) == "table" then
-			raw = snap
-		end
-	end
-	local peak_db: number? = nil
-	if type(raw) == "table" then
-		if type(raw.mic_peak) == "table" and type(raw.mic_peak.peak_db) == "number" then
-			peak_db = raw.mic_peak.peak_db
-		elseif type(raw.peak_db) == "number" then
-			peak_db = raw.peak_db
-		end
-	end
-	local next_level = 0.0
-	if peak_db ~= nil then
-		-- Normalize -45..-15 dBFS -> 0.0..1.0 (matching RuneShell's mic-level ring curve).
-		next_level = clamp_num((peak_db + 45.0) / 30.0, 0.0, 1.0)
-	end
-	if math.abs(next_level - state.mic_level) >= 0.03 then
-		state.mic_level = next_level
-		return true
 	end
 	return false
 end
@@ -239,7 +219,6 @@ function M.init(ctx: InitCtx): CaptureState
 	pcall(shell.pipewire.on_change)
 	pcall(shell.ipc.register, EXT_ID)
 	refresh_capture_status(state)
-	sync_recording_timer(state)
 	return state
 end
 
@@ -273,10 +252,9 @@ function M.render_bar(state: CaptureState, monitor_ctx: MonitorCtx): ViewNode?
 		local total_sec = math.max(0, math.floor(state.elapsed_ms / 1000))
 		local mins = math.floor(total_sec / 60)
 		local secs = total_sec % 60
-		local timer_text = "REC " .. format_mmss(state.elapsed_ms)
-		local mic_opacity = if state.audio == "mic" or state.audio == "both"
-			then 0.28 + state.mic_level * 0.55
-			else 0.35
+		local elapsed = format_mmss(state.elapsed_ms)
+		local stop_label = "Stop Recording, " .. elapsed .. " elapsed"
+		local mic_opacity = if recording_mic(state) then 0.28 + state.mic_level * 0.55 else 0.35
 		local rec_tooltip = string.format(
 			"Recording (%s · %d FPS)\nLeft-click to stop · Right-click for Capture panel",
 			if state.encoder ~= "" then state.encoder else "H.264",
@@ -313,6 +291,7 @@ function M.render_bar(state: CaptureState, monitor_ctx: MonitorCtx): ViewNode?
 			local v_pill_w = math.max(24, thickness - 4)
 			local v_rec_pill = ui.box({
 				key = "capture_rec_pill",
+				a11y_label = stop_label,
 				width = v_pill_w,
 				padding = { v = 4, h = 2 },
 				align = "center",
@@ -336,14 +315,14 @@ function M.render_bar(state: CaptureState, monitor_ctx: MonitorCtx): ViewNode?
 						font_size = 9,
 						font_weight = "semibold",
 						font_family = "mono",
-						color = "status.danger",
+						color = "text.strong",
 					}),
 					ui.text(string.format("%02d", secs), {
 						key = "capture_rec_timer_sec",
 						font_size = 9,
 						font_weight = "semibold",
 						font_family = "mono",
-						color = "status.danger",
+						color = "text.strong",
 					}),
 				}),
 			})
@@ -386,6 +365,7 @@ function M.render_bar(state: CaptureState, monitor_ctx: MonitorCtx): ViewNode?
 
 		local rec_pill = ui.box({
 			key = "capture_rec_pill",
+			a11y_label = stop_label,
 			height = 24,
 			padding = { v = 0, h = 8 },
 			align = "center",
@@ -404,12 +384,12 @@ function M.render_bar(state: CaptureState, monitor_ctx: MonitorCtx): ViewNode?
 				gap = 4,
 			}, {
 				indicator_dot,
-				ui.text(timer_text, {
+				ui.text("REC " .. elapsed, {
 					key = "capture_rec_timer",
 					font_size = 11,
 					font_weight = "semibold",
 					font_family = "mono",
-					color = "status.danger",
+					color = "text.strong",
 				}),
 			}),
 		})
@@ -461,7 +441,7 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 		return nil
 	end
 
-	local panel_w = if type(panel_ctx.width) == "number" and panel_ctx.width > 200
+	local panel_w = if type(panel_ctx.width) == "number" and panel_ctx.width > 0
 		then panel_ctx.width
 		else 330
 	local row_w = panel_w
@@ -526,12 +506,12 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 							font_size = 13,
 							font_weight = "semibold",
 							font_family = "mono",
-							color = "status.danger",
+							color = "text.strong",
 						}),
 					}),
 					ui.text(meta, {
 						font_size = 11,
-						color = "text.muted",
+						color = "text.base",
 						ellipsize = true,
 					}),
 					ui.button({
@@ -569,7 +549,9 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 			ui.button({
 				key = "capture_btn_overlay",
 				label = "Select Area",
-				variant = "primary",
+				variant = "default",
+				bg = "accent.bg",
+				border_color = "border.accent",
 				width = half_w,
 				height = 32,
 				justify = "center",
@@ -604,8 +586,10 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 				height = 30,
 				justify = "center",
 				disabled = state.recording,
-				tooltip = "Open capture overlay in Video recording mode",
-				on_press = "open_overlay_video",
+				tooltip = if state.recording
+					then "Stop recording to select another area"
+					else "Open video capture overlay",
+				on_press = if state.recording then nil else "open_overlay_video",
 			}),
 			ui.button({
 				key = "capture_btn_record_screen",
@@ -717,7 +701,7 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 							font_size = 9,
 							font_weight = "semibold",
 							font_family = "mono",
-							color = if is_video then "accent.fg" else "text.muted",
+							color = "text.strong",
 						}),
 					}),
 					ui.text(item.filename, {
@@ -730,7 +714,7 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 					ui.text(sub, {
 						font_size = 10,
 						font_family = "mono",
-						color = "text.muted",
+						color = "text.base",
 					}),
 				})
 			)
@@ -766,7 +750,7 @@ function M.on_action(state: CaptureState, action_id: string, payload: JsonValue)
 		state.panel_open = false
 		pcall(shell.ui.close_panel, EXT_ID)
 		pcall(shell.capture.open_overlay, { mode = "screenshot" })
-	elseif action_id == "open_overlay_video" then
+	elseif action_id == "open_overlay_video" and not state.recording then
 		state.panel_open = false
 		pcall(shell.ui.close_panel, EXT_ID)
 		pcall(shell.capture.open_overlay, { mode = "video" })
@@ -833,8 +817,12 @@ function M.on_event(state: CaptureState, topic: string, payload: JsonValue): boo
 		end
 		sync_recording_timer(state)
 		return false
-	elseif topic == "pipewire.changed" then
-		return refresh_mic_level(state, payload)
+	elseif topic == "pipewire.changed" and recording_mic(state) then
+		local level = mic_level(if type(payload) == "table" then payload.mic_peak else nil)
+		if level ~= state.mic_level and (level == 0 or math.abs(level - state.mic_level) >= 0.03) then
+			state.mic_level = level
+			return true
+		end
 	end
 	return false
 end

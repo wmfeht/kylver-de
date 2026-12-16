@@ -11,7 +11,6 @@ type EmojiConfig = View.EmojiConfig
 type EmojiState = View.EmojiState
 
 local MODAL_ID = "kylver.emojis"
-local MAX_VISIBLE_ROWS = View.MAX_VISIBLE_ROWS
 
 local SYSTEM_DATA_PATHS: { string } = {
 	"/usr/share/kylver/emojis/emojis.json",
@@ -987,13 +986,7 @@ local function cycle_category(state: EmojiState, delta: number)
 	if count <= 1 then
 		return
 	end
-	local cur_idx = 1
-	for i, cat in ipairs(state.categories) do
-		if cat == state.active_category then
-			cur_idx = i
-			break
-		end
-	end
+	local cur_idx = table.find(state.categories, state.active_category) or 1
 	local next_idx = ((cur_idx - 1 + delta) % count) + 1
 	state.active_category = state.categories[next_idx]
 	state.query = ""
@@ -1029,9 +1022,9 @@ local function move_grid(state: EmojiState, dir: string)
 			state.selected = sel
 		end
 	elseif dir == "page_up" then
-		state.selected = math.max(1, sel - cols * MAX_VISIBLE_ROWS)
+		state.selected = math.max(1, sel - cols * state.page_rows)
 	elseif dir == "page_down" then
-		state.selected = math.min(count, sel + cols * MAX_VISIBLE_ROWS)
+		state.selected = math.min(count, sel + cols * state.page_rows)
 	elseif dir == "home" then
 		state.selected = 1
 	elseif dir == "end" then
@@ -1059,6 +1052,7 @@ function M.init(ctx: any): EmojiState
 		recents = {},
 		query = "",
 		selected = 0,
+		page_rows = 1,
 		loaded_path = "",
 		active_recents_path = "",
 		opened = false,
@@ -1092,7 +1086,7 @@ function M.on_config_changed(state: EmojiState, new_config: any)
 	end
 end
 
-function M.on_open(state: EmojiState, args: any, _modal_ctx: any): any
+function M.on_open(state: EmojiState, args: any, modal_ctx: any): any
 	local tbl: any = if type(args) == "table" then args else {}
 	local explicit_path = if type(tbl.emojis_path) == "string" then trim(tbl.emojis_path) else ""
 	local recents_override = if type(tbl.recents_path) == "string" then trim(tbl.recents_path) else ""
@@ -1103,6 +1097,7 @@ function M.on_open(state: EmojiState, args: any, _modal_ctx: any): any
 		then trim(tbl.category)
 		else "All"
 	state.selected = 1
+	state.page_rows = View.layout(state.config, modal_ctx).rows
 	state.opened = true
 
 	load_catalog(state, explicit_path, tbl.emojis)
@@ -1213,6 +1208,12 @@ function M.on_action(state: EmojiState, action_id: string, payload: any)
 				select_and_copy(state, idx)
 			end
 		end
+	elseif action_id == "cycle_category" and type(payload) == "table" then
+		if payload.direction == "left" or payload.direction == "up" then
+			cycle_category(state, -1)
+		elseif payload.direction == "right" or payload.direction == "down" then
+			cycle_category(state, 1)
+		end
 	elseif action_id == "select_category" then
 		if type(payload) == "table" and type(payload.category) == "string" then
 			state.active_category = payload.category
@@ -1258,7 +1259,10 @@ function M.render_bar(state: EmojiState, monitor_ctx: any): ViewNode
 end
 
 function M.render_modal(state: EmojiState, modal_ctx: any): ViewNode
-	return View.render_modal(state, modal_ctx)
+	local layout = View.layout(state.config, modal_ctx)
+	-- Page keys follow the latest rendered viewport after a resize or column change.
+	state.page_rows = layout.rows
+	return View.render_modal(state, modal_ctx, layout)
 end
 
 function M.on_ipc(state: EmojiState, action: string, args: any): any

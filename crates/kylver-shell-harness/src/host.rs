@@ -23,6 +23,9 @@ use super::{HarnessConfig, HarnessMode, LiveTreeState, ShellHarnessComponent};
 use crate::action_loop::HarnessActionLoop;
 use crate::fixtures::{FixtureProfile, apply_fixture, build_compositor_snapshot};
 
+#[cfg(test)]
+mod notifications;
+
 pub(super) fn service_hub(mode: HarnessMode) -> ServiceHub {
     if matches!(mode, HarnessMode::Live) {
         let live_hub = ServiceHub::new();
@@ -308,13 +311,13 @@ impl HostSetup {
         } = self;
         let snap = Arc::new(hub.snapshot());
         let start_menu = StartMenu::from_snapshot(&snap);
-        let toasts = NotificationToastSurface::new(hub.clone());
+        let toasts =
+            NotificationToastSurface::new(hub.clone()).with_bar_anchors(Arc::clone(&bar_anchors));
         let capture_hud = CaptureHudSurface::new();
         let telemetry = Arc::new(Mutex::new(json!({})));
 
         let pending_open_panel = config.open_panel.clone();
         let bar_mode = config.bar_mode;
-        let last_seen_revision = snap.revision;
 
         let live_state = LiveTreeState {
             hub: hub.clone(),
@@ -347,7 +350,7 @@ impl HostSetup {
             extension_load_errors: extensions.errors,
             pending_open_panel,
             pending_open_panel_delay_frames: 1,
-            last_seen_revision,
+            last_seen_revision: snap.revision,
             wallpaper_pixels,
             _ext_event_guard: extensions.event_guard,
         };

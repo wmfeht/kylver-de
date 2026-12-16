@@ -20,6 +20,15 @@ pub struct RuleMatchContext<'a> {
     pub summary: &'a str,
 }
 
+impl RuleMatchContext<'_> {
+    pub(super) fn first_match<'a>(
+        &self,
+        config: &'a NotificationsConfig,
+    ) -> Option<&'a NotificationRule> {
+        config.rules.iter().find(|rule| rule_matches(rule, self))
+    }
+}
+
 /// Outcome of evaluating delivery rules, DND, fullscreen quiet, and per-app mute lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuleDecision {
@@ -137,8 +146,8 @@ pub fn rule_matches(rule: &NotificationRule, ctx: &RuleMatchContext<'_>) -> bool
         })
 }
 
-/// Returns `true` when `app_name` or `desktop_entry` matches an entry in `muted_apps` (config or
-/// runtime).
+/// Configured mute patterns support globs. Runtime names come from senders
+/// and match literally after the same case and `.desktop` normalization.
 #[must_use]
 pub fn is_app_muted(
     config: &NotificationsConfig,
@@ -149,15 +158,19 @@ pub fn is_app_muted(
     let app = Identifier::new(app_name);
     let desktop = desktop_entry.map(Identifier::new);
 
-    let matches_key = |entry: &str| {
+    let configured = config.muted_apps.iter().any(|entry| {
         let key = Identifier::new(entry);
-        if key.stem.is_empty() {
-            return false;
-        }
         key.matches(&app) || desktop.as_ref().is_some_and(|de| key.matches(de))
-    };
-
-    config.muted_apps.iter().any(|m| matches_key(m)) || runtime_muted.iter().any(|m| matches_key(m))
+    });
+    configured
+        || runtime_muted.iter().any(|entry| {
+            let stem = strip_desktop_suffix(entry);
+            !stem.is_empty()
+                && (stem.eq_ignore_ascii_case(app.stem)
+                    || desktop
+                        .as_ref()
+                        .is_some_and(|de| stem.eq_ignore_ascii_case(de.stem)))
+        })
 }
 
 fn bypasses_quiet(
@@ -194,7 +207,7 @@ pub fn evaluate_rules(
     runtime_muted: &BTreeSet<String>,
     ctx: &RuleMatchContext<'_>,
 ) -> RuleDecision {
-    let matched = config.rules.iter().find(|r| rule_matches(r, ctx));
+    let matched = ctx.first_match(config);
     let effective_urgency = matched
         .and_then(|r| r.urgency_override)
         .unwrap_or(ctx.urgency);

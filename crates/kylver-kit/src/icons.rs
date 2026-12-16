@@ -321,6 +321,8 @@ define_icons! {
     Smile = "smile" => lucide_svg!(r#"<circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" x2="9.01" y1="9" y2="9"/><line x1="15" x2="15.01" y1="9" y2="9"/>"#),
     /// Theme color swatch book.
     SwatchBook = "swatch-book" => lucide_svg!(r#"<path d="M11 17a4 4 0 0 1-8 0V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2Z"/><path d="M16.7 13H19a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H7"/><path d="M 7 17h.01"/><path d="m11 8 2.3-2.3a2.4 2.4 0 0 1 3.404.004L18.6 7.6a2.4 2.4 0 0 1 .026 3.434L9.9 19.8"/>"#),
+    /// Recording indicator with a solid center and an open gap inside the ring.
+    Record = "record" => lucide_svg!(r#"<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3" fill="currentColor"/>"#),
 }
 
 /// Returns the standalone 24×24 Lucide SVG source string for `name`.

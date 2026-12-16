@@ -118,7 +118,7 @@ fn setup_multi_output_overview_state(display: &Display<KylverState>) -> (KylverS
     (state, secondary_id)
 }
 
-fn verify_overview_card_frame_sharing(host: &StageBSceneHost) -> Vec<DecorationSurfaceId> {
+fn verify_frameless_window_previews(host: &StageBSceneHost) {
     assert_eq!(
         (
             host.overview_section_plans.len(),
@@ -126,37 +126,14 @@ fn verify_overview_card_frame_sharing(host: &StageBSceneHost) -> Vec<DecorationS
         ),
         (3, 5)
     );
-    let card_frames: Vec<DecorationSurfaceId> = host
-        .overview_card_plans
-        .iter()
-        .filter_map(|p| p.frame.map(|(id, _, _, _, _)| id))
-        .collect();
+    assert!(host.overview_card_plans.iter().all(|p| p.frame.is_none()));
+    assert!(host.overview_card_plans[0].label.is_some());
     assert!(
-        card_frames.len() >= 4,
-        "expected visible card frames for WS1/WS2/Stash"
+        !host
+            .deco_view_ids
+            .keys()
+            .any(|id| matches!(id, DecorationSurfaceId::OverviewCardFrame(_)))
     );
-    let f_w1 = host.overview_card_plans[0].frame.expect("w1 frame").0;
-    let f_w2 = host.overview_card_plans[1].frame.expect("w2 frame").0;
-    let f_w3 = host.overview_card_plans[2].frame.expect("w3 frame").0;
-    assert_ne!(
-        f_w1, f_w2,
-        "selected and unselected card frames must differ"
-    );
-    assert_eq!(
-        f_w2, f_w3,
-        "identical unselected cards must share ONE GPU card frame surface"
-    );
-    if let Some(f_w4) = host
-        .overview_card_plans
-        .last()
-        .and_then(|p| p.frame.map(|(id, ..)| id))
-    {
-        assert_ne!(
-            f_w2, f_w4,
-            "stashed card frame must differ from normal card frame"
-        );
-    }
-    card_frames
 }
 
 fn verify_secondary_output_desktop_pose(
@@ -198,7 +175,6 @@ fn assert_overview_closed_cleanly(
     host: &mut StageBSceneHost,
     panel_host: &MemfdPanelHost,
     state: &mut KylverState,
-    card_frames: &[DecorationSurfaceId],
 ) {
     state.dispatch(Action::CloseOverview {
         mode: CloseOverviewMode::Cancel,
@@ -214,9 +190,6 @@ fn assert_overview_closed_cleanly(
         ),
         (true, true, true, true)
     );
-    for &surf_id in card_frames {
-        assert!(!host.has_decoration_backing(surf_id));
-    }
     assert_no_overview_gpu_surfaces(host);
 }
 
@@ -268,7 +241,7 @@ fn overview_v2_chrome_multi_output_gating_and_cleanup_on_close() {
     state.dispatch(Action::OverviewSelectWindow(w1));
     state.reconciler.reconcile(&state.core, 0.016);
     sync_decos(&mut host, &panel_host, &mut state);
-    let card_frames = verify_overview_card_frame_sharing(&host);
+    verify_frameless_window_previews(&host);
 
     let focused_rgba = render_overview_target_rgba(
         (&mut host, &mut state, &mut panel_host),
@@ -290,7 +263,7 @@ fn overview_v2_chrome_multi_output_gating_and_cleanup_on_close() {
     let sec_corner = pixel_at(&sec_rgba, 640, 4, 4);
     assert!(sec_corner[0] >= 235 && sec_corner[1] >= 235 && sec_corner[2] >= 235);
     verify_secondary_output_desktop_pose(&state, secondary_id, w_sec, &w_sec_desktop_pose);
-    assert_overview_closed_cleanly(&mut host, &panel_host, &mut state, &card_frames);
+    assert_overview_closed_cleanly(&mut host, &panel_host, &mut state);
 }
 
 fn add_labeled_window(state: &mut KylverState, app_id: &str, title: &str) -> WindowId {
@@ -492,7 +465,7 @@ fn overview_ghost_cards_render_png_icon_vector_fallback_lru_cap_and_evict_on_clo
     assert!(center_px[0] >= 230 && center_px[1] <= 30 && center_px[2] >= 195);
 
     verify_ghost_icon_cache_lru_cap(&mut host, panel_host.context(), dir.path());
-    assert_overview_closed_cleanly(&mut host, &panel_host, &mut state, &[]);
+    assert_overview_closed_cleanly(&mut host, &panel_host, &mut state);
 }
 
 #[test]

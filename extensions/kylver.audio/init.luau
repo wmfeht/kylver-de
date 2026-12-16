@@ -82,9 +82,12 @@ local function compute_fingerprint(state: AudioState): string
 		table.insert(
 			parts,
 			string.format(
-				"%d|%s|%d|%s|%s",
+				"%d|%s|%s|%s|%s|%d|%s|%s",
 				s.id,
+				s.name,
 				s.description,
+				s.active_port or "",
+				s.profile or "",
 				s.volume_pct,
 				if s.muted then "1" else "0",
 				if s.is_default then "1" else "0"

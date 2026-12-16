@@ -11,10 +11,39 @@ use kylver_services::notifications::{
     match_notification_window_id,
 };
 use kylver_shell_core::{ComponentHost, ShellAction};
-use rune::{Color, Cursor, El, Pixels, SurfaceFit, TextStyle, Tx, col, el, row, spacer, text};
+use rune::{
+    Color, Cursor, El, Pixels, Span, SurfaceFit, TextStyle, Tx, col, el, row, spacer, text,
+};
+
+const PADDING: f32 = 12.0;
+const GAP: f32 = 4.0;
+const CLOSE_SIZE: f32 = 22.0;
+const SUMMARY_LINES: usize = 2;
+const BODY_LINES: usize = 3;
+const ACTION_PADDING: f32 = 4.0;
+const PROGRESS_HEIGHT: f32 = 5.0;
+const THUMBNAIL: f32 = 34.0;
+const CARD_GAP: f32 = 10.0;
+const RAIL_WIDTH: f32 = 3.0;
+const ACTION_GAP: f32 = 6.0;
+const ACTION_MIN_WIDTH: f32 = 38.0;
+
+fn preview_style(style: TextStyle, scale: f32) -> TextStyle {
+    let style = scale_text_style(style, scale);
+    style.lh((style.size * 1.25).max(style.line_height).ceil())
+}
+
+fn actions(toast: &ActiveToast) -> impl Iterator<Item = &NotificationAction> {
+    toast
+        .record
+        .actions
+        .iter()
+        .filter(|a| a.key != "default" && !a.label.trim().is_empty())
+        .take(3)
+}
 
 fn thumbnail(px: &Pixels, look: &KylverLook) -> El {
-    el().size(34.0, 34.0)
+    el().size(THUMBNAIL, THUMBNAIL)
         .clip_rounded(look.round(8.0))
         .pixels_fit(px, SurfaceFit::Fill)
 }
@@ -55,14 +84,107 @@ impl NotificationToastSurface {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct ToastRenderer<'a> {
     pub(super) surface: &'a NotificationToastSurface,
     pub(super) look: &'a KylverLook,
     pub(super) panel_style: PanelStyle,
+    pub(super) compact: bool,
 }
 
 impl ToastRenderer<'_> {
-    pub(super) fn render_card(&self, toast: &ActiveToast, width: f32, pause_on_hover: bool) -> El {
+    fn small(&self) -> TextStyle {
+        preview_style(self.look.kit.ty.small, self.panel_style.font_scale)
+    }
+
+    fn medium(&self) -> TextStyle {
+        preview_style(self.look.kit.ty.small_medium, self.panel_style.font_scale)
+    }
+
+    fn headline(&self) -> TextStyle {
+        preview_style(TextStyle::new(12.5, 600.0), self.panel_style.font_scale)
+    }
+
+    fn preview_lines(&self, normal: usize) -> usize {
+        if self.compact { 1 } else { normal }
+    }
+
+    fn group_min_width(&self, group: &[&ActiveToast]) -> f32 {
+        let count = actions(group[0]).count();
+        let action_width =
+            count as f32 * ACTION_MIN_WIDTH + count.saturating_sub(1) as f32 * ACTION_GAP;
+        let icon = if self.compact {
+            0.0
+        } else {
+            THUMBNAIL + CARD_GAP
+        };
+        2.0 * PADDING + CARD_GAP + RAIL_WIDTH + icon + action_width.max(96.0)
+    }
+
+    // Only shorten previews for groups that cannot fit even an empty stack.
+    pub(super) fn fit_group(
+        self,
+        group: &[&ActiveToast],
+        width: f32,
+        height: f32,
+    ) -> Option<(Self, f32)> {
+        let compact = Self {
+            compact: true,
+            ..self
+        };
+        [self, compact].into_iter().find_map(|layout| {
+            let needed = layout.group_height(group);
+            (width >= layout.group_min_width(group) && needed <= height).then_some((layout, needed))
+        })
+    }
+
+    // Reserve the full wrapped preview before creating any interactive nodes.
+    // Rune can use fewer lines, but never needs to squeeze out the action row.
+    fn group_height(&self, group: &[&ActiveToast]) -> f32 {
+        let toast = group[0];
+        let rec = &toast.record;
+        let mut height = CLOSE_SIZE.max(self.medium().line_height);
+        if !rec.summary.is_empty() {
+            height += GAP + self.preview_lines(SUMMARY_LINES) as f32 * self.headline().line_height;
+        }
+        if !rec.body_spans.is_empty() || !rec.body_plain.is_empty() {
+            height += GAP + self.preview_lines(BODY_LINES) as f32 * self.small().line_height;
+        }
+        if rec.overlay.value.is_some() {
+            height += GAP + 2.0 + PROGRESS_HEIGHT;
+        }
+        if actions(toast).next().is_some() {
+            height += GAP * 2.0 + ACTION_PADDING * 2.0 + self.medium().line_height;
+        }
+        height = height.max(THUMBNAIL) + PADDING * 2.0;
+        if group.len() > 1 {
+            height += GAP + self.small().line_height;
+        }
+        height
+    }
+
+    pub(super) fn render_group(&self, group: &[&ActiveToast], width: f32, pause: bool) -> El {
+        let toast = group[0];
+        let extra = group.len() - 1;
+        let card = self.render_card(toast, width, pause);
+        if extra == 0 {
+            return card;
+        }
+        let caption = format!("+{extra} more from {}", toast.record.display_source());
+        col().w(width).gap(GAP).child(card).child(
+            row().w_full().px(10.0).justify_end().child(
+                text(&caption)
+                    .key(format!("toast-caption-{}", toast.id()))
+                    .font(self.small())
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate()
+                    .color(self.look.text_muted),
+            ),
+        )
+    }
+
+    fn render_card(&self, toast: &ActiveToast, width: f32, pause_on_hover: bool) -> El {
         let look = self.look;
         let rec = &toast.record;
         let toast_id = rec.id;
@@ -76,9 +198,8 @@ impl ToastRenderer<'_> {
         };
 
         let content_col = self.content(toast, accent_color);
-        let leading_icon = self.surface.render_toast_icon(toast, look, accent_color);
 
-        let accent_rail = el().w(3.0).h(32.0).radius(1.5).fill(accent_color);
+        let accent_rail = el().w(RAIL_WIDTH).h(32.0).radius(1.5).fill(accent_color);
 
         let hub_invoke = self.surface.hub.clone();
         let active_decoration = look.active_panel_decoration();
@@ -88,8 +209,8 @@ impl ToastRenderer<'_> {
             .role("alert")
             .label(&rec.summary)
             .w(width)
-            .padding(12.0)
-            .gap(10.0)
+            .padding(PADDING)
+            .gap(CARD_GAP)
             .items_start()
             .radius(toast_radius)
             .fill(card_fill)
@@ -98,9 +219,11 @@ impl ToastRenderer<'_> {
                 let target = hub_invoke.notifications().invoke(Some(toast_id), None);
                 finish_invocation(host, &hub_invoke, target);
             })
-            .child(accent_rail)
-            .child(leading_icon)
-            .child(content_col);
+            .child(accent_rail);
+        if !self.compact {
+            card = card.child(self.surface.render_toast_icon(toast, look, accent_color));
+        }
+        card = card.child(content_col);
 
         if let Some(dec) = active_decoration {
             if look.effects.panel_border
@@ -139,7 +262,6 @@ impl ToastRenderer<'_> {
     }
 
     fn header(&self, toast: &ActiveToast) -> El {
-        let (look, panel_style) = (self.look, self.panel_style);
         let rec = &toast.record;
         let toast_id = rec.id;
         let header_source = rec.display_source();
@@ -151,11 +273,10 @@ impl ToastRenderer<'_> {
             .gap(6.0)
             .child(
                 text(header_source)
-                    .font(scale_text_style(
-                        look.kit.ty.small_medium,
-                        panel_style.font_scale,
-                    ))
-                    .color(look.text_muted)
+                    .font(self.medium())
+                    .shrink()
+                    .min_w(0.0)
+                    .color(self.look.text_muted)
                     .truncate(),
             )
             .child(spacer())
@@ -168,7 +289,8 @@ impl ToastRenderer<'_> {
         el().key(format!("toast-close-{toast_id}"))
             .role("button")
             .label("Dismiss notification")
-            .size(22.0, 22.0)
+            .size(CLOSE_SIZE, CLOSE_SIZE)
+            .min_w(CLOSE_SIZE)
             .items_center()
             .justify_center()
             .radius(resolve_pill_radius(11.0, panel_style.corner_radius))
@@ -183,33 +305,33 @@ impl ToastRenderer<'_> {
     }
 
     fn content(&self, toast: &ActiveToast, accent_color: Color) -> El {
-        let (look, panel_style) = (self.look, self.panel_style);
         let rec = &toast.record;
         let header_row = self.header(toast);
-        let mut content_col = col().grow(1.0).min_w(0.0).gap(4.0).child(header_row);
+        let mut content_col = col()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .gap(GAP)
+            .child(header_row);
 
         if !rec.summary.is_empty() {
             content_col = content_col.child(
                 text(&rec.summary)
-                    .font(scale_text_style(
-                        TextStyle::new(12.5, 600.0),
-                        panel_style.font_scale,
-                    ))
-                    .color(look.text_strong)
-                    .wrap(),
+                    .font(self.headline())
+                    .color(self.look.text_strong)
+                    .wrap()
+                    .max_lines(self.preview_lines(SUMMARY_LINES)),
             );
         }
 
-        if !rec.body_spans.is_empty() {
-            content_col = content_col.child(render_markup_body(
-                &rec.body_spans,
-                &rec.body_plain,
-                look,
-                panel_style.font_scale,
-            ));
-        } else if !rec.body_plain.is_empty() {
-            content_col =
-                content_col.child(plain_body(&rec.body_plain, look, panel_style.font_scale));
+        if !rec.body_spans.is_empty() || !rec.body_plain.is_empty() {
+            content_col = content_col.child(
+                render_markup_body(&rec.body_spans, &rec.body_plain, self.look)
+                    .font(self.small())
+                    .color(self.look.text_base)
+                    .wrap()
+                    .max_lines(self.preview_lines(BODY_LINES)),
+            );
         }
 
         if let Some(progress_val) = rec.overlay.value {
@@ -225,22 +347,26 @@ impl ToastRenderer<'_> {
         let (look, panel_style) = (self.look, self.panel_style);
         let frac = (progress_val.clamp(0, 100) as f32) / 100.0;
         let bar_r = resolve_pill_radius(3.0, panel_style.corner_radius);
-        let mut fill_row = row().w_full().min_w(0.0).h(5.0).clip_rounded(bar_r);
+        let mut fill_row = row()
+            .w_full()
+            .min_w(0.0)
+            .h(PROGRESS_HEIGHT)
+            .clip_rounded(bar_r);
         if frac > 0.0 {
             fill_row = fill_row.child(
                 el().grow(frac)
                     .min_w(0.0)
-                    .h(5.0)
+                    .h(PROGRESS_HEIGHT)
                     .radius(bar_r)
                     .fill(accent_color),
             );
         }
         if frac < 1.0 {
-            fill_row = fill_row.child(el().grow(1.0 - frac).min_w(0.0).h(5.0));
+            fill_row = fill_row.child(el().grow(1.0 - frac).min_w(0.0).h(PROGRESS_HEIGHT));
         }
         el().key(format!("toast-progress-{toast_id}"))
             .w_full()
-            .h(5.0)
+            .h(PROGRESS_HEIGHT)
             .mt(2.0)
             .radius(bar_r)
             .fill(look.fill.muted)
@@ -248,20 +374,11 @@ impl ToastRenderer<'_> {
     }
 
     fn actions(&self, toast: &ActiveToast) -> Option<El> {
-        let rec = &toast.record;
-        let toast_id = rec.id;
-        let visible_actions: Vec<_> = rec
-            .actions
-            .iter()
-            .filter(|a| a.key != "default" && !a.label.trim().is_empty())
-            .take(3)
-            .collect();
-        if visible_actions.is_empty() {
-            return None;
-        }
-        let mut actions_row = row().w_full().gap(6.0).mt(4.0);
-        for act in visible_actions {
-            actions_row = actions_row.child(self.action_pill(toast_id, act));
+        let mut visible = actions(toast).peekable();
+        visible.peek()?;
+        let mut actions_row = row().w_full().gap(ACTION_GAP).mt(GAP);
+        for act in visible {
+            actions_row = actions_row.child(self.action_pill(toast.id(), act));
         }
         Some(actions_row)
     }
@@ -274,7 +391,9 @@ impl ToastRenderer<'_> {
             .role("button")
             .label(&act.label)
             .px(10.0)
-            .py(4.0)
+            .py(ACTION_PADDING)
+            .shrink()
+            .min_w(ACTION_MIN_WIDTH)
             .radius(resolve_panel_radius(
                 look.round(6.0),
                 panel_style.corner_radius,
@@ -292,10 +411,10 @@ impl ToastRenderer<'_> {
             })
             .child(
                 text(&act.label)
-                    .font(scale_text_style(
-                        look.kit.ty.small_medium,
-                        panel_style.font_scale,
-                    ))
+                    .font(self.medium())
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate()
                     .color(look.text_strong),
             )
     }
@@ -327,46 +446,24 @@ fn has_markup(s: &MarkupSpan) -> bool {
     s.bold || s.italic || s.underline || s.link.is_some()
 }
 
-fn plain_body(body: &str, look: &KylverLook, font_scale: f32) -> El {
-    text(body)
-        .font(scale_text_style(look.kit.ty.small, font_scale))
-        .color(look.text_base)
-        .wrap()
-}
-
-fn render_markup_body(
-    spans: &[MarkupSpan],
-    plain_fallback: &str,
-    look: &KylverLook,
-    font_scale: f32,
-) -> El {
-    let has_rich = spans.iter().any(has_markup);
-    if !has_rich {
-        return plain_body(plain_fallback, look, font_scale);
+fn render_markup_body(spans: &[MarkupSpan], plain_fallback: &str, look: &KylverLook) -> El {
+    if !spans.iter().any(has_markup) {
+        return text(plain_fallback);
     }
-
-    let mut line = row().w_full().gap(2.0);
+    // Wrap the whole message as one paragraph, not a row of unbounded fragments.
+    let mut body = String::new();
+    let mut styles = Vec::new();
     for span in spans {
-        if span.text.is_empty() {
-            continue;
+        let start = body.len();
+        body.push_str(&span.text);
+        if has_markup(span) {
+            let mut style = Span::new(start, body.len());
+            style.weight = span.bold.then_some(700.0);
+            style.italic = span.italic;
+            style.color = span.link.as_ref().map(|_| look.text_accent);
+            style.underline = span.underline.then_some(look.text_base);
+            styles.push(style);
         }
-        line = line.child(render_span(span, look, font_scale));
     }
-    line
-}
-
-fn render_span(span: &MarkupSpan, look: &KylverLook, font_scale: f32) -> El {
-    let mut style = scale_text_style(look.kit.ty.small, font_scale);
-    if span.bold {
-        style.weight = 700.0;
-    }
-    if span.italic {
-        style.italic = true;
-    }
-    let color = if span.link.is_some() {
-        look.text_accent
-    } else {
-        look.text_base
-    };
-    text(&span.text).font(style).color(color)
+    text(body).spans(styles)
 }

@@ -77,6 +77,7 @@ fn footer_left_block(state: &StartMenuState, look: &KylverLook) -> El {
                 )
                 .child(
                     text(legend)
+                        .key("startmenu-footer-hint")
                         .font(scaled_font(look, kit.ty.small))
                         .color(kit.c.text_weak)
                         .truncate(),

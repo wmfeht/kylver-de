@@ -4,6 +4,133 @@ use kylver_services::ServicePaths;
 use kylver_shell_core::{PopupCoordinator, RealHostBridge};
 use rune::render::KIND_IMAGE;
 
+const WP: &str = "luau:kylver.wallpaper-picker:wp-";
+
+#[test]
+fn empty_wallpaper_hint_wraps_both_paths_inside_the_panel() {
+    let hub = ServiceHub::offline();
+    let size = (360.0, 720.0);
+    let (mut harness, _bridge, _rx) = wallpaper_harness(&hub, size);
+    harness.open_modal(&["kylver.wallpaper-picker".into()]);
+    harness.step(1.0 / 60.0);
+    harness.settle_and_step();
+
+    let panel = harness.element_rect(&format!("{WP}empty-state"));
+    assert_centered_in_viewport("empty wallpaper panel", panel, size, 1.0);
+    let [x, y, w, h] = harness.element_rect(&format!("{WP}empty-hint"));
+    assert!(x > panel[0] && x + w < panel[0] + panel[2]);
+    assert!(h > 20.0 && y + h <= harness.element_rect(&format!("{WP}empty-close"))[1]);
+    let tree = harness.runtime.runtime().a11y_json();
+    for path in ["~/.config/kylver/wallpapers", "~/Pictures/Wallpapers"] {
+        assert!(tree.contains(path), "missing {path}: {tree}");
+    }
+    hub.stop();
+}
+
+fn click_dot(harness: &mut ModalLayoutHarness, index: usize) {
+    let [x, y, w, h] = harness.element_rect(&format!("{WP}dot:{index}"));
+    harness.click(x + w / 2.0, y + h / 2.0);
+    harness.settle_and_step();
+}
+
+fn check_selected_preview(harness: &ModalLayoutHarness, size: (f32, f32), index: usize) {
+    let root = harness.element_rect(&format!("{WP}picker-root"));
+    assert_centered_in_viewport("wallpaper carousel", root, size, 1.0);
+    assert!(root[2] <= size.0 * 0.94 + 1.0 && root[3] <= size.1 * 0.85 + 1.0);
+    let [sx, sy, sw, sh] = harness.element_rect(&format!("{WP}carousel-stage"));
+    let [x, y, w, h] =
+        harness.element_rect(&format!("{WP}card:/nonexistent/wallpaper-{index}.png"));
+    assert!(x > sx && x + w < sx + sw, "card {x}+{w} in stage {sx}+{sw}");
+    assert!((x + w / 2.0 - size.0 / 2.0).abs() <= 1.0);
+    assert!((w * 9.0 / 16.0 - h).abs() < 1.0 && y >= sy && y + h <= sy + sh);
+    let [rx, ry, rw, rh] = harness.element_rect(&format!("{WP}dot-rail"));
+    assert!((rx + rw / 2.0 - size.0 / 2.0).abs() <= 1.0);
+    assert!(ry >= sy + sh && rh > 0.0 && ry + rh <= root[1] + root[3] + 1.0);
+}
+
+#[test]
+fn compact_wallpaper_picker_fits_preview_and_navigable_rail() {
+    let hub = ServiceHub::offline();
+    for size in [(400.0, 720.0), (1280.0, 360.0), (320.0, 240.0)] {
+        let mut harness = compact_picker(&hub, size, &["kylver.wallpaper-picker".into()]);
+        check_selected_preview(&harness, size, 3);
+        click_dot(&mut harness, 5);
+        check_selected_preview(&harness, size, 5);
+    }
+    hub.stop();
+}
+
+#[test]
+fn wallpaper_controls_identify_selection_separately_from_applied_background() {
+    let hub = ServiceHub::offline();
+    let mut harness = compact_picker(&hub, (1280.0, 360.0), &["kylver.wallpaper-picker".into()]);
+    click_dot(&mut harness, 5);
+    let tree = harness.runtime.runtime().a11y_json();
+    for (key, label) in [
+        (
+            "card:/nonexistent/wallpaper-5.png",
+            "Apply Wallpaper 5, 5 of 5, selected",
+        ),
+        (
+            "card:/nonexistent/wallpaper-3.png",
+            "Select Wallpaper 3, 3 of 5, not selected, applied",
+        ),
+        ("dot-active", "Wallpaper 5, 5 of 5, selected"),
+        ("dot:3", "Go to Wallpaper 3, 3 of 5, not selected, applied"),
+    ] {
+        let info = harness.element_info(&format!("{WP}{key}"));
+        assert_eq!(info.label.as_deref(), Some(label), "{key}");
+        assert!(tree.contains(&format!("\"{label}\"")), "missing {label}");
+    }
+    hub.stop();
+}
+
+#[test]
+fn wallpaper_images_fade_at_both_stage_edges_and_keep_rounded_corners() {
+    let tmp = TempDir::new().expect("tempdir");
+    let dir = tmp.path().join("config/wallpapers");
+    std::fs::create_dir_all(&dir).expect("create wallpaper directory");
+    for (name, color) in [
+        ("1-red", [255, 0, 0, 255]),
+        ("2-lime", [0, 255, 0, 255]),
+        ("3-mint", [0, 255, 128, 255]),
+        ("4-blue", [0, 0, 255, 255]),
+    ] {
+        image::RgbaImage::from_pixel(160, 90, image::Rgba(color))
+            .save(dir.join(format!("{name}.png")))
+            .expect("save solid wallpaper");
+    }
+    let hub = ServiceHub::with_paths(ServicePaths::in_dir(tmp.path()));
+    let (mut harness, _bridge, _rx) = wallpaper_harness(&hub, (1440.0, 900.0));
+    harness.open_modal(&["kylver.wallpaper-picker".into()]);
+    harness.step(1.0 / 60.0);
+    harness.settle_and_step();
+    check_wallpaper_pixels(&harness, &dir.join("1-red.png"), 0, |w, dx| w - dx);
+    click_dot(&mut harness, 4);
+    check_wallpaper_pixels(&harness, &dir.join("4-blue.png"), 2, |_, dx| dx);
+    hub.stop();
+}
+
+fn check_wallpaper_pixels(
+    harness: &ModalLayoutHarness,
+    path: &std::path::Path,
+    channel: usize,
+    from_edge: impl Fn(f32, f32) -> f32,
+) {
+    let rgba = rasterize_modal_rgba(harness, 1440, 900);
+    let sample = |x: f32, y: f32, c: usize| rgba[(y as usize * 1440 + x as usize) * 4 + c];
+    let path = path.canonicalize().expect("canonical wallpaper path");
+    let [x, y, w, h] = harness.element_rect(&format!("{WP}card:{}", path.display()));
+    let mid = y + h / 2.0;
+    assert!(sample(x + w / 2.0, mid, channel) > 230);
+    assert!(sample(x, y, channel) < 150, "square image corner");
+
+    // The two middle wallpapers are green. Sample them from the outer edge inward.
+    let [left, _, width, _] = harness.element_rect(&format!("{WP}carousel-stage"));
+    let green = [4.0, 44.0, 90.0].map(|dx| sample(left + from_edge(width, dx), mid, 1));
+    assert!(green[0] < green[1] && green[1] < green[2], "{green:?}");
+}
+
 /// Rasterizes the live `CpuPanelRuntime` scene through Rune's CPU reference painter
 /// (`rune::render::cpu_boot::paint`, which samples `runtime.images`) and returns tightly
 /// packed RGBA8 pixels `(width * height * 4)`.
@@ -199,12 +326,14 @@ fn wait_for_thumbnails(hub: &ServiceHub, rx: &mpsc::Receiver<ShellAction>) {
     );
 }
 
-#[test]
-fn wallpaper_picker_discovers_thumbnails_fallbacks_and_renders_vivid_wallpaper_pixels() {
-    let tmp = TempDir::new().expect("tempdir");
-    let paths = ServicePaths::in_dir(tmp.path());
-    let (small_wp, large_wp) = write_wallpapers(&tmp);
-    let hub = ServiceHub::with_paths(paths);
+fn wallpaper_harness(
+    hub: &ServiceHub,
+    size: (f32, f32),
+) -> (
+    ModalLayoutHarness,
+    Arc<RealHostBridge>,
+    mpsc::Receiver<ShellAction>,
+) {
     let active_modal = ActiveModalState::new();
     let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
     let (tx, rx) = mpsc::channel();
@@ -232,16 +361,29 @@ fn wallpaper_picker_discovers_thumbnails_fallbacks_and_renders_vivid_wallpaper_p
         LuauModalSurface::new(Arc::clone(&exts), active_modal.clone(), dispatcher.clone());
     let mut snap = hub.snapshot();
     snap.theme.tokens.motion.animations_enabled = false;
-    let output = kylver_shell_core::OutputInfo::new(1, "DP-1", 1280.0, 720.0, 1.0, 60_000);
+    let output = kylver_shell_core::OutputInfo::new(1, "DP-1", size.0, size.1, 1.0, 60_000);
     let ctx = SurfaceContext::new(
         LUAU_MODAL_SURFACE_ID,
         Arc::new(snap),
         Some(output),
-        (1280.0, 720.0),
+        size,
         1.0,
         true,
     );
-    let mut harness = ModalLayoutHarness::new(surface, ctx, dispatcher);
+    (
+        ModalLayoutHarness::new(surface, ctx, dispatcher),
+        bridge,
+        rx,
+    )
+}
+
+#[test]
+fn wallpaper_picker_discovers_thumbnails_fallbacks_and_renders_vivid_wallpaper_pixels() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = ServicePaths::in_dir(tmp.path());
+    let (small_wp, large_wp) = write_wallpapers(&tmp);
+    let hub = ServiceHub::with_paths(paths);
+    let (mut harness, bridge, rx) = wallpaper_harness(&hub, (1280.0, 720.0));
 
     let _reader = open_wallpaper_picker(&mut harness);
     assert_magenta_card(&harness, &small_wp);

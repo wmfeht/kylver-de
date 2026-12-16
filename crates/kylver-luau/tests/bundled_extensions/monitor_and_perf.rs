@@ -199,6 +199,31 @@ fn assert_perf_bar(mgr: &mut ExtensionManager, mon_ctx: &MonitorCtx) {
     );
 }
 
+#[test]
+fn perf_single_metric_keeps_its_name_and_unit_after_config_changes() {
+    let mut mgr = bundled_manager(Arc::new(RealisticMockHostBridge::default()));
+    assert!(mgr.discover_and_load().is_empty());
+    let horizontal = default_test_monitor_ctx(false);
+    assert_perf_bar(&mut mgr, &horizontal);
+    let vertical = MonitorCtx {
+        vertical: true,
+        bar_position: "left".to_owned(),
+        bar_thickness: 32.0,
+        ..default_test_monitor_ctx(false)
+    };
+    for ctx in [horizontal, vertical] {
+        for (disabled, expected) in [("show_fps", "CPU 3.4%"), ("show_cpu", "144 FPS")] {
+            mgr.on_config_changed("kylver.perf", json!({ (disabled): false }))
+                .expect("change perf settings");
+            let bar = mgr.render_bar("kylver.perf", &ctx).expect("single metric");
+            assert_eq!(texts_in(&bar).join(" ").replace('\n', " "), expected);
+        }
+        mgr.on_config_changed("kylver.perf", json!({"show_cpu": false, "show_fps": false}))
+            .expect("disable both metrics");
+        assert!(mgr.render_bar("kylver.perf", &ctx).is_none());
+    }
+}
+
 fn assert_monitor_controls(mgr: &mut ExtensionManager, mon_ctx: &MonitorCtx) {
     // 2. kylver.monitor renders bar icon + panel with Scale, Resolution, Refresh Rate, Arrangement.
     let monitor_bar = mgr

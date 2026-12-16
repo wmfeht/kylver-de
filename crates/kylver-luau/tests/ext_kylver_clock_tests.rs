@@ -191,6 +191,7 @@ fn default_monitor_ctx() -> MonitorCtx {
         scale: 1.0,
         bar_position: "top".to_owned(),
         bar_thickness: 32.0,
+        available_bar_span: None,
         font_scale: 1.0,
         vertical: false,
         panel_open: false,
@@ -907,11 +908,13 @@ fn preserves_bar_format_cycling_vertical_rendering_and_toggle_seconds() {
     let bar0 = render_bar_ok(&mut mgr, &mon);
     assert_eq!(first_text(&bar0).as_deref(), Some("Wed Dec 10  09:42"));
 
-    // Vertical bar splits HH\nMM
+    // Each vertical line is measured and centered independently.
     let mut mon_vert = mon.clone();
     mon_vert.vertical = true;
     let bar_vert = render_bar_ok(&mut mgr, &mon_vert);
-    assert_eq!(first_text(&bar_vert).as_deref(), Some("09\n42"));
+    let mut lines = Vec::new();
+    collect_texts(&bar_vert, &mut lines);
+    assert_eq!(lines, ["09", "42"]);
 
     // Secondary-click action `cycle_mode`: date_time -> time_only -> iso_date_time -> date_time
     dispatch_ok(&mut mgr, "cycle_mode", Value::Null);

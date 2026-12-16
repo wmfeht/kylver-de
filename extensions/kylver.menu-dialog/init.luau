@@ -15,7 +15,10 @@ local Confirm = require("./confirm")
 type ConfirmState = Confirm.ConfirmState
 
 local MODAL_ID = "kylver.menu-dialog"
-local MAX_VISIBLE_ROWS = 12
+local PAGE_STEP = 12
+-- Ordinary lists use Rune scrolling. Keep larger trees well below the 16,384-node
+-- sandbox limit even when each result includes a heading, badge and description.
+local NATIVE_SCROLL_ROWS = 256
 local CONFIRM_TICK_TOPIC = "menu_dialog.confirm_tick"
 
 export type SelectOption = {
@@ -55,6 +58,9 @@ export type DialogState = {
 	password: boolean,
 	width: number,
 	max_height: number,
+	open_generation: number,
+	first_row: number,
+	page_size: number,
 
 	-- Select mode state
 	options: { SelectOption },
@@ -932,6 +938,7 @@ local function parse_on_change(raw: any): { string }
 end
 
 local function rebuild_filtered(state: DialogState)
+	state.first_row = 1
 	local q = string.lower(trim(state.query))
 
 	if state.mode == "select" then
@@ -1143,6 +1150,20 @@ local function current_list_count(state: DialogState): number
 	return #state.filtered_options
 end
 
+local function list_window(state: DialogState, total: number): (number, number, ActionRef?)
+	if total <= NATIVE_SCROLL_ROWS then
+		return 1, total, nil
+	end
+	return state.first_row, state.first_row + state.page_size - 1, "window_wheel"
+end
+
+local function reveal_selection(state: DialogState)
+	if current_list_count(state) > NATIVE_SCROLL_ROWS then
+		local selected = state.selected_index
+		state.first_row = math.clamp(state.first_row, selected - state.page_size + 1, selected)
+	end
+end
+
 local function move_selection(state: DialogState, delta: number)
 	local count = current_list_count(state)
 	if count == 0 then
@@ -1214,6 +1235,9 @@ function M.init(_ctx: any): DialogState
 		password = false,
 		width = 460,
 		max_height = 460,
+		open_generation = 0,
+		first_row = 1,
+		page_size = PAGE_STEP,
 		options = {},
 		filtered_options = {},
 		selected_index = 0,
@@ -1235,7 +1259,7 @@ function M.init(_ctx: any): DialogState
 	}
 end
 
-function M.on_open(state: DialogState, args: any, _modal_ctx: any): any
+function M.on_open(state: DialogState, args: any, modal_ctx: any): any
 	-- Cancel any pending countdown timer and settle any prior unsettled request first.
 	cancel_confirm_timer(state)
 	if not state.request_settled then
@@ -1249,6 +1273,9 @@ function M.on_open(state: DialogState, args: any, _modal_ctx: any): any
 	state.mode = mode
 	state.query = ""
 	state.selected_index = 1
+	-- The shell bridge can reuse its generation when replacing a visible request.
+	-- Give every opening fresh scroll keys, even when the mode and options match.
+	state.open_generation += 1
 
 	local default_prompt = if mode == "input"
 		then "Input"
@@ -1273,6 +1300,13 @@ function M.on_open(state: DialogState, args: any, _modal_ctx: any): any
 		then math.floor(tbl.maxHeight)
 		elseif type(tbl.max_height) == "number" and tbl.max_height > 0 then math.floor(tbl.max_height)
 		else 460
+
+	-- Reserve room for two lines per row, plus a category heading per binding.
+	local scale = if type(modal_ctx) == "table" and type(modal_ctx.font_scale) == "number"
+		then modal_ctx.font_scale
+		else 1
+	local row_height = if mode == "keybindings" then 36 + 46 * scale else 24 + 32 * scale
+	state.page_size = math.clamp(math.floor(state.max_height / row_height), 1, PAGE_STEP)
 
 	local sel_file = tbl.selectionFile or tbl.selection_file
 	local done_file = tbl.doneFile or tbl.done_file
@@ -1362,7 +1396,7 @@ function M.on_event(state: DialogState, topic: string, payload: any): boolean
 	return true
 end
 
-function M.on_key(state: DialogState, ev: any): boolean
+local function handle_key(state: DialogState, ev: any): boolean
 	if type(ev) ~= "table" then
 		return false
 	end
@@ -1436,6 +1470,7 @@ function M.on_key(state: DialogState, ev: any): boolean
 	end
 
 	-- Select & Keybindings modes
+	local page = if current_list_count(state) > NATIVE_SCROLL_ROWS then state.page_size else PAGE_STEP
 	if key == "Up" or key == "ArrowUp" then
 		move_selection(state, -1)
 		return true
@@ -1443,10 +1478,10 @@ function M.on_key(state: DialogState, ev: any): boolean
 		move_selection(state, 1)
 		return true
 	elseif key == "PageUp" then
-		move_selection(state, -MAX_VISIBLE_ROWS)
+		move_selection(state, -page)
 		return true
 	elseif key == "PageDown" then
-		move_selection(state, MAX_VISIBLE_ROWS)
+		move_selection(state, page)
 		return true
 	elseif key == "Home" then
 		local count = current_list_count(state)
@@ -1496,6 +1531,20 @@ function M.on_key(state: DialogState, ev: any): boolean
 	return false
 end
 
+-- Reveal the cursor on keyboard input only, so wheel scrolling can browse away from it.
+function M.on_key(state: DialogState, ev: any): (boolean, string?)
+	local handled = handle_key(state, ev)
+	if handled and state.opened and state.selected_index > 0 then
+		reveal_selection(state)
+		if state.mode == "select" then
+			return true, "menu-opt-row:" .. tostring(state.selected_index)
+		elseif state.mode == "keybindings" then
+			return true, "menu-kb-row:" .. tostring(state.selected_index)
+		end
+	end
+	return handled, nil
+end
+
 function M.on_action(state: DialogState, action_id: string, payload: any)
 	if action_id == "cancel" or action_id == "confirm_cancel" then
 		cancel_and_close(state, "escape")
@@ -1503,6 +1552,11 @@ function M.on_action(state: DialogState, action_id: string, payload: any)
 		execute_confirm(state)
 	elseif action_id == "submit" then
 		submit_current(state)
+	elseif action_id == "window_wheel" then
+		local total = current_list_count(state)
+		if total > NATIVE_SCROLL_ROWS and type(payload) == "table" and type(payload.steps_y) == "number" then
+			state.first_row = math.clamp(state.first_row - payload.steps_y, 1, total - state.page_size + 1)
+		end
 	elseif action_id == "select_row" then
 		if type(payload) == "table" and type(payload.index) == "number" then
 			local idx = math.floor(payload.index)
@@ -1605,16 +1659,20 @@ local function render_input_mode(state: DialogState, radius: number): ViewNode
 			key = "menu-input-footer",
 			align = "center",
 			justify = "space-between",
+			gap = 8,
 			padding = { top = 2 },
 		}, {
 			ui.text("Enter confirm · Esc cancel", {
 				key = "menu-input-hint",
 				color = "text.muted",
 				font_size = 11,
+				flex = 1,
+				wrap = true,
 			}),
 			ui.row({
 				key = "menu-input-buttons",
 				gap = 8,
+				align = "center",
 			}, {
 				ui.button({
 					key = "menu-input-cancel",
@@ -1630,6 +1688,18 @@ local function render_input_mode(state: DialogState, radius: number): ViewNode
 				}),
 			}),
 		}),
+	})
+end
+
+-- Center the intrinsic text node inside the slot, not the text's children.
+local function leading_icon(key: string, glyph: string, size: number, color: string): ViewNode
+	return ui.row({
+		key = key,
+		width = size + 8,
+		align = "center",
+		justify = "center",
+	}, {
+		ui.text(glyph, { color = color, font_size = size }),
 	})
 end
 
@@ -1702,11 +1772,9 @@ local function render_select_mode(state: DialogState, radius: number): ViewNode
 		})
 	else
 		local sel = math.clamp(state.selected_index, 1, total)
-		local start_idx = math.max(1, math.min(sel - math.floor(MAX_VISIBLE_ROWS / 2), total - MAX_VISIBLE_ROWS + 1))
-		local end_idx = math.min(total, start_idx + MAX_VISIBLE_ROWS - 1)
-
 		local row_nodes: { ViewNode } = {}
-		for idx = start_idx, end_idx do
+		local first, last, wheel = list_window(state, total)
+		for idx = first, last do
 			local opt = state.filtered_options[idx]
 			local is_sel = idx == sel
 			local is_checked = state.multiple and state.checked[opt.value] == true
@@ -1738,13 +1806,12 @@ local function render_select_mode(state: DialogState, radius: number): ViewNode
 			if lead_icon ~= "" then
 				table.insert(
 					row_children,
-					ui.text(lead_icon, {
-						key = "menu-opt-icon:" .. tostring(idx),
-						color = if is_checked or is_sel then "accent" else "text.muted",
-						font_size = 14,
-						width = 22,
-						align = "center",
-					})
+					leading_icon(
+						"menu-opt-icon:" .. tostring(idx),
+						lead_icon,
+						14,
+						if is_checked or is_sel then "accent" else "text.muted"
+					)
 				)
 			end
 			table.insert(
@@ -1773,9 +1840,10 @@ local function render_select_mode(state: DialogState, radius: number): ViewNode
 		end
 
 		list_node = ui.scroll({
-			key = "menu-select-scroll",
+			key = "menu-select-scroll:" .. tostring(state.open_generation),
 			axis = "vertical",
 			max_height = state.max_height,
+			on_wheel = wheel,
 		}, {
 			ui.col({
 				key = "menu-select-list",
@@ -1796,6 +1864,7 @@ local function render_select_mode(state: DialogState, radius: number): ViewNode
 				color = "text.muted",
 				font_size = 11,
 				flex = 1,
+				wrap = true,
 			}
 		),
 	}
@@ -1893,12 +1962,10 @@ local function render_keybindings_mode(state: DialogState, radius: number): View
 		})
 	else
 		local sel = math.clamp(state.selected_index, 1, total)
-		local start_idx = math.max(1, math.min(sel - math.floor(MAX_VISIBLE_ROWS / 2), total - MAX_VISIBLE_ROWS + 1))
-		local end_idx = math.min(total, start_idx + MAX_VISIBLE_ROWS - 1)
-
 		local rows: { ViewNode } = {}
 		local last_cat = ""
-		for idx = start_idx, end_idx do
+		local first, last, wheel = list_window(state, total)
+		for idx = first, last do
 			local kb = state.filtered_keybindings[idx]
 			if kb.category ~= last_cat then
 				last_cat = kb.category
@@ -1909,7 +1976,7 @@ local function render_keybindings_mode(state: DialogState, radius: number): View
 						color = "accent",
 						font_size = 11,
 						font_weight = "semibold",
-						padding = { top = if idx == start_idx then 2 else 8, bottom = 2, left = 4 },
+						padding = { top = if idx == first then 2 else 8, bottom = 2, left = 4 },
 					})
 				)
 			end
@@ -1991,9 +2058,10 @@ local function render_keybindings_mode(state: DialogState, radius: number): View
 		end
 
 		table_node = ui.scroll({
-			key = "menu-kb-scroll",
+			key = "menu-kb-scroll:" .. tostring(state.open_generation),
 			axis = "vertical",
 			max_height = state.max_height,
+			on_wheel = wheel,
 		}, {
 			ui.col({
 				key = "menu-kb-table",
@@ -2016,11 +2084,14 @@ local function render_keybindings_mode(state: DialogState, radius: number): View
 			key = "menu-kb-footer",
 			align = "center",
 			justify = "space-between",
+			gap = 8,
 		}, {
 			ui.text("Type to filter · ↑/↓ navigate · Esc close", {
 				key = "menu-kb-hint",
 				color = "text.muted",
 				font_size = 11,
+				flex = 1,
+				wrap = true,
 			}),
 			ui.button({
 				key = "menu-kb-close-btn",
@@ -2064,13 +2135,7 @@ local function render_power_mode(state: DialogState, radius: number): ViewNode
 				opacity = if item.available then 1.0 else 0.45,
 				on_press = press_action,
 			}, {
-				ui.text(item.icon, {
-					key = "menu-power-icon:" .. item.id,
-					color = icon_color,
-					font_size = 16,
-					width = 24,
-					align = "center",
-				}),
+				leading_icon("menu-power-icon:" .. item.id, item.icon, 16, icon_color),
 				ui.col({
 					key = "menu-power-text:" .. item.id,
 					flex = 1,
@@ -2128,11 +2193,14 @@ local function render_power_mode(state: DialogState, radius: number): ViewNode
 			key = "menu-power-footer",
 			align = "center",
 			justify = "space-between",
+			gap = 8,
 		}, {
 			ui.text("↑/↓ select · Enter continue · Esc cancel", {
 				key = "menu-power-hint",
 				color = "text.muted",
 				font_size = 11,
+				flex = 1,
+				wrap = true,
 			}),
 			ui.button({
 				key = "menu-power-cancel-btn",

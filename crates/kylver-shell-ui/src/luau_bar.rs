@@ -39,6 +39,7 @@ pub const LUAU_BAR_SLICES: &[ServiceSlice] = &ServiceSlice::ALL;
 /// via [`Self::right_indicators_hook`] or a standalone [`LuauStatusBar`].
 #[derive(Clone)]
 pub struct LuauBarExtensions {
+    bar_key: Arc<str>,
     extensions: Arc<Mutex<ExtensionManager>>,
     bar_anchors: Arc<BarAnchorRegistry>,
     tooltip_anchors: Arc<TooltipAnchorCache>,
@@ -65,6 +66,7 @@ impl LuauBarExtensions {
         dispatcher: ShellDispatcher,
     ) -> Self {
         Self {
+            bar_key: "status-bar-root".into(),
             extensions,
             bar_anchors,
             tooltip_anchors: Arc::new(TooltipAnchorCache::for_bar(dispatcher.clone())),
@@ -337,6 +339,22 @@ struct SectionRender<'a> {
 }
 
 impl SectionRender<'_> {
+    fn available_bar_span(&self, ext_id: &str) -> Option<f32> {
+        // Only the vertical tray consumes this hint. Keep unrelated widgets' cache
+        // keys independent of drawer motion and changes in adjacent zones.
+        if !self.edge.is_vertical() || ext_id != "kylver.tray" {
+            return None;
+        }
+        let height = |key: &str| rune::memo::layout_size(key).unwrap_or_default()[1];
+        let zone = |suffix: &str| height(&format!("{}-{suffix}", self.composer.bar_key));
+        // The middle track already excludes both edges, gaps and margins. Its
+        // centering spacer is reclaimable; the clock and both neighbours are not.
+        let occupied = zone("zone-center-begin") + zone("zone-center") + zone("zone-center-end");
+        let spare = (zone("middle") - occupied).max(0.0);
+        let current = height("luau-bar-anchor:kylver.tray");
+        Some(current + spare)
+    }
+
     fn monitor_context(&self, ext_id: &str) -> MonitorCtx {
         MonitorCtx {
             monitor_name: self.monitor_name.clone(),
@@ -345,7 +363,8 @@ impl SectionRender<'_> {
             scale: self.ctx.scale as f64,
             bar_position: bar_edge_name(self.edge).to_owned(),
             bar_thickness: self.bar_thickness,
-            font_scale: 1.0,
+            available_bar_span: self.available_bar_span(ext_id),
+            font_scale: self.look.font_scale(),
             vertical: self.edge.is_vertical(),
             panel_open: self.ctx.is_popout_owner(ext_id),
             fullscreen: false,
@@ -448,8 +467,9 @@ impl LuauStatusBar {
 
     /// Creates a new [`LuauStatusBar`] with an explicit `panel_id`.
     #[must_use]
-    pub fn new(panel_id: impl Into<String>, composer: LuauBarExtensions) -> Self {
+    pub fn new(panel_id: impl Into<String>, mut composer: LuauBarExtensions) -> Self {
         let id = panel_id.into();
+        composer.bar_key = Arc::from(id.as_str());
         let fallback = StatusBar::new()
             .with_panel_id(id.clone())
             .with_output_local_layout(composer.output_local_layout)

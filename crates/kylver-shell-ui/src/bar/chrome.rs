@@ -706,6 +706,21 @@ impl BarIconButtonSpec<'_> {
 #[must_use]
 pub fn bar_icon_button_el(spec: BarIconButtonSpec<'_>, look: &KylverLook) -> El {
     let palette = BarChromePalette::from_look(look, BarBackgroundMode::Opaque);
+    bar_icon_slot(spec, palette)
+        .role("button")
+        .hover_fill(palette.hover_fill)
+        .press_fill(palette.press_fill)
+        .press_scale(0.9)
+        .cursor(Cursor::Pointer)
+}
+
+/// A named read-only indicator with the same optical alignment and bounds as a button.
+pub(crate) fn bar_status_icon_el(spec: BarIconButtonSpec<'_>, look: &KylverLook) -> El {
+    let palette = BarChromePalette::from_look(look, BarBackgroundMode::Opaque);
+    bar_icon_slot(spec, palette).role("status")
+}
+
+fn bar_icon_slot(spec: BarIconButtonSpec<'_>, palette: BarChromePalette) -> El {
     let accent = spec.accent_color.unwrap_or(palette.accent);
     let fg = spec
         .icon_color
@@ -714,19 +729,17 @@ pub fn bar_icon_button_el(spec: BarIconButtonSpec<'_>, look: &KylverLook) -> El 
 
     let mut button = el()
         .key(spec.key)
-        .role("button")
         .label(spec.a11y_label)
         .center()
         .radius(spec.metrics.corner_radius)
         .fill(if spec.active {
             palette.hover_subtle
         } else {
-            look.kit.alpha(look.bg_bar, 0.0)
+            Color {
+                a: 0.0,
+                ..palette.bg
+            }
         })
-        .hover_fill(palette.hover_fill)
-        .press_fill(palette.press_fill)
-        .press_scale(0.9)
-        .cursor(Cursor::Pointer)
         .child(optical_glyph(spec.glyph, &spec.metrics, fg));
 
     button = if spec.bar_edge.is_horizontal() {

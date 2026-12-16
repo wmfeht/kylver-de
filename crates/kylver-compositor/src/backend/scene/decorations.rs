@@ -495,9 +495,7 @@ fn is_stale_decoration_surface(
         DecorationSurfaceId::OverviewSectionHeader(key) => {
             !overview_active || !keep.sections.contains(&key)
         }
-        DecorationSurfaceId::OverviewCardFrame(key) => {
-            !overview_active || !keep.cards.contains(&key)
-        }
+        DecorationSurfaceId::OverviewCardFrame(_) => true,
         DecorationSurfaceId::OverviewGhostCard(key) => {
             !overview_active || !keep.ghosts.contains(&key)
         }

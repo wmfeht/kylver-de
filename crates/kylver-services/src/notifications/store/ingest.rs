@@ -191,6 +191,8 @@ impl PreparedNotification {
             body_spans: self.body.spans,
             body_plain: self.body.body_plain,
             urgency: self.decision.effective_urgency,
+            original_urgency: (incoming.urgency != self.decision.effective_urgency)
+                .then_some(incoming.urgency),
             actions: self.actions,
             overlay: self.overlay,
             sender_pid: incoming.sender_pid,
@@ -204,7 +206,11 @@ impl PreparedNotification {
             timeout_ms,
             remaining_ms: timeout_ms.map(u64::from),
         };
-        ActiveToastEntry { toast, expires_at }
+        ActiveToastEntry {
+            toast,
+            expires_at,
+            deferred: false,
+        }
     }
 }
 

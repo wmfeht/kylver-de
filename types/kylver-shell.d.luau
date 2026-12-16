@@ -186,6 +186,7 @@ export type NodeStyle = NodeStyleBase & {
 
 export type EventProps = {
 	key: string?,
+	a11y_label: string?,
 	tooltip: string?,
 	hit_region: boolean?,
 	on_press: ActionRef?,
@@ -624,6 +625,7 @@ export type MonitorCtx = {
 	scale: number,
 	bar_position: "top" | "bottom" | "left" | "right",
 	bar_thickness: number,
+	available_bar_span: number?,
 	font_scale: number,
 	vertical: boolean,
 	panel_open: boolean,
@@ -688,7 +690,9 @@ export type ExtensionModule<State = any> = {
 	on_open: ((state: State, args: JsonValue, modal_ctx: ModalCtx) -> (ModalOpenOutcome | boolean)?)?,
 	on_close: ((state: State, reason: ModalCloseReason) -> ())?,
 	render_modal: ((state: State, modal_ctx: ModalCtx) -> ViewNode?)?,
-	on_key: ((state: State, key_event: ModalKeyEvent) -> boolean?)?,
+	-- A handled modal key may also return an element key to reveal in its scroll viewport.
+	on_key: (((state: State, key_event: ModalKeyEvent) -> boolean?)
+		| ((state: State, key_event: ModalKeyEvent) -> (boolean, string?)))?,
 	on_action: ((state: State, action_id: string, payload: JsonValue) -> ())?,
 	on_event: ((state: State, topic: string, payload: JsonValue) -> boolean?)?,
 	on_ipc: ((state: State, action: string, args: { JsonValue }) -> JsonValue)?,

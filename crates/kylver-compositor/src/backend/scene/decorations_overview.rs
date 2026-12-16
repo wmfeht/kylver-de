@@ -1,4 +1,4 @@
-//! Overview v2 section headers, window card frames, ghost launcher cards, and HUD decoration sync.
+//! Overview v2 section headers, window labels, ghost launcher cards, and HUD decoration sync.
 
 use std::collections::{HashMap, HashSet};
 
@@ -11,8 +11,8 @@ use kylver_gpu::{
     DecorationDrawOutput, DecorationSurfaceId, GpuError, SceneTextureKey, VulkanHostContext,
 };
 use kylver_ssd::{
-    DEFAULT_LABEL_HEIGHT, OverviewCardFrameSpec, OverviewEmptyStateSpec, OverviewFilterBarSpec,
-    OverviewGhostCardSpec, OverviewSectionHeaderSpec, SsdEngine, WindowLabelSpec,
+    DEFAULT_LABEL_HEIGHT, OverviewEmptyStateSpec, OverviewFilterBarSpec, OverviewGhostCardSpec,
+    OverviewSectionHeaderSpec, SsdEngine, WindowLabelSpec,
 };
 use kylver_tokens::SemanticTokens;
 use tracing::warn;
@@ -47,7 +47,6 @@ pub(super) struct OverviewSyncContext<'a> {
 #[derive(Default)]
 pub(super) struct OverviewKeepSets {
     pub(super) sections: HashSet<u64>,
-    pub(super) cards: HashSet<u64>,
     pub(super) ghosts: HashSet<u64>,
 }
 
@@ -144,51 +143,6 @@ impl StageBSceneHost {
         };
 
         OverviewSectionRenderPlan { header, empty_hint }
-    }
-
-    fn sync_window_overview_card(
-        &mut self,
-        card_and_win: (&OverviewCardGeometry, WindowId),
-        card_ctx: (
-            &mut SsdEngine,
-            &OverviewSyncContext<'_>,
-            &HashMap<WindowId, WindowDecorationPlan>,
-        ),
-        keep_and_updated: (&mut HashSet<u64>, &mut bool),
-    ) -> OverviewCardRenderPlan {
-        let (card, win_id) = card_and_win;
-        let (ssd_engine, ov, next_plans) = card_ctx;
-        let (keep_card_keys, updated) = keep_and_updated;
-        let cy = card.cell_rect.y - ov.viewport.origin_y - ov.viewport.scroll_y;
-        let frame = if is_y_span_visible(cy, card.cell_rect.height, ov.viewport) {
-            let spec = OverviewCardFrameSpec {
-                cell_size: card.cell_rect.width.round().max(1.0) as u32,
-                selected: card.selected,
-                hovered: card.hovered,
-                stashed: card.stashed,
-                suspend_state: card.suspend_state,
-            };
-            let compiled = ssd_engine.compile_overview_card_frame(&spec, ov.tokens, ov.theme_rev);
-            keep_card_keys.insert(compiled.cache_key);
-            let res = self.decoration_host.render_overview_card_frame(
-                ov.ctx,
-                compiled.cache_key,
-                compiled.width,
-                compiled.height,
-                &compiled.instances,
-                ssd_engine.glyph_atlas(),
-            );
-            self.finish_overview_deco_pass(res, "overview card frame", updated)
-                .map(|m| plan_tuple(m, compiled.width, compiled.height))
-        } else {
-            None
-        };
-        let label = next_plans.get(&win_id).and_then(|p| p.label);
-        OverviewCardRenderPlan {
-            frame,
-            ghost_icon_view: None,
-            label,
-        }
     }
 
     fn load_ghost_icon_for_path(
@@ -413,11 +367,12 @@ impl StageBSceneHost {
         let mut next_card_plans = Vec::with_capacity(cards_snapshot.len());
         for card in &cards_snapshot {
             let plan = match &card.item {
-                OverviewItemId::Window(win_id) => self.sync_window_overview_card(
-                    (card, *win_id),
-                    (&mut state.ssd_engine, ov, next_plans),
-                    (&mut keep.cards, updated),
-                ),
+                // The preview already has its own outline. Its square grid cell is layout only.
+                OverviewItemId::Window(win_id) => OverviewCardRenderPlan {
+                    frame: None,
+                    ghost_icon_view: None,
+                    label: next_plans.get(win_id).and_then(|p| p.label),
+                },
                 OverviewItemId::GhostApp(desktop_id) => self.sync_ghost_overview_card(
                     (card, desktop_id),
                     (state, ov),
@@ -465,10 +420,11 @@ impl StageBSceneHost {
 
         self.sync_overview_cards_list(state, ov_and_plans, (&mut keep, updated));
 
-        for removed in
-            self.decoration_host
-                .prune_overview_surfaces(&keep.sections, &keep.cards, &keep.ghosts)
-        {
+        for removed in self.decoration_host.prune_overview_surfaces(
+            &keep.sections,
+            &HashSet::new(),
+            &keep.ghosts,
+        ) {
             self.evict_decoration_view_id(removed);
         }
 

@@ -255,11 +255,20 @@ fn start_recording(mgr: &mut ExtensionManager) {
     );
     assert!(touched.iter().any(|id| id == "kylver.capture"));
 
-    // PipeWire mic peak update drives the live mic-level halo without errors.
-    let _ = mgr.deliver_event(
+    let changed = mgr.deliver_event(
         "pipewire.changed",
-        json!({ "mic_peak": { "peak_db": -20.0 } }),
+        json!({ "mic_peak": { "active": true, "dbfs": -30.0, "normalized": 0.5 } }),
     );
+    assert!(changed.iter().any(|id| id == "kylver.capture"));
+}
+
+fn halo_diameter(node: &ViewNode) -> Option<f32> {
+    match node {
+        ViewNode::Dot {
+            props, diameter, ..
+        } if props.events.key.as_deref() == Some("capture_rec_halo") => Some(*diameter),
+        _ => view_children(node).iter().find_map(halo_diameter),
+    }
 }
 
 fn assert_recording_pill(mgr: &mut ExtensionManager, monitor_ctx: &MonitorCtx) {
@@ -271,6 +280,7 @@ fn assert_recording_pill(mgr: &mut ExtensionManager, monitor_ctx: &MonitorCtx) {
         .render_bar("kylver.capture", monitor_ctx)
         .expect("capture recording bar");
     let rec_texts = texts_in(&rec_bar);
+    assert_eq!(halo_diameter(&rec_bar), Some(12.0));
     assert!(
         rec_texts.contains(&"REC 00:06"),
         "expected REC 00:06 pill text, got {rec_texts:?}"

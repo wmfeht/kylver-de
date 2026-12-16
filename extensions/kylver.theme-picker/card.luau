@@ -450,7 +450,14 @@ function Card.render(
 	local swatch_radius = resolve_radius(corner_radius, 4)
 	local badge_radius = if corner_radius <= 0 then 0 else 999
 
-	local media_h = math.floor(hero_h * 0.76)
+	-- Reserve Rune's full 1.25em line above the swatches before sizing the preview.
+	local name_size, swatch_h, footer_pad, footer_gap = 15, 9, 10, 8
+	local font_scale = if type(modal_ctx) == "table" and type(modal_ctx.font_scale) == "number"
+		then modal_ctx.font_scale
+		else 1
+	local name_h = math.ceil(name_size * font_scale * 1.25)
+	local min_footer = math.max(60, 2 * footer_pad + name_h + footer_gap + swatch_h)
+	local media_h = math.max(1, math.min(math.floor(hero_h * 0.76), hero_h - min_footer))
 	local footer_h = hero_h - media_h
 	local vignette_h = math.floor(media_h * 0.42)
 
@@ -605,7 +612,7 @@ function Card.render(
 			ui.box({
 				key = string.format("theme-swatch:%s:%d", entry.slug, i),
 				width = 22,
-				height = 9,
+				height = swatch_h,
 				radius = swatch_radius,
 				bg = hex,
 				border_width = 1,
@@ -657,14 +664,14 @@ function Card.render(
 			key = "theme-footer:" .. entry.slug,
 			width = hero_w,
 			height = footer_h,
-			padding = { v = 10, h = 18 },
-			gap = 8,
+			padding = { v = footer_pad, h = 18 },
+			gap = footer_gap,
 			justify = "center",
 			bg = footer_bg,
 		}, {
 			ui.text(entry.name, {
 				key = "theme-name:" .. entry.slug,
-				font_size = 15,
+				font_size = name_size,
 				font_weight = "semibold",
 				color = footer_fg,
 				ellipsize = true,
@@ -693,6 +700,9 @@ function Card.render(
 
 	return ui.stack({
 		key = "theme-card:" .. entry.slug,
+		tooltip = if transform.is_active
+			then "Apply " .. entry.name .. ", selected"
+			else "Select " .. entry.name .. ", not selected",
 		x = transform.x,
 		y = transform.y,
 		width = hero_w,

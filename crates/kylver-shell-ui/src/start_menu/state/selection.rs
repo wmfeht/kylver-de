@@ -174,21 +174,19 @@ fn step_grid_vertical(current: usize, len: usize, cols: usize, delta: isize) -> 
     if len == 0 || cols == 0 {
         return 0;
     }
-    if delta >= 0 {
-        return if current + cols < len {
-            current + cols
-        } else {
-            (current % cols).min(len - 1)
-        };
-    }
-    if current >= cols {
-        return current - cols;
-    }
-    // Wrap to the last populated cell of this column, skipping an incomplete row.
-    let candidate = (len - 1) / cols * cols + current % cols;
-    if candidate < len {
-        candidate
+    let full_rows = len / cols;
+    let remainder = len % cols;
+    // Center the last row like pinned_grid. Break half-column ties to the left
+    // in both directions so moving back returns to the same tile.
+    let inset = (cols - remainder) / 2;
+    let row = current / cols;
+    let column = current % cols + if row == full_rows { inset } else { 0 };
+    let in_last_row = (inset..inset + remainder).contains(&column);
+    let rows = full_rows + usize::from(in_last_row);
+    let next = wrap_step(row, rows, delta);
+    if next == full_rows {
+        next * cols + (column - inset)
     } else {
-        candidate.saturating_sub(cols).min(len - 1)
+        next * cols + column
     }
 }

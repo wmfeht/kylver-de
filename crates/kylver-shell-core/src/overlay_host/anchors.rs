@@ -44,6 +44,13 @@ impl BarWidgetAnchor {
     fn has_concrete_monitor(&self) -> bool {
         self.monitor_name != "primary" || self.monitor_global_id.is_some()
     }
+
+    fn is_collapsed(&self) -> bool {
+        let rect = self.rect;
+        rect.to_array().into_iter().all(f32::is_finite)
+            && rect.width.min(rect.height) == 0.0
+            && rect.width.max(rect.height) > 0.0
+    }
 }
 
 type Anchors = BTreeMap<(String, String), BarWidgetAnchor>;
@@ -92,7 +99,9 @@ impl BarAnchorRegistry {
         }
     }
 
-    pub(crate) fn bar_zone(&self, monitor: &str) -> Option<(BarEdge, u32)> {
+    /// Actual edge and inward span reserved by this output's bar, in logical pixels.
+    #[must_use]
+    pub fn bar_zone(&self, monitor: &str) -> Option<(BarEdge, u32)> {
         self.zones
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -102,16 +111,23 @@ impl BarAnchorRegistry {
 
     /// Records or updates a widget's output-local anchor rectangle.
     ///
-    /// Ignores non-finite or zero-area rectangles so unlaid-out widgets never clobber valid anchors.
+    /// A widget collapsed along one axis loses its anchor. Ignore invalid rectangles
+    /// and unlaid-out (0 × 0) placeholders.
     pub fn record(&self, anchor: BarWidgetAnchor) {
-        if !anchor.rect.has_finite_area() {
+        let collapsed = anchor.is_collapsed();
+        if !collapsed && !anchor.rect.has_finite_area() {
             return;
         }
         let key = (anchor.monitor_name.clone(), anchor.owner_id.clone());
-        self.entries
+        let mut entries = self
+            .entries
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, anchor);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if collapsed {
+            entries.remove(&key);
+        } else {
+            entries.insert(key, anchor);
+        }
     }
 
     /// Looks up a captured anchor for `owner_id` on `monitor_name` / `monitor_global_id`.

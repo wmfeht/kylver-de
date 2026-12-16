@@ -10,10 +10,14 @@ use kylver_shell_harness::{BarMode, HarnessConfig, HarnessMode, HeadlessHarness}
 use rune::Key;
 use serde_json::json;
 
+#[path = "headless_harness/perf.rs"]
+mod perf;
 #[path = "headless_harness/rendering.rs"]
 mod rendering;
 #[path = "headless_harness/widgets.rs"]
 mod widgets;
+#[path = "headless_harness/workspaces.rs"]
+mod workspaces;
 
 const DEFAULT_RIGHT_ZONE: [&str; 7] = [
     "kylver.tray",
@@ -128,7 +132,11 @@ fn assert_default_right_zone(harness: &HeadlessHarness) {
 }
 
 fn placed_stay_awake() -> HeadlessHarness {
-    let mut harness = rich_harness();
+    stay_awake_with_config(offline_config(FixtureProfile::Rich))
+}
+
+fn stay_awake_with_config(config: HarnessConfig) -> HeadlessHarness {
+    let mut harness = HeadlessHarness::new(config).expect("initialize headless harness");
     let mut cfg = harness.hub().snapshot().config;
     let mut layout = kylver_services::BarLayoutConfig::default_bundled();
     let id = "kylver.stay-awake";
@@ -138,6 +146,98 @@ fn placed_stay_awake() -> HeadlessHarness {
     harness.settle();
     assert!(harness.anchor_rect(id).is_some(), "missing static widget");
     harness
+}
+
+fn check_cup_layout(harness: &HeadlessHarness, edge: BarEdge, scale: f32, expected_size: f32) {
+    let [x, y, w, h] = harness
+        .element_rect("luau-bar-anchor:kylver.stay-awake")
+        .expect("stay-awake slot");
+    let elements = harness.elements();
+    let cup = elements
+        .iter()
+        .find(|el| el.text.as_deref() == Some("\u{ef59}") && !el.exiting)
+        .expect("cup glyph");
+    // Rune's text rect uses the line height, so also check the optical canvas.
+    let (parent, _) = cup.path.rsplit_once('/').expect("cup parent");
+    let canvas = elements
+        .iter()
+        .find(|el| el.path == parent)
+        .expect("cup canvas");
+    assert_eq!(&canvas.rect[2..], &[expected_size; 2], "{edge:?} {scale}");
+    for [cx, cy, cw, ch] in [canvas.rect, cup.rect] {
+        let dx = cx - x;
+        let dy = cy - y;
+        let context = format!("{edge:?} {scale}: cup {dx},{dy} {cw}x{ch} in {w}x{h}");
+        assert!(cw > 0.0 && ch > 0.0, "{context}");
+        assert!((dx - (w - cw) / 2.0).abs() <= 0.5, "{context}");
+        assert!((dy - (h - ch) / 2.0).abs() <= 0.5, "{context}");
+        // Leave a visible gap beside the two-pixel accent on either edge.
+        let clearance = if edge.is_horizontal() {
+            dy.min(h - dy - ch)
+        } else {
+            dx.min(w - dx - cw)
+        };
+        assert!(clearance >= 3.0, "{context}");
+    }
+}
+
+#[test]
+fn stay_awake_cup_is_centered_and_clear_of_the_active_edge() {
+    for edge in [BarEdge::Top, BarEdge::Bottom, BarEdge::Left, BarEdge::Right] {
+        let (thin, compact) = if edge.is_horizontal() {
+            (9.0, 16.5)
+        } else {
+            (10.0, 18.0)
+        };
+        for (scale, expected_size) in [(0.5, thin), (0.75, compact), (1.0, 18.0), (2.0, 18.0)] {
+            let mut config = offline_config(FixtureProfile::Rich);
+            config.edge = Some(edge);
+            config.bar_height_scale = Some(scale);
+            let mut harness = stay_awake_with_config(config);
+            harness.trigger_event("idle.changed", json!({ "stay_awake": true }));
+            check_cup_layout(&harness, edge, scale, expected_size);
+        }
+    }
+}
+
+fn check_inhibitor_tooltip(status: serde_json::Value, expected: &str) {
+    let mut harness = placed_stay_awake();
+    harness.trigger_event("idle.changed", status);
+    assert!(harness.scroll_extension("kylver.stay-awake", 0.0, 0.0));
+    let texts = visible_texts(&harness);
+    assert!(texts.iter().any(|text| text == expected), "{texts:?}");
+}
+
+#[test]
+fn stay_awake_tooltip_trims_unicode_whitespace_before_fallback_and_deduplication() {
+    check_inhibitor_tooltip(
+        json!({
+            "stay_awake": false,
+            "active_inhibitors": 2,
+            "app_inhibitors": [
+                {"app": "\u{a0}", "reason": "\u{3000}"},
+                {"app": "\u{2003}Café\u{a0}", "reason": "\u{3000}Vidéo\u{202f}"}
+            ],
+            "wayland_inhibitors": ["\u{3000}Café", "\u{a0}"]
+        }),
+        "Idle inhibited by Unknown app, Café (Vidéo)",
+    );
+}
+
+#[test]
+fn stay_awake_tooltip_trims_inhibitors_before_fallback_and_deduplication() {
+    check_inhibitor_tooltip(
+        json!({
+            "stay_awake": false,
+            "active_inhibitors": 2,
+            "app_inhibitors": [
+                {"app": "   ", "reason": "\t "},
+                {"app": " mpv\n", "reason": " Playing\tvideo  "}
+            ],
+            "wayland_inhibitors": ["  mpv", " Game "]
+        }),
+        "Idle inhibited by Unknown app, mpv (Playing video), Game",
+    );
 }
 
 fn wait_for_tooltip(harness: &mut HeadlessHarness, expected: &str) {
@@ -313,6 +413,55 @@ fn bar_renders_cleanly_across_all_edges_floating_and_notch() {
 }
 
 #[test]
+fn notifications_panel_only_offers_mute_for_real_sender_identifiers() {
+    let mut harness = HeadlessHarness::new(offline_config(FixtureProfile::Minimal))
+        .expect("initialize notifications harness");
+    let svc = harness.hub().notifications().clone();
+    let send = |app: &str, desktop: Option<&str>, summary: &str| {
+        svc.ingest(kylver_services::IncomingNotification {
+            app_name: app.to_owned(),
+            desktop_entry: desktop.map(str::to_owned),
+            summary: summary.to_owned(),
+            ..Default::default()
+        })
+        .id
+    };
+    let named = send("Notification", None, "Named");
+    let unnamed = send("  ", None, "No identifier");
+    let desktop = send("", Some("Mail.desktop"), "Desktop only");
+    assert!(harness.click_extension("kylver.notifications"));
+    assert!(
+        harness
+            .element_rect(&format!("luau:kylver.notifications:notif_card:{unnamed}"))
+            .is_some()
+    );
+    let button = |id| format!("luau:kylver.notifications:notif_mute_app:{id}");
+    assert!(harness.element_rect(&button(unnamed)).is_none());
+    assert!(harness.element_rect(&button(named)).is_some());
+    assert!(harness.click_key(&button(desktop)));
+    let remaining: Vec<_> = svc.snapshot().history.iter().map(|item| item.id).collect();
+    assert_eq!(remaining, [unnamed, named]);
+}
+
+#[test]
+fn notifications_panel_can_unmute_after_the_last_history_row_is_removed() {
+    let mut harness = HeadlessHarness::new(offline_config(FixtureProfile::Minimal))
+        .expect("initialize notifications harness");
+    let svc = harness.hub().notifications().clone();
+    svc.send_test();
+    assert!(svc.set_app_muted("Kylver", true));
+    assert!(svc.snapshot().history.is_empty());
+
+    assert!(harness.click_extension("kylver.notifications"));
+    let key = "luau:kylver.notifications:notif_unmute_app:kylver";
+    assert!(harness.click_key(key), "missing independent unmute button");
+    assert!(svc.snapshot().muted_apps.is_empty());
+    assert!(harness.element_rect(key).is_none());
+    svc.send_test();
+    assert_eq!(svc.snapshot().unread_count, 1);
+}
+
+#[test]
 fn clicking_panel_extensions_opens_anchored_popup_within_viewport_and_escape_dismisses() {
     let mut harness = rich_harness();
 
@@ -420,6 +569,77 @@ fn workspace_pill_click_switches_workspace_and_active_click_cycles_layout() {
         "kylver.scroll",
         "clicking active workspace should cycle away from its current layout"
     );
+}
+
+#[test]
+fn osd_volume_keeps_the_meter_still_and_aligns_the_actual_text() {
+    let mut harness = rich_harness();
+    let mut baseline = None;
+    for (percent, glyph) in [
+        (1, "󰕿"),
+        (33, "󰕿"),
+        (34, "󰖀"),
+        (66, "󰖀"),
+        (67, "󰕾"),
+        (100, "󰕾"),
+    ] {
+        harness.trigger_event(
+            "osd.show",
+            json!({ "icon": "volume", "label": "Volume", "percent": percent }),
+        );
+        let pill = osd_rect(&harness, "pill");
+        let icon = osd_rect(&harness, "icon");
+        let label = osd_rect(&harness, "label");
+        let track = osd_rect(&harness, "progress");
+        let layout = [pill, icon, label, track].map(|[x, _, width, _]| (x, width));
+        assert_eq!(*baseline.get_or_insert(layout), layout, "{percent}%");
+
+        let [x, _, w, _] = osd_text_rect(&harness, glyph);
+        assert!((x + w / 2.0 - icon[0] - icon[2] / 2.0).abs() < 0.1);
+        let [x, _, w, _] = osd_text_rect(&harness, &format!("{percent}%"));
+        let inset = pill[0] + pill[2] - (x + w);
+        assert!((inset - 18.0).abs() < 0.1, "{percent}% inset: {inset}");
+    }
+}
+
+fn osd_rect(harness: &HeadlessHarness, part: &str) -> [f32; 4] {
+    harness
+        .element_rect(&format!("luau:kylver.osd:osd-{part}"))
+        .unwrap_or_else(|| panic!("missing OSD {part}"))
+}
+
+fn osd_text_rect(harness: &HeadlessHarness, text: &str) -> [f32; 4] {
+    let top = osd_rect(harness, "pill")[1];
+    harness
+        .elements()
+        .into_iter()
+        .find(|el| el.rect[1] >= top && el.text.as_deref() == Some(text))
+        .unwrap_or_else(|| panic!("missing OSD text {text}"))
+        .rect
+}
+
+#[test]
+fn osd_shrinks_the_track_before_the_microphone_label() {
+    let mut cfg = offline_config(FixtureProfile::Rich);
+    cfg.viewport_size = (320.0, 640.0);
+    let mut narrow = HeadlessHarness::new(cfg).expect("narrow OSD harness");
+    let mut wide = rich_harness();
+    for harness in [&mut narrow, &mut wide] {
+        harness.trigger_event(
+            "osd.show",
+            json!({ "icon": "mic", "label": "Microphone", "percent": 100 }),
+        );
+    }
+    let [x, _, width, _] = osd_rect(&narrow, "pill");
+    assert!(x >= 16.0 && x + width <= 304.0, "pill: {x}..{}", x + width);
+    let track = osd_rect(&narrow, "progress");
+    let full_width = osd_rect(&wide, "progress")[2];
+    assert!(track[2] > 0.0 && track[2] < full_width);
+    for text in ["Microphone", "100%"] {
+        let rendered = osd_text_rect(&narrow, text);
+        assert_eq!(rendered[2], osd_text_rect(&wide, text)[2]);
+        assert!(rendered[0] + rendered[2] <= track[0] || rendered[0] >= track[0] + track[2]);
+    }
 }
 
 #[test]

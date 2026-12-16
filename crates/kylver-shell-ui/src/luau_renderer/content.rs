@@ -5,7 +5,7 @@ use kylver_kit::icons::{IconName, icon_el};
 use kylver_kit::look::KylverLook;
 use kylver_kit::panel_ui::clamp_font_scale;
 use kylver_luau::{FontWeight, IconSource, NodeStyle, TextAlign, ViewNode};
-use rune::{Color, Easing, El, Family, LoopSpec, TextStyle, el, text};
+use rune::{Color, Easing, El, Family, LoopSpec, TextStyle, el, row, text};
 
 use super::{
     LuauHostTarget, NodeRenderCtx, RenderViewCtx, finite_clamped, finite_non_neg, resolve_color,
@@ -21,8 +21,17 @@ pub(super) fn render_content<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node:
             text: s,
             align,
         } => {
-            let text_el = build_styled_text(s, &props.style, *align, ctx);
-            let mut wrapper = el().child(text_el);
+            // Wrapped leaves must shrink to the wrapper before Rune can measure lines.
+            let mut label = build_styled_text(s, &props.style, ctx);
+            if props.style.wrap && !props.style.ellipsize {
+                label = label.min_w(0.0).shrink().wrap_anywhere();
+            }
+            let mut wrapper = match align {
+                TextAlign::Left => el(),
+                TextAlign::Center => row().justify_center(),
+                TextAlign::Right => row().justify_end(),
+            }
+            .child(label);
             if props.style.flex.is_some() {
                 wrapper = wrapper.min_w(0.0);
             }
@@ -84,25 +93,39 @@ fn marquee<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNode) -> El 
         unreachable!("marquee")
     };
 
-    let text_el = build_styled_text(content, &props.style, TextAlign::Left, ctx);
-    let mut container = marquee_viewport(&props.style);
+    let key = render.key();
+    let text_key = format!("{key}:text");
+    let label = || build_styled_text(content, &props.style, ctx);
+    let mut strip = row().child(label().key(&text_key));
+    let mut container = marquee_viewport(&props.style).shrink();
     if let Some(mw) = max_width.filter(|v| v.is_finite() && *v > 0.0) {
         container = container.max_w(mw);
     }
 
+    // Rune resolves layout reads in the same commit. Measure the unshrunk label
+    // against the allocated viewport, which may be narrower than max_width.
     let animate = !*paused && !ctx.reduce_motion;
-    if animate && content.chars().count() > 16 {
+    if animate && let Some(width) = overflowing_width(&key, &text_key) {
         let speed = speed_px_per_sec
             .filter(|v| v.is_finite() && *v > 1.0)
             .unwrap_or(32.0);
-        let safe_gap = finite_non_neg(gap.unwrap_or(24.0), 24.0);
-        let dist = (content.chars().count() as f32 * 7.0) + safe_gap;
-        let loop_spec = build_marquee_loop_spec(dist, speed);
-        container = container.child(text_el.looping(loop_spec));
-    } else {
-        container = container.child(text_el);
+        let gap = finite_non_neg(gap.unwrap_or(24.0), 24.0);
+        // Keep the same flex basis when motion pauses. Two equal spans make
+        // Rune's half-strip slide wrap seamlessly without announcing it twice.
+        container = container.w(width);
+        strip = strip
+            .gap(gap)
+            .pr(gap)
+            .child(label().a11y_hidden())
+            .looping(build_marquee_loop_spec(width + gap, speed));
     }
-    render.apply::<S>(container)
+    render.apply::<S>(container.child(strip))
+}
+
+fn overflowing_width(viewport: &str, text: &str) -> Option<f32> {
+    let [available, _] = rune::memo::layout_size(viewport)?;
+    let [width, _] = rune::memo::layout_size(text)?;
+    (available > 0.0 && width > available).then_some(width)
 }
 
 fn dot<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNode) -> El {
@@ -137,12 +160,7 @@ fn dot<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNode) -> El {
     render.apply::<S>(dot)
 }
 
-fn build_styled_text(
-    content: &str,
-    style: &NodeStyle,
-    align: TextAlign,
-    ctx: &RenderViewCtx<'_>,
-) -> El {
+fn build_styled_text(content: &str, style: &NodeStyle, ctx: &RenderViewCtx<'_>) -> El {
     let look = ctx.look;
     let font_scale = clamp_font_scale(ctx.panel_style.font_scale);
 
@@ -168,11 +186,7 @@ fn build_styled_text(
     } else if style.wrap {
         t = t.wrap();
     }
-    match align {
-        TextAlign::Left => t,
-        TextAlign::Center => t.center(),
-        TextAlign::Right => t.items_end(),
-    }
+    t
 }
 
 fn render_icon_source(
@@ -213,7 +227,7 @@ pub(super) fn render_inline_glyph(raw: &str, size: f32, color: Color) -> El {
     }
 }
 
-const fn map_font_weight(weight: FontWeight) -> f32 {
+pub(super) const fn map_font_weight(weight: FontWeight) -> f32 {
     match weight {
         FontWeight::Thin => 100.0,
         FontWeight::Light => 300.0,
@@ -225,7 +239,7 @@ const fn map_font_weight(weight: FontWeight) -> f32 {
     }
 }
 
-/// Builds a marquee horizontal scroll [`LoopSpec`] for `distance_px` at `speed_px_per_sec`.
+/// Slides a two-copy marquee by one label plus its gap (`distance_px`) per period.
 #[must_use]
 pub fn build_marquee_loop_spec(distance_px: f32, speed_px_per_sec: f32) -> LoopSpec {
     let dist = finite_non_neg(distance_px, 16.0).max(16.0);

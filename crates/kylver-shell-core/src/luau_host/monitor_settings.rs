@@ -7,12 +7,13 @@ use kylver_protocol::ipc::{
     ControlRequest, ControlResponse, MonitorCommand, default_socket_path, send_request,
     socket_path_for_display,
 };
-use kylver_services::ShellSnapshot;
+use kylver_services::{ServiceHub, ShellSnapshot};
 use serde_json::{Value, json};
 
+use super::RealHostBridge;
 use super::arguments::{extract_f64, extract_i64, extract_str, extract_u64};
 
-pub(super) fn set_monitor(snap: &ShellSnapshot, params: &Value) -> HostResult<Value> {
+fn monitor_command(snap: &ShellSnapshot, params: &Value) -> HostResult<MonitorCommand> {
     let name = extract_str(params, &["name", "monitor"])
         .or_else(|| snap.compositor.focused_output().map(|o| o.name.as_str()))
         .ok_or_else(|| HostError::InvalidArgument("set_monitor requires monitor name".to_owned()))?
@@ -45,23 +46,83 @@ pub(super) fn set_monitor(snap: &ShellSnapshot, params: &Value) -> HostResult<Va
         None => None,
     };
 
-    let req = ControlRequest::Monitor {
-        command: MonitorCommand::Set {
-            name,
-            width,
-            height,
-            refresh_mhz,
-            scale_120,
-            transform,
-            x,
-            y,
-            mirror_of,
-            enabled,
-            vrr,
-            tearing,
-        },
-    };
+    Ok(MonitorCommand::Set {
+        name,
+        width,
+        height,
+        refresh_mhz,
+        scale_120,
+        transform,
+        x,
+        y,
+        mirror_of,
+        enabled,
+        vrr,
+        tearing,
+    })
+}
 
+fn update_fixture(
+    hub: &ServiceHub,
+    snap: &ShellSnapshot,
+    command: MonitorCommand,
+) -> HostResult<Value> {
+    let MonitorCommand::Set {
+        name,
+        width,
+        height,
+        refresh_mhz,
+        scale_120,
+        transform,
+        x,
+        y,
+        mirror_of,
+        enabled,
+        vrr,
+        tearing,
+    } = command
+    else {
+        unreachable!("monitor_command only builds Set")
+    };
+    let mut compositor = snap.compositor.raw().clone();
+    let output = compositor
+        .outputs
+        .iter_mut()
+        .find(|o| o.name == name)
+        .ok_or_else(|| HostError::InvalidArgument(format!("unknown output: {name}")))?;
+    output.width = width.unwrap_or(output.width);
+    output.height = height.unwrap_or(output.height);
+    output.refresh_mhz = refresh_mhz.unwrap_or(output.refresh_mhz);
+    output.scale_120 = scale_120.unwrap_or(output.scale_120);
+    output.transform = transform.unwrap_or(output.transform);
+    output.x = x.unwrap_or(output.x);
+    output.y = y.unwrap_or(output.y);
+    output.enabled = enabled.unwrap_or(output.enabled);
+    output.vrr = vrr.unwrap_or(output.vrr);
+    output.tearing = tearing.unwrap_or(output.tearing);
+    if let Some(target) = mirror_of {
+        output.mirror_of = (!target.is_empty()).then_some(target);
+    }
+    let response = json!({"ok": true, "monitor": output});
+    // Offline Night Light controls update the monitor service independently.
+    if let Some(light) = &mut compositor.night_light {
+        light.enabled = snap.monitor.night_light_enabled;
+        light.effective_kelvin = snap.monitor.night_light_kelvin;
+    }
+    hub.update_compositor_snapshot(compositor);
+    Ok(response)
+}
+
+pub(super) fn set_monitor(
+    bridge: &RealHostBridge,
+    snap: &ShellSnapshot,
+    params: &Value,
+) -> HostResult<Value> {
+    let command = monitor_command(snap, params)?;
+    if bridge.offline_io_sandbox || bridge.hub.monitors().is_offline() {
+        return update_fixture(&bridge.hub, snap, command);
+    }
+    let req = ControlRequest::Monitor { command };
     let sock = resolve_compositor_control_socket(snap);
     match send_request(&sock, &req) {
         Ok(ControlResponse::Ok { message, data }) => Ok(json!({

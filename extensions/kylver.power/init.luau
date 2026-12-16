@@ -435,6 +435,8 @@ function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
 		refresh_capabilities(state)
 	end
 
+	local tooltip = Panel.bar_tooltip(state)
+	local power_label = "Power & Session: " .. tooltip
 	if not state.battery.is_present then
 		local has_profiles = state.profiles_available and #state.profiles > 0
 		local glyph = if has_profiles then Panel.profile_glyph(state.active_profile) else "󰐥"
@@ -445,11 +447,12 @@ function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
 			else nil
 		return ui.bar_icon_button({
 			key = "power_bar_btn",
+			a11y_label = if has_profiles then power_label else tooltip,
 			glyph = glyph,
 			slot = "icon",
 			width = bar_w,
 			active = mon_open,
-			tooltip = Panel.bar_tooltip(state),
+			tooltip = tooltip,
 			on_press = ui.action("toggle_panel", { monitor = monitor_ctx.monitor_name }),
 		})
 	end
@@ -483,6 +486,7 @@ function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
 		end
 		return ui.col({
 			key = "power_bar_btn",
+			a11y_label = power_label,
 			width = bar_w,
 			align = "center",
 			justify = "center",
@@ -491,7 +495,7 @@ function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
 			radius = 6,
 			bg = if mon_open then "accent.bg" else nil,
 			hover_bg = "hover",
-			tooltip = Panel.bar_tooltip(state),
+			tooltip = tooltip,
 			on_press = ui.action("toggle_panel", { monitor = monitor_ctx.monitor_name }),
 			on_secondary_press = "toggle_show_percentage",
 		}, col_children)
@@ -499,12 +503,13 @@ function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
 
 	return ui.bar_icon_button({
 		key = "power_bar_btn",
+		a11y_label = power_label,
 		glyph = Panel.battery_glyph(state.battery),
 		label = label,
 		slot = "icon",
 		active = mon_open,
 		color = if low then "urgent" else nil,
-		tooltip = Panel.bar_tooltip(state),
+		tooltip = tooltip,
 		on_press = ui.action("toggle_panel", { monitor = monitor_ctx.monitor_name }),
 		on_secondary_press = "toggle_show_percentage",
 	})

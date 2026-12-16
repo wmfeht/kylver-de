@@ -425,6 +425,7 @@ fn monitor_ctx(name: &str, vertical: bool, panel_open: bool) -> MonitorCtx {
         scale: 1.0,
         bar_position: if vertical { "left" } else { "top" }.to_owned(),
         bar_thickness: if vertical { 36.0 } else { 32.0 },
+        available_bar_span: None,
         font_scale: 1.0,
         vertical,
         panel_open,

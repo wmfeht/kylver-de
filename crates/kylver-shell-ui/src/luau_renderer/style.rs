@@ -114,6 +114,10 @@ fn clipping(mut node_el: El, style: &NodeStyle, ctx: &RenderViewCtx<'_>) -> El {
     }
     if style.clip {
         node_el = node_el.clip_rounded(effective_r);
+        if let Some(fade) = style.clip_fade {
+            let [left, top, right, bottom] = fade.map(|v| finite_non_neg(v, 0.0));
+            node_el = node_el.clip_fade(left, top, right, bottom);
+        }
     }
     if let Some(op) = style.opacity.filter(|v| v.is_finite()) {
         node_el = node_el.opacity(op.clamp(0.0, 1.0));

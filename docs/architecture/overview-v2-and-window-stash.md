@@ -274,7 +274,7 @@ All geometry is computed purely in `crates/kylver-core/src/overview.rs` (`comput
   - Every card slot—whether a wide 21:9 browser, tall 9:16 terminal, small floating dialog, or ghost launcher card—occupies an identical `cell_size × cell_size` square (`cell_rect`), with its label pill (`cell_size × label_height`) placed cleanly at `y = cell_rect.bottom() + label_gap`.
 - **Aspect-Ratio-Preserving Zero-Reflow Fit Inside the Square:**
   - Given a window's preserved logical dimensions `(w, h)`:
-    - Inner padding inside the square frame: `inner = cell_size - 2.0 * CELL_INNER_PAD` (e.g. `CELL_INNER_PAD = 10.0`).
+    - Inner padding inside the square slot: `inner = cell_size - 2.0 * CELL_INNER_PAD` (e.g. `CELL_INNER_PAD = 10.0`).
     - `base_scale = (inner / w).min(inner / h).min(1.0)`.
     - If selected, apply subtle scale lift: `scale = (base_scale * OVERVIEW_SELECTED_SCALE_BOOST).min((cell_size - 4.0) / w.max(h)).min(1.0)` (keeping it cleanly within the square slot without clipping neighbors).
     - `vis_w = w * scale`, `vis_h = h * scale`.
@@ -284,8 +284,8 @@ All geometry is computed purely in `crates/kylver-core/src/overview.rs` (`comput
     - Solve center-anchored `WindowPose` (`anchor = (0.5, 0.5)`) preserving exact `(w, h)` so **zero `xdg_toplevel::configure` size changes are ever emitted**:
       - `rect.x = vis_x - (w - vis_w) * 0.5`
       - `rect.y = vis_y - (h - vis_h) * 0.5`
-- **Square Card Frame Backdrop:**
-  - Each square slot renders a subtle uniform card container behind the centered window preview (`surface.raised` at low alpha, `1px` `border.subtle` normally, `2px` `border.accent` + soft highlight when selected, subtle hover tint when hovered). This makes tall/wide windows visually read as clean, uniform squares aligned in neat rows.
+- **Preview outlines:**
+  - Selection and hover outlines follow the fitted window. Only ghost launcher cards draw a square backdrop.
 - **Wrapping Rows & Vertical Centering Camera (`camera_y`):**
   - Within each section of `M` items, rows are laid out left-to-right with `cols` items per row (`row = idx / cols`, `col = idx % cols`), wrapping naturally onto as many rows as needed.
   - Sections stack vertically with `SECTION_HEADER_HEIGHT` (`28px`), `SECTION_HEADER_GAP` (`12px`), `ROW_GAP` (`20px`), and `SECTION_GAP` (`28px`).
@@ -598,9 +598,8 @@ Extend `SsdEngine` (`crates/kylver-ssd`) and `DecorationRenderHost` (`crates/kyl
 
 1. **`OverviewSectionHeader` (`crates/kylver-ssd/src/overview_section.rs`, new):**
    - Renders uppercase label + optional subtle badge (`ACTIVE`, `DP-2`) + `1px` full-width trailing hairline rule, cached by `(label, badge, width_bucket, theme_revision)`.
-2. **`OverviewCardFrame` (`crates/kylver-ssd/src/overview_card.rs`, new):**
-   - Renders the uniform square slot backdrop (`cell_size × cell_size`), rounded border (`border_subtle` / `border_accent` on selected / hover tint), and optional corner status chip for stashed windows (`Frozen` / `Suspended` / `Active` pill with tiny icon).
-   - Because all square cards on screen share the exact same `cell_size`, `OverviewCardFrame` only needs ~3–6 cached GPU texture variants (normal, hovered, selected × normal/stashed-frozen/stashed-active), instantiated at every card's `cell_rect`!
+2. **Window previews:**
+   - The square `cell_rect` controls layout and hit testing only. Live and stashed windows keep their aspect-fit outline and label without a second square backdrop. Stash status appears in the label.
 3. **`OverviewGhostCard` (`crates/kylver-ssd/src/overview_ghost.rs`, new):**
    - Renders the ghost square frame (`cell_size × cell_size`), dashed/accent border, `+ Launch` chip, and centered fallback `kylver_kit` icon (or transparent center slot when a decoded `.desktop` PNG/SVG `wgpu::Texture` is composited over it).
 4. **Updated `OverviewFilterBar` & `OverviewLabel`:**
@@ -610,7 +609,7 @@ Extend `SsdEngine` (`crates/kylver-ssd`) and `DecorationRenderHost` (`crates/kyl
    1. Wallpaper + dark overview backdrop scrim.
    2. *(Clipped to overview scroll viewport `[avail_top, output_h]`):*
       - Section divider headers (`OverviewSectionHeader`).
-      - Uniform square card frames (`OverviewCardFrame`) & ghost cards (`OverviewGhostCard` + optional decoded icon texture).
+       - Ghost launcher cards (`OverviewGhostCard` + optional decoded icon texture).
       - Scaled, vertically centered client window surfaces (culled when off-screen or `opacity <= 0.01`).
       - Per-card underneath label pills (`OverviewLabel`).
    3. Unclipped top-layer overview HUD: `OverviewFilterBar` (top-center) and `OverviewEmptyState` (center, when 0 windows and 0 ghost apps match).
@@ -702,7 +701,7 @@ never_freeze = [
 - Update `SpringReconciler::visible_windows` to expose all overview-visible windows across workspaces & Stash simultaneously.
 
 ### Phase 3 — In-Compositor Overview Chrome, Dividers & Rendering (`kylver-ssd`, `kylver-gpu`, `kylver-compositor`)
-- Build `OverviewSectionHeader` (reference divider style), `OverviewCardFrame` (uniform square backdrop + stash status badge), and clipped vertical-scroll rendering in `render.rs` / `scene.rs`.
+- Build `OverviewSectionHeader` (reference divider style), window labels with stash status, and clipped vertical-scroll rendering in `render.rs` / `scene.rs`.
 - Retain last-committed GPU textures for off-workspace and stashed windows so previews are instant and never blank.
 - Wire full overview keymap (`Up`/`Down`/`Left`/`Right`, `Mod+PageUp`/`PageDown`, `Enter`, `Shift+Enter`, `Mod+O` cancel, `Mod+S`, `Mod+W`, wheel scroll, `Shift+Click`).
 

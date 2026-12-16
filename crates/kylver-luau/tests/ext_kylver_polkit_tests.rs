@@ -332,6 +332,36 @@ fn assert_error_motion(mgr: &mut ExtensionManager) {
 }
 
 #[test]
+fn drive_action_requires_matching_active_cookie_and_device() {
+    let bridge = Arc::new(PolkitMockBridge::default());
+    bridge.push_prompt(json!({
+        "cookie": "active",
+        "kind": {"kind": "drive-unlock", "device": "/dev/example", "label": "Backup"},
+        "action_id": "org.example.unlock"
+    }));
+    let mut mgr = load_manager(bridge);
+    let ctx = default_modal_ctx(false);
+    for (cookie, device, expected) in [
+        ("active", "/dev/example", "org.example.unlock"),
+        ("other", "/dev/example", ""),
+        ("active", "/dev/other", ""),
+        ("", "/dev/example", "org.example.unlock"),
+    ] {
+        let args = json!({"mode": "drive_unlock", "cookie": cookie, "device": device});
+        mgr.on_modal_open("kylver.polkit", args, &ctx)
+            .expect("open drive prompt");
+        let state = mgr
+            .on_ipc("kylver.polkit", "state", Vec::new())
+            .expect("drive prompt state");
+        assert_eq!(state["action_id"], expected, "{cookie:?} {device}");
+        assert_eq!(
+            state["cookie"],
+            if cookie.is_empty() { "active" } else { cookie }
+        );
+    }
+}
+
+#[test]
 fn polkit_masks_password_never_leaks_plaintext_and_wipes_on_error_submit_cancel_close() {
     let bridge = Arc::new(PolkitMockBridge::default());
     bridge.push_prompt(sample_polkit_prompt("cookie-mask-1"));

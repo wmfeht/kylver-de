@@ -307,7 +307,28 @@ local function render_world_clocks_section(entries: { WorldClockEntry }): ViewNo
 	}, rows)
 end
 
-function Panel.render(state: ClockState, _panel_ctx: PanelCtx): ViewNode
+-- Ghost buttons use compact typography; the chevrons need their own 18px label.
+local function month_arrow(direction: "prev" | "next", glyph: string, tooltip: string, font_scale: number): ViewNode
+	local size = 30
+	-- Rune uses a 1.25em line box and applies the panel scale after layout props.
+	local font_size = math.min(18, size / (1.25 * font_scale))
+	return ui.box({
+		key = "clock-" .. direction .. "-month",
+		width = size,
+		height = size,
+		radius = 6,
+		hover_bg = "bg.hover",
+		press_scale = 0.94,
+		align = "center",
+		justify = "center",
+		tooltip = tooltip,
+		on_press = direction .. "_month",
+	}, {
+		ui.text(glyph, { font_size = font_size }),
+	})
+end
+
+function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 	local today = state.today
 	local today_z = Panel.days_from_civil(today.year, today.month, today.day)
 	local today_sun_dow = Panel.day_of_week(today.year, today.month, today.day)
@@ -377,17 +398,7 @@ function Panel.render(state: ClockState, _panel_ctx: PanelCtx): ViewNode
 		justify = "space-between",
 		align = "center",
 	}, {
-		ui.button({
-			key = "clock-prev-month",
-			label = "‹",
-			variant = "ghost",
-			width = 30,
-			height = 30,
-			padding = 0,
-			font_size = 18,
-			tooltip = "Previous month (h / [ / Left)",
-			on_press = "prev_month",
-		}),
+		month_arrow("prev", "‹", "Previous month (h / [ / Left)", panel_ctx.font_scale),
 		ui.box({
 			key = "clock-month-title",
 			padding = { v = 4, h = 10 },
@@ -406,17 +417,7 @@ function Panel.render(state: ClockState, _panel_ctx: PanelCtx): ViewNode
 				align = "center",
 			}),
 		}),
-		ui.button({
-			key = "clock-next-month",
-			label = "›",
-			variant = "ghost",
-			width = 30,
-			height = 30,
-			padding = 0,
-			font_size = 18,
-			tooltip = "Next month (l / ] / Right)",
-			on_press = "next_month",
-		}),
+		month_arrow("next", "›", "Next month (l / ] / Right)", panel_ctx.font_scale),
 	})
 	table.insert(sections, nav_row)
 
@@ -425,6 +426,7 @@ function Panel.render(state: ClockState, _panel_ctx: PanelCtx): ViewNode
 	local show_iso_weeks = state.config.show_iso_weeks
 	local day_headers = if start_sunday then WEEKDAY_SHORT_SUN else WEEKDAY_SHORT_MON
 
+	-- Let the painted boxes and hit targets fill their grid slots, regardless of digit width.
 	local grid_cells: { ViewNode } = {}
 
 	if show_iso_weeks then
@@ -432,6 +434,7 @@ function Panel.render(state: ClockState, _panel_ctx: PanelCtx): ViewNode
 			grid_cells,
 			ui.box({
 				key = "clock-week-header",
+				flex = 1,
 				height = 24,
 				radius = 4,
 				hover_bg = "bg.hover",
@@ -456,6 +459,7 @@ function Panel.render(state: ClockState, _panel_ctx: PanelCtx): ViewNode
 			grid_cells,
 			ui.box({
 				key = "clock-dow-" .. tostring(idx),
+				flex = 1,
 				height = 24,
 				align = "center",
 				justify = "center",
@@ -487,6 +491,7 @@ function Panel.render(state: ClockState, _panel_ctx: PanelCtx): ViewNode
 				grid_cells,
 				ui.box({
 					key = "clock-iso-w-" .. tostring(row),
+					flex = 1,
 					height = 30,
 					align = "center",
 					justify = "center",
@@ -511,6 +516,7 @@ function Panel.render(state: ClockState, _panel_ctx: PanelCtx): ViewNode
 
 			local cell_props: ContainerProps = {
 				key = string.format("clock-day-%04d-%02d-%02d", cy, cm, cd),
+				flex = 1,
 				height = 30,
 				radius = if is_today then 12 else 6,
 				align = "center",

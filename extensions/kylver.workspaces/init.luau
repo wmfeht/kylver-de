@@ -366,10 +366,23 @@ function M.init(ctx: InitCtx): WorkspacesState
 	return state
 end
 
-local function render_slot(slot: DisplaySlot, vertical: boolean, bar_thickness: number): ViewNode
-	local width = if vertical then bar_thickness else 24
-	local height = if vertical then 24 else bar_thickness
+local SLOT_SIZE = 24
+local SLOT_GAP = 2
+local MIN_SLOT_SIZE = 16
+local BADGE_WITH_LABEL = 84
 
+-- Leave room for the center cluster and trailing controls. Drop the badge text
+-- before compacting the buttons; keep the existing hit targets when they fit.
+local function slot_metrics(ctx: MonitorCtx, count: number, badge: boolean): (number, boolean)
+	local span = if ctx.vertical then ctx.height else ctx.width
+	local budget = if type(span) == "number" and span > 0 then span * 0.4 else math.huge
+	local labeled = not ctx.vertical and count * (SLOT_SIZE + SLOT_GAP) + BADGE_WITH_LABEL <= budget
+	local buttons = math.max(1, count + (if badge then 1 else 0))
+	local extent = math.floor((budget + SLOT_GAP) / buttons) - SLOT_GAP
+	return math.clamp(extent, MIN_SLOT_SIZE, SLOT_SIZE), labeled
+end
+
+local function render_slot(slot: DisplaySlot, width: number, height: number): ViewNode
 	if slot.active then
 		local glyph = layout_glyph(slot.layout_id)
 		return ui.bar_icon_button({
@@ -417,10 +430,13 @@ function M.render_bar(state: WorkspacesState, monitor_ctx: MonitorCtx): ViewNode
 		else 28
 
 	local slots = compute_display_slots(state)
+	local extent, labeled = slot_metrics(monitor_ctx, #slots, state.config.show_layout_badge)
+	local width = if vertical then bar_thickness else extent
+	local height = if vertical then extent else bar_thickness
 	local children: { ViewNode } = {}
 
 	for _, slot in ipairs(slots) do
-		table.insert(children, render_slot(slot, vertical, bar_thickness))
+		table.insert(children, render_slot(slot, width, height))
 	end
 
 	if state.config.show_layout_badge then
@@ -431,13 +447,13 @@ function M.render_bar(state: WorkspacesState, monitor_ctx: MonitorCtx): ViewNode
 				key = "ws-layout-badge",
 				glyph = layout_glyph(active_layout),
 				svg = layout_svg(active_layout),
-				label = if vertical then nil else layout_label(active_layout),
+				label = if labeled then layout_label(active_layout) else nil,
 				slot = "status",
 				active = false,
 				opacity = 0.85,
 				radius = 4,
-				width = if vertical then bar_thickness else nil,
-				height = if vertical then 24 else bar_thickness,
+				width = if labeled then nil else width,
+				height = height,
 				tooltip = "Active layout: " .. layout_label(active_layout) .. " (click to cycle)",
 				on_press = ui.action("cycle_layout"),
 			})
@@ -446,7 +462,7 @@ function M.render_bar(state: WorkspacesState, monitor_ctx: MonitorCtx): ViewNode
 
 	local container_props: ContainerProps = {
 		key = EXT_ID .. "." .. monitor_name,
-		gap = 2,
+		gap = SLOT_GAP,
 		align = "center",
 		on_wheel = ui.action("wheel_step", { monitor = monitor_name }),
 	}

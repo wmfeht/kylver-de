@@ -40,7 +40,7 @@ mod tooltip;
 pub use canvas::{CanvasLayer, build_canvas_shape, partition_canvas_layers};
 pub use content::build_marquee_loop_spec;
 pub use events::{
-    DEFAULT_WHEEL_STEP_PX, WheelAccumulator, describe_key, key_event_to_json,
+    DEFAULT_WHEEL_STEP_PX, WheelAccumulator, WheelState, describe_key, key_event_to_json,
     key_event_to_json_with_repeat, merge_event_payload,
 };
 pub use image_pool::{
@@ -96,6 +96,8 @@ pub struct RenderViewCtx<'a> {
     pub ext_id: String,
     /// Action sink invoked when interactive controls fire.
     pub action_sink: Arc<dyn LuauActionSink>,
+    /// Optional per-surface wheel remainders. Call [`WheelState::finish_frame`] after rendering.
+    pub wheel_state: Option<&'a WheelState>,
     /// Optional bounded raster image cache.
     pub image_pool: Option<Arc<ScaledImagePool>>,
     /// Optional bounded LRU cache of raw panel-local tooltip anchor rectangles persisting across
@@ -164,6 +166,7 @@ impl<'a> RenderViewCtx<'a> {
             key_prefix: format!("{prefix}:{id}"),
             ext_id: id,
             action_sink,
+            wheel_state: None,
             image_pool: None,
             tooltip_anchors: None,
             reduce_motion: !look.animations,
@@ -488,7 +491,7 @@ fn render_node_inner<S: LuauHostTarget>(
         props: node_props(node),
         path,
     };
-    match node {
+    let element = match node {
         ViewNode::Row { .. }
         | ViewNode::Col { .. }
         | ViewNode::Box { .. }
@@ -524,7 +527,7 @@ fn render_node_inner<S: LuauHostTarget>(
             width, height, ops, ..
         } => render.apply::<S>(canvas::render(*width, *height, ops, ctx.look)),
 
-        ViewNode::Button { .. } => buttons::button::<S>(render, node),
+        ViewNode::Button { disabled, .. } => buttons::button::<S>(render, node).disabled(*disabled),
         ViewNode::Toggle { .. } => buttons::toggle::<S>(render, node),
         ViewNode::Slider { .. } => slider::slider::<S>(render, node),
         ViewNode::Dropdown { .. } => choices::dropdown::<S>(render, node),
@@ -533,6 +536,11 @@ fn render_node_inner<S: LuauHostTarget>(
         ViewNode::NumberField { .. } => fields::number_field::<S>(render, node),
         ViewNode::Progress { .. } => progress::progress::<S>(render, node),
         ViewNode::MenuRow { .. } => menu::menu_row::<S>(render, node),
+    };
+    if let Some(label) = &render.props.events.a11y_label {
+        element.label(label)
+    } else {
+        element
     }
 }
 

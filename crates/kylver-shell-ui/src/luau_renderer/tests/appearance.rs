@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn theme_picker_bar_announces_its_tooltip_instead_of_the_palette_glyph() {
+    let bundled = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions");
+    let mut manager = kylver_luau::ExtensionManager::with_dirs(
+        Arc::new(kylver_luau::NoopHostBridge),
+        Some(bundled),
+        None,
+    );
+    assert!(manager.discover_and_load().is_empty());
+    let tree = manager.render_bar("kylver.theme-picker", &kylver_luau::MonitorCtx::default());
+    let mut runtime = rune::Runtime::new(
+        TestRuntimeState {
+            tree,
+            ..Default::default()
+        },
+        render_audio,
+        (240.0, 32.0),
+        rune::Env::default(),
+    );
+    runtime.frame(0.0);
+    let names = runtime.a11y_json();
+    assert!(names.contains("Theme Picker"), "{names}");
+    assert!(!names.contains('󰏘'), "{names}");
+}
+
+#[test]
 fn top_bar_media_marquee_matches_full_paint_on_runes_loop_only_path() {
     // Rune caches this switch process-wide. Isolate it so the reference frame
     // cannot reuse the same quiet-loop optimization as the predicted frame.
