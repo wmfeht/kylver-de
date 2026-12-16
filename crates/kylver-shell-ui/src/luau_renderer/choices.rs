@@ -174,18 +174,16 @@ pub(super) fn segmented<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &Vie
 
     let selected_idx = selected
         .and_then(|sel| options.iter().position(|o| o.value == sel))
-        .unwrap_or(0);
+        .unwrap_or(options.len());
     let seg_opts: Vec<SegmentOption<'_>> = options
         .iter()
         .map(|o| SegmentOption {
             id: o.value.as_str(),
             label: o.label.as_str(),
+            disabled: disabled || o.disabled,
         })
         .collect();
-    let option_values: Vec<(String, bool)> = options
-        .iter()
-        .map(|o| (o.value.clone(), o.disabled))
-        .collect();
+    let option_values: Vec<_> = options.iter().map(|o| o.value.clone()).collect();
     let action_ref = on_change.clone();
     let sink = Arc::clone(&ctx.action_sink);
     let ext_id = ctx.ext_id.clone();
@@ -197,11 +195,7 @@ pub(super) fn segmented<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &Vie
         look,
         ctx.panel_style,
         move |_s: &mut S, idx: usize| {
-            if disabled {
-                return;
-            }
-
-            if let Some((val, false)) = option_values.get(idx)
+            if let Some(val) = option_values.get(idx)
                 && let Some(action) = &action_ref
             {
                 let payload = merge_event_payload(
@@ -213,7 +207,7 @@ pub(super) fn segmented<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &Vie
         },
     );
     if disabled {
-        seg = seg.opacity(0.5);
+        seg = seg.disabled(true).opacity(0.5);
     }
 
     render.style_control::<S>(seg, &key)

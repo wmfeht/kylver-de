@@ -384,6 +384,7 @@ function Panel.build_session_footer(state: PowerState, panel_width: number): Vie
 			buttons,
 			ui.button({
 				key = "power_session_" .. item.action,
+				a11y_label = item.label,
 				label = "",
 				icon = item.glyph,
 				variant = variant,
@@ -530,7 +531,7 @@ function Panel.render(state: PowerState, panel_ctx: PanelCtx): ViewNode
 			else CHARGE_LIMIT_READONLY_HINT
 		local top_up_desc = if writable
 			then "Temporarily charge to 100% for the current cycle"
-			else CHARGE_LIMIT_READONLY_HINT
+			else nil
 		local can_toggle_top_up = writable and (state.charge_limit_enabled or state.top_up_once)
 
 		table.insert(children, ui.separator({ key = "charge_limit_separator", width = panel_width }))

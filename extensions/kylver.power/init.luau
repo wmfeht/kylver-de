@@ -445,6 +445,7 @@ function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
 			else nil
 		return ui.bar_icon_button({
 			key = "power_bar_btn",
+			a11y_label = "Power & Session",
 			glyph = glyph,
 			slot = "icon",
 			width = bar_w,
@@ -458,6 +459,7 @@ function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
 	local rounded = math.floor(pct + 0.5)
 	local low = (state.battery.state == "discharging" and pct <= 10)
 	local label: string? = if state.show_percentage then string.format("%d%%", rounded) else nil
+	local power_label = "Power & Session: " .. Panel.bar_tooltip(state)
 
 	if monitor_ctx.vertical == true then
 		local fg_color: string? = if low then "urgent" elseif mon_open then "accent" else nil
@@ -483,6 +485,7 @@ function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
 		end
 		return ui.col({
 			key = "power_bar_btn",
+			a11y_label = power_label,
 			width = bar_w,
 			align = "center",
 			justify = "center",
@@ -499,6 +502,7 @@ function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
 
 	return ui.bar_icon_button({
 		key = "power_bar_btn",
+		a11y_label = power_label,
 		glyph = Panel.battery_glyph(state.battery),
 		label = label,
 		slot = "icon",

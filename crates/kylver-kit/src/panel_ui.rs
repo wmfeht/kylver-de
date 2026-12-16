@@ -629,6 +629,7 @@ pub fn toggle_switch_styled<S: 'static>(
         .key(key)
         .role("switch")
         .label(label)
+        .checked(checked)
         .w_full()
         .h(30.0)
         .px(8.0)
@@ -656,6 +657,8 @@ pub struct SegmentOption<'a> {
     pub id: &'a str,
     /// Human-readable display label.
     pub label: &'a str,
+    /// Keep the option visible but unavailable for selection.
+    pub disabled: bool,
 }
 
 /// Horizontal multi-option segmented control with active segment fill and per-option callback.
@@ -715,11 +718,11 @@ pub fn segmented_control_styled<S: 'static>(
 
     for (idx, opt) in options.iter().enumerate() {
         let active = idx == selected_index;
-        let cb = on_select.clone();
         let seg = el()
             .key(format!("{key}-{}", opt.id))
             .role("radio")
             .label(opt.label)
+            .checked(active)
             .grow(1.0)
             .min_w(0.0)
             .h(26.0)
@@ -731,16 +734,21 @@ pub fn segmented_control_styled<S: 'static>(
             } else {
                 Color::TRANSPARENT
             })
-            .hover_fill(if active { active_hover } else { c.hover })
-            .press_fill(if active { active_press } else { c.pressed })
-            .cursor(Cursor::Pointer)
-            .on_press(move |state: &mut S| cb(state, idx))
             .child(
                 text(opt.label)
                     .font(seg_font)
                     .color(if active { active_ink } else { c.text_muted })
                     .truncate(),
             );
+        let seg = if opt.disabled {
+            seg.disabled(true)
+        } else {
+            let cb = on_select.clone();
+            seg.hover_fill(if active { active_hover } else { c.hover })
+                .press_fill(if active { active_press } else { c.pressed })
+                .cursor(Cursor::Pointer)
+                .on_press(move |state: &mut S| cb(state, idx))
+        };
         bar = bar.child(seg);
     }
     bar
@@ -1128,14 +1136,17 @@ mod tests {
             SegmentOption {
                 id: "master",
                 label: "Master",
+                disabled: false,
             },
             SegmentOption {
                 id: "dwindle",
                 label: "Dwindle",
+                disabled: false,
             },
             SegmentOption {
                 id: "scroll",
                 label: "Scroll",
+                disabled: false,
             },
         ];
 
