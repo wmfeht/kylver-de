@@ -435,6 +435,8 @@ function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
 		refresh_capabilities(state)
 	end
 
+	local tooltip = Panel.bar_tooltip(state)
+	local power_label = "Power & Session: " .. tooltip
 	if not state.battery.is_present then
 		local has_profiles = state.profiles_available and #state.profiles > 0
 		local glyph = if has_profiles then Panel.profile_glyph(state.active_profile) else "󰐥"
@@ -445,12 +447,12 @@ function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
 			else nil
 		return ui.bar_icon_button({
 			key = "power_bar_btn",
-			a11y_label = "Power & Session",
+			a11y_label = if has_profiles then power_label else tooltip,
 			glyph = glyph,
 			slot = "icon",
 			width = bar_w,
 			active = mon_open,
-			tooltip = Panel.bar_tooltip(state),
+			tooltip = tooltip,
 			on_press = ui.action("toggle_panel", { monitor = monitor_ctx.monitor_name }),
 		})
 	end
@@ -459,7 +461,6 @@ function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
 	local rounded = math.floor(pct + 0.5)
 	local low = (state.battery.state == "discharging" and pct <= 10)
 	local label: string? = if state.show_percentage then string.format("%d%%", rounded) else nil
-	local power_label = "Power & Session: " .. Panel.bar_tooltip(state)
 
 	if monitor_ctx.vertical == true then
 		local fg_color: string? = if low then "urgent" elseif mon_open then "accent" else nil
@@ -494,7 +495,7 @@ function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
 			radius = 6,
 			bg = if mon_open then "accent.bg" else nil,
 			hover_bg = "hover",
-			tooltip = Panel.bar_tooltip(state),
+			tooltip = tooltip,
 			on_press = ui.action("toggle_panel", { monitor = monitor_ctx.monitor_name }),
 			on_secondary_press = "toggle_show_percentage",
 		}, col_children)
@@ -508,7 +509,7 @@ function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
 		slot = "icon",
 		active = mon_open,
 		color = if low then "urgent" else nil,
-		tooltip = Panel.bar_tooltip(state),
+		tooltip = tooltip,
 		on_press = ui.action("toggle_panel", { monitor = monitor_ctx.monitor_name }),
 		on_secondary_press = "toggle_show_percentage",
 	})
