@@ -162,6 +162,11 @@ fn verify_deco_fast_path_and_transient_routing(
         )
     );
     assert_eq!(scene.decoration_host.patch_cache_len(), patches_before);
+    let _ = state.take_needs_redraw();
+    assert!(!state.tick_animations_at(state.last_tick + Duration::from_millis(90)));
+    assert!(state.take_needs_redraw(), "present the final cached glow");
+    assert!(!step_16ms(state));
+    assert!(!state.take_needs_redraw());
 }
 
 #[test]
@@ -185,12 +190,6 @@ fn stage_b_sync_window_decorations_fast_path_skip_and_transient_nine_slice_routi
         (w1, w2),
     );
 
-    for _ in 0..240 {
-        let _ = step_16ms(&mut state);
-        if !state.ssd_engine.is_window_transitioning(w1, true) {
-            break;
-        }
-    }
     let _ = scene.sync_window_decorations(ctx_ref, ctx_gen, &mut state);
     let (u1_settled, o1_settled) = scene.window_decoration_surface_ids(w1);
     assert!(matches!(

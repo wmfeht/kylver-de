@@ -76,6 +76,7 @@ impl KylverState {
         let slide_state_changed = slide_was_active != self.reconciler.is_workspace_sliding();
         // The elapsed interval belongs to the previous scene. A new focus fade must
         // start on this frame, even when the previous frame was before a long idle.
+        let previous_ssd_revision = self.ssd_engine.revision();
         let mut ssd_anim = self
             .ssd_engine
             .tick(dt, snap.tokens.motion.animations_enabled);
@@ -83,6 +84,9 @@ impl KylverState {
             self.sync_window_decorations_state(&snap);
             ssd_anim = self.ssd_engine.is_animating();
         }
+        // Settling can switch back to a cached decoration without a GPU upload.
+        // Present that last frame even though no further tick is needed.
+        self.needs_redraw |= !ssd_anim && self.ssd_engine.revision() != previous_ssd_revision;
         if slide_state_changed {
             self.sync_x11_hidden_states();
         }
