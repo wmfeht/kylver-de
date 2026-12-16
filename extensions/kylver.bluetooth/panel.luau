@@ -316,6 +316,7 @@ function Panel.render_bar(state: BluetoothState, monitor_ctx: MonitorCtx): ViewN
 		local fg_color: string? = color or (if active_on_monitor then "accent" else nil)
 		return ui.col({
 			key = "bt_bar_btn",
+			a11y_label = tooltip,
 			width = bar_w,
 			align = "center",
 			justify = "center",
@@ -344,6 +345,7 @@ function Panel.render_bar(state: BluetoothState, monitor_ctx: MonitorCtx): ViewN
 
 	return ui.bar_icon_button({
 		key = "bt_bar_btn",
+		a11y_label = tooltip,
 		glyph = glyph,
 		label = label,
 		slot = "icon",
@@ -366,14 +368,14 @@ local function battery_badge(dev: BluetoothDevice): ViewNode?
 		key = "bt_battery:" .. dev.address,
 		padding = { h = 6, v = 2 },
 		radius = 999,
-		bg = if low then "urgent.bg" else "surface",
+		bg = "surface.opaque",
 		border_color = if low then "urgent" else "border.muted",
 		border_width = 1,
 	}, {
 		ui.text(string.format("󰁹 %d%%", pct), {
 			font_size = 10,
 			font_weight = "semibold",
-			color = if low then "urgent" else "text.muted",
+			color = "text.strong",
 		}),
 	})
 end
@@ -387,6 +389,7 @@ local function build_secondary_actions(state: BluetoothState, dev: BluetoothDevi
 		ui.button({
 			key = "bt_trust:" .. dev.address,
 			label = trust_label,
+			a11y_label = trust_label .. " " .. name,
 			icon = trust_icon,
 			variant = "ghost",
 			padding = { h = 8 },
@@ -402,6 +405,7 @@ local function build_secondary_actions(state: BluetoothState, dev: BluetoothDevi
 			ui.button({
 				key = "bt_forget_cancel:" .. dev.address,
 				label = "Cancel",
+				a11y_label = "Cancel forgetting " .. name,
 				variant = "ghost",
 				padding = { h = 8 },
 				on_press = "cancel_forget",
@@ -412,6 +416,7 @@ local function build_secondary_actions(state: BluetoothState, dev: BluetoothDevi
 			ui.button({
 				key = "bt_forget_confirm:" .. dev.address,
 				label = "Confirm Forget",
+				a11y_label = "Confirm forgetting " .. name,
 				variant = "danger",
 				padding = { h = 8 },
 				tooltip = "Click again to unpair and remove " .. name,
@@ -424,6 +429,7 @@ local function build_secondary_actions(state: BluetoothState, dev: BluetoothDevi
 			ui.button({
 				key = "bt_forget:" .. dev.address,
 				label = "Forget",
+				a11y_label = "Forget " .. name,
 				icon = "󰅙",
 				variant = "ghost",
 				padding = { h = 8 },
@@ -441,8 +447,25 @@ local function build_secondary_actions(state: BluetoothState, dev: BluetoothDevi
 	}, action_children)
 end
 
+local function options_button(dev: BluetoothDevice, name: string, expanded: boolean): ViewNode
+	local label = (if expanded then "Hide options for " else "Show options for ") .. name
+	return ui.button({
+		key = "bt_more:" .. dev.address,
+		label = "",
+		a11y_label = label,
+		icon = if expanded then "󰅃" else "󰅀",
+		variant = "ghost",
+		width = 26,
+		height = 26,
+		padding = 0,
+		tooltip = label,
+		on_press = ui.action("toggle_device_expand", { address = dev.address }),
+	})
+end
+
 local function build_connected_row(state: BluetoothState, dev: BluetoothDevice, row_w: number): ViewNode
 	local name = Panel.device_display_name(dev)
+	local disconnect_label = "Disconnect " .. name
 	local is_expanded = state.expanded_address == dev.address or state.confirm_forget_address == dev.address
 	local subtitle = if dev.trusted then "Connected · Trusted" else "Connected"
 
@@ -453,7 +476,8 @@ local function build_connected_row(state: BluetoothState, dev: BluetoothDevice, 
 			min_width = 0,
 			align = "center",
 			gap = 8,
-			tooltip = "Disconnect " .. name,
+			a11y_label = disconnect_label,
+			tooltip = disconnect_label,
 			on_press = ui.action("disconnect_device", { address = dev.address }),
 		}, {
 			ui.icon({
@@ -488,24 +512,13 @@ local function build_connected_row(state: BluetoothState, dev: BluetoothDevice, 
 		ui.button({
 			key = "bt_disconnect:" .. dev.address,
 			label = "Disconnect",
+			a11y_label = disconnect_label,
 			variant = "ghost",
 			padding = { h = 8 },
 			on_press = ui.action("disconnect_device", { address = dev.address }),
 		})
 	)
-	table.insert(
-		top_children,
-		ui.button({
-			key = "bt_more:" .. dev.address,
-			label = "",
-			icon = if is_expanded then "󰅃" else "󰅀",
-			variant = "ghost",
-			width = 26,
-			height = 26,
-			tooltip = "Device options",
-			on_press = ui.action("toggle_device_expand", { address = dev.address }),
-		})
-	)
+	table.insert(top_children, options_button(dev, name, is_expanded))
 
 	local col_children: { ViewNode } = {
 		ui.row({ align = "center", gap = 6 }, top_children),
@@ -529,6 +542,7 @@ end
 
 local function build_paired_row(state: BluetoothState, dev: BluetoothDevice, row_w: number): ViewNode
 	local name = Panel.device_display_name(dev)
+	local connect_label = "Connect to " .. name
 	local is_expanded = state.expanded_address == dev.address or state.confirm_forget_address == dev.address
 	local base_sub = if dev.address ~= "" and dev.address ~= name then dev.address else "Paired"
 	local subtitle = if dev.trusted then (base_sub .. " · Trusted") else base_sub
@@ -540,7 +554,8 @@ local function build_paired_row(state: BluetoothState, dev: BluetoothDevice, row
 			min_width = 0,
 			align = "center",
 			gap = 8,
-			tooltip = "Connect to " .. name,
+			a11y_label = connect_label,
+			tooltip = connect_label,
 			on_press = ui.action("connect_device", { address = dev.address }),
 		}, {
 			ui.icon({
@@ -573,24 +588,13 @@ local function build_paired_row(state: BluetoothState, dev: BluetoothDevice, row
 		ui.button({
 			key = "bt_connect:" .. dev.address,
 			label = "Connect",
+			a11y_label = connect_label,
 			variant = "ghost",
 			padding = { h = 8 },
 			on_press = ui.action("connect_device", { address = dev.address }),
 		})
 	)
-	table.insert(
-		top_children,
-		ui.button({
-			key = "bt_more:" .. dev.address,
-			label = "",
-			icon = if is_expanded then "󰅃" else "󰅀",
-			variant = "ghost",
-			width = 26,
-			height = 26,
-			tooltip = "Device options",
-			on_press = ui.action("toggle_device_expand", { address = dev.address }),
-		})
-	)
+	table.insert(top_children, options_button(dev, name, is_expanded))
 
 	local col_children: { ViewNode } = {
 		ui.row({ align = "center", gap = 6 }, top_children),
@@ -615,6 +619,7 @@ end
 
 local function build_available_row(dev: BluetoothDevice, row_w: number): ViewNode
 	local name = Panel.device_display_name(dev)
+	local pair_label = "Pair and connect to " .. name
 	local rssi_text = Panel.rssi_label(dev.rssi)
 	local meta_parts: { string } = {}
 	if dev.address ~= "" and dev.address ~= name then
@@ -643,7 +648,8 @@ local function build_available_row(dev: BluetoothDevice, row_w: number): ViewNod
 			min_width = 0,
 			align = "center",
 			gap = 8,
-			tooltip = "Pair and connect to " .. name,
+			a11y_label = pair_label,
+			tooltip = pair_label,
 			on_press = ui.action("pair_device", { address = dev.address }),
 		}, {
 			ui.icon({
@@ -671,7 +677,8 @@ local function build_available_row(dev: BluetoothDevice, row_w: number): ViewNod
 			label = "Pair",
 			variant = "primary",
 			padding = { h = 8 },
-			tooltip = "Pair and connect to " .. name,
+			a11y_label = pair_label,
+			tooltip = pair_label,
 			on_press = ui.action("pair_device", { address = dev.address }),
 		}),
 	})
@@ -715,6 +722,7 @@ function Panel.render(state: BluetoothState, panel_ctx: PanelCtx): ViewNode
 		power_toggle = ui.toggle({
 			key = "bt_power_toggle",
 			label = "",
+			a11y_label = "Bluetooth power",
 			width = 44,
 			padding = { h = 4 },
 			gap = 0,
@@ -895,6 +903,7 @@ function Panel.render(state: BluetoothState, panel_ctx: PanelCtx): ViewNode
 				ui.button({
 					key = "bt_turn_on_btn",
 					label = "Turn On",
+					a11y_label = "Turn Bluetooth on",
 					variant = "primary",
 					padding = { h = 14 },
 					on_press = "toggle_power",
