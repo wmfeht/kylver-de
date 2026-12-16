@@ -70,10 +70,9 @@ function M.on_event(state: PerfState, topic: string, payload: any)
 	end
 end
 
--- Reserve a pixel for the bar border and allow a little over the embedded
--- mono font's 0.6 em advance per cell.
+-- Allow a little over the embedded mono font's 0.6 em advance per cell.
 local function vertical_size(width: number, cells: number): number
-	return math.min(10, (width - 1) / (0.625 * cells))
+	return math.min(10, width / (0.625 * cells))
 end
 
 local function vertical_metric(key: string, first: string, second: string, width: number): ViewNode
@@ -105,17 +104,20 @@ function M.render_bar(state: PerfState, ctx: any): any
 	end
 	local tooltip = table.concat(details, " · ")
 	local thickness = if ctx and ctx.bar_thickness and ctx.bar_thickness > 0 then ctx.bar_thickness else 30
+	local font_scale = if ctx and ctx.font_scale and ctx.font_scale > 0 then ctx.font_scale else 1
 
 	if ctx and ctx.vertical then
+		-- The renderer scales font sizes, but the bar thickness already includes that scale.
+		local width = (thickness - 1) / font_scale
 		local rows: { any } = {}
 		if show_fps then
-			table.insert(rows, vertical_metric("perf_fps_v", tostring(state.fps), "FPS", thickness))
+			table.insert(rows, vertical_metric("perf_fps_v", tostring(state.fps), "FPS", width))
 		end
 		if show_cpu then
-			local cpu = if vertical_size(thickness, #cpu_str) < 8
+			local cpu = if vertical_size(width, #cpu_str) < 8
 				then string.format("%d%%", math.round(state.cpu_tenths / 10))
 				else cpu_str
-			table.insert(rows, vertical_metric("perf_cpu_v", "CPU", cpu, thickness))
+			table.insert(rows, vertical_metric("perf_cpu_v", "CPU", cpu, width))
 		end
 		return ui.col({
 			key = "kylver_perf_bar_v",
@@ -128,8 +130,9 @@ function M.render_bar(state: PerfState, ctx: any): any
 
 	-- Rune's line height is 1.25 em. Leave a pixel clear on each side of the pill.
 	local available = thickness - 2
-	local size = math.min(11, available / 1.25)
-	local padding = math.clamp((available - size * 1.25) / 2, 0, 2)
+	local line_scale = 1.25 * font_scale
+	local size = math.min(11, available / line_scale)
+	local padding = math.clamp((available - size * line_scale) / 2, 0, 2)
 	local items: { any } = {}
 	if show_fps then
 		table.insert(

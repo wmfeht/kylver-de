@@ -7,14 +7,15 @@ use kylver_shell_harness::fixtures::FixtureProfile;
 use kylver_tokens::Rgba;
 use serde_json::json;
 
-use super::{offline_config, visible_texts};
+use super::{offline_config, visible_texts, wait_for_tooltip};
 
-fn placed_perf(edge: BarEdge, scale: f32) -> HeadlessHarness {
+fn placed_perf(edge: BarEdge, scale: f32, text_size: f32) -> HeadlessHarness {
     let mut cfg = offline_config(FixtureProfile::Stress);
     cfg.edge = Some(edge);
     cfg.bar_height_scale = Some(scale);
     cfg.only_extensions = Some(vec!["kylver.perf".to_owned()]);
     let mut harness = HeadlessHarness::new(cfg).expect("initialize perf harness");
+    harness.hub().set_text_size(text_size).expect("text size");
     let mut config = harness.hub().snapshot().config;
     let mut layout = BarLayoutConfig::default_bundled();
     layout.add_to_zone(BarZone::Right, "kylver.perf");
@@ -27,22 +28,24 @@ fn placed_perf(edge: BarEdge, scale: f32) -> HeadlessHarness {
 #[test]
 fn horizontal_pill_clears_the_border_at_minimum_thickness() {
     for edge in [BarEdge::Top, BarEdge::Bottom] {
-        let harness = placed_perf(edge, 0.5);
-        let [_, top, _, height] = harness.element_rect("status-bar-root").expect("bar");
-        let [_, y, _, h] = harness
-            .element_rect("luau-bar:kylver.perf:kylver_perf_bar")
-            .expect("performance pill");
-        assert!(
-            y >= top + 1.0 && y + h <= top + height - 1.0,
-            "{edge:?} pill {y} + {h} outside bar {top} + {height}"
-        );
-        assert!(visible_texts(&harness).iter().any(|s| s == "CPU 14.8%"));
+        for text_size in [12.0, 15.0] {
+            let harness = placed_perf(edge, 0.5, text_size);
+            let [_, top, _, height] = harness.element_rect("status-bar-root").expect("bar");
+            let [_, y, _, h] = harness
+                .element_rect("luau-bar:kylver.perf:kylver_perf_bar")
+                .expect("performance pill");
+            assert!(
+                y >= top + 1.0 && y + h <= top + height - 1.0,
+                "{edge:?} pill {y} + {h} outside bar {top} + {height}"
+            );
+            assert!(visible_texts(&harness).iter().any(|s| s == "CPU 14.8%"));
+        }
     }
 }
 
 #[test]
 fn cpu_text_contrasts_with_the_default_pill() {
-    let harness = placed_perf(BarEdge::Top, 1.0);
+    let harness = placed_perf(BarEdge::Top, 1.0, 12.0);
     let [x, y, w, h] = harness
         .element_rect("luau-bar:kylver.perf:perf_cpu")
         .expect("cpu label");
@@ -67,18 +70,27 @@ fn cpu_text_contrasts_with_the_default_pill() {
 #[test]
 fn vertical_metrics_fit_both_edges_at_compact_and_normal_widths() {
     for edge in [BarEdge::Left, BarEdge::Right] {
-        for scale in [0.5, 0.75, 1.0] {
-            let mut harness = placed_perf(edge, scale);
-            check_vertical(&mut harness, "14.8%", "15%");
-            harness.trigger_event("compositor.changed", json!({"compositor_cpu_tenths": 1000}));
-            check_vertical(&mut harness, "100.0%", "100%");
+        for text_size in [12.0, 15.0] {
+            check_readings(edge, text_size);
         }
     }
 }
 
-fn check_vertical(harness: &mut HeadlessHarness, cpu: &str, rounded: &str) {
+fn check_readings(edge: BarEdge, text_size: f32) {
+    for (scale, low, high) in [
+        (0.5, "15%", "100%"),
+        (0.75, "15%", "100%"),
+        (1.0, "14.8%", "100.0%"),
+    ] {
+        let mut harness = placed_perf(edge, scale, text_size);
+        check_vertical(&mut harness, "14.8%", low);
+        harness.trigger_event("compositor.changed", json!({"compositor_cpu_tenths": 1000}));
+        check_vertical(&mut harness, "100.0%", high);
+    }
+}
+
+fn check_vertical(harness: &mut HeadlessHarness, cpu: &str, reading: &str) {
     let [left, _, width, _] = harness.element_rect("status-bar-root").expect("bar");
-    let reading = if width < 25.0 { rounded } else { cpu };
     for label in [format!("CPU\n{reading}"), "144\nFPS".to_owned()] {
         let metric = harness
             .elements()
@@ -86,6 +98,7 @@ fn check_vertical(harness: &mut HeadlessHarness, cpu: &str, rounded: &str) {
             .find(|el| el.text.as_ref() == Some(&label))
             .unwrap_or_else(|| panic!("missing {label:?} in {:?}", visible_texts(harness)));
         let [x, _, w, _] = metric.rect;
+        assert_eq!(metric.accessible_name.as_deref(), Some(label.as_str()));
         assert!(
             x >= left && x + w <= left + width,
             "{label:?} {x} + {w} outside bar {left} + {width}"
@@ -94,4 +107,30 @@ fn check_vertical(harness: &mut HeadlessHarness, cpu: &str, rounded: &str) {
     assert!(harness.click_extension("kylver.perf"));
     let tooltip = format!("Compositor: 144 FPS · kylver CPU: {cpu}");
     assert!(visible_texts(harness).contains(&tooltip), "{tooltip}");
+}
+
+#[test]
+fn single_metric_accessible_name_keeps_the_unit() {
+    for (disabled, tooltip, expected) in [
+        ("show_cpu", "Compositor: 144 FPS", "144\nFPS"),
+        ("show_fps", "kylver CPU: 14.8%", "CPU\n15%"),
+    ] {
+        let mut harness = placed_perf(BarEdge::Left, 0.5, 15.0);
+        // Hover near the trailing edge so the pointer stays inside when one metric disappears.
+        let rect = harness.anchor_rect("kylver.perf").expect("perf anchor");
+        harness.click_point(rect.x + rect.width / 2.0, rect.y + rect.height - 4.0);
+        let mut config = harness.hub().snapshot().config;
+        config
+            .extensions
+            .set_extension_setting("kylver.perf", disabled, json!(false));
+        harness.hub().set_config(config);
+        wait_for_tooltip(&mut harness, tooltip);
+        let names: Vec<_> = harness
+            .elements()
+            .into_iter()
+            .filter(|el| el.path.contains("luau-bar-anchor:kylver.perf") && el.text.is_some())
+            .filter_map(|el| el.accessible_name)
+            .collect();
+        assert_eq!(names, [expected]);
+    }
 }

@@ -345,7 +345,7 @@ impl SectionRender<'_> {
             scale: self.ctx.scale as f64,
             bar_position: bar_edge_name(self.edge).to_owned(),
             bar_thickness: self.bar_thickness,
-            font_scale: 1.0,
+            font_scale: self.look.font_scale(),
             vertical: self.edge.is_vertical(),
             panel_open: self.ctx.is_popout_owner(ext_id),
             fullscreen: false,
