@@ -73,20 +73,28 @@ fn click_layout_and_scroll_to_the_final_input_method() {
     assert!(h.secondary_click_key(CHIP));
     let us = row_key("xkb-row:0");
     let hangul = row_key("fcitx5-row:hangul");
-    assert_visible(element(&h.elements(), &us));
+    let german_check = row_key("xkb-row:1-check");
+    let mozc_check = row_key("fcitx5-row:mozc-check");
+    let initial = h.elements();
+    assert_visible(element(&initial, &us));
+    assert_visible(element(&initial, &german_check));
     assert!(h.element_rect(&format!("{us}-check")).is_none());
     assert!(h.click_key(&us));
     let snapshot = h.hub().snapshot();
     assert_eq!(snapshot.compositor.raw().input.keyboard.active_index, 0);
+    assert!(h.element_rect(&german_check).is_none());
     let elements = h.elements();
     assert_visible(element(&elements, &format!("{us}-check")));
     let [x, y, w, height] = element(&elements, VIEWPORT).rect;
     assert!(height > 0.0);
     assert_eq!(element(&elements, &hangul).visible[3], 0.0);
     h.scroll_point(x + w / 2.0, y + height / 2.0, 0.0, -1000.0);
-    assert_visible(element(&h.elements(), &hangul));
+    let scrolled = h.elements();
+    assert_visible(element(&scrolled, &mozc_check));
+    assert_visible(element(&scrolled, &hangul));
     assert!(h.click_key(&hangul));
     assert_eq!(h.hub().fcitx5().snapshot().active_im, "hangul");
+    assert!(h.element_rect(&mozc_check).is_none());
     assert_visible(element(&h.elements(), &format!("{hangul}-check")));
 }
 
@@ -117,7 +125,13 @@ fn single_and_two_line_rows_align_and_mark_both_current_sources() {
         x + w
     };
     assert_eq!(left(german, "German"), left(mozc, "Mozc"));
-    assert_eq!(right(german, "DE"), right(mozc, "あ"));
+    let badge_edge = right(german, "DE");
+    assert_eq!(badge_edge, right(mozc, "あ"));
+    for (source, badge) in [("xkb-row:0", "US"), ("fcitx5-row:hangul", "한")] {
+        let key = row_key(source);
+        assert!(h.element_rect(&format!("{key}-check")).is_none());
+        assert_eq!(badge_edge, right(element(&elements, &key), badge));
+    }
     for source in ["xkb-row:1", "fcitx5-row:mozc"] {
         assert_visible(element(&elements, &format!("{}-check", row_key(source))));
     }

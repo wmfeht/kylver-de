@@ -294,13 +294,15 @@ impl Leaf<'_> {
     }
 
     fn menu_row(&self, props: NodeProps) -> Result<ViewNode, LuauError> {
+        let checked = self.field("checked").opt_bool()?;
         Ok(ViewNode::MenuRow {
             props,
             label: self.field("label").req_string()?,
             subtitle: self.field("subtitle").opt_string()?,
             icon: self.field("icon").opt_string()?,
             trailing_text: self.field("trailing_text").opt_string()?,
-            checked: self.field("checked").opt_bool()?.unwrap_or(false),
+            checked: checked.unwrap_or(false),
+            checkable: checked.is_some(),
             has_submenu: self.field("has_submenu").opt_bool()?.unwrap_or(false),
             disabled: self.disabled()?,
             danger: self.field("danger").opt_bool()?.unwrap_or(false),
