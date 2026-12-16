@@ -97,6 +97,16 @@ pub struct ShellPanelRecord {
 }
 
 impl ShellPanelRecord {
+    /// Keep overlay visibility over fullscreen clients, but paint the recording
+    /// boundary in the first pass above windows, behind interactive chrome.
+    pub(crate) fn paint_layer(&self) -> PanelLayer {
+        if self.panel_key == crate::capture::CAPTURE_HUD_PANEL_KEY {
+            PanelLayer::Bar
+        } else {
+            self.layer
+        }
+    }
+
     /// Builds a serializable [`PanelSummary`] for `CompositorSnapshot` and `kylverctl shell list`.
     #[must_use]
     pub fn to_summary(&self) -> PanelSummary {
@@ -155,8 +165,7 @@ impl ShellProtocolState {
             .map(|panel| panel.surface.clone())
     }
 
-    /// Returns visible panels ordered front-to-back (highest [`PanelLayer`] first, capture UI
-    /// above regular panels within the same layer, then newest [`PanelId`] first).
+    /// Returns visible panels ordered front-to-back by paint layer, tier and newest [`PanelId`].
     #[must_use]
     pub fn visible_panels_front_to_back(&self) -> Vec<&ShellPanelRecord> {
         let mut list: Vec<&ShellPanelRecord> =
@@ -192,20 +201,20 @@ const fn layer_metadata(layer: PanelLayer) -> (u8, &'static str) {
 /// Deterministic Z-order and exclusive keyboard focus key for a shell panel (higher sorts in
 /// front).
 ///
-/// Within the same [`PanelLayer`], capture UI (`capture-overlay`, then `capture-hud`) always
-/// stacks strictly above regular shell panels (such as `launcher`, `luau-modal`, or
-/// `notification-toast`) regardless of creation order (`PanelId`). This guarantees that opening
-/// screenshot/video capture while the Start Menu, a bar popup, or a modal is visible renders
-/// `capture-overlay` on top and routes pointer hit-testing and exclusive keyboard focus cleanly
-/// to `capture-overlay`.
+/// The interactive selector takes precedence over launchers and modals. The
+/// passive recording border sorts behind even the bar regardless of mount order.
 #[must_use]
 fn panel_stacking_key(panel: &ShellPanelRecord) -> (u8, u8, PanelId) {
     let capture_tier = match panel.panel_key.as_str() {
         crate::capture::CAPTURE_OVERLAY_PANEL_KEY => 2,
-        crate::capture::CAPTURE_HUD_PANEL_KEY => 1,
-        _ => 0,
+        crate::capture::CAPTURE_HUD_PANEL_KEY => 0,
+        _ => 1,
     };
-    (panel_layer_rank(panel.layer), capture_tier, panel.id)
+    (
+        panel_layer_rank(panel.paint_layer()),
+        capture_tier,
+        panel.id,
+    )
 }
 
 /// Wire string name for [`PanelRole`] used in [`PanelSummary`].

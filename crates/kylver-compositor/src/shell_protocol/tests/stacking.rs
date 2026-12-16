@@ -135,6 +135,11 @@ fn capture_overlay_stacks_above_launcher_and_modal_regardless_of_creation_order(
     pump_panels((&mut display, &mut state), (&conn, &mut queue, &mut client));
     assert_eq!(state.shell.exclusive_keyboard_surface(), None);
     assert_eq!(state.keyboard.current_focus(), None);
+
+    // With only the border left, input passes through to the desktop.
+    panels.popup.set_visible(0);
+    pump_panels((&mut display, &mut state), (&conn, &mut queue, &mut client));
+    assert!(state.shell_panel_under_pointer().is_none());
 }
 
 fn mount_panels(
@@ -245,12 +250,12 @@ fn check_capture_focus(state: &mut KylverState) -> ServerSurface {
         keys_front_to_back,
         vec![
             crate::capture::CAPTURE_OVERLAY_PANEL_KEY,
-            crate::capture::CAPTURE_HUD_PANEL_KEY,
             "luau-modal",
             "launcher",
             "luau-panel",
+            crate::capture::CAPTURE_HUD_PANEL_KEY,
         ],
-        "capture-overlay and capture-hud must stack strictly above launcher/modal/popup regardless of PanelId"
+        "the selector must lead and the recording border trail foreground panels"
     );
 
     let cap_overlay_server_surf = state

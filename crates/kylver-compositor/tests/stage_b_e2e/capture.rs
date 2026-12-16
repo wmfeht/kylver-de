@@ -94,6 +94,11 @@ pub(super) fn assert_live_overlays(server: &mut Server, gpu: &mut Gpu, target: &
     let rgba = gpu.read(target).expect("readback display frame");
     let live_overlay_px = pixel_at(&rgba, target.size.0, 85, 125);
     let live_hud_px = pixel_at(&rgba, target.size.0, 205, 125);
+    let overlap = pixel_at(&rgba, target.size.0, 235, 125);
+    assert!(
+        overlap[2] > 200 && overlap[0] < 100,
+        "the blue popup must cover the magenta recording HUD, got {overlap:?}"
+    );
     assert!(
         live_overlay_px[0] > 220 && live_overlay_px[0] > live_overlay_px[1].saturating_add(140),
         "live display must show red capture-overlay, got {live_overlay_px:?}"

@@ -1,8 +1,8 @@
 //! Panel action buttons and labelled toggle switches.
 
 use kylver_kit::panel_ui::{
-    ActionTone, PanelGlyph, panel_action_button_styled, resolve_panel_radius, resolve_pill_radius,
-    scale_text_style, toggle_switch_styled,
+    ActionTone, PanelActionSpec, PanelGlyph, panel_action_button_frame, resolve_panel_radius,
+    resolve_pill_radius, scale_text_style, toggle_switch_styled,
 };
 use kylver_luau::{ButtonVariant, ViewNode};
 use rune::{Color, Cursor, El, col, row, text};
@@ -38,9 +38,7 @@ pub(super) fn button<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNo
 
     let glyph =
         icon.map(|g| resolve_named_icon(g).map_or(PanelGlyph::NerdFont(g), PanelGlyph::Icon));
-    let press = ControlPress::new(render);
-
-    let mut btn = match variant {
+    let btn = match variant {
         ButtonVariant::Ghost | ButtonVariant::Pill => {
             let spec = CompactButton {
                 ctx,
@@ -50,39 +48,34 @@ pub(super) fn button<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNo
                 disabled,
                 active,
             };
-            let compact = if variant == ButtonVariant::Ghost {
+            if variant == ButtonVariant::Ghost {
                 spec.ghost()
             } else {
                 spec.pill()
-            };
-
-            press.attach::<S>(compact, disabled)
+            }
         }
 
         ButtonVariant::Default | ButtonVariant::Primary | ButtonVariant::Danger => {
             // The kit's native panel row fills its container. Luau actions share rows
             // with other controls; explicit widths and flex still apply in style_control.
-            panel_action_button_styled::<S>(
-                &key,
+            let spec = PanelActionSpec {
+                key: &key,
                 label,
                 glyph,
-                action_tone(variant, active),
-                look,
-                ctx.panel_style,
-                move |_s: &mut S| {
-                    if !disabled {
-                        press.dispatch();
-                    }
-                },
-            )
-            .w_fit()
-            .justify_center()
+                tone: action_tone(variant, active),
+            };
+            panel_action_button_frame(spec, look, ctx.panel_style)
+                .w_fit()
+                .justify_center()
         }
     };
 
-    if disabled {
-        btn = btn.opacity(0.5);
-    }
+    let btn = if disabled {
+        btn.opacity(0.5).cursor(Cursor::Default)
+    } else {
+        btn.cursor(Cursor::Pointer)
+    };
+    let btn = ControlPress::new(render).attach::<S>(btn, disabled);
     render.style_control::<S>(btn, &key)
 }
 
@@ -129,8 +122,8 @@ impl CompactButton<'_> {
             key,
             label,
             icon,
-            disabled,
             active,
+            ..
         } = *self;
         let look = ctx.look;
         let fg = self.foreground();
@@ -149,12 +142,7 @@ impl CompactButton<'_> {
                 ctx.panel_style.corner_radius,
             ))
             .hover_fill(look.kit.c.hover)
-            .press_fill(look.kit.c.pressed)
-            .cursor(if disabled {
-                Cursor::Default
-            } else {
-                Cursor::Pointer
-            });
+            .press_fill(look.kit.c.pressed);
         if active {
             ghost = ghost.fill(look.fill.highlight);
         }
@@ -181,8 +169,8 @@ impl CompactButton<'_> {
             key,
             label,
             icon,
-            disabled,
             active,
+            ..
         } = *self;
         let look = ctx.look;
         let fg = self.foreground();
@@ -205,12 +193,7 @@ impl CompactButton<'_> {
             .fill(bg)
             .hover_fill(look.kit.c.hover)
             .press_fill(look.kit.c.pressed)
-            .border(1.0, look.border_subtle)
-            .cursor(if disabled {
-                Cursor::Default
-            } else {
-                Cursor::Pointer
-            });
+            .border(1.0, look.border_subtle);
         if let Some(g) = icon {
             pill = pill.child(render_inline_glyph(g, 13.0, fg));
         }
