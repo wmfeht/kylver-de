@@ -183,7 +183,7 @@ pub struct ActiveToast {
     /// Effective auto-expiry timeout in milliseconds (`None` = never auto-expires).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u32>,
-    /// Remaining milliseconds before expiry (frozen while hover-paused).
+    /// Remaining milliseconds before expiry (frozen while hover-paused or deferred).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remaining_ms: Option<u64>,
 }
@@ -228,7 +228,7 @@ pub struct NotificationSnapshot {
     pub fullscreen_quiet_active: bool,
     /// Whether toast auto-expiry countdowns are currently paused (e.g. pointer hover).
     pub timers_paused: bool,
-    /// Currently visible toast cards (newest first).
+    /// Live toast queue, including groups waiting for space (newest first).
     pub active_toasts: Vec<ActiveToast>,
     /// Persistent Notification Center history (newest first).
     pub history: Vec<NotificationRecord>,
@@ -341,6 +341,25 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
 struct ActiveToastEntry {
     toast: ActiveToast,
     expires_at: Option<Instant>,
+    deferred: bool,
+}
+
+impl ActiveToastEntry {
+    fn freeze(&mut self, now: Instant) {
+        if let Some(deadline) = self.expires_at.take() {
+            let rem = deadline.saturating_duration_since(now).as_millis();
+            self.toast.remaining_ms = Some(u64::try_from(rem).unwrap_or(u64::MAX).max(1));
+        }
+    }
+
+    fn resume(&mut self, now: Instant) {
+        if !self.deferred {
+            self.expires_at = self
+                .toast
+                .remaining_ms
+                .map(|ms| now + Duration::from_millis(ms));
+        }
+    }
 }
 
 /// Core in-memory state machine backing [`super::NotificationService`].
@@ -505,6 +524,24 @@ impl NotificationStore {
         }
     }
 
+    pub(super) fn defer_toasts(&mut self, ids: &[u32], now: Instant) -> bool {
+        let mut changed = false;
+        for entry in &mut self.active {
+            let deferred = ids.contains(&entry.toast.id());
+            if entry.deferred == deferred {
+                continue;
+            }
+            entry.deferred = deferred;
+            changed = true;
+            if deferred {
+                entry.freeze(now);
+            } else if !self.timers_paused {
+                entry.resume(now);
+            }
+        }
+        changed
+    }
+
     /// Pauses all active toast expiry timers (e.g. while pointer hovers over the toast stack).
     pub fn pause_timers(&mut self, now: Instant) -> bool {
         if !self.config.pause_on_hover {
@@ -515,10 +552,7 @@ impl NotificationStore {
         }
         self.timers_paused = true;
         for entry in &mut self.active {
-            if let Some(deadline) = entry.expires_at.take() {
-                let rem = deadline.saturating_duration_since(now).as_millis();
-                entry.toast.remaining_ms = Some(u64::try_from(rem).unwrap_or(u64::MAX).max(1));
-            }
+            entry.freeze(now);
         }
         true
     }
@@ -530,9 +564,7 @@ impl NotificationStore {
         }
         self.timers_paused = false;
         for entry in &mut self.active {
-            if let Some(rem) = entry.toast.remaining_ms {
-                entry.expires_at = Some(now + Duration::from_millis(rem));
-            }
+            entry.resume(now);
         }
         true
     }

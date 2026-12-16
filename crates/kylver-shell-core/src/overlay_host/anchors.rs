@@ -92,7 +92,9 @@ impl BarAnchorRegistry {
         }
     }
 
-    pub(crate) fn bar_zone(&self, monitor: &str) -> Option<(BarEdge, u32)> {
+    /// Actual edge and inward span reserved by this output's bar, in logical pixels.
+    #[must_use]
+    pub fn bar_zone(&self, monitor: &str) -> Option<(BarEdge, u32)> {
         self.zones
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

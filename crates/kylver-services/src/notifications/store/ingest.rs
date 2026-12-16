@@ -206,7 +206,11 @@ impl PreparedNotification {
             timeout_ms,
             remaining_ms: timeout_ms.map(u64::from),
         };
-        ActiveToastEntry { toast, expires_at }
+        ActiveToastEntry {
+            toast,
+            expires_at,
+            deferred: false,
+        }
     }
 }
 

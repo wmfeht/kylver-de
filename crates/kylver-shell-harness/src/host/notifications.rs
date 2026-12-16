@@ -1,0 +1,259 @@
+//! Exercise notification layout, accessibility and delivery through the offline shell.
+
+use std::time::{Duration, Instant};
+
+use kylver_services::notifications::{IncomingNotification, NotificationAnchor};
+use kylver_shell_core::BarEdge;
+use rune::rune_a11y::{Role, Toggled};
+
+use crate::{BarMode, HarnessConfig, HeadlessHarness};
+
+fn shell(config: HarnessConfig) -> HeadlessHarness {
+    HeadlessHarness::new(HarnessConfig {
+        bar_mode: BarMode::LuauStatusBar,
+        extensions_dir: Some(concat!(env!("CARGO_MANIFEST_DIR"), "/../../extensions").into()),
+        embedded_fonts: true,
+        ..config
+    })
+    .expect("offline notifications")
+}
+
+fn panel() -> HeadlessHarness {
+    shell(HarnessConfig {
+        viewport_size: (640.0, 360.0),
+        open_panel: Some("kylver.notifications".into()),
+        ..HarnessConfig::default()
+    })
+}
+
+fn element(shell: &HeadlessHarness, key: &str) -> rune::ElementInfo {
+    shell
+        .elements()
+        .into_iter()
+        .find(|el| !el.exiting && el.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing {key}"))
+}
+
+fn control(shell: &HeadlessHarness, key: &str) -> rune::ElementInfo {
+    element(shell, &format!("luau:kylver.notifications:notif_{key}"))
+}
+
+fn assert_footer(shell: &HeadlessHarness) {
+    let [x, y, w, h] = element(shell, "luau-panel-card:kylver.notifications").rect;
+    let footer = control(shell, "settings_btn");
+    let [fx, fy, fw, fh] = footer.rect;
+    assert_eq!(footer.visible, footer.rect);
+    assert_eq!(fx - x, x + w - fx - fw);
+    assert!(fy + fh < y + h && y + h <= 360.0);
+}
+
+#[test]
+fn short_history_scrolls_to_actions_with_fixed_settings_and_unmute() {
+    let mut shell = panel();
+    assert_footer(&shell);
+    let [x, y, w, h] = control(&shell, "panel_scroll").rect;
+    assert!(h > 0.0 && h < 120.0);
+    let group = control(&shell, "group_dismiss:kylver capture");
+    let remove = control(&shell, "remove:5");
+    assert_eq!(group.rect[0], remove.rect[0]);
+    let [left, _, width, _] = control(&shell, "card_meta:5").rect;
+    assert_eq!(left - x, x + w - left - width);
+    shell.scroll_point(x + w / 2.0, y + h / 2.0, 0.0, -1000.0);
+    let action = control(&shell, "action:1:reply");
+    assert_eq!(action.visible, action.rect);
+    assert_footer(&shell);
+    shell.scroll_point(x + w / 2.0, y + h / 2.0, 0.0, 1000.0);
+    assert!(shell.click_key("luau:kylver.notifications:notif_mute_app:5"));
+    let unmute = control(&shell, "unmute_app:kylver capture");
+    assert_eq!(unmute.visible, unmute.rect);
+    assert_footer(&shell);
+    assert!(shell.click_key("luau:kylver.notifications:notif_unmute_app:kylver capture"));
+    assert!(shell.hub().notifications().snapshot().muted_apps.is_empty());
+}
+
+fn assert_choices(shell: &HeadlessHarness, selected: &str, dnd: Toggled) {
+    let tree = shell.runtime.accessibility_tree();
+    let state = |role, name| {
+        tree.nodes
+            .iter()
+            .find(|(_, node)| node.role() == role && node.label() == Some(name))
+            .and_then(|(_, node)| node.toggled())
+            .unwrap_or_else(|| panic!("missing state for {name}"))
+    };
+    for name in ["All", "Unread", "Grouped"] {
+        assert_eq!(
+            state(Role::RadioButton, name) == Toggled::True,
+            name == selected
+        );
+    }
+    assert_eq!(state(Role::Switch, "Do Not Disturb"), dnd);
+}
+
+#[test]
+fn history_names_sender_actions_and_tracks_filter_and_dnd_changes() {
+    let mut shell = panel();
+    assert_choices(&shell, "Grouped", Toggled::False);
+    let bar = element(&shell, "luau-bar:kylver.notifications:notif_bar_btn");
+    assert_eq!(
+        bar.accessible_name.as_deref(),
+        Some("Notifications · 5 unread")
+    );
+    for (key, name) in [
+        (
+            "group_header:kylver capture",
+            "Collapse 2 notifications from Kylver Capture",
+        ),
+        (
+            "group_dismiss:kylver capture",
+            "Dismiss Kylver Capture notifications",
+        ),
+        ("mute_app:5", "Mute Kylver Capture"),
+        (
+            "remove:5",
+            "Remove notification from Kylver Capture: Recording Saved",
+        ),
+        ("action:1:reply", "Mark Read"),
+    ] {
+        assert_eq!(control(&shell, key).accessible_name.as_deref(), Some(name));
+    }
+    assert!(shell.click_key("luau:kylver.notifications:notif_view_filter-unread"));
+    assert!(shell.click_key("luau:kylver.notifications:notif_dnd_toggle"));
+    assert_choices(&shell, "Unread", Toggled::True);
+    assert!(shell.hub().notifications().is_dnd());
+}
+
+#[test]
+fn scaled_bar_and_group_caption_leave_room_for_whole_toasts_only() {
+    let mut shell = shell(HarnessConfig {
+        viewport_size: (768.0, 432.0),
+        bar_height_scale: Some(2.0),
+        show_toasts: true,
+        ..HarnessConfig::default()
+    });
+    let [_, top, _, height] = element(&shell, "notifications-toast-stack").rect;
+    assert!(top > 60.0 && top + height < 432.0);
+    let caption = element(&shell, "toast-caption-5");
+    assert_eq!(caption.visible, caption.rect);
+    assert!(shell.element_rect("toast-card-1").is_none());
+    assert!(shell.element_rect("toast-act-1-reply").is_none());
+    let service = shell.hub().notifications().clone();
+    assert!(service.dismiss(5) && service.dismiss(4) && service.dismiss(3));
+    shell.settle();
+    let action = element(&shell, "toast-act-1-reply");
+    assert_eq!(action.visible, action.rect);
+    assert!(action.rect[1] + action.rect[3] < 432.0);
+    assert!(shell.click_key("toast-act-1-reply"));
+    assert!(!service.snapshot().active_toasts.iter().any(|t| t.id() == 1));
+}
+
+#[test]
+fn floating_side_and_bottom_bars_bound_the_measured_stack() {
+    let mut shell = shell(HarnessConfig {
+        viewport_size: (640.0, 360.0),
+        edge: Some(BarEdge::Right),
+        floating: Some(true),
+        show_toasts: true,
+        ..HarnessConfig::default()
+    });
+    let mut config = shell.hub().snapshot().config;
+    config.bar.floating_margin_x = 24.0;
+    config.bar.floating_margin_y = 12.0;
+    shell.hub().set_config(config.clone());
+    shell.settle();
+    let [x, _, w, _] = element(&shell, "notifications-toast-stack").rect;
+    assert!(x + w < 640.0 - 32.0 - 24.0);
+    let service = shell.hub().notifications();
+    let mut notifications = service.snapshot().config;
+    notifications.anchor = NotificationAnchor::BottomLeft;
+    service.update_config(notifications);
+    config.bar.position = BarEdge::Bottom;
+    shell.hub().set_config(config);
+    shell.settle();
+    let [x, y, _, h] = element(&shell, "notifications-toast-stack").rect;
+    assert_eq!(x, 14.0);
+    assert_eq!(y + h, 360.0 - 30.0 - 12.0 - 14.0);
+}
+
+#[test]
+fn narrow_toast_contains_long_markup_actions_and_caption() {
+    let mut shell = shell(HarnessConfig {
+        viewport_size: (320.0, 320.0),
+        edge: Some(BarEdge::Left),
+        show_toasts: true,
+        ..HarnessConfig::default()
+    });
+    let service = shell.hub().notifications();
+    service.dismiss_all();
+    let incoming = IncomingNotification {
+        app_name: "Long application name ".repeat(5),
+        summary: "A long summary ".repeat(12),
+        body: "<b>Rich text</b> and <i>more text</i> ".repeat(15),
+        actions: ["one", "two", "three"]
+            .into_iter()
+            .flat_map(|key| [key.to_owned(), "Open this in another window".to_owned()])
+            .collect(),
+        value: Some(80),
+        ..IncomingNotification::default()
+    };
+    service.ingest(IncomingNotification {
+        summary: "Previous message".into(),
+        app_name: incoming.app_name.clone(),
+        ..IncomingNotification::default()
+    });
+    let id = service.ingest(incoming).id;
+    shell.settle();
+    let [x, y, w, h] = element(&shell, &format!("toast-card-{id}")).rect;
+    assert!(x > 32.0 && x + w < 320.0);
+    for key in ["one", "two", "three"] {
+        let action = element(&shell, &format!("toast-act-{id}-{key}"));
+        let [ax, ay, aw, ah] = action.rect;
+        assert!(
+            ax >= x && ax + aw <= x + w && ay + ah < y + h,
+            "{key}: {:?}",
+            action.rect
+        );
+        assert_eq!(
+            action.accessible_name.as_deref(),
+            Some("Open this in another window")
+        );
+    }
+    let caption = element(&shell, &format!("toast-caption-{id}"));
+    assert!(caption.rect[1] >= y + h);
+    assert_eq!(caption.visible, caption.rect);
+}
+
+#[test]
+fn queued_countdown_survives_expiry_and_hover_until_promoted() {
+    let mut shell = shell(HarnessConfig {
+        viewport_size: (768.0, 260.0),
+        show_toasts: true,
+        ..HarnessConfig::default()
+    });
+    let service = shell.hub().notifications().clone();
+    service.dismiss_all();
+    let now = Instant::now();
+    let deliver = |app: &str| {
+        service
+            .ingest_at(
+                IncomingNotification {
+                    app_name: app.into(),
+                    summary: "Build finished".into(),
+                    body: "All tests passed".into(),
+                    expire_timeout: 5000,
+                    ..IncomingNotification::default()
+                },
+                now,
+            )
+            .id
+    };
+    let older = deliver("Mail");
+    let newer = deliver("Chat");
+    shell.settle();
+    service.pause_timers_at(now + Duration::from_secs(1));
+    service.resume_timers_at(now + Duration::from_secs(2));
+    let later = now + Duration::from_secs(30);
+    assert_eq!(service.expire_due_at(later), vec![newer]);
+    shell.settle();
+    assert!(shell.element_rect(&format!("toast-card-{older}")).is_some());
+    assert_eq!(service.expire_due_at(later), vec![older]);
+}

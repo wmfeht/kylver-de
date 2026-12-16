@@ -512,6 +512,8 @@ function Panel.render_bar(state: NotificationsState, monitor_ctx: MonitorCtx): V
 	local vertical = monitor_ctx.vertical == true
 	local glyph = if state.dnd then "󰂛" else "󰂚"
 	local label = Panel.format_unread_badge(state.unread_count, state.show_unread_count)
+	local name = Panel.bar_tooltip(state)
+	local accessible = if state.dnd then "Notifications · " .. name else name
 
 	local color: string? = nil
 	if state.dnd then
@@ -543,7 +545,8 @@ function Panel.render_bar(state: NotificationsState, monitor_ctx: MonitorCtx): V
 			clip = true,
 			bg = bg_color,
 			hover_bg = "hover",
-			tooltip = Panel.bar_tooltip(state),
+			tooltip = name,
+			a11y_label = accessible,
 			on_press = ui.action("toggle_panel", { monitor = monitor_name }),
 			on_secondary_press = "toggle_dnd",
 			on_middle_press = "toggle_dnd",
@@ -569,7 +572,8 @@ function Panel.render_bar(state: NotificationsState, monitor_ctx: MonitorCtx): V
 		slot = "status",
 		active = active_on_monitor or state.dnd,
 		color = color,
-		tooltip = Panel.bar_tooltip(state),
+		tooltip = name,
+		a11y_label = accessible,
 		on_press = ui.action("toggle_panel", { monitor = monitor_name }),
 		on_secondary_press = "toggle_dnd",
 		on_middle_press = "toggle_dnd",
@@ -608,6 +612,8 @@ local function visible_actions(item: NotificationEntry): { NotificationActionEnt
 	return out
 end
 
+local HISTORY_INSET = 10
+
 local function build_notification_card(
 	state: NotificationsState,
 	item: NotificationEntry,
@@ -619,7 +625,11 @@ local function build_notification_card(
 	local is_critical = item.urgency == "critical"
 	local is_unread = not item.read
 	local rel_time = Panel.format_relative_time(item.created_at_ms, now_ms)
-	local inner_card_w = math.max(120, row_w - 22)
+	local inner_card_w = math.max(0, row_w - 2 * HISTORY_INSET)
+	local summary_text = truncate_utf8_chars(collapse_whitespace(item.summary), MAX_SUMMARY_CHARS)
+	if summary_text == "" then
+		summary_text = source
+	end
 
 	local icon_node: ViewNode
 	if type(item.app_icon_path) == "string" and item.app_icon_path ~= "" then
@@ -669,6 +679,7 @@ local function build_notification_card(
 	local mute_app = Panel.mute_target_app(item)
 	if mute_app ~= nil then
 		local muted = is_app_muted(state, mute_app)
+		local mute_label = if muted then ("Unmute " .. mute_app) else ("Mute " .. mute_app)
 		table.insert(
 			meta_children,
 			ui.button({
@@ -682,7 +693,8 @@ local function build_notification_card(
 				justify = "center",
 				padding = 0,
 				gap = 0,
-				tooltip = if muted then ("Unmute " .. mute_app) else ("Mute " .. mute_app),
+				tooltip = mute_label,
+				a11y_label = mute_label,
 				on_press = ui.action("toggle_app_muted", {
 					app_name = mute_app,
 					muted = not muted,
@@ -705,14 +717,10 @@ local function build_notification_card(
 			padding = 0,
 			gap = 0,
 			tooltip = "Remove notification",
+			a11y_label = "Remove notification from " .. source .. ": " .. summary_text,
 			on_press = ui.action("remove_history", { id = item.id }),
 		})
 	)
-
-	local summary_text = truncate_utf8_chars(collapse_whitespace(item.summary), MAX_SUMMARY_CHARS)
-	if summary_text == "" then
-		summary_text = source
-	end
 
 	local card_children: { ViewNode } = {
 		ui.row({
@@ -763,6 +771,7 @@ local function build_notification_card(
 				ui.button({
 					key = "notif_action:" .. tostring(item.id) .. ":" .. act.key,
 					label = truncate_utf8_chars(act.label, 24),
+					a11y_label = act.label,
 					variant = "pill",
 					flex = if #actions > 1 then 1 else nil,
 					min_width = if #actions > 1 then 0 else nil,
@@ -803,13 +812,14 @@ local function build_notification_card(
 		key = "notif_card:" .. tostring(item.id),
 		width = row_w,
 		clip = true,
-		padding = { v = 8, h = 10 },
+		padding = { v = 8, h = HISTORY_INSET },
 		gap = 4,
 		bg = bg,
 		border_color = border_color,
 		border_width = 1,
 		radius = 6,
 		hover_bg = "hover",
+		a11y_label = "Open notification from " .. source .. ": " .. summary_text,
 		on_press = ui.action("invoke_notification", { id = item.id }),
 	}, card_children)
 end
@@ -847,18 +857,26 @@ end
 local function build_group_header(state: NotificationsState, group: AppGroup, row_w: number): ViewNode
 	local collapsed = state.collapsed_groups[group.key] == true
 	local chevron = if collapsed then "󰅂" else "󰅀"
+	local count = string.format(
+		"%d notification%s from %s",
+		#group.items,
+		if #group.items == 1 then "" else "s",
+		group.label
+	)
+	local dismiss = "Dismiss " .. group.label .. " notifications"
 
 	return ui.row({
 		key = "notif_group_header:" .. group.key,
 		width = row_w,
 		align = "center",
 		gap = 6,
-		padding = { v = 6, h = 8 },
+		padding = { v = 6, h = HISTORY_INSET },
 		bg = "surface.raised",
 		border_color = "border.muted",
 		border_width = 1,
 		radius = 6,
 		hover_bg = "hover",
+		a11y_label = (if collapsed then "Expand " else "Collapse ") .. count,
 		on_press = ui.action("toggle_group", { group = group.key }),
 	}, {
 		ui.icon({
@@ -883,6 +901,7 @@ local function build_group_header(state: NotificationsState, group: AppGroup, ro
 		}),
 		ui.box({
 			key = "notif_group_count:" .. group.key,
+			a11y_label = count,
 			padding = { h = 6, v = 1 },
 			radius = 999,
 			bg = if group.unread_count > 0 then "accent" else "surface.raised",
@@ -906,7 +925,8 @@ local function build_group_header(state: NotificationsState, group: AppGroup, ro
 			justify = "center",
 			padding = 0,
 			gap = 0,
-			tooltip = "Dismiss " .. group.label .. " notifications",
+			tooltip = dismiss,
+			a11y_label = dismiss,
 			on_press = ui.action("dismiss_group", {
 				group = group.key,
 				ids = group.ids,
@@ -936,26 +956,37 @@ local function unmute_controls(apps: { string }, width: number, height: number):
 		key = "notif_muted_apps",
 		width = width,
 		height = height,
+		min_height = 30,
 		axis = "vertical",
 		clip = true,
 	}, buttons)
 end
 
 function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_override: number?): ViewNode
-	local raw_width = if type(panel_ctx.width) == "number" and panel_ctx.width > 0 then panel_ctx.width else 356
-	local inner_width = math.max(240, raw_width)
+	local inner_width = if type(panel_ctx.width) == "number" and panel_ctx.width > 0 then panel_ctx.width else 356
 	local font_scale = if type(panel_ctx.font_scale) == "number" and panel_ctx.font_scale > 0
 		then math.clamp(panel_ctx.font_scale, 0.75, 2.0)
 		else 1.0
 	local raw_max_h = if type(panel_ctx.max_height) == "number" and panel_ctx.max_height > 0
 		then panel_ctx.max_height
 		else 560
-	local chrome_h = if state.owned_dbus then 164 else 232
-	local scroll_max_h = math.max(120, raw_max_h - chrome_h)
+	local compact = raw_max_h < 340
+	local gap = if compact then 5 else 10
 	local row_width = inner_width
 	local now_ms = if type(now_ms_override) == "number" then now_ms_override else os.time() * 1000
 
 	local history_count = #state.history
+	-- Reserve hero (badge or two lines), separators and settings. The filter,
+	-- standby banner and independent unmute controls each add one more gap.
+	local line_scale = 1.25 * font_scale
+	local hero_height = math.max(38, math.ceil((14 + 11) * line_scale) + 2)
+	local scroll_max_h = raw_max_h - hero_height - 2 - 30 - 4 * gap
+	if history_count > 0 then
+		scroll_max_h -= 30 + gap
+	end
+	if not state.owned_dbus then
+		scroll_max_h -= 12 + math.ceil(2 * 11 * line_scale) + 1 + gap
+	end
 	local hero_subtitle: string
 	if state.dnd then
 		hero_subtitle = "Do Not Disturb"
@@ -975,6 +1006,7 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 				variant = "ghost",
 				padding = { h = 8 },
 				tooltip = "Clear notification history",
+				a11y_label = "Clear notification history",
 				on_press = "clear_history",
 			})
 		)
@@ -984,6 +1016,7 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 		ui.toggle({
 			key = "notif_dnd_toggle",
 			label = "DND",
+			a11y_label = "Do Not Disturb",
 			width = 90,
 			padding = { h = 6 },
 			gap = 4,
@@ -1041,22 +1074,25 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 
 	local muted_apps = Panel.muted_apps(state)
 	if #muted_apps > 0 then
-		local muted_height = 30 * math.min(#muted_apps, 3)
+		-- Leave a scrollable slice of history and always expose at least one unmute button.
+		local available_rows = math.floor((scroll_max_h - gap - 48) / 30)
+		local muted_height = 30 * math.clamp(available_rows, 1, math.min(#muted_apps, 3))
 		table.insert(root_children, unmute_controls(muted_apps, inner_width, muted_height))
-		scroll_max_h = math.max(60, scroll_max_h - muted_height - 10)
+		scroll_max_h -= muted_height + gap
 	end
 
 	if history_count == 0 then
 		local empty_inner_w = math.max(120, inner_width - 34)
 		table.insert(
 			root_children,
-			ui.col({
+			ui.scroll({
 				key = "notif_empty_state",
+				axis = "vertical",
+				max_height = math.max(0, scroll_max_h),
 				width = inner_width,
 				clip = true,
 				align = "center",
-				justify = "center",
-				padding = { v = 24, h = 16 },
+				padding = { v = if compact then 6 else 24, h = 16 },
 				gap = 8,
 				bg = "surface.raised",
 				border_color = "border.muted",
@@ -1104,6 +1140,7 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 			root_children,
 			ui.segmented({
 				key = "notif_view_filter",
+				a11y_label = "Notification history view",
 				width = inner_width,
 				selected = state.view_mode,
 				options = {
@@ -1186,7 +1223,7 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 				key = "notif_panel_scroll",
 				width = inner_width,
 				axis = "vertical",
-				max_height = scroll_max_h,
+				max_height = math.max(0, scroll_max_h),
 				clip = true,
 				padding = { bottom = 4 },
 				gap = 8,
@@ -1246,7 +1283,7 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 	return ui.col({
 		key = "notif_panel_root",
 		width = inner_width,
-		gap = 10,
+		gap = gap,
 		on_key = "panel_key",
 	}, root_children)
 end
