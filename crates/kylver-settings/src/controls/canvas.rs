@@ -322,7 +322,7 @@ impl Canvas<'_> {
         let on_select_key = Rc::clone(&self.on_select);
         let on_drag_end_cb = Rc::clone(&self.on_drag_end);
 
-        tile.on_press_tx(move |s: &mut SettingsState, tx: &mut Tx| {
+        tile.on_press(move |s: &mut SettingsState, tx: &mut Tx| {
             on_select_click(s, name_click.clone(), tx);
         })
         .on_key(move |s: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx| {

@@ -93,7 +93,7 @@ impl Action {
                 .hover(hover)
                 .press(c.pressed)
                 .press_on_return()
-                .on_press_tx(on_press)
+                .on_press(on_press)
         }
     }
 }
@@ -207,7 +207,7 @@ pub(super) fn capture(
             c.hover
         })
         .press(c.pressed)
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .child(text(display).font(mono_font(look)).color(ink).a11y_hidden());
 
     if recording {

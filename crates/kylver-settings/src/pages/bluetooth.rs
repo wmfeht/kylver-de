@@ -780,7 +780,7 @@ fn trust_toggle_pill(look: &KylverLook, key_suffix: &str, dev: &BluetoothDevice)
         .focusable(true)
         .focus_ring(2.0, -2.0, c.border_focus)
         .press_on_return()
-        .on_press_tx(move |s: &mut SettingsState, _| {
+        .on_press(move |s: &mut SettingsState| {
             let Some(next_trusted) = s
                 .bluetooth
                 .devices

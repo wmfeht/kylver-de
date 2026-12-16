@@ -530,7 +530,7 @@ impl FieldRow<'_> {
                     .cursor(Cursor::Pointer)
                     .focusable(true)
                     .press_on_return()
-                    .on_press_tx(move |s: &mut SettingsState, _| {
+                    .on_press(move |s: &mut SettingsState| {
                         rm_target.remove_string_list_item(s, &rm_key, idx);
                     })
                     .child(look.icon_el(IconName::Close, 11.0, c.text_muted)),

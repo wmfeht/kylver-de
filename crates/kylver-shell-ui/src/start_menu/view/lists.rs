@@ -179,7 +179,7 @@ fn breadcrumbs_trail(breadcrumbs: &[String], look: &KylverLook, mode: RenderMode
         home = home
             .hover(kit.c.hover)
             .cursor(Cursor::Pointer)
-            .on_press_tx(|s: &mut StartMenuState, tx: &mut Tx| s.return_home(Some(tx)));
+            .on_press(|s: &mut StartMenuState, tx: &mut Tx| s.return_home(Some(tx)));
     }
     let mut trail = row().gap(4.0).items_center().child(
         home.child(
@@ -213,7 +213,7 @@ fn breadcrumbs_trail(breadcrumbs: &[String], look: &KylverLook, mode: RenderMode
                 .label(crumb.clone())
                 .hover(kit.c.hover)
                 .cursor(Cursor::Pointer)
-                .on_press_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+                .on_press(move |s: &mut StartMenuState, tx: &mut Tx| {
                     s.jump_to_breadcrumb(idx, Some(tx));
                 });
         }
@@ -582,7 +582,7 @@ impl ListRow<'_> {
                     }
                 },
             )
-            .on_press_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+            .on_press(move |s: &mut StartMenuState, tx: &mut Tx| {
                 let skip_confirm = tx.mods().shift;
                 match target {
                     ListRowTarget::Search => {

@@ -466,7 +466,8 @@ impl CompiledView for CompiledOverviewGhostCard {
 /// bounded compiled-instance caches for window label pills, section headers, square card frames,
 /// and overview HUD surfaces.
 pub(crate) struct LabelCompiler {
-    runtime: Runtime<LabelViewState>,
+    // Keep the large Rune runtime off the stack when moving compositor startup state.
+    runtime: Box<Runtime<LabelViewState>>,
     fonts_synced_revision: Option<u64>,
     last_atlas_resets: u64,
     last_theme_revision: u64,
@@ -495,7 +496,7 @@ impl LabelCompiler {
         let last_atlas_resets = runtime.text.atlas.resets();
 
         Self {
-            runtime,
+            runtime: Box::new(runtime),
             fonts_synced_revision: None,
             last_atlas_resets,
             last_theme_revision: theme_revision,

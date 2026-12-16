@@ -54,7 +54,7 @@ fn query_controls(state: &StartMenuState, look: &KylverLook, command_mode: bool)
             .radius(radius_px(look, 3.0))
             .hover(kit.c.hover)
             .cursor(Cursor::Pointer)
-            .on_press_tx(|s: &mut StartMenuState, tx: &mut Tx| s.clear_query(Some(tx)))
+            .on_press(|s: &mut StartMenuState, tx: &mut Tx| s.clear_query(Some(tx)))
             .child(look.icon_el(IconName::Close, 13.0, kit.c.icon_muted));
         if command_mode {
             row()
@@ -79,7 +79,7 @@ fn query_controls(state: &StartMenuState, look: &KylverLook, command_mode: bool)
             .border(1.0, kit.c.border_muted)
             .hover(kit.c.hover)
             .cursor(Cursor::Pointer)
-            .on_press_tx(|s: &mut StartMenuState, tx: &mut Tx| s.return_home(Some(tx)))
+            .on_press(|s: &mut StartMenuState, tx: &mut Tx| s.return_home(Some(tx)))
             .child(look.icon_el(IconName::ChevronLeft, 12.0, kit.c.text_muted))
             .child(
                 text("Home")

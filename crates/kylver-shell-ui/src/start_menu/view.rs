@@ -97,12 +97,12 @@ pub fn view(state: &StartMenuState, _cx: &mut Cx<StartMenuState>) -> El {
 
     let panel = frame
         .finish(panel, look)
-        .on_background_press_tx(|_s: &mut StartMenuState, tx: &mut Tx| {
+        .on_background_press(|_s: &mut StartMenuState, tx: &mut Tx| {
             tx.live_only();
         })
         .preserve_focus_on_press(true);
     let backdrop =
-        scrim(state, look).on_press_tx(|s: &mut StartMenuState, tx: &mut Tx| s.dismiss(Some(tx)));
+        scrim(state, look).on_press(|s: &mut StartMenuState, tx: &mut Tx| s.dismiss(Some(tx)));
     let stage = stage(state, backdrop, panel);
     let mut layer = Vec::new();
     let wrapped = attach_context_menu(state, look, stage, &mut layer);

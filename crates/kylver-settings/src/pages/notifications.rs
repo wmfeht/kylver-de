@@ -679,7 +679,7 @@ fn unmute_pill(look: &KylverLook, app: &str) -> El {
         .focus_ring(2.0, -2.0, c.border_focus)
         .cursor(Cursor::Pointer)
         .press_on_return()
-        .on_press_tx(move |s: &mut SettingsState, _| {
+        .on_press(move |s: &mut SettingsState| {
             s.remove_muted_notification_app(&app_name);
         })
         .child(

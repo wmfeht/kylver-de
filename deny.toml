@@ -29,6 +29,10 @@ allow = [
   "Unlicense",
   "Zlib",
 ]
+exceptions = [
+  # Inter and IBM Plex Mono bundled by Rune's embedded-fonts feature.
+  { crate = "rune-text", allow = ["OFL-1.1"] },
+]
 
 [bans]
 multiple-versions = "warn"
@@ -47,7 +51,7 @@ deny = [
   { crate = "gdk4" },
   { crate = "pipewire", wrappers = ["kylver-portal"] },
   { crate = "libspa", wrappers = ["kylver-portal", "pipewire"] },
-  { crate = "wayland-protocols-wlr", wrappers = ["smithay", "smithay-client-toolkit", "rune", "wl-clipboard-rs"] },
+  { crate = "wayland-protocols-wlr", wrappers = ["smithay", "smithay-client-toolkit", "rune", "rune-transfer"] },
   { crate = "smithay", wrappers = ["kylver-compositor"] },
   { crate = "ash", wrappers = ["kylver-gpu", "wgpu-hal", "gpu-allocator", "rune-media"] },
   { crate = "kylver-gpu", wrappers = ["kylver-compositor"] },

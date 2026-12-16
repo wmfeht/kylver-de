@@ -407,9 +407,8 @@ fn start_menu_inherits_window_decorations_and_live_reloads_packs() {
     let snap_min = apply_pack_and_flags(&hub, "kylver.minimal", false, true);
     let ctx_min = context(START_MENU_ID, snap_min, (1280.0, 900.0));
     panel.on_context(&ctx_min);
-    let _ = panel
-        .step_frame(2.0 / 60.0, &dispatcher)
-        .expect("step start menu minimal");
+    // Rune animates retiring shadows when the new theme removes them.
+    step_and_settle(&mut panel, &dispatcher);
     assert_eq!(
         count_shadow_instances(panel.cpu_runtime().instances()),
         (0, 0),
@@ -507,9 +506,7 @@ impl DecorationPacks {
         );
 
         driver.on_context(&ctx(&self.minimal));
-        let _ = driver
-            .step_frame(2.0 / 60.0, dispatcher)
-            .expect("step minimal");
+        step_and_settle(&mut driver, dispatcher);
         assert_eq!(
             count_shadow_instances(driver.cpu_runtime().instances()),
             (0, 0)
@@ -632,9 +629,7 @@ fn notification_toast_surface_inherits_window_decorations_and_preserves_card_inp
         snap_min,
         (1440.0, 900.0),
     ));
-    let _ = driver
-        .step_frame(2.0 / 60.0, &dispatcher)
-        .expect("step toast minimal");
+    step_and_settle(&mut driver, &dispatcher);
     assert_eq!(
         count_shadow_instances(driver.cpu_runtime().instances()),
         (0, 0)

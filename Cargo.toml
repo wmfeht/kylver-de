@@ -69,8 +69,9 @@ mlua = { version = "0.11", features = ["luau", "vendored", "serialize", "send"] 
 notify = "8.2"
 pipewire = "0.9"
 # Rune is pinned to one git rev across the workspace alongside its required [patch.crates-io] below.
-rune = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "8e6cdc0de7ca666721a72689acdd41b33cf7a297", default-features = false, features = ["embedded-fonts", "svg"] }
-rune-kit = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "8e6cdc0de7ca666721a72689acdd41b33cf7a297" }
+# Last revision before Rune #7994 replaced the Linux renderer's shared wgpu device types.
+rune = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e", default-features = false, features = ["embedded-fonts", "svg"] }
+rune-kit = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e" }
 rustix = { version = "1.1", default-features = false, features = ["fs", "net", "process"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -146,7 +147,6 @@ codegen-units = 1
 # Patches Rune's root Cargo.toml carries. Cargo does not inherit a dependency's [patch] table;
 # keep these revs in lockstep with `rune` above.
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "8e6cdc0de7ca666721a72689acdd41b33cf7a297" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "8e6cdc0de7ca666721a72689acdd41b33cf7a297" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "8e6cdc0de7ca666721a72689acdd41b33cf7a297" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "8e6cdc0de7ca666721a72689acdd41b33cf7a297" }
+wgpu = { git = "https://github.com/anomalyco/rune", rev = "77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e" }

@@ -59,7 +59,6 @@ opt-level = 0
 opt-level = 0
 
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "8e6cdc0de7ca666721a72689acdd41b33cf7a297" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "8e6cdc0de7ca666721a72689acdd41b33cf7a297" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "8e6cdc0de7ca666721a72689acdd41b33cf7a297" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "8e6cdc0de7ca666721a72689acdd41b33cf7a297" }
+wgpu = { git = "https://github.com/anomalyco/rune", rev = "77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e" }

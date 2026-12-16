@@ -449,7 +449,7 @@ fn extension_info(look: &KylverLook, ext: &ExtensionSettingsDescriptor, is_selec
         .focusable(true)
         .focus_ring(2.0, -2.0, c.border_focus)
         .press_on_return()
-        .on_press_tx(move |s: &mut SettingsState, _| s.select_extension(&select_id))
+        .on_press(move |s: &mut SettingsState| s.select_extension(&select_id))
         .child(header_badges);
 
     let desc_line = if ext.description.trim().is_empty() {

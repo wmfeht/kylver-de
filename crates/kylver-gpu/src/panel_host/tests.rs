@@ -784,7 +784,7 @@ fn write_img_commit(
                 height: p.height,
                 dirty_y_start: 0,
                 dirty_y_end: p.height,
-                rgba: &p.data,
+                rgba: p.data(),
             })
             .collect()
     } else {

@@ -128,7 +128,7 @@ fn page_layout(page: &ImagePage) -> Result<Option<(usize, u32)>, PanelRuntimeErr
             .ok_or(PanelRuntimeError::CapacityOverflow {
                 reason: "image page row stride overflowed usize",
             })?;
-    let max_rows = u32::try_from(page.data.len() / row_bytes.max(1)).unwrap_or(0);
+    let max_rows = u32::try_from(page.data().len() / row_bytes.max(1)).unwrap_or(0);
     let height = page.height.min(max_rows);
     Ok((height > 0).then_some((row_bytes, height)))
 }
@@ -171,7 +171,7 @@ fn page_update(
             height,
             dirty_y_start: y0,
             dirty_y_end: y1,
-            rgba: &page.data[start..end],
+            rgba: &page.data()[start..end],
         }
     }))
 }

@@ -196,7 +196,7 @@ fn nav_button(state: &SettingsState, look: &KylverLook, entry: &NavEntry, search
         .focus_ring(2.0, -2.0, c.border_focus)
         .cursor(Cursor::Pointer)
         .press_on_return()
-        .on_press_tx(move |s: &mut SettingsState, _| {
+        .on_press(move |s: &mut SettingsState| {
             s.navigate_to(page);
         })
         .child(look.icon_el(entry.icon, 17.0, icon_color))
@@ -250,7 +250,7 @@ fn page_header(state: &SettingsState, look: &KylverLook) -> El {
         .focus_ring(2.0, -2.0, c.border_focus)
         .cursor(Cursor::Pointer)
         .press_on_return()
-        .on_press_tx(|s: &mut SettingsState, tx: &mut Tx| s.close(tx))
+        .on_press(|s: &mut SettingsState, tx: &mut Tx| s.close(tx))
         .child(look.icon_el(IconName::Close, 18.0, kit.alpha(c.icon_accent, 0.65)));
 
     row()

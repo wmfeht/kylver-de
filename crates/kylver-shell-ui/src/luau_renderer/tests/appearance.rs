@@ -1,6 +1,79 @@
 use super::*;
 
 #[test]
+fn top_bar_media_marquee_matches_full_paint_on_runes_loop_only_path() {
+    // Rune caches this switch process-wide. Isolate it so the reference frame
+    // cannot reuse the same quiet-loop optimization as the predicted frame.
+    if std::env::var("RUNE_LOOP_CHECK").as_deref() != Ok("1") {
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .env("RUNE_LOOP_CHECK", "1")
+            .arg("top_bar_media_marquee_matches_full_paint_on_runes_loop_only_path")
+            .status()
+            .expect("run Rune paint comparison");
+        assert!(status.success());
+        return;
+    }
+
+    let mut panel = media_marquee_panel();
+    let rt = panel.runtime_mut();
+    assert!(rt.frame(0.0));
+    let clip = first_glyph(rt).clip;
+    assert_eq!(clip[2] - clip[0], 160.0);
+    let mut fast_frames = 0;
+    let mut translated = false;
+    for _ in 0..60 {
+        let x = first_glyph(rt).rect[0];
+        // A glyph entering or leaving the clip legitimately needs ordinary paint.
+        if let Ok((differences, _)) = rt.loop_step_checked_headless(1.0 / 60.0) {
+            assert_eq!(differences, 0);
+            fast_frames += 1;
+            translated |= first_glyph(rt).rect[0] < x;
+        }
+        assert_eq!(first_glyph(rt).clip, clip);
+    }
+    assert!(fast_frames >= 30, "only {fast_frames} loop-only frames");
+    assert!(translated, "loop-only frames never moved the title");
+}
+
+fn first_glyph(rt: &rune::Runtime<TestRuntimeState>) -> &rune::render::Instance {
+    rt.instances
+        .iter()
+        .find(|i| i.params[1] == rune::render::KIND_GLYPH)
+        .expect("visible title")
+}
+
+fn media_marquee_panel() -> CpuPanelRuntime<TestRuntimeState> {
+    CpuPanelRuntime::new(
+        "media",
+        TestRuntimeState::default(),
+        |_, _| {
+            let look = KylverLook::default();
+            let ctx = RenderViewCtx::bar(
+                &look,
+                BarEdge::Top,
+                BarMetrics::from_look(&look),
+                "kylver.media",
+                Arc::new(NoopActionSink),
+            );
+            let marquee = ViewNode::Marquee {
+                props: NodeProps::default(),
+                text: "An artist - A track title wider than the bar widget".into(),
+                max_width: Some(160.0),
+                speed_px_per_sec: Some(28.0),
+                paused: false,
+                gap: Some(28.0),
+            };
+            rune::row()
+                .px(24.0)
+                .child(render_view_node_for::<TestRuntimeState>(&marquee, &ctx))
+        },
+        (320.0, 30.0),
+        1.0,
+    )
+    .expect("media runtime")
+}
+
+#[test]
 fn resolves_hex_and_semantic_colors_and_named_icons() {
     let look = KylverLook::default();
 
