@@ -75,7 +75,8 @@ fn marquee<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNode) -> El 
     };
 
     let text_el = build_styled_text(content, &props.style, TextAlign::Left, ctx);
-    let mut container = el().clip_rounded(0.0);
+    // Rune can translate glyphs in place under a stationary rectangular clip.
+    let mut container = el().clip_soft(0.0);
     if let Some(mw) = max_width.filter(|v| v.is_finite() && *v > 0.0) {
         container = container.max_w(mw);
     }
