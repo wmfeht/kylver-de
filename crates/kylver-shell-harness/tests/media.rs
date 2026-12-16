@@ -144,6 +144,26 @@ fn stress_title_reaches_the_end_inside_its_allocation() {
 }
 
 #[test]
+fn stress_title_moves_continuously_across_the_loop_boundary() {
+    let mut h = media(FixtureProfile::Stress, BarEdge::Top, (1024.0, 768.0));
+    let initial = h.elements();
+    let left = element(&initial, MARQUEE).rect[0];
+    let [start, _, width, _] = title(&initial).rect;
+    // The next copy starts one 28px gap past the first. Sample it 7px
+    // before the wrap, then the original 7px after it at 28px/s.
+    h.step(f64::from((start + width + 28.0 - left) / 28.0) - 0.25);
+    for offset in [7.0, -7.0] {
+        let elements = h.elements();
+        let visible = elements
+            .iter()
+            .find(|el| el.path.contains(MARQUEE) && el.text.is_some() && el.visible[2] > 0.0)
+            .expect("visible title across the loop seam");
+        assert!((visible.rect[0] - left - offset).abs() < 1.0);
+        h.step(0.5);
+    }
+}
+
+#[test]
 fn panel_names_and_centers_transport_controls_and_omits_empty_seek_header() {
     let mut h = media(FixtureProfile::Rich, BarEdge::Top, (1280.0, 720.0));
     assert!(h.click_key(BUTTON));
