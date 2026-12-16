@@ -121,7 +121,7 @@ impl Tracks<'_> {
     }
 
     fn middle(&self, [begin, center, end]: [Vec<El>; 3], beside_right: bool) -> El {
-        let has_begin = !begin.is_empty();
+        let occupied = [!begin.is_empty(), !end.is_empty()];
         let begin = self.flexible(self.compact_zone("center-begin", begin));
         let center = self.bounded(self.compact_zone("center", center));
         let end = self.flexible(self.compact_zone("center-end", end));
@@ -139,24 +139,48 @@ impl Tracks<'_> {
             };
             return cluster.child(begin).child(center).child(end);
         }
-        let bias = self.center_bias(has_begin);
+        self.centered(track, [begin, center, end], occupied)
+    }
+
+    fn centered(&self, track: El, [begin, center, end]: [El; 3], occupied: [bool; 2]) -> El {
+        let spare = (self.span("middle") - self.span("zone-center")).max(0.0);
+        let bias = (self.span("zone-right") - self.span("zone-left")).clamp(-spare, spare);
+        // A lone neighbour gets its intrinsic size first. Only leftover space may
+        // push the clock towards the output midpoint from the empty side.
+        let bias = match occupied {
+            [false, true] => {
+                let pad = self.padding_track(begin, (spare + bias) * 0.5);
+                return track.child(pad).child(center).child(end);
+            }
+            [true, false] => {
+                let pad = self.padding_track(end, (spare - bias) * 0.5);
+                return track.justify_end().child(begin).child(center).child(pad);
+            }
+            [true, true] => self.compact_bias(spare, bias),
+            [false, false] => bias,
+        };
         track
             .child(begin.grow(1.0).flex_basis(bias.max(0.0)).justify_end())
             .child(center)
             .child(end.grow(1.0).flex_basis((-bias).max(0.0)))
     }
 
-    fn center_bias(&self, has_begin: bool) -> f32 {
-        // Equal growth centers the clock in the remaining space. Compensate for the
-        // difference between the edge widths to center it on the *output*, stopping
-        // before media or indicators would lose their last compact slot.
-        let spare = (self.span("middle") - self.span("zone-center")).max(0.0);
+    fn padding_track(&self, empty: El, limit: f32) -> El {
+        let pad = empty.grow(1.0);
+        if self.horizontal {
+            pad.max_w(limit)
+        } else {
+            pad.max_h(limit)
+        }
+    }
+
+    fn compact_bias(&self, spare: f32, bias: f32) -> f32 {
         if spare < 2.0 * self.slot {
             // Prefer one usable control to two slivers.
-            return if has_begin { spare } else { -spare };
+            return spare;
         }
         let limit = spare - 2.0 * self.slot;
-        (self.span("zone-right") - self.span("zone-left")).clamp(-limit, limit)
+        bias.clamp(-limit, limit)
     }
 
     fn span(&self, name: &str) -> f32 {

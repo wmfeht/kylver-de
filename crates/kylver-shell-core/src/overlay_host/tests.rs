@@ -30,6 +30,24 @@ fn bar_anchor_registry_isolates_monitors_and_ignores_invalid_rects() {
 }
 
 #[test]
+fn only_a_collapsed_widget_loses_its_monitor_local_anchor() {
+    let reg = BarAnchorRegistry::new();
+    reg.record(clock_anchor("DP-1", 10, 900.0, 120.0));
+    reg.record(clock_anchor("HDMI-A-1", 20, 600.0, 120.0));
+
+    let mut placeholder = clock_anchor("DP-1", 10, 0.0, 0.0);
+    placeholder.rect.height = 0.0;
+    reg.record(placeholder);
+    reg.record(clock_anchor("DP-1", 10, f32::NAN, 0.0));
+    reg.record(clock_anchor("DP-1", 10, 900.0, -1.0));
+    assert_eq!(reg.len(), 2);
+
+    reg.record(clock_anchor("DP-1", 10, 900.0, 0.0));
+    assert!(reg.get(Some("DP-1"), Some(10), "clock").is_none());
+    assert!(reg.get(Some("HDMI-A-1"), Some(20), "clock").is_some());
+}
+
+#[test]
 fn popup_coordinator_enforces_single_active_focus_priming_and_section_cycling() {
     let mut coord = PopupCoordinator::new();
     let t0 = Instant::now();
