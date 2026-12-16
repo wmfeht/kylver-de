@@ -206,15 +206,15 @@ fn assert_reserved_chords(plain: &ModifiersState) {
         );
     }
 
-    // `Alt+Tab` and `Alt+Shift+Tab` (`ISO_Left_Tab`) ALWAYS bypass.
-    assert!(should_bypass_ime_grab(
+    // Native Alt chords belong to the client or its input method.
+    assert!(!should_bypass_ime_grab(
         &alt_mod,
         Keysym::from(xkb::keysyms::KEY_Tab),
         false,
         false,
         false,
     ));
-    assert!(should_bypass_ime_grab(
+    assert!(!should_bypass_ime_grab(
         &alt_mod,
         Keysym::from(xkb::keysyms::KEY_ISO_Left_Tab),
         false,

@@ -140,6 +140,7 @@ fn create_state(
         track_renderer_buffers: true,
     };
     let mut state = KylverState::from_backend(backend, config)?;
+    state.nested_alt_mod = true;
     let _ = apply_nested_scale_120(&mut state, host.initial_scale_120);
     Ok(state)
 }

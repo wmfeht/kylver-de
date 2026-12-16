@@ -3,7 +3,7 @@ name = "Default Keybinds"
 version = "0.1.0"
 kind = "workflow"
 entry = "keybinds.luau"
-description = "Default compositor keybinds (Mod+W close, Mod+Return terminal, resize effects, focus, float)."
+description = "Shared Omarchy-style compositor shortcuts with additional scroll column controls."
 capabilities = [
     "window.manage",
     "window.resize",

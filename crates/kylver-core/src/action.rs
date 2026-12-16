@@ -84,7 +84,7 @@ fn parse_chord_token(
 
 fn apply_modifier_token(token: &str, modifiers: &mut KeyModifiers) -> bool {
     match token {
-        "mod" | "super" | "alt" | "meta" => {
+        "mod" | "super" | "meta" => {
             modifiers.mod_key = true;
             true
         }

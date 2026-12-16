@@ -10,6 +10,8 @@ fn key_chord_parses_mod_aliases_and_normalizes_keys() {
     let close = KeyChord::parse("Mod+W").expect("parse Mod+W");
     assert!(close.modifiers.mod_key);
     assert_eq!(close.key, "w");
+    assert_eq!(KeyChord::parse("Super+W").expect("parse Super+W"), close);
+    assert!(KeyChord::parse("Alt+W").is_err());
 
     let resize = KeyChord::parse("Mod+Shift+Left").expect("parse Mod+Shift+Left");
     assert!(resize.modifiers.mod_key && resize.modifiers.shift);

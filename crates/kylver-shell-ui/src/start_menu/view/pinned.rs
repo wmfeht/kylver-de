@@ -99,7 +99,7 @@ fn empty_pins(look: &KylverLook) -> El {
                 .color(kit.c.text_muted),
         )
         .child(
-            text("Right-click any app or menu item to pin it here. Slots 1–9 map to Alt+1–9.")
+            text("Right-click any app or menu item to pin it here. Slots 1–9 map to Ctrl+1–9.")
                 .font(scaled_font(look, kit.ty.small))
                 .color(kit.c.text_weak),
         )
@@ -190,7 +190,7 @@ fn tile_content(tile: &PinnedTile, is_container: bool) -> (AppIconSpec, String) 
     );
 
     let tooltip = match tile.shortcut {
-        Some(key) => format!("{} (Alt+{key})", tile.label),
+        Some(key) => format!("{} (Ctrl+{key})", tile.label),
         None => tile.label.clone(),
     };
     (icon_spec, tooltip)
@@ -272,7 +272,7 @@ fn with_shortcut(mut row_el: El, tile: &PinnedTile, selected: bool, look: &Kylve
                     muted_pill_fill(look)
                 })
                 .child(
-                    text(format!("Alt+{digit}"))
+                    text(format!("Ctrl+{digit}"))
                         .font(scaled_font(look, kit.ty.small))
                         .color(if selected {
                             kit.c.text_accent
@@ -459,7 +459,7 @@ fn tile_hint(tile: &PinnedTile, look: &KylverLook, label_slot_h: f32, shortcut_c
             .center()
             .a11y_hidden()
             .child(
-                text(format!("Alt+{digit}"))
+                text(format!("Ctrl+{digit}"))
                     .font(scaled_font(
                         look,
                         TextStyle {
@@ -519,7 +519,7 @@ fn pinned_preview_strip(state: &StartMenuState, look: &KylverLook) -> El {
         }
         if let Some(digit) = tile.shortcut {
             strip = strip.child(
-                text(format!("Alt+{digit}"))
+                text(format!("Ctrl+{digit}"))
                     .font(scaled_font(look, kit.ty.small_medium))
                     .color(kit.c.text_accent),
             );

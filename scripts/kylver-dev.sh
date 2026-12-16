@@ -86,7 +86,7 @@ else
   echo "    Control CLI: ${ctl_bin} --socket <your-socket> status"
 fi
 echo "    Plugins: layouts/master/layout.luau & workflows/keybinds/keybinds.luau (live hot-reload!)"
-echo "    Shortcuts (Mod = Alt): Mod+Space (launcher) | Mod+, (settings) | Mod+Return (terminal) | Mod+W (close) | Mod+1..5 (workspaces) | Mod+Arrows / Mod+Shift+HJKL (resize) | Mod+LeftDrag (move/swap) | Mod+RightDrag (resize) | Mod+F (float) | Mod+Shift+E (quit)"
+echo "    Nested shortcuts (Mod = Super or Alt): Mod+Space (launcher) | Mod+Return (terminal) | Mod+Q (close) | Mod+1..0 (workspaces) | Mod+Arrows (focus) | Mod+Minus/Equal (resize) | Mod+Slash (shortcuts) | Mod+Shift+E (quit)"
 
 if [[ ${#term_cmd[@]} -gt 0 ]]; then
   exec "${kylver_bin}" \

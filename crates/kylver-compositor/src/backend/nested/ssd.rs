@@ -92,7 +92,7 @@ impl Decorations<'_> {
         button_code: u32,
         outcome: &mut NestedEventOutcome,
     ) {
-        let mod_held = state.modifiers.alt || state.modifiers.logo;
+        let mod_held = state.is_mod_held();
         if mod_held || is_ssd_pointer_obstructed(state) {
             return;
         }

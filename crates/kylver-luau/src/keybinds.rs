@@ -81,8 +81,7 @@ pub struct KeybindSpec {
 
 /// Canonical catalog of standard built-in keybinds exposed for declarative chord rebinding.
 ///
-/// Every `id` and `default_chord` mirrors the corresponding `kylver.chord("<id>", "<default>")`
-/// registration in `workflows/keybinds/keybinds.luau`.
+/// Each primary chord mirrors the bundled workflow across all layouts.
 pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
     // Shell & Apps
     KeybindSpec {
@@ -142,7 +141,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
     KeybindSpec {
         id: "capture_screenshot_alt",
         category: KeybindCategory::ShellApps,
-        label: "Screenshot Overlay (Alt)",
+        label: "Screenshot Overlay (Secondary)",
         description: "Secondary shortcut for the screenshot capture overlay.",
         default_chord: "Mod+Shift+S",
         allow_when_locked: false,
@@ -162,7 +161,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         id: "window_close",
         category: KeybindCategory::WindowsLayout,
         label: "Close Focused Window",
-        description: "Request the focused window to close.",
+        description: "Request the focused window to close (also Mod+Q by default).",
         default_chord: "Mod+W",
         allow_when_locked: false,
         repeatable: false,
@@ -189,8 +188,8 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         id: "window_toggle_float",
         category: KeybindCategory::WindowsLayout,
         label: "Toggle Floating",
-        description: "Toggle floating mode (or maximize column on scroll layout).",
-        default_chord: "Mod+F",
+        description: "Toggle floating mode for the focused window.",
+        default_chord: "Mod+T",
         allow_when_locked: false,
         repeatable: false,
     },
@@ -199,7 +198,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         category: KeybindCategory::WindowsLayout,
         label: "Toggle Fullscreen",
         description: "Toggle fullscreen state for the focused window.",
-        default_chord: "Mod+Shift+F",
+        default_chord: "Mod+F",
         allow_when_locked: false,
         repeatable: false,
     },
@@ -208,7 +207,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         category: KeybindCategory::WindowsLayout,
         label: "Focus Next Window",
         description: "Move keyboard focus to the next window.",
-        default_chord: "Mod+Tab",
+        default_chord: "Mod+BackSpace",
         allow_when_locked: false,
         repeatable: false,
     },
@@ -217,7 +216,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         category: KeybindCategory::WindowsLayout,
         label: "Focus Previous Window",
         description: "Move keyboard focus to the previous window.",
-        default_chord: "Mod+Shift+Tab",
+        default_chord: "Mod+Shift+BackSpace",
         allow_when_locked: false,
         repeatable: false,
     },
@@ -239,13 +238,22 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         allow_when_locked: false,
         repeatable: false,
     },
+    KeybindSpec {
+        id: "workspace_cycle_layout",
+        category: KeybindCategory::WindowsLayout,
+        label: "Cycle Workspace Layout",
+        description: "Switch the current workspace to the next layout.",
+        default_chord: "Mod+L",
+        allow_when_locked: false,
+        repeatable: false,
+    },
     // Workspaces & Session
     KeybindSpec {
         id: "workspace_prev",
         category: KeybindCategory::WorkspacesSession,
         label: "Previous Workspace",
         description: "Switch back to the previously visited workspace.",
-        default_chord: "Mod+Grave",
+        default_chord: "Mod+Ctrl+Tab",
         allow_when_locked: false,
         repeatable: false,
     },
@@ -254,7 +262,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         category: KeybindCategory::WorkspacesSession,
         label: "Workspace Up",
         description: "Switch to the previous workspace in order.",
-        default_chord: "Mod+Prior",
+        default_chord: "Mod+Shift+Tab",
         allow_when_locked: false,
         repeatable: false,
     },
@@ -263,7 +271,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         category: KeybindCategory::WorkspacesSession,
         label: "Workspace Down",
         description: "Switch to the next workspace in order.",
-        default_chord: "Mod+Next",
+        default_chord: "Mod+Tab",
         allow_when_locked: false,
         repeatable: false,
     },

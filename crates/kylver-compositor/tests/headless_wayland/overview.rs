@@ -52,7 +52,7 @@ fn setup_tabbed_windows(harness: &TestHarness, session: &mut Session) -> [Manage
         .expect("consume w3 into w2 col");
     harness
         .handle
-        .send_key_chord(KeyChord::parse("Mod+T").expect("parse Mod+T"))
+        .send_key_chord(KeyChord::parse("Mod+G").expect("parse Mod+G"))
         .expect("tab col 2");
     let _ = session.wait_for_poses(&harness.handle, |ps| {
         ps.iter()

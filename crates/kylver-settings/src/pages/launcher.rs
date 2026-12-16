@@ -291,14 +291,8 @@ fn pinned_item_row(look: &KylverLook, idx: usize, item: &PinnedItemSummary) -> E
     let id = item.id.clone();
     let label = item.label.clone();
     let id_unpin = id.clone();
-    let shortcut_badge = (idx < 10).then(|| {
-        let digit = if idx == 9 {
-            "Alt+0".to_owned()
-        } else {
-            format!("Alt+{}", idx + 1)
-        };
-        badge_pill(look, digit, BadgeTone::Muted)
-    });
+    let shortcut_badge =
+        (idx < 9).then(|| badge_pill(look, format!("Ctrl+{}", idx + 1), BadgeTone::Muted));
 
     let mut item_row = row()
         .key(format!("launcher-pin-{idx}-{id}"))

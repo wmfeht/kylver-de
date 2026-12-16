@@ -49,7 +49,7 @@ fn footer_left_block(state: &StartMenuState, look: &KylverLook) -> El {
         {
             "↵ Copy & Close · Ctrl+C Copy · Esc Clear".to_owned()
         } else {
-            "↑↓ Navigate · ↵ Open · Alt+1–9 Pins · Esc Close".to_owned()
+            "↑↓ Navigate · ↵ Open · Ctrl+1–9 Pins · Esc Close".to_owned()
         }
     });
 

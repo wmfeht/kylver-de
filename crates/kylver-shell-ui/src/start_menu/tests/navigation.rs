@@ -50,7 +50,7 @@ fn typing_filters_apps_and_windows_and_return_dispatches_launch_or_focus() {
 }
 
 #[test]
-fn alt_1_through_9_launches_pinned_slots_and_omacast_uses_4_columns() {
+fn ctrl_1_through_9_launches_pinned_slots_and_omacast_uses_4_columns() {
     let mut menu = MenuPanel::with_layout(LauncherLayout::Omacast);
     assert_eq!(menu.state().pinned_cols(), 4);
     assert_eq!(panel_size(LauncherLayout::Omacast), (960.0, 600.0));
@@ -62,8 +62,14 @@ fn alt_1_through_9_launches_pinned_slots_and_omacast_uses_4_columns() {
         ..Mods::default()
     };
 
-    // Alt+2 launches second pinned slot (apps.firefox).
     menu.shortcut("2", alt);
+    assert!(menu.actions().is_empty());
+    let ctrl = Mods {
+        ctrl: true,
+        cmd: true,
+        ..Mods::default()
+    };
+    menu.key(Key::Command('2'), ctrl);
     assert_eq!(
         menu.actions(),
         vec![
@@ -76,9 +82,9 @@ fn alt_1_through_9_launches_pinned_slots_and_omacast_uses_4_columns() {
         ]
     );
 
-    // Re-show and press Alt+1 -> launches first pinned slot (apps.foot).
+    // Re-show and press Ctrl+1 -> launches first pinned slot (apps.foot).
     menu.show();
-    menu.shortcut("1", alt);
+    menu.shortcut("1", ctrl);
     assert_eq!(
         menu.actions(),
         vec![

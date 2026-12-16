@@ -1,4 +1,4 @@
-//! Alt slot and Ctrl shortcuts, including layout-independent fallback keys.
+//! Ctrl shortcuts for pinned slots and menu commands, including physical-key fallbacks.
 
 use kylver_services::launcher::{LauncherActionKind, MenuKind};
 use kylver_shell_core::ShellAction;
@@ -9,10 +9,11 @@ use super::StartMenuState;
 impl StartMenuState {
     pub(super) fn handle_pin_shortcut(&mut self, key: &Key, tx: &mut Tx) -> bool {
         let slot_idx = match key {
-            Key::Text(ch) if ch.len() == 1 => ch.chars().next().and_then(alt_digit_to_pin_index),
+            Key::Command(ch) => digit_to_pin_index(*ch),
+            Key::Text(ch) if ch.len() == 1 => ch.chars().next().and_then(digit_to_pin_index),
             _ => None,
         }
-        .or_else(|| tx.key_base().and_then(alt_digit_to_pin_index))
+        .or_else(|| tx.key_base().and_then(digit_to_pin_index))
         .or_else(|| tx.physical_key().and_then(physical_digit_to_pin_index));
 
         if let Some(slot_idx) = slot_idx {
@@ -87,9 +88,9 @@ fn ctrl_shortcut(key: &Key, tx: &Tx) -> Option<char> {
     (tx.key_base() == Some(',') || tx.physical_key() == Some(PhysicalKeyCode::Comma)).then_some(',')
 }
 
-/// Maps `Alt+1`..`Alt+9` characters to pinned tile indices `0..=8`.
+/// Maps `Ctrl+1`..`Ctrl+9` characters to pinned tile indices `0..=8`.
 #[must_use]
-pub const fn alt_digit_to_pin_index(ch: char) -> Option<usize> {
+pub const fn digit_to_pin_index(ch: char) -> Option<usize> {
     match ch {
         '1'..='9' => Some((ch as u8 - b'1') as usize),
         _ => None,

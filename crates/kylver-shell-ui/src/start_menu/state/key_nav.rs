@@ -10,7 +10,6 @@ use super::{HomeFocus, PAGE_STEP, QUERY_FIELD_KEY, StartMenuState, TreeRowKind};
 #[derive(PartialEq, Eq)]
 enum Chord {
     PlainOrShift,
-    Alt,
     Ctrl,
     Other,
 }
@@ -19,8 +18,8 @@ fn chord(ev: &KeyEvent) -> Chord {
     let mods = ev.mods;
     match (mods.ctrl, mods.alt, mods.cmd, mods.logo) {
         (false, false, false, false) => Chord::PlainOrShift,
-        (false, true, false, false) => Chord::Alt,
-        (true, false, false, false) => Chord::Ctrl,
+        // On Wayland Rune mirrors Ctrl into cmd.
+        (true, false, _, false) => Chord::Ctrl,
         _ => Chord::Other,
     }
 }
@@ -38,8 +37,9 @@ impl StartMenuState {
         }
         match chord(ev) {
             Chord::PlainOrShift => self.handle_navigation_key(ev, tx),
-            Chord::Alt => self.handle_pin_shortcut(&ev.key, tx),
-            Chord::Ctrl => self.handle_ctrl_key(&ev.key, tx),
+            Chord::Ctrl => {
+                self.handle_pin_shortcut(&ev.key, tx) || self.handle_ctrl_key(&ev.key, tx)
+            }
             Chord::Other => false,
         }
     }

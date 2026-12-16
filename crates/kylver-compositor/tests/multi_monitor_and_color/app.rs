@@ -175,7 +175,7 @@ impl FractionalAppClient {
 pub(super) fn drag_to_hdmi(state: &mut KylverState) {
     // Drag the floating window across the shared x=2048 boundary onto HDMI-A-1 using Mod+LeftDrag.
     state.apply_pointer_motion((600.0, 350.0).into(), 100);
-    state.modifiers.alt = true;
+    state.modifiers.logo = true;
     state.apply_pointer_button(BTN_LEFT, ButtonState::Pressed, 110);
     assert!(
         state.core.active_grab().is_some(),
@@ -184,7 +184,7 @@ pub(super) fn drag_to_hdmi(state: &mut KylverState) {
     // Cross the x=2048 boundary onto HDMI-A-1 (window center lands cleanly inside HDMI-A-1).
     state.apply_pointer_motion((2450.0, 350.0).into(), 120);
     state.apply_pointer_button(BTN_LEFT, ButtonState::Released, 130);
-    state.modifiers.alt = false;
+    state.modifiers.logo = false;
 }
 pub(super) fn assert_pointer_on_hdmi(state: &KylverState, hdmi_id: OutputId) {
     assert_eq!(

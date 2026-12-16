@@ -801,7 +801,7 @@ fn log_startup_banner(
         active_layout = %display_ctx.state.layout_registry.active_id(),
         luau_layout_loaded = display_ctx.state.layout_registry.is_plugin_loaded(),
         workflows = ?display_ctx.state.workflow_registry.loaded_ids(),
-        "kylver Stage B Vulkan multi-CRTC DRM compositor started (Ctrl+Alt+F1..F12: switch VT, Mod+Return: terminal, Mod+1..5: workspaces, Mod+W: close, Mod+Shift+E: quit)"
+        "kylver Stage B Vulkan multi-CRTC DRM compositor started (Mod: Super, Ctrl+Alt+F1..F12: switch VT, Mod+Return: terminal, Mod+1..0: workspaces, Mod+Slash: shortcuts, Mod+Shift+E: quit)"
     );
 }
 

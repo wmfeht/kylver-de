@@ -542,7 +542,7 @@ fn hide_open_windows(state: &mut StartMenuState) {
 }
 
 fn activate_pinned_reload_theme(state: &mut StartMenuState) {
-    // Activating RELOAD_THEME_ITEM_ID via `activate_item_by_id` (e.g. pinned Alt+1..9)
+    // Activating RELOAD_THEME_ITEM_ID via `activate_item_by_id` (e.g. pinned Ctrl+1..9)
     //    must close any open context menu before the early return.
     assert!(state.pin_item(RELOAD_THEME_ITEM_ID));
     let reload_pin_idx = state

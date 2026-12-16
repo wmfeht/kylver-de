@@ -244,7 +244,7 @@ state_parts! {
         cursor_generation, device_scroll_factors, device_mapped_outputs,
         shell_restart_count, xwayland_restart_count, pending_shell_restart,
         last_night_light_snapshot_push, headless_mode, default_top_inset,
-        modifiers, keyboard_locks, pending_led_state, active_key_repeat, suppressed_keys,
+        modifiers, nested_alt_mod, keyboard_locks, pending_led_state, active_key_repeat, suppressed_keys,
         modal_windows, pending_toplevel_placement, unmapped_wayland_toplevels,
         pending_compositor_resize_serial, suppress_compositor_resize_serial_for,
         pending_resize_anchors, last_visual_bell, system_bell_count, pending_bell_event,

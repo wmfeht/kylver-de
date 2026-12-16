@@ -133,7 +133,7 @@ fn assert_scroll(
 }
 
 #[test]
-fn nested_events_drive_resize_close_requested_and_mod_tab_in_kylver_state() {
+fn nested_events_drive_resize_close_requested_and_alt_focus_cycle() {
     let (_display, mut state) = create_test_state(Size::new(1280, 720));
     let mut input = TestInput::default();
     let mut adapter = NestedInputAdapter::new(1280, 720, false);
@@ -151,7 +151,7 @@ fn nested_events_drive_resize_close_requested_and_mod_tab_in_kylver_state() {
     assert_eq!(state.core.output_size(), Size::new(1, 1));
     let _ = input.apply(&mut state, adapter.translate_resize(1280, 720));
 
-    // 2. Mod+Tab cycles focus between two managed windows via NestedInputBackend.
+    // 2. Nested Alt+Backspace cycles focus between managed windows.
     let w1 = state.core.allocate_window_id();
     state.dispatch(Action::WindowAdded { id: w1 });
     let w2 = state.core.allocate_window_id();
@@ -160,8 +160,11 @@ fn nested_events_drive_resize_close_requested_and_mod_tab_in_kylver_state() {
 
     let seq = [
         (PhysicalKey::Code(KeyCode::AltLeft), ElementState::Pressed),
-        (PhysicalKey::Code(KeyCode::Tab), ElementState::Pressed),
-        (PhysicalKey::Code(KeyCode::Tab), ElementState::Released),
+        (PhysicalKey::Code(KeyCode::Backspace), ElementState::Pressed),
+        (
+            PhysicalKey::Code(KeyCode::Backspace),
+            ElementState::Released,
+        ),
         (PhysicalKey::Code(KeyCode::AltLeft), ElementState::Released),
     ];
     for (idx, (key, elem_state)) in seq.into_iter().enumerate() {
@@ -174,7 +177,7 @@ fn nested_events_drive_resize_close_requested_and_mod_tab_in_kylver_state() {
     let next_focus = state.core.focused_window().expect("focused window");
     assert_ne!(
         next_focus, initial_focus,
-        "Mod+Tab must cycle focus to the other managed window"
+        "Alt+Backspace must cycle focus to the other managed window"
     );
 
     // 3. CloseRequested sets `state.should_quit = true`.

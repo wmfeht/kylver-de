@@ -62,11 +62,6 @@ pub(super) const fn is_reserved_key(
         || (dnd_active && raw == xkb::keysyms::KEY_Escape)
         || modifiers.logo
         || is_reserved_hardware_key(raw)
-        || is_window_switch(modifiers, raw)
-}
-
-const fn is_window_switch(modifiers: &ModifiersState, raw: u32) -> bool {
-    modifiers.alt && matches!(raw, xkb::keysyms::KEY_Tab | xkb::keysyms::KEY_ISO_Left_Tab)
 }
 
 const fn is_vt_switch(modifiers: &ModifiersState, raw: u32) -> bool {
@@ -265,6 +260,7 @@ impl KeyEvent {
                 let session_locked = state.core.is_locked();
 
                 let bypass = state.is_key_suppressed(keycode)
+                    || state.is_mod_held()
                     || should_bypass_ime_grab(
                         modifiers,
                         mod_sym,

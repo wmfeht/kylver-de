@@ -91,6 +91,7 @@ fn parse_simple_action(plugin_id: &str, kind: &str) -> mlua::Result<Action> {
         "focus_next" => Ok(Action::FocusNext),
         "focus_prev" => Ok(Action::FocusPrev),
         "swap_master" => Ok(Action::SwapMaster),
+        "cycle_workspace_layout" => Ok(Action::CycleWorkspaceLayout),
         "toggle_floating" => Ok(Action::ToggleFocusedFloating),
         "toggle_launcher" => Ok(Action::ToggleLauncher),
         "open_wallpaper_picker" => Ok(Action::OpenWallpaperPicker),

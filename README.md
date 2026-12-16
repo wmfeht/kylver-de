@@ -115,6 +115,35 @@ mise run uninstall-local   # reversible uninstall (--purge-config also removes ~
 mise run install-destdir -- --destdir /tmp/kylver-stage --prefix /usr
 ```
 
+## Default shortcuts
+
+`Mod` is **Super**. The nested development backend also accepts **Alt** when the host
+owns Super. Write `Mod` in `~/.config/kylver/keybinds.toml`; overrides apply across layouts.
+`Mod+/` shows the shortcut list.
+
+Master, dwindle, floating and scroll share these shortcuts. Hold `Mod` for each:
+
+| Action | Keys |
+| --- | --- |
+| Terminal / launcher | Enter / Space |
+| Close | W or Q |
+| Focus / move tiled window or column | Arrows / Shift+Arrows |
+| Float / fullscreen | T / F |
+| Resize width / height | − or = / Shift+− or Shift+= (Ctrl triples the step) |
+| Move / resize with the mouse | Left drag / right drag |
+| Cycle layout / open overview | L / O |
+| Cycle windows | Backspace (Shift reverses) |
+| Next / previous workspace | Tab / Shift+Tab |
+| Return to last workspace | Ctrl+Tab |
+| Switch workspace / send window | 1–0 / Shift+1–0 |
+| Settings / emoji | Comma / Period |
+| Clipboard / record | Shift+V / Shift+R |
+
+On scroll, `Mod+G` toggles column tabs, `Mod+R` cycles widths, `Mod+Ctrl+M`
+maximizes a column, and `Mod+[` / `Mod+]` move windows into or out of adjacent
+columns. `Mod+Ctrl+1–0` sends a whole column to a workspace.
+In the launcher, `Ctrl+1–9` opens pinned items.
+
 ## Development
 
 Tooling and quality checks are managed with [mise](https://mise.jdx.dev/):
@@ -124,8 +153,7 @@ Tooling and quality checks are managed with [mise](https://mise.jdx.dev/):
 mise run check
 
 # Launch an isolated nested dev compositor window (with terminal auto-spawned)
-# Shortcuts (Mod = Alt): Mod+Return (terminal), Mod+W (close), Mod+Arrows / Mod+Shift+HJKL (resize),
-# Mod+LeftDrag (move/swap), Mod+RightDrag (resize), Mod+F (float), Mod+Tab (focus), Mod+Shift+E (quit)
+# Alt+Return (terminal), Alt+Slash (shortcuts), Alt+Shift+E (quit)
 mise run dev
 
 # Run headless Wayland compositor integration tests (never touches host display)

@@ -67,15 +67,15 @@ fn open_scroll_columns(session: &mut Session) -> [ManagedTestWindow; 3] {
 
 fn group_last_two_columns(harness: &TestHarness, session: &mut Session) {
     // 4. Consume Window 3 into Window 2's column (`Mod+BracketLeft`) and toggle tabbed display
-    //    (`Mod+T`): Window 3 stays active & visible with a 2-tab strip, Window 2 becomes hidden.
+    //    (`Mod+G`): Window 3 stays active & visible with a 2-tab strip, Window 2 becomes hidden.
     harness
         .handle
         .send_key_chord(KeyChord::parse("Mod+BracketLeft").expect("parse Mod+BracketLeft"))
         .expect("send Mod+BracketLeft");
     harness
         .handle
-        .send_key_chord(KeyChord::parse("Mod+T").expect("parse Mod+T"))
-        .expect("send Mod+T");
+        .send_key_chord(KeyChord::parse("Mod+G").expect("parse Mod+G"))
+        .expect("send Mod+G");
 
     let _ = session.wait_for_poses(&harness.handle, |ps| {
         let p2 = ps.iter().find(|p| p.id == WindowId(2));

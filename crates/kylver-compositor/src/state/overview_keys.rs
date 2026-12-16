@@ -77,7 +77,6 @@ fn overview_mod_chord_outcome(
         "s" if !modifiers.shift => Some(OverviewKeyOutcome::Actions(vec![
             Action::ToggleStashSelectedInOverview,
         ])),
-        "w" => Some(overview_close_selected_window(overview)),
         "page_up" | "prior" | "u" => Some(overview_jump_or_swallow(overview, -1)),
         "page_down" | "next" | "i" => Some(overview_jump_or_swallow(overview, 1)),
         _ => overview_mod_digit_outcome(key),
@@ -273,12 +272,33 @@ impl KylverState {
                 && self.dispatch_workflow_chord(chord, true);
         }
         if self.core.is_overview_active() {
-            let typed_char = typed_char_from_chord(chord);
-            let outcome = self.overview_key_outcome(&chord.key, chord.modifiers, typed_char);
+            let outcome = self.overview_chord_outcome(chord);
             self.apply_overview_key_outcome(outcome);
             return true;
         }
         self.dispatch_workflow_chord(chord, false)
+    }
+
+    pub(super) fn overview_chord_outcome(&self, chord: &KeyChord) -> OverviewKeyOutcome {
+        if chord.modifiers.mod_key {
+            let actions = self
+                .workflow_registry
+                .dispatch_key(chord, &self.workflow_context());
+            if let Some(close) = actions.and_then(|a| self.overview_close_binding(chord, &a)) {
+                return close;
+            }
+        }
+        self.overview_key_outcome(&chord.key, chord.modifiers, typed_char_from_chord(chord))
+    }
+
+    // Retarget only the active Mod+close binding. Plain keys belong to the search filter.
+    pub(super) fn overview_close_binding(
+        &self,
+        chord: &KeyChord,
+        actions: &[Action],
+    ) -> Option<OverviewKeyOutcome> {
+        (chord.modifiers.mod_key && matches!(actions, [Action::CloseFocused]))
+            .then(|| overview_close_selected_window(self.core.overview()))
     }
 
     pub(super) fn overview_key_outcome(
@@ -311,9 +331,5 @@ impl KylverState {
             active_layout: self.core.active_layout_id().to_owned(),
             overview_active: self.core.is_overview_active(),
         }
-    }
-
-    pub(super) fn is_mod_held(&self) -> bool {
-        self.modifiers.alt || self.modifiers.logo
     }
 }
