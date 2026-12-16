@@ -73,18 +73,32 @@ impl ExtensionManager {
     ///
     /// Returns `true` if the extension consumed the key event, `false` otherwise.
     pub fn on_modal_key(&mut self, ext_id: &str, key_event: serde_json::Value) -> bool {
+        self.on_modal_key_with_reveal(ext_id, key_event).0
+    }
+
+    /// Dispatches `on_key` and returns the handled flag and optional element key to scroll
+    /// into view. Returning `true, key` requests a reveal only for this keyboard event.
+    pub fn on_modal_key_with_reveal(
+        &mut self,
+        ext_id: &str,
+        key_event: serde_json::Value,
+    ) -> (bool, Option<String>) {
         self.modal_hook(ext_id, "on_key", |hook| {
             let lua_event =
                 to_lua_value(hook.lua, &key_event).map_err(|e| split_lua_error(&e, false))?;
             let guard = hook.guard();
-            let ret = hook
+            let (ret, target) = hook
                 .function
-                .call::<Value>((hook.state, lua_event))
+                .call::<(Value, Value)>((hook.state, lua_event))
                 .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
             guard.check_timeout()?;
-            Ok(matches!(ret, Value::Boolean(true)))
+            let reveal = match target {
+                Value::String(key) => key.to_str().ok().map(|s| s.to_owned()),
+                _ => None,
+            };
+            Ok((matches!(ret, Value::Boolean(true)), reveal))
         })
-        .unwrap_or(false)
+        .unwrap_or_default()
     }
 
     fn modal_hook<T: Default>(

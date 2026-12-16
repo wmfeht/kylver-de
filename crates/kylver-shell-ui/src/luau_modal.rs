@@ -17,8 +17,8 @@ use kylver_shell_core::{
 use rune::{Color, Cx, El, Key, KeyEvent, Tx, el};
 
 use crate::luau_renderer::{
-    ExtensionActionSink, LuauActionSink, RenderViewCtx, ScaledImagePool, default_image_cache,
-    key_event_to_json, render_view_node,
+    ExtensionActionSink, LuauActionSink, RenderViewCtx, ScaledImagePool, WheelState,
+    default_image_cache, key_event_to_json, render_view_node,
 };
 
 /// Slices subscribed to by [`LuauModalSurface`].
@@ -62,6 +62,7 @@ pub struct LuauModalSurface {
     extensions: Arc<Mutex<ExtensionManager>>,
     active_modal: ActiveModalState,
     image_pool: Arc<ScaledImagePool>,
+    wheel_state: WheelState,
     last_active_ext: Arc<Mutex<Option<String>>>,
     dispatcher: ShellDispatcher,
     open_generation: u64,
@@ -89,6 +90,7 @@ impl LuauModalSurface {
             extensions,
             active_modal,
             image_pool: default_image_cache(),
+            wheel_state: WheelState::default(),
             last_active_ext: Arc::new(Mutex::new(None)),
             dispatcher,
             open_generation: 0,
@@ -98,7 +100,7 @@ impl LuauModalSurface {
     }
 
     /// Synchronizes `last_active_ext` against `next_ext`, deterministically clearing
-    /// [`Self::image_pool`] whenever an active modal closes (`Some(_) -> None`) or switches to a
+    /// [`Self::image_pool`] and wheel motion whenever an active modal closes or switches to a
     /// different modal (`Some(a) -> Some(b)`).
     fn sync_image_pool_for_modal(&self, next_ext: Option<&str>) {
         let mut last = self
@@ -111,6 +113,7 @@ impl LuauModalSurface {
         };
         if next_ext.is_none() || switching {
             self.image_pool.clear();
+            self.wheel_state.clear();
         }
         *last = next_ext.map(str::to_owned);
     }
@@ -320,7 +323,7 @@ impl ShellComponent for LuauModalSurface {
         &mut self,
         ctx: &SurfaceContext,
         key: &KeyEvent,
-        _tx: &mut Tx,
+        tx: &mut Tx,
         dispatcher: &ShellDispatcher,
     ) -> bool {
         self.record_context(ctx);
@@ -330,13 +333,13 @@ impl ShellComponent for LuauModalSurface {
         };
         self.sync_image_pool_for_modal(Some(&modal.ext_id));
 
-        let handled = {
+        let (handled, reveal) = {
             let mut mgr = self
                 .extensions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                mgr.on_modal_key(&modal.ext_id, key_event_to_json(key))
+                mgr.on_modal_key_with_reveal(&modal.ext_id, key_event_to_json(key))
             })) {
                 Ok(h) => h,
                 Err(_) => {
@@ -344,13 +347,16 @@ impl ShellComponent for LuauModalSurface {
                         extension = %modal.ext_id,
                         "isolated panic inside Luau extension on_modal_key"
                     );
-                    false
+                    (false, None)
                 }
             }
         };
         let after_key_modal = self.active_modal.get();
         self.sync_image_pool_for_modal(after_key_modal.as_ref().map(|m| m.ext_id.as_str()));
         if handled {
+            if let Some(target) = reveal {
+                tx.scroll_into_view(format!("luau:{}:{target}", modal.ext_id));
+            }
             dispatcher.dispatch(ShellAction::RequestRedraw);
             return true;
         }
@@ -408,12 +414,14 @@ impl ShellComponent for LuauModalSurface {
             Arc::clone(&self.extensions),
             self.dispatcher.clone(),
         ));
-        let render_ctx = RenderViewCtx::panel(&look, modal.ext_id.clone(), action_sink)
+        let mut render_ctx = RenderViewCtx::panel(&look, modal.ext_id.clone(), action_sink)
             .with_image_pool(Arc::clone(&self.image_pool))
             .with_panel_style(panel_style);
+        render_ctx.wheel_state = Some(&self.wheel_state);
 
         let (dock_margin, constraints) = dock_bounds(modal.spec.placement, constraints);
         let body = render_view_node(&view_node, &render_ctx);
+        self.wheel_state.finish_frame();
         let framed = frame_modal(&modal, constraints, &render_ctx, body);
         let backdrop = self.backdrop(&modal.spec, &look);
         position_modal(&modal, dock_margin, framed, backdrop)
