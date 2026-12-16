@@ -2,6 +2,97 @@ use super::*;
 
 use kylver_luau::ImageFit;
 
+fn tray_manager() -> (ExtensionManager, Arc<RealisticMockHostBridge>) {
+    let host = Arc::new(RealisticMockHostBridge::default());
+    let mut mgr = bundled_manager(host.clone());
+    mgr.load_extension_dir(
+        &bundled_extensions_dir().join("kylver.tray"),
+        ManifestSource::Bundled,
+    )
+    .expect("load tray");
+    mgr.deliver_event(
+        "tray.changed",
+        json!({"items": [
+            {"id":"same", "service_key":":1.1/sni", "title":"First"},
+            {"id":"same", "service_key":":1.2/sni", "title":"Second"}
+        ]}),
+    );
+    (mgr, host)
+}
+
+fn instance<'a>(node: &'a ViewNode, title: &str) -> Option<&'a kylver_luau::ActionBinding> {
+    if let ViewNode::Row { props, .. } | ViewNode::Box { props, .. } = node
+        && props.events.a11y_label.as_deref() == Some(title)
+    {
+        return Some(&props.events);
+    }
+    container_children(node)
+        .iter()
+        .find_map(|child| instance(child, title))
+}
+
+#[test]
+fn overflow_activation_and_native_scroll_target_the_selected_service() {
+    let (mut mgr, host) = tray_manager();
+    let panel = mgr
+        .render_panel("kylver.tray", &default_test_panel_ctx("manage"))
+        .expect("manager");
+    let action = instance(&panel, "Second")
+        .and_then(|app| app.on_press.as_ref())
+        .expect("second app");
+    let payload = action.payload.clone().expect("activation target");
+    mgr.dispatch_action("kylver.tray", &action.handler, payload)
+        .expect("activate");
+    assert_tray_call(&host, "activate", ":1.2/sni");
+
+    let ctx = MonitorCtx {
+        height: 540,
+        vertical: true,
+        bar_position: "left".into(),
+        available_bar_span: Some(520.0),
+        ..default_test_monitor_ctx(false)
+    };
+    set_hover(&mut mgr, &ctx, true);
+    let bar = mgr.render_bar("kylver.tray", &ctx).expect("drawer");
+    let wheel = instance(&bar, "First")
+        .and_then(|app| app.on_wheel.as_ref())
+        .expect("native scroll binding");
+    let mut payload = wheel.payload.clone().expect("wheel target");
+    payload["steps_y"] = json!(1);
+    mgr.dispatch_action("kylver.tray", &wheel.handler, payload)
+        .expect("scroll");
+    assert_tray_call(&host, "scroll", ":1.1/sni");
+}
+
+fn assert_tray_call(host: &RealisticMockHostBridge, method: &str, service: &str) {
+    let state = host.lock_state();
+    let (_, domain, call, args) = state.service_calls.last().expect("tray call");
+    assert_eq!(*domain, ServiceDomain::Tray);
+    assert_eq!(call, method);
+    assert_eq!(args[0], service);
+}
+
+#[test]
+fn vertical_chevron_points_up_to_expand_and_down_to_collapse() {
+    let (mut mgr, _) = tray_manager();
+    for edge in ["left", "right"] {
+        let ctx = MonitorCtx {
+            vertical: true,
+            bar_position: edge.into(),
+            ..default_test_monitor_ctx(false)
+        };
+        for (open, expected) in [(false, "chevron-up"), (true, "chevron-down")] {
+            set_hover(&mut mgr, &ctx, open);
+            let bar = mgr.render_bar("kylver.tray", &ctx).expect("tray");
+            let glyph = container_children(&bar).iter().find_map(|node| match node {
+                ViewNode::BarIconButton { glyph, .. } => glyph.as_deref(),
+                _ => None,
+            });
+            assert_eq!(glyph, Some(expected), "{edge} open={open}");
+        }
+    }
+}
+
 #[test]
 fn kylver_tray_renders_svg_symbolic_and_pixmap_icons_in_bar_and_manage_panel() {
     let bridge = Arc::new(RealisticMockHostBridge::default());

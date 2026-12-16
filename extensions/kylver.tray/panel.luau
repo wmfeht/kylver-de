@@ -125,6 +125,52 @@ function Panel.display_name(item: TrayItemEntry): string
 	return item.id
 end
 
+-- Rune and SNI actions identify instances; preferences always use the application ID.
+function Panel.target_id(item: TrayItemEntry): string
+	local service = item.service_key
+	return if type(service) == "string" and service ~= "" then service else item.id
+end
+
+function Panel.instance_key(item: TrayItemEntry): string
+	local service = item.service_key
+	if type(service) ~= "string" or service == "" then
+		return item.id
+	end
+	return `{#item.id}:{item.id}{#service}:{service}`
+end
+
+local function pin_label(name: string, pinned: boolean?): string
+	return if pinned then `Unpin {name} from bar` else `Pin {name} to bar`
+end
+
+-- The scrollable manager is also the overflow surface on short bars. Keep the
+-- same activation and menu targets there, leaving wheel events for the list.
+function Panel.item_actions(props: ContainerProps, item: TrayItemEntry, monitor: string?)
+	local target = Panel.target_id(item)
+	local title = Panel.display_name(item)
+	local has_menu = item.has_menu
+	if has_menu == nil then
+		has_menu = type(item.menu_path) == "string" and item.menu_path ~= "" and item.menu_path ~= "/"
+	end
+	props.a11y_label = title
+	props.on_press = ui.action("item_activate", {
+		id = target,
+		item_id = item.id,
+		title = title,
+		only_menu = item.item_is_menu == true or item.only_menu == true,
+		has_menu = has_menu,
+		monitor = monitor,
+	})
+	props.on_secondary_press = ui.action("item_context_menu", {
+		id = target,
+		item_id = item.id,
+		title = title,
+		has_menu = has_menu,
+		monitor = monitor,
+	})
+	props.on_middle_press = ui.action("item_secondary_activate", { id = target, item_id = item.id })
+end
+
 function Panel.clean_label(raw: string?): string
 	if type(raw) ~= "string" then
 		return ""
@@ -295,6 +341,7 @@ function Panel.render_dbusmenu(
 			ui.menu_row({
 				key = "tray-menu-toggle-pin",
 				label = if is_pinned == true then "Unpin from bar" else "Pin to bar",
+				a11y_label = pin_label(item_title or item_config_id, is_pinned),
 				icon = "󰐃",
 				on_press = ui.action("menu_toggle_pin", { id = item_config_id }),
 			})
@@ -396,30 +443,43 @@ function Panel.render_manage(
 			local is_pinned = list_contains(pinned, item.id)
 			local is_hidden = list_contains(hidden, item.id)
 			local display_name = Panel.display_name(item)
+			local key = Panel.instance_key(item)
+			local app: ContainerProps = {
+				key = "tray-manage-app:" .. key,
+				flex = 1,
+				min_width = 0,
+				align = "center",
+				gap = 8,
+				height = 28,
+				tooltip = display_name,
+			}
+			Panel.item_actions(app, item, if panel_ctx then panel_ctx.monitor_name else nil)
 
 			table.insert(
 				rows,
 				ui.row({
-					key = "tray-manage-row:" .. item.id,
+					key = "tray-manage-row:" .. key,
 					width = inner_width,
 					align = "center",
 					gap = 8,
 					padding = { v = 4, h = 6 },
 					radius = 6,
 					hover_bg = "bg.hover",
-					opacity = if is_hidden then 0.5 else 1.0,
 				}, {
-					render_item_icon(item, 18),
-					ui.text(display_name, {
-						key = "tray-manage-label:" .. item.id,
-						flex = 1,
-						min_width = 0,
-						font_size = 12,
-						ellipsize = true,
+					ui.row(app, {
+						render_item_icon(item, 18),
+						ui.text(display_name, {
+							key = "tray-manage-label:" .. key,
+							flex = 1,
+							min_width = 0,
+							font_size = 12,
+							ellipsize = true,
+						}),
 					}),
 					ui.button({
-						key = "tray-manage-hide:" .. item.id,
+						key = "tray-manage-hide:" .. key,
 						label = "",
+						a11y_label = if is_hidden then `Show {display_name} in tray` else `Hide {display_name} from tray`,
 						icon = if is_hidden then "\u{f070}" else "\u{f06e}",
 						width = 28,
 						height = 28,
@@ -429,13 +489,13 @@ function Panel.render_manage(
 						align = "center",
 						variant = if is_hidden then "ghost" else "default",
 						active = false,
-						opacity = if is_hidden then 0.45 else 1.0,
 						tooltip = if is_hidden then "Show in tray" else "Hide from tray",
 						on_press = ui.action("manage_toggle_hide", { id = item.id }),
 					}),
 					ui.button({
-						key = "tray-manage-pin:" .. item.id,
+						key = "tray-manage-pin:" .. key,
 						label = "",
+						a11y_label = pin_label(display_name, is_pinned),
 						icon = "\u{f08d}",
 						width = 28,
 						height = 28,

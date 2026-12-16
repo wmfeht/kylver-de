@@ -625,6 +625,7 @@ export type MonitorCtx = {
 	scale: number,
 	bar_position: "top" | "bottom" | "left" | "right",
 	bar_thickness: number,
+	available_bar_span: number?,
 	font_scale: number,
 	vertical: boolean,
 	panel_open: boolean,
