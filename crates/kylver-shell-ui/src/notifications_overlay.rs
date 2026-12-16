@@ -134,28 +134,27 @@ impl ShellComponent for NotificationToastSurface {
             surface: self,
             look: &look,
             panel_style,
+            compact: false,
         };
         let mut stack = col()
             .key("notifications-toast-stack")
             .w(width)
             .gap(TOAST_STACK_GAP);
-        let groups = group_toasts(&notif.active_toasts);
+        let mut deferred = Vec::new();
         let mut remaining = area.height;
         let mut shown = 0;
-        for group in groups.iter().take(max_visible) {
-            let height = renderer.group_height(group);
-            if width < ToastRenderer::group_min_width(group) || height > remaining {
-                break;
+        for group in group_toasts(&notif.active_toasts) {
+            let fit = renderer
+                .fit_group(&group, width, area.height)
+                .filter(|(_, height)| shown < max_visible && *height <= remaining);
+            if let Some((layout, height)) = fit {
+                stack = stack.child(layout.render_group(&group, width, cfg.pause_on_hover));
+                remaining -= height + TOAST_STACK_GAP;
+                shown += 1;
+            } else {
+                deferred.extend(group.iter().map(|toast| toast.id()));
             }
-            stack = stack.child(renderer.render_group(group, width, cfg.pause_on_hover));
-            remaining -= height + TOAST_STACK_GAP;
-            shown += 1;
         }
-        let deferred: Vec<_> = groups[shown..]
-            .iter()
-            .flatten()
-            .map(|toast| toast.id())
-            .collect();
         self.hub.notifications().defer_toasts(&deferred);
 
         el().key("notifications-toast-root")

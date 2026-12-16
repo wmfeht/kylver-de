@@ -48,11 +48,41 @@ fn assert_footer(shell: &HeadlessHarness) {
 }
 
 #[test]
+fn large_type_standby_and_muted_apps_leave_history_scrollable() {
+    let mut shell = shell(HarnessConfig {
+        viewport_size: (640.0, 360.0),
+        ..HarnessConfig::default()
+    });
+    shell
+        .hub()
+        .apply_theme_toml("[typography]\nbase_size = 24.0\n")
+        .expect("large type");
+    assert!(shell.hub().notifications().set_app_muted("Mail", true));
+    shell.settle();
+    assert!(shell.click_extension("kylver.notifications"));
+    let [x, y, w, h] = control(&shell, "panel_scroll").rect;
+    assert_eq!(element(&shell, "harness-bar-layer").rect[3], 60.0);
+    assert!(h >= 60.0, "history height: {h}");
+    assert_footer(&shell);
+    let unmute = control(&shell, "unmute_app:mail");
+    assert_eq!(unmute.visible, unmute.rect);
+    let banner = control(&shell, "standby_banner");
+    assert!(banner.rect[1] >= y);
+    shell.scroll_point(x + w / 2.0, y + h / 2.0, 0.0, -5000.0);
+    let action = control(&shell, "action:1:reply");
+    assert_eq!(action.rect, action.visible);
+    assert_footer(&shell);
+    shell.scroll_point(x + w / 2.0, y + h / 2.0, 0.0, 5000.0);
+    assert!(shell.click_key("luau:kylver.notifications:notif_unmute_app:mail"));
+    assert!(shell.hub().notifications().snapshot().muted_apps.is_empty());
+}
+
+#[test]
 fn short_history_scrolls_to_actions_with_fixed_settings_and_unmute() {
     let mut shell = panel();
     assert_footer(&shell);
     let [x, y, w, h] = control(&shell, "panel_scroll").rect;
-    assert!(h > 0.0 && h < 120.0);
+    assert!(h > 0.0 && y + h <= control(&shell, "settings_btn").rect[1]);
     let group = control(&shell, "group_dismiss:kylver capture");
     let remove = control(&shell, "remove:5");
     assert_eq!(group.rect[0], remove.rect[0]);
@@ -177,7 +207,7 @@ fn floating_side_and_bottom_bars_bound_the_measured_stack() {
 #[test]
 fn narrow_toast_contains_long_markup_actions_and_caption() {
     let mut shell = shell(HarnessConfig {
-        viewport_size: (320.0, 320.0),
+        viewport_size: (256.0, 320.0),
         edge: Some(BarEdge::Left),
         show_toasts: true,
         ..HarnessConfig::default()
@@ -203,7 +233,7 @@ fn narrow_toast_contains_long_markup_actions_and_caption() {
     let id = service.ingest(incoming).id;
     shell.settle();
     let [x, y, w, h] = element(&shell, &format!("toast-card-{id}")).rect;
-    assert!(x > 32.0 && x + w < 320.0);
+    assert!(x > 32.0 && x + w < 256.0);
     for key in ["one", "two", "three"] {
         let action = element(&shell, &format!("toast-act-{id}-{key}"));
         let [ax, ay, aw, ah] = action.rect;
@@ -220,6 +250,48 @@ fn narrow_toast_contains_long_markup_actions_and_caption() {
     let caption = element(&shell, &format!("toast-caption-{id}"));
     assert!(caption.rect[1] >= y + h);
     assert_eq!(caption.visible, caption.rect);
+}
+
+#[test]
+fn oversized_group_does_not_block_or_pause_a_smaller_group() {
+    let mut shell = shell(HarnessConfig {
+        viewport_size: (216.0, 360.0),
+        edge: Some(BarEdge::Left),
+        show_toasts: true,
+        ..HarnessConfig::default()
+    });
+    let service = shell.hub().notifications().clone();
+    service.dismiss_all();
+    let mut config = service.snapshot().config;
+    config.max_visible = 1;
+    service.update_config(config);
+    let deliver = |app: &str, summary: &str, actions: Vec<String>| {
+        service
+            .ingest(IncomingNotification {
+                app_name: app.into(),
+                summary: summary.into(),
+                actions,
+                expire_timeout: 5000,
+                ..IncomingNotification::default()
+            })
+            .id
+    };
+    deliver("Calendar", "Later", vec![]);
+    let visible = deliver("Mail", "New message", vec![]);
+    deliver("Chat", "Older", vec![]);
+    let actions = ["a", "One", "b", "Two", "c", "Three"].map(String::from);
+    let skipped = deliver("Chat", "Newest", actions.into());
+    shell.settle();
+    assert!(
+        shell
+            .element_rect(&format!("toast-card-{skipped}"))
+            .is_none()
+    );
+    let card = element(&shell, &format!("toast-card-{visible}"));
+    assert_eq!(card.visible, card.rect);
+    let later = Instant::now() + Duration::from_secs(30);
+    assert_eq!(service.expire_due_at(later), vec![visible]);
+    assert_eq!(service.snapshot().active_toasts.len(), 3);
 }
 
 #[test]
@@ -248,12 +320,21 @@ fn queued_countdown_survives_expiry_and_hover_until_promoted() {
     };
     let older = deliver("Mail");
     let newer = deliver("Chat");
-    shell.settle();
+    // Pause before each layout transition so every deadline uses the same virtual clock.
     service.pause_timers_at(now + Duration::from_secs(1));
+    shell.settle();
+    assert!(shell.element_rect(&format!("toast-card-{older}")).is_none());
     service.resume_timers_at(now + Duration::from_secs(2));
     let later = now + Duration::from_secs(30);
     assert_eq!(service.expire_due_at(later), vec![newer]);
+    service.pause_timers_at(later);
     shell.settle();
     assert!(shell.element_rect(&format!("toast-card-{older}")).is_some());
-    assert_eq!(service.expire_due_at(later), vec![older]);
+    let promoted = later + Duration::from_secs(1);
+    service.resume_timers_at(promoted);
+    let deadline = promoted + Duration::from_secs(4);
+    assert_eq!(service.next_expiry_deadline(), Some(deadline));
+    let before = deadline - Duration::from_millis(1);
+    assert!(service.expire_due_at(before).is_empty());
+    assert_eq!(service.expire_due_at(deadline), vec![older]);
 }

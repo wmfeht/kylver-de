@@ -84,10 +84,12 @@ impl NotificationToastSurface {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct ToastRenderer<'a> {
     pub(super) surface: &'a NotificationToastSurface,
     pub(super) look: &'a KylverLook,
     pub(super) panel_style: PanelStyle,
+    pub(super) compact: bool,
 }
 
 impl ToastRenderer<'_> {
@@ -103,24 +105,50 @@ impl ToastRenderer<'_> {
         preview_style(TextStyle::new(12.5, 600.0), self.panel_style.font_scale)
     }
 
-    pub(super) fn group_min_width(group: &[&ActiveToast]) -> f32 {
+    fn preview_lines(&self, normal: usize) -> usize {
+        if self.compact { 1 } else { normal }
+    }
+
+    fn group_min_width(&self, group: &[&ActiveToast]) -> f32 {
         let count = actions(group[0]).count();
         let action_width =
             count as f32 * ACTION_MIN_WIDTH + count.saturating_sub(1) as f32 * ACTION_GAP;
-        2.0 * (PADDING + CARD_GAP) + RAIL_WIDTH + THUMBNAIL + action_width.max(96.0)
+        let icon = if self.compact {
+            0.0
+        } else {
+            THUMBNAIL + CARD_GAP
+        };
+        2.0 * PADDING + CARD_GAP + RAIL_WIDTH + icon + action_width.max(96.0)
+    }
+
+    // Only shorten previews for groups that cannot fit even an empty stack.
+    pub(super) fn fit_group(
+        self,
+        group: &[&ActiveToast],
+        width: f32,
+        height: f32,
+    ) -> Option<(Self, f32)> {
+        let compact = Self {
+            compact: true,
+            ..self
+        };
+        [self, compact].into_iter().find_map(|layout| {
+            let needed = layout.group_height(group);
+            (width >= layout.group_min_width(group) && needed <= height).then_some((layout, needed))
+        })
     }
 
     // Reserve the full wrapped preview before creating any interactive nodes.
     // Rune can use fewer lines, but never needs to squeeze out the action row.
-    pub(super) fn group_height(&self, group: &[&ActiveToast]) -> f32 {
+    fn group_height(&self, group: &[&ActiveToast]) -> f32 {
         let toast = group[0];
         let rec = &toast.record;
         let mut height = CLOSE_SIZE.max(self.medium().line_height);
         if !rec.summary.is_empty() {
-            height += GAP + SUMMARY_LINES as f32 * self.headline().line_height;
+            height += GAP + self.preview_lines(SUMMARY_LINES) as f32 * self.headline().line_height;
         }
         if !rec.body_spans.is_empty() || !rec.body_plain.is_empty() {
-            height += GAP + BODY_LINES as f32 * self.small().line_height;
+            height += GAP + self.preview_lines(BODY_LINES) as f32 * self.small().line_height;
         }
         if rec.overlay.value.is_some() {
             height += GAP + 2.0 + PROGRESS_HEIGHT;
@@ -170,7 +198,6 @@ impl ToastRenderer<'_> {
         };
 
         let content_col = self.content(toast, accent_color);
-        let leading_icon = self.surface.render_toast_icon(toast, look, accent_color);
 
         let accent_rail = el().w(RAIL_WIDTH).h(32.0).radius(1.5).fill(accent_color);
 
@@ -192,9 +219,11 @@ impl ToastRenderer<'_> {
                 let target = hub_invoke.notifications().invoke(Some(toast_id), None);
                 finish_invocation(host, &hub_invoke, target);
             })
-            .child(accent_rail)
-            .child(leading_icon)
-            .child(content_col);
+            .child(accent_rail);
+        if !self.compact {
+            card = card.child(self.surface.render_toast_icon(toast, look, accent_color));
+        }
+        card = card.child(content_col);
 
         if let Some(dec) = active_decoration {
             if look.effects.panel_border
@@ -291,7 +320,7 @@ impl ToastRenderer<'_> {
                     .font(self.headline())
                     .color(self.look.text_strong)
                     .wrap()
-                    .max_lines(SUMMARY_LINES),
+                    .max_lines(self.preview_lines(SUMMARY_LINES)),
             );
         }
 
@@ -301,7 +330,7 @@ impl ToastRenderer<'_> {
                     .font(self.small())
                     .color(self.look.text_base)
                     .wrap()
-                    .max_lines(BODY_LINES),
+                    .max_lines(self.preview_lines(BODY_LINES)),
             );
         }
 

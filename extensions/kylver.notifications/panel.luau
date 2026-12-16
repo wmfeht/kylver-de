@@ -790,7 +790,6 @@ local function build_notification_card(
 			ui.row({
 				key = "notif_actions:" .. tostring(item.id),
 				width = inner_card_w,
-				clip = true,
 				align = "center",
 				gap = action_gap,
 				padding = { top = 2 },
@@ -936,7 +935,7 @@ local function build_group_header(state: NotificationsState, group: AppGroup, ro
 end
 
 -- Muting removes the sender's history cards, including their action buttons.
-local function unmute_controls(apps: { string }, width: number, height: number): ViewNode
+local function unmute_controls(apps: { string }, width: number): { ViewNode }
 	local buttons: { ViewNode } = {}
 	for _, app in ipairs(apps) do
 		local label = "Unmute " .. app
@@ -952,14 +951,7 @@ local function unmute_controls(apps: { string }, width: number, height: number):
 			on_press = ui.action("toggle_app_muted", { app_name = app, muted = false }),
 		}))
 	end
-	return ui.scroll({
-		key = "notif_muted_apps",
-		width = width,
-		height = height,
-		min_height = 30,
-		axis = "vertical",
-		clip = true,
-	}, buttons)
+	return buttons
 end
 
 function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_override: number?): ViewNode
@@ -976,17 +968,10 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 	local now_ms = if type(now_ms_override) == "number" then now_ms_override else os.time() * 1000
 
 	local history_count = #state.history
-	-- Reserve hero (badge or two lines), separators and settings. The filter,
-	-- standby banner and independent unmute controls each add one more gap.
+	-- Only the hero, separators and settings stay outside the scroll.
 	local line_scale = 1.25 * font_scale
 	local hero_height = math.max(38, math.ceil((14 + 11) * line_scale) + 2)
 	local scroll_max_h = raw_max_h - hero_height - 2 - 30 - 4 * gap
-	if history_count > 0 then
-		scroll_max_h -= 30 + gap
-	end
-	if not state.owned_dbus then
-		scroll_max_h -= 12 + math.ceil(2 * 11 * line_scale) + 1 + gap
-	end
 	local hero_subtitle: string
 	if state.dnd then
 		hero_subtitle = "Do Not Disturb"
@@ -1072,23 +1057,48 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 		ui.separator({ width = inner_width }),
 	}
 
-	local muted_apps = Panel.muted_apps(state)
-	if #muted_apps > 0 then
-		-- Leave a scrollable slice of history and always expose at least one unmute button.
-		local available_rows = math.floor((scroll_max_h - gap - 48) / 30)
-		local muted_height = 30 * math.clamp(available_rows, 1, math.min(#muted_apps, 3))
-		table.insert(root_children, unmute_controls(muted_apps, inner_width, muted_height))
-		scroll_max_h -= muted_height + gap
+	local list_children = unmute_controls(Panel.muted_apps(state), inner_width)
+	if not state.owned_dbus then
+		local standby_msg = if type(state.owner_name) == "string" and trim(state.owner_name) ~= ""
+			then string.format("Standby · %s owns org.freedesktop.Notifications", trim(state.owner_name))
+			else "Standby · Another daemon owns org.freedesktop.Notifications"
+		local standby_text_w = math.max(120, inner_width - 42)
+		table.insert(
+			list_children,
+			ui.row({
+				key = "notif_standby_banner",
+				width = inner_width,
+				clip = true,
+				align = "center",
+				gap = 6,
+				padding = { v = 6, h = 10 },
+				bg = "urgent.bg",
+				border_color = "urgent",
+				border_width = 1,
+				radius = 6,
+			}, {
+				ui.icon({ glyph = "󰀦", size = 14, color = "urgent" }),
+				build_wrapped_text(
+					"notif_standby_text",
+					standby_msg,
+					standby_text_w,
+					11,
+					nil,
+					"urgent",
+					font_scale,
+					2,
+					nil
+				),
+			})
+		)
 	end
 
 	if history_count == 0 then
 		local empty_inner_w = math.max(120, inner_width - 34)
 		table.insert(
-			root_children,
-			ui.scroll({
+			list_children,
+			ui.col({
 				key = "notif_empty_state",
-				axis = "vertical",
-				max_height = math.max(0, scroll_max_h),
 				width = inner_width,
 				clip = true,
 				align = "center",
@@ -1137,7 +1147,8 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 		)
 	else
 		table.insert(
-			root_children,
+			list_children,
+			1,
 			ui.segmented({
 				key = "notif_view_filter",
 				a11y_label = "Notification history view",
@@ -1152,7 +1163,6 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 			})
 		)
 
-		local list_children: { ViewNode } = {}
 		if state.view_mode == "grouped" then
 			local groups = Panel.group_history(state.history)
 			for _, group in ipairs(groups) do
@@ -1216,56 +1226,20 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 				end
 			end
 		end
-
-		table.insert(
-			root_children,
-			ui.scroll({
-				key = "notif_panel_scroll",
-				width = inner_width,
-				axis = "vertical",
-				max_height = math.max(0, scroll_max_h),
-				clip = true,
-				padding = { bottom = 4 },
-				gap = 8,
-			}, list_children)
-		)
 	end
 
-	if not state.owned_dbus then
-		local standby_msg = if type(state.owner_name) == "string" and trim(state.owner_name) ~= ""
-			then string.format("Standby · %s owns org.freedesktop.Notifications", trim(state.owner_name))
-			else "Standby · Another daemon owns org.freedesktop.Notifications"
-		local standby_text_w = math.max(120, inner_width - 42)
-		table.insert(
-			root_children,
-			ui.row({
-				key = "notif_standby_banner",
-				width = inner_width,
-				clip = true,
-				align = "center",
-				gap = 6,
-				padding = { v = 6, h = 10 },
-				bg = "urgent.bg",
-				border_color = "urgent",
-				border_width = 1,
-				radius = 6,
-			}, {
-				ui.icon({ glyph = "󰀦", size = 14, color = "urgent" }),
-				build_wrapped_text(
-					"notif_standby_text",
-					standby_msg,
-					standby_text_w,
-					11,
-					nil,
-					"urgent",
-					font_scale,
-					2,
-					nil
-				),
-			})
-		)
-	end
-
+	table.insert(
+		root_children,
+		ui.scroll({
+			key = "notif_panel_scroll",
+			width = inner_width,
+			axis = "vertical",
+			max_height = math.max(0, scroll_max_h),
+			clip = true,
+			padding = { top = 1, bottom = 4 },
+			gap = 8,
+		}, list_children)
+	)
 	table.insert(root_children, ui.separator({ width = inner_width }))
 	table.insert(
 		root_children,
