@@ -29,6 +29,7 @@ export type EmojiState = {
 	recents: { string },
 	query: string,
 	selected: number,
+	page_rows: number,
 	loaded_path: string,
 	active_recents_path: string,
 	opened: boolean,
@@ -36,7 +37,10 @@ export type EmojiState = {
 
 local View = {}
 
-View.MAX_VISIBLE_ROWS = 7
+local MAX_VISIBLE_ROWS = 7
+local GRID_GAP = 6
+local CARD_PADDING = 14
+local SECTION_GAP = 10
 
 local BAR_EMOJI_GLYPH = "󰞅"
 local SEARCH_GLYPH = ""
@@ -53,19 +57,90 @@ function View.render_bar(state: EmojiState, _monitor_ctx: any): ViewNode
 	})
 end
 
-function View.render_modal(state: EmojiState, modal_ctx: any): ViewNode
+type Layout = {
+	width: number,
+	cell: number,
+	rows: number,
+	empty_height: number,
+	tab_count: number,
+}
+
+function View.layout(config: EmojiConfig, modal_ctx: any): Layout
+	local ctx: any = if type(modal_ctx) == "table" then modal_ctx else {}
+	local scale = math.max(1, ctx.font_scale or 1)
+	-- Match the manifest's card envelope and panel_card_frame_with_effects padding.
+	local width = math.min(480, math.max(320, ctx.monitor_width or 1920) * 0.90) - 2 * CARD_PADDING
+	local height = math.max(240, ctx.monitor_height or 1080) * 0.85 - 2 * CARD_PADDING
+	local cols = config.columns
+	local cell = math.min(54, math.floor((width - (cols - 1) * GRID_GAP) / cols))
+	-- Reserve the taller search state (clear button), tabs, divider and two-line preview.
+	local chrome = 46 + 30 + 1 + math.ceil(42 * scale) + 4 * SECTION_GAP
+	local available = height - chrome
+	return {
+		width = width,
+		cell = cell,
+		rows = math.clamp(math.floor((available + GRID_GAP) / (cell + GRID_GAP)), 1, MAX_VISIBLE_ROWS),
+		empty_height = math.clamp(available, 64, 220),
+		tab_count = if width >= 440 * scale then 3 else 1,
+	}
+end
+
+local function category_arrow(previous: boolean): ViewNode
+	return ui.button({
+		key = if previous then "emoji-category-prev" else "emoji-category-next",
+		label = if previous then "‹" else "›",
+		tooltip = if previous then "Previous category (Shift+Tab)" else "Next category (Tab)",
+		variant = "ghost",
+		width = 26,
+		justify = "center",
+		on_press = ui.action("cycle_category", { direction = if previous then "left" else "right" }),
+	})
+end
+
+local function category_tabs(state: EmojiState, width: number, tab_count: number): ViewNode
+	-- Luau scroll nodes have no reveal-by-key API. Slide a window of whole tabs
+	-- with the selection, leaving both ends reachable by pointer and wheel.
+	local active = table.find(state.categories, state.active_category) or 1
+	local count = math.min(tab_count, #state.categories)
+	local first = math.clamp(active - math.floor(count / 2), 1, #state.categories - count + 1)
+	local tabs: { ViewNode } = { category_arrow(true) }
+	for i = first, first + count - 1 do
+		local cat = state.categories[i]
+		local selected = state.query == "" and i == active
+		table.insert(tabs, ui.button({
+			key = "emoji-tab:" .. tostring(i) .. ":" .. cat,
+			label = cat,
+			tooltip = cat,
+			variant = if selected then "pill" else "ghost",
+			active = selected,
+			flex = 1,
+			min_width = 0,
+			clip = true,
+			justify = "center",
+			padding = { v = 4, h = 4 },
+			on_press = ui.action("select_category", { category = cat }),
+		}))
+	end
+	table.insert(tabs, category_arrow(false))
+	return ui.row({
+		key = "emoji-category-tabs",
+		width = width,
+		gap = 4,
+		align = "center",
+		on_wheel = ui.action("cycle_category"),
+	}, tabs)
+end
+
+function View.render_modal(state: EmojiState, modal_ctx: any, layout: Layout): ViewNode
 	local corner_radius: number = if type(modal_ctx) == "table" and type(modal_ctx.corner_radius) == "number"
 		then modal_ctx.corner_radius
 		else 12
 	local radius = math.min(math.max(0, corner_radius), 12)
 	local cell_radius = math.min(radius, 8)
-	local cols = math.clamp(math.floor(state.config.columns), 4, 12)
-
-	-- Outer 480px framed card with standard padding yields ~450px inner content width.
-	local inner_w = 450
-	local grid_gap = 6
-	local cell_size = math.clamp(math.floor((inner_w - (cols - 1) * grid_gap) / cols), 30, 54)
-	local grid_w = cols * cell_size + (cols - 1) * grid_gap
+	local cols = state.config.columns
+	local inner_w = layout.width
+	local cell_size = layout.cell
+	local grid_w = cols * cell_size + (cols - 1) * GRID_GAP
 
 	-- Search input header
 	local has_query = state.query ~= ""
@@ -119,50 +194,18 @@ function View.render_modal(state: EmojiState, modal_ctx: any): ViewNode
 		align = "center",
 	}, search_children)
 
-	-- Category tab bar (Recent, All, plus the 8 canonical categories)
-	local tab_nodes: { ViewNode } = {}
-	for i, cat in ipairs(state.categories) do
-		local is_active = (not has_query) and (cat == state.active_category)
-		table.insert(
-			tab_nodes,
-			ui.button({
-				key = "emoji-tab:" .. tostring(i) .. ":" .. cat,
-				label = cat,
-				variant = if is_active then "pill" else "ghost",
-				active = is_active,
-				padding = { v = 4, h = 10 },
-				font_size = 11,
-				on_press = ui.action("select_category", { category = cat }),
-			})
-		)
-	end
-	local tab_bar = ui.scroll({
-		key = "emoji-category-tabs",
-		width = inner_w,
-		axis = "horizontal",
-		clip = true,
-		padding = { bottom = 10 },
-		gap = 4,
-	}, {
-		ui.row({
-			key = "emoji-category-row",
-			gap = 4,
-			align = "center",
-		}, tab_nodes),
-	})
-
-	-- Windowed 2D emoji grid (columns × MAX_VISIBLE_ROWS centered around selected)
+	-- Windowed 2D emoji grid centered around the selection.
 	local grid_content: ViewNode
 	local total = #state.filtered
 	if total == 0 then
 		local empty_msg = if has_query
-			then string.format('No emojis matching "%s"', state.query)
+			then "No matching emojis"
 			elseif state.active_category == "Recent" then "No recent emojis yet"
 			else "No emojis available"
 		grid_content = ui.col({
 			key = "emoji-empty",
 			width = inner_w,
-			height = 220,
+			height = layout.empty_height,
 			align = "center",
 			justify = "center",
 			gap = 8,
@@ -182,12 +225,10 @@ function View.render_modal(state: EmojiState, modal_ctx: any): ViewNode
 		local sel = math.clamp(state.selected, 1, total)
 		local sel_row = math.floor((sel - 1) / cols)
 		local total_rows = math.ceil(total / cols)
-		local start_row = math.max(
-			0,
-			math.min(sel_row - math.floor(View.MAX_VISIBLE_ROWS / 2), total_rows - View.MAX_VISIBLE_ROWS)
-		)
+		local rows = layout.rows
+		local start_row = math.max(0, math.min(sel_row - math.floor(rows / 2), total_rows - rows))
 		local start_idx = start_row * cols + 1
-		local end_idx = math.min(total, (start_row + View.MAX_VISIBLE_ROWS) * cols)
+		local end_idx = math.min(total, (start_row + rows) * cols)
 
 		local cells: { ViewNode } = {}
 		for idx = start_idx, end_idx do
@@ -211,7 +252,7 @@ function View.render_modal(state: EmojiState, modal_ctx: any): ViewNode
 				}, {
 					ui.text(item.glyph, {
 						key = "emoji-glyph:" .. tostring(idx),
-						font_size = 24,
+						font_size = math.min(24, cell_size * 0.8),
 						align = "center",
 					}),
 				})
@@ -229,8 +270,8 @@ function View.render_modal(state: EmojiState, modal_ctx: any): ViewNode
 				key = "emoji-grid",
 				width = grid_w,
 				columns = cols,
-				row_gap = grid_gap,
-				col_gap = grid_gap,
+				row_gap = GRID_GAP,
+				col_gap = GRID_GAP,
 			}, cells),
 		})
 	end
@@ -245,6 +286,8 @@ function View.render_modal(state: EmojiState, modal_ctx: any): ViewNode
 		elseif cur ~= nil then cur.category
 		else "Type to search across all categories"
 
+	local copy_hint = if cur ~= nil then "Enter copy · " else ""
+	local escape_hint = if has_query then "Esc clear" else "Esc close"
 	local footer = ui.row({
 		key = "emoji-footer",
 		width = inner_w,
@@ -285,7 +328,7 @@ function View.render_modal(state: EmojiState, modal_ctx: any): ViewNode
 				}),
 			}),
 		}),
-		ui.text("Enter copy · Tab category · Esc close", {
+		ui.text(copy_hint .. "Tab category · " .. escape_hint, {
 			key = "emoji-footer-hint",
 			color = "text.muted",
 			font_size = 10,
@@ -295,10 +338,10 @@ function View.render_modal(state: EmojiState, modal_ctx: any): ViewNode
 	return ui.col({
 		key = "kylver-emojis-modal",
 		width = inner_w,
-		gap = 10,
+		gap = SECTION_GAP,
 	}, {
 		search_bar,
-		tab_bar,
+		category_tabs(state, inner_w, layout.tab_count),
 		grid_content,
 		ui.separator({ key = "emoji-footer-sep", width = inner_w }),
 		footer,
