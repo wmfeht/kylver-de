@@ -2,7 +2,7 @@
 -- kylver.wallpaper-picker/carousel.luau
 -- Pure widescreen 16:9 depth coverflow carousel + matched dot rail.
 
-local Card = require("card")
+local Card = require("./card")
 
 type WallpaperPickerState = Card.WallpaperPickerState
 type CardTransform = Card.CardTransform
@@ -11,6 +11,8 @@ local Carousel = {}
 
 local VISIBLE_RADIUS = 4
 local MAX_DOTS = 15
+local RAIL_HEIGHT = 14
+local RAIL_GAP = 12
 
 local function resolve_radius(corner_radius: number, max_radius: number): number
 	if corner_radius <= 0 then
@@ -19,18 +21,32 @@ local function resolve_radius(corner_radius: number, max_radius: number): number
 	return math.min(corner_radius, max_radius)
 end
 
-function Carousel.compute_metrics(modal_ctx: any): (number, number, number, number)
-	local mon_w: number = if type(modal_ctx.monitor_width) == "number" and modal_ctx.monitor_width > 0
-		then modal_ctx.monitor_width
-		else 1920
-	local hero_w = math.clamp(math.floor(mon_w * 0.40), 440, 660)
-	local hero_h = math.floor(hero_w * 9 / 16)
-	local stage_w = math.floor(math.min(mon_w * 0.94, hero_w * 2.55))
-	local stage_h = hero_h + 72
-	return hero_w, hero_h, stage_w, stage_h
+local function positive(value: any, fallback: number): number
+	return if type(value) == "number" and value > 0 then value else fallback
 end
 
-local function card_transform(delta: number, hero_w: number, stage_w: number): CardTransform
+local function compute_metrics(mon_w: number, mon_h: number, has_rail: boolean)
+	-- Match the frameless modal envelope and leave a visible strip of each neighbour.
+	local max_w = math.floor(mon_w * 0.94)
+	local max_h = math.floor(mon_h * 0.85) - (if has_rail then RAIL_GAP + RAIL_HEIGHT else 0)
+	local preferred_w = math.clamp(mon_w * 0.40, 440, 660)
+	-- Collapse the shadow margins to 8px above and 16px below before scaling down.
+	local hero_w = math.max(1, math.floor(math.min(preferred_w, max_w * 0.8, (max_h - 24) * 16 / 9)))
+	local hero_h = math.round(hero_w * 9 / 16)
+	local inset = math.clamp(math.floor((max_h - hero_h) / 3), 8, 24)
+	return {
+		hero_w = hero_w,
+		hero_h = hero_h,
+		stage_w = math.min(max_w, math.floor(hero_w * 2.55)),
+		stage_h = hero_h + 3 * inset,
+		inset = inset,
+	}
+end
+
+type Metrics = typeof(compute_metrics(1920, 1080, true))
+
+local function card_transform(delta: number, metrics: Metrics): CardTransform
+	local hero_w = metrics.hero_w
 	local abs_d = math.abs(delta)
 	local sign = if delta < 0 then -1 elseif delta > 0 then 1 else 0
 
@@ -67,8 +83,8 @@ local function card_transform(delta: number, hero_w: number, stage_w: number): C
 	end
 
 	return {
-		x = math.floor((stage_w - hero_w) * 0.5),
-		y = 24,
+		x = math.floor((metrics.stage_w - hero_w) * 0.5),
+		y = metrics.inset,
 		translate_x = tx,
 		translate_y = ty,
 		scale = scale,
@@ -79,15 +95,10 @@ local function card_transform(delta: number, hero_w: number, stage_w: number): C
 	}
 end
 
-local function render_diffuse_backdrop(
-	hero_w: number,
-	hero_h: number,
-	stage_w: number,
-	modal_ctx: any
-): any
+local function render_diffuse_backdrop(metrics: Metrics, modal_ctx: any): any
 	local is_light: boolean = modal_ctx.is_light == true
-	local backdrop_w = math.floor(hero_w * 0.92)
-	local backdrop_h = math.floor(hero_h * 0.82)
+	local backdrop_w = math.floor(metrics.hero_w * 0.92)
+	local backdrop_h = math.floor(metrics.hero_h * 0.82)
 	local backdrop_r = math.floor(backdrop_h * 0.5)
 	local shadows = if is_light
 		then {
@@ -100,8 +111,8 @@ local function render_diffuse_backdrop(
 		}
 	return ui.box({
 		key = "wp-carousel-diffuse-backdrop",
-		x = math.floor((stage_w - backdrop_w) * 0.5),
-		y = math.floor(24 + (hero_h - backdrop_h) * 0.5),
+		x = math.floor((metrics.stage_w - backdrop_w) * 0.5),
+		y = math.floor(metrics.inset + (metrics.hero_h - backdrop_h) * 0.5),
 		width = backdrop_w,
 		height = backdrop_h,
 		radius = backdrop_r,
@@ -110,7 +121,8 @@ local function render_diffuse_backdrop(
 	})
 end
 
-local function render_dot_rail(count: number, selected: number, modal_ctx: any): any?
+local function render_dot_rail(state: WallpaperPickerState, selected: number, modal_ctx: any): any?
+	local count = #state.wallpapers
 	if count <= 1 then
 		return nil
 	end
@@ -130,11 +142,13 @@ local function render_dot_rail(count: number, selected: number, modal_ctx: any):
 
 	local dots: { any } = {}
 	for i = win_start, win_end do
+		local description = Card.description(state.wallpapers[i], i, count, i == selected)
 		if i == selected then
 			table.insert(
 				dots,
 				ui.box({
 					key = "wp-dot-active",
+					tooltip = description,
 					width = 22,
 					height = 6,
 					radius = dot_radius,
@@ -149,6 +163,7 @@ local function render_dot_rail(count: number, selected: number, modal_ctx: any):
 				dots,
 				ui.box({
 					key = "wp-dot:" .. tostring(i),
+					tooltip = "Go to " .. description,
 					width = 6,
 					height = 6,
 					radius = dot_radius,
@@ -162,6 +177,7 @@ local function render_dot_rail(count: number, selected: number, modal_ctx: any):
 
 	return ui.row({
 		key = "wp-dot-rail",
+		height = RAIL_HEIGHT,
 		gap = 6,
 		align = "center",
 		justify = "center",
@@ -170,17 +186,16 @@ local function render_dot_rail(count: number, selected: number, modal_ctx: any):
 end
 
 function Carousel.render(state: WallpaperPickerState, modal_ctx: any): any
-	local hero_w, hero_h, stage_w, stage_h = Carousel.compute_metrics(modal_ctx)
-	state.last_hero_w = hero_w
-
-	local corner_radius: number = if type(modal_ctx.corner_radius) == "number"
-		then modal_ctx.corner_radius
-		else 10
+	local mon_w = positive(modal_ctx.monitor_width, 1920)
 	local total = #state.wallpapers
 
 	if total == 0 then
+		local corner_radius: number = if type(modal_ctx.corner_radius) == "number"
+			then modal_ctx.corner_radius
+			else 10
 		return ui.col({
 			key = "wp-empty-state",
+			max_width = math.floor(mon_w * 0.94),
 			padding = { v = 22, h = 28 },
 			gap = 10,
 			align = "center",
@@ -197,8 +212,9 @@ function Carousel.render(state: WallpaperPickerState, modal_ctx: any): any
 				color = "text.strong",
 				align = "center",
 			}),
-			ui.text("Add images to ~/.config/kylver/wallpapers or ~/Pictures/Wallpapers", {
+			ui.text("Add images to:\n~/.config/kylver/wallpapers\nor ~/Pictures/Wallpapers", {
 				key = "wp-empty-hint",
+				wrap = true,
 				font_size = 12,
 				color = "text.muted",
 				align = "center",
@@ -212,20 +228,18 @@ function Carousel.render(state: WallpaperPickerState, modal_ctx: any): any
 		})
 	end
 
+	local metrics = compute_metrics(mon_w, positive(modal_ctx.monitor_height, 1080), total > 1)
+	local hero_w, hero_h = metrics.hero_w, metrics.hero_h
+	local stage_w, stage_h = metrics.stage_w, metrics.stage_h
+	state.last_hero_w = hero_w
 	local selected = math.clamp(state.selected, 1, total)
 	local first_idx = math.max(1, selected - VISIBLE_RADIUS)
 	local last_idx = math.min(total, selected + VISIBLE_RADIUS)
 
 	local stage_children: { any } = {}
 	for idx = first_idx, last_idx do
-		local entry = state.wallpapers[idx]
-		local delta = idx - selected
-		local transform = card_transform(delta, hero_w, stage_w)
-		local allow_fallback = state.allow_direct_fallback[entry.path] == true
-		table.insert(
-			stage_children,
-			Card.render(entry, idx, hero_w, hero_h, transform, modal_ctx, allow_fallback)
-		)
+		local transform = card_transform(idx - selected, metrics)
+		table.insert(stage_children, Card.render(state, idx, hero_w, hero_h, transform, modal_ctx))
 	end
 
 	-- Fade the side cards only, even when the selected wallpaper fills the stage.
@@ -247,7 +261,7 @@ function Carousel.render(state: WallpaperPickerState, modal_ctx: any): any
 			width = stage_w,
 			height = stage_h,
 		}, {
-			render_diffuse_backdrop(hero_w, hero_h, stage_w, modal_ctx),
+			render_diffuse_backdrop(metrics, modal_ctx),
 			stage_el,
 		})
 		else stage_el
@@ -256,7 +270,7 @@ function Carousel.render(state: WallpaperPickerState, modal_ctx: any): any
 		stage_slot,
 	}
 
-	local dot_rail = render_dot_rail(total, selected, modal_ctx)
+	local dot_rail = render_dot_rail(state, selected, modal_ctx)
 	if dot_rail ~= nil then
 		table.insert(column_children, dot_rail)
 	end
@@ -265,7 +279,7 @@ function Carousel.render(state: WallpaperPickerState, modal_ctx: any): any
 		key = "wp-picker-root",
 		align = "center",
 		justify = "center",
-		gap = 12,
+		gap = RAIL_GAP,
 	}, column_children)
 end
 

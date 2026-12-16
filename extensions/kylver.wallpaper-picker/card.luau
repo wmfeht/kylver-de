@@ -51,15 +51,24 @@ local function resolve_radius(corner_radius: number, max_radius: number): number
 	return math.min(corner_radius, max_radius)
 end
 
+function Card.description(entry: WallpaperEntry, index: number, count: number, selected: boolean): string
+	local name = if entry.label ~= "" then entry.label
+		elseif entry.filename ~= "" then entry.filename
+		else string.match(entry.path, "[^/]+$") or entry.path
+	local selection = if selected then "selected" else "not selected"
+	local applied = if entry.is_active then ", applied" else ""
+	return string.format("%s, %d of %d, %s%s", name, index, count, selection, applied)
+end
+
 function Card.render(
-	entry: WallpaperEntry,
+	state: WallpaperPickerState,
 	index: number,
 	hero_w: number,
 	hero_h: number,
 	transform: CardTransform,
-	modal_ctx: any,
-	allow_fallback: boolean?
+	modal_ctx: any
 ): any
+	local entry = state.wallpapers[index]
 	local corner_radius: number = if type(modal_ctx.corner_radius) == "number"
 		then modal_ctx.corner_radius
 		else 10
@@ -77,7 +86,7 @@ function Card.render(
 	elseif
 		entry.is_video ~= true
 		and (
-			allow_fallback == true
+			state.allow_direct_fallback[entry.path] == true
 			or entry.file_size == nil
 			or entry.file_size <= LARGE_IMAGE_BYTES
 		)
@@ -94,6 +103,7 @@ function Card.render(
 				source = img_source,
 				width = hero_w,
 				height = hero_h,
+				radius = card_radius,
 				fit = "cover",
 				decode_width = decode_w,
 				decode_height = decode_h,
@@ -165,6 +175,8 @@ function Card.render(
 
 	local card_props: { [string]: any } = {
 		key = "wp-card:" .. entry.path,
+		tooltip = (if transform.is_active then "Apply " else "Select ")
+			.. Card.description(entry, index, #state.wallpapers, transform.is_active),
 		x = transform.x,
 		y = transform.y,
 		width = hero_w,
