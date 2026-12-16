@@ -142,6 +142,14 @@ impl BarButton<'_> {
             BarGlyph::Lucide(IconName::Info)
         };
 
+        // A widget can cap its font glyph and optical canvas without shrinking the hit slot.
+        let mut metrics = ctx.bar_metrics;
+        let font_limit = props.style.font_size.filter(|s| s.is_finite() && *s > 0.0);
+        if let (BarGlyph::NerdFont(_), Some(size)) = (bar_glyph, font_limit) {
+            metrics.icon_font = metrics.icon_font.min(size);
+            metrics.icon_canvas = metrics.icon_canvas.min(size);
+        }
+
         bar_icon_button_el(
             BarIconButtonSpec {
                 key,
@@ -152,7 +160,7 @@ impl BarButton<'_> {
                 active,
                 icon_color: color.map(|tok| resolve_color(tok, look)),
                 accent_color: None,
-                metrics: ctx.bar_metrics,
+                metrics,
             },
             look,
         )

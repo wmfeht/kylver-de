@@ -14,11 +14,44 @@ type IdleStatus = {
 
 local M = {}
 
+-- Unicode White_Space after ASCII controls have been replaced with spaces.
+local function is_space(cp: number): boolean
+	return cp == 0x20
+		or cp == 0x85
+		or cp == 0xA0
+		or cp == 0x1680
+		or (cp >= 0x2000 and cp <= 0x200A)
+		or cp == 0x2028
+		or cp == 0x2029
+		or cp == 0x202F
+		or cp == 0x205F
+		or cp == 0x3000
+end
+
 local function clean(value: unknown): string
 	if type(value) ~= "string" then
 		return ""
 	end
-	return (string.gsub(value, "%c", " "))
+	local single_line = string.gsub(value, "%c", " ")
+	local first: number? = nil
+	local trailing: number? = nil
+	for pos, cp in utf8.codes(single_line) do
+		if is_space(cp) then
+			trailing = trailing or pos
+		else
+			first = first or pos
+			trailing = nil
+		end
+	end
+	if not first then
+		return ""
+	end
+	return string.sub(single_line, first, if trailing then trailing - 1 else #single_line)
+end
+
+local function app_name(value: unknown): string
+	local name = clean(value)
+	return if name == "" then "Unknown app" else name
 end
 
 local function blockers(status: IdleStatus): string
@@ -26,11 +59,8 @@ local function blockers(status: IdleStatus): string
 	local named: { [string]: boolean } = {}
 	local seen: { [string]: boolean } = {}
 	for _, lease in ipairs(status.app_inhibitors or {}) do
-		local app = clean(lease.app)
+		local app = app_name(lease.app)
 		local reason = clean(lease.reason)
-		if app == "" then
-			app = "Unknown app"
-		end
 		local label = if reason == "" then app else app .. " (" .. reason .. ")"
 		if not seen[label] then
 			table.insert(labels, label)
@@ -39,8 +69,8 @@ local function blockers(status: IdleStatus): string
 		named[app] = true
 	end
 	for _, name in ipairs(status.wayland_inhibitors or {}) do
-		local app = clean(name)
-		if app ~= "" and not named[app] then
+		local app = app_name(name)
+		if not named[app] then
 			table.insert(labels, app)
 			named[app] = true
 		end
@@ -107,7 +137,7 @@ function M.on_action(state: State, action: string)
 	end
 end
 
-function M.render_bar(state: State): ViewNode
+function M.render_bar(state: State, monitor_ctx: MonitorCtx): ViewNode
 	local held = state.apps ~= ""
 	local tip = if state.manual then "Stay Awake: On (Manual)" else "Stay Awake: Off (click to enable)"
 	if held then
@@ -117,6 +147,8 @@ function M.render_bar(state: State): ViewNode
 	button.key = "kylver.stay-awake"
 	button.glyph = ""
 	button.slot = "status"
+	-- Reserve the 2px active line and a 1px gap on both sides to keep the cup centered.
+	button.font_size = math.max(1, monitor_ctx.bar_thickness - 6)
 	button.active = state.manual
 	button.color = if held then "warning" elseif state.manual then "accent" else "muted"
 	button.tooltip = tip
