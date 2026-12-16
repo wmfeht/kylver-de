@@ -82,16 +82,7 @@ impl Desktop {
         *pixel
     }
 
-    fn distance(&self, id: WindowId, focused: &[u8; 4]) -> u64 {
-        let pixels = self.border(id);
-        pixels
-            .iter()
-            .zip(focused)
-            .map(|(a, b)| u64::from(a.abs_diff(*b)))
-            .sum()
-    }
-
-    fn switch(&mut self, focused: &[u8; 4], elapsed: &mut Duration) -> Option<u32> {
+    fn switch(&mut self, (focused, idle): ([u8; 4], [u8; 4]), elapsed: &mut Duration) {
         let old = self.state.core.focused_window().expect("old focus");
         let new = *self
             .state
@@ -99,37 +90,31 @@ impl Desktop {
             .keys()
             .find(|&&id| id != old)
             .expect("other window");
-        let old_distance = self.distance(old, focused);
-        let new_distance = self.distance(new, focused);
         let _ = self.state.take_needs_redraw();
         let start = Instant::now();
         self.state.dispatch(Action::FocusNext);
         *elapsed += start.elapsed();
         assert_eq!(self.state.core.focused_window(), Some(new));
         assert!(self.state.take_needs_redraw());
-        let mut response = None;
         for frame in 1..=3 {
             let start = Instant::now();
             assert!(self.frame());
             *elapsed += start.elapsed();
-            if response.is_some() {
-                continue;
-            }
-            if self.distance(new, focused) < new_distance
-                && self.distance(old, focused) > old_distance
-            {
-                response = Some(frame);
+            if frame == 1 {
+                assert_eq!(self.border(new), focused);
+                assert_eq!(self.border(old), idle);
             }
         }
         assert!(self.state.ssd_engine.is_window_transitioning(new, true));
-        response
     }
 
-    fn rapid_focus(&mut self, focused: &[u8; 4]) -> Work {
+    fn rapid_focus(&mut self, colors: ([u8; 4], [u8; 4])) -> Work {
         let before = self.scene.decoration_host.render_count();
         let syncs = self.scene.deco_sync_full_runs;
         let mut elapsed = Duration::ZERO;
-        let responses = std::array::from_fn(|_| self.switch(focused, &mut elapsed));
+        for _ in 0..16 {
+            self.switch(colors, &mut elapsed);
+        }
         let host = &self.scene.decoration_host;
         let work = Work {
             syncs: self.scene.deco_sync_full_runs - syncs,
@@ -139,8 +124,7 @@ impl Desktop {
             views: self.scene.deco_view_ids.len(),
             revisions: self.scene.deco_content_revs.len(),
         };
-        eprintln!("response={responses:?} {work:?} dispatch+ticks+sync={elapsed:?}");
-        assert_eq!(responses, [Some(1); 16]);
+        eprintln!("{work:?} dispatch+ticks+sync={elapsed:?}");
         work
     }
 
@@ -177,11 +161,14 @@ fn master_rapid_focus_after_layout_stress() {
         .scene
         .sync_surface_buffers(desktop.panel.context(), &mut desktop.state);
     desktop.settle();
-    let focused = desktop.border(desktop.state.core.focused_window().expect("initial focus"));
-    let fresh = desktop.rapid_focus(&focused);
+    let focused = desktop.state.core.focused_window().expect("initial focus");
+    let idle = ids.into_iter().find(|&id| id != focused).expect("idle");
+    let colors = (desktop.border(focused), desktop.border(idle));
+    assert_ne!(colors.0, colors.1);
+    let fresh = desktop.rapid_focus(colors);
     for _ in 0..3 {
         desktop.stress(ids);
-        assert_eq!(desktop.rapid_focus(&focused), fresh);
+        assert_eq!(desktop.rapid_focus(colors), fresh);
         for (conn, queue, client, _) in &mut clients {
             pump_wayland_client((&mut display, &mut desktop.state), (conn, queue, client), 4);
         }

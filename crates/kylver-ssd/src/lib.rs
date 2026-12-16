@@ -94,7 +94,7 @@ pub use tab_strip::{
     TAB_TOTAL_PROPORTION, compile_tab_indicator, hit_test_tab_segment,
 };
 
-/// Stateful compositor-side SSD engine coordinating token look caching, per-window spring
+/// Stateful compositor-side SSD engine coordinating token look caching, per-window decoration
 /// interpolation, Rune decoration compilation, overview label pills, and Niri-style tab strip
 /// indicators.
 pub struct SsdEngine {
@@ -134,7 +134,7 @@ impl SsdEngine {
 
     /// Returns a monotonic revision counter that advances whenever theme tokens, tracked window
     /// targets, pruned windows, or active decoration animations change (including the final
-    /// settling frame of a spring transition).
+    /// settling frame of a transition).
     #[must_use]
     pub const fn revision(&self) -> u64 {
         self.revision
@@ -166,8 +166,8 @@ impl SsdEngine {
         self.prune_closed_with(|id| live.contains(&id));
     }
 
-    /// Evaluates `provider` for `ctx` and updates the window's spring target when either the
-    /// window's decoration context fingerprint or `theme_revision` changed.
+    /// Evaluates `provider` when the decoration context, theme or motion setting changes.
+    /// Ordinary focus changes switch the border immediately and fade the glow over 90 ms.
     pub fn update_window(
         &mut self,
         provider: &mut impl DecorationProvider,
@@ -188,7 +188,7 @@ impl SsdEngine {
         let resolved = resolve_spec(&spec, tokens, &self.look);
         if self
             .animator
-            .set_target(ctx.window_id, resolved, animations_enabled)
+            .set_window_target(ctx, resolved, animations_enabled)
         {
             self.bump_revision();
         }
@@ -196,7 +196,7 @@ impl SsdEngine {
             .insert(ctx.window_id, (fp, theme_revision, animations_enabled));
     }
 
-    /// Advances all active window decoration springs and continuous animation timers by `dt_secs`.
+    /// Advances active window decoration transitions and continuous animation timers by `dt_secs`.
     /// Returns `true` if another animation frame is needed.
     pub fn tick(&mut self, dt_secs: f32, animations_enabled: bool) -> bool {
         let outcome = self.animator.step_with_change(dt_secs, animations_enabled);
@@ -206,7 +206,7 @@ impl SsdEngine {
         outcome.animating
     }
 
-    /// Returns `true` when `window_id` has an active unsettled spring transition or, when
+    /// Returns `true` when `window_id` has an active transition or, when
     /// `animations_enabled` is `true`, a continuous decoration effect.
     #[must_use]
     pub fn is_window_transitioning(&self, window_id: WindowId, animations_enabled: bool) -> bool {
@@ -214,7 +214,7 @@ impl SsdEngine {
             .is_window_transitioning(window_id, animations_enabled)
     }
 
-    /// Returns `true` while any window decoration is mid-spring or running a continuous effect.
+    /// Returns `true` while any window decoration is transitioning or running a continuous effect.
     #[must_use]
     pub fn is_animating(&self) -> bool {
         self.animator.is_animating()
