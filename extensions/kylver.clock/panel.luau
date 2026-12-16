@@ -308,23 +308,27 @@ local function render_world_clocks_section(entries: { WorldClockEntry }): ViewNo
 end
 
 -- Ghost buttons use compact typography; the chevrons need their own 18px label.
-local function month_arrow(direction: "prev" | "next", glyph: string, tooltip: string): ViewNode
+local function month_arrow(direction: "prev" | "next", glyph: string, tooltip: string, font_scale: number): ViewNode
+	local size = 30
+	-- Rune uses a 1.25em line box and applies the panel scale after layout props.
+	local font_size = math.min(18, size / (1.25 * font_scale))
 	return ui.box({
 		key = "clock-" .. direction .. "-month",
-		width = 30,
-		height = 30,
+		width = size,
+		height = size,
 		radius = 6,
 		hover_bg = "bg.hover",
+		press_scale = 0.94,
 		align = "center",
 		justify = "center",
 		tooltip = tooltip,
 		on_press = direction .. "_month",
 	}, {
-		ui.text(glyph, { font_size = 18 }),
+		ui.text(glyph, { font_size = font_size }),
 	})
 end
 
-function Panel.render(state: ClockState, _panel_ctx: PanelCtx): ViewNode
+function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 	local today = state.today
 	local today_z = Panel.days_from_civil(today.year, today.month, today.day)
 	local today_sun_dow = Panel.day_of_week(today.year, today.month, today.day)
@@ -394,7 +398,7 @@ function Panel.render(state: ClockState, _panel_ctx: PanelCtx): ViewNode
 		justify = "space-between",
 		align = "center",
 	}, {
-		month_arrow("prev", "‹", "Previous month (h / [ / Left)"),
+		month_arrow("prev", "‹", "Previous month (h / [ / Left)", panel_ctx.font_scale),
 		ui.box({
 			key = "clock-month-title",
 			padding = { v = 4, h = 10 },
@@ -413,7 +417,7 @@ function Panel.render(state: ClockState, _panel_ctx: PanelCtx): ViewNode
 				align = "center",
 			}),
 		}),
-		month_arrow("next", "›", "Next month (l / ] / Right)"),
+		month_arrow("next", "›", "Next month (l / ] / Right)", panel_ctx.font_scale),
 	})
 	table.insert(sections, nav_row)
 

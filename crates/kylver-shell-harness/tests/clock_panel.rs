@@ -130,6 +130,22 @@ fn bottom_card_keeps_symmetric_insets_and_centered_month_actions() {
 }
 
 #[test]
+fn month_arrows_fit_their_buttons_at_one_and_a_half_font_scale() {
+    let mut h = calendar(BarEdge::Top);
+    h.hub().set_text_size(18.0).expect("1.5x typography");
+    h.settle();
+    let elements = h.elements();
+    for action in ["prev", "next"] {
+        let key = format!("luau:kylver.clock:clock-{action}-month");
+        let button = element(&elements, &key);
+        let label = centered_label(&elements, button);
+        assert_eq!(&button.rect[2..], &[30.0, 30.0]);
+        assert!(label.rect[3] <= button.rect[3], "{key}: {:?}", label.rect);
+        near(label.text_style.as_ref().expect("arrow font").size, 24.0);
+    }
+}
+
+#[test]
 fn vertical_clock_centers_each_line_on_both_edges() {
     for edge in [BarEdge::Left, BarEdge::Right] {
         let h = calendar(edge);
