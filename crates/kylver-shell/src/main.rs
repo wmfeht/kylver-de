@@ -5,8 +5,8 @@
 //! draw instances plus incremental `R8` glyph atlas rows over double-buffered `memfd` rings
 //! without opening any GPU, Vulkan, or EGL device.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -32,10 +32,9 @@ use kylver_shell_ui::{
     LuauPanelSurface, NotificationToastSurface, StartMenu, TooltipSurface, ZoneIndicatorsHook,
     lock_screen_font_setup, lock_screen_view, status_bar_factory_with_zone_indicators_and_anchors,
 };
+use tempfile::NamedTempFile;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
-
-static TEMP_CONFIG_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Command-line flags for the `kylver-shell` out-of-process desktop shell daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
@@ -77,50 +76,19 @@ struct Cli {
     no_extensions: bool,
 }
 
-/// RAII temporary `shell.toml` file used to apply a CLI `--floating` override without mutating
-/// the user's real `~/.config/kylver/shell.toml`.
-struct TempConfigGuard {
-    path: PathBuf,
-}
-
-impl TempConfigGuard {
-    fn write_floating_override(no_watchers: bool) -> Result<Self> {
-        let mut cfg = if no_watchers {
-            ShellConfig::default()
-        } else {
-            ShellConfig::load_default()
-        };
-        cfg.bar.floating = true;
-
-        let seq = TEMP_CONFIG_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "kylver-shell-floating-{}-{seq}.toml",
-            std::process::id()
-        ));
-        cfg.save_atomic(&path).with_context(|| {
-            format!(
-                "failed to write temporary floating shell config at {}",
-                path.display()
-            )
-        })?;
-        Ok(Self { path })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempConfigGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
+/// Overlay only the CLI flag so changes to the user's shell.toml remain visible to watchers.
+fn apply_floating_override(paths: &mut ServicePaths) -> Result<NamedTempFile> {
+    let mut guard = NamedTempFile::new().context("create floating bar override")?;
+    guard.write_all(b"[bar]\nfloating = true\n")?;
+    paths.system_shell_configs = paths.shell_config_layers();
+    paths.shell_config = Some(guard.path().to_path_buf());
+    Ok(guard)
 }
 
 /// Keeps shell host, service hub, temp config, and Luau extension lifecycle guards alive together.
 struct ShellRuntimeBundle {
     host: ShellHost,
-    _temp_cfg_guard: Option<TempConfigGuard>,
+    _temp_cfg_guard: Option<NamedTempFile>,
     _ext_event_guard: Option<ExtensionEventGuard>,
     _ext_hot_reload_guard: Option<ExtensionHotReloadGuard>,
     loaded_extension_count: usize,
@@ -152,15 +120,14 @@ fn load_cutouts(path: Option<&Path>, no_watchers: bool) -> Result<DisplayCutouts
     }
 }
 
-fn build_service_hub(cli: &Cli) -> Result<(ServiceHub, Option<TempConfigGuard>)> {
+fn build_service_hub(cli: &Cli) -> Result<(ServiceHub, Option<NamedTempFile>)> {
     if cli.floating {
-        let guard = TempConfigGuard::write_floating_override(cli.no_watchers)?;
         let mut paths = if cli.no_watchers {
             ServicePaths::offline()
         } else {
             ServicePaths::live()
         };
-        paths.shell_config = Some(guard.path().to_path_buf());
+        let guard = apply_floating_override(&mut paths)?;
         let hub = ServiceHub::with_paths(paths);
         if !cli.no_watchers {
             hub.start_background_watchers();
@@ -708,6 +675,23 @@ mod tests {
         assert!(snap.is_present);
         assert!((snap.percentage - 74.0).abs() < 0.01);
         assert_eq!(snap.state, BatteryState::Charging);
+    }
+
+    #[test]
+    fn floating_override_keeps_user_theme_variants_live() {
+        let tmp = TempDir::new().expect("tempdir");
+        let mut paths = ServicePaths::in_dir(tmp.path());
+        let user = paths.shell_config.clone().expect("config");
+        let _guard = apply_floating_override(&mut paths).expect("overlay");
+        let hub = ServiceHub::with_paths(paths);
+        let base = hub.apply_theme_preset("nord").expect("nord");
+        std::fs::write(
+            user,
+            "[bar]\nfloating = false\n[theme_variants]\nnord = 'contrast'\n",
+        )
+        .expect("change variant");
+        assert!(hub.reload_config().bar.floating);
+        assert_ne!(hub.snapshot().theme.tokens.surface, base.tokens.surface);
     }
 
     #[test]

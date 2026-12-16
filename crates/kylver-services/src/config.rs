@@ -321,6 +321,34 @@ impl ShellConfig {
         self.theme_variants.get(slug).copied().unwrap_or_default()
     }
 
+    /// Updates just one user preference, preserving inherited defaults and compositor tables.
+    ///
+    /// # Errors
+    /// Returns an error for an immutable path, invalid configuration, or failed file operation.
+    pub fn save_theme_variant(
+        path: &Path,
+        slug: &str,
+        tone: ThemeTone,
+    ) -> Result<(), ServiceError> {
+        check_user_config_path(path)?;
+        let mut doc = match fs::read_to_string(path) {
+            Ok(raw) => raw
+                .parse::<toml_edit::DocumentMut>()
+                .map_err(|err| ServiceError::Config(err.to_string()))?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => toml_edit::DocumentMut::new(),
+            Err(err) => return Err(err.into()),
+        };
+        let variants = doc
+            .entry("theme_variants")
+            .or_insert(toml_edit::table())
+            .as_table_like_mut()
+            .ok_or_else(|| ServiceError::Config("theme_variants must be a table".to_owned()))?;
+        variants.insert(slug, toml_edit::value(tone.as_str()));
+        let text = doc.to_string();
+        Self::from_toml_str(&text)?;
+        write_file_atomic(path, text.as_bytes())
+    }
+
     /// Derives a presentation snapshot from the unmodified theme (including live previews).
     /// App Sync always works from the original committed tokens.
     #[must_use]
@@ -464,12 +492,7 @@ impl ShellConfig {
     /// Returns [`ServiceError::Config`] if `path` targets an immutable system/data layer, or
     /// [`ServiceError`] if serialization, temp-file creation, sync, or rename fails.
     pub fn save_atomic(&self, path: &Path) -> Result<(), ServiceError> {
-        if is_immutable_data_config_path(path) {
-            return Err(ServiceError::Config(format!(
-                "refusing to write shell.toml to immutable data layer `{}`; persist only to user config path",
-                path.display()
-            )));
-        }
+        check_user_config_path(path)?;
         let toml_text = self.clone().normalized().to_toml_string_pretty()?;
         write_file_atomic(path, toml_text.as_bytes())
     }
@@ -549,6 +572,16 @@ pub fn shell_config_layers_for_env(env: &XdgEnv) -> Vec<PathBuf> {
         layers.push(user_path);
     }
     layers
+}
+
+fn check_user_config_path(path: &Path) -> Result<(), ServiceError> {
+    if is_immutable_data_config_path(path) {
+        return Err(ServiceError::Config(format!(
+            "refusing to write shell.toml to immutable data layer `{}`; persist only to user config path",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn is_immutable_data_config_path(path: &Path) -> bool {

@@ -25,13 +25,18 @@ impl ServiceHubInner {
     }
 
     pub(super) fn reload_theme_with_changed(&self) -> (ThemeSnapshot, bool) {
-        let (next, theme_changed) = self.publish_shell_theme(self.theme.reload(), false);
+        // A committed change can match an active preview or be hidden by the shell tone.
+        let previous = self.theme.committed_snapshot();
+        let base = self.theme.reload();
+        let committed_changed =
+            previous.active_preset != base.active_preset || previous.tokens != base.tokens;
+        let (next, theme_changed) = self.publish_shell_theme(base, false);
         if theme_changed {
             self.icon_cache.invalidate();
             self.notifications.invalidate_icon_cache();
         }
         self.refresh_launcher_themes();
-        if theme_changed {
+        if committed_changed {
             self.request_sync(false);
         }
         (next, theme_changed)

@@ -1,5 +1,6 @@
 use crate::host::{HostResult, InMemorySettingsHost, PinnedItemSummary};
 use kylver_services::ShellConfig;
+use kylver_tokens::ThemeTone;
 
 pub(in crate::host) fn shell_config(host: &InMemorySettingsHost) -> ShellConfig {
     host.lock().shell_config.clone()
@@ -11,6 +12,18 @@ pub(in crate::host) fn save_shell_config(
 ) -> HostResult {
     let mut g = host.lock();
     g.shell_config = cfg.clone().normalized();
+    Ok(())
+}
+
+pub(in crate::host) fn save_theme_variant(
+    host: &InMemorySettingsHost,
+    slug: &str,
+    tone: ThemeTone,
+) -> HostResult {
+    host.lock()
+        .shell_config
+        .theme_variants
+        .insert(slug.to_owned(), tone);
     Ok(())
 }
 

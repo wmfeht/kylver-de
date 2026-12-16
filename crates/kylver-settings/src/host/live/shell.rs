@@ -1,6 +1,7 @@
 use crate::host::{HostResult, LiveSettingsHost, PinnedItemSummary, format_theme_display_name};
 use kylver_protocol::ipc::{BarAction, ControlRequest, ControlResponse, LauncherAction};
 use kylver_services::{CommandHistoryStore, PinEntry, PinStore, ShellConfig};
+use kylver_tokens::ThemeTone;
 
 pub(in crate::host) fn shell_config(host: &LiveSettingsHost) -> ShellConfig {
     let layers = host.service_paths.shell_config_layers();
@@ -18,6 +19,21 @@ pub(in crate::host) fn save_shell_config(host: &LiveSettingsHost, cfg: &ShellCon
     cfg.save_atomic(path)
         .map_err(|err| format!("Failed to save shell.toml: {err}"))?;
     let _ = host.send_ipc(&ControlRequest::ShellReload);
+    Ok(())
+}
+
+pub(in crate::host) fn save_theme_variant(
+    host: &LiveSettingsHost,
+    slug: &str,
+    tone: ThemeTone,
+) -> HostResult {
+    let Some(path) = host.service_paths.shell_config.as_deref() else {
+        return Err("Could not determine shell.toml path".to_owned());
+    };
+    ShellConfig::save_theme_variant(path, slug, tone)
+        .map_err(|err| format!("Failed to save shell theme variant: {err}"))?;
+    // ShellReload also reloads theme.toml, which would cancel a live theme preview.
+    let _ = host.shell_action("reload-shell-config", Vec::new());
     Ok(())
 }
 

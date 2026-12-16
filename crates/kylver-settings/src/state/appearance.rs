@@ -9,10 +9,10 @@ use super::SettingsState;
 impl SettingsState {
     /// Remembers the shell and Settings variant for the active preset.
     pub fn set_theme_variant(&mut self, tone: ThemeTone) {
-        let slug = self.theme_snapshot.active_preset.clone();
-        self.update_shell_config(|cfg| {
-            cfg.theme_variants.insert(slug, tone);
-        });
+        let slug = &self.theme_snapshot.active_preset;
+        self.record_host_result(self.host.save_theme_variant(slug, tone), None);
+        self.shell_config = self.host.shell_config();
+        self.rebuild_look();
     }
 
     /// Switches active theme preset and rebuilds [`Self::look`] immediately.
