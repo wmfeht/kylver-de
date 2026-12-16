@@ -71,6 +71,10 @@ impl NotificationService {
     }
 
     async fn run_persistence(self, run: Arc<AtomicBool>) {
+        // Restoring history may already have removed muted applications.
+        if self.store().has_pending_persistence() {
+            self.inner.persist_wakeup.notify_one();
+        }
         while run.load(Ordering::Acquire) {
             self.inner.persist_wakeup.notified().await;
             if !run.load(Ordering::Acquire) {

@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use super::images::{NotificationImageData, RawImageData};
 use super::markup::MarkupSpan;
-use super::rules::strip_desktop_suffix;
 use super::{NotificationUrgency, NotificationsConfig};
 
 mod ingest;
+mod muting;
 mod persistence;
 
 pub use persistence::{NotificationPaths, PersistenceBatch};
@@ -128,6 +128,9 @@ pub struct NotificationRecord {
     pub body_plain: String,
     /// Effective urgency after rule evaluation.
     pub urgency: NotificationUrgency,
+    /// Preserve the matching input when a rule changed the displayed urgency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_urgency: Option<NotificationUrgency>,
     /// Attached interactive actions.
     #[serde(default)]
     pub actions: Vec<NotificationAction>,
@@ -428,19 +431,32 @@ impl NotificationStore {
     /// enforcing updated history limit), resuming any paused expiry timers relative to `now`
     /// when `pause_on_hover` is disabled.
     pub fn update_config_at(&mut self, next: NotificationsConfig, now: Instant) -> bool {
+        self.apply_config(next, now).is_some()
+    }
+
+    /// A changed policy returns the IDs of any toasts it dismissed.
+    pub(super) fn apply_config(
+        &mut self,
+        next: NotificationsConfig,
+        now: Instant,
+    ) -> Option<Vec<u32>> {
         let clamped = next.clamped();
-        let config_changed = self.config != clamped;
-        let had_runtime_mutes = !self.runtime_muted_apps.is_empty();
-        self.runtime_muted_apps.clear();
-        if !config_changed {
-            return had_runtime_mutes;
+        if self.config == clamped {
+            return None;
         }
+        let mutes_changed =
+            self.config.muted_apps != clamped.muted_apps || self.config.rules != clamped.rules;
         self.config = clamped;
+        let dismissed = if mutes_changed {
+            self.reconcile_app_mutes()
+        } else {
+            Vec::new()
+        };
         self.trim_history();
         if !self.config.pause_on_hover && self.timers_paused {
             self.resume_timers(now);
         }
-        true
+        Some(dismissed)
     }
 
     fn trim_history(&mut self) {
@@ -481,26 +497,6 @@ impl NotificationStore {
     #[must_use]
     pub const fn is_dnd(&self) -> bool {
         self.dnd
-    }
-
-    /// Adds or removes an application from the runtime mute set.
-    pub fn set_app_muted(&mut self, app_name: &str, muted: bool) -> bool {
-        let key = strip_desktop_suffix(app_name).to_ascii_lowercase();
-        if key.is_empty() {
-            return false;
-        }
-        if muted {
-            self.runtime_muted_apps.insert(key)
-        } else {
-            let before_rt = self.runtime_muted_apps.len();
-            self.runtime_muted_apps
-                .retain(|m| !strip_desktop_suffix(m).eq_ignore_ascii_case(&key));
-            let before_cfg = self.config.muted_apps.len();
-            self.config
-                .muted_apps
-                .retain(|m| !strip_desktop_suffix(m).eq_ignore_ascii_case(&key));
-            self.runtime_muted_apps.len() != before_rt || self.config.muted_apps.len() != before_cfg
-        }
     }
 
     fn clear_pause_if_empty(&mut self) {
@@ -744,23 +740,6 @@ impl NotificationStore {
     /// Produces an immutable [`NotificationSnapshot`] suitable for reactive UI consumption.
     #[must_use]
     pub fn snapshot(&self) -> NotificationSnapshot {
-        let mut muted_set: BTreeSet<String> = self
-            .config
-            .muted_apps
-            .iter()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !strip_desktop_suffix(s).is_empty())
-            .collect();
-        for rt in &self.runtime_muted_apps {
-            let rt_stem = strip_desktop_suffix(rt);
-            if !rt_stem.is_empty()
-                && !muted_set
-                    .iter()
-                    .any(|m| strip_desktop_suffix(m).eq_ignore_ascii_case(rt_stem))
-            {
-                muted_set.insert(rt.clone());
-            }
-        }
         NotificationSnapshot {
             dbus_owned: self.dbus_owned,
             owner_name: self.owner_name.clone(),
@@ -770,7 +749,7 @@ impl NotificationStore {
             active_toasts: self.active.iter().map(|e| e.toast.clone()).collect(),
             history: self.history.iter().cloned().collect(),
             unread_count: self.unread_count,
-            muted_apps: muted_set.into_iter().collect(),
+            muted_apps: self.muted_apps(),
             config: self.config.clone(),
         }
     }

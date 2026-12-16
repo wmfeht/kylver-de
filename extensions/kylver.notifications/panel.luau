@@ -53,7 +53,6 @@ export type NotificationsState = {
 type AppGroup = {
 	key: string,
 	label: string,
-	app_name: string,
 	glyph: string,
 	items: { NotificationEntry },
 	ids: { number },
@@ -406,14 +405,17 @@ function Panel.display_source(item: NotificationEntry): string
 	return "Notification"
 end
 
-function Panel.mute_target_app(item: NotificationEntry): string
-	if type(item.app_name) == "string" and item.app_name ~= "" then
-		local s = trim(item.app_name)
-		if s ~= "" then
-			return s
-		end
+local function sender_id(value: string?): string?
+	local id = trim(value or "")
+	if id == "" or string.lower(id) == ".desktop" then
+		return nil
 	end
-	return Panel.display_source(item)
+	return id
+end
+
+function Panel.mute_target_app(item: NotificationEntry): string?
+	-- The display label can be a web origin or the synthetic "Notification".
+	return sender_id(item.app_name) or sender_id(item.desktop_entry)
 end
 
 function Panel.app_glyph(item: NotificationEntry): string
@@ -574,6 +576,17 @@ function Panel.render_bar(state: NotificationsState, monitor_ctx: MonitorCtx): V
 	})
 end
 
+function Panel.muted_apps(state: NotificationsState): { string }
+	local names: { string } = {}
+	for app, muted in pairs(state.muted_apps) do
+		if muted then
+			table.insert(names, app)
+		end
+	end
+	table.sort(names)
+	return names
+end
+
 local function is_app_muted(state: NotificationsState, app_name: string): boolean
 	local key = string.lower(trim(app_name))
 	if key == "" then
@@ -603,8 +616,6 @@ local function build_notification_card(
 	font_scale: number
 ): ViewNode
 	local source = Panel.display_source(item)
-	local mute_app = Panel.mute_target_app(item)
-	local muted = is_app_muted(state, mute_app)
 	local is_critical = item.urgency == "critical"
 	local is_unread = not item.read
 	local rel_time = Panel.format_relative_time(item.created_at_ms, now_ms)
@@ -655,26 +666,30 @@ local function build_notification_card(
 		)
 	end
 
-	table.insert(
-		meta_children,
-		ui.button({
-			key = "notif_mute_app:" .. tostring(item.id),
-			label = "",
-			icon = if muted then "󰂚" else "󰂛",
-			variant = if muted then "danger" else "ghost",
-			width = 24,
-			height = 24,
-			align = "center",
-			justify = "center",
-			padding = 0,
-			gap = 0,
-			tooltip = if muted then ("Unmute " .. mute_app) else ("Mute " .. mute_app),
-			on_press = ui.action("toggle_app_muted", {
-				app_name = mute_app,
-				muted = not muted,
-			}),
-		})
-	)
+	local mute_app = Panel.mute_target_app(item)
+	if mute_app ~= nil then
+		local muted = is_app_muted(state, mute_app)
+		table.insert(
+			meta_children,
+			ui.button({
+				key = "notif_mute_app:" .. tostring(item.id),
+				label = "",
+				icon = if muted then "󰂚" else "󰂛",
+				variant = if muted then "danger" else "ghost",
+				width = 24,
+				height = 24,
+				align = "center",
+				justify = "center",
+				padding = 0,
+				gap = 0,
+				tooltip = if muted then ("Unmute " .. mute_app) else ("Mute " .. mute_app),
+				on_press = ui.action("toggle_app_muted", {
+					app_name = mute_app,
+					muted = not muted,
+				}),
+			})
+		)
+	end
 
 	table.insert(
 		meta_children,
@@ -811,7 +826,6 @@ function Panel.group_history(items: { NotificationEntry }): { AppGroup }
 			group = {
 				key = key,
 				label = label,
-				app_name = Panel.mute_target_app(item),
 				glyph = Panel.app_glyph(item),
 				items = {},
 				ids = {},
@@ -899,6 +913,32 @@ local function build_group_header(state: NotificationsState, group: AppGroup, ro
 			}),
 		}),
 	})
+end
+
+-- Muting removes the sender's history cards, including their action buttons.
+local function unmute_controls(apps: { string }, width: number, height: number): ViewNode
+	local buttons: { ViewNode } = {}
+	for _, app in ipairs(apps) do
+		local label = "Unmute " .. app
+		table.insert(buttons, ui.button({
+			key = "notif_unmute_app:" .. app,
+			label = label,
+			tooltip = label,
+			variant = "ghost",
+			width = width,
+			height = 30,
+			min_height = 30,
+			clip = true,
+			on_press = ui.action("toggle_app_muted", { app_name = app, muted = false }),
+		}))
+	end
+	return ui.scroll({
+		key = "notif_muted_apps",
+		width = width,
+		height = height,
+		axis = "vertical",
+		clip = true,
+	}, buttons)
 end
 
 function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_override: number?): ViewNode
@@ -998,6 +1038,13 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 		hero_row,
 		ui.separator({ width = inner_width }),
 	}
+
+	local muted_apps = Panel.muted_apps(state)
+	if #muted_apps > 0 then
+		local muted_height = 30 * math.min(#muted_apps, 3)
+		table.insert(root_children, unmute_controls(muted_apps, inner_width, muted_height))
+		scroll_max_h = math.max(60, scroll_max_h - muted_height - 10)
+	end
 
 	if history_count == 0 then
 		local empty_inner_w = math.max(120, inner_width - 34)

@@ -313,6 +313,55 @@ fn bar_renders_cleanly_across_all_edges_floating_and_notch() {
 }
 
 #[test]
+fn notifications_panel_only_offers_mute_for_real_sender_identifiers() {
+    let mut harness = HeadlessHarness::new(offline_config(FixtureProfile::Minimal))
+        .expect("initialize notifications harness");
+    let svc = harness.hub().notifications().clone();
+    let send = |app: &str, desktop: Option<&str>, summary: &str| {
+        svc.ingest(kylver_services::IncomingNotification {
+            app_name: app.to_owned(),
+            desktop_entry: desktop.map(str::to_owned),
+            summary: summary.to_owned(),
+            ..Default::default()
+        })
+        .id
+    };
+    let named = send("Notification", None, "Named");
+    let unnamed = send("  ", None, "No identifier");
+    let desktop = send("", Some("Mail.desktop"), "Desktop only");
+    assert!(harness.click_extension("kylver.notifications"));
+    assert!(
+        harness
+            .element_rect(&format!("luau:kylver.notifications:notif_card:{unnamed}"))
+            .is_some()
+    );
+    let button = |id| format!("luau:kylver.notifications:notif_mute_app:{id}");
+    assert!(harness.element_rect(&button(unnamed)).is_none());
+    assert!(harness.element_rect(&button(named)).is_some());
+    assert!(harness.click_key(&button(desktop)));
+    let remaining: Vec<_> = svc.snapshot().history.iter().map(|item| item.id).collect();
+    assert_eq!(remaining, [unnamed, named]);
+}
+
+#[test]
+fn notifications_panel_can_unmute_after_the_last_history_row_is_removed() {
+    let mut harness = HeadlessHarness::new(offline_config(FixtureProfile::Minimal))
+        .expect("initialize notifications harness");
+    let svc = harness.hub().notifications().clone();
+    svc.send_test();
+    assert!(svc.set_app_muted("Kylver", true));
+    assert!(svc.snapshot().history.is_empty());
+
+    assert!(harness.click_extension("kylver.notifications"));
+    let key = "luau:kylver.notifications:notif_unmute_app:kylver";
+    assert!(harness.click_key(key), "missing independent unmute button");
+    assert!(svc.snapshot().muted_apps.is_empty());
+    assert!(harness.element_rect(key).is_none());
+    svc.send_test();
+    assert_eq!(svc.snapshot().unread_count, 1);
+}
+
+#[test]
 fn clicking_panel_extensions_opens_anchored_popup_within_viewport_and_escape_dismisses() {
     let mut harness = rich_harness();
 
