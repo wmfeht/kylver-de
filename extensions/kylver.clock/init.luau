@@ -405,6 +405,15 @@ function M.render_bar(state: ClockState, monitor_ctx: MonitorCtx): ViewNode
 	end
 
 	local label = format_display(state, vertical)
+	-- A multiline text node centers the block, not the individual lines.
+	local lines: { ViewNode } = {}
+	for i, line in ipairs(if vertical then string.split(label, "\n") else { label }) do
+		table.insert(lines, ui.text(line, {
+			key = if i == 1 then EXT_ID .. ".text" else EXT_ID .. ".text-" .. tostring(i),
+			align = "center",
+			font_weight = "medium",
+		}))
+	end
 	local tooltip = string.format(
 		"%s · %s (click for calendar · right-click to cycle format)",
 		state.snapshot.date_iso,
@@ -423,13 +432,7 @@ function M.render_bar(state: ClockState, monitor_ctx: MonitorCtx): ViewNode
 		on_press = ui.action("toggle_panel", toggle_payload),
 		on_secondary_press = "cycle_mode",
 		on_middle_press = "toggle_seconds",
-	}, {
-		ui.text(label, {
-			key = EXT_ID .. ".text",
-			align = "center",
-			font_weight = "medium",
-		}),
-	})
+	}, lines)
 end
 
 function M.render_panel(state: ClockState, panel_ctx: PanelCtx): ViewNode
