@@ -216,6 +216,15 @@ pub(super) fn finish_keyboard_grab(state: &mut KylverState) {
     // The old grab can no longer echo releases already sent to it. Keys still
     // physically held stay down until the hardware releases them.
     for release in std::mem::take(&mut state.ime.client_keys.pending) {
+        // A second press can arrive while the first up is in flight. If the
+        // client saw no transition, the next hardware up closes the pair.
+        if state
+            .xkb_runtime
+            .pressed_keycodes()
+            .contains(&release.keycode)
+        {
+            continue;
+        }
         if state.ime.client_keys.down.contains(&release.keycode)
             && !state.virtual_keyboards.any_holds_key(release.keycode)
         {

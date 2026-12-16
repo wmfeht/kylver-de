@@ -96,9 +96,37 @@ fn delayed_shift_release_keeps_ctrl_for_paste() {
 
 #[test]
 fn two_fast_taps_keep_separate_release_pairs() {
+    let (mut server, mut ime, mut editor, _tmp) = second_z_down();
+    server
+        .state
+        .handle_key_event(xkb_keycode(EVDEV_KEY_Z), KeyState::Released, 130);
+
+    // Only the first pair completes through the IME before deactivation.
+    server.send(&mut ime, &wl_msg_u32s(7, 1, &[110, EVDEV_KEY_Z, 0]));
+    server.send(&mut ime, &wl_msg_u32s(7, 1, &[120, EVDEV_KEY_Z, 1]));
+    server.send(&mut ime, &wl_msg_u32s(8, 0, &[]));
+    editor.app.pump(&mut server);
+    assert_eq!(z_transitions(&editor.app), [true, false, true, false]);
+}
+
+#[test]
+fn teardown_with_second_z_held_does_not_duplicate_release() {
+    let (mut server, mut ime, mut editor, _tmp) = second_z_down();
+    // Neither the first up nor the second down reached the client.
+    server.send(&mut ime, &wl_msg_u32s(8, 0, &[]));
+    editor.app.pump(&mut server);
+    assert_eq!(z_transitions(&editor.app), [true]);
+    server
+        .state
+        .handle_key_event(xkb_keycode(EVDEV_KEY_Z), KeyState::Released, 130);
+    editor.app.pump(&mut server);
+    assert_eq!(z_transitions(&editor.app), [true, false]);
+}
+
+fn second_z_down() -> (Server, UnixStream, TextApp, tempfile::TempDir) {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let mut server = Server::standard(&tmp, "kylver-ime-fast-taps");
-    let (mut ime, mut editor) = grabbed_editor(&mut server);
+    let (mut ime, editor) = grabbed_editor(&mut server);
     mirror_key(
         &mut server,
         &mut ime,
@@ -108,22 +136,16 @@ fn two_fast_taps_keep_separate_release_pairs() {
     let code = xkb_keycode(EVDEV_KEY_Z);
     server.state.handle_key_event(code, KeyState::Released, 110);
     server.state.handle_key_event(code, KeyState::Pressed, 120);
-    server.state.handle_key_event(code, KeyState::Released, 130);
+    (server, ime, editor, tmp)
+}
 
-    // Only the first pair completes through the IME before deactivation.
-    server.send(&mut ime, &wl_msg_u32s(7, 1, &[110, EVDEV_KEY_Z, 0]));
-    server.send(&mut ime, &wl_msg_u32s(7, 1, &[120, EVDEV_KEY_Z, 1]));
-    server.send(&mut ime, &wl_msg_u32s(8, 0, &[]));
-    editor.app.pump(&mut server);
-    let transitions: Vec<_> = editor
-        .app
-        .events
+fn z_transitions(app: &App) -> Vec<bool> {
+    app.events
         .keys
         .iter()
         .filter(|event| event.key == EVDEV_KEY_Z)
         .map(|event| event.pressed)
-        .collect();
-    assert_eq!(transitions, [true, false, true, false]);
+        .collect()
 }
 
 #[test]
