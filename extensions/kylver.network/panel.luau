@@ -58,6 +58,7 @@ export type NetworkState = {
 	panel_open: boolean,
 	panel_open_by_monitor: { [string]: boolean },
 	focused_ap_index: number,
+	prompt_generation: number,
 	prompt_ssid: string?,
 	prompt_bssid: string?,
 	prompt_eap: boolean,
@@ -392,7 +393,7 @@ end
 
 local function build_passphrase_prompt(state: NetworkState, inner_w: number): ViewNode
 	local ssid = state.prompt_ssid or ""
-	local prompt_inner_w = math.max(120, inner_w - 22)
+	local prompt_inner_w = math.max(0, inner_w - 22)
 	local children: { ViewNode } = {
 		ui.row({ width = prompt_inner_w, align = "center", justify = "space-between", gap = 6 }, {
 			ui.col({ flex = 1, min_width = 0, clip = true }, {
@@ -421,8 +422,8 @@ local function build_passphrase_prompt(state: NetworkState, inner_w: number): Vi
 		)
 	end
 
-	-- Reapply autofocus when switching networks or authentication modes.
-	local row_key = (if state.prompt_eap then "eap:" else "wpa:") .. ssid
+	-- Each selection starts a fresh prompt, even for the same network.
+	local row_key = (if state.prompt_eap then "eap:" else "wpa:") .. tostring(state.prompt_generation)
 	table.insert(
 		children,
 		ui.row({ key = row_key, width = prompt_inner_w, align = "center", gap = 6 }, {
@@ -639,8 +640,7 @@ local function build_vpn_section(state: NetworkState, inner_w: number): (ViewNod
 end
 
 function Panel.render(state: NetworkState, panel_ctx: PanelCtx): ViewNode
-	local raw_width = if type(panel_ctx.width) == "number" and panel_ctx.width > 0 then panel_ctx.width else 356
-	local inner_width = math.max(220, raw_width)
+	local inner_width = if type(panel_ctx.width) == "number" and panel_ctx.width > 0 then panel_ctx.width else 356
 	local glyph, glyph_color = Panel.status_glyph(state)
 
 	local root_children: { ViewNode } = {

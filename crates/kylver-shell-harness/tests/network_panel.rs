@@ -5,11 +5,12 @@ use kylver_shell_harness::fixtures::FixtureProfile;
 use kylver_shell_harness::{BarMode, HarnessConfig, HarnessMode, HeadlessHarness};
 use rune::{Color, ElementInfo, Key};
 
-fn popup(edge: BarEdge, height: f32) -> HeadlessHarness {
+fn popup(edge: BarEdge, viewport_size: (f32, f32), scale: f32) -> HeadlessHarness {
     HeadlessHarness::new(HarnessConfig {
         mode: HarnessMode::Offline(FixtureProfile::Rich),
         edge: Some(edge),
-        viewport_size: (1440.0, height),
+        viewport_size,
+        scale,
         bar_mode: BarMode::LuauStatusBar,
         open_panel: Some("kylver.network".into()),
         extensions_dir: Some(concat!(env!("CARGO_MANIFEST_DIR"), "/../../extensions").into()),
@@ -39,11 +40,17 @@ fn click(h: &mut HeadlessHarness, key: &str) {
     h.click_point(x + w / 2.0, y + height / 2.0);
 }
 
-fn scroll_to_networks(h: &mut HeadlessHarness, height: f32) {
+fn scroll_to_networks(h: &mut HeadlessHarness) {
     let [x, y, w, card_h] = h
         .element_rect("luau-panel-card:kylver.network")
         .expect("network card");
-    assert_eq!(y + card_h, height - 30.0 - 8.0);
+    let [_, bar_y, _, bar_h] = h.element_rect("harness-bar-layer").expect("bar");
+    let gap = if bar_y < y {
+        y - bar_y - bar_h
+    } else {
+        bar_y - y - card_h
+    };
+    assert_eq!(gap, 8.0);
     h.scroll_point(x + w / 2.0, y + card_h / 2.0, 0.0, -1500.0);
     let nodes = h.elements();
     for ssid in ["Studio-5G", "Studio-6E", "Lab-Guest", "NeighborMesh"] {
@@ -53,13 +60,17 @@ fn scroll_to_networks(h: &mut HeadlessHarness, height: f32) {
 }
 
 #[test]
-fn bottom_viewport_reaches_all_networks_even_with_credentials_open() {
-    for height in [900.0, 480.0] {
-        let mut h = popup(BarEdge::Bottom, height);
-        scroll_to_networks(&mut h, height);
+fn viewport_reaches_all_networks_even_with_credentials_open() {
+    for (edge, height) in [
+        (BarEdge::Bottom, 900.0),
+        (BarEdge::Bottom, 480.0),
+        (BarEdge::Top, 480.0),
+    ] {
+        let mut h = popup(edge, (1440.0, height), 1.0);
+        scroll_to_networks(&mut h);
         click(&mut h, "connect:Studio-6E");
         assert_prompt(&h.elements());
-        scroll_to_networks(&mut h, height);
+        scroll_to_networks(&mut h);
         click(&mut h, "connect:NeighborMesh");
         assert_prompt(&h.elements());
         // The mode switch can be above the viewport after scrolling to the last AP.
@@ -68,8 +79,39 @@ fn bottom_viewport_reaches_all_networks_even_with_credentials_open() {
         click(&mut h, "prompt_eap_toggle");
         visible(&h.elements(), "wifi_eap_identity");
         assert_prompt(&h.elements());
-        scroll_to_networks(&mut h, height);
+        scroll_to_networks(&mut h);
     }
+}
+
+#[test]
+fn reselecting_the_same_network_reveals_and_focuses_the_fresh_prompt() {
+    let mut h = popup(BarEdge::Bottom, (1440.0, 360.0), 1.0);
+    scroll_to_networks(&mut h);
+    click(&mut h, "connect:NeighborMesh");
+    type_into(&mut h, "wifi_passphrase", "old", "•••");
+    scroll_to_networks(&mut h);
+    assert_eq!(element(&h.elements(), "wifi_passphrase").visible[3], 0.0);
+    click(&mut h, "connect:NeighborMesh");
+    h.advance(std::time::Duration::from_millis(500));
+    assert_prompt(&h.elements());
+    type_into(&mut h, "wifi_passphrase", "new", "•••");
+}
+
+#[test]
+fn narrow_scaled_prompt_keeps_both_actions_inside_the_viewport() {
+    let mut h = popup(BarEdge::Top, (240.0, 900.0), 2.0);
+    click(&mut h, "connect:Studio-6E");
+    assert_prompt(&h.elements());
+    click(&mut h, "prompt_eap_toggle");
+    assert_prompt(&h.elements());
+    visible(&h.elements(), "wifi_eap_identity");
+    click(&mut h, "prompt_cancel");
+    click(&mut h, "connect:Studio-6E");
+    click(&mut h, "prompt_connect");
+    assert!(
+        h.element_rect("luau:kylver.network:wifi_passphrase")
+            .is_none()
+    );
 }
 
 fn label<'a>(nodes: &'a [ElementInfo], owner: &ElementInfo) -> &'a ElementInfo {
@@ -105,7 +147,7 @@ fn type_into(h: &mut HeadlessHarness, field: &str, input: &str, display: &str) {
 #[test]
 fn wpa_and_eap_allow_typing_cancel_and_connect() {
     for eap in [false, true] {
-        let mut h = popup(BarEdge::Top, 900.0);
+        let mut h = popup(BarEdge::Top, (1440.0, 900.0), 1.0);
         for action in ["prompt_cancel", "prompt_connect"] {
             click(&mut h, "connect:Studio-6E");
             if eap {
@@ -135,7 +177,7 @@ fn wpa_and_eap_allow_typing_cancel_and_connect() {
 
 #[test]
 fn connected_and_disconnected_protocols_have_readable_contrast() {
-    let nodes = popup(BarEdge::Top, 900.0).elements();
+    let nodes = popup(BarEdge::Top, (1440.0, 900.0), 1.0).elements();
     // Rune reports linear RGB, so these are already WCAG luminance components.
     let luminance = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
     for id in ["wg-office", "ovpn-home"] {
