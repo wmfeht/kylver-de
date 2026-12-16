@@ -68,6 +68,65 @@ fn delayed_press_after_physical_release_is_completed_on_teardown() {
 }
 
 #[test]
+fn delayed_shift_release_keeps_ctrl_for_paste() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let mut server = Server::standard(&tmp, "kylver-ime-delayed-modifiers");
+    let (mut ime, mut editor) = grabbed_editor(&mut server);
+    let events = [
+        (100, EVDEV_KEY_LEFTCTRL, KeyState::Pressed),
+        (110, EVDEV_KEY_LEFTSHIFT, KeyState::Pressed),
+        (120, EVDEV_KEY_LEFTSHIFT, KeyState::Released),
+        (130, EVDEV_KEY_V, KeyState::Pressed),
+        (140, EVDEV_KEY_V, KeyState::Released),
+        (150, EVDEV_KEY_LEFTCTRL, KeyState::Released),
+    ];
+    for (time, key, state) in events {
+        server.state.handle_key_event(xkb_keycode(key), state, time);
+    }
+    // No explicit VK masks: use each transition's state, not the final seat mask.
+    for (time, key, state) in events {
+        let pressed = u32::from(state == KeyState::Pressed);
+        server.send(&mut ime, &wl_msg_u32s(7, 1, &[time, key, pressed]));
+    }
+    editor.app.pump(&mut server);
+    assert_shortcut_released(&editor.app, EVDEV_KEY_V);
+    let letter = &editor.app.events.keys[3];
+    assert_eq!((letter.key, letter.mods_depressed), (EVDEV_KEY_V, 4));
+}
+
+#[test]
+fn two_fast_taps_keep_separate_release_pairs() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let mut server = Server::standard(&tmp, "kylver-ime-fast-taps");
+    let (mut ime, mut editor) = grabbed_editor(&mut server);
+    mirror_key(
+        &mut server,
+        &mut ime,
+        (EVDEV_KEY_Z, KeyState::Pressed, 100),
+        None,
+    );
+    let code = xkb_keycode(EVDEV_KEY_Z);
+    server.state.handle_key_event(code, KeyState::Released, 110);
+    server.state.handle_key_event(code, KeyState::Pressed, 120);
+    server.state.handle_key_event(code, KeyState::Released, 130);
+
+    // Only the first pair completes through the IME before deactivation.
+    server.send(&mut ime, &wl_msg_u32s(7, 1, &[110, EVDEV_KEY_Z, 0]));
+    server.send(&mut ime, &wl_msg_u32s(7, 1, &[120, EVDEV_KEY_Z, 1]));
+    server.send(&mut ime, &wl_msg_u32s(8, 0, &[]));
+    editor.app.pump(&mut server);
+    let transitions: Vec<_> = editor
+        .app
+        .events
+        .keys
+        .iter()
+        .filter(|event| event.key == EVDEV_KEY_Z)
+        .map(|event| event.pressed)
+        .collect();
+    assert_eq!(transitions, [true, false, true, false]);
+}
+
+#[test]
 fn ctrl_v_survives_ime_reactivation_while_held() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let mut server = Server::standard(&tmp, "kylver-ime-regrab");

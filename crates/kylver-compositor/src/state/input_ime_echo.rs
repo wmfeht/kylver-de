@@ -154,12 +154,17 @@ impl KylverState {
         if self.core.is_locked() {
             return;
         }
+        // An echoed Shift-up must not reflect a later Ctrl-up still in flight.
+        let modifiers = match self.ime.client_keys.pending_release(keycode) {
+            Some(release) => release.modifiers,
+            None => mods_changed_on_press.then(|| self.keyboard.modifier_state()),
+        };
         let delivery = EchoedKeyDelivery {
             keycode,
             key_state: KeyState::Released,
             time,
             serial: SERIAL_COUNTER.next_serial(),
-            modifiers: mods_changed_on_press.then(|| self.keyboard.modifier_state()),
+            modifiers,
         };
         if !self.suppressed_keys.remove(&keycode) {
             let _ = self.deliver_ime_echoed_key_to_focused_client(&delivery);

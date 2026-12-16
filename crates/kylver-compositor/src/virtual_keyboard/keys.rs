@@ -142,8 +142,10 @@ fn release_origin(
     if tracked.is_some() || !owns_grab(state, id) {
         return tracked;
     }
-    let mods_changed = state.ime.client_keys.pending_release(keycode)?;
-    Some(KeyOrigin::ImeEcho { mods_changed })
+    let release = state.ime.client_keys.pending_release(keycode)?;
+    Some(KeyOrigin::ImeEcho {
+        mods_changed: release.modifiers.is_some(),
+    })
 }
 
 pub(super) fn release(state: &mut KylverState, id: VirtualKeyboardId, keycode: Keycode, time: u32) {

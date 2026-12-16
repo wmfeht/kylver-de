@@ -30,10 +30,10 @@ pub(crate) struct ClientKeys {
 }
 
 #[derive(Debug)]
-struct PendingRelease {
+pub(crate) struct PendingRelease {
     keycode: Keycode,
     time: u32,
-    mods_changed: bool,
+    pub(crate) modifiers: Option<ModifiersState>,
 }
 
 impl ClientKeys {
@@ -57,7 +57,9 @@ impl ClientKeys {
     }
 
     fn released(&mut self, release: PendingRelease, press: Option<ImeGrabbedKey>) {
-        if self.down.contains(&release.keycode) {
+        // If the previous up is still in flight, the visible press belongs
+        // to the previous tap, not this one.
+        if self.down.contains(&release.keycode) && self.pending_release(release.keycode).is_none() {
             self.queue(release);
         } else if let Some(press) = press {
             if self.taps.len() == MAX_TRACKED_IME_GRABBED_KEYS {
@@ -85,11 +87,10 @@ impl ClientKeys {
         Some(press)
     }
 
-    pub(crate) fn pending_release(&self, keycode: Keycode) -> Option<bool> {
+    pub(crate) fn pending_release(&self, keycode: Keycode) -> Option<&PendingRelease> {
         self.pending
             .iter()
             .find(|release| release.keycode == keycode)
-            .map(|release| release.mods_changed)
     }
 }
 
@@ -218,7 +219,12 @@ pub(super) fn finish_keyboard_grab(state: &mut KylverState) {
         if state.ime.client_keys.down.contains(&release.keycode)
             && !state.virtual_keyboards.any_holds_key(release.keycode)
         {
-            state.handle_ime_echoed_release(release.keycode, release.time, release.mods_changed);
+            // The grab is gone; reconcile modifiers with the final live seat.
+            state.handle_ime_echoed_release(
+                release.keycode,
+                release.time,
+                release.modifiers.is_some(),
+            );
         }
     }
 }
@@ -460,7 +466,7 @@ impl KeyEvent {
                 let release = PendingRelease {
                     keycode,
                     time: self.time,
-                    mods_changed,
+                    modifiers: mods_changed.then_some(snapshot.modifiers),
                 };
                 state.ime.client_keys.released(release, press);
             }
