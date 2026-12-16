@@ -17,6 +17,7 @@ pub(super) fn text_field<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &Vi
         placeholder,
         secret,
         disabled,
+        autofocus,
         on_change,
         on_submit,
         ..
@@ -39,6 +40,18 @@ pub(super) fn text_field<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &Vi
     let mut field = spec.element(ctx, &key);
     let interactive = on_change.is_some() || on_submit.is_some();
     if !disabled && interactive {
+        field = field
+            .focusable(true)
+            .focus_ring(2.0, -2.0, ctx.look.kit.c.border_focus)
+            .focus_ring_always();
+        if *autofocus {
+            // Inline prompts can mount after the popup has already taken focus.
+            let target = key.clone();
+            field = field.on_mount(move |_: &mut S, tx| {
+                tx.scroll_into_view(&target);
+                tx.focus(&target, true);
+            });
+        }
         let change_ref = on_change.clone();
         let submit_ref = on_submit.clone();
 

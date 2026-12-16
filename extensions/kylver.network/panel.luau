@@ -421,9 +421,11 @@ local function build_passphrase_prompt(state: NetworkState, inner_w: number): Vi
 		)
 	end
 
+	-- Reapply autofocus when switching networks or authentication modes.
+	local row_key = (if state.prompt_eap then "eap:" else "wpa:") .. ssid
 	table.insert(
 		children,
-		ui.row({ width = prompt_inner_w, align = "center", gap = 6 }, {
+		ui.row({ key = row_key, width = prompt_inner_w, align = "center", gap = 6 }, {
 			ui.text_field({
 				key = "wifi_passphrase",
 				flex = 1,
@@ -454,7 +456,7 @@ local function build_passphrase_prompt(state: NetworkState, inner_w: number): Vi
 
 	table.insert(
 		children,
-		ui.row({ width = prompt_inner_w, justify = "end", gap = 6 }, {
+		ui.row({ width = prompt_inner_w, align = "center", justify = "end", gap = 6 }, {
 			ui.button({
 				key = "prompt_cancel",
 				label = "Cancel",
@@ -546,14 +548,14 @@ local function build_vpn_row(vpn: VpnConnection, row_w: number): ViewNode
 					key = "vpn_proto:" .. vpn.uuid,
 					padding = { v = 1, h = 5 },
 					radius = 4,
-					bg = "surface",
+					bg = "surface.opaque",
 					border_color = if is_connected then "accent" else "border.muted",
 					border_width = 1,
 				}, {
 					ui.text(protocol, {
 						font_size = 9.5,
 						font_weight = "semibold",
-						color = if is_connected then "accent.fg" else "text.muted",
+						color = "text.strong",
 					}),
 				}),
 				ui.text(state_label, {
@@ -639,9 +641,6 @@ end
 function Panel.render(state: NetworkState, panel_ctx: PanelCtx): ViewNode
 	local raw_width = if type(panel_ctx.width) == "number" and panel_ctx.width > 0 then panel_ctx.width else 356
 	local inner_width = math.max(220, raw_width)
-	local raw_max_h = if type(panel_ctx.max_height) == "number" and panel_ctx.max_height > 0
-		then panel_ctx.max_height
-		else 560
 	local glyph, glyph_color = Panel.status_glyph(state)
 
 	local root_children: { ViewNode } = {
@@ -898,29 +897,12 @@ function Panel.render(state: NetworkState, panel_ctx: PanelCtx): ViewNode
 		)
 	end
 
-	local chrome_h = 240
-	if #addr_entries > 0 then
-		chrome_h += 36
-	end
-	if #state.vpns > 0 then
-		chrome_h += 32 + math.min(#state.vpns, 3) * 54
-	end
-	if state.connectivity == "portal" then
-		chrome_h += 56
-	end
-	if state.prompt_ssid ~= nil then
-		chrome_h += if state.prompt_eap then 180 else 140
-	end
-	local scroll_max_h = math.min(360, math.max(120, raw_max_h - chrome_h))
-
+	-- Let the popup viewport scroll the measured prompt and networks together.
 	table.insert(
 		root_children,
-		ui.scroll({
+		ui.col({
 			key = "wifi_list_scroll",
 			width = inner_width,
-			axis = "vertical",
-			max_height = scroll_max_h,
-			clip = true,
 			padding = { bottom = 4 },
 			gap = 4,
 		}, list_children)
