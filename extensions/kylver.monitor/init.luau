@@ -427,6 +427,25 @@ local function refresh_text_size(state: MonitorState)
 	end
 end
 
+local function same_layout(previous: { MonitorInfo }, current: { MonitorInfo }): boolean
+	if #previous ~= #current then
+		return false
+	end
+	for i, mon in ipairs(previous) do
+		local next_mon = current[i]
+		if mon.name ~= next_mon.name or mon.make ~= next_mon.make or mon.model ~= next_mon.model
+			or mon.serial ~= next_mon.serial or mon.description ~= next_mon.description
+			or mon.enabled ~= next_mon.enabled or mon.mirror_of ~= next_mon.mirror_of
+			or mon.x ~= next_mon.x or mon.y ~= next_mon.y
+			or mon.width ~= next_mon.width or mon.height ~= next_mon.height
+			or mon.scale_120 ~= next_mon.scale_120 or mon.transform ~= next_mon.transform
+		then
+			return false
+		end
+	end
+	return true
+end
+
 local function apply_outputs(state: MonitorState, raw_outputs: any)
 	local prev_name = if state.monitors[state.selected_index] then state.monitors[state.selected_index].name else nil
 	local monitors = normalize_outputs(
@@ -435,6 +454,18 @@ local function apply_outputs(state: MonitorState, raw_outputs: any)
 		state.brightness_available,
 		state.brightness_percent
 	)
+	-- Compare against the committed layout, not the drag preview. A connector
+	-- can be reused by a different screen without changing its name.
+	local drag = state.drag_session
+	if drag ~= nil then
+		if same_layout(drag.snapshot, monitors) then
+			local preview = state.monitors[drag.monitor_index]
+			monitors[drag.monitor_index].x = preview.x
+			monitors[drag.monitor_index].y = preview.y
+		else
+			state.drag_session = nil
+		end
+	end
 	state.monitors = monitors
 
 	local has_mirror = false
@@ -487,12 +518,13 @@ local function apply_monitor_snapshot(state: MonitorState, raw: any)
 			for _, mon in ipairs(state.monitors) do
 				local existing = state.brightness_by_output[mon.name]
 				if mon.internal or (existing ~= nil and existing.backend == "sysfs") then
-					store_output_brightness(state, mon.name, {
-						available = bl.available,
-						percent = bl.percent,
-						backend = if bl.available then "sysfs" else "unavailable",
-						device = bl.device,
-					})
+					-- Night Light updates can lack a primary backlight even when this
+					-- connector is controllable. Keep the slider under the pointer.
+					if not bl.available and existing ~= nil and existing.available then
+						refresh_connector_brightness(state, mon.name)
+					else
+						store_output_brightness(state, mon.name, bl)
+					end
 					matched_internal = true
 				end
 			end
@@ -884,8 +916,9 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 	end
 
 	if action_id == "select_monitor" and type(payload) == "table" and type(payload.index) == "number" then
-		state.selected_index = math.clamp(math.floor(payload.index), 1, math.max(1, #state.monitors))
-		state.rotate_menu_open = false
+		local index = math.clamp(math.floor(payload.index), 1, math.max(1, #state.monitors))
+		state.rotate_menu_open = payload.rotate == true and (index ~= state.selected_index or not state.rotate_menu_open)
+		state.selected_index = index
 		local mon = selected_monitor(state)
 		if mon ~= nil then
 			local ok_list, list: any = pcall(shell.compositor.brightness_list)
@@ -1249,57 +1282,37 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 		return
 	end
 
-	if action_id == "layout_press" and type(payload) == "table" then
-		if type(payload.x) == "number" and type(payload.y) == "number" then
-			local hit = LayoutMap.hit_test(state.monitors, state.canvas_width, state.canvas_height, payload.x, payload.y)
-			if hit ~= nil then
-				state.selected_index = hit
-				local mon = selected_monitor(state)
-				if mon ~= nil then
-					local ok_list, list: any = pcall(shell.compositor.brightness_list)
-					if not (ok_list and apply_brightness_list(state, list)) then
-						refresh_connector_brightness(state, mon.name)
-					end
-					sync_selected_brightness(state)
-				end
-			end
-		end
-		return
-	end
-
 	if action_id == "layout_drag" and type(payload) == "table" then
 		local phase = if type(payload.phase) == "string" then payload.phase else "move"
-		if phase == "start" then
-			local session, next_idx = LayoutMap.begin_drag(
+		local session = state.drag_session
+		if phase == "down" or phase == "start" then
+			local started = LayoutMap.begin_drag(
 				state.monitors,
-				state.selected_index,
 				state.canvas_width,
 				state.canvas_height,
 				payload.x,
 				payload.y
 			)
-			state.drag_session = session
-			state.selected_index = next_idx
-		elseif phase == "cancel" then
-			LayoutMap.cancel_drag(state.monitors, state.drag_session)
+			state.drag_session = started
+			if started ~= nil then
+				state.selected_index = started.monitor_index
+				sync_selected_brightness(state)
+			end
+		elseif session == nil then
+			return
+		elseif payload.cancelled == true or phase == "cancel" then
+			LayoutMap.cancel_drag(state.monitors, session)
 			state.drag_session = nil
 		else
 			local dx = if type(payload.dx) == "number" then payload.dx else 0
 			local dy = if type(payload.dy) == "number" then payload.dy else 0
-			local finalize = (phase == "end")
-			LayoutMap.apply_drag_session(
-				state.monitors,
-				state.drag_session,
-				state.selected_index,
-				state.canvas_width,
-				state.canvas_height,
-				dx,
-				dy,
-				finalize
-			)
+			local finalize = phase == "up" or phase == "end"
+			local applied = LayoutMap.apply_drag_session(state.monitors, session, dx, dy, finalize)
 			if finalize then
 				state.drag_session = nil
-				apply_layout_positions(state)
+				if applied then
+					apply_layout_positions(state)
+				end
 			end
 		end
 		return

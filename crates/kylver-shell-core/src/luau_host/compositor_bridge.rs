@@ -43,7 +43,7 @@ impl RealHostBridge {
             "focus_window" => self.window_command(&params, method, ShellAction::FocusWindow),
             "close_window" => self.window_command(&params, method, ShellAction::CloseWindow),
             "toggle_float" => self.window_command(&params, method, ShellAction::ToggleFloat),
-            "set_monitor" => super::monitor_settings::set_monitor(&snap, &params),
+            "set_monitor" => super::monitor_settings::set_monitor(self, &snap, &params),
             "night_light_get" | "night_light_status" => super::night_light::status(&snap),
             "night_light_set" | "set_night_light" => self.set_night_light(&snap, &params),
             "toggle_night_light" => self.toggle_night_light(&snap),

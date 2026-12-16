@@ -134,7 +134,7 @@ fn check_disabled_controls(mgr: &mut ExtensionManager) {
 }
 
 fn check_temperature_controls(mgr: &mut ExtensionManager) {
-    // Panel now renders slider (2500..=6500, step 100, unit K, ticks 3000K..6500K) + 3 preset pills.
+    // The custom Warmth row owns the Kelvin readout; a unit would add a second header.
     let panel_on = render_panel_or_panic(mgr, "eDP-1");
     let Some(slider) = find_slider(&panel_on, "night_light_temp_slider") else {
         panic!("expected night_light_temp_slider when Night Light is enabled");
@@ -143,7 +143,8 @@ fn check_temperature_controls(mgr: &mut ExtensionManager) {
     assert_eq!(slider.max, 6500.0);
     assert_eq!(slider.step, Some(100.0));
     assert_eq!(slider.value, 4000.0);
-    assert_eq!(slider.unit.as_deref(), Some("K"));
+    assert_eq!(slider.unit, None);
+    assert!(collect_texts(&panel_on).iter().any(|t| t == "4000K"));
     let tick_values: Vec<f64> = slider.ticks.iter().map(|t| t.value).collect();
     assert_eq!(tick_values, vec![3000.0, 4000.0, 5000.0, 6500.0]);
 

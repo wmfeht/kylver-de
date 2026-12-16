@@ -63,7 +63,7 @@ export type DragSession = {
 	inv_scale: number,
 	origin_x: number,
 	origin_y: number,
-	snapshot: { { x: number, y: number } },
+	snapshot: { MonitorInfo },
 }
 
 local LayoutMap = {}
@@ -164,8 +164,10 @@ function LayoutMap.compute_projection(monitors: { MonitorInfo }, canvas_w: numbe
 	}
 end
 
-function LayoutMap.hit_test(monitors: { MonitorInfo }, canvas_w: number, canvas_h: number, px: number, py: number): number?
-	local proj = LayoutMap.compute_projection(monitors, canvas_w, canvas_h)
+local function hit_test(proj: LayoutMapTransform, px: number?, py: number?): number?
+	if type(px) ~= "number" or type(py) ~= "number" then
+		return nil
+	end
 	for i = #proj.rects, 1, -1 do
 		local r = proj.rects[i]
 		if px >= r.x and px <= r.x + r.w and py >= r.y and py <= r.y + r.h then
@@ -278,31 +280,21 @@ end
 
 function LayoutMap.begin_drag(
 	monitors: { MonitorInfo },
-	selected_idx: number,
 	canvas_w: number,
 	canvas_h: number,
 	px: number?,
 	py: number?
-): (DragSession?, number)
-	if #monitors == 0 then
-		return nil, selected_idx
-	end
-	local target_idx = selected_idx
-	if px ~= nil and py ~= nil then
-		local hit = LayoutMap.hit_test(monitors, canvas_w, canvas_h, px, py)
-		if hit ~= nil then
-			target_idx = hit
-		end
+): DragSession?
+	local proj = LayoutMap.compute_projection(monitors, canvas_w, canvas_h)
+	local target_idx = hit_test(proj, px, py)
+	if target_idx == nil then
+		return nil
 	end
 	local target = monitors[target_idx]
-	if target == nil then
-		return nil, selected_idx
-	end
-	local proj = LayoutMap.compute_projection(monitors, canvas_w, canvas_h)
 	local inv_scale = if proj.scale > 0 then (1 / proj.scale) else 1
-	local snapshot: { { x: number, y: number } } = {}
+	local snapshot: { MonitorInfo } = {}
 	for i, mon in ipairs(monitors) do
-		snapshot[i] = { x = mon.x or 0, y = mon.y or 0 }
+		snapshot[i] = table.clone(mon)
 	end
 	return {
 		monitor_index = target_idx,
@@ -310,8 +302,7 @@ function LayoutMap.begin_drag(
 		origin_x = target.x or 0,
 		origin_y = target.y or 0,
 		snapshot = snapshot,
-	},
-		target_idx
+	}
 end
 
 function LayoutMap.cancel_drag(monitors: { MonitorInfo }, session: DragSession?)
@@ -329,30 +320,24 @@ end
 
 function LayoutMap.apply_drag_session(
 	monitors: { MonitorInfo },
-	session: DragSession?,
-	selected_idx: number,
-	canvas_w: number,
-	canvas_h: number,
+	session: DragSession,
 	dx_px: number,
 	dy_px: number,
 	finalize: boolean
 ): boolean
-	local target_idx = if session ~= nil then session.monitor_index else selected_idx
+	local target_idx = session.monitor_index
 	local target = monitors[target_idx]
 	if target == nil then
 		return false
 	end
 
-	if session ~= nil then
-		target.x = math.floor(session.origin_x + dx_px * session.inv_scale + 0.5)
-		target.y = math.floor(session.origin_y + dy_px * session.inv_scale + 0.5)
-	else
-		local proj = LayoutMap.compute_projection(monitors, canvas_w, canvas_h)
-		local inv_scale = if proj.scale > 0 then (1 / proj.scale) else 1
-		target.x = math.floor((target.x or 0) + dx_px * inv_scale + 0.5)
-		target.y = math.floor((target.y or 0) + dy_px * inv_scale + 0.5)
-	end
+	target.x = math.floor(session.origin_x + dx_px * session.inv_scale + 0.5)
+	target.y = math.floor(session.origin_y + dy_px * session.inv_scale + 0.5)
 
+	-- Reset any preview first, then treat a release at the origin as selection only.
+	if target.x == session.origin_x and target.y == session.origin_y then
+		return false
+	end
 	if finalize then
 		snap_target_edges(monitors, target_idx)
 	end
@@ -450,6 +435,7 @@ function LayoutMap.render(
 				border_width = stroke_w,
 				radius = 4,
 				clip = true,
+				on_secondary_press = ui.action("select_monitor", { index = r.index, rotate = true }),
 			}, {
 				ui.text(label, {
 					font_size = 10,
@@ -476,8 +462,6 @@ function LayoutMap.render(
 		radius = 6,
 		clip = true,
 		tooltip = "Drag to arrange · Right-click or 'r' to rotate · Ctrl+h/j/k/l to snap",
-		on_press = "layout_press",
-		on_secondary_press = "toggle_rotate_menu",
 		on_drag = "layout_drag",
 	}, stack_children)
 end
