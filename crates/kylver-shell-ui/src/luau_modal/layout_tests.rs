@@ -9,6 +9,7 @@ use super::picker_fixture::PickerMockBridge;
 use super::*;
 
 mod menu_dialog;
+mod polkit;
 
 fn test_component_host_view(host: &ComponentHost, cx: &mut Cx<ComponentHost>) -> El {
     host.component.view(&host.ctx, cx)

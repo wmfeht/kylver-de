@@ -8,7 +8,6 @@
 --   * Immediately wipe `state.password = ""` before submit and on error, cancel, close, and destroy.
 
 local MODAL_ID = "kylver.polkit"
-local DRIVE_UNLOCK_ACTION_ID = "org.kylver.drive-unlock"
 local BULLET = "•"
 
 export type PolkitIdentityItem = {
@@ -148,7 +147,12 @@ local function parse_identities(raw: any): { PolkitIdentityItem }
 	return out
 end
 
-local function parse_details(raw: any): { [string]: string }
+local function drive_action_id(raw: any, device: string): string
+	local id = if type(raw) == "string" then trim(raw) else ""
+	return if id == device or string.sub(id, 1, 1) == "/" then "" else id
+end
+
+local function parse_details(raw: any, device: string): { [string]: string }
 	local out: { [string]: string } = {}
 	if type(raw) ~= "table" then
 		return out
@@ -156,7 +160,7 @@ local function parse_details(raw: any): { [string]: string }
 	for k, v in pairs(raw) do
 		if type(k) == "string" and k ~= "" and type(v) == "string" then
 			local val = trim(v)
-			if val ~= "" then
+			if val ~= "" and val ~= device then
 				out[k] = val
 			end
 		end
@@ -255,8 +259,6 @@ local function apply_active_prompt(state: PolkitState, prompt: any)
 		elseif type(prompt.kind) == "string" then prompt.kind
 		else "polkit"
 
-	state.details = parse_details(prompt.details)
-
 	if kind_tag == "drive-unlock" or kind_tag == "drive_unlock" then
 		local dev = if kind_tbl ~= nil and type(kind_tbl.device) == "string" then kind_tbl.device else ""
 		local lbl = if kind_tbl ~= nil and type(kind_tbl.label) == "string" and trim(kind_tbl.label) ~= ""
@@ -268,7 +270,7 @@ local function apply_active_prompt(state: PolkitState, prompt: any)
 		state.message = if type(prompt.message) == "string" and trim(prompt.message) ~= ""
 			then trim(prompt.message)
 			else ("Unlock " .. lbl)
-		state.action_id = if dev ~= "" then dev else DRIVE_UNLOCK_ACTION_ID
+		state.action_id = drive_action_id(prompt.action_id, dev)
 		state.identities = {}
 		state.selected_identity = ""
 		state.prompt_text = if type(prompt.prompt_text) == "string" and trim(prompt.prompt_text) ~= ""
@@ -313,6 +315,7 @@ local function apply_active_prompt(state: PolkitState, prompt: any)
 		end
 	end
 
+	state.details = parse_details(prompt.details, state.drive_device)
 	state.cookie = cookie
 	state.pending = cookie ~= ""
 
@@ -623,6 +626,7 @@ function M.on_open(state: PolkitState, args: any, _modal_ctx: any): any
 			then trim(tbl.label)
 			else (if device ~= "" then device else "Encrypted Drive")
 		local cookie = if type(tbl.cookie) == "string" then trim(tbl.cookie) else ""
+		local action_id = drive_action_id(tbl.action_id, device)
 
 		-- If a matching DriveUnlock prompt is already queued in PolkitAgent, adopt its cookie.
 		if cookie == "" then
@@ -631,6 +635,9 @@ function M.on_open(state: PolkitState, args: any, _modal_ctx: any): any
 				local k = active.kind
 				if (k.kind == "drive-unlock" or k.kind == "drive_unlock") and k.device == device then
 					cookie = active.cookie
+					if action_id == "" then
+						action_id = drive_action_id(active.action_id, device)
+					end
 				end
 			end
 		end
@@ -640,11 +647,11 @@ function M.on_open(state: PolkitState, args: any, _modal_ctx: any): any
 		state.drive_label = label
 		state.cookie = cookie
 		state.pending = true
-		state.action_id = if device ~= "" then device else DRIVE_UNLOCK_ACTION_ID
+		state.action_id = action_id
 		state.message = "Unlock " .. label
 		state.icon_name = "drive-harddisk-encrypted"
 		state.prompt_text = "Enter passphrase..."
-		state.details = parse_details(tbl.details)
+		state.details = parse_details(tbl.details, device)
 		state.identities = {}
 		state.selected_identity = ""
 		return { cancel = false }
@@ -667,6 +674,9 @@ function M.on_open(state: PolkitState, args: any, _modal_ctx: any): any
 	state.cookie = ""
 	state.pending = false
 	state.action_id = ""
+	state.drive_device = ""
+	state.drive_label = ""
+	state.prompt_text = "Enter password..."
 	state.message = "Authentication is required"
 	state.details = {}
 	state.identities = {}
@@ -880,14 +890,13 @@ end
 --------------------------------------------------------------------------------
 
 function M.render_modal(state: PolkitState, modal_ctx: any): any
-	local corner_radius: number = if type(modal_ctx) == "table" and type(modal_ctx.corner_radius) == "number"
-		then modal_ctx.corner_radius
-		else 12
-	local reduce_motion: boolean = type(modal_ctx) == "table" and modal_ctx.reduce_motion == true
+	local ctx: any = if type(modal_ctx) == "table" then modal_ctx else {}
+	local corner_radius: number = if type(ctx.corner_radius) == "number" then ctx.corner_radius else 12
+	local reduce_motion = ctx.reduce_motion == true
 	local radius = math.min(math.max(0, corner_radius), 12)
 	local field_radius = math.min(radius, 8)
-	-- `LuauModalSurface` wraps `chrome = "card"` in a 420px `panel_card_frame` (14px padding + 1px border each side).
-	local inner_width = 390
+	-- Match the manifest's logical width cap and the card frame's 14px padding.
+	local inner_width = math.min(420, math.max(320, ctx.monitor_width or 1920) * 0.90) - 2 * 14
 	local has_error = state.error_text ~= ""
 	local is_drive = state.mode == "drive_unlock"
 
@@ -1216,24 +1225,29 @@ function M.render_modal(state: PolkitState, modal_ctx: any): any
 		elseif is_drive then "Unlock"
 		else "Authenticate"
 
-	local hint_text = if not is_drive and #state.identities > 1
+	local multi_user = not is_drive and #state.identities > 1
+	local hint_text = if multi_user
 		then "Enter submit · Tab switch user · Esc cancel"
 		else "Enter submit · Esc cancel"
 
-	local footer = ui.row({
+	-- Give shortcuts their own line when they would compete with the actions.
+	local stacked = multi_user or inner_width < 350 * (ctx.font_scale or 1)
+	local footer_container = if stacked then ui.col else ui.row
+	local footer = footer_container({
 		key = "polkit-footer",
 		width = inner_width,
-		align = "center",
+		align = if stacked then "end" else "center",
 		justify = "space-between",
-		gap = 12,
+		gap = if stacked then 6 else 12,
 	}, {
 		ui.text(hint_text, {
 			key = "polkit-footer-hint",
 			color = "text.muted",
 			font_size = 11,
-			flex = 1,
+			width = if stacked then inner_width else nil,
+			flex = if stacked then nil else 1,
 			min_width = 0,
-			ellipsize = true,
+			wrap = true,
 		}),
 		ui.row({
 			key = "polkit-footer-actions",
