@@ -73,12 +73,16 @@ fn assert_contained(elements: &[ElementInfo], viewport: f32, readout: &str) {
         );
     }
     assert!(part(elements, "progress")[2] >= 28.0);
-    let [left, _, width, _] = elements
+    let [left, _, width, _] = readout_rect(elements, readout);
+    assert!((x + w - left - width - 18.0).abs() < 0.1);
+}
+
+fn readout_rect(elements: &[ElementInfo], readout: &str) -> [f32; 4] {
+    elements
         .iter()
         .find(|el| el.text.as_deref() == Some(readout))
         .expect("readout leaf")
-        .rect;
-    assert!((x + w - left - width - 18.0).abs() < 0.1);
+        .rect
 }
 
 #[test]
@@ -86,7 +90,10 @@ fn osd_large_type_fits_a_240px_viewport() {
     let event = json!({
         "icon": "night-light", "label": "Night Light", "percent": 6, "progress_text": "2000K"
     });
+    let wide = render_osd(1440, 2.5, event.clone());
     let elements = render_osd(240, 2.5, event);
+    let natural_width = readout_rect(&wide, "2000K")[2];
+    assert!(readout_rect(&elements, "2000K")[2] >= natural_width - 0.1);
     assert!(part(&elements, "percent")[3] > 30.0, "expected large type");
     assert_contained(&elements, 240.0, "2000K");
     let [_, y, _, height] = part(&elements, "label");

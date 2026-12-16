@@ -71,9 +71,16 @@ fn center_begin_workspaces_fit_between_tray_and_clock() {
     check_workspace_strip(BarEdge::Left, mirrored(workspace_layout()));
 }
 
-fn check_both_neighbors(layout: BarLayoutConfig) {
+fn check_both_neighbors(layout: BarLayoutConfig, neighbors: [&str; 2]) {
     for edge in [BarEdge::Left, BarEdge::Top] {
         let mut harness = check_workspace_strip(edge, layout.clone());
+        let position = |id| {
+            let rect = harness.anchor_rect(id).expect("visible neighbor");
+            if edge.is_vertical() { rect.y } else { rect.x }
+        };
+        let [before, after] = neighbors.map(position);
+        let clock = position("kylver.clock");
+        assert!(before < clock && clock < after, "{edge:?}: {neighbors:?}");
         for id in ["kylver.power", "kylver.clock"] {
             assert!(harness.click_extension(id));
             assert_eq!(harness.telemetry()["active_popout"], id, "{edge:?}");
@@ -90,12 +97,18 @@ fn power_and_workspaces() -> BarLayoutConfig {
 
 #[test]
 fn power_before_clock_leaves_room_for_workspace_strip() {
-    check_both_neighbors(power_and_workspaces());
+    check_both_neighbors(
+        power_and_workspaces(),
+        ["kylver.power", "kylver.workspaces"],
+    );
 }
 
 #[test]
 fn power_after_clock_leaves_room_for_workspace_strip() {
-    check_both_neighbors(mirrored(power_and_workspaces()));
+    check_both_neighbors(
+        mirrored(power_and_workspaces()),
+        ["kylver.workspaces", "kylver.power"],
+    );
 }
 
 #[test]
