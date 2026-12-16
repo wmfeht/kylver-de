@@ -115,6 +115,14 @@ struct WheelSlot {
 }
 
 impl WheelState {
+    /// Forget motion from a dismissed modal even if the next one reuses the same keys.
+    pub(crate) fn clear(&self) {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     fn bind(&self, key: &str) -> Arc<Mutex<WheelAccumulator>> {
         let mut slots = self
             .slots

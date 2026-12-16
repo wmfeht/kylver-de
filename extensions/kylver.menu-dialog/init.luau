@@ -1273,8 +1273,9 @@ function M.on_open(state: DialogState, args: any, modal_ctx: any): any
 	state.mode = mode
 	state.query = ""
 	state.selected_index = 1
-	-- A new request can replace a still-visible dialog. Reset Rune's keyed scroll offset too.
-	state.open_generation = modal_ctx.open_generation
+	-- The shell bridge can reuse its generation when replacing a visible request.
+	-- Give every opening fresh scroll keys, even when the mode and options match.
+	state.open_generation += 1
 
 	local default_prompt = if mode == "input"
 		then "Input"

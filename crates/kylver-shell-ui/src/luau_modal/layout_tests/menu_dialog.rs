@@ -2,14 +2,23 @@ use super::*;
 use serde_json::Value;
 
 fn open(scale: f32, mode: &str, args: Value) -> ModalLayoutHarness {
+    open_with_manager(scale, mode, args).0
+}
+
+fn open_with_manager(
+    scale: f32,
+    mode: &str,
+    args: Value,
+) -> (ModalLayoutHarness, Arc<Mutex<ExtensionManager>>) {
     let bridge = Arc::new(PickerMockBridge::default());
     // The large fixtures exercise the ViewNode limit, not the CPU speed of the test host.
     let mut mgr = ExtensionManager::with_dirs(bridge, Some(bundled_extensions_dir()), None)
         .with_interrupt_budget(std::time::Duration::from_secs(2));
     assert!(mgr.discover_and_load().is_empty());
     let dispatcher = ShellDispatcher::noop();
+    let mgr = Arc::new(Mutex::new(mgr));
     let surface = LuauModalSurface::new(
-        Arc::new(Mutex::new(mgr)),
+        Arc::clone(&mgr),
         ActiveModalState::new(),
         dispatcher.clone(),
     );
@@ -27,7 +36,7 @@ fn open(scale: f32, mode: &str, args: Value) -> ModalLayoutHarness {
     harness.open_modal(&[format!("menu.{mode}"), args.to_string()]);
     harness.step(0.0);
     harness.settle_and_step();
-    harness
+    (harness, mgr)
 }
 
 fn rect(h: &ModalLayoutHarness, key: &str) -> [f32; 4] {
@@ -197,10 +206,21 @@ fn reopening_a_visible_list_after_end_reveals_the_first_row() {
         ("select", "select-scroll", "opt-row:1"),
         ("keybindings", "kb-scroll", "kb-row:1"),
     ] {
-        let mut h = open(1.0, mode, args.clone());
+        let (mut h, mgr) = open_with_manager(1.0, mode, args.clone());
         navigate(&mut h, Key::End);
         assert!(!contains_row(list_bounds(&h, viewport), rect(&h, first)));
-        h.open_modal(&[format!("menu.{mode}"), args.to_string()]);
+        // The shell.ui.open_modal bridge can replace the request with generation 1 again.
+        let mut replacement = args.clone();
+        replacement["mode"] = json!(mode);
+        let ctx = ModalCtx {
+            open_generation: 1,
+            args: replacement.clone(),
+            ..ModalCtx::default()
+        };
+        mgr.lock()
+            .expect("extension manager")
+            .on_modal_open("kylver.menu-dialog", replacement, &ctx)
+            .expect("replace dialog");
         h.settle_and_step();
         assert!(contains_row(list_bounds(&h, viewport), rect(&h, first)));
     }

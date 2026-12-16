@@ -100,7 +100,7 @@ impl LuauModalSurface {
     }
 
     /// Synchronizes `last_active_ext` against `next_ext`, deterministically clearing
-    /// [`Self::image_pool`] whenever an active modal closes (`Some(_) -> None`) or switches to a
+    /// [`Self::image_pool`] and wheel motion whenever an active modal closes or switches to a
     /// different modal (`Some(a) -> Some(b)`).
     fn sync_image_pool_for_modal(&self, next_ext: Option<&str>) {
         let mut last = self
@@ -113,6 +113,7 @@ impl LuauModalSurface {
         };
         if next_ext.is_none() || switching {
             self.image_pool.clear();
+            self.wheel_state.clear();
         }
         *last = next_ext.map(str::to_owned);
     }
