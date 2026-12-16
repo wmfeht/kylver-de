@@ -245,6 +245,7 @@ fn audio_menu() -> ViewNode {
             icon: Some("audio".to_owned()),
             trailing_text: Some("Default".to_owned()),
             checked: true,
+            checkable: true,
             has_submenu: false,
             disabled: false,
             danger: false,

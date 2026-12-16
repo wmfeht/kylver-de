@@ -1293,6 +1293,9 @@ pub enum ViewNode {
         /// Renders a checkmark indicator when `true`.
         #[serde(default)]
         checked: bool,
+        /// Whether the row declares a checked state, even when currently unchecked.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        checkable: bool,
         /// Renders a submenu chevron indicator when `true`.
         #[serde(default)]
         has_submenu: bool,

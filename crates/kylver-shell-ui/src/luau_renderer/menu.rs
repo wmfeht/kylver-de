@@ -20,6 +20,7 @@ pub(super) fn menu_row<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &View
         icon,
         trailing_text,
         checked,
+        checkable,
         has_submenu,
         disabled,
         danger,
@@ -43,9 +44,7 @@ pub(super) fn menu_row<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &View
     let press = ControlPress::new(render);
 
     let trailing_owned = trailing_label(trailing_text, has_submenu);
-    // Keep badges aligned across single- and two-line choices. Tray toggles
-    // already supply their own leading icon.
-    let check_column = icon.is_none() && (checked || trailing_text.is_some());
+    let check_column = needs_check_column(icon, trailing_text, checked, *checkable);
     let detailed = subtitle.is_some() || danger;
     if detailed || check_column {
         let spec = DetailedRow {
@@ -81,6 +80,18 @@ pub(super) fn menu_row<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &View
         },
     );
     render.style_control::<S>(row_el, &key)
+}
+
+fn needs_check_column(
+    icon: Option<&str>,
+    trailing_text: Option<&str>,
+    checked: bool,
+    checkable: bool,
+) -> bool {
+    // Align badges on explicit choices, not plain shortcuts such as tray Back.
+    // Older serialized rows can still be checked without a checkable flag.
+    let choice_badge = checkable && trailing_text.is_some();
+    icon.is_none() && (checked || choice_badge)
 }
 
 fn trailing_label(label: Option<&str>, has_submenu: bool) -> Option<String> {
