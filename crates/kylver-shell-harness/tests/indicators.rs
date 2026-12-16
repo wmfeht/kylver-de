@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use kylver_services::BarBackgroundMode;
 use kylver_shell_core::BarEdge;
 use kylver_shell_harness::fixtures::FixtureProfile;
 use kylver_shell_harness::{BarMode, HarnessConfig, HarnessMode, HeadlessHarness};
@@ -13,8 +14,8 @@ const BUTTON: &str = "luau-bar:kylver.indicators:indicator.screen_recording.btn"
 const PULSE: &str = "luau-bar:kylver.indicators:indicator.screen_recording.mic_pulse";
 const CAPS: &str = "luau-bar:kylver.indicators:indicator.caps_lock";
 
-fn stress_bar(edge: BarEdge) -> HeadlessHarness {
-    HeadlessHarness::new(HarnessConfig {
+fn stress_config(edge: BarEdge) -> HarnessConfig {
+    HarnessConfig {
         mode: HarnessMode::Offline(FixtureProfile::Stress),
         bar_mode: BarMode::LuauStatusBar,
         edge: Some(edge),
@@ -22,8 +23,11 @@ fn stress_bar(edge: BarEdge) -> HeadlessHarness {
         embedded_fonts: true,
         extensions_dir: Some(concat!(env!("CARGO_MANIFEST_DIR"), "/../../extensions").into()),
         ..HarnessConfig::default()
-    })
-    .expect("mount stress bar")
+    }
+}
+
+fn stress_bar(edge: BarEdge) -> HeadlessHarness {
+    HeadlessHarness::new(stress_config(edge)).expect("mount stress bar")
 }
 
 fn check_slot(bar: &HeadlessHarness, edge: BarEdge, expected_slot: f32) {
@@ -59,7 +63,27 @@ fn recording_reserves_the_scaled_button_on_both_axes() {
 
 #[test]
 fn recording_ink_contrasts_with_the_pulse_from_silence_to_peak() {
-    let mut bar = stress_bar(BarEdge::Top);
+    check_recording_contrast(stress_bar(BarEdge::Top));
+}
+
+#[test]
+fn transparent_bar_keeps_recording_legible_on_matching_wallpaper() {
+    let dir = tempfile::tempdir().expect("wallpaper directory");
+    let path = dir.path().join("wallpaper.png");
+    // The stress theme's bar.fg in sRGB. Without a backing the glyph disappears.
+    image::RgbImage::from_pixel(8, 8, image::Rgb([210, 222, 228]))
+        .save(&path)
+        .expect("write matching wallpaper");
+    let bar = HeadlessHarness::new(HarnessConfig {
+        bar_background: Some(BarBackgroundMode::Transparent),
+        wallpaper_path: Some(path),
+        ..stress_config(BarEdge::Top)
+    })
+    .expect("mount transparent bar");
+    check_recording_contrast(bar);
+}
+
+fn check_recording_contrast(mut bar: HeadlessHarness) {
     for (level, diameter) in [(0.0, 8.0), (0.5, 13.0), (0.95, 17.5), (1.0, 18.0)] {
         bar.trigger_event(
             "pipewire.changed",
@@ -96,12 +120,20 @@ fn caps_lock_is_a_named_status_with_a_tooltip() {
             .expect("Caps Lock");
         assert_eq!(caps.role, "status");
         assert_eq!(caps.label.as_deref(), Some("Caps Lock: On"));
-        assert!(bar.click_key(CAPS));
-        assert!(bar.element_rect(BUTTON).is_some());
+        // A zero wheel delta moves the pointer without pressing any button.
+        let [x, y, w, h] = caps.rect;
+        bar.scroll_point(x + w / 2.0, y + h / 2.0, 0.0, 0.0);
+        bar.advance(Duration::from_millis(400));
         assert!(
             bar.elements()
                 .iter()
                 .any(|el| el.text.as_deref() == Some("Caps Lock: On"))
         );
+        let hovered = bar
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some(CAPS))
+            .expect("hovered Caps Lock");
+        assert_eq!(hovered.fill, caps.fill, "unexpected button hover feedback");
     }
 }

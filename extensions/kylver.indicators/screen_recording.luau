@@ -22,7 +22,7 @@ local DBFS_MAX = -15.0
 
 local M = {
 	id = "screen_recording",
-	glyph = "󰻂",
+	glyph = "record",
 	urgent = true,
 	reveal_when_inactive = false,
 	clickable = true,
@@ -167,6 +167,9 @@ function M.render(sub: SubState, opacity: number, render_ctx: RenderCtx): ViewNo
 	-- Only the button participates in layout; the absolute pulse follows its center.
 	return ui.stack({
 		key = "indicator.screen_recording",
+		-- The pulse is translucent, but the glyph must never blend into wallpaper.
+		bg = "surface.opaque",
+		radius = 6 * render_ctx.font_scale,
 	}, {
 		ui.dot({
 			key = "indicator.screen_recording.mic_pulse",

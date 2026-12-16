@@ -151,7 +151,7 @@ pub(super) fn assert_recording_pill(root: &ViewNode) {
     else {
         panic!("missing screen_recording button");
     };
-    assert_eq!(glyph.as_deref(), Some("\u{f0ec2}"));
+    assert_eq!(glyph.as_deref(), Some("record"));
     assert_eq!(color.as_deref(), Some("bar.fg"));
     assert!(*active);
     assert_clickable(props, "Recording screen (click to stop)");
