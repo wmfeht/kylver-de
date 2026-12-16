@@ -313,6 +313,41 @@ fn portal_picker_single_select_keyboard_nav_thumbnails_and_persist_payload() {
 }
 
 #[test]
+fn portal_picker_single_select_rejects_hidden_and_stale_card_actions() {
+    let bridge = Arc::new(PortalMockBridge::default());
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+    let id = "kylver.portal-picker";
+    let request = sample_request("req-tabs", Sources::Both, false, false);
+    mgr.on_modal_open(id, request, &ctx).expect("open");
+    press_key(&mut mgr, "Space");
+    press_key(&mut mgr, "Tab");
+    let tree = mgr.render_modal(id, &ctx).expect("windows tab");
+    assert_window_cards(&tree);
+    assert!(matches!(
+        find_node_by_key(&tree, "portal-share-btn"),
+        Some(ViewNode::Button { disabled: true, .. })
+    ));
+
+    // A queued click or double-click from the previous tab must not restore its selection.
+    for action in ["select_candidate", "confirm_candidate"] {
+        mgr.on_action(id, action, json!({"index": 1, "id": "mon:DP-1"}))
+            .expect("deliver stale action");
+        press_key(&mut mgr, "Enter");
+    }
+    press_key(&mut mgr, "Space");
+    mgr.on_action(id, "confirm", json!({})).expect("share");
+    let state = bridge.lock_state();
+    let confirmations: Vec<_> = state
+        .calls
+        .iter()
+        .filter(|(domain, method, _)| *domain == ServiceDomain::Portal && method == "confirm")
+        .map(|(_, _, params)| params)
+        .collect();
+    assert_eq!(confirmations, [&json!(["req-tabs", ["win:101"], false])]);
+}
+
+#[test]
 fn portal_picker_multi_select_tab_switching_and_tab_filtering() {
     let bridge = Arc::new(PortalMockBridge::default());
     bridge.push_request(sample_request("req-multi", Sources::Both, true, false));
