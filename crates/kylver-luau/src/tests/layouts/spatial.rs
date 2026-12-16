@@ -24,6 +24,24 @@ fn keyboard_height_resize_moves_the_horizontal_divider_on_both_split_layouts() {
 }
 
 #[test]
+fn dwindle_height_step_counts_the_lower_subtree_as_one_region() {
+    let mut layouts = Layouts::discover(None);
+    let mut desk = layouts.fresh_workspace(DEFAULT_DWINDLE_LAYOUT_ID, FULL_HD);
+    let [left, top, lower_left, lower_right] = desk.add_windows();
+    let original = [left, top, lower_left, lower_right].map(|id| (id, desk.rect(id)));
+    desk.apply(Action::FocusWindow { id: top });
+    desk.apply(Action::ResizeFocused { dx: 0.0, dy: 64.0 });
+    assert_eq!(desk.rect(left), LEFT);
+    assert!((desk.rect(top).height - TOP_RIGHT.height - 64.0).abs() <= 1.0);
+    for id in [lower_left, lower_right] {
+        assert!((desk.rect(id).height - BOTTOM_RIGHT.height + 64.0).abs() <= 1.0);
+    }
+    desk.apply(Action::FocusWindow { id: lower_right });
+    desk.apply(Action::ResizeFocused { dx: 0.0, dy: -64.0 });
+    desk.assert_rects(original, DEFAULT_DWINDLE_LAYOUT_ID);
+}
+
+#[test]
 fn bundled_layouts_focus_and_move_direction_are_spatial() {
     let mut layouts = Layouts::discover(None);
     for layout_id in SPLIT {

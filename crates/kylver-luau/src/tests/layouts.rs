@@ -93,7 +93,7 @@ impl Desktop<'_> {
         self.window(id).desired_pose.rect
     }
 
-    fn assert_rects(&self, expected: [(WindowId, Rect); 3], layout_id: &str) {
+    fn assert_rects<const N: usize>(&self, expected: [(WindowId, Rect); N], layout_id: &str) {
         for (id, rect) in expected {
             assert_eq!(self.rect(id), rect, "{layout_id}: {id:?}");
         }

@@ -263,11 +263,7 @@ fn apply_stack_divider_drag(
     if vertical_upper_sign == 0 {
         return;
     }
-    let stack_count_i32 = i32::try_from(div.stack_count).unwrap_or(2);
-    let inner_total = state
-        .inner_gap
-        .saturating_mul(stack_count_i32.saturating_sub(1));
-    let avail_h = (usable_h - inner_total).max(stack_count_i32) as f32;
+    let avail_h = resize::stack_divider_height(state, div, usable_h);
 
     let pair_sum = div.start_upper_weight + div.start_lower_weight;
     let upper_hints = state
