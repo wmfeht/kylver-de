@@ -375,7 +375,7 @@ local function battery_badge(dev: BluetoothDevice): ViewNode?
 		ui.text(string.format("󰁹 %d%%", pct), {
 			font_size = 10,
 			font_weight = "semibold",
-			color = if low then "urgent" else "text.strong",
+			color = "text.strong",
 		}),
 	})
 end

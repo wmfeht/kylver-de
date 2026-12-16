@@ -3,7 +3,7 @@
 use kylver_shell_core::BarEdge;
 use kylver_shell_harness::fixtures::FixtureProfile;
 use kylver_shell_harness::{BarMode, HarnessConfig, HarnessMode, HeadlessHarness};
-use kylver_tokens::Rgba;
+use kylver_tokens::{Rgba, ThemeTone};
 use rune::ElementInfo;
 
 fn popup(profile: FixtureProfile, scale: f32, edge: BarEdge) -> HeadlessHarness {
@@ -82,6 +82,19 @@ fn discovery_and_pair_buttons_leave_status_names_and_signal_readable() {
 }
 
 #[test]
+fn pair_clicks_report_the_target_device_offline() {
+    let mut harness = popup(FixtureProfile::Stress, 1.0, BarEdge::Top);
+    for (suffix, name) in [("55", "JBL Flip 6"), ("66", "Xbox Wireless Controller")] {
+        assert!(harness.click_key(&format!(
+            "luau:kylver.bluetooth:bt_pair:AA:BB:CC:11:22:{suffix}"
+        )));
+        let panel = harness.elements();
+        let feedback = text(&panel, &format!("Failed to pair with {name}"));
+        assert_eq!(feedback.visible, feedback.rect);
+    }
+}
+
+#[test]
 fn bluetooth_and_device_actions_have_spoken_names() {
     for edge in [BarEdge::Top, BarEdge::Left] {
         let panel = popup(FixtureProfile::Stress, 1.0, edge).elements();
@@ -147,6 +160,14 @@ fn options_center_chevrons_and_keep_forget_confirmation_in_the_device_card() {
             ],
         );
         assert!(!text(&harness.elements(), "Confirm Forget").text_cut);
+
+        assert!(harness.click_key("luau:kylver.bluetooth:bt_forget_cancel:AA:BB:CC:11:22:33"));
+        assert_actions(&harness.elements(), &[("forget", "Forget")]);
+        assert!(harness.click_key("luau:kylver.bluetooth:bt_forget:AA:BB:CC:11:22:33"));
+        assert!(harness.click_key("luau:kylver.bluetooth:bt_forget_confirm:AA:BB:CC:11:22:33"));
+        let panel = harness.elements();
+        let feedback = text(&panel, "Failed to forget Sony WH-1000XM5");
+        assert_eq!(feedback.visible, feedback.rect);
     }
 }
 
@@ -172,6 +193,25 @@ fn assert_actions(panel: &[ElementInfo], actions: &[(&str, &str)]) {
 #[test]
 fn normal_and_low_battery_percentages_contrast_with_their_badges() {
     let harness = popup(FixtureProfile::Stress, 1.0, BarEdge::Top);
+    assert_battery_contrast(&harness);
+}
+
+#[test]
+fn battery_percentages_remain_legible_in_darker_kylver_light() {
+    let mut harness = popup(FixtureProfile::Stress, 1.0, BarEdge::Top);
+    let hub = harness.hub();
+    let mut config = hub.snapshot().config;
+    config
+        .theme_variants
+        .insert("kylver-light".into(), ThemeTone::Darker);
+    hub.set_config(config);
+    hub.preview_theme_preset(Some("kylver-light"))
+        .expect("light preview");
+    harness.settle();
+    assert_battery_contrast(&harness);
+}
+
+fn assert_battery_contrast(harness: &HeadlessHarness) {
     let panel = harness.elements();
     let png = harness.render_software_png().expect("render panel");
     let image = image::load_from_memory(&png)
