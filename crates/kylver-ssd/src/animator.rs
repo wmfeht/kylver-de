@@ -1,9 +1,9 @@
-//! Per-window spring transition reconciler and continuous animation clock for resolved
+//! Per-window focus fades, spring transitions and continuous animation clock for resolved
 //! decorations.
 
 use std::collections::{HashMap, HashSet};
 
-use kylver_core::{SpringScalar, WindowId};
+use kylver_core::{SpringScalar, WindowDecorationContext, WindowId};
 use rune::Color;
 
 use crate::resolve::{
@@ -13,6 +13,7 @@ use crate::resolve::{
 
 const PROGRESS_EPS: f32 = 0.002;
 const VELOCITY_EPS: f32 = 0.01;
+const FOCUS_FADE_SECS: f32 = 0.090;
 
 fn omega_from_stiffness(stiffness: f32) -> f32 {
     if stiffness.is_finite() && stiffness > 0.0 {
@@ -32,111 +33,131 @@ pub(crate) struct StepOutcome {
     pub changed: bool,
 }
 
+enum Transition {
+    Settled,
+    Spring { progress: SpringScalar, omega: f32 },
+    FocusFade { elapsed: f32 },
+}
+
+impl Transition {
+    /// Return the blend fraction, or `None` to land exactly on the target.
+    fn advance(&mut self, dt: f32) -> Option<f32> {
+        match self {
+            Self::Settled => None,
+            Self::Spring { progress, omega } => progress
+                .step(1.0, *omega, dt, PROGRESS_EPS, VELOCITY_EPS)
+                .then_some(progress.value.clamp(0.0, 1.0)),
+            Self::FocusFade { elapsed } => {
+                *elapsed += dt;
+                let t = *elapsed / FOCUS_FADE_SECS;
+                (t < 1.0).then_some(t * (2.0 - t))
+            }
+        }
+    }
+}
+
 struct WindowAnimState {
     from: ResolvedDecoration,
     target: ResolvedDecoration,
-    progress: SpringScalar,
-    omega: f32,
     last_resolved: ResolvedDecoration,
-    settled: bool,
+    transition: Transition,
+    focus: Option<bool>,
 }
 
 impl WindowAnimState {
-    fn new(initial: ResolvedDecoration) -> Self {
-        let omega = omega_from_stiffness(initial.spring_stiffness);
+    fn new(initial: ResolvedDecoration, focus: Option<bool>) -> Self {
         Self {
             from: initial.clone(),
             target: initial.clone(),
-            progress: SpringScalar::new(1.0),
-            omega,
             last_resolved: initial,
-            settled: true,
+            transition: Transition::Settled,
+            focus,
         }
     }
 
-    fn set_target(&mut self, next: ResolvedDecoration, animations_enabled: bool) -> bool {
+    fn set_target(
+        &mut self,
+        next: ResolvedDecoration,
+        animations_enabled: bool,
+        focus: Option<bool>,
+    ) -> bool {
+        let previous_focus = std::mem::replace(&mut self.focus, focus);
         let snap = !animations_enabled
             || !next.transition_enabled
             || !self.last_resolved.enabled
             || !next.enabled;
 
-        if self.target == next {
-            if snap && !self.settled {
-                self.from = next.clone();
-                self.progress.snap(1.0);
-                self.last_resolved = next;
-                self.settled = true;
-                return true;
-            }
+        let interrupt = snap && self.is_transitioning();
+        if self.target == next && !interrupt {
             return false;
         }
 
-        self.omega = omega_from_stiffness(next.spring_stiffness);
-
+        self.target = next;
         if snap {
-            self.from = next.clone();
-            self.target = next.clone();
-            self.progress.snap(1.0);
-            self.last_resolved = next;
-            self.settled = true;
+            self.settle();
         } else {
-            self.from = self.last_resolved.clone();
-            self.target = next;
-            self.progress.snap(0.0);
-            self.settled = false;
+            self.start_transition(previous_focus);
         }
         true
     }
 
-    fn is_settled(&self) -> bool {
-        (self.progress.value - 1.0).abs() <= PROGRESS_EPS
-            && self.progress.velocity.abs() <= VELOCITY_EPS
+    fn start_transition(&mut self, previous_focus: Option<bool>) {
+        let focus_changed = previous_focus.zip(self.focus).is_some_and(|(a, b)| a != b);
+        // Focus is input feedback. Publish both borders before even a zero-dt frame,
+        // and start any remaining fade from the currently visible glow.
+        if focus_changed {
+            self.last_resolved.borders.clone_from(&self.target.borders);
+        }
+        if self.last_resolved == self.target {
+            self.transition = Transition::Settled;
+        } else {
+            self.from.clone_from(&self.last_resolved);
+            self.transition = self.transition_for(focus_changed);
+        }
+    }
+
+    fn transition_for(&self, focus_changed: bool) -> Transition {
+        let same_frame =
+            self.from.shadows == self.target.shadows && self.from.radii == self.target.radii;
+        if focus_changed && same_frame {
+            Transition::FocusFade { elapsed: 0.0 }
+        } else {
+            Transition::Spring {
+                progress: SpringScalar::new(0.0),
+                omega: omega_from_stiffness(self.target.spring_stiffness),
+            }
+        }
+    }
+
+    fn settle(&mut self) {
+        self.last_resolved.clone_from(&self.target);
+        self.transition = Transition::Settled;
     }
 
     fn step(&mut self, dt_secs: f32) -> WindowStepOutcome {
-        if self.settled {
+        if !self.is_transitioning() || dt_secs <= 0.0 {
             return WindowStepOutcome {
-                still_moving: false,
+                still_moving: self.is_transitioning(),
                 changed: false,
             };
         }
-        if self.is_settled() {
-            self.progress.snap(1.0);
-            self.last_resolved = self.target.clone();
-            self.settled = true;
-            return WindowStepOutcome {
-                still_moving: false,
-                changed: true,
-            };
-        }
-        if dt_secs <= 0.0 {
-            return WindowStepOutcome {
-                still_moving: true,
-                changed: false,
-            };
-        }
-        let still_moving = self
-            .progress
-            .step(1.0, self.omega, dt_secs, PROGRESS_EPS, VELOCITY_EPS);
-        let t = self.progress.value.clamp(0.0, 1.0);
-        if !still_moving {
-            self.last_resolved = self.target.clone();
-            self.settled = true;
-        } else {
+        if let Some(t) = self.transition.advance(dt_secs) {
             self.last_resolved = blend_decoration(&self.from, &self.target, t);
+        } else {
+            self.settle();
         }
         WindowStepOutcome {
-            still_moving,
+            still_moving: self.is_transitioning(),
             changed: true,
         }
     }
 
     fn is_transitioning(&self) -> bool {
-        !self.settled && !self.is_settled()
+        !matches!(self.transition, Transition::Settled)
     }
 }
 
-/// Tracks spring transitions and continuous effect clocks for every managed window.
+/// Tracks transitions and continuous effect clocks for every managed window.
 #[derive(Default)]
 pub struct DecorationAnimator {
     windows: HashMap<WindowId, WindowAnimState>,
@@ -186,18 +207,39 @@ impl DecorationAnimator {
         target: ResolvedDecoration,
         animations_enabled: bool,
     ) -> bool {
+        self.update_target((window_id, None), target, animations_enabled)
+    }
+
+    pub(crate) fn set_window_target(
+        &mut self,
+        ctx: &WindowDecorationContext<'_>,
+        target: ResolvedDecoration,
+        animations_enabled: bool,
+    ) -> bool {
+        // Overview, grab and drop indicators have their own transition rules.
+        let focus = (!ctx.in_overview && !ctx.grabbed && !ctx.drop_target).then_some(ctx.focused);
+        self.update_target((ctx.window_id, focus), target, animations_enabled)
+    }
+
+    fn update_target(
+        &mut self,
+        (window_id, focus): (WindowId, Option<bool>),
+        target: ResolvedDecoration,
+        animations_enabled: bool,
+    ) -> bool {
         let prev_any_continuous = self.any_continuous;
         let changed = if let Some(entry) = self.windows.get_mut(&window_id) {
-            entry.set_target(target, animations_enabled)
+            entry.set_target(target, animations_enabled, focus)
         } else {
-            self.windows.insert(window_id, WindowAnimState::new(target));
+            self.windows
+                .insert(window_id, WindowAnimState::new(target, focus));
             true
         };
         self.refresh_any_continuous(animations_enabled);
         changed || self.any_continuous != prev_any_continuous
     }
 
-    /// Advances all active window decoration springs and the continuous animation clock by
+    /// Advances all active decoration transitions and the continuous animation clock by
     /// `dt_secs`, reporting both whether another frame is needed and whether any tracked window's
     /// resolved state or continuous clock changed (including the final settling frame).
     pub(crate) fn step_with_change(
@@ -212,12 +254,12 @@ impl DecorationAnimator {
         };
 
         let prev_any_continuous = self.any_continuous;
-        let mut any_spring = false;
+        let mut any_transition = false;
         let mut any_continuous = false;
         let mut changed = false;
         for entry in self.windows.values_mut() {
             let outcome = entry.step(dt);
-            any_spring |= outcome.still_moving;
+            any_transition |= outcome.still_moving;
             changed |= outcome.changed;
             if animations_enabled && entry.last_resolved.has_continuous_animation() {
                 any_continuous = true;
@@ -230,12 +272,12 @@ impl DecorationAnimator {
             changed = true;
         }
         StepOutcome {
-            animating: any_spring || any_continuous,
+            animating: any_transition || any_continuous,
             changed,
         }
     }
 
-    /// Advances all active window decoration springs and the continuous animation clock by
+    /// Advances all active decoration transitions and the continuous animation clock by
     /// `dt_secs`. Returns `true` if any window is currently animating.
     pub fn step(&mut self, dt_secs: f32, animations_enabled: bool) -> bool {
         self.step_with_change(dt_secs, animations_enabled).animating
@@ -253,7 +295,7 @@ impl DecorationAnimator {
         self.elapsed_secs
     }
 
-    /// Returns `true` when `window_id` has an active unsettled spring transition or, when
+    /// Returns `true` when `window_id` has an active transition or, when
     /// `animations_enabled` is `true`, a continuous decoration effect (marching dashed border,
     /// rotating gradient, or breathing glow).
     #[must_use]
@@ -264,7 +306,7 @@ impl DecorationAnimator {
         })
     }
 
-    /// Returns `true` while any window has an in-flight spring transition or an active continuous
+    /// Returns `true` while any window has an in-flight transition or an active continuous
     /// effect (marching dashed border, rotating gradient, or breathing glow).
     #[must_use]
     pub fn is_animating(&self) -> bool {
