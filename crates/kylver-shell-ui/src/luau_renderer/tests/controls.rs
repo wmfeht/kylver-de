@@ -1,5 +1,7 @@
 use super::*;
 
+mod action_layout;
+
 fn mute_button(width: f32, height: f32) -> ViewNode {
     ViewNode::Button {
         props: NodeProps {
@@ -19,53 +21,6 @@ fn mute_button(width: f32, height: f32) -> ViewNode {
         variant: ButtonVariant::Primary,
         disabled: false,
         active: false,
-    }
-}
-
-#[test]
-fn luau_actions_hug_labels_and_center_content_at_explicit_and_flex_widths() {
-    for variant in [
-        ButtonVariant::Primary,
-        ButtonVariant::Danger,
-        ButtonVariant::Default,
-        ButtonVariant::Ghost,
-    ] {
-        for (width, flex) in [(None, None), (Some(180.0), None), (None, Some(1.0))] {
-            let mut props = NodeProps::default();
-            props.style.width = width;
-            props.style.flex = flex;
-            props.events.key = Some("action".into());
-            let glyph = variant == ButtonVariant::Ghost;
-            let button = ViewNode::Button {
-                props,
-                variant,
-                label: if glyph { String::new() } else { "Mute".into() },
-                icon: glyph.then(|| "󰒭".into()),
-                active: false,
-                disabled: false,
-            };
-            let state = TestRuntimeState {
-                tree: Some(ViewNode::Row {
-                    props: NodeProps::default(),
-                    children: vec![button],
-                }),
-                ..Default::default()
-            };
-            let mut rt = CpuPanelRuntime::new("actions", state, render_audio, (300.0, 60.0), 1.0)
-                .expect("button runtime");
-            rt.step_frame(0.0, Default::default()).expect("layout");
-            let rt = rt.runtime();
-            let [x, _, w, _] = rt.presented("luau:audio:action").expect("action").0;
-            let [tx, _, tw, _] = rt
-                .elements()
-                .into_iter()
-                .find(|el| el.text.is_some())
-                .expect("label or glyph")
-                .rect;
-            let expected = width.or(flex.map(|_| 300.0));
-            assert!(expected.map_or(w < 100.0, |value| (w - value).abs() < 0.5));
-            assert!((x + w * 0.5 - tx - tw * 0.5).abs() < 0.5, "{variant:?}");
-        }
     }
 }
 
@@ -471,6 +426,13 @@ fn check_wheel_steps() {
     }
 }
 
+fn layout_slider(state: TestRuntimeState, height: f32) -> CpuPanelRuntime<TestRuntimeState> {
+    let mut rt = CpuPanelRuntime::new("test-slider", state, render_audio, (220.0, height), 1.0)
+        .expect("slider runtime");
+    rt.step_frame(0.0, Default::default()).expect("layout");
+    rt
+}
+
 #[test]
 fn slider_places_mixed_ticks_in_the_numeric_range_and_keeps_labels_in_bounds() {
     let tick = |value, label: Option<&str>| kylver_luau::SliderTick {
@@ -497,9 +459,7 @@ fn slider_places_mixed_ticks_in_the_numeric_range_and_keeps_labels_in_bounds() {
         }),
         ..Default::default()
     };
-    let mut rt = CpuPanelRuntime::new("ticks", state, render_audio, (220.0, 80.0), 1.0)
-        .expect("slider runtime");
-    rt.step_frame(0.0, Default::default()).expect("layout");
+    let rt = layout_slider(state, 80.0);
     let elements = rt.runtime().elements();
     let mut centers: Vec<_> = elements
         .iter()
@@ -554,17 +514,7 @@ fn check_slider_drag() {
         sink: Arc::clone(&slider_sink),
         actions: Vec::new(),
     };
-    let mut slider_rt = CpuPanelRuntime::new(
-        "test-slider",
-        slider_state,
-        render_audio,
-        (220.0, 60.0),
-        1.0,
-    )
-    .expect("slider runtime");
-    let _ = slider_rt
-        .step_frame(0.0, Default::default())
-        .expect("slider layout");
+    let mut slider_rt = layout_slider(slider_state, 60.0);
 
     let items: Vec<Value> =
         serde_json::from_str(&slider_rt.runtime().a11y_json()).expect("accessibility tree");
