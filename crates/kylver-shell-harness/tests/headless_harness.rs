@@ -144,7 +144,7 @@ fn stay_awake_with_config(config: HarnessConfig) -> HeadlessHarness {
     harness
 }
 
-fn check_cup_layout(harness: &HeadlessHarness, edge: BarEdge, scale: f32) {
+fn check_cup_layout(harness: &HeadlessHarness, edge: BarEdge, scale: f32, expected_size: f32) {
     let [x, y, w, h] = harness
         .element_rect("luau-bar-anchor:kylver.stay-awake")
         .expect("stay-awake slot");
@@ -159,6 +159,7 @@ fn check_cup_layout(harness: &HeadlessHarness, edge: BarEdge, scale: f32) {
         .iter()
         .find(|el| el.path == parent)
         .expect("cup canvas");
+    assert_eq!(&canvas.rect[2..], &[expected_size; 2], "{edge:?} {scale}");
     for [cx, cy, cw, ch] in [canvas.rect, cup.rect] {
         let dx = cx - x;
         let dy = cy - y;
@@ -179,22 +180,49 @@ fn check_cup_layout(harness: &HeadlessHarness, edge: BarEdge, scale: f32) {
 #[test]
 fn stay_awake_cup_is_centered_and_clear_of_the_active_edge() {
     for edge in [BarEdge::Top, BarEdge::Bottom, BarEdge::Left, BarEdge::Right] {
-        for scale in [0.5, 0.75, 1.0, 2.0] {
+        let (thin, compact) = if edge.is_horizontal() {
+            (9.0, 16.5)
+        } else {
+            (10.0, 18.0)
+        };
+        for (scale, expected_size) in [(0.5, thin), (0.75, compact), (1.0, 18.0), (2.0, 18.0)] {
             let mut config = offline_config(FixtureProfile::Rich);
             config.edge = Some(edge);
             config.bar_height_scale = Some(scale);
             let mut harness = stay_awake_with_config(config);
             harness.trigger_event("idle.changed", json!({ "stay_awake": true }));
-            check_cup_layout(&harness, edge, scale);
+            check_cup_layout(&harness, edge, scale, expected_size);
         }
     }
 }
 
+fn check_inhibitor_tooltip(status: serde_json::Value, expected: &str) {
+    let mut harness = placed_stay_awake();
+    harness.trigger_event("idle.changed", status);
+    assert!(harness.scroll_extension("kylver.stay-awake", 0.0, 0.0));
+    let texts = visible_texts(&harness);
+    assert!(texts.iter().any(|text| text == expected), "{texts:?}");
+}
+
+#[test]
+fn stay_awake_tooltip_trims_unicode_whitespace_before_fallback_and_deduplication() {
+    check_inhibitor_tooltip(
+        json!({
+            "stay_awake": false,
+            "active_inhibitors": 2,
+            "app_inhibitors": [
+                {"app": "\u{a0}", "reason": "\u{3000}"},
+                {"app": "\u{2003}Café\u{a0}", "reason": "\u{3000}Vidéo\u{202f}"}
+            ],
+            "wayland_inhibitors": ["\u{3000}Café", "\u{a0}"]
+        }),
+        "Idle inhibited by Unknown app, Café (Vidéo)",
+    );
+}
+
 #[test]
 fn stay_awake_tooltip_trims_inhibitors_before_fallback_and_deduplication() {
-    let mut harness = placed_stay_awake();
-    harness.trigger_event(
-        "idle.changed",
+    check_inhibitor_tooltip(
         json!({
             "stay_awake": false,
             "active_inhibitors": 2,
@@ -204,14 +232,7 @@ fn stay_awake_tooltip_trims_inhibitors_before_fallback_and_deduplication() {
             ],
             "wayland_inhibitors": ["  mpv", " Game "]
         }),
-    );
-    assert!(harness.scroll_extension("kylver.stay-awake", 0.0, 0.0));
-    let texts = visible_texts(&harness);
-    assert!(
-        texts
-            .iter()
-            .any(|text| text == "Idle inhibited by Unknown app, mpv (Playing video), Game"),
-        "{texts:?}"
+        "Idle inhibited by Unknown app, mpv (Playing video), Game",
     );
 }
 

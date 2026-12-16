@@ -14,12 +14,39 @@ type IdleStatus = {
 
 local M = {}
 
+-- Unicode White_Space after ASCII controls have been replaced with spaces.
+local function is_space(cp: number): boolean
+	return cp == 0x20
+		or cp == 0x85
+		or cp == 0xA0
+		or cp == 0x1680
+		or (cp >= 0x2000 and cp <= 0x200A)
+		or cp == 0x2028
+		or cp == 0x2029
+		or cp == 0x202F
+		or cp == 0x205F
+		or cp == 0x3000
+end
+
 local function clean(value: unknown): string
 	if type(value) ~= "string" then
 		return ""
 	end
 	local single_line = string.gsub(value, "%c", " ")
-	return string.match(single_line, "^%s*(.-)%s*$") or ""
+	local first: number? = nil
+	local trailing: number? = nil
+	for pos, cp in utf8.codes(single_line) do
+		if is_space(cp) then
+			trailing = trailing or pos
+		else
+			first = first or pos
+			trailing = nil
+		end
+	end
+	if not first then
+		return ""
+	end
+	return string.sub(single_line, first, if trailing then trailing - 1 else #single_line)
 end
 
 local function app_name(value: unknown): string
