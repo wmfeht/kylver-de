@@ -2,7 +2,7 @@ use super::*;
 use kylver_core::{GlowLayerSpec, GlowPlacement, GlowPulseSpec};
 
 #[test]
-fn spring_transition_converges_and_settles_to_idle() {
+fn focus_swaps_borders_immediately_and_reverses_the_visible_glow() {
     let tokens = SemanticTokens::dark_default();
     let mut set = CompiledDecorationSet::builtin_default();
     let mut engine = SsdEngine::new(&tokens, 1);
@@ -13,22 +13,93 @@ fn spring_transition_converges_and_settles_to_idle() {
         ..WindowDecorationContext::default()
     };
     engine.update_window(&mut set, &ctx, &tokens, 1);
-    assert!(!engine.is_animating(), "initial state starts settled");
+    let (idle, active) = focus_targets();
+    let id = ctx.window_id;
 
     ctx.focused = true;
     engine.update_window(&mut set, &ctx, &tokens, 1);
-    assert!(
-        engine.is_animating(),
-        "focus change starts spring transition"
-    );
+    let current = engine.animator.current(id).expect("new focus");
+    assert_eq!(current.borders, active.borders);
+    assert!(current.glows.is_empty());
+    assert!(engine.tick(0.045, true));
+    let mid = engine.animator.current(id).expect("mid-fade").clone();
+    assert_eq!(mid.borders, active.borders);
+    assert!(mid.glows[0].opacity > 0.0 && mid.glows[0].opacity < active.glows[0].opacity);
 
-    for _ in 0..120 {
-        engine.tick(1.0 / 60.0, true);
+    ctx.focused = false;
+    engine.update_window(&mut set, &ctx, &tokens, 1);
+    let reversed = engine.animator.current(id).expect("focus lost");
+    assert_eq!(reversed.borders, idle.borders);
+    assert_eq!(reversed.glows, mid.glows);
+    assert!(engine.tick(0.080, true));
+    assert!(!engine.tick(0.020, true));
+    assert_eq!(engine.animator.current(id), Some(&idle));
+
+    ctx.focused = true;
+    engine.update_window(&mut set, &ctx, &tokens, 1);
+    assert!(!engine.tick(0.090, true));
+    assert_eq!(engine.animator.current(id), Some(&active));
+}
+
+#[test]
+fn focus_fade_finishes_while_the_floating_shadow_keeps_moving() {
+    let tokens = SemanticTokens::dark_default();
+    let mut set = CompiledDecorationSet::builtin_default();
+    let mut engine = SsdEngine::new(&tokens, 1);
+    let mut ctx = WindowDecorationContext::default();
+    let id = ctx.window_id;
+    engine.update_window(&mut set, &ctx, &tokens, 1);
+    ctx.floating = true;
+    engine.update_window(&mut set, &ctx, &tokens, 1);
+    assert!(engine.tick(0.016, true));
+    let before = engine
+        .animator
+        .current(id)
+        .expect("floating")
+        .shadows
+        .clone();
+
+    ctx.focused = true;
+    engine.update_window(&mut set, &ctx, &tokens, 1);
+    let active = focus_targets().1;
+    assert!(engine.tick(0.090, true));
+    let current = engine.animator.current(id).expect("focused");
+    assert_eq!(current.borders, active.borders);
+    assert_eq!(current.glows, active.glows);
+    assert_ne!(current.shadows, before);
+
+    ctx.focused = false;
+    engine.update_window(&mut set, &ctx, &tokens, 1);
+    assert!(engine.tick(0.090, true));
+    assert!(engine.animator.current(id).expect("idle").glows.is_empty());
+    for _ in 0..3 {
+        engine.tick(0.1, true);
     }
-    assert!(
-        !engine.is_animating(),
-        "spring transition must settle to idle"
-    );
+    assert!(!engine.is_animating(), "focus must not restart the spring");
+}
+
+#[test]
+fn border_only_focus_settles_immediately_but_grabbing_still_uses_the_spring() {
+    let tokens = SemanticTokens::dark_default();
+    let mut set = CompiledDecorationSet::builtin_default();
+    let mut engine = SsdEngine::new(&tokens, 1);
+    let mut ctx = WindowDecorationContext::default();
+    for rule in &mut set.rules {
+        rule.patch.glows = None;
+    }
+    engine.update_window(&mut set, &ctx, &tokens, 1);
+    ctx.focused = true;
+    engine.update_window(&mut set, &ctx, &tokens, 1);
+    assert!(!engine.is_animating());
+    let border = focus_targets().1.borders;
+    let current = engine.animator.current(ctx.window_id).expect("focused");
+    assert_eq!(current.borders, border);
+
+    ctx.grabbed = true;
+    engine.update_window(&mut set, &ctx, &tokens, 1);
+    let grabbed = engine.animator.current(ctx.window_id).expect("grabbed");
+    assert_eq!(grabbed.borders, border);
+    assert!(engine.tick(0.1, true));
 }
 
 #[test]
@@ -176,7 +247,7 @@ fn focus_targets() -> (ResolvedDecoration, ResolvedDecoration) {
 }
 
 #[test]
-fn ssd_revision_and_window_transitioning_track_spring_settle_continuous_and_prune() {
+fn ssd_revision_and_window_transitioning_track_fade_settle_continuous_and_prune() {
     let tokens = SemanticTokens::dark_default();
     let mut set = CompiledDecorationSet::builtin_default();
     let mut engine = SsdEngine::new(&tokens, 1);
@@ -225,7 +296,7 @@ fn ssd_revision_and_window_transitioning_track_spring_settle_continuous_and_prun
         assert_eq!(engine.revision(), 3);
     }
 
-    // Focus change starts a spring transition on win_a only and bumps revision.
+    // Focus change starts a glow fade on win_a only and bumps revision.
     ctx_a.focused = true;
     engine.update_window(&mut set, &ctx_a, &tokens, 2);
     let after_focus_rev = engine.revision();
@@ -264,8 +335,8 @@ fn assert_settling(engine: &mut SsdEngine, win_a: WindowId, win_b: WindowId, aft
             break;
         }
     }
-    assert!(mid_frames > 0, "expected multi-frame spring transition");
-    assert!(saw_settling_frame, "spring must converge and settle");
+    assert!(mid_frames > 0, "expected multi-frame glow fade");
+    assert!(saw_settling_frame, "glow must settle");
 
     // Subsequent idle ticks keep revision strictly constant.
     let settled_rev = engine.revision();
@@ -379,7 +450,7 @@ fn update_window_snaps_in_flight_transition_when_animations_disabled_at_same_the
     engine.update_window(&mut set, &ctx, &tokens, 1);
     assert!(!engine.is_window_transitioning(win, true));
 
-    // Trigger a spring transition on focus change.
+    // Trigger a glow fade on focus change.
     ctx.focused = true;
     engine.update_window(&mut set, &ctx, &tokens, 1);
     assert!(engine.is_window_transitioning(win, true));
