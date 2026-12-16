@@ -18,7 +18,13 @@ local function clean(value: unknown): string
 	if type(value) ~= "string" then
 		return ""
 	end
-	return (string.gsub(value, "%c", " "))
+	local single_line = string.gsub(value, "%c", " ")
+	return string.match(single_line, "^%s*(.-)%s*$") or ""
+end
+
+local function app_name(value: unknown): string
+	local name = clean(value)
+	return if name == "" then "Unknown app" else name
 end
 
 local function blockers(status: IdleStatus): string
@@ -26,11 +32,8 @@ local function blockers(status: IdleStatus): string
 	local named: { [string]: boolean } = {}
 	local seen: { [string]: boolean } = {}
 	for _, lease in ipairs(status.app_inhibitors or {}) do
-		local app = clean(lease.app)
+		local app = app_name(lease.app)
 		local reason = clean(lease.reason)
-		if app == "" then
-			app = "Unknown app"
-		end
 		local label = if reason == "" then app else app .. " (" .. reason .. ")"
 		if not seen[label] then
 			table.insert(labels, label)
@@ -39,8 +42,8 @@ local function blockers(status: IdleStatus): string
 		named[app] = true
 	end
 	for _, name in ipairs(status.wayland_inhibitors or {}) do
-		local app = clean(name)
-		if app ~= "" and not named[app] then
+		local app = app_name(name)
+		if not named[app] then
 			table.insert(labels, app)
 			named[app] = true
 		end
@@ -107,7 +110,7 @@ function M.on_action(state: State, action: string)
 	end
 end
 
-function M.render_bar(state: State): ViewNode
+function M.render_bar(state: State, monitor_ctx: MonitorCtx): ViewNode
 	local held = state.apps ~= ""
 	local tip = if state.manual then "Stay Awake: On (Manual)" else "Stay Awake: Off (click to enable)"
 	if held then
@@ -117,6 +120,8 @@ function M.render_bar(state: State): ViewNode
 	button.key = "kylver.stay-awake"
 	button.glyph = ""
 	button.slot = "status"
+	-- Reserve the 2px active line and a 1px gap on both sides to keep the cup centered.
+	button.font_size = math.max(1, monitor_ctx.bar_thickness - 6)
 	button.active = state.manual
 	button.color = if held then "warning" elseif state.manual then "accent" else "muted"
 	button.tooltip = tip

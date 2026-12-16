@@ -128,7 +128,11 @@ fn assert_default_right_zone(harness: &HeadlessHarness) {
 }
 
 fn placed_stay_awake() -> HeadlessHarness {
-    let mut harness = rich_harness();
+    stay_awake_with_config(offline_config(FixtureProfile::Rich))
+}
+
+fn stay_awake_with_config(config: HarnessConfig) -> HeadlessHarness {
+    let mut harness = HeadlessHarness::new(config).expect("initialize headless harness");
     let mut cfg = harness.hub().snapshot().config;
     let mut layout = kylver_services::BarLayoutConfig::default_bundled();
     let id = "kylver.stay-awake";
@@ -138,6 +142,77 @@ fn placed_stay_awake() -> HeadlessHarness {
     harness.settle();
     assert!(harness.anchor_rect(id).is_some(), "missing static widget");
     harness
+}
+
+fn check_cup_layout(harness: &HeadlessHarness, edge: BarEdge, scale: f32) {
+    let [x, y, w, h] = harness
+        .element_rect("luau-bar-anchor:kylver.stay-awake")
+        .expect("stay-awake slot");
+    let elements = harness.elements();
+    let cup = elements
+        .iter()
+        .find(|el| el.text.as_deref() == Some("\u{ef59}") && !el.exiting)
+        .expect("cup glyph");
+    // Rune's text rect uses the line height, so also check the optical canvas.
+    let (parent, _) = cup.path.rsplit_once('/').expect("cup parent");
+    let canvas = elements
+        .iter()
+        .find(|el| el.path == parent)
+        .expect("cup canvas");
+    for [cx, cy, cw, ch] in [canvas.rect, cup.rect] {
+        let dx = cx - x;
+        let dy = cy - y;
+        let context = format!("{edge:?} {scale}: cup {dx},{dy} {cw}x{ch} in {w}x{h}");
+        assert!(cw > 0.0 && ch > 0.0, "{context}");
+        assert!((dx - (w - cw) / 2.0).abs() <= 0.5, "{context}");
+        assert!((dy - (h - ch) / 2.0).abs() <= 0.5, "{context}");
+        // Leave a visible gap beside the two-pixel accent on either edge.
+        let clearance = if edge.is_horizontal() {
+            dy.min(h - dy - ch)
+        } else {
+            dx.min(w - dx - cw)
+        };
+        assert!(clearance >= 3.0, "{context}");
+    }
+}
+
+#[test]
+fn stay_awake_cup_is_centered_and_clear_of_the_active_edge() {
+    for edge in [BarEdge::Top, BarEdge::Bottom, BarEdge::Left, BarEdge::Right] {
+        for scale in [0.5, 0.75, 1.0, 2.0] {
+            let mut config = offline_config(FixtureProfile::Rich);
+            config.edge = Some(edge);
+            config.bar_height_scale = Some(scale);
+            let mut harness = stay_awake_with_config(config);
+            harness.trigger_event("idle.changed", json!({ "stay_awake": true }));
+            check_cup_layout(&harness, edge, scale);
+        }
+    }
+}
+
+#[test]
+fn stay_awake_tooltip_trims_inhibitors_before_fallback_and_deduplication() {
+    let mut harness = placed_stay_awake();
+    harness.trigger_event(
+        "idle.changed",
+        json!({
+            "stay_awake": false,
+            "active_inhibitors": 2,
+            "app_inhibitors": [
+                {"app": "   ", "reason": "\t "},
+                {"app": " mpv\n", "reason": " Playing\tvideo  "}
+            ],
+            "wayland_inhibitors": ["  mpv", " Game "]
+        }),
+    );
+    assert!(harness.scroll_extension("kylver.stay-awake", 0.0, 0.0));
+    let texts = visible_texts(&harness);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "Idle inhibited by Unknown app, mpv (Playing video), Game"),
+        "{texts:?}"
+    );
 }
 
 fn wait_for_tooltip(harness: &mut HeadlessHarness, expected: &str) {
