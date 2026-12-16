@@ -901,6 +901,7 @@ impl HeadlessHarness {
 #[cfg(test)]
 mod tests {
     mod bar_layout;
+    mod tray;
 
     use std::collections::HashSet;
 
