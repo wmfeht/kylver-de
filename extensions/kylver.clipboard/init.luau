@@ -778,7 +778,7 @@ function M.on_event(state: ClipboardState, topic: string, payload: any): boolean
 	return true
 end
 
-function M.on_key(state: ClipboardState, ev: any): boolean
+local function handle_key(state: ClipboardState, ev: any): boolean
 	if type(ev) ~= "table" then
 		return false
 	end
@@ -904,6 +904,16 @@ function M.on_key(state: ClipboardState, ev: any): boolean
 	end
 
 	return false
+end
+
+-- Reveal the post-filter row on keyboard input, without overriding native wheel scrolling.
+function M.on_key(state: ClipboardState, ev: any): (boolean, string?)
+	local handled = handle_key(state, ev)
+	local selected = state.filtered[state.selected]
+	if handled and state.opened and selected ~= nil then
+		return true, View.row_key(state.selected, selected.id)
+	end
+	return handled, nil
 end
 
 function M.on_action(state: ClipboardState, action_id: string, payload: any)

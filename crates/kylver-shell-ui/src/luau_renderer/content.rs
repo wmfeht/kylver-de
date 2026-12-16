@@ -21,13 +21,17 @@ pub(super) fn render_content<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node:
             text: s,
             align,
         } => {
-            // The wrapper owns the styled width; the text leaf only measures its glyphs.
+            // Wrapped leaves must shrink to the wrapper before Rune can measure lines.
+            let mut label = build_styled_text(s, &props.style, ctx);
+            if props.style.wrap && !props.style.ellipsize {
+                label = label.min_w(0.0).shrink().wrap_anywhere();
+            }
             let mut wrapper = match align {
                 TextAlign::Left => el(),
                 TextAlign::Center => row().justify_center(),
                 TextAlign::Right => row().justify_end(),
             }
-            .child(build_styled_text(s, &props.style, ctx));
+            .child(label);
             if props.style.flex.is_some() {
                 wrapper = wrapper.min_w(0.0);
             }
