@@ -86,21 +86,13 @@ local function normalize_entry(raw: any, active_ids: { [number]: boolean }): Not
 end
 
 local function compute_fingerprint(state: NotificationsState): string
-	local muted_list: { string } = {}
-	for k, v in pairs(state.muted_apps) do
-		if v then
-			table.insert(muted_list, k)
-		end
-	end
-	table.sort(muted_list)
-
 	local parts: { string } = {
 		if state.owned_dbus then "1" else "0",
 		state.owner_name or "",
 		if state.dnd then "1" else "0",
 		tostring(state.active_count),
 		tostring(state.unread_count),
-		"M:" .. table.concat(muted_list, ","),
+		"M:" .. table.concat(Panel.muted_apps(state), ","),
 		"H:" .. tostring(#state.history),
 	}
 
@@ -226,6 +218,7 @@ local function is_notification_payload(payload: any): boolean
 		or payload.dnd ~= nil
 		or payload.unread_count ~= nil
 		or payload.active_count ~= nil
+		or type(payload.muted_apps) == "table"
 		or type(payload.history) == "table"
 		or type(payload.active) == "table"
 		or type(payload.active_toasts) == "table"

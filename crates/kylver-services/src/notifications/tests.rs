@@ -4,6 +4,8 @@ use kylver_protocol::ipc::WindowSummary;
 
 use super::*;
 
+mod muting;
+
 #[test]
 fn dnd_silences_normal_toasts_but_allows_critical_and_persists_history() {
     let dir = tempfile::tempdir().expect("tempdir");

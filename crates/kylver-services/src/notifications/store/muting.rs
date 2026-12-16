@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use super::{NotificationRecord, NotificationStore, NotificationsConfig};
-use crate::notifications::rules::{is_app_muted, strip_desktop_suffix};
+use crate::notifications::rules::{RuleMatchContext, is_app_muted, strip_desktop_suffix};
 
 impl NotificationRecord {
     pub(super) fn app_muted(
@@ -11,12 +11,15 @@ impl NotificationRecord {
         config: &NotificationsConfig,
         runtime_muted: &BTreeSet<String>,
     ) -> bool {
-        is_app_muted(
-            config,
-            runtime_muted,
-            &self.app_name,
-            self.desktop_entry.as_deref(),
-        )
+        let ctx = RuleMatchContext {
+            app_name: &self.app_name,
+            desktop_entry: self.desktop_entry.as_deref(),
+            category: self.category.as_deref(),
+            urgency: self.original_urgency.unwrap_or(self.urgency),
+            summary: &self.summary,
+        };
+        ctx.first_match(config).is_some_and(|rule| rule.mute)
+            || is_app_muted(config, runtime_muted, ctx.app_name, ctx.desktop_entry)
     }
 }
 

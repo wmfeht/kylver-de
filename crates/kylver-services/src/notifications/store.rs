@@ -128,6 +128,9 @@ pub struct NotificationRecord {
     pub body_plain: String,
     /// Effective urgency after rule evaluation.
     pub urgency: NotificationUrgency,
+    /// Preserve the matching input when a rule changed the displayed urgency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_urgency: Option<NotificationUrgency>,
     /// Attached interactive actions.
     #[serde(default)]
     pub actions: Vec<NotificationAction>,
@@ -441,7 +444,8 @@ impl NotificationStore {
         if self.config == clamped {
             return None;
         }
-        let mutes_changed = self.config.muted_apps != clamped.muted_apps;
+        let mutes_changed =
+            self.config.muted_apps != clamped.muted_apps || self.config.rules != clamped.rules;
         self.config = clamped;
         let dismissed = if mutes_changed {
             self.reconcile_app_mutes()

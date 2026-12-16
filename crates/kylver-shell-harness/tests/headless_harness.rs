@@ -313,6 +313,24 @@ fn bar_renders_cleanly_across_all_edges_floating_and_notch() {
 }
 
 #[test]
+fn notifications_panel_can_unmute_after_the_last_history_row_is_removed() {
+    let mut harness = HeadlessHarness::new(offline_config(FixtureProfile::Minimal))
+        .expect("initialize notifications harness");
+    let svc = harness.hub().notifications().clone();
+    svc.send_test();
+    assert!(svc.set_app_muted("Kylver", true));
+    assert!(svc.snapshot().history.is_empty());
+
+    assert!(harness.click_extension("kylver.notifications"));
+    let key = "luau:kylver.notifications:notif_unmute_app:kylver";
+    assert!(harness.click_key(key), "missing independent unmute button");
+    assert!(svc.snapshot().muted_apps.is_empty());
+    assert!(harness.element_rect(key).is_none());
+    svc.send_test();
+    assert_eq!(svc.snapshot().unread_count, 1);
+}
+
+#[test]
 fn clicking_panel_extensions_opens_anchored_popup_within_viewport_and_escape_dismisses() {
     let mut harness = rich_harness();
 

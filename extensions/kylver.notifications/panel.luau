@@ -574,6 +574,17 @@ function Panel.render_bar(state: NotificationsState, monitor_ctx: MonitorCtx): V
 	})
 end
 
+function Panel.muted_apps(state: NotificationsState): { string }
+	local names: { string } = {}
+	for app, muted in pairs(state.muted_apps) do
+		if muted then
+			table.insert(names, app)
+		end
+	end
+	table.sort(names)
+	return names
+end
+
 local function is_app_muted(state: NotificationsState, app_name: string): boolean
 	local key = string.lower(trim(app_name))
 	if key == "" then
@@ -901,6 +912,32 @@ local function build_group_header(state: NotificationsState, group: AppGroup, ro
 	})
 end
 
+-- Muting removes the sender's history cards, including their action buttons.
+local function unmute_controls(apps: { string }, width: number, height: number): ViewNode
+	local buttons: { ViewNode } = {}
+	for _, app in ipairs(apps) do
+		local label = "Unmute " .. app
+		table.insert(buttons, ui.button({
+			key = "notif_unmute_app:" .. app,
+			label = label,
+			tooltip = label,
+			variant = "ghost",
+			width = width,
+			height = 30,
+			min_height = 30,
+			clip = true,
+			on_press = ui.action("toggle_app_muted", { app_name = app, muted = false }),
+		}))
+	end
+	return ui.scroll({
+		key = "notif_muted_apps",
+		width = width,
+		height = height,
+		axis = "vertical",
+		clip = true,
+	}, buttons)
+end
+
 function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_override: number?): ViewNode
 	local raw_width = if type(panel_ctx.width) == "number" and panel_ctx.width > 0 then panel_ctx.width else 356
 	local inner_width = math.max(240, raw_width)
@@ -998,6 +1035,13 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 		hero_row,
 		ui.separator({ width = inner_width }),
 	}
+
+	local muted_apps = Panel.muted_apps(state)
+	if #muted_apps > 0 then
+		local muted_height = 30 * math.min(#muted_apps, 3)
+		table.insert(root_children, unmute_controls(muted_apps, inner_width, muted_height))
+		scroll_max_h = math.max(60, scroll_max_h - muted_height - 10)
+	end
 
 	if history_count == 0 then
 		local empty_inner_w = math.max(120, inner_width - 34)
