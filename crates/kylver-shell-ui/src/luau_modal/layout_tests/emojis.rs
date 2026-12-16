@@ -149,6 +149,29 @@ fn narrow_card_keeps_scaled_glyphs_and_shortcuts_in_bounds() {
     assert!(hint.contains("Enter copy") && hint.contains("Esc close"));
 }
 
+#[test]
+fn short_landscape_card_fits_scaled_selection_preview_and_empty_search() {
+    let mut harness = picker(viewport((600.0, 320.0), 2.0), json!({}));
+    press(&mut harness, Key::Down, false);
+    let card = harness.element_rect(CARD);
+    for key in ["cell:9", "footer-glyph", "footer-name", "footer-hint"] {
+        assert_inside(&harness, key, card);
+    }
+    assert_eq!(
+        text_in(&harness, "footer-glyph"),
+        text_in(&harness, "glyph:9")
+    );
+    assert!(text_in(&harness, "footer-hint").contains("Enter copy"));
+
+    press(&mut harness, Key::Text("wwww".into()), false);
+    let card = harness.element_rect(CARD);
+    for key in ["empty", "footer-preview", "footer-hint"] {
+        assert_inside(&harness, key, card);
+    }
+    assert_inside(&harness, "empty-label", rect(&harness, "empty"));
+    assert!(text_in(&harness, "footer-hint").contains("Esc clear"));
+}
+
 // Luau keys the wrapper, while Rune exposes the actual string on its text child.
 fn text_in(harness: &ModalLayoutHarness, key: &str) -> String {
     let [x, y, w, h] = rect(harness, key);
