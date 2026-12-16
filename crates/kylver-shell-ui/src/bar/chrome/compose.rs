@@ -145,15 +145,19 @@ impl Tracks<'_> {
         let spare = (self.span("middle") - self.span("zone-center")).max(0.0);
         // Both neighbours keep their intrinsic flex bases. Under extreme pressure
         // prefer one usable leading control to two slivers, still reserving the clock.
-        let begin = if spare > 0.0 && spare < 2.0 * self.slot {
-            self.capped(begin, spare)
+        let leading = self.span("zone-center-begin");
+        let single_slot = spare > 0.0 && spare < 2.0 * self.slot;
+        let (begin, end) = if single_slot && leading > 0.0 {
+            // An intrinsic leading button can be slightly smaller than `spare`.
+            // Do not publish the remaining sliver as a second popup anchor.
+            (self.capped(begin, spare), self.capped(end, 0.0))
         } else {
-            self.flexible(begin)
+            (self.flexible(begin), end)
         };
         // Only the spacer grows, so centering can never take space from a widget.
         // Stop when the clock reaches the output midpoint, accounting for unequal edges.
         let bias = self.span("zone-right") - self.span("zone-left");
-        let padding = (spare + bias) * 0.5 - self.span("zone-center-begin");
+        let padding = (spare + bias) * 0.5 - leading;
         track
             .child(self.capped(spacer(), padding.max(0.0)))
             .child(begin)
