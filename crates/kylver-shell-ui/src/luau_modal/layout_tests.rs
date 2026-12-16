@@ -598,4 +598,5 @@ fn explicit_sized_and_docked_modal_placements_and_resolve_modal_rect() {
     hub.stop();
 }
 
+mod emojis;
 mod wallpaper;
