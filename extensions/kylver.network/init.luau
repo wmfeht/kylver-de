@@ -538,6 +538,7 @@ function M.init(ctx: InitCtx): NetworkState
 		panel_open = false,
 		panel_open_by_monitor = {},
 		focused_ap_index = 1,
+		prompt_generation = 0,
 		prompt_ssid = nil,
 		prompt_bssid = nil,
 		prompt_eap = false,
@@ -765,6 +766,7 @@ function M.on_action(state: NetworkState, action_id: string, payload: JsonValue)
 			local known = p.known == true or state.known_ssids[p.ssid] == true
 			local bssid: string? = if type(p.bssid) == "string" then p.bssid else nil
 			if secured and not known then
+				state.prompt_generation += 1
 				state.prompt_ssid = p.ssid
 				state.prompt_bssid = bssid
 				state.prompt_eap = p.eap == true

@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn eap_prompt_submits_identity_and_passphrase_to_network_bridge() {
+    let bridge = Arc::new(NetworkMockBridge::default());
+    let mut mgr = load_manager(bridge.clone());
+    let ap = json!({ "ssid": "CoffeeShop-Guest", "secured": true });
+    for (action, payload) in [
+        ("select_ap", ap),
+        ("toggle_prompt_eap", json!({})),
+        ("identity_change", json!({ "value": "guest" })),
+        ("password_change", json!({ "value": "test-pass" })),
+        ("password_submit", json!({})),
+    ] {
+        must_ok(mgr.dispatch_action(EXT_ID, action, payload), action);
+    }
+    let requests: Vec<_> = bridge
+        .network_calls()
+        .into_iter()
+        .filter_map(|(method, params)| (method == "connect").then_some(params))
+        .collect();
+    assert_eq!(
+        requests,
+        [json!({ "ssid": "CoffeeShop-Guest", "identity": "guest", "password": "test-pass" })]
+    );
+    bridge.assert_zero_subprocesses();
+}
+
+#[test]
 fn vpn_connect_disconnect_actions_ipc_and_status_zero_subprocesses() {
     let bridge = Arc::new(NetworkMockBridge::with_vpns(vec![
         MockVpn {
