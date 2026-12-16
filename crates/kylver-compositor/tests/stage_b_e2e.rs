@@ -311,6 +311,8 @@ fn stage_b_wgpu_capture_excludes_capture_overlay_and_hud_preserving_scene_and_ss
     let bar = capture::top_bar(server.size.0);
     let _normal_bar = shell.mount(&mut server, bar);
     let _overlay = shell.mount(&mut server, capture::OVERLAY);
+    let popup = capture::popover((220, 96, 60, 48), [0.08, 0.14, 0.96, 1.0], "");
+    let _popup = shell.mount(&mut server, popup);
     let _hud = shell.mount(&mut server, capture::HUD);
     let mut gpu = Gpu::new();
     let target = gpu.target(server.size);

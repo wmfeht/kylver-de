@@ -23,6 +23,37 @@ fn mute_button(width: f32, height: f32) -> ViewNode {
 }
 
 #[test]
+fn disabled_panel_buttons_do_not_advertise_click_actions() {
+    use rune::rune_a11y::{Action, Role};
+
+    for disabled in [true, false] {
+        let mut button = mute_button(120.0, 32.0);
+        if let ViewNode::Button { disabled: flag, .. } = &mut button {
+            *flag = disabled;
+        }
+        let state = TestRuntimeState {
+            tree: Some(button),
+            ..Default::default()
+        };
+        let mut rt = rune::Runtime::new(
+            state,
+            render_audio,
+            (180.0, 60.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.016);
+        let tree = rt.accessibility_tree();
+        let (_, button) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Button && node.label() == Some("Mute"))
+            .expect("mute button");
+        assert_eq!(button.is_disabled(), disabled);
+        assert_eq!(button.supports_action(Action::Click), !disabled);
+    }
+}
+
+#[test]
 fn luau_actions_hug_labels_and_center_content_at_explicit_and_flex_widths() {
     for variant in [
         ButtonVariant::Primary,

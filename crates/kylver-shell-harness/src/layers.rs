@@ -11,7 +11,8 @@ impl ShellHarnessComponent {
         let live_ctx = self.effective_context(ctx);
         let ctx = &live_ctx;
         let look = KylverLook::from_tokens(&ctx.snapshot.theme.tokens);
-        let root_el = self.bar_layer(ctx, cx, &look);
+        let root_el = self.backdrop_layer(ctx, cx, &look);
+        let root_el = root_el.child(self.bar_layer(ctx, cx));
         let root_el = self.interactive_layers(root_el, ctx, cx);
         let mut root_el = self.hud_layers(root_el, ctx, cx);
         if let Some(tip) = self.tooltip_view(&look) {
@@ -21,7 +22,28 @@ impl ShellHarnessComponent {
         root_el
     }
 
-    fn bar_layer(&self, ctx: &SurfaceContext, cx: &mut Cx<ComponentHost>, look: &KylverLook) -> El {
+    fn backdrop_layer(
+        &self,
+        ctx: &SurfaceContext,
+        cx: &mut Cx<ComponentHost>,
+        look: &KylverLook,
+    ) -> El {
+        let mut root = el()
+            .key("harness-root")
+            .w_full()
+            .h_full()
+            .child(self.backdrop_view(look));
+        if self.action_loop.capture_hud_visible {
+            root = root.child(
+                el().key("harness-capture-hud-layer")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .child(self.capture_hud.view(ctx, cx)),
+            );
+        }
+        root
+    }
+
+    fn bar_layer(&self, ctx: &SurfaceContext, cx: &mut Cx<ComponentHost>) -> El {
         let bar: &dyn ShellComponent = match (self.bar_mode, &self.luau_status_bar) {
             (BarMode::LuauStatusBar, Some(bar)) => bar,
             _ => &self.status_bar,
@@ -40,16 +62,10 @@ impl ShellHarnessComponent {
 
         let bar_content = bar.view(&bar_ctx, cx);
 
-        el().key("harness-root")
-            .w_full()
-            .h_full()
-            .child(self.backdrop_view(look))
-            .child(
-                el().key("harness-bar-layer")
-                    .absolute(bar_rect.x, bar_rect.y)
-                    .size(bar_rect.width, bar_rect.height)
-                    .child(bar_content),
-            )
+        el().key("harness-bar-layer")
+            .absolute(bar_rect.x, bar_rect.y)
+            .size(bar_rect.width, bar_rect.height)
+            .child(bar_content)
     }
 
     fn interactive_layers(
@@ -109,13 +125,6 @@ impl ShellHarnessComponent {
             );
         }
 
-        if self.action_loop.capture_hud_visible {
-            root_el = root_el.child(
-                el().key("harness-capture-hud-layer")
-                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .child(self.capture_hud.view(ctx, cx)),
-            );
-        }
         root_el
     }
 

@@ -1030,6 +1030,44 @@ pub fn panel_action_button_styled<S: 'static>(
     style: PanelStyle,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
+    let spec = PanelActionSpec {
+        key,
+        label,
+        glyph,
+        tone,
+    };
+    panel_action_button_frame(spec, look, style)
+        .cursor(Cursor::Pointer)
+        .on_press(on_press)
+}
+
+/// Content of a tonal panel action, independent of its input binding.
+#[derive(Clone, Copy, Debug)]
+pub struct PanelActionSpec<'a> {
+    /// Stable Rune element key.
+    pub key: &'a str,
+    /// Button label.
+    pub label: &'a str,
+    /// Optional leading icon.
+    pub glyph: Option<PanelGlyph<'a>>,
+    /// Action color treatment.
+    pub tone: ActionTone,
+}
+
+/// Builds a button without registering a press action. Hosts can attach the
+/// binding only when enabled so assistive technology never sees a no-op click.
+#[must_use]
+pub fn panel_action_button_frame(
+    spec: PanelActionSpec<'_>,
+    look: &KylverLook,
+    style: PanelStyle,
+) -> El {
+    let PanelActionSpec {
+        key,
+        label,
+        glyph,
+        tone,
+    } = spec;
     let kit = &look.kit;
     let c = &kit.c;
     let (fill, hover, press, border, ink): (Color, Color, Color, Color, Color) = match tone {
@@ -1052,7 +1090,7 @@ pub fn panel_action_button_styled<S: 'static>(
             kit.alpha(c.danger.fg, 0.22),
             kit.alpha(c.danger.fg, 0.30),
             c.danger.border,
-            c.danger.fg,
+            c.text_strong,
         ),
     };
 
@@ -1071,9 +1109,7 @@ pub fn panel_action_button_styled<S: 'static>(
         .hover_fill(hover)
         .press_fill(press)
         .press_scale(0.98)
-        .border(1.0, border)
-        .cursor(Cursor::Pointer)
-        .on_press(on_press);
+        .border(1.0, border);
 
     if icon_only {
         btn = btn.justify_center();
