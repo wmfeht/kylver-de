@@ -24,6 +24,9 @@ use std::{
 pub(crate) struct ClientKeys {
     down: HashSet<Keycode>,
     pending: Vec<PendingRelease>,
+    // A quick tap can be physically over before the IME echoes even its press.
+    // Consumed taps never get an echo, so keep only a bounded history.
+    taps: Vec<(ImeGrabbedKey, PendingRelease)>,
 }
 
 #[derive(Debug)]
@@ -36,20 +39,57 @@ struct PendingRelease {
 impl ClientKeys {
     pub(crate) fn reset(&mut self, keys: &[KeysymHandle<'_>]) {
         self.pending.clear();
+        self.taps.clear();
         self.down.clear();
         self.down.extend(keys.iter().map(KeysymHandle::raw_code));
     }
 
     pub(crate) fn record(&mut self, keycode: Keycode, state: KeyState) {
-        self.pending.retain(|release| release.keycode != keycode);
         match state {
             KeyState::Pressed => {
                 self.down.insert(keycode);
             }
             KeyState::Released => {
                 self.down.remove(&keycode);
+                self.pending.retain(|release| release.keycode != keycode);
             }
         }
+    }
+
+    fn released(&mut self, release: PendingRelease, press: Option<ImeGrabbedKey>) {
+        if self.down.contains(&release.keycode) {
+            self.queue(release);
+        } else if let Some(press) = press {
+            if self.taps.len() == MAX_TRACKED_IME_GRABBED_KEYS {
+                self.taps.remove(0);
+            }
+            self.taps.push((press, release));
+        }
+    }
+
+    fn queue(&mut self, release: PendingRelease) {
+        if !self.pending.iter().any(|r| r.keycode == release.keycode) {
+            self.pending.push(release);
+        }
+    }
+
+    pub(crate) fn delayed_press(&mut self, keycode: Keycode, time: u32) -> Option<ImeGrabbedKey> {
+        // Fcitx uses the original event timestamp. Allow echoes stamped during
+        // the tap, including across the u32 millisecond clock wrap.
+        let index = self.taps.iter().position(|(press, release)| {
+            press.keycode == keycode
+                && time.wrapping_sub(press.time) <= release.time.wrapping_sub(press.time)
+        })?;
+        let (press, release) = self.taps.remove(index);
+        self.queue(release);
+        Some(press)
+    }
+
+    pub(crate) fn pending_release(&self, keycode: Keycode) -> Option<bool> {
+        self.pending
+            .iter()
+            .find(|release| release.keycode == keycode)
+            .map(|release| release.mods_changed)
     }
 }
 
@@ -83,6 +123,7 @@ const MAX_TRACKED_IME_GRABBED_KEYS: usize = 64;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ImeGrabbedKey {
     pub(crate) keycode: Keycode,
+    time: u32,
     pub(crate) modifiers: ModifiersState,
     pub(crate) mod_sym: Keysym,
     pub(crate) raw_sym: Keysym,
@@ -169,11 +210,14 @@ pub fn unset_ime_keyboard_grab(state: &mut KylverState) -> bool {
 
 pub(super) fn finish_keyboard_grab(state: &mut KylverState) {
     state.ime.clear_grabbed_physical_keys();
+    state.ime.client_keys.taps.clear();
     crate::virtual_keyboard::on_ime_keyboard_grab_ended(state);
     // The old grab can no longer echo releases already sent to it. Keys still
     // physically held stay down until the hardware releases them.
     for release in std::mem::take(&mut state.ime.client_keys.pending) {
-        if !state.virtual_keyboards.any_holds_key(release.keycode) {
+        if state.ime.client_keys.down.contains(&release.keycode)
+            && !state.virtual_keyboards.any_holds_key(release.keycode)
+        {
             state.handle_ime_echoed_release(release.keycode, release.time, release.mods_changed);
         }
     }
@@ -400,6 +444,7 @@ impl KeyEvent {
             KeyState::Pressed => {
                 state.ime.record_grabbed_physical_key(ImeGrabbedKey {
                     keycode,
+                    time: self.time,
                     modifiers: snapshot.modifiers,
                     mod_sym: snapshot.mod_sym,
                     raw_sym: snapshot.raw_sym,
@@ -408,31 +453,19 @@ impl KeyEvent {
                 });
             }
             KeyState::Released => {
+                let press = state.ime.grabbed_physical_key(keycode);
                 state.ime.remove_grabbed_physical_key(keycode);
-                self.pair_client_release(state, mods_changed);
+                // Even a key held across a re-grab must wait its turn: sending
+                // Ctrl-up here can overtake a V-down still being processed.
+                let release = PendingRelease {
+                    keycode,
+                    time: self.time,
+                    mods_changed,
+                };
+                state.ime.client_keys.released(release, press);
             }
         }
         self.forward(state, mods_changed);
-    }
-
-    fn pair_client_release(&self, state: &mut KylverState, mods_changed: bool) {
-        let keycode = self.keycode;
-        if !state.ime.client_keys.down.remove(&keycode) {
-            return;
-        }
-        if state.virtual_keyboards.any_holds_key(keycode) {
-            // Keep normal echo ordering, but retain the release until the IME
-            // acknowledges it or tears down the grab.
-            state.ime.client_keys.pending.push(PendingRelease {
-                keycode,
-                time: self.time,
-                mods_changed,
-            });
-        } else {
-            // The press predates this grab. Its virtual keyboard has no press
-            // to pair with an echo, so complete the client's pair directly.
-            self.send_to_client(state, mods_changed);
-        }
     }
 
     fn forward(&self, state: &mut KylverState, mods_changed: bool) {

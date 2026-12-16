@@ -1,4 +1,4 @@
-//! The IME echoes keys while they are still physically held, as fcitx5 does.
+//! Fcitx-style keyboard echoes, including asynchronous releases and grab changes.
 use crate::harness::*;
 use kylver_compositor::ime::has_ime_keyboard_grab;
 use smithay::{backend::input::KeyState, input::keyboard::xkb};
@@ -6,6 +6,66 @@ use std::os::unix::net::UnixStream;
 
 const EVDEV_KEY_V: u32 = 47;
 const EVDEV_KEY_Z: u32 = 44;
+
+#[test]
+fn delayed_paste_press_precedes_ctrl_release_after_regrab() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let mut server = Server::standard(&tmp, "kylver-ime-delayed-paste");
+    let (mut ime, mut editor) = grabbed_editor(&mut server);
+    let app = &mut editor.app;
+    mirror_key(
+        &mut server,
+        &mut ime,
+        (EVDEV_KEY_LEFTCTRL, KeyState::Pressed, 100),
+        Some([4, 0, 0, 0]),
+    );
+    server.send(&mut ime, &wl_msg_u32s(8, 0, &[]));
+    server.send(&mut ime, &wl_msg_u32s(6, 5, &[9]));
+
+    // The compositor processes both physical events before receiving either echo.
+    server
+        .state
+        .handle_key_event(xkb_keycode(EVDEV_KEY_V), KeyState::Pressed, 110);
+    server
+        .state
+        .handle_key_event(xkb_keycode(EVDEV_KEY_LEFTCTRL), KeyState::Released, 120);
+    server.send(&mut ime, &wl_msg_u32s(7, 1, &[110, EVDEV_KEY_V, 1]));
+    server.send(&mut ime, &wl_msg_u32s(7, 1, &[120, EVDEV_KEY_LEFTCTRL, 0]));
+    server.send(&mut ime, &wl_msg_u32s(7, 2, &[0; 4]));
+    mirror_key(
+        &mut server,
+        &mut ime,
+        (EVDEV_KEY_V, KeyState::Released, 130),
+        None,
+    );
+    app.pump(&mut server);
+    assert_shortcut_released(app, EVDEV_KEY_V);
+    let letter = &app.events.keys[1];
+    assert_eq!((letter.key, letter.mods_depressed), (EVDEV_KEY_V, 4));
+}
+
+#[test]
+fn delayed_press_after_physical_release_is_completed_on_teardown() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let mut server = Server::standard(&tmp, "kylver-ime-delayed-release");
+    let (mut ime, mut editor) = grabbed_editor(&mut server);
+    let code = xkb_keycode(EVDEV_KEY_V);
+    server.state.handle_key_event(code, KeyState::Pressed, 110);
+    server.state.handle_key_event(code, KeyState::Released, 120);
+    server.send(&mut ime, &wl_msg_u32s(7, 1, &[110, EVDEV_KEY_V, 1]));
+    server.send(&mut ime, &wl_msg_u32s(8, 0, &[]));
+    editor.app.pump(&mut server);
+    let events: Vec<_> = editor
+        .app
+        .events
+        .keys
+        .iter()
+        .map(|event| (event.key, event.pressed))
+        .collect();
+    assert_eq!(events, [(EVDEV_KEY_V, true), (EVDEV_KEY_V, false)]);
+    assert!(!server.state.keyboard.pressed_keys().contains(&code));
+    assert!(!server.state.virtual_keyboards.any_holds_key(code));
+}
 
 #[test]
 fn ctrl_v_survives_ime_reactivation_while_held() {

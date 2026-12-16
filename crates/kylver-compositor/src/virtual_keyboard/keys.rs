@@ -10,7 +10,10 @@ use super::{
     MAX_TRACKED_VK_PRESSED_KEYS, VirtualKeyboardId, VirtualKeyboardInstance,
     apply_effective_modifiers,
 };
-use crate::{ime::has_ime_keyboard_grab, state::KylverState};
+use crate::{
+    ime::{ImeGrabbedKey, has_ime_keyboard_grab},
+    state::KylverState,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyOrigin {
@@ -69,15 +72,36 @@ impl VirtualKeyboardInstance {
     }
 }
 
+fn owns_grab(state: &KylverState, id: VirtualKeyboardId) -> bool {
+    let Some(inst) = state.virtual_keyboards.instances.get(&id) else {
+        return false;
+    };
+    state.ime.input_method_client_id() == Some(&inst.client_id) && has_ime_keyboard_grab(state)
+}
+
+fn echo_snapshot(
+    state: &mut KylverState,
+    id: VirtualKeyboardId,
+    keycode: Keycode,
+    time: u32,
+) -> Option<ImeGrabbedKey> {
+    if !owns_grab(state, id) {
+        return None;
+    }
+    state
+        .ime
+        .client_keys
+        .delayed_press(keycode, time)
+        .or_else(|| state.ime.grabbed_physical_key(keycode))
+}
+
 pub(super) fn press(state: &mut KylverState, id: VirtualKeyboardId, keycode: Keycode, time: u32) {
     let has_grab = has_ime_keyboard_grab(state);
     let held_by_vk = state.virtual_keyboards.any_holds_key(keycode);
+    let snapshot = echo_snapshot(state, id, keycode, time);
     let Some(inst) = state.virtual_keyboards.instances.get_mut(&id) else {
         return;
     };
-    let snapshot = has_grab
-        .then(|| state.ime.grabbed_physical_key(keycode))
-        .flatten();
     let physically_held = state.xkb_runtime.pressed_keycodes().contains(&keycode);
     let origin = match &snapshot {
         Some(snap) => KeyOrigin::ImeEcho {
@@ -103,12 +127,27 @@ pub(super) fn press(state: &mut KylverState, id: VirtualKeyboardId, keycode: Key
     }
 }
 
-pub(super) fn release(state: &mut KylverState, id: VirtualKeyboardId, keycode: Keycode, time: u32) {
-    let origin = state
+fn release_origin(
+    state: &mut KylverState,
+    id: VirtualKeyboardId,
+    keycode: Keycode,
+) -> Option<KeyOrigin> {
+    let tracked = state
         .virtual_keyboards
         .instances
         .get_mut(&id)
         .and_then(|inst| inst.take_press(keycode));
+    // After a re-grab the new VK never saw the press, but the focused client
+    // did. Complete it at the IME's position in the event stream.
+    if tracked.is_some() || !owns_grab(state, id) {
+        return tracked;
+    }
+    let mods_changed = state.ime.client_keys.pending_release(keycode)?;
+    Some(KeyOrigin::ImeEcho { mods_changed })
+}
+
+pub(super) fn release(state: &mut KylverState, id: VirtualKeyboardId, keycode: Keycode, time: u32) {
+    let origin = release_origin(state, id, keycode);
     let held_by_vk = state.virtual_keyboards.any_holds_key(keycode);
     if let Some(KeyOrigin::ImeEcho { mods_changed }) = origin {
         if !held_by_vk {
