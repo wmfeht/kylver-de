@@ -108,11 +108,11 @@ impl NotificationStore {
         else {
             return;
         };
+        let saved_count = records.len();
         let mut max_id = 0u32;
         for rec in records.into_iter().filter(|r| !r.overlay.transient) {
             max_id = max_id.max(rec.id);
             if rec.app_muted(&self.config, &self.runtime_muted_apps) {
-                self.history_dirty = true;
                 continue;
             }
             if !rec.read {
@@ -123,6 +123,8 @@ impl NotificationStore {
                 break;
             }
         }
+        // Rewrite even when the first muted record was beyond the new limit.
+        self.history_dirty |= self.history.len() != saved_count;
         self.advance_past_id(max_id);
     }
 

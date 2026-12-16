@@ -13,6 +13,71 @@ fn assert_only_unread_toast(snap: &NotificationSnapshot, id: u32) {
 }
 
 #[test]
+fn runtime_mute_strips_one_suffix_and_round_trips_the_displayed_key() {
+    let svc = NotificationService::in_memory(NotificationsConfig::default());
+    let mail = svc.ingest(history_item("Mail", "Keep"));
+    let name = "Mail.desktop.desktop";
+    svc.ingest(history_item(name, "Drop"));
+    assert!(svc.set_app_muted(name, true));
+    assert_only_unread_toast(&svc.snapshot(), mail.id);
+    assert!(svc.ingest(history_item(name, "Blocked")).ignored);
+    assert!(!svc.set_app_muted("Mail.desktop", false));
+
+    let keys = svc.snapshot().muted_apps;
+    assert_eq!(keys.len(), 1);
+    assert!(svc.set_app_muted(&keys[0], false));
+    assert!(svc.snapshot().muted_apps.is_empty());
+    assert!(svc.ingest(history_item(name, "Allowed")).shown_toast);
+}
+
+#[test]
+fn runtime_and_configured_mutes_keep_distinct_desktop_stems() {
+    let svc = NotificationService::in_memory(NotificationsConfig::default());
+    assert!(svc.set_app_muted("Mail.desktop.desktop", true));
+    svc.update_config(NotificationsConfig {
+        muted_apps: vec!["Mail.desktop".to_owned()],
+        ..NotificationsConfig::default()
+    });
+    assert_eq!(svc.snapshot().muted_apps.len(), 2);
+    assert!(svc.set_app_muted("Mail", false));
+    assert!(svc.ingest(history_item("Mail", "Allowed")).shown_toast);
+    let blocked = svc.ingest(history_item("Mail.desktop.desktop", "Blocked"));
+    assert!(blocked.ignored);
+}
+
+#[test]
+fn restoring_a_shorter_history_discards_muted_records_beyond_the_limit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let svc = NotificationService::offline(NotificationsConfig::default(), dir.path());
+    svc.ingest(history_item("Chat", "Old muted record"));
+    for i in 0..MIN_NOTIFICATION_HISTORY_LIMIT {
+        svc.ingest(history_item("Mail", &format!("Keep {i}")));
+    }
+    svc.flush_persistence().expect("save full history");
+
+    let cfg = NotificationsConfig {
+        history_limit: MIN_NOTIFICATION_HISTORY_LIMIT,
+        muted_apps: vec!["Chat".to_owned()],
+        ..NotificationsConfig::default()
+    };
+    let limited = NotificationService::offline(cfg, dir.path());
+    assert_eq!(
+        limited.snapshot().history.len(),
+        MIN_NOTIFICATION_HISTORY_LIMIT
+    );
+    limited
+        .flush_persistence()
+        .expect("persist truncated history");
+
+    let restored = NotificationService::offline(NotificationsConfig::default(), dir.path());
+    assert_eq!(
+        restored.snapshot().unread_count,
+        MIN_NOTIFICATION_HISTORY_LIMIT
+    );
+    assert_eq!(restored.snapshot().history, limited.snapshot().history);
+}
+
+#[test]
 fn runtime_mute_treats_wildcards_as_literal_app_names() {
     let svc = NotificationService::in_memory(NotificationsConfig::default());
     let mail = svc.ingest(history_item("Mail", "Keep"));

@@ -53,7 +53,6 @@ export type NotificationsState = {
 type AppGroup = {
 	key: string,
 	label: string,
-	app_name: string,
 	glyph: string,
 	items: { NotificationEntry },
 	ids: { number },
@@ -406,14 +405,17 @@ function Panel.display_source(item: NotificationEntry): string
 	return "Notification"
 end
 
-function Panel.mute_target_app(item: NotificationEntry): string
-	if type(item.app_name) == "string" and item.app_name ~= "" then
-		local s = trim(item.app_name)
-		if s ~= "" then
-			return s
-		end
+local function sender_id(value: string?): string?
+	local id = trim(value or "")
+	if id == "" or string.lower(id) == ".desktop" then
+		return nil
 	end
-	return Panel.display_source(item)
+	return id
+end
+
+function Panel.mute_target_app(item: NotificationEntry): string?
+	-- The display label can be a web origin or the synthetic "Notification".
+	return sender_id(item.app_name) or sender_id(item.desktop_entry)
 end
 
 function Panel.app_glyph(item: NotificationEntry): string
@@ -614,8 +616,6 @@ local function build_notification_card(
 	font_scale: number
 ): ViewNode
 	local source = Panel.display_source(item)
-	local mute_app = Panel.mute_target_app(item)
-	local muted = is_app_muted(state, mute_app)
 	local is_critical = item.urgency == "critical"
 	local is_unread = not item.read
 	local rel_time = Panel.format_relative_time(item.created_at_ms, now_ms)
@@ -666,26 +666,30 @@ local function build_notification_card(
 		)
 	end
 
-	table.insert(
-		meta_children,
-		ui.button({
-			key = "notif_mute_app:" .. tostring(item.id),
-			label = "",
-			icon = if muted then "󰂚" else "󰂛",
-			variant = if muted then "danger" else "ghost",
-			width = 24,
-			height = 24,
-			align = "center",
-			justify = "center",
-			padding = 0,
-			gap = 0,
-			tooltip = if muted then ("Unmute " .. mute_app) else ("Mute " .. mute_app),
-			on_press = ui.action("toggle_app_muted", {
-				app_name = mute_app,
-				muted = not muted,
-			}),
-		})
-	)
+	local mute_app = Panel.mute_target_app(item)
+	if mute_app ~= nil then
+		local muted = is_app_muted(state, mute_app)
+		table.insert(
+			meta_children,
+			ui.button({
+				key = "notif_mute_app:" .. tostring(item.id),
+				label = "",
+				icon = if muted then "󰂚" else "󰂛",
+				variant = if muted then "danger" else "ghost",
+				width = 24,
+				height = 24,
+				align = "center",
+				justify = "center",
+				padding = 0,
+				gap = 0,
+				tooltip = if muted then ("Unmute " .. mute_app) else ("Mute " .. mute_app),
+				on_press = ui.action("toggle_app_muted", {
+					app_name = mute_app,
+					muted = not muted,
+				}),
+			})
+		)
+	end
 
 	table.insert(
 		meta_children,
@@ -822,7 +826,6 @@ function Panel.group_history(items: { NotificationEntry }): { AppGroup }
 			group = {
 				key = key,
 				label = label,
-				app_name = Panel.mute_target_app(item),
 				glyph = Panel.app_glyph(item),
 				items = {},
 				ids = {},

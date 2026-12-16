@@ -5,6 +5,12 @@ use std::collections::BTreeSet;
 use super::{NotificationRecord, NotificationStore, NotificationsConfig};
 use crate::notifications::rules::{RuleMatchContext, is_app_muted, strip_desktop_suffix};
 
+// Keep the original key for display and round trips. Stripping a suffix twice
+// would collapse distinct names such as `Mail.desktop.desktop` and `Mail`.
+fn same_mute_key(left: &str, right: &str) -> bool {
+    strip_desktop_suffix(left).eq_ignore_ascii_case(strip_desktop_suffix(right))
+}
+
 impl NotificationRecord {
     pub(super) fn app_muted(
         &self,
@@ -34,22 +40,29 @@ impl NotificationStore {
         app_name: &str,
         muted: bool,
     ) -> Option<Vec<u32>> {
-        let key = strip_desktop_suffix(app_name).to_ascii_lowercase();
-        if key.is_empty() {
+        let key = app_name.trim();
+        if strip_desktop_suffix(key).is_empty() {
             return None;
         }
         if muted {
-            return self
+            if self
                 .runtime_muted_apps
-                .insert(key)
-                .then(|| self.prune_muted_apps());
+                .iter()
+                .any(|app| same_mute_key(app, key))
+            {
+                return None;
+            }
+            self.runtime_muted_apps.insert(key.to_owned());
+            return Some(self.prune_muted_apps());
         }
-        let removed = self.runtime_muted_apps.remove(&key);
-        let before = self.config.muted_apps.len();
+        let before = self.runtime_muted_apps.len() + self.config.muted_apps.len();
+        self.runtime_muted_apps
+            .retain(|app| !same_mute_key(app, key));
         self.config
             .muted_apps
-            .retain(|m| !strip_desktop_suffix(m).eq_ignore_ascii_case(&key));
-        (removed || before != self.config.muted_apps.len()).then(Vec::new)
+            .retain(|app| !same_mute_key(app, key));
+        let after = self.runtime_muted_apps.len() + self.config.muted_apps.len();
+        (before != after).then(Vec::new)
     }
 
     pub(super) fn reconcile_app_mutes(&mut self) -> Vec<u32> {
@@ -60,7 +73,7 @@ impl NotificationStore {
                 .config
                 .muted_apps
                 .iter()
-                .any(|app| strip_desktop_suffix(app).eq_ignore_ascii_case(key))
+                .any(|app| same_mute_key(app, key))
         });
         self.prune_muted_apps()
     }
@@ -96,12 +109,7 @@ impl NotificationStore {
             .filter(|s| !strip_desktop_suffix(s).is_empty())
             .collect();
         for rt in &self.runtime_muted_apps {
-            let rt_stem = strip_desktop_suffix(rt);
-            if !rt_stem.is_empty()
-                && !muted_set
-                    .iter()
-                    .any(|m| strip_desktop_suffix(m).eq_ignore_ascii_case(rt_stem))
-            {
+            if !muted_set.iter().any(|app| same_mute_key(app, rt)) {
                 muted_set.insert(rt.clone());
             }
         }
