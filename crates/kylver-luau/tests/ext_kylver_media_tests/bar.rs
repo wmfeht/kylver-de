@@ -91,20 +91,19 @@ pub(super) fn check_hover_and_layout(mgr: &mut ExtensionManager) {
     };
     assert!(*paused, "marquee must pause under reduce_motion");
 
-    // Vertical bar uses Col container and pauses marquee.
+    // Vertical bars keep track details in the tooltip, outside the icon slot.
     let mut vert = dp1_monitor();
     vert.vertical = true;
     let Some(bar_vert) = mgr.render_bar(EXT_ID, &vert) else {
         panic!("expected bar ViewNode in vertical bar");
     };
-    assert!(
-        matches!(bar_vert, ViewNode::Col { .. }),
-        "vertical bar should render Col container"
-    );
-    let Some(ViewNode::Marquee { paused, .. }) = find_by_key(&bar_vert, "media-marquee") else {
-        panic!("missing marquee in vertical bar");
+    let ViewNode::BarIconButton { props, label, .. } = bar_vert else {
+        panic!("expected compact media control");
     };
-    assert!(*paused, "marquee must pause in vertical bar");
+    assert!(label.is_none());
+    assert_eq!(props.events.tooltip.as_deref(), Some("Midnight City — M83"));
+    assert!(props.events.on_middle_press.is_some());
+    assert!(props.events.on_wheel.is_some());
 }
 
 pub(super) fn check_fullscreen_and_visibility(mgr: &mut ExtensionManager) {
