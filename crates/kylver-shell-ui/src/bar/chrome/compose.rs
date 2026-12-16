@@ -7,10 +7,8 @@ use rune::{El, col, row, spacer};
 
 /// Composes a horizontal (`Top`/`Bottom`) or vertical (`Left`/`Right`) 5-zone bar element tree.
 ///
-/// In standard mode, the `center` zone is dead-centered using two equal `grow(1.0)` flanking
-/// half-tracks (`[left, spacer, center_begin]` and `[center_end, spacer, right]`). When
-/// `center_beside_right` is active (on a notched display), the entire
-/// `[center_begin, center, center_end]` cluster shifts immediately beside `right`.
+/// The edge controls claim their space first. The middle track centers the clock on the bar
+/// when possible, or packs the cluster against the trailing edge on a notched display.
 #[must_use]
 pub fn compose_five_zone_bar(
     options: FiveZoneBarOptions<'_>,
@@ -27,6 +25,7 @@ pub fn compose_five_zone_bar(
         horizontal: options.edge.is_horizontal(),
         gap,
         margin,
+        slot: options.metrics.status_slot,
     };
     let bar = tracks.layout(zones, thickness, options.center_beside_right);
     // Land bar layout shifts (clock ticks, window title changes, workspace badges, output
@@ -50,14 +49,7 @@ struct Tracks<'a> {
     horizontal: bool,
     gap: f32,
     margin: f32,
-}
-
-struct Groups {
-    left: El,
-    center_begin: El,
-    center: El,
-    center_end: El,
-    right: El,
+    slot: f32,
 }
 
 impl Tracks<'_> {
@@ -69,26 +61,48 @@ impl Tracks<'_> {
         }
     }
 
-    fn zone(&self, name: &str, children: Vec<El>, shrink: bool) -> El {
-        let mut group = self.track(format!("{}-zone-{name}", self.key));
-        if shrink {
-            group = if self.horizontal {
-                group.shrink().min_w(0.0)
-            } else {
-                group.shrink().min_h(0.0)
-            };
+    fn flexible(&self, el: El) -> El {
+        if self.horizontal {
+            el.shrink().min_w(0.0)
+        } else {
+            el.shrink().min_h(0.0)
         }
-        group.gap(self.gap).items_center().children(children)
+    }
+
+    fn bounded(&self, el: El) -> El {
+        if self.horizontal {
+            el.max_w_full()
+        } else {
+            el.max_h_full()
+        }
+    }
+
+    fn zone(&self, name: &str, children: impl IntoIterator<Item = El>) -> El {
+        self.track(format!("{}-zone-{name}", self.key))
+            .gap(self.gap)
+            .items_center()
+            .clip_rounded(0.0)
+            .children(children)
+    }
+
+    fn compact_zone(&self, name: &str, children: Vec<El>) -> El {
+        // Resize the anchors as well as their track. Fixed-size descendants must obey
+        // the same bounds for painting and picking, including a fully collapsed anchor.
+        let items = children
+            .into_iter()
+            .map(|item| self.flexible(item).clip_rounded(0.0));
+        self.zone(name, items)
     }
 
     fn layout(&self, zones: FiveZoneSlots, thickness: f32, beside_right: bool) -> El {
-        let groups = Groups {
-            left: self.zone("left", zones.left, false),
-            center_begin: self.zone("center-begin", zones.center_begin, true),
-            center: self.zone("center", zones.center, false),
-            center_end: self.zone("center-end", zones.center_end, true),
-            right: self.zone("right", zones.right, false),
-        };
+        let FiveZoneSlots {
+            left,
+            center_begin,
+            center,
+            center_end,
+            right,
+        } = zones;
+        let cluster = [center_begin, center, center_end];
         let container = if self.horizontal { row() } else { col() };
         let container = container
             .key(self.key)
@@ -100,73 +114,64 @@ impl Tracks<'_> {
             container.w(thickness).h_full().py(self.margin)
         }
         .items_center();
-        if beside_right {
-            self.notched(container, groups)
-        } else {
-            self.centered(container, groups)
-        }
+        container
+            .child(self.flexible(self.compact_zone("left", left)))
+            .child(self.middle(cluster, beside_right))
+            .child(self.bounded(self.zone("right", right).justify_end()))
     }
 
-    fn notched(&self, container: El, groups: Groups) -> El {
-        let container = container.child(groups.left).child(spacer());
-        let cluster = self
-            .track(format!("{}-notched-center-cluster", self.key))
+    fn middle(&self, [begin, center, end]: [Vec<El>; 3], beside_right: bool) -> El {
+        let begin = self.compact_zone("center-begin", begin);
+        let center = self.bounded(self.compact_zone("center", center));
+        let end = self.flexible(self.compact_zone("center-end", end));
+        let track = self.track(format!("{}-middle", self.key));
+        let track = self
+            .flexible(track.grow(1.0))
             .items_center()
-            .gap(self.gap);
-        let cluster = if self.horizontal {
-            cluster.pr(self.margin)
-        } else {
-            cluster.pb(self.margin)
-        };
-        container
-            .child(
-                cluster
-                    .child(groups.center_begin)
-                    .child(groups.center)
-                    .child(groups.center_end),
-            )
-            .child(groups.right)
+            .clip_rounded(0.0);
+        if beside_right {
+            let cluster = track.justify_end().gap(self.gap);
+            let cluster = if self.horizontal {
+                cluster.pr(self.margin)
+            } else {
+                cluster.pb(self.margin)
+            };
+            return cluster.child(self.flexible(begin)).child(center).child(end);
+        }
+        self.centered(track, [begin, center, end])
     }
 
-    fn centered(&self, container: El, groups: Groups) -> El {
-        // Both halves grow equally. Only the leading half yields its min-content size,
-        // so the trailing widgets remain visible on narrow outputs.
-        let leading = if self.horizontal {
-            row()
-                .key(format!("{}-half-left", self.key))
-                .grow(1.0)
-                .min_w(0.0)
-                .h_full()
+    fn centered(&self, track: El, [begin, center, end]: [El; 3]) -> El {
+        let spare = (self.span("middle") - self.span("zone-center")).max(0.0);
+        // Both neighbours keep their intrinsic flex bases. Under extreme pressure
+        // prefer one usable leading control to two slivers, still reserving the clock.
+        let begin = if spare > 0.0 && spare < 2.0 * self.slot {
+            self.capped(begin, spare)
         } else {
-            col()
-                .key(format!("{}-half-top", self.key))
-                .grow(1.0)
-                .min_h(0.0)
-                .w_full()
-        }
-        .items_center()
-        .child(groups.left)
-        .child(spacer())
-        .child(groups.center_begin);
-        let trailing = if self.horizontal {
-            row()
-                .key(format!("{}-half-right", self.key))
-                .grow(1.0)
-                .h_full()
+            self.flexible(begin)
+        };
+        // Only the spacer grows, so centering can never take space from a widget.
+        // Stop when the clock reaches the output midpoint, accounting for unequal edges.
+        let bias = self.span("zone-right") - self.span("zone-left");
+        let padding = (spare + bias) * 0.5 - self.span("zone-center-begin");
+        track
+            .child(self.capped(spacer(), padding.max(0.0)))
+            .child(begin)
+            .child(center)
+            .child(end)
+    }
+
+    fn capped(&self, el: El, limit: f32) -> El {
+        if self.horizontal {
+            el.max_w(limit)
         } else {
-            col()
-                .key(format!("{}-half-bottom", self.key))
-                .grow(1.0)
-                .w_full()
+            el.max_h(limit)
         }
-        .items_center()
-        .child(groups.center_end)
-        .child(spacer())
-        .child(groups.right);
-        container
-            .child(leading)
-            .child(groups.center)
-            .child(trailing)
+    }
+
+    fn span(&self, name: &str) -> f32 {
+        let size = rune::memo::layout_size(&format!("{}-{name}", self.key)).unwrap_or_default();
+        if self.horizontal { size[0] } else { size[1] }
     }
 }
 

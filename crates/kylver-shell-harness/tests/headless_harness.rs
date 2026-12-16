@@ -16,6 +16,8 @@ mod perf;
 mod rendering;
 #[path = "headless_harness/widgets.rs"]
 mod widgets;
+#[path = "headless_harness/workspaces.rs"]
+mod workspaces;
 
 const DEFAULT_RIGHT_ZONE: [&str; 7] = [
     "kylver.tray",

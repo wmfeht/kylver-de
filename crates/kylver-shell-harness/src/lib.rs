@@ -900,6 +900,8 @@ impl HeadlessHarness {
 
 #[cfg(test)]
 mod tests {
+    mod bar_layout;
+
     use std::collections::HashSet;
 
     use super::*;
