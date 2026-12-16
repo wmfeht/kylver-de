@@ -78,6 +78,10 @@ fn interactive_home_fits_below_bar_and_centers_full_and_partial_rows() {
     for (size, scale) in viewports() {
         panel.set_viewport(size, scale);
         panel.step_frame(FRAME, &dispatcher).expect("layout");
+        panel.cpu_runtime_mut().runtime_mut().settle_all();
+        panel
+            .step_frame(FRAME, &dispatcher)
+            .expect("settled layout");
         let rt = panel.cpu_runtime();
         check_frame(rt, size.1);
         check_columns(rt, &rt.runtime().state);
@@ -108,23 +112,74 @@ fn viewports() -> impl Iterator<Item = ((f32, f32), f32)> {
 }
 
 #[test]
-fn overflowing_pins_scroll_above_the_preview_and_footer() {
+fn vertical_navigation_follows_the_centered_fourth_pin_in_both_directions() {
+    let mut menu = MenuPanel::visible(StartMenuState::from_snapshot(&home_snapshot()));
+    menu.panel.on_keyboard_enter();
+    menu.press(Key::Tab);
+    menu.press(Key::Right);
+    assert_eq!(menu.state().pinned_selected, 1);
+    let pins = &menu.state().pinned_tiles;
+    let second = menu.center(&pinned_tile_key(&pins[1].item_id));
+    let fourth = menu.center(&pinned_tile_key(&pins[3].item_id));
+    assert_eq!(second.0, fourth.0);
+    assert!(second.1 < fourth.1);
+
+    for (key, expected) in [(Key::Down, 3), (Key::Down, 1), (Key::Up, 3), (Key::Up, 1)] {
+        menu.press(key);
+        assert_eq!(menu.state().pinned_selected, expected);
+    }
+}
+
+fn overflow_snapshot() -> ShellSnapshot {
     let mut snap = home_snapshot();
     snap.launcher.pins = PinStore::from_ids(snap.launcher.menu_tree.order.iter().take(13).cloned());
-    let mut ctx = context(snap.clone(), true);
+    snap
+}
+
+fn check_visible_pin<S>(rt: &CpuPanelRuntime<S>, key: &str) {
+    let [_, top, _, height] = presented(rt, PINNED_VIEWPORT_KEY);
+    let [_, y, _, h] = presented(rt, key);
+    assert!(
+        y >= top && y + h <= top + height,
+        "{key} {y}..{} outside viewport {top}..{}",
+        y + h,
+        top + height
+    );
+    assert!(top + height <= presented(rt, "startmenu-pinned-preview")[1]);
+    check_frame(rt, 720.0);
+}
+
+#[test]
+fn component_wheel_scroll_reveals_last_pin_above_the_preview() {
+    let snap = overflow_snapshot();
+    let component = StartMenu::from_snapshot(&snap);
+    let pin = component
+        .state()
+        .pinned_tiles
+        .last()
+        .expect("overflowing pins");
+    let key = pinned_tile_key(&pin.item_id);
+    let mut ctx = context(snap, true);
     ctx.logical_size = (1280.0, 720.0);
     let (tx, _rx) = mpsc::channel();
-    let preview = render_component(
-        StartMenu::from_snapshot(&snap),
-        ctx,
-        ShellDispatcher::from_mpsc(tx),
-    );
-    let [_, top, _, h] = presented(&preview, PINNED_VIEWPORT_KEY);
-    assert!(h < presented(&preview, "startmenu-pinned-rows")[3]);
-    assert!(top + h <= presented(&preview, "startmenu-pinned-preview")[1]);
-    check_frame(&preview, 720.0);
+    let mut preview = render_component(component, ctx, ShellDispatcher::from_mpsc(tx));
+    let [x, top, w, h] = presented(&preview, PINNED_VIEWPORT_KEY);
+    let [_, y, _, tile_h] = presented(&preview, &key);
+    assert!(y + tile_h > top + h);
+    preview.pointer_scroll(x + w / 2.0, top + h / 2.0, 0.0, -120.0);
+    preview
+        .step_frame(FRAME, PanelGlassSpec::default())
+        .expect("wheel frame");
+    preview.runtime_mut().settle_all();
+    preview
+        .step_frame(FRAME, PanelGlassSpec::default())
+        .expect("settled wheel");
+    check_visible_pin(&preview, &key);
+}
 
-    let mut menu = MenuPanel::new(StartMenuState::from_snapshot(&snap));
+#[test]
+fn overflowing_pins_scroll_above_the_preview_and_footer() {
+    let mut menu = MenuPanel::new(StartMenuState::from_snapshot(&overflow_snapshot()));
     menu.panel.set_viewport((1280.0, 720.0), 1.0);
     menu.show();
     menu.panel.on_keyboard_enter();
@@ -139,8 +194,5 @@ fn overflowing_pins_scroll_above_the_preview_and_footer() {
     let pins = &menu.state().pinned_tiles;
     let pin = pins.last().expect("overflowing pins");
     assert_eq!(menu.state().pinned_selected, pins.len() - 1);
-    let [_, y, _, h] = presented(rt, &pinned_tile_key(&pin.item_id));
-    assert!(y >= presented(rt, PINNED_VIEWPORT_KEY)[1]);
-    assert!(y + h <= presented(rt, "startmenu-pinned-preview")[1]);
-    check_frame(rt, 720.0);
+    check_visible_pin(rt, &pinned_tile_key(&pin.item_id));
 }
