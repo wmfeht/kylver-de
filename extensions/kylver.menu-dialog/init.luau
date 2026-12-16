@@ -15,7 +15,7 @@ local Confirm = require("./confirm")
 type ConfirmState = Confirm.ConfirmState
 
 local MODAL_ID = "kylver.menu-dialog"
-local MAX_VISIBLE_ROWS = 12
+local PAGE_STEP = 12
 local CONFIRM_TICK_TOPIC = "menu_dialog.confirm_tick"
 
 export type SelectOption = {
@@ -1362,7 +1362,7 @@ function M.on_event(state: DialogState, topic: string, payload: any): boolean
 	return true
 end
 
-function M.on_key(state: DialogState, ev: any): boolean
+local function handle_key(state: DialogState, ev: any): boolean
 	if type(ev) ~= "table" then
 		return false
 	end
@@ -1443,10 +1443,10 @@ function M.on_key(state: DialogState, ev: any): boolean
 		move_selection(state, 1)
 		return true
 	elseif key == "PageUp" then
-		move_selection(state, -MAX_VISIBLE_ROWS)
+		move_selection(state, -PAGE_STEP)
 		return true
 	elseif key == "PageDown" then
-		move_selection(state, MAX_VISIBLE_ROWS)
+		move_selection(state, PAGE_STEP)
 		return true
 	elseif key == "Home" then
 		local count = current_list_count(state)
@@ -1494,6 +1494,19 @@ function M.on_key(state: DialogState, ev: any): boolean
 	end
 
 	return false
+end
+
+-- Reveal the cursor on keyboard input only, so wheel scrolling can browse away from it.
+function M.on_key(state: DialogState, ev: any): (boolean, string?)
+	local handled = handle_key(state, ev)
+	if handled and state.opened and state.selected_index > 0 then
+		if state.mode == "select" then
+			return true, "menu-opt-row:" .. tostring(state.selected_index)
+		elseif state.mode == "keybindings" then
+			return true, "menu-kb-row:" .. tostring(state.selected_index)
+		end
+	end
+	return handled, nil
 end
 
 function M.on_action(state: DialogState, action_id: string, payload: any)
@@ -1605,16 +1618,20 @@ local function render_input_mode(state: DialogState, radius: number): ViewNode
 			key = "menu-input-footer",
 			align = "center",
 			justify = "space-between",
+			gap = 8,
 			padding = { top = 2 },
 		}, {
 			ui.text("Enter confirm · Esc cancel", {
 				key = "menu-input-hint",
 				color = "text.muted",
 				font_size = 11,
+				flex = 1,
+				wrap = true,
 			}),
 			ui.row({
 				key = "menu-input-buttons",
 				gap = 8,
+				align = "center",
 			}, {
 				ui.button({
 					key = "menu-input-cancel",
@@ -1630,6 +1647,18 @@ local function render_input_mode(state: DialogState, radius: number): ViewNode
 				}),
 			}),
 		}),
+	})
+end
+
+-- Center the intrinsic text node inside the slot, not the text's children.
+local function leading_icon(key: string, glyph: string, size: number, color: string): ViewNode
+	return ui.row({
+		key = key,
+		width = size + 8,
+		align = "center",
+		justify = "center",
+	}, {
+		ui.text(glyph, { color = color, font_size = size }),
 	})
 end
 
@@ -1702,12 +1731,8 @@ local function render_select_mode(state: DialogState, radius: number): ViewNode
 		})
 	else
 		local sel = math.clamp(state.selected_index, 1, total)
-		local start_idx = math.max(1, math.min(sel - math.floor(MAX_VISIBLE_ROWS / 2), total - MAX_VISIBLE_ROWS + 1))
-		local end_idx = math.min(total, start_idx + MAX_VISIBLE_ROWS - 1)
-
 		local row_nodes: { ViewNode } = {}
-		for idx = start_idx, end_idx do
-			local opt = state.filtered_options[idx]
+		for idx, opt in ipairs(state.filtered_options) do
 			local is_sel = idx == sel
 			local is_checked = state.multiple and state.checked[opt.value] == true
 			local lead_icon = if state.multiple then (if is_checked then "✓" else "○") else opt.icon
@@ -1738,13 +1763,12 @@ local function render_select_mode(state: DialogState, radius: number): ViewNode
 			if lead_icon ~= "" then
 				table.insert(
 					row_children,
-					ui.text(lead_icon, {
-						key = "menu-opt-icon:" .. tostring(idx),
-						color = if is_checked or is_sel then "accent" else "text.muted",
-						font_size = 14,
-						width = 22,
-						align = "center",
-					})
+					leading_icon(
+						"menu-opt-icon:" .. tostring(idx),
+						lead_icon,
+						14,
+						if is_checked or is_sel then "accent" else "text.muted"
+					)
 				)
 			end
 			table.insert(
@@ -1796,6 +1820,7 @@ local function render_select_mode(state: DialogState, radius: number): ViewNode
 				color = "text.muted",
 				font_size = 11,
 				flex = 1,
+				wrap = true,
 			}
 		),
 	}
@@ -1893,13 +1918,9 @@ local function render_keybindings_mode(state: DialogState, radius: number): View
 		})
 	else
 		local sel = math.clamp(state.selected_index, 1, total)
-		local start_idx = math.max(1, math.min(sel - math.floor(MAX_VISIBLE_ROWS / 2), total - MAX_VISIBLE_ROWS + 1))
-		local end_idx = math.min(total, start_idx + MAX_VISIBLE_ROWS - 1)
-
 		local rows: { ViewNode } = {}
 		local last_cat = ""
-		for idx = start_idx, end_idx do
-			local kb = state.filtered_keybindings[idx]
+		for idx, kb in ipairs(state.filtered_keybindings) do
 			if kb.category ~= last_cat then
 				last_cat = kb.category
 				table.insert(
@@ -1909,7 +1930,7 @@ local function render_keybindings_mode(state: DialogState, radius: number): View
 						color = "accent",
 						font_size = 11,
 						font_weight = "semibold",
-						padding = { top = if idx == start_idx then 2 else 8, bottom = 2, left = 4 },
+						padding = { top = if idx == 1 then 2 else 8, bottom = 2, left = 4 },
 					})
 				)
 			end
@@ -2016,11 +2037,14 @@ local function render_keybindings_mode(state: DialogState, radius: number): View
 			key = "menu-kb-footer",
 			align = "center",
 			justify = "space-between",
+			gap = 8,
 		}, {
 			ui.text("Type to filter · ↑/↓ navigate · Esc close", {
 				key = "menu-kb-hint",
 				color = "text.muted",
 				font_size = 11,
+				flex = 1,
+				wrap = true,
 			}),
 			ui.button({
 				key = "menu-kb-close-btn",
@@ -2064,13 +2088,7 @@ local function render_power_mode(state: DialogState, radius: number): ViewNode
 				opacity = if item.available then 1.0 else 0.45,
 				on_press = press_action,
 			}, {
-				ui.text(item.icon, {
-					key = "menu-power-icon:" .. item.id,
-					color = icon_color,
-					font_size = 16,
-					width = 24,
-					align = "center",
-				}),
+				leading_icon("menu-power-icon:" .. item.id, item.icon, 16, icon_color),
 				ui.col({
 					key = "menu-power-text:" .. item.id,
 					flex = 1,
@@ -2128,11 +2146,14 @@ local function render_power_mode(state: DialogState, radius: number): ViewNode
 			key = "menu-power-footer",
 			align = "center",
 			justify = "space-between",
+			gap = 8,
 		}, {
 			ui.text("↑/↓ select · Enter continue · Esc cancel", {
 				key = "menu-power-hint",
 				color = "text.muted",
 				font_size = 11,
+				flex = 1,
+				wrap = true,
 			}),
 			ui.button({
 				key = "menu-power-cancel-btn",

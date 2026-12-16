@@ -320,7 +320,7 @@ impl ShellComponent for LuauModalSurface {
         &mut self,
         ctx: &SurfaceContext,
         key: &KeyEvent,
-        _tx: &mut Tx,
+        tx: &mut Tx,
         dispatcher: &ShellDispatcher,
     ) -> bool {
         self.record_context(ctx);
@@ -330,13 +330,13 @@ impl ShellComponent for LuauModalSurface {
         };
         self.sync_image_pool_for_modal(Some(&modal.ext_id));
 
-        let handled = {
+        let (handled, reveal) = {
             let mut mgr = self
                 .extensions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                mgr.on_modal_key(&modal.ext_id, key_event_to_json(key))
+                mgr.on_modal_key_with_reveal(&modal.ext_id, key_event_to_json(key))
             })) {
                 Ok(h) => h,
                 Err(_) => {
@@ -344,13 +344,16 @@ impl ShellComponent for LuauModalSurface {
                         extension = %modal.ext_id,
                         "isolated panic inside Luau extension on_modal_key"
                     );
-                    false
+                    (false, None)
                 }
             }
         };
         let after_key_modal = self.active_modal.get();
         self.sync_image_pool_for_modal(after_key_modal.as_ref().map(|m| m.ext_id.as_str()));
         if handled {
+            if let Some(target) = reveal {
+                tx.scroll_into_view(format!("luau:{}:{target}", modal.ext_id));
+            }
             dispatcher.dispatch(ShellAction::RequestRedraw);
             return true;
         }

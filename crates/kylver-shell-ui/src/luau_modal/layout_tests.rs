@@ -8,6 +8,8 @@ use tempfile::TempDir;
 use super::picker_fixture::PickerMockBridge;
 use super::*;
 
+mod menu_dialog;
+
 fn test_component_host_view(host: &ComponentHost, cx: &mut Cx<ComponentHost>) -> El {
     host.component.view(&host.ctx, cx)
 }

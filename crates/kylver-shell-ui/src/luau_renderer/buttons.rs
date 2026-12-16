@@ -60,6 +60,8 @@ pub(super) fn button<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNo
         }
 
         ButtonVariant::Default | ButtonVariant::Primary | ButtonVariant::Danger => {
+            // The kit's native panel row fills its container. Luau actions share rows
+            // with other controls; explicit widths and flex still apply in style_control.
             panel_action_button_styled::<S>(
                 &key,
                 label,
@@ -73,6 +75,8 @@ pub(super) fn button<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNo
                     }
                 },
             )
+            .w_fit()
+            .justify_center()
         }
     };
 
@@ -139,6 +143,7 @@ impl CompactButton<'_> {
             .px(8.0)
             .gap(6.0)
             .items_center()
+            .justify_center()
             .radius(resolve_panel_radius(
                 look.round(6.0),
                 ctx.panel_style.corner_radius,
