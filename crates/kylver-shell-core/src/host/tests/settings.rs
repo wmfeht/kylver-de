@@ -147,6 +147,7 @@ fn settings_host(hub: &ServiceHub, ext_mgr: &Arc<Mutex<ExtensionManager>>) -> (T
         idle_daemon,
         launcher_panel_id: DEFAULT_LAUNCHER_PANEL_ID.to_owned(),
         outputs: BTreeMap::new(),
+        configured_geometry: BTreeMap::new(),
         panels: BTreeMap::new(),
         latest_snapshot: snap,
         last_slices: slices,

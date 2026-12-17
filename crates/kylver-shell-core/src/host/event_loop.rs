@@ -173,6 +173,7 @@ impl ShellHost {
             idle_daemon,
             launcher_panel_id: self.launcher_panel_id,
             outputs: initial_outputs,
+            configured_geometry: BTreeMap::new(),
             panels: BTreeMap::new(),
             latest_snapshot: initial_snapshot,
             last_slices: initial_slices,
