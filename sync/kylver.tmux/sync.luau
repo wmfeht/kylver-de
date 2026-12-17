@@ -49,11 +49,11 @@ function Sync.reduce(ctx: SyncContext): SyncPlan
 
 	local reload: { ReloadAction } = {}
 	if live_reload then
-		table.insert(reload, {
+		reload[#reload + 1] = {
 			kind = "command",
 			program = "tmux",
 			args = { "source-file", theme_file_abs },
-		})
+		}
 	end
 
 	return {

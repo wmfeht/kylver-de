@@ -40,7 +40,7 @@ function M.init(): SubState
 	local sub: SubState = {
 		active = false,
 	}
-	pcall(shell.notifications.on_change)
+	pcall(shell.notifications.on_change, nil)
 	M.refresh(sub)
 	return sub
 end

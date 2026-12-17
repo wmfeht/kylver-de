@@ -103,13 +103,13 @@ function Sync.reduce(ctx: SyncContext): SyncPlan
 		}
 
 		local rendered = kylver.template.render(ctx.templates["templates/kylver.json.tmpl"], vars)
-		table.insert(ops, {
+		ops[#ops + 1] = {
 			kind = "write",
 			path = "$XDG_CONFIG_HOME/zed/themes/kylver.json",
 			content = rendered,
-		})
+		}
 
-		table.insert(ops, {
+		local settings: MergeJsonOp = {
 			kind = "merge_json",
 			path = "$XDG_CONFIG_HOME/zed/settings.json",
 			patch = {
@@ -120,7 +120,8 @@ function Sync.reduce(ctx: SyncContext): SyncPlan
 				},
 			},
 			create_if_missing = false,
-		})
+		}
+		ops[#ops + 1] = settings
 	end
 
 	return {

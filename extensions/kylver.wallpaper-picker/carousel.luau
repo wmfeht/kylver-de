@@ -102,7 +102,7 @@ local function render_diffuse_backdrop(metrics: Metrics, modal_ctx: any): any
 	local backdrop_w = math.floor(metrics.hero_w * 0.92)
 	local backdrop_h = math.floor(metrics.hero_h * 0.82)
 	local backdrop_r = math.floor(backdrop_h * 0.5)
-	local shadows = if is_light
+	local shadows: { BoxShadowSpec } = if is_light
 		then {
 			{ x = 0, y = 10, blur = 112, spread = 16, color = "#00000034" },
 			{ x = 0, y = 14, blur = 52, spread = 2, color = "#00000020" },

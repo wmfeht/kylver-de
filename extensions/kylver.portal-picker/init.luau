@@ -48,7 +48,7 @@ local function trim(s: string): string
 	return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
 end
 
-local function parse_candidates(raw: any): { PortalCandidateItem }
+local function parse_candidates(raw: { PortalCandidate }?): { PortalCandidateItem }
 	local out: { PortalCandidateItem } = {}
 	if type(raw) ~= "table" then
 		return out
@@ -319,7 +319,7 @@ end
 --------------------------------------------------------------------------------
 
 function M.init(_ctx: any): PortalPickerState
-	pcall(shell.portal.on_change)
+	pcall(shell.portal.on_change, nil)
 	return {
 		opened = false,
 		resolved = false,

@@ -4,7 +4,7 @@
 -- Strict Luau type definitions for `kylver-de` external theme & settings sync plugins.
 -- Place plugins in `~/.config/kylver/sync/<name>/` with a `manifest.toml` (`kind = "sync"`).
 --
--- Used by `luau-lsp` and `luau-analyze --defs=types/kylver-sync.d.luau` for all
+-- Used by `luau-lsp analyze --definitions=types/kylver-sync.d.luau` for all
 -- bundled and user sync reducers under `sync/**/*.luau` and `~/.config/kylver/sync/**/*.luau`.
 
 --------------------------------------------------------------------------------

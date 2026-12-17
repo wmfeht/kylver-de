@@ -112,12 +112,14 @@ local function parse_output_brightness(raw: any): OutputBrightness?
 	}
 end
 
-local function normalize_modes(raw_modes: any): { MonitorMode }
+local function normalize_modes(raw_modes: { OutputModeSummary }?): { MonitorMode }
 	local out: { MonitorMode } = {}
 	if type(raw_modes) ~= "table" then
 		return out
 	end
-	for _, m in ipairs(raw_modes) do
+	for _, mode in ipairs(raw_modes) do
+		-- Older snapshots may provide refresh in Hz instead of millihertz.
+		local m = mode :: OutputModeSummary & { refresh: number? }
 		if type(m) == "table" and type(m.width) == "number" and type(m.height) == "number" then
 			local mhz = if type(m.refresh_mhz) == "number" and m.refresh_mhz > 0
 				then math.floor(m.refresh_mhz)
@@ -137,7 +139,7 @@ local function normalize_modes(raw_modes: any): { MonitorMode }
 end
 
 local function normalize_outputs(
-	raw_outputs: any,
+	raw_outputs: { OutputSummary },
 	brightness_by_output: { [string]: OutputBrightness },
 	fallback_available: boolean,
 	fallback_pct: number
@@ -254,7 +256,9 @@ local function sync_selected_brightness(state: MonitorState)
 	end
 end
 
-local function apply_brightness_list(state: MonitorState, raw_list: any): boolean
+type BrightnessEntry = DisplayBrightnessInfo & { name: string? }
+
+local function apply_brightness_list(state: MonitorState, raw_list: { BrightnessEntry }): boolean
 	if type(raw_list) ~= "table" then
 		return false
 	end
@@ -325,7 +329,7 @@ local function refresh_brightness(state: MonitorState)
 		sync_selected_brightness(state)
 		return
 	end
-	local ok, status: any = pcall(shell.compositor.brightness_get)
+	local ok, status: any = pcall(shell.compositor.brightness_get, nil)
 	if ok then
 		local parsed = parse_output_brightness(status)
 		if parsed ~= nil then
@@ -448,7 +452,7 @@ local function same_layout(previous: { MonitorInfo }, current: { MonitorInfo }):
 	return true
 end
 
-local function apply_outputs(state: MonitorState, raw_outputs: any)
+local function apply_outputs(state: MonitorState, raw_outputs: { OutputSummary })
 	local prev_name = if state.monitors[state.selected_index] then state.monitors[state.selected_index].name else nil
 	local monitors = normalize_outputs(
 		raw_outputs,
@@ -893,7 +897,7 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 				delta = delta,
 				output = if target_output ~= nil and target_output ~= "" then target_output else nil,
 			}
-			local ok, status: any = pcall(shell.compositor.brightness_adjust, req)
+			local ok, status: any = pcall(shell.compositor.brightness_adjust, req, nil)
 			if ok and type(status) == "table" and type(status.percent) == "number" then
 				local pct = clamp_percent(status.percent)
 				if target_output ~= nil and target_output ~= "" then
@@ -1053,7 +1057,7 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 							output = target_name,
 							percent = pct,
 						}
-						pcall(shell.compositor.brightness_set, req)
+						pcall(shell.compositor.brightness_set, req, nil)
 					end
 				end
 			else
@@ -1078,7 +1082,7 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 						pcall(shell.compositor.brightness_set, pct, mon.name)
 					end
 				elseif action_id == "brightness_commit" or state.brightness_available then
-					pcall(shell.compositor.brightness_set, pct)
+					pcall(shell.compositor.brightness_set, pct, nil)
 				end
 			end
 		end
@@ -1137,7 +1141,7 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 			elseif not next_enabled then
 				nl.effective_kelvin = DEFAULT_DAY_KELVIN
 			end
-			local ok, err = pcall(shell.compositor.set_night_light, patch)
+			local ok, err = pcall(shell.compositor.set_night_light, patch, nil)
 			if not ok then
 				shell.log.warn("set_night_light failed: " .. tostring(err))
 			end
@@ -1163,7 +1167,7 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 					enabled = state.night_light_enabled,
 					temperature_k = temp,
 				}
-				local ok, err = pcall(shell.compositor.set_night_light, patch)
+				local ok, err = pcall(shell.compositor.set_night_light, patch, nil)
 				if not ok then
 					shell.log.warn("set_night_light failed: " .. tostring(err))
 				end
@@ -1195,7 +1199,7 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 				enabled = true,
 				temperature_k = temp,
 			}
-			local ok, err = pcall(shell.compositor.set_night_light, patch)
+			local ok, err = pcall(shell.compositor.set_night_light, patch, nil)
 			if not ok then
 				shell.log.warn("set_night_light failed: " .. tostring(err))
 			end
@@ -1269,10 +1273,11 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 					if m.name ~= primary.name and m.enabled ~= false then
 						local target = if mirror then primary.name else ""
 						m.mirror_of = if mirror then primary.name else nil
-						pcall(shell.compositor.set_monitor, {
+						local patch: MonitorSetPatch = {
 							name = m.name,
 							mirror_of = target,
-						})
+						}
+						pcall(shell.compositor.set_monitor, patch)
 					end
 				end
 			end

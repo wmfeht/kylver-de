@@ -364,25 +364,16 @@ local function apply_fcitx5_snapshot(state: KeyboardLayoutState, raw: any): bool
 	end
 
 	local input_methods = state.fcitx5.input_methods
-	if type(tbl.input_methods) == "table" then
+	local has_input_methods = type(tbl.input_methods) == "table"
+	if has_input_methods then
 		input_methods = normalize_fcitx5_items(tbl.input_methods)
-	elseif type(tbl.groups) == "table" then
-		local groups_any: { any } = tbl.groups
-		if #groups_any > 0 and type(groups_any[1]) == "table" then
-			local first_grp: { [string]: any } = groups_any[1]
-			if type(first_grp.items) == "table" then
-				input_methods = normalize_fcitx5_items(first_grp.items)
-			end
-		end
 	end
-	-- Fallback to first group's items when `input_methods` was empty but `groups` was populated.
-	if #input_methods == 0 and type(tbl.groups) == "table" then
-		local groups_any: { any } = tbl.groups
-		if #groups_any > 0 and type(groups_any[1]) == "table" then
-			local first_grp: { [string]: any } = groups_any[1]
-			if type(first_grp.items) == "table" then
-				input_methods = normalize_fcitx5_items(first_grp.items)
-			end
+	-- Fall back to the first group when this snapshot omits input_methods or has no usable entries.
+	local groups = tbl.groups
+	if (not has_input_methods or #input_methods == 0) and type(groups) == "table" and #groups > 0 then
+		local first = groups[1]
+		if type(first) == "table" and type(first.items) == "table" then
+			input_methods = normalize_fcitx5_items(first.items)
 		end
 	end
 
@@ -486,7 +477,7 @@ local function sync_toggle_panel(state: KeyboardLayoutState, monitor: string?): 
 end
 
 local function cycle_xkb(state: KeyboardLayoutState): boolean
-	local ok, res: any = pcall(shell.compositor.cycle_xkb_layout)
+	local ok, res: any = pcall(shell.compositor.cycle_xkb_layout, nil)
 	if not call_succeeded(ok, res) then
 		return false
 	end
@@ -635,11 +626,11 @@ function M.init(ctx: InitCtx): KeyboardLayoutState
 		destroyed = false,
 	}
 
-	pcall(shell.compositor.on_change)
-	pcall(shell.on, TOPIC_KBD_LAYOUT)
-	pcall(shell.fcitx5.on_change)
-	pcall(shell.ipc.register, EXT_ID)
-	pcall(shell.ipc.register, IPC_ALIAS)
+	pcall(shell.compositor.on_change, nil)
+	pcall(shell.on, TOPIC_KBD_LAYOUT, nil)
+	pcall(shell.fcitx5.on_change, nil)
+	pcall(shell.ipc.register, EXT_ID, nil)
+	pcall(shell.ipc.register, IPC_ALIAS, nil)
 
 	refresh_xkb(state)
 	refresh_fcitx5(state)

@@ -3,7 +3,7 @@
 
 -- Kylver Shell Luau Extension API Type Definitions
 --
--- Used by `luau-lsp` and `luau-analyze --defs=types/kylver-shell.d.luau` for all
+-- Used by `luau-lsp analyze --definitions=types/kylver-shell.d.luau` for all
 -- bundled and user shell extensions under `extensions/**/*.luau` and
 -- `~/.config/kylver/extensions/**/*.luau`.
 
@@ -182,9 +182,19 @@ export type NodeStyleBase = {
 	cache: boolean?,
 }
 
-export type NodeStyle = NodeStyleBase & {
+-- Build a single table type so Luau can contextually type widget literals.
+-- Widget fields refine defaults (e.g. canvas dimensions are required).
+type function mergeProps(base, fields)
+	local result = types.copy(base)
+	for name, prop in fields:properties() do
+		result:setproperty(name, prop.read)
+	end
+	return result
+end
+
+export type NodeStyle = mergeProps<NodeStyleBase, {
 	align: Align?,
-}
+}>
 
 export type EventProps = {
 	key: string?,
@@ -325,22 +335,24 @@ export type ViewNode = {
 
 export type ViewNodeList = { ViewNode } | { ViewNode? }
 
-export type ContainerProps = NodeStyle & EventProps & {
+export type WidgetProps = mergeProps<NodeStyle, EventProps>
+
+export type ContainerProps = mergeProps<WidgetProps, {
 	children: ViewNodeList?,
 	child: ViewNode?,
-}
+}>
 
-export type ScrollProps = ContainerProps & {
+export type ScrollProps = mergeProps<ContainerProps, {
 	axis: ScrollAxis?,
-}
+}>
 
-export type GridProps = ContainerProps & {
+export type GridProps = mergeProps<ContainerProps, {
 	columns: number?,
 	row_gap: number?,
 	col_gap: number?,
-}
+}>
 
-export type BarIconButtonProps = NodeStyle & EventProps & {
+export type BarIconButtonProps = mergeProps<WidgetProps, {
 	glyph: string?,
 	svg: string?,
 	font_family: string?,
@@ -349,31 +361,31 @@ export type BarIconButtonProps = NodeStyle & EventProps & {
 	opacity: number?,
 	color: string?,
 	label: string?,
-}
+}>
 
-export type TextProps = NodeStyleBase & EventProps & {
+export type TextProps = mergeProps<mergeProps<NodeStyleBase, EventProps>, {
 	text: string?,
 	align: TextAlign?,
-}
+}>
 
-export type IconProps = NodeStyle & EventProps & {
+export type IconProps = mergeProps<WidgetProps, {
 	glyph: string?,
 	svg: string?,
 	name: string?,
 	size: number?,
 	font_family: string?,
 	color: string?,
-}
+}>
 
-export type MarqueeProps = NodeStyle & EventProps & {
+export type MarqueeProps = mergeProps<WidgetProps, {
 	text: string,
 	max_width: number?,
 	speed_px_per_sec: number?,
 	paused: boolean?,
 	gap: number?,
-}
+}>
 
-export type ImageProps = NodeStyle & EventProps & {
+export type ImageProps = mergeProps<WidgetProps, {
 	source: string,
 	width: number?,
 	height: number?,
@@ -383,32 +395,32 @@ export type ImageProps = NodeStyle & EventProps & {
 	decode_height: number?,
 	placeholder_bg: string?,
 	anchor: ImageAnchor?,
-}
+}>
 
-export type DotProps = NodeStyle & EventProps & {
+export type DotProps = mergeProps<WidgetProps, {
 	diameter: number?,
 	fill: string?,
 	border_color: string?,
 	border_width: number?,
-}
+}>
 
-export type ButtonProps = NodeStyle & EventProps & {
+export type ButtonProps = mergeProps<WidgetProps, {
 	label: string,
 	icon: string?,
 	variant: ButtonVariant?,
 	disabled: boolean?,
 	active: boolean?,
-}
+}>
 
-export type ToggleProps = NodeStyle & EventProps & {
+export type ToggleProps = mergeProps<WidgetProps, {
 	label: string,
 	description: string?,
 	checked: boolean?,
 	disabled: boolean?,
 	on_change: ActionRef?,
-}
+}>
 
-export type SliderProps = NodeStyle & EventProps & {
+export type SliderProps = mergeProps<WidgetProps, {
 	label: string?,
 	min: number?,
 	max: number?,
@@ -419,25 +431,25 @@ export type SliderProps = NodeStyle & EventProps & {
 	disabled: boolean?,
 	on_change: ActionRef?,
 	on_commit: ActionRef?,
-}
+}>
 
-export type DropdownProps = NodeStyle & EventProps & {
+export type DropdownProps = mergeProps<WidgetProps, {
 	label: string?,
 	selected: string?,
 	options: { ChoiceOption },
 	placeholder: string?,
 	disabled: boolean?,
 	on_change: ActionRef?,
-}
+}>
 
-export type SegmentedProps = NodeStyle & EventProps & {
+export type SegmentedProps = mergeProps<WidgetProps, {
 	selected: string?,
 	options: { ChoiceOption },
 	disabled: boolean?,
 	on_change: ActionRef?,
-}
+}>
 
-export type TextFieldProps = NodeStyle & EventProps & {
+export type TextFieldProps = mergeProps<WidgetProps, {
 	value: string?,
 	placeholder: string?,
 	secret: boolean?,
@@ -445,9 +457,9 @@ export type TextFieldProps = NodeStyle & EventProps & {
 	disabled: boolean?,
 	on_change: ActionRef?,
 	on_submit: ActionRef?,
-}
+}>
 
-export type NumberFieldProps = NodeStyle & EventProps & {
+export type NumberFieldProps = mergeProps<WidgetProps, {
 	label: string?,
 	value: number?,
 	min: number?,
@@ -457,36 +469,36 @@ export type NumberFieldProps = NodeStyle & EventProps & {
 	disabled: boolean?,
 	on_change: ActionRef?,
 	on_commit: ActionRef?,
-}
+}>
 
-export type ProgressProps = NodeStyle & EventProps & {
+export type ProgressProps = mergeProps<WidgetProps, {
 	fraction: number,
 	tick: number?,
 	pulsing: boolean?,
 	height: number?,
 	color: string?,
 	track_color: string?,
-}
+}>
 
-export type PanelHeroProps = NodeStyle & EventProps & {
+export type PanelHeroProps = mergeProps<WidgetProps, {
 	icon: string?,
 	icon_font_family: string?,
 	icon_size: number?,
 	title: string,
 	subtitle: string?,
 	trailing: ViewNode?,
-}
+}>
 
-export type SectionHeaderProps = NodeStyle & EventProps & {
+export type SectionHeaderProps = mergeProps<WidgetProps, {
 	title: string,
 	trailing: ViewNode?,
-}
+}>
 
-export type SeparatorProps = NodeStyle & EventProps & {
+export type SeparatorProps = mergeProps<WidgetProps, {
 	vertical: boolean?,
-}
+}>
 
-export type MenuRowProps = NodeStyle & EventProps & {
+export type MenuRowProps = mergeProps<WidgetProps, {
 	label: string,
 	subtitle: string?,
 	icon: string?,
@@ -495,14 +507,14 @@ export type MenuRowProps = NodeStyle & EventProps & {
 	has_submenu: boolean?,
 	disabled: boolean?,
 	danger: boolean?,
-}
+}>
 
-export type CanvasProps = NodeStyle & EventProps & {
+export type CanvasProps = mergeProps<WidgetProps, {
 	width: number,
 	height: number,
 	ops: { CanvasOp }?,
 	draw: { CanvasOp }?,
-}
+}>
 
 export type UiDrawModule = {
 	rect: (props: {
@@ -584,7 +596,7 @@ export type UiModule = {
 	box: (props: ContainerProps?, children: ViewNodeList?) -> ViewNode,
 	scroll: (props: ScrollProps?, children: ViewNodeList?) -> ViewNode,
 	grid: (props: GridProps?, children: ViewNodeList?) -> ViewNode,
-	spacer: (flexOrProps: (number | (NodeStyle & EventProps))?) -> ViewNode,
+	spacer: (flexOrProps: (number | WidgetProps)?) -> ViewNode,
 	bar_icon_button: (props: BarIconButtonProps) -> ViewNode,
 	text: (textOrProps: string | TextProps, props: TextProps?) -> ViewNode,
 	icon: (props: IconProps) -> ViewNode,
@@ -1965,25 +1977,29 @@ export type CaptureStatus = {
 	last_event: JsonValue?,
 }
 
+export type ScreenshotOptions = {
+	target: CaptureTarget?,
+	include_cursor: boolean?,
+	copy_to_clipboard: boolean?,
+	save_path: string?,
+}
+
+export type RecordingStartOptions = {
+	target: CaptureTarget?,
+	include_cursor: boolean?,
+	audio: CaptureAudioMode?,
+	fps: number?,
+	save_path: string?,
+}
+
 export type ShellCaptureModule = {
 	call: (method: string, params: JsonValue?) -> JsonValue,
 	status: () -> CaptureStatus,
 	recent: () -> { CaptureRecentItem },
 	open_overlay: (opts: (string | { mode: string? })?) -> JsonValue,
 	close_overlay: () -> JsonValue,
-	screenshot: (opts: {
-		target: CaptureTarget?,
-		include_cursor: boolean?,
-		copy_to_clipboard: boolean?,
-		save_path: string?,
-	}?) -> JsonValue,
-	record_start: (opts: {
-		target: CaptureTarget?,
-		include_cursor: boolean?,
-		audio: CaptureAudioMode?,
-		fps: number?,
-		save_path: string?,
-	}?) -> JsonValue,
+	screenshot: (opts: ScreenshotOptions?) -> JsonValue,
+	record_start: (opts: RecordingStartOptions?) -> JsonValue,
 	record_stop: () -> JsonValue,
 	record_toggle: (opts: {
 		target: CaptureTarget?,

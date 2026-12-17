@@ -131,9 +131,8 @@ function MasterLayout.compute(ctx: LayoutContext): { [number]: WindowPose }
 		local ratio = clamp(ctx.master_ratio, min_ratio, max_ratio)
 		local avail_w = math.max(2, usable_w - inner)
 		local master_w = clamp(round(avail_w * ratio), 1, avail_w - 1)
-		local master_min_w = if type(tiled[1].min_width) == "number" and tiled[1].min_width > 0
-			then round(tiled[1].min_width)
-			else 0
+		local min_width = tiled[1].min_width
+		local master_min_w = if type(min_width) == "number" and min_width > 0 then round(min_width) else 0
 		local stack_min_w = 0
 		for i = 2, count do
 			local mw = tiled[i].min_width

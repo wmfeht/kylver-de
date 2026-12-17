@@ -231,21 +231,21 @@ type ScrollWorkspaceState = {
 }
 
 type ScrollConfig = {
-	default_column_width: ColumnWidth,
-	preset_column_widths: { ColumnWidth },
-	preset_window_heights: { WindowHeight },
-	default_column_display: ColumnDisplay,
-	center_focused_column: CenterMode,
-	always_center_single_column: boolean,
-	focus_follows_mouse_max_scroll: number,
-	strut_left: number,
-	strut_right: number,
-	strut_top: number,
-	strut_bottom: number,
-	tab_indicator_position: TabPosition,
-	tab_indicator_place_within_column: boolean,
-	tab_indicator_hide_when_single: boolean,
-	focus_window_or_workspace_edge: boolean,
+	read default_column_width: ColumnWidth,
+	read preset_column_widths: { ColumnWidth },
+	read preset_window_heights: { WindowHeight },
+	read default_column_display: ColumnDisplay,
+	read center_focused_column: CenterMode,
+	read always_center_single_column: boolean,
+	read focus_follows_mouse_max_scroll: number,
+	read strut_left: number,
+	read strut_right: number,
+	read strut_top: number,
+	read strut_bottom: number,
+	read tab_indicator_position: TabPosition,
+	read tab_indicator_place_within_column: boolean,
+	read tab_indicator_hide_when_single: boolean,
+	read focus_window_or_workspace_edge: boolean,
 }
 
 type Viewport = {
@@ -433,7 +433,7 @@ local function parse_preset_column_widths(raw: any): { ColumnWidth }
 		end
 	end
 	if #out == 0 then
-		out = {
+		return {
 			{ kind = "proportion", value = 0.33333 },
 			{ kind = "proportion", value = 0.5 },
 			{ kind = "proportion", value = 0.66667 },
@@ -453,7 +453,7 @@ local function parse_preset_window_heights(raw: any): { WindowHeight }
 		end
 	end
 	if #out == 0 then
-		out = {
+		return {
 			{ kind = "proportion", value = 0.33333 },
 			{ kind = "proportion", value = 0.5 },
 			{ kind = "proportion", value = 0.66667 },
@@ -1282,8 +1282,8 @@ local function snapshot_drag_geometry(
 	columns: { ScrollColumn },
 	spans: { ColumnSpan }
 ): ({ ColumnSpan }, { ColumnDisplay })
-	local frozen_spans: { ColumnSpan } = table.create(#spans)
-	local frozen_displays: { ColumnDisplay } = table.create(#columns)
+	local frozen_spans = table.create(#spans) :: { ColumnSpan }
+	local frozen_displays = table.create(#columns) :: { ColumnDisplay }
 	for i = 1, #spans do
 		local s = spans[i]
 		frozen_spans[i] = { left = s.left, right = s.right, width = s.width }
@@ -1295,10 +1295,10 @@ local function snapshot_drag_geometry(
 end
 
 local function clone_columns_for_preview(columns: { ScrollColumn }): { ScrollColumn }
-	local out: { ScrollColumn } = table.create(#columns)
+	local out = table.create(#columns) :: { ScrollColumn }
 	for i = 1, #columns do
 		local src = columns[i]
-		local wins: { ScrollWindow } = table.create(#src.windows)
+		local wins = table.create(#src.windows) :: { ScrollWindow }
 		for j = 1, #src.windows do
 			wins[j] = src.windows[j]
 		end
@@ -1865,7 +1865,8 @@ local function ordered_sequence_values(tbl: any): { any }
 		end
 		return out
 	end
-	local entries: { { idx: number, val: any } } = {}
+	type SequenceEntry = { idx: number, val: any }
+	local entries: { SequenceEntry } = {}
 	for k, v in pairs(tbl) do
 		local n: number? = nil
 		if type(k) == "number" then
@@ -1880,7 +1881,7 @@ local function ordered_sequence_values(tbl: any): { any }
 			end
 		end
 	end
-	table.sort(entries, function(a, b)
+	table.sort(entries, function(a: SequenceEntry, b: SequenceEntry): boolean
 		return a.idx < b.idx
 	end)
 	for i = 1, #entries do
@@ -3196,6 +3197,25 @@ function ScrollLayout.overview_order(state: ScrollWorkspaceState, ctx: LayoutCon
 	return order
 end
 
+local function build_tab_strip(col: ScrollColumn, cfg: ScrollConfig): TabStripPose?
+	if cfg.tab_indicator_hide_when_single and #col.windows <= 1 then
+		return nil
+	end
+	local tabs: { TabEntryPose } = {}
+	for j = 1, #col.windows do
+		tabs[j] = {
+			id = col.windows[j].id,
+			active = (j == col.active_window_idx),
+			urgent = false,
+		}
+	end
+	return {
+		position = cfg.tab_indicator_position,
+		place_within_column = cfg.tab_indicator_place_within_column,
+		tabs = tabs,
+	}
+end
+
 function ScrollLayout.compute(ctx: LayoutContext, state_opt: ScrollWorkspaceState?): { [number]: WindowPose }
 	local poses: { [number]: WindowPose } = {}
 	if #ctx.windows == 0 then
@@ -3244,7 +3264,7 @@ function ScrollLayout.compute(ctx: LayoutContext, state_opt: ScrollWorkspaceStat
 	-- shallow-cloned virtual copy of `state.columns` with the pending drop applied while keeping
 	-- the real `state.columns` and `state.camera_x` completely untouched until `drag_end`.
 	local render_columns = state.columns
-	local render_spans = spans
+	local render_spans: { ColumnSpan } = spans
 	if active_drag ~= nil and active_drag.kind == "move" and active_drag.drop_target ~= nil then
 		local src_c, _ = find_window(state, active_drag.window)
 		if src_c ~= nil then
@@ -3282,23 +3302,7 @@ function ScrollLayout.compute(ctx: LayoutContext, state_opt: ScrollWorkspaceStat
 		local col_hover_focusable = scroll_needed <= max_scroll_px + 0.001
 
 		if col.display == "tabbed" then
-			local show_tab_strip = (not cfg.tab_indicator_hide_when_single) or (#col.windows > 1)
-			local tab_strip: TabStripPose? = nil
-			if show_tab_strip then
-				local tabs: { TabEntryPose } = {}
-				for j = 1, #col.windows do
-					tabs[j] = {
-						id = col.windows[j].id,
-						active = (j == col.active_window_idx),
-						urgent = false,
-					}
-				end
-				tab_strip = {
-					position = cfg.tab_indicator_position,
-					place_within_column = cfg.tab_indicator_place_within_column,
-					tabs = tabs,
-				}
-			end
+			local tab_strip = build_tab_strip(col, cfg)
 
 			for j = 1, #col.windows do
 				local sw = col.windows[j]

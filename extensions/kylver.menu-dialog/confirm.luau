@@ -297,15 +297,14 @@ function Confirm.render(confirm: ConfirmState, modal_ctx: any, width_override: n
 		})
 	)
 
-	local transition_spec: TransitionSpec? = nil
-	if not reduce_motion then
-		transition_spec = {
+	local transition_spec: TransitionSpec? = if reduce_motion
+		then nil
+		else {
 			opacity = 0.0,
 			scale = 0.92,
 			enter_spring = "pop",
 			exit_spring = "snap",
 		}
-	end
 	local motion_spec: SpringSpec = if reduce_motion then "none" else "pop"
 
 	return ui.col({

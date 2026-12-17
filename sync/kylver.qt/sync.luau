@@ -112,43 +112,43 @@ function Sync.reduce(ctx: SyncContext): SyncPlan
 	})
 
 	if sync_qt5ct then
-		table.insert(ops, {
+		ops[#ops + 1] = {
 			kind = "write",
 			path = "$XDG_CONFIG_HOME/qt5ct/colors/kylver.conf",
 			content = rendered_scheme,
-		})
+		}
 		local qt5_sections: { [string]: { [string]: string | number | boolean } } = {
 			Appearance = {
 				custom_palette = true,
 				color_scheme_path = ctx.paths.config_home .. "/qt5ct/colors/kylver.conf",
 			},
 		}
-		table.insert(ops, {
+		ops[#ops + 1] = {
 			kind = "merge_ini",
 			path = "$XDG_CONFIG_HOME/qt5ct/qt5ct.conf",
 			sections = qt5_sections,
 			create_if_missing = false,
-		})
+		}
 	end
 
 	if sync_qt6ct then
-		table.insert(ops, {
+		ops[#ops + 1] = {
 			kind = "write",
 			path = "$XDG_CONFIG_HOME/qt6ct/colors/kylver.conf",
 			content = rendered_scheme,
-		})
+		}
 		local qt6_sections: { [string]: { [string]: string | number | boolean } } = {
 			Appearance = {
 				custom_palette = true,
 				color_scheme_path = ctx.paths.config_home .. "/qt6ct/colors/kylver.conf",
 			},
 		}
-		table.insert(ops, {
+		ops[#ops + 1] = {
 			kind = "merge_ini",
 			path = "$XDG_CONFIG_HOME/qt6ct/qt6ct.conf",
 			sections = qt6_sections,
 			create_if_missing = false,
-		})
+		}
 	end
 
 	if sync_kdeglobals then
@@ -218,12 +218,12 @@ function Sync.reduce(ctx: SyncContext): SyncPlan
 				inactiveForeground = rgb_csv(t.text.muted),
 			},
 		}
-		table.insert(ops, {
+		ops[#ops + 1] = {
 			kind = "merge_ini",
 			path = "$XDG_CONFIG_HOME/kdeglobals",
 			sections = kde_sections,
 			create_if_missing = false,
-		})
+		}
 	end
 
 	return {

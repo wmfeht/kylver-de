@@ -151,6 +151,9 @@ In the launcher, `Ctrl+1–9` opens pinned items.
 Tooling and quality checks are managed with [mise](https://mise.jdx.dev/):
 
 ```bash
+# Install the pinned toolchain, including Luau and luau-lsp
+mise install
+
 # Run all local pre-push checks (fmt, compile, clippy, doc, headless test, deny, typos, luau-check)
 mise run check
 
@@ -168,10 +171,17 @@ mise run clippy
 mise run test
 mise run deny
 mise run typos
+mise run luau-check
 
 # Build all release binaries (kylver, kylver-shell, kylver-settings, kylverctl)
 mise run build
 ```
+
+`luau-check` compiles the bundled plugins and runs `luau-lsp analyze` with
+each plugin family's host definitions from `types/`. The standalone
+`luau-analyze` CLI cannot load these definitions. `luau-lsp.json` makes
+imports from `init.luau` resolve inside the plugin directory, as they do
+in Kylver's sandbox.
 
 ### Nested compositor benchmark
 

@@ -86,7 +86,9 @@ local SCALE_CANDIDATES: { { label: string, value: number, scale_120: number, num
 	{ label = "4", value = 4.0, scale_120 = 480, num = 4, den = 1 },
 }
 
-local RESOLUTION_PRESETS: { { label: string, width: number, height: number } } = {
+type ResolutionOption = { label: string, width: number, height: number }
+
+local RESOLUTION_PRESETS: { ResolutionOption } = {
 	{ label = "1080p", width = 1920, height = 1080 },
 	{ label = "1440p", width = 2560, height = 1440 },
 	{ label = "4K", width = 3840, height = 2160 },
@@ -181,9 +183,18 @@ local function resolution_label(w: number, h: number): string
 	return tostring(h) .. "p"
 end
 
-local function available_resolutions(mon: MonitorInfo): { { label: string, width: number, height: number } }
-	local seen: { [string]: { label: string, width: number, height: number } } = {}
-	local all: { { label: string, width: number, height: number } } = {}
+local function larger_resolution_first(a: ResolutionOption, b: ResolutionOption): boolean
+	local area_a = a.width * a.height
+	local area_b = b.width * b.height
+	if area_a ~= area_b then
+		return area_a > area_b
+	end
+	return a.width > b.width
+end
+
+local function available_resolutions(mon: MonitorInfo): { ResolutionOption }
+	local seen: { [string]: ResolutionOption } = {}
+	local all: { ResolutionOption } = {}
 
 	if mon.modes and #mon.modes > 0 then
 		for _, mode in ipairs(mon.modes) do
@@ -223,14 +234,7 @@ local function available_resolutions(mon: MonitorInfo): { { label: string, width
 		end
 	end
 
-	table.sort(all, function(a, b)
-		local area_a = a.width * a.height
-		local area_b = b.width * b.height
-		if area_a ~= area_b then
-			return area_a > area_b
-		end
-		return a.width > b.width
-	end)
+	table.sort(all, larger_resolution_first)
 
 	if #all == 0 then
 		return all
@@ -245,7 +249,7 @@ local function available_resolutions(mon: MonitorInfo): { { label: string, width
 		native_aspect = all[1].width / all[1].height
 	end
 
-	local out: { { label: string, width: number, height: number } } = {}
+	local out: { ResolutionOption } = {}
 	local in_out: { [string]: boolean } = {}
 	for _, entry in ipairs(all) do
 		local aspect = entry.width / entry.height
@@ -268,14 +272,7 @@ local function available_resolutions(mon: MonitorInfo): { { label: string, width
 				height = mon.height,
 			}
 		table.insert(out, cur_entry)
-		table.sort(out, function(a, b)
-			local area_a = a.width * a.height
-			local area_b = b.width * b.height
-			if area_a ~= area_b then
-				return area_a > area_b
-			end
-			return a.width > b.width
-		end)
+		table.sort(out, larger_resolution_first)
 	end
 
 	return out
@@ -322,7 +319,7 @@ local function available_refresh_rates(mon: MonitorInfo): { RefreshOption }
 	for _, opt in pairs(by_whole) do
 		table.insert(out, opt)
 	end
-	table.sort(out, function(a, b)
+	table.sort(out, function(a: RefreshOption, b: RefreshOption)
 		return a.hz > b.hz
 	end)
 	return out

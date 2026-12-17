@@ -1039,7 +1039,7 @@ end
 --------------------------------------------------------------------------------
 
 function M.init(ctx: any): EmojiState
-	pcall(shell.ipc.register, "emojis")
+	pcall(shell.ipc.register, "emojis", nil)
 	local ctx_tbl: any = if type(ctx) == "table" then ctx else {}
 	local ext_dir = if type(ctx_tbl.dir) == "string" then ctx_tbl.dir else ""
 	local cfg = normalize_config(ctx_tbl.config, nil)
@@ -1231,7 +1231,7 @@ function M.on_action(state: EmojiState, action_id: string, payload: any)
 		state.opened = false
 		pcall(shell.ui.close_modal, MODAL_ID, "escape")
 	elseif action_id == "toggle_modal" then
-		pcall(shell.ui.toggle_modal, MODAL_ID)
+		pcall(shell.ui.toggle_modal, MODAL_ID, nil, nil)
 	elseif action_id == "grid_wheel" then
 		if #state.filtered > 0 and type(payload) == "table" then
 			local delta = 0
@@ -1291,7 +1291,7 @@ function M.on_ipc(state: EmojiState, action: string, args: any): any
 		}
 	elseif action == "open" then
 		local open_args = if type(args) == "table" and type(args[1]) == "table" then args[1] else nil
-		pcall(shell.ui.open_modal, MODAL_ID, open_args)
+		pcall(shell.ui.open_modal, MODAL_ID, open_args, nil)
 		return "ok"
 	end
 	return "error: unknown action '" .. action .. "'"

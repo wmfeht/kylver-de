@@ -223,7 +223,7 @@ local function start_timer(state: MediaState)
 	end
 	state.timer_gen += 1
 	local expected_gen = state.timer_gen
-	local ok, tid: any = pcall(shell.timer.every_ms, 1000, TICK_TOPIC)
+	local ok, tid: any = pcall(shell.timer.every_ms, 1000, TICK_TOPIC, nil)
 	if ok and type(tid) == "string" and tid ~= "" then
 		if state.destroyed or state.timer_gen ~= expected_gen or not should_run_timer(state) then
 			pcall(shell.timer.cancel, tid)
@@ -563,10 +563,10 @@ function M.init(ctx: InitCtx): MediaState
 		destroyed = false,
 	}
 
-	pcall(shell.media.on_change)
-	pcall(shell.on, "bar.visibility")
-	pcall(shell.ipc.register, EXT_ID)
-	pcall(shell.ipc.register, IPC_ALIAS)
+	pcall(shell.media.on_change, nil)
+	pcall(shell.on, "bar.visibility", nil)
+	pcall(shell.ipc.register, EXT_ID, nil)
+	pcall(shell.ipc.register, IPC_ALIAS, nil)
 	refresh_media(state)
 	return state
 end
@@ -634,6 +634,16 @@ function M.on_config_changed(state: MediaState, new_config: JsonObject)
 	apply_config(state, new_config)
 end
 
+local function set_bar_props(props: BarIconButtonProps | ContainerProps, player: MediaPlayer, mon: string?)
+	local toggle_payload: JsonObject = if mon ~= nil then { monitor = mon } else {}
+	props.key = "media-bar"
+	props.tooltip = format_tooltip(player)
+	props.on_hover_change = ui.action("hover_change")
+	props.on_press = ui.action("toggle_panel", toggle_payload)
+	props.on_middle_press = ui.action("play_pause")
+	props.on_wheel = ui.action("wheel")
+end
+
 function M.render_bar(state: MediaState, monitor_ctx: MonitorCtx): ViewNode?
 	if state.destroyed then
 		return nil
@@ -680,19 +690,13 @@ function M.render_bar(state: MediaState, monitor_ctx: MonitorCtx): ViewNode?
 	end
 
 	local glyph = if playing then "󰏤" else "󰐊"
-	local toggle_payload: JsonObject = if mon ~= nil then { monitor = mon } else {}
-	local props: ContainerProps & BarIconButtonProps = {
-		key = "media-bar",
-		tooltip = format_tooltip(player),
-		on_hover_change = ui.action("hover_change"),
-		on_press = ui.action("toggle_panel", toggle_payload),
-		on_middle_press = ui.action("play_pause"),
-		on_wheel = ui.action("wheel"),
-	}
 	if is_vertical then
-		props.glyph = glyph
-		props.active = mon_open
-		props.opacity = if playing then 1.0 else 0.55
+		local props: BarIconButtonProps = {
+			glyph = glyph,
+			active = mon_open,
+			opacity = if playing then 1.0 else 0.55,
+		}
+		set_bar_props(props, player, mon)
 		return ui.bar_icon_button(props)
 	end
 
@@ -705,10 +709,8 @@ function M.render_bar(state: MediaState, monitor_ctx: MonitorCtx): ViewNode?
 		and (not reduce_motion)
 
 	-- Put spacing on the children so even a collapsed anchor can shrink the hit region to zero.
-	props.flex = 1
-	props.min_width = 0
-	props.align = "center"
-	props.gap = 6
+	local props: ContainerProps = { flex = 1, min_width = 0, align = "center", gap = 6 }
+	set_bar_props(props, player, mon)
 	return ui.row(props, {
 		ui.icon({
 			key = "media-status-icon",

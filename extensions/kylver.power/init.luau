@@ -411,8 +411,8 @@ function M.init(ctx: InitCtx): PowerState
 		panel_open_by_monitor = {},
 	}
 
-	pcall(shell.power.on_change)
-	pcall(shell.ipc.register, EXT_ID)
+	pcall(shell.power.on_change, nil)
+	pcall(shell.ipc.register, EXT_ID, nil)
 	refresh_power(state)
 	return state
 end

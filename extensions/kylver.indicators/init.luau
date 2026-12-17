@@ -85,7 +85,7 @@ local ALIAS_MAP: { [string]: string } = {
 local M = {}
 
 local function normalize_item_id(raw: string): string?
-	local key = string.lower(string.gsub(raw, "[%-%s]", "_"))
+	local key = string.lower((string.gsub(raw, "[%-%s]", "_")))
 	local direct = ALIAS_MAP[key]
 	if direct ~= nil then
 		return direct
@@ -138,7 +138,7 @@ end
 local function schedule_collapse_timer(state: State)
 	cancel_collapse_timer(state)
 	local gen = state.collapse_timer_gen
-	local ok, tid: any = pcall(shell.timer.after_ms, COLLAPSE_DELAY_MS, COLLAPSE_TOPIC)
+	local ok, tid: any = pcall(shell.timer.after_ms, COLLAPSE_DELAY_MS, COLLAPSE_TOPIC, nil)
 	if ok and type(tid) == "string" then
 		state.collapse_timer_id = tid
 		state.collapse_timer_active_gen = gen
@@ -346,7 +346,7 @@ function M.render_bar(state: State, monitor_ctx: MonitorCtx): ViewNode?
 	end
 
 	local blocks: { ViewNode } = {}
-	local make_container = if vertical then ui.col else ui.row
+	local make_container: typeof(ui.row) = if vertical then ui.col else ui.row
 
 	if #active_nodes > 0 then
 		table.insert(

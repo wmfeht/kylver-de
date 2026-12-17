@@ -157,7 +157,7 @@ local function sync_timer(state: ClockState, force: boolean)
 		pcall(shell.timer.cancel, state.timer_id)
 		state.timer_id = nil
 	end
-	local ok, tid = pcall(shell.timer.wall_clock, step_ms, TICK_TOPIC)
+	local ok, tid = pcall(shell.timer.wall_clock, step_ms, TICK_TOPIC, nil)
 	if ok and type(tid) == "string" and tid ~= "" then
 		state.timer_id = tid
 		state.timer_step_ms = step_ms
@@ -363,8 +363,8 @@ function M.init(ctx: InitCtx): ClockState
 		panel_open_by_monitor = {},
 	}
 
-	pcall(shell.clock.on_change)
-	pcall(shell.ipc.register, EXT_ID)
+	pcall(shell.clock.on_change, nil)
+	pcall(shell.ipc.register, EXT_ID, nil)
 	refresh_clock(state)
 	jump_today(state)
 	sync_timer(state, true)
