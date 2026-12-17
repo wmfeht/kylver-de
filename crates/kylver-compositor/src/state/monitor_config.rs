@@ -5,7 +5,10 @@ use kylver_core::OutputId;
 use kylver_protocol::ipc::OutputSummary;
 use tracing::warn;
 
-use crate::monitors::{PendingOutputChange, SavedMonitorConfig, TearingPolicy, VrrMode};
+use crate::monitors::{
+    PendingOutputChange, SavedMonitorConfig, TearingPolicy, VrrMode, logical_output_size,
+    reflow::{LogicalOutputRect, reflow_after_resize},
+};
 
 use super::KylverState;
 
@@ -271,9 +274,51 @@ impl KylverState {
         };
         self.apply_monitor_policy_fields(&mut next, policy_update)?;
 
+        let old_rect = self
+            .outputs
+            .get(target_id)
+            .map(|out| logical_rect(&out.info));
         let updated = self.reconfigure_output(target_id, next)?;
         self.queue_and_persist_monitor_change(target_id, &updated);
+        if let Some(old_rect) = old_rect
+            && x.is_none()
+            && y.is_none()
+        {
+            self.reflow_neighbours(target_id, old_rect, &updated);
+        }
         Ok(updated)
+    }
+
+    /// Moves the other independent outputs that lay past `target_id`'s old right or bottom edge
+    /// by its logical size change, so a monitor that sat flush against it stays flush (a scale,
+    /// mode or rotation change otherwise resizes it from its top-left corner and leaves a gap).
+    fn reflow_neighbours(
+        &mut self,
+        target_id: OutputId,
+        old_rect: LogicalOutputRect,
+        updated: &OutputSummary,
+    ) {
+        let new_size = logical_rect(updated).size;
+        let moves: Vec<(OutputId, OutputSummary)> = self
+            .outputs
+            .iter()
+            .filter(|out| out.id != target_id && out.info.enabled && out.info.mirror_of.is_none())
+            .filter_map(|out| {
+                let (x, y) = reflow_after_resize(old_rect, new_size, (out.info.x, out.info.y))?;
+                let mut info = out.info.clone();
+                info.x = x;
+                info.y = y;
+                Some((out.id, info))
+            })
+            .collect();
+        for (id, info) in moves {
+            match self.reconfigure_output(id, info) {
+                Ok(moved) => self.queue_and_persist_monitor_change(id, &moved),
+                Err(err) => {
+                    warn!(output = ?id, error = %err, "failed to reflow neighbouring monitor")
+                }
+            }
+        }
     }
 
     /// Updates the read-only hardware VRR capability (`vrr_capable`) and live CRTC `VRR_ENABLED`
@@ -307,5 +352,13 @@ impl KylverState {
     #[must_use]
     pub fn take_pending_output_change(&mut self) -> Option<PendingOutputChange> {
         self.outputs.take_pending_change()
+    }
+}
+
+fn logical_rect(info: &OutputSummary) -> LogicalOutputRect {
+    LogicalOutputRect {
+        x: info.x,
+        y: info.y,
+        size: logical_output_size(info.width, info.height, info.scale_120, info.transform),
     }
 }
