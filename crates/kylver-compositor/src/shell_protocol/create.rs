@@ -118,6 +118,7 @@ pub(super) fn create_panel(state: &mut KylverState, client: &Client, panel: NewP
         output_id: pinned_output_id,
         output_name: Some(output_name.clone()),
         geometry: PanelGeometry::default(),
+        scale_120,
         exclusive_edge: Edge::None,
         exclusive_size: 0,
         keyboard_interactivity: KeyboardInteractivity::None,

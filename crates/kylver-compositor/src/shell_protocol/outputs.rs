@@ -26,6 +26,7 @@ impl<'a> PanelOutput<'a> {
 
     pub(super) fn configure(&self, panel: &mut ShellPanelRecord) {
         panel.output_name = Some(self.name.to_owned());
+        panel.scale_120 = self.scale_120;
         if panel.resource.is_alive() {
             panel.resource.configure(
                 self.width,

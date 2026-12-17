@@ -417,10 +417,13 @@ fn sync_promoted_overlay_panel(
     let overlay_err =
         DirectScanoutFallbackReason::ObstructedByOverlay(OverlayBlockerKind::HudOrOsd);
     let panel_sync = rt.state.shell.panel_mut(panel_id).map(|rec| {
+        // Same physical render-target size as the composited path, so promotion to an
+        // overlay plane never resizes (and re-renders) the panel's texture.
+        let (width, height) = rec.physical_size();
         (
             rec.panel_key.clone(),
-            rec.geometry.width.max(1),
-            rec.geometry.height.max(1),
+            width,
+            height,
             rec.pending_ring.take(),
             rec.pending_commit,
         )

@@ -70,7 +70,7 @@ impl MemfdSurfaceTarget for ShellPanelRecord {
     }
 
     fn target_size(&self) -> (u32, u32) {
-        (self.geometry.width.max(1), self.geometry.height.max(1))
+        self.physical_size()
     }
 
     fn should_defer_frame_done(&self) -> bool {

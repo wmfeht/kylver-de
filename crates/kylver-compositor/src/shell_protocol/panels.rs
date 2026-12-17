@@ -67,6 +67,10 @@ pub struct ShellPanelRecord {
     pub output_name: Option<String>,
     /// Logical output-local geometry set via `set_geometry`.
     pub geometry: PanelGeometry,
+    /// Fractional scale (in 1/120ths) last sent to the panel in `configure`. The shell renders
+    /// Rune instances in physical pixels at this scale, so the panel's render target is sized
+    /// `geometry * scale_120 / 120` (see [`Self::physical_size`]).
+    pub scale_120: u32,
     /// Reserved output edge set via `set_exclusive_zone`.
     pub exclusive_edge: Edge,
     /// Reserved edge thickness in logical pixels.
@@ -96,7 +100,27 @@ pub struct ShellPanelRecord {
     pub last_frame_seq: Option<u32>,
 }
 
+/// Physical render-target size for a panel of `logical` size at `scale_120` (1/120ths, clamped to
+/// at least 0.5x), rounded up and at least `1x1`.
+#[must_use]
+pub(crate) fn physical_panel_size(logical: (u32, u32), scale_120: u32) -> (u32, u32) {
+    let scale = f64::from(scale_120.max(60)) / 120.0;
+    let physical = |len: u32| {
+        let scaled = (f64::from(len.max(1)) * scale).ceil();
+        // Non-negative and finite; the clamp keeps it within u32.
+        scaled.clamp(1.0, f64::from(u32::MAX)) as u32
+    };
+    (physical(logical.0), physical(logical.1))
+}
+
 impl ShellPanelRecord {
+    /// Returns the panel's render-target size in physical pixels: its logical geometry at the
+    /// scale last configured, rounded up so no rendered row or column is cut off.
+    #[must_use]
+    pub fn physical_size(&self) -> (u32, u32) {
+        physical_panel_size((self.geometry.width, self.geometry.height), self.scale_120)
+    }
+
     /// Keep overlay visibility over fullscreen clients, but paint the recording
     /// boundary in the first pass above windows, behind interactive chrome.
     pub(crate) fn paint_layer(&self) -> PanelLayer {
