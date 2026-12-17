@@ -32,10 +32,6 @@ pub const CURSOR_HEIGHT: i32 = 22;
 /// [`kylver_gpu::ShmTextureCache`]. Client buffer IDs wrap before `u64::MAX - 16`.
 pub(super) const SOFTWARE_CURSOR_BUFFER_ID: ClientBufferId = ClientBufferId(u64::MAX);
 
-/// Two reserved [`ClientBufferId`] slots for Layer 0 decoded wallpaper crossfade textures.
-pub(super) const WALLPAPER_BUFFER_IDS: [ClientBufferId; 2] =
-    [ClientBufferId(u64::MAX - 1), ClientBufferId(u64::MAX - 2)];
-
 /// External texture ID reserved for the intermediate backdrop-blur render target when the output
 /// target texture lacks [`wgpu::TextureUsages::TEXTURE_BINDING`].
 pub(super) const INTERMEDIATE_SCENE_VIEW_ID: u64 = 1;

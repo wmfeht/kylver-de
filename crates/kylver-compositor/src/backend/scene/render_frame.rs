@@ -176,7 +176,7 @@ fn compute_partial_damage_plan(
         target_workspace: prepared.target_workspace,
         theme_revision: prepared.theme_revision
             ^ state.decoration_registry.revision().rotate_left(32),
-        wallpaper_generations: [host.wallpaper_slots[0].1, host.wallpaper_slots[1].1],
+        wallpaper_generations: host.wallpapers.generations(vp.scene_output_id),
         has_fullscreen: prepared.has_fullscreen,
         active_color_matrix: vp.active_color_matrix,
         force_full_frame,

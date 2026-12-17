@@ -44,7 +44,10 @@ pub(super) fn emit_panel_layer_items(
         dmabuf_cache: &ctx.host.dmabuf_cache,
         shm_cache: &ctx.host.shm_cache,
         buffer_commit_revs: &ctx.host.buffer_commit_revs,
-        wallpaper_slots: &ctx.host.wallpaper_slots,
+        wallpaper_slots: ctx
+            .host
+            .wallpapers
+            .slots(kylver_core::OutputId(ctx.output_id_raw)),
         cursor_generation: ctx.host.cursor_generation,
         panel_host: ctx.panel_host,
         deco_external_gens: ctx.deco_external_gens,

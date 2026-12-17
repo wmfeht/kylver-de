@@ -9,7 +9,7 @@ use kylver_gpu::{
     SceneItem, SceneQuad, SceneTextureKey, ShmTextureCache, SsdDrawItem, backdrop_blur_halo_px,
 };
 
-use super::types::{SOFTWARE_CURSOR_BUFFER_ID, WALLPAPER_BUFFER_IDS};
+use super::types::SOFTWARE_CURSOR_BUFFER_ID;
 
 pub(super) struct PlannedPanelBackdrop {
     pub(super) insert_before_item: usize,
@@ -36,7 +36,7 @@ pub(super) struct BackdropFingerprintCaches<'a> {
     pub(super) dmabuf_cache: &'a DmabufImportCache,
     pub(super) shm_cache: &'a ShmTextureCache,
     pub(super) buffer_commit_revs: &'a HashMap<ClientBufferId, u64>,
-    pub(super) wallpaper_slots: &'a [(ClientBufferId, Option<u64>); 2],
+    pub(super) wallpaper_slots: &'a [(ClientBufferId, Option<u64>)],
     pub(super) cursor_generation: u64,
     pub(super) panel_host: &'a MemfdPanelHost,
     pub(super) deco_external_gens: &'a [(u64, u64)],
@@ -361,10 +361,13 @@ fn mix_shm_buffer_key(
 ) {
     h.mix_u64(11);
     h.mix_u64(buf_id.0);
-    let rev = if buf_id == WALLPAPER_BUFFER_IDS[0] {
-        caches.wallpaper_slots[0].1.unwrap_or(0)
-    } else if buf_id == WALLPAPER_BUFFER_IDS[1] {
-        caches.wallpaper_slots[1].1.unwrap_or(0)
+    let wallpaper_rev = caches
+        .wallpaper_slots
+        .iter()
+        .find(|(id, _)| *id == buf_id)
+        .map(|(_, generation)| generation.unwrap_or(0));
+    let rev = if let Some(rev) = wallpaper_rev {
+        rev
     } else if buf_id == SOFTWARE_CURSOR_BUFFER_ID {
         caches.cursor_generation
     } else {

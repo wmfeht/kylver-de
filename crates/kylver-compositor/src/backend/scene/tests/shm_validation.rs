@@ -1,3 +1,5 @@
+use kylver_gpu::ShmPixelFormat;
+
 use super::*;
 
 fn invalid_shm_cases(valid: BufferData) -> Vec<(BufferData, usize)> {
