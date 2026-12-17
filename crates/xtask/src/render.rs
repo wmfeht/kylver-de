@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Template rendering and quoting/escaping helpers for systemd units, D-Bus activation files,
 //! and Freedesktop `.desktop` entries.
 

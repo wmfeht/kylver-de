@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{
     BINARIES, BUNDLED_ASSET_DIRS, DBUS_TEMPLATES, InstallLayout, MANAGED_MARKER, Path, Result,
     SYSTEMD_UNITS, Write,
@@ -20,6 +22,11 @@ pub(super) fn binaries(
 }
 
 pub(super) fn assets(repo_root: &Path, layout: &InstallLayout, out: &mut dyn Write) -> Result<()> {
+    writeln!(
+        out,
+        "[dry-run] Would install license and third-party notices in {}",
+        layout.license_dir.display()
+    )?;
     for (rel_src, dest_subdir) in BUNDLED_ASSET_DIRS {
         if let Some(user_config_dir) = &layout.user_config_dir {
             writeln!(

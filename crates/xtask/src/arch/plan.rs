@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Resolve a package plan once for dry runs and actual staging.
 use super::tarball::{create_git_archive_tarball, create_worktree_tarball};
 use super::{

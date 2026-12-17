@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 pub(crate) fn binaries(pkgdir: &Path) {
@@ -12,6 +14,7 @@ pub(crate) fn binaries(pkgdir: &Path) {
 }
 
 pub(crate) fn assets(pkgdir: &Path) {
+    assert_licenses(&pkgdir.join("usr/share/licenses/kylver-de"));
     // 2. All 7 asset subtrees + reference `input.toml` in <pkgdir>/usr/share/kylver/
     for (_, subdir) in BUNDLED_ASSET_DIRS {
         let dir = pkgdir.join("usr/share/kylver").join(subdir);

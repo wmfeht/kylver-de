@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::resolve_repo_root;
 use std::collections::BTreeSet;
 use std::fs;

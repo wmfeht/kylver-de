@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Arch version validation and snapshot version derivation.
 use anyhow::{Context, Result, bail};
 use std::fs;

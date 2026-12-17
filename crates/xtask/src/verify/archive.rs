@@ -1,8 +1,10 @@
+// SPDX-License-Identifier: MIT
+
 use super::plugins::{PluginKind, SyncManifestAssets, merge_plugins, parse_sync_manifest_assets};
 use super::{
     ARCH_PAM_BACKUP_PATH, ARCH_PKGNAME, REQUIRED_ARCH_DEPENDS, Runtime, validate_emojis_json,
 };
-use crate::{BINARIES, BUNDLED_ASSET_DIRS};
+use crate::{BINARIES, BUNDLED_ASSET_DIRS, LICENSE_DOCS, LICENSE_TEXTS, PACKAGE_LICENSE_DIR};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -342,6 +344,10 @@ impl<'a> Archive<'a> {
     }
 
     fn verify_assets(&self, errors: &mut Vec<String>) {
+        for name in LICENSE_DOCS {
+            let member = format!("usr/{PACKAGE_LICENSE_DIR}/{name}");
+            check_archive_regular_file(&self.entries, &member, Some("-rw-r--r--"), errors);
+        }
         check_archive_regular_file(
             &self.entries,
             "usr/share/kylver/input.toml",
@@ -352,8 +358,11 @@ impl<'a> Archive<'a> {
         if let Some(content) = self.text(emojis_member, Some("-rw-r--r--"), errors) {
             validate_emojis_json(emojis_member, &content, errors);
         }
-        for (_, dest_subdir) in BUNDLED_ASSET_DIRS {
-            let prefix = format!("usr/share/kylver/{dest_subdir}/");
+        let licenses = format!("usr/{PACKAGE_LICENSE_DIR}/{LICENSE_TEXTS}/");
+        let assets = BUNDLED_ASSET_DIRS
+            .iter()
+            .map(|(_, dir)| format!("usr/share/kylver/{dir}/"));
+        for prefix in assets.chain([licenses]) {
             let has_payload = self
                 .entries
                 .iter()

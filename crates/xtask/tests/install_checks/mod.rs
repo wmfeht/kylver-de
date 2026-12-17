@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use fixture::{RecordingSystemctl, Sandbox};
 use std::collections::BTreeMap;
 use std::fs;
@@ -20,6 +22,25 @@ pub(super) fn assert_files(root: &Path, files: &[&str]) {
     for file in files {
         let path = root.join(file);
         assert!(path.is_file(), "missing file {}", path.display());
+    }
+}
+
+fn assert_licenses(dest: &Path) {
+    let repo = repo_root();
+    let texts = fs::read_dir(repo.join("data/licenses")).expect("list license texts");
+    let docs = ["LICENSE", "THIRD_PARTY_LICENSES.md"].map(PathBuf::from);
+    for path in docs.into_iter().chain(
+        texts
+            .map(|entry| Path::new("data/licenses").join(entry.expect("license file").file_name())),
+    ) {
+        let installed = dest.join(&path);
+        assert_eq!(file_mode(&installed), MODE_DATA_FILE);
+        assert_eq!(
+            fs::read(&installed).expect("read installed license"),
+            fs::read(repo.join(&path)).expect("read original license"),
+            "license differs: {}",
+            path.display()
+        );
     }
 }
 

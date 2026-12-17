@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Hermetic `TempDir` integration tests for `crates/xtask` installation, packaging, and
 //! uninstallation workflows.
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{FORBIDDEN_BUILD_PATH_FRAGMENTS, UNEXPANDED_PLACEHOLDERS, contains_path_needle};
 use crate::{DBUS_TEMPLATES, SYSTEMD_UNITS};
 use std::path::Path;

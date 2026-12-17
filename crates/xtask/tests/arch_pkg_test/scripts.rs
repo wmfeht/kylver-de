@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Checks for the container and guest scripts and their configuration.
 
 use std::fs;

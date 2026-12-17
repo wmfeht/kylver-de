@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure-Rust installer, uninstaller, and packaging tool (`xtask`) for `kylver-de`.
 //!
 //! Replaces brittle shell scripts with a single safe-Rust binary that supports:
@@ -69,6 +71,10 @@ pub const BUNDLED_ASSET_DIRS: &[(&str, &str)] = &[
     ("data/themes", "themes"),
     ("data/emojis", "emojis"),
 ];
+
+const LICENSE_DOCS: [&str; 2] = ["LICENSE", "THIRD_PARTY_LICENSES.md"];
+const LICENSE_TEXTS: &str = "data/licenses";
+const PACKAGE_LICENSE_DIR: &str = "share/licenses/kylver-de";
 
 /// Systemd user units rendered and installed by `xtask`.
 ///
@@ -294,6 +300,7 @@ struct InstallLayout {
     install_bin_dir: PathBuf,
     runtime_bin_dir: PathBuf,
     install_kylver_data_dir: PathBuf,
+    license_dir: PathBuf,
     runtime_kylver_data_dir: PathBuf,
     applications_dir: PathBuf,
     wayland_sessions_dir: Option<PathBuf>,
@@ -320,6 +327,7 @@ impl InstallLayout {
                 install_bin_dir: staged_prefix.join("bin"),
                 runtime_bin_dir: runtime_prefix.join("bin"),
                 install_kylver_data_dir: staged_prefix.join("share/kylver"),
+                license_dir: staged_prefix.join(PACKAGE_LICENSE_DIR),
                 runtime_kylver_data_dir: runtime_prefix.join("share/kylver"),
                 applications_dir: staged_prefix.join("share/applications"),
                 wayland_sessions_dir: Some(staged_prefix.join("share/wayland-sessions")),
@@ -344,6 +352,7 @@ impl InstallLayout {
                 install_bin_dir: bin_dir.clone(),
                 runtime_bin_dir: bin_dir,
                 install_kylver_data_dir: kylver_data.clone(),
+                license_dir: kylver_data.join("licenses"),
                 runtime_kylver_data_dir: kylver_data,
                 applications_dir: data_home.join("applications"),
                 wayland_sessions_dir: None,
@@ -428,7 +437,11 @@ fn validate_binaries(source_bin_dir: &Path) -> Result<()> {
 }
 
 fn validate_asset_dirs(repo_root: &Path) -> Result<()> {
-    for (rel_src, _) in BUNDLED_ASSET_DIRS {
+    for rel_src in BUNDLED_ASSET_DIRS
+        .iter()
+        .map(|(src, _)| *src)
+        .chain([LICENSE_TEXTS])
+    {
         let src_dir = repo_root.join(rel_src);
         if !src_dir.is_dir() {
             bail!("bundled asset directory not found at {}", src_dir.display());
@@ -447,6 +460,7 @@ fn validate_templates(repo_root: &Path) -> Result<()> {
         "data/pam/kylver-lock",
     ]
     .into_iter()
+    .chain(LICENSE_DOCS)
     .chain(SYSTEMD_UNITS.iter().map(|(src, _, _)| *src))
     .chain(DBUS_TEMPLATES.iter().map(|(src, _)| *src))
     {
@@ -493,6 +507,7 @@ pub fn run_install(args: &InstallArgs, ctx: &mut TaskContext<'_>) -> Result<()> 
 
     install_binaries(&source_bin_dir, &layout, ctx)?;
     install_assets(&repo_root, &layout, ctx)?;
+    install_licenses(&repo_root, &layout.license_dir)?;
     install_desktop_entries(&repo_root, &layout, ctx)?;
     install_services(&repo_root, &layout, ctx)?;
     install_portal_config(&repo_root, &layout, ctx)?;
@@ -553,6 +568,16 @@ fn install_assets(
     )?;
     atomic_write_file(&input_toml_dst, &input_toml_bytes, MODE_DATA_FILE)?;
     Ok(())
+}
+
+fn install_licenses(repo_root: &Path, dest: &Path) -> Result<()> {
+    // Preserve the relative links in THIRD_PARTY_LICENSES.md.
+    for name in LICENSE_DOCS {
+        let src = repo_root.join(name);
+        let bytes = fs::read(&src).with_context(|| format!("read {}", src.display()))?;
+        atomic_write_file(&dest.join(name), &bytes, MODE_DATA_FILE)?;
+    }
+    atomic_sync_dir(&repo_root.join(LICENSE_TEXTS), &dest.join(LICENSE_TEXTS))
 }
 
 fn install_desktop_entries(

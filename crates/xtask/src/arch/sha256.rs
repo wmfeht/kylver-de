@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure-Rust FIPS 180-4 SHA-256.
 use anyhow::{Context, Result};
 use std::fs::File;

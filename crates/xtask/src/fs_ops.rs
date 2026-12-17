@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Safe, atomic filesystem operations and managed-file protection helpers.
 //!
 //! All file and directory writes stage content in a sibling temporary path inside the destination
