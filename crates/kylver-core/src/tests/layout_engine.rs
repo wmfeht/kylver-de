@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn shell_and_peer() -> (CompositorState, MockStatefulLayout, [WindowId; 2]) {

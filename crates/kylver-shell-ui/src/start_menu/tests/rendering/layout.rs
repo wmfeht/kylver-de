@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn home_snapshot() -> ShellSnapshot {

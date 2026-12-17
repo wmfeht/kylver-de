@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Initial workspace routing and pending maximized-state restoration for modal dialogs.
 
 use kylver_core::{Action, WindowId};

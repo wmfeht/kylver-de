@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{ContextMenuOrigin, Failure, HomeFocus, StartMenuState, TreeRowKind, ViewMode};
 
 pub(super) fn validate(s: &StartMenuState) -> Result<(), Failure> {

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 mod input;
 
 use std::path::Path;

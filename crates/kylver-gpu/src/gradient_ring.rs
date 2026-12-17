@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Safe `wgpu` SDF rounded-rect gradient-ring pipeline executed inline inside Rune's render pass
 //! via `Renderer::draw_with` (`KIND_EFFECT`) for angled linear, conic, and multi-stop (>2) border
 //! rings.

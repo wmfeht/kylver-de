@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Display backlight and asynchronous DDC/CI external monitor brightness service for
 //! `kylver-shell`.
 //!

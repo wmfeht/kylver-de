@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 use wayland_protocols::xdg::activation::v1::client::{

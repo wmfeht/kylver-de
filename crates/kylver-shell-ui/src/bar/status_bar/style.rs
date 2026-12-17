@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Responsive title sizing and theme-dependent bar chrome.
 
 use super::render::BarRenderCtx;

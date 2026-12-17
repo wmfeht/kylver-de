@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Output mapping, visible effects, panel crops and half-resolution blur scissors.
 use super::plan::sanitize_unit_f32;
 use super::{BackdropBlurRegion, MAX_BLUR_RADIUS_PX, MAX_SHADOW_RADIUS_PX, OutputTransform, Rect};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Read client keymaps and switch between virtual and physical seat keymaps.
 
 use std::{

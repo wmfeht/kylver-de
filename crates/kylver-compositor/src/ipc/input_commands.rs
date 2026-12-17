@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Live input changes and sparse input.toml updates.
 
 use kylver_core::Action;

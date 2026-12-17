@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! PipeWire default devices and node or stream volume and mute controls.
 
 use kylver_luau::{HostError, HostResult, ServiceDomain};

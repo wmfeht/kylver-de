@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Session D-Bus control plane (`org.kylver.Compositor`).
 //!
 //! Runs a lightweight single-threaded background `tokio` runtime that degrades gracefully to an

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{
     CursorState, DRM_FORMAT_ARGB8888, DamageRect, MAX_DAMAGE_RECTS, PixelFormat, VideoFormat,
     clamp_damage_rects, effective_damage_rects, ffi, spa_sys,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 /// Hardware capabilities of a KMS cursor plane (`DRM_PLANE_TYPE_CURSOR`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HardwareCursorCaps {

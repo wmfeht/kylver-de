@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Rune toolbar tracks, decoration and shadow padding.
 use super::{
     BarBackgroundMode, BarChromePalette, BarEdge, FiveZoneBarOptions, FiveZoneSlots, KylverLook,

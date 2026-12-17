@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Compositor Night Light scheduler, persisted `night_light.toml` configuration store, smooth
 //! toggle ramp, and hardware DRM CRTC CTM -> GPU shader failover arbiter.
 //!

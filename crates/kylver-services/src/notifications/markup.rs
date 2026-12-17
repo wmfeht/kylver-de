@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Safe Freedesktop v1.2 Pango/HTML body-markup parser, bounded entity decoder, strict URL
 //! validator/linkifier, and browser origin lifter.
 

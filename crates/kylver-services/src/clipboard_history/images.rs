@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{ClipboardEntry, ClipboardEntryType};
 use std::collections::HashSet;
 use std::fs;

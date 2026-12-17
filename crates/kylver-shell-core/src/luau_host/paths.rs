@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Filesystem path validation and XDG defaults.
 
 use std::fs::File;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! UPower battery & `net.hadess.PowerProfiles` D-Bus service plus 24-hour hourly battery usage
 //! history persistence (`~/.local/state/kylver/battery/usage.json`).
 

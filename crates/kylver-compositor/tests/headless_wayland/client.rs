@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 dispatch!(TestClient, wl_registry::WlRegistry, () => on_wl_registry(proxy, queue));

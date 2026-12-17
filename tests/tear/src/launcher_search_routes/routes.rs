@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{LauncherApp, direct_routes};
 use kylver_services::launcher::{
     BuiltInMenuRoute, MenuKind, MenuTree, ResolvedRoute, parse_route_input, resolve_route,

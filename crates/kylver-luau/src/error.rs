@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Error types for the sandboxed Luau plugin and shell extension runtimes.
 
 use std::path::PathBuf;

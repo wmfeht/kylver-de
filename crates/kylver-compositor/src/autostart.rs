@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Native Rust Freedesktop XDG Autostart Specification (v0.5) discovery, filtering, and
 //! non-blocking detached launcher for standalone (non-systemd) Kylver sessions.
 //!

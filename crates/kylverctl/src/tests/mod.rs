@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! End-to-end CLI invocations with temporary files and scripted IPC replies.
 
 mod input;

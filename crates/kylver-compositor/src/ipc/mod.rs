@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Compositor Unix domain socket control server (`kylver-protocol::ipc`) serving `kylverctl`
 //! directly for compositor state/actions and relaying shell commands over `kylver_shell_v1`.
 //!

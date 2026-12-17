@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Convert X11 configure requests into compositor geometry and acknowledge the result.
 
 use kylver_core::{Action, OutputId, Rect, WindowId};

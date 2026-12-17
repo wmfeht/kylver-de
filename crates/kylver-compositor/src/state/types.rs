@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Shared state types, constants, client metadata, and settings-launch helpers for [`KylverState`].
 
 use std::{

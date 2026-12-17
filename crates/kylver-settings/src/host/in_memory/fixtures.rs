@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Assemble the initial desktop and device state for a headless session.
 
 use kylver_luau::KeybindOverrides;

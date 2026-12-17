@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Core data model for Kylver's native launcher: desktop applications, open compositor windows,
 //! recent files, menu tree entries, and ranked display rows.
 

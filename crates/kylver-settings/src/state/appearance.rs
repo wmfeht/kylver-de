@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_tokens::{
     MotionOverride, SpaceOverride, SurfaceEffectsOverride, ThemeOverride, ThemeTone,
     TransparencyOverride, TypeOverride, WallpaperFit,

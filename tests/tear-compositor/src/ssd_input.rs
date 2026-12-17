@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_compositor::monitors::MonitorConfigStore;
 use kylver_compositor::ssd_input::{
     SsdCursorIcon, SsdHoverState, SsdPointerOutcome, build_ssd_window_spec_with_policy,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Record events on the capture client and bind advertised globals.
 use super::*;
 impl HandleEvent<wl_callback::WlCallback, usize> for CaptureClient {

@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- Interactive 2D canvas drag-to-arrange monitor layout map for kylver.monitor
 
 export type MonitorMode = {

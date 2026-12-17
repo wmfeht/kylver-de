@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::host::{
     DisplaysSnapshot, HostResult, KylverSettingsHost, LiveSettingsHost, NightLightSettings,
     build_night_light_commands, order_display_layout_commands,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_protocol::ipc::OutputSummary;
 
 /// Logical pixel snap threshold for [`snap_monitor_position`].

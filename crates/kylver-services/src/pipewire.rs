@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! PipeWire / WirePlumber audio service for `kylver-shell`.
 //!
 //! Provides:

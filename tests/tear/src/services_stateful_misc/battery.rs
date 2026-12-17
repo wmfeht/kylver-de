@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{FloatInput, MiscAction, MiscApp};
 use kylver_services::power::{BatteryUsageHistory, BatteryUsageSample, HourlyBatteryBucket};
 use std::collections::BTreeSet;

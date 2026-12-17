@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Merge physical and virtual modifier flags and reconcile the seat's XKB state.
 
 use std::sync::PoisonError;

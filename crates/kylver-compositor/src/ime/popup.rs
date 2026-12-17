@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Candidate popup placement, surface geometry and Wayland lifecycle.
 use super::{
     IME_POPUP_CARET_GAP_PX, ImeState, KylverState, MAX_IME_POPUPS, MAX_SURFACE_PARENT_DEPTH,

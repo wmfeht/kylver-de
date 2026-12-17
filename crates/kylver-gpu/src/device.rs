@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Single-device Vulkan (`ash`) + `wgpu-hal` + `rune::render::Gpu` host context.
 //!
 //! Opens a single Vulkan device via `wgpu_hal::vulkan::Adapter::open_with_callback` so Linux

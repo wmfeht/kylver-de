@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use kylver_services::{AutostartSource, NewAutostartSpec};
 use kylver_settings::{ExtensionHealth, SingleInstanceServer, try_focus_existing_at};

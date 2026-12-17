@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn seed_pipewire(hub: &ServiceHub) {

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Public catalog of live Wayland outputs and foreign toplevels.
 use super::*;
 

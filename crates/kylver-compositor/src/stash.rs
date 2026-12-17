@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Hybrid Window Stash suspension engine (`WaylandSuspended` + `systemd --user`
 //! `FreezeUnit`/`ThawUnit`).
 //!

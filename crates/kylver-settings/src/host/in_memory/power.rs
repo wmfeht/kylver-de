@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::host::{HostResult, InMemorySettingsHost, PowerLockSnapshot, trait_def};
 pub(in crate::host) fn load_power_lock(host: &InMemorySettingsHost) -> PowerLockSnapshot {
     let g = host.lock();

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Network & VPN page — active connection telemetry, wired Ethernet links, Wi-Fi radio &
 //! access points with inline masked passphrase entry, saved NetworkManager profiles, and VPN /
 //! WireGuard connection toggles.

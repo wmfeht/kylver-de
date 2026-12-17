@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{
     AcquireSyncHandle, BatchCompletion, ExplicitSyncPool, GpuError, ReleaseSyncHandle, SlotToken,
     VulkanHostContext, WGPU_ACQUIRE_WAIT_STAGE_MASK, WgpuSyncSubmitResult,

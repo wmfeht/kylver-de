@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Dispatch on readiness or service deadlines, independently of the nested frame clock.
 
 mod schedule;

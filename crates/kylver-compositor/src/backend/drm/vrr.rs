@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! DRM Variable Refresh Rate (`vrr_capable` / `VRR_ENABLED`) state machine and commit fallback.
 
 use kylver_protocol::ipc::VrrMode;

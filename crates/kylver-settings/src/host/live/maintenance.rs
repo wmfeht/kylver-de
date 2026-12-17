@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::host::{
     HostResult, KylverSettingsHost, LiveSettingsHost, LuauConfigEntry, SettingsDiagnostics,
     copy_theme_file_on_edit, format_theme_display_name,

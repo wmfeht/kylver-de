@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Global multi-workspace uniform-square window overview state, multi-tier fuzzy matcher,
 //! ghost app ranking, and pure zero-reflow geometry computation.
 //!

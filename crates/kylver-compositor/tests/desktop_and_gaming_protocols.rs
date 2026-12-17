@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! End-to-end integration tests for desktop & gaming Wayland protocols:
 //! - `xdg_toplevel` `set_maximized` / `unset_maximized` round-trip, usable-area geometry & floating
 //!   geometry restoration

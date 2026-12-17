@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Dynamic system Nerd Font discovery, Rune font registration, and CSS font-family stack helpers.
 //!
 //! Rune intentionally skips Private Use Area (`U+E000..=U+F8FF`, `U+F0000..=U+10FFFF`) codepoints

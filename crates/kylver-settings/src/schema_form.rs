@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Shared RuneShell [`SettingFieldSchema`] native control renderer.
 //!
 //! Renders declarative `[[settings_schema]]` fields (`Bool`, `Int`, `Float`, `Enum`, `String`,

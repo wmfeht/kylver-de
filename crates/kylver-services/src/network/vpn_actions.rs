@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! VPN selection, activation and authorization fallback.
 
 use super::{

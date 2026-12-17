@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Focus cycling, directional spatial navigation, directional move fallback, and `SwapMaster`.
 
 use crate::geometry::{Rect, WindowId};

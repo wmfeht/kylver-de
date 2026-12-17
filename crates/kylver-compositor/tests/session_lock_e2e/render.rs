@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Stage B readback and pixel checks for the same output across lock transitions.
 
 use std::ops::Range;

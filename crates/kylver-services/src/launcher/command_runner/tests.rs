@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use crate::launcher::LauncherSnapshot;
 use crate::launcher::model::{AppBadge, LauncherActionKind, MenuKind, RowSection};

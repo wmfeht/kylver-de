@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::collections::BTreeMap;
 
 use mlua::{Function, Lua, Table, Value};

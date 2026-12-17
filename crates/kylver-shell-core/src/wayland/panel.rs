@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Panel surface identity, ring submission, and resource teardown.
 
 use std::os::fd::BorrowedFd;

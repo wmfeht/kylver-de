@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Zero-copy Direct Scanout fast path, multi-plane overlay panel promotion, and asynchronous
 //! tearing page-flip submission.
 

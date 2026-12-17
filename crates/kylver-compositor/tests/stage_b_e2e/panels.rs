@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Real Rune frames submitted to the shell protocol through a memfd ring.
 
 use std::os::fd::AsFd;

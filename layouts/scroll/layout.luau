@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 
 -- Bundled `kylver.scroll` stateful Niri-parity horizontal scrolling layout plugin.
 -- Maintains per-workspace columns, per-column widths, vertical stacks, per-window heights,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Reconcile per-app mutes with live toasts and Notification Center history.
 
 use std::collections::BTreeSet;

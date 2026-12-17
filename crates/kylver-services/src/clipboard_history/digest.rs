@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 const K: [u32; 64] = [
     0x428a_2f98,
     0x7137_4491,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Rune view state, callbacks and the default lock screen.
 
 use std::sync::Arc;

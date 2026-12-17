@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! One Stage B pass: drain readbacks, honor the lock, then capture in presentation order.
 
 use super::{

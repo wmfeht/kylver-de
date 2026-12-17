@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 // Zero-copy GPU-to-DMA-BUF capture blit shader.
 //
 // Copies a validated pixel crop rectangle from a composited 2D scene texture into a

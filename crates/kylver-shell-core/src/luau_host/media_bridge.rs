@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Playback control, seeking and position reporting.
 
 use std::future::Future;

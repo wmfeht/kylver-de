@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Hit testing and symmetric press/release routing for server-side decorations.
 
 use super::{BTN_LEFT, NestedEventOutcome};

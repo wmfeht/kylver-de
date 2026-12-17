@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Build the ffmpeg command in input, filter, codec and output order.
 
 use kylver_protocol::ipc::CaptureAudioMode;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Synchronize enabled extensions before delivering their settings.
 
 use kylver_luau::{ExtensionManager, ExtensionStatus};

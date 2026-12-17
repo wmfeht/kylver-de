@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::time::Instant;
 
 use kylver_core::{

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Anchored Luau popup panel surface ([`LuauPanelSurface`]) and non-interactive HUD / OSD
 //! overlay surface ([`LuauHudSurface`]).
 

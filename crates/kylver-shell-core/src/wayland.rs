@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! `wayland-client` + `xkbcommon` client plumbing for `kylver_shell_v1`.
 //!
 //! Connects automatically via `WAYLAND_SOCKET` (trusted pre-connected FD from `kylver`) or

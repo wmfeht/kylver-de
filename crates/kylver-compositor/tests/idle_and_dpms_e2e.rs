@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! End-to-end integration test suite for `ext-idle-notify-v1` (v2), `zwp_idle_inhibit_manager_v1`
 //! workspace-scoped inhibition, DPMS off/on + wake-on-input, and `SleepInhibitCoordinator` /
 //! `LogindBridge` pre-suspend lock readiness gating.

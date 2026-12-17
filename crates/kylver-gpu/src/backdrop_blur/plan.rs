@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Build the uniform batch and retain transient scene bindings through pass encoding.
 use bytemuck::{Pod, Zeroable};
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use kylver_protocol::shm_ring::ShmRingReader;
 use kylver_shell_core::{ComponentPanelDriver, PanelRole, SurfaceLayer};

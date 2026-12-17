@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Typed application client, including the xdg-shell window and its backing store.
 use kylver_compositor::{focus::FocusTarget, state::ClientState, xwayland::ManagedWindow};
 use kylver_core::{Action, Rect, WindowId};

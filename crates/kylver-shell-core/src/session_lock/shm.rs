@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! wl_shm buffer ownership, retirement and reuse.
 
 use std::io::{Seek, SeekFrom, Write};

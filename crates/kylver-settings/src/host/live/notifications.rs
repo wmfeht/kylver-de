@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::host::{HostResult, LiveSettingsHost, NotificationsRuntimeStatus};
 pub(in crate::host) fn notifications_status(host: &LiveSettingsHost) -> NotificationsRuntimeStatus {
     host.shell_snapshot("notifications-status")

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Thin hover-expanding scrollbars for Rune scroll viewports, styled from [`KylverLook`].
 //!
 //! Renders a sleek `4px` resting scrollbar that expands smoothly on pointer hover or thumb drag to

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 pub(super) fn is_within_snapshot_limit(json: &serde_json::Value) -> bool {

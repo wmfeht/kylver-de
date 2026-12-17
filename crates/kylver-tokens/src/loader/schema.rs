@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Sparse TOML schema and roundness decoding.
 use super::*;
 use crate::tokens::{MAX_ROUNDNESS, MIN_ROUNDNESS};

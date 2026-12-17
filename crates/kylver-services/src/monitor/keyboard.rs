@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 /// Reads the current keyboard LED backlight status from `/sys/class/leds/*kbd_backlight`.

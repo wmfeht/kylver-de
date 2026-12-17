@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Back-to-front scene descriptions and borrowed resource inputs.
 
 use std::fmt;

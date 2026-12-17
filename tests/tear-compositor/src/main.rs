@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 mod capture;
 mod ctm;
 mod direct_scanout;

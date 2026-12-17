@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Reusable Kylver panel UI primitives built on [`KylverLook`] and Rune.
 //!
 //! Provides WCAG-contrast-checked panel frames, hero headers, section dividers, interactive menu

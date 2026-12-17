@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Interactive pointer grab, resize edge, stash suspension, and overview close mode state types.
 
 use std::collections::BTreeMap;

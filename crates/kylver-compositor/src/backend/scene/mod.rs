@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Unified Stage B single-pass Vulkan/`wgpu` scene host, buffer synchronization, frosted-glass
 //! backdrop blur scheduling, in-compositor Rune SSD integration, and Direct Scanout evaluation.
 //!

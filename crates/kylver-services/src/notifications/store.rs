@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Notification state engine: active toast queue, replacement/dedup, hover-pauseable expiry
 //! timers, bounded history ring buffer, and atomic `0600` persistence.
 

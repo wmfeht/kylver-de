@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Stage 1 frosted panel backdrop planning and Stage 2 interleaved `SceneCompositor` +
 //! `BackdropBlurPipeline` multi-pass encoding.
 

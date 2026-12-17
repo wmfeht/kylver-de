@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Live `notify` filesystem watcher for layered config files (`theme.toml`, `input.toml`,
 //! `keybinds.toml`, `layouts.toml`, `shell.toml`) and `themes/*.toml` hot-reloads in
 //! `kylver-compositor`.

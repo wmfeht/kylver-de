@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Filesystem checks and publication of the control socket.
 
 use std::io::{self, ErrorKind};

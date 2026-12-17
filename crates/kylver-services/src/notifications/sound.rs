@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Optional non-blocking notification alert chime playback with rate-limiting and hint validation.
 
 use std::fs;

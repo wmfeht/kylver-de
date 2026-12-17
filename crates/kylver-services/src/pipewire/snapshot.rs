@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Audio graph, signal levels and snapshot construction.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;

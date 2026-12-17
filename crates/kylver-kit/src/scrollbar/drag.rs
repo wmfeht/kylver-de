@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Thumb grabs, track jumps, and instant scrolling during a drag.
 
 use std::time::Duration;

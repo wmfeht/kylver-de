@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Audio settings, optimistic offline updates and bounded test-sound playback.
 
 use std::os::unix::process::CommandExt;

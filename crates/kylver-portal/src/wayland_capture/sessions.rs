@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Continuous session commands and retry deadlines.
 use super::*;
 

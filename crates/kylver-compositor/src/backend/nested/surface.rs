@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Nested swapchain configuration, acquisition policy and surface lifetime.
 
 use kylver_gpu::{GpuError, VulkanHostContext};

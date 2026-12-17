@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::path::Path;
 
 use kylver_core::{Action, ReconciledWindow, Rect, Size, WindowId};

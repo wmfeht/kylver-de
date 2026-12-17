@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{keyed_group_card, mono_pill};
 use crate::controls::{
     BadgeTone, badge_pill, icon_button, row_desc_font, row_title_font, small_medium_font,

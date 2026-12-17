@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::sync::{Arc, Mutex};
 
 use kylver_kit::{fonts::active_nerd_font_family, icons::IconName, look::KylverLook};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure Elm-style `(State, Action) -> (DesiredState, Effects[])` compositor reducer.
 
 mod ctx;

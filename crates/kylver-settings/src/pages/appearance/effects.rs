@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_kit::KylverLook;
 use kylver_tokens::{MotionOverride, SurfaceEffectsOverride, TransparencyOverride};
 use rune::{El, Tx};

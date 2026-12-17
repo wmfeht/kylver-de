@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 // ---------------------------------------------------------------------------
 // Safe raw wire client for `zwlr_data_control_manager_v1` (no `unsafe`)

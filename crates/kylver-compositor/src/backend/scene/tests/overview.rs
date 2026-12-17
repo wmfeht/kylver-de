@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_core::{CloseOverviewMode, OutputCoreState, OutputInsets, OverviewItemId, reduce};
 use kylver_protocol::ipc::AppCatalogWireEntry;
 

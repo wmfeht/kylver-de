@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Theme token and summary views.
 
 use std::fmt::Write as _;

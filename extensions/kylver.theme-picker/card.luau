@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.theme-picker/card.luau
 -- Theme carousel card: 76% cover-fit preview wallpaper (or procedural mini-desktop
 -- palette poster fallback) + subtle bottom vignette + active checkmark pill +

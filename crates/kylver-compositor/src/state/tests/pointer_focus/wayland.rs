@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Socket-backed Wayland fixtures shared by the input scenarios.
 
 use super::*;

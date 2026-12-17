@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Shared mock state. Each service owns its snapshots and mutations.
 use kylver_luau::{HostResult, ServiceDomain, UiCommand};
 use serde_json::{Value, json};

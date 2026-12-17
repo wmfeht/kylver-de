@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Sandboxed `.luau` external theme & settings sync plugin loader, pure reducer evaluator, and
 //! layered multi-directory discovery.
 

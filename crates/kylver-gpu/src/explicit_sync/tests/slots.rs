@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{AcquireOutcome, GpuError, SemaphorePoolTracker, SlotToken};
 
 pub(super) fn assert_tracker_counts(

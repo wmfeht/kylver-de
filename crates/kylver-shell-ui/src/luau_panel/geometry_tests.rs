@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::tests::load_panels;
 use super::*;
 use kylver_services::ServiceHub;

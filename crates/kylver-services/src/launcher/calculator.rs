@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure-Rust inline calculator expression evaluator and launcher [`SearchProvider`].
 //!
 //! Evaluates arithmetic, scientific functions, radix literals (`0x`, `0b`, `0o`), percentage

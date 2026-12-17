@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Monitor configuration and night light.
 
 use kylver_protocol::ipc::{ControlResponse, MonitorCommand, NightLightCommand, OutputSummary};

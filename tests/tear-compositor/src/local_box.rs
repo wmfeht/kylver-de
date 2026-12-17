@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::any::Any;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Mutex, mpsc};

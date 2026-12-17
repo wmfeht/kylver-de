@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Modal, popout, tooltip and capture actions.
 
 use std::time::Instant;

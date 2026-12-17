@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure hardware cursor plane planning, atomic cursor-only motion commits, and cursor theme sync.
 
 use kylver_core::{OutputId, Rect};

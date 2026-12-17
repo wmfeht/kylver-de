@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Query editing, command completion and ranked provider results.
 
 use std::collections::BTreeMap;

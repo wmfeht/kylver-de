@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{Decoded, Item, add_plan_bytes, extract_strict_sequence, json::JsonDecoder};
 use crate::{
     sync_manifest::{MAX_COMMAND_ARGS, SyncSignalKind},

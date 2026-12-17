@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::super::{
     CLOCK_MONOTONIC_ID, CLOCK_REALTIME_ID, DrmContentTypeController, DrmContentTypeEnumValues,
     DrmPrimaryPlaneAsyncProps, compose_presentation_flags, compute_presentation_refresh,

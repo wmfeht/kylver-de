@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{MiscAction, MiscApp};
 use kylver_services::icon_lookup::{XdgIconCache, is_symbolic_icon};
 use std::fs;

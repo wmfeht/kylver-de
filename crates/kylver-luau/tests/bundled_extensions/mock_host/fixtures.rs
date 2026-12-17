@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::MockHostState;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

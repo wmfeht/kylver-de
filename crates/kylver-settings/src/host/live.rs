@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Service paths, disk stores and IPC shared across live settings domains.
 
 use kylver_kit::ShellFonts;

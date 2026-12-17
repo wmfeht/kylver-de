@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 // ---------------------------------------------------------------------------
 // `xdg_activation_v1` client harness

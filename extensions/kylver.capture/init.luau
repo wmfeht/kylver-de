@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.capture
 -- Native Kylver screen & video capture bar widget + quick-controls popup panel.
 --

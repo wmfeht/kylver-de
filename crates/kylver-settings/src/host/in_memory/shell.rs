@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::host::{HostResult, InMemorySettingsHost, PinnedItemSummary};
 use kylver_services::ShellConfig;
 use kylver_tokens::ThemeTone;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! PipeWire video stream engine and SPA pod/metadata plumbing for `kylver-portal`.
 //!
 //! Runs a dedicated `pw-screencast` OS thread hosting `pipewire::main_loop::MainLoop`,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! End-to-end multi-monitor, fractional scaling, output management, gamma control, Night Light
 //! arbitration, and Stage B `llvmpipe` pixel verification integration suite (WP-03-8).
 //!

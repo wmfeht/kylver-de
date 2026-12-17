@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Wayland client surface buffer synchronization (DMA-BUF, `wl_shm`, and single-pixel buffers).
 
 use std::collections::HashSet;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure safe-Rust EDID v1.3 / v1.4 base-block parser for monitor identification and physical size.
 //!
 //! Extracts manufacturer PNP ID, product name (`0xFC`), serial string (`0xFF`), alphanumeric ASCII

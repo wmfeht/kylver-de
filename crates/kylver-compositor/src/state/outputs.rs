@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Multi-output lifecycle, reconfiguration, and panel/core output synchronization on
 //! [`KylverState`].
 

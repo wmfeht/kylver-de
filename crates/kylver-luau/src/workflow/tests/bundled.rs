@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_core::{
     AudioAction, BrightnessAction, BrightnessTarget, MediaAction, NotificationAction,
 };

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! CPU-side Rune overview filter bar and empty-state HUD pill compiler helpers.
 //!
 //! Builds declarative Rune [`El`] trees styled from [`kylver_kit::KylverLook`] tokens and

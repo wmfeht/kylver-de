@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Workspace summaries, layout selection, master ratio bounds, and size-hint clamping on
 //! [`CompositorState`].
 

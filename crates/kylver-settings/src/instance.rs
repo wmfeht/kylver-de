@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Single-instance Unix domain socket coordination for `kylver-settings`.
 //!
 //! Ensures all launch vectors (`kylver-settings [page]`, `kylverctl settings`, `Mod+Comma`,

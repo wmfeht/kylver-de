@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Mapping, registration and teardown of X11 toplevels and override-redirect popups.
 
 use kylver_core::{Action, WindowId};

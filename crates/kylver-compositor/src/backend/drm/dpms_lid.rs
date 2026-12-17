@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! DRM DPMS power transitions, lid-switch/logind handling, VT-return lock policy, wait timeout
 //! calculation, locked-frame readiness gate, and hardware power/sleep key classification.
 

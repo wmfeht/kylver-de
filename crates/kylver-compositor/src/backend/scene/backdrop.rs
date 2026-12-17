@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Frosted-glass panel backdrop bounds, logical AABB intersection, and dirty-region fingerprinting.
 
 use std::collections::HashMap;

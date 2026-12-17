@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Kylver-native wallpaper discovery, fit modes, and per-theme persistent selection state.
 
 use std::collections::{BTreeMap, HashSet};

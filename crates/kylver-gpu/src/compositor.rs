@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Single-pass `wgpu` scene compositor (`SceneCompositor`), Smithay-free scene IR, analytical
 //! rounded-rectangle SDF clipping, full 2D [`kylver_core::WindowPose`] transforms, and integrated in-compositor
 //! Rune SSD rendering.

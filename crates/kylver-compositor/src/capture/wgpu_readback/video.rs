@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Nonblocking recording queue, pacing and readback-to-session matching.
 
 use super::super::ActiveRecording;

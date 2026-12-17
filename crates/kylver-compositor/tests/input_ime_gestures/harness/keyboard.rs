@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Decode wl_keyboard events against the keymap the client actually received.
 use std::{fs::File, io::Read, os::fd::OwnedFd};
 

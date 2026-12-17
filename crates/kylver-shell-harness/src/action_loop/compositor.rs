@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Local compositor transitions. A missing target can suppress snapshot publication.
 
 use kylver_protocol::ipc::{

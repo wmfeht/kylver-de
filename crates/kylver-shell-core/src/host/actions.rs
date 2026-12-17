@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Dispatch shell actions and apply compositor, hardware and launcher preferences.
 
 use crate::surface::{KeyboardMode, ShellAction};

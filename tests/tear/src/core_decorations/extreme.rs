@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::sanitized::verify_spec_sanitized;
 use kylver_core::{
     BorderDashSpec, BorderGradientSpec, BorderLayerSpec, BorderPaint, BorderPlacement,

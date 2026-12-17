@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Headless Rune test and visual development harness for Kylver's status bar, built-in shell
 //! overlays, and bundled Luau widgets.
 //!

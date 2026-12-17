@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Session bus registration and shutdown for the picker.
 use super::*;
 use std::time::Duration;

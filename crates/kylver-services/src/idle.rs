@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Idle inhibition, 4-stage dim/DPMS/lock/suspend state machine, and
 //! `org.freedesktop.ScreenSaver` D-Bus service for `kylver-shell`.
 //!

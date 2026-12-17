@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Spring pose animation ticks, Luau window decoration synchronization, and visual-pose hit
 //! testing on [`KylverState`].
 

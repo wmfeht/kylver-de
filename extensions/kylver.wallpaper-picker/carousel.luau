@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.wallpaper-picker/carousel.luau
 -- Pure widescreen 16:9 depth coverflow carousel + matched dot rail.
 

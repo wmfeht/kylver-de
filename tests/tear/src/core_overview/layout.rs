@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::OverviewApp;
 use kylver_core::{
     OverviewCardGeometry, OverviewLayout, Rect, WindowId, WindowPose, compute_overview_poses,

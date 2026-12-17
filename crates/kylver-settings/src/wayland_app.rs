@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! GPU-free Wayland `xdg_toplevel` host backed by `kylver_rune_surface_v1`,
 //! [`kylver_shell_core::CpuPanelRuntime`], `calloop`, and `xkbcommon`.
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Wallpaper, Overview v2 chrome/cards/HUDs, visual bell, IME popups, DnD icon, and pointer cursor
 //! scene item emitters for Stage B frame composition.
 

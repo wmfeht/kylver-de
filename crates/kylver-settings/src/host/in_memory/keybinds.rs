@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::host::{
     HostResult, InMemorySettingsHost, KeybindEntry, resolve_keybind_entries, trait_def,
 };

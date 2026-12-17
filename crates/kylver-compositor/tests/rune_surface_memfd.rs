@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Headless end-to-end Wayland integration tests for the unprivileged
 //! `kylver_rune_surface_v1` `memfd` window bridge.
 

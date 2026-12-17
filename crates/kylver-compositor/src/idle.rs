@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Compositor `ext-idle-notify-v1` (v2) server runtime and `zwp_idle_inhibit_manager_v1`
 //! inhibition tracking.
 //!

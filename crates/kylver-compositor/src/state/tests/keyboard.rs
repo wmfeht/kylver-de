@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::gestures::GestClient;
 use super::*;
 use smithay::backend::input::TouchSlot;

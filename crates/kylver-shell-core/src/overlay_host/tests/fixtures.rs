@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 pub(super) fn clock_anchor(monitor: &str, id: u32, x: f32, width: f32) -> BarWidgetAnchor {

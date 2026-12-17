@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Detect browser notifications and lift the leading origin line.
 
 use super::url::extract_host_from_url;

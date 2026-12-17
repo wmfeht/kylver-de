@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_protocol::ipc::{
     CaptureStatusSnapshot, CompositorSnapshot, OutputSummary, OverviewAction, PanelSummary,
     WindowSummary, WorkspaceSnapshot,

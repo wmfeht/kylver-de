@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Out-of-process `kylver-shell` panel and `kylver_rune_surface_v1` memfd synchronization and draw specs.
 
 use kylver_core::{OutputCoreState, OutputId, Rect};

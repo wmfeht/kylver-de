@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.emojis/init.luau
 -- 480px framed-card Emoji Picker modal with live cross-category search,
 -- canonical CLDR category tabs, atomic recents persistence, 2D grid navigation,

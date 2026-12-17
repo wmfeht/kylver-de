@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Route seat input to panel drivers and coordinate keyboard, hover and IME focus.
 
 use std::time::{Duration, Instant};

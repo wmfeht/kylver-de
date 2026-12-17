@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::super::{DISABLED_OPACITY, compact_font, control_border, icon_button, panel_border};
 use super::{EPSILON, KNOB, Range, SLIDER_WIDTH, SliderAction, SliderFieldState};
 use crate::state::SettingsState;

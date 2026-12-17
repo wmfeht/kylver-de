@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Reusable bounded async/non-blocking I/O helpers for `kylver-shell` and Luau extensions:
 //! HTTP (`ureq` on `spawn_blocking` with TTL disk caching and size bounds), child processes
 //! (stdin + timeout + detached spawn), binary-safe TCP & Unix socket pools with background

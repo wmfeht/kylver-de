@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{access_point_matches, format_band_label, keyed_group_card};
 use crate::controls::{
     BadgeTone, RowSpec, action_button, badge_pill, compact_font, control_border, icon_button,

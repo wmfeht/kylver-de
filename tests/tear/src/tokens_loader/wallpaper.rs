@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{FitChoice, TokensAction, TokensApp};
 use kylver_tokens::{
     ThemeWallpaperSelection, WallpaperEntry, WallpaperFit, WallpaperState,

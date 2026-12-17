@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Page 7: Displays & Color — multi-monitor arrangement canvas with snapping & quick alignment,
 //! 15-second revert safety banner, mode/scale/rotation/mirroring controls, internal backlight &
 //! external DDC/CI brightness, and Night Light color temperature & scheduling.

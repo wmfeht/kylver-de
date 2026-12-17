@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Headless end-to-end Wayland integration tests against the real Smithay compositor.
 
 use std::{

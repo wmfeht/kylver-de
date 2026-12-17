@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! End-to-end integration tests for compositor screen/video capture IPC, `kylver_shell_v1`
 //! `capture_event` delivery, and `zwlr_screencopy_manager_v1` global advertisement + `grim`
 //! compatibility against a live headless `kylver` compositor.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_luau::{HostError, HostResult};
 use serde_json::{Value, json};
 

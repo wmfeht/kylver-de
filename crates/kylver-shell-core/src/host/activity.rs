@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Publish normalized media activity once all three services have reported.
 
 use kylver_protocol::ipc::ActivitySnapshot;

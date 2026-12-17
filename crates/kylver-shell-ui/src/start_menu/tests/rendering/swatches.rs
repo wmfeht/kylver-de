@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use crate::luau_renderer::parse_hex_color;
 use kylver_services::{ServicePaths, ThemePaletteSummary};

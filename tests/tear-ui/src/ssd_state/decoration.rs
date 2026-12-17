@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{SsdAction, SsdApp};
 use kylver_core::{
     BorderDashSpec, BorderGradientSpec, BorderLayerSpec, BorderPaint, BorderWidths, ColorRef,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Exercise XWM requests against a private headless XWayland server.
 use std::time::{Duration, Instant};
 

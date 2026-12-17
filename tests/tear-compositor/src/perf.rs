@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::time::{Duration, Instant};
 
 use kylver_compositor::perf::{PerfMonitor, parse_proc_stat_cpu_ticks};

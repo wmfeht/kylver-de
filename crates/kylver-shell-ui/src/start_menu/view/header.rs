@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_kit::icons::IconName;
 use kylver_kit::look::KylverLook;
 use kylver_services::LauncherLayout;

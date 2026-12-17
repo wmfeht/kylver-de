@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Host DPI, logical geometry and color policy for the nested output.
 
 use crate::{

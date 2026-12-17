@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! CPU-only Rune Server-Side Decoration (SSD) instance builder and per-window dirty cache.
 //!
 //! [`SsdSceneBuilder`] runs a single shared [`rune::Runtime`] configured with

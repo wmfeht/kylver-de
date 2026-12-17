@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 pub(super) fn assert_footer_buttons(children: &[ViewNode]) {

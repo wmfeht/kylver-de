@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Real two-process end-to-end integration tests:
 //! `kylver-compositor` (`spawn_headless`) + spawned out-of-process GPU-free `kylver-shell`
 //! connected via `WAYLAND_SOCKET` (`spawn_trusted_shell`) + control IPC (`kylver-protocol::ipc`)

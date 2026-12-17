@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Wayland `xdg_toplevel` lifecycle (register, unmanage, null-buffer unmap), surface-root
 //! resolution, and window focus/usable-rect helpers on [`KylverState`].
 

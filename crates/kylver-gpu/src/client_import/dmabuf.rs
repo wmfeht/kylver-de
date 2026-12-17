@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 /// Imports a client Linux DMA-BUF into `ctx` via `VK_EXT_external_memory_dma_buf` +

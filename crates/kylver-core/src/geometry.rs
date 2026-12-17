@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Core compositor geometry, workspace count bounds, window pose transforms, and size hints.
 
 use crate::layout_contract::TabStripSpec;

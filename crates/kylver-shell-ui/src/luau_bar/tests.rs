@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_luau::NoopHostBridge;
 use kylver_services::ServiceHub;
 use kylver_shell_core::{ComponentPanelDriver, PanelDriver};

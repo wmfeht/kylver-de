@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.network
 -- Native NetworkManager connectivity bar indicator and Wi-Fi / VPN panel.
 

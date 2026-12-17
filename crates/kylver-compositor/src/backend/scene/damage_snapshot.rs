@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Per-output Stage B scene damage snapshot builder summarizing every composited layer for
 //! incremental KMS `FB_DAMAGE_CLIPS` and GPU scissor-clipped partial compositing.
 

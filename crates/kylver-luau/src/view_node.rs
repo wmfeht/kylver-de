@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure-Rust declarative UI intermediate representation ([`ViewNode`]) lowered from Luau `ui.*`
 //! constructors.
 

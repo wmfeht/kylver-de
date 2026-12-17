@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure surface geometry, bounding box, `xdg_surface::set_window_geometry` clamping, window
 //! metadata, and size-hints helpers.
 

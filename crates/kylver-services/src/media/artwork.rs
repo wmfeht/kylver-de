@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Bounded artwork downloads, validation and cache resolution.
 use super::{MediaService, MediaState};
 use crate::config::{kylver_cache_dir, write_file_atomic};

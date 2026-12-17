@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Route identity, breadcrumb history, and Home folder navigation.
 
 use kylver_services::launcher::{BuiltInMenuRoute, MenuTree, ResolvedRoute};

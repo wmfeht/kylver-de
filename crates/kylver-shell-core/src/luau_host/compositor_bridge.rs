@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Compositor snapshots, workspace and window commands, and input layout changes.
 
 use kylver_luau::{BUILTIN_KEYBINDS, HostError, HostResult, KeybindOverrides, ServiceDomain};

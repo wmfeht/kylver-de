@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Integration tests for the bundled Niri-parity `kylver.scroll` stateful Luau layout plugin
 //! driven end-to-end through [`LayoutPluginRegistry`] and [`kylver_core::reduce_with_layout`].
 

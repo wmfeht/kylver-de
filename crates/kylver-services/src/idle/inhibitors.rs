@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 /// Session D-Bus `org.freedesktop.ScreenSaver` object server interface backed by a shared

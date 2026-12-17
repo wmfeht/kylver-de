@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 
 -- Default `kylver.master` layout plugin.
 -- Places the primary tiled window in the left master column (`ctx.master_ratio`), stacks remaining

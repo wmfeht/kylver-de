@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Shell extension manifest schema (`manifest.toml`), capability declarations, modal
 //! specifications, and declarative settings schemas.
 

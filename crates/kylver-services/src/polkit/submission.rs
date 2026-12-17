@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::sync::atomic::Ordering;
 
 use tokio::sync::oneshot;

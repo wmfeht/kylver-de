@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{EPSILON, Range};
 use crate::state::SettingsState;
 use rune::Tx;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Capture scheduling queries and status snapshots.
 
 use super::CaptureManager;

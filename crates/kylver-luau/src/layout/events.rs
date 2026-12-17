@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 pub(super) fn build_layout_event(lua: &Lua, event: &LayoutEvent) -> mlua::Result<Table> {

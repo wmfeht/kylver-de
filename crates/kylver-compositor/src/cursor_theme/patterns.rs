@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Built-in fallback cursor outlines. Each X marks a dark edge pixel.
 
 use super::CursorSprite;

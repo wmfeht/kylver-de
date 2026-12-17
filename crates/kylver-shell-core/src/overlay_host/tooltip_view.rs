@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_tokens::SemanticTokens;
 
 use super::typography::sanitize_tooltip_font_family;

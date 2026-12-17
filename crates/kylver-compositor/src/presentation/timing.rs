@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use smithay::{
     backend::drm::{DrmEventMetadata, DrmEventTime as DrmTime},
     reexports::drm::{Device as BasicDrmDevice, DriverCapability},

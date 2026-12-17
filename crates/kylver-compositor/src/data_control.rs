@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Data-control Wayland protocols (`ext-data-control-v1` and `zwlr_data_control_v1`),
 //! bounded compositor-side clipboard persistence with strict `x-kde-passwordManagerHint`
 //! zero-secret-leakage enforcement, and direct compositor clipboard publication.

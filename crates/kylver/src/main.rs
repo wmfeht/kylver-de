@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Thin binary entrypoint for the `kylver` Wayland compositor.
 
 use std::path::PathBuf;

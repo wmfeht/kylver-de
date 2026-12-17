@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! XKB keymaps, modifier state, and keyboard dispatch.
 
 use std::fs::File;

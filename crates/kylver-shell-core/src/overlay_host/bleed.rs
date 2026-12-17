@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{BarEdge, LogicalRect};
 use crate::surface::{DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH};
 

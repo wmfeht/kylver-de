@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::{fs, path::Path};
 
 use kylver_core::{LidCloseAction, PowerButtonAction};

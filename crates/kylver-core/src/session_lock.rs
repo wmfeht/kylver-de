@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure session lock phase, display power management (DPMS), and hardware switch policy types.
 
 use serde::{Deserialize, Serialize};

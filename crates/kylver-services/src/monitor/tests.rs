@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 mod backlights;
 mod detection;
 mod providers;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::FixtureProfile;
 use kylver_services::ServiceHub;
 use kylver_services::notifications::{IncomingNotification, NotificationUrgency};

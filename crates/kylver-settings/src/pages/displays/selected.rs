@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 /// Quick-pick fractional scale presets (`scale_120`, label) shown above the fine-grained scale

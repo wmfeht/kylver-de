@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Revalidate each output before copying to a client SHM or DMA-BUF destination.
 
 use super::super::{

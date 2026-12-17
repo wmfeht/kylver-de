@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::tone_label;
 use crate::controls::{
     BadgeTone, action_button, badge_pill, card_surface, mono_font, panel_border, row_desc_font,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::{io::Write as _, os::fd::AsFd as _, path::Path};
 
 use kylver_core::{OutputCoreState, OutputInsets, reduce};

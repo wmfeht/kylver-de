@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::ServiceError;
 use kylver_protocol::ipc::{SyncTargetMode, SyncToneOverride};
 use kylver_tokens::ThemeTone;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Shell component adapter and conversion to the stateful Rune driver.
 
 use std::collections::HashMap;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{
     DISABLED_OPACITY, card_surface, panel_border, row_desc_font, row_title_font,
     section_heading_font, switch_control,

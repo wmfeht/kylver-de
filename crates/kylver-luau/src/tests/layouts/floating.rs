@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use kylver_core::{DEFAULT_MASTER_RATIO, DecorationStyle, OutputCoreState, OutputId, OutputInsets};
 

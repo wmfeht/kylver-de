@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 pub(super) mod backend;
 
 use super::pointer_focus::wayland::{

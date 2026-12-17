@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{category_matches, sync_editor_target, tone_label};
 use crate::controls::{
     OwnedSegmentChoice, PickHandler, RowSpec, action_button, group_card, mono_font, option_row,

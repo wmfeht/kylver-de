@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! End-to-end session lifecycle integration tests for `kylver` and `kylver-shell`.
 //!
 //! Covers:

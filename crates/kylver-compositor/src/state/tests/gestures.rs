@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::pointer_focus::wayland::{ShmGlobals, TestClient, ack_configure, dispatch_event, pong};
 use super::*;
 use smithay::backend::input::{

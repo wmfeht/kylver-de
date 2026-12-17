@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! WCAG contrast search and foreground adjustments for a tone-adjusted surface.
 use super::{Oklab, Rgba, ThemeTone, oklab_to_srgb, srgb_to_oklab};
 use crate::tokens::{BorderTokens, TextTokens};

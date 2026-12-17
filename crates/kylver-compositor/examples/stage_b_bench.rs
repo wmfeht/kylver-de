@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Comprehensive Stage B Vulkan/`wgpu` & CPU performance benchmark harness.
 //!
 //! Runs 100% headlessly on software Vulkan (`llvmpipe`) or hardware Vulkan without modifying

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::host::{
     HostResult, InMemorySettingsHost, NetworkSettingsSnapshot, SavedNetworkProfile, trait_def,
 };

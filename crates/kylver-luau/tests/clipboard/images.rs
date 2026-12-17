@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn png_entry(id: &str, path: &str, (width, height): (u32, u32), size_bytes: u64) -> Value {

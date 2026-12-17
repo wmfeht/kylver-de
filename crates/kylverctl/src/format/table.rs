@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Plain-text tables and indented summary sections.
 
 use std::fmt::Write as _;

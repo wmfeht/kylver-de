@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.osd
 -- Transient bottom-center floating HUD pill for multi-domain reactive OSD
 -- feedback (speaker volume, microphone, display & keyboard brightness, XKB

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! End-to-end integration tests for `ext-image-capture-source-v1`, `ext-image-copy-capture-v1`,
 //! and upgraded multi-output `zwlr_screencopy_v1` on headless and Stage B `llvmpipe`:
 //! - Output capture (`wl_shm` round-trip verifying Stage B rendered pixels, `transform`, `damage`,

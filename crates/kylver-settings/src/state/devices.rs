@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_services::EditorTarget;
 use kylver_tokens::InputConfig;
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::host::{HostResult, LiveSettingsHost, NetworkSettingsSnapshot, trait_def};
 pub(in crate::host) fn load_network(host: &LiveSettingsHost) -> NetworkSettingsSnapshot {
     host.shell_snapshot("network-status").unwrap_or_default()

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Luau setup bindings and per-call workflow context.
 
 use std::{

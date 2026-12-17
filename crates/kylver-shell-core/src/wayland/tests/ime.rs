@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 pub(super) fn assert_done_edits(done_events: &[WaylandEvent], surface_id: &ObjectId) {

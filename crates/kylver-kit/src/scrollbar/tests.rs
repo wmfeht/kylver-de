@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_tokens::SemanticTokens;
 use rune::{Cx, Env, Runtime, ScrollPos, el};
 

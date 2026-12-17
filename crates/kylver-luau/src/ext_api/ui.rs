@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use mlua::{Lua, Table, Value};
 
 use super::arguments::{from_lua_json, to_lua_json};

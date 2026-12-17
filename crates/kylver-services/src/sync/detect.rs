@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Host application detection (`$PATH` binaries, XDG paths, Flatpak app IDs) for external sync
 //! targets with a mockable [`DetectEnv`] abstraction for pure unit testing.
 

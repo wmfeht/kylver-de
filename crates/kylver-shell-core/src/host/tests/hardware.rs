@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 type ModalCommandRecord = (String, Vec<String>);

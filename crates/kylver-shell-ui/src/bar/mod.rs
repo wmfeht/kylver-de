@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Real 5-zone Rune status bar chrome and Kylver-native [`StatusBar`] component.
 //!
 //! - [`chrome`]: Token-scaled [`BarMetrics`], [`BarBackgroundMode`], [`BarChromePalette`],

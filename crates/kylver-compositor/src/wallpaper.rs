@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Compositor-native async still-image wallpaper decoder and crossfade state machine.
 //!
 //! Decodes PNG, JPEG, WebP, BMP, and GIF wallpapers off the compositor thread with strict

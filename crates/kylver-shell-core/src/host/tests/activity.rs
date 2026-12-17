@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use kylver_services::launcher::{AppBadge, DesktopApp, PinStore, build_kylver_menu_tree};
 use kylver_services::{

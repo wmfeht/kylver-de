@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Logical projection, conservative damage bounds, and physical scissor regions.
 
 use kylver_core::{Rect, WindowPose};

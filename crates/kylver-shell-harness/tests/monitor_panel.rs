@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Offline pointer, clipping and slider regressions for the display popup.
 
 use kylver_shell_core::BarEdge;

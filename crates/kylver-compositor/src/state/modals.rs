@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Acyclic `xdg_dialog_v1` modal parent DAG resolution, modal z-order boosting, and modal
 //! presentation/focus restoration on [`KylverState`].
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Convert semantic channels once for both the public look and Rune's widget palette.
 use super::{
     BASE_RADIUS, Families, Fills, KylverLook, Ramp, Space, SurfaceEffects, Transparency,

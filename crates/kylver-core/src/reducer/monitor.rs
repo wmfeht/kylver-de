@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Multi-output lifecycle, workspace migration, directional output focus, and inset/gap updates.
 
 use crate::effect::Effect;

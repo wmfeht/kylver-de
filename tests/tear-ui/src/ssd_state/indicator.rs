@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{SsdAction, SsdApp};
 use kylver_core::{Rect, TabEntrySpec, TabPosition, TabStripSpec, WindowId};
 use kylver_kit::KylverLook;

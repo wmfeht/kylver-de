@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Assemble the service hub, extension bridge and Rune host in startup order.
 use anyhow::{Context, Result};
 use kylver_luau::{ExtensionManager, HostBridge};

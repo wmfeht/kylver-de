@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Notification configuration, defaults, and bounds.
 
 use serde::{Deserialize, Serialize};

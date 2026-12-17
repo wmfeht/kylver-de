@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{MiscAction, MiscApp};
 use kylver_services::thumbnails::{
     GenerationOutcome, ThumbnailManager, md5_hex, parse_image_dimensions,

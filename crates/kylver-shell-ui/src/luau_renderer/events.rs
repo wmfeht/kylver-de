@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Input and layout event bindings and their Luau payloads.
 
 use kylver_luau::{ActionBinding, ActionRef};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn sanitize_non_neg(v: f32, fallback: f32) -> f32 {

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::super::{DISABLED_OPACITY, compact_font};
 use super::{Field, NumberFieldState, SliderFieldState, takes_wheel};
 use crate::state::SettingsState;

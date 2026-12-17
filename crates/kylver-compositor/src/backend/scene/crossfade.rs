@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Zero-copy resize crossfade snapshots and exposed grow-pad strip geometry.
 
 use std::time::{Duration, Instant};

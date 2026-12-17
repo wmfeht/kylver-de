@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.clipboard/view.luau
 -- Pure declarative ViewNode builders for the 680px framed-card Clipboard History
 -- modal and optional compact bar icon button.

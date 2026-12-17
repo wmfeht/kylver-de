@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Sandboxed Luau VM creation and per-call execution budget enforcement.
 
 use std::{

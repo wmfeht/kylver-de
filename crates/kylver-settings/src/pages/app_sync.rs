@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Page: App Sync — external theme & settings synchronization via sandboxed Luau reducers,
 //! Strata-style global & per-target [`ThemeTone`] transforms with live 5-swatch preview,
 //! category-grouped targets, dry-run unified diff preview, conflict/revert actions, and shared

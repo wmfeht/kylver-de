@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::host::{HostResult, LiveSettingsHost, PowerLockSnapshot, trait_def};
 pub(in crate::host) fn load_power_lock(host: &LiveSettingsHost) -> PowerLockSnapshot {
     host.shell_snapshot("power-status")

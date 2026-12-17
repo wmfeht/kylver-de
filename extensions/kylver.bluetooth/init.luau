@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.bluetooth/init.luau
 -- Native BlueZ Bluetooth bar indicator and popup panel with zero idle polling.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_kit::icons::{self, AppIconSpec, IconName};
 use kylver_kit::look::KylverLook;
 use kylver_kit::scrollbar::bounded_scroll_with_bar;

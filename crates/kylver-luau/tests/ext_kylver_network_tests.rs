@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Integration tests for the bundled `kylver.network` `--!strict` Luau extension's
 //! VPN Connections section, active VPN bar badge (horizontal & vertical), VPN action/IPC
 //! dispatch, panel visibility sync, and preservation of existing Wi-Fi / Ethernet flows.

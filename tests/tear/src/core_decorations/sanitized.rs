@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_core::{
     BorderDashSpec, BorderGradientSpec, BorderLayerSpec, BorderPaint, DecorationSpec,
     GlowLayerSpec, GlowPulseSpec, MAX_BLUR_PX, MAX_BORDER_WIDTH_PX, MAX_DECORATION_BORDERS,

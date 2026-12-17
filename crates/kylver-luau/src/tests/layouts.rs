@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_core::{
     Action, CompositorState, Effect, LayoutEngine, Rect, Size, WindowId, WindowState,
     reduce_with_layout,

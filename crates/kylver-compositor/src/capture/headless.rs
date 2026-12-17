@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Deterministic CPU-only capture pass.
 
 use super::{CaptureManager, KylverState, ScreencopyFrameSpec};

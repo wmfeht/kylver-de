@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Async-signal-safe POSIX shutdown signal watcher (`SIGTERM`, `SIGINT`, `SIGHUP`) backed by a
 //! non-blocking `UnixStream::pair()` self-pipe and `signal-hook` (100% safe Rust, zero `unsafe`).
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Per-window Luau decoration synchronization (`SsdEngine` -> `DecorationRenderHost`), fast-path
 //! `DecorationSyncKey` hashing, window label pills, and tab strip indicators.
 

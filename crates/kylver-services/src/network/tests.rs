@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 mod reconciliation;
 
 use super::refresh::parse_saved_connection_settings;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! End-to-end integration tests for `ext_data_control_manager_v1`,
 //! `zwlr_data_control_manager_v1`, compositor clipboard persistence on client disconnect,
 //! strict `x-kde-passwordManagerHint` secret non-persistence, bounded memory caps, and native

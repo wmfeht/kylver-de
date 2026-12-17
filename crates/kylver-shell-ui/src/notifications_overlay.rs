@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Live desktop notification toast overlay surface ([`NotificationToastSurface`]) driven by
 //! [`kylver_services::notifications::NotificationService`] and [`ShellSnapshot::notifications`].
 //!

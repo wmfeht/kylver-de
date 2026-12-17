@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 mod pins;
 
 use std::collections::HashSet;

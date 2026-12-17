@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Bluetooth page — BlueZ adapter power & discoverability, device discovery scan, paired devices
 //! with battery pills, trust toggles & two-step removal, and nearby device pairing.
 

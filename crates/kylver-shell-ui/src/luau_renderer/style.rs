@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Apply layout, paint, transforms and motion in declaration order.
 
 use kylver_kit::look::KylverLook;

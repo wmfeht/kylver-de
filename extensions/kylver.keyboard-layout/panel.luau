@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.keyboard-layout/panel.luau
 -- XKB keyboard layout & Fcitx5 input method resolution helpers, bar indicator,
 -- and quick-switcher popup card ViewNode builders.

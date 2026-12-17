@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! DRM modifier advertisement and validation of capture destination descriptors.
 use super::{CaptureCropRect, CaptureDmabufFormat};
 use crate::client_import::MAX_DMABUF_PLANES;

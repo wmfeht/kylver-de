@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Shell relay, timeouts and decoding of reply envelopes.
 
 use std::time::Duration;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Command encoding and cached pipelines for capture blits.
 use super::CapturePixelFormat;
 use super::{

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Connection setup and handling the shell client before event-loop insertion.
 
 use kylver_services::IdleNotificationKind;

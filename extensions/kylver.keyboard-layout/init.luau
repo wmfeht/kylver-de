@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.keyboard-layout/init.luau
 -- Compact XKB keyboard layout & Fcitx5 input method indicator with click cycling,
 -- quick-switcher popup card, and IPC control (zero idle timers, zero process spawning).

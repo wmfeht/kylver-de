@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Decoration cache keys, draw inputs and target reuse criteria.
 
 use kylver_core::WindowId;

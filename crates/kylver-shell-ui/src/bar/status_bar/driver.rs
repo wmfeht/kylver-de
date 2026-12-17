@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Resolve per-output bar drivers from a snapshot or a live service hub.
 
 use std::sync::Arc;

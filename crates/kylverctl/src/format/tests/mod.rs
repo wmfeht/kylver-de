@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_protocol::ipc::{ControlRequest, ControlResponse};
 
 use super::format_response;

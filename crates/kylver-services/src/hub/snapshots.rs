@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_protocol::ipc::CompositorSnapshot;
 use std::collections::BTreeMap;
 use std::sync::Arc;

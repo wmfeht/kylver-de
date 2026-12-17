@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Watch extension roots and refresh modal registrations after a successful reload.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};

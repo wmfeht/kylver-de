@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Active toast lifecycle and ordered D-Bus signals.
 
 use std::time::Instant;

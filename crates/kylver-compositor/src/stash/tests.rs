@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 mod configuration;
 
 use std::sync::{Arc, Mutex};

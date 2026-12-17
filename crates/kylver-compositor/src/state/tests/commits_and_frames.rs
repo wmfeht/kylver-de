@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use rustix::fs::{MemfdFlags, memfd_create};
 use smithay::reexports::wayland_protocols::ext::{

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Integration tests for the bundled `kylver.clock` `--!strict` Luau extension:
 //! calendar math (leap years, ISO-8601 week 1/52/53 edge cases), Mon/Sun week-start
 //! alignment & persistence, month/year rollover & keyboard/wheel navigation,

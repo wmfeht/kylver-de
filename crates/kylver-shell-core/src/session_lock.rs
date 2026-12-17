@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! GPU-free native Wayland `ext-session-lock-v1` + Linux-PAM session locker runtime.
 //!
 //! Provides:

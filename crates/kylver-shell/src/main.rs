@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Thin binary entrypoint for the GPU-free out-of-process `kylver-shell` daemon.
 //!
 //! Connects to `kylver` over `WAYLAND_SOCKET` (trusted pre-authenticated descriptor) or

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Unmap and remap the original role and surface through null-buffer commits.
 use super::fixture::{Desktop, Toplevel};
 use kylver_compositor::{ssd_input::build_ssd_window_spec, state::KylverState};

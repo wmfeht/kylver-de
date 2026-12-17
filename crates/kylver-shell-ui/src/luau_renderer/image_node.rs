@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Named icons, decoded images and placeholders.
 
 use kylver_kit::icons::{IconName, icon_el};

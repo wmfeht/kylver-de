@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! ARGB pixmap selection, PNG encoding and private disk cache.
 use super::*;
 const MAX_PIXMAP_DIMENSION: u32 = 4096;

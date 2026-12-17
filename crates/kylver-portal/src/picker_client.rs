@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Typed D-Bus client for `org.kylver.Shell.PortalPicker` and bounded `320×180` PNG thumbnail
 //! preparation for interactive ScreenCast source selection.
 //!

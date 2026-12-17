@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{DISABLED_OPACITY, control_border, mono_font, panel_border, small_medium_font};
 use crate::state::SettingsState;
 use kylver_kit::{IconName, KylverLook};

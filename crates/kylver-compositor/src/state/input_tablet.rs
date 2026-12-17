@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Graphics tablet (`zwp_tablet_v2`) proximity, axis, tip, and button event handling with
 //! pointer fallback synthesis on [`KylverState`].
 

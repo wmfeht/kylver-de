@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Unit tests for the Stage B scene host, organized by subsystem.
 
 mod backdrop_blur;

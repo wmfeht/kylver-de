@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 /// Per-output `ext_session_lock_surface_v1` tracking record owned by an [`ActiveLockSession`].

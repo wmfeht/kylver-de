@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! `ext_data_control_v1` + optional `kylver_shell_manager_v1` watcher client
 
 use super::*;

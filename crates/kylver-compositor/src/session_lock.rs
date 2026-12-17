@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Compositor `ext-session-lock-v1` server runtime, direct protocol dispatch, per-output lock
 //! surface tracking, commit-readiness evaluation, dead-man crash detection, and exclusive lock
 //! input routing.

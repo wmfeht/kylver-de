@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! System Tray service hosting `org.kde.StatusNotifierWatcher`, querying
 //! `org.kde.StatusNotifierItem` properties/pixmaps, and bridging `com.canonical.dbusmenu`.
 

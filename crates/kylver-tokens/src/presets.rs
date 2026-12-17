@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Curated built-in semantic theme presets shipped with `kylver-de`.
 
 use std::collections::BTreeMap;

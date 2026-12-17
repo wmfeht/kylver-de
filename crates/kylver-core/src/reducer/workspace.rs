@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Workspace switching and per-workspace layout plugin assignments.
 
 use std::collections::BTreeMap;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_luau::{SyncContextInput, SyncDefaultMode, SyncPlugin};
 use kylver_protocol::ipc::SyncTargetMode;
 use kylver_tokens::ThemeTone;

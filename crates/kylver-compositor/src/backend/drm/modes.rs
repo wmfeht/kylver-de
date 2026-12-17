@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! DRM display mode timing, selection, `monitors.toml` matching, and summary builders.
 
 use std::{cmp::Ordering, collections::HashSet};

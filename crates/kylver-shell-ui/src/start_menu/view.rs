@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Kylver-styled Rune Start Menu view built on [`KylverLook`], [`kylver_kit::icons`],
 //! [`kylver_kit::scrollbar::bounded_scroll_with_bar`], and `rune_kit::context_menu`.
 

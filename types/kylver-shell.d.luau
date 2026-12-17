@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- Kylver Shell Luau Extension API Type Definitions
 --
 -- Used by `luau-lsp` and `luau-analyze --defs=types/kylver-shell.d.luau` for all

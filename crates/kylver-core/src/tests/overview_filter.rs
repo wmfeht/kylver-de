@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn searchable_windows() -> (CompositorState, [WindowId; 3], [(f32, f32); 3]) {

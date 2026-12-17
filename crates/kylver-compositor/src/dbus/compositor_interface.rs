@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::sync::{Arc, RwLock, mpsc};
 
 use kylver_protocol::ipc::CompositorSnapshot;

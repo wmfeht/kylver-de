@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Session actions, settings and workflow management.
 
 use kylver_core::{Action, DpmsMode};

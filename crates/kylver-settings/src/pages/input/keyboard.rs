@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 const REPEAT_DELAY_MIN_MS: i32 = 150;

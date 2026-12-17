@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::*;
 use kylver_core::{
     DecorationStyle, Direction, LayoutEngine, LayoutEvent, LayoutInput, LayoutValue, LayoutWindow,

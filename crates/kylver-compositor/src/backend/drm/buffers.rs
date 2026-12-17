@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Client Direct Scanout framebuffer cache, CPU dumb buffer ring, swapchain import, and panel
 //! overlay framebuffer helpers.
 

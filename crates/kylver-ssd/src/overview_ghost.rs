@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! CPU-side Rune ghost launcher card compiler for global `Mod+O` overview.
 //!
 //! Renders the uniform `cell_size × cell_size` ghost card displayed at the front of the centered

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn sample_mixed_vpns() -> Vec<MockVpn> {

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Declarative Luau [`ViewNode`] -> [`rune::El`] renderer built on [`KylverLook`],
 //! [`kylver_kit::icons`], [`kylver_kit::panel_ui`], [`kylver_kit::scrollbar`], and
 //! [`crate::bar::chrome`].

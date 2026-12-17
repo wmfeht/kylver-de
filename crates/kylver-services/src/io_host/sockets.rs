@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Bounded stream pools with background readers.
 
 use std::collections::{HashMap, VecDeque};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Built-in shell inspection, panel visibility and reload commands.
 
 use std::sync::Arc;

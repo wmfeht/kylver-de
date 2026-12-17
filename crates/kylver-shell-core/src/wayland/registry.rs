@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Global discovery, removal, and output topology.
 
 use std::collections::BTreeMap;

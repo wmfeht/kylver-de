@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Focus an existing Settings window or start the application.
 
 use std::io::{BufRead, BufReader, Write};

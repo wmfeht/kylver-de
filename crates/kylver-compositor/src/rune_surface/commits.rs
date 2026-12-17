@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Retention and eviction of pending Rune atlas updates.
 
 use kylver_protocol::shm_ring::{FrameCommitMeta, RING_SLOTS};

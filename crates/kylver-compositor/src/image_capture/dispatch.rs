@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use ext_image_copy_capture_frame_v1::{Error, Request};
 

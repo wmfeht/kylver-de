@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.indicators/dnd.luau
 -- Revealable Do Not Disturb indicator wired to native `shell.notifications`.
 

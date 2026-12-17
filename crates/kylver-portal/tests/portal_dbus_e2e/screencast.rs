@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 const APP_ID: &str = "com.obsproject.Studio";

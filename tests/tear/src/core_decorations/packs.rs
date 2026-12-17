@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{DecoApp, sanitized::verify_spec_sanitized};
 use kylver_core::{DecorationProvider, WindowDecorationContext, WindowId};
 use kylver_luau::decoration::LuauDecorationPlugin;

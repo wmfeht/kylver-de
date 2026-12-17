@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Route host events through DPMS, decorations and the compositor seat, in that order.
 
 use super::{

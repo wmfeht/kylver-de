@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Golden integration tests validating every bundled `sync/kylver.*` Luau sync plugin
 //! across bundled themes (`kylver`, `tokyo-night`, `kylver-light`) and all 4 `ThemeTone`s.
 

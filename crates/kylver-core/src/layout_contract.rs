@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Generic per-workspace stateful layout plugin contract types.
 //!
 //! These types allow pluggable [`crate::LayoutEngine`] implementations (such as sandboxed Luau

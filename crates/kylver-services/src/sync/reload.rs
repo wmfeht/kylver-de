@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Safe, zero-shell post-write reload runners (native `/proc` + `rustix` same-UID/EUID signaling,
 //! direct `gsettings get`/`set` with `--` flag guard, and bounded non-shell allowlisted commands)
 //! plus a mock runner for hermetic tests.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Ring attachment, frame validation, coalescing and acknowledgements.
 
 use std::os::fd::OwnedFd;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Built-in launcher, focused window, clock and capture controls.
 
 use kylver_kit::icons::{IconName, icon_el};

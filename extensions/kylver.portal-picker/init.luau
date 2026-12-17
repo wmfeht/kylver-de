@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.portal-picker/init.luau
 -- Interactive XDG Desktop Portal ScreenCast monitor and window source picker modal.
 

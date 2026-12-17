@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure-Rust XDG recently-used files parser (`~/.local/share/recently-used.xbel`).
 //!
 //! Reads the standard Freedesktop XBEL bookmark file written by desktop applications, verifying

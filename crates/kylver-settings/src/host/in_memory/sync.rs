@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::host::{HostResult, InMemorySettingsHost};
 use kylver_luau::{ManifestSource, SyncCategory};
 use kylver_protocol::ipc::{

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Scene differencing before output clipping and buffer-age accumulation.
 
 use std::collections::{HashMap, HashSet};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Compositor state snapshots, window summaries, and shell supervisor telemetry on
 //! [`KylverState`].
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Reusable DMA-BUF descriptor plumbing and `memfd`-backed SHM buffer pool for `kylver-portal`.
 //!
 //! Provides two coordinated capture buffer paths for `ext-image-copy-capture-v1` → PipeWire

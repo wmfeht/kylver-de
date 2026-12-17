@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Critically damped analytical spring reconciler driving `current_visual_state` toward
 //! `DesiredState` while snapping 1:1 during active pointer drags and resizes.
 

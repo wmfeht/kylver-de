@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Stage B bare-metal Linux TTY backend using Smithay DRM/KMS, GBM, Vulkan/`wgpu`
 //! (`ScanoutSwapchain` + `StageBSceneHost`), zero-copy Direct Scanout, `libseat`, `udev`, and
 //! `libinput`.

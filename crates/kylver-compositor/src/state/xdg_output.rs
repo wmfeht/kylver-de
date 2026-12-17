@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Compositor-managed `zxdg_output_manager_v1` / `zxdg_output_v1` geometry resolution and
 //! Wayland protocol dispatch on [`KylverState`].
 

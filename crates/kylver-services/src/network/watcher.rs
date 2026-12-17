@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! NetworkManager signal subscriptions and periodic refresh fallback.
 
 use super::{

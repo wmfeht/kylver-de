@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Adaptive hardware refresh and display-revert scheduling.
 
 use std::time::{Duration, Instant};

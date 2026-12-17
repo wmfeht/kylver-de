@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Global overview pointer/scroll handling, overview card hit testing, and tabbed-window
 //! indicator hit testing on [`KylverState`].
 

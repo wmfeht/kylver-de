@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- Strict Luau type definitions for `kylver-de` external theme & settings sync plugins.
 -- Place plugins in `~/.config/kylver/sync/<name>/` with a `manifest.toml` (`kind = "sync"`).
 --

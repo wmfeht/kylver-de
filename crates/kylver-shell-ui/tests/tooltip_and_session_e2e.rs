@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Full-stack end-to-end integration tests for Component 07 UI & shell orchestration:
 //! 1. Real floating tooltips (`StatusBar` + `LuauBarExtensions` + `BarAnchorRegistry` +
 //!    `TooltipManager` + `TooltipSurface`): real `El::on_layout` anchor capture (never dummy

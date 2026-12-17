@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 /// Scans `/sys/class/drm` to map display connector names (e.g. `"DP-1"`) to Linux I2C bus indices

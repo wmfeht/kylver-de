@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::host::{HostResult, LiveSettingsHost, PinnedItemSummary, format_theme_display_name};
 use kylver_protocol::ipc::{BarAction, ControlRequest, ControlResponse, LauncherAction};
 use kylver_services::{CommandHistoryStore, PinEntry, PinStore, ShellConfig};

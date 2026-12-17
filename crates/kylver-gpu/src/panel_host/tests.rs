@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_protocol::shm_ring::{
     FrameCommitMeta, ImagePageUpdate, PanelGlassSpec, RingLayout, ShmRingReader, ShmRingWriter,
 };

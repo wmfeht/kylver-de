@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Click-through floating bar/panel tooltip overlay (`panel_id = "bar-tooltip"`).
 //!
 //! Backed by a shared [`Arc<TooltipManager>`] synchronized with `ShellHost`, mounted on

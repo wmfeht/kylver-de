@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Validate and advertise frames, then deliver buffers once per live resource.
 
 use super::{

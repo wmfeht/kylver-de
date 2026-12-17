@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use smithay::reexports::wayland_server::Resource;
 use wayland_client::{

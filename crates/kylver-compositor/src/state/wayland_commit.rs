@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Decomposed `wl_surface.commit()` handling: buffer/syncobj tracking, capture damage, lock
 //! surfaces, popups/subsurfaces, unmap/remap lifecycle, committed size reconciliation, and
 //! floating Wayland frame auto-sizing on [`KylverState`].

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Deterministic offline service fixtures for the headless Kylver shell harness.
 //!
 //! Populates [`ServiceHub`] in memory without touching D-Bus, Wayland, or user XDG directories

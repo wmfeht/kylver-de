@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Power & Lock page — power profiles, battery telemetry & charge limit, lid/button actions,
 //! 4-stage idle pipeline, and lock screen appearance.
 

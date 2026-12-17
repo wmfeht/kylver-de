@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Workflow discovery, reload precedence and action filtering.
 
 use std::{

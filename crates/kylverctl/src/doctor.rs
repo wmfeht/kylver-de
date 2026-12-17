@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Local environment, asset, packaging, hardware, and live compositor diagnostics for
 //! `kylverctl doctor`.
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! End-to-end integration tests for `wp_security_context_v1` sandbox global isolation,
 //! `xdg_activation_v1` focus-stealing prevention & urgency semantics, and hardened `IpcServer`
 //! Unix domain socket permissions, symlink refusal, and `SO_PEERCRED` peer UID verification.

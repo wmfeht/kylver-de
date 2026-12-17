@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT AND ISC
+// Lucide and Feather SVG notices: data/licenses/Lucide-ISC.txt
+
 //! Self-contained Lucide SVG vector icon catalog, optical stroke-weight scaling, and application /
 //! layout icon resolvers for `kylver-kit`.
 //!

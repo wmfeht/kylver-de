@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Input configuration store, cursor config propagation, device registry sync, XKB layout
 //! switching, and keyboard LED state tracking on [`KylverState`].
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{DecodeError, Decoded, is_i64};
 use crate::sync_plan::{MAX_CONTENT_BYTES, MAX_JSON_NODES};
 use mlua::{Table, Value};

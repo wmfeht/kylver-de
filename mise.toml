@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 min_version = "2026.9.0"
 
 [tools]

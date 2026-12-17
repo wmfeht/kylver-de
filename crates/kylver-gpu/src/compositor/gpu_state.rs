@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Device resources, indexed texture bindings and per-format scene pipeline caches.
 
 use std::collections::HashMap;

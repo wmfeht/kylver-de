@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Rune frame acknowledgement deadlines and bounded fallback stages.
 
 use super::surface::RuneTarget;

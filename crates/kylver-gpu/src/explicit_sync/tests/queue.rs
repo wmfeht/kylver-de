@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::super::reclaim::poll_wgpu_submission_nonblocking;
 use super::super::submission::{
     StagedQueueSemaphoresGuard, SyncBatch, remove_unconsumed_wgpu_queue_semaphores,

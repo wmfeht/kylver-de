@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Recursive filesystem watcher (`notify`) for live `.luau` shell extension hot-reload.
 
 use std::{

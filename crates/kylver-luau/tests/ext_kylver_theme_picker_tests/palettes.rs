@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn bar_monitor(vertical: bool) -> MonitorCtx {

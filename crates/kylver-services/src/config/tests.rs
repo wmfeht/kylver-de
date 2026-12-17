@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 mod bar;
 mod layers;
 mod power;

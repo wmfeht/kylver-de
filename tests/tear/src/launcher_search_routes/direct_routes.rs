@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{BuiltInMenuRoute, LauncherApp, ResolvedRoute};
 
 pub(super) fn check_modal(app: &mut LauncherApp, resolved: &ResolvedRoute, modal_id: &str) {

@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- Media Player bar marquee & album-art seek panel extension (`kylver.media`, `WP-08-08`).
 
 local Panel = require("panel")

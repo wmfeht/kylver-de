@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Page 8: About & Diagnostics — identity card, live extension & runtime diagnostics,
 //! configuration paths with 1-click editor handoff, open shortcuts reference, and maintenance
 //! controls (`Reload All` and two-step `Reset Defaults`).

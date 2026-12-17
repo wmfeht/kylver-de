@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{CaptureOverlayState, CaptureTargetKind, TOOLBAR_BOTTOM_MARGIN, TOOLBAR_HEIGHT};
 use kylver_kit::icons::{IconName, icon_el};
 use kylver_kit::look::KylverLook;

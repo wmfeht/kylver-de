@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.indicators/init.luau
 -- Modular transient status pills container hosting Do Not Disturb,
 -- Night Light, Screen Recording, and Caps Lock.

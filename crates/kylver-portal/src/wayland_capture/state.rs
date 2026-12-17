@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Capture state initialization and ordered teardown of Wayland resources.
 use super::*;
 

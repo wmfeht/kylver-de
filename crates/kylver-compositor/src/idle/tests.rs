@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::test_client as client;
 mod fixture;
 mod headless;

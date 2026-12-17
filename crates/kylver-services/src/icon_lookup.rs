@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure-Rust Freedesktop XDG icon theme detection, path resolution, bounded lookup cache, and
 //! raster icon decoding.
 

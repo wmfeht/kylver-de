@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Host file handling, configuration and wire contracts.
 
 use kylver_services::{

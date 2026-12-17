@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Panel requests and visibility side effects.
 
 use std::time::Instant;

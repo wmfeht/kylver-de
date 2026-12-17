@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::path::Path;
 
 use kylver_protocol::ipc::{CompositorSnapshot, ControlRequest, ControlResponse, send_request};

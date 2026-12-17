@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Progress track, animated fill and marker placement.
 
 use kylver_kit::panel_ui::resolve_pill_radius;

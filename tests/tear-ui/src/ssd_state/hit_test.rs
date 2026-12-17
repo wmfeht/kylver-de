@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{SsdAction, SsdApp};
 use kylver_core::{Anchor, DecorationStyle, Rect, WindowId, WindowPose};
 use kylver_ssd::{

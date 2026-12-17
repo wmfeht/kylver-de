@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Bounded child processes, detached child tracking, and clipboard commands.
 
 use std::collections::BTreeMap;

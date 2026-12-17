@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::NotificationToastSurface;
 use crate::luau_renderer::ScaledImageStatus;
 use kylver_kit::icons::{IconName, icon_el};

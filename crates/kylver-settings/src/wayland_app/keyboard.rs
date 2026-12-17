@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Convert Wayland keymaps and modifier masks into Rune key events.
 
 use std::fs::File;

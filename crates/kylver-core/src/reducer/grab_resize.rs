@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Built-in floating and tiled interactive resize grab transitions.
 
 use crate::geometry::{DecorationStyle, Rect, WindowId, WindowSizeHints};

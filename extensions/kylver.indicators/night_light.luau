@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.indicators/night_light.luau
 -- Revealable Night Light indicator wired to native `shell.compositor` C03 Night Light API & `nightlight` IPC.
 

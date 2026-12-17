@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Ghost-card launch workspace affinity and synced Start Menu app catalog metadata on
 //! [`KylverState`].
 

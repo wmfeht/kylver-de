@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Recording controls with synthetic capture and PipeWire snapshots.
 
 use kylver_services::{BarLayoutConfig, BarZone};

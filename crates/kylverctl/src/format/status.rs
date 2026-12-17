@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Compositor status and its window, workspace, output and shell tables.
 
 use std::fmt::Write as _;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Integration tests for the bundled `kylver.monitor` `--!strict` Luau extension:
 //! Night Light toggle/slider clamping/presets, per-monitor sysfs + DDC/CI brightness,
 //! compact multi-monitor brightness list, bar scroll-wheel `brightness_adjust`,

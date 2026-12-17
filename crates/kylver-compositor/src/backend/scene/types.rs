@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Public and internal data types, constants, and submission contracts for [`super::StageBSceneHost`].
 
 use std::{

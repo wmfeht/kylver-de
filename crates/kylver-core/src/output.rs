@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure multi-output geometry, identifier, and per-output workspace state models.
 
 use serde::{Deserialize, Serialize};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Worker command and socket polling. Only this thread dispatches Wayland events.
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},

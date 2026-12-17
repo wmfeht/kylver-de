@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Shared Smithay Wayland protocol state wired to [`kylver_core`].
 
 use std::{

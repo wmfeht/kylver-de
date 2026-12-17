@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Error types for color parsing and TOML theme loading.
 
 use thiserror::Error;

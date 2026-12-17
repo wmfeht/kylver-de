@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Persistent ScreenCast restore-token store with strict `app_id` isolation and atomic `0o600`
 //! disk persistence.
 //!

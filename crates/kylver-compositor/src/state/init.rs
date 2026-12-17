@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Compositor startup: backend resources, configuration, and ordered initialization stages.
 
 use std::{

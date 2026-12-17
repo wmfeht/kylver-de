@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! `clap`-derived CLI definition and [`ControlRequest`] translation for `kylverctl`.
 
 use std::collections::BTreeMap;

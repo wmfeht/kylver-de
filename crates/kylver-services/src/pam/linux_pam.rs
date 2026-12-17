@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::cell::UnsafeCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;

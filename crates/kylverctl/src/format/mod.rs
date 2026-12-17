@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Human-readable table/summary and structured JSON formatters for `kylverctl` responses.
 
 mod actions;

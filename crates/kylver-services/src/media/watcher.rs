@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! MPRIS discovery and signal handling on a single session connection.
 use super::*;
 use futures_util::{Stream, StreamExt};

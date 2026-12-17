@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::SsdAction;
 use tear_host::Choice;
 

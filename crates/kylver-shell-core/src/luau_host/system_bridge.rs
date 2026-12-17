@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Clock, configuration, launcher and system tray services.
 
 use kylver_luau::{HostError, HostResult, ServiceDomain};

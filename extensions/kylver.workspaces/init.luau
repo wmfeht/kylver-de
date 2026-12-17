@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.workspaces
 -- Native Kylver workspace strip and active layout indicator.
 

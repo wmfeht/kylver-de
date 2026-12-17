@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn write_input_profile(tmp_home: &TempDir) {

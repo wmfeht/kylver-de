@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use kylver_protocol::ipc::{CaptureAction, CaptureAudioMode, CaptureTarget};
 use smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::{

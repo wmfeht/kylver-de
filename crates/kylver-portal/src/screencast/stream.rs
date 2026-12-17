@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Portal stream metadata, wire encoding and ownership of running media handles.
 
 use std::collections::HashMap;

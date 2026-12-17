@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Drive Polkit and portal modals from service subscriptions without blocking on reentrant callbacks.
 
 use std::sync::{Arc, Mutex};

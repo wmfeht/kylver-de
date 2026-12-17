@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.notifications
 -- Native Notification Center bar bell widget and popup history panel.
 

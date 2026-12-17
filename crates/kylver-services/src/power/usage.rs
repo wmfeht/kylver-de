@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 pub(super) const SECONDS_PER_HOUR: u64 = 3_600;

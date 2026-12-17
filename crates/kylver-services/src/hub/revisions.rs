@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use serde::{Deserialize, Serialize};
 
 /// Identifies a single reactive data domain inside [`crate::ShellSnapshot`].

@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- The accent marker tracks the manual override; the glyph also shows app holds.
 type State = {
 	manual: boolean,

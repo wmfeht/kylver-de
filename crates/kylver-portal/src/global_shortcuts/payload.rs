@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Decode, validate and encode ordered portal shortcut lists.
 
 use std::collections::{HashMap, HashSet};

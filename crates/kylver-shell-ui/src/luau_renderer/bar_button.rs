@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Labelled bar pills and compact icon slots.
 
 use crate::bar::chrome::{

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Input page — keyboard XKB layouts & repeat, mouse pointer profile, touchpad gestures, and
 //! XCursor theme/size.
 

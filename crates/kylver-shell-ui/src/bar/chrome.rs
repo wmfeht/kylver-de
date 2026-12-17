@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! 5-zone status bar layout composer, token-scaled [`BarMetrics`], optical icon/glyph helpers,
 //! display cutout / notch avoidance, and background material styling for `kylver-shell-ui`.
 

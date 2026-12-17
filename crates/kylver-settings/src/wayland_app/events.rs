@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Apply queued protocol events in order before rendering a frame.
 
 use std::time::{Duration, Instant};

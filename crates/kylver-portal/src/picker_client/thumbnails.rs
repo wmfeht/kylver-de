@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{OfferedCandidate, PortalCandidate, ThumbnailDirGuard, storage};
 use crate::{
     request::RequestCancelToken,

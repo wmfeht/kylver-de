@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{LuauError, Table, Value, err};
 
 /// A named Luau field and the parent path used in schema diagnostics.

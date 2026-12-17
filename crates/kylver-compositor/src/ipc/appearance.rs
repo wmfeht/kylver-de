@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Theme, decorations and wallpaper commands.
 
 use std::sync::Arc;

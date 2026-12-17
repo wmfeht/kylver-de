@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::collections::BTreeMap;
 
 use kylver_core::{Direction, LayoutEvent, LayoutInput, LayoutWindow, Size};

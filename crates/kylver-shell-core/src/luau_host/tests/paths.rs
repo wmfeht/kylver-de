@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn check_development_paths(tmp: &TempDir, dev_exe_dir: PathBuf, cwd_repo: PathBuf) {

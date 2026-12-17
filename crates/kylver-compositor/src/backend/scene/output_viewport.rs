@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Shared per-output viewport geometry resolution and intermediate-target post-processing blits
 //! (mirror letterboxing, CTM color-matrix post-pass, and direct intermediate blit).
 

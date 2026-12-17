@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Notification actions, filtering and sender focus.
 
 use kylver_luau::{HostBridge, HostError, HostResult, ServiceDomain};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! End-to-end Stage B Vulkan/`wgpu` golden pixel and integration test suite.
 //!
 //! Exercises real Wayland clients, shell memfd panels, SSD chrome, scanout,

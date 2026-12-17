@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{Choice, NotifAction, NotificationSnapshot};
 
 pub(super) fn for_snapshot(s: &NotificationSnapshot) -> Vec<Choice<NotifAction>> {

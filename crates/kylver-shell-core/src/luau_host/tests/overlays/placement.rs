@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use crate::BarEdge;
 use kylver_protocol::ipc::{CompositorSnapshot, OutputSummary};

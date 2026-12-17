@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Partition canvas operations in painter order and lower vector, text and pixel layers.
 
 use kylver_kit::look::KylverLook;

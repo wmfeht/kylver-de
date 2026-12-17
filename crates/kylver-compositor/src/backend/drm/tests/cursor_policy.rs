@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn cursor_caps_64() -> HardwareCursorCaps {

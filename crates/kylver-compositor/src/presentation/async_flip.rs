@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use smithay::reexports::drm::{
     Device as BasicDrmDevice, DriverCapability,
     control::{Device as ControlDevice, atomic::AtomicModeReq, framebuffer, plane, property},

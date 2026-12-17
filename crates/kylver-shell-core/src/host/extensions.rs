@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Inspect, persist and apply Luau extension settings.
 
 use std::sync::{Arc, Mutex};

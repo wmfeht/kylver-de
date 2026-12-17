@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use serde_json::{Map, Value};
 
 use super::{LuauError, MAX_CONTENT_BYTES, MAX_JSON_NODES};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Native Linux-PAM authentication service and zeroizing [`SecretBuffer`] for
 //! Kylver's built-in session locker.
 //!

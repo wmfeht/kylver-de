@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Out-of-process `memfd`-backed Rune panel host (`MemfdPanelHost` & `MemfdPanelSurface`).
 //!
 //! Receives `FrameCommitMeta` notifications from `kylver-compositor`'s `kylver_shell_panel_v1`

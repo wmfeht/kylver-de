@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use crate::output_registry::{ManagedOutput, OutputRegistry};
 

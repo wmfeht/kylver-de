@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Restore state and prepare atomic history and DND writes.
 
 use std::fs;

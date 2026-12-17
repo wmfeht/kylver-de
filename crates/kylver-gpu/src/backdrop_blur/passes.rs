@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Upload once per region, then record the two scratch passes, shadow and composite in order.
 use super::plan::{BlurPlan, PassBatch, RegionPlan};
 use super::resources::FormatPipelines;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_kit::KylverLook;
 use kylver_services::{BatteryState, MAX_CHARGE_LIMIT_PERCENT, MIN_CHARGE_LIMIT_PERCENT};
 use rune::{El, row, text};

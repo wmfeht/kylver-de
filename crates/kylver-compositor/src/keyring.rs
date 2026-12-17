@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Optional `gnome-keyring-daemon` startup unlock and whitelisted environment bridge.
 //!
 //! Only `GNOME_KEYRING_CONTROL`, `GNOME_KEYRING_PID`, and `SSH_AUTH_SOCK` are ever accepted from

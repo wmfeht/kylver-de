@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Decode notification hints, including legacy aliases and image data.
 
 use std::collections::HashMap;

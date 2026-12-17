@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.menu-dialog/init.luau
 -- Multi-mode framed utility modal supporting:
 --   1. mode = "select"      (single & multi-select, <glyph>\t<label>\t<subtext>, fuzzy filter, onChange, selectionFile/doneFile)

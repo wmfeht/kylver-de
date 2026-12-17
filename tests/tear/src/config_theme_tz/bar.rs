@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{ConfigThemeTzAction, ConfigThemeTzApp};
 use kylver_services::config::{BarLayoutConfig, BarZone};
 use std::collections::BTreeSet;

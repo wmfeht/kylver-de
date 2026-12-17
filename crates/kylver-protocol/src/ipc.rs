@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! JSON-line Unix domain socket control protocol shared between `kylver`, `kylver-shell`, and
 //! `kylverctl`, plus zero-dependency systemd `sd_notify` readiness helpers.
 

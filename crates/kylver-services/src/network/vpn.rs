@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Merge saved VPN profiles and live NetworkManager connections by UUID.
 
 use super::{

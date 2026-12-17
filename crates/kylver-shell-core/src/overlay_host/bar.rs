@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{BarEdge, BarSection, LogicalRect, compute_bar_bleed_insets};
 
 const FALLBACK_SLOT: f32 = 40.0;

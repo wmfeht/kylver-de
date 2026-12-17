@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Input device commands and translation to IPC requests.
 
 use clap::{ArgAction, Subcommand, ValueEnum};

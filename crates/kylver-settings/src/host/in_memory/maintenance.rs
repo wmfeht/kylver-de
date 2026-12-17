@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::host::{
     HostResult, InMemorySettingsHost, KylverSettingsHost, LuauConfigEntry, SettingsDiagnostics,
     default_bar_layout,

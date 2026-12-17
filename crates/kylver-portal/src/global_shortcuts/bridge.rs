@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Forward shortcut registration changes to the compositor.
 
 use std::path::PathBuf;

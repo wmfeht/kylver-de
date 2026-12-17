@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Native zero-bash text editor resolution, detached launching, and safe copy-on-edit for
 //! immutable bundled `.luau` plugins.
 

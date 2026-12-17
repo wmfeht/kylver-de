@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Settings command routing, shared argument parsing and bounded service calls.
 
 use std::future::Future;

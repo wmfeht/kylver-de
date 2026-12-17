@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 /// Non-blocking `systemd-logind` system D-Bus bridge managing session `Lock`/`Unlock` signals,

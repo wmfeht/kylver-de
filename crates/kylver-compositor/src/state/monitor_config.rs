@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Monitor configuration validation, `monitors.toml` persistence, pending hardware output change
 //! queuing, and VRR state updates on [`KylverState`].
 

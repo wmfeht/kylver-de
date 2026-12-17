@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! `org.freedesktop.impl.portal.ScreenCast` (v5) D-Bus backend for `kylver-portal`.
 //!
 //! Implements the full XDG Desktop Portal ScreenCast v5 lifecycle:

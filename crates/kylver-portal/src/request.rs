@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! XDG Desktop Portal `Request` and `Session` lifecycle management.
 //!
 //! Provides transient `org.freedesktop.impl.portal.Request` registration with RAII cleanup and

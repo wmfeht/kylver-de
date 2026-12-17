@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Native Kylver TOML theme service backed by [`kylver_tokens::ThemeStore`].
 
 use std::collections::HashSet;

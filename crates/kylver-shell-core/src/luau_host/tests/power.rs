@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn write_power_extensions(ext_root: &TempDir) {

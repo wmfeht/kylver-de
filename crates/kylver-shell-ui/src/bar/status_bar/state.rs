@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Reactive Rune state, layout cache and live theme updates.
 
 use std::collections::HashMap;

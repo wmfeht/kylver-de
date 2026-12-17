@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 
 -- Default `kylver.keybinds` workflow plugin.
 -- Binds compositor key chords to pure declarative actions routed through `kylver-core`'s Elm

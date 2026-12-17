@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::time::{Duration, Instant};
 
 use super::{BarEdge, LogicalRect, normalize_tooltip_text};

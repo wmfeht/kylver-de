@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Acquire, composite, capture and present one nested frame.
 
 use super::{

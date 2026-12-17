@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Virtual-clock transitions and deadline selection.
 use super::{IdleClockCore, IdleNotificationId, IdleTimerEntry, IdleTransition};
 use std::time::{Duration, Instant};

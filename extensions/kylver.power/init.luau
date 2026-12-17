@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.power
 -- Battery indicator, 24h usage chart, hardware-gated charge limit controls,
 -- power profile selector, and session power actions.

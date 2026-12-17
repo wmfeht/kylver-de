@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_services::notifications::{
     MarkupSpan, ParsedBody, decode_entities_bounded, is_known_browser, parse_body, validate_url,
 };

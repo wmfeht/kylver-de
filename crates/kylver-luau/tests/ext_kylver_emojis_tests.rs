@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Headless integration tests for the bundled `kylver.emojis` `--!strict` Luau
 //! 480px framed-card Emoji Picker extension and its bundled Unicode CLDR dataset.
 

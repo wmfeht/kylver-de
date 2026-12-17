@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 const FULL_CHARGE_THRESHOLD_PERCENT: u8 = 100;

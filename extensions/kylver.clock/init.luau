@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.clock
 -- Native Kylver formatted bar clock with interactive calendar popup and optional world clocks.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Issue #67: nested xdg_popup grabs coexist with the IME keyboard grab.
 use crate::harness::*;
 use kylver_compositor::ime::has_ime_keyboard_grab;

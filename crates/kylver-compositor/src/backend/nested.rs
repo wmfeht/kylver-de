@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Nested windowed dev backend (`winit` + `wgpu::Surface` Stage B pipeline).
 //!
 //! Runs `kylver` inside an existing host Wayland/X11 desktop session for rapid local iteration

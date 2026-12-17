@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 /// Quick alignment action relative to the primary/reference display on the arrangement canvas.

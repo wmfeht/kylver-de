@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::{cell::RefCell, collections::HashSet, io};
 
 use smithay::reexports::drm::{

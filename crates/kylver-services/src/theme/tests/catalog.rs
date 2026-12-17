@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn assert_valid_hex_rgb(value: &str, field: &str) {

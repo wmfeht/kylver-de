@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Discover named themes and resolve custom presets before bundled fallbacks.
 use super::*;
 

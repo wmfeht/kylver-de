@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Shell ownership policy and crash-loop supervisor for out-of-process `kylver-shell`.
 //!
 //! Supports three explicit ownership modes ([`ShellOwnershipMode`]):

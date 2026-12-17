@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Reactive state, navigation, keyboard handling, command routing, and action dispatch for
 //! Kylver's native Rune Start Menu launcher.
 

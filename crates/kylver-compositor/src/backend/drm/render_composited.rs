@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Single-pass Vulkan/`wgpu` composited rendering into pre-imported GBM DMA-BUF scanout slots,
 //! explicit-sync staging, post-capture release barriers, and atomic `FB_DAMAGE_CLIPS` KMS flip.
 

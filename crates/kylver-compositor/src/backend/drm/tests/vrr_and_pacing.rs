@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn fake_vrr_prop(id: u32) -> property::Handle {

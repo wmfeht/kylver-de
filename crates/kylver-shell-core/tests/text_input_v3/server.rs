@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! In-process compositor for the text-input and touch wire tests.
 
 use std::{

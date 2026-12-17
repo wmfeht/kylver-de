@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pointer clamping, `zwp_pointer_constraints_v1` lock/confinement management, surface bounds
 //! lookup, and interactive resize content anchoring on [`KylverState`].
 

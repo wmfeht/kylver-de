@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Floating geometry clamping, cross-output rect reconciliation, and explicit floating rect
 //! actions.
 

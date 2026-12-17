@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Interface byte counters and throughput sampling.
 
 use super::{IfaceByteCounters, NetworkService, NetworkStats};

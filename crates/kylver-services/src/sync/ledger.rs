@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Atomic sync state ledger (`$XDG_STATE_HOME/kylver/sync-state.json`), SHA-256 content hashing,
 //! and pre-first-touch backup management (`$XDG_STATE_HOME/kylver/sync-backups/<target_id>/`).
 

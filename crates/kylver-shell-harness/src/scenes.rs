@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Built-in Rune `--scene` presets for the headless Kylver shell harness.
 //!
 //! Each scene dispatches `"scene"` via [`kylver_shell_core::ShellComponent::on_command`] on

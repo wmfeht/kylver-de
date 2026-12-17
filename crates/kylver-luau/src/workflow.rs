@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Capability-gated `.luau` keybind & workflow plugin runtime.
 //!
 //! Workflow plugins register keybind handlers via `kylver.bind(chord, handler)` (or

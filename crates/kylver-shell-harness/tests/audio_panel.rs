@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Offline mixer regressions, including unity with the thumb exactly on the reference.
 
 use kylver_shell_harness::fixtures::FixtureProfile;

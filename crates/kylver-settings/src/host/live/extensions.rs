@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::host::{
     ExtensionHealth, ExtensionSettingsDescriptor, HostResult, KylverSettingsHost, LiveSettingsHost,
     default_bar_layout, format_theme_display_name, parse_shell_extensions_payload,

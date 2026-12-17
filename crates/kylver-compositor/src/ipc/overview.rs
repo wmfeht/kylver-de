@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Overview actions and their post-dispatch selection snapshot.
 
 use kylver_core::{Action, CloseOverviewMode, OverviewDirection};

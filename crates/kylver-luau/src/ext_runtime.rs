@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Sandboxed shell extension runtime ([`ExtensionManager`]), per-turn CPU interrupt budgets,
 //! render caching, error isolation, and deterministic timer ticking.
 

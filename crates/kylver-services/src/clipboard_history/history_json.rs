@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{ClipboardEntry, ClipboardEntryType};
 
 /// Parses `clipboard-history.json` (tolerating legacy bare strings and missing `id` fields).

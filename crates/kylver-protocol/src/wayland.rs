@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! `kylver_shell_v1` and `kylver_rune_surface_v1` Wayland protocol bindings (`client` and `server`
 //! features) and 64-bit ID packing helpers for Wayland's 32-bit `uint` wire arguments.
 

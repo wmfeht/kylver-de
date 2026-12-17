@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::sync::{Arc, mpsc};
 
 use kylver_services::SessionPowerAction;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Direct Scanout candidate and overlay blocker evaluation for per-output Stage B frames.
 
 use std::time::Instant;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! MPRIS2 media player service (`org.mpris.MediaPlayer2.*`) over `zbus` with bounded remote
 //! album-art caching.
 

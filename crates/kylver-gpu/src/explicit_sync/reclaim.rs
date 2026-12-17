@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{
     BatchCompletion, ExplicitSyncPool, ReclaimReport, VulkanHostContext, VulkanSyncBackend,
 };

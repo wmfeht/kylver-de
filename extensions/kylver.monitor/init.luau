@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.monitor
 -- Display resolution, refresh rate, fractional scale, per-monitor brightness (sysfs + DDC/CI),
 -- native Night Light, text size, rotation, head enable/mirror, and arrangement panel.

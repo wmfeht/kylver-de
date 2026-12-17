@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Software pointer cursor sprite upload, theme generation synchronization, and fallback rasterizer.
 
 use kylver_core::Rect;

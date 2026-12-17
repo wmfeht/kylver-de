@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::host::{DecorationPackSummary, HostResult, LiveSettingsHost, format_theme_display_name};
 use kylver_protocol::ipc::{ControlRequest, ControlResponse, DecorationCommand};
 use kylver_services::EditorTarget;

@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.indicators/screen_recording.luau
 -- Transient Screen Recording indicator wired to native `shell.capture` and `shell.pipewire`.
 -- Overlays a high-contrast recording glyph on a reactive mic-level pulsing `ui.dot`.

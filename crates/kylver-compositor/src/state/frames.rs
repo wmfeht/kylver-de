@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Window visibility, active toplevel capture pacing, redraw flags, and `wl_surface.frame`
 //! callback querying and emission on [`KylverState`].
 

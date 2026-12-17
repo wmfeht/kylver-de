@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{AnimatedWindow, Rect, SpringConfig, SpringScalar, StepStatus, WindowPose};
 
 /// Frequencies and thresholds shared by all windows in a frame.

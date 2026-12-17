@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! In-process Wayland clients used by the end-to-end suite.
 use super::*;
 

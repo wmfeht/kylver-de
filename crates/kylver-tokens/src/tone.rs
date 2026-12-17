@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Perceptual OKLab color math and Strata-style [`ThemeTone`] palette transforms.
 //!
 //! Provides pure-Rust, zero-`unsafe` sRGB ↔ OKLab conversion with hue-preserving gamut clamping

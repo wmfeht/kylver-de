@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Sandboxed read-only Luau helper modules (`kylver.color` and `kylver.template`) exposed to
 //! external theme & settings sync reducers.
 

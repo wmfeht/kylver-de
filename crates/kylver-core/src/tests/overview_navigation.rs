@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn add(st: &mut CompositorState, ws: u32, title: &str) -> WindowId {

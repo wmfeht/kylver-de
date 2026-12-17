@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! End-to-end Wayland `zwp_text_input_v3` and `wl_touch` integration tests for
 //! `kylver-shell-core` (`WaylandShellClient` / `WaylandShellState` + `CpuPanelRuntime`).
 //!

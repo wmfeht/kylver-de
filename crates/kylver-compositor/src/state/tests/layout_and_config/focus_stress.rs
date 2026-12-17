@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 const FRAME: f32 = 1.0 / 60.0;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::ServiceError;
 use std::fs;
 use std::path::{Path, PathBuf};

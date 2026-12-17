@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Input serial tracking, external activation token minting, and `xdg_activation_v1` handler
 //! with focus/serial validation and quota enforcement.
 

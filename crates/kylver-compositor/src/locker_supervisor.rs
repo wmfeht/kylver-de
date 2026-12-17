@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Built-in `kylver-shell --locker` crash-resilient supervisor for `ext-session-lock-v1`.
 //!
 //! Whenever the compositor enters [`SessionLockPhase::Locking`] or

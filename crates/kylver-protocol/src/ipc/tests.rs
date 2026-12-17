@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use serde::de::DeserializeOwned;
 
 use super::*;

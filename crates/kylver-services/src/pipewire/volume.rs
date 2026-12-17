@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Optimistic volume holds and coalesced wpctl writes.
 use super::{PipeWireService, PipeWireSnapshot, clamp_volume, run_wpctl, volume_to_percent};
 use std::sync::atomic::Ordering;

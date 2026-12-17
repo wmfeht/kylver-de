@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! In-process Wayland transport and the client-side lifetime of a toplevel.
 
 use std::{

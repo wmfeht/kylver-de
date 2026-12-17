@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Text, scrolling labels, icons and dot indicators.
 
 use kylver_kit::fonts::active_nerd_font_family;

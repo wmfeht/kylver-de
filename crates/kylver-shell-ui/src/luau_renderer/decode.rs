@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Bounded SVG and raster decoding for the scaled image pool.
 
 use image::imageops::FilterType;

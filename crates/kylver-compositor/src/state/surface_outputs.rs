@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Per-surface `wl_output` enter/leave membership, preferred scale/transform propagation, and
 //! cursor/pointer output tracking on [`KylverState`].
 

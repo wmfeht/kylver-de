@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! HUD, tooltip, clipboard and extension-specific UI operations.
 
 use kylver_luau::{HostResult, OverlayInputMode};

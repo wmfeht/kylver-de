@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Translate local Rune layout into monitor coordinates and resolve hover anchors.
 
 use std::collections::HashMap;

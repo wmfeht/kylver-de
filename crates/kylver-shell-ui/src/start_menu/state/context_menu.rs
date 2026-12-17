@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pin and unpin menu targets must still be visible at the anchor after a rebuild.
 
 use kylver_services::launcher::{DisplayRow, LauncherSnapshot, MenuKind};

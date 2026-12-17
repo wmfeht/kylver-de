@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{
     CaptureCatalog, OutputCatalogEntry, PortalCandidate, PortalSourceKind, ToplevelCatalogEntry,
 };

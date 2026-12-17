@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.polkit/init.luau
 -- Native PolicyKit1 authentication modal and LUKS encrypted drive unlock dialog.
 --

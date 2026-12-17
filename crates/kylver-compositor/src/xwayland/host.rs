@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Child process, calloop source and Smithay window manager lifetime.
 
 use anyhow::Context;

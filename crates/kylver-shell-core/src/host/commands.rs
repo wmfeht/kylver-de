@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Route shell commands and deliver immediate and deferred replies on the host loop.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};

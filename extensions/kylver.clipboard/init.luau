@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.clipboard/init.luau
 -- 680px framed-card Clipboard History modal with UTF-8-safe fuzzy search,
 -- pinned-first ordering, bounded image thumbnails, per-item pin/delete,

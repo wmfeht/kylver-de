@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Vulkan protocol advertisement and Stage B GPU lifetime and reset.
 
 use super::{NestedInputAdapter, SurfaceRecoveryState, surface::NestedSurfaceHost};

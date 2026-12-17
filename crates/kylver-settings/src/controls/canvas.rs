@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{
     BadgeTone, LogicalMonitorRect, badge_pill, body_font, card_surface, control_border,
     panel_border, row_desc_font, small_medium_font, snap_monitor_position,

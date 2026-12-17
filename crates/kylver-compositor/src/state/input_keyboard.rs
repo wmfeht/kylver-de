@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Hardware keyboard event routing through IME grab arbitration, VT switching, overview
 //! keyboard interception, and Luau workflow keybinds on [`KylverState`].
 

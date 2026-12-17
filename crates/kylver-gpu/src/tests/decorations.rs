@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::{PanelRenderOutput, VulkanHostContext};
 use rune::render::Instance;
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Power profile and battery charge limit settings.
 
 use kylver_services::{MAX_CHARGE_LIMIT_PERCENT, MIN_CHARGE_LIMIT_PERCENT};

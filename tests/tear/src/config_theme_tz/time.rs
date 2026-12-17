@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_services::tz::{
     DaylightKind, DaylightTimes, SolarPosition, daylight_times, format_in_zone, lunar_phase,
     parse_zone, relative_offset_secs, solar_position, subsolar_point, zone_info_at,

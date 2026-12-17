@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Power profiles, charge thresholds and session actions.
 
 use kylver_luau::{HostError, HostResult, ServiceDomain};

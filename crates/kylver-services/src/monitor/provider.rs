@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 /// Injectable external-monitor DDC/CI brightness provider used by

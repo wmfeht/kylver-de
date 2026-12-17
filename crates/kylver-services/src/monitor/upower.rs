@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 /// Sets keyboard backlight brightness (`0..=100`) natively over system D-Bus via

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure-Rust XDG `.desktop` application scanner with field-code stripping, TUI/web-app badge
 //! classification, and optional XDG icon resolution.
 

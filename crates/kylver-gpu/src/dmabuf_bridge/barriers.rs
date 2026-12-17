@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{CaptureTargetAccessMode, ImportedCaptureTarget, VulkanHostContext, vk};
 
 /// Builds a `VkImageMemoryBarrier` acquiring queue-family ownership of a capture destination

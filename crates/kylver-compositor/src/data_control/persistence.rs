@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Selection generations, ownership, and in-memory clipboard cache.
 use super::*;
 use transfers::CompletedSnapshot;

@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.wallpaper-picker/card.luau
 -- Full-bleed 16:9 cover-fit wallpaper card with minimal active (✓) badge.
 

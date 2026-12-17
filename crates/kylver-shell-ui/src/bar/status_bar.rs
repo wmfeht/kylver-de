@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Kylver-native 5-zone [`StatusBar`] shell component and stateful [`StatusBarState`] runtime.
 //!
 //! Renders an edge-docked or floating 5-zone status bar over `kylver_shell_v1`:

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Page 6: Extensions & Scripts — programmatic Luau layout & decoration script selectors with
 //! 1-click editor handoff, installed shell extensions list with health badges & collapsible error
 //! tracebacks, and schema-driven native settings controls in each extension's drawer.

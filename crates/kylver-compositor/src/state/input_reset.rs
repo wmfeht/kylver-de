@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Suppressed-key tracking, keyboard modifier reset, gesture/touch/tablet cancellation, and
 //! session-pause / session-lock transient input cleanup on [`KylverState`].
 

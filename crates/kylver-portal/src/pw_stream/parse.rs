@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Combine SPA's parsed defaults with explicitly advertised properties.
 use super::*;
 

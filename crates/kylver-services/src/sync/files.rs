@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::ServiceError;
 use std::fs::{self, OpenOptions};
 #[cfg(unix)]

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Startup `RLIMIT_NOFILE` elevation and child-process restoration.
 //!
 //! Wayland compositors hold file descriptors for every connected client socket, imported DMA-BUF,

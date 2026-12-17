@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use crate::{ServiceSlice, SliceRevisions};
 use std::sync::atomic::{AtomicUsize, Ordering};

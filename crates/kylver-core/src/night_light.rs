@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure Night Light configuration, scheduling, and smooth half-cosine twilight evaluation.
 
 use serde::{Deserialize, Serialize};

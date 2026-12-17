@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Exclusive `>` command runner launcher provider, `$PATH` executable scanner, and persistent
 //! bounded MRU command history (`$XDG_STATE_HOME/kylver/command-history.json`).
 

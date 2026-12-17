@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Layout-aware in-compositor Server-Side Decorations (SSD) compiled to CPU-only Rune GPU
 //! primitives.
 //!

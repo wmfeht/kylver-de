@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Wayland surface buffer extraction, `wl_shm` bounds validation, and Smithay format/transform mapping.
 
 use kylver_core::Rect;

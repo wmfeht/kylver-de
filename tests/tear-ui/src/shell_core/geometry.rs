@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::ShellCoreAction;
 use super::{ShellCoreApp, edge_from_u8};
 use kylver_shell_core::{

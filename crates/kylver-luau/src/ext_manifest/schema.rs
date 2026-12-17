@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{EnumOption, HashSet, MAX_SCHEMA_DEPTH, SettingFieldKind, SettingFieldSchema};
 
 pub(super) fn validate(fields: &[SettingFieldSchema], depth: usize) -> Result<(), String> {

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Surface hit testing (lock surfaces, shell panels, override-redirect X11 windows, Wayland
 //! `xdg_popup`s, managed windows + subsurfaces) and popup unconstraining on [`KylverState`].
 

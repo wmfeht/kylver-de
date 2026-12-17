@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure-Rust non-destructive file patchers (`managed_block`, JSON/JSONC deep merge,
 //! format-preserving `toml_edit` merge with `append_arrays`, section-aware INI merge) and unified
 //! diff generator.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{DirectScanoutDecision, DirectScanoutFallbackReason, MultiPlaneScanoutDecision};
 
 /// Per-output Direct Scanout telemetry tracker useful for diagnostics and `kylverctl status`.

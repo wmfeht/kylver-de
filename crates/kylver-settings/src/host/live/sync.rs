@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::host::{HostResult, KylverSettingsHost, LiveSettingsHost};
 use kylver_protocol::ipc::{
     ControlRequest, ControlResponse, SyncCommand, SyncPreviewReport, SyncRunReport,

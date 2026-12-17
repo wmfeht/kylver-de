@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 
 -- Bundled `kylver.floating` layout plugin.
 -- Arranges all workspace windows (including pinned floating windows) as free-floating panes with

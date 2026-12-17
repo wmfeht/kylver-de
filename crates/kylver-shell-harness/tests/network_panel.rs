@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Offline network popup: scroll reachability, credential entry and VPN badges.
 
 use kylver_shell_core::BarEdge;

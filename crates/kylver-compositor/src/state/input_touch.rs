@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Touchscreen event handling (`wl_touch`), direct-contact & DnD-drop focus arbitration, and
 //! absolute output coordinate mapping on [`KylverState`].
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Wayland bindings and event observations, local to each client connection.
 
 use kylver_protocol::wayland::client::{

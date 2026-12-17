@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Session-locked Stage B frame rendering (zero desktop leakage: only lock surface and lock cursor).
 
 use kylver_core::{Rect, SessionLockPhase};

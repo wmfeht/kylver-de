@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Shared status-bar IPC commands. The Rune host mirrors visibility in its surface context.
 
 use crate::bar::chrome::{BarBackgroundMode, cycle_bar_background_mode};

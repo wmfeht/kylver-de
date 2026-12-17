@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Persistent launcher pins (`~/.config/kylver/pins.toml`) supporting flat items, collapsible
 //! folders, atomic saves, and fallback default seeding.
 

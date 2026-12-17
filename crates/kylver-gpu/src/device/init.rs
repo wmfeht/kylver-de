@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Open the selected HAL adapter and hand its device to wgpu and Rune.
 use std::ffi::CStr;
 use std::future::Future;

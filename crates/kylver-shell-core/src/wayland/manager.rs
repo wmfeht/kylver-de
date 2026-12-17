@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Requests to the shell manager and translation of its events.
 
 use std::fs::File;

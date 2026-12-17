@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! CLI entrypoint for the headless Kylver shell/bar/widget development harness.
 //!
 //! Strips Kylver-specific harness flags (`--live`, `--fixture`, `--preset`, `--edge`,

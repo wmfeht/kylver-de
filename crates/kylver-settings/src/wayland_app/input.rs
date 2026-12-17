@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Seat capabilities, pointer frames, text input and clipboard transfers.
 
 use std::io::Read;

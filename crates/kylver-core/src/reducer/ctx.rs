@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Shared mutable context threaded through pure reducer domain handlers.
 
 use crate::effect::Effect;

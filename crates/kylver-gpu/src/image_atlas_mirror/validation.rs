@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Validate the entire projected page set before changing the mirror.
 use super::{GpuError, MirrorImageAtlas, checked_rgba_bytes};
 use kylver_protocol::shm_ring::{

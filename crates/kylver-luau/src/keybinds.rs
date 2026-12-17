@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Declarative keybind chord overrides (`~/.config/kylver/keybinds.toml`), validation, conflict
 //! detection, and canonical built-in keybind catalog matching `workflows/keybinds/keybinds.luau`.
 

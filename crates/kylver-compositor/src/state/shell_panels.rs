@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Shell panel lifecycle, exclusive zones, capture-overlay seat prep, keyboard focus handoff,
 //! headless frame acknowledgements, and panel hit testing on [`KylverState`].
 

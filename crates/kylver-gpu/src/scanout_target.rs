@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Bare-metal DRM/GBM Vulkan external-memory scanout render targets (`ScanoutSwapchain` &
 //! `ScanoutSlot`), foreign-queue KMS handoff barriers, and pure software-Vulkan CPU readback
 //! fallback (`ScanoutCpuFallback`).

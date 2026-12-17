@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use kylver_protocol::{
     ipc::ActivitySnapshot, wayland::client::kylver_shell_manager_v1::KylverShellManagerV1,

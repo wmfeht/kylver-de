@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Vulkan adapter preference and DRM node probing.
 use super::DrmNodeId;
 use ash::vk;

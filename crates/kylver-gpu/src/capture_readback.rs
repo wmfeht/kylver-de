@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pooled double-buffered async and synchronous offscreen texture capture readback.
 //!
 //! Copies an arbitrary validated crop rectangle `[x, y, width, height]` from a composited

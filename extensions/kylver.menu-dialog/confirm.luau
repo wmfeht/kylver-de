@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.menu-dialog/confirm.luau
 -- Compact framed confirmation dialog for destructive session actions and generic confirmations.
 

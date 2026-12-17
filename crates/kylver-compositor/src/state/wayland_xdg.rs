@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Wayland `XdgShellHandler`, `XdgDialogHandler`, `XdgSystemBellHandler`,
 //! `ForeignToplevelListHandler`, `XdgDecorationHandler`, `FractionalScaleHandler`, and
 //! `OutputHandler` implementations on [`KylverState`].

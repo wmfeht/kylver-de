@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Server-side `zwp_virtual_keyboard_manager_v1` / `zwp_virtual_keyboard_v1` handler that routes
 //! virtual-keyboard keystrokes through [`KylverState::handle_key_event`] (compositor keybinds,
 //! lock-screen isolation, idle tracking) while preserving custom XKB keymaps (e.g. `wtype`),

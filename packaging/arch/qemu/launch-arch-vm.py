@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+
 """Build/install `kylver-de` onto a `strata-qemu-testing` Arch Linux VM and boot it.
 
 Uses the Arch Linux golden image and QEMU/overlay/SSH helpers from

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::AppCatalogEntry;
 
 /// Replaces common `app_id` and title delimiters (`.`, `-`, `_`, `/`) with ASCII spaces so

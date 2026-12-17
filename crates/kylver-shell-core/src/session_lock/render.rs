@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Prepare a lock frame and publish it through the configured output backend.
 
 use chrono::Local;

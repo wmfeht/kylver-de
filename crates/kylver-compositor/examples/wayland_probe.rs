@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Common client for scripts/bench-compositors.py. Only uses standard Wayland protocols.
 
 use std::{

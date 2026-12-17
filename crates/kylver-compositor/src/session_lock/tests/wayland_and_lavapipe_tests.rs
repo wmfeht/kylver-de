@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::super::test_client::TestClient;
 use super::*;
 use crate::state::ClientState;

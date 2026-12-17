@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{HashSet, MAX_SCHEMA_DEPTH, SettingFieldKind, SettingFieldSchema};
 
 /// Merges user setting `overrides` over manifest `defaults` and validates/clamps every key

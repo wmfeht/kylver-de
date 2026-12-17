@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.audio
 -- Native PipeWire volume widget and mixer panel.
 

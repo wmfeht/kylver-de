@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{LauncherAction, LauncherApp};
 use kylver_services::launcher::{
     DisplayRow, LauncherSnapshot, RowSection, build_display_rows, search_launcher,

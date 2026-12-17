@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Software-Vulkan (`llvmpipe`) and DMA-BUF-rejection CPU dumb-buffer scanout fallback path.
 
 use std::time::Instant;

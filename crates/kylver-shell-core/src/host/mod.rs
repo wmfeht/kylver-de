@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Multi-monitor GPU-free `calloop` event loop host for `kylver-shell`.
 //!
 //! [`ShellHost`] mounts per-output status bars (via a bar factory) and global overlay panels

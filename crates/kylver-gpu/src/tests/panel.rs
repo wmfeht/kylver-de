@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! CPU Rune producer and readback checks for the shared panel ring.
 use crate::{ATLAS_START_ROWS, MemfdPanelHost, PanelId, PanelRenderOutput};
 use kylver_protocol::shm_ring::{FrameCommitMeta, PanelGlassSpec, ShmRingWriter};

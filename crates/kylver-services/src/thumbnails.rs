@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Bounded background image/video thumbnail pipeline for `kylver-shell`.
 //!
 //! - **Native pure-Rust image decoding** via `image` with explicit [`image::Limits`]

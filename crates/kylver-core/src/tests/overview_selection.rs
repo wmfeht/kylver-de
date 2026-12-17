@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn tiled_workspace(layout_id: &str) -> (CompositorState, [WindowId; 3]) {

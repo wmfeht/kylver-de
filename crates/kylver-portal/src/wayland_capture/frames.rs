@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Frame completion and ownership transfer to snapshot, PipeWire, or cursor consumers.
 use tracing::debug;
 

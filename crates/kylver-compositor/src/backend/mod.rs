@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Compositor execution backends (bare-metal TTY DRM/KMS, nested winit dev, headless tests)
 //! plus shared scene rendering helpers.
 

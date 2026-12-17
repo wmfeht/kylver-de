@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Issue #68: exactly one done(serial) for each commit, with and without an IME.
 use crate::harness::*;
 use std::os::unix::net::UnixStream;

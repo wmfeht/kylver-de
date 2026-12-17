@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Event loop setup, authentication and lock teardown.
 
 use super::*;

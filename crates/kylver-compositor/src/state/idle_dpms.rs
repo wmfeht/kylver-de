@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Idle inhibition (`zwp_idle_inhibit_manager_v1`), user activity notifications
 //! (`ext-idle-notify-v1`), DPMS power requests, and lock-state shell broadcasts on
 //! [`KylverState`].

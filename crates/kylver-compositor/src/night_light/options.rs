@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Validate Night Light IPC patches before changing live or persisted state.
 
 use kylver_core::{

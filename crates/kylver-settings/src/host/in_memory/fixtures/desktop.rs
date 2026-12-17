@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Theme, extension and decoration catalogs for the virtual desktop.
 
 use kylver_luau::{EnumOption, SettingFieldKind, SettingFieldSchema};

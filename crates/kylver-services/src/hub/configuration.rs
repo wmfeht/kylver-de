@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{ServiceHub, ServiceHubInner, ServiceSlice};
 use crate::{IdleSnapshot, ServiceError, ShellConfig};
 

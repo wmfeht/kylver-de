@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Window lifecycle (add, remove, commit, hints, metadata, urgent, close) and workspace slot
 //! ordering helpers.
 

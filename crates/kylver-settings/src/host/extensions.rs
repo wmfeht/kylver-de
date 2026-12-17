@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Extension descriptors and shell wire format compatibility.
 
 use kylver_luau::SettingFieldSchema;

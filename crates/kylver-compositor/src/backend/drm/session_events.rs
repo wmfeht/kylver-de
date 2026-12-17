@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Calloop event-source registration and handlers for DRM `udev` hotplug, `libseat` session
 //! pause/resume, DRM `VBlank` promotion, and wakeup/poll file descriptors.
 

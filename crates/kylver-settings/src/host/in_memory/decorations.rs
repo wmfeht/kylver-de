@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::host::{DecorationPackSummary, HostResult, InMemorySettingsHost};
 pub(in crate::host) fn list_decorations(host: &InMemorySettingsHost) -> Vec<DecorationPackSummary> {
     host.lock().decorations.clone()

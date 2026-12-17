@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::host::{
     HostResult, InputConfigSnapshot, LiveSettingsHost, discover_cursor_themes,
     discover_cursor_themes_in,

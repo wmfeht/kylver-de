@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn invalid_shm_cases(valid: BufferData) -> Vec<(BufferData, usize)> {

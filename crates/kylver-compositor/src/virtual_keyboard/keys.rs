@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Per-device key tracking and first-press / last-release delivery to the seat.
 
 use smithay::{

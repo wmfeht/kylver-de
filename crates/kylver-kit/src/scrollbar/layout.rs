@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Track visibility, hit geometry, and live rectangle updates.
 
 use rune::ScrollPos;

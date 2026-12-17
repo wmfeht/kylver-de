@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pointer motion (relative and absolute), focus-follows-mouse hover policy, pointer focus
 //! synchronization, and DnD cancellation on [`KylverState`].
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Plugin manifest schema (`manifest.toml`) shared by layouts, shell extensions, and workflows.
 
 use std::{

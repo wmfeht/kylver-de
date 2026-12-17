@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Shared disclosure behavior for the Extensions and App Sync plugin lists.
 
 use kylver_kit::{IconName, KylverLook};

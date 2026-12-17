@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_luau::ViewNode;
 
 fn find_node<'a>(

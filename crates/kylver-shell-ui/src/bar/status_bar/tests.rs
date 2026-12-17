@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::sync::mpsc;
 
 use kylver_protocol::ipc::{CompositorSnapshot, OutputSummary, WindowSummary, WorkspaceSnapshot};

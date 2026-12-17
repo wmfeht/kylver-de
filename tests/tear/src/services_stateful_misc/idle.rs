@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{MiscAction, MiscApp};
 use kylver_services::idle::{IdleAction, IdleMonitorStatus, IdleStateMachine};
 use kylver_services::idle::{IdleMonitorConfig, IdleNotificationKind};

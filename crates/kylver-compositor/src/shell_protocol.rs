@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Server-side `kylver_shell_v1` Wayland protocol implementation for privileged out-of-process
 //! `kylver-shell` panels, compositor control actions, and state/theme broadcasts.
 

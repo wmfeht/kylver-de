@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Real [`HostBridge`] implementation connecting sandboxed Luau shell extensions to Kylver's
 //! [`ServiceHub`], [`ShellDispatcher`], [`PopupCoordinator`], [`ActiveModalState`], and OS I/O.
 //!

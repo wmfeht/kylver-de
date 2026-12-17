@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use smithay::backend::input::{
     DeviceCapability, PointerMotionAbsoluteEvent, TabletToolAxisEvent, TouchDownEvent,

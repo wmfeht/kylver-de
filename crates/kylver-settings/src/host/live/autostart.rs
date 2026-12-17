@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::host::{HostResult, LiveSettingsHost};
 use kylver_services::{
     AutostartEntry, NewAutostartSpec, create_autostart_entry, create_autostart_entry_in,

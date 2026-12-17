@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Panel registration, visibility transitions, and viewport validation.
 
 use kylver_services::ServiceSlice;

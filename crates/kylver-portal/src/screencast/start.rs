@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! A single Start request, from the ownership check through stream commit or rollback.
 
 use super::{

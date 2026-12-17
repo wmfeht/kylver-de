@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 pub(super) fn node_props(node: &ViewNode) -> Option<&NodeProps> {

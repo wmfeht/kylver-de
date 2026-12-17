@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::TokensAction;
 use kylver_tokens::{
     LIGHT_LUMINANCE_THRESHOLD, MAX_ROUNDNESS, MIN_ROUNDNESS, Rgba, SemanticTokens,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::path::{Path, PathBuf};
 
 use super::{ACCOUNTS_SERVICE_ICONS_DIR, is_valid_single_filename};

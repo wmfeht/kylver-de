@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{SurfaceSyncPoints, poll_fd_ready};
 use smithay::{
     reexports::wayland_server::protocol::wl_surface::WlSurface,

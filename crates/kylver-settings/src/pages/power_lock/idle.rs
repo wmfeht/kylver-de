@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_kit::{IconName, KylverLook};
 use kylver_services::IdleConfig;
 use rune::{El, col, row, text};

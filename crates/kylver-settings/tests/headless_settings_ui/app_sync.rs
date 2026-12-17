@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use kylver_protocol::ipc::{SyncTargetMode, SyncTargetState, SyncToneOverride};
 use kylver_settings::{ConfigChange, SchemaFormTarget, state::is_safe_sync_target_id};

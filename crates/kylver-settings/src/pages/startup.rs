@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Startup Apps page — manage XDG autostart `.desktop` applications launched at session login.
 
 use std::borrow::Cow;

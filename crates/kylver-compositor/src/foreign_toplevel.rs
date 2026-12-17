@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Server-side `ext_foreign_toplevel_list_v1` toplevel registry and handle lookup helpers.
 //!
 //! Tracks one Smithay [`ForeignToplevelHandle`] per managed compositor window (both native Wayland

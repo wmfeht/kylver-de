@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use smithay::wayland::selection::SelectionTarget;
 
 use crate::xwayland::XWaylandSelectionBridge;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_core::{Action, KeyChord, KeyModifiers, WindowId};
 use smithay::{backend::input::KeyState, input::keyboard::Keycode};
 

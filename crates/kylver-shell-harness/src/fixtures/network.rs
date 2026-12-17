@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::FixtureProfile;
 use kylver_services::network::VpnConnection;
 use kylver_services::{

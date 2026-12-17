@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_protocol::ipc::{
     MonitorCommand, OutputSummary, PanelSummary, ThemeCommand, WindowSummary,
 };

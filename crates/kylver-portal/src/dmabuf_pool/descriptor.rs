@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! DMA-BUF device discovery and plane descriptor validation.
 
 use super::{FrameGeometry, PixelFormat, PoolError, compute_frame_geometry};

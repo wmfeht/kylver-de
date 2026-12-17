@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Sequential NetworkManager reads for a single snapshot.
 
 use super::{

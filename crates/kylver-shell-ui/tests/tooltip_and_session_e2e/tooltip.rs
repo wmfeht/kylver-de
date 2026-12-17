@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pointer-driven tooltip transitions on a single mounted bar and tooltip surface.
 use super::*;
 use kylver_shell_core::{

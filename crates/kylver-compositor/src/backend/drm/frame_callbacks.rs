@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Frame callback interval/pacing math, visible surface traversal, and overlay/panel `frame_done`
 //! delivery.
 
