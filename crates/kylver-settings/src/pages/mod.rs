@@ -13,6 +13,7 @@ pub mod keybinds;
 pub mod launcher;
 pub mod network;
 pub mod notifications;
+mod plugin_drawer;
 pub mod power_lock;
 pub mod startup;
 pub mod system;

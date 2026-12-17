@@ -119,8 +119,10 @@ pub struct SettingsState {
     pub sync_global_tone: ThemeTone,
     /// Discovered external sync plugin descriptors with RuneShell schemas and live statuses.
     pub sync_targets: Vec<SyncPluginDescriptor>,
-    /// Currently selected external sync target ID on the App Sync page.
+    /// Explicitly opened App Sync drawer, if any.
     pub selected_sync_target: Option<String>,
+    /// Search revision for which the user closed the automatic App Sync result.
+    pub(crate) collapsed_sync_search: Option<u64>,
     /// Most recent dry-run preview report containing unified diffs, GSettings, and reload hooks.
     pub sync_preview: Option<SyncPreviewReport>,
     /// Whether the inline/modal dry-run diff preview panel is currently open.
@@ -148,8 +150,10 @@ pub struct SettingsState {
     /// Armed on pointer release while recording; cleared if a capture button handles the click
     /// during Rune's frame step, otherwise cancels recording immediately afterward.
     pub(crate) pending_recording_cancel: Option<u64>,
-    /// Selected extension ID on the Extensions page (used by Page 6 & Bar gear jump).
+    /// Explicitly opened extension drawer, including jumps from the Bar page.
     pub selected_extension_id: Option<String>,
+    /// Search revision for which the user closed the automatic extension result.
+    pub(crate) collapsed_extension_search: Option<u64>,
     /// Expanded Luau traceback panels keyed by extension ID.
     pub expanded_tracebacks: BTreeSet<String>,
     /// Two-step reset-all confirmation state (used by Page 8).
@@ -275,8 +279,6 @@ impl SettingsState {
         let autostart_entries = host.list_autostart();
         let sync_status = host.sync_status();
         let sync_targets = host.sync_plugin_descriptors();
-        let selected_sync_target = sync_targets.first().map(|t| t.id.clone());
-        let selected_extension_id = extensions.first().map(|e| e.id.clone());
         let selected_display_connector = default_selected_display(&displays.outputs);
         let display_draft_outputs = displays.outputs.clone();
 
@@ -328,7 +330,8 @@ impl SettingsState {
             sync_auto: sync_status.auto_sync_on_change,
             sync_global_tone: sync_status.global_tone,
             sync_targets,
-            selected_sync_target,
+            selected_sync_target: None,
+            collapsed_sync_search: None,
             sync_preview: None,
             sync_preview_modal_open: false,
             sync_feedback: None,
@@ -341,7 +344,8 @@ impl SettingsState {
             recording_keybind: None,
             recording_generation: 0,
             pending_recording_cancel: None,
-            selected_extension_id,
+            selected_extension_id: None,
+            collapsed_extension_search: None,
             expanded_tracebacks: BTreeSet::new(),
             confirm_reset_all: false,
             selected_display_connector,
@@ -456,7 +460,8 @@ impl SettingsState {
 
     /// Jumps directly to the Extensions page with `ext_id` selected (used by Bar zone gear icons).
     pub fn open_extension_settings(&mut self, ext_id: &str) {
-        self.selected_extension_id = Some(ext_id.to_owned());
+        self.search_query.clear();
+        self.select_extension(ext_id);
         self.navigate_to(SettingsPage::Extensions);
     }
 

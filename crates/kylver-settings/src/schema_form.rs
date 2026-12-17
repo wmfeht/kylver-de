@@ -484,7 +484,7 @@ impl FieldRow<'_> {
             .map(|arr| arr.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
 
-        let mut chips = row().w_full().wrap().gap(6.0).items_center();
+        let mut chips = row().w_full().flex_wrap().gap(6.0).items_center();
         if items.is_empty() {
             return chips.child(
                 text("No items configured.")
@@ -506,6 +506,8 @@ impl FieldRow<'_> {
         let rm_key = self.field.key.clone();
         row()
             .key(format!("settings-strlist-{row_key}-chip-{idx}"))
+            .max_w_full()
+            .min_w(0.0)
             .px(8.0)
             .py(4.0)
             .gap(6.0)
@@ -515,6 +517,9 @@ impl FieldRow<'_> {
             .border(1.0, control_border(look))
             .child(
                 text(item.to_owned())
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate()
                     .font(small_medium_font(look))
                     .color(c.text_base),
             )

@@ -610,6 +610,7 @@ An **App Sync** panel (linked from Appearance and/or top-level navigation) built
 
 - Global master toggle (`Sync theme & settings to external apps`), **Global Theme Tone** segmented picker (`Default` | `Darker` | `Lighter` | `Contrast` with live derived palette swatch preview), and "Sync All Now" action button.
 - Grouped target list by category (`Toolkits`, `Terminals`, `Editors`, `CLI Tools`):
+  - Select a target or press **Enter** or **Space** to open its configuration drawer directly below the row. Select it again to close it, or select another target to switch drawers.
   - Status pill (`Synced`, `Not Detected`, `Conflict`, `Error`, `Disabled`).
   - Mode selector (`Auto` / `On` / `Off`) and optional per-target Tone override (`Inherit` / `Default` / `Darker` / `Lighter` / `Contrast`).
   - Expandable per-target settings auto-rendered via the shared RuneShell `SettingFieldSchema` control builder (`pages/extensions.rs` → shared `schema_form.rs`), supporting `bool`, `int`, `float`, `enum`, `string`, `string_list`, `object_list`, `section` headers, descriptions, and **Reset to Defaults**.

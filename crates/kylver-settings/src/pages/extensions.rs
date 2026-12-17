@@ -1,14 +1,15 @@
 //! Page 6: Extensions & Scripts — programmatic Luau layout & decoration script selectors with
 //! 1-click editor handoff, installed shell extensions list with health badges & collapsible error
-//! tracebacks, and schema-driven native settings controls for the selected extension.
+//! tracebacks, and schema-driven native settings controls in each extension's drawer.
 
 use std::borrow::Cow;
 
 use kylver_kit::{IconName, KylverLook};
 use kylver_luau::SettingFieldSchema;
 use kylver_services::EditorTarget;
-use rune::{Color, Cursor, El, col, row, text};
+use rune::{El, col, row, text};
 
+use super::plugin_drawer::{PluginRow, expanded_id};
 use crate::controls::{
     BadgeTone, ChoiceOption, ChoiceSpec, RowSpec, action_button, badge_pill, choice_menu,
     group_card, icon_button, mono_font, option_row, row_desc_font, row_title_font, section_heading,
@@ -107,54 +108,22 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
 
     let mut out = Vec::new();
     if let Some(card) = scripts_section(state, &needle, &matches, menu_layer) {
-        out.push(section_heading(look, "PROGRAMMATIC LUAU SCRIPTS", true));
-        out.push(card);
+        out.push(section_heading(look, "PROGRAMMATIC LUAU SCRIPTS", true).key("scripts-heading"));
+        out.push(card.key("scripts-card"));
     }
 
     let ext_list_matches = matches(
         "installed shell extensions plugins luau enable disable reload error traceback schema settings",
     );
-    let visible_extensions: Vec<_> = state
-        .extensions
-        .iter()
-        .filter(|ext| ext_list_matches || extension_matches(ext, &needle))
-        .collect();
-
-    if let Some(card) = extensions_list_section(state, ext_list_matches, &visible_extensions) {
-        out.push(section_heading(
-            look,
-            "INSTALLED SHELL EXTENSIONS",
-            out.is_empty(),
-        ));
-        out.push(card);
-    }
-
-    // An empty query includes every extension in its original order.
-    let selected = state
-        .selected_extension_id
-        .as_deref()
-        .and_then(|id| visible_extensions.iter().copied().find(|ext| ext.id == id))
-        .or_else(|| visible_extensions.first().copied());
-
-    if let Some(ext) = selected.filter(|ext| settings_match(ext, &needle, ext_list_matches))
-        && let Some(card) = selected_extension_settings_section(state, ext, &needle, menu_layer)
-    {
-        out.push(section_heading(
-            look,
-            &format!("{} SETTINGS", ext.name.to_ascii_uppercase()),
-            out.is_empty(),
-        ));
-        out.push(card);
+    if let Some(card) = extensions_list_section(state, ext_list_matches, &needle, menu_layer) {
+        out.push(
+            section_heading(look, "INSTALLED SHELL EXTENSIONS", out.is_empty())
+                .key("extensions-heading"),
+        );
+        out.push(card.key("extensions-card"));
     }
 
     out
-}
-
-fn settings_match(ext: &ExtensionSettingsDescriptor, needle: &str, list_matches: bool) -> bool {
-    needle.is_empty()
-        || list_matches
-        || extension_matches(ext, needle)
-        || "schema settings".contains(needle)
 }
 
 fn scripts_section(
@@ -374,11 +343,17 @@ fn decoration_row(state: &SettingsState, menu_layer: &mut Vec<El>) -> El {
 
 fn extensions_list_section(
     state: &SettingsState,
-    show_empty: bool,
-    extensions: &[&ExtensionSettingsDescriptor],
+    list_matches: bool,
+    needle: &str,
+    menu_layer: &mut Vec<El>,
 ) -> Option<El> {
     let look = &state.look;
-    if !show_empty && extensions.is_empty() {
+    let extensions: Vec<_> = state
+        .extensions
+        .iter()
+        .filter(|ext| list_matches || extension_matches(ext, needle))
+        .collect();
+    if !list_matches && extensions.is_empty() {
         return None;
     }
     if extensions.is_empty() {
@@ -400,15 +375,27 @@ fn extensions_list_section(
         );
     }
 
-    let rows: Vec<Option<El>> = extensions
-        .iter()
-        .map(|ext| Some(extension_master_row(state, look, ext)))
+    let expanded = expanded_id(
+        extensions.iter().map(|ext| ext.id.as_str()),
+        state.selected_extension_id.as_deref(),
+        &state.search_query,
+        state.collapsed_extension_search,
+    );
+    let filter = if list_matches { "" } else { needle };
+    let rows = extensions
+        .into_iter()
+        .map(|ext| {
+            let open = expanded == Some(ext.id.as_str());
+            Some(extension_row(state, ext, open, || {
+                settings_card(state, ext, filter, menu_layer)
+            }))
+        })
         .collect();
 
     group_card(look, rows)
 }
 
-fn extension_info(look: &KylverLook, ext: &ExtensionSettingsDescriptor, is_selected: bool) -> El {
+fn extension_header(look: &KylverLook, ext: &ExtensionSettingsDescriptor, is_selected: bool) -> El {
     let c = &look.kit.c;
 
     let (health_label, health_tone) = match &ext.health {
@@ -417,8 +404,9 @@ fn extension_info(look: &KylverLook, ext: &ExtensionSettingsDescriptor, is_selec
         ExtensionHealth::Error(_) => ("Error", BadgeTone::Danger),
     };
 
-    let mut header_badges = row().gap(6.0).items_center().child(
+    let mut header_badges = row().gap(6.0).flex_wrap().items_center().child(
         text(ext.name.clone())
+            .truncate()
             .font(row_title_font(look))
             .color(if is_selected {
                 c.text_accent
@@ -434,35 +422,7 @@ fn extension_info(look: &KylverLook, ext: &ExtensionSettingsDescriptor, is_selec
             BadgeTone::Muted,
         ));
     }
-    header_badges = header_badges.child(badge_pill(look, health_label, health_tone));
-
-    let select_id = ext.id.clone();
-    let info_col = col()
-        .key(format!("extensions-select-{}", ext.id))
-        .role("button")
-        .label(format!("Select {} extension", ext.name))
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(3.0)
-        .cursor(Cursor::Pointer)
-        .focusable(true)
-        .focus_ring(2.0, -2.0, c.border_focus)
-        .press_on_return()
-        .on_press(move |s: &mut SettingsState| s.select_extension(&select_id))
-        .child(header_badges);
-
-    let desc_line = if ext.description.trim().is_empty() {
-        ext.id.clone()
-    } else {
-        format!("{} · {}", ext.description.trim(), ext.id)
-    };
-    info_col.child(
-        text(desc_line)
-            .font(row_desc_font(look))
-            .color(c.text_muted)
-            .wrap(),
-    )
+    header_badges.child(badge_pill(look, health_label, health_tone))
 }
 
 fn extension_controls(
@@ -521,42 +481,37 @@ fn extension_controls(
     controls.child(edit_btn).child(reload_btn).child(toggle)
 }
 
-fn extension_master_row(
+fn extension_row(
     state: &SettingsState,
-    look: &KylverLook,
     ext: &ExtensionSettingsDescriptor,
+    open: bool,
+    settings: impl FnOnce() -> Option<El>,
 ) -> El {
-    let kit = &look.kit;
-    let c = &kit.c;
-    let is_selected = state.selected_extension_id.as_deref() == Some(ext.id.as_str());
-    let expanded = state.expanded_tracebacks.contains(&ext.id);
-    let info_col = extension_info(look, ext, is_selected);
-    let controls = extension_controls(state, ext, expanded);
+    let look = &state.look;
+    let c = &look.kit.c;
+    let traceback = state.expanded_tracebacks.contains(&ext.id);
+    let (trigger, drawer) = PluginRow {
+        target: SchemaFormTarget::Extension(ext.id.clone()),
+        name: &ext.name,
+        description: &ext.description,
+        expanded: open,
+    }
+    .parts(look, extension_header(look, ext, open), settings);
 
     let main_row = row()
         .w_full()
         .min_w(0.0)
-        .gap(look.space.lg)
+        .pr(18.0)
         .items_center()
-        .child(info_col)
-        .child(controls);
+        .child(trigger.grow(1.0).shrink())
+        .child(extension_controls(state, ext, traceback));
 
-    let mut wrapper = col()
+    let mut wrapper = PluginRow::container(look, open)
         .key(format!("extensions-row-{}", ext.id))
-        .w_full()
-        .min_w(0.0)
-        .px(18.0)
-        .py(14.0)
-        .gap(10.0)
-        .fill(if is_selected {
-            kit.alpha(c.bg_accent, 0.10)
-        } else {
-            Color::TRANSPARENT
-        })
         .child(main_row);
 
     if let ExtensionHealth::Error(msg) = &ext.health
-        && expanded
+        && traceback
     {
         wrapper = wrapper.child(
             col()
@@ -577,10 +532,10 @@ fn extension_master_row(
         );
     }
 
-    wrapper
+    wrapper.children(drawer)
 }
 
-fn selected_extension_settings_section(
+fn settings_card(
     state: &SettingsState,
     ext: &ExtensionSettingsDescriptor,
     needle: &str,
@@ -615,7 +570,7 @@ fn selected_extension_settings_section(
     let ext_matches = needle.is_empty()
         || ext.name.to_ascii_lowercase().contains(needle)
         || ext.id.to_ascii_lowercase().contains(needle)
-        || SEARCH_KEYWORDS.contains(needle);
+        || ext.description.to_ascii_lowercase().contains(needle);
     let visible_fields: Vec<&SettingFieldSchema> = ext
         .settings_schema
         .iter()
