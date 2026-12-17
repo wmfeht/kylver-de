@@ -6,14 +6,48 @@ use crate::client_import::{
 };
 use ash::vk;
 
+/// What a scanout acquire barrier does with the pixels already in the image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanoutContents {
+    /// The image holds no frame yet (freshly imported): transition from `UNDEFINED`, letting the
+    /// driver skip preserving it. Only valid when the frame is rendered with a full clear.
+    Discard,
+    /// The image holds the frame a previous release barrier left in `GENERAL`: transition from
+    /// `GENERAL` so damage-clipped `LoadOp::Load` rendering keeps every untouched pixel.
+    Preserve,
+}
+
+impl ScanoutContents {
+    const fn old_layout(self) -> vk::ImageLayout {
+        match self {
+            Self::Discard => vk::ImageLayout::UNDEFINED,
+            Self::Preserve => vk::ImageLayout::GENERAL,
+        }
+    }
+
+    fn of_slot(slot: &ScanoutSlot) -> Self {
+        if slot.has_defined_contents() {
+            Self::Preserve
+        } else {
+            Self::Discard
+        }
+    }
+}
+
 /// Builds a `VkImageMemoryBarrier` acquiring queue-family ownership of a scanout `VkImage` from
-/// `VK_QUEUE_FAMILY_FOREIGN_EXT` into `queue_family_index` and transitioning its layout from
-/// `UNDEFINED` to `COLOR_ATTACHMENT_OPTIMAL` for full-frame rendering.
+/// `VK_QUEUE_FAMILY_FOREIGN_EXT` into `queue_family_index` and transitioning its layout to
+/// `COLOR_ATTACHMENT_OPTIMAL`, from `UNDEFINED` or `GENERAL` as `contents` says.
 pub fn scanout_acquire_barrier(
     image: vk::Image,
     queue_family_index: u32,
+    contents: ScanoutContents,
 ) -> vk::ImageMemoryBarrier<'static> {
-    build_scanout_acquire_barrier(image, vk::QUEUE_FAMILY_FOREIGN_EXT, queue_family_index)
+    build_scanout_acquire_barrier(
+        image,
+        vk::QUEUE_FAMILY_FOREIGN_EXT,
+        queue_family_index,
+        contents,
+    )
 }
 
 /// Builds a `VkImageMemoryBarrier` releasing queue-family ownership of a scanout `VkImage` from
@@ -58,6 +92,7 @@ pub(super) fn build_scanout_acquire_barrier(
     image: vk::Image,
     external_queue_family: u32,
     local_queue_family: u32,
+    contents: ScanoutContents,
 ) -> vk::ImageMemoryBarrier<'static> {
     let (src_qf, dst_qf) = acquire_families(external_queue_family, local_queue_family);
     scanout_barrier(image, src_qf, dst_qf)
@@ -65,7 +100,7 @@ pub(super) fn build_scanout_acquire_barrier(
         .dst_access_mask(
             vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
         )
-        .old_layout(vk::ImageLayout::UNDEFINED)
+        .old_layout(contents.old_layout())
         .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
 }
 
@@ -110,25 +145,31 @@ fn skip_client(img: vk::Image, scanout_img: Option<vk::Image>, seen_client: &[vk
 }
 
 /// Builds a merged pre-scene acquire barrier batch combining an optional scanout render-target
-/// acquire (`UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL`) and any unique client DMA-BUF texture
+/// acquire (`UNDEFINED`/`GENERAL -> COLOR_ATTACHMENT_OPTIMAL`, per [`ScanoutContents`]) and any unique client DMA-BUF texture
 /// acquires (`GENERAL -> SHADER_READ_ONLY_OPTIMAL`) into a single `vkCmdPipelineBarrier`.
 ///
 /// Returns `None` when neither a non-null scanout image nor any non-null client DMA-BUF image is
 /// present, allowing callers to skip allocating a `CommandEncoder` entirely.
 pub(super) fn build_composited_acquire_barriers(
-    scanout_image: Option<vk::Image>,
+    scanout: Option<(vk::Image, ScanoutContents)>,
     client_images: &[vk::Image],
     external_qf: u32,
     local_qf: u32,
 ) -> Option<CompositedBarrierBatch> {
-    let scanout_img = scanout_image.filter(|&img| img != vk::Image::null());
+    let scanout = scanout.filter(|&(img, _)| img != vk::Image::null());
+    let scanout_img = scanout.map(|(img, _)| img);
     let mut dst_stage_mask = vk::PipelineStageFlags::empty();
     let mut barriers = Vec::with_capacity(usize::from(scanout_img.is_some()) + client_images.len());
     let mut seen_client: Vec<vk::Image> = Vec::with_capacity(client_images.len());
 
-    if let Some(img) = scanout_img {
+    if let Some((img, contents)) = scanout {
         dst_stage_mask |= vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
-        barriers.push(build_scanout_acquire_barrier(img, external_qf, local_qf));
+        barriers.push(build_scanout_acquire_barrier(
+            img,
+            external_qf,
+            local_qf,
+            contents,
+        ));
     }
 
     for &img in client_images {
@@ -249,7 +290,8 @@ fn record_barrier_batch(
 }
 
 /// Records an acquire barrier for `slot` into a dedicated raw `wgpu::CommandEncoder` transitioning
-/// its `VkImage` from `UNDEFINED` / foreign queue ownership to `COLOR_ATTACHMENT_OPTIMAL`.
+/// its `VkImage` from foreign queue ownership to `COLOR_ATTACHMENT_OPTIMAL` (from `GENERAL` once
+/// the slot holds a frame, so its pixels survive; from `UNDEFINED` before that).
 ///
 /// # `wgpu` Encoding Constraint
 /// `wgpu` forbids mixing raw HAL commands (`CommandEncoder::as_hal_mut`) with high-level `wgpu`
@@ -310,9 +352,11 @@ pub fn record_composited_release_barriers(
     slot: Option<&ScanoutSlot>,
     client_textures: &[&ImportedClientTexture],
 ) -> bool {
-    BarrierPhase::Release
+    let recorded = BarrierPhase::Release
         .prepare(ctx, slot, client_textures)
-        .is_some_and(|prepared| prepared.record(encoder))
+        .is_some_and(|prepared| prepared.record(encoder));
+    BarrierPhase::Release.finish(slot, recorded);
+    recorded
 }
 
 /// Allocates and finishes a single pre-scene `wgpu::CommandBuffer` containing merged acquire
@@ -378,17 +422,29 @@ impl BarrierPhase {
         let client_images = collect_unique_dmabuf_images(client_textures);
         let external_qf = select_external_queue_family(ctx);
         let local_qf = interop.queue_family_index();
-        let build = match self {
-            Self::Acquire => build_composited_acquire_barriers,
-            Self::Release => build_composited_release_barriers,
-        };
-        let batch = build(
-            slot.map(ScanoutSlot::raw_image),
-            &client_images,
-            external_qf,
-            local_qf,
-        )?;
+        let batch = match self {
+            Self::Acquire => build_composited_acquire_barriers(
+                slot.map(|s| (s.raw_image(), ScanoutContents::of_slot(s))),
+                &client_images,
+                external_qf,
+                local_qf,
+            ),
+            Self::Release => build_composited_release_barriers(
+                slot.map(ScanoutSlot::raw_image),
+                &client_images,
+                external_qf,
+                local_qf,
+            ),
+        }?;
         Some(PreparedBarriers { interop, batch })
+    }
+
+    /// After a release barrier is recorded, the slot's image holds a rendered frame in `GENERAL`,
+    /// which every later acquire must preserve.
+    fn finish(self, slot: Option<&ScanoutSlot>, recorded: bool) {
+        if let (Self::Release, true, Some(slot)) = (self, recorded, slot) {
+            slot.mark_contents_defined();
+        }
     }
 
     fn encode(
@@ -405,11 +461,9 @@ impl BarrierPhase {
         let mut encoder = ctx
             .device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
-        if prepared.record(&mut encoder) {
-            Some(encoder.finish())
-        } else {
-            None
-        }
+        let recorded = prepared.record(&mut encoder);
+        self.finish(slot, recorded);
+        recorded.then(|| encoder.finish())
     }
 }
 

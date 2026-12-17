@@ -10,7 +10,7 @@ use super::render_tests::{
     assert_rgb, clear_cpu_target, make_live_vulkan_test_scanout_slot, merged_clear, render_loopback,
 };
 use super::{
-    ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutModifierCaps, ScanoutSwapchain,
+    ScanoutContents, ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutModifierCaps, ScanoutSwapchain,
     copy_packed_pixels_to_strided, encode_composited_acquire_barriers,
     encode_composited_release_barriers, record_composited_acquire_barriers,
     record_composited_release_barriers, scanout_acquire_barrier, scanout_release_barrier,
@@ -172,10 +172,20 @@ fn scanout_swapchain_rejects_headless_fallback_and_tracks_len_clear() {
 #[test]
 fn scanout_barriers_honor_queue_family_and_layout_transitions() {
     let img = vk::Image::null();
-    let acq = scanout_acquire_barrier(img, 2);
+    let acq = scanout_acquire_barrier(img, 2, ScanoutContents::Discard);
     assert_eq!(acq.old_layout, vk::ImageLayout::UNDEFINED);
     assert_eq!(acq.new_layout, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
     assert_families(&acq, vk::QUEUE_FAMILY_FOREIGN_EXT, 2);
+
+    // A slot holding a frame is acquired from the layout its release left it in, never from
+    // UNDEFINED, so damage-clipped LoadOp::Load rendering keeps untouched pixels.
+    let acq_keep = scanout_acquire_barrier(img, 2, ScanoutContents::Preserve);
+    assert_eq!(acq_keep.old_layout, rel_layout_after_release());
+    assert_eq!(
+        acq_keep.new_layout,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+    );
+    assert_families(&acq_keep, vk::QUEUE_FAMILY_FOREIGN_EXT, 2);
 
     let rel = scanout_release_barrier(img, 2);
     assert_eq!(rel.old_layout, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
@@ -183,7 +193,8 @@ fn scanout_barriers_honor_queue_family_and_layout_transitions() {
     assert_families(&rel, 2, vk::QUEUE_FAMILY_FOREIGN_EXT);
 
     // IGNORED must set both src and dst queue family indices to IGNORED (VUID 04070).
-    let acq_ign = build_scanout_acquire_barrier(img, vk::QUEUE_FAMILY_IGNORED, 2);
+    let acq_ign =
+        build_scanout_acquire_barrier(img, vk::QUEUE_FAMILY_IGNORED, 2, ScanoutContents::Discard);
     assert_eq!(acq_ign.src_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
     assert_eq!(acq_ign.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
 
@@ -330,7 +341,7 @@ fn composited_barrier_batches_merge_scanout_and_client_dmabufs_and_deduplicate()
     // 3. Merged scanout + client DMA-BUF batch combines both into ONE vkCmdPipelineBarrier,
     //    deduplicating repeated client images and any collision with the scanout image.
     let merged_acq = build_composited_acquire_barriers(
-        Some(scanout_img),
+        Some((scanout_img, ScanoutContents::Discard)),
         &[client_a, scanout_img, client_a, client_b, vk::Image::null()],
         vk::QUEUE_FAMILY_FOREIGN_EXT,
         qf,
@@ -541,7 +552,7 @@ fn assert_empty_batches(qf: u32) {
     );
     assert!(
         build_composited_acquire_barriers(
-            Some(vk::Image::null()),
+            Some((vk::Image::null(), ScanoutContents::Preserve)),
             &[vk::Image::null()],
             vk::QUEUE_FAMILY_FOREIGN_EXT,
             qf,
@@ -552,9 +563,13 @@ fn assert_empty_batches(qf: u32) {
 
 fn assert_scanout_batches(scanout_img: vk::Image, qf: u32) {
     // 2. Scanout-only batch uses COLOR_ATTACHMENT_OUTPUT only.
-    let scanout_only_acq =
-        build_composited_acquire_barriers(Some(scanout_img), &[], vk::QUEUE_FAMILY_FOREIGN_EXT, qf)
-            .expect("scanout-only acquire batch");
+    let scanout_only_acq = build_composited_acquire_barriers(
+        Some((scanout_img, ScanoutContents::Discard)),
+        &[],
+        vk::QUEUE_FAMILY_FOREIGN_EXT,
+        qf,
+    )
+    .expect("scanout-only acquire batch");
     assert_stages(
         &scanout_only_acq,
         vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -591,4 +606,59 @@ fn assert_image_layout(
 ) {
     assert_eq!(barrier.image, image);
     assert_eq!(barrier.new_layout, layout);
+}
+
+/// The layout a scanout release barrier leaves the image in for KMS.
+fn rel_layout_after_release() -> vk::ImageLayout {
+    scanout_release_barrier(vk::Image::null(), 2).new_layout
+}
+
+#[test]
+fn composited_acquire_preserves_scanout_contents_once_a_frame_was_released() {
+    use ash::vk::Handle;
+
+    let scanout_img = vk::Image::from_raw(0x3003);
+    let qf = 1_u32;
+    let acquire = |contents| {
+        build_composited_acquire_barriers(
+            Some((scanout_img, contents)),
+            &[],
+            vk::QUEUE_FAMILY_FOREIGN_EXT,
+            qf,
+        )
+        .expect("scanout acquire batch")
+        .barriers[0]
+            .old_layout
+    };
+    assert_eq!(
+        acquire(ScanoutContents::Discard),
+        vk::ImageLayout::UNDEFINED
+    );
+    assert_eq!(
+        acquire(ScanoutContents::Preserve),
+        rel_layout_after_release()
+    );
+}
+
+#[test]
+fn scanout_slot_holds_defined_contents_only_after_a_release_is_encoded() {
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    if ctx.interop().is_none() {
+        return;
+    }
+    let slot = make_live_vulkan_test_scanout_slot(&ctx);
+    assert!(!slot.has_defined_contents(), "a fresh slot holds no frame");
+
+    let _acquire = encode_composited_acquire_barriers(&ctx, Some(&slot), &[]);
+    assert!(
+        !slot.has_defined_contents(),
+        "acquiring alone must not mark the slot as holding a frame"
+    );
+
+    let release = encode_composited_release_barriers(&ctx, Some(&slot), &[]);
+    assert!(release.is_some(), "release encoder must be produced");
+    assert!(
+        slot.has_defined_contents(),
+        "a released slot must be acquired preserving its pixels next time"
+    );
 }
