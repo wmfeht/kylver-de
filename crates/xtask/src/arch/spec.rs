@@ -263,12 +263,41 @@ impl ArchPackageSpec {
 }
 
 const PKGBUILD_FUNCTIONS: &str = r#"
+# makepkg extracts the deterministic source tarball with every mtime at the epoch, so a kept
+# $srcdir's cargo target dir would look newer than any edit and cargo would silently reuse stale
+# binaries. After each successful build, record every source file's hash; before the next one,
+# give the files that changed since a fresh mtime so cargo rebuilds exactly those crates.
+_kylver_source_stamp() {
+  printf '%s/.kylver-source-sha256' "${CARGO_TARGET_DIR:-target}"
+}
+
+_kylver_source_hashes() {
+  find . -path ./target -prune -o -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum
+}
+
+_kylver_touch_changed_sources() {
+  local stamp
+  stamp="$(_kylver_source_stamp)"
+  # No record (first build, or a target dir from before this check): treat every file as changed.
+  [[ -f "$stamp" ]] || stamp=/dev/null
+  _kylver_source_hashes | LC_ALL=C sort | LC_ALL=C comm -13 <(LC_ALL=C sort "$stamp") - \
+    | cut -c67- | tr '\n' '\0' | xargs -0r touch --
+}
+
+_kylver_record_source_hashes() {
+  local stamp
+  stamp="$(_kylver_source_stamp)"
+  mkdir -p "$(dirname "$stamp")"
+  _kylver_source_hashes >"$stamp"
+}
+
 prepare() {
   cd "$pkgname-$pkgver"
   if command -v rustup >/dev/null 2>&1; then
     export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
   fi
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+  _kylver_touch_changed_sources
 }
 
 build() {
@@ -284,6 +313,7 @@ build() {
     -p kylver-settings \
     -p kylverctl \
     -p xtask
+  _kylver_record_source_hashes
 }
 
 check() {
