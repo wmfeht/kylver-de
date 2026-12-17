@@ -129,16 +129,30 @@ impl KylverCompositorSnapshot {
         self.raw.active_workspace
     }
 
-    /// Returns the active [`WorkspaceSnapshot`], matching either `workspace.active` or
-    /// `workspace.id == active_workspace`.
+    /// Returns the focused [`WorkspaceSnapshot`]: the one whose id is `active_workspace`, falling
+    /// back to the first with `workspace.active` when that id is unknown.
+    ///
+    /// With several outputs, `workspace.active` holds for every workspace visible on any output,
+    /// so it only identifies the focused one when nothing better is known.
     #[must_use]
     pub fn active_workspace(&self) -> Option<&WorkspaceSnapshot> {
-        self.raw.workspaces.iter().find(|ws| ws.active).or_else(|| {
-            self.raw
-                .workspaces
-                .iter()
-                .find(|ws| ws.id == self.raw.active_workspace)
-        })
+        self.raw
+            .workspaces
+            .iter()
+            .find(|ws| ws.id == self.raw.active_workspace)
+            .or_else(|| self.raw.workspaces.iter().find(|ws| ws.active))
+    }
+
+    /// Returns the 1-based workspace shown on the output named `output_name`, or `None` when the
+    /// output is unknown or reports no workspace.
+    #[must_use]
+    pub fn output_active_workspace_id(&self, output_name: &str) -> Option<u32> {
+        self.raw
+            .outputs
+            .iter()
+            .find(|out| out.name == output_name)
+            .map(|out| out.active_workspace)
+            .filter(|&id| id > 0)
     }
 
     /// Returns the configured minimum number of workspace slots reported by the compositor
@@ -384,6 +398,35 @@ mod tests {
         assert_eq!(layout_icon_for("scroll"), "columns-3");
         assert_eq!(layout_icon_for("floating"), "layers");
         assert_eq!(layout_icon_for("custom-unknown"), "layout-dashboard");
+    }
+
+    #[test]
+    fn prefers_focused_workspace_id_over_other_visible_workspaces() {
+        let ws = |id: u32| WorkspaceSnapshot {
+            id,
+            name: id.to_string(),
+            layout_id: "master".to_owned(),
+            window_count: 0,
+            active: true,
+            urgent: false,
+        };
+        let output = |name: &str, active_workspace: u32| OutputSummary {
+            name: name.to_owned(),
+            active_workspace,
+            ..OutputSummary::default()
+        };
+        // Workspaces 1 (HDMI-A-1) and 2 (eDP-1, focused) are both visible, so both are `active`.
+        let snap = KylverCompositorSnapshot::from_protocol(CompositorSnapshot {
+            active_workspace: 2,
+            workspaces: vec![ws(1), ws(2)],
+            outputs: vec![output("eDP-1", 2), output("HDMI-A-1", 1), output("DP-1", 0)],
+            ..CompositorSnapshot::default()
+        });
+        assert_eq!(snap.active_workspace().map(|ws| ws.id), Some(2));
+        assert_eq!(snap.output_active_workspace_id("HDMI-A-1"), Some(1));
+        assert_eq!(snap.output_active_workspace_id("eDP-1"), Some(2));
+        assert_eq!(snap.output_active_workspace_id("DP-1"), None);
+        assert_eq!(snap.output_active_workspace_id("DP-9"), None);
     }
 
     #[test]
