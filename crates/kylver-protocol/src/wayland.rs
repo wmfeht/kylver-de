@@ -484,6 +484,9 @@ mod tests {
             SurfaceRequest::AttachRing { memfd, byte_size } => {
                 let _ = (memfd, byte_size);
             }
+            SurfaceRequest::SetRenderScale { scale_120 } => {
+                let _ = scale_120;
+            }
             SurfaceRequest::CommitFrame {
                 slot_idx,
                 frame_seq,

@@ -35,6 +35,7 @@ use smithay::{
 use crate::state::KylverState;
 use outputs::PanelOutput;
 
+pub(crate) use panels::physical_panel_size;
 pub use panels::{
     PanelGeometry, ShellPanelRecord, panel_layer_name, panel_layer_rank, panel_role_name,
 };
