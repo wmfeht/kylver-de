@@ -1,0 +1,78 @@
+id = "kylver.obsidian"
+name = "Obsidian"
+version = "0.1.0"
+kind = "sync"
+entry = "sync.luau"
+category = "desktop"
+description = "Generates a native Kylver Obsidian theme (manifest.json + theme.css) under ~/.config/obsidian/themes/Kylver for symlinking into your vaults."
+default_mode = "auto"
+
+templates = [
+    "templates/theme.css.tmpl",
+]
+
+[detect]
+binaries = ["obsidian"]
+paths = [
+    "$XDG_CONFIG_HOME/obsidian",
+]
+flatpaks = [
+    "md.obsidian.Obsidian",
+]
+
+[permissions]
+writes = [
+    "$XDG_CONFIG_HOME/obsidian/themes/Kylver/manifest.json",
+    "$XDG_CONFIG_HOME/obsidian/themes/Kylver/theme.css",
+]
+reads = []
+gsettings_schemas = []
+signals = []
+commands = []
+dbus = []
+
+[defaults]
+sync_fonts = true
+sync_roundness = true
+colored_headings = true
+sync_syntax = true
+accent_source = "surface"
+
+[[settings_schema]]
+key = "sync_fonts"
+label = "Sync UI & Monospace Fonts"
+description = "Mirror Kylver's sans-serif and monospace typography tokens into Obsidian's interface, text, and code fonts."
+section = "Typography"
+type = "bool"
+
+[[settings_schema]]
+key = "sync_roundness"
+label = "Sync Corner Roundness"
+description = "Mirror Kylver's parametric roundness and base radius into Obsidian's UI corner radii."
+section = "Appearance"
+type = "bool"
+
+[[settings_schema]]
+key = "colored_headings"
+label = "Colored Markdown Headings"
+description = "Color H1-H6 headings using Kylver's semantic palette instead of uniform strong text."
+section = "Appearance"
+type = "bool"
+
+[[settings_schema]]
+key = "sync_syntax"
+label = "Sync Code & Syntax Highlighting"
+description = "Style inline code, fenced code blocks, and CodeMirror syntax tokens using Kylver's ANSI palette."
+section = "Editor"
+type = "bool"
+
+[[settings_schema]]
+key = "accent_source"
+label = "Accent Color Source"
+description = "Choose whether Obsidian's interactive accent derives from Kylver's surface accent or text accent token."
+section = "Colors"
+type = "enum"
+options = [
+    { value = "surface", label = "Surface Accent", description = "Use theme surface.accent (matches buttons, focus rings, and desktop accents)" },
+    { value = "text", label = "Text Accent", description = "Use theme text.accent (optimized for inline readability and links)" },
+]
