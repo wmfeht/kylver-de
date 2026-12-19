@@ -1,0 +1,63 @@
+id = "kylver.opencode-cli"
+name = "OpenCode CLI"
+version = "0.1.0"
+kind = "sync"
+entry = "sync.luau"
+category = "cli"
+description = "Generates a native OpenCode V2 theme in ~/.config/opencode/themes/kylver.json and selects it in ~/.config/opencode/cli.json."
+default_mode = "auto"
+
+templates = [
+    "templates/kylver.json.tmpl",
+]
+
+[detect]
+binaries = ["opencode"]
+paths = [
+    "$XDG_CONFIG_HOME/opencode",
+]
+
+[permissions]
+writes = [
+    "$XDG_CONFIG_HOME/opencode/themes/kylver.json",
+    "$XDG_CONFIG_HOME/opencode/cli.json",
+]
+reads = []
+gsettings_schemas = []
+signals = []
+commands = []
+dbus = []
+
+[defaults]
+select_theme = true
+surface_style = "layered"
+accent_source = "surface"
+
+[[settings_schema]]
+key = "select_theme"
+label = "Select Kylver Theme in cli.json"
+description = "Set theme.name = \"kylver\" and match theme.mode in ~/.config/opencode/cli.json."
+section = "Appearance"
+type = "bool"
+
+[[settings_schema]]
+key = "surface_style"
+label = "Surface Layering Style"
+description = "Control how Kylver surface tokens map to OpenCode CLI's base and raised backgrounds."
+section = "Appearance"
+type = "enum"
+options = [
+    { value = "layered", label = "Layered", description = "Distinct base, raised, elevated, and deep bar tones" },
+    { value = "unified", label = "Unified", description = "Keep main and recessed surfaces close to surface.base" },
+]
+
+[[settings_schema]]
+key = "accent_source"
+label = "Accent Color Source"
+description = "Choose whether interactive highlights use Kylver's surface accent or text accent token."
+section = "Colors"
+type = "enum"
+options = [
+    { value = "surface", label = "Surface Accent", description = "Use theme surface.accent (matches desktop focus rings and buttons)" },
+    { value = "text", label = "Text Accent", description = "Use theme text.accent (optimized for inline readability)" },
+]

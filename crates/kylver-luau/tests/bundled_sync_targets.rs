@@ -18,7 +18,11 @@ const EXPECTED_BUNDLED_TARGETS: &[&str] = &[
     "kylver.gtk",
     "kylver.kitty",
     "kylver.neovim",
+    "kylver.obsidian",
+    "kylver.opencode-cli",
+    "kylver.opencode-desktop",
     "kylver.qt",
+    "kylver.strata",
     "kylver.tmux",
     "kylver.vscode",
     "kylver.xresources",
@@ -154,14 +158,14 @@ fn assert_no_unexpanded_placeholders(
 }
 
 #[test]
-fn all_12_bundled_sync_targets_exist_and_validate() {
+fn all_bundled_sync_targets_exist_and_validate() {
     let plugins = load_all_bundled_sync_plugins();
     let actual: BTreeSet<&str> = plugins.keys().map(String::as_str).collect();
     let expected: BTreeSet<&str> = EXPECTED_BUNDLED_TARGETS.iter().copied().collect();
 
     assert_eq!(
         actual, expected,
-        "bundled sync targets in sync/ must match the 12 expected targets"
+        "bundled sync targets in sync/ must match the expected targets"
     );
 
     for (id, plugin) in &plugins {
@@ -195,7 +199,7 @@ fn assert_manifest_metadata(id: &str, manifest: &kylver_luau::SyncManifest) {
 }
 
 #[test]
-fn all_12_bundled_sync_targets_evaluate_cleanly_across_themes_and_tones() {
+fn all_bundled_sync_targets_evaluate_cleanly_across_themes_and_tones() {
     let plugins = load_all_bundled_sync_plugins();
     let mut evaluation_count = 0usize;
 
@@ -250,7 +254,7 @@ fn all_12_bundled_sync_targets_evaluate_cleanly_across_themes_and_tones() {
     assert_eq!(
         evaluation_count,
         EXPECTED_BUNDLED_TARGETS.len() * TEST_THEMES.len() * TEST_TONES.len(),
-        "expected 12 * 3 * 4 = 144 evaluations"
+        "expected one evaluation per target, theme and tone"
     );
 }
 
@@ -548,6 +552,86 @@ fn first_write(plan: &SyncPlan) -> &str {
         SyncOp::Write { content, .. } => content,
         other => panic!("expected write op, got {other:?}"),
     }
+}
+
+#[test]
+fn obsidian_and_opencode_desktop_generate_theme_files() {
+    let plugins = load_all_bundled_sync_plugins();
+    let ctx = build_context("kylver-light", ThemeTone::Contrast);
+
+    let obsidian = plugins["kylver.obsidian"].reduce(&ctx).expect("Obsidian");
+    let manifest: serde_json::Value =
+        serde_json::from_str(first_write(&obsidian)).expect("Obsidian manifest");
+    assert_eq!(manifest["name"], "Kylver");
+    assert!(
+        matches!(&obsidian.ops[1], SyncOp::Write { path, content, .. }
+        if path.ends_with("/theme.css") && content.contains(".theme-light"))
+    );
+
+    let desktop = plugins["kylver.opencode-desktop"]
+        .reduce(&ctx)
+        .expect("OpenCode Desktop");
+    let payload: serde_json::Value =
+        serde_json::from_str(first_write(&desktop)).expect("OpenCode Desktop theme");
+    assert_eq!(payload["id"], "kylver");
+    assert_eq!(payload["meta"]["mode"], "light");
+}
+
+#[test]
+fn strata_can_generate_a_theme_without_changing_settings() {
+    let plugins = load_all_bundled_sync_plugins();
+    let mut ctx = build_context("kylver", ThemeTone::Default);
+    let default = plugins["kylver.strata"].reduce(&ctx).expect("Strata");
+    let SyncOp::MergeToml {
+        path,
+        patch,
+        create_if_missing,
+        ..
+    } = &default.ops[1]
+    else {
+        panic!("expected a Strata settings merge");
+    };
+    assert_eq!(path, "$XDG_CONFIG_HOME/strata/settings.toml");
+    assert!(!create_if_missing);
+    assert_eq!(patch["theme"], "kylver");
+    assert!(!patch.contains_key("transparency_enabled"));
+
+    for key in ["select_theme", "sync_font", "sync_roundness", "sync_motion"] {
+        ctx.settings
+            .insert(key.to_owned(), serde_json::json!(false));
+    }
+    let strata = plugins["kylver.strata"].reduce(&ctx).expect("Strata");
+    assert_eq!(strata.ops.len(), 1);
+    let theme: toml::Table = toml::from_str(first_write(&strata)).expect("Strata theme");
+    assert_eq!(theme["name"].as_str(), Some("Kylver"));
+}
+
+#[test]
+fn opencode_cli_can_generate_a_theme_without_selecting_it() {
+    let plugins = load_all_bundled_sync_plugins();
+    let mut ctx = build_context("kylver-light", ThemeTone::Default);
+    let default = plugins["kylver.opencode-cli"]
+        .reduce(&ctx)
+        .expect("OpenCode CLI");
+    let SyncOp::MergeJson { path, patch, .. } = &default.ops[1] else {
+        panic!("expected an OpenCode CLI theme selection");
+    };
+    assert_eq!(path, "$XDG_CONFIG_HOME/opencode/cli.json");
+    assert_eq!(patch.len(), 1);
+    assert_eq!(
+        patch["theme"],
+        serde_json::json!({"name": "kylver", "mode": "light"})
+    );
+
+    ctx.settings
+        .insert("select_theme".to_owned(), serde_json::json!(false));
+    let cli = plugins["kylver.opencode-cli"]
+        .reduce(&ctx)
+        .expect("OpenCode CLI");
+    assert_eq!(cli.ops.len(), 1);
+    let theme: serde_json::Value =
+        serde_json::from_str(first_write(&cli)).expect("OpenCode CLI theme");
+    assert!(theme["base"]["text"].is_object());
 }
 
 #[test]
