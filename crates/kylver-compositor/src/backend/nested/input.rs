@@ -79,6 +79,7 @@ impl InputDispatch<'_> {
     fn lose_focus(&mut self, outcome: &mut NestedEventOutcome) {
         self.state.handle_pinch_end(true, self.state.elapsed_ms());
         self.state.clear_suppressed_keys();
+        self.state.clear_suppressed_pointer_buttons();
         self.decorations.buttons.clear();
         self.dpms.clear_wake_key_swallow();
         if self.decorations.hover.clear() {

@@ -568,6 +568,7 @@ impl HeadlessSetup {
             if let Some(ref mut srv) = data.ipc {
                 let _ = srv.poll(&mut data.state);
             }
+            data.state.poll_hdr_runtime_events();
             let _ = poll_shell_supervisor(
                 &mut self.shell_supervisor,
                 &mut data.state,

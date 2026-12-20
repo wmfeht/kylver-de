@@ -166,6 +166,9 @@ impl ShellPanelRecord {
     }
 }
 
+/// Stable panel identifier for the live HDR controls overlay (`HdrPopoverSurface`).
+pub const HDR_POPOVER_PANEL_KEY: &str = "hdr-popover";
+
 impl ShellProtocolState {
     /// Returns `true` if any visible panel has role [`PanelRole::Launcher`] or holds exclusive
     /// keyboard interactivity (used to keep the software pointer cursor visible on TTY DRM).
@@ -185,6 +188,38 @@ impl ShellProtocolState {
         self.panels.values().any(|panel| {
             panel.visible && panel.panel_key == crate::capture::CAPTURE_OVERLAY_PANEL_KEY
         })
+    }
+
+    /// Returns the registered `hdr-popover` panel record, if mounted.
+    #[must_use]
+    pub fn hdr_popover_panel(&self) -> Option<&ShellPanelRecord> {
+        self.panels
+            .values()
+            .find(|panel| panel.panel_key == HDR_POPOVER_PANEL_KEY)
+    }
+
+    /// Returns a mutable reference to the registered `hdr-popover` panel record, if mounted.
+    #[must_use]
+    pub fn hdr_popover_panel_mut(&mut self) -> Option<&mut ShellPanelRecord> {
+        self.panels
+            .values_mut()
+            .find(|panel| panel.panel_key == HDR_POPOVER_PANEL_KEY)
+    }
+
+    /// Returns `true` if `hdr-popover` is currently visible.
+    #[must_use]
+    pub fn is_hdr_popover_visible(&self) -> bool {
+        self.hdr_popover_panel().is_some_and(|panel| panel.visible)
+    }
+
+    /// Returns the `hdr-popover` surface when it is the topmost visible panel holding exclusive
+    /// keyboard focus (so outside-dismiss never hijacks `capture-overlay` or security modals).
+    #[must_use]
+    pub fn topmost_exclusive_hdr_popover_surface(&self) -> Option<WlSurface> {
+        let exclusive = self.exclusive_keyboard_surface()?;
+        self.hdr_popover_panel()
+            .filter(|panel| panel.visible && panel.surface == exclusive)
+            .map(|panel| panel.surface.clone())
     }
 
     /// Returns the topmost visible panel requesting [`KeyboardInteractivity::Exclusive`], if any.
@@ -235,20 +270,18 @@ const fn layer_metadata(layer: PanelLayer) -> (u8, &'static str) {
 /// Deterministic Z-order and exclusive keyboard focus key for a shell panel (higher sorts in
 /// front).
 ///
-/// The interactive selector takes precedence over launchers and modals. The
-/// passive recording border sorts behind even the bar regardless of mount order.
+/// `capture-overlay` takes precedence over `luau-modal`, which sorts above `launcher` and
+/// `hdr-popover`. The passive recording border trails even the bar regardless of mount order.
 #[must_use]
 fn panel_stacking_key(panel: &ShellPanelRecord) -> (u8, u8, PanelId) {
-    let capture_tier = match panel.panel_key.as_str() {
-        crate::capture::CAPTURE_OVERLAY_PANEL_KEY => 2,
+    let tier = match panel.panel_key.as_str() {
+        crate::capture::CAPTURE_OVERLAY_PANEL_KEY => 3,
+        "luau-modal" => 2,
+        "launcher" | HDR_POPOVER_PANEL_KEY => 1,
         crate::capture::CAPTURE_HUD_PANEL_KEY => 0,
         _ => 1,
     };
-    (
-        panel_layer_rank(panel.paint_layer()),
-        capture_tier,
-        panel.id,
-    )
+    (panel_layer_rank(panel.paint_layer()), tier, panel.id)
 }
 
 /// Wire string name for [`PanelRole`] used in [`PanelSummary`].

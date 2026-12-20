@@ -152,6 +152,7 @@ impl KylverState {
         self.dispatch(Action::OutputRemoved { id });
 
         let closed_panels = self.shell.close_panels_for_output(id);
+        self.close_hdr_popover_if_pinned_to(id);
         let new_focused = self.core.focused_output();
         self.reanchor_unpinned_panels_to(new_focused);
         self.last_broadcast_dpms.remove(&removed.info.name);
@@ -267,6 +268,7 @@ impl KylverState {
         }
         if !reconf.is_independent {
             let _ = self.shell.close_panels_for_output(id);
+            self.close_hdr_popover_if_pinned_to(id);
             let new_focused = self.core.focused_output();
             self.reanchor_unpinned_panels_to(new_focused);
             self.sync_shell_keyboard_focus();
@@ -425,7 +427,7 @@ impl KylverState {
         self.dispatch(Action::OutputUpdated(core_spec));
     }
 
-    pub(super) fn reanchor_unpinned_panels_to(&mut self, target_id: OutputId) {
+    pub(crate) fn reanchor_unpinned_panels_to(&mut self, target_id: OutputId) {
         let Some((target_wl, width, height, scale_120, name)) = self
             .outputs
             .get(target_id)

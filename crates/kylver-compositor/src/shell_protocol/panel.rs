@@ -14,7 +14,7 @@ use kylver_protocol::{
 
 use smithay::reexports::wayland_server::WEnum;
 
-use super::{PanelGeometry, ShellPanelRecord, frames};
+use super::{HDR_POPOVER_PANEL_KEY, PanelBlurRect, PanelGeometry, ShellPanelRecord, frames};
 use crate::state::KylverState;
 
 pub(super) fn request(
@@ -75,11 +75,80 @@ pub(super) fn request(
 
             frames::commit(state, panel_id, resource, meta);
         }
+        SetBlurRect {
+            x,
+            y,
+            width,
+            height,
+            corner_radius_px,
+        } => set_blur_rect(
+            state,
+            panel_id,
+            PanelBlurRect {
+                x,
+                y,
+                width,
+                height,
+                corner_radius_px,
+            },
+        ),
         Destroy => {
             state.remove_shell_panel(panel_id);
         }
         _ => {}
     }
+}
+
+/// Validates and clamps a panel-local blur rectangle against `geom` (`width == 0 || height == 0`
+/// clears the custom rectangle). Coordinates remain panel-local to match [`PanelBlurRect`]'s
+/// contract.
+fn clamp_panel_blur_rect(geom: PanelGeometry, raw: PanelBlurRect) -> Option<PanelBlurRect> {
+    if raw.width == 0 || raw.height == 0 {
+        return None;
+    }
+    if geom.width == 0 || geom.height == 0 {
+        return Some(PanelBlurRect {
+            x: raw.x.max(0),
+            y: raw.y.max(0),
+            width: raw.width,
+            height: raw.height,
+            corner_radius_px: raw.corner_radius_px,
+        });
+    }
+    let max_w = i64::from(geom.width);
+    let max_h = i64::from(geom.height);
+    let x0 = i64::from(raw.x).clamp(0, max_w);
+    let y0 = i64::from(raw.y).clamp(0, max_h);
+    let x1 = i64::from(raw.x)
+        .saturating_add(i64::from(raw.width))
+        .clamp(x0, max_w);
+    let y1 = i64::from(raw.y)
+        .saturating_add(i64::from(raw.height))
+        .clamp(y0, max_h);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some(PanelBlurRect {
+        x: x0 as i32,
+        y: y0 as i32,
+        width: (x1 - x0) as u32,
+        height: (y1 - y0) as u32,
+        corner_radius_px: raw.corner_radius_px,
+    })
+}
+
+fn set_blur_rect(state: &mut KylverState, id: PanelId, raw: PanelBlurRect) {
+    let Some(panel) = state.shell.panel_mut(id) else {
+        return;
+    };
+    let next = clamp_panel_blur_rect(panel.geometry, raw);
+    if panel.custom_blur_rect == next {
+        return;
+    }
+    panel.custom_blur_rect = next;
+    let target = DamageTarget::for_panel(panel);
+    state.needs_redraw = true;
+    mark_dirty(state, target);
 }
 
 fn set_geometry(state: &mut KylverState, id: PanelId, next: PanelGeometry) {
@@ -108,8 +177,21 @@ fn set_zone(state: &mut KylverState, id: PanelId, edge: WEnum<Edge>, size: i32) 
 
 fn keyboard(state: &mut KylverState, id: PanelId, mode: WEnum<KeyboardInteractivity>) {
     let mode = mode.into_result().unwrap_or(KeyboardInteractivity::None);
-    if let Some(panel) = state.shell.panel_mut(id) {
-        panel.keyboard_interactivity = mode;
+    let Some(panel) = state.shell.panel_mut(id) else {
+        return;
+    };
+    let was_exclusive_visible =
+        panel.visible && panel.keyboard_interactivity == KeyboardInteractivity::Exclusive;
+    panel.keyboard_interactivity = mode;
+    let became_exclusive_visible =
+        panel.visible && mode == KeyboardInteractivity::Exclusive && !was_exclusive_visible;
+    let hdr_lost_exclusive =
+        panel.panel_key == HDR_POPOVER_PANEL_KEY && mode != KeyboardInteractivity::Exclusive;
+    if became_exclusive_visible {
+        state.prepare_seat_for_exclusive_overlay(state.elapsed_ms());
+    }
+    if hdr_lost_exclusive {
+        state.clear_hdr_ab_compare_and_notify();
     }
     state.sync_shell_keyboard_focus();
 }
@@ -118,20 +200,53 @@ fn set_visible(state: &mut KylverState, id: PanelId, visible: bool) {
     let Some(panel) = state.shell.panel_mut(id) else {
         return;
     };
-    if panel.visible == visible {
-        return;
-    }
-    panel.visible = visible;
+    let was_visible = panel.visible;
     let is_capture_overlay = panel.panel_key == crate::capture::CAPTURE_OVERLAY_PANEL_KEY;
+    let is_hdr_popover = panel.panel_key == HDR_POPOVER_PANEL_KEY;
+    let is_exclusive = panel.keyboard_interactivity == KeyboardInteractivity::Exclusive;
+    let had_pin = panel.pinned_output_override.is_some() || panel.pinned_open_deadline.is_some();
+
+    if visible {
+        panel.pinned_open_deadline = None;
+        if was_visible {
+            return;
+        }
+        panel.visible = true;
+    } else {
+        // Always clear transient pins and A/B state on set_visible(false), even when already
+        // hidden (Polkit/Portal rejection ACK bypasses client last_visible deduplication).
+        panel.pinned_output_override = None;
+        panel.pinned_open_deadline = None;
+        panel.visible = false;
+    }
+
     let target = DamageTarget::for_panel(panel);
+    if !visible {
+        if is_hdr_popover {
+            state.clear_hdr_ab_compare_and_notify();
+            state.clear_active_hdr_popover_target();
+        }
+        if had_pin {
+            state.reanchor_unpinned_panels_to(state.core.focused_output());
+        }
+        if !was_visible {
+            return;
+        }
+    }
+
     let time_ms = u32::try_from(state.start_time.elapsed().as_millis()).unwrap_or(u32::MAX);
+    if visible && is_exclusive {
+        state.prepare_seat_for_exclusive_overlay(time_ms);
+    }
     if is_capture_overlay {
         if visible {
-            state.prepare_seat_for_capture_overlay(time_ms);
             state.capture.on_capture_overlay_shown();
         } else {
             state.capture.request_unfreeze();
         }
+    }
+    if visible && is_hdr_popover {
+        state.hdr_state_dirty_for_popover = true;
     }
     state.sync_shell_exclusive_zone();
     state.sync_shell_keyboard_focus();
@@ -155,7 +270,7 @@ impl DamageTarget {
                 None
             }
             _ => Some(Self {
-                id: panel.output_id,
+                id: panel.effective_output_id(),
                 name: panel.output_name.clone(),
             }),
         }

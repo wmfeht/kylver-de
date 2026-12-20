@@ -169,6 +169,7 @@ impl KylverState {
         if event.state() == ProximityState::Out {
             self.untrack_active_tablet_tool(&prep.tool_desc);
             self.tablet_tool_proximity_out(&prep.tool_desc, &prep.tool, prep.time_ms);
+            self.suppressed_tablet_buttons.clear();
             self.release_tablet_fallback_on_proximity_out(prep.time_ms);
             return;
         }
@@ -270,6 +271,9 @@ impl KylverState {
         let tip_state = event.tip_state();
         let client_id = wl.client().map(|c| c.id());
         if tip_state == TabletToolTipState::Down {
+            if self.dismiss_topmost_hdr_popover_if_outside(Some(&wl)) {
+                return;
+            }
             self.focus_surface_on_direct_contact(prep.pos, Some(hit), prep.serial);
         }
         self.queue_tablet_tool_axes(&prep.tool_desc, &prep.tool, event);
@@ -353,6 +357,12 @@ impl KylverState {
     ) {
         self.notify_user_activity(Instant::now());
         let time_ms = event.time_msec();
+        let raw_button = event.button();
+        let btn_state = event.button_state();
+        if btn_state == ButtonState::Released && self.suppressed_tablet_buttons.remove(&raw_button)
+        {
+            return;
+        }
         if self.core.is_locked() {
             self.cancel_active_tablet_tools(time_ms, false);
             return;
@@ -366,8 +376,7 @@ impl KylverState {
             .add_tool::<Self>(self, &dh, &tool_desc);
         self.track_active_tablet_tool(&tool_desc);
 
-        let mapped_button = map_tablet_side_button(event.button());
-        let btn_state = event.button_state();
+        let mapped_button = map_tablet_side_button(raw_button);
         if btn_state == ButtonState::Released && self.tablet_fallback_buttons.remove(&mapped_button)
         {
             self.apply_pointer_button(mapped_button, ButtonState::Released, time_ms);
@@ -382,7 +391,13 @@ impl KylverState {
             self.press_tablet_fallback_button(mapped_button, btn_state, time_ms);
             return;
         };
-        tool.button(event.button(), btn_state, serial, time_ms);
+        if btn_state == ButtonState::Pressed
+            && self.dismiss_topmost_hdr_popover_if_outside(Some(&wl))
+        {
+            self.suppressed_tablet_buttons.insert(raw_button);
+            return;
+        }
+        tool.button(raw_button, btn_state, serial, time_ms);
         if btn_state == ButtonState::Pressed
             && let Some(client) = wl.client()
         {

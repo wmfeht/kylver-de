@@ -455,6 +455,14 @@ impl KylverState {
             self.pending_compositor_resize_serial.remove(&removed_id);
             self.pending_resize_anchors.remove(&removed_id);
             self.image_capture.handle_window_removed(removed_id);
+            self.hdr_store.remove_window_state(removed_id);
+            if let Some((Some(target_win), out_id)) = self.active_hdr_popover_target
+                && target_win == removed_id
+            {
+                self.clear_hdr_ab_compare_and_notify();
+                self.active_hdr_popover_target = Some((None, out_id));
+                self.hdr_state_dirty_for_popover = true;
+            }
         }
         if !self.core.is_locked() && self.image_capture.has_damage_tracking_sessions() {
             self.image_capture.mark_all_content_dirty();
@@ -467,6 +475,8 @@ impl KylverState {
         if ctx.was_overview != now_overview {
             if !ctx.was_overview {
                 self.cancel_three_finger_layout_swipe();
+                self.clear_hdr_ab_compare_and_notify();
+                self.close_hdr_popover();
             } else {
                 self.active_swipe = None;
             }

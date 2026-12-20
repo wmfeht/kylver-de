@@ -48,7 +48,7 @@ impl KylverState {
         }
         if let Some(panel) = self.shell.panel_for_surface(root) {
             return panel.visible
-                && panel.output_id.is_none_or(|oid| {
+                && panel.effective_output_id().is_none_or(|oid| {
                     self.outputs
                         .get(oid)
                         .is_some_and(ManagedOutput::is_independent)
@@ -224,9 +224,13 @@ impl KylverState {
     /// Broadcasts `kylver_shell_manager_v1.lock_state_changed(locked, secure)` to v4+ shell
     /// managers whenever `(self.core.is_locked(), self.is_session_lock_secure())` transitions.
     pub(crate) fn sync_lock_state_broadcast(&mut self) {
+        let prev = self.last_broadcast_lock_state;
         let current = (self.core.is_locked(), self.is_session_lock_secure());
-        if current != self.last_broadcast_lock_state {
+        if current != prev {
             self.last_broadcast_lock_state = current;
+            if current.0 && !prev.0 {
+                self.close_hdr_popover();
+            }
             self.shell
                 .broadcast_lock_state_changed(current.0, current.1);
         }

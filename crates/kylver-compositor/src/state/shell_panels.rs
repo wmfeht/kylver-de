@@ -83,6 +83,10 @@ impl KylverState {
         let Some(removed) = self.shell.remove_panel(id) else {
             return;
         };
+        if removed.panel_key == crate::shell_protocol::HDR_POPOVER_PANEL_KEY {
+            self.clear_hdr_ab_compare_and_notify();
+            self.clear_active_hdr_popover_target();
+        }
         self.prune_touch_points_for_surface(&removed.surface.id());
         self.sync_shell_exclusive_zone();
         self.sync_shell_keyboard_focus();
@@ -160,19 +164,18 @@ impl KylverState {
         self.popups.cleanup();
     }
 
-    /// Releases any active client pointer/popup/DnD grab, pointer constraint, overview pan drag,
-    /// or multi-finger gesture right before `capture-overlay` takes interactive focus.
-    ///
-    /// In frozen screenshot mode, the GPU snapshot has already been captured prior to opening
-    /// `capture-overlay`, so dismissing grabbed `xdg_popup`s here leaves them visible in the
-    /// frozen backdrop while guaranteeing `capture-overlay` receives clean pointer and keyboard
-    /// input from the very first motion/click (and leaving no orphaned ungrabbed popup behind).
-    pub(crate) fn prepare_seat_for_capture_overlay(&mut self, time_ms: u32) {
+    /// Releases any active compositor window grab, client pointer/popup/DnD grab, pointer
+    /// constraint, overview pan drag, or multi-finger gesture right before an exclusive overlay
+    /// panel (`capture-overlay`, `hdr-popover`, `launcher`, `luau-modal`) takes interactive focus.
+    pub(crate) fn prepare_seat_for_exclusive_overlay(&mut self, time_ms: u32) {
         let serial = SERIAL_COUNTER.next_serial();
         self.overview_pan_drag = false;
         self.cancel_active_gestures(serial, time_ms);
         if self.dnd_active {
             self.cancel_dnd(serial, time_ms);
+        }
+        if self.core.active_grab().is_some() {
+            self.dispatch(Action::CancelGrab);
         }
         if self.pointer.is_grabbed() {
             self.dismiss_all_toplevel_popups();
@@ -269,12 +272,12 @@ impl KylverState {
         let _ = self.poll_session_lock();
     }
 
-    /// Resolves the [`ManagedOutput`] hosting `panel` (its pinned output if set, otherwise the
-    /// currently focused or primary output).
+    /// Resolves the [`ManagedOutput`] hosting `panel` (its permanent or transient pinned output
+    /// if set, otherwise the currently focused or primary output).
     #[must_use]
     pub fn panel_output(&self, panel: &ShellPanelRecord) -> Option<&ManagedOutput> {
         panel
-            .output_id
+            .effective_output_id()
             .and_then(|id| self.outputs.get(id))
             .or_else(|| self.focused_output())
             .or_else(|| self.primary_output())
