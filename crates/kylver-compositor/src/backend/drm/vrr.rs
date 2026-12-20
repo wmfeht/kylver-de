@@ -366,11 +366,42 @@ fn stage_vrr_toggle<'a, S: DrmVrrSurfaceOps<'a>>(
     }
 }
 
+/// Plans a [`PreparedVrrCommit`] purely from [`DrmVrrController`] without calling
+/// `DrmSurface::use_vrr()` (used on steady-state HDR frames where `VRR_ENABLED` is committed
+/// directly via `rt.drm.atomic_commit`).
+#[must_use]
+pub(super) const fn plan_hdr_vrr_commit(
+    vrr: &DrmVrrController,
+    desired: bool,
+) -> PreparedVrrCommit {
+    match vrr.plan_commit(desired) {
+        VrrCommitPlan::Unchanged { active } => PreparedVrrCommit {
+            target_enabled: active,
+            toggled: false,
+            require_modeset: false,
+        },
+        VrrCommitPlan::Toggle {
+            target,
+            require_modeset,
+        } => PreparedVrrCommit {
+            target_enabled: target,
+            toggled: true,
+            require_modeset,
+        },
+    }
+}
+
 pub(super) fn prepare_slot_vrr_for_commit(
     slot: &mut DrmOutputSlot,
     desired: bool,
 ) -> PreparedVrrCommit {
-    prepare_vrr_for_commit(&slot.drm_surface, &slot.name, &mut slot.vrr, desired)
+    if slot.hdr_enabled {
+        return plan_hdr_vrr_commit(&slot.vrr, desired);
+    }
+    let Some(surface) = slot.drm_surface.as_ref() else {
+        return PreparedVrrCommit::default();
+    };
+    prepare_vrr_for_commit(surface, &slot.name, &mut slot.vrr, desired)
 }
 
 /// Submits an atomic KMS plane update with clean VRR fallback:

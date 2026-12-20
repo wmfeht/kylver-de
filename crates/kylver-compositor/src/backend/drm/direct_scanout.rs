@@ -35,7 +35,9 @@ use super::{
     buffers::{PanelOverlayFbDevices, ensure_panel_overlay_framebuffer},
     cursor_plan::{is_drm_error_busy, is_io_error_busy},
     formats::extract_committed_wayland_buffer,
-    planes::{DirectScanoutPlanesSpec, queue_direct_scanout_planes},
+    planes::{
+        DirectScanoutPlanesSpec, queue_direct_scanout_planes, queue_hdr_direct_scanout_planes,
+    },
     runtime::{DrmOutputSlot, DrmRuntime, PresentedBuffer, PresentedFrame, slot_frame_interval},
     scanout_eval::inspect_surface_scanout_info,
     transforms::{PlaneTransformPlan, rect_to_physical_i32, resolve_plane_transform_for_buffer},
@@ -144,7 +146,7 @@ pub(super) fn try_direct_scanout_frame_for_slot(
     slot: &mut DrmOutputSlot,
     req: DirectScanoutRequest<'_>,
 ) -> Result<(), DirectScanoutFallbackReason> {
-    if !req.overlays.is_empty() && slot.drm_surface.is_legacy() {
+    if !req.overlays.is_empty() && slot.surface_is_legacy() {
         return Err(DirectScanoutFallbackReason::ObstructedByOverlay(
             OverlayBlockerKind::HudOrOsd,
         ));
@@ -171,13 +173,14 @@ pub(super) fn try_direct_scanout_frame_for_slot(
 
     let was_async_flip = match submit_res {
         Ok(was_async) => was_async,
-        Err(err) => {
+        Err((busy, err_msg)) => {
             return Err(handle_direct_scanout_queue_error(
                 rt,
                 slot,
                 &req,
                 QueueErrorContext {
-                    err,
+                    busy,
+                    err_msg,
                     fb_handle: *primary.fb.as_ref().as_ref(),
                     cursor_was_active,
                     primary_kms_transform: primary.primary_transform_plan.kms_transform,
@@ -584,12 +587,12 @@ fn submit_direct_scanout_commit(
     slot: &mut DrmOutputSlot,
     req: &DirectScanoutRequest<'_>,
     inputs: CommitInputs<'_>,
-) -> Result<bool, DrmError> {
+) -> Result<bool, (bool, String)> {
     let can_attempt_async_flip = can_attempt_drm_async_flip(DrmAsyncFlipAttemptArgs {
         allow_async_flip: req.allow_async_flip,
         first_frame: slot.first_frame,
-        commit_pending: slot.drm_surface.commit_pending() || inputs.vrr_commit.toggled,
-        surface_is_active: slot.drm_surface.is_active(),
+        commit_pending: slot.has_pending_modeset_commit() || inputs.vrr_commit.toggled,
+        surface_is_active: slot.surface_is_active(),
         vrr_enabled: slot.vrr.is_active() || inputs.vrr_commit.target_enabled,
         primary_kms_transform: inputs.primary_kms_transform,
         has_new_overlays: !req.overlays.is_empty(),
@@ -607,25 +610,37 @@ fn submit_direct_scanout_commit(
         return Ok(true);
     }
 
+    let Some(surface) = slot.drm_surface.as_ref() else {
+        return Err((false, DrmError::DeviceInactive.to_string()));
+    };
     let output_size = slot.physical_size_u32();
     let cursor_plane_state = slot.hw_cursor.atomic_plane_state();
-    queue_direct_scanout_planes(
-        &slot.drm_surface,
-        &mut slot.vrr,
-        DirectScanoutPlanesSpec {
-            vrr_commit: inputs.vrr_commit,
-            output_size,
-            primary_fb: inputs.fb_handle,
-            primary_transform: inputs.primary_kms_transform,
-            primary_fence: inputs.acquire_fence.map(AsFd::as_fd),
-            primary_damage_clips: None,
-            overlay_plane_configs: inputs.overlay_plane_configs,
-            previously_active_overlays: &slot.active_overlay_planes,
-            assigned_overlay_handles: inputs.assigned_overlay_handles,
-            cursor_plane_state,
-            first_frame: slot.first_frame,
-        },
-    )?;
+    let spec = DirectScanoutPlanesSpec {
+        vrr_commit: inputs.vrr_commit,
+        output_size,
+        primary_fb: inputs.fb_handle,
+        primary_transform: inputs.primary_kms_transform,
+        primary_fence: inputs.acquire_fence.map(AsFd::as_fd),
+        primary_damage_clips: None,
+        overlay_plane_configs: inputs.overlay_plane_configs,
+        previously_active_overlays: &slot.active_overlay_planes,
+        assigned_overlay_handles: inputs.assigned_overlay_handles,
+        cursor_plane_state,
+        first_frame: slot.first_frame,
+    };
+    if slot.hdr_enabled {
+        queue_hdr_direct_scanout_planes(&rt.drm, slot.crtc, surface, &mut slot.vrr, spec).map_err(
+            |err| {
+                (
+                    matches!(err, super::hdr::commit::HdrPlaneCommitError::Busy),
+                    err.to_string(),
+                )
+            },
+        )?;
+    } else {
+        queue_direct_scanout_planes(surface, &mut slot.vrr, spec)
+            .map_err(|err| (is_drm_error_busy(&err), err.to_string()))?;
+    }
     Ok(false)
 }
 
@@ -635,11 +650,14 @@ fn try_submit_async_flip(
     req: &DirectScanoutRequest<'_>,
     inputs: &CommitInputs<'_>,
 ) -> bool {
+    let Some(primary_plane) = slot.surface_plane() else {
+        return false;
+    };
     match submit_drm_async_page_flip(
         drm,
-        slot.drm_surface.is_legacy(),
+        slot.surface_is_legacy(),
         slot.crtc,
-        slot.drm_surface.plane(),
+        primary_plane,
         slot.primary_async_props,
         inputs.fb_handle,
         inputs.acquire_fence.map(AsFd::as_fd),
@@ -664,7 +682,8 @@ fn try_submit_async_flip(
 }
 
 struct QueueErrorContext {
-    err: DrmError,
+    busy: bool,
+    err_msg: String,
     fb_handle: framebuffer::Handle,
     cursor_was_active: bool,
     primary_kms_transform: Transform,
@@ -683,11 +702,11 @@ fn handle_direct_scanout_queue_error(
         connector = %slot.name,
         fb = ?ctx.fb_handle,
         overlay_count = req.overlays.len(),
-        error = %ctx.err,
+        error = %ctx.err_msg,
         "Direct Scanout DRM queue failed; falling back to compositing on same frame"
     );
     requeue_overlay_dones(&mut rt.state, ctx.queued_overlay_dones);
-    let busy = is_drm_error_busy(&ctx.err);
+    let busy = ctx.busy;
 
     if is_non_busy_cursor_only_failure(req.overlays.is_empty(), ctx.cursor_was_active, busy) {
         if slot.hw_cursor.handle_atomic_commit_error() {

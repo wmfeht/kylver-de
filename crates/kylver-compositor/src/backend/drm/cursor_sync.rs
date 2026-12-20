@@ -1,7 +1,14 @@
 //! Cursor buffer packing, client cursor surface inspection, pointer obstruction hit-testing, and
 //! multi-output hardware cursor synchronization.
 
-use kylver_core::{OutputId, WindowId};
+use kylver_core::{
+    OutputId, WindowId,
+    hdr::{
+        Mat3, decode_sdr_eotf_rgb, linear_to_pq, mul_mat3_vec3, night_light_bt2020_matrix,
+        rec709_to_bt2020_matrix,
+    },
+};
+use kylver_tokens::hdr::SdrEotfMode;
 use smithay::{
     backend::renderer::utils::with_renderer_surface_state,
     desktop::{PopupManager, WindowSurfaceType, utils::under_from_surface_tree},
@@ -21,6 +28,74 @@ use super::{
     runtime::{DrmOutputSlot, DrmRuntime},
 };
 use crate::{state::KylverState, xwayland::ManagedWindow};
+
+/// Parameters controlling CPU ST 2084 PQ BT.2020 pre-encoding of an 8-bit `ARGB8888` hardware
+/// cursor sprite on HDR outputs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct CursorHdrEncoding {
+    pub(super) hdr_enabled: bool,
+    pub(super) desktop_sdr_white_nits: f32,
+    pub(super) global_hdr_luminance_scale: f32,
+    pub(super) effective_peak_nits: f32,
+    pub(super) night_light_kelvin: u32,
+    pub(super) eotf: SdrEotfMode,
+}
+
+impl Default for CursorHdrEncoding {
+    fn default() -> Self {
+        Self {
+            hdr_enabled: false,
+            desktop_sdr_white_nits: 203.0,
+            global_hdr_luminance_scale: 1.0,
+            effective_peak_nits: 1_000.0,
+            night_light_kelvin: 6_500,
+            eotf: SdrEotfMode::Gamma22,
+        }
+    }
+}
+
+/// Stable equality/cache key identifying a [`CursorHdrEncoding`] configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CursorHdrUploadKey {
+    hdr_enabled: bool,
+    desktop_sdr_white_nits_bits: u32,
+    global_scale_bits: u32,
+    effective_peak_bits: u32,
+    night_light_kelvin: u32,
+    eotf_tag: u8,
+    eotf_gamma_bits: u32,
+}
+
+impl CursorHdrEncoding {
+    pub(super) fn upload_key(self) -> CursorHdrUploadKey {
+        if !self.hdr_enabled {
+            return CursorHdrUploadKey {
+                hdr_enabled: false,
+                desktop_sdr_white_nits_bits: 0,
+                global_scale_bits: 0,
+                effective_peak_bits: 0,
+                night_light_kelvin: 6_500,
+                eotf_tag: 0,
+                eotf_gamma_bits: 0,
+            };
+        }
+        let (eotf_tag, eotf_gamma_bits) = match self.eotf {
+            SdrEotfMode::SrgbPiecewise => (0, 0),
+            SdrEotfMode::Gamma22 => (1, 0),
+            SdrEotfMode::Gamma24 => (2, 0),
+            SdrEotfMode::Custom { gamma } => (3, gamma.to_bits()),
+        };
+        CursorHdrUploadKey {
+            hdr_enabled: true,
+            desktop_sdr_white_nits_bits: self.desktop_sdr_white_nits.to_bits(),
+            global_scale_bits: self.global_hdr_luminance_scale.to_bits(),
+            effective_peak_bits: self.effective_peak_nits.to_bits(),
+            night_light_kelvin: self.night_light_kelvin,
+            eotf_tag,
+            eotf_gamma_bits,
+        }
+    }
+}
 
 /// Source sprite dimensions and destination KMS dumb buffer geometry for cursor pixel packing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +205,74 @@ pub(super) fn pack_argb8888_premul_cursor(
     })
 }
 
+/// Pre-encodes a premultiplied electrical sRGB `ARGB8888` (`[B, G, R, A]`) cursor sprite on CPU
+/// into ST 2084 PQ BT.2020 (electrically un-premultiply -> output SDR EOTF -> Rec.709->BT.2020 ->
+/// scale by `desktop_sdr_white_nits * dimmer` -> linear Night Light -> clamp `[0, effective_peak]`
+/// -> ST 2084 PQ -> re-premultiply) for zero-compositing hardware cursor scanout on HDR outputs.
+pub(super) fn pack_argb8888_premul_cursor_hdr(
+    src_bgra: &[u8],
+    dst: &mut [u8],
+    spec: CursorPackSpec,
+    enc: CursorHdrEncoding,
+) -> Result<(), String> {
+    if !enc.hdr_enabled {
+        return pack_argb8888_premul_cursor(src_bgra, dst, spec);
+    }
+    let rec709_to_bt2020 = rec709_to_bt2020_matrix();
+    let nl_matrix = night_light_bt2020_matrix(enc.night_light_kelvin);
+    let scale_nits =
+        enc.desktop_sdr_white_nits.max(0.0) * enc.global_hdr_luminance_scale.clamp(0.25, 1.0);
+    let peak_nits = enc.effective_peak_nits.max(0.0);
+    pack_cursor_rows(src_bgra, dst, spec, |src_row, dst_row| {
+        encode_hdr_cursor_row(
+            src_row,
+            dst_row,
+            spec.src_w as usize,
+            (rec709_to_bt2020, nl_matrix),
+            (scale_nits, peak_nits, enc.eotf),
+        );
+    })
+}
+
+fn encode_hdr_cursor_row(
+    src_row: &[u8],
+    dst_row: &mut [u8],
+    width: usize,
+    matrices: (Mat3, Mat3),
+    params: (f32, f32, SdrEotfMode),
+) {
+    let (rec709_to_bt2020, nl_matrix) = matrices;
+    let (scale_nits, peak_nits, eotf) = params;
+    for x in 0..width {
+        let off = x * 4;
+        let a_u8 = src_row[off + 3];
+        if a_u8 == 0 {
+            dst_row[off..off + 4].fill(0);
+            continue;
+        }
+        let a = f32::from(a_u8) / 255.0;
+        let r_srgb = (f32::from(src_row[off + 2]) / 255.0 / a).clamp(0.0, 1.0);
+        let g_srgb = (f32::from(src_row[off + 1]) / 255.0 / a).clamp(0.0, 1.0);
+        let b_srgb = (f32::from(src_row[off]) / 255.0 / a).clamp(0.0, 1.0);
+
+        let lin_709 = decode_sdr_eotf_rgb([r_srgb, g_srgb, b_srgb], eotf);
+        let mut nits_2020 = mul_mat3_vec3(rec709_to_bt2020, lin_709);
+        for c in &mut nits_2020 {
+            *c = (*c).max(0.0) * scale_nits;
+        }
+        let nl_nits = mul_mat3_vec3(nl_matrix, nits_2020);
+        let encode_ch = |v: f32| -> u8 {
+            let clamped = v.clamp(0.0, peak_nits);
+            let pq = linear_to_pq(clamped / 10_000.0);
+            (pq * a * 255.0).round().clamp(0.0, 255.0) as u8
+        };
+        dst_row[off] = encode_ch(nl_nits[2]);
+        dst_row[off + 1] = encode_ch(nl_nits[1]);
+        dst_row[off + 2] = encode_ch(nl_nits[0]);
+        dst_row[off + 3] = a_u8;
+    }
+}
+
 /// Packs straight-alpha `RGBA8` pixels into a zero-cleared premultiplied `ARGB8888` cursor buffer
 /// (retained for unit tests).
 #[cfg(test)]
@@ -186,7 +329,10 @@ pub(super) fn inspect_cursor_surface_spec(
 }
 
 pub(super) fn pointer_obstructed_above_windows(state: &KylverState) -> bool {
-    if state.core.is_overview_active() || state.has_active_pointer_constraint() {
+    if state.core.is_overview_active()
+        || state.has_active_pointer_constraint()
+        || state.shell.exclusive_keyboard_surface().is_some()
+    {
         return true;
     }
     let px = state.pointer_location.x;
@@ -293,6 +439,19 @@ pub(super) fn sync_all_hw_cursors(rt: &mut DrmRuntime) -> Option<OutputId> {
             slot.hw_cursor.hide();
             continue;
         }
+        let hdr_encoding = if slot.hdr_enabled {
+            let cal = slot.effective_hdr_calibration(&rt.state);
+            CursorHdrEncoding {
+                hdr_enabled: true,
+                desktop_sdr_white_nits: cal.desktop_sdr_white_nits,
+                global_hdr_luminance_scale: cal.global_hdr_luminance_scale,
+                effective_peak_nits: cal.effective_peak_nits,
+                night_light_kelvin: rt.state.night_light.effective_kelvin(),
+                eotf: slot.output_default_sdr_eotf(&rt.state),
+            }
+        } else {
+            CursorHdrEncoding::default()
+        };
         let spec = OutputCursorSyncSpec {
             ssd_cursor,
             pointer_on_this_output: owner_id == Some(slot.output_id),
@@ -300,6 +459,7 @@ pub(super) fn sync_all_hw_cursors(rt: &mut DrmRuntime) -> Option<OutputId> {
             physical_size: slot.physical_size_u32(),
             scale_120: slot.scale_120,
             output_transform: slot.output_transform(),
+            hdr_encoding,
         };
         slot.hw_cursor.sync_for_output(&rt.state, spec);
     }
@@ -351,11 +511,11 @@ fn build_output_cursor_motion_snapshot(
     OutputCursorMotionSnapshot {
         is_active_output: slot.is_active(),
         is_mirror,
-        is_legacy: slot.drm_surface.is_legacy(),
+        is_legacy: slot.surface_is_legacy(),
         pointer_on_this_output,
         was_hw_cursor_active,
         is_hw_cursor_active: slot.hw_cursor.is_active(),
-        needs_modeset_or_first_frame: slot.first_frame || slot.drm_surface.commit_pending(),
+        needs_modeset_or_first_frame: slot.first_frame || slot.has_pending_modeset_commit(),
         vblank_pending: slot.vblank_pending,
         already_needs_redraw: slot.needs_redraw,
         atomic_cursor_move_supported: slot.hw_cursor.cursor_plane().is_some()

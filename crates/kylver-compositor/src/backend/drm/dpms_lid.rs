@@ -255,14 +255,7 @@ fn power_off_single_slot(
     slot.pending_frame = None;
     slot.active_overlay_planes.clear();
     slot.last_frame_direct_scanout = false;
-    if let Err(err) = slot.drm_surface.clear() {
-        warn!(
-            output_id = ?slot.output_id,
-            connector = %slot.name,
-            error = %err,
-            "failed to clear DRM surface while powering output off for DPMS"
-        );
-    }
+    super::hdr::clear_slot_crtc_atomic(drm, slot, false);
     if let Err(err) = slot
         .dpms_prop
         .set_power(drm, slot.connector, OutputPowerState::Off)
@@ -414,7 +407,9 @@ fn wake_single_slot(
             "best-effort DRM connector DPMS=On property update failed"
         );
     }
-    if let Err(err) = slot.drm_surface.reset_state() {
+    if let Some(surface) = slot.drm_surface.as_ref()
+        && let Err(err) = surface.reset_state()
+    {
         warn!(
             output_id = ?slot.output_id,
             connector = %slot.name,
@@ -442,7 +437,13 @@ fn wake_single_slot(
     slot.hw_cursor.reinitialize();
     slot.ctm.reset(drm, slot.crtc);
     slot.content_type.reset(drm, slot.connector);
-    slot.gamma.reapply_or_reset(drm, slot.crtc, active_lut);
+    if slot.hdr_enabled {
+        slot.gamma.reset(drm, slot.crtc);
+        slot.hdr.invalidate_cache();
+        slot.hdr_needs_modeset_commit = true;
+    } else {
+        slot.gamma.reapply_or_reset(drm, slot.crtc, active_lut);
+    }
     slot.last_night_light_sync = None;
     slot.first_frame = true;
     slot.needs_redraw = true;
