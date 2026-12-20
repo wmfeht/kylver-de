@@ -67,14 +67,10 @@ impl KylverState {
             .collect()
     }
 
-    /// Builds a structured [`CompositorSnapshot`] reflecting live workspaces, layouts, open
-    /// windows, outputs, theme metadata, and mounted `kylver-shell` panels.
+    /// Returns [`kylver_protocol::ipc::OutputSummary`] entries enriched with live calibrated
+    /// `effective_peak_nits` and active `hdr_revert_remaining_secs` countdowns.
     #[must_use]
-    pub fn compositor_snapshot(&self) -> CompositorSnapshot {
-        let theme = self.theme_store.snapshot();
-        let roundness_percent = (theme.tokens.roundness * 100.0).round().clamp(0.0, 200.0) as u16;
-        let perf_snap = self.perf.snapshot();
-
+    pub fn enriched_output_summaries(&self) -> Vec<kylver_protocol::ipc::OutputSummary> {
         let mut outputs = self.ordered_output_summaries();
         let now = std::time::Instant::now();
         for out in &mut outputs {
@@ -88,6 +84,17 @@ impl KylverState {
                 out.hdr_revert_remaining_secs = self.hdr_revert_remaining_secs(managed.id, now);
             }
         }
+        outputs
+    }
+
+    /// Builds a structured [`CompositorSnapshot`] reflecting live workspaces, layouts, open
+    /// windows, outputs, theme metadata, and mounted `kylver-shell` panels.
+    #[must_use]
+    pub fn compositor_snapshot(&self) -> CompositorSnapshot {
+        let theme = self.theme_store.snapshot();
+        let roundness_percent = (theme.tokens.roundness * 100.0).round().clamp(0.0, 200.0) as u16;
+        let perf_snap = self.perf.snapshot();
+        let outputs = self.enriched_output_summaries();
         CompositorSnapshot {
             wayland_display: self.socket_name.clone(),
             xwayland_display: self.xwayland_display.clone(),

@@ -275,7 +275,9 @@ impl KylverState {
                 && wrect.y + wrect.height > or_rect.y;
             let w_cx = (wrect.x + wrect.width * 0.5).round() as i64;
             let w_cy = (wrect.y + wrect.height * 0.5).round() as i64;
-            let dist_sq = (w_cx - or_cx).saturating_pow(2) + (w_cy - or_cy).saturating_pow(2);
+            let dist_sq = (w_cx - or_cx)
+                .saturating_pow(2)
+                .saturating_add((w_cy - or_cy).saturating_pow(2));
             let key = (!intersects, dist_sq, wid);
 
             if or_pid.is_some() && x11.pid() == or_pid && best_pid.is_none_or(|b| key < b) {
@@ -292,24 +294,26 @@ impl KylverState {
         best_pid.or(best_class).map(|(_, _, wid)| wid)
     }
 
-    /// Resolves effective HDR settings for `(win_id, output_id)` across its transient ancestor
-    /// chain (including live session overrides and A/B compare bypass).
+    /// Captures owned transient lineage metadata and effective output calibration for
+    /// `(win_id, output_id)` so callers can invoke `&mut self.hdr_store` without borrow conflicts.
     #[must_use]
-    pub fn resolve_window_hdr_on_output(
+    pub(crate) fn build_hdr_lineage_for_output(
         &self,
         win_id: kylver_core::WindowId,
         output_id: OutputId,
-    ) -> Option<crate::hdr_store::EffectiveWindowHdrResult> {
+    ) -> Option<OwnedHdrLineage> {
         let output = self.outputs.get(output_id)?;
         let serial = (!output.info.serial.trim().is_empty()).then_some(output.info.serial.as_str());
         let edid = crate::color_management::edid_calibration_from_summary(&output.info);
-        let output_cfg = self.hdr_store.output_config_for(&output.info.name, serial);
+        let output_cfg = self
+            .hdr_store
+            .output_config_for(&output.info.name, serial)
+            .cloned();
         let calibration = self
             .hdr_store
             .effective_calibration(&output.info.name, serial, edid);
-
         let chain = self.hdr_lineage_chain(win_id);
-        let meta: Vec<(kylver_core::WindowId, String, String)> = chain
+        let entries = chain
             .iter()
             .map(|&id| {
                 let (app_id, title) = self
@@ -320,20 +324,30 @@ impl KylverState {
                 (id, app_id, title)
             })
             .collect();
-        let nodes: Vec<crate::hdr_store::HdrLineageNode<'_>> = meta
-            .iter()
-            .map(|(id, app_id, title)| crate::hdr_store::HdrLineageNode {
-                window_id: *id,
-                match_input: kylver_core::hdr::WindowMatchInput {
-                    app_id,
-                    title,
-                    output_name: &output.info.name,
-                    output_serial: &output.info.serial,
-                },
-            })
-            .collect();
-        self.hdr_store
-            .resolve_effective_window_hdr(&nodes, output_cfg, calibration)
+        Some(OwnedHdrLineage {
+            output_name: output.info.name.clone(),
+            output_serial: output.info.serial.clone(),
+            output_cfg,
+            calibration,
+            entries,
+        })
+    }
+
+    /// Resolves effective HDR settings for `(win_id, output_id)` across its transient ancestor
+    /// chain (including live session overrides and A/B compare bypass).
+    #[must_use]
+    pub fn resolve_window_hdr_on_output(
+        &self,
+        win_id: kylver_core::WindowId,
+        output_id: OutputId,
+    ) -> Option<crate::hdr_store::EffectiveWindowHdrResult> {
+        let lineage = self.build_hdr_lineage_for_output(win_id, output_id)?;
+        let nodes = lineage.nodes();
+        self.hdr_store.resolve_effective_window_hdr(
+            &nodes,
+            lineage.output_cfg.as_ref(),
+            lineage.calibration,
+        )
     }
 
     /// Computes unified target-dominance `SaveScopeAvailability` for `(win_id, output_id)`.
@@ -343,41 +357,15 @@ impl KylverState {
         win_id: kylver_core::WindowId,
         output_id: OutputId,
     ) -> kylver_tokens::hdr::SaveScopeAvailability {
-        let Some(output) = self.outputs.get(output_id) else {
+        let Some(lineage) = self.build_hdr_lineage_for_output(win_id, output_id) else {
             return kylver_tokens::hdr::SaveScopeAvailability::default();
         };
-        let serial = (!output.info.serial.trim().is_empty()).then_some(output.info.serial.as_str());
-        let edid = crate::color_management::edid_calibration_from_summary(&output.info);
-        let output_cfg = self.hdr_store.output_config_for(&output.info.name, serial);
-        let calibration = self
-            .hdr_store
-            .effective_calibration(&output.info.name, serial, edid);
-        let chain = self.hdr_lineage_chain(win_id);
-        let meta: Vec<(kylver_core::WindowId, String, String)> = chain
-            .iter()
-            .map(|&id| {
-                let (app_id, title) = self
-                    .windows
-                    .get(&id)
-                    .map(super::managed_window_metadata)
-                    .unwrap_or_default();
-                (id, app_id, title)
-            })
-            .collect();
-        let nodes: Vec<crate::hdr_store::HdrLineageNode<'_>> = meta
-            .iter()
-            .map(|(id, app_id, title)| crate::hdr_store::HdrLineageNode {
-                window_id: *id,
-                match_input: kylver_core::hdr::WindowMatchInput {
-                    app_id,
-                    title,
-                    output_name: &output.info.name,
-                    output_serial: &output.info.serial,
-                },
-            })
-            .collect();
-        self.hdr_store
-            .save_scope_availability(&nodes, output_cfg, calibration)
+        let nodes = lineage.nodes();
+        self.hdr_store.save_scope_availability(
+            &nodes,
+            lineage.output_cfg.as_ref(),
+            lineage.calibration,
+        )
     }
 
     /// Extracts `(content_is_hdr, content_transfer, content_primaries, content_max_nits)` for
@@ -451,5 +439,34 @@ impl KylverState {
         self.hdr_state_dirty_for_popover = true;
         self.needs_redraw = true;
         self.push_shell_state_snapshot();
+    }
+}
+
+/// Owned transient lineage snapshot and effective output calibration used to invoke both
+/// read-only and mutating [`crate::hdr_store::HdrConfigStore`] methods cleanly.
+pub(crate) struct OwnedHdrLineage {
+    pub(crate) output_name: String,
+    pub(crate) output_serial: String,
+    pub(crate) output_cfg: Option<kylver_tokens::hdr::OutputHdrConfig>,
+    pub(crate) calibration: kylver_core::hdr::EffectiveOutputCalibration,
+    entries: Vec<(kylver_core::WindowId, String, String)>,
+}
+
+impl OwnedHdrLineage {
+    /// Borrows this lineage snapshot as [`crate::hdr_store::HdrLineageNode`] entries.
+    #[must_use]
+    pub(crate) fn nodes(&self) -> Vec<crate::hdr_store::HdrLineageNode<'_>> {
+        self.entries
+            .iter()
+            .map(|(id, app_id, title)| crate::hdr_store::HdrLineageNode {
+                window_id: *id,
+                match_input: kylver_core::hdr::WindowMatchInput {
+                    app_id,
+                    title,
+                    output_name: &self.output_name,
+                    output_serial: &self.output_serial,
+                },
+            })
+            .collect()
     }
 }

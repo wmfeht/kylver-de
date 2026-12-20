@@ -150,7 +150,7 @@ use config_input::build_input_watcher;
 use init::build_kylver_state;
 #[cfg(test)]
 use modals::resolve_acyclic_modal_parent;
-pub use monitor_config::PendingDisplayConfirmation;
+pub use monitor_config::{HdrCapabilityResolver, PendingDisplayConfirmation};
 pub(crate) use shell_panels::shell_panel_contains_input_point;
 pub use surface_geometry::{
     effective_window_geometry, resolve_committed_surface_size, surface_tree_bounding_box,
@@ -296,6 +296,10 @@ pub struct KylverState {
     pub color_management: ColorManagementState,
     /// Per-output compositor-authoritative 15-second HDR confirmation/revert guards.
     pub pending_display_confirmations: HashMap<OutputId, PendingDisplayConfirmation>,
+    /// Optional backend callback recomputing effective `hdr_capable` from hardware/EDID + override.
+    hdr_capability_resolver: Option<HdrCapabilityResolver>,
+    /// Tracks last applied `force_hdr_capable` value per output when no backend resolver is set.
+    last_force_hdr_capable: HashMap<OutputId, bool>,
     /// Queued `(output_name, remaining_secs, error_message)` notifications for shell v7.
     pending_hdr_revert_events: Vec<(String, u8, String)>,
     /// Queued `(action, target_window_id, output_name)` popover commands for shell v7.

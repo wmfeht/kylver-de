@@ -91,6 +91,7 @@ impl NestedBackend {
                 scheduler.wait(self.wait_interval(&pace))?;
             }
         }
+        self.state.shutdown_hdr_state();
         Ok(())
     }
 

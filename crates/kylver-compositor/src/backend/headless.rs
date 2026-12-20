@@ -582,6 +582,7 @@ impl HeadlessSetup {
                 .flush_display_clients(&mut data.display)
                 .context("Wayland client flush failed")?;
         }
+        self.data.state.shutdown_hdr_state();
         Ok(())
     }
 

@@ -558,3 +558,74 @@ fn transient_lineage_inheritance_break_recursive_session_gen_ab_bypass_and_safe_
     assert_eq!(res_b_sparse.resolved.sdr.sdr_white_nits, 250.0);
     assert_eq!(res_b_sparse.resolved.sdr.contrast, 1.2);
 }
+
+#[test]
+fn a_b_c_where_b_breaks_inheritance_from_a_live_session_override() {
+    let mut store = HdrConfigStore::in_memory();
+    let cal = EffectiveOutputCalibration::default();
+    let a = WindowId(10);
+    let b = WindowId(11);
+    let c = WindowId(12);
+
+    // Parent A has live session tweak (gen 1).
+    store
+        .set_window_session_override(
+            a,
+            Some(&SdrToHdrPatch {
+                sdr_white_nits: Some(320.0),
+                ..SdrToHdrPatch::default()
+            }),
+            None,
+        )
+        .expect("override A");
+
+    // B matches a newer cross-app rule (gen 2 > 1) that does NOT match A -> B breaks inheritance.
+    let rule_b = store
+        .upsert_rule(rule(
+            "app:settings",
+            true,
+            WindowHdrMatcher {
+                app_id: MatchPattern::Exact("settings".to_owned()),
+                title: None,
+                output_name: None,
+                output_serial: None,
+            },
+            SdrToHdrPatch {
+                sdr_white_nits: Some(140.0),
+                ..SdrToHdrPatch::default()
+            },
+        ))
+        .expect("rule B");
+    assert!(rule_b.session_gen > 1);
+
+    let lineage = [
+        HdrLineageNode {
+            window_id: a,
+            match_input: input("game", "Game", "DP-1", "SER1"),
+        },
+        HdrLineageNode {
+            window_id: b,
+            match_input: input("settings", "Settings", "DP-1", "SER1"),
+        },
+        HdrLineageNode {
+            window_id: c,
+            match_input: input("portal", "Confirm", "DP-1", "SER1"),
+        },
+    ];
+
+    // C inherits B's rule (140 nits), NOT A's live session override (320 nits).
+    let res_c = store
+        .resolve_effective_window_hdr(&lineage, None, cal)
+        .expect("resolve C");
+    assert_eq!(res_c.resolved.sdr.sdr_white_nits, 140.0);
+    assert_eq!(res_c.resolved.source, HdrRuleSource::SavedRule);
+    assert_eq!(
+        res_c.resolved.matched_rule_id.as_deref(),
+        Some("app:settings")
+    );
+    assert_eq!(
+        res_c.inherited_from_window_title.as_deref(),
+        Some("Settings")
+    );
+    assert_eq!(res_c.resolved.effective_session_gen, None);
+}

@@ -526,21 +526,253 @@ fn color_manager_enforces_not_ready_before_no_information_and_validates_max_fall
     c.set_tf_named(TransferFunction::St2084Pq);
     c.set_primaries_named(Primaries::Bt2020);
     let desc = c.create(&qh2, ());
-    // Call get_information before dispatching ready2 -> error::not_ready (0) or no_information (1).
-    // Verify via server-side directly constructing a NotReady state:
     let _info = desc.get_information(&qh2, ());
     flush_round(&mut d2, &mut s2, &mut eq2, &mut cl2);
     let err = conn2
         .protocol_error()
         .expect("no_information on client desc");
     assert_eq!(err.code, 1, "error::no_information is 1");
-    let _ = desc.id();
+
+    // Failed/non-ready description must raise error::not_ready (0) strictly before no_information.
+    let (mut d3, mut s3, conn3, mut eq3, mut cl3) = setup_pair(3);
+    let qh3 = eq3.handle();
+    let primary_id = s3.primary_output().expect("primary").id;
+    let cm3 = cl3.cm_mgr.clone().expect("cm3");
+    let wl_out3 = cl3.output.clone().expect("wl_output3");
+    let cm_out3 = cm3.get_output(&wl_out3, &qh3, ());
+    flush_round(&mut d3, &mut s3, &mut eq3, &mut cl3);
+    s3.color_management.mark_output_inert(primary_id);
+    let failed_desc = cm_out3.get_image_description(&qh3, ());
+    let _info3 = failed_desc.get_information(&qh3, ());
+    flush_round(&mut d3, &mut s3, &mut eq3, &mut cl3);
+    assert_eq!(
+        conn3
+            .protocol_error()
+            .expect("not_ready on failed desc")
+            .code,
+        0,
+        "error::not_ready is 0"
+    );
+}
+
+#[test]
+fn v1_and_v2_preferred_changed_ids_stay_consistent_with_get_preferred() {
+    let (mut display, mut state, _c1, mut eq1, mut cl1) = setup_pair(1);
+    let (server_sock2, client_sock2) = UnixStream::pair().expect("socketpair2");
+    display
+        .handle()
+        .insert_client(server_sock2, Arc::new(ClientState::default()))
+        .expect("insert client2");
+    let conn2 = Connection::from_socket(client_sock2).expect("conn2");
+    let mut eq2 = conn2.new_event_queue::<ColorClient>();
+    let mut cl2 = ColorClient {
+        bind_cm_version: 2,
+        ..ColorClient::default()
+    };
+    let _ = conn2.display().get_registry(&eq2.handle(), ());
+    flush_round(&mut display, &mut state, &mut eq1, &mut cl1);
+    flush_round(&mut display, &mut state, &mut eq2, &mut cl2);
+    flush_round(&mut display, &mut state, &mut eq1, &mut cl1);
+    flush_round(&mut display, &mut state, &mut eq2, &mut cl2);
+
+    let s1 = cl1
+        .compositor
+        .clone()
+        .expect("c1")
+        .create_surface(&eq1.handle(), ());
+    let fb1 = cl1
+        .cm_mgr
+        .clone()
+        .expect("cm1")
+        .get_surface_feedback(&s1, &eq1.handle(), ());
+    let _p1 = fb1.get_preferred(&eq1.handle(), ());
+    let s2 = cl2
+        .compositor
+        .clone()
+        .expect("c2")
+        .create_surface(&eq2.handle(), ());
+    let fb2 = cl2
+        .cm_mgr
+        .clone()
+        .expect("cm2")
+        .get_surface_feedback(&s2, &eq2.handle(), ());
+    let _p2 = fb2.get_preferred(&eq2.handle(), ());
+    flush_round(&mut display, &mut state, &mut eq1, &mut cl1);
+    flush_round(&mut display, &mut state, &mut eq2, &mut cl2);
+
+    let v1_sdr_id = *cl1.ready_ids.last().expect("v1 ready");
+    let v2_sdr_id = *cl2.ready_ids.last().expect("v2 ready");
+    assert_ne!(
+        v1_sdr_id, v2_sdr_id,
+        "v1 SrgbPiecewise and v2 CompoundPower24 must have distinct IDs"
+    );
+
+    // Clear last_preferred_id to simulate a feedback event and ensure each client gets its own TF ID.
+    for rec in state.color_management.feedbacks.values_mut() {
+        rec.last_preferred_id = None;
+    }
+    let primary_id = state.primary_output().expect("primary").id;
+    state.notify_color_management_output_changed(primary_id);
+    flush_round(&mut display, &mut state, &mut eq1, &mut cl1);
+    flush_round(&mut display, &mut state, &mut eq2, &mut cl2);
+    assert_eq!(cl1.preferred_changed_ids.last().copied(), Some(v1_sdr_id));
+    assert_eq!(cl2.preferred_changed_ids.last().copied(), Some(v2_sdr_id));
+}
+
+#[test]
+fn quantized_key_distinguishes_power_exponent_target_min_and_target_primaries() {
+    use super::types::{BT2020_PRIMARIES, SurfaceColorDescription};
+    let mut base = SurfaceColorDescription::default_sdr(true);
+    base.transfer = SurfaceTransferFunction::Power(2.2);
+    let mut diff_pow = base;
+    diff_pow.transfer = SurfaceTransferFunction::Power(2.4);
+    let mut diff_min = base;
+    diff_min.target_min_lum_nits = 0.01;
+    let mut diff_tp = base;
+    diff_tp.target_primaries = BT2020_PRIMARIES;
+    assert_ne!(base.quantized_key(), diff_pow.quantized_key());
+    assert_ne!(base.quantized_key(), diff_min.quantized_key());
+    assert_ne!(base.quantized_key(), diff_tp.quantized_key());
+}
+
+struct NoopFrogData;
+impl wayland_client::backend::ObjectData for NoopFrogData {
+    fn event(
+        self: Arc<Self>,
+        _: &wayland_client::backend::Backend,
+        _: wayland_client::backend::protocol::Message<
+            wayland_client::backend::ObjectId,
+            std::os::fd::OwnedFd,
+        >,
+    ) -> Option<Arc<dyn wayland_client::backend::ObjectData>> {
+        None
+    }
+    fn destroyed(&self, _: wayland_client::backend::ObjectId) {}
 }
 
 #[test]
 fn frog_color_management_global_updates_shared_surface_color_description() {
-    let (mut d, mut s, _conn, mut eq, cl) = setup_pair(3);
+    use kylver_protocol::wayland::frog_color_management::{
+        frog_color_managed_surface::FrogColorManagedSurface,
+        frog_color_management_factory_v1::FrogColorManagementFactoryV1,
+    };
+    use smithay::reexports::wayland_server::Resource;
+    use wayland_client::backend::protocol::{Argument, Message};
+
+    let (mut d, mut s, conn, mut eq, mut cl) = setup_pair(3);
     let (frog_name, frog_ver) = cl.frog_global.expect("frog global");
     assert_eq!(frog_ver, 1);
-    let _ = (frog_name, &mut d, &mut s, &mut eq);
+
+    let qh = eq.handle();
+    let wl_comp = cl.compositor.clone().expect("compositor");
+    let surf = wl_comp.create_surface(&qh, ());
+    let reg = conn.display().get_registry(&qh, ());
+    let backend = conn.backend();
+
+    let frog_factory_id = backend
+        .send_request(
+            Message {
+                sender_id: reg.id(),
+                opcode: 0,
+                args: [
+                    Argument::Uint(frog_name),
+                    Argument::Str(Some(Box::new(
+                        std::ffi::CString::new("frog_color_management_factory_v1").expect("cstr"),
+                    ))),
+                    Argument::Uint(1),
+                    Argument::NewId(wayland_client::backend::ObjectId::null()),
+                ]
+                .into_iter()
+                .collect(),
+            },
+            Some(Arc::new(NoopFrogData)),
+            Some((FrogColorManagementFactoryV1::interface(), 1)),
+        )
+        .expect("bind frog factory");
+    // get_color_managed_surface (opcode 1: object surface, new_id callback).
+    let frog_surf_id = backend
+        .send_request(
+            Message {
+                sender_id: frog_factory_id,
+                opcode: 1,
+                args: [
+                    Argument::Object(surf.id()),
+                    Argument::NewId(wayland_client::backend::ObjectId::null()),
+                ]
+                .into_iter()
+                .collect(),
+            },
+            Some(Arc::new(NoopFrogData)),
+            Some((FrogColorManagedSurface::interface(), 1)),
+        )
+        .expect("get_color_managed_surface");
+    // set_known_transfer_function(st2084_pq = 3) (opcode 1).
+    let _ = backend
+        .send_request(
+            Message {
+                sender_id: frog_surf_id.clone(),
+                opcode: 1,
+                args: [Argument::Uint(3)].into_iter().collect(),
+            },
+            None,
+            None,
+        )
+        .expect("set tf");
+    // set_known_container_color_volume(rec2020 = 2) (opcode 2).
+    let _ = backend
+        .send_request(
+            Message {
+                sender_id: frog_surf_id.clone(),
+                opcode: 2,
+                args: [Argument::Uint(2)].into_iter().collect(),
+            },
+            None,
+            None,
+        )
+        .expect("set primaries");
+    // set_hdr_metadata (opcode 4: 12 uints, max_cll = 1000).
+    let _ = backend
+        .send_request(
+            Message {
+                sender_id: frog_surf_id,
+                opcode: 4,
+                args: [
+                    Argument::Uint(35400),
+                    Argument::Uint(14600),
+                    Argument::Uint(8500),
+                    Argument::Uint(39850),
+                    Argument::Uint(6550),
+                    Argument::Uint(2300),
+                    Argument::Uint(15635),
+                    Argument::Uint(16450),
+                    Argument::Uint(1000),
+                    Argument::Uint(50),
+                    Argument::Uint(1000),
+                    Argument::Uint(400),
+                ]
+                .into_iter()
+                .collect(),
+            },
+            None,
+            None,
+        )
+        .expect("set hdr metadata");
+    surf.commit();
+    flush_round(&mut d, &mut s, &mut eq, &mut cl);
+
+    let key = s
+        .color_management
+        .frog_by_wl
+        .keys()
+        .next()
+        .expect("frog surface")
+        .clone();
+    let server_client = s.display_handle.get_client(key.clone()).expect("client");
+    let server_surf = server_client
+        .object_from_protocol_id::<WlSurface>(&s.display_handle, key.protocol_id())
+        .expect("wl_surface");
+    let desc = surface_color_description(&server_surf).expect("frog desc committed");
+    assert_eq!(desc.transfer, SurfaceTransferFunction::St2084Pq);
+    assert_eq!(desc.primaries, super::types::SurfacePrimaries::Bt2020);
+    assert_eq!(desc.max_cll_nits, Some(1000));
 }

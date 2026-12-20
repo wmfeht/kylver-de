@@ -107,7 +107,7 @@ struct FrogSurfaceRecord {
     last_metadata: Option<[u32; 12]>,
 }
 
-type DescCacheKey = (u8, u8, u32, u32, u32, Option<u32>, Option<u32>);
+use types::DescCacheKey;
 
 /// Compositor-side state backing `wp_color_management_v1`, `wp_color_representation_v1`, and
 /// `frog_color_management_v1`.
@@ -346,24 +346,32 @@ impl KylverState {
     }
 
     /// Recomputes preferred image description for `surface` and emits `preferred_changed` (v1) or
-    /// `preferred_changed2` (v2+) on any attached feedback resources.
+    /// `preferred_changed2` (v2+) on any attached feedback resources, preserving per-version
+    /// SDR transfer-function ID consistency (`SrgbPiecewise` on v1, `CompoundPower24` on v2+).
     pub fn notify_surface_color_feedback_changed(&mut self, surface: &WlSurface) {
         let surface_id = surface.id();
+        let desc_v1 = self.preferred_description_for_surface(surface, 1);
         let desc_v2 = self.preferred_description_for_surface(surface, 2);
-        let desc_id = self.color_management.intern_desc_id(&desc_v2);
+        let desc_id_v1 = self.color_management.intern_desc_id(&desc_v1);
+        let desc_id_v2 = self.color_management.intern_desc_id(&desc_v2);
         for fb in self.color_management.feedbacks.values_mut() {
             if fb.inert || fb.surface_id != surface_id || !fb.resource.is_alive() {
                 continue;
             }
-            if fb.last_preferred_id == Some(desc_id) {
+            let target_id = if fb.resource.version() >= 2 {
+                desc_id_v2
+            } else {
+                desc_id_v1
+            };
+            if fb.last_preferred_id == Some(target_id) {
                 continue;
             }
-            fb.last_preferred_id = Some(desc_id);
+            fb.last_preferred_id = Some(target_id);
             if fb.resource.version() >= 2 {
-                let (hi, lo) = types::split_desc_id(desc_id);
+                let (hi, lo) = types::split_desc_id(target_id);
                 fb.resource.preferred_changed2(hi, lo);
             } else {
-                fb.resource.preferred_changed(types::desc_id_v1(desc_id));
+                fb.resource.preferred_changed(types::desc_id_v1(target_id));
             }
         }
     }

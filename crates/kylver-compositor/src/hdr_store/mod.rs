@@ -549,12 +549,13 @@ impl HdrConfigStore {
         if self.pending_write_deadline.is_none() {
             return Ok(false);
         }
-        self.pending_write_deadline = None;
         let Some(ref path) = self.path else {
+            self.pending_write_deadline = None;
             return Ok(false);
         };
         let bytes = toml::to_string_pretty(&self.config)?.into_bytes();
         let fp = write_atomic(path, &bytes)?;
+        self.pending_write_deadline = None;
         self.last_written_fingerprint = fp;
         self.last_written_bytes = Some(bytes);
         Ok(true)

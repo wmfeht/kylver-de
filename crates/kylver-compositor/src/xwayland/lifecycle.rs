@@ -110,9 +110,7 @@ impl KylverState {
             return;
         }
 
-        if let Some(id) = self.x11_to_window.remove(&x11_id) {
-            // Snapshot direct transient children BEFORE removing `id` so surviving dialogs refresh.
-            let transient_children = self.transient_children_of(id);
+        if let Some((id, transient_children)) = self.take_x11_window_and_children(x11_id) {
             self.unregister_x11_window(id, true);
             info!(target: super::LOG_TARGET, ?id, x11_id, "unmapped/destroyed X11 window");
             self.dispatch(Action::WindowRemoved { id });
@@ -121,6 +119,18 @@ impl KylverState {
                 self.notify_window_hdr_changed(child_id);
             }
         }
+    }
+
+    /// Snapshots direct transient children of the mapped X11 window BEFORE removing `x11_id`
+    /// from `x11_to_window` so `transient_parent_window` still resolves `x11_id` -> `id`.
+    pub(super) fn take_x11_window_and_children(
+        &mut self,
+        x11_id: u32,
+    ) -> Option<(WindowId, Vec<WindowId>)> {
+        let id = *self.x11_to_window.get(&x11_id)?;
+        let transient_children = self.transient_children_of(id);
+        self.x11_to_window.remove(&x11_id);
+        Some((id, transient_children))
     }
 
     pub(super) fn disconnect_x11_windows(&mut self) {

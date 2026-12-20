@@ -7,13 +7,13 @@ use kylver_protocol::ipc::{
 use kylver_tokens::hdr::{builtin_hdr_presets, hdr_preset_by_slug};
 
 use super::query_commands::snapshot;
-use crate::{
-    color_management::edid_calibration_from_summary, hdr_store::HdrLineageNode, state::KylverState,
-};
+use crate::{color_management::edid_calibration_from_summary, state::KylverState};
 
 pub(super) fn handle(state: &mut KylverState, command: MonitorCommand) -> ControlResponse {
     match command {
-        MonitorCommand::List => snapshot("monitors", "monitors", &state.ordered_output_summaries()),
+        MonitorCommand::List => {
+            snapshot("monitors", "monitors", &state.enriched_output_summaries())
+        }
         MonitorCommand::Get { name } => monitor(state, name.as_deref()),
         MonitorCommand::Set {
             name,
@@ -75,7 +75,7 @@ pub(super) fn handle(state: &mut KylverState, command: MonitorCommand) -> Contro
 }
 
 fn monitor(state: &KylverState, name: Option<&str>) -> ControlResponse {
-    let outputs = state.ordered_output_summaries();
+    let outputs = state.enriched_output_summaries();
     let target = if let Some(requested) = name
         && !requested.trim().is_empty()
     {
@@ -224,7 +224,7 @@ fn hdr_status(state: &KylverState) -> ControlResponse {
     let data = serde_json::json!({
         "capture": state.hdr_store.capture(),
         "defaults": state.hdr_store.defaults(),
-        "outputs": state.ordered_output_summaries(),
+        "outputs": state.enriched_output_summaries(),
         "output_configs": state.hdr_store.outputs(),
         "rules": state.hdr_store.window_rules(),
         "simulated_nested_hdr": state.simulated_nested_hdr,
@@ -235,6 +235,7 @@ fn hdr_status(state: &KylverState) -> ControlResponse {
 fn hdr_reload(state: &mut KylverState) -> ControlResponse {
     match state.hdr_store.reload_force() {
         Ok(_) => {
+            state.recompute_all_output_hdr_capabilities();
             state.notify_all_hdr_state_changed();
             ControlResponse::ok("Reloaded hdr.toml")
         }
@@ -326,6 +327,10 @@ fn hdr_output_set(
         Err(err) => return ControlResponse::err(err),
     };
     let serial = (!info.serial.trim().is_empty()).then_some(info.serial.as_str());
+    let prev_force = state
+        .hdr_store
+        .output_config_for(&info.name, serial)
+        .is_some_and(|c| c.force_hdr_capable);
     let updated = match state
         .hdr_store
         .upsert_output_patch(&info.name, serial, patch, false)
@@ -333,13 +338,8 @@ fn hdr_output_set(
         Ok(cfg) => cfg,
         Err(err) => return ControlResponse::err(err),
     };
-    if let Some(force) = patch.force_hdr_capable
-        && !force
-        && info.edid_max_luminance_nits.is_none()
-    {
-        state.set_output_hdr_capable(oid, false);
-    } else if patch.force_hdr_capable == Some(true) {
-        state.set_output_hdr_capable(oid, true);
+    if prev_force != updated.force_hdr_capable {
+        let _ = state.recompute_output_hdr_capability(oid);
     }
     state.notify_color_management_output_changed(oid);
     state.hdr_state_dirty_for_popover = true;
@@ -426,57 +426,20 @@ fn hdr_window_save(
         Ok(pair) => pair,
         Err(err) => return ControlResponse::err(err),
     };
-    let Some(output) = state.outputs.get(oid) else {
+    let Some(lineage) = state.build_hdr_lineage_for_output(wid, oid) else {
         return ControlResponse::err("output disappeared");
     };
-    let out_name = output.info.name.clone();
-    let out_serial = output.info.serial.clone();
-    let edid = edid_calibration_from_summary(&output.info);
-    let serial_opt = (!out_serial.trim().is_empty()).then_some(out_serial.as_str());
-    let output_cfg = state
-        .hdr_store
-        .output_config_for(&out_name, serial_opt)
-        .cloned();
-    let cal = state
-        .hdr_store
-        .effective_calibration(&out_name, serial_opt, edid);
-
-    let chain = state.hdr_lineage_chain(wid);
-    let meta: Vec<(WindowId, String, String)> = chain
-        .iter()
-        .map(|&id| {
-            let (app_id, title) = state
-                .windows
-                .get(&id)
-                .map(crate::state::managed_window_metadata)
-                .unwrap_or_default();
-            (id, app_id, title)
-        })
-        .collect();
-    let nodes: Vec<HdrLineageNode<'_>> = meta
-        .iter()
-        .map(|(id, app_id, title)| HdrLineageNode {
-            window_id: *id,
-            match_input: kylver_core::hdr::WindowMatchInput {
-                app_id,
-                title,
-                output_name: &out_name,
-                output_serial: &out_serial,
-            },
-        })
-        .collect();
-
+    let nodes = lineage.nodes();
     match state.hdr_store.save_window_hdr(
         &nodes,
-        output_cfg.as_ref(),
-        cal,
+        lineage.output_cfg.as_ref(),
+        lineage.calibration,
         scope,
         label.unwrap_or(""),
         output_scoped,
     ) {
         Ok(outcome) => {
-            state.notify_window_hdr_changed(wid);
-            state.push_shell_state_snapshot();
+            state.notify_all_hdr_state_changed();
             serialize_ok(
                 format!("Saved HDR {} rule `{}`", scope.as_str(), outcome.rule.id),
                 &outcome.rule,
@@ -495,53 +458,18 @@ fn hdr_window_reset(
         Ok(pair) => pair,
         Err(err) => return ControlResponse::err(err),
     };
-    let Some(output) = state.outputs.get(oid) else {
+    let Some(lineage) = state.build_hdr_lineage_for_output(wid, oid) else {
         return ControlResponse::err("output disappeared");
     };
-    let out_name = output.info.name.clone();
-    let out_serial = output.info.serial.clone();
-    let edid = edid_calibration_from_summary(&output.info);
-    let serial_opt = (!out_serial.trim().is_empty()).then_some(out_serial.as_str());
-    let output_cfg = state
-        .hdr_store
-        .output_config_for(&out_name, serial_opt)
-        .cloned();
-    let cal = state
-        .hdr_store
-        .effective_calibration(&out_name, serial_opt, edid);
-
-    let chain = state.hdr_lineage_chain(wid);
-    let meta: Vec<(WindowId, String, String)> = chain
-        .iter()
-        .map(|&id| {
-            let (app_id, title) = state
-                .windows
-                .get(&id)
-                .map(crate::state::managed_window_metadata)
-                .unwrap_or_default();
-            (id, app_id, title)
-        })
-        .collect();
-    let nodes: Vec<HdrLineageNode<'_>> = meta
-        .iter()
-        .map(|(id, app_id, title)| HdrLineageNode {
-            window_id: *id,
-            match_input: kylver_core::hdr::WindowMatchInput {
-                app_id,
-                title,
-                output_name: &out_name,
-                output_serial: &out_serial,
-            },
-        })
-        .collect();
-
-    match state
-        .hdr_store
-        .reset_window_hdr(&nodes, output_cfg.as_ref(), cal, delete_saved)
-    {
+    let nodes = lineage.nodes();
+    match state.hdr_store.reset_window_hdr(
+        &nodes,
+        lineage.output_cfg.as_ref(),
+        lineage.calibration,
+        delete_saved,
+    ) {
         Ok(outcome) => {
-            state.notify_window_hdr_changed(wid);
-            state.push_shell_state_snapshot();
+            state.notify_all_hdr_state_changed();
             serialize_ok(
                 format!("Reset HDR override for window {}", wid.0),
                 &serde_json::json!({
@@ -878,6 +806,80 @@ mod tests {
                 },
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn force_hdr_capable_clear_fields_recomputes_capability_and_enriches_output_queries() {
+        let (_d, mut state) = test_state();
+        let primary = state.primary_output().expect("primary").id;
+        state.outputs.get_mut(primary).expect("p").info.hdr_capable = false;
+
+        // Enable force_hdr_capable via OutputSet -> output becomes capable, then enable HDR.
+        assert!(
+            hdr(
+                &mut state,
+                HdrCommand::OutputSet {
+                    output: "DP-1".to_owned(),
+                    patch: OutputHdrPatch {
+                        force_hdr_capable: Some(true),
+                        ..OutputHdrPatch::default()
+                    },
+                },
+            )
+            .is_ok()
+        );
+        assert!(state.outputs.get(primary).expect("p").info.hdr_capable);
+        assert!(state.set_output_hdr_enabled("DP-1", true).is_ok());
+
+        // Clearing ForceHdrCapable via clear_fields must recompute capability and tear down HDR.
+        assert!(
+            hdr(
+                &mut state,
+                HdrCommand::OutputSet {
+                    output: "DP-1".to_owned(),
+                    patch: OutputHdrPatch {
+                        clear_fields: vec![kylver_tokens::hdr::OutputPatchField::ForceHdrCapable],
+                        ..OutputHdrPatch::default()
+                    },
+                },
+            )
+            .is_ok()
+        );
+        assert!(!state.outputs.get(primary).expect("p").info.hdr_capable);
+        assert!(!state.outputs.get(primary).expect("p").info.hdr_enabled);
+        assert!(state.pending_display_confirmations.is_empty());
+
+        // Enriched queries populate effective_peak_nits and hdr_revert_remaining_secs consistently.
+        state.outputs.get_mut(primary).expect("p").info.hdr_capable = true;
+        assert!(state.set_output_hdr_enabled("DP-1", true).is_ok());
+        let get_resp = handle(
+            &mut state,
+            MonitorCommand::Get {
+                name: Some("DP-1".to_owned()),
+            },
+        );
+        let ControlResponse::Ok {
+            data: Some(data), ..
+        } = get_resp
+        else {
+            panic!("expected Ok with data, got {get_resp:?}");
+        };
+        assert!(data["effective_peak_nits"].as_u64().unwrap_or(0) > 0);
+        assert!(data["hdr_revert_remaining_secs"].as_u64().unwrap_or(0) > 0);
+        let status_resp = hdr(&mut state, HdrCommand::Status);
+        let ControlResponse::Ok {
+            data: Some(status_data),
+            ..
+        } = status_resp
+        else {
+            panic!("expected Ok with status data, got {status_resp:?}");
+        };
+        assert!(
+            status_data["outputs"][0]["hdr_revert_remaining_secs"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
         );
     }
 }

@@ -260,16 +260,16 @@ impl SurfaceColorDescription {
 
     /// Stable integer key identifying identical output/preferred descriptions for ID reuse.
     #[must_use]
-    pub fn quantized_key(&self) -> (u8, u8, u32, u32, u32, Option<u32>, Option<u32>) {
-        let tf_tag = match self.transfer {
-            SurfaceTransferFunction::SrgbPiecewise => 0,
-            SurfaceTransferFunction::CompoundPower24 => 1,
-            SurfaceTransferFunction::Gamma22 => 2,
-            SurfaceTransferFunction::Bt1886 => 3,
-            SurfaceTransferFunction::Power(_) => 4,
-            SurfaceTransferFunction::ExtLinear => 5,
-            SurfaceTransferFunction::St2084Pq => 6,
-            SurfaceTransferFunction::Hlg => 7,
+    pub fn quantized_key(&self) -> DescCacheKey {
+        let (tf_tag, tf_param) = match self.transfer {
+            SurfaceTransferFunction::SrgbPiecewise => (0, 0),
+            SurfaceTransferFunction::CompoundPower24 => (1, 0),
+            SurfaceTransferFunction::Gamma22 => (2, 0),
+            SurfaceTransferFunction::Bt1886 => (3, 0),
+            SurfaceTransferFunction::Power(exp) => (4, (f64::from(exp) * 10_000.0).round() as u32),
+            SurfaceTransferFunction::ExtLinear => (5, 0),
+            SurfaceTransferFunction::St2084Pq => (6, 0),
+            SurfaceTransferFunction::Hlg => (7, 0),
         };
         let p_tag = match self.primaries {
             SurfacePrimaries::Rec709 => 0,
@@ -277,16 +277,37 @@ impl SurfaceColorDescription {
             SurfacePrimaries::DisplayP3 => 2,
             SurfacePrimaries::Custom(_) => 3,
         };
-        (
+        let q_xy = |v: f32| (f64::from(v) * 1_000_000.0).round() as i32;
+        DescCacheKey {
             tf_tag,
-            p_tag,
-            (self.min_lum_nits * 10_000.0).round() as u32,
-            self.target_max_lum_nits.round() as u32,
-            self.reference_lum_nits.round() as u32,
-            self.max_cll_nits,
-            self.max_fall_nits,
-        )
+            tf_param,
+            primaries_tag: p_tag,
+            min_lum_10000: (f64::from(self.min_lum_nits.max(0.0)) * 10_000.0).round() as u32,
+            target_min_lum_10000: (f64::from(self.target_min_lum_nits.max(0.0)) * 10_000.0).round()
+                as u32,
+            target_max_lum: self.target_max_lum_nits.max(0.0).round() as u32,
+            reference_lum: self.reference_lum_nits.max(0.0).round() as u32,
+            target_primaries_million: self.target_primaries.map(|[x, y]| [q_xy(x), q_xy(y)]),
+            max_cll: self.max_cll_nits,
+            max_fall: self.max_fall_nits,
+        }
     }
+}
+
+/// Complete quantized cache key guaranteeing distinct `wp_image_description_v1` IDs for distinct
+/// transfer parameters, target mastering primaries, and target luminance ranges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DescCacheKey {
+    tf_tag: u8,
+    tf_param: u32,
+    primaries_tag: u8,
+    min_lum_10000: u32,
+    target_min_lum_10000: u32,
+    target_max_lum: u32,
+    reference_lum: u32,
+    target_primaries_million: [[i32; 2]; 4],
+    max_cll: Option<u32>,
+    max_fall: Option<u32>,
 }
 
 /// Alpha multiplication mode declared via `wp_color_representation_surface_v1`.

@@ -200,17 +200,13 @@ fn find_monitor_upsert_index(
                 && cfg.serial.as_deref().is_none_or(|s| s.trim().is_empty())
         });
     }
-    entries
-        .iter()
-        .position(|cfg| cfg.name.trim() == trimmed_name)
+    entries.iter().position(|cfg| {
+        cfg.name.trim() == trimmed_name && cfg.serial.as_deref().is_none_or(|s| s.trim().is_empty())
+    })
 }
 
-fn upsert_entry(entries: &mut Vec<SavedMonitorConfig>, mut cfg: SavedMonitorConfig) {
-    let incoming_serial_empty = cfg.serial.as_deref().is_none_or(|s| s.trim().is_empty());
+fn upsert_entry(entries: &mut Vec<SavedMonitorConfig>, cfg: SavedMonitorConfig) {
     if let Some(idx) = find_monitor_upsert_index(entries, &cfg.name, cfg.serial.as_deref()) {
-        if incoming_serial_empty && entries[idx].serial.is_some() {
-            cfg.serial = entries[idx].serial.clone();
-        }
         entries[idx] = cfg;
     } else {
         entries.push(cfg);
@@ -742,6 +738,41 @@ refresh_mhz = 120000
                 .expect("IPS-2")
                 .width,
             Some(2560)
+        );
+
+        // Unnamed monitor on reused port DP-3 must append cleanly without clobbering serial-bearing entries.
+        store
+            .upsert_and_save(SavedMonitorConfig {
+                name: "DP-3".to_owned(),
+                serial: None,
+                width: Some(1920),
+                height: Some(1080),
+                hdr: false,
+                ..SavedMonitorConfig::default()
+            })
+            .expect("insert unnamed DP-3");
+        assert_eq!(store.entries().len(), 3);
+        assert!(
+            store
+                .get_for_output("DP-3", Some("OLED-1"))
+                .expect("OLED-1 preserved")
+                .hdr
+        );
+        assert_eq!(
+            store
+                .get_for_output("DP-3", Some("IPS-2"))
+                .expect("IPS-2 preserved")
+                .width,
+            Some(2560)
+        );
+        assert_eq!(
+            store
+                .entries()
+                .iter()
+                .find(|c| c.serial.is_none())
+                .expect("unnamed entry appended")
+                .width,
+            Some(1920)
         );
     }
 }

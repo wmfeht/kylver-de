@@ -19,6 +19,10 @@ use super::KylverState;
 /// Compositor-authoritative confirmation timeout after toggling HDR from OFF to ON.
 pub const DISPLAY_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Optional backend callback recomputing effective `hdr_capable` for an output given its
+/// [`OutputSummary`] and persisted `force_hdr_capable` override.
+pub type HdrCapabilityResolver = Box<dyn Fn(OutputId, &OutputSummary, bool) -> bool>;
+
 /// Active per-output 15-second revert guard armed strictly on `prev_hdr == false && next_hdr == true`.
 #[derive(Clone, Debug)]
 pub struct PendingDisplayConfirmation {
@@ -469,11 +473,14 @@ impl KylverState {
             let secs = DISPLAY_CONFIRMATION_TIMEOUT.as_secs() as u8;
             let deadline = now + DISPLAY_CONFIRMATION_TIMEOUT;
             let serial = (!prev.serial.trim().is_empty()).then_some(prev.serial.as_str());
-            let prev_saved = self
+            let mut prev_saved = self
                 .monitor_store
                 .get_for_output(&prev.name, serial)
                 .cloned()
                 .unwrap_or_else(|| saved_from_summary(prev, false));
+            // Always force `hdr = false` on revert target so a stale `monitors.toml` cannot
+            // revert an unconfirmed HDR toggle back to HDR.
+            prev_saved.hdr = false;
 
             let entry = self
                 .pending_display_confirmations
@@ -675,6 +682,64 @@ impl KylverState {
             self.pending_display_confirmations.drain().collect();
         for (id, conf) in pending {
             let _ = self.apply_safety_revert(id, conf);
+        }
+    }
+
+    /// Runs unified HDR shutdown cleanup across all backends: reverts unconfirmed HDR outputs
+    /// and synchronously flushes any pending debounced `hdr.toml` write.
+    pub fn shutdown_hdr_state(&mut self) {
+        self.revert_all_pending_display_confirmations();
+        if let Err(err) = self.hdr_store.flush_pending_write() {
+            warn!(error = %err, "failed to flush pending hdr.toml write during shutdown");
+        }
+    }
+
+    /// Installs or clears the optional backend HDR capability resolver (e.g. DRM/EDID
+    /// `hdr_caps.is_hdr_capable() || force_hdr_capable` recomputation wired by WI-3B).
+    pub fn set_hdr_capability_resolver(&mut self, resolver: Option<HdrCapabilityResolver>) {
+        self.hdr_capability_resolver = resolver;
+    }
+
+    /// Recomputes effective `hdr_capable` for `id` after a `force_hdr_capable` change or
+    /// `hdr.toml` reload, tearing down HDR immediately if capability is lost.
+    pub fn recompute_output_hdr_capability(&mut self, id: OutputId) -> bool {
+        let Some(summary) = self.outputs.get(id).map(|m| m.info.clone()) else {
+            return false;
+        };
+        let serial = (!summary.serial.trim().is_empty()).then_some(summary.serial.as_str());
+        let force = self
+            .hdr_store
+            .output_config_for(&summary.name, serial)
+            .is_some_and(|c| c.force_hdr_capable);
+        let prev_force = self
+            .last_force_hdr_capable
+            .insert(id, force)
+            .unwrap_or(false);
+
+        if let Some(resolver) = self.hdr_capability_resolver.as_ref() {
+            let capable = resolver(id, &summary, force);
+            return self.set_output_hdr_capable(id, capable);
+        }
+
+        // Fallback when no hardware resolver is installed yet: react only to explicit
+        // `force_hdr_capable` transitions without blindly overriding EDID-capable panels.
+        if force && !prev_force {
+            return self.set_output_hdr_capable(id, true);
+        }
+        let has_edid_hdr_meta = summary.edid_max_luminance_nits.is_some()
+            || summary.edid_max_fall_nits.is_some()
+            || summary.edid_min_luminance_10000th_nits.is_some();
+        if !force && prev_force && !has_edid_hdr_meta {
+            return self.set_output_hdr_capable(id, false);
+        }
+        false
+    }
+
+    /// Recomputes effective `hdr_capable` for every connected output.
+    pub fn recompute_all_output_hdr_capabilities(&mut self) {
+        let ids: Vec<OutputId> = self.outputs.iter().map(|m| m.id).collect();
+        for id in ids {
+            let _ = self.recompute_output_hdr_capability(id);
         }
     }
 
@@ -1104,5 +1169,23 @@ mod hdr_tests {
             .expect("disable dp2");
         assert!(!state.pending_display_confirmations.contains_key(&out2));
         assert!(!state.outputs.get(out2).expect("out2").info.hdr_enabled);
+
+        // Stale `hdr = true` in monitors.toml must NEVER cause revert target to stay in HDR.
+        state.outputs.get_mut(out1).expect("out1").info.hdr_capable = true;
+        state
+            .monitor_store
+            .upsert_and_save(SavedMonitorConfig {
+                name: "DP-1".to_owned(),
+                hdr: true,
+                ..SavedMonitorConfig::default()
+            })
+            .expect("seed stale hdr=true");
+        let _ = state.set_output_hdr_enabled("DP-1", true).expect("arm dp1");
+        assert!(
+            !state.pending_display_confirmations[&out1].previous.hdr,
+            "revert target must always force hdr = false"
+        );
+        let reverted = state.revert_output_hdr("DP-1").expect("revert dp1");
+        assert!(!reverted.hdr_enabled);
     }
 }
