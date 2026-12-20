@@ -43,7 +43,10 @@ pub use color_matrix::{
     COLOR_MATRIX_WGSL, ColorMatrixPass, ColorMatrixUniforms, is_identity_color_matrix,
 };
 pub use geometry::{OutputNdcBasis, PhysicalRect, hidpi_ssd_surface_size, sanitize_scissor_rects};
-pub use readback::readback_texture_rgba;
+pub use readback::{
+    f16_to_f32, readback_texture_rgb10a2, readback_texture_rgba, readback_texture_rgba_f32,
+    unpack_rgb10a2,
+};
 pub use scene::{
     ExternalTextureRef, RoundedClipRect, SceneCompositorStats, SceneFrame, SceneItem, SceneLoadOp,
     SceneQuad, SceneQuadFlags, SceneResources, SceneTextureKey, SsdDrawItem,

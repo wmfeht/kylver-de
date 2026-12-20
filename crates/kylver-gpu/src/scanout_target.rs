@@ -83,6 +83,7 @@ pub struct ScanoutSlot {
     raw_image: vk::Image,
     supports_sampling: bool,
     supports_copy_src: bool,
+    swaps_red_blue: bool,
     generation: u64,
 }
 

@@ -16,6 +16,7 @@ impl fmt::Debug for ScanoutSlot {
             .field("modifier", &format_args!("{:#x}", self.modifier))
             .field("supports_sampling", &self.supports_sampling)
             .field("supports_copy_src", &self.supports_copy_src)
+            .field("swaps_red_blue", &self.swaps_red_blue)
             .finish_non_exhaustive()
     }
 }
@@ -102,6 +103,14 @@ impl ScanoutSlot {
         self.supports_copy_src
     }
 
+    /// Returns `true` when this slot's backing format (`XR30`/`AR30`) swaps red and blue channels
+    /// relative to `wgpu::TextureFormat::Rgb10a2Unorm` and requires `swap_rb = true` during HDR
+    /// output encoding.
+    #[must_use]
+    pub const fn swaps_red_blue(&self) -> bool {
+        self.swaps_red_blue
+    }
+
     fn matches_desc(&self, desc: &ScanoutDmabufDesc<'_>) -> bool {
         self.width == desc.width
             && self.height == desc.height
@@ -160,7 +169,7 @@ impl ScanoutSwapchain {
                 return Ok(&self.slots[existing_idx]);
             }
             let max_dim = ctx.device().limits().max_texture_dimension_2d;
-            let format_info = validate_scanout_desc(desc, max_dim)?;
+            let format_info = validate_scanout_desc(desc, max_dim, false)?;
             let mut replacement = import_scanout_slot(ctx, slot_key, desc, format_info)?;
             replacement.generation = self.next_generation;
             self.next_generation = self.next_generation.wrapping_add(1).max(1);
@@ -169,7 +178,7 @@ impl ScanoutSwapchain {
         }
 
         let max_dim = ctx.device().limits().max_texture_dimension_2d;
-        let format_info = validate_scanout_desc(desc, max_dim)?;
+        let format_info = validate_scanout_desc(desc, max_dim, false)?;
         let mut imported = import_scanout_slot(ctx, slot_key, desc, format_info)?;
         imported.generation = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
