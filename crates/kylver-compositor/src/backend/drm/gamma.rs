@@ -9,6 +9,7 @@ use tracing::{debug, warn};
 
 use super::runtime::DrmRuntime;
 use crate::{
+    ctm::ColorTransformMatrix,
     gamma_control::{GammaLut, MAX_GAMMA_LUT_SIZE, PendingGammaUpdate},
     night_light::apply_output_color_plan,
 };
@@ -279,6 +280,20 @@ impl DrmGammaController {
         self.applied_lut = None;
     }
 
+    /// Records that an atomic modeset commit cleared `"GAMMA_LUT"` to `0`, releasing any owned
+    /// kernel blob without issuing a redundant legacy `set_property` ioctl.
+    pub(super) fn mark_cleared_atomically(&mut self, drm: &impl ControlDevice, crtc: crtc::Handle) {
+        if let Some(old_blob) = self.active_blob.take() {
+            destroy_blob_with_warn(
+                drm,
+                crtc,
+                old_blob,
+                "failed to destroy DRM GAMMA_LUT property blob after atomic clear",
+            );
+        }
+        self.applied_lut = None;
+    }
+
     fn reset_atomic_gamma(
         &mut self,
         drm: &impl ControlDevice,
@@ -484,14 +499,7 @@ fn sync_slot_gamma_and_night_light(
     let force_resync = resumed || gamma_updated;
     let sync_key = (gamma_owner_active, kelvin);
     if slot.hdr_enabled {
-        let prev_ctm_active = slot.has_ctm_color_override;
-        slot.ctm.reset(&rt.drm, slot.crtc);
-        slot.shader_ctm = None;
-        slot.has_ctm_color_override = false;
-        if force_resync || prev_ctm_active || slot.last_night_light_sync != Some(sync_key) {
-            slot.last_night_light_sync = Some(sync_key);
-            slot.needs_redraw = true;
-        }
+        sync_slot_hdr_ctm_bypass(&rt.drm, slot, force_resync, sync_key);
         return false;
     }
     if !force_resync && slot.last_night_light_sync == Some(sync_key) {
@@ -514,6 +522,42 @@ struct NightLightSyncInput {
     force_resync: bool,
 }
 
+fn clear_hdr_ctm_to_identity(drm: &impl ControlDevice, slot: &mut super::runtime::DrmOutputSlot) {
+    // Let a pending unified HDR modeset commit clear `CTM = 0` atomically, and avoid issuing
+    // synchronous legacy `set_property` ioctls while a flip is pending or CTM is already identity.
+    if slot.hdr_needs_modeset_commit || slot.vblank_pending {
+        return;
+    }
+    if let Err(err) = slot
+        .ctm
+        .apply_matrix(drm, slot.crtc, ColorTransformMatrix::IDENTITY)
+    {
+        warn!(
+            output_id = ?slot.output_id,
+            crtc = ?slot.crtc,
+            error = %err,
+            "failed to clear DRM CRTC CTM property to identity for HDR output"
+        );
+    }
+}
+
+fn sync_slot_hdr_ctm_bypass(
+    drm: &impl ControlDevice,
+    slot: &mut super::runtime::DrmOutputSlot,
+    force_resync: bool,
+    sync_key: (bool, u32),
+) {
+    let prev_ctm_active = slot.has_ctm_color_override;
+    clear_hdr_ctm_to_identity(drm, slot);
+    slot.shader_ctm = None;
+    slot.has_ctm_color_override = false;
+    let state_changed = force_resync || prev_ctm_active;
+    if state_changed || slot.last_night_light_sync != Some(sync_key) {
+        slot.last_night_light_sync = Some(sync_key);
+        slot.needs_redraw = true;
+    }
+}
+
 fn apply_slot_pending_gamma(
     drm: &impl GammaDevice,
     slot: &mut super::runtime::DrmOutputSlot,
@@ -530,6 +574,12 @@ fn apply_slot_pending_gamma(
             "ignoring zwlr_gamma_control_v1 LUT upload while output is in HDR mode"
         );
         return false;
+    }
+    if slot.hdr_enabled && slot.hdr_needs_modeset_commit {
+        // The upcoming unified HDR modeset commit clears `GAMMA_LUT = 0` atomically; skip the
+        // synchronous legacy `set_property` ioctl here to avoid colliding with in-flight flips.
+        slot.needs_redraw = true;
+        return true;
     }
     if let Err(err) = slot.gamma.apply_pending_update(drm, slot.crtc, update) {
         warn!(

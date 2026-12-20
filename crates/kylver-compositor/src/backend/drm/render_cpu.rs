@@ -294,7 +294,6 @@ fn submit_cpu_fallback_to_kms(
                 fb: fb_handle,
                 output_size: output_u32,
                 primary_transform: primary_plan.kms_transform,
-                in_fence_fd: None,
             },
         ) {
             Ok(outcome) => outcome,

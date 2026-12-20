@@ -316,6 +316,21 @@ impl DrmHardwareCursor {
         true
     }
 
+    /// Invalidates cached sprite upload and applied KMS cursor state without destroying or
+    /// `RMFB`-ing dumb buffers that may still be attached to the cursor plane on a live CRTC.
+    ///
+    /// When no dumb buffers are allocated yet, falls back to [`Self::reinitialize`].
+    pub(super) fn invalidate_for_live_modeset(&mut self) {
+        if self.storage[0].is_none() && self.storage[1].is_none() {
+            self.reinitialize();
+            return;
+        }
+        self.uploaded_key = None;
+        self.uploaded_scale_120 = 0;
+        self.applied_legacy_hotspot = None;
+        self.last_applied_atomic = None;
+    }
+
     pub(super) fn reinitialize(&mut self) {
         let prev_atomic_attached = !self.is_legacy && self.tracker.plane_attached;
         self.release();
