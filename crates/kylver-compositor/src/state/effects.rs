@@ -529,14 +529,32 @@ impl KylverState {
                 target_window,
                 output,
             } => {
-                debug!(
-                    ?target_window,
-                    ?output,
-                    "ToggleHdrPopover effect pending HDR shell wiring"
-                );
+                if self.core.is_locked() || !self.shell.is_connected() {
+                    debug!(
+                        ?target_window,
+                        ?output,
+                        "ignoring ToggleHdrPopover while locked or shell disconnected"
+                    );
+                    return;
+                }
+                self.dispatch_hdr_popover_command("toggle", target_window, Some(output));
             }
             Effect::ToggleOutputHdr { output } => {
-                debug!(?output, "ToggleOutputHdr effect pending DRM HDR wiring");
+                if self.core.is_locked() {
+                    return;
+                }
+                let Some((name, hdr_enabled)) = self
+                    .outputs
+                    .get(output)
+                    .map(|m| (m.info.name.clone(), m.info.hdr_enabled))
+                else {
+                    return;
+                };
+                if let Err(err) = self.set_output_hdr_enabled(&name, !hdr_enabled) {
+                    warn!(output = %name, error = %err, "failed to toggle output HDR");
+                    self.queue_hdr_revert_error_if_missing(&name, err);
+                }
+                self.poll_hdr_runtime_events();
             }
             Effect::OpenShellModal {
                 modal_id,

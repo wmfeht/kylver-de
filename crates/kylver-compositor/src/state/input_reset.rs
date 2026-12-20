@@ -67,6 +67,11 @@ impl KylverState {
         self.suppressed_keys.clear();
     }
 
+    /// Clears all tracked suppressed pointer button codes (e.g. on VT pause or nested focus loss).
+    pub fn clear_suppressed_pointer_buttons(&mut self) {
+        self.suppressed_pointer_buttons.clear();
+    }
+
     /// Releases all currently tracked pressed keys through [`Self::xkb_runtime`] and clears
     /// depressed/latched modifier state while preserving locked CapsLock/NumLock and the active
     /// XKB layout group.
@@ -241,6 +246,8 @@ impl KylverState {
     pub(super) fn cancel_active_tablet_tools(&mut self, time_ms: u32, send_fallback_release: bool) {
         let tablet_seat = self.seat.tablet_seat();
         self.tablet_tool_nonzero_pressure.clear();
+        self.suppressed_tablet_buttons.clear();
+        self.suppressed_tablet_tip = false;
         for tool_desc in std::mem::take(&mut self.active_tablet_tools) {
             if let Some(tool) = tablet_seat.get_tool(&tool_desc) {
                 tool.proximity_out(time_ms);
@@ -307,6 +314,7 @@ impl KylverState {
         let _ = xkb_runtime.reset_pressed_keys_for_pause(self, &keyboard, serial, time_ms);
         self.xkb_runtime = xkb_runtime;
 
+        self.suppressed_pointer_buttons.clear();
         self.cancel_active_touches();
         self.cancel_active_gestures(serial, time_ms);
         self.cancel_active_tablet_tools(time_ms, true);
@@ -328,5 +336,6 @@ impl KylverState {
         self.cancel_active_tablet_tools(time_ms, false);
         self.overview_pan_drag = false;
         self.active_swipe = None;
+        self.close_hdr_popover_if_active();
     }
 }

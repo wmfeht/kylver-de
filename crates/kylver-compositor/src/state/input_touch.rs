@@ -287,7 +287,14 @@ impl KylverState {
             }
             return;
         }
-        let Some((target, origin, hit_window)) = self.surface_under_point_with_window(pos) else {
+        let hit = self.surface_under_point_with_window(pos);
+        let hit_wl = hit
+            .as_ref()
+            .and_then(|(target, _, _)| target.wl_surface().map(std::borrow::Cow::into_owned));
+        if self.dismiss_topmost_hdr_popover_if_outside(hit_wl.as_ref()) {
+            return;
+        }
+        let Some((target, origin, hit_window)) = hit else {
             return;
         };
         let hit_ref = (target.clone(), origin, hit_window);

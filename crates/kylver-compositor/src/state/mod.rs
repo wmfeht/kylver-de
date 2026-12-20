@@ -109,6 +109,7 @@ mod effects;
 mod frames;
 mod ghost_catalog;
 mod gpu_resources;
+mod hdr_popover;
 mod idle_dpms;
 mod init;
 mod input_constraints;
@@ -306,6 +307,11 @@ pub struct KylverState {
     pending_hdr_popover_commands: Vec<(String, Option<u64>, String)>,
     /// Set when HDR state mutated and `hdr_state_snapshot` should be pushed if popover is visible.
     pub hdr_state_dirty_for_popover: bool,
+    /// Active `(target_window_id, output_id)` for the currently open/pinned `hdr-popover`.
+    active_hdr_popover_target: Option<(Option<WindowId>, OutputId)>,
+    /// Set once `"close"` has been emitted for the current visible `hdr-popover` session so
+    /// consecutive lock-entry hooks do not emit duplicate `"close"` events prior to client ACK.
+    pub(crate) hdr_popover_close_emitted: bool,
     /// Simulated HDR preview flag toggled on the nested backend via IPC.
     pub simulated_nested_hdr: bool,
     /// Pure Gamma ↔ Night Light arbitration policy evaluator.
@@ -341,6 +347,15 @@ pub struct KylverState {
     /// (keybind, overview, VT switch, DnD cancel, or locked-session allowlist) so their matching
     /// `KeyState::Released` event is also suppressed instead of leaking to clients.
     suppressed_keys: HashSet<Keycode>,
+    /// Pointer button codes whose `Pressed` event dismissed `hdr-popover` outside its surface so
+    /// their matching `Released` event is consumed early without leaking to clients.
+    suppressed_pointer_buttons: HashSet<u32>,
+    /// Raw stylus barrel button codes whose `Pressed` event dismissed `hdr-popover` outside its
+    /// surface so their matching `Released` event is consumed early without leaking to clients.
+    suppressed_tablet_buttons: HashSet<u32>,
+    /// Tracks whether a stylus tip `Down` dismissed `hdr-popover` outside its surface so the
+    /// matching `Up` (and its `tool.motion`) is suppressed cleanly.
+    suppressed_tablet_tip: bool,
     /// Wayland display handle for flushing and globals.
     pub display_handle: DisplayHandle,
     /// Socket name (`WAYLAND_DISPLAY`) bound by this compositor instance.
