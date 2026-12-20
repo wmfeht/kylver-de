@@ -331,6 +331,23 @@ fn two_way_mutual_exclusion_and_ab_cleanup_on_lock_overview_and_launcher() {
         })));
     host.process_wayland_events();
     assert!(!host.panels[HDR_POPOVER_SURFACE_ID].driver.is_visible());
+
+    // Opening capture-overlay closes hdr-popover and clears A/B bypass.
+    host.hub
+        .update_compositor_snapshot(CompositorSnapshot::default());
+    host.latest_snapshot = Arc::new(host.hub.snapshot());
+    host.handle_hdr_popover_command("open", Some(42), "DP-1");
+    host.handle_action(ShellAction::SetHdrAbCompare {
+        window_id: 42,
+        bypass: true,
+    });
+    host.handle_capture_command("overlay", "{}");
+    assert!(!host.panels[HDR_POPOVER_SURFACE_ID].driver.is_visible());
+    assert_eq!(host.hdr_ab_bypass_window, None);
+    assert_eq!(
+        records.lock().expect("rec").hdr_ab_compares.last(),
+        Some(&(42, false))
+    );
 }
 
 #[test]

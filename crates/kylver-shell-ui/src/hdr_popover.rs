@@ -9,7 +9,9 @@
 mod adjust;
 mod controls;
 mod footer;
+mod hdr_view;
 mod output_view;
+mod sdr_view;
 mod state;
 mod stepping;
 #[cfg(test)]

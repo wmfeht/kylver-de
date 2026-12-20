@@ -1,51 +1,56 @@
 //! Display Output tab view builder for [`super::HdrPopoverSurface`].
 
 use kylver_kit::look::KylverLook;
-use kylver_kit::panel_ui::{PanelStyle, SegmentOption, toggle_switch_styled};
+use kylver_kit::panel_ui::{PanelStyle, SegmentOption};
 use kylver_tokens::hdr::{
     ClearableF32, HdrMetadataMode, MAX_DESKTOP_SDR_WHITE_NITS, MAX_DISPLAY_MIN_NITS,
     MAX_GLOBAL_HDR_SCALE, MAX_HDR_PEAK_NITS, MAX_MAX_FALL_NITS, MIN_DESKTOP_SDR_WHITE_NITS,
-    MIN_DISPLAY_MIN_NITS, MIN_GLOBAL_HDR_SCALE, MIN_MAX_FALL_NITS, OutputHdrPatch,
+    MIN_DISPLAY_MIN_NITS, MIN_GLOBAL_HDR_SCALE, MIN_MAX_FALL_NITS,
 };
 use rune::{El, col};
 
 use super::adjust::{METADATA_MODES, OUTPUT_BPCS};
-use super::controls::{SegmentRowSpec, SliderRowSpec, segment_row, slider_row};
+use super::controls::{
+    SegmentRowSpec, SliderRowSpec, ToggleRowSpec, focusable_toggle_row, segment_row, slider_row,
+};
 use super::state::{HdrControlRow, HdrPopoverState};
 use super::view::lerp;
+
+const META_OPTS: [SegmentOption<'static>; 2] = [
+    SegmentOption {
+        id: "auto-edid",
+        label: "Auto EDID",
+        disabled: false,
+    },
+    SegmentOption {
+        id: "manual",
+        label: "Manual",
+        disabled: false,
+    },
+];
+
+const BPC_OPTS: [SegmentOption<'static>; 3] = [
+    SegmentOption {
+        id: "auto",
+        label: "Auto",
+        disabled: false,
+    },
+    SegmentOption {
+        id: "bpc10",
+        label: "10-bit",
+        disabled: false,
+    },
+    SegmentOption {
+        id: "bpc12",
+        label: "12-bit",
+        disabled: false,
+    },
+];
 
 pub(super) fn output_tab(state: &HdrPopoverState, look: &KylverLook, style: PanelStyle) -> El {
     let cfg = &state.snapshot.output_config;
     let cal = state.snapshot.output_calibration;
-    let meta_opts = [
-        SegmentOption {
-            id: "auto-edid",
-            label: "Auto EDID",
-            disabled: false,
-        },
-        SegmentOption {
-            id: "manual",
-            label: "Manual",
-            disabled: false,
-        },
-    ];
-    let bpc_opts = [
-        SegmentOption {
-            id: "auto",
-            label: "Auto",
-            disabled: false,
-        },
-        SegmentOption {
-            id: "bpc10",
-            label: "10-bit",
-            disabled: false,
-        },
-        SegmentOption {
-            id: "bpc12",
-            label: "12-bit",
-            disabled: false,
-        },
-    ];
+    let hdr_capable = state.snapshot.output_hdr_capable || cfg.force_hdr_capable;
     let meta_idx = usize::from(cfg.hdr_metadata_mode == HdrMetadataMode::Manual);
     let bpc_idx = OUTPUT_BPCS
         .iter()
@@ -72,13 +77,18 @@ pub(super) fn output_tab(state: &HdrPopoverState, look: &KylverLook, style: Pane
         .key("hdr-output-tab")
         .w_full()
         .gap(5.0)
-        .child(toggle_switch_styled(
-            "hdr-output-enabled",
-            "High Dynamic Range (HDR)",
-            state.snapshot.output_hdr_enabled,
+        .child(focusable_toggle_row(
+            state,
+            ToggleRowSpec {
+                key: "hdr-output-enabled",
+                label: "High Dynamic Range (HDR)",
+                row_id: HdrControlRow::OutputHdrEnabled,
+                checked: state.snapshot.output_hdr_enabled,
+                disabled: !hdr_capable,
+            },
             look,
             style,
-            |s: &mut HdrPopoverState| s.toggle_output_hdr(!s.snapshot.output_hdr_enabled),
+            |s| s.toggle_output_hdr(!s.snapshot.output_hdr_enabled),
         ))
         .child(slider_row(
             state,
@@ -98,21 +108,18 @@ pub(super) fn output_tab(state: &HdrPopoverState, look: &KylverLook, style: Pane
                 s.set_output_dimmer(lerp(norm, MIN_GLOBAL_HDR_SCALE, MAX_GLOBAL_HDR_SCALE));
             },
         ))
-        .child(toggle_switch_styled(
-            "hdr-link-desktop",
-            "Link Desktop White to SDR Default",
-            cfg.link_desktop_to_sdr_default,
+        .child(focusable_toggle_row(
+            state,
+            ToggleRowSpec {
+                key: "hdr-link-desktop",
+                label: "Link Desktop White to SDR Default",
+                row_id: HdrControlRow::LinkDesktopWhite,
+                checked: cfg.link_desktop_to_sdr_default,
+                disabled: false,
+            },
             look,
             style,
-            |s: &mut HdrPopoverState| {
-                let next = !s.snapshot.output_config.link_desktop_to_sdr_default;
-                s.snapshot.output_config.link_desktop_to_sdr_default = next;
-                s.measured_card_rect = None;
-                s.emit_output_patch(OutputHdrPatch {
-                    link_desktop_to_sdr_default: Some(next),
-                    ..OutputHdrPatch::default()
-                });
-            },
+            HdrPopoverState::toggle_link_desktop_white,
         ));
 
     if !cfg.link_desktop_to_sdr_default {
@@ -240,7 +247,7 @@ pub(super) fn output_tab(state: &HdrPopoverState, look: &KylverLook, style: Pane
             key: "hdr-metadata-mode",
             label: "HDR Metadata",
             row_id: HdrControlRow::MetadataMode,
-            options: &meta_opts,
+            options: &META_OPTS,
             selected: meta_idx,
         },
         look,
@@ -255,26 +262,24 @@ pub(super) fn output_tab(state: &HdrPopoverState, look: &KylverLook, style: Pane
             key: "hdr-output-bpc",
             label: "Bit Depth",
             row_id: HdrControlRow::OutputBpc,
-            options: &bpc_opts,
+            options: &BPC_OPTS,
             selected: bpc_idx,
         },
         look,
         style,
         |s, idx| s.set_output_bpc(OUTPUT_BPCS[idx.min(OUTPUT_BPCS.len() - 1)]),
     ))
-    .child(toggle_switch_styled(
-        "hdr-force-capable",
-        "Allow Unverified HDR",
-        cfg.force_hdr_capable,
+    .child(focusable_toggle_row(
+        state,
+        ToggleRowSpec {
+            key: "hdr-force-capable",
+            label: "Allow Unverified HDR",
+            row_id: HdrControlRow::ForceHdrCapable,
+            checked: cfg.force_hdr_capable,
+            disabled: false,
+        },
         look,
         style,
-        |s: &mut HdrPopoverState| {
-            let next = !s.snapshot.output_config.force_hdr_capable;
-            s.snapshot.output_config.force_hdr_capable = next;
-            s.emit_output_patch(OutputHdrPatch {
-                force_hdr_capable: Some(next),
-                ..OutputHdrPatch::default()
-            });
-        },
+        HdrPopoverState::toggle_force_hdr_capable,
     ))
 }

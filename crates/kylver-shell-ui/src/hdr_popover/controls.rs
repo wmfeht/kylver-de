@@ -5,7 +5,7 @@ use kylver_kit::icons::{IconName, icon_el};
 use kylver_kit::look::KylverLook;
 use kylver_kit::panel_ui::{
     PanelSliderSpec, PanelStyle, SegmentOption, panel_slider_styled, resolve_panel_radius,
-    resolve_pill_radius, scale_text_style, segmented_control_styled,
+    resolve_pill_radius, scale_text_style, segmented_control_styled, toggle_switch_styled,
 };
 use kylver_tokens::hdr::{HdrPreset, HdrRuleSource, builtin_hdr_presets};
 use rune::{Cursor, El, Tx, col, el, row, spacer, text};
@@ -212,8 +212,12 @@ pub(super) fn target_summary_card(
     );
     let source_badge = match snap.resolved_window.source {
         HdrRuleSource::OutputDefault => "Default",
-        HdrRuleSource::SavedRule => "Saved Rule •",
         HdrRuleSource::SessionOverride => "Unsaved •",
+        HdrRuleSource::SavedRule => match snap.resolved_window.matched_rule_id.as_deref() {
+            Some(id) if id.starts_with("app:") => "Saved for App •",
+            Some(id) if id.starts_with("window:") => "Saved for Window •",
+            _ => "Saved Rule •",
+        },
     };
 
     let mut card = col()
@@ -323,7 +327,14 @@ pub(super) fn revert_banner(
     let kit = &look.kit;
     let c = &kit.c;
     let msg = if pending.remaining_secs > 0 {
-        format!("Keep HDR? Reverting in {}s", pending.remaining_secs)
+        if pending.output_name.is_empty() {
+            format!("Keep HDR? Reverting in {}s", pending.remaining_secs)
+        } else {
+            format!(
+                "Keep HDR on {}? Reverting in {}s",
+                pending.output_name, pending.remaining_secs
+            )
+        }
     } else if let Some(err) = &pending.error_message {
         err.clone()
     } else {
@@ -617,4 +628,78 @@ fn override_dot(key: &str, row_id: HdrControlRow, look: &KylverLook) -> El {
             },
         )
         .child(el().size(6.0, 6.0).radius(3.0).fill(c.bg_accent))
+}
+
+pub(super) struct ToggleRowSpec<'a> {
+    pub(super) key: &'a str,
+    pub(super) label: &'a str,
+    pub(super) row_id: HdrControlRow,
+    pub(super) checked: bool,
+    pub(super) disabled: bool,
+}
+
+pub(super) fn focusable_toggle_row(
+    state: &HdrPopoverState,
+    spec: ToggleRowSpec<'_>,
+    look: &KylverLook,
+    style: PanelStyle,
+    on_toggle: impl Fn(&mut HdrPopoverState) + 'static,
+) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let focused = state.focused_row == Some(spec.row_id);
+    let inner = if spec.disabled {
+        let track_w = 34.0;
+        let track_h = 18.0;
+        let knob_d = 12.0;
+        let knob_x = if spec.checked {
+            track_w - knob_d - 3.0
+        } else {
+            3.0
+        };
+        row()
+            .key(spec.key)
+            .role("switch")
+            .label(spec.label)
+            .checked(spec.checked)
+            .disabled(true)
+            .w_full()
+            .h(30.0)
+            .px(8.0)
+            .gap(10.0)
+            .items_center()
+            .radius(resolve_panel_radius(look.round(6.0), style.corner_radius))
+            .child(
+                text(spec.label)
+                    .font(scale_text_style(kit.ty.ui_compact, style.font_scale))
+                    .color(c.text_muted)
+                    .truncate(),
+            )
+            .child(spacer())
+            .child(
+                el().size(track_w, track_h)
+                    .radius(resolve_pill_radius(track_h * 0.5, style.corner_radius))
+                    .fill(kit.alpha(look.fill.muted, 0.5))
+                    .border(1.0, kit.alpha(c.std_border, c.std_border.a * 0.45))
+                    .child(
+                        el().absolute(knob_x, (track_h - knob_d) * 0.5)
+                            .size(knob_d, knob_d)
+                            .radius(resolve_pill_radius(knob_d * 0.5, style.corner_radius))
+                            .fill(kit.alpha(c.text_muted, 0.5)),
+                    ),
+            )
+    } else {
+        toggle_switch_styled(spec.key, spec.label, spec.checked, look, style, on_toggle)
+    };
+    let mut wrap = col()
+        .key(format!("{}-row", spec.key))
+        .w_full()
+        .radius(resolve_panel_radius(look.round(6.0), style.corner_radius))
+        .child(inner);
+    if focused {
+        wrap = wrap
+            .fill(kit.alpha(c.bg_accent, 0.08))
+            .border(1.0, kit.alpha(c.bg_accent, 0.45));
+    }
+    wrap
 }

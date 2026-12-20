@@ -161,8 +161,8 @@ impl HdrPopoverState {
         preset
             .hdr
             .apply_to(&mut self.snapshot.resolved_window.hdr, &defaults.hdr);
-        self.snapshot.overridden_fields.sdr_bits |= preset.sdr.set_field_bits();
-        self.snapshot.overridden_fields.hdr_bits |= preset.hdr.set_field_bits();
+        self.snapshot.overridden_fields.sdr_bits = preset.sdr.set_field_bits();
+        self.snapshot.overridden_fields.hdr_bits = preset.hdr.set_field_bits();
         self.measured_card_rect = None;
         if let Some(patch_json) = encode_window_patch(
             (!preset.sdr.is_empty()).then_some(&preset.sdr),
@@ -191,6 +191,25 @@ impl HdrPopoverState {
         self.push_action(ShellAction::SetOutputHdrEnabled {
             output_name,
             enabled,
+        });
+    }
+
+    pub(super) fn toggle_link_desktop_white(&mut self) {
+        let next = !self.snapshot.output_config.link_desktop_to_sdr_default;
+        self.snapshot.output_config.link_desktop_to_sdr_default = next;
+        self.measured_card_rect = None;
+        self.emit_output_patch(OutputHdrPatch {
+            link_desktop_to_sdr_default: Some(next),
+            ..OutputHdrPatch::default()
+        });
+    }
+
+    pub(super) fn toggle_force_hdr_capable(&mut self) {
+        let next = !self.snapshot.output_config.force_hdr_capable;
+        self.snapshot.output_config.force_hdr_capable = next;
+        self.emit_output_patch(OutputHdrPatch {
+            force_hdr_capable: Some(next),
+            ..OutputHdrPatch::default()
         });
     }
 
@@ -352,22 +371,11 @@ impl HdrPopoverState {
                 true
             }
             Some(HdrControlRow::LinkDesktopWhite) => {
-                let next = !self.snapshot.output_config.link_desktop_to_sdr_default;
-                self.snapshot.output_config.link_desktop_to_sdr_default = next;
-                self.measured_card_rect = None;
-                self.emit_output_patch(OutputHdrPatch {
-                    link_desktop_to_sdr_default: Some(next),
-                    ..OutputHdrPatch::default()
-                });
+                self.toggle_link_desktop_white();
                 true
             }
             Some(HdrControlRow::ForceHdrCapable) => {
-                let next = !self.snapshot.output_config.force_hdr_capable;
-                self.snapshot.output_config.force_hdr_capable = next;
-                self.emit_output_patch(OutputHdrPatch {
-                    force_hdr_capable: Some(next),
-                    ..OutputHdrPatch::default()
-                });
+                self.toggle_force_hdr_capable();
                 true
             }
             _ => false,

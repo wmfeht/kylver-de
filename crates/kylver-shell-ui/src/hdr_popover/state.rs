@@ -294,12 +294,16 @@ impl HdrPopoverState {
 
     fn layout_differs(&self, next: &HdrPopoverStateSnapshot) -> bool {
         let a = &self.snapshot;
-        a.target_content_is_hdr != next.target_content_is_hdr
+        a.target_window_id.is_some() != next.target_window_id.is_some()
+            || a.target_content_is_hdr != next.target_content_is_hdr
             || a.output_hdr_enabled != next.output_hdr_enabled
+            || a.output_config.link_desktop_to_sdr_default
+                != next.output_config.link_desktop_to_sdr_default
             || a.revert_pending.is_some() != next.revert_pending.is_some()
             || a.inherited_from_window_title.is_some() != next.inherited_from_window_title.is_some()
             || a.resolved_window.hdr.tone_map != next.resolved_window.hdr.tone_map
-            || a.resolved_window.sdr.eotf != next.resolved_window.sdr.eotf
+            || super::adjust::eotf_index(a.resolved_window.sdr.eotf)
+                != super::adjust::eotf_index(next.resolved_window.sdr.eotf)
             || a.resolved_window.sdr.gamut_mapping != next.resolved_window.sdr.gamut_mapping
             || a.resolved_window.sdr.inverse_tone_map != next.resolved_window.sdr.inverse_tone_map
             || a.resolved_window.matched_rule_id.is_some()
@@ -312,8 +316,16 @@ impl HdrPopoverState {
         remaining_secs: u8,
         error_message: Option<String>,
     ) {
+        let was_some = self.snapshot.revert_pending.is_some();
         if remaining_secs == 0 && error_message.is_none() {
-            self.snapshot.revert_pending = None;
+            let matches_current = self
+                .snapshot
+                .revert_pending
+                .as_ref()
+                .is_some_and(|p| p.output_name.is_empty() || p.output_name == output_name);
+            if matches_current {
+                self.snapshot.revert_pending = None;
+            }
         } else {
             self.snapshot.revert_pending = Some(HdrRevertPendingSnapshot {
                 output_name: output_name.to_owned(),
@@ -321,7 +333,9 @@ impl HdrPopoverState {
                 error_message,
             });
         }
-        self.measured_card_rect = None;
+        if was_some != self.snapshot.revert_pending.is_some() {
+            self.measured_card_rect = None;
+        }
     }
 
     pub(super) fn set_tab(&mut self, tab: HdrPopoverTab) {

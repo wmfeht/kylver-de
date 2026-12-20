@@ -252,6 +252,8 @@ fn inheriting_dialog_badge_save_availability_and_delete_guard() {
     let texts = p.element_texts();
     assert!(texts.iter().any(|t| t == "Inheriting from Cyberpunk 2077"));
 
+    assert!(texts.iter().any(|t| t == "Saved for App •"));
+
     // Clicking disabled Delete Saved Rule emits nothing.
     p.take_actions();
     p.click_key("hdr-btn-delete-rule");
@@ -263,31 +265,11 @@ fn inheriting_dialog_badge_save_availability_and_delete_guard() {
 
     // Open Save menu: app scopes disabled (shadowed), window scopes enabled.
     p.click_key("hdr-btn-save-toggle");
-    let card_rect = p
-        .surface
-        .inner
-        .cpu_runtime()
-        .runtime()
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some("hdr-popover-card"))
-        .expect("hdr-popover-card")
-        .rect;
-    let save_rect = p
-        .surface
-        .inner
-        .cpu_runtime()
-        .runtime()
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some("hdr-save-app-global"))
-        .expect("hdr-save-app-global")
-        .rect;
     p.click_key("hdr-save-app-global");
     let save_actions = p.take_actions();
     assert!(
         save_actions.is_empty(),
-        "shadowed Save for App must emit no action, got {save_actions:?} (card={card_rect:?}, save={save_rect:?})"
+        "shadowed Save for App must emit no action, got {save_actions:?}"
     );
     assert!(
         p.element_texts()
@@ -486,7 +468,12 @@ fn inline_revert_banner_shortcuts_and_sdr_override_clear() {
     p.send_snapshot(&snap);
 
     let texts = p.element_texts();
-    assert!(texts.iter().any(|t| t == "Keep HDR? Reverting in 12s"));
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "Keep HDR on DP-1? Reverting in 12s"),
+        "expected output-qualified revert banner, got {texts:?}"
+    );
     assert!(texts.iter().any(|t| t == "AutoHDR Strength"));
 
     p.click_key("hdr-btn-keep");
@@ -583,4 +570,116 @@ fn theme_dark_light_and_roundness_update_card_corner_radius() {
     assert_eq!(r200, 24);
     assert!(p.surface.inner.cpu_runtime().runtime().state.look.is_light);
     hub.stop();
+}
+
+#[test]
+fn multi_output_revert_clear_preserves_sibling_and_720p_body_scrolls_within_blur_rect() {
+    use kylver_tokens::hdr::{SdrEotfMode, SdrGamutMapping};
+
+    let mut p = TestPopover::new();
+    p.surface.set_viewport((1280.0, 720.0), 1.0);
+    let mut snap = sdr_snapshot(true);
+    snap.resolved_window.sdr.eotf = SdrEotfMode::Custom { gamma: 2.3 };
+    snap.resolved_window.sdr.gamut_mapping = SdrGamutMapping::ExpandedP3;
+    snap.resolved_window.sdr.inverse_tone_map = InverseToneMapMode::AutoHdr;
+    snap.output_hdr_capable = false;
+    snap.output_config.force_hdr_capable = false;
+    p.send_snapshot(&snap);
+
+    // Open Save menu on a tall SDR configuration at 1280x720; card and blur_rect stay clamped.
+    p.click_key("hdr-btn-save-toggle");
+    let max_h = (720.0 - HDR_POPOVER_TOP_OFFSET_PX - HDR_POPOVER_MARGIN_PX) as u32;
+    let blur = p.surface.blur_rect().expect("720p blur_rect");
+    assert!(
+        blur.height <= max_h,
+        "blur_rect height {} must fit within max_h {max_h}",
+        blur.height
+    );
+    let card_rect = p
+        .surface
+        .inner
+        .cpu_runtime()
+        .runtime()
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("hdr-popover-card"))
+        .expect("hdr-popover-card")
+        .rect;
+    assert!(
+        card_rect[3] <= (max_h as f32) + 1.0,
+        "card height {} must not exceed max_h {max_h}",
+        card_rect[3]
+    );
+    assert!(
+        p.surface
+            .inner
+            .cpu_runtime()
+            .runtime()
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("hdr-popover-body-scroll"))
+    );
+
+    // Revert countdown on DP-1 is not clobbered by a clear for DP-2, and 1 Hz ticks keep
+    // measured_card_rect intact.
+    let disp = p.surface.dispatcher.clone();
+    p.surface
+        .on_command(
+            "revert-pending",
+            &["DP-1".to_owned(), "12".to_owned(), String::new()],
+            &disp,
+        )
+        .expect("DP-1 revert 12s");
+    p.step();
+    let measured_before_tick = p
+        .surface
+        .inner
+        .cpu_runtime()
+        .runtime()
+        .state
+        .measured_card_rect;
+    assert!(measured_before_tick.is_some());
+
+    p.surface
+        .on_command(
+            "revert-pending",
+            &["DP-1".to_owned(), "11".to_owned(), String::new()],
+            &disp,
+        )
+        .expect("DP-1 revert 11s");
+    assert_eq!(
+        p.surface
+            .inner
+            .cpu_runtime()
+            .runtime()
+            .state
+            .measured_card_rect,
+        measured_before_tick
+    );
+
+    p.surface
+        .on_command(
+            "revert-pending",
+            &["DP-2".to_owned(), "0".to_owned(), String::new()],
+            &disp,
+        )
+        .expect("DP-2 revert clear");
+    assert_eq!(
+        p.surface
+            .inner
+            .cpu_runtime()
+            .runtime()
+            .state
+            .snapshot
+            .revert_pending
+            .as_ref()
+            .map(|r| (r.output_name.as_str(), r.remaining_secs)),
+        Some(("DP-1", 11))
+    );
+
+    // Unverified incapable output disables the HDR toggle visually and emits no action.
+    p.press_key(Key::Tab, Mods::default());
+    p.take_actions();
+    p.click_key("hdr-output-enabled");
+    assert!(p.take_actions().is_empty());
 }

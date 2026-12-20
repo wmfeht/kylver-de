@@ -145,6 +145,8 @@ fn assert_unbound_hdr_requests(state: &WaylandShellState) {
     assert!(!state.save_window_hdr(1, "app", "Label", false));
     assert!(!state.reset_window_hdr(1, false));
     assert!(!state.set_output_hdr("DP-1", "{}"));
+    let tmp = tempfile::tempfile().expect("tmp fd");
+    assert!(!state.set_output_hdr_fd("DP-1", std::os::fd::AsFd::as_fd(&tmp), 0));
     assert!(!state.set_output_hdr_enabled("DP-1", true));
     assert!(!state.confirm_output_hdr("DP-1", true));
     assert!(!state.set_hdr_ab_compare(1, true));
