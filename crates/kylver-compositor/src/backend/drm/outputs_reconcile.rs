@@ -11,7 +11,7 @@ use kylver_gpu::{
     BackdropBlurPipeline, DirectScanoutStats, OutputTransform, OverlayPlaneCaps, PanelId,
     ScanoutCpuFallback, ScanoutSwapchain, TearingPolicy, VulkanHostContext,
 };
-use kylver_protocol::ipc::VrrMode;
+use kylver_protocol::ipc::{OutputSummary, VrrMode};
 use smithay::{
     backend::{
         allocator::{
@@ -52,6 +52,7 @@ use crate::{
     backend::damage::OutputDamageTracker,
     ctm::DrmCtmController,
     dpms::{DrmConnectorDpms, OutputPowerState, should_keep_internal_clamshell_off},
+    edid::EdidHdrCapabilities,
     frame_scheduling::OutputFrameScheduler,
     monitors::MonitorConfigStore,
     presentation::{DrmContentTypeController, DrmPrimaryPlaneAsyncProps},
@@ -335,6 +336,7 @@ fn assemble_drm_output_slot(
         hw_ctm_failure_logged: false,
         last_client_frame_cb: Instant::now(),
         pending_overlay_frame_dones: Vec::new(),
+        edid_hdr_caps: spec.disc.edid_hdr_caps.clone(),
     }
 }
 
@@ -521,15 +523,57 @@ fn probe_slot_effective_vrr_capability(
     }
 }
 
+#[derive(Clone, Copy)]
+struct ConnectorMetadata<'a> {
+    make: &'a str,
+    model: &'a str,
+    serial: &'a str,
+    description: &'a str,
+    physical_width_mm: u32,
+    physical_height_mm: u32,
+    edid_hdr_caps: &'a EdidHdrCapabilities,
+}
+
+impl<'a> ConnectorMetadata<'a> {
+    fn from_discovered(disc: &'a DiscoveredConnector) -> Self {
+        Self {
+            make: &disc.make,
+            model: &disc.model,
+            serial: &disc.serial,
+            description: &disc.description,
+            physical_width_mm: disc.physical_width_mm,
+            physical_height_mm: disc.physical_height_mm,
+            edid_hdr_caps: &disc.edid_hdr_caps,
+        }
+    }
+}
+
+fn output_metadata_changed(
+    info: &OutputSummary,
+    slot_edid_hdr_caps: &EdidHdrCapabilities,
+    meta: ConnectorMetadata<'_>,
+) -> bool {
+    info.make != meta.make
+        || info.model != meta.model
+        || info.serial != meta.serial
+        || info.description != meta.description
+        || info.physical_width_mm != meta.physical_width_mm
+        || info.physical_height_mm != meta.physical_height_mm
+        || slot_edid_hdr_caps != meta.edid_hdr_caps
+}
+
 fn slot_metadata_changed(rt: &DrmRuntime, output_id: OutputId, disc: &DiscoveredConnector) -> bool {
-    rt.state.outputs.get(output_id).is_some_and(|managed| {
-        managed.info.make != disc.make
-            || managed.info.model != disc.model
-            || managed.info.serial != disc.serial
-            || managed.info.description != disc.description
-            || managed.info.physical_width_mm != disc.physical_width_mm
-            || managed.info.physical_height_mm != disc.physical_height_mm
-    })
+    let Some(managed) = rt.state.outputs.get(output_id) else {
+        return false;
+    };
+    let Some(slot) = rt.outputs.get(&output_id) else {
+        return false;
+    };
+    output_metadata_changed(
+        &managed.info,
+        &slot.edid_hdr_caps,
+        ConnectorMetadata::from_discovered(disc),
+    )
 }
 
 fn refresh_single_existing_slot(
@@ -583,6 +627,7 @@ fn apply_slot_mode_and_vrr_refresh(
     };
 
     slot.available_modes = disc.available_modes.clone();
+    slot.edid_hdr_caps = disc.edid_hdr_caps.clone();
     let was_capable = slot.vrr.is_capable();
     slot.vrr.refresh_connector_capable(vrr_cap.0, vrr_cap.1);
     if slot.vrr.is_capable() != was_capable && slot.is_active() {
@@ -1136,5 +1181,71 @@ fn apply_reconciled_clamshell_policy(rt: &mut DrmRuntime, force_probe: bool) {
         has_external,
     ) {
         let _ = power_off_drm_slots(rt, true, None, Instant::now());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_summary() -> OutputSummary {
+        OutputSummary {
+            name: "DP-1".to_owned(),
+            make: "DEL".to_owned(),
+            model: "AW3225QF".to_owned(),
+            serial: "SN1234".to_owned(),
+            description: "DEL AW3225QF (DP-1)".to_owned(),
+            physical_width_mm: 597,
+            physical_height_mm: 336,
+            ..OutputSummary::default()
+        }
+    }
+
+    fn meta_with_caps<'a>(
+        summary: &'a OutputSummary,
+        edid_hdr_caps: &'a EdidHdrCapabilities,
+    ) -> ConnectorMetadata<'a> {
+        ConnectorMetadata {
+            make: &summary.make,
+            model: &summary.model,
+            serial: &summary.serial,
+            description: &summary.description,
+            physical_width_mm: summary.physical_width_mm,
+            physical_height_mm: summary.physical_height_mm,
+            edid_hdr_caps,
+        }
+    }
+
+    #[test]
+    fn output_metadata_changed_detects_edid_hdr_caps_only_change() {
+        let summary = test_summary();
+        let sdr_caps = EdidHdrCapabilities::default();
+        let hdr_caps = EdidHdrCapabilities {
+            color_bit_depth: Some(10),
+            supports_bt2020_rgb: true,
+            supports_pq_st2084: true,
+            supports_static_metadata_type1: true,
+            max_luminance_cv: Some(139),
+            ..EdidHdrCapabilities::default()
+        };
+
+        assert!(!output_metadata_changed(
+            &summary,
+            &sdr_caps,
+            meta_with_caps(&summary, &sdr_caps)
+        ));
+        assert!(output_metadata_changed(
+            &summary,
+            &sdr_caps,
+            meta_with_caps(&summary, &hdr_caps)
+        ));
+
+        let mut updated_lum = hdr_caps.clone();
+        updated_lum.max_luminance_cv = Some(96);
+        assert!(output_metadata_changed(
+            &summary,
+            &hdr_caps,
+            meta_with_caps(&summary, &updated_lum)
+        ));
     }
 }
