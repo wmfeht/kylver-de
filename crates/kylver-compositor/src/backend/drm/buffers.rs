@@ -293,6 +293,7 @@ pub(super) fn import_dmabuf_into_scanout_swapchain<'a>(
     ctx: &VulkanHostContext,
     slot_key: u64,
     dmabuf: &Dmabuf,
+    allow_swap_rb: bool,
 ) -> Result<&'a ScanoutSlot, GpuError> {
     let size = dmabuf.size();
     let width = u32::try_from(size.w.max(0)).unwrap_or(0);
@@ -318,7 +319,7 @@ pub(super) fn import_dmabuf_into_scanout_swapchain<'a>(
         modifier,
         planes: &planes,
     };
-    swapchain.import_slot(ctx, slot_key, &desc)
+    swapchain.import_slot_with_swap_rb(ctx, slot_key, &desc, allow_swap_rb)
 }
 
 pub(super) fn restore_color_attachment_layout(ctx: &VulkanHostContext, view: &wgpu::TextureView) {

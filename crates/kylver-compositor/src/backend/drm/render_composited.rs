@@ -237,7 +237,10 @@ fn ensure_scanout_slot_imported(
     let (gbm_slot, slot_key, output_u32) = target;
     let expected_format = expected_scanout_wgpu_format(slot.hdr_enabled);
     let needs_import = slot.scanout_swapchain.get_slot(slot_key).is_none_or(|s| {
-        s.width() != output_u32.0 || s.height() != output_u32.1 || s.format() != expected_format
+        s.width() != output_u32.0
+            || s.height() != output_u32.1
+            || s.format() != expected_format
+            || (s.swaps_red_blue() && !slot.hdr_enabled)
     });
     if !needs_import {
         return Ok(());
@@ -251,6 +254,7 @@ fn ensure_scanout_slot_imported(
         rt.panel_host.context(),
         slot_key,
         &dmabuf,
+        slot.hdr_enabled,
     )
     .map(|_| ())
     .map_err(|err| match err {

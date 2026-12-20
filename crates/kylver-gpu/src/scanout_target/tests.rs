@@ -410,6 +410,45 @@ fn scanout_swapchain_hardware_dmabuf_loopback_renders_and_verifies_pixels() {
 }
 
 #[test]
+fn import_slot_with_swap_rb_gates_xr30_and_disallows_sdr_cache_reuse() {
+    use crate::format_table::DRM_FORMAT_XRGB2101010;
+
+    let ctx = VulkanHostContext::new_headless_fallback().expect("headless fallback ctx");
+    let fd = dummy_memfd("kylver-scanout-xr30-gate");
+    let xr30_desc = ScanoutDmabufDesc {
+        width: 64,
+        height: 32,
+        fourcc: DRM_FORMAT_XRGB2101010,
+        modifier: DRM_FORMAT_MOD_INVALID,
+        planes: &[DmabufPlaneDesc {
+            fd: fd.as_fd(),
+            offset: 0,
+            stride: 256,
+        }],
+    };
+
+    let mut swapchain = ScanoutSwapchain::new();
+    let sdr_err = swapchain
+        .import_slot(&ctx, 11, &xr30_desc)
+        .expect_err("default import_slot must reject XR30 (allow_swap_rb=false)");
+    assert!(
+        matches!(&sdr_err, GpuError::ScanoutTarget(msg) if msg.contains("red/blue channel swizzle")),
+        "expected allow_swap_rb rejection, got: {sdr_err}"
+    );
+
+    // Passing `allow_swap_rb = true` must advance past the swap-R/B policy check into modifier /
+    // external-memory import (which fails on headless fallback rather than the swap-R/B gate).
+    let hdr_err = swapchain
+        .import_slot_with_swap_rb(&ctx, 11, &xr30_desc, true)
+        .expect_err("headless fallback cannot back a real Vulkan DMA-BUF import");
+    assert!(
+        matches!(&hdr_err, GpuError::ScanoutTarget(msg) if !msg.contains("red/blue channel swizzle")),
+        "expected HDR XR30 validation to pass swap-R/B check, got: {hdr_err}"
+    );
+    assert!(swapchain.is_empty());
+}
+
+#[test]
 fn composited_barrier_batches_merge_scanout_and_client_dmabufs_and_deduplicate() {
     use ash::vk::Handle;
 

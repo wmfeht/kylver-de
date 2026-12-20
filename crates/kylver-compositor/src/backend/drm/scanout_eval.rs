@@ -38,9 +38,8 @@ use crate::{
     backend::scene::{CURSOR_HEIGHT, CURSOR_WIDTH, StageBSceneHost},
     capture::{CAPTURE_HUD_PANEL_KEY, CAPTURE_OVERLAY_PANEL_KEY},
     color_management::{
-        ColorRepresentationSurfaceCachedState, SurfaceColorDescription, SurfaceColorRange,
-        SurfacePrimaries, SurfaceTransferFunction, edid_calibration_from_summary,
-        surface_color_description,
+        SurfaceColorDescription, SurfaceColorRange, SurfacePrimaries, SurfaceTransferFunction,
+        edid_calibration_from_summary, surface_color_description, surface_color_representation,
     },
     presentation::surface_wants_async_flip,
     shell_protocol::ShellPanelRecord,
@@ -460,12 +459,7 @@ fn classify_surface_scanout_color(
     wl_surface: &WlSurface,
 ) -> (ScanoutTransfer, ScanoutPrimaries, bool, bool) {
     let color_desc = surface_color_description(wl_surface);
-    let color_repr = with_states(wl_surface, |states| {
-        let mut guard = states
-            .cached_state
-            .get::<ColorRepresentationSurfaceCachedState>();
-        guard.current().representation
-    });
+    let color_repr = surface_color_representation(wl_surface);
     let (transfer, primaries) = match color_desc {
         Some(desc) => (
             map_scanout_transfer(desc.transfer),
