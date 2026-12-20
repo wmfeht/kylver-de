@@ -52,6 +52,7 @@ fn capture_toast(event: &CaptureEventPayload) -> Option<(String, String, Notific
             width,
             height,
             copied_to_clipboard,
+            ..
         } => {
             let name = filename(path);
             let clip_note = if *copied_to_clipboard {

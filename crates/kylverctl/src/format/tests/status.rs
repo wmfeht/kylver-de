@@ -356,6 +356,7 @@ fn check_stashed_windows() {
             geometry: [0, 0, 800, 600],
             stashed: true,
             suspend_state: "process_frozen".to_owned(),
+            ..WindowSummary::default()
         },
         WindowSummary {
             id: 11,
@@ -370,6 +371,7 @@ fn check_stashed_windows() {
             geometry: [0, 0, 800, 600],
             stashed: true,
             suspend_state: "wayland_suspended".to_owned(),
+            ..WindowSummary::default()
         },
         WindowSummary {
             id: 12,
@@ -384,6 +386,7 @@ fn check_stashed_windows() {
             geometry: [0, 0, 800, 600],
             stashed: true,
             suspend_state: "stashed_exempt".to_owned(),
+            ..WindowSummary::default()
         },
     ];
     let win_resp = ControlResponse::ok_data(

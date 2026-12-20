@@ -69,6 +69,8 @@ export type KylverActions = {
 	toggle_bar: () -> ActionSpec,
 	open_power_menu: () -> ActionSpec,
 	open_shell_modal: (modal_id: string, args: { [string]: any }?) -> ActionSpec,
+	toggle_hdr_popover: () -> ActionSpec,
+	toggle_focused_output_hdr: () -> ActionSpec,
 }
 
 export type KylverApi = {

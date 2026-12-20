@@ -631,4 +631,8 @@ pub enum Action {
         /// Optional JSON-encoded structured argument object forwarded to the modal.
         args_json: Option<String>,
     },
+    /// Toggle the live HDR controls overlay popover (`Mod+H`).
+    ToggleHdrPopover,
+    /// Toggle binary HDR mode on the currently focused output (`Mod+Ctrl+Shift+H`).
+    ToggleFocusedOutputHdr,
 }

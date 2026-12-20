@@ -59,6 +59,9 @@ fn monitor_command(snap: &ShellSnapshot, params: &Value) -> HostResult<MonitorCo
         enabled,
         vrr,
         tearing,
+        hdr: None,
+        confirm: false,
+        suppress_confirm_popover: false,
     })
 }
 
@@ -80,6 +83,7 @@ fn update_fixture(
         enabled,
         vrr,
         tearing,
+        ..
     } = command
     else {
         unreachable!("monitor_command only builds Set")

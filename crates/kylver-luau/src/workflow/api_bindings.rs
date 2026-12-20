@@ -257,7 +257,8 @@ impl ActionBindings<'_> {
             "media_stop",
         ])?;
         self.step("brightness_step")?;
-        self.step("kbd_brightness_step")
+        self.step("kbd_brightness_step")?;
+        self.simple(&["toggle_focused_output_hdr"])
     }
 
     fn shell(&self) -> mlua::Result<()> {
@@ -267,6 +268,7 @@ impl ActionBindings<'_> {
             "notifications_dismiss_all",
             "toggle_bar",
             "open_power_menu",
+            "toggle_hdr_popover",
         ])?;
         self.register(
             "open_shell_modal",

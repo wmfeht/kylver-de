@@ -137,6 +137,7 @@ fn internal_panel() -> OutputSummary {
         vrr_active: false,
         tearing: kylver_protocol::ipc::TearingPolicy::Off,
         async_flip_capable: false,
+        ..OutputSummary::default()
     }
 }
 
@@ -199,6 +200,7 @@ fn external_display() -> OutputSummary {
         vrr_active: false,
         tearing: kylver_protocol::ipc::TearingPolicy::Off,
         async_flip_capable: true,
+        ..OutputSummary::default()
     }
 }
 pub(super) fn power_lock() -> PowerLockSnapshot {

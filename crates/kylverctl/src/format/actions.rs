@@ -82,6 +82,7 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
         ControlRequest::Dpms { action, .. } => dpms_confirmation(action),
         ControlRequest::Input { command } => input_confirmation(command),
         ControlRequest::Sync { command } => default_sync_confirmation(command),
+        ControlRequest::Hdr { .. } => "HDR command completed".to_owned(),
         ControlRequest::Quit => "Compositor shutdown requested".to_owned(),
     }
 }
@@ -175,6 +176,8 @@ fn monitor_confirmation(command: &MonitorCommand) -> String {
         MonitorCommand::List => "No monitors connected.".to_owned(),
         MonitorCommand::Get { .. } => "No monitor found.".to_owned(),
         MonitorCommand::Set { name, .. } => format!("Updated monitor {name}"),
+        MonitorCommand::Confirm { name } => format!("Confirmed monitor {name}"),
+        MonitorCommand::Revert { name } => format!("Reverted monitor {name}"),
     }
 }
 

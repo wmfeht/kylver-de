@@ -147,6 +147,7 @@ fn make_out(name: &str, enabled: bool, mirror_of: Option<&str>) -> OutputSummary
         vrr_active: false,
         tearing: kylver_protocol::ipc::TearingPolicy::Off,
         async_flip_capable: false,
+        ..OutputSummary::default()
     }
 }
 #[test]

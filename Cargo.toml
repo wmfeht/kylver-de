@@ -68,6 +68,7 @@ libc = "0.2"
 mlua = { version = "0.11", features = ["luau", "vendored", "serialize", "send"] }
 notify = "8.2"
 pipewire = "0.9"
+png = "0.18"
 # Rune is pinned to one git rev across the workspace alongside its required [patch.crates-io] below.
 # Last revision before Rune #7994 replaced the Linux renderer's shared wgpu device types.
 rune = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e", default-features = false, features = ["embedded-fonts", "svg"] }

@@ -117,6 +117,8 @@ fn parse_simple_action(plugin_id: &str, kind: &str) -> mlua::Result<Action> {
         "notifications_dismiss_all" => Ok(Action::Notifications(NotificationAction::DismissAll)),
         "toggle_bar" => Ok(Action::ToggleBar),
         "open_power_menu" => Ok(Action::OpenPowerMenu),
+        "toggle_hdr_popover" => Ok(Action::ToggleHdrPopover),
+        "toggle_focused_output_hdr" => Ok(Action::ToggleFocusedOutputHdr),
         other => Err(mlua::Error::RuntimeError(format!(
             "workflow `{plugin_id}` returned unknown action type `{other}`"
         ))),

@@ -158,6 +158,9 @@ pub(crate) fn order_display_layout_commands(
                 enabled: Some(output.enabled),
                 vrr: Some(output.vrr),
                 tearing: Some(output.tearing),
+                hdr: None,
+                confirm: false,
+                suppress_confirm_popover: false,
             }
         })
         .collect())

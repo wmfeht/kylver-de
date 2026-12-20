@@ -525,6 +525,19 @@ impl KylverState {
                     debug!("ignoring OpenPowerMenu effect while kylver-shell is not connected");
                 }
             }
+            Effect::ToggleHdrPopover {
+                target_window,
+                output,
+            } => {
+                debug!(
+                    ?target_window,
+                    ?output,
+                    "ToggleHdrPopover effect pending HDR shell wiring"
+                );
+            }
+            Effect::ToggleOutputHdr { output } => {
+                debug!(?output, "ToggleOutputHdr effect pending DRM HDR wiring");
+            }
             Effect::OpenShellModal {
                 modal_id,
                 args_json,
@@ -697,7 +710,9 @@ impl KylverState {
             | Effect::Audio(_)
             | Effect::Media(_)
             | Effect::Brightness(_)
-            | Effect::Notifications(_)) => self.execute_shell_ui_effect(effect),
+            | Effect::Notifications(_)
+            | Effect::ToggleHdrPopover { .. }
+            | Effect::ToggleOutputHdr { .. }) => self.execute_shell_ui_effect(effect),
         }
     }
 }
