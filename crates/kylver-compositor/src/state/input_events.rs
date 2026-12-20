@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Top-level backend [`InputEvent`] dispatch, absolute pointer mapping, and pointer scroll axis
 //! handling on [`KylverState`].
 

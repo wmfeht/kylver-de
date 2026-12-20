@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Immutable session environment construction, synchronous/asynchronous activation environment
 //! propagation (`systemd --user` and D-Bus), and zero-bash `kylver --session` login supervision.
 //!

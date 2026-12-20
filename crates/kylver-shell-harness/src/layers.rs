@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Compose the bar, interactive overlays, HUDs and tooltip in paint order.
 use super::{BarMode, ShellHarnessComponent};
 use kylver_kit::look::KylverLook;

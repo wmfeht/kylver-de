@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Worker completions and compositor-thread clipboard publication.
 
 use super::{AsyncCaptureCompletion, CaptureManager, KylverState};

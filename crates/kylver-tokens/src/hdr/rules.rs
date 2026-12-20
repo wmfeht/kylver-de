@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Persisted per-window HDR rule and matcher schema types.
 
 use serde::{Deserialize, Serialize};

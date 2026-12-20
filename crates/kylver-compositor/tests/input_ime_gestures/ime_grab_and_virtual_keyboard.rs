@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Fcitx-style keyboard echoes, including asynchronous releases and grab changes.
 use crate::harness::*;
 use kylver_compositor::ime::has_ime_keyboard_grab;

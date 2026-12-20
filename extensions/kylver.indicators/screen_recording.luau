@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.indicators/screen_recording.luau
 -- Transient Screen Recording indicator wired to native `shell.capture` and `shell.pipewire`.
 -- Overlays a high-contrast recording glyph on a reactive mic-level pulsing `ui.dot`.
@@ -101,7 +103,7 @@ local function poll_mic_peak(sub: SubState): boolean
 		reset_mic(sub)
 		return changed
 	end
-	local ok, peak: any = pcall(shell.pipewire.peak_level)
+	local ok, peak: any = pcall(shell.pipewire.peak_level, nil)
 	if ok and peak ~= nil then
 		local _had_peak, changed = apply_peak_payload(sub, peak)
 		return changed
@@ -116,8 +118,8 @@ function M.init(): SubState
 		mic_level = 0,
 		mic_dbfs = -90.0,
 	}
-	pcall(shell.capture.on_change)
-	pcall(shell.pipewire.on_change)
+	pcall(shell.capture.on_change, nil)
+	pcall(shell.pipewire.on_change, nil)
 	M.refresh(sub)
 	return sub
 end

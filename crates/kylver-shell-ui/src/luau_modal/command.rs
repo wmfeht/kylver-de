@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Command resolution and lifecycle callbacks for opening a modal.
 use kylver_luau::{ExtensionManager, ModalCtx, ModalSpec};
 use kylver_shell_core::{ActiveModal, LUAU_MODAL_SURFACE_ID, ShellAction, ShellDispatcher};

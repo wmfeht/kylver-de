@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Failed authentication feedback and power action confirmation.
 
 use std::f32::consts::TAU;

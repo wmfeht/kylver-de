@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Standard `zwlr_output_management_v1` (v4) protocol server for runtime multi-monitor discovery,
 //! validation (`test`), and atomic reconfiguration (`apply`) by tools such as `wlr-randr`,
 //! `kanshi`, and `nwg-displays`.

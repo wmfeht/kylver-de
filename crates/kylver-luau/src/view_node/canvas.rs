@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 pub(super) fn lower_canvas_ops(table: &Table, path: &str) -> Result<Vec<CanvasOp>, LuauError> {

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Idle notification subscriptions and generation tracking.
 
 use kylver_services::IdleNotificationKind;

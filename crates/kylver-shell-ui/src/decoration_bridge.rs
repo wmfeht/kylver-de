@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure-Rust bridge converting declarative [`kylver_core::DecorationSpec`] packs
 //! (`decorations/*/decoration.luau`) into Rune-ready [`kylver_kit::ShellDecorationChrome`] specs
 //! consumed by status bars, Start Menu, Luau popups/modals/HUDs, notification toasts, and lock

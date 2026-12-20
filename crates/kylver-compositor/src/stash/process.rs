@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
 use smithay::reexports::rustix::event::{PollFd, PollFlags, Timespec, poll as rustix_poll};
 use std::{

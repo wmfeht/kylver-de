@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Queue-family handoff and merged scene barriers.
 use super::{ScanoutSlot, VulkanHostContext, VulkanInteropHandles};
 use crate::client_import::{

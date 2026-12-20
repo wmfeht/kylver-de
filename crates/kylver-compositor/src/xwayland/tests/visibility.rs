@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_core::{Action, Size, WindowId};
 use kylver_protocol::ipc::{CaptureAction, CaptureAudioMode, CaptureTarget, OutputSummary};
 use kylver_tokens::ThemeStore;

@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.power
 -- Battery indicator, 24h usage chart, hardware-gated charge limit controls,
 -- power profile selector, and session power actions.
@@ -409,8 +411,8 @@ function M.init(ctx: InitCtx): PowerState
 		panel_open_by_monitor = {},
 	}
 
-	pcall(shell.power.on_change)
-	pcall(shell.ipc.register, EXT_ID)
+	pcall(shell.power.on_change, nil)
+	pcall(shell.ipc.register, EXT_ID, nil)
 	refresh_power(state)
 	return state
 end

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Cursor buffer packing, client cursor surface inspection, pointer obstruction hit-testing, and
 //! multi-output hardware cursor synchronization.
 

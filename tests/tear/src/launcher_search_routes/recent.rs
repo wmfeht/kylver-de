@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{LauncherAction, XbelSpec};
 use kylver_services::launcher::{
     RecentFile, format_relative_time, parse_iso8601_unix, parse_recent_xbel,

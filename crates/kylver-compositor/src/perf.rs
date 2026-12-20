@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Live compositor frame rate (FPS) and `kylver` process CPU load sampler.
 //!
 //! Pure Rust with zero `unsafe_code`:

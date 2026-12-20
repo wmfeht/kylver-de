@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Client buffer texture import caches (`DmabufImportCache`, `ShmTextureCache`,
 //! `SinglePixelTextureCache`) and Vulkan foreign-queue ownership transfer helpers.
 //!

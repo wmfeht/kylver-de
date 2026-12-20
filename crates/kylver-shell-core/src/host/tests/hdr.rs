@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_luau::ModalSpec;
 use kylver_protocol::ipc::{CompositorSnapshot, HdrPopoverStateSnapshot, OverviewSnapshot};
 

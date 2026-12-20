@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Local wall-clock snapshot formatting and aligned tick helpers for shell bars and panels.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

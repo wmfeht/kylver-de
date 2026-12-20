@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use smithay::input::keyboard::xkb;
 
 /// Runtime compositor policy controlling which hardware keys remain active while locked.

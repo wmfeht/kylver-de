@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 
 -- Bundled `kylver.floating` layout plugin.
 -- Arranges all workspace windows (including pinned floating windows) as free-floating panes with
@@ -107,7 +109,8 @@ local function ordered_sequence_values(tbl: any): { any }
 		end
 		return out
 	end
-	local entries: { { idx: number, val: any } } = {}
+	type SequenceEntry = { idx: number, val: any }
+	local entries: { SequenceEntry } = {}
 	for k, v in pairs(tbl) do
 		local n: number? = nil
 		if type(k) == "number" then
@@ -122,7 +125,7 @@ local function ordered_sequence_values(tbl: any): { any }
 			end
 		end
 	end
-	table.sort(entries, function(a, b)
+	table.sort(entries, function(a: SequenceEntry, b: SequenceEntry): boolean
 		return a.idx < b.idx
 	end)
 	for i = 1, #entries do

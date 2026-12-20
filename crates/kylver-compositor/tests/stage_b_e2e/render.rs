@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Offscreen Stage B rendering and RGBA pixel probes.
 
 use std::ops::Range;

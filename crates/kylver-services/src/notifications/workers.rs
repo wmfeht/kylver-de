@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Notification service startup, scheduling, and persistence.
 
 use std::sync::Arc;

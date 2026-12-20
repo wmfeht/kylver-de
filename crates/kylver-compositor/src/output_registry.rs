@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Multi-output registry managing Smithay `wl_output` globals, global logical layout rects,
 //! cycle-free mirror validation, and gap-free multi-monitor pointer clamping.
 

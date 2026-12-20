@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn install_interrupt_peers(bundled: &Path) {

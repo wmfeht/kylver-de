@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Libinput device tracking, keyboard LED synchronization, input wake classification, SSD pointer
 //! routing, and DRM input event dispatch.
 

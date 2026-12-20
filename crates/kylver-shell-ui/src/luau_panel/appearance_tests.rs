@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use kylver_shell_core::{ComponentPanelDriver, PanelDriver};
 

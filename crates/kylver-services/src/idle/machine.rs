@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 /// Identifies which of the 4 ordered idle timer stages fired.

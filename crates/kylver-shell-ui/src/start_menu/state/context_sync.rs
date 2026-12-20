@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Apply changed shell slices in order, then rebuild the view once.
 
 use kylver_kit::fonts::{ShellFonts, shell_fonts};

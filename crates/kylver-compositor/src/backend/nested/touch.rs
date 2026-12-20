@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Smithay touch contacts, frames and pinch gestures.
 
 use smithay::backend::input::{

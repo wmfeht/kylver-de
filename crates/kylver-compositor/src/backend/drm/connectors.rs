@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! DRM connector discovery, EDID/property probing, and bipartite CRTC allocation.
 
 use std::{

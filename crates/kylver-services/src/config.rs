@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Kylver shell configuration (`~/.config/kylver/shell.toml`) with atomic persistence and safe
 //! defaults.
 

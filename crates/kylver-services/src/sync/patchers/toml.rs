@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value as TomlValue};
 
 use super::has_non_null_patch_entry;

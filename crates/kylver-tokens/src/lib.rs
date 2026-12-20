@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Dark-first semantic token schema (`surface.*`, `border.*`, `text.*`, `space.*`,
 //! `typography.*`, `motion.*`, `transparency.*`, `effects.*`), `0–200%` parametric roundness with
 //! concentric inner-radius math, curated theme presets, and atomic layered TOML theme loading

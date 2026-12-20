@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Dispatch launcher actions, preserving the ordering of dismissal and shell requests.
 
 use std::path::Path;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Persist sparse patches without replacing unrelated user settings.
 use super::*;
 

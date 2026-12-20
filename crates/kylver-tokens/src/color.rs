@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! sRGB [`Rgba`] color representation, hex parsing/formatting, blending, and WCAG 2.1 contrast
 //! utilities.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::host::{HostResult, KylverSettingsHost, LiveSettingsHost, ThemeCatalogEntry};
 use kylver_protocol::ipc::{ControlRequest, ControlResponse, ThemeCommand, WallpaperCommand};
 use kylver_tokens::{ThemeOverride, ThemeSnapshot, WallpaperFit};

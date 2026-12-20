@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.theme-picker/init.luau
 -- Frameless 3D depth-cascade Theme Picker modal with live color preview,
 -- on-demand type-to-filter, inline custom-theme delete confirmation, compact
@@ -75,7 +77,7 @@ local function schedule_fallback_timer(state: ThemePickerState)
 	end
 	state.fallback_timer_gen += 1
 	local expected_gen = state.fallback_timer_gen
-	local ok, tid = pcall(shell.timer.after_ms, THUMB_FALLBACK_DELAY_MS, THUMB_FALLBACK_TOPIC)
+	local ok, tid = pcall(shell.timer.after_ms, THUMB_FALLBACK_DELAY_MS, THUMB_FALLBACK_TOPIC, nil)
 	if ok and type(tid) == "string" and tid ~= "" then
 		if state.opened and state.fallback_timer_gen == expected_gen then
 			state.fallback_timer_id = tid
@@ -107,7 +109,7 @@ local function mark_visible_direct_fallback(state: ThemePickerState)
 	end
 end
 
-local function normalize_theme_list(raw: any): { ThemeEntry }
+local function normalize_theme_list(raw: { ThemeEntry }): { ThemeEntry }
 	local out: { ThemeEntry } = {}
 	if type(raw) ~= "table" then
 		return out
@@ -275,9 +277,13 @@ local function prefetch_window(state: ThemePickerState)
 	end
 end
 
+local function theme_call_succeeded(ok: boolean, result: JsonValue): boolean
+	return ok and (type(result) ~= "table" or (result :: JsonObject).ok ~= false)
+end
+
 local function apply_preview(state: ThemePickerState, slug: string)
 	local ok, res = pcall(shell.theme.preview_colors, slug)
-	if ok and not (type(res) == "table" and res.ok == false) then
+	if theme_call_succeeded(ok, res) then
 		state.preview_active = true
 		state.preview_slug = slug
 	end
@@ -329,7 +335,7 @@ local function apply_selected(state: ThemePickerState, keep_open: boolean)
 		return
 	end
 	local ok, res = pcall(shell.theme.apply, entry.slug)
-	if not ok or (type(res) == "table" and res.ok == false) then
+	if not theme_call_succeeded(ok, res) then
 		return
 	end
 	-- Committing the theme supersedes any transient preview
@@ -358,8 +364,7 @@ local function confirm_delete_now(state: ThemePickerState)
 		revert_preview(state)
 	end
 	local ok, res = pcall(shell.theme.remove, slug)
-	local removed = ok and not (type(res) == "table" and res.ok == false)
-	if not removed then
+	if not theme_call_succeeded(ok, res) then
 		local list_ok, refreshed = fetch_themes_checked()
 		if list_ok then
 			state.themes = refreshed
@@ -425,8 +430,8 @@ function M.init(ctx: any): ThemePickerState
 	shell.on("theme.catalog_changed")
 	shell.on("theme.thumbnail_ready")
 	shell.on(THUMB_FALLBACK_TOPIC)
-	pcall(shell.ipc.register, MODAL_ID)
-	pcall(shell.ipc.register, "theme-picker")
+	pcall(shell.ipc.register, MODAL_ID, nil)
+	pcall(shell.ipc.register, "theme-picker", nil)
 
 	local cfg: any = if type(ctx) == "table" then ctx.config else nil
 	local _, themes = fetch_themes_checked()
@@ -655,7 +660,7 @@ end
 
 function M.on_action(state: ThemePickerState, action_id: string, payload: any)
 	if action_id == "toggle_modal" then
-		pcall(shell.ui.toggle_modal, MODAL_ID)
+		pcall(shell.ui.toggle_modal, MODAL_ID, nil, nil)
 		return
 	elseif action_id == "confirm_delete_cancel" then
 		state.confirm_delete = nil
@@ -805,7 +810,7 @@ function M.on_ipc(state: ThemePickerState, action: string, args: any): any
 				open_args = { filter = args[1] }
 			end
 		end
-		pcall(shell.ui.open_modal, MODAL_ID, open_args)
+		pcall(shell.ui.open_modal, MODAL_ID, open_args, nil)
 		return { ok = true, modal_id = MODAL_ID }
 	elseif action == "close" then
 		revert_preview(state)
@@ -814,7 +819,7 @@ function M.on_ipc(state: ThemePickerState, action: string, args: any): any
 		pcall(shell.ui.close_modal, MODAL_ID, "ipc")
 		return { ok = true, modal_id = MODAL_ID }
 	elseif action == "toggle" then
-		pcall(shell.ui.toggle_modal, MODAL_ID)
+		pcall(shell.ui.toggle_modal, MODAL_ID, nil, nil)
 		return { ok = true, modal_id = MODAL_ID }
 	elseif action == "status" or action == "state" then
 		local cur = current_entry(state)

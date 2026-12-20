@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Wayland keyboard observers for pause and resume tests.
 use std::{os::unix::net::UnixStream, sync::Arc};
 

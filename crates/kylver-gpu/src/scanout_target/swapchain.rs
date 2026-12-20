@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{
     ClientFormatInfo, GpuError, ScanoutDmabufDesc, ScanoutSlot, VulkanHostContext,
     import::import_scanout_slot, validate_scanout_desc,

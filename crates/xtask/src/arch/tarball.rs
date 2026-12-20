@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Deterministic worktree and git archive staging.
 use super::resolve_absolute_path;
 use anyhow::{Context, Result, bail};

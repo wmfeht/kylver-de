@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Sparse HDR configuration patches and explicit per-field unset (`clear_fields`) helpers.
 
 use serde::{Deserialize, Serialize};

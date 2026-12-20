@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Global negotiation, output hotplug and input seat capabilities.
 
 use wayland_client::protocol::wl_seat::Capability;

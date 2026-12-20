@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Staged FHS tree and Arch Linux `.pkg.tar.*` archive manifest verification.
 //!
 //! Implements:
@@ -155,6 +157,12 @@ pub fn run_verify_staging(args: &VerifyStagingArgs, out: &mut dyn Write) -> Resu
 }
 
 fn check_staged_layout(staged_prefix: &Path, errors: &mut Vec<String>) -> PathBuf {
+    let licenses = staged_prefix.join(crate::PACKAGE_LICENSE_DIR);
+    for name in crate::LICENSE_DOCS {
+        check_staged_file(&licenses.join(name), MODE_DATA_FILE, errors);
+    }
+    check_staged_non_empty_dir(&licenses.join(crate::LICENSE_TEXTS), errors);
+
     // All 5 binaries under `<destdir>/<prefix>/bin/<bin>` (regular file, non-empty, 0755).
     let bin_dir = staged_prefix.join("bin");
     for bin in BINARIES {

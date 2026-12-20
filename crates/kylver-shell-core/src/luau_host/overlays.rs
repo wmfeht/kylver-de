@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Panel placement, modal ownership and deferred lifecycle callbacks.
 
 use std::sync::{Arc, Mutex};

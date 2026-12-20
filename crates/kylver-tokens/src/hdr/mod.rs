@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure Layer 0 HDR configuration schema, sparse patches, rules, presets, resolution outputs,
 //! and two-stage `f32` sanitization shared across all workspace crates without pulling
 //! `kylver-core` into `kylver-protocol`, `kylver-shell-core`, `kylver-settings`, or `kylverctl`.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Search path precedence and layered theme loading.
 use super::*;
 

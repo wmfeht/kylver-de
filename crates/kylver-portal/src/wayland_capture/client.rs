@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Thread-safe capture handle and cancellation of outstanding snapshot requests.
 use rustix::event::{EventfdFlags, eventfd};
 use std::{

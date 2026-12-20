@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 // [BLOCKER-5] Expanded sensitive subpaths, bare anchors, and tilde paths.

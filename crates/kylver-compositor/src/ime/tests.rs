@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Headless Wayland focus, global visibility and parent geometry tests.
 mod policy;
 mod protocol;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_protocol::ipc::{
     SyncCommand, SyncFileDiff, SyncPreviewReport, SyncRunReport, SyncStatusSnapshot,
     SyncTargetMode, SyncTargetPreview, SyncTargetRunOutcome, SyncTargetState, SyncTargetSummary,

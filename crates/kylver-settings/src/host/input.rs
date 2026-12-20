@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Cursor discovery and keybinding presentation.
 
 use kylver_luau::{

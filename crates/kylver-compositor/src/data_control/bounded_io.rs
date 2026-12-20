@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Deadline-bound pipe I/O for clipboard snapshots and pastes.
 use super::{MAX_PERSISTED_MIMES, SnapshotWorkerJob, enforce_snapshot_bounds, zero_bytes};
 use smithay::reexports::rustix::{

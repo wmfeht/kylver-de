@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Bounded LRU PNG icon cache for overview ghost launcher cards and shared FNV-1a hash helpers.
 
 use std::{

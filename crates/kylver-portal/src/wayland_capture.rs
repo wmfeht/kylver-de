@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Wayland `ext-image-copy-capture-v1` capture client and live output/toplevel catalog.
 //!
 //! Runs a dedicated `kylver-pw-wl` OS worker thread that owns the `wayland-client` connection,

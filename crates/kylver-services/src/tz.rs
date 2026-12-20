@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! IANA timezone lookups (`chrono-tz`) and pure-Rust solar/lunar ephemeris for world-clock
 //! and calendar services.
 

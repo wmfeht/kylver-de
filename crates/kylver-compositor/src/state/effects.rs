@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure reducer [`Effect`] execution and external process spawning on [`KylverState`].
 
 use std::time::Instant;

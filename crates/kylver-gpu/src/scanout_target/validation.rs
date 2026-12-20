@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{
     ClientFormatInfo, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, GpuError, MAX_DMABUF_PLANES,
     ScanoutDmabufDesc, ScanoutModifierCaps,

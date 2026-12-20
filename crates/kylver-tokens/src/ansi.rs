@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! 16-color ANSI terminal palette ([`AnsiPalette`]), deterministic WCAG-legible fallback
 //! derivation from [`SemanticTokens`], and [`ThemeTone`] adaptation.
 

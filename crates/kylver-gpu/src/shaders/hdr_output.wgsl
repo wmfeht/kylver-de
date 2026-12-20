@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 // Final HDR output encode pass (`hdr_output.wgsl`).
 //
 // Consumes linear optical BT.2020 nits (`Rgba16Float`, `1.0 = 1.0 cd/m²`) and encodes to:

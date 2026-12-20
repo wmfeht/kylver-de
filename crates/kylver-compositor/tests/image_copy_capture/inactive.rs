@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Inactive-workspace callback and damage checks on the same pair of windows.
 use super::*;
 use kylver_core::WindowId;

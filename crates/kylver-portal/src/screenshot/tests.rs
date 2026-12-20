@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::{
     os::unix::fs::PermissionsExt,
     sync::atomic::{AtomicU64, Ordering},

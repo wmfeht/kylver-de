@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Atomic KMS plane assembly, `FB_DAMAGE_CLIPS` probing/blob construction, and multi-plane
 //! submission helpers.
 

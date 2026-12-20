@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Headless integration tests for the bundled `kylver.theme-picker` `--!strict` Luau
 //! frameless 3D depth-cascade Theme Picker extension.
 

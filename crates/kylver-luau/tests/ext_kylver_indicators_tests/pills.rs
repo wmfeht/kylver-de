@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Layout and styling checks for the indicator bar.
 
 use kylver_luau::{ExtensionManager, MonitorCtx, NodeProps, SpringSpec, ViewNode};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Classify Wayland clients when the shell is supervised externally.
 
 use std::{

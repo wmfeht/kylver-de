@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.notifications/panel.luau
 -- Notification Center bar widget and history panel ViewNode builders.
 
@@ -334,11 +336,11 @@ local function build_wrapped_text(
 	text: string,
 	max_width: number,
 	font_size: number,
-	font_weight: string?,
+	font_weight: FontWeight?,
 	color: string,
 	font_scale: number,
 	max_lines: number,
-	align: string?
+	align: TextAlign?
 ): ViewNode
 	local bold = (font_weight == "bold" or font_weight == "semibold")
 	local lines = wrap_text_lines(text, max_width, font_size * font_scale, bold, max_lines)

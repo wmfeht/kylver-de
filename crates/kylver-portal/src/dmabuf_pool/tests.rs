@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::os::fd::AsRawFd;
 
 use pipewire::spa::param::video::VideoFormat;

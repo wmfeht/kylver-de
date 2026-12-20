@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {

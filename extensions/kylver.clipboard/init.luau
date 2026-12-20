@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.clipboard/init.luau
 -- 680px framed-card Clipboard History modal with UTF-8-safe fuzzy search,
 -- pinned-first ordering, bounded image thumbnails, per-item pin/delete,
@@ -428,6 +430,8 @@ local function selected_entry_id(state: ClipboardState): string?
 	return nil
 end
 
+type ScoredItem = { entry: ClipboardItem, score: number, order: number }
+
 local function rebuild_filtered(state: ClipboardState, keep_id: string?)
 	local q = string.lower(trim(state.query))
 	local tokens: { string } = {}
@@ -451,7 +455,7 @@ local function rebuild_filtered(state: ClipboardState, keep_id: string?)
 			end
 		end
 	else
-		local scored: { { entry: ClipboardItem, score: number, order: number } } = {}
+		local scored: { ScoredItem } = {}
 		for idx, entry in ipairs(state.entries) do
 			local sc = fuzzy_score(entry.search_blob, tokens)
 			if sc ~= nil then
@@ -459,7 +463,7 @@ local function rebuild_filtered(state: ClipboardState, keep_id: string?)
 				table.insert(scored, { entry = entry, score = total_score, order = idx })
 			end
 		end
-		table.sort(scored, function(a, b): boolean
+		table.sort(scored, function(a: ScoredItem, b: ScoredItem): boolean
 			if a.score ~= b.score then
 				return a.score > b.score
 			end
@@ -530,7 +534,7 @@ local function arm_clear(state: ClipboardState, include_pinned: boolean)
 	cancel_clear_timer(state)
 	state.clear_confirm = true
 	state.clear_include_pinned = include_pinned
-	local ok_timer, tid = pcall(shell.timer.after_ms, CLEAR_DISARM_DELAY_MS, TOPIC_CLEAR_DISARM)
+	local ok_timer, tid = pcall(shell.timer.after_ms, CLEAR_DISARM_DELAY_MS, TOPIC_CLEAR_DISARM, nil)
 	if ok_timer and type(tid) == "string" and tid ~= "" then
 		state.clear_timer_id = tid
 		state.clear_timer_active_gen = state.clear_timer_gen
@@ -688,10 +692,10 @@ end
 --------------------------------------------------------------------------------
 
 function M.init(ctx: any): ClipboardState
-	pcall(shell.clipboard.on_change)
-	pcall(shell.on, TOPIC_CLEAR_DISARM)
-	pcall(shell.ipc.register, MODAL_ID)
-	pcall(shell.ipc.register, "clipboard")
+	pcall(shell.clipboard.on_change, nil)
+	pcall(shell.on, TOPIC_CLEAR_DISARM, nil)
+	pcall(shell.ipc.register, MODAL_ID, nil)
+	pcall(shell.ipc.register, "clipboard", nil)
 	local cfg = normalize_config(if type(ctx) == "table" then ctx.config else nil, nil)
 	return {
 		config = cfg,
@@ -987,7 +991,7 @@ function M.on_action(state: ClipboardState, action_id: string, payload: any)
 		state.opened = false
 		pcall(shell.ui.close_modal, MODAL_ID, "escape")
 	elseif action_id == "toggle_modal" then
-		pcall(shell.ui.toggle_modal, MODAL_ID)
+		pcall(shell.ui.toggle_modal, MODAL_ID, nil, nil)
 	elseif action_id == "list_wheel" then
 		disarm_clear(state)
 		if #state.filtered > 0 and type(payload) == "table" then
@@ -1046,7 +1050,7 @@ function M.on_ipc(state: ClipboardState, action: string, args: any): any
 		}
 	elseif action == "open" then
 		local open_args = if type(arg_list[1]) == "table" then arg_list[1] else nil
-		pcall(shell.ui.open_modal, MODAL_ID, open_args)
+		pcall(shell.ui.open_modal, MODAL_ID, open_args, nil)
 		return { ok = true }
 	elseif action == "close" then
 		disarm_clear(state)
@@ -1055,7 +1059,7 @@ function M.on_ipc(state: ClipboardState, action: string, args: any): any
 		return { ok = true }
 	elseif action == "toggle" then
 		local open_args = if type(arg_list[1]) == "table" then arg_list[1] else nil
-		pcall(shell.ui.toggle_modal, MODAL_ID, open_args)
+		pcall(shell.ui.toggle_modal, MODAL_ID, open_args, nil)
 		return { ok = true }
 	elseif action == "pin" then
 		local id = arg_list[1]

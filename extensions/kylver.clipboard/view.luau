@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.clipboard/view.luau
 -- Pure declarative ViewNode builders for the 680px framed-card Clipboard History
 -- modal and optional compact bar icon button.
@@ -711,7 +713,7 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 			gap = 8,
 		}, preview_children)
 
-		local split = if stacked then ui.col else ui.row
+		local split: typeof(ui.col) = if stacked then ui.col else ui.row
 		body = split({
 			key = "clipboard-split",
 			width = width,
@@ -765,7 +767,7 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 		}),
 	})
 
-	local container = if stacked or height < 260 then ui.scroll else ui.col
+	local container: typeof(ui.scroll) = if stacked or height < 260 then ui.scroll else ui.col
 	return container({
 		key = "kylver-clipboard-modal",
 		width = width,

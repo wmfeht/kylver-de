@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Self-contained Kylver UI kit on Rune and `kylver-tokens`:
 //!
 //! - [`look`]: [`KylverLook`], [`Families`], [`Transparency`], and [`SurfaceEffects`] mapping

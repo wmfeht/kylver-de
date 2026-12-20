@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 /// Returns the vanishing D-Bus unique bus name (`Some(":1.42")`) when a

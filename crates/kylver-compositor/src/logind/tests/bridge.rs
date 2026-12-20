@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_core::SessionLockPhase;
 
 use super::*;

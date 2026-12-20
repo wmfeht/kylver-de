@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Thin binary entrypoint for `kylverctl`, the native Rust control CLI for `kylver-de`.
 
 mod cli;

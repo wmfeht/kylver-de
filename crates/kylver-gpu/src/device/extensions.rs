@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Vulkan interop extension dependencies, in device creation order.
 use ash::vk;
 use std::ffi::CStr;

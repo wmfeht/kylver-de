@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::{
     fs::File,
     io::{Read as _, Seek as _, SeekFrom, Write as _},

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! SNI icon precedence and pixmap fallback.
 use super::*;
 

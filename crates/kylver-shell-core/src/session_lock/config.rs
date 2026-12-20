@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Lock policy, theme and system metadata.
 
 use std::path::PathBuf;

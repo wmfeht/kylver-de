@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::host::{HostResult, InMemorySettingsHost, InputConfigSnapshot};
 use kylver_tokens::InputConfig;
 

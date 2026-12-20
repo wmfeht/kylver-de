@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Delivery and compositor-shortcut interception for `zwp_virtual_keyboard_v1` keystrokes echoed
 //! back from an active `zwp_input_method_keyboard_grab_v2` (e.g. `fcitx5`) on [`KylverState`].
 

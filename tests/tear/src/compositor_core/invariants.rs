@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{CoreApp, valid_pose_size};
 use kylver_core::{
     ActiveGrab, CompositorState, Effect, MAX_MASTER_RATIO, MIN_MASTER_RATIO, OverviewState, Rect,

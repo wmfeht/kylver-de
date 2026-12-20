@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Cross-profile scene transitions and software-rendered pixel checks.
 
 use std::collections::HashSet;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Standalone bar rendering, hit testing and output placement.
 use super::*;
 use crate::bar::chrome::{

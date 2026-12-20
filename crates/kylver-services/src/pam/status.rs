@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::PamAuthResult;
 
 // Linux-PAM return code constants (from `<security/_pam_types.h>`).

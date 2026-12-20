@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_gpu::ShmPixelFormat;
 
 use super::*;

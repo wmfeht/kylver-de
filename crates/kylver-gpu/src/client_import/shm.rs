@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{
     ClientBufferId, ClientFormatInfo, Entry, GpuError, ImportedClientTexture, ShmPixelFormat,
     ShmTextureCache, VulkanHostContext, validate_dimensions,

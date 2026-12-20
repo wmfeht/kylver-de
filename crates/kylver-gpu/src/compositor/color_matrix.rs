@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Optional fullscreen color correction and its pooled input texture.
 
 use std::collections::HashMap;

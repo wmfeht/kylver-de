@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 const LOGIND_CALL_TIMEOUT: Duration = Duration::from_secs(5);

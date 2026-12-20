@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 pub(super) fn assert_output_focus(state: &CompositorState, effects: &[Effect], output: OutputId) {

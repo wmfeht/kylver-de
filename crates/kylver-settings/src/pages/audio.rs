@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Audio Mixer page — output & input devices, live microphone level meter, per-application
 //! PipeWire mixer, and system/notification sounds.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::mocks::{MockMediaBackend, MockPicker};
 use crate::wayland_capture::{OutputCatalogEntry, ToplevelCatalogEntry};
 use std::sync::atomic::Ordering;

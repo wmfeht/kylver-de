@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Managed toplevels and X11 visibility, geometry and activation synchronization.
 
 use kylver_core::WindowId;

@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.indicators/caps_lock.luau
 -- Transient Caps Lock alert pill wired to `shell.compositor` `keyboard_locks.caps_lock`
 -- (with `xkb.caps_lock` fallback). Never revealable when inactive; non-clickable.
@@ -42,7 +44,7 @@ function M.init(): SubState
 	local sub: SubState = {
 		active = false,
 	}
-	pcall(shell.compositor.on_change)
+	pcall(shell.compositor.on_change, nil)
 	M.refresh(sub)
 	return sub
 end

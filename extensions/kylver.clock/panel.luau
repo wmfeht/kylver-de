@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.clock/panel.luau
 -- Interactive 360px Calendar popup card with pure Howard Hinnant Gregorian date math,
 -- ISO-8601 week numbers, optional year progress bar, fixed 6x7 month grid,

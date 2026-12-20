@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.audio/panel.luau
 -- PipeWire volume bar indicator and mixer panel ViewNode builders.
 

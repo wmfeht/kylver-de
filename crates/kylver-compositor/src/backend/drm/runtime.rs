@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Core DRM backend runtime structs (`DrmRuntime`, `DrmOutputSlot`), frame ownership,
 //! readiness/maintenance trackers, late-latch calloop timer, and per-slot timing helpers.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Validate the full set of normalized matches before unlinking any theme.
 
 use super::*;

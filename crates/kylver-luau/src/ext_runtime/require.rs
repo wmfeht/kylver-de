@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 const LOADED_MODULES_KEY: &str = "__kylver_ext_loaded_modules";

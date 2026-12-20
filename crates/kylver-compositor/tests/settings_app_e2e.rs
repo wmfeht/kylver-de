@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Real two-process headless end-to-end integration tests:
 //! `kylver-compositor` (`spawn_headless`) + standalone GPU-free `kylver-settings` binary
 //! rendering over `kylver_rune_surface_v1` `memfd` bridge, exercising single-instance navigation,

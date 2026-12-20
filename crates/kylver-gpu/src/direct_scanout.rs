@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure, Smithay-free Direct Scanout & KMS primary-plane eligibility evaluator.
 //!
 //! Determines on a per-output basis whether the compositor can bypass GPU compositing and

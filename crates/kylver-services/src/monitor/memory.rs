@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 /// Deterministic in-memory [`DdcTransport`] for unit and integration tests.

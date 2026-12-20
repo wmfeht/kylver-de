@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! MIME priority, validation, and payload scrubbing.
 use super::*;
 use std::collections::HashSet;

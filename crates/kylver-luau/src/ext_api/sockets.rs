@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use mlua::{Lua, Table, Value};
 
 use super::arguments::lua_value_to_bytes;

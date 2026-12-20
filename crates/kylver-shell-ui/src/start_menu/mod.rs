@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Native Rune Start Menu & application launcher for `kylver-shell`.
 //!
 //! Renders a GPU-free, Kylver-themed overlay panel (`PanelRole::Launcher`,

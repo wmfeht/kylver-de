@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Standalone GPU-free Kylver Desktop Settings application (`org.kylver.Settings`).
 //!
 //! Renders native Rune UI over the unprivileged `kylver_rune_surface_v1` `memfd` Wayland bridge

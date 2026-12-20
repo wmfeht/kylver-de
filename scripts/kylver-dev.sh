@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+
 set -euo pipefail
 
 # Builds kylver, kylver-shell, and kylverctl, then launches an isolated nested kylver development

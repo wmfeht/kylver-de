@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 mod isolation;
 mod outputs;
 mod protocol;

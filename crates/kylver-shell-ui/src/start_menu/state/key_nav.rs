@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Rune keyboard routing. Composing text belongs to the input method; Escape
 //! takes precedence over shortcuts, even when a modifier is held.
 

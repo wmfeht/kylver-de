@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Resolve window, surface and input coordinates using the active scaling policy.
 
 use super::{

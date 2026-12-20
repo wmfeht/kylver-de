@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! CPU-side Rune overview window label pill compiler and glyph atlas owner.
 //!
 //! Compiles an overview window card's caption pill (app icon badge, semibold ellipsized title,

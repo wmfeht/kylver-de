@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.tray/panel.luau
 -- DBusMenu dropdown and Manage Tray panel builders.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Core state model (`SettingsState`), navigation (`SettingsPage`), live [`KylverLook`]
 //! synchronization, and mutation helpers for Kylver Desktop Settings.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 // Single-pass kylver-gpu scene compositor shader.
 //
 // Renders both sampled textured quads (Wayland client DMA-BUFs, wl_shm buffers, single-pixel

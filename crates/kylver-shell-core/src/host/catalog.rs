@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Build the launcher catalog and transfer changes to the compositor by file descriptor.
 
 use std::collections::{BTreeSet, HashMap};

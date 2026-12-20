@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Synchronous CPU readback, asynchronous staging-ring recording, and zero-copy DMA-BUF capture.
 
 use kylver_core::OutputId;

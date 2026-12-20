@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.bluetooth/init.luau
 -- Native BlueZ Bluetooth bar indicator and popup panel with zero idle polling.
 
@@ -366,8 +368,8 @@ function M.init(ctx: InitCtx): BluetoothState
 	}
 
 	shell.bluetooth.on_change()
-	pcall(shell.ipc.register, EXT_ID)
-	pcall(shell.ipc.register, IPC_ALIAS)
+	pcall(shell.ipc.register, EXT_ID, nil)
+	pcall(shell.ipc.register, IPC_ALIAS, nil)
 	refresh_status(state)
 	return state
 end
@@ -617,7 +619,7 @@ function M.on_ipc(state: BluetoothState, action: string, args: { JsonValue }): J
 	local arg2: any = if type(args) == "table" then args[2] else nil
 
 	if action == "open" or action == "show" then
-		local ok, res: any = pcall(shell.ui.open_panel, EXT_ID)
+		local ok, res: any = pcall(shell.ui.open_panel, EXT_ID, nil)
 		local visible = if ok and type(res) == "table" and type(res.visible) == "boolean"
 			then res.visible
 			else true

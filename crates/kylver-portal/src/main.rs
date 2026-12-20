@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Binary entrypoint for the standalone `kylver-portal` XDG Desktop Portal backend.
 
 use anyhow::Result;

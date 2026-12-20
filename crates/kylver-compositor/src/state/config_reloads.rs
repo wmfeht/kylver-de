@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Shell/compositor TOML config setters, settings launcher, and 4 Hz hot-reload polling for
 //! Luau plugins, `keybinds.toml`, `layouts.toml`, `theme.toml`, `input.toml`, and `shell.toml`.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Hidden Window Stash (`Mod+S`) lifecycle, unstashing, and host suspend state feedback.
 
 use crate::effect::Effect;

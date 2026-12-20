@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! In-compositor Server-Side Decoration (SSD) pointer hit-testing, hover cursor feedback, and
 //! action routing built on [`kylver_ssd`].
 //!

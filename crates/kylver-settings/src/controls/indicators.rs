@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{card_surface, control_border, mix_srgb, panel_border, small_medium_font};
 use kylver_kit::{IconName, KylverLook};
 use rune::{Color, El, el, row, text};

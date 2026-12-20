@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Bounded synchronous bridge to async service operations.
 
 use std::future::Future;

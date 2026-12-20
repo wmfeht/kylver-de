@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Keyboard editing and numeric step controls.
 
 use kylver_kit::panel_ui::{resolve_panel_radius, scale_text_style};

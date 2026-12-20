@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::host::{HostResult, LiveSettingsHost};
 use kylver_services::PipeWireSnapshot;
 

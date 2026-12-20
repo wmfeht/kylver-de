@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Semantic design token structures (`surface.*`, `border.*`, `text.*`, `space.*`,
 //! `typography.*`, `motion.*`, `transparency.*`, `effects.*`), parametric roundness, and
 //! concentric inner-radius math.

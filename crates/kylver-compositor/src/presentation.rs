@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Gaming & media presentation protocols (`wp_presentation_time`, `wp_tearing_control_v1`,
 //! `wp_content_type_v1`), DRM asynchronous page-flip helpers, and safe KMS connector content-type
 //! control.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Unit tests for the DRM backend modules, organized by domain.
 
 use std::{

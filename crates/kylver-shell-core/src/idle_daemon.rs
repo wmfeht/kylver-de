@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Live idle automation pipeline (`ext-idle-notify-v1` timer coordination, non-blocking backlight
 //! dimming/restore, DPMS/lock orchestration, and `org.freedesktop.login1` suspend) for
 //! `kylver-shell`.

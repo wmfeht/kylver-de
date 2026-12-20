@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Frozen screenshot overlay lifecycle.
 
 use super::CaptureManager;

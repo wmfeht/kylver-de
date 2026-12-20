@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::poll_fd_ready;
 use smithay::{
     reexports::calloop::{

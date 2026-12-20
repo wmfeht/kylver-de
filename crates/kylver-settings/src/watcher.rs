@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Live debounced filesystem watcher on `~/.config/kylver/` so external edits to
 //! `theme.toml`, `themes/*.toml`, `shell.toml`, `keybinds.toml`, `pins.toml`, or
 //! `wallpapers.toml` immediately rebuild [`kylver_kit::KylverLook`] and refresh UI controls.

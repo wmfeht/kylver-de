@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{MODE_EXECUTABLE, repo_root};
 use anyhow::Result;
 use std::fs;

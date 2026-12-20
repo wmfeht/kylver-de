@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn stash_fullscreen() -> (CompositorState, [WindowId; 3], Vec<Effect>) {

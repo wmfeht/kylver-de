@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+
 """Unit tests for packaging/arch/qemu/launch-arch-vm.py (no QEMU/KVM required)."""
 
 from __future__ import annotations

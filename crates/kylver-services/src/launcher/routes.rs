@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Built-in Kylver launcher menu tree (`root`, `apps`, `windows`, `recent`, `appearance.themes`,
 //! `session` / `power`) and pure-Rust route resolution.
 

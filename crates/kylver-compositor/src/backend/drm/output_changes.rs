@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Live DRM monitor reconfiguration dispatch (`PendingOutputChange` planning, ordering, mode
 //! switches, CRTC enable/disable, and mirror/registry reconciliation).
 

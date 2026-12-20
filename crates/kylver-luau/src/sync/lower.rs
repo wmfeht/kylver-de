@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Decode reducer output, keeping VM failures distinct from schema errors.
 mod json;
 mod operations;

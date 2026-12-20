@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn assert_substring_scores(substr_title: i32, substr_app: i32) {

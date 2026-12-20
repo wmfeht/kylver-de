@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Session D-Bus ScreenCast source-picker service (`org.kylver.Shell.PortalPicker`).
 //!
 //! Exports `org.kylver.Shell.PortalPicker` at `/org/kylver/Shell/PortalPicker` on the user's

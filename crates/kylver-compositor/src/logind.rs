@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! `systemd-logind` system D-Bus bridge (`org.freedesktop.login1`) for session lock/unlock
 //! signals, pre-suspend `"delay"` sleep inhibition, hardware lid/power `"block"` inhibitors, and
 //! non-blocking system power actions (`Suspend`, `Reboot`, `PowerOff`).

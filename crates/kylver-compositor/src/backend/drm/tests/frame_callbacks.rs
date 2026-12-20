@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::wayland_harness::{
     ConnectedTestClient, create_ime_popup_client, create_two_output_capture_state, pump_raw_wl,
     raw_wl_msg,

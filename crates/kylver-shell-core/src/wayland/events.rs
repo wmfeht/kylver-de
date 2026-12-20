@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Events consumed by the shell, including conversions from the input state machines.
 
 use kylver_protocol::ipc::{CaptureEventPayload, CompositorSnapshot, HdrPopoverStateSnapshot};

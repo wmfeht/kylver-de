@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure-Rust Freedesktop Desktop Application Autostart Specification manager.
 //!
 //! Manages XDG autostart `.desktop` entries across per-user (`$XDG_CONFIG_HOME/autostart` /

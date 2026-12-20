@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure, environment-injectable XDG Base Directory path resolution for Kylver data, config,
 //! state, cache, and layered asset discovery across all workspace layers.
 

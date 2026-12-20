@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::borrow::Cow;
 
 use kylver_kit::KylverLook;

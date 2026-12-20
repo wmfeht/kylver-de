@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use kylver_luau::{ManifestSource, MonitorCtx, NoopHostBridge, ViewNode};
 use kylver_protocol::ipc::CompositorSnapshot;

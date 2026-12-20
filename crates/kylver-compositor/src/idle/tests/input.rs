@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use smithay::backend::input::{
     Device, DeviceCapability, Event as InputEventTrait, InputBackend, InputEvent, Switch,
     SwitchState, SwitchToggleEvent, UnusedEvent,

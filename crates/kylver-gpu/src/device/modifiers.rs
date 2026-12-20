@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! DRM format advertisement for the selected Vulkan device.
 use super::{DrmFormatModifier, VulkanHostCapabilities, VulkanInteropHandles};
 use crate::dmabuf_bridge::{DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR};

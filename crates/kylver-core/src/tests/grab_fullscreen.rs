@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 const FULL_RECT: Rect = Rect::new(0.0, 0.0, 1600.0, 900.0);

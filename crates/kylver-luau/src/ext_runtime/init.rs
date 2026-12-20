@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::require::register_sandboxed_require;
 use super::*;
 use crate::ext_api::{ShellMetadata, ShellRuntimeHandles};

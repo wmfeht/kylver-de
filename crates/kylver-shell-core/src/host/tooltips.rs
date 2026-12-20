@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Bind the shared tooltip surface to its target output and update visibility.
 
 use std::time::Instant;

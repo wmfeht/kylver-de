@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::{ext_api::to_lua_value, sync_plan::SyncContextInput};
 use kylver_tokens::{AnsiPalette, BorderTokens, Rgba, SurfaceTokens, TextTokens};
 use mlua::{Lua, Table, Value};

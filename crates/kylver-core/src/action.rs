@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Compositor input actions, hardware/shell action enums, and normalized keybind chords.
 
 use std::collections::BTreeMap;

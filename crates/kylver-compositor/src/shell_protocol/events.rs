@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Manager broadcasts and version-gated events.
 
 use kylver_protocol::ipc::CaptureEventPayload;

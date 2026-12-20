@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Exercise all three protocols on one surface, ending with the fatal duplicate request.
 use super::{
     PresentationRecord,

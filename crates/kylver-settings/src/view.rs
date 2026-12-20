@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Root two-pane Strata-modeled Settings window view (`250px` left rail + scrollable page body +
 //! top-level `menu_layer` for dropdown & font picker popovers).
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::FixtureProfile;
 use kylver_protocol::ipc::{
     CaptureAudioMode, CaptureStatusSnapshot, CaptureTarget, CompositorSnapshot, InputSnapshot,

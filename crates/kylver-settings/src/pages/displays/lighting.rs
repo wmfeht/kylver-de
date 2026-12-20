@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 const NIGHT_LIGHT_MIN_KELVIN: u32 = 2500;

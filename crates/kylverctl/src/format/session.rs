@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Session, power, capture and night light status.
 
 use std::fmt::Write as _;

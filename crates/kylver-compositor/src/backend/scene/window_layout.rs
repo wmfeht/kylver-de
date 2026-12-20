@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Per-output visible window collection and isolated single-window pose resolution.
 
 use std::collections::HashSet;

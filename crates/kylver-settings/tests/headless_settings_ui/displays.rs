@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use kylver_protocol::ipc::{OutputSummary, VrrMode};
 use kylver_settings::{

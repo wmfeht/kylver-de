@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Client sizes follow the activation advertised to the surface while focus changes are suppressed.
 
 use super::*;

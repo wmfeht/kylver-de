@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::{collections::HashMap, fs, path::Path};
 type Sections = HashMap<String, Vec<(String, String)>>;
 fn parse_ini_sections(raw: &str) -> Sections {

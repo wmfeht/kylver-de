@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Integration tests for the bundled `kylver.portal-picker` `--!strict` Luau ScreenCast picker.
 
 use std::collections::VecDeque;

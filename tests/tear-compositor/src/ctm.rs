@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;

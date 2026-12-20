@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Sandbox isolation (`wp_security_context_v1`) and centralized fail-closed Wayland global
 //! visibility gates.
 //!

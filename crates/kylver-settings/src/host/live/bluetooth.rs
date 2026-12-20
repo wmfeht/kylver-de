@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::host::{HostResult, LiveSettingsHost, trait_def};
 use kylver_services::BluetoothSnapshot;
 

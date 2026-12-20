@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Keyboard focus resolution, MRU history, modal ancestry, and obstructing visibility exit.
 
 use crate::effect::Effect;

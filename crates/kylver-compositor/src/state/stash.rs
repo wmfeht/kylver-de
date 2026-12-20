@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Hybrid Wayland/systemd window stash suspend/freeze/thaw orchestration on [`KylverState`].
 
 use std::{

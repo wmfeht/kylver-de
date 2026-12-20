@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Host button mappings and Smithay pointer events.
 
 use smithay::backend::input::{

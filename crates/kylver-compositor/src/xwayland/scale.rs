@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Client scale, output geometry and XSETTINGS synchronization.
 
 use kylver_core::WindowId;

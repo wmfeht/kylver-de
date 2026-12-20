@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{MANAGED_MARKER, Path, rewrite_exec, safe_unquoted};
 
 /// Escapes a string for insertion inside a systemd double-quoted directive (`"..."`):

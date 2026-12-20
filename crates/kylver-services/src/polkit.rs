@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Native PolicyKit1 Authentication Agent (`org.freedesktop.PolicyKit1.AuthenticationAgent`)
 //! and LUKS encrypted drive unlock helper (`udisksctl` over stdin).
 //!

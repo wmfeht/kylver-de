@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Server-side Wayland Input Method Editor (IME) stack implementing `zwp_text_input_v3`,
 //! `zwp_input_method_v2`, and `zwp_virtual_keyboard_manager_v1`.
 //!

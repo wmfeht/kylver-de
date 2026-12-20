@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::sync::Arc;
 
 use kylver_protocol::shm_ring::PanelGlassSpec;

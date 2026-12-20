@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::PendingPresentationFeedbacks;
 use crate::{state::KylverState, xwayland::ManagedWindow};
 use kylver_core::OutputId;

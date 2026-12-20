@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! DRM output slot creation and runtime hotplug/post-resume CRTC reconciliation.
 
 use std::{

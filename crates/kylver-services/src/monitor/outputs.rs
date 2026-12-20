@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 /// Snapshot of display backlight brightness availability and current percentage (`1..=100`).

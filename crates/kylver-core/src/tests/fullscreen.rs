@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn fullscreen_stack() -> (CompositorState, [WindowId; 3]) {

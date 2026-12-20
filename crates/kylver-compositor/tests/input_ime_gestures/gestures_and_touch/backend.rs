@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Synthetic touchpad and touchscreen events for the Smithay input path.
 use smithay::backend::input::{
     AbsolutePositionEvent, Device, DeviceCapability, Event as InputEventTrait, GestureBeginEvent,

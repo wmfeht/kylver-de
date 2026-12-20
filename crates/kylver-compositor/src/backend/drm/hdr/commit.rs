@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Unified first-frame `PAGE_FLIP_EVENT | ALLOW_MODESET` HDR/SDR commit helper, steady-state
 //! direct `rt.drm.atomic_commit` HDR flip/VRR path, order-safe `HDR -> SDR` convergence with
 //! `Option<DrmSurface>` escape hatch, and fail-closed `HDR -> SDR` revert helper.

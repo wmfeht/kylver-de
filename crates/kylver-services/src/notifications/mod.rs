@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Native in-process Freedesktop `org.freedesktop.Notifications` (spec v1.2) daemon,
 //! safe markup parser, bounded image/icon resolver, rule engine, optional alert chime,
 //! Notification Center history, Do Not Disturb, and toast deck.

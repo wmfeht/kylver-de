@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Shell-side native hardware keybind command dispatcher.
 //!
 //! Translates compositor-relayed `kylver_shell_manager_v1.shell_command` events (from hardware

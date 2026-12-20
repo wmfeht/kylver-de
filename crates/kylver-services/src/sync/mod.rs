@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! External theme & settings sync service (`kylver-sync`).
 //!
 //! Coordinates layered discovery of sandboxed `.luau` sync plugins (`manifest.toml`, `sync.luau`,

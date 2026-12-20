@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Bounded interval clamping, stack-divider sizing math, and keyboard resize actions.
 
 use crate::geometry::{Rect, WindowId, WindowSizeHints};

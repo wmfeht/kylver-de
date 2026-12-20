@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::GpuPureApp;
 use kylver_gpu::{ATLAS_PAGE_MAX_HEIGHT, ATLAS_PAGE_WIDTH, ATLAS_START_ROWS};
 use kylver_protocol::shm_ring::{FrameCommitMeta, PanelGlassSpec};

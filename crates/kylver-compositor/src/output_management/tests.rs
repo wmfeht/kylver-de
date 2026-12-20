@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 mod client;
 use super::{quarter_turns_to_wl_transform, scale_to_scale_120, wl_transform_to_quarter_turns};
 use crate::{monitors::MonitorConfigStore, state::KylverState};

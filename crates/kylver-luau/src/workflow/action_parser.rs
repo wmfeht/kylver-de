@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Parse callback results into actions before capability checks.
 
 use std::collections::BTreeMap;

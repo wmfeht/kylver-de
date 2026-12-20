@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.theme-picker/carousel.luau
 -- Frameless 3D depth-cascade coverflow carousel + matched dot rail + on-demand filter pill.
 

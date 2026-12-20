@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Headless Smithay Wayland server backend powered by `calloop`.
 //!
 //! Accepts real Wayland clients without requiring a GPU, DRM device, or host display server,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! DRM backend startup initialization (libseat, DRM/GBM/Vulkan devices, initial output slots,
 //! Wayland/IPC/XWayland, session environment, shell/locker supervisors) and deterministic teardown.
 

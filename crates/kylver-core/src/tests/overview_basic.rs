@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn three_cards() -> (CompositorState, [WindowId; 3], [(f32, f32); 3]) {

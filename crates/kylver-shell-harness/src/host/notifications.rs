@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Exercise notification layout, accessibility and delivery through the offline shell.
 
 use std::time::{Duration, Instant};

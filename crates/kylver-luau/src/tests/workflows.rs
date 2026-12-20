@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::*;
 use kylver_core::{Action, Direction, KeyChord, LayoutValue, WindowId};
 use std::collections::BTreeMap;

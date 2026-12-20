@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::CursorMode;
 
 fn encode_wl_msg(object_id: u32, opcode: u16, payload: &[u8]) -> Vec<u8> {

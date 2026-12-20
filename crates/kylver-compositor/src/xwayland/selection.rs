@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Bidirectional clipboard and primary selection ownership, forwarding and focus changes.
 
 use std::os::fd::OwnedFd;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Bidirectional Linux DRM FourCC, Wayland `wl_shm`, Vulkan (`vk::Format`), and `wgpu`
 //! (`wgpu::TextureFormat`) pixel format table for client buffer ingestion.
 //!

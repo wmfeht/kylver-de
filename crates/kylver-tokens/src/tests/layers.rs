@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::*;
 use std::fs;
 use std::path::Path;

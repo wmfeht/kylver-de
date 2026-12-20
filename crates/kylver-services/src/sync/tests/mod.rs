@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use kylver_luau::{SyncScalar, SyncSignalKind};
 use kylver_protocol::ipc::{

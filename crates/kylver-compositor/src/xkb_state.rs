@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Runtime XKB layout engine, deterministic short-code mapper, and VT-switch modifier hygiene.
 //!
 //! Owns live [`KeyboardConfig`] application onto Smithay's [`KeyboardHandle`], multi-layout

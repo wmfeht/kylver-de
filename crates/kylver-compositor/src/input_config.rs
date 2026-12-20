@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Live `libinput` device classification, per-device configuration resolution, hardware setting
 //! application, and hotplug tracking registry.
 //!

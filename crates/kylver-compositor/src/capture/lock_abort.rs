@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Cancel queued and active captures on session lock.
 
 use super::{CaptureActionOutcome, CaptureManager, ScreencopyFrameSpec};

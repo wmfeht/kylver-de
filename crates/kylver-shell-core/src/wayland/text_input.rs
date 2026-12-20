@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Double-buffered text input and compositor request planning.
 
 use wayland_client::backend::ObjectId;

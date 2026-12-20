@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_kit::KylverLook;
 use kylver_kit::panel_ui::scale_text_style;
 use rune::{Family, TextStyle};

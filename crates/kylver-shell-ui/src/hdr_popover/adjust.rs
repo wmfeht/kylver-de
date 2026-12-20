@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Sparse patch emission, override dot resets, preset application, and Save/Reset guards for
 //! [`HdrPopoverState`].
 

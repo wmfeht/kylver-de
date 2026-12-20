@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Fcitx5 input method profile parser (`~/.config/fcitx5/profile`) and `org.fcitx.Fcitx5`
 //! D-Bus controller client.
 

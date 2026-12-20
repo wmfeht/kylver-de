@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! In-compositor GPU host for Rune window decorations (`DecorationRenderHost`), sharing the
 //! single [`VulkanHostContext`] owned by [`crate::MemfdPanelHost`].
 //!

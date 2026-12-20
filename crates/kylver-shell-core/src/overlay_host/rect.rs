@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use serde::{Deserialize, Serialize};
 
 /// Logical rectangle `[x, y, width, height]` in output-local Wayland points.

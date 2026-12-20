@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Compute logical panel geometry and publish changed surface properties.
 
 use std::sync::Arc;

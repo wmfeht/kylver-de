@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Translate winit input without requiring a display or a running compositor.
 
 use smithay::backend::input::{

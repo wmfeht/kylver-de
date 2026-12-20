@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use mlua::{Function, Lua, MultiValue, Table, Value};
 
 use super::arguments::{from_lua_json, multi_args_to_json, parse_lua_finite_f64, to_lua_json};

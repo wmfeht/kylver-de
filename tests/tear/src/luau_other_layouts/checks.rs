@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::grab_window_id;
 use kylver_core::{CompositorState, Rect, WindowId, WindowPose, WindowState};
 use kylver_luau::{

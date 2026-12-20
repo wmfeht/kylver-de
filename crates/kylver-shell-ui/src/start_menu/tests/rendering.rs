@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 mod appearance;
 mod footer;
 mod layout;

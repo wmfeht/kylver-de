@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- Media Player `320px` PopupCard builder (`kylver.media`, `WP-08-08`).
 
 export type MediaPlayer = {

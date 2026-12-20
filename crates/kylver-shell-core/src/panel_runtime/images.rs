@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Measure and write the image atlas delta against the last successful upload.
 
 use kylver_protocol::shm_ring::{

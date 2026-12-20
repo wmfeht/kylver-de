@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{ScrollAction, ScrollApp};
 use kylver_kit::panel_ui::normalize_slider_position;
 use kylver_kit::{KylverLook, scrollbar_offset_at, scrollbar_thumb, to_rune_color};

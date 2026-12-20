@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! PulseAudio compatibility JSON decoding.
 use super::{
     AudioDevice, AudioStream, AudioStreamDirection, ServiceError, clamp_volume, volume_to_percent,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Clipboard transfer jobs and worker lifetimes.
 use super::bounded_io::{SnapshotControl, read_snapshot_pipes_bounded};
 use super::*;

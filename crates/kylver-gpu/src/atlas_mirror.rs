@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Host-side mirror of a client panel's CPU-rasterized `R8` glyph [`rune::text::Atlas`].
 //!
 //! # Glyph Atlas Growth Gotcha

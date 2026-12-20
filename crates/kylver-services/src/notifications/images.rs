@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Strict memory-safe notification image & icon resolution.
 //!
 //! Enforces Freedesktop `image-data` bounds before allocation, immediately downsamples inline RGBA

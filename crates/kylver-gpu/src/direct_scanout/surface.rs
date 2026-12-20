@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{OPACITY_OPAQUE_THRESHOLD, TRANSFORM_EPSILON};
 use super::{Rect, Size, TearingPolicy, WindowId};
 use crate::device::DrmFormatModifier;

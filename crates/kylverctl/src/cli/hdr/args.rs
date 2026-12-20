@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Shared `clap` argument groups and value enums for `kylverctl hdr`.
 
 use clap::{ArgAction, Args, ValueEnum};

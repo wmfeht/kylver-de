@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Execution-time filesystem sandbox, anchored XDG path expansion, symlink escape prevention,
 //! and bounded non-blocking regular-file reads for external sync plugins.
 

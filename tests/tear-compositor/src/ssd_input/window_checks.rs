@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_compositor::ssd_input::{
     build_ssd_window_spec_with_policy, desired_window_content_insets, floating_window_ssd_insets,
     window_content_insets,

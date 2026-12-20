@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Notification delivery policy evaluation: Do Not Disturb, fullscreen quiet, critical bypass,
 //! per-app mute lists, and ordered [`NotificationRule`] matching.
 

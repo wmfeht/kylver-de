@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Niri-style tabbed-column indicator strip compiler and pointer hit-tester.
 //!
 //! Compiles a [`kylver_core::TabStripSpec`] into sleek rounded capsule [`rune::render::Instance`]

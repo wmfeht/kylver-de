@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Validate and stage visible quads in scene order before opening a render pass.
 
 use bytemuck::{Pod, Zeroable};

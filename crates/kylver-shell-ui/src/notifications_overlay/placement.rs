@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Anchor the measured stack inside the output's bar-free rectangle.
 
 use kylver_services::{BarDisplayMode, notifications::NotificationAnchor};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Raw Wayland frames for live input methods and malformed text-input requests.
 use super::{ClientState, KylverState};
 use crate::ime::has_ime_keyboard_grab;

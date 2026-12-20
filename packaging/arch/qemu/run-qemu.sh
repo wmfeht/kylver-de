@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+
 set -euo pipefail
 
 # Parameterized QEMU launcher for booting and testing an Arch Linux `kylver-de`

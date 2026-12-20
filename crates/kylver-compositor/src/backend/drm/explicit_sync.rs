@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Explicit sync (`wp_linux_drm_syncobj_v1`) timeline point collection, acquire waits, release
 //! fence attachment, and calloop blocker/security-context source registration.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure compositor state model (`CompositorState`, `WindowState`) and layout/stacking constants.
 
 pub mod grab;

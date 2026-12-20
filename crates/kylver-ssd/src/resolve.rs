@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Semantic token resolution, parametric roundness scaling, and outward bleed computation for
 //! declarative [`kylver_core::DecorationSpec`]s.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Reactive background `tokio` + `notify` + `zbus` service bus, D-Bus desktop services, and
 //! pure-Rust launcher providers for `kylver-shell`.
 //!

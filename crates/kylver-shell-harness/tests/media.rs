@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Media controls in the five-zone bar and anchored popup.
 
 use kylver_shell_core::BarEdge;

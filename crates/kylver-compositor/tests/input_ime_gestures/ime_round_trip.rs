@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! IME activation, popup placement, overlay compositing and hotkey priority.
 use crate::harness::*;
 use kylver_compositor::{

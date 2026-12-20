@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_protocol::ipc::InputCommand;
 use kylver_tokens::{AccelProfile, ClickMethod, ScrollMethod, TapButtonMap};
 

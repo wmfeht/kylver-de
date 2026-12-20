@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Declarative `input.toml` schema, layered system/user loading, range clamping, wildcard device
 //! matching, and atomic [`InputConfigStore`] persistence.
 

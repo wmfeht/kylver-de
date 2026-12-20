@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use crate::wayland_capture::CaptureTarget;
 use kylver_protocol::ipc::{

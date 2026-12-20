@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 
 -- Bundled `kylver.minimal` window decoration pack.
 -- Crisp 1px structural hairline borders with zero drop-shadow or glow bleed.

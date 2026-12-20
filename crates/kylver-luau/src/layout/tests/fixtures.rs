@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 pub(super) const REFERENCE_CACHE: &str = r#"
 local prev_ctx = nil
 local prev_defaults = nil

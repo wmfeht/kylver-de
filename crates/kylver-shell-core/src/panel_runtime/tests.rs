@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::sync::mpsc;
 
 use kylver_protocol::shm_ring::{RING_SLOTS, ShmRingReader};

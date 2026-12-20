@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Headless Wayland integration tests for WP-B7:
 //! - Vulkan-driven `zwp_linux_dmabuf_v1` format & `SCANOUT` feedback advertisement
 //! - `wl_buffer` stable `ClientBufferId` assignment & destruction eviction queue

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Per-window focus fades, spring transitions and continuous animation clock for resolved
 //! decorations.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Zero-copy Vulkan external-memory DMA-BUF export bridge with transparent `Offscreen` RGBA8
 //! fallback.
 //!

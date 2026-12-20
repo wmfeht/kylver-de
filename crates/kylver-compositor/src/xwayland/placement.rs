@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Initial floating size, position and maximization policy for a newly mapped X11 window.
 
 use kylver_core::{Action, OutputId, Rect, WindowId};

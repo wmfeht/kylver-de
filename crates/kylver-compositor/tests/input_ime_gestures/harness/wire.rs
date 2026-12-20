@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Raw Wayland messages for IME and virtual keyboard protocols without client bindings.
 use kylver_compositor::state::ClientState;
 use rustix::{

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Lock lifecycle, output readiness and password entry.
 
 use std::collections::BTreeMap;

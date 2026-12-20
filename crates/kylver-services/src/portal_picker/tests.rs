@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn sample_candidate(id: &str, kind: PortalSourceKind, title: &str) -> PortalCandidate {

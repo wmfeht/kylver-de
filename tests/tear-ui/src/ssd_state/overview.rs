@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{SsdAction, SsdApp};
 use kylver_ssd::{
     OVERVIEW_EMPTY_STATE_MAX_WIDTH, OVERVIEW_EMPTY_STATE_MIN_WIDTH, OVERVIEW_FILTER_BAR_MAX_WIDTH,

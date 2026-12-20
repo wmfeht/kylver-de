@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Panel records, stacking order and focus queries.
 
 use std::{os::fd::OwnedFd, time::Instant};

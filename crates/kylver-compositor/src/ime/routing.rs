@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Arbitration between compositor shortcuts, physical IME grabs and virtual input.
 use super::{ImeKeyRouting, ImeState, KylverState, should_bypass_ime_grab};
 use crate::state::vt_switch_target;

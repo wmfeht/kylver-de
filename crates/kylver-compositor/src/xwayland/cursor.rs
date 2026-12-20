@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Root cursor scaling and cursor theme activation environment.
 
 use crate::{

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Hermetic integration tests for `xtask verify-staging` and `xtask verify-arch-pkg`.
 //!
 //! Every test runs inside an isolated [`tempfile::TempDir`] without modifying any host paths.
@@ -231,6 +233,31 @@ fn verify_staging_passes_for_custom_prefix() {
         .verify()
         .expect("custom FHS prefix staging tree must pass");
     assert!(summary.contains("/opt/kylver"), "summary: {summary}");
+}
+
+#[test]
+fn staging_and_arch_package_require_license_materials() {
+    let fixture = StagingFixture::new("/usr");
+    let licenses = fixture.destdir.join("usr/share/licenses/kylver-de");
+    fs::remove_dir_all(&licenses).expect("remove license materials");
+    let staged = fixture.verify().expect_err("missing staged licenses");
+
+    fixture.write_valid_pkginfo();
+    fixture.write_valid_install_scriptlet();
+    let package = fixture.root.join("missing-licenses.pkg.tar.gz");
+    fixture.pack_archive(&package, &[".PKGINFO", ".INSTALL", "etc", "usr"], false);
+    let args = VerifyArchPkgArgs {
+        package,
+        repo_root: Some(repo_root()),
+    };
+    let archived = run_verify_arch_pkg(&args, &mut Vec::new()).expect_err("missing licenses");
+
+    for err in [staged, archived] {
+        let message = err.to_string();
+        for path in ["LICENSE", "THIRD_PARTY_LICENSES.md", "data/licenses"] {
+            assert!(message.contains(&format!("kylver-de/{path}")), "{message}");
+        }
+    }
 }
 
 #[test]

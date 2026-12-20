@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Strata-modeled searchable virtualized font family picker popover supporting both Interface
 //! (`sans`) and Monospace (`mono`) typography slots.
 

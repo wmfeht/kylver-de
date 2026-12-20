@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! GPU-free CPU-only [`rune::Runtime`] panel host streaming 128-byte [`rune::render::Instance`]
 //! slices and incremental `R8` glyph atlas rows into double-buffered Linux `memfd` rings.
 //!

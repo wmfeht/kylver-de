@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pooled offscreen render targets, Stage B command submission, and capture target reuse checks.
 
 use kylver_gpu::{

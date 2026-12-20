@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Requests from the headless handle and their compositor-thread handlers.
 
 use std::{

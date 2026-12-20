@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Panel membership and modal aliases for re-entrant callbacks.
 
 use std::collections::{HashMap, HashSet};

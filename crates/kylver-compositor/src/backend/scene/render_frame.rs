@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Primary Stage B per-output frame rendering orchestrator.
 
 use std::{collections::HashSet, time::Instant};

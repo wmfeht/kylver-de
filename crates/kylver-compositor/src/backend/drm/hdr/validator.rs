@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Shared synchronous DRM `OutputConfigValidator` (`TEST_ONLY | ALLOW_MODESET`) backed by a
 //! live [`DrmValidatorSnapshot`], plus CRTC-free primary-plane format probing for overflow
 //! connectors.

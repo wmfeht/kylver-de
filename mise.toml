@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 min_version = "2026.9.0"
 
 [tools]
@@ -5,6 +7,8 @@ min_version = "2026.9.0"
 rust = { version = "1.100.1", components = ["clippy", "rustfmt", "rust-analyzer"] }
 "aqua:EmbarkStudios/cargo-deny" = "0.20.2"
 "aqua:crate-ci/typos" = "1.50.1"
+"aqua:luau-lang/luau" = "0.750"
+"github:JohnnyMorganz/luau-lsp" = "1.71.0"
 
 [env]
 CARGO_TERM_COLOR = "always"
@@ -142,29 +146,28 @@ description = "Check spelling across the repository"
 run = "typos"
 
 [tasks.luau-check]
-description = "Run luau-analyze strict type checks across bundled .luau extensions, layouts, workflows, decorations, and sync plugins (when installed)"
+description = "Compile bundled Luau and check each plugin family against its host API"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-if ! command -v luau-analyze >/dev/null 2>&1; then
-  echo "luau-analyze not installed; skipping strict Luau static analysis"
-  exit 0
-fi
-if [[ -d extensions && -f types/kylver-shell.d.luau ]]; then
-  luau-analyze --defs=types/kylver-shell.d.luau extensions/
-fi
-if [[ -d layouts && -f types/kylver-layout.d.luau ]]; then
-  luau-analyze --defs=types/kylver-layout.d.luau layouts/
-fi
-if [[ -d workflows && -f types/kylver-workflow.d.luau ]]; then
-  luau-analyze --defs=types/kylver-workflow.d.luau workflows/
-fi
-if [[ -d decorations && -f types/kylver-decoration.d.luau ]]; then
-  luau-analyze --defs=types/kylver-decoration.d.luau decorations/
-fi
-if [[ -d sync && -f types/kylver-sync.d.luau ]]; then
-  luau-analyze --defs=types/kylver-sync.d.luau sync/
-fi
+luau-compile --null extensions layouts workflows decorations sync
+
+# Each sandbox has its own globals. Resolve sibling imports relative to init.luau.
+analyze() {
+  local defs="types/kylver-$1.d.luau"
+  # luau-lsp can exit successfully when it cannot load a definitions file.
+  if [[ ! -r "$defs" || ! -s "$defs" ]]; then
+    echo "Missing or empty Luau definitions: $defs" >&2
+    return 1
+  fi
+  luau-lsp analyze --platform=standard --settings=luau-lsp.json \
+    --definitions="@kylver=$defs" "$2/"
+}
+analyze shell extensions
+analyze layout layouts
+analyze workflow workflows
+analyze decoration decorations
+analyze sync sync
 '''
 
 [tasks.check]

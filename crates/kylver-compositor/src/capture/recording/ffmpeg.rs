@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Build the ffmpeg command in input, filter, codec and output order for SDR BT.709 and verbatim
 //! 4-bpp `x2bgr10le` HDR10 BT.2020 recordings.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure-Rust Arch Linux packaging, deterministic source tarball staging, FIPS 180-4 SHA-256
 //! hashing, `PKGBUILD`/`.SRCINFO` rendering, and optional `makepkg` / `repo-add` orchestration.
 //!

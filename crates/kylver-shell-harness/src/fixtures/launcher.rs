@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_protocol::ipc::CompositorSnapshot;
 use kylver_services::launcher::{RecentFile, build_kylver_menu_tree};
 use kylver_services::{

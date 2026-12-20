@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.perf
 -- Live compositor frame rate (FPS) and kylver process CPU load bar readout.
 

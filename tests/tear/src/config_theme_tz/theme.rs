@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{ConfigThemeTzAction, ConfigThemeTzApp, FloatInput, fit_from_u8};
 use tear_host::Choice;
 

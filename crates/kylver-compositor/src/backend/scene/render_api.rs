@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Compatibility entry points for Stage B frame rendering.
 //!
 //! New callers should pass a [`super::FrameRenderRequest`] to [`StageBSceneHost::render_frame`].

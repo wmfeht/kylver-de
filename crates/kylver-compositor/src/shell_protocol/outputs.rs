@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Per-output insets, configuration and membership of pinned and floating panels.
 
 use std::time::Instant;

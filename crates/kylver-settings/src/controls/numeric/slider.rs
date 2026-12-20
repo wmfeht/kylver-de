@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::input::{Binding, NumberInput};
 use super::{
     FIELD_SLOT_WIDTH, Field, KNOB, SLIDER_WIDTH, SliderAction, SliderFieldState, SliderState,

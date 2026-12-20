@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 /// Maps an output-local logical point `(local_x, local_y)` into transformed physical framebuffer

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! DRM plane transform, logical-to-physical coordinate, hotspot, and scanout rectangle helpers.
 
 use kylver_core::Rect;

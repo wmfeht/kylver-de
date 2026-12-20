@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 use crate::compositor::{PhysicalRect, sanitize_scissor_rects};

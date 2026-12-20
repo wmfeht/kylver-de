@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Ordered, canonical wallpaper discovery for a catalog entry.
 
 use super::*;

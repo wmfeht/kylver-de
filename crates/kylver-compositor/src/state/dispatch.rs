@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure Elm reducer dispatch orchestration, tab/overview badge caching, and window metadata &
 //! size-hints synchronization on [`KylverState`].
 

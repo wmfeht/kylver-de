@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_tokens::{bundled_presets, kylver_light, tokyo_night};
 use rune::el;
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Runtime names, configured globs, and ordered mute rules.
 
 use super::*;

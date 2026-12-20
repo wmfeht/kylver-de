@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 

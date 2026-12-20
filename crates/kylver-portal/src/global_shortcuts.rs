@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! `org.freedesktop.impl.portal.GlobalShortcuts` (v1) D-Bus backend for `kylver-portal`.
 //!
 //! Allows sandboxed and native desktop applications (such as OBS push-to-talk or Discord mute) to

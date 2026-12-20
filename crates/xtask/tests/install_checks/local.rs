@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 pub(crate) fn binaries(sb: &Sandbox) {
@@ -13,6 +15,7 @@ pub(crate) fn binaries(sb: &Sandbox) {
 
 pub(crate) fn assets(sb: &Sandbox) {
     let kylver_data = sb.data_home.join("kylver");
+    assert_licenses(&kylver_data.join("licenses"));
     assert_files(
         &kylver_data,
         &[

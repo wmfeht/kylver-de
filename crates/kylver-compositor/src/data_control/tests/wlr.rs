@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 // Raw `wayland-client` object data for testing `zwlr_data_control_manager_v1` wire protocol

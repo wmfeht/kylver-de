@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Settings page views for all sixteen Kylver configuration domains.
 
 pub mod about;

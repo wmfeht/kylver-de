@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 mod kit_scrollbar;
 mod local_box;
 mod settings_state;

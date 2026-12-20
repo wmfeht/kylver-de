@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! `notify` (`inotify`) file & directory watcher with ancestor fallback and async debouncing.
 //!
 //! Watching parent directories (or nearest existing ancestors) rather than individual inodes ensures

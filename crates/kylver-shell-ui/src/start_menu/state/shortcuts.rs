@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Ctrl shortcuts for pinned slots and menu commands, including physical-key fallbacks.
 
 use kylver_services::launcher::{LauncherActionKind, MenuKind};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_core::{CompositorState, TabStripSpec, WindowId, WindowPose, WindowState};
 use std::collections::BTreeSet;
 use tear_host::Failure;

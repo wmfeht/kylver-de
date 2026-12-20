@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Synthetic wheel and swipe events fed through the normal Smithay input path.
 
 use smithay::backend::input::{

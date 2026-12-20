@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Keeps a monitor arrangement intact when one output's logical size changes.
 //!
 //! Changing an output's scale, mode, or rotation changes its logical size while its top-left

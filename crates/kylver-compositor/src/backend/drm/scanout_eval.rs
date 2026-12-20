@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Multi-plane KMS direct scanout and overlay promotion evaluation, plus Wayland surface scanout
 //! metadata inspection.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{BarZone, Failure, HashSet, KylverSettingsHost, SettingsApp};
 use kylver_luau::{MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX};
 use kylver_services::ShellConfig;

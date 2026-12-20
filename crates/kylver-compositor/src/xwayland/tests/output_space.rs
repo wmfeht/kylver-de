@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::xwayland::{XWaylandOutputSpace, XWaylandOutputSpec, output_space::x11_rects_overlap};
 use kylver_core::{OutputId, Rect};
 use smithay::utils::{Logical, Rectangle};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 mod invariants;
 
 use kylver_core::{

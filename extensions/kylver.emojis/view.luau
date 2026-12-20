@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.emojis/view.luau
 -- Pure declarative ViewNode builders for the 480px framed-card Emoji Picker modal
 -- and optional compact bar icon button.
@@ -311,7 +313,7 @@ function View.render_modal(state: EmojiState, modal_ctx: any, layout: Layout): V
 	local copy_hint = if cur ~= nil then "Enter copy · " else ""
 	local tab_hint = if layout.short_hint then "" else "Tab category · "
 	local escape_hint = if has_query then "Esc clear" else "Esc close"
-	local footer_container = if layout.stack_footer then ui.col else ui.row
+	local footer_container: typeof(ui.col) = if layout.stack_footer then ui.col else ui.row
 	local footer = footer_container({
 		key = "emoji-footer",
 		width = inner_w,

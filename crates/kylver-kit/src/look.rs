@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Kylver visual look bundle (`KylverLook`) mapping [`kylver_tokens::SemanticTokens`] onto
 //! `rune_kit::Kit`, linear-light [`rune::Color`] tokens, font [`Families`], [`Transparency`], and
 //! [`SurfaceEffects`].

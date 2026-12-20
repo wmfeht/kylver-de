@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! CSD/SSD negotiation policy, semantic SSD metrics, frame insets, and per-window decoration
 //! specifications.
 

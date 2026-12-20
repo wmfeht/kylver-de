@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{DecodeError, Decoded, Item, add_plan_bytes, is_i64, is_whole, json::JsonDecoder};
 use crate::sync_plan::{
     MAX_APPEND_ARRAYS, MAX_CONTENT_BYTES, MAX_INI_ENTRIES, ManagedBlockPlacement, SyncOp,

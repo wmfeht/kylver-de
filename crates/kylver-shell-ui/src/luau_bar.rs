@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Luau status bar extension composer ([`LuauBarExtensions`]) and standalone 5-zone
 //! [`LuauStatusBar`] component.
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Stateful pixel tests: reuse the same blitter across format and GPU reset transitions.
 use super::super::{CaptureBlitPlan, CaptureBlitStrategy, DmabufCaptureBlitter};
 use super::pixels::{self, read_raw_texture_bytes};

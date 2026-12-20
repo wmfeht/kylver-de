@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Device objects shared across regions, per-format pipelines and scratch storage.
 use super::plan::BlurUniforms;
 use super::{

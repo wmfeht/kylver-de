@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Shared service state and replies for the indicator extension.
 
 use kylver_luau::{HostError, HostResult, ServiceDomain, TimerSpec};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! GPU-free Rune lock screen UI built strictly with [`rune::El`], [`kylver_kit::KylverLook`],
 //! and [`kylver_kit::panel_ui`].
 //!

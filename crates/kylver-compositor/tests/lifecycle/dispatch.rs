@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Typed event handlers for the lifecycle test clients.
 
 use wayland_client::{Proxy, QueueHandle, protocol::wl_registry};

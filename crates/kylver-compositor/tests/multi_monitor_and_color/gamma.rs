@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn make_memfd_with_bytes(name: &str, bytes: &[u8]) -> OwnedFd {

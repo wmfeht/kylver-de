@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Normalize, match, and deliver an incoming notification.
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};

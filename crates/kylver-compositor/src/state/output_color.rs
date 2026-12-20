@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Per-output hardware CRTC gamma control, Gamma <-> Night Light color policy arbitration, and
 //! Night Light ramp/command synchronization on [`KylverState`].
 

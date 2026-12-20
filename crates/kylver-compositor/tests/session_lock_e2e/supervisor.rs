@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Real `kylver-shell --locker` process and its manually driven Wayland server.
 
 use std::{

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Multi-finger touchpad gesture arbitration (compositor workspace/overview swipes and
 //! `zwp_pointer_gestures_v1` client swipe/pinch/hold forwarding) on [`KylverState`].
 

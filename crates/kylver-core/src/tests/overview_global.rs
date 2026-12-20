@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn two_outputs() -> (CompositorState, [WindowId; 4]) {

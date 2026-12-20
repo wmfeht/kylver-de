@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Deterministic settings state and observation of recorded host calls.
 
 use kylver_luau::KeybindOverrides;

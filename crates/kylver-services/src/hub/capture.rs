@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_protocol::ipc::{CaptureEventPayload, CaptureStatusSnapshot};
 use serde::{Deserialize, Serialize};
 use std::path::Path;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Isolated headless unit & rendering tests for `kylver-settings` driven by
 //! [`InMemorySettingsHost`] and GPU-free [`CpuPanelRuntime`].
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn assert_configuration(effects: &[Effect], id: WindowId, size: Size, activated: bool) {

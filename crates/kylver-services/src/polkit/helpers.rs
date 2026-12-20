@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::fmt;
 use std::path::Path;
 use std::process::Stdio;

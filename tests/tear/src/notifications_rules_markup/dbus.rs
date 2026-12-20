@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::DbusHintCase;
 use kylver_services::notifications::{NotificationUrgency, ParsedDbusHints, parse_dbus_hints};
 use std::collections::HashMap;

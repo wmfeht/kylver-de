@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn themes_with_active_custom() -> Vec<Value> {

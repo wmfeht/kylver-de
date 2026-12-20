@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! CPU-only coverage for region construction, geometry and kernel weights.
 use super::super::plan::compute_gaussian_taps;
 use super::super::{compute_scissor_rect, logical_rect_to_physical_transformed};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Service lifecycle, shared state, and access to individual desktop services.
 
 use std::future::Future;

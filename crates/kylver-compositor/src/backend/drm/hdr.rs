@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! DRM/KMS HDR subsystem: static metadata packing (`metadata`), connector/CRTC/plane atomic
 //! helpers and [`DrmHdrController`] (`props`), synchronous multi-head validator (`validator`),
 //! and unified modeset / steady-state atomic commit helpers (`commit`).

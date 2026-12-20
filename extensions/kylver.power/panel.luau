@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.power/panel.luau
 -- Battery telemetry, 24h usage canvas chart, and power profile selector panel.
 

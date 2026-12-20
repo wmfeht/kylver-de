@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 mod blits;
 mod dmabuf;
 mod hdr;

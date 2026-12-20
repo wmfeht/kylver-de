@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! HDR calibration controls and section re-exports on the Displays & Color page.
 
 use std::borrow::Cow;

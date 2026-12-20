@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use mlua::{Lua, Table, Value};
 
 /// Registers the ergonomic `ui` table of declarative node constructors in a Luau VM.

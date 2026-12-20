@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Sparse TOML theme overrides, layered system/user config loading, and atomic [`ThemeStore`]
 //! reloads.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Snapshot image validation, thumbnail sizing and encoding.
 use crate::dmabuf_pool::compute_frame_geometry;
 use image::{ImageFormat, RgbaImage, imageops};

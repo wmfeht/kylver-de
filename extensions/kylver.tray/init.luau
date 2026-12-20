@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.tray
 -- StatusNotifierItem system tray bar strip and DBusMenu / Manage Tray dropdown panel.
 
@@ -317,7 +319,7 @@ function M.init(ctx: InitCtx): TrayState
 	}
 
 	shell.on("bar.unmounted")
-	pcall(shell.tray.on_change)
+	pcall(shell.tray.on_change, nil)
 	refresh_items(state)
 	return state
 end

@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.capture
 -- Native Kylver screen & video capture bar widget + quick-controls popup panel.
 --
@@ -130,7 +132,7 @@ end
 local function sync_recording_timer(state: CaptureState)
 	if state.recording then
 		if state.tick_timer_id == nil then
-			local ok, tid = pcall(shell.timer.every_ms, 1000, TICK_TOPIC)
+			local ok, tid = pcall(shell.timer.every_ms, 1000, TICK_TOPIC, nil)
 			if ok and type(tid) == "string" then
 				state.tick_timer_id = tid
 			end
@@ -175,7 +177,7 @@ local function apply_capture_payload(state: CaptureState, payload: any): boolean
 	if not recording_mic(state) then
 		state.mic_level = 0
 	elseif not had_mic then
-		local ok, peak = pcall(shell.pipewire.peak_level)
+		local ok, peak = pcall(shell.pipewire.peak_level, nil)
 		state.mic_level = if ok then mic_level(peak) else 0
 	end
 	return true
@@ -214,10 +216,10 @@ function M.init(ctx: InitCtx): CaptureState
 		destroyed = false,
 	}
 
-	pcall(shell.capture.on_change)
-	pcall(shell.capture.on_event)
-	pcall(shell.pipewire.on_change)
-	pcall(shell.ipc.register, EXT_ID)
+	pcall(shell.capture.on_change, nil)
+	pcall(shell.capture.on_event, nil)
+	pcall(shell.pipewire.on_change, nil)
+	pcall(shell.ipc.register, EXT_ID, nil)
 	refresh_capture_status(state)
 	return state
 end
@@ -736,6 +738,11 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 	}, children)
 end
 
+local function open_overlay(mode: string)
+	local opts: { mode: string? } = { mode = mode }
+	pcall(shell.capture.open_overlay, opts)
+end
+
 function M.on_action(state: CaptureState, action_id: string, payload: JsonValue)
 	if state.destroyed then
 		return
@@ -749,19 +756,20 @@ function M.on_action(state: CaptureState, action_id: string, payload: JsonValue)
 	elseif action_id == "open_overlay_screenshot" then
 		state.panel_open = false
 		pcall(shell.ui.close_panel, EXT_ID)
-		pcall(shell.capture.open_overlay, { mode = "screenshot" })
+		open_overlay("screenshot")
 	elseif action_id == "open_overlay_video" and not state.recording then
 		state.panel_open = false
 		pcall(shell.ui.close_panel, EXT_ID)
-		pcall(shell.capture.open_overlay, { mode = "video" })
+		open_overlay("video")
 	elseif action_id == "screenshot_fullscreen" then
 		state.panel_open = false
 		pcall(shell.ui.close_panel, EXT_ID)
-		pcall(shell.capture.screenshot, {
+		local opts: ScreenshotOptions = {
 			target = { kind = "full-screen" },
 			include_cursor = false,
 			copy_to_clipboard = true,
-		})
+		}
+		pcall(shell.capture.screenshot, opts)
 	elseif action_id == "stop_recording" then
 		pcall(shell.capture.record_stop)
 	elseif action_id == "toggle_record_screen" then
@@ -770,12 +778,13 @@ function M.on_action(state: CaptureState, action_id: string, payload: JsonValue)
 		if state.recording then
 			pcall(shell.capture.record_stop)
 		else
-			pcall(shell.capture.record_start, {
+			local opts: RecordingStartOptions = {
 				target = { kind = "full-screen" },
 				include_cursor = state.include_cursor,
 				audio = state.quick_audio,
 				fps = state.quick_fps,
-			})
+			}
+			pcall(shell.capture.record_start, opts)
 		end
 	elseif action_id == "cycle_quick_audio" then
 		state.quick_audio = next_audio_mode(state.quick_audio)
@@ -783,14 +792,16 @@ function M.on_action(state: CaptureState, action_id: string, payload: JsonValue)
 		state.quick_fps = if state.quick_fps >= 60 then 30 else 60
 	elseif action_id == "open_recent" then
 		if type(p.path) == "string" and p.path ~= "" then
-			pcall(shell.capture.open_path, { path = p.path })
+			local opts: { path: string } = { path = p.path }
+			pcall(shell.capture.open_path, opts)
 		end
 	elseif action_id == "open_folder" then
 		local first = state.recent[1]
 		if first ~= nil then
-			pcall(shell.capture.open_folder, { path = first.path })
+			local opts: { path: string? } = { path = first.path }
+			pcall(shell.capture.open_folder, opts)
 		else
-			pcall(shell.capture.open_folder)
+			pcall(shell.capture.open_folder, nil)
 		end
 	elseif action_id == "panel_key" or action_id == "key" then
 		local key = if type(payload) == "table" then tostring(p.key or "") else tostring(payload or "")
@@ -801,12 +812,16 @@ function M.on_action(state: CaptureState, action_id: string, payload: JsonValue)
 	end
 end
 
+local function json_field(value: JsonValue, key: string): JsonValue
+	return if type(value) == "table" then value[key] else nil
+end
+
 function M.on_event(state: CaptureState, topic: string, payload: JsonValue): boolean
 	if state.destroyed then
 		return false
 	end
 	if topic == "capture.changed" or topic == "capture.event" then
-		if type(payload) == "table" and (payload.status ~= nil or payload.recording ~= nil) then
+		if json_field(payload, "status") ~= nil or json_field(payload, "recording") ~= nil then
 			return apply_capture_payload(state, payload)
 		end
 		return refresh_capture_status(state)
@@ -818,7 +833,7 @@ function M.on_event(state: CaptureState, topic: string, payload: JsonValue): boo
 		sync_recording_timer(state)
 		return false
 	elseif topic == "pipewire.changed" and recording_mic(state) then
-		local level = mic_level(if type(payload) == "table" then payload.mic_peak else nil)
+		local level = mic_level(json_field(payload, "mic_peak"))
 		if level ~= state.mic_level and (level == 0 or math.abs(level - state.mic_level) >= 0.03) then
 			state.mic_level = level
 			return true
@@ -834,10 +849,10 @@ function M.on_ipc(state: CaptureState, action: string, _args: { JsonValue }): Js
 	if action == "toggle" then
 		state.panel_open = not state.panel_open
 		refresh_capture_status(state)
-		pcall(shell.ui.toggle_panel, EXT_ID)
+		pcall(shell.ui.toggle_panel, EXT_ID, nil)
 		return { ok = true, open = state.panel_open }
 	elseif action == "overlay" then
-		pcall(shell.capture.open_overlay, { mode = "screenshot" })
+		open_overlay("screenshot")
 		return { ok = true }
 	elseif action == "status" then
 		return {

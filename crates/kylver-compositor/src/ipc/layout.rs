@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Workspace layout selection and conversion to plugin values.
 
 use std::collections::BTreeMap;

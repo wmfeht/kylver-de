@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Relayed launcher commands and their JSON replies.
 
 use kylver_services::launcher::ResolvedRoute;

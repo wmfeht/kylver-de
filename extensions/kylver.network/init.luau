@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.network
 -- Native NetworkManager connectivity bar indicator and Wi-Fi / VPN panel.
 
@@ -92,7 +94,7 @@ local function update_fingerprint(state: NetworkState): boolean
 	return changed
 end
 
-local function apply_access_points(state: NetworkState, raw_list: any)
+local function apply_access_points(state: NetworkState, raw_list: { WifiAccessPoint })
 	if type(raw_list) ~= "table" then
 		return
 	end
@@ -127,7 +129,7 @@ local function derive_active_vpn(vpns: { VpnConnection }): string?
 	return nil
 end
 
-local function apply_vpns(state: NetworkState, raw_list: any)
+local function apply_vpns(state: NetworkState, raw_list: { VpnConnection })
 	if type(raw_list) ~= "table" then
 		return
 	end
@@ -301,7 +303,7 @@ local function start_stats_timer(state: NetworkState)
 	if state.stats_timer_id ~= nil then
 		return
 	end
-	local ok, tid = pcall(shell.timer.every_ms, 1500, "network.stats_tick")
+	local ok, tid = pcall(shell.timer.every_ms, 1500, "network.stats_tick", nil)
 	if ok and type(tid) == "string" then
 		state.stats_timer_id = tid
 	end
@@ -551,9 +553,9 @@ function M.init(ctx: InitCtx): NetworkState
 		fingerprint = "",
 	}
 
-	pcall(shell.network.on_change)
-	pcall(shell.network.on_connectivity)
-	pcall(shell.ipc.register, EXT_ID)
+	pcall(shell.network.on_change, nil)
+	pcall(shell.network.on_connectivity, nil)
+	pcall(shell.ipc.register, EXT_ID, nil)
 	refresh_status(state)
 	return state
 end
@@ -723,13 +725,13 @@ function M.on_action(state: NetworkState, action_id: string, payload: JsonValue)
 		pcall(shell.network.set_radio, next_enabled)
 		refresh_status(state)
 	elseif action_id == "open_captive_portal" then
-		pcall(shell.network.call, "open_captive_portal")
+		pcall(shell.network.call, "open_captive_portal", nil)
 	elseif action_id == "copy_text" then
 		if type(p.text) == "string" and p.text ~= "" then
 			pcall(shell.clipboard.copy, p.text)
 			state.copied_field = if type(p.field) == "string" then p.field else nil
 			cancel_copied_timer(state)
-			local ok, tid = pcall(shell.timer.after_ms, 1500, "network.clear_copied")
+			local ok, tid = pcall(shell.timer.after_ms, 1500, "network.clear_copied", nil)
 			if ok and type(tid) == "string" then
 				state.copied_timer_id = tid
 			end

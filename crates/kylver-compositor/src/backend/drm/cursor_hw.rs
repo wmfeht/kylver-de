@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! KMS hardware cursor controller (`DrmHardwareCursor`), dumb buffer lifecycle, and legacy cursor
 //! ioctl wrappers.
 

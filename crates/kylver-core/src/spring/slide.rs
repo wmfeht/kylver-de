@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{
     MAX_TRANSITION_SLOTS, Motion, SpringReconciler, SpringScalar, TransitionSlot, WorkspaceSlide,
 };

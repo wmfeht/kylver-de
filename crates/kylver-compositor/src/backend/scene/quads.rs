@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pixel-grid snapping, native 1:1 surface quad construction, UV clipping, and subsurface tree traversal.
 
 use std::cell::Cell;

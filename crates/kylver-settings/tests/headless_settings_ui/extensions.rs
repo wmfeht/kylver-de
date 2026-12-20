@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use kylver_luau::{SettingFieldKind, SettingFieldSchema};
 use kylver_settings::{ExtensionHealth, ExtensionSettingsDescriptor};

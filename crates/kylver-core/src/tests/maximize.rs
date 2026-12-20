@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn assert_maximized_tile(state: &CompositorState, id: WindowId, rect: Rect) {

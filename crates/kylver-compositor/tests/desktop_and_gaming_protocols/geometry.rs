@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! XDG geometry clamping with CSD and synchronized subsurfaces.
 use super::fixture::{Desktop, Toplevel};
 use kylver_compositor::state::{effective_window_geometry, window_geometry_offset};

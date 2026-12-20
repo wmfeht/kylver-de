@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Bounded restart policy and state machine for XWayland.
 
 use std::{

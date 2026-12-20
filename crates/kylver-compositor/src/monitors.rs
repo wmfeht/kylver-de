@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Native monitor configuration persistence (`~/.config/kylver/monitors.toml`) and live output
 //! reconfiguration descriptors for `kylver-compositor`.
 

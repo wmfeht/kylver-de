@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Drive both ends of a socket-backed client without running a separate event loop.
 
 use super::*;

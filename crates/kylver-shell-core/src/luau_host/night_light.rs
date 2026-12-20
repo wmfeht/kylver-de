@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Night Light state, partial updates and toggle semantics.
 
 use kylver_luau::HostResult;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Sandboxed Luau VM (`mlua`), plugin manifest schemas, compositor `WindowPose` layout runtime,
 //! user workflow runtime, declarative shell extension [`ViewNode`] IR, [`HostBridge`] API,
 //! [`ExtensionManager`], and live hot-reload filesystem watchers.

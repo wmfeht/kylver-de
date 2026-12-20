@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Notification hyperlink validation.
 
 use super::MAX_URL_LEN;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 use crate::{Anchor, LayoutEffects, LayoutEngine, LayoutEvent, LayoutInput, LayoutOutput};

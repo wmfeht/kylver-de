@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Validate and apply Bluetooth adapter and device requests.
 
 use kylver_services::bluetooth::validate_bluetooth_address;

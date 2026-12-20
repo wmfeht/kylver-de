@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::{
     fs,
     os::unix::{fs::symlink, net::UnixStream},

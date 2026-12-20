@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Network settings and NetworkManager, DNS and interface metadata.
 
 use std::collections::BTreeMap;

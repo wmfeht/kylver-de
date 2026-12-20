@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::host::{HostResult, InMemorySettingsHost};
 use kylver_services::pipewire::volume_to_percent;
 use kylver_services::{AudioDevice, AudioStream, PipeWireSnapshot};

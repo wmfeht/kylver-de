@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::super::{
     CLOCK_MONOTONIC_ID, PendingPresentationFeedbacks, compute_presentation_refresh,
     mode_frame_interval, surface_content_type, surface_presentation_hint, surface_wants_async_flip,

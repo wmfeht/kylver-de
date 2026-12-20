@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{
     ClipboardHistoryInner, MAX_IMAGE_BYTES, MAX_TEXT_BYTES, SUPPORTED_IMAGE_MIMES, ServiceError,
     WATCHER_RESTART_BACKOFF, WL_COPY_TIMEOUT, WL_PASTE_TIMEOUT, decode_clipboard_text,

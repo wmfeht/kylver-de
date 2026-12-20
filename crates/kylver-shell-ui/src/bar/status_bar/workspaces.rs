@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Workspace selection, layout labels, and interactive strip.
 
 use std::collections::BTreeMap;

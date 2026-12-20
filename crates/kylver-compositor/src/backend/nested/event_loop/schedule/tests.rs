@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use std::{cell::Cell, os::unix::net::UnixStream, rc::Rc, sync::Arc};

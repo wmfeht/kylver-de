@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Display Power Management Signaling (DPMS) state machine, safe DRM connector `"DPMS"`
 //! property helpers, wake-on-input keystroke hygiene, and laptop lid-close switch policies.
 //!

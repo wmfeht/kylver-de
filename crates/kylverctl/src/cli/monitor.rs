@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Monitor commands and conversion of display units to wire values.
 
 use clap::Subcommand;

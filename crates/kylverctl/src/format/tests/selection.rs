@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_protocol::ipc::{DecorationCommand, ThemeCommand};
 use serde_json::{Value, json};
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::images::extract_image_dimensions;
 use super::{
     ClipboardEntry, ClipboardEntryType, ClipboardHistoryInner, MAX_IMAGE_BYTES, MAX_PINNED_ENTRIES,

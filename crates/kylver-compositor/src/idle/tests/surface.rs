@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::Fixture;
 use kylver_core::Action;
 use rustix::fs::{MemfdFlags, memfd_create};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Sandboxed `.luau` declarative window decoration plugin runtime and multi-root registry.
 //!
 //! Supports two authoring tiers under one `manifest.toml` (`kind = "decoration"`):

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::xwayland::{
     XSETTINGS_UNSCALED_DPI, XWaylandScaleMode, compute_xwayland_scale, xft_dpi_for_scale,
 };

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 # Maintainer: Kylver Contributors <https://github.com/wmfeht/kylver-de>
 pkgname=kylver-de
 pkgver=0.1.0
@@ -192,7 +194,4 @@ package() {
     --destdir "$pkgdir" \
     --prefix /usr \
     --repo-root "$PWD"
-  if [[ -f LICENSE ]]; then
-    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
-  fi
 }

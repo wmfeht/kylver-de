@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Deterministic overlay matching, preferring unused planes before rerouting.
 use super::{
     OverlayBlockerKind, OverlayPlaneAssignment, OverlayPlaneCaps, OverlayPromotionCandidate,

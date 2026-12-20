@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pointer and keyboard selection across the four selectable panes.
 
 use rune::{PointerPress, Tx};

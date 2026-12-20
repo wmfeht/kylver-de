@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Trusted shell observing launcher commands and hosting the overlay.
 use kylver_compositor::state::ClientState;
 use kylver_protocol::{

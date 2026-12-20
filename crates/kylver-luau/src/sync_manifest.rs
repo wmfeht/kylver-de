@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Manifest schema (`manifest.toml`) and static security validation for sandboxed `.luau`
 //! external theme & settings sync plugins (`kind = "sync"`).
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 pub(super) fn setup_outputs(state: &mut KylverState) -> (OutputId, OutputId) {

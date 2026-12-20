@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Side effects emitted by the pure compositor reducer for the host compositor to execute.
 
 use crate::action::{AudioAction, BrightnessAction, MediaAction, NotificationAction};

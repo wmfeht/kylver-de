@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Mirror Smithay text-input serials and acknowledge focused client commits.
 use super::{ImeState, KylverState, clear_ime_popups};
 use crate::focus::FocusTarget;

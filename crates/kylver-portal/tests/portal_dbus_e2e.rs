@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Isolated private-bus end-to-end integration tests for `kylver-portal`.
 //!
 //! Spawns an ephemeral `dbus-daemon` bound to a temporary Unix domain socket inside a `0o700`

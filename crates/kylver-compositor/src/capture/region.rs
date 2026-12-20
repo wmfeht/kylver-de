@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Native capture bounds and output-local screencopy scaling.
 
 use crate::{backend::scene::OutputRenderTargetSpec, output_registry::ManagedOutput};

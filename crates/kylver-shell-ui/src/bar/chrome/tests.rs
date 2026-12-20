@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use rune::{Cx, Env, FontSmoothing, Runtime, row};
 
 use super::*;

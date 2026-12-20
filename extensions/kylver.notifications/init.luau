@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.notifications
 -- Native Notification Center bar bell widget and popup history panel.
 
@@ -324,8 +326,8 @@ function M.init(ctx: InitCtx): NotificationsState
 		destroyed = false,
 	}
 
-	pcall(shell.notifications.on_change)
-	pcall(shell.ipc.register, EXT_ID)
+	pcall(shell.notifications.on_change, nil)
+	pcall(shell.ipc.register, EXT_ID, nil)
 	refresh_all(state)
 	return state
 end
@@ -506,7 +508,7 @@ function M.on_ipc(state: NotificationsState, action: string, args: { JsonValue }
 		else
 			state.panel_open = false
 		end
-		pcall(shell.ui.toggle_panel, EXT_ID)
+		pcall(shell.ui.toggle_panel, EXT_ID, nil)
 		return { ok = true, open = state.panel_open }
 	elseif action == "toggle_dnd" then
 		set_dnd_state(state, nil)

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::ServiceError;
 use kylver_luau::SyncOp;
 use kylver_tokens::XdgEnv;

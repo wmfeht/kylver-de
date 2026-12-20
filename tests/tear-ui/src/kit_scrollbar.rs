@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 mod checks;
 use kylver_kit::{KylverLook, ScrollBar, ScrollBarLook, ScrollBarMode};
 use rune::{Cx, El, Env, Runtime, ScrollPos, col};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! DRM CRTC gamma LUT controller (`GAMMA_LUT` blob / legacy `set_gamma`) and Night Light CTM sync.
 
 use std::{collections::HashSet, io};

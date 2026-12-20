@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::os::fd::BorrowedFd;

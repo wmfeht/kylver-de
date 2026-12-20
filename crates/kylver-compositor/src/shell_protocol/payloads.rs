@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Bounded transfer of snapshots, catalogs and shell replies across Wayland.
 
 use std::{

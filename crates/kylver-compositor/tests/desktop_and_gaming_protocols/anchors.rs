@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Floating resize while the client still displays the pre-grab buffer.
 
 use super::fixture::{Desktop, Toplevel};

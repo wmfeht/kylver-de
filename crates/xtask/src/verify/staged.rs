@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::plugins::{PluginKind, SyncManifestAssets, merge_plugins, parse_sync_manifest_assets};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Translate display and night-light settings into ordered compositor commands.
 
 use kylver_protocol::ipc::{MonitorCommand, NightLightCommand, OutputSummary};

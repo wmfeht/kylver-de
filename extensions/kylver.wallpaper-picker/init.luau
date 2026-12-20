@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.wallpaper-picker/init.luau
 -- Standalone modal Wallpaper Picker with widescreen 16:9 spring coverflow carousel.
 
@@ -48,7 +50,7 @@ local function schedule_fallback_timer(state: WallpaperPickerState)
 	if state.fallback_timer_id ~= nil then
 		return
 	end
-	local ok, tid = pcall(shell.timer.after_ms, THUMB_FALLBACK_DELAY_MS, THUMB_FALLBACK_TOPIC)
+	local ok, tid = pcall(shell.timer.after_ms, THUMB_FALLBACK_DELAY_MS, THUMB_FALLBACK_TOPIC, nil)
 	if ok and type(tid) == "string" and tid ~= "" then
 		state.fallback_timer_id = tid
 	else
@@ -63,7 +65,7 @@ local function resolve_diffuse_backdrop(cfg: any): boolean
 	return true
 end
 
-local function normalize_wallpapers(raw: any): { WallpaperEntry }
+local function normalize_wallpapers(raw: { BackgroundEntry }): { WallpaperEntry }
 	local out: { WallpaperEntry } = {}
 	if type(raw) ~= "table" then
 		return out
@@ -90,7 +92,7 @@ local function normalize_wallpapers(raw: any): { WallpaperEntry }
 	return out
 end
 
-local function fetch_wallpapers(opts: { [string]: any }): { WallpaperEntry }
+local function fetch_wallpapers(opts: BackgroundsOpts): { WallpaperEntry }
 	local ok, result = pcall(shell.theme.backgrounds, opts)
 	if ok then
 		return normalize_wallpapers(result)
@@ -200,7 +202,7 @@ function M.init(ctx: any): WallpaperPickerState
 	shell.on("theme.thumbnail_ready")
 	shell.on(THUMB_FALLBACK_TOPIC)
 
-	local opts: { [string]: any } = {}
+	local opts: BackgroundsOpts = {}
 	local wallpapers = fetch_wallpapers(opts)
 	return {
 		wallpapers = wallpapers,
@@ -220,7 +222,7 @@ function M.on_config_changed(state: WallpaperPickerState, new_config: any)
 end
 
 function M.on_open(state: WallpaperPickerState, args: any, _modal_ctx: any): any
-	local opts: { [string]: any } = {}
+	local opts: BackgroundsOpts = {}
 	if type(args) == "table" then
 		if type(args.theme) == "string" and args.theme ~= "" then
 			opts.theme = args.theme
@@ -299,7 +301,7 @@ end
 
 function M.on_action(state: WallpaperPickerState, action_id: string, payload: any)
 	if action_id == "toggle_modal" then
-		pcall(shell.ui.toggle_modal, MODAL_ID)
+		pcall(shell.ui.toggle_modal, MODAL_ID, nil, nil)
 		return
 	elseif action_id == "close_picker" then
 		pcall(shell.ui.close_modal, MODAL_ID, "escape")

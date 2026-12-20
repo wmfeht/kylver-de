@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Compiles a [`ResolvedDecoration`] into Rune GPU [`Instance`] records (plus optional
 //! [`GradientRingEffect`] payloads for angled/conic/multi-stop gradient borders), choosing
 //! automatically between the zero-churn **9-slice fast path** and the **full-frame path**.

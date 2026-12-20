@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Persistent external theme & settings sync configuration (`~/.config/kylver/sync.toml`).
 
 use std::collections::{BTreeMap, HashSet};

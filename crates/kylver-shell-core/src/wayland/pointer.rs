@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pointer focus, buttons, and frame-batched scroll deltas.
 
 use rune::PointerButton;

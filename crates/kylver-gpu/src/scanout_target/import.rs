@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Import a validated scanout descriptor and hand ownership to wgpu-hal.
 use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd};
 use std::sync::atomic::AtomicBool;

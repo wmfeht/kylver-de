@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_luau::{ManifestSource, SettingFieldSchema, SyncCategory, SyncDefaultMode, SyncPlugin};
 use kylver_protocol::ipc::{
     SyncStatusSnapshot, SyncTargetMode, SyncTargetState, SyncTargetSummary,

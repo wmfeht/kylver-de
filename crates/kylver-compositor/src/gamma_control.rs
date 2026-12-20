@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Standard `zwlr_gamma_control_v1` (v1) protocol server and pure Gamma ↔ Night Light
 //! [`ColorControlArbiter`].
 //!

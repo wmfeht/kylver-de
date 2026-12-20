@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Group diagnostic checks in report order.
 
 use std::fmt::Write as _;

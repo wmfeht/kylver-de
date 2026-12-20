@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{MiscAction, MiscApp};
 use kylver_services::editor::{
     EditorTarget, prepare_editor_target, resolve_editor_command_with_env,

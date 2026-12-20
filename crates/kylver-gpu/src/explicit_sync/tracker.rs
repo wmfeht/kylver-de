@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::GpuError;
 use std::collections::VecDeque;
 

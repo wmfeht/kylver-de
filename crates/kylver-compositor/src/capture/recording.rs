@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Recording session startup, encoder selection and asynchronous shutdown.
 
 use super::{

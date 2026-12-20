@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Comprehensive unit, security, and regression tests for the WP-2 external theme sync Luau
 //! runtime (`sync_manifest`, `sync_plan`, `sync_helpers`, `sync`, and shared `ext_manifest`
 //! settings resolution).

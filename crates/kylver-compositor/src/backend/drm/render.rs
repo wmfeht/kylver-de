@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Per-tick DRM GPU maintenance, frame orchestration (Direct Scanout -> DMA-BUF composited ->
 //! CPU dumb-buffer fallback), and `GPU_LOST` recovery.
 

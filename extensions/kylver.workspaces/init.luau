@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.workspaces
 -- Native Kylver workspace strip and active layout indicator.
 
@@ -135,7 +137,7 @@ local function layout_label(layout_id: string): string
 	return LAYOUT_LABELS[key] or key
 end
 
-local function apply_workspaces_list(state: WorkspacesState, raw_list: any)
+local function apply_workspaces_list(state: WorkspacesState, raw_list: { WorkspaceSnapshot })
 	if type(raw_list) ~= "table" then
 		return
 	end
@@ -349,10 +351,14 @@ local function next_layout_id(state: WorkspacesState): string
 	return list[1]
 end
 
+local function json_field(value: JsonValue, key: string): JsonValue
+	return if type(value) == "table" then value[key] else nil
+end
+
 local function switch_to_workspace(state: WorkspacesState, ws_id: number)
 	local normalized = math.max(1, math.floor(ws_id))
 	local ok, res = pcall(shell.compositor.switch_workspace, normalized)
-	if ok and type(res) == "table" and type(res.workspaces) == "table" then
+	if ok and type(json_field(res, "workspaces")) == "table" then
 		apply_snapshot(state, res)
 		return
 	end
@@ -369,11 +375,9 @@ end
 local function cycle_active_layout(state: WorkspacesState)
 	local prev_layout = state.active_layout
 	local ok, res = pcall(shell.compositor.cycle_layout)
-	if ok and type(res) == "table" then
-		if type(res.workspaces) == "table" or type(res.active_layout) == "string" then
-			apply_snapshot(state, res)
-			return
-		end
+	if ok and (type(json_field(res, "workspaces")) == "table" or type(json_field(res, "active_layout")) == "string") then
+		apply_snapshot(state, res)
+		return
 	elseif ok and type(res) == "string" and res ~= "" then
 		state.active_layout = res
 		return
@@ -403,8 +407,8 @@ function M.init(ctx: InitCtx): WorkspacesState
 		workspaces_list = {},
 	}
 
-	pcall(shell.compositor.on_change)
-	pcall(shell.ipc.register, EXT_ID)
+	pcall(shell.compositor.on_change, nil)
+	pcall(shell.ipc.register, EXT_ID, nil)
 	refresh_compositor(state)
 	return state
 end

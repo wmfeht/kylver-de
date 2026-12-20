@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Night Light commands and schedule, temperature and coordinate parsing.
 
 use clap::{Subcommand, ValueEnum};

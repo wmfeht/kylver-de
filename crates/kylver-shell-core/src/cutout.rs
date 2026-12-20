@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Hardware display cutout / notch metadata loader (`/usr/share/kylver/display-cutouts.json`).
 //!
 //! On laptops with a top-center camera notch, the status bar raises its thickness to at least

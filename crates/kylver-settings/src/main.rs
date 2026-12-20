@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Standalone GPU-free Kylver Desktop Settings binary (`kylver-settings`).
 
 use clap::Parser;

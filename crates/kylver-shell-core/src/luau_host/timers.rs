@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Wall-clock and virtual timers, including ownership checks and task cleanup.
 
 use std::collections::HashMap;

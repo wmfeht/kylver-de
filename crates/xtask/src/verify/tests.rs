@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::archive::{ArchiveEntry, is_valid_arch_pkginfo_pkgver, parse_tar_tv_line};
 use super::json::validate_non_empty_json_container;
 use super::plugins::parse_sync_manifest_assets;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Window presentation mode transitions: floating, fullscreen, and maximize.
 
 use crate::geometry::{Rect, WindowId, WindowSizeHints};

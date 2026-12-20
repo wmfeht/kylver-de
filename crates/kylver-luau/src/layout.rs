@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Sandboxed Luau compositor layout plugin runtime and multi-root registry.
 //!
 //! Supports both stateless `compute(ctx)` plugins and stateful per-workspace plugins exporting

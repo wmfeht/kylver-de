@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.network/panel.luau
 -- NetworkManager connectivity indicator and Wi-Fi panel ViewNode builders.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Offline regressions for Bluetooth discovery, device actions and battery badges.
 
 use kylver_shell_core::BarEdge;

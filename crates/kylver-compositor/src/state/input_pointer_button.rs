@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pointer button press/release routing across lock screen, overview, interactive grabs, shell
 //! panels, tabbed windows, and Wayland seat delivery on [`KylverState`].
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Page 4: Notifications — live `org.freedesktop.Notifications` D-Bus status badge & DND toggle,
 //! test notification trigger, toast anchor/decks/limits/width, expiry timeouts, behavior toggles,
 //! history limit, and clickable muted-app unmute pills.

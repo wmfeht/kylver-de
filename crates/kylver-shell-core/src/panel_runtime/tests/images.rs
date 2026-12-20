@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_protocol::shm_ring::{PanelGlassSpec, RING_VERSION_IMAGES, ShmRingReader};
 use rune::{Pixels, SurfaceFit, el};
 

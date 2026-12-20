@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use rune::{TextEdit, TextStyle, TouchPhase, col, text_input};
 use std::os::unix::net::UnixStream;

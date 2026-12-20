@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Injectable external command runners (`systemctl --user` and `cargo build`) for hermetic
 //! testing without touching a live systemd session or recompiling binaries during tests.
 

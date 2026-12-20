@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn assert_slide_order(visible: &[ReconciledWindow], outgoing: WindowId, incoming: WindowId) {

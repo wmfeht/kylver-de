@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Non-blocking explicit synchronization semaphore and fence pool for Vulkan (`ash`) + `wgpu`.
 //!
 //! Manages a bounded ring of reusable binary `VkSemaphore`s (with

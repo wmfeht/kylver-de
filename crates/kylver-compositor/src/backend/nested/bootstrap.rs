@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Start the host window, GPU and session, with ordered cleanup on startup and loop failure.
 
 use super::{

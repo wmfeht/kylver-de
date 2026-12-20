@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! `org.freedesktop.impl.portal.Screenshot` (v2) D-Bus backend for `kylver-portal`.
 //!
 //! Implements both `Screenshot` (non-interactive one-shot Wayland capture + interactive compositor

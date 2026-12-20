@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::{
     io::{Seek as _, Write as _},
     os::fd::AsFd as _,

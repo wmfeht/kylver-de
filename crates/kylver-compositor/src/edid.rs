@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure safe-Rust EDID v1.3 / v1.4 base-block and CTA-861 extension parser.
 //!
 //! Extracts manufacturer PNP ID, product name (`0xFC`), serial string (`0xFF`), alphanumeric ASCII

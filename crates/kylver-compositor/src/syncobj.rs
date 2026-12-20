@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Explicit synchronization (`wp_linux_drm_syncobj_manager_v1`) and Vulkan-driven
 //! `zwp_linux_dmabuf_v1` format/feedback helpers.
 //!

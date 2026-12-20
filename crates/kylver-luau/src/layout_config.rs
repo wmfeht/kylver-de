@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Persistent per-workspace layout selection (`~/.config/kylver/layouts.toml`) with atomic saves
 //! and safe normalization.
 

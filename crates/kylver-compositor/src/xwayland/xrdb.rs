@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Best-effort publication of Xft.dpi without blocking the compositor.
 
 use std::{

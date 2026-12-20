@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 mod clipboard_history;
 mod compositor_core;
 mod config_theme_tz;

@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.indicators/night_light.luau
 -- Revealable Night Light indicator wired to native `shell.compositor` C03 Night Light API & `nightlight` IPC.
 
@@ -184,8 +186,8 @@ function M.init(): SubState
 		effective_kelvin = DEFAULT_DAY_KELVIN,
 		target_night_kelvin = DEFAULT_WARM_KELVIN,
 	}
-	pcall(shell.compositor.on_change)
-	pcall(shell.on, "monitor.changed")
+	pcall(shell.compositor.on_change, nil)
+	pcall(shell.on, "monitor.changed", nil)
 	M.refresh(sub)
 	return sub
 end
@@ -267,9 +269,9 @@ function M.on_ipc(sub: SubState, action: string, args: { JsonValue }): JsonValue
 				enabled = true,
 				temperature_k = kelvin,
 			}
-			ok, res = pcall(shell.compositor.set_night_light, patch)
+			ok, res = pcall(shell.compositor.set_night_light, patch, nil)
 		else
-			ok, res = pcall(shell.compositor.set_night_light, true)
+			ok, res = pcall(shell.compositor.set_night_light, true, nil)
 		end
 		if ok and type(res) == "table" and (type(res.enabled) == "boolean" or type(res.active) == "boolean") then
 			apply_night_light_table(sub, res)
@@ -286,7 +288,7 @@ function M.on_ipc(sub: SubState, action: string, args: { JsonValue }): JsonValue
 			end
 		end
 	elseif action == "off" or action == "disable" then
-		local ok, res: any = pcall(shell.compositor.set_night_light, false)
+		local ok, res: any = pcall(shell.compositor.set_night_light, false, nil)
 		if ok and type(res) == "table" and (type(res.enabled) == "boolean" or type(res.active) == "boolean") then
 			apply_night_light_table(sub, res)
 		elseif ok then

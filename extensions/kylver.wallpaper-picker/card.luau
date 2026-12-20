@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.wallpaper-picker/card.luau
 -- Full-bleed 16:9 cover-fit wallpaper card with minimal active (✓) badge.
 
@@ -19,7 +21,7 @@ export type WallpaperEntry = {
 export type WallpaperPickerState = {
 	wallpapers: { WallpaperEntry },
 	selected: number,
-	query_opts: { [string]: any },
+	query_opts: BackgroundsOpts,
 	drag_start_index: number?,
 	last_hero_w: number,
 	diffuse_backdrop: boolean,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Surface and panel lookup, lifetime tracking, and deferred notifications.
 
 use super::*;

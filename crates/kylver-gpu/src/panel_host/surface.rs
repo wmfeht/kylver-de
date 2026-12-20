@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Per-surface frame reuse, submission and compositor accessors.
 
 use std::fmt;

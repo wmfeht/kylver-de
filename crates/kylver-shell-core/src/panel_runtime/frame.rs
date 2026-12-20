@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Frame sequencing, glyph uploads, and shared ring growth.
 
 use std::os::fd::{BorrowedFd, OwnedFd};

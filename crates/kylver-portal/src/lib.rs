@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Out-of-process XDG Desktop Portal backend (`kylver-portal`) for `kylver-de`.
 //!
 //! This **Layer 4** standalone binary owns the single well-known portal backend bus name

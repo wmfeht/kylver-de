@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! In-process [`ShellAction`] reducer and overlay state coordinator for the headless harness.
 //!
 //! Replaces the Wayland compositor + `ShellHost` event loop when running bar and widget surfaces

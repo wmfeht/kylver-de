@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 /// Reads the current primary backlight status from `/sys/class/backlight`.

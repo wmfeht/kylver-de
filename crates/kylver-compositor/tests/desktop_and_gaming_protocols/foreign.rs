@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Observe the same foreign handle through creation, metadata changes and destruction.
 use super::{ForeignListObserver, ObservedForeignHandle, fixture::App};
 use kylver_compositor::{BackendKind, CompositorConfig, ShellOwnershipMode, spawn_headless};

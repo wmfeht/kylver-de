@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Visual bell pulse tracking and rate-limited `xdg_system_bell_v1::ring` handling on
 //! [`KylverState`].
 

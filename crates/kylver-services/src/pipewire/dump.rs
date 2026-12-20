@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Two-pass PipeWire dump decoding: index clients and routes before resolving nodes.
 use super::{
     AudioDevice, AudioStream, AudioStreamDirection, ParsedPwDump, PipeWireNode, ServiceError,

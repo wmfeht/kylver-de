@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Launch a compositor-owned shell on a private socket pair.
 
 use std::{

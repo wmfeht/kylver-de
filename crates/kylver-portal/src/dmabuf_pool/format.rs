@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pixel layout, checked geometry and capture format negotiation.
 use super::{PoolError, fourcc_code};
 use pipewire::spa::param::video::VideoFormat;

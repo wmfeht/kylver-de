@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Page 3: Launcher — StartMenu vs Omacast layout, PinnedLayout, open windows, max recent files,
 //! automatic/custom top inset, enhanced providers & safety controls, `pins.toml` management, and
 //! provider reload.

@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.audio
 -- Native PipeWire volume widget and mixer panel.
 
@@ -397,8 +399,8 @@ function M.init(ctx: InitCtx): AudioState
 		destroyed = false,
 	}
 
-	pcall(shell.pipewire.on_change)
-	pcall(shell.ipc.register, EXT_ID)
+	pcall(shell.pipewire.on_change, nil)
+	pcall(shell.ipc.register, EXT_ID, nil)
 	refresh_status(state)
 	return state
 end
@@ -553,7 +555,7 @@ function M.on_ipc(state: AudioState, action: string, args: { JsonValue }): JsonV
 	if action == "open" or action == "show" then
 		state.panel_open = true
 		refresh_status(state)
-		pcall(shell.ui.open_panel, EXT_ID)
+		pcall(shell.ui.open_panel, EXT_ID, nil)
 		return { ok = true, open = true }
 	elseif action == "close" or action == "hide" then
 		state.panel_open = false
@@ -564,7 +566,7 @@ function M.on_ipc(state: AudioState, action: string, args: { JsonValue }): JsonV
 		if state.panel_open then
 			refresh_status(state)
 		end
-		pcall(shell.ui.toggle_panel, EXT_ID)
+		pcall(shell.ui.toggle_panel, EXT_ID, nil)
 		return { ok = true, open = state.panel_open }
 	elseif action == "mute" then
 		local sink = Panel.default_sink(state)

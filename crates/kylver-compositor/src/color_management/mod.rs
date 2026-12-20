@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Wayland `wp_color_manager_v1` (v1–v3), RGB-only `wp_color_representation_manager_v1`, and
 //! server-only `frog_color_management_factory_v1` protocol server state.
 //!

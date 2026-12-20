@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Integration tests for the bundled `kylver.power` `--!strict` Luau extension:
 //! - Session footer strip, capability gating, and unified session confirmation delegation (`WP-07-7`)
 //! - Hardware-gated Charge Limit controls, read-only udev hint, inline error banner, and desktop

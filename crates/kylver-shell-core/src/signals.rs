@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Async-signal-safe POSIX termination signal watcher (`SIGTERM`, `SIGINT`, `SIGHUP`) for
 //! `kylver-shell`.
 //!

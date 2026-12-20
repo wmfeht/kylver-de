@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Extension search paths in override, installation and development order.
 
 use std::path::{Path, PathBuf};

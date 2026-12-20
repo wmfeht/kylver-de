@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Unicode-aware, non-recursive O(N×M) window rule matcher and 6-tier specificity ranking.
 
 use kylver_tokens::hdr::{MatchPattern, WindowHdrMatcher, WindowHdrRule};

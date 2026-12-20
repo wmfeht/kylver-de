@@ -1,5 +1,7 @@
 # kylver-de
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 An opinionated, unified Wayland desktop environment built in Rust on [Smithay](https://github.com/Smithay/smithay), Vulkan (`ash`), `wgpu`, and Rune UI.
 
 > **Status:** Stage B single-pass Vulkan/`wgpu` desktop environment implemented — bare-metal DRM/KMS + zero-copy Direct Scanout, nested `winit` + `wgpu::Surface`, and headless backends (zero GLES/EGL), in-compositor Rune SSD (`kylver-ssd`), out-of-process GPU-free Rune shell (`kylver-shell`) with sandboxed Luau extensions and frosted-glass backdrop blur, native `wgpu` screenshots/recordings/`zwlr_screencopy_v1`, and `kylverctl` D-Bus/IPC control.
@@ -149,6 +151,9 @@ In the launcher, `Ctrl+1–9` opens pinned items.
 Tooling and quality checks are managed with [mise](https://mise.jdx.dev/):
 
 ```bash
+# Install the pinned toolchain, including Luau and luau-lsp
+mise install
+
 # Run all local pre-push checks (fmt, compile, clippy, doc, headless test, deny, typos, luau-check)
 mise run check
 
@@ -166,10 +171,17 @@ mise run clippy
 mise run test
 mise run deny
 mise run typos
+mise run luau-check
 
 # Build all release binaries (kylver, kylver-shell, kylver-settings, kylverctl)
 mise run build
 ```
+
+`luau-check` compiles the bundled plugins and runs `luau-lsp analyze` with
+each plugin family's host definitions from `types/`. The standalone
+`luau-analyze` CLI cannot load these definitions. `luau-lsp.json` makes
+imports from `init.luau` resolve inside the plugin directory, as they do
+in Kylver's sandbox.
 
 ### Nested compositor benchmark
 
@@ -206,3 +218,9 @@ The table shows pooled medians and nearest-rank p95 for the client timings. Each
 Frame callbacks signal when the client may draw again. They do not measure presentation
 or input-to-photon latency. The nested event loops and host pacing affect these numbers;
 use them for nested comparisons, not bare-metal DRM performance.
+
+## License
+
+Kylver is licensed under the [MIT License](LICENSE). See
+[third-party notices](THIRD_PARTY_LICENSES.md) for bundled assets, embedded
+fonts and vendored dependencies.

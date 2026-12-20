@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Live HDR popover lifecycle, mutual exclusion, blur/A-B cleanup, and v7 request dispatch.
 
 use kylver_protocol::ipc::HdrPopoverStateSnapshot;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{
     AnimatedWindow, CompositorState, Motion, SpringReconciler, StepStatus, WindowId, WindowPose,
     should_snap_window,

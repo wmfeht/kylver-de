@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{
     AcquireSyncHandle, ExplicitSyncPool, GpuError, OwnedFd, SyncMode, VulkanHostContext,
     assert_reclaimed, dummy_fd,

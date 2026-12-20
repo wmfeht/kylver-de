@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Lock policy and routing for decoded control requests.
 
 use std::time::Duration;

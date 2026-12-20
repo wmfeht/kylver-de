@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 /// Recognized user-scoped path anchors permitted in sync plugin manifests and plans.
 const SYNC_ANCHORS: &[(&str, &str)] = &[
     ("$XDG_CONFIG_HOME/", ".config"),

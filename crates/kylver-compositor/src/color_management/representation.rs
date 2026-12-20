@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! RGB-only `wp_color_representation_manager_v1` and `wp_color_representation_surface_v1`
 //! dispatch handlers.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 // Scissor-clipped separable Gaussian frosted-glass backdrop blur, rounded-SDF glass composite,
 // and analytical rounded-rect drop shadow shaders for `kylver-gpu`.
 

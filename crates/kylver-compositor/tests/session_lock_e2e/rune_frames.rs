@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Rune lock frames and the recycled glyph-atlas regression fixtures.
 
 use std::{

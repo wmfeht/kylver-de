@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Theme presets, decoration packs, wallpapers, roundness, workspace layouts, and workflow
 //! reloading on [`KylverState`].
 

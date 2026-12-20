@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Surface association, keyboard focus and interactive X11 window requests.
 
 use super::ManagedWindow;

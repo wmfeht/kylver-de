@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure-Rust Kylver launcher providers: `.desktop` application scanner, open windows, XDG
 //! `recently-used.xbel`, persistent `pins.toml`, built-in menu tree, multi-tier ranked search,
 //! and detached launching.

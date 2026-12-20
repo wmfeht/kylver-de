@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.polkit/init.luau
 -- Native PolicyKit1 authentication modal and LUKS encrypted drive unlock dialog.
 --
@@ -116,7 +118,7 @@ end
 -- Prompt Parsing & State Sync
 --------------------------------------------------------------------------------
 
-local function parse_identities(raw: any): { PolkitIdentityItem }
+local function parse_identities(raw: { string | JsonObject }?): { PolkitIdentityItem }
 	local out: { PolkitIdentityItem } = {}
 	if type(raw) ~= "table" then
 		return out
@@ -597,8 +599,8 @@ end
 --------------------------------------------------------------------------------
 
 function M.init(_ctx: any): PolkitState
-	pcall(shell.polkit.on_change)
-	pcall(shell.ipc.register, "polkit")
+	pcall(shell.polkit.on_change, nil)
+	pcall(shell.ipc.register, "polkit", nil)
 	return {
 		mode = "polkit",
 		opened = false,
@@ -884,11 +886,11 @@ function M.on_ipc(state: PolkitState, action: string, args: any): any
 			device = device,
 			label = label,
 			cookie = trim(cookie_res),
-		})
+		}, nil)
 		return "ok"
 	elseif action == "open" then
 		local open_args = if type(args) == "table" and type(args[1]) == "table" then args[1] else nil
-		pcall(shell.ui.open_modal, MODAL_ID, open_args)
+		pcall(shell.ui.open_modal, MODAL_ID, open_args, nil)
 		return "ok"
 	end
 	return "error: unknown action '" .. action .. "'"
@@ -1241,7 +1243,7 @@ function M.render_modal(state: PolkitState, modal_ctx: any): any
 
 	-- Give shortcuts their own line when they would compete with the actions.
 	local stacked = multi_user or inner_width < 350 * (ctx.font_scale or 1)
-	local footer_container = if stacked then ui.col else ui.row
+	local footer_container: typeof(ui.col) = if stacked then ui.col else ui.row
 	local footer = footer_container({
 		key = "polkit-footer",
 		width = inner_width,

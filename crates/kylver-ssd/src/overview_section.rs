@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! CPU-side Rune overview section divider header and empty-workspace inline hint compiler helpers.
 //!
 //! Renders the unfiltered multi-workspace overview divider headers (`WORKSPACE 1`,

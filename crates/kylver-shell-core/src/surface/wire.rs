@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_protocol::wayland::client::kylver_shell_manager_v1::{
     DpmsMode as ProtocolDpmsMode, Edge as ProtocolEdge,
     KeyboardInteractivity as ProtocolKeyboardInteractivity, PanelLayer as ProtocolPanelLayer,

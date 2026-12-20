@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Multi-output topology, workspace-to-output ownership, and output geometry helpers on
 //! [`CompositorState`].
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Shared surface color-description, representation, and double-buffered Wayland cached state
 //! types consumed by `wp_color_management_v1`, `wp_color_representation_v1`,
 //! `frog_color_management_v1`, and the compositor scene pipeline.

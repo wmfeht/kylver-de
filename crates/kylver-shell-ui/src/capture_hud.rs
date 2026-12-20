@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Click-through active-recording border HUD (`panel_id = "capture-hud"`).
 //!
 //! Mounted on `SurfaceLayer::Overlay` with `PanelRole::Hud` (strictly click-through in

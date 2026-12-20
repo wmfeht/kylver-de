@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Frozen-frame screenshot capture backdrop management, rendering, and readback.
 
 use std::collections::HashMap;

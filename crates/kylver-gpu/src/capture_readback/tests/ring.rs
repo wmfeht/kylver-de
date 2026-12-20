@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Readback ring fixtures and state assertions.
 use super::super::{CaptureReadbackResult, CaptureSlotTicket};
 use super::{AsyncCaptureReadback, CaptureCropRect, GpuError, VulkanHostContext};

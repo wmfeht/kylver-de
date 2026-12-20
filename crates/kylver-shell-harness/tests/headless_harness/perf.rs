@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Layout and legibility of the opt-in performance widget with Rune's embedded fonts.
 
 use kylver_services::{BarLayoutConfig, BarZone};

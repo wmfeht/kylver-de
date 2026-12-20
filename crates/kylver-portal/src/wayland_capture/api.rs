@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Public capture requests, session events and errors.
 use thiserror::Error;
 

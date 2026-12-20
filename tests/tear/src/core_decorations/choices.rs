@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::DecoAction;
 use kylver_luau::decoration::{MINIMAL_DECORATION_ID, NEON_DECORATION_ID};
 use kylver_tokens::DEFAULT_DECORATION_ID;

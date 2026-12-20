@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn collect_image_sources<'a>(node: &'a ViewNode, out: &mut Vec<&'a str>) {

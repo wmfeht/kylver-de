@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Wayland `SeatHandler`, `TabletSeatHandler`, `SelectionHandler`, `DataDeviceHandler`,
 //! `PrimarySelectionHandler`, `ClientDndGrabHandler`, `ServerDndGrabHandler`, `ZwpTablet*`
 //! dispatch, and Smithay `delegate_*!` registrations on [`KylverState`].

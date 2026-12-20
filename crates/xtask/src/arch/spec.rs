@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Canonical Arch metadata and deterministic PKGBUILD and .SRCINFO rendering.
 
 use anyhow::{Result, bail};
@@ -207,6 +209,7 @@ impl ArchPackageSpec {
     #[must_use]
     pub fn render_pkgbuild(&self) -> String {
         let mut out = String::with_capacity(3072);
+        out.push_str("# SPDX-License-Identifier: MIT\n\n");
         out.push_str("# Maintainer: Kylver Contributors <https://github.com/wmfeht/kylver-de>\n");
         out.push_str(&format!("pkgname={}\n", self.pkgname));
         out.push_str(&format!("pkgver={}\n", self.pkgver));
@@ -388,9 +391,6 @@ package() {
     --destdir "$pkgdir" \
     --prefix /usr \
     --repo-root "$PWD"
-  if [[ -f LICENSE ]]; then
-    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
-  fi
 }
 "#;
 

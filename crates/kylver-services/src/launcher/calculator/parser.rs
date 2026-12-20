@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::MAX_RECURSION_DEPTH;
 use super::lexer::{NumberBase, Token, TokenKind};
 use std::f64::consts::{E, PI, TAU};

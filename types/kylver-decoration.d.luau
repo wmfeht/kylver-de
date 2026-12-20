@@ -1,3 +1,5 @@
+-- SPDX-License-Identifier: MIT
+
 -- Strict Luau type definitions for `kylver-de` compositor window decoration packs.
 -- Place packs in `~/.config/kylver/decorations/<name>/` with a `manifest.toml` (`kind = "decoration"`).
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! System XCursor theme loader and per-[`CursorIcon`] sprite cache (100% safe Rust, zero
 //! external cursor-parsing dependencies).
 //!

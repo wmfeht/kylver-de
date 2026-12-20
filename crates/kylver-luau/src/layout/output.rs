@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn parse_workspace_target(plugin_id: &str, value: Value) -> mlua::Result<WorkspaceTarget> {

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Built-in HDR preset definitions shared by compositor, popover, settings, and CLI.
 
 use serde::{Deserialize, Serialize};

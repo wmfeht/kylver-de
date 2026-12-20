@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Handle output hotplug and configure panel viewports.
 
 use std::time::Instant;

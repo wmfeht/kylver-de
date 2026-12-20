@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Close-triggered `"Save changes?"` modal rescue out of overview/Stash and graceful window
 //! close dispatch on [`KylverState`].
 

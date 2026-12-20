@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Responses that expose serialized compositor state.
 
 use kylver_protocol::ipc::ControlResponse;

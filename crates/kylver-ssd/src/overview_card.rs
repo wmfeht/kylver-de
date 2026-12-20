@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! CPU-side Rune uniform-square overview card frame compiler helpers.
 //!
 //! Renders the uniform `cell_size × cell_size` square card slot backdrop rendered behind every

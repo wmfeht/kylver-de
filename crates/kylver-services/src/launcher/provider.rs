@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pluggable launcher search provider trait and deterministic [`ProviderRegistry`].
 //!
 //! Built-in providers (menu tree, open windows, recent files, inline calculator, `>` command

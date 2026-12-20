@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Wayland `CompositorHandler`, `BufferHandler`, `DrmSyncobjHandler`, `ShmHandler`,
 //! `DmabufHandler`, and `WlRegion` dispatch on [`KylverState`].
 

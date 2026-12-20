@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{DbusHintCase, NotifAction, RuleSpec};
 use tear_host::Choice;
 

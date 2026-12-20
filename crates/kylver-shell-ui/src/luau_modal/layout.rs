@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Modal geometry, chrome and positioning.
 use crate::luau_renderer::RenderViewCtx;
 use kylver_kit::panel_ui::panel_card_frame_with_effects;

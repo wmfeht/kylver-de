@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Translate monitor configuration into compositor control requests.
 
 use std::path::PathBuf;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Bounded wallpaper and avatar decoding, scaling and blur.
 
 use std::collections::{HashMap, VecDeque};

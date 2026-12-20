@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_services::notifications::{
     MAX_IMAGE_DATA_DIM, MAX_THUMBNAIL_DIM, NotificationImageData, RawImageData, fit_dimensions,
     is_safe_local_file_path, validate_and_downsample_image_data,

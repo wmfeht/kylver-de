@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Strata-modeled reusable native Rune controls and layout primitives styled from
 //! [`kylver_kit::KylverLook`].
 

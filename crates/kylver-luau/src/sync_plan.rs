@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure Rust intermediate representation (`SyncContextInput`, `SyncPlan`, `SyncOp`, `ReloadAction`)
 //! and manifest-capability validation for sandboxed `.luau` external sync reducers.
 

@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.indicators/dnd.luau
 -- Revealable Do Not Disturb indicator wired to native `shell.notifications`.
 
@@ -38,7 +40,7 @@ function M.init(): SubState
 	local sub: SubState = {
 		active = false,
 	}
-	pcall(shell.notifications.on_change)
+	pcall(shell.notifications.on_change, nil)
 	M.refresh(sub)
 	return sub
 end

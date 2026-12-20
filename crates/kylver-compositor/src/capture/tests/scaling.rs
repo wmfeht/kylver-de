@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::super::{CoreSize, OutputTransform, region::OutputMapping};
 
 const FULL_HD: OutputMapping = OutputMapping {

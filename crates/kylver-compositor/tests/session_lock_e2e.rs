@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! End-to-end tests for `ext-session-lock-v1`, scene censoring, input isolation,
 //! control and screencopy lockdown, crash recovery, and the built-in shell locker.
 

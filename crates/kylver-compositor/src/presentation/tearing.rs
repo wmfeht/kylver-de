@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::state::KylverState;
 use smithay::{
     reexports::{

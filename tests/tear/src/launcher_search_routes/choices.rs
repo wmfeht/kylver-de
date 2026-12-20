@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{LauncherAction, recent, search};
 use tear_host::Choice;
 

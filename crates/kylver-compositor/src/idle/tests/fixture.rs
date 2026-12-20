@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::client::{IdleTestClient, Profile};
 use crate::state::{ClientState, KylverState};
 use kylver_core::Size;

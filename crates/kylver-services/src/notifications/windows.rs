@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Match notification invocation targets to compositor windows.
 
 use kylver_protocol::ipc::WindowSummary;

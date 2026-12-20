@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Track clipboard and primary owners across Smithay selection callbacks and XWayland.
 
 use super::*;

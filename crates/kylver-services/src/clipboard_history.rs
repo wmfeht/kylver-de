@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Native clipboard history store and Wayland `wl-paste` watcher daemon for `kylver-shell`.
 //!
 //! Storage layout (configurable root for isolated tests):

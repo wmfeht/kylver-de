@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use rune::{TextEdit, TextStyle, col, text_input};
 

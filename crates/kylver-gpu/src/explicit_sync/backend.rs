@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{
     BatchCompletion, ExportedSyncFd, GpuError, InFlightBatch, TEARDOWN_FENCE_WAIT_TIMEOUT_NS,
     TeardownMode, VulkanSyncBackend, classify_exported_sync_fd,

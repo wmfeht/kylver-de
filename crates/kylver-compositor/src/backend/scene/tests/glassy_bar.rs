@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::{os::fd::AsFd as _, path::Path};
 
 use kylver_gpu::TearingPolicy;

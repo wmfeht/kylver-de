@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Monitor configuration, night light, and full 18-variant `ControlRequest::Hdr` IPC dispatch.
 
 use kylver_core::WindowId;

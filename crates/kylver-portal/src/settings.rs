@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Standards-compliant `org.freedesktop.impl.portal.Settings` (v1) backend for `kylver-portal`.
 //!
 //! Serves XDG Desktop Portal appearance settings (`org.freedesktop.appearance`: `color-scheme`,

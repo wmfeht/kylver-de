@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Commit validated updates, rolling back partial changes in dependency order.
 use super::{
     ConfigError, KylverState, OutputConfigId, OutputId, OutputSummary, PlannedHeadUpdate, Resource,

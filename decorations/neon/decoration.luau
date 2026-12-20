@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 
 -- Bundled `kylver.neon` window decoration pack.
 -- Showcases rotating conic gradient borders + dual-layer outer/inner accent glow via Rune.

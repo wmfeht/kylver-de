@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Capability-gated host abstraction ([`HostBridge`]) connecting sandboxed Luau shell extensions
 //! to Kylver's native compositor, shell services, timers, and OS I/O.
 

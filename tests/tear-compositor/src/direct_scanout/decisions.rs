@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{ScanoutApp, ScanoutHost};
 use kylver_core::WindowId;
 use kylver_gpu::{

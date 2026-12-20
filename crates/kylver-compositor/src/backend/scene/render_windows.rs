@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Layer 3 managed windows, Layer 5 `xdg_popup`s, and Layer 6 XWayland override-redirect
 //! scene item emitters for Stage B frame composition.
 

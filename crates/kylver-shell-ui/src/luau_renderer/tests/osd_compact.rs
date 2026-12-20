@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Exercise the bundled OSD with theme typography independent of display scale.
 
 use std::path::PathBuf;

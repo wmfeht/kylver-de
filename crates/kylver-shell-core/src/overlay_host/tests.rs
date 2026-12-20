@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 mod fixtures;
 
 use std::time::Duration;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Luau-facing JSON shapes for service snapshots.
 
 use kylver_luau::{HostResult, ServiceDomain};

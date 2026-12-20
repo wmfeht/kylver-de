@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Input wake classification, lock-screen key suppression and standby rendering.
 
 use super::NestedInputBackend;

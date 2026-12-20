@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Per-surface commit damage extraction, hashing utilities, and `TrackedDamageElement` construction.
 
 use std::hash::{Hash as _, Hasher as _};

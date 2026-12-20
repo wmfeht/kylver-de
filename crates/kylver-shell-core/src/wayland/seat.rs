@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Bind and release input devices as seat capabilities change.
 
 use wayland_client::protocol::wl_seat;

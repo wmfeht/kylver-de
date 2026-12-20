@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{PickerError, THUMBNAIL_ROOT_DIR_NAME};
 use crate::restore_tokens::{PrivateDirError, ensure_private_dir_strict};
 use rustix::{

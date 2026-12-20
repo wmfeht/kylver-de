@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::path::PathBuf;
 
 use kylver_compositor::capture::{CaptureActionOutcome, CaptureManager, resolve_target_region};

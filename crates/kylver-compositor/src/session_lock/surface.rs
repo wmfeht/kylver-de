@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Configure tracking and commit validation for a single lock surface.
 use super::*;
 use smithay::wayland::compositor::SurfaceData;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn two_sample_bucket(buckets: &[HourlyBatteryBucket]) -> &HourlyBatteryBucket {

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Batch SHM and DMA-BUF offers until done, retaining committed values on partial updates.
 use crate::dmabuf_pool::{decode_dmabuf_dev_t, decode_dmabuf_modifiers};
 

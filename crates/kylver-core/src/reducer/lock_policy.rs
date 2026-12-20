@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Session-lock action gating, session lock/unlock transitions, DPMS, and pass-through shell /
 //! hardware actions.
 

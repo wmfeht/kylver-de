@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! XWayland (`X11`) window manager, override-redirect popup support, and bidirectional
 //! Wayland ↔ X11 clipboard bridge for Steam, Proton/DXVK games, and legacy X11 apps.
 //! The public API and Smithay XWM callbacks adapt protocol arguments to the

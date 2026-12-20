@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure, deterministic per-output damage accumulation, swapchain buffer-age ring history,
 //! output-transform projection, and Linux DRM `drm_mode_rect` serialization.
 //!

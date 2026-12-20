@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Modern Wayland screen capture protocols (`ext-image-capture-source-v1` and
 //! `ext-image-copy-capture-v1`) and Component 06 portal contract helpers.
 //!

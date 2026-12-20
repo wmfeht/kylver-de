@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure-Rust declarative window decoration intermediate representation (IR), rule cascade
 //! evaluator, sanitization caps, and built-in fallback specification.
 //!

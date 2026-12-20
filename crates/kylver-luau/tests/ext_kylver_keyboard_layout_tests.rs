@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Integration tests for the bundled `kylver.keyboard-layout` `--!strict` Luau extension
 //! (`WP-08-10`): manifest & capability validation, single-layout auto-hide & `always_show`,
 //! multi-layout XKB display & live `compositor.keyboard_layout_changed` updates, Fcitx5 IME

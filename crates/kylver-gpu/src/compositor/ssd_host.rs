@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Per-window Rune render targets, revision caching, and shared glyph atlas fan-out.
 
 use std::collections::hash_map::Entry;

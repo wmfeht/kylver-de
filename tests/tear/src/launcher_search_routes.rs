@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 mod choices;
 mod direct_routes;
 mod recent;

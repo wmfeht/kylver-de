@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Host contract and shared input validation for live settings and headless fixtures.
 
 use kylver_luau::{LockscreenKeybindPolicy, format_key_chord, validate_chord};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Semantic colors, icon aliases and font families.
 
 use kylver_kit::fonts::active_nerd_font_family;

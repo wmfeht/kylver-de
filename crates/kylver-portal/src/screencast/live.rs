@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Live capture startup and the Wayland/PipeWire event pump.
 
 use super::{

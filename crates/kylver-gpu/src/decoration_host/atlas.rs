@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use rune::text::{ATLAS_SIZE, Atlas};
 
 use crate::atlas_mirror::ATLAS_START_ROWS;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Capability-checked Luau `shell.*` API module exposed to sandboxed shell extensions.
 
 use std::{

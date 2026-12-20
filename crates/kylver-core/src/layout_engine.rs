@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pluggable layout engine trait, input/output snapshots, and built-in master-stack fallback.
 
 use std::collections::BTreeMap;

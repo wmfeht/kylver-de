@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{Path, managed_lines, safe_unquoted, terminated_lines};
 
 /// Escapes a value as a Freedesktop `.desktop` key-file `string` (layer-1 escaping):

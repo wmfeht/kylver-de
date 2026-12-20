@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use kylver_luau::NoopHostBridge;
 use kylver_services::{ServicePaths, ShellConfig};

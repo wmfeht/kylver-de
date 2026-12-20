@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Integration tests for the bundled `kylver.bluetooth` `--!strict` Luau extension
 //! (bar badge, popup panel, owned-discovery lifecycle, actions, and IPC).
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Settings page snapshots and catalog entries.
 
 use kylver_luau::KeybindCategory;

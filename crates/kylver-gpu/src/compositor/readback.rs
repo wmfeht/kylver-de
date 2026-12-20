@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Synchronous offscreen RGBA readback with padded GPU rows.
 
 use std::sync::mpsc;

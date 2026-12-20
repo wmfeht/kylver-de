@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use mlua::{Function, Lua, Table, Value};
 
 use super::ApiContext;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Screenshot/screen-recording capture action execution, shell wire-request decoding, and async
 //! completion polling on [`KylverState`].
 

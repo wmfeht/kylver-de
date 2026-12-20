@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! CPU-only Xrgb8888 fallback for compositors without Rune surfaces.
 
 use std::ops::Range;

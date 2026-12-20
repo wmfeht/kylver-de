@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 const JSON_MAX_DEPTH: usize = 64;
 
 pub(super) fn validate_emojis_json(label: &str, content: &str, errors: &mut Vec<String>) {

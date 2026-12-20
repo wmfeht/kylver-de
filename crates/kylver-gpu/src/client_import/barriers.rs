@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{ImportedClientTexture, VulkanHostContext, VulkanInteropHandles, vk};
 
 /// Builds a `VkImageMemoryBarrier` acquiring queue-family ownership of an imported DMA-BUF image

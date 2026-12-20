@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Deterministic placement and bidirectional lookup in native X11 pixel space.
 
 use kylver_core::{OutputId, Rect};

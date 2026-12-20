@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Overview keyboard command/filter mapping and workflow chord dispatch on [`KylverState`].
 
 use kylver_core::{

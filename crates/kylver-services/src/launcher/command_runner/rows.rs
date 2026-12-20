@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{CommandHistoryEntry, CommandHistoryStore};
 use crate::launcher::model::{AppBadge, DisplayRow, LauncherActionKind, MenuKind, RowSection};
 use crate::launcher::search::fuzzy_subsequence_score;

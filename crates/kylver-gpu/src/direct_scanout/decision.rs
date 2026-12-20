@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{OverlayBlockerKind, OverlayPlaneAssignment, ScanoutFormatModifier, WindowId};
 
 use std::fmt;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Advertise heads and reconcile their mode resources with registry snapshots.
 use super::{
     AdaptiveSyncState, Arc, AtomicBool, BTreeMap, BoundHead, BoundMode, Client, DisplayHandle,

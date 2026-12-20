@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn bind_clipboard(a: &mut Session, b: &mut Session) {

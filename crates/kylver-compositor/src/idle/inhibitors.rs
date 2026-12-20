@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Surface inhibitor lifetimes and reference counts.
 use super::{IdleTracker, KylverState};
 use smithay::{

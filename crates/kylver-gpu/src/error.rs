@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Error types for the `kylver-gpu` Vulkan/`wgpu` host bridge and `memfd` panel renderer.
 
 use kylver_protocol::shm_ring::ShmRingError;

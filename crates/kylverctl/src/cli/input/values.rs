@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Value parsers for the input settings shared by the device subcommands.
 
 use std::ops::RangeInclusive;

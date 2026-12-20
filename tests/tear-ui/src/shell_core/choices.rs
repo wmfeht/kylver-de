@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::ShellCoreAction;
 use kylver_shell_core::{FOCUS_PRIME_DURATION, TOOLTIP_INITIAL_DELAY, TOOLTIP_WATCHDOG_INTERVAL};
 use tear_host::Choice;

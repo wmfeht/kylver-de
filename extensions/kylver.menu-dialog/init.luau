@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.menu-dialog/init.luau
 -- Multi-mode framed utility modal supporting:
 --   1. mode = "select"      (single & multi-select, <glyph>\t<label>\t<subtext>, fuzzy filter, onChange, selectionFile/doneFile)
@@ -518,7 +520,7 @@ local function start_confirm_timer(state: DialogState)
 	if state.confirm.countdown_remaining <= 0 then
 		return
 	end
-	local ok, tid = pcall(shell.timer.every_ms, 1000, CONFIRM_TICK_TOPIC)
+	local ok, tid = pcall(shell.timer.every_ms, 1000, CONFIRM_TICK_TOPIC, nil)
 	if ok and type(tid) == "string" and tid ~= "" then
 		state.confirm.timer_id = tid
 		state.confirm_timer_active_gen = state.confirm.timer_gen
@@ -572,7 +574,7 @@ end
 -- Option, Keybinding, & Power Menu Builders
 --------------------------------------------------------------------------------
 
-local function parse_options(raw_options: any): { SelectOption }
+local function parse_options(raw_options: { string | JsonObject }?): { SelectOption }
 	local out: { SelectOption } = {}
 	if type(raw_options) ~= "table" then
 		return out
@@ -742,7 +744,7 @@ local function parse_keybinding_line(line: string, index: number): KeybindingRow
 	}
 end
 
-local function parse_structured_keybindings(items: any): { KeybindingRow }
+local function parse_structured_keybindings(items: { string | JsonObject }?): { KeybindingRow }
 	local out: { KeybindingRow } = {}
 	if type(items) ~= "table" then
 		return out
@@ -837,7 +839,7 @@ local function load_keybindings(tbl: { [string]: any }): { KeybindingRow }
 	-- Native Kylver compositor keybind catalog (zero subprocess spawns).
 	local ok, native_entries = pcall(shell.compositor.keybinds)
 	if ok and type(native_entries) == "table" then
-		local rows = parse_structured_keybindings(native_entries)
+		local rows = parse_structured_keybindings(native_entries :: { string | JsonObject })
 		sort_keybindings_by_category(rows)
 		return rows
 	end
@@ -937,12 +939,15 @@ local function parse_on_change(raw: any): { string }
 	return cmd
 end
 
+type RankedOption = { opt: SelectOption, score: number }
+type RankedKeybinding = { row: KeybindingRow, score: number }
+
 local function rebuild_filtered(state: DialogState)
 	state.first_row = 1
 	local q = string.lower(trim(state.query))
 
 	if state.mode == "select" then
-		local ranked: { { opt: SelectOption, score: number } } = {}
+		local ranked: { RankedOption } = {}
 		for _, opt in ipairs(state.options) do
 			local score = fuzzy_score(opt.search_text, q)
 			if score ~= nil then
@@ -950,7 +955,7 @@ local function rebuild_filtered(state: DialogState)
 			end
 		end
 		if q ~= "" then
-			table.sort(ranked, function(a, b)
+			table.sort(ranked, function(a: RankedOption, b: RankedOption)
 				if a.score ~= b.score then
 					return a.score < b.score
 				end
@@ -968,7 +973,7 @@ local function rebuild_filtered(state: DialogState)
 			state.selected_index = 1
 		end
 	elseif state.mode == "keybindings" then
-		local ranked_kb: { { row: KeybindingRow, score: number } } = {}
+		local ranked_kb: { RankedKeybinding } = {}
 		for _, row in ipairs(state.keybindings) do
 			local score = fuzzy_score(row.search_text, q)
 			if score ~= nil then
@@ -976,7 +981,7 @@ local function rebuild_filtered(state: DialogState)
 			end
 		end
 		if q ~= "" then
-			table.sort(ranked_kb, function(a, b)
+			table.sort(ranked_kb, function(a: RankedKeybinding, b: RankedKeybinding)
 				if a.score ~= b.score then
 					return a.score < b.score
 				end
@@ -1020,7 +1025,8 @@ local function run_on_change(state: DialogState)
 	end
 	table.insert(argv, selected_json)
 
-	local ok, res = pcall(shell.process.run, program, argv, { timeout_ms = 5000 })
+	local opts: ProcessRunOpts = { timeout_ms = 5000 }
+	local ok, res = pcall(shell.process.run, program, argv, opts)
 	if ok and type(res) == "table" and res.exit_code == 0 then
 		if type(res.stdout) == "string" and trim(res.stdout) ~= "" then
 			local decoded = json_decode(res.stdout)
@@ -1226,7 +1232,7 @@ end
 --------------------------------------------------------------------------------
 
 function M.init(_ctx: any): DialogState
-	pcall(shell.ipc.register, "menu-dialog")
+	pcall(shell.ipc.register, "menu-dialog", nil)
 	return {
 		opened = false,
 		mode = "select",
@@ -1606,7 +1612,7 @@ function M.on_ipc(state: DialogState, action: string, args: any): any
 		}
 	elseif action == "open" then
 		local open_args = if type(args) == "table" and type(args[1]) == "table" then args[1] else nil
-		pcall(shell.ui.open_modal, MODAL_ID, open_args)
+		pcall(shell.ui.open_modal, MODAL_ID, open_args, nil)
 		return "ok"
 	end
 	return "error: unknown action '" .. action .. "'"

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Detached application and file launcher helpers inheriting `WAYLAND_DISPLAY` / `DISPLAY`
 //! cleanly in 100% safe Rust.
 

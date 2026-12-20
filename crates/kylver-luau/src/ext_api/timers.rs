@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::time::{Duration, Instant};
 
 use mlua::{Function, Lua, Table};

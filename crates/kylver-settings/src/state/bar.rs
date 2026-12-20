@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_services::{
     BarBackgroundMode, BarDisplayMode, BarLayoutConfig, BarPosition, BarZone,
     primary_output_summary,

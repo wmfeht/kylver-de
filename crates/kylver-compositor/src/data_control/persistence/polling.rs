@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Drive snapshot completion, restoration, and owner loss in event-loop order.
 use super::*;
 

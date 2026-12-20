@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Hermetic integration tests for Arch Linux packaging (`packaging/arch/*` and `xtask pkg-arch`).
 //!
 //! Every test runs inside an isolated [`tempfile::TempDir`] without modifying host paths.

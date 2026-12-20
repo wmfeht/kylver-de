@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 
 local Sync = {}
 
@@ -70,11 +72,11 @@ function Sync.reduce(ctx: SyncContext): SyncPlan
 
 	local reload: { ReloadAction } = {}
 	if run_xrdb then
-		table.insert(reload, {
+		reload[#reload + 1] = {
 			kind = "command",
 			program = "xrdb",
 			args = { "-merge", ctx.paths.home .. "/.Xresources" },
-		})
+		}
 	end
 
 	return {

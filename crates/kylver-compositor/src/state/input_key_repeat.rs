@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! XKB workflow keybind candidate resolution and compositor-side key auto-repeat scheduling on
 //! [`KylverState`].
 

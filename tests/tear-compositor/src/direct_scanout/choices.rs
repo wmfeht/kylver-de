@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{BlockerKindArg, ScanoutAction};
 use tear_host::Choice;
 

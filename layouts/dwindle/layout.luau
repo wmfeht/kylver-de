@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 
 -- Bundled `kylver.dwindle` layout plugin.
 -- Recursively splits the remaining workspace region along its longer axis (BSP / Fibonacci spiral)

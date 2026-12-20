@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 mod atlas;
 
 use ash::vk;

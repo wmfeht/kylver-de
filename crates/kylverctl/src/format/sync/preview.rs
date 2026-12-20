@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Per-target file diffs, settings and reloads for a sync preview.
 
 use std::fmt::Write as _;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Unified seat focus target covering native Wayland surfaces ([`WlSurface`], `xdg_popup`s) and
 //! XWayland windows ([`X11Surface`]) so X11 clients properly receive X11 `SetInputFocus` and
 //! `WM_TAKE_FOCUS` alongside Wayland `wl_keyboard::enter`.

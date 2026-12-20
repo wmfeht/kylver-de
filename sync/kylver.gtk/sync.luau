@@ -1,10 +1,24 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 
 local Sync = {}
 
 local function hex6(color: string): string
 	local c = kylver.color.rgb(color)
 	return string.format("#%02x%02x%02x", c.r, c.g, c.b)
+end
+
+local function css_import(path: string): ManagedBlockOp
+	return {
+		kind = "managed_block",
+		path = path,
+		marker = "kylver.gtk",
+		comment = "/*",
+		placement = "top",
+		create_if_missing = false,
+		content = '@import url("kylver-colors.css");',
+	}
 end
 
 function Sync.reduce(ctx: SyncContext): SyncPlan
@@ -44,18 +58,18 @@ function Sync.reduce(ctx: SyncContext): SyncPlan
 		Settings = ini_settings,
 	}
 
-	table.insert(ops, {
+	ops[#ops + 1] = {
 		kind = "merge_ini",
 		path = "$XDG_CONFIG_HOME/gtk-3.0/settings.ini",
 		sections = ini_sections,
 		create_if_missing = true,
-	})
-	table.insert(ops, {
+	}
+	ops[#ops + 1] = {
 		kind = "merge_ini",
 		path = "$XDG_CONFIG_HOME/gtk-4.0/settings.ini",
 		sections = ini_sections,
 		create_if_missing = true,
-	})
+	}
 
 	if sync_gtk_css then
 		local accent_bg = hex6(t.surface.accent)
@@ -96,92 +110,76 @@ function Sync.reduce(ctx: SyncContext): SyncPlan
 		}
 
 		local rendered_css = kylver.template.render(ctx.templates["templates/gtk-colors.css.tmpl"], vars)
-		table.insert(ops, {
+		ops[#ops + 1] = {
 			kind = "write",
 			path = "$XDG_CONFIG_HOME/gtk-3.0/kylver-colors.css",
 			content = rendered_css,
-		})
-		table.insert(ops, {
+		}
+		ops[#ops + 1] = {
 			kind = "write",
 			path = "$XDG_CONFIG_HOME/gtk-4.0/kylver-colors.css",
 			content = rendered_css,
-		})
+		}
 
 		if inject_gtk_css then
-			table.insert(ops, {
-				kind = "managed_block",
-				path = "$XDG_CONFIG_HOME/gtk-3.0/gtk.css",
-				marker = "kylver.gtk",
-				comment = "/*",
-				placement = "top",
-				create_if_missing = false,
-				content = '@import url("kylver-colors.css");',
-			})
-			table.insert(ops, {
-				kind = "managed_block",
-				path = "$XDG_CONFIG_HOME/gtk-4.0/gtk.css",
-				marker = "kylver.gtk",
-				comment = "/*",
-				placement = "top",
-				create_if_missing = false,
-				content = '@import url("kylver-colors.css");',
-			})
+			ops[#ops + 1] = css_import("$XDG_CONFIG_HOME/gtk-3.0/gtk.css")
+			ops[#ops + 1] = css_import("$XDG_CONFIG_HOME/gtk-4.0/gtk.css")
 		end
 	end
 
 	if sync_gsettings then
-		table.insert(ops, {
+		ops[#ops + 1] = {
 			kind = "gsettings",
 			schema = "org.gnome.desktop.interface",
 			key = "color-scheme",
 			value = ctx.appearance.color_scheme,
-		})
-		table.insert(ops, {
+		}
+		ops[#ops + 1] = {
 			kind = "gsettings",
 			schema = "org.gnome.desktop.interface",
 			key = "enable-animations",
 			value = t.motion.animations_enabled,
-		})
+		}
 
 		if sync_fonts then
-			table.insert(ops, {
+			ops[#ops + 1] = {
 				kind = "gsettings",
 				schema = "org.gnome.desktop.interface",
 				key = "font-name",
 				value = sans_font,
-			})
-			table.insert(ops, {
+			}
+			ops[#ops + 1] = {
 				kind = "gsettings",
 				schema = "org.gnome.desktop.interface",
 				key = "monospace-font-name",
 				value = mono_font,
-			})
+			}
 		end
 
 		if sync_cursor then
 			if ctx.input.cursor_theme ~= "" then
-				table.insert(ops, {
+				ops[#ops + 1] = {
 					kind = "gsettings",
 					schema = "org.gnome.desktop.interface",
 					key = "cursor-theme",
 					value = ctx.input.cursor_theme,
-				})
+				}
 			end
-			table.insert(ops, {
+			ops[#ops + 1] = {
 				kind = "gsettings",
 				schema = "org.gnome.desktop.interface",
 				key = "cursor-size",
 				value = ctx.input.cursor_size,
-			})
+			}
 		end
 
 		if ctx.appearance.icon_theme ~= nil and ctx.appearance.icon_theme ~= "" then
-			table.insert(ops, {
+			ops[#ops + 1] = {
 				kind = "gsettings",
 				schema = "org.gnome.desktop.interface",
 				key = "icon-theme",
 				value = ctx.appearance.icon_theme,
-			})
+			}
 		end
 	end
 

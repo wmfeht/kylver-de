@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Set up calloop sources and manage startup, dispatch and shutdown.
 
 use std::collections::BTreeMap;

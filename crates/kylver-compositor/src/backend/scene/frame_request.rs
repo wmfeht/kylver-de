@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Destination and submission options for a Stage B frame.
 
 use super::{

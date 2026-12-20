@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! In-process `zbus` D-Bus server implementing `org.freedesktop.Notifications` (spec v1.2).
 
 use std::collections::HashMap;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_core::{Action, Rect, Size, WindowId};
 use kylver_ssd::{SsdHitZone, SsdMetrics, SsdWindowState, compute_titlebar_layout};
 use smithay::{

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Theme catalog presentation, ownership and palette derivation.
 
 use super::*;

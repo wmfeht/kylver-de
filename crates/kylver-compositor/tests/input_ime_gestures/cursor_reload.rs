@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Real input.toml reload with a deterministic multi-size Xcursor fixture.
 use crate::harness::Server;
 use kylver_compositor::cursor_theme::CursorThemeCache;

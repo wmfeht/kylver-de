@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 """Compare release Kylver and installed Hyprland under the same isolated Wayland host."""
 
 import argparse

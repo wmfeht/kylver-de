@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Zero-`unsafe` double-buffered Linux `memfd` ring for streaming CPU-rasterized Rune instances,
 //! incremental `R8` glyph atlas strips, and incremental RGBA8 `rune::render::ImageAtlas` page
 //! updates from `kylver-shell` / `kylver-settings` to `kylver`.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Slider display and drag-phase action dispatch.
 
 use kylver_kit::panel_ui::{PanelSliderSpec, panel_slider_styled_with_phase};

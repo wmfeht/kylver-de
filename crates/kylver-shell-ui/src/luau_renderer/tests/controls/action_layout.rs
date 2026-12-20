@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 fn check_action_layout(variant: ButtonVariant, width: Option<f32>, flex: Option<f32>) {

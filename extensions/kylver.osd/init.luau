@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.osd
 -- Transient bottom-center floating HUD pill for multi-domain reactive OSD
 -- feedback (speaker volume, microphone, display & keyboard brightness, XKB
@@ -257,7 +259,7 @@ local function hide_osd(state: OsdState)
 	local was_visible = state.visible
 	state.visible = false
 	if was_visible then
-		pcall(shell.ui.set_overlay, false)
+		pcall(shell.ui.set_overlay, false, nil)
 	end
 end
 
@@ -333,11 +335,11 @@ local function show_osd(state: OsdState, raw_payload: any, default_icon: string?
 
 	if not was_visible then
 		pcall(shell.ui.set_input_mode, "none")
-		pcall(shell.ui.set_overlay, true)
+		pcall(shell.ui.set_overlay, true, nil)
 	end
 
 	if timeout_ms > 0 then
-		local ok, tid = pcall(shell.timer.after_ms, timeout_ms, TOPIC_HIDE)
+		local ok, tid = pcall(shell.timer.after_ms, timeout_ms, TOPIC_HIDE, nil)
 		if ok and type(tid) == "string" and tid ~= "" then
 			state.timer_id = tid
 		end
@@ -817,13 +819,13 @@ local function seed_compositor_and_monitor(state: OsdState, raw_comp: any): bool
 end
 
 function M.init(ctx: InitCtx): OsdState
-	pcall(shell.on, "osd.*")
-	pcall(shell.pipewire.on_change)
-	pcall(shell.on, "monitor.changed")
-	pcall(shell.compositor.on_change)
-	pcall(shell.on, "compositor.keyboard_layout_changed")
-	pcall(shell.power.on_change)
-	pcall(shell.ipc.register, "osd")
+	pcall(shell.on, "osd.*", nil)
+	pcall(shell.pipewire.on_change, nil)
+	pcall(shell.on, "monitor.changed", nil)
+	pcall(shell.compositor.on_change, nil)
+	pcall(shell.on, "compositor.keyboard_layout_changed", nil)
+	pcall(shell.power.on_change, nil)
+	pcall(shell.ipc.register, "osd", nil)
 	pcall(shell.ui.set_input_mode, "none")
 
 	local cfg = normalize_config(ctx.config, nil)
@@ -876,7 +878,7 @@ function M.init(ctx: InitCtx): OsdState
 	end
 
 	if not state.trackers.brightness.hydrated then
-		local ok_bri, bri_info = pcall(shell.compositor.brightness_get)
+		local ok_bri, bri_info = pcall(shell.compositor.brightness_get, nil)
 		if ok_bri then
 			seed_display_brightness(state, bri_info)
 		end

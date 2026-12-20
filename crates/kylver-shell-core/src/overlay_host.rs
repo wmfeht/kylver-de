@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Anchored popup coordination, bar widget anchor tracking, and floating tooltip timing state
 //! machine for `kylver_shell_v1` panels.
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Atomic KMS CRTC/plane/connector property helpers, RAII property blob guard,
 //! [`DrmHdrController`], and legacy-guarded atomic CRTC/plane teardown.
 

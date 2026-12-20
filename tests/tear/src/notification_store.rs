@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 mod choices;
 
 use std::collections::BTreeSet;

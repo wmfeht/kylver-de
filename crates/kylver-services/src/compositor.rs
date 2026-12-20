@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Native Kylver compositor state snapshot adapted from `kylver_protocol::ipc::CompositorSnapshot`.
 
 use kylver_protocol::ipc::{

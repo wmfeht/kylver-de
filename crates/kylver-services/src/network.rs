@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! NetworkManager D-Bus client (`org.freedesktop.NetworkManager`), `/sys/class/net` live rate
 //! calculation, and native Wi-Fi and VPN connection management.
 

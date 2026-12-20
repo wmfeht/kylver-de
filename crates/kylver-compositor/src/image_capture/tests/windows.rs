@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 pub(super) fn overlapping_windows((display, state): TestServer<'_>) -> ConnectedTestClient {

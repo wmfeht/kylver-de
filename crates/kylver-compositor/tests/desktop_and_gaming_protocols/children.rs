@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Issue #78: children follow their parent's workspace and output without stealing focus.
 use super::fixture::{Desktop, Toplevel};
 use kylver_compositor::{focus::FocusTarget, state::KylverState};

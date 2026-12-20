@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Validate SelectSources options and resolve saved targets against the current catalog.
 
 use super::{

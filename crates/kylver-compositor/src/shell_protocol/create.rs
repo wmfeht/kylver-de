@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Resolve an initial panel output before publishing the panel to the compositor.
 
 use kylver_core::OutputId;

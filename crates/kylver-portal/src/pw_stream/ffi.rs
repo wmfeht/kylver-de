@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Access to mapped planes and metadata while a PipeWire buffer is dequeued.
 use super::*;
 

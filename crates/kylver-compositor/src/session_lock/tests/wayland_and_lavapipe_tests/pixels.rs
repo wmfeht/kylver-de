@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use crate::backend::scene::{StageBRenderOptions, StageBSceneHost};
 use kylver_core::Size;

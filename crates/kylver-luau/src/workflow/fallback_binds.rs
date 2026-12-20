@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Built-in bindings for sessions without a loaded workflow.
 
 use super::WorkflowContext;

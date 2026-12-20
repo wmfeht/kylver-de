@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Footer Reset/Delete/Save bar, shadowed-scope menu, shared button, and backdrop helpers.
 
 use kylver_kit::look::KylverLook;

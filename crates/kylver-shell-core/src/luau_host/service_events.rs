@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Forward ordered service changes off the synchronous subscriber thread.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};

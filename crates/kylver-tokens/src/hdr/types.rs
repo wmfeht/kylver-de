@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Core HDR configuration value types, enums, and TOML/JSON nullable float encoding.
 
 use std::fmt;

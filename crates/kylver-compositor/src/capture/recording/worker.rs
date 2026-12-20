@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Bounded frame receiver owned by the headless or ffmpeg writer thread.
 
 use super::super::AsyncCaptureCompletion;

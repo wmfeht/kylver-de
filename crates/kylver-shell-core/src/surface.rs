@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Declarative shell panel specs, reactive [`SurfaceContext`], [`ShellAction`] dispatch,
 //! [`ShellComponent`], and [`PanelDriver`] abstractions for `kylver_shell_v1`.
 

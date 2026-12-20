@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_core::{Action, LayoutValue, WindowId};
 use kylver_protocol::ipc::{
     CaptureAction, ControlRequest, ControlResponse, DecorationCommand, Direction, DpmsAction,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Hardware DRM/KMS CRTC Color Transformation Matrix (CTM) offload for Night Light.
 //!
 //! Linux DRM/KMS CRTCs expose an optional `"CTM"` blob property accepting a 3×3 RGB color

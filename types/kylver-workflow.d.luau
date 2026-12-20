@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- Strict Luau type definitions for `kylver-de` capability-gated workflow / keybind plugins.
 
 export type LayoutValue = boolean | number | string | { LayoutValue } | { [string]: LayoutValue }

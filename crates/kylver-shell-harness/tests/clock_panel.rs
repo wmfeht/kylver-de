@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Layout and pointer regressions for the bundled clock and calendar.
 
 use std::time::{Duration, Instant};

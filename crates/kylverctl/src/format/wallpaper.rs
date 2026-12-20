@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Wallpaper list and active wallpaper.
 
 use serde_json::Value;

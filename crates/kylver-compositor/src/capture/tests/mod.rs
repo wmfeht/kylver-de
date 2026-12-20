@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_gpu::{CaptureCropRect, DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888};
 use std::{io::Write, path::Path, thread};
 

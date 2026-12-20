@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! End-to-end headless Wayland compositor + `kylver-shell` integration suite for Component 07:
 //! 1. Hardware keys (`XF86AudioRaiseVolume`, `XF86AudioMute`, `XF86AudioMicMute`,
 //!    `XF86AudioPlay`, `XF86MonBrightnessUp`), workspace bindings (`Mod+6`, `Mod+Shift+9`),

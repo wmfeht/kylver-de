@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Scissor-clipped frosted-glass backdrop blur, rounded-SDF glass composite, and analytical
 //! rounded-rectangle drop shadows (`BackdropBlurPipeline`).
 //!

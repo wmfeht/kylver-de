@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Host-side mirror of a client panel's CPU-rasterized RGBA8 [`rune::image::pixels::ImageAtlas`].
 //!
 //! Receives per-slot [`ImageAtlasDelta`] records decoded from a v2 `memfd` [`ShmRingReader`],

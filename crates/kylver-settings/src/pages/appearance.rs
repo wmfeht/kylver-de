@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Page 1: Appearance — Theme Library with swatches & custom theme editing, wallpaper fit &
 //! picker, window decoration pack, Interface & Monospace font pickers, base text size, launcher
 //! layout shortcuts, corner shape, hover scrollbars, transparency/frosted glass, and effects &

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Level-triggered readiness wakes one compositor turn. Only the frame clock grants a draw.
 
 use super::{

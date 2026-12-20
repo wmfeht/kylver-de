@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Main DRM `calloop` event loop: wait-timeout / late-latch scheduling, ready-subsystem dispatch,
 //! multi-output render tick, post-render captures, explicit-sync signaling, and idle frame
 //! callback pacing.

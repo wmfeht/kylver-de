@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use mlua::{Lua, LuaSerdeExt, MultiValue, SerializeOptions, Value};
 use serde::Serialize;
 

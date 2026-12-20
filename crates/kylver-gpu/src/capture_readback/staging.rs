@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Staging buffer allocation, cropped copies and mapped row conversion.
 use super::{
     BYTES_PER_PIXEL, CaptureCropRect, CapturePixelFormat, CaptureReadbackResult, CopyMetadata,

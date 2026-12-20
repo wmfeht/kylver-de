@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Page 5: Keybinds — declarative chord rebinding (`keybinds.toml`), live conflict badges,
 //! window resize step stepper, `keybinds.luau` editor handoff & reload, and reset-all action.
 

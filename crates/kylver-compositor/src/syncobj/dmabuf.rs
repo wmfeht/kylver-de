@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_gpu::{DrmFormatModifier, ScanoutFormatModifier};
 use smithay::{
     backend::allocator::{Format, Fourcc, Modifier},

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::has_non_null_patch_entry;
 use crate::ServiceError;
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Page 2: Bar — edge position, background style, height scale, floating margins, bar border,
 //! behavior toggles, and interactive 5-zone widget layout builder.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use super::{
     pointer_focus::wayland::{TestClient, settle},

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Peak-luminance estimation, surface classification, HDR single-pixel bypass, and color-uniform
 //! hashing helpers for Stage B HDR rendering and capture.
 

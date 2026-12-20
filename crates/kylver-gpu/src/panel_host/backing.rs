@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Allocation and sampling of panel backing targets.
 
 use std::fmt;

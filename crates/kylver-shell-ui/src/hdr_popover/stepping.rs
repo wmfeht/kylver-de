@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Keyboard stepping and optimistic state setters for [`HdrPopoverState`].
 
 use kylver_tokens::hdr::{

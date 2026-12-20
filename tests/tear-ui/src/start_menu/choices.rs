@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{Choice, StartMenuAction, StartMenuState};
 use kylver_shell_ui::start_menu::{PAGE_STEP, RECENT_FOLDER_ID};
 

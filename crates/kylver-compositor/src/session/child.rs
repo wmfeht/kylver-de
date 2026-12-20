@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Bounded output capture and reaping for session helper processes.
 
 use std::{

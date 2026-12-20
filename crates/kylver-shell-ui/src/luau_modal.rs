@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Standalone Luau modal overlay surface ([`LuauModalSurface`]) with [`KeyboardMode::Exclusive`],
 //! dimmed backdrop scrim, outside-click and Escape dismissal, [`kylver_luau::ModalPlacement`] geometry, and
 //! [`kylver_luau::ModalChrome`] framing.

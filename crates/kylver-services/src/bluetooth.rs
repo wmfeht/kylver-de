@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Reactive BlueZ (`org.bluez`) Bluetooth service over the system D-Bus using `zbus`.
 //!
 //! Uses `org.freedesktop.DBus.ObjectManager::GetManagedObjects` for initial state and subscribes

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Multi-tier fuzzy, prefix, word, and keyword ranked search across desktop applications, open
 //! compositor windows, recent files, and Kylver system menu items, exposed both via legacy
 //! helpers and pluggable [`SearchProvider`] implementations registered in [`ProviderRegistry`].

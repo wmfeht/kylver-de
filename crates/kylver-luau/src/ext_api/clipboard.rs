@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use mlua::{Lua, MultiValue, Table, Value};
 
 use super::arguments::{

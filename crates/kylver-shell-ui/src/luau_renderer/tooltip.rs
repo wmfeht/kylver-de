@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Persist panel-local anchors and translate them using current surface geometry.
 
 use kylver_luau::ActionBinding;

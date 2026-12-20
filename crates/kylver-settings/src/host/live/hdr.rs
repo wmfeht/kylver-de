@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Live compositor IPC bridge for HDR calibration, defaults, capture, rules, and presets.
 
 use std::fs;

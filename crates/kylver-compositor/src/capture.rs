@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Native compositor screen/video capture engine and `zwlr_screencopy_manager_v1` protocol server.
 //!
 //! Provides two complementary capture paths sharing a single Stage B `wgpu` capture pipeline

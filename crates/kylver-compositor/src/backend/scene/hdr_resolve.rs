@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Per-output HDR scene context and per-surface/SSD `QuadColorUniforms` resolution for Stage B.
 
 use kylver_core::{

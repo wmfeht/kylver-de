@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 mod context_menu;
 mod navigation;
 mod panel;

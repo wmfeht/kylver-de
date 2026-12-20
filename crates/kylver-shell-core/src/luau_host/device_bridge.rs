@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Input method selection and Bluetooth controls.
 
 use kylver_luau::{HostError, HostResult, ServiceDomain};

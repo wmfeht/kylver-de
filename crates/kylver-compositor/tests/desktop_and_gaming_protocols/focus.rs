@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! XDG activation, hit testing and maximized window geometry.
 use super::fixture::{App, Desktop, Toplevel, pump_clients};
 use kylver_compositor::state::KylverState;

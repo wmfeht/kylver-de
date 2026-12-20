@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! DRM/GBM scanout format & modifier negotiation, plane capability queries, and dmabuf helpers.
 
 use kylver_gpu::{

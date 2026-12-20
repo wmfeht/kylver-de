@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Top-level Rune view layout for [`super::HdrPopoverSurface`].
 
 use kylver_kit::icons::{IconName, icon_el};

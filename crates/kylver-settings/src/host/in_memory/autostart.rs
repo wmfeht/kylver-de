@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::host::{HostResult, InMemorySettingsHost};
 use kylver_services::{AutostartEntry, AutostartSource, NewAutostartSpec};
 use std::path::PathBuf;

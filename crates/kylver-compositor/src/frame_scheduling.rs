@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Late-latching VBlank-aligned DRM frame scheduling and adaptive render-margin estimation.
 //!
 //! Reduces worst-case input-to-photon latency on V-Synced composited frames by deferring frame

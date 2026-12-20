@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Non-destructive theme editing and atomic config writes.
 
 use std::fs;

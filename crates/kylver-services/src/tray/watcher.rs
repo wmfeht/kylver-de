@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Watcher registration, signal processing and ordered snapshot publication.
 use super::*;
 use properties::Registration;

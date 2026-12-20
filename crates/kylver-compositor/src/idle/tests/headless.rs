@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::client::{HeadlessShellClient, IdleTestClient, NotifEvent};
 use kylver_protocol::wayland::client::kylver_shell_manager_v1::{
     DpmsMode as ClientDpmsMode, KylverShellManagerV1,

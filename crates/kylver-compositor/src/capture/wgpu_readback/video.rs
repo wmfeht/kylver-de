@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Nonblocking recording queue, pinned target output, pacing, verbatim 4-bpp `x2bgr10le` HDR10
 //! forwarding, mid-recording HDR-off finalization, and readback-to-session matching.
 

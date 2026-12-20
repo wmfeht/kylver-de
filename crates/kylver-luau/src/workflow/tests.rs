@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use tempfile::TempDir;
 
 use super::action_parser::read_finite_f32;

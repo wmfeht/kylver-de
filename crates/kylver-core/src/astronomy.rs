@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure-Rust solar ephemeris calculations (declination, subsolar coordinates, topocentric
 //! altitude/azimuth, sunrise/sunset, civil twilight, and polar day/night classification) with
 //! zero timezone-database dependencies so both `kylver-compositor` (Night Light) and

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Bounded decoding of notification text and link targets.
 
 const MAX_ENTITY_PASSES: usize = 3;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Wayland text input events and Rune caret state.
 
 use rune::Ime;

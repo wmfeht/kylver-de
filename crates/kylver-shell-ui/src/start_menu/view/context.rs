@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_kit::icons::{self, IconName};
 use kylver_kit::look::{BASE_RADIUS, KylverLook};
 use kylver_kit::panel_ui::scale_text_style;

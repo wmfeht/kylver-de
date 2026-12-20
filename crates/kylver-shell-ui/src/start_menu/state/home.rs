@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Project the launcher tree, inline Recent folder, and pinned entries onto Home.
 
 use kylver_services::launcher::{

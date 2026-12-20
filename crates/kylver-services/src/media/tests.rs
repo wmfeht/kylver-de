@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 mod seek;
 
 use zbus::zvariant::{OwnedObjectPath, Str};

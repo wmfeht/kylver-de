@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! System & Integrations page — quick jumps to Power & Lock and Startup Apps, preferred text
 //! editor with live auto-detection badge, compositor IPC socket status, XDG Desktop Portal
 //! color-scheme sync, and read-only session environment diagnostics.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use kylver_protocol::ipc::{
     CursorSnapshot, InputCommand, InputDeviceSummary, InputSnapshot, KeyboardLayoutSnapshot,
     XkbLayoutEntry,

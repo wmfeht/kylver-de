@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 use kylver_services::portal_picker::{PortalCandidate, PortalPickerRequest, PortalSourceKind};

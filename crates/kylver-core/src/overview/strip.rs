@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 /// Deterministically derives [`OverviewCardGeometry`] entries (`visual_rect` and underneath

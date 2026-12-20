@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Interactive fullscreen Rune screen & video capture overlay (`panel_id = "capture-overlay"`).
 //!
 //! Renders over the active output (`SurfaceLayer::Overlay`, `KeyboardMode::Exclusive` while

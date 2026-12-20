@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Stage 1 frame preparation for Stage B output rendering: theme refresh, asset & surface
 //! sync, visible-window collection, SSD spec synthesis, and scratch buffer lifecycle.
 

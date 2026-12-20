@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! 9-slice and full-frame decoration quad emission for Stage B scene items.
 
 use kylver_core::Rect;

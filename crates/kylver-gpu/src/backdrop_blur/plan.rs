@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Build the uniform batch and retain transient scene bindings through pass encoding.
 use bytemuck::{Pod, Zeroable};
 use kylver_core::hdr::{decode_sdr_eotf_rgb, mul_mat3_vec3, rec709_to_bt2020_matrix};

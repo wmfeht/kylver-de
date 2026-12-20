@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{FitChoice, TokensAction, TokensApp};
 use kylver_tokens::{
     DEFAULT_DECORATION_ID, MAX_WORKSPACE_SLIDE_GAP, ThemeOverride, ThemeSnapshot, TokenError,

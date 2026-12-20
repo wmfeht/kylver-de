@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::fmt::Write as _;
 
 const DIFF_CONTEXT_LINES: usize = 3;

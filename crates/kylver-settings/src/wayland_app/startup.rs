@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Window creation, service lifetimes and calloop source registration.
 
 use std::sync::Arc;

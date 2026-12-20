@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::DecoApp;
 use kylver_core::{
     DecorationStyle, TabEntrySpec, TabPosition, TabStripSpec, WindowDecorationContext, WindowId,

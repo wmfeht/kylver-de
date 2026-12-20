@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Session, display power and keyboard requests from the manager.
 
 use kylver_core::{Action, DpmsMode};

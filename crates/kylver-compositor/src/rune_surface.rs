@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Server-side `kylver_rune_surface_v1` Wayland protocol implementation for unprivileged
 //! GPU-free standalone Wayland `xdg_toplevel` applications rendering via double-buffered
 //! `memfd` Rune rings.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::*;
 
 const CARD: &str = "luau-modal-card:kylver.emojis";

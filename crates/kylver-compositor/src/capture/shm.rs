@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Validate shared-memory layouts before writing screencopy and image-copy rows.
 
 use smithay::{

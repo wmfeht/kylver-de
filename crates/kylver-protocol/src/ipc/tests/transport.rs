@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};

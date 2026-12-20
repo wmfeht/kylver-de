@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::time::{Duration, Instant};
 
 use kylver_core::{Action, CloseOverviewMode, OutputInsets};

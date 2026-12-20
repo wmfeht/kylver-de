@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::SyncDbusRule;
 
 /// Dangerous session D-Bus destinations unconditionally forbidden in `permissions.dbus` and

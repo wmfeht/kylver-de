@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pass routing, shared-encoder SSD rasterization, slab upload, and render commands.
 
 use tracing::trace;

@@ -1,4 +1,6 @@
 --!strict
+-- SPDX-License-Identifier: MIT
+
 -- kylver.theme-picker/confirm.luau
 -- Compact inline delete confirmation dialog (340px, pop spring) rendered only
 -- when the user presses Delete on a deletable custom user theme.

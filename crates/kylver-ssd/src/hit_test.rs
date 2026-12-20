@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Inverse-transformed [`WindowPose`] coordinate mapping, titlebar/tab-strip local layout math,
 //! and pure server-side decoration hit-testing.
 

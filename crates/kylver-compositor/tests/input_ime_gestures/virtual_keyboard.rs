@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Keybind interception, custom keymaps and cleanup of virtual device state.
 use crate::harness::*;
 use smithay::{backend::input::KeyState, input::keyboard::xkb};

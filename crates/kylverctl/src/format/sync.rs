@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Sync targets, configuration changes and run reports.
 
 mod preview;

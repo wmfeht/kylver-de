@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::host::{ExtensionHealth, ExtensionSettingsDescriptor, HostResult, InMemorySettingsHost};
 use serde_json::Value;
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Monitor configuration validation, `monitors.toml` persistence, pending hardware output change
 //! queuing, per-output 15-second HDR revert confirmations, and VRR/HDR state updates on
 //! [`KylverState`].

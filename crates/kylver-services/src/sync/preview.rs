@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use crate::ServiceError;
 use kylver_luau::{ReloadAction, SyncOp, SyncPlan};
 use kylver_protocol::ipc::{SyncFileDiff, SyncPreviewReport, SyncTargetPreview};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Clipboard history, pinning and host clipboard writes.
 
 use kylver_luau::{HostError, HostResult, ServiceDomain};

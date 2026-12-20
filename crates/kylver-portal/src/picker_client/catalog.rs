@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use super::{MAX_PICKER_CANDIDATES, OfferedCandidate, PortalCandidate, PortalSourceKind};
 use crate::wayland_capture::{
     CaptureCatalog, CaptureTarget, OutputCatalogEntry, ToplevelCatalogEntry,

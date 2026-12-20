@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Adapter between the host loop and the compositor protocol.
 
 use std::os::fd::BorrowedFd;

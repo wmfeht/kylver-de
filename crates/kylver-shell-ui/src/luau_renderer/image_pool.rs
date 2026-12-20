@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Bounded image cache, freshness checks and source path normalization.
 
 use rune::Pixels;
