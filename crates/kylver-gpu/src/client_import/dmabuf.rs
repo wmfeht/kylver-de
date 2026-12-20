@@ -161,9 +161,11 @@ pub(super) fn validate_drm_modifier_props(
         })?;
 
     let features = entry.drm_format_modifier_tiling_features;
-    if !features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
+    let required_sample_features =
+        vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+    if !features.contains(required_sample_features) {
         return Err(GpuError::DmabufImport(format!(
-            "DRM format modifier {modifier:#x} does not support VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT"
+            "DRM format modifier {modifier:#x} does not support both VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT and VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT"
         )));
     }
 

@@ -72,9 +72,13 @@ pub fn validate_scanout_modifier_props(
 }
 
 /// Validates a [`ScanoutDmabufDesc`] purely on the CPU before touching Vulkan.
+///
+/// Red/blue-swapped 10-bit formats (`XR30`/`AR30`) are accepted only when `allow_swap_rb` is
+/// `true` (for HDR encode passes that perform the channel swap explicitly in shader code).
 pub(super) fn validate_scanout_desc(
     desc: &ScanoutDmabufDesc<'_>,
     max_texture_dimension_2d: u32,
+    allow_swap_rb: bool,
 ) -> Result<ClientFormatInfo, GpuError> {
     validate_dimensions(desc.width, desc.height, max_texture_dimension_2d)?;
 
@@ -86,7 +90,7 @@ pub(super) fn validate_scanout_desc(
         ))
     })?;
 
-    if format_info.swaps_red_blue() {
+    if format_info.swaps_red_blue() && !allow_swap_rb {
         return Err(GpuError::ScanoutTarget(format!(
             "scanout DRM FourCC {:#010x} ({:?}) requires red/blue channel swizzle unsupported for direct wgpu color attachment rendering",
             desc.fourcc,

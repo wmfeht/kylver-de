@@ -42,8 +42,9 @@ pub use compositor::{
     COLOR_MATRIX_WGSL, ColorMatrixPass, ColorMatrixUniforms, ExternalTextureRef, OutputNdcBasis,
     PhysicalRect, RoundedClipRect, SCENE_WGSL, SceneCompositor, SceneCompositorStats, SceneFrame,
     SceneItem, SceneLoadOp, SceneQuad, SceneQuadFlags, SceneResources, SceneTextureKey,
-    SsdDrawItem, compute_output_ndc_basis, hidpi_ssd_surface_size, is_identity_color_matrix,
-    readback_texture_rgba, sanitize_scissor_rects,
+    SsdDrawItem, compute_output_ndc_basis, f16_to_f32, hidpi_ssd_surface_size,
+    is_identity_color_matrix, readback_texture_rgb10a2, readback_texture_rgba,
+    readback_texture_rgba_f32, sanitize_scissor_rects, unpack_rgb10a2,
 };
 pub use decoration_host::{DecorationDrawOutput, DecorationRenderHost, DecorationSurfaceId};
 pub use device::{
@@ -69,10 +70,11 @@ pub use explicit_sync::{
     ReleaseSyncHandle, SyncMode, SyncPoolStats, WgpuSyncSubmitResult,
 };
 pub use format_table::{
-    CLIENT_FORMAT_TABLE, ClientFormatInfo, DRM_FORMAT_ABGR2101010, DRM_FORMAT_ARGB2101010,
-    DRM_FORMAT_XBGR8888, DRM_FORMAT_XBGR2101010, DRM_FORMAT_XRGB8888, DRM_FORMAT_XRGB2101010,
-    ShmPixelFormat, WL_SHM_FORMAT_ARGB8888, WL_SHM_FORMAT_XRGB8888, fourcc_to_client_format,
-    vk_format_to_client_format, wgpu_format_to_client_format, wgpu_format_to_fourcc,
+    CLIENT_FORMAT_TABLE, ClientFormatInfo, DRM_FORMAT_ABGR2101010, DRM_FORMAT_ABGR16161616F,
+    DRM_FORMAT_ARGB2101010, DRM_FORMAT_XBGR8888, DRM_FORMAT_XBGR2101010, DRM_FORMAT_XBGR16161616F,
+    DRM_FORMAT_XRGB8888, DRM_FORMAT_XRGB2101010, ShmPixelFormat, WL_SHM_FORMAT_ARGB8888,
+    WL_SHM_FORMAT_XRGB8888, fourcc_to_client_format, vk_format_to_client_format,
+    wgpu_format_to_client_format, wgpu_format_to_fourcc,
 };
 pub use gradient_ring::GradientRingDraw;
 pub use image_atlas_mirror::MirrorImageAtlas;
@@ -98,7 +100,10 @@ mod tests {
 
     use std::mem::size_of;
 
-    use super::{DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, GpuError, wgpu_format_to_vk_and_drm};
+    use super::{
+        DRM_FORMAT_ABGR8888, DRM_FORMAT_ABGR16161616F, DRM_FORMAT_ARGB8888, GpuError,
+        wgpu_format_to_vk_and_drm,
+    };
     use ash::vk;
     use kylver_protocol::shm_ring::INSTANCE_BYTE_SIZE;
     use rune::render::{Instance, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR};
@@ -138,6 +143,12 @@ mod tests {
                 DRM_FORMAT_ARGB8888,
                 "Bgra8UnormSrgb must map",
             ),
+            (
+                wgpu::TextureFormat::Rgba16Float,
+                vk::Format::R16G16B16A16_SFLOAT,
+                DRM_FORMAT_ABGR16161616F,
+                "Rgba16Float must map",
+            ),
         ] {
             assert_eq!(
                 wgpu_format_to_vk_and_drm(format).expect(message),
@@ -147,7 +158,7 @@ mod tests {
         check_offscreen_formats();
 
         assert!(matches!(
-            wgpu_format_to_vk_and_drm(wgpu::TextureFormat::Rgba16Float),
+            wgpu_format_to_vk_and_drm(wgpu::TextureFormat::Rgba32Float),
             Err(GpuError::DmabufExport(_))
         ));
     }
