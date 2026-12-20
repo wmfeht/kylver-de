@@ -25,7 +25,8 @@ pub(super) fn validate_dimensions(width: u32, height: u32, max_dim: u32) -> Resu
 ///
 /// Requires `VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT`, exact `drmFormatModifierPlaneCount` match,
 /// and `VK_FORMAT_FEATURE_DISJOINT_BIT` when `is_disjoint` is `true`. Reports optional
-/// `SAMPLED_IMAGE` and `TRANSFER_SRC` capabilities in [`ScanoutModifierCaps`].
+/// `SAMPLED_IMAGE | SAMPLED_IMAGE_FILTER_LINEAR` and `TRANSFER_SRC` capabilities in
+/// [`ScanoutModifierCaps`].
 ///
 /// # Errors
 /// Returns [`GpuError::ScanoutTarget`] if the modifier is unsupported, lacks
@@ -65,8 +66,10 @@ pub fn validate_scanout_modifier_props(
         )));
     }
 
+    let required_sample_features =
+        vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
     Ok(ScanoutModifierCaps {
-        supports_sampled: features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE),
+        supports_sampled: features.contains(required_sample_features),
         supports_transfer_src: features.contains(vk::FormatFeatureFlags::TRANSFER_SRC),
     })
 }

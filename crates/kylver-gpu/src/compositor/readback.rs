@@ -83,13 +83,21 @@ pub fn readback_texture_rgba(
 /// (`width * height` entries).
 ///
 /// # Errors
-/// Returns [`GpuError::DeviceLost`], [`GpuError::InvalidDimensions`], or [`GpuError::Poll`].
+/// Returns [`GpuError::SurfacePresent`] if `texture.format()` is not
+/// [`wgpu::TextureFormat::Rgba16Float`], or [`GpuError::DeviceLost`],
+/// [`GpuError::InvalidDimensions`], or [`GpuError::Poll`].
 pub fn readback_texture_rgba_f32(
     ctx: &VulkanHostContext,
     texture: &wgpu::Texture,
     width: u32,
     height: u32,
 ) -> Result<Vec<[f32; 4]>, GpuError> {
+    if texture.format() != wgpu::TextureFormat::Rgba16Float {
+        return Err(GpuError::SurfacePresent(format!(
+            "readback_texture_rgba_f32 requires Rgba16Float, got {:?}",
+            texture.format()
+        )));
+    }
     let raw = readback_texture_bytes(ctx, texture, width, height, 8)?;
     Ok(raw
         .as_chunks::<8>()
@@ -111,13 +119,21 @@ pub fn readback_texture_rgba_f32(
 /// (`r, g, b` in `0..=1023`, `a` in `0..=3`; `width * height` entries).
 ///
 /// # Errors
-/// Returns [`GpuError::DeviceLost`], [`GpuError::InvalidDimensions`], or [`GpuError::Poll`].
+/// Returns [`GpuError::SurfacePresent`] if `texture.format()` is not
+/// [`wgpu::TextureFormat::Rgb10a2Unorm`], or [`GpuError::DeviceLost`],
+/// [`GpuError::InvalidDimensions`], or [`GpuError::Poll`].
 pub fn readback_texture_rgb10a2(
     ctx: &VulkanHostContext,
     texture: &wgpu::Texture,
     width: u32,
     height: u32,
 ) -> Result<Vec<[u16; 4]>, GpuError> {
+    if texture.format() != wgpu::TextureFormat::Rgb10a2Unorm {
+        return Err(GpuError::SurfacePresent(format!(
+            "readback_texture_rgb10a2 requires Rgb10a2Unorm, got {:?}",
+            texture.format()
+        )));
+    }
     let raw = readback_texture_bytes(ctx, texture, width, height, 4)?;
     Ok(raw
         .as_chunks::<4>()
@@ -477,5 +493,33 @@ mod tests {
         let actual =
             readback_texture_rgb10a2(&ctx, &tex, width, height).expect("readback Rgb10a2Unorm");
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn hdr_readback_helpers_reject_mismatched_texture_formats() {
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let rgba8 = ctx.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("kylver-test-readback-mismatch"),
+            size: wgpu::Extent3d {
+                width: 2,
+                height: 2,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+
+        assert!(matches!(
+            readback_texture_rgba_f32(&ctx, &rgba8, 2, 2),
+            Err(crate::GpuError::SurfacePresent(_))
+        ));
+        assert!(matches!(
+            readback_texture_rgb10a2(&ctx, &rgba8, 2, 2),
+            Err(crate::GpuError::SurfacePresent(_))
+        ));
     }
 }

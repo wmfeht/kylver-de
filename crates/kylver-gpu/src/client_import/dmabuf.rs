@@ -161,9 +161,7 @@ pub(super) fn validate_drm_modifier_props(
         })?;
 
     let features = entry.drm_format_modifier_tiling_features;
-    let required_sample_features =
-        vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
-    if !features.contains(required_sample_features) {
+    if !features.contains(required_sample_features()) {
         return Err(GpuError::DmabufImport(format!(
             "DRM format modifier {modifier:#x} does not support both VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT and VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT"
         )));
@@ -346,17 +344,43 @@ impl SampledImage<'_> {
         })
     }
 
-    #[expect(unsafe_code, reason = "creating fallback Vulkan images requires ash")]
+    #[expect(
+        unsafe_code,
+        reason = "querying fallback format properties and creating fallback Vulkan images require ash"
+    )]
     fn fallback(&self, info: vk::ImageCreateInfo<'_>) -> Result<vk::Image, GpuError> {
-        let Self { interop, desc, .. } = *self;
-        let tilings: &[vk::ImageTiling] = if desc.modifier == DRM_FORMAT_MOD_LINEAR {
+        let Self {
+            interop,
+            desc,
+            format_info,
+            ..
+        } = *self;
+        let candidates: &[vk::ImageTiling] = if desc.modifier == DRM_FORMAT_MOD_LINEAR {
             &[vk::ImageTiling::LINEAR]
         } else {
             &[vk::ImageTiling::OPTIMAL, vk::ImageTiling::LINEAR]
         };
+        // SAFETY: `interop.instance()` and `interop.physical_device()` are valid Vulkan handles.
+        let props = unsafe {
+            interop.instance().get_physical_device_format_properties(
+                interop.physical_device(),
+                format_info.vk_format,
+            )
+        };
+        let tilings: Vec<vk::ImageTiling> = candidates
+            .iter()
+            .copied()
+            .filter(|&tiling| fallback_tiling_supports_linear_sampling(&props, tiling))
+            .collect();
+        if tilings.is_empty() {
+            return Err(GpuError::DmabufImport(format!(
+                "fallback tiling for {:?} does not support both VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT and VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT",
+                format_info.vk_format
+            )));
+        }
 
         let mut last_err = None;
-        for &tiling in tilings {
+        for tiling in tilings {
             let mut ext_mem_info = vk::ExternalMemoryImageCreateInfo::default()
                 .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
             let create_info = info.tiling(tiling).push_next(&mut ext_mem_info);
@@ -800,5 +824,62 @@ impl Drop for VkMemoryListGuard<'_> {
             // bound image.
             unsafe { self.device.free_memory(memory, None) };
         }
+    }
+}
+
+fn required_sample_features() -> vk::FormatFeatureFlags {
+    vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
+}
+
+fn fallback_tiling_supports_linear_sampling(
+    props: &vk::FormatProperties,
+    tiling: vk::ImageTiling,
+) -> bool {
+    let features = match tiling {
+        vk::ImageTiling::LINEAR => props.linear_tiling_features,
+        _ => props.optimal_tiling_features,
+    };
+    features.contains(required_sample_features())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fallback_tiling_supports_linear_sampling;
+    use ash::vk;
+
+    #[test]
+    fn fallback_tiling_filter_requires_sampled_image_and_linear_filter() {
+        let sampled_only = vk::FormatFeatureFlags::SAMPLED_IMAGE;
+        let sample_linear = vk::FormatFeatureFlags::SAMPLED_IMAGE
+            | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+        let color_only = vk::FormatFeatureFlags::COLOR_ATTACHMENT;
+
+        let linear_only_props = vk::FormatProperties {
+            linear_tiling_features: sample_linear,
+            optimal_tiling_features: sampled_only,
+            buffer_features: vk::FormatFeatureFlags::empty(),
+        };
+        assert!(fallback_tiling_supports_linear_sampling(
+            &linear_only_props,
+            vk::ImageTiling::LINEAR
+        ));
+        assert!(!fallback_tiling_supports_linear_sampling(
+            &linear_only_props,
+            vk::ImageTiling::OPTIMAL
+        ));
+
+        let optimal_only_props = vk::FormatProperties {
+            linear_tiling_features: color_only,
+            optimal_tiling_features: sample_linear,
+            buffer_features: vk::FormatFeatureFlags::empty(),
+        };
+        assert!(!fallback_tiling_supports_linear_sampling(
+            &optimal_only_props,
+            vk::ImageTiling::LINEAR
+        ));
+        assert!(fallback_tiling_supports_linear_sampling(
+            &optimal_only_props,
+            vk::ImageTiling::OPTIMAL
+        ));
     }
 }

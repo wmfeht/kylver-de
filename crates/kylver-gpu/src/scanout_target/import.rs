@@ -76,7 +76,7 @@ fn resolve_fallback_tilings(
         .collect();
     if supported.is_empty() {
         return Err(GpuError::ScanoutTarget(
-            "fallback tiling lacks VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT on both A2R10G10B10_UNORM_PACK32 and A2B10G10R10_UNORM_PACK32"
+            "fallback tiling does not support VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT on both A2R10G10B10_UNORM_PACK32 and A2B10G10R10_UNORM_PACK32"
                 .to_owned(),
         ));
     }
@@ -792,13 +792,14 @@ impl ImagePlan<'_> {
             let mut drm_mod_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
                 .drm_format_modifier(desc.modifier)
                 .plane_layouts(active_layouts);
-            let mut format_list =
-                vk::ImageFormatListCreateInfo::default().view_formats(&SWAP_RB_VIEW_FORMATS);
+            let mut format_list;
             let mut create_info = self
                 .image_info(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT, usage)
                 .push_next(&mut ext_mem_info)
                 .push_next(&mut drm_mod_info);
             if self.format_info.swaps_red_blue() {
+                format_list =
+                    vk::ImageFormatListCreateInfo::default().view_formats(&SWAP_RB_VIEW_FORMATS);
                 create_info = create_info.push_next(&mut format_list);
             }
 

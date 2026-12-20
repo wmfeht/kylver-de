@@ -301,5 +301,20 @@ mod tests {
                 renderable: true,
             }]
         );
+
+        let sample_linear = linear_drm_format_modifiers_from_features(
+            &[DRM_FORMAT_ABGR8888],
+            vk::FormatFeatureFlags::SAMPLED_IMAGE
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+        );
+        assert_eq!(
+            sample_linear,
+            vec![DrmFormatModifier {
+                fourcc: DRM_FORMAT_ABGR8888,
+                modifier: DRM_FORMAT_MOD_LINEAR,
+                sampleable: true,
+                renderable: false,
+            }]
+        );
     }
 }

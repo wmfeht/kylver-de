@@ -152,6 +152,7 @@ fn validate_scanout_modifier_props_checks_color_attachment_planes_and_disjoint()
             drm_format_modifier_plane_count: 1,
             drm_format_modifier_tiling_features: vk::FormatFeatureFlags::COLOR_ATTACHMENT
                 | vk::FormatFeatureFlags::SAMPLED_IMAGE
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
                 | vk::FormatFeatureFlags::TRANSFER_SRC,
         },
         vk::DrmFormatModifierPropertiesEXT {
@@ -171,9 +172,15 @@ fn validate_scanout_modifier_props_checks_color_attachment_planes_and_disjoint()
             drm_format_modifier_tiling_features: vk::FormatFeatureFlags::COLOR_ATTACHMENT
                 | vk::FormatFeatureFlags::DISJOINT,
         },
+        vk::DrmFormatModifierPropertiesEXT {
+            drm_format_modifier: 0x0100_0000_0000_0004,
+            drm_format_modifier_plane_count: 1,
+            drm_format_modifier_tiling_features: vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE,
+        },
     ];
 
-    // Full-featured linear modifier passes with sampled + transfer_src.
+    // Full-featured linear modifier passes with sampled (with linear filter) + transfer_src.
     assert_eq!(
         validate_scanout_modifier_props(DRM_FORMAT_MOD_LINEAR, 1, false, &props)
             .expect("linear modifier valid"),
@@ -190,6 +197,16 @@ fn validate_scanout_modifier_props_checks_color_attachment_planes_and_disjoint()
         ScanoutModifierCaps {
             supports_sampled: false,
             supports_transfer_src: true,
+        }
+    );
+
+    // SAMPLED_IMAGE without SAMPLED_IMAGE_FILTER_LINEAR disables supports_sampled.
+    assert_eq!(
+        validate_scanout_modifier_props(0x0100_0000_0000_0004, 1, false, &props)
+            .expect("renderable modifier without linear filter remains valid"),
+        ScanoutModifierCaps {
+            supports_sampled: false,
+            supports_transfer_src: false,
         }
     );
 
