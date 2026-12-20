@@ -57,6 +57,7 @@ use crate::{
     ctm::{ColorTransformMatrix, DrmCtmController},
     dbus::DbusBridge,
     dpms::{DpmsController, DrmConnectorDpms, DrmLockPowerPolicy},
+    edid::EdidHdrCapabilities,
     frame_scheduling::{
         FrameSchedulingConfig, FrameSchedulingMode, LateLatchBypassContext, OutputFrameScheduler,
         is_direct_scanout_tearing_eligible,
@@ -235,6 +236,8 @@ pub(super) struct DrmOutputSlot {
     pub(super) hw_ctm_failure_logged: bool,
     pub(super) last_client_frame_cb: Instant,
     pub(super) pending_overlay_frame_dones: Vec<(PanelId, u32, u32)>,
+    /// Most recently probed EDID HDR static capabilities for change detection during refreshes.
+    pub(super) edid_hdr_caps: EdidHdrCapabilities,
 }
 
 impl DrmOutputSlot {
