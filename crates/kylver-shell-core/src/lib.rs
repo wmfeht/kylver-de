@@ -73,10 +73,10 @@ pub use session_lock::{
 pub use signals::{ReceivedSignal, ShutdownSignalWatcher, SignalTrigger};
 pub use surface::{
     BarEdge, CAPTURE_HUD_SURFACE_ID, CAPTURE_OVERLAY_SURFACE_ID, ComponentHost,
-    DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, DpmsMode, KeyboardMode, OutputChangeEvent,
-    OutputInfo, PanelDriver, PanelImeState, PanelRole, ShellAction, ShellComponent,
-    ShellDispatcher, SurfaceContext, SurfaceLayer, SurfacePlacement, SurfaceSpec,
-    TOOLTIP_SURFACE_ID, bar_edge_to_protocol, parse_bar_edge,
+    DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, DpmsMode, HDR_POPOVER_SURFACE_ID, KeyboardMode,
+    OutputChangeEvent, OutputInfo, PanelBlurRect, PanelDriver, PanelImeState, PanelRole,
+    ShellAction, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceLayer, SurfacePlacement,
+    SurfaceSpec, TOOLTIP_SURFACE_ID, bar_edge_to_protocol, parse_bar_edge,
 };
 pub use wayland::{
     KeyRepeatInfo, TextInputEvent, TextInputRequest, TextInputV3State, TouchTracker,

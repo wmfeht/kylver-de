@@ -3,8 +3,8 @@
 use std::time::Instant;
 
 use crate::surface::{
-    DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, OutputChangeEvent, OutputInfo, PanelRole,
-    TOOLTIP_SURFACE_ID,
+    DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, HDR_POPOVER_SURFACE_ID, OutputChangeEvent,
+    OutputInfo, PanelRole, TOOLTIP_SURFACE_ID,
 };
 
 use super::panels::guard_panel_call;
@@ -72,12 +72,15 @@ impl<T: HostTransport> HostRuntime<T> {
             .panels
             .iter()
             .filter(|(id, p)| {
-                id.as_str() != TOOLTIP_SURFACE_ID && p.output_global_name == Some(global_name)
+                id.as_str() != TOOLTIP_SURFACE_ID
+                    && id.as_str() != HDR_POPOVER_SURFACE_ID
+                    && p.output_global_name == Some(global_name)
             })
             .map(|(id, _)| id.clone())
             .collect();
 
         self.detach_output_tooltip(global_name, &doomed);
+        self.detach_output_hdr_popover(global_name);
         for id in doomed {
             self.remove_output_panel(&id);
         }
@@ -113,6 +116,20 @@ impl<T: HostTransport> HostRuntime<T> {
                 .is_some_and(|o| o.global_name == global_name)
         {
             tooltip_panel.output = None;
+        }
+    }
+
+    fn detach_output_hdr_popover(&mut self, global_name: u32) {
+        let on_removed_output = self
+            .panels
+            .get(HDR_POPOVER_SURFACE_ID)
+            .and_then(|p| p.output.as_ref())
+            .is_some_and(|o| o.global_name == global_name);
+        if on_removed_output {
+            self.dismiss_hdr_popover();
+            if let Some(panel) = self.panels.get_mut(HDR_POPOVER_SURFACE_ID) {
+                panel.output = None;
+            }
         }
     }
 

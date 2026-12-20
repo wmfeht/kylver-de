@@ -33,6 +33,7 @@ impl<T: HostTransport> HostRuntime<T> {
         {
             self.handle_launcher_command("close", None);
         }
+        self.dismiss_hdr_popover();
         self.dismiss_tooltip_at(Instant::now(), false);
     }
 

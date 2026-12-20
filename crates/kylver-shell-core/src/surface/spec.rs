@@ -12,6 +12,8 @@ pub const CAPTURE_OVERLAY_SURFACE_ID: &str = "capture-overlay";
 pub const CAPTURE_HUD_SURFACE_ID: &str = "capture-hud";
 /// Canonical `panel_id` used for the click-through floating bar/panel tooltip surface.
 pub const TOOLTIP_SURFACE_ID: &str = "bar-tooltip";
+/// Canonical `panel_id` used for the live HDR controls overlay popover (`HdrPopoverSurface`).
+pub const HDR_POPOVER_SURFACE_ID: &str = "hdr-popover";
 
 /// Unscaled chrome thickness shared by the renderer and pre-layout popup anchors.
 #[must_use]
@@ -237,6 +239,22 @@ impl SurfaceSpec {
             PanelRole::Hud,
             KeyboardMode::None,
         )
+    }
+
+    /// Builds the fullscreen live HDR controls popover specification (hidden on start,
+    /// `PanelRole::Panel`, `Overlay` layer, `Exclusive` keyboard grab while visible, with
+    /// frosted glass scoped dynamically via `set_blur_rect`).
+    #[must_use]
+    pub fn hdr_popover() -> Self {
+        Self {
+            glass_blur_px: 18,
+            glass_opacity_u8: 235,
+            ..Self::fullscreen(
+                HDR_POPOVER_SURFACE_ID.to_owned(),
+                PanelRole::Panel,
+                KeyboardMode::Exclusive,
+            )
+        }
     }
 
     fn fullscreen(panel_id: String, role: PanelRole, keyboard_mode: KeyboardMode) -> Self {
