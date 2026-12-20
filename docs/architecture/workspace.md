@@ -15,9 +15,9 @@
 
 | Crate | Holds | Workspace Deps |
 | --- | --- | --- |
-| `kylver-tokens` | Dark-first semantic token schema (`surface.*`, `border.*`, `text.*`, `type.*`, `space.*`, `motion.*`), `0–200%` parametric roundness + concentric inner-radius math, immutable `/usr/share/kylver/` defaults + sparse `~/.config/kylver/` TOML merge & atomic reload snapshot. | none |
+| `kylver-tokens` | Dark-first semantic token schema (`surface.*`, `border.*`, `text.*`, `type.*`, `space.*`, `motion.*`), `0–200%` parametric roundness + concentric inner-radius math, immutable `/usr/share/kylver/` defaults + sparse `~/.config/kylver/` TOML merge & atomic reload snapshot, and (planned) shared `MonitorIdentity` / `MonitorSelector` / `monitors.toml` / `wallpapers.toml` and layered `rules/*.toml` schemas. | none |
 | `kylver-protocol` | `kylver_shell_v1` (v2 with `quit_session`) & `kylver_rune_surface_v1` Wayland protocol bindings (`server`/`client` features), double-buffered `#[repr(C)]` `memfd` ring layout (`PanelGlassSpec`, dirty atlas rows, instance headers), `kylverctl` IPC/D-Bus message schemas (`ShellRestart`, supervisor telemetry), and zero-dep `sd_notify`. | `kylver-tokens` |
-| `kylver-core` | Pure Elm reducer `(State, Action) -> (DesiredState, Effects[])`, three-geometry window model (configured / committed / visual `WindowPose`), inverse hit-testing, critically damped spring reconciler with idle settling, workspaces/outputs/grabs, and built-in Rust fallback layouts. | `kylver-tokens` |
+| `kylver-core` | Pure Elm reducer `(State, Action) -> (DesiredState, Effects[])`, three-geometry window model (configured / committed / visual `WindowPose`), inverse hit-testing, critically damped spring reconciler with idle settling, workspaces/outputs/grabs, built-in Rust fallback layouts, and (planned) 4-tier monitor identity cascade, contiguous topology compactor, Model A hotplug bookmarks, and generalized 6-tier `rules/*.toml` domain matcher. | `kylver-tokens` |
 
 ### Layer 1 — Shared Scripting & Self-Contained UI Kit (`unsafe_code = "deny"`)
 
@@ -188,6 +188,7 @@ flowchart BT
 - `layouts/` — Bundled `--!strict` `.luau` compositor layouts
 - `decorations/` — Bundled `--!strict` `.luau` window decoration packs
 - `workflows/` — Bundled `--!strict` `.luau` keybind & workflow scripts
+- `rules/` — Bundled `/usr/share/kylver/rules/*.toml` default window rules (floating portal dialogs, screenshot annotators)
 - `types/` — `kylver-shell.d.luau`, `kylver-layout.d.luau`, `kylver-decoration.d.luau`, and `kylver-workflow.d.luau` type definitions
 - `data/` — Immutable `/usr/share/kylver/` defaults (TOML themes/tokens, `kylver.portal`, `kylver-portals.conf`, D-Bus activation templates including `org.freedesktop.impl.portal.desktop.kylver.service`, desktop entries)
 - `systemd/` — `kylver.service`, `kylver-shell.service`, `xdg-desktop-portal-kylver.service`, `kylver-session.target`
