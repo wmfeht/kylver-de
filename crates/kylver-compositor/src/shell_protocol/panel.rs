@@ -107,11 +107,18 @@ fn clamp_panel_blur_rect(geom: PanelGeometry, raw: PanelBlurRect) -> Option<Pane
         return None;
     }
     if geom.width == 0 || geom.height == 0 {
+        let x0 = i64::from(raw.x).max(0);
+        let y0 = i64::from(raw.y).max(0);
+        let x1 = i64::from(raw.x).saturating_add(i64::from(raw.width));
+        let y1 = i64::from(raw.y).saturating_add(i64::from(raw.height));
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
         return Some(PanelBlurRect {
-            x: raw.x.max(0),
-            y: raw.y.max(0),
-            width: raw.width,
-            height: raw.height,
+            x: x0 as i32,
+            y: y0 as i32,
+            width: (x1 - x0) as u32,
+            height: (y1 - y0) as u32,
             corner_radius_px: raw.corner_radius_px,
         });
     }
@@ -159,9 +166,23 @@ fn set_geometry(state: &mut KylverState, id: PanelId, next: PanelGeometry) {
         return;
     }
     panel.geometry = next;
+    let blur_damage = if let Some(prev_blur) = panel.custom_blur_rect {
+        let clamped = clamp_panel_blur_rect(next, prev_blur);
+        if clamped != panel.custom_blur_rect {
+            panel.custom_blur_rect = clamped;
+            Some(DamageTarget::for_panel(panel))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     state.sync_shell_exclusive_zone();
     state.sync_pointer_focus_if_changed(state.elapsed_ms());
     state.push_shell_state_snapshot();
+    if let Some(target) = blur_damage {
+        mark_dirty(state, target);
+    }
     state.needs_redraw = true;
 }
 
@@ -246,6 +267,7 @@ fn set_visible(state: &mut KylverState, id: PanelId, visible: bool) {
         }
     }
     if visible && is_hdr_popover {
+        state.hdr_popover_close_emitted = false;
         state.hdr_state_dirty_for_popover = true;
     }
     state.sync_shell_exclusive_zone();

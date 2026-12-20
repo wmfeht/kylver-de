@@ -251,6 +251,7 @@ state_parts! {
         last_night_light_snapshot_push, headless_mode, default_top_inset,
         modifiers, nested_alt_mod, keyboard_locks, pending_led_state, active_key_repeat,
         suppressed_keys, suppressed_pointer_buttons, suppressed_tablet_buttons,
+        suppressed_tablet_tip,
         modal_windows, pending_toplevel_placement, unmapped_wayland_toplevels,
         pending_compositor_resize_serial, suppress_compositor_resize_serial_for,
         pending_resize_anchors, last_visual_bell, system_bell_count, pending_bell_event,
@@ -273,7 +274,8 @@ state_parts! {
         buffer_ids, evicted_client_buffers, overview_pan_drag, active_swipe, tab_badge_cache,
         pending_display_confirmations, hdr_capability_resolver, last_force_hdr_capable,
         pending_hdr_revert_events, pending_hdr_popover_commands,
-        hdr_state_dirty_for_popover, active_hdr_popover_target, simulated_nested_hdr,
+        hdr_state_dirty_for_popover, active_hdr_popover_target, hdr_popover_close_emitted,
+        simulated_nested_hdr,
     }
     test_defaults {
         decoration_sync_count, tab_badge_refresh_count, test_unsignaled_sync_windows,

@@ -490,6 +490,128 @@ fn check_output_hdr_and_blur_rect(
     );
 }
 
+fn check_output_hdr_rejections_and_geometry_reclamp(
+    f: &mut Fixture<'_, HdrShellClient>,
+    mgr: &ClientManager,
+    dp1: OutputId,
+) {
+    let qh = f.queue.handle();
+    // 1. Inline set_output_hdr > 3072B is rejected without altering config or dropping connection.
+    let before_scale = f
+        .state
+        .hdr_store
+        .output_config_for("DP-1", None)
+        .expect("dp1 cfg")
+        .global_hdr_luminance_scale;
+    mgr.set_output_hdr(
+        "DP-1".to_owned(),
+        format!(r#"{{"note":"{}"}}"#, "x".repeat(3100)),
+    );
+    // 2. Oversized set_output_hdr_fd (> 256 KiB) and invalid UTF-8 are rejected cleanly.
+    let oversized_bytes = vec![b' '; 256 * 1024 + 1];
+    let oversized_fd = make_memfd(&oversized_bytes);
+    mgr.set_output_hdr_fd(
+        "DP-1".to_owned(),
+        oversized_fd.as_fd(),
+        oversized_bytes.len() as u32,
+    );
+    let invalid_utf8 = [0xff_u8, 0xfe, 0x00, 0x80];
+    let invalid_fd = make_memfd(&invalid_utf8);
+    mgr.set_output_hdr_fd(
+        "DP-1".to_owned(),
+        invalid_fd.as_fd(),
+        invalid_utf8.len() as u32,
+    );
+    f.pump();
+    let after_scale = f
+        .state
+        .hdr_store
+        .output_config_for("DP-1", None)
+        .expect("dp1 cfg")
+        .global_hdr_luminance_scale;
+    assert!((after_scale - before_scale).abs() < 1e-6);
+
+    // 3. Validator rejection emits exactly one hdr_revert_pending(..., 0, err), including with
+    //    whitespace-padded and empty connector names.
+    f.state
+        .output_management
+        .set_validator(Some(Box::new(|_| Err("atomic rejected".to_owned()))));
+    for name in ["DP-1", " DP-1 ", ""] {
+        f.client.hdr_revert_events.clear();
+        mgr.set_output_hdr_enabled(name.to_owned(), 1);
+        f.pump();
+        assert_eq!(
+            f.client.hdr_revert_events,
+            vec![("DP-1".to_owned(), 0, "atomic rejected".to_owned())],
+            "validator failure for {name:?} must emit exactly one hdr_revert_pending event"
+        );
+        assert!(!f.state.outputs.get(dp1).expect("dp1").info.hdr_enabled);
+    }
+    f.state.output_management.set_validator(None);
+
+    // 4. set_blur_rect on 0x0 geometry clips negative overhang (and clears if fully <= 0);
+    //    subsequent set_geometry shrink re-clamps custom_blur_rect and marks redraw.
+    let comp = f.client.compositor.as_ref().expect("wl_compositor");
+    let surf = comp.create_surface(&qh, ());
+    let zero_panel = mgr.create_panel(
+        &surf,
+        None,
+        ClientRole::Panel,
+        ClientLayer::Overlay,
+        "blur-reclamp-test".to_owned(),
+        &qh,
+        (),
+    );
+    zero_panel.set_blur_rect(-10, -5, 100, 50, 12);
+    f.pump();
+    let blur_id = f
+        .state
+        .shell
+        .panels()
+        .find(|p| p.panel_key == "blur-reclamp-test")
+        .expect("blur panel")
+        .id;
+    assert_eq!(
+        f.state.shell.panel(blur_id).expect("p").custom_blur_rect,
+        Some(PanelBlurRect {
+            x: 0,
+            y: 0,
+            width: 90,
+            height: 45,
+            corner_radius_px: 12,
+        })
+    );
+    zero_panel.set_blur_rect(-100, 0, 50, 50, 12);
+    f.pump();
+    assert_eq!(
+        f.state.shell.panel(blur_id).expect("p").custom_blur_rect,
+        None
+    );
+
+    zero_panel.set_blur_rect(10, 10, 200, 120, 8);
+    f.pump();
+    f.state.needs_redraw = false;
+    zero_panel.set_geometry(0, 0, 100, 60);
+    f.pump();
+    assert!(f.state.needs_redraw);
+    assert_eq!(
+        f.state.shell.panel(blur_id).expect("p").custom_blur_rect,
+        Some(PanelBlurRect {
+            x: 10,
+            y: 10,
+            width: 90,
+            height: 50,
+            corner_radius_px: 8,
+        })
+    );
+    zero_panel.set_geometry(0, 0, 5, 5);
+    f.pump();
+    assert_eq!(
+        f.state.shell.panel(blur_id).expect("p").custom_blur_rect,
+        None
+    );
+}
+
 #[test]
 fn v7_hdr_requests_dispatch_window_output_confirm_ab_and_blur_rect() {
     let (_tmp, mut display, mut state, dp1, _dp2) = make_hdr_state("kylver-hdr-v7-req");
@@ -516,4 +638,5 @@ fn v7_hdr_requests_dispatch_window_output_confirm_ab_and_blur_rect() {
     f.pump();
     check_window_hdr_requests(&mut f, &mgr, app.window_id);
     check_output_hdr_and_blur_rect(&mut f, &mgr, &panel, dp1);
+    check_output_hdr_rejections_and_geometry_reclamp(&mut f, &mgr, dp1);
 }

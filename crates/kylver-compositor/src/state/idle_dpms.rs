@@ -229,7 +229,9 @@ impl KylverState {
         if current != prev {
             self.last_broadcast_lock_state = current;
             if current.0 && !prev.0 {
-                self.close_hdr_popover();
+                // `enforce_lock_entry_lockdown` already invokes `clear_lock_transient_input_state`,
+                // so guard against emitting a duplicate `"close"` command here.
+                self.close_hdr_popover_if_active();
             }
             self.shell
                 .broadcast_lock_state_changed(current.0, current.1);

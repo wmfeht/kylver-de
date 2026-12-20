@@ -247,6 +247,7 @@ impl KylverState {
         let tablet_seat = self.seat.tablet_seat();
         self.tablet_tool_nonzero_pressure.clear();
         self.suppressed_tablet_buttons.clear();
+        self.suppressed_tablet_tip = false;
         for tool_desc in std::mem::take(&mut self.active_tablet_tools) {
             if let Some(tool) = tablet_seat.get_tool(&tool_desc) {
                 tool.proximity_out(time_ms);
@@ -335,6 +336,6 @@ impl KylverState {
         self.cancel_active_tablet_tools(time_ms, false);
         self.overview_pan_drag = false;
         self.active_swipe = None;
-        self.close_hdr_popover();
+        self.close_hdr_popover_if_active();
     }
 }

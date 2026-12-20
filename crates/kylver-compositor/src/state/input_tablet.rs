@@ -170,6 +170,7 @@ impl KylverState {
             self.untrack_active_tablet_tool(&prep.tool_desc);
             self.tablet_tool_proximity_out(&prep.tool_desc, &prep.tool, prep.time_ms);
             self.suppressed_tablet_buttons.clear();
+            self.suppressed_tablet_tip = false;
             self.release_tablet_fallback_on_proximity_out(prep.time_ms);
             return;
         }
@@ -272,8 +273,10 @@ impl KylverState {
         let client_id = wl.client().map(|c| c.id());
         if tip_state == TabletToolTipState::Down {
             if self.dismiss_topmost_hdr_popover_if_outside(Some(&wl)) {
+                self.suppressed_tablet_tip = true;
                 return;
             }
+            self.suppressed_tablet_tip = false;
             self.focus_surface_on_direct_contact(prep.pos, Some(hit), prep.serial);
         }
         self.queue_tablet_tool_axes(&prep.tool_desc, &prep.tool, event);
@@ -313,6 +316,10 @@ impl KylverState {
         self.needs_redraw = true;
 
         let tip_state = event.tip_state();
+        if tip_state == TabletToolTipState::Up && self.suppressed_tablet_tip {
+            self.suppressed_tablet_tip = false;
+            return;
+        }
         if tip_state == TabletToolTipState::Up && std::mem::take(&mut self.tablet_fallback_tip_down)
         {
             self.tablet_tool_proximity_out(&prep.tool_desc, &prep.tool, prep.time_ms);

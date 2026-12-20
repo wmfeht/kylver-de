@@ -26,19 +26,29 @@ impl KylverState {
     }
 
     /// Queues an `hdr_revert_pending` error event unless the tail queued event already carries the
-    /// same `(output_name, 0, error_message)` (preventing duplicate validator error broadcasts).
+    /// same `(output_name, 0, error_message)` (preventing duplicate validator error broadcasts,
+    /// including when `output_name` is empty or has surrounding whitespace).
     pub(crate) fn queue_hdr_revert_error_if_missing(
         &mut self,
         output_name: &str,
         error_message: String,
     ) {
+        let trimmed = output_name.trim();
         let truncated = crate::hdr_store::truncate_utf8(&error_message, 1024);
         let duplicate = self
             .pending_hdr_revert_events
             .last()
-            .is_some_and(|(out, secs, err)| *secs == 0 && out == output_name && err == truncated);
+            .is_some_and(|(out, secs, err)| {
+                *secs == 0
+                    && err == truncated
+                    && if trimmed.is_empty() {
+                        !out.is_empty()
+                    } else {
+                        out.trim() == trimmed
+                    }
+            });
         if !duplicate {
-            self.queue_hdr_revert_event(output_name.to_owned(), 0, error_message);
+            self.queue_hdr_revert_event(trimmed.to_owned(), 0, error_message);
         }
     }
 
@@ -47,6 +57,7 @@ impl KylverState {
     pub(crate) fn close_hdr_popover(&mut self) {
         self.clear_hdr_ab_compare_and_notify();
         self.active_hdr_popover_target = None;
+        self.hdr_popover_close_emitted = true;
         let had_pin = self.shell.hdr_popover_panel_mut().is_some_and(|panel| {
             let cleared =
                 panel.pinned_output_override.is_some() || panel.pinned_open_deadline.is_some();
@@ -58,6 +69,25 @@ impl KylverState {
             self.reanchor_unpinned_panels_to(self.core.focused_output());
         }
         self.shell.send_hdr_popover_command("close", None, "");
+    }
+
+    /// Closes `hdr-popover` and emits `"close"` only if popover state, a transient pin, or an A/B
+    /// bypass is currently active (prevents duplicate `"close"` broadcasts between
+    /// `clear_lock_transient_input_state` and `sync_lock_state_broadcast`).
+    pub(crate) fn close_hdr_popover_if_active(&mut self) {
+        let has_unclosed_panel = self.shell.hdr_popover_panel().is_some_and(|panel| {
+            (panel.visible && !self.hdr_popover_close_emitted)
+                || panel.pinned_output_override.is_some()
+                || panel.pinned_open_deadline.is_some()
+        });
+        let cleared_ab = self.hdr_store.clear_all_ab_compare();
+        let had_ab = !cleared_ab.is_empty();
+        for wid in cleared_ab {
+            self.notify_window_hdr_changed(wid);
+        }
+        if has_unclosed_panel || self.active_hdr_popover_target.is_some() || had_ab {
+            self.close_hdr_popover();
+        }
     }
 
     /// Closes `hdr-popover` and clears its transient pin when it is currently targeting or pinned
@@ -75,6 +105,7 @@ impl KylverState {
         }
         self.clear_hdr_ab_compare_and_notify();
         self.active_hdr_popover_target = None;
+        self.hdr_popover_close_emitted = true;
         if let Some(panel) = self.shell.hdr_popover_panel_mut() {
             panel.pinned_output_override = None;
             panel.pinned_open_deadline = None;
@@ -136,6 +167,7 @@ impl KylverState {
         };
 
         self.active_hdr_popover_target = Some((valid_win, out_id));
+        self.hdr_popover_close_emitted = false;
         if let Some(panel) = self.shell.hdr_popover_panel_mut() {
             panel.pinned_output_override = Some(out_id);
             panel.pinned_open_deadline = Some(Instant::now() + HDR_POPOVER_PIN_OPEN_DEADLINE);

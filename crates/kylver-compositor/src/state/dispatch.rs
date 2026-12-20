@@ -475,7 +475,6 @@ impl KylverState {
         if ctx.was_overview != now_overview {
             if !ctx.was_overview {
                 self.cancel_three_finger_layout_swipe();
-                self.clear_hdr_ab_compare_and_notify();
                 self.close_hdr_popover();
             } else {
                 self.active_swipe = None;

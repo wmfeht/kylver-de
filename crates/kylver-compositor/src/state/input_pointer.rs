@@ -426,7 +426,9 @@ impl KylverState {
         }
         let serial = SERIAL_COUNTER.next_serial();
         let under = self.surface_under_pointer();
-        self.record_pointer_motion_target(under.as_ref(), self.pointer_location);
+        if !self.pointer.is_grabbed() {
+            self.record_pointer_motion_target(under.as_ref(), self.pointer_location);
+        }
         let constraint_target = under.clone();
         let pointer = self.pointer.clone();
         pointer.motion(

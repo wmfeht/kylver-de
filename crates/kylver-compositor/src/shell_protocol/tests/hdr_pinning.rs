@@ -292,11 +292,14 @@ fn hdr_popover_stacking_grab_cancel_overview_lock_and_disconnect_cleanup() {
         f.state.dispatch(action);
         f.pump();
         assert!(!f.state.hdr_store.is_ab_compare_bypassed(wid));
-        assert!(
+        assert_eq!(
             f.client
                 .hdr_commands
                 .iter()
-                .any(|(act, id, out)| act == "close" && *id == 0 && out.is_empty())
+                .filter(|(act, id, out)| act == "close" && *id == 0 && out.is_empty())
+                .count(),
+            1,
+            "expected exactly one close command on {is_overview}"
         );
         if is_overview {
             f.state.dispatch(Action::CloseOverview {
@@ -337,4 +340,111 @@ fn hdr_popover_stacking_grab_cancel_overview_lock_and_disconnect_cleanup() {
     drop(conn);
     display.dispatch_clients(&mut state).expect("dispatch drop");
     assert!(!state.hdr_store.is_ab_compare_bypassed(wid));
+}
+
+#[test]
+fn toggle_focused_output_hdr_and_monitor_set_open_popover_unless_suppressed() {
+    let (_tmp, mut display, mut state, dp1, _dp2) = make_hdr_state("kylver-hdr-toggle-output");
+    let (conn, mut queue, mut client) = connect_client(&mut display, &mut state, 7);
+    let qh = queue.handle();
+    let _hdr_panel = mount_panel(
+        &client,
+        &qh,
+        HDR_POPOVER_PANEL_KEY,
+        ClientRole::Panel,
+        ClientLayer::Overlay,
+    );
+    let mut f = Fixture {
+        display: &mut display,
+        state: &mut state,
+        conn: &conn,
+        queue: &mut queue,
+        client: &mut client,
+    };
+    f.pump();
+
+    // 1. Action::ToggleFocusedOutputHdr enables HDR and opens hdr-popover on Display Output tab.
+    f.state.dispatch(Action::ToggleFocusedOutputHdr);
+    f.pump();
+    assert!(f.state.outputs.get(dp1).expect("dp1").info.hdr_enabled);
+    assert_eq!(
+        f.client.hdr_commands,
+        vec![("open".to_owned(), 0, "DP-1".to_owned())]
+    );
+    let snap: HdrPopoverStateSnapshot =
+        serde_json::from_str(f.client.hdr_snapshots.last().expect("popover snapshot"))
+            .expect("parse snapshot");
+    assert_eq!(
+        (snap.target_window_id, snap.output_name.as_str()),
+        (None, "DP-1")
+    );
+    assert!(snap.revert_pending.is_some());
+
+    // Toggle back OFF.
+    f.state.dispatch(Action::ToggleFocusedOutputHdr);
+    f.pump();
+    assert!(!f.state.outputs.get(dp1).expect("dp1").info.hdr_enabled);
+
+    // 2. MonitorCommand::Set with suppress_confirm_popover = true skips opening hdr-popover.
+    f.client.hdr_commands.clear();
+    f.client.hdr_revert_events.clear();
+    let _ = f
+        .state
+        .apply_monitor_set_with_hdr(
+            "DP-1",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+            false,
+            true,
+        )
+        .expect("suppressed monitor set");
+    f.state.poll_hdr_runtime_events();
+    f.pump();
+    assert!(f.client.hdr_commands.is_empty());
+    assert!(
+        f.client
+            .hdr_revert_events
+            .iter()
+            .any(|(o, s, _)| o == "DP-1" && *s == 15)
+    );
+
+    // 3. Revert and re-apply with suppress_confirm_popover = false opens hdr-popover.
+    let _ = f.state.revert_output_hdr("DP-1").expect("revert");
+    f.client.hdr_commands.clear();
+    let _ = f
+        .state
+        .apply_monitor_set_with_hdr(
+            "DP-1",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+            false,
+            false,
+        )
+        .expect("unsuppressed monitor set");
+    f.state.poll_hdr_runtime_events();
+    f.pump();
+    assert_eq!(
+        f.client.hdr_commands,
+        vec![("open".to_owned(), 0, "DP-1".to_owned())]
+    );
 }

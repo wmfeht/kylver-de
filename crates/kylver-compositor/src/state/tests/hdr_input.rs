@@ -361,13 +361,26 @@ fn can_activate_pointer_constraint_blocks_exclusive_overlay_and_relocks_with_zer
     client.pump(&mut display, &mut state);
     assert!(state.is_pointer_locked() && client.data.locks > locks_before);
 
-    // 4. sync_pointer_focus_if_changed() also re-locks Persistent with zero pointer motion.
-    state.deactivate_pointer_constraint();
-    state.last_pointer_surface_local = None;
-    let locks_before_sync = client.data.locks;
-    state.sync_pointer_focus_if_changed(40);
+    // 4. Real ClickGrab press on hdr-popover -> set_visible(0) -> release re-locks Persistent
+    //    without manually clearing `last_pointer_surface_local`.
+    hdr_panel.set_visible(1);
     client.pump(&mut display, &mut state);
-    assert!(state.is_pointer_locked() && client.data.locks > locks_before_sync);
+    assert!(!state.is_pointer_locked());
+    state.apply_pointer_button(0x110, ButtonState::Pressed, 30);
+    assert!(state.pointer.is_grabbed());
+    let locks_before_release = client.data.locks;
+    hdr_panel.set_visible(0);
+    client.pump(&mut display, &mut state);
+    assert!(
+        !state.is_pointer_locked(),
+        "must wait for ClickGrab release before re-locking"
+    );
+    state.apply_pointer_button(0x110, ButtonState::Released, 35);
+    client.pump(&mut display, &mut state);
+    assert!(
+        state.is_pointer_locked() && client.data.locks > locks_before_release,
+        "ClickGrab release must re-lock Lifetime::Persistent via sync_pointer_focus_if_changed"
+    );
     drop(locked_ptr);
 }
 
@@ -446,7 +459,7 @@ fn topmost_exclusive_hdr_popover_outside_dismiss_pointer_touch_tablet_and_guards
     client.pump(&mut display, &mut state);
     assert!(client.data.hdr_closes > closes_before);
 
-    // 3. Tablet tip down on DP-2 tablet window dismisses without leaking Down.
+    // 3. Tablet tip down on DP-2 tablet window dismisses without leaking Down, Motion, or Up.
     state
         .device_mapped_outputs
         .insert("wacom0".to_owned(), "DP-2".to_owned());
@@ -457,16 +470,21 @@ fn topmost_exclusive_hdr_popover_outside_dismiss_pointer_touch_tablet_and_guards
     tab_client.data.events.clear();
     let closes_before = client.data.hdr_closes;
     Sample::at(local_tx, ty, 30_000).proximity(&mut state, ProximityState::In);
+    tab_client.pump(&mut display, &mut state, 6);
+    tab_client.data.events.clear();
     Sample::at(local_tx, ty, 31_000).tip(&mut state, TabletToolTipState::Down);
+    assert!(state.suppressed_tablet_tip);
+    Sample::at(local_tx, ty, 32_000).tip(&mut state, TabletToolTipState::Up);
+    assert!(!state.suppressed_tablet_tip);
     client.pump(&mut display, &mut state);
     tab_client.pump(&mut display, &mut state, 6);
     assert!(client.data.hdr_closes > closes_before);
     assert!(
-        !tab_client
-            .data
-            .events
-            .iter()
-            .any(|ev| matches!(ev, ToolEvent::Down { .. }))
+        !tab_client.data.events.iter().any(|ev| matches!(
+            ev,
+            ToolEvent::Down { .. } | ToolEvent::Motion { .. } | ToolEvent::Up
+        )),
+        "suppressed stylus tip Down/Up must not leak Down, Motion, or Up"
     );
 
     // 4. Stylus barrel press on DP-2 dismisses and tracks suppressed_tablet_buttons.
@@ -488,9 +506,48 @@ fn topmost_exclusive_hdr_popover_outside_dismiss_pointer_touch_tablet_and_guards
     assert!(!state.suppressed_tablet_buttons.contains(&0x14b));
 
     state.suppressed_tablet_buttons.insert(0x14c);
+    state.suppressed_tablet_tip = true;
     Sample::at(local_tx, ty, 42_000).proximity(&mut state, ProximityState::Out);
     assert!(state.suppressed_tablet_buttons.is_empty());
+    assert!(!state.suppressed_tablet_tip);
 
+    // 5. Higher-tier capture-overlay above hdr-popover prevents hdr-popover outside-dismiss.
+    let qh = client.queue.handle();
+    let cap_surf = client
+        .data
+        .compositor
+        .as_ref()
+        .expect("comp")
+        .create_surface(&qh, ());
+    let cap_overlay = client
+        .data
+        .shell_mgr
+        .as_ref()
+        .expect("shell mgr")
+        .create_panel(
+            &cap_surf,
+            None,
+            ClientRole::Modal,
+            ClientLayer::Overlay,
+            crate::capture::CAPTURE_OVERLAY_PANEL_KEY.to_owned(),
+            &qh,
+            (),
+        );
+    cap_overlay.set_geometry(0, 0, 1280, 720);
+    cap_overlay.set_keyboard_interactivity(ClientKb::Exclusive);
+    cap_overlay.set_visible(1);
+    client.pump(&mut display, &mut state);
+    let closes_before = client.data.hdr_closes;
+    state.pointer_location = (1500.0, 200.0).into();
+    state.apply_pointer_button(0x110, ButtonState::Pressed, 50);
+    state.apply_pointer_button(0x110, ButtonState::Released, 51);
+    client.pump(&mut display, &mut state);
+    assert_eq!(
+        client.data.hdr_closes, closes_before,
+        "hdr-popover must not intercept clicks when capture-overlay is topmost exclusive"
+    );
+
+    cap_overlay.set_visible(0);
     hdr_panel.set_visible(0);
     client.pump(&mut display, &mut state);
 }
