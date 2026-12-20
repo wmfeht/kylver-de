@@ -102,7 +102,9 @@ impl KylverState {
         if !rects_intersect(pose.rect, geom.output_logical_rect) {
             return Err("capture target does not intersect output bounds".to_owned());
         }
-        let physical_crop = even_physical_crop(geom.crop, geom.target_spec.physical_size)?;
+        let (unrotated_spec, unrotated_crop) =
+            crate::image_capture::unrotated_window_render_target(&geom);
+        let physical_crop = even_physical_crop(unrotated_crop, unrotated_spec.physical_size)?;
         Ok(Some(ResolvedWindowRecording {
             window_id: win_id,
             output_id: geom.output_id,

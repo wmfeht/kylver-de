@@ -268,15 +268,17 @@ impl CaptureManager {
         action: CaptureAction,
         output_size: CoreSize,
         windows: &[WindowSummary],
-        _wayland_display: &str,
+        wayland_display: &str,
         headless: bool,
     ) -> Result<CaptureActionOutcome, String> {
-        let env = CaptureEnvironment {
+        self.handle_action_with_window_recording(
+            action,
             output_size,
             windows,
+            wayland_display,
             headless,
-        };
-        self.dispatch_action(action, env, None)
+            None,
+        )
     }
 
     pub(crate) fn handle_action_with_window_recording(
@@ -465,7 +467,7 @@ impl KylverState {
             // `StageBSceneHost::render_output_frame_into_view`.
             let mut capture = std::mem::take(&mut self.capture);
 
-            WgpuCaptureCtx {
+            let needs_snapshot = WgpuCaptureCtx {
                 state: self,
                 scene,
                 panel_host,
@@ -476,6 +478,9 @@ impl KylverState {
             }
             .process(&mut capture);
             self.capture = capture;
+            if needs_snapshot {
+                self.push_shell_state_snapshot();
+            }
         }
 
         self.process_image_copy_captures_for_output(

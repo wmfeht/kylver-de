@@ -457,6 +457,10 @@ impl KylverState {
             self.pending_compositor_resize_serial.remove(&removed_id);
             self.pending_resize_anchors.remove(&removed_id);
             self.image_capture.handle_window_removed(removed_id);
+            if let Some(ev) = self.capture.stop_recording_for_removed_window(removed_id) {
+                self.shell.send_capture_event(&ev);
+                self.needs_redraw = true;
+            }
             self.hdr_store.remove_window_state(removed_id);
             if let Some((Some(target_win), out_id)) = self.active_hdr_popover_target
                 && target_win == removed_id

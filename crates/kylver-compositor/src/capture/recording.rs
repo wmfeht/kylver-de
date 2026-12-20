@@ -184,6 +184,19 @@ impl CaptureManager {
         })
     }
 
+    pub(crate) fn stop_recording_for_removed_window(
+        &mut self,
+        window_id: kylver_core::WindowId,
+    ) -> Option<CaptureEventPayload> {
+        if !self.is_recording_window(window_id) {
+            return None;
+        }
+        match self.stop_recording() {
+            Ok(CaptureActionOutcome::Ok { event, .. }) => event,
+            _ => None,
+        }
+    }
+
     fn detect_sdr_encoder(&mut self) -> String {
         if let Some(ref enc) = self.detected_sdr_encoder {
             return enc.clone();

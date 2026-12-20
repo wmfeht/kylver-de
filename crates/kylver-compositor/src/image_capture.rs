@@ -32,8 +32,8 @@ mod sessions;
 use cursor::resolve_current_cursor_sprite;
 mod geometry;
 use buffer::{emit_session_constraints, validate_dmabuf_constraints, validate_frame_buffer};
-pub(crate) use geometry::resolve_window_geometry;
 use geometry::{logical_point_to_physical_transformed, resolve_target_geometry};
+pub(crate) use geometry::{resolve_window_geometry, unrotated_window_render_target};
 use std::{
     collections::HashMap,
     sync::{
