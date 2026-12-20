@@ -593,6 +593,8 @@ fn make_scaled_cursor_spec(phys: u32, scale: f32) -> OutputRenderTargetSpec {
         transform: OutputTransform::Normal,
         mirror_source: None,
         color_matrix: None,
+        target_encoding: kylver_gpu::OutputTargetEncoding::SdrSrgb,
+        hdr_swap_rb: false,
     }
 }
 

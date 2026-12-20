@@ -105,6 +105,8 @@ pub(super) fn build_slot_render_target_spec(
         transform: OutputTransform::from_quarter_turns(slot.transform),
         mirror_source: slot.mirror_of,
         color_matrix: slot.shader_ctm.map(|ctm| ctm.to_f32_array()),
+        target_encoding: kylver_gpu::OutputTargetEncoding::SdrSrgb,
+        hdr_swap_rb: false,
     }
 }
 

@@ -1,6 +1,6 @@
 //! Panel records, stacking order and focus queries.
 
-use std::os::fd::OwnedFd;
+use std::{os::fd::OwnedFd, time::Instant};
 
 use kylver_core::OutputId;
 use kylver_gpu::PanelId;
@@ -15,6 +15,22 @@ use kylver_protocol::{
 use smithay::reexports::wayland_server::{backend::ClientId, protocol::wl_surface::WlSurface};
 
 use super::ShellProtocolState;
+
+/// Panel-local logical frosted-glass blur and card-shadow bounds (`kylver_shell_panel_v1` v7
+/// `set_blur_rect`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PanelBlurRect {
+    /// Left offset from the panel origin in logical pixels.
+    pub x: i32,
+    /// Top offset from the panel origin in logical pixels.
+    pub y: i32,
+    /// Rectangle width in logical pixels (`0` clears the custom blur rect).
+    pub width: u32,
+    /// Rectangle height in logical pixels (`0` clears the custom blur rect).
+    pub height: u32,
+    /// Rounded corner radius in logical pixels.
+    pub corner_radius_px: u32,
+}
 
 /// Logical output-local bounding rectangle of an out-of-process `kylver-shell` panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -63,6 +79,14 @@ pub struct ShellPanelRecord {
     /// Pinned compositor output identifier (`None` for unpinned panels such as launchers/modals
     /// that track the focused output).
     pub output_id: Option<OutputId>,
+    /// Transient output override pinning an otherwise unpinned overlay (such as `hdr-popover`)
+    /// to its target window's output while open.
+    pub pinned_output_override: Option<OutputId>,
+    /// Deadline protecting an in-flight hidden transient pin from premature `reanchor_panels`
+    /// expiry before the client acknowledges with `set_visible(true)`.
+    pub pinned_open_deadline: Option<Instant>,
+    /// Optional panel-local frosted-glass blur and shadow rectangle (`set_blur_rect`, v7).
+    pub custom_blur_rect: Option<PanelBlurRect>,
     /// Target output connector name, if known.
     pub output_name: Option<String>,
     /// Logical output-local geometry set via `set_geometry`.
@@ -97,6 +121,16 @@ pub struct ShellPanelRecord {
 }
 
 impl ShellPanelRecord {
+    /// Returns the panel's permanent output pin, falling back to any active transient override
+    /// (such as `hdr-popover` pinned to its target window's output while open).
+    #[must_use]
+    pub const fn effective_output_id(&self) -> Option<OutputId> {
+        match self.output_id {
+            Some(id) => Some(id),
+            None => self.pinned_output_override,
+        }
+    }
+
     /// Keep overlay visibility over fullscreen clients, but paint the recording
     /// boundary in the first pass above windows, behind interactive chrome.
     pub(crate) fn paint_layer(&self) -> PanelLayer {

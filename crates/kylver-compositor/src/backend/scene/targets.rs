@@ -29,14 +29,14 @@ pub(super) struct RenderTargetDesc {
     pub(super) generation: u64,
 }
 
-pub(super) struct PooledRenderTarget {
+pub(crate) struct PooledRenderTarget {
     // Field order is load-bearing: `view` MUST drop before `texture`.
-    pub(super) view: wgpu::TextureView,
-    pub(super) texture: wgpu::Texture,
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) format: wgpu::TextureFormat,
-    pub(super) generation: u64,
+    pub(crate) view: wgpu::TextureView,
+    pub(crate) texture: wgpu::Texture,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) format: wgpu::TextureFormat,
+    pub(crate) generation: u64,
 }
 
 impl PooledRenderTarget {

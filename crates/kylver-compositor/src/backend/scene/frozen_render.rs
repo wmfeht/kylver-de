@@ -57,6 +57,8 @@ fn collect_frozen_capture_specs(state: &KylverState, max_dim: u32) -> Vec<Output
                 transform: OutputTransform::Normal,
                 mirror_source: None,
                 color_matrix: None,
+                target_encoding: kylver_gpu::OutputTargetEncoding::SdrSrgb,
+                hdr_swap_rb: false,
             }
         })
         .collect();

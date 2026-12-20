@@ -122,6 +122,8 @@ fn output_render_target_spec_and_logical_to_physical_scanout_rect_cover_scale_an
         transform: OutputTransform::Rotate90,
         mirror_source: None,
         color_matrix: None,
+        target_encoding: kylver_gpu::OutputTargetEncoding::SdrSrgb,
+        hdr_swap_rb: false,
     };
     assert_approx(spec.effective_scale(), 1.5, 1e-6, "effective_scale");
     let derived = spec.effective_logical_size();
@@ -232,6 +234,8 @@ fn render_output_frame_applies_color_matrix_and_mirror_pillarbox_bars() {
         transform: OutputTransform::Normal,
         mirror_source: Some(OutputId::DEFAULT),
         color_matrix: Some(ctm_3400.matrix.map(|v| v as f32)),
+        target_encoding: kylver_gpu::OutputTargetEncoding::SdrSrgb,
+        hdr_swap_rb: false,
     };
     let opts = StageBRenderOptions {
         include_cursor: false,

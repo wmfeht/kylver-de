@@ -9,7 +9,8 @@ use std::{
 use kylver_core::{OutputId, Rect, Size, WindowId};
 use kylver_gpu::{
     AcquireSyncHandle, BlurPassStats, ClientBufferId, DecorationSurfaceId, ExplicitSyncPool,
-    OutputTransform, ReleaseSyncHandle, ScanoutSlot, SceneCompositorStats, SceneTextureKey,
+    OutputTargetEncoding, OutputTransform, ReleaseSyncHandle, ScanoutSlot, SceneCompositorStats,
+    SceneTextureKey,
 };
 use kylver_ssd::RenderMode;
 use smithay::{
@@ -127,6 +128,12 @@ pub struct OutputRenderTargetSpec {
     /// Optional 3×3 row-major RGB color transformation matrix (Night Light shader fallback when
     /// hardware CRTC `CTM` is unavailable). `None` or identity executes zero extra passes.
     pub color_matrix: Option<[f32; 9]>,
+    /// Final output encoding strategy (`SdrSrgb` for SDR outputs, `HdrPqScanout` /
+    /// `HdrLinearBt2020` / `SdrDirectBypass` for HDR paths).
+    pub target_encoding: OutputTargetEncoding,
+    /// When `true` alongside [`OutputTargetEncoding::HdrPqScanout`], swaps red and blue channels
+    /// during final PQ encode (for `XR30` / `AR30` scanout slots).
+    pub hdr_swap_rb: bool,
 }
 
 impl OutputRenderTargetSpec {
@@ -142,6 +149,8 @@ impl OutputRenderTargetSpec {
             transform: OutputTransform::Normal,
             mirror_source: None,
             color_matrix: None,
+            target_encoding: OutputTargetEncoding::SdrSrgb,
+            hdr_swap_rb: false,
         }
     }
 

@@ -88,5 +88,7 @@ pub fn build_nested_output_render_spec(
         transform,
         mirror_source: primary.mirror_of,
         color_matrix: color_plan.shader_ctm.map(|ctm| ctm.to_f32_array()),
+        target_encoding: kylver_gpu::OutputTargetEncoding::SdrSrgb,
+        hdr_swap_rb: false,
     }
 }

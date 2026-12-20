@@ -40,6 +40,7 @@ impl<'a> FrameRenderTarget<'a> {
             spec,
             options,
             hooks: StageBSubmitHooks::Scanout(StageBScanoutSubmission::default()),
+            hdr_scene_target: None,
         }
     }
 }
@@ -56,6 +57,7 @@ pub struct FrameRenderRequest<'a> {
     pub(super) spec: OutputRenderTargetSpec,
     pub(super) options: StageBRenderOptions,
     pub(super) hooks: StageBSubmitHooks<'a>,
+    pub(super) hdr_scene_target: Option<&'a mut Option<PooledRenderTarget>>,
 }
 
 impl<'a> FrameRenderRequest<'a> {
@@ -77,6 +79,17 @@ impl<'a> FrameRenderRequest<'a> {
         self
     }
 
+    /// Attach a caller-owned linear optical BT.2020 `Rgba16Float` scene target slot so HDR
+    /// compositing can reuse it across frames without borrowing `StageBSceneHost`.
+    #[must_use]
+    pub(crate) fn with_hdr_scene_target(
+        mut self,
+        target: &'a mut Option<PooledRenderTarget>,
+    ) -> Self {
+        self.hdr_scene_target = Some(target);
+        self
+    }
+
     pub(super) fn into_special_target(self) -> SpecialFrameTarget<'a> {
         SpecialFrameTarget {
             view: self.target.view,
@@ -84,6 +97,7 @@ impl<'a> FrameRenderRequest<'a> {
             spec: self.spec,
             options: self.options,
             hooks: self.hooks,
+            hdr_scene_target: self.hdr_scene_target,
         }
     }
 }

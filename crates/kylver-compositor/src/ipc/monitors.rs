@@ -214,7 +214,7 @@ pub(super) fn hdr(state: &mut KylverState, command: HdrCommand) -> ControlRespon
                     "Nested simulated HDR {}",
                     if enabled { "enabled" } else { "disabled" }
                 ),
-                &serde_json::json!({ "simulated_nested_hdr": enabled }),
+                &serde_json::json!({ "simulate_nested": enabled }),
             )
         }
     }
@@ -227,7 +227,7 @@ fn hdr_status(state: &KylverState) -> ControlResponse {
         "outputs": state.enriched_output_summaries(),
         "output_configs": state.hdr_store.outputs(),
         "rules": state.hdr_store.window_rules(),
-        "simulated_nested_hdr": state.simulated_nested_hdr,
+        "simulate_nested": state.simulated_nested_hdr,
     });
     ControlResponse::ok_data("hdr-status", data)
 }

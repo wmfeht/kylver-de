@@ -67,7 +67,8 @@ use crate::{
 
 use self::cursor::UploadedSoftwareCursor;
 use self::ghost_icons::GhostIconCache;
-use self::targets::{FrozenOutputFrame, PooledRenderTarget};
+use self::targets::FrozenOutputFrame;
+pub(crate) use self::targets::PooledRenderTarget;
 use self::types::{
     ActiveCrossfadeDraw, DecorationSyncKey, FROZEN_CAPTURE_VIEW_ID, OverviewCardRenderPlan,
     OverviewSectionRenderPlan, PendingSsdDraw, StageBResizeCrossfade, StageBWindowSnapshot,
@@ -89,6 +90,7 @@ pub use self::types::{
     SyncedSurfaceBuffers, compute_mirror_letterbox_viewport,
 };
 pub(crate) use self::window_layout::resolve_isolated_window_pose;
+pub use kylver_gpu::OutputTargetEncoding;
 
 /// Unified Stage B GPU scene host owning all per-output compositing, blur, client import, SSD,
 /// Luau decoration rendering, wallpaper crossfading, capture readback, and Direct Scanout state.

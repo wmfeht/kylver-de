@@ -676,6 +676,12 @@ impl KylverState {
         reverted
     }
 
+    /// Polls compositor HDR runtime events (15-second confirmation countdowns/reverts today, and
+    /// `kylver_shell_v1` v7 event flushes wired by WI-3C).
+    pub fn poll_hdr_runtime_events(&mut self) {
+        let _ = self.tick_display_confirmations(Instant::now());
+    }
+
     /// Reverts all unconfirmed HDR outputs synchronously (called during compositor shutdown).
     pub fn revert_all_pending_display_confirmations(&mut self) {
         let pending: Vec<(OutputId, PendingDisplayConfirmation)> =

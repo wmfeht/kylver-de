@@ -26,6 +26,7 @@ use super::{
     },
     panels::{should_skip_rune_surface, sync_single_memfd_target},
     quads::{push_surface_tree_items, screen_pose},
+    targets::PooledRenderTarget,
     targets::submit_stage_b_commands,
     types::{
         OutputRenderTargetSpec, StageBFrameReport, StageBRenderOptions, StageBSubmitHooks,
@@ -42,6 +43,7 @@ pub(super) struct SpecialFrameTarget<'a> {
     pub(super) spec: OutputRenderTargetSpec,
     pub(super) options: StageBRenderOptions,
     pub(super) hooks: StageBSubmitHooks<'a>,
+    pub(super) hdr_scene_target: Option<&'a mut Option<PooledRenderTarget>>,
 }
 
 fn active_lock_cursor_surface(
