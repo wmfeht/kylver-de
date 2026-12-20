@@ -525,6 +525,37 @@ impl KylverState {
                     debug!("ignoring OpenPowerMenu effect while kylver-shell is not connected");
                 }
             }
+            Effect::ToggleHdrPopover {
+                target_window,
+                output,
+            } => {
+                if self.core.is_locked() || !self.shell.is_connected() {
+                    debug!(
+                        ?target_window,
+                        ?output,
+                        "ignoring ToggleHdrPopover while locked or shell disconnected"
+                    );
+                    return;
+                }
+                self.dispatch_hdr_popover_command("toggle", target_window, Some(output));
+            }
+            Effect::ToggleOutputHdr { output } => {
+                if self.core.is_locked() {
+                    return;
+                }
+                let Some((name, hdr_enabled)) = self
+                    .outputs
+                    .get(output)
+                    .map(|m| (m.info.name.clone(), m.info.hdr_enabled))
+                else {
+                    return;
+                };
+                if let Err(err) = self.set_output_hdr_enabled(&name, !hdr_enabled) {
+                    warn!(output = %name, error = %err, "failed to toggle output HDR");
+                    self.queue_hdr_revert_error_if_missing(&name, err);
+                }
+                self.poll_hdr_runtime_events();
+            }
             Effect::OpenShellModal {
                 modal_id,
                 args_json,
@@ -697,7 +728,9 @@ impl KylverState {
             | Effect::Audio(_)
             | Effect::Media(_)
             | Effect::Brightness(_)
-            | Effect::Notifications(_)) => self.execute_shell_ui_effect(effect),
+            | Effect::Notifications(_)
+            | Effect::ToggleHdrPopover { .. }
+            | Effect::ToggleOutputHdr { .. }) => self.execute_shell_ui_effect(effect),
         }
     }
 }

@@ -565,8 +565,8 @@ fn real_logout_quit_session_exits_cleanly_removes_sockets_and_notifies_stopping(
     let (conn, mut queue, mut client) = ShellV2Client::connect(&wayland_sock, true);
     assert_eq!(
         client.advertised_manager_version,
-        Some(6),
-        "trusted shell must see kylver_shell_manager_v1 version 6"
+        Some(7),
+        "trusted shell must see kylver_shell_manager_v1 version 7"
     );
     let manager = client
         .manager
@@ -634,8 +634,8 @@ fn crash_loop_wayland_shell_helper() {
         .expect("helper initial Wayland registry roundtrip");
     assert_eq!(
         state.advertised_manager_version,
-        Some(6),
-        "CompositorOwned WAYLAND_SOCKET must advertise kylver_shell_manager_v1 v6"
+        Some(7),
+        "CompositorOwned WAYLAND_SOCKET must advertise kylver_shell_manager_v1 v7"
     );
     assert!(
         state.manager.is_some(),
@@ -933,7 +933,7 @@ fn check_external_shell_trust(shell_bin: &Path, shell_bin_str: &str) {
 // Connection 1: binds manager and receives initial `state_snapshot` + `theme_changed`.
 fn check_first_connection(wayland_sock: &Path, control_sock: &Path) {
     let (_conn1, mut queue1, mut client1) = ShellV2Client::connect(wayland_sock, true);
-    assert_eq!(client1.advertised_manager_version, Some(6));
+    assert_eq!(client1.advertised_manager_version, Some(7));
     assert!(client1.manager.is_some());
 
     poll_until(
@@ -957,7 +957,7 @@ fn check_first_connection(wayland_sock: &Path, control_sock: &Path) {
 // Connection 2: reconnects and receives fresh `state_snapshot` + `theme_changed`.
 fn check_reconnected_client(wayland_sock: &Path, control_sock: &Path) {
     let (_conn2, mut queue2, mut client2) = ShellV2Client::connect(wayland_sock, true);
-    assert_eq!(client2.advertised_manager_version, Some(6));
+    assert_eq!(client2.advertised_manager_version, Some(7));
     assert!(client2.manager.is_some());
 
     poll_until(

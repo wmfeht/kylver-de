@@ -281,7 +281,14 @@ impl HarnessActionLoop {
             | CopyToClipboard { .. }
             | RunCommand { .. }
             | Quit
-            | QuitSession => {}
+            | QuitSession
+            | SetWindowHdr { .. }
+            | SaveWindowHdr { .. }
+            | ResetWindowHdr { .. }
+            | SetOutputHdr { .. }
+            | SetOutputHdrEnabled { .. }
+            | ConfirmOutputHdr { .. }
+            | SetHdrAbCompare { .. } => {}
         }
     }
 
@@ -387,6 +394,62 @@ fn action_to_json(action: &ShellAction) -> Value {
         | OpenCaptureOverlay(_)
         | CloseCaptureOverlay
         | CaptureRequest { .. } => overlay_action_json(action),
+        SetWindowHdr { .. }
+        | SaveWindowHdr { .. }
+        | ResetWindowHdr { .. }
+        | SetOutputHdr { .. }
+        | SetOutputHdrEnabled { .. }
+        | ConfirmOutputHdr { .. }
+        | SetHdrAbCompare { .. } => hdr_action_json(action),
+    }
+}
+
+fn hdr_action_json(action: &ShellAction) -> Value {
+    use ShellAction::*;
+    match action {
+        SetWindowHdr {
+            window_id,
+            patch_json,
+        } => {
+            json!({ "kind": "SetWindowHdr", "window_id": window_id, "patch_json": patch_json })
+        }
+        SaveWindowHdr {
+            window_id,
+            scope,
+            label,
+            output_scoped,
+        } => json!({
+            "kind": "SaveWindowHdr",
+            "window_id": window_id,
+            "scope": scope,
+            "label": label,
+            "output_scoped": output_scoped,
+        }),
+        ResetWindowHdr {
+            window_id,
+            delete_saved,
+        } => {
+            json!({ "kind": "ResetWindowHdr", "window_id": window_id, "delete_saved": delete_saved })
+        }
+        SetOutputHdr {
+            output_name,
+            patch_json,
+        } => {
+            json!({ "kind": "SetOutputHdr", "output_name": output_name, "patch_json": patch_json })
+        }
+        SetOutputHdrEnabled {
+            output_name,
+            enabled,
+        } => {
+            json!({ "kind": "SetOutputHdrEnabled", "output_name": output_name, "enabled": enabled })
+        }
+        ConfirmOutputHdr { output_name, keep } => {
+            json!({ "kind": "ConfirmOutputHdr", "output_name": output_name, "keep": keep })
+        }
+        SetHdrAbCompare { window_id, bypass } => {
+            json!({ "kind": "SetHdrAbCompare", "window_id": window_id, "bypass": bypass })
+        }
+        _ => unreachable!("only HDR actions are routed here"),
     }
 }
 

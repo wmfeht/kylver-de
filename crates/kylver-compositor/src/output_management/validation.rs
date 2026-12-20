@@ -267,6 +267,7 @@ fn pending_change(next: &OutputSummary) -> PendingOutputChange {
         mirror_of: next.mirror_of.clone(),
         vrr: next.vrr,
         tearing: next.tearing,
+        hdr: next.hdr_enabled,
     }
 }
 

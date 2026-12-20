@@ -31,8 +31,8 @@ use blit::{
     validate_target_layout,
 };
 pub use formats::{
-    capture_dmabuf_formats_from_modifiers, is_supported_capture_dmabuf_fourcc,
-    validate_capture_dmabuf_desc,
+    capture_dmabuf_formats_from_modifiers, is_hdr_capture_dmabuf_fourcc,
+    is_supported_capture_dmabuf_fourcc, validate_capture_dmabuf_desc,
 };
 use slots::{CopyMetadata, MapOutcomeSlot, SlotState, StagingSlot};
 use staging::{CroppedTexture, create_staging_buffer, validate_source_texture};
@@ -40,8 +40,10 @@ use staging::{CroppedTexture, create_staging_buffer, validate_source_texture};
 /// Default number of pooled staging buffer slots in [`AsyncCaptureReadback`] (double-buffered).
 pub const DEFAULT_CAPTURE_SLOT_COUNT: usize = 2;
 
-/// Bytes per pixel for 8-bit 4-channel capture formats (`RGBA8` / `BGRA8`).
+/// Bytes per pixel for 4-byte packed capture formats (`RGBA8`, `BGRA8`, `Rgb10a2Unorm`).
 const BYTES_PER_PIXEL: u32 = 4;
+/// Bytes per pixel for linear optical `Rgba16Float` HDR capture readback.
+const BYTES_PER_PIXEL_F16: u32 = 8;
 
 /// Crop rectangle in output texture pixel coordinates for capture readback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -109,7 +111,7 @@ impl CaptureCropRect {
     }
 }
 
-/// Source-texture pixel unpacking strategy normalizing capture output to opaque RGBA8.
+/// Source-texture pixel unpacking strategy for capture readback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CapturePixelFormat {
     /// Source texture stores `R, G, B, A` bytes (`Rgba8Unorm` / `Rgba8UnormSrgb`); alpha is forced
@@ -118,10 +120,18 @@ pub enum CapturePixelFormat {
     /// Source texture stores `B, G, R, A` bytes (`Bgra8Unorm` / `Bgra8UnormSrgb`); red and blue
     /// channels are swapped to RGBA8 and alpha is forced to `255`.
     Bgra8ToRgba8Opaque,
+    /// Packed 10-bit `Rgb10a2Unorm` words copied verbatim (4 bpp, never forcing byte 3 to `255`).
+    ///
+    /// Strictly returned only by [`Self::from_wgpu_hdr10_format`] /
+    /// [`AsyncCaptureReadback::encode_copy_raw_pq10`], never from [`Self::from_wgpu_format`].
+    Rgb10a2Raw,
 }
 
 impl CapturePixelFormat {
     /// Resolves the [`CapturePixelFormat`] for an 8-bit RGBA or BGRA `wgpu::TextureFormat`.
+    ///
+    /// Never returns [`Self::Rgb10a2Raw`] so 8-bit callers cannot accidentally alias 10-bit packed
+    /// HDR10 words as RGBA8 bytes.
     ///
     /// # Errors
     /// Returns [`GpuError::SurfacePresent`] if `format` is not an 8-bit RGBA or BGRA texture
@@ -139,17 +149,45 @@ impl CapturePixelFormat {
             ))),
         }
     }
+
+    /// Resolves [`CapturePixelFormat::Rgb10a2Raw`] strictly for `wgpu::TextureFormat::Rgb10a2Unorm`.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::SurfacePresent`] for any other format.
+    pub fn from_wgpu_hdr10_format(format: wgpu::TextureFormat) -> Result<Self, GpuError> {
+        if format == wgpu::TextureFormat::Rgb10a2Unorm {
+            Ok(Self::Rgb10a2Raw)
+        } else {
+            Err(GpuError::SurfacePresent(format!(
+                "unsupported HDR10 raw capture source format {format:?} (expected Rgb10a2Unorm)"
+            )))
+        }
+    }
 }
 
-/// Tightly packed opaque RGBA8 pixel buffer produced by [`AsyncCaptureReadback`].
+/// Tightly packed 4-bpp pixel buffer produced by [`AsyncCaptureReadback`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureReadbackResult {
     /// Captured crop width in pixels.
     pub width: u32,
     /// Captured crop height in pixels.
     pub height: u32,
-    /// Tightly packed RGBA8 pixel bytes (`width * height * 4`), with alpha normalized to `255`.
+    /// Tightly packed pixel bytes (`width * height * 4`).
     pub rgba: Vec<u8>,
+    /// Exact pixel layout stored in [`Self::rgba`].
+    pub pixel_format: CapturePixelFormat,
+}
+
+/// Tightly packed 8-bpp IEEE 754 binary16 pixel buffer produced by
+/// [`AsyncCaptureReadback::read_region_f16_sync`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureReadbackF16Result {
+    /// Captured crop width in pixels.
+    pub width: u32,
+    /// Captured crop height in pixels.
+    pub height: u32,
+    /// Tightly packed `RGBA16F` half-float values (`width * height * 4` `u16`s).
+    pub rgba_f16: Vec<u16>,
 }
 
 /// Ticket returned by [`AsyncCaptureReadback::encode_copy`] identifying the staging slot to map
@@ -181,11 +219,20 @@ impl CaptureSlotTicket {
 /// Returns [`GpuError::InvalidDimensions`] if `width == 0` or if byte-stride arithmetic overflows
 /// `u32`.
 pub fn aligned_bytes_per_row(width: u32) -> Result<u32, GpuError> {
-    if width == 0 {
+    aligned_bytes_per_row_for_bpp(width, BYTES_PER_PIXEL)
+}
+
+/// Computes the overflow-checked row pitch in bytes aligned up to
+/// [`wgpu::COPY_BYTES_PER_ROW_ALIGNMENT`] (`256` bytes) for `width` pixels at `bpp` bytes/pixel.
+///
+/// # Errors
+/// Returns [`GpuError::InvalidDimensions`] if `width == 0`, `bpp == 0`, or arithmetic overflows.
+pub fn aligned_bytes_per_row_for_bpp(width: u32, bpp: u32) -> Result<u32, GpuError> {
+    if width == 0 || bpp == 0 {
         return Err(GpuError::InvalidDimensions { width, height: 0 });
     }
     let unpadded = width
-        .checked_mul(BYTES_PER_PIXEL)
+        .checked_mul(bpp)
         .ok_or(GpuError::InvalidDimensions { width, height: 0 })?;
     let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let rem = unpadded % align;
@@ -199,15 +246,23 @@ pub fn aligned_bytes_per_row(width: u32) -> Result<u32, GpuError> {
     }
 }
 
-fn required_staging_layout(width: u32, height: u32) -> Result<(u32, u64), GpuError> {
+fn required_staging_layout_for_bpp(
+    width: u32,
+    height: u32,
+    bpp: u32,
+) -> Result<(u32, u64), GpuError> {
     if width == 0 || height == 0 {
         return Err(GpuError::InvalidDimensions { width, height });
     }
-    let padded_row = aligned_bytes_per_row(width)?;
+    let padded_row = aligned_bytes_per_row_for_bpp(width, bpp)?;
     let total_bytes = u64::from(padded_row)
         .checked_mul(u64::from(height))
         .ok_or(GpuError::InvalidDimensions { width, height })?;
     Ok((padded_row, total_bytes))
+}
+
+fn required_staging_layout(width: u32, height: u32) -> Result<(u32, u64), GpuError> {
+    required_staging_layout_for_bpp(width, height, BYTES_PER_PIXEL)
 }
 
 /// Pooled staging-buffer ring supporting both non-blocking double-buffered async capture readback
@@ -321,6 +376,43 @@ impl AsyncCaptureReadback {
         crop.validate(src_size)?;
         validate_source_texture(src_texture, src_format, src_size)?;
         let pixel_format = CapturePixelFormat::from_wgpu_format(src_format)?;
+        self.encode_copy_with_format(ctx, encoder, src_texture, src_size, crop, pixel_format)
+    }
+
+    /// Encodes a verbatim 4-bpp copy from an `Rgb10a2Unorm` HDR10 capture target into an idle
+    /// pooled staging slot without overwriting the upper 6 bits of Blue (`pixel_format =
+    /// CapturePixelFormat::Rgb10a2Raw`).
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`], [`GpuError::InvalidDimensions`],
+    /// [`GpuError::SurfacePresent`], or [`GpuError::Poll`].
+    pub fn encode_copy_raw_pq10(
+        &mut self,
+        ctx: &VulkanHostContext,
+        encoder: &mut wgpu::CommandEncoder,
+        src_texture: &wgpu::Texture,
+        src_format: wgpu::TextureFormat,
+        src_size: (u32, u32),
+        crop: CaptureCropRect,
+    ) -> Result<CaptureSlotTicket, GpuError> {
+        if ctx.gpu_lost() {
+            return Err(GpuError::DeviceLost);
+        }
+        crop.validate(src_size)?;
+        validate_source_texture(src_texture, src_format, src_size)?;
+        let pixel_format = CapturePixelFormat::from_wgpu_hdr10_format(src_format)?;
+        self.encode_copy_with_format(ctx, encoder, src_texture, src_size, crop, pixel_format)
+    }
+
+    fn encode_copy_with_format(
+        &mut self,
+        ctx: &VulkanHostContext,
+        encoder: &mut wgpu::CommandEncoder,
+        src_texture: &wgpu::Texture,
+        _src_size: (u32, u32),
+        crop: CaptureCropRect,
+        pixel_format: CapturePixelFormat,
+    ) -> Result<CaptureSlotTicket, GpuError> {
         let (padded_bytes_per_row, required_bytes) =
             required_staging_layout(crop.width, crop.height)?;
 
@@ -540,6 +632,66 @@ impl AsyncCaptureReadback {
             source.read_sync(ctx, &temp_buffer, meta)
         }
     }
+
+    /// Synchronous 8-bpp `Rgba16Float` region readback for dual HDR + SDR screenshots.
+    ///
+    /// Reuses an idle pooled staging buffer when available (falling back to an ephemeral buffer
+    /// if all async recording slots are busy), strips 256-byte row alignment padding, and returns
+    /// tightly packed IEEE 754 binary16 values (`width * height * 4` `u16`s).
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`], [`GpuError::InvalidDimensions`],
+    /// [`GpuError::SurfacePresent`] (if `src_format != Rgba16Float`), or [`GpuError::Poll`].
+    pub fn read_region_f16_sync(
+        &mut self,
+        ctx: &VulkanHostContext,
+        src_texture: &wgpu::Texture,
+        src_format: wgpu::TextureFormat,
+        src_size: (u32, u32),
+        crop: CaptureCropRect,
+    ) -> Result<CaptureReadbackF16Result, GpuError> {
+        if ctx.gpu_lost() {
+            return Err(GpuError::DeviceLost);
+        }
+        crop.validate(src_size)?;
+        validate_source_texture(src_texture, src_format, src_size)?;
+        if src_format != wgpu::TextureFormat::Rgba16Float {
+            return Err(GpuError::SurfacePresent(format!(
+                "read_region_f16_sync requires Rgba16Float, got {src_format:?}"
+            )));
+        }
+        let (padded_bytes_per_row, required_bytes) =
+            required_staging_layout_for_bpp(crop.width, crop.height, BYTES_PER_PIXEL_F16)?;
+        let meta = CopyMetadata {
+            generation: self.allocate_generation(),
+            width: crop.width,
+            height: crop.height,
+            padded_bytes_per_row,
+            required_bytes,
+            pixel_format: CapturePixelFormat::Rgba8Opaque,
+        };
+        let source = CroppedTexture { src_texture, crop };
+        if let Some(slot_index) = self.find_idle_slot() {
+            self.ensure_slot_capacity(ctx, slot_index, required_bytes);
+            let result = {
+                let Some(buffer) = self.slots[slot_index].buffer.as_ref() else {
+                    self.evict_slot(slot_index);
+                    return Err(GpuError::Poll(
+                        "capture f16 staging buffer missing after allocation".to_owned(),
+                    ));
+                };
+                source.read_f16_sync(ctx, buffer, meta)
+            };
+            if result.is_err() {
+                self.evict_slot(slot_index);
+            }
+            result
+        } else {
+            let temp_buffer =
+                create_staging_buffer(ctx, required_bytes, "kylver-capture-f16-sync-tmp");
+            source.read_f16_sync(ctx, &temp_buffer, meta)
+        }
+    }
 }
 
 // ============================================================================
@@ -547,7 +699,10 @@ impl AsyncCaptureReadback {
 // ============================================================================
 
 /// Embedded WGSL source for the single-pass zero-copy GPU capture blit shader.
-pub const CAPTURE_BLIT_WGSL: &str = include_str!("shaders/capture_blit.wgsl");
+pub const CAPTURE_BLIT_WGSL: &str = concat!(
+    include_str!("shaders/hdr_common.wgsl"),
+    include_str!("shaders/capture_blit.wgsl"),
+);
 
 /// Shader bitflag requesting red/blue channel swizzle in [`CAPTURE_BLIT_WGSL`].
 const BLIT_FLAG_SWAP_RB: u32 = 1;
@@ -556,12 +711,74 @@ const BLIT_FLAG_FORCE_OPAQUE: u32 = 2;
 /// Shader bitflag encoding linear RGB to sRGB (used when sampling an sRGB source into a UNORM
 /// DMA-BUF capture destination).
 const BLIT_FLAG_ENCODE_SRGB: u32 = 4;
+/// Shader bitflag running BT.2390 -> Rec.709 + inverse-matched SDR OETF (`Rgba16Float -> 8-bit`).
+const BLIT_FLAG_HDR_TO_SDR_TONEMAP: u32 = 8;
+/// Shader bitflag running ST 2084 PQ Inverse EOTF (`Rgba16Float -> Rgb10a2Unorm`).
+const BLIT_FLAG_HDR_TO_PQ10: u32 = 16;
+
+/// Color conversion applied by [`DmabufCaptureBlitter`] derived strictly from
+/// `(src_format, dst_format)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CaptureColorTransform {
+    /// Same-space copy or channel swizzle (`8-bit -> 8-bit` or `Rgba16Float -> Rgba16Float`).
+    PassThrough,
+    /// Linear optical BT.2020 `Rgba16Float` -> BT.2390 -> Rec.709 + inverse-matched SDR OETF.
+    HdrToSdrTonemap,
+    /// Linear optical BT.2020 `Rgba16Float` -> ST 2084 PQ 10-bit (`XB30`/`AB30`).
+    HdrToPq10,
+}
+
+/// Parameters controlling HDR capture tone mapping inside [`DmabufCaptureBlitter`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HdrCaptureTonemapParams {
+    /// Target SDR diffuse white reference luminance in cd/m².
+    pub sdr_white_nits: f32,
+    /// Scene-derived peak source luminance in cd/m² (equal to `sdr_white_nits` for pure-SDR
+    /// auto-bypass).
+    pub source_max_nits: f32,
+    /// SDR OETF mode (`0` = sRGB piecewise, `1` = Gamma 2.2, `2` = Gamma 2.4, `3` = Power).
+    pub sdr_oetf_mode: u32,
+    /// Power exponent when `sdr_oetf_mode == 3`.
+    pub sdr_oetf_gamma: f32,
+}
+
+impl Default for HdrCaptureTonemapParams {
+    fn default() -> Self {
+        Self {
+            sdr_white_nits: kylver_tokens::hdr::DEFAULT_SDR_WHITE_NITS,
+            source_max_nits: kylver_tokens::hdr::DEFAULT_SDR_WHITE_NITS,
+            sdr_oetf_mode: crate::compositor::SDR_EOTF_GAMMA22,
+            sdr_oetf_gamma: 2.2,
+        }
+    }
+}
+
+impl HdrCaptureTonemapParams {
+    /// Builds [`HdrCaptureTonemapParams`] from white/peak luminances and an
+    /// [`kylver_tokens::hdr::SdrEotfMode`].
+    #[must_use]
+    pub fn from_eotf(
+        sdr_white_nits: f32,
+        source_max_nits: f32,
+        eotf: kylver_tokens::hdr::SdrEotfMode,
+    ) -> Self {
+        let (sdr_oetf_mode, sdr_oetf_gamma) =
+            crate::compositor::QuadColorUniforms::sdr_eotf_params(eotf);
+        Self {
+            sdr_white_nits,
+            source_max_nits,
+            sdr_oetf_mode,
+            sdr_oetf_gamma,
+        }
+    }
+}
 
 /// Renderable/copyable Linux DRM `(fourcc, modifiers)` entry advertised for zero-copy GPU-to-DMA-BUF
 /// screen capture (`zwlr_screencopy_v1` v3 and `ext-image-copy-capture-v1`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CaptureDmabufFormat {
-    /// Linux DRM FourCC pixel format code (`AR24`, `XR24`, `AB24`, or `XB24`).
+    /// Linux DRM FourCC pixel format code (`AR24`, `XR24`, `AB24`, `XB24`, `XB30`, `AB30`, `AB4H`,
+    /// or `XB4H`).
     pub fourcc: u32,
     /// Deduplicated list of supported DRM format modifiers for [`Self::fourcc`], with
     /// [`crate::dmabuf_bridge::DRM_FORMAT_MOD_LINEAR`] placed first when supported.
@@ -575,7 +792,7 @@ pub enum CaptureBlitStrategy {
     /// destination formats match exactly and neither swizzle nor opaque-alpha forcing is required.
     DirectCopy,
     /// Single-pass fullscreen WGSL blit ([`CAPTURE_BLIT_WGSL`]) handling crop, RGBA/BGRA format
-    /// conversion, opaque alpha forcing (`XRGB`/`XBGR`), and sRGB encoding in one GPU pass.
+    /// conversion, opaque alpha forcing, sRGB encoding, and HDR tone mapping/PQ encoding.
     ShaderBlit,
 }
 
@@ -587,11 +804,13 @@ pub struct CaptureBlitPlan {
     pub strategy: CaptureBlitStrategy,
     /// Whether the WGSL shader should explicitly swap red and blue channels.
     pub swap_rb: bool,
-    /// Whether the WGSL shader must force alpha to `1.0` (`XRGB8888` / `XBGR8888`).
+    /// Whether the WGSL shader must force alpha to `1.0` (`XRGB*` / `XBGR*` / `XB30` / `XB4H`).
     pub force_opaque: bool,
     /// Whether the WGSL shader must encode linear RGB samples back to sRGB (when `src_format` is
     /// `*Srgb` while the destination DMA-BUF is `*Unorm`).
     pub encode_srgb: bool,
+    /// Color conversion derived strictly from `(src_format, dst_format)`.
+    pub color_transform: CaptureColorTransform,
 }
 
 impl CaptureBlitPlan {
@@ -607,6 +826,11 @@ impl CaptureBlitPlan {
         }
         if self.encode_srgb {
             flags |= BLIT_FLAG_ENCODE_SRGB;
+        }
+        match self.color_transform {
+            CaptureColorTransform::PassThrough => {}
+            CaptureColorTransform::HdrToSdrTonemap => flags |= BLIT_FLAG_HDR_TO_SDR_TONEMAP,
+            CaptureColorTransform::HdrToPq10 => flags |= BLIT_FLAG_HDR_TO_PQ10,
         }
         flags
     }
@@ -627,14 +851,48 @@ pub struct CaptureBlitReport {
     pub dst_modifier: u64,
 }
 
+fn is_8bit_capture_format(format: wgpu::TextureFormat) -> bool {
+    matches!(
+        format,
+        wgpu::TextureFormat::Rgba8Unorm
+            | wgpu::TextureFormat::Rgba8UnormSrgb
+            | wgpu::TextureFormat::Bgra8Unorm
+            | wgpu::TextureFormat::Bgra8UnormSrgb
+    )
+}
+
+fn derive_capture_color_transform(
+    src_format: wgpu::TextureFormat,
+    dst_format: wgpu::TextureFormat,
+) -> Result<CaptureColorTransform, GpuError> {
+    match (src_format, dst_format) {
+        (
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm,
+        ) => Ok(CaptureColorTransform::HdrToSdrTonemap),
+        (wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgb10a2Unorm) => {
+            Ok(CaptureColorTransform::HdrToPq10)
+        }
+        (wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba16Float) => {
+            Ok(CaptureColorTransform::PassThrough)
+        }
+        (s, d) if is_8bit_capture_format(s) && is_8bit_capture_format(d) => {
+            Ok(CaptureColorTransform::PassThrough)
+        }
+        _ => Err(GpuError::DmabufImport(format!(
+            "unsupported capture blit format pair {src_format:?} -> {dst_format:?}"
+        ))),
+    }
+}
+
 /// Pure strategy selector choosing between zero-shader [`CaptureBlitStrategy::DirectCopy`] and
 /// single-pass WGSL [`CaptureBlitStrategy::ShaderBlit`] for a source texture and capture
 /// destination format.
 ///
 /// # Errors
-/// Returns [`GpuError::SurfacePresent`] if `src_format` is not an 8-bit RGBA/BGRA format, or
-/// [`GpuError::DmabufImport`] if `dst_format` is unsupported or neither execution strategy is
-/// satisfied by the available texture usages.
+/// Returns [`GpuError::SurfacePresent`] if `src_format` is neither 8-bit RGBA/BGRA nor
+/// `Rgba16Float`, or [`GpuError::DmabufImport`] if the destination format or `(src, dst)` pair is
+/// unsupported or neither execution strategy is satisfied by the available texture usages.
 pub fn select_capture_blit_plan(
     src_format: wgpu::TextureFormat,
     src_usage: wgpu::TextureUsages,
@@ -642,7 +900,9 @@ pub fn select_capture_blit_plan(
     dst_supports_copy_dst: bool,
     dst_supports_render_attachment: bool,
 ) -> Result<CaptureBlitPlan, GpuError> {
-    let _ = CapturePixelFormat::from_wgpu_format(src_format)?;
+    if src_format != wgpu::TextureFormat::Rgba16Float {
+        let _ = CapturePixelFormat::from_wgpu_format(src_format)?;
+    }
     if !is_supported_capture_dmabuf_fourcc(dst_format.fourcc) {
         return Err(GpuError::DmabufImport(format!(
             "unsupported capture destination FourCC {:#010x}",
@@ -650,11 +910,13 @@ pub fn select_capture_blit_plan(
         )));
     }
 
+    let color_transform = derive_capture_color_transform(src_format, dst_format.wgpu_format)?;
     let force_opaque = dst_format.is_opaque;
     let swap_rb = dst_format.swaps_red_blue();
     let encode_srgb = src_format.is_srgb();
 
-    let can_direct_copy = src_format == dst_format.wgpu_format
+    let can_direct_copy = color_transform == CaptureColorTransform::PassThrough
+        && src_format == dst_format.wgpu_format
         && !requires_conversion(force_opaque, swap_rb, encode_srgb)
         && src_usage.contains(wgpu::TextureUsages::COPY_SRC)
         && dst_supports_copy_dst;
@@ -665,6 +927,7 @@ pub fn select_capture_blit_plan(
             swap_rb: false,
             force_opaque: false,
             encode_srgb: false,
+            color_transform,
         });
     }
 
@@ -674,6 +937,7 @@ pub fn select_capture_blit_plan(
             swap_rb,
             force_opaque,
             encode_srgb,
+            color_transform,
         });
     }
 
@@ -733,6 +997,10 @@ impl DmabufCaptureBlitter {
     ///   (e.g. `llvmpipe`), if `dst` fails plane/stride/modifier validation, or if Vulkan import
     ///   fails.
     /// - Returns [`GpuError::Poll`] if waiting for GPU completion fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "extends DMA-BUF blit with optional HDR tone-mapping parameters"
+    )]
     pub fn blit_to_dmabuf(
         &mut self,
         ctx: &VulkanHostContext,
@@ -741,6 +1009,7 @@ impl DmabufCaptureBlitter {
         src_size: (u32, u32),
         crop: CaptureCropRect,
         dst: &ScanoutDmabufDesc<'_>,
+        hdr_tonemap: Option<HdrCaptureTonemapParams>,
     ) -> Result<CaptureBlitReport, GpuError> {
         if ctx.gpu_lost() {
             return Err(GpuError::DeviceLost);
@@ -757,7 +1026,12 @@ impl DmabufCaptureBlitter {
             ));
         }
 
-        let prefer_copy_dst = src_format == dst_format.wgpu_format
+        let is_passthrough = matches!(
+            derive_capture_color_transform(src_format, dst_format.wgpu_format),
+            Ok(CaptureColorTransform::PassThrough)
+        );
+        let prefer_copy_dst = is_passthrough
+            && src_format == dst_format.wgpu_format
             && !dst_format.is_opaque
             && !dst_format.swaps_red_blue()
             && !src_format.is_srgb()
@@ -783,6 +1057,7 @@ impl DmabufCaptureBlitter {
             dst_view: target.view(),
             dst_wgpu_format: dst_format.wgpu_format,
             plan,
+            hdr_tonemap,
         }
         .encode(ctx, &mut self.pipelines)?;
         let release_cmd = encode_capture_target_release(ctx, &target)
@@ -812,10 +1087,6 @@ impl DmabufCaptureBlitter {
     /// Executes the exact [`select_capture_blit_plan`] + direct-copy / WGSL shader blit pipeline
     /// from `src_texture` into an arbitrary `wgpu::Texture` destination and waits for completion.
     ///
-    /// Works identically on both hardware Vulkan and `llvmpipe` software Vulkan, enabling
-    /// pixel-exact verification of cropping, RGBA↔BGRA conversion, opaque alpha forcing, and sRGB
-    /// encoding without requiring kernel DMA-BUF allocation.
-    ///
     /// # Errors
     /// Returns [`GpuError::DeviceLost`], [`GpuError::InvalidDimensions`],
     /// [`GpuError::SurfacePresent`], [`GpuError::DmabufImport`], or [`GpuError::Poll`] on
@@ -833,6 +1104,92 @@ impl DmabufCaptureBlitter {
         crop: CaptureCropRect,
         dst_texture: &wgpu::Texture,
         dst_format: ClientFormatInfo,
+        hdr_tonemap: Option<HdrCaptureTonemapParams>,
+    ) -> Result<CaptureBlitPlan, GpuError> {
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kylver-capture-texture-blit"),
+            });
+        let plan = self.encode_blit_to_texture_inner(
+            ctx,
+            &mut encoder,
+            src_texture,
+            src_format,
+            src_size,
+            crop,
+            dst_texture,
+            dst_format,
+            hdr_tonemap,
+            false,
+        )?;
+        let submission = ctx.queue().submit([encoder.finish()]);
+        ctx.device()
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })
+            .map_err(|err| {
+                GpuError::Poll(format!("waiting for capture texture blit failed: {err}"))
+            })?;
+        Ok(plan)
+    }
+
+    /// Non-blocking variant of [`Self::blit_to_texture`] encoding the blit directly into the
+    /// caller's `encoder` (zero `device.poll(Wait)` stalls).
+    ///
+    /// Allocates a tiny per-call uniform buffer when executing `ShaderBlit` so multiple capture
+    /// blits in one `CommandEncoder` never clobber each other's uniforms.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`], [`GpuError::InvalidDimensions`],
+    /// [`GpuError::SurfacePresent`], or [`GpuError::DmabufImport`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors blit_to_texture with caller-supplied CommandEncoder for single-submit pipelining"
+    )]
+    pub fn encode_blit_to_texture(
+        &mut self,
+        ctx: &VulkanHostContext,
+        encoder: &mut wgpu::CommandEncoder,
+        src_texture: &wgpu::Texture,
+        src_format: wgpu::TextureFormat,
+        src_size: (u32, u32),
+        crop: CaptureCropRect,
+        dst_texture: &wgpu::Texture,
+        dst_format: ClientFormatInfo,
+        hdr_tonemap: Option<HdrCaptureTonemapParams>,
+    ) -> Result<CaptureBlitPlan, GpuError> {
+        self.encode_blit_to_texture_inner(
+            ctx,
+            encoder,
+            src_texture,
+            src_format,
+            src_size,
+            crop,
+            dst_texture,
+            dst_format,
+            hdr_tonemap,
+            true,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared validation and encoding helper for blit_to_texture and encode_blit_to_texture"
+    )]
+    fn encode_blit_to_texture_inner(
+        &mut self,
+        ctx: &VulkanHostContext,
+        encoder: &mut wgpu::CommandEncoder,
+        src_texture: &wgpu::Texture,
+        src_format: wgpu::TextureFormat,
+        src_size: (u32, u32),
+        crop: CaptureCropRect,
+        dst_texture: &wgpu::Texture,
+        dst_format: ClientFormatInfo,
+        hdr_tonemap: Option<HdrCaptureTonemapParams>,
+        per_call_uniforms: bool,
     ) -> Result<CaptureBlitPlan, GpuError> {
         if ctx.gpu_lost() {
             return Err(GpuError::DeviceLost);
@@ -864,7 +1221,7 @@ impl DmabufCaptureBlitter {
         )?;
 
         let dst_view = dst_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let blit_cmd = BlitCommands {
+        BlitCommands {
             src_texture,
             src_size,
             crop,
@@ -872,18 +1229,9 @@ impl DmabufCaptureBlitter {
             dst_view: &dst_view,
             dst_wgpu_format: dst_format.wgpu_format,
             plan,
+            hdr_tonemap,
         }
-        .encode(ctx, &mut self.pipelines)?;
-        let submission = ctx.queue().submit([blit_cmd]);
-        ctx.device()
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: None,
-            })
-            .map_err(|err| {
-                GpuError::Poll(format!("waiting for capture texture blit failed: {err}"))
-            })?;
-
+        .encode_into(ctx, encoder, &mut self.pipelines, per_call_uniforms)?;
         Ok(plan)
     }
 }

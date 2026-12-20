@@ -645,6 +645,8 @@ impl BackdropCacheHarness {
             transform: OutputTransform::Rotate90,
             mirror_source: None,
             color_matrix: None,
+            target_encoding: kylver_gpu::OutputTargetEncoding::SdrSrgb,
+            hdr_swap_rb: false,
         };
         let (rot_tex, rot_view) = create_offscreen_target(
             self.panel_host.context(),

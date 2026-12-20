@@ -9,8 +9,12 @@ use super::{
     cursor_sync::sync_all_hw_cursors,
     frame_callbacks::flush_overlay_frame_dones,
     gamma::sync_drm_gamma_and_night_light,
+    hdr::{
+        clear_slot_crtc_atomic, commit::rebuild_slot_swapchain_with_sdr_fallback,
+        scanout_polarity_matches, validator::refresh_drm_validator_snapshot,
+    },
     modes::{ModeMatchQuery, find_matching_drm_mode, mode_refresh_mhz},
-    outputs_reconcile::reconcile_drm_outputs,
+    outputs_reconcile::{reconcile_drm_outputs, slot_is_hdr_capable},
     runtime::{DrmOutputSlot, DrmRuntime},
 };
 use crate::{dpms::OutputPowerState, monitors::PendingOutputChange};
@@ -119,6 +123,7 @@ struct SlotChangeOutcome {
     clear_overlay_cache: bool,
     pending_overlay_dones: Vec<(PanelId, u32, u32)>,
     disabled_vrr_capable: Option<bool>,
+    hdr_active: Option<bool>,
 }
 
 pub(super) fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
@@ -251,10 +256,17 @@ fn apply_slot_disable(
     slot.ctm.reset(&rt.drm, slot.crtc);
     slot.gamma.reset(&rt.drm, slot.crtc);
     slot.content_type.reset(&rt.drm, slot.connector);
-    let _ = slot.drm_surface.use_vrr(false);
+    clear_slot_crtc_atomic(&rt.drm, slot, true);
     slot.vrr.set_mode(change.vrr);
     slot.vrr.reset_committed_state();
     outcome.disabled_vrr_capable = Some(slot.vrr.is_capable());
+    outcome.hdr_active = Some(false);
+    slot.hdr_enabled = change.hdr;
+    slot.hdr_scene_target = None;
+    slot.hdr_needs_modeset_commit = false;
+    slot.sync_sdr_pending_mode = None;
+    slot.deferred_hdr_mode_sync = None;
+    slot.scanout_swapchain.clear();
     slot.current_frame = None;
     slot.pending_frame = None;
     slot.vblank_pending = false;
@@ -274,14 +286,6 @@ fn apply_slot_disable(
         .scene
         .compositor
         .evict_cached_backdrops_for_output(slot.output_id.0);
-    if let Err(err) = slot.drm_surface.clear() {
-        warn!(
-            output_id = ?update.target_id,
-            connector = %slot.name,
-            error = %err,
-            "failed to clear/power off DRM surface while disabling output slot"
-        );
-    }
     let _ = slot
         .dpms_prop
         .set_power(&rt.drm, slot.connector, OutputPowerState::Off);
@@ -310,6 +314,19 @@ fn apply_slot_enable_or_update(
     update: &ResolvedSlotUpdate,
 ) -> SlotChangeOutcome {
     let mut outcome = SlotChangeOutcome::default();
+    let serial = rt
+        .state
+        .outputs
+        .get(update.target_id)
+        .and_then(|m| (!m.info.serial.trim().is_empty()).then_some(m.info.serial.as_str()));
+    let force_hdr_capable = rt
+        .state
+        .hdr_store
+        .output_config_for(&change.name, serial)
+        .is_some_and(|c| c.force_hdr_capable);
+    let vulkan_modifiers = rt.panel_host.context().drm_format_modifiers().to_vec();
+    let supports_dmabuf_export = rt.panel_host.context().supports_dmabuf_export();
+    let is_atomic = rt.drm.is_atomic();
     let Some(slot) = rt.outputs.get_mut(&update.target_id) else {
         return outcome;
     };
@@ -317,7 +334,40 @@ fn apply_slot_enable_or_update(
     if update.enable_crtc {
         enable_slot_for_change(&rt.drm, &mut rt.dpms, slot);
     }
-    outcome.mode_switched = switch_slot_mode_for_change(slot, update.target_id, change);
+    let prev_hdr = slot.hdr_enabled;
+    let can_hdr = slot_is_hdr_capable(
+        slot,
+        is_atomic,
+        supports_dmabuf_export,
+        &vulkan_modifiers,
+        force_hdr_capable,
+    );
+    let next_hdr = change.hdr && can_hdr;
+    let hdr_toggled = prev_hdr != next_hdr;
+    let format_polarity_mismatch = !scanout_polarity_matches(slot.scanout_config.fourcc, next_hdr);
+
+    outcome.mode_switched =
+        switch_slot_mode_for_change(slot, update.target_id, change, (prev_hdr, next_hdr));
+    slot.hdr_enabled = next_hdr;
+    outcome.hdr_active = Some(next_hdr);
+
+    if hdr_toggled || format_polarity_mismatch {
+        let effective_hdr = rebuild_slot_swapchain_with_sdr_fallback(
+            slot,
+            &rt.gbm,
+            &vulkan_modifiers,
+            supports_dmabuf_export,
+            next_hdr,
+        );
+        slot.hdr_enabled = effective_hdr;
+        outcome.hdr_active = Some(effective_hdr);
+        if !effective_hdr {
+            slot.hdr_scene_target = None;
+        }
+        slot.hdr_needs_modeset_commit = true;
+    } else if update.enable_crtc && slot.hdr_enabled {
+        slot.hdr_needs_modeset_commit = true;
+    }
 
     let (phys_w, phys_h) = slot.current_mode.size();
     let actual_w = u32::from(phys_w);
@@ -327,8 +377,11 @@ fn apply_slot_enable_or_update(
     outcome.actual_mode_info = Some((actual_w, actual_h, actual_refresh));
 
     let new_phys_size = Size::new(i32::from(phys_w), i32::from(phys_h));
-    let needs_modeset_reset =
-        outcome.mode_switched || slot.physical_size != new_phys_size || update.enable_crtc;
+    let needs_modeset_reset = outcome.mode_switched
+        || slot.physical_size != new_phys_size
+        || update.enable_crtc
+        || hdr_toggled
+        || format_polarity_mismatch;
     let scale_or_transform_changed =
         slot.scale_120 != update.scale_120 || slot.transform != update.transform;
 
@@ -341,6 +394,7 @@ fn apply_slot_enable_or_update(
             new_phys_size,
             needs_modeset_reset,
             scale_or_transform_changed,
+            !update.enable_crtc,
         ),
     );
     slot.last_night_light_sync = None;
@@ -354,11 +408,18 @@ fn refresh_slot_buffers_for_change(
     slot: &mut DrmOutputSlot,
     compositor: &mut kylver_gpu::SceneCompositor,
     pending_overlay_dones: &mut Vec<(PanelId, u32, u32)>,
-    change_flags: (Size, bool, bool),
+    change_flags: (Size, bool, bool, bool),
 ) -> bool {
-    let (new_phys_size, needs_modeset_reset, scale_or_transform_changed) = change_flags;
+    let (new_phys_size, needs_modeset_reset, scale_or_transform_changed, preserve_in_flight_vblank) =
+        change_flags;
     if needs_modeset_reset {
-        reset_slot_buffers_after_modeset(slot, new_phys_size, compositor, pending_overlay_dones);
+        reset_slot_buffers_after_modeset(
+            slot,
+            new_phys_size,
+            compositor,
+            pending_overlay_dones,
+            preserve_in_flight_vblank,
+        );
         return true;
     }
     if scale_or_transform_changed {
@@ -403,17 +464,92 @@ fn switch_slot_mode_for_change(
     slot: &mut DrmOutputSlot,
     target_id: OutputId,
     change: &PendingOutputChange,
+    hdr_transition: (bool, bool),
 ) -> bool {
+    let (prev_hdr, next_hdr) = hdr_transition;
     let query = ModeMatchQuery {
         width: change.width,
         height: change.height,
         refresh_mhz: Some(change.refresh_mhz),
     };
-    match find_matching_drm_mode(&slot.available_modes, query) {
-        Some(new_mode) if new_mode != slot.current_mode => {
-            match slot.drm_surface.use_mode(new_mode) {
+    let target_mode = match find_matching_drm_mode(&slot.available_modes, query) {
+        Some(m) => m,
+        None => {
+            warn!(
+                output_id = ?target_id,
+                connector = %slot.name,
+                width = change.width,
+                height = change.height,
+                refresh_mhz = change.refresh_mhz,
+                "requested DRM mode unavailable; keeping current mode"
+            );
+            slot.current_mode
+        }
+    };
+    let mode_differs = target_mode != slot.current_mode;
+    let pending_differs = slot
+        .drm_surface
+        .as_ref()
+        .is_some_and(|s| s.pending_mode() != target_mode);
+
+    match (prev_hdr, next_hdr) {
+        (false, true) => {
+            slot.sync_sdr_pending_mode = None;
+            slot.hdr_needs_modeset_commit = true;
+            if let Some(surface) = slot.drm_surface.as_ref() {
+                let _ = surface.use_vrr(false);
+                if mode_differs || pending_differs {
+                    if surface.use_mode(target_mode).is_err() {
+                        // Retry SDR reset + `use_mode` strictly at `!slot.vblank_pending` in
+                        // `pre_commit_hdr_sdr_sync_and_escape`.
+                        slot.deferred_hdr_mode_sync = Some(target_mode);
+                    } else {
+                        slot.deferred_hdr_mode_sync = None;
+                    }
+                } else {
+                    slot.deferred_hdr_mode_sync = None;
+                }
+            }
+            slot.current_mode = target_mode;
+            mode_differs
+        }
+        (true, false) => {
+            if let Some(surface) = slot.drm_surface.as_ref() {
+                let _ = surface.use_vrr(false);
+            }
+            slot.deferred_hdr_mode_sync = None;
+            slot.sync_sdr_pending_mode = Some(target_mode);
+            slot.hdr_needs_modeset_commit = true;
+            slot.current_mode = target_mode;
+            mode_differs
+        }
+        (true, true) => {
+            if !mode_differs && !pending_differs {
+                slot.deferred_hdr_mode_sync = None;
+                return false;
+            }
+            slot.hdr_needs_modeset_commit = true;
+            if let Some(surface) = slot.drm_surface.as_ref() {
+                let _ = surface.use_vrr(false);
+                if surface.use_mode(target_mode).is_err() {
+                    slot.deferred_hdr_mode_sync = Some(target_mode);
+                } else {
+                    slot.deferred_hdr_mode_sync = None;
+                }
+            }
+            slot.current_mode = target_mode;
+            true
+        }
+        (false, false) => {
+            if !mode_differs {
+                return false;
+            }
+            let Some(surface) = slot.drm_surface.as_ref() else {
+                return false;
+            };
+            match surface.use_mode(target_mode) {
                 Ok(()) => {
-                    slot.current_mode = new_mode;
+                    slot.current_mode = target_mode;
                     true
                 }
                 Err(err) => {
@@ -426,18 +562,6 @@ fn switch_slot_mode_for_change(
                     false
                 }
             }
-        }
-        Some(_) => false,
-        None => {
-            warn!(
-                output_id = ?target_id,
-                connector = %slot.name,
-                width = change.width,
-                height = change.height,
-                refresh_mhz = change.refresh_mhz,
-                "requested DRM mode unavailable; keeping current mode"
-            );
-            false
         }
     }
 }
@@ -460,11 +584,17 @@ fn apply_slot_metadata_update(
     slot.last_direct_scanout_format = None;
 }
 
-fn reset_slot_buffers_after_modeset(
+/// Resets per-slot swapchains/caches after a modeset or HDR polarity change.
+///
+/// When `preserve_in_flight_vblank` is `true` (live active-slot transitions where `DrmEvent::VBlank`
+/// may still be in flight), keeps `current_frame`, `pending_frame`, and `vblank_pending` intact so
+/// the unified modeset frame waits cleanly for `!slot.vblank_pending`.
+pub(super) fn reset_slot_buffers_after_modeset(
     slot: &mut DrmOutputSlot,
     new_phys_size: Size,
     compositor: &mut kylver_gpu::SceneCompositor,
     pending_overlay_dones: &mut Vec<(PanelId, u32, u32)>,
+    preserve_in_flight_vblank: bool,
 ) {
     let actual_w = u32::try_from(new_phys_size.width.max(1)).unwrap_or(1);
     let actual_h = u32::try_from(new_phys_size.height.max(1)).unwrap_or(1);
@@ -478,12 +608,15 @@ fn reset_slot_buffers_after_modeset(
     slot.damage_tracker.invalidate_full();
     slot.primary_plane_has_damage_clips = false;
     slot.hw_cursor.reinitialize();
-    slot.current_frame = None;
-    slot.pending_frame = None;
-    pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
-    slot.vblank_pending = false;
-    slot.scheduler.reset_vblank_phase();
+    if !preserve_in_flight_vblank {
+        slot.current_frame = None;
+        slot.pending_frame = None;
+        pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
+        slot.vblank_pending = false;
+        slot.scheduler.reset_vblank_phase();
+    }
     slot.vrr.reset_committed_state();
+    slot.last_night_light_sync = None;
     slot.session_lock_frame_pending = false;
     slot.busy_retry_at = None;
     slot.first_frame = true;
@@ -501,6 +634,9 @@ fn finalize_output_change(
             .state
             .set_output_vrr_state(update.target_id, capable, false);
     }
+    if let Some(hdr_active) = outcome.hdr_active {
+        rt.state.set_output_hdr_active(update.target_id, hdr_active);
+    }
     flush_overlay_frame_dones(&rt.state, outcome.pending_overlay_dones);
     if update.enable_crtc {
         let _ = rt.state.set_output_powered_for_lock(update.target_id, true);
@@ -512,6 +648,7 @@ fn finalize_output_change(
         reconcile_actual_mode_in_registry(rt, update.target_id, &change.name, actual_mode);
     }
     sync_slot_mirrors_from_registry(rt);
+    refresh_drm_validator_snapshot(rt);
 
     rt.state.pointer_location = rt.state.clamp_pointer(rt.state.pointer_location);
     rt.state.sync_cursor_output_membership();
@@ -562,14 +699,22 @@ fn reconcile_actual_mode_in_registry(
 fn sync_slot_mirrors_from_registry(rt: &mut DrmRuntime) {
     // Keep every slot's `mirror_of` consistent with `OutputRegistry` (e.g. if disabling the target
     // automatically unmirrored a sibling output).
+    let mut unmirrored_hdr_ids: Vec<(OutputId, bool)> = Vec::new();
     for (&slot_id, slot) in &mut rt.outputs {
         let registry_mirror = rt.state.outputs.get(slot_id).and_then(|m| m.mirror_of);
         if slot.mirror_of != registry_mirror {
+            let was_mirror = slot.mirror_of.is_some();
             slot.mirror_of = registry_mirror;
             slot.damage_tracker.invalidate_full();
+            if was_mirror && registry_mirror.is_none() && slot.hdr_enabled {
+                unmirrored_hdr_ids.push((slot_id, slot.hdr_enabled));
+            }
             if slot.is_active() {
                 slot.needs_redraw = true;
             }
         }
+    }
+    for (slot_id, hdr_enabled) in unmirrored_hdr_ids {
+        rt.state.set_output_hdr_active(slot_id, hdr_enabled);
     }
 }

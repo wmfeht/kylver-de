@@ -269,6 +269,8 @@ pub(super) fn neutral_target(state: &KylverState, output_id: OutputId) -> Output
         transform: OutputTransform::Rotate90,
         mirror_source: None,
         color_matrix: None,
+        target_encoding: kylver_gpu::OutputTargetEncoding::SdrSrgb,
+        hdr_swap_rb: false,
     }
 }
 pub(super) fn assert_neutral_pixels(neutral_rgba: &[u8]) -> [u8; 4] {

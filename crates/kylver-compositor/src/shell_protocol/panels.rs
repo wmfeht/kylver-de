@@ -1,6 +1,6 @@
 //! Panel records, stacking order and focus queries.
 
-use std::os::fd::OwnedFd;
+use std::{os::fd::OwnedFd, time::Instant};
 
 use kylver_core::OutputId;
 use kylver_gpu::PanelId;
@@ -15,6 +15,22 @@ use kylver_protocol::{
 use smithay::reexports::wayland_server::{backend::ClientId, protocol::wl_surface::WlSurface};
 
 use super::ShellProtocolState;
+
+/// Panel-local logical frosted-glass blur and card-shadow bounds (`kylver_shell_panel_v1` v7
+/// `set_blur_rect`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PanelBlurRect {
+    /// Left offset from the panel origin in logical pixels.
+    pub x: i32,
+    /// Top offset from the panel origin in logical pixels.
+    pub y: i32,
+    /// Rectangle width in logical pixels (`0` clears the custom blur rect).
+    pub width: u32,
+    /// Rectangle height in logical pixels (`0` clears the custom blur rect).
+    pub height: u32,
+    /// Rounded corner radius in logical pixels.
+    pub corner_radius_px: u32,
+}
 
 /// Logical output-local bounding rectangle of an out-of-process `kylver-shell` panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -63,6 +79,14 @@ pub struct ShellPanelRecord {
     /// Pinned compositor output identifier (`None` for unpinned panels such as launchers/modals
     /// that track the focused output).
     pub output_id: Option<OutputId>,
+    /// Transient output override pinning an otherwise unpinned overlay (such as `hdr-popover`)
+    /// to its target window's output while open.
+    pub pinned_output_override: Option<OutputId>,
+    /// Deadline protecting an in-flight hidden transient pin from premature `reanchor_panels`
+    /// expiry before the client acknowledges with `set_visible(true)`.
+    pub pinned_open_deadline: Option<Instant>,
+    /// Optional panel-local frosted-glass blur and shadow rectangle (`set_blur_rect`, v7).
+    pub custom_blur_rect: Option<PanelBlurRect>,
     /// Target output connector name, if known.
     pub output_name: Option<String>,
     /// Logical output-local geometry set via `set_geometry`.
@@ -97,6 +121,16 @@ pub struct ShellPanelRecord {
 }
 
 impl ShellPanelRecord {
+    /// Returns the panel's permanent output pin, falling back to any active transient override
+    /// (such as `hdr-popover` pinned to its target window's output while open).
+    #[must_use]
+    pub const fn effective_output_id(&self) -> Option<OutputId> {
+        match self.output_id {
+            Some(id) => Some(id),
+            None => self.pinned_output_override,
+        }
+    }
+
     /// Keep overlay visibility over fullscreen clients, but paint the recording
     /// boundary in the first pass above windows, behind interactive chrome.
     pub(crate) fn paint_layer(&self) -> PanelLayer {
@@ -132,6 +166,9 @@ impl ShellPanelRecord {
     }
 }
 
+/// Stable panel identifier for the live HDR controls overlay (`HdrPopoverSurface`).
+pub const HDR_POPOVER_PANEL_KEY: &str = "hdr-popover";
+
 impl ShellProtocolState {
     /// Returns `true` if any visible panel has role [`PanelRole::Launcher`] or holds exclusive
     /// keyboard interactivity (used to keep the software pointer cursor visible on TTY DRM).
@@ -151,6 +188,38 @@ impl ShellProtocolState {
         self.panels.values().any(|panel| {
             panel.visible && panel.panel_key == crate::capture::CAPTURE_OVERLAY_PANEL_KEY
         })
+    }
+
+    /// Returns the registered `hdr-popover` panel record, if mounted.
+    #[must_use]
+    pub fn hdr_popover_panel(&self) -> Option<&ShellPanelRecord> {
+        self.panels
+            .values()
+            .find(|panel| panel.panel_key == HDR_POPOVER_PANEL_KEY)
+    }
+
+    /// Returns a mutable reference to the registered `hdr-popover` panel record, if mounted.
+    #[must_use]
+    pub fn hdr_popover_panel_mut(&mut self) -> Option<&mut ShellPanelRecord> {
+        self.panels
+            .values_mut()
+            .find(|panel| panel.panel_key == HDR_POPOVER_PANEL_KEY)
+    }
+
+    /// Returns `true` if `hdr-popover` is currently visible.
+    #[must_use]
+    pub fn is_hdr_popover_visible(&self) -> bool {
+        self.hdr_popover_panel().is_some_and(|panel| panel.visible)
+    }
+
+    /// Returns the `hdr-popover` surface when it is the topmost visible panel holding exclusive
+    /// keyboard focus (so outside-dismiss never hijacks `capture-overlay` or security modals).
+    #[must_use]
+    pub fn topmost_exclusive_hdr_popover_surface(&self) -> Option<WlSurface> {
+        let exclusive = self.exclusive_keyboard_surface()?;
+        self.hdr_popover_panel()
+            .filter(|panel| panel.visible && panel.surface == exclusive)
+            .map(|panel| panel.surface.clone())
     }
 
     /// Returns the topmost visible panel requesting [`KeyboardInteractivity::Exclusive`], if any.
@@ -201,20 +270,18 @@ const fn layer_metadata(layer: PanelLayer) -> (u8, &'static str) {
 /// Deterministic Z-order and exclusive keyboard focus key for a shell panel (higher sorts in
 /// front).
 ///
-/// The interactive selector takes precedence over launchers and modals. The
-/// passive recording border sorts behind even the bar regardless of mount order.
+/// `capture-overlay` takes precedence over `luau-modal`, which sorts above `launcher` and
+/// `hdr-popover`. The passive recording border trails even the bar regardless of mount order.
 #[must_use]
 fn panel_stacking_key(panel: &ShellPanelRecord) -> (u8, u8, PanelId) {
-    let capture_tier = match panel.panel_key.as_str() {
-        crate::capture::CAPTURE_OVERLAY_PANEL_KEY => 2,
+    let tier = match panel.panel_key.as_str() {
+        crate::capture::CAPTURE_OVERLAY_PANEL_KEY => 3,
+        "luau-modal" => 2,
+        "launcher" | HDR_POPOVER_PANEL_KEY => 1,
         crate::capture::CAPTURE_HUD_PANEL_KEY => 0,
         _ => 1,
     };
-    (
-        panel_layer_rank(panel.paint_layer()),
-        capture_tier,
-        panel.id,
-    )
+    (panel_layer_rank(panel.paint_layer()), tier, panel.id)
 }
 
 /// Wire string name for [`PanelRole`] used in [`PanelSummary`].

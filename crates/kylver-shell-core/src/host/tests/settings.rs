@@ -162,6 +162,7 @@ fn settings_host(hub: &ServiceHub, ext_mgr: &Arc<Mutex<ExtensionManager>>) -> (T
         tooltip_source_panel_id: None,
         focused_keyboard_panel: None,
         focused_ime_panel: None,
+        hdr_ab_bypass_window: None,
         should_quit: false,
         session_quit_requested: false,
         settings_socket_override: None,

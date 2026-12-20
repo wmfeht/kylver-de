@@ -105,6 +105,42 @@ fn is_independent_output(output: &OutputSummary) -> bool {
             .is_empty()
 }
 
+/// Builds a [`MonitorCommand::Set`] mirroring all editable fields of `output`.
+///
+/// Passes `hdr: None` whenever `!output.enabled` so disabling an HDR display or saving edits to
+/// sibling monitors while a disabled display retains confirmed `hdr_enabled == true` never trips
+/// the compositor's disabled-output HDR guard.
+#[must_use]
+pub(crate) fn build_monitor_set_command(
+    output: &OutputSummary,
+    confirm: bool,
+    suppress_confirm_popover: bool,
+) -> MonitorCommand {
+    let mirror = output
+        .mirror_of
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    MonitorCommand::Set {
+        name: output.name.trim().to_owned(),
+        width: (output.width > 0).then_some(output.width),
+        height: (output.height > 0).then_some(output.height),
+        refresh_mhz: (output.refresh_mhz > 0).then_some(output.refresh_mhz),
+        scale_120: (output.scale_120 > 0).then_some(output.scale_120),
+        transform: Some(output.transform % 4),
+        x: Some(output.x),
+        y: Some(output.y),
+        mirror_of: Some(mirror),
+        enabled: Some(output.enabled),
+        vrr: Some(output.vrr),
+        tearing: Some(output.tearing),
+        hdr: output.enabled.then_some(output.hdr_enabled),
+        confirm,
+        suppress_confirm_popover,
+    }
+}
+
 /// Validates a full display layout and orders [`MonitorCommand::Set`] operations so that no
 /// intermediate compositor call ever disables or mirrors the last independent active monitor:
 /// 1. Enabled independent outputs (`enabled && mirror_of` empty/None)
@@ -138,27 +174,6 @@ pub(crate) fn order_display_layout_commands(
 
     Ok(ordered
         .into_iter()
-        .map(|output| {
-            let mirror = output
-                .mirror_of
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or_default()
-                .to_owned();
-            MonitorCommand::Set {
-                name: output.name.trim().to_owned(),
-                width: (output.width > 0).then_some(output.width),
-                height: (output.height > 0).then_some(output.height),
-                refresh_mhz: (output.refresh_mhz > 0).then_some(output.refresh_mhz),
-                scale_120: (output.scale_120 > 0).then_some(output.scale_120),
-                transform: Some(output.transform % 4),
-                x: Some(output.x),
-                y: Some(output.y),
-                mirror_of: Some(mirror),
-                enabled: Some(output.enabled),
-                vrr: Some(output.vrr),
-                tearing: Some(output.tearing),
-            }
-        })
+        .map(|output| build_monitor_set_command(output, false, true))
         .collect())
 }

@@ -233,7 +233,7 @@ fn resolve_non_popup_root_geometry(
     //    Search, Bar, Modals — `panel.geometry` is already output-local logical coordinates).
     if let Some(panel) = state.shell.panels().find(|p| p.surface.id() == root_id) {
         let output_id = panel
-            .output_id
+            .effective_output_id()
             .unwrap_or_else(|| state.core.focused_output());
         let w = i32::try_from(panel.geometry.width).unwrap_or(i32::MAX);
         let h = i32::try_from(panel.geometry.height).unwrap_or(i32::MAX);

@@ -12,6 +12,9 @@ pub struct RecentCaptureEntry {
     pub kind: String,
     /// Full filesystem path to the saved PNG or MP4 file.
     pub path: String,
+    /// Optional companion 16-bit ST 2084 PQ HDR PNG path when `screenshot_mode = "both"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr_path: Option<String>,
     /// Display filename basename.
     pub filename: String,
     /// Captured width in pixels.
@@ -45,15 +48,26 @@ fn filename(path: &str) -> &str {
         .unwrap_or(path)
 }
 
+fn companion_hdr_path<'a>(path: &str, hdr_path: Option<&'a str>) -> Option<&'a str> {
+    hdr_path
+        .map(str::trim)
+        .filter(|hdr| !hdr.is_empty() && *hdr != path)
+}
+
 fn capture_toast(event: &CaptureEventPayload) -> Option<(String, String, NotificationUrgency)> {
     match event {
         CaptureEventPayload::ScreenshotSaved {
             path,
+            hdr_path,
             width,
             height,
             copied_to_clipboard,
         } => {
             let name = filename(path);
+            let files_label = match companion_hdr_path(path, hdr_path.as_deref()) {
+                Some(hdr) => format!("{name} + {}", filename(hdr)),
+                None => name.to_owned(),
+            };
             let clip_note = if *copied_to_clipboard {
                 " • copied to clipboard"
             } else {
@@ -61,7 +75,7 @@ fn capture_toast(event: &CaptureEventPayload) -> Option<(String, String, Notific
             };
             Some((
                 "Screenshot Saved".to_owned(),
-                format!("{name} ({width}×{height}){clip_note}"),
+                format!("{files_label} ({width}×{height}){clip_note}"),
                 NotificationUrgency::Normal,
             ))
         }
@@ -98,14 +112,18 @@ impl CaptureServiceSnapshot {
         match &event {
             CaptureEventPayload::ScreenshotSaved {
                 path,
+                hdr_path,
                 width,
                 height,
-                ..
+                copied_to_clipboard: _,
             } => {
+                let normalized_hdr =
+                    companion_hdr_path(path, hdr_path.as_deref()).map(str::to_owned);
                 self.status.last_screenshot_path = Some(path.clone());
                 self.push_recent(RecentCaptureEntry {
                     kind: "screenshot".to_owned(),
                     path: path.clone(),
+                    hdr_path: normalized_hdr,
                     filename: filename(path).to_owned(),
                     width: *width,
                     height: *height,
@@ -124,6 +142,7 @@ impl CaptureServiceSnapshot {
                 self.push_recent(RecentCaptureEntry {
                     kind: "recording".to_owned(),
                     path: path.clone(),
+                    hdr_path: None,
                     filename: filename(path).to_owned(),
                     width: *width,
                     height: *height,
@@ -177,6 +196,70 @@ impl ServiceHub {
                 snap.notifications = next_notif;
                 vec![ServiceSlice::Notifications]
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dual_screenshot_reports_both_sdr_and_hdr_files() {
+        let event = CaptureEventPayload::ScreenshotSaved {
+            path: "/tmp/shot-1.png".to_owned(),
+            hdr_path: Some("/tmp/shot-1-hdr.png".to_owned()),
+            width: 3840,
+            height: 2160,
+            copied_to_clipboard: true,
+        };
+
+        let (summary, body, urgency) = capture_toast(&event).expect("screenshot toast");
+        assert_eq!(summary, "Screenshot Saved");
+        assert_eq!(
+            body,
+            "shot-1.png + shot-1-hdr.png (3840×2160) • copied to clipboard"
+        );
+        assert_eq!(urgency, NotificationUrgency::Normal);
+
+        let mut snap = CaptureServiceSnapshot::default();
+        snap.record(event, 42);
+        assert_eq!(
+            snap.status.last_screenshot_path.as_deref(),
+            Some("/tmp/shot-1.png")
+        );
+        assert_eq!(snap.recent.len(), 1);
+        assert_eq!(snap.recent[0].path, "/tmp/shot-1.png");
+        assert_eq!(
+            snap.recent[0].hdr_path.as_deref(),
+            Some("/tmp/shot-1-hdr.png")
+        );
+        assert_eq!(snap.recent[0].filename, "shot-1.png");
+    }
+
+    #[test]
+    fn single_file_screenshots_omit_duplicate_or_blank_hdr_path() {
+        for (path, hdr_path, expected_name) in [
+            ("/tmp/sdr.png", None, "sdr.png"),
+            ("/tmp/only-hdr-hdr.png", None, "only-hdr-hdr.png"),
+            ("/tmp/dup.png", Some("/tmp/dup.png".to_owned()), "dup.png"),
+            ("/tmp/blank.png", Some("   ".to_owned()), "blank.png"),
+        ] {
+            let event = CaptureEventPayload::ScreenshotSaved {
+                path: path.to_owned(),
+                hdr_path,
+                width: 1920,
+                height: 1080,
+                copied_to_clipboard: false,
+            };
+            let (_, body, _) = capture_toast(&event).expect("screenshot toast");
+            assert_eq!(body, format!("{expected_name} (1920×1080)"));
+
+            let mut snap = CaptureServiceSnapshot::default();
+            snap.record(event, 7);
+            assert_eq!(snap.status.last_screenshot_path.as_deref(), Some(path));
+            assert_eq!(snap.recent[0].hdr_path, None);
+            assert_eq!(snap.recent[0].filename, expected_name);
         }
     }
 }

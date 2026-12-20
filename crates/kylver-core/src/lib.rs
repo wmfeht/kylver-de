@@ -8,6 +8,7 @@ pub mod astronomy;
 pub mod decoration;
 mod effect;
 mod geometry;
+pub mod hdr;
 pub mod layout_contract;
 mod layout_engine;
 pub mod night_light;

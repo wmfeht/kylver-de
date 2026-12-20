@@ -309,16 +309,19 @@ fn validate_drm_modifier_props_checks_support_sampleable_plane_count_and_disjoin
     let tiled_mod = 0x0100_0000_0000_0001_u64;
     let non_sampleable_mod = 0x0100_0000_0000_0002_u64;
     let disjoint_mod = 0x0100_0000_0000_0003_u64;
+    let sampled_no_linear_mod = 0x0100_0000_0000_0004_u64;
+    let sample_linear =
+        vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
 
     let props = [
         vk::DrmFormatModifierPropertiesEXT::default()
             .drm_format_modifier(DRM_FORMAT_MOD_LINEAR)
             .drm_format_modifier_plane_count(1)
-            .drm_format_modifier_tiling_features(vk::FormatFeatureFlags::SAMPLED_IMAGE),
+            .drm_format_modifier_tiling_features(sample_linear),
         vk::DrmFormatModifierPropertiesEXT::default()
             .drm_format_modifier(tiled_mod)
             .drm_format_modifier_plane_count(2)
-            .drm_format_modifier_tiling_features(vk::FormatFeatureFlags::SAMPLED_IMAGE),
+            .drm_format_modifier_tiling_features(sample_linear),
         vk::DrmFormatModifierPropertiesEXT::default()
             .drm_format_modifier(non_sampleable_mod)
             .drm_format_modifier_plane_count(1)
@@ -326,9 +329,11 @@ fn validate_drm_modifier_props_checks_support_sampleable_plane_count_and_disjoin
         vk::DrmFormatModifierPropertiesEXT::default()
             .drm_format_modifier(disjoint_mod)
             .drm_format_modifier_plane_count(2)
-            .drm_format_modifier_tiling_features(
-                vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::DISJOINT,
-            ),
+            .drm_format_modifier_tiling_features(sample_linear | vk::FormatFeatureFlags::DISJOINT),
+        vk::DrmFormatModifierPropertiesEXT::default()
+            .drm_format_modifier(sampled_no_linear_mod)
+            .drm_format_modifier_plane_count(1)
+            .drm_format_modifier_tiling_features(vk::FormatFeatureFlags::SAMPLED_IMAGE),
     ];
 
     // Valid linear single-plane.
@@ -343,6 +348,12 @@ fn validate_drm_modifier_props_checks_support_sampleable_plane_count_and_disjoin
     // Non-sampleable modifier rejected.
     assert!(matches!(
         validate_drm_modifier_props(non_sampleable_mod, 1, false, &props),
+        Err(GpuError::DmabufImport(_))
+    ));
+
+    // SAMPLED_IMAGE without SAMPLED_IMAGE_FILTER_LINEAR rejected.
+    assert!(matches!(
+        validate_drm_modifier_props(sampled_no_linear_mod, 1, false, &props),
         Err(GpuError::DmabufImport(_))
     ));
 

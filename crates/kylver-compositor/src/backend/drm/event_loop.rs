@@ -34,7 +34,7 @@ use super::{
     },
     runtime::{
         DrmOutputSlot, DrmRuntime, slot_bypass_late_latch, slot_direct_scanout_tearing_active,
-        slot_frame_interval,
+        slot_frame_interval, slot_suppressed_for_vt_switch_hdr,
     },
     session_events::sync_locked_frame_and_notify_logind,
     startup::DrmSessionBundle,
@@ -81,7 +81,10 @@ fn slot_has_scheduled_work(
     slot: &DrmOutputSlot,
     flags: &RenderPassFlags,
 ) -> bool {
-    let scene_work = slot.needs_redraw || slot.first_frame || flags.global_scene_work;
+    let scene_work = slot.needs_redraw
+        || slot.first_frame
+        || slot.hdr_needs_modeset_commit
+        || flags.global_scene_work;
     scene_work
         || slot_has_panel_commit_work(slot, flags.shell_pending)
         || rt_state
@@ -147,7 +150,9 @@ fn collect_output_schedule_summary(
     let mut decisions: Vec<RenderScheduleDecision> = Vec::with_capacity(rt.outputs.len());
 
     for slot in rt.outputs.values_mut() {
-        if !slot.is_active() {
+        if !slot.is_active()
+            || slot_suppressed_for_vt_switch_hdr(rt.vt_switch_hdr_recovery_deadline, slot)
+        {
             continue;
         }
         any_active_output = true;
@@ -271,8 +276,10 @@ fn idle_pacing_for_slot(
     IdleFrameCallbackPacing::from_sources(refresh_mhz, sources)
 }
 
-fn slot_available_for_frame(slot: &DrmOutputSlot) -> bool {
-    slot.is_active() && !slot.vblank_pending
+fn slot_available_for_frame(vt_deadline: Option<Instant>, slot: &DrmOutputSlot) -> bool {
+    slot.is_active()
+        && !slot.vblank_pending
+        && !slot_suppressed_for_vt_switch_hdr(vt_deadline, slot)
 }
 
 fn tighten_wait_for_frame_callbacks(
@@ -284,7 +291,7 @@ fn tighten_wait_for_frame_callbacks(
         return wait_timeout;
     }
     for (&output_id, slot) in &rt.outputs {
-        if !slot_available_for_frame(slot) {
+        if !slot_available_for_frame(rt.vt_switch_hdr_recovery_deadline, slot) {
             continue;
         }
         if has_visible_pending_frame_callbacks_for_output(&rt.state, output_id) {
@@ -319,6 +326,10 @@ fn plan_event_loop_wait(bundle: &mut DrmSessionBundle, animating: bool) -> Durat
             bundle.rt.state.next_idle_deadline(now),
             bundle.rt.state.next_stash_freeze_deadline(now),
             bundle.rt.state.next_key_repeat_deadline(now),
+            bundle
+                .rt
+                .vt_switch_hdr_recovery_deadline
+                .map(|deadline| deadline.saturating_duration_since(now)),
             bundle.rt.logind.next_deadline(now),
             bundle.locker_supervisor.next_deadline(now),
         ],
@@ -397,6 +408,7 @@ fn dispatch_ready_clients_and_bridges(
             .display
             .dispatch_clients(&mut bundle.rt.state)
             .context("Wayland client dispatch failed")?;
+        bundle.rt.state.color_management.flush_pending_info_done();
         register_pending_syncobj_sources(&mut bundle.rt);
         register_pending_security_contexts(&mut bundle.rt);
     }
@@ -477,8 +489,27 @@ fn drain_pending_output_changes(rt: &mut DrmRuntime) {
     }
 }
 
+fn expire_vt_switch_hdr_recovery_if_due(rt: &mut DrmRuntime, now: Instant) {
+    let Some(deadline) = rt.vt_switch_hdr_recovery_deadline else {
+        return;
+    };
+    if now < deadline {
+        return;
+    }
+    rt.vt_switch_hdr_recovery_deadline = None;
+    for slot in rt.outputs.values_mut() {
+        if slot.is_active() && slot.hdr_enabled {
+            slot.hdr.invalidate_cache();
+            slot.hdr_needs_modeset_commit = true;
+            slot.needs_redraw = true;
+        }
+    }
+}
+
 fn poll_runtime_reloads_and_outputs(rt: &mut DrmRuntime) {
     rt.state.poll_plugin_reloads();
+    rt.state.poll_hdr_runtime_events();
+    expire_vt_switch_hdr_recovery_if_due(rt, Instant::now());
     reapply_pending_device_config(rt);
     let _ = rt.state.poll_capture_completions();
     let stash_changed = rt.state.tick_stash_suspend(Instant::now());
@@ -490,11 +521,11 @@ fn poll_runtime_reloads_and_outputs(rt: &mut DrmRuntime) {
         flush_pending_drm_keyboard_leds(rt);
         sync_drm_dpms_from_core(rt);
         sync_drm_gamma_and_night_light(rt);
+        drain_pending_output_changes(rt);
     }
     if !rt.pending_release_syncs.is_empty() {
         let _ = rt.pending_release_syncs.poll_completed();
     }
-    drain_pending_output_changes(rt);
     if rt.state.take_needs_redraw() {
         rt.mark_all_enabled_outputs_dirty();
     }
@@ -549,7 +580,7 @@ fn slot_is_ready_to_render(
     sched: (Instant, FrameSchedulingConfig),
 ) -> bool {
     let (render_now, sched_cfg) = sched;
-    if !slot_available_for_frame(slot) {
+    if !slot_available_for_frame(rt.vt_switch_hdr_recovery_deadline, slot) {
         return false;
     }
     if slot
@@ -675,7 +706,7 @@ fn pace_idle_client_frame_callbacks(rt: &mut DrmRuntime) {
     let idle_output_ids: Vec<(OutputId, Option<OutputId>)> = rt
         .outputs
         .values()
-        .filter(|slot| slot_available_for_frame(slot))
+        .filter(|slot| slot_available_for_frame(rt.vt_switch_hdr_recovery_deadline, slot))
         .map(|s| (s.output_id, s.mirror_of))
         .collect();
     for (output_id, mirror_source) in idle_output_ids {
@@ -685,7 +716,11 @@ fn pace_idle_client_frame_callbacks(rt: &mut DrmRuntime) {
 }
 
 fn drive_active_outputs_frame_pass(rt: &mut DrmRuntime, animating: &mut bool) {
-    if rt.outputs.values().any(slot_available_for_frame) {
+    if rt
+        .outputs
+        .values()
+        .any(|slot| slot_available_for_frame(rt.vt_switch_hdr_recovery_deadline, slot))
+    {
         let flags = prepare_scene_for_render(rt, animating);
         let sched = (Instant::now(), rt.effective_frame_scheduling_config());
         let ready_output_ids: Vec<OutputId> = rt
@@ -756,5 +791,6 @@ pub(super) fn run_drm_event_loop(bundle: &mut DrmSessionBundle) -> anyhow::Resul
             .flush_display_clients(&mut bundle.display)
             .context("Wayland client flush failed")?;
     }
+    bundle.rt.state.shutdown_hdr_state();
     Ok(())
 }

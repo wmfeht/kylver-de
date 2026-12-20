@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use kylver_services::IdleNotificationKind;
 
-use crate::surface::TOOLTIP_SURFACE_ID;
+use crate::surface::{HDR_POPOVER_SURFACE_ID, TOOLTIP_SURFACE_ID};
 use crate::wayland::WaylandEvent;
 
 use super::panels::guard_panel_call;
@@ -59,6 +59,21 @@ impl<T: HostTransport> HostRuntime<T> {
                 desktop_id,
                 target_workspace,
             } => self.handle_launch_desktop_app(&desktop_id, target_workspace),
+            HdrPopoverCommand {
+                action,
+                target_window_id,
+                output_name,
+            } => self.handle_hdr_popover_command(&action, target_window_id, &output_name),
+            HdrStateSnapshot(snapshot) => self.handle_hdr_state_snapshot(*snapshot),
+            HdrRevertPending {
+                output_name,
+                remaining_secs,
+                error_message,
+            } => self.handle_hdr_revert_pending(
+                &output_name,
+                remaining_secs,
+                error_message.as_deref(),
+            ),
             IdleChanged { kind, idled } => self.idle_changed(kind, idled),
             panel @ (PanelConfigure { .. } | PanelFrameDone { .. } | PanelClosed { .. }) => {
                 self.panel_event(panel)
@@ -233,12 +248,17 @@ impl<T: HostTransport> HostRuntime<T> {
     fn compositor_snapshot(&mut self, snapshot: kylver_protocol::ipc::CompositorSnapshot) {
         let was_dpms_on = self.idle_daemon.lock_status().dpms_on;
         let next_dpms_on = snapshot.dpms_on;
+        let overview_active = snapshot.overview.is_some();
+        let locked = snapshot.locked;
         let _ = self
             .idle_daemon
-            .sync_from_compositor_snapshot(snapshot.locked, next_dpms_on);
+            .sync_from_compositor_snapshot(locked, next_dpms_on);
         self.idle_daemon.sync_to_service(self.hub.idle());
         self.hub.update_compositor_snapshot(snapshot);
         self.apply_service_snapshot(Arc::new(self.hub.snapshot()));
+        if locked || overview_active {
+            self.dismiss_hdr_popover();
+        }
         if was_dpms_on && !next_dpms_on {
             self.hub.monitors().invalidate_cache(None);
         } else if !was_dpms_on && next_dpms_on {
@@ -283,6 +303,9 @@ impl<T: HostTransport> HostRuntime<T> {
     fn lock_changed(&mut self, locked: bool, secure: bool) {
         let _ = self.idle_daemon.on_lock_state_changed(locked, secure);
         self.idle_daemon.sync_to_service(self.hub.idle());
+        if locked {
+            self.dismiss_hdr_popover();
+        }
     }
 
     fn idle_changed(&mut self, kind: IdleNotificationKind, idled: bool) {
@@ -306,6 +329,10 @@ impl<T: HostTransport> HostRuntime<T> {
         if panel_id == TOOLTIP_SURFACE_ID {
             self.dismiss_tooltip_at(Instant::now(), false);
             self.rebind_mounted_tooltip_unpinned();
+            return;
+        }
+        if panel_id == HDR_POPOVER_SURFACE_ID {
+            self.dismiss_hdr_popover();
             return;
         }
         self.clear_panel_focus(&panel_id);

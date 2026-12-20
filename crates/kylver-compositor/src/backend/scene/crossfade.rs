@@ -6,6 +6,7 @@ use kylver_core::{Rect, Size, WindowId};
 use smithay::utils::{Physical, Rectangle};
 
 use crate::{
+    color_management::{surface_color_description, surface_color_representation},
     state::{ContentResizeAnchor, KylverState, window_geometry_offset},
     xwayland::ManagedWindow,
 };
@@ -186,6 +187,9 @@ impl StageBSceneHost {
                 old_surface_size: prev.surface_size,
                 old_src_uv: prev.src_uv,
                 old_geo_offset: prev.geo_offset,
+                old_color_desc: prev.color_desc,
+                old_color_repr: prev.color_repr,
+                old_is_10bit_buffer: prev.is_10bit_buffer,
                 _held_buffer: prev.held_buffer.clone(),
                 started_at: now,
                 duration: RESIZE_CROSSFADE_DURATION,
@@ -223,6 +227,9 @@ impl StageBSceneHost {
             ManagedWindow::Wayland(_) => window_geometry_offset(&wl_surface),
             ManagedWindow::X11(_) => (0, 0).into(),
         };
+        let color_desc = surface_color_description(&wl_surface);
+        let color_repr = surface_color_representation(&wl_surface);
+        let is_10bit_buffer = super::hdr_resolve::is_10bit_resolved_buffer(resolved);
         self.window_snapshots.insert(
             win.id,
             StageBWindowSnapshot {
@@ -232,6 +239,9 @@ impl StageBSceneHost {
                 surface_size: resolved.surface_size,
                 src_uv: resolved.src_uv,
                 geo_offset,
+                color_desc,
+                color_repr,
+                is_10bit_buffer,
                 held_buffer: resolved.held_buffer.clone(),
             },
         );
@@ -279,6 +289,9 @@ impl StageBSceneHost {
             surface_size: f.old_surface_size,
             src_uv: f.old_src_uv,
             geo_offset: f.old_geo_offset,
+            color_desc: f.old_color_desc,
+            color_repr: f.old_color_repr,
+            is_10bit_buffer: f.old_is_10bit_buffer,
             alpha,
         })
     }

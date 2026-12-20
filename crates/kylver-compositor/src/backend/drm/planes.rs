@@ -14,9 +14,10 @@ use tracing::{debug, warn};
 use super::{
     cursor_hw::DrmHardwareCursor,
     cursor_plan::is_drm_error_busy,
+    hdr::commit::{HdrPlaneCommitError, submit_steady_state_hdr_planes},
     vrr::{
-        DrmVrrController, PreparedVrrCommit, VrrPlaneSubmitOptions, prepare_vrr_for_commit,
-        submit_planes_with_vrr_fallback,
+        DrmVrrController, PreparedVrrCommit, VrrPlaneSubmitOptions, plan_hdr_vrr_commit,
+        prepare_vrr_for_commit, submit_planes_with_vrr_fallback,
     },
 };
 
@@ -133,6 +134,19 @@ pub(super) fn queue_direct_scanout_planes<'a>(
     submit_planes_with_vrr_fallback(drm_surface, vrr, opts, build_planes)
 }
 
+/// Steady-state HDR direct-scanout submission via `drm.atomic_commit` (never calls `use_vrr()`,
+/// `page_flip()`, `commit()`, or `reset_state()` on `DrmSurface`).
+pub(super) fn queue_hdr_direct_scanout_planes<'a>(
+    drm: &impl ControlDevice,
+    crtc: smithay::reexports::drm::control::crtc::Handle,
+    drm_surface: &DrmSurface,
+    vrr: &mut DrmVrrController,
+    spec: DirectScanoutPlanesSpec<'a>,
+) -> Result<(), HdrPlaneCommitError> {
+    let planes = build_direct_scanout_plane_states(drm_surface, &spec);
+    submit_steady_state_hdr_planes(drm, crtc, vrr, spec.vrr_commit, &planes)
+}
+
 fn build_direct_scanout_plane_states<'a>(
     drm_surface: &DrmSurface,
     spec: &DirectScanoutPlanesSpec<'a>,
@@ -212,6 +226,47 @@ pub(super) fn queue_composited_planes<'a>(
         Err(err) if can_retry_without_atomic_cursor(cursor_active, drm_surface, &err) => {
             log_atomic_cursor_fallback_error(hw_cursor.handle_atomic_commit_error(), &err);
             retry_composited_without_cursor(drm_surface, vrr, hw_cursor, &spec)?;
+            Ok(true)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Steady-state HDR composited frame submission directly via `drm.atomic_commit` with cursor
+/// fallback retry (bypassing `DrmSurface::use_vrr()`, `page_flip()`, and `commit()`).
+pub(super) fn queue_hdr_composited_planes<'a>(
+    drm: &impl ControlDevice,
+    crtc: smithay::reexports::drm::control::crtc::Handle,
+    drm_surface: &DrmSurface,
+    vrr: &mut DrmVrrController,
+    hw_cursor: &mut DrmHardwareCursor,
+    spec: CompositedPlanesSpec<'a>,
+) -> Result<bool, HdrPlaneCommitError> {
+    let cursor_active = hw_cursor.is_active();
+    let vrr_commit = plan_hdr_vrr_commit(vrr, spec.desired_vrr);
+    let primary_spec =
+        build_composited_direct_spec(&spec, vrr_commit, hw_cursor.atomic_plane_state());
+    match queue_hdr_direct_scanout_planes(drm, crtc, drm_surface, vrr, primary_spec) {
+        Ok(()) => {
+            hw_cursor.mark_atomic_commit_applied();
+            Ok(false)
+        }
+        Err(err)
+            if cursor_active
+                && !drm_surface.is_legacy()
+                && !matches!(err, HdrPlaneCommitError::Busy) =>
+        {
+            let downgraded = hw_cursor.handle_atomic_commit_error();
+            if downgraded {
+                warn!(error = %err, "HDR atomic commit with rotated hardware cursor failed; downgrading to pre-rotated sprite");
+            } else {
+                warn!(error = %err, "HDR atomic commit with hardware cursor failed; falling back to software cursor");
+            }
+            let disable_cursor = hw_cursor.atomic_plane_state();
+            let retry_vrr_commit = plan_hdr_vrr_commit(vrr, spec.desired_vrr);
+            let retry_spec = build_composited_direct_spec(&spec, retry_vrr_commit, disable_cursor);
+            queue_hdr_direct_scanout_planes(drm, crtc, drm_surface, vrr, retry_spec)?;
+            hw_cursor.mark_atomic_commit_applied();
             Ok(true)
         }
         Err(err) => Err(err),

@@ -356,6 +356,7 @@ fn check_stashed_windows() {
             geometry: [0, 0, 800, 600],
             stashed: true,
             suspend_state: "process_frozen".to_owned(),
+            ..WindowSummary::default()
         },
         WindowSummary {
             id: 11,
@@ -370,6 +371,7 @@ fn check_stashed_windows() {
             geometry: [0, 0, 800, 600],
             stashed: true,
             suspend_state: "wayland_suspended".to_owned(),
+            ..WindowSummary::default()
         },
         WindowSummary {
             id: 12,
@@ -384,6 +386,7 @@ fn check_stashed_windows() {
             geometry: [0, 0, 800, 600],
             stashed: true,
             suspend_state: "stashed_exempt".to_owned(),
+            ..WindowSummary::default()
         },
     ];
     let win_resp = ControlResponse::ok_data(
@@ -467,4 +470,299 @@ fn check_stash_actions() {
         .expect("confirm pull"),
         "Overview confirmed and pulled"
     );
+}
+
+#[test]
+fn formats_hdr_status_queries_and_confirmations() {
+    use kylver_protocol::ipc::{
+        HdrCommand, HdrPopoverAction, HdrPresetTarget, HdrSaveScope, MonitorCommand,
+    };
+    use kylver_tokens::hdr::{
+        CaptureHdrConfig, ClearableF32, HdrPreset, MatchPattern, OutputHdrConfig,
+        RecordingColorMode, ResolvedWindowHdr, ScreenshotColorMode, WindowHdrMatcher,
+        WindowHdrRule,
+    };
+
+    let status_data = serde_json::json!({
+        "simulate_nested": true,
+        "capture": CaptureHdrConfig {
+            screenshot_mode: ScreenshotColorMode::Both,
+            recording_color_mode: RecordingColorMode::Hdr10,
+            sdr_tonemap_white_nits: ClearableF32::Auto,
+            bypass_sdr_to_hdr_on_window_capture: true,
+        },
+        "outputs": [{
+            "name": "DP-1",
+            "hdr_capable": true,
+            "hdr_enabled": true,
+            "hdr_active": true,
+            "effective_peak_nits": 1000,
+            "output_bpc": 10,
+            "hdr_revert_remaining_secs": 12,
+        }],
+        "window_rules": [
+            {
+                "id": "app:mpv",
+                "label": "mpv",
+                "enabled": true,
+                "matcher": { "app_id": { "mode": "exact", "value": "mpv" } }
+            }
+        ],
+    });
+    let status_resp = ControlResponse::ok_data("hdr status", status_data);
+    let human = format_response(
+        &ControlRequest::Hdr {
+            command: HdrCommand::Status,
+        },
+        &status_resp,
+        false,
+    )
+    .expect("hdr status human");
+    assert_contains(
+        &human,
+        &[
+            "Simulate:   on",
+            "screenshots=both, recording=hdr10, tonemap-white=auto, bypass-sdr-window=true",
+            "Rules:      1",
+            "DP-1",
+            "1000 nits",
+            "10bpc",
+            "12s",
+        ],
+    );
+    let json_out = format_response(
+        &ControlRequest::Hdr {
+            command: HdrCommand::Status,
+        },
+        &status_resp,
+        true,
+    )
+    .expect("hdr status json");
+    assert_eq!(
+        serde_json::from_str::<ControlResponse>(&json_out).expect("round-trip hdr status json"),
+        status_resp
+    );
+
+    let out_human = format_response(
+        &ControlRequest::Hdr {
+            command: HdrCommand::OutputGet {
+                output: "DP-1".to_owned(),
+            },
+        },
+        &ControlResponse::ok_data(
+            "output",
+            serde_json::to_value(OutputHdrConfig {
+                name: "DP-1".to_owned(),
+                global_hdr_luminance_scale: 0.75,
+                ..OutputHdrConfig::default()
+            })
+            .expect("serialize output hdr"),
+        ),
+        false,
+    )
+    .expect("output get human");
+    assert_contains(
+        &out_human,
+        &["Output: DP-1", "brightness 75%", "force-capable no"],
+    );
+
+    let win_human = format_response(
+        &ControlRequest::Hdr {
+            command: HdrCommand::WindowGet { window_id: Some(7) },
+        },
+        &ControlResponse::ok_data(
+            "window",
+            serde_json::to_value(ResolvedWindowHdr::default()).expect("serialize resolved"),
+        ),
+        false,
+    )
+    .expect("window get human");
+    assert_contains(
+        &win_human,
+        &["Source: output-default", "exposure: +0.00 EV"],
+    );
+
+    let snap_human = format_response(
+        &ControlRequest::Hdr {
+            command: HdrCommand::WindowGet { window_id: Some(7) },
+        },
+        &ControlResponse::ok_data(
+            "window",
+            serde_json::json!({
+                "output_name": "DP-1",
+                "output_config": { "name": "DP-1" },
+                "resolved_window": {
+                    "source": "saved-rule",
+                    "matched_rule_id": "app:mpv",
+                    "effective_peak_nits": 1000.0,
+                    "ab_compare_bypass": true,
+                    "sdr": { "sdr_white_nits": 160.0 },
+                    "hdr": { "exposure_ev": 0.25 }
+                }
+            }),
+        ),
+        false,
+    )
+    .expect("window get snapshot human");
+    assert_contains(
+        &snap_human,
+        &[
+            "Source: saved-rule",
+            "rule: app:mpv",
+            "sdr-white: 160 nits",
+            "exposure: +0.25 EV",
+            "peak: 1000 nits",
+            "ab-bypass: yes",
+        ],
+    );
+
+    let rules_human = format_response(
+        &ControlRequest::Hdr {
+            command: HdrCommand::RuleList,
+        },
+        &ControlResponse::ok_data(
+            "rules",
+            serde_json::to_value(vec![WindowHdrRule {
+                id: "app:mpv".to_owned(),
+                label: "Cinema".to_owned(),
+                enabled: true,
+                matcher: WindowHdrMatcher {
+                    app_id: MatchPattern::Exact("mpv".to_owned()),
+                    title: None,
+                    output_name: None,
+                    output_serial: None,
+                },
+                sdr: Default::default(),
+                hdr: Default::default(),
+                session_gen: 0,
+            }])
+            .expect("serialize rules"),
+        ),
+        false,
+    )
+    .expect("rules list human");
+    assert_contains(&rules_human, &["app:mpv", "mpv", "Cinema"]);
+
+    let presets_human = format_response(
+        &ControlRequest::Hdr {
+            command: HdrCommand::PresetList,
+        },
+        &ControlResponse::ok_data(
+            "presets",
+            serde_json::to_value(vec![HdrPreset {
+                slug: "cinema".to_owned(),
+                label: "Cinema".to_owned(),
+                description: "Dim room".to_owned(),
+                sdr: Default::default(),
+                hdr: Default::default(),
+            }])
+            .expect("serialize presets"),
+        ),
+        false,
+    )
+    .expect("presets list human");
+    assert_contains(&presets_human, &["cinema", "Cinema", "Dim room"]);
+
+    let empty_ok = ControlResponse::Ok {
+        message: None,
+        data: None,
+    };
+    assert_eq!(
+        format_response(
+            &ControlRequest::Monitor {
+                command: MonitorCommand::Set {
+                    name: "DP-1".to_owned(),
+                    width: None,
+                    height: None,
+                    refresh_mhz: None,
+                    scale_120: None,
+                    transform: None,
+                    x: None,
+                    y: None,
+                    mirror_of: None,
+                    enabled: None,
+                    vrr: None,
+                    tearing: None,
+                    hdr: Some(true),
+                    confirm: false,
+                    suppress_confirm_popover: false,
+                },
+            },
+            &empty_ok,
+            false
+        )
+        .expect("monitor hdr temp confirmation"),
+        "HDR enabled temporarily on DP-1 — confirm within 15s (kylverctl monitor confirm DP-1)"
+    );
+    assert_eq!(
+        format_response(
+            &ControlRequest::Monitor {
+                command: MonitorCommand::Confirm {
+                    name: "DP-1".to_owned(),
+                },
+            },
+            &empty_ok,
+            false
+        )
+        .expect("monitor confirm"),
+        "Confirmed HDR on monitor DP-1"
+    );
+    assert_eq!(
+        format_response(
+            &ControlRequest::Monitor {
+                command: MonitorCommand::Revert {
+                    name: "DP-1".to_owned(),
+                },
+            },
+            &empty_ok,
+            false
+        )
+        .expect("monitor revert"),
+        "Reverted monitor DP-1 to SDR"
+    );
+    for (cmd, expected) in [
+        (HdrCommand::Reload, "HDR configuration reloaded"),
+        (
+            HdrCommand::Popover {
+                action: HdrPopoverAction::Open,
+                window_id: None,
+            },
+            "HDR popover action 'open' dispatched",
+        ),
+        (
+            HdrCommand::WindowSave {
+                window_id: Some(5),
+                scope: HdrSaveScope::App,
+                label: None,
+                output_scoped: false,
+            },
+            "Saved HDR app rule for window 5",
+        ),
+        (
+            HdrCommand::WindowReset {
+                window_id: None,
+                delete_saved: true,
+            },
+            "Reset HDR override and deleted saved rule for focused window",
+        ),
+        (
+            HdrCommand::PresetApply {
+                target: HdrPresetTarget::Output {
+                    name: "DP-1".to_owned(),
+                },
+                slug: "vivid".to_owned(),
+            },
+            "Applied HDR preset vivid to output DP-1",
+        ),
+        (
+            HdrCommand::SimulateNested { enabled: true },
+            "Nested simulated HDR preview enabled",
+        ),
+    ] {
+        assert_eq!(
+            format_response(&ControlRequest::Hdr { command: cmd }, &empty_ok, false)
+                .expect("hdr confirmation"),
+            expected
+        );
+    }
 }

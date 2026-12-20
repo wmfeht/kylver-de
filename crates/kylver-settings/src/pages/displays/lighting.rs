@@ -105,6 +105,9 @@ pub(super) fn brightness_section(
 
     if let Some(sel) = selected {
         rows.push(Some(selected_brightness(state, sel)));
+        if sel.hdr_enabled {
+            rows.push(Some(hdr_brightness_hint_row(look, sel)));
+        }
         // Compact overview for other connected outputs that support brightness control.
         for other in &state.display_draft_outputs {
             if other.name == sel.name {
@@ -119,6 +122,36 @@ pub(super) fn brightness_section(
     }
 
     group_card(look, rows)
+}
+
+fn hdr_brightness_hint_row(look: &KylverLook, sel: &OutputSummary) -> El {
+    let is_laptop_panel = sel.internal || sel.name.starts_with("eDP-");
+    let (key, message) = if is_laptop_panel {
+        (
+            format!("displays-hdr-backlight-hint-{}", sel.name),
+            "HDR active: /sys/class/backlight remains usable, though lowering backlight reduces physical peak HDR headroom. Use SDR White or Output dimmer below to adjust relative brightness.",
+        )
+    } else {
+        (
+            format!("displays-hdr-ddc-hint-{}", sel.name),
+            "HDR active: external monitor firmware often locks DDC/CI brightness in HDR mode. Use the software Output dimmer (25–100%) in HDR Output & Calibration below.",
+        )
+    };
+    row()
+        .key(key)
+        .w_full()
+        .pl(28.0)
+        .pr(18.0)
+        .py(10.0)
+        .gap(8.0)
+        .items_center()
+        .child(look.icon_el(IconName::Info, 14.0, look.kit.c.icon_accent))
+        .child(
+            text(message)
+                .font(row_desc_font(look))
+                .color(look.kit.c.text_muted)
+                .wrap(),
+        )
 }
 
 fn selected_brightness(state: &SettingsState, sel: &OutputSummary) -> El {
@@ -227,8 +260,16 @@ pub(super) fn night_light_section(
     let schedule =
         NightLightSchedule::from_mode_str(&nl.mode).unwrap_or(NightLightSchedule::Manual);
 
-    if matches("night light color temperature warm amber ctm filter eye strain") {
-        append_status(look, nl, &mut rows);
+    let has_hdr_night_light = nl.enabled
+        && nl.active
+        && state
+            .displays
+            .outputs
+            .iter()
+            .any(|o| o.enabled && o.hdr_active);
+
+    if matches("night light color temperature warm amber ctm filter eye strain hdr linear") {
+        append_status(look, nl, has_hdr_night_light, &mut rows);
     }
     if matches("night light schedule manual sunset sunrise solar custom auto") {
         rows.push(Some(schedule_row(look, nl, schedule)));
@@ -243,7 +284,12 @@ pub(super) fn night_light_section(
     group_card(look, rows)
 }
 
-fn append_status(look: &KylverLook, nl: &NightLightSettings, rows: &mut Vec<Option<El>>) {
+fn append_status(
+    look: &KylverLook,
+    nl: &NightLightSettings,
+    has_hdr_night_light: bool,
+    rows: &mut Vec<Option<El>>,
+) {
     let mut status_badges = row().gap(8.0).items_center();
     if nl.enabled && nl.active {
         status_badges = status_badges.child(badge_pill(
@@ -254,6 +300,12 @@ fn append_status(look: &KylverLook, nl: &NightLightSettings, rows: &mut Vec<Opti
     }
     if nl.hardware_ctm_active {
         status_badges = status_badges.child(badge_pill(look, "Hardware CTM", BadgeTone::Muted));
+    }
+    if has_hdr_night_light {
+        status_badges = status_badges.child(
+            badge_pill(look, "Linear HDR GPU", BadgeTone::Muted)
+                .key("displays-night-light-linear-hdr-badge"),
+        );
     }
 
     rows.push(Some(switch_row(
@@ -270,7 +322,7 @@ fn append_status(look: &KylverLook, nl: &NightLightSettings, rows: &mut Vec<Opti
             },
         )));
 
-    if nl.enabled && has_pipeline_status(nl) {
+    if nl.enabled && has_pipeline_status(nl, has_hdr_night_light) {
         let mut status_row = row()
             .key("displays-night-light-status")
             .w_full()
@@ -298,8 +350,8 @@ fn append_status(look: &KylverLook, nl: &NightLightSettings, rows: &mut Vec<Opti
     }
 }
 
-fn has_pipeline_status(nl: &NightLightSettings) -> bool {
-    nl.active || nl.hardware_ctm_active || !nl.yielded_outputs.is_empty()
+fn has_pipeline_status(nl: &NightLightSettings, has_hdr_night_light: bool) -> bool {
+    nl.active || nl.hardware_ctm_active || has_hdr_night_light || !nl.yielded_outputs.is_empty()
 }
 
 fn schedule_row(look: &KylverLook, nl: &NightLightSettings, schedule: NightLightSchedule) -> El {

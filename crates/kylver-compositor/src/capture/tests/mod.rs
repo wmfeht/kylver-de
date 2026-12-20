@@ -37,6 +37,7 @@ macro_rules! delegate_probe {
 
 mod clipboard;
 mod duplicate;
+mod hdr;
 mod mirror;
 mod region;
 mod scaling;
@@ -120,6 +121,7 @@ fn headless_screenshot_writes_valid_png_file() {
             width,
             height,
             copied_to_clipboard,
+            ..
         }) => {
             assert_eq!(PathBuf::from(&path), out_path);
             assert_eq!((width, height), (64, 48));

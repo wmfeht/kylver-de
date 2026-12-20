@@ -7,7 +7,7 @@ use crate::surface::{
     BarEdge, KeyboardMode, OutputInfo, PanelDriver, PanelRole, SurfaceContext, TOOLTIP_SURFACE_ID,
 };
 
-use super::panels::{guard_panel_call, sync_panel_input_region};
+use super::panels::{guard_panel_call, sync_panel_blur_rect, sync_panel_input_region};
 use super::transport::HostTransport;
 use super::{HostRuntime, MountedPanel, PanelLayout};
 
@@ -133,6 +133,7 @@ impl<T: HostTransport> HostRuntime<T> {
         }
 
         sync_panel_input_region(panel);
+        sync_panel_blur_rect(panel);
 
         if panel.last_visible != Some(visible) {
             panel.wayland.set_visible(visible);

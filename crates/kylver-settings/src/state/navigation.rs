@@ -132,7 +132,91 @@ impl SettingsPage {
             _ => None,
         }
     }
+}
 
+/// Parsed cold- or hot-launch deep-link target supporting `page#section[:connector]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageTarget {
+    /// Target settings page.
+    pub page: SettingsPage,
+    /// Optional intra-page section anchor (e.g. `"hdr"`).
+    pub section: Option<String>,
+    /// Optional display connector hint (e.g. `"DP-1"`).
+    pub connector: Option<String>,
+}
+
+impl PageTarget {
+    /// Creates a plain [`PageTarget`] targeting `page` with no section or connector anchor.
+    #[must_use]
+    pub const fn from_page(page: SettingsPage) -> Self {
+        Self {
+            page,
+            section: None,
+            connector: None,
+        }
+    }
+}
+
+impl Default for PageTarget {
+    fn default() -> Self {
+        Self::from_page(SettingsPage::default())
+    }
+}
+
+impl From<SettingsPage> for PageTarget {
+    fn from(page: SettingsPage) -> Self {
+        Self::from_page(page)
+    }
+}
+
+/// Parses `page`, `page#section`, or `page#section:connector` (mapping bare `"hdr"` to
+/// `(Displays, Some("hdr"), None)`).
+#[must_use]
+pub fn parse_page_target(raw: &str) -> Option<PageTarget> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (page_part, rest) = match trimmed.split_once('#') {
+        Some((p, r)) => (p.trim(), Some(r.trim())),
+        None => (trimmed, None),
+    };
+    let (page, fallback_section) = if page_part.eq_ignore_ascii_case("hdr") {
+        (SettingsPage::Displays, Some("hdr"))
+    } else {
+        (SettingsPage::parse(page_part)?, None)
+    };
+    let (section, connector) = match rest.filter(|r| !r.is_empty()) {
+        Some(r) => match r.split_once(':') {
+            Some((s, c)) => {
+                let sec = s.trim().to_ascii_lowercase();
+                let conn = c.trim();
+                (
+                    (!sec.is_empty()).then_some(sec),
+                    (!conn.is_empty()).then(|| conn.to_owned()),
+                )
+            }
+            None => (Some(r.to_ascii_lowercase()), None),
+        },
+        None => (fallback_section.map(str::to_owned), None),
+    };
+    Some(PageTarget {
+        page,
+        section,
+        connector,
+    })
+}
+
+/// Maps a deep-link section anchor name to its Rune scroll element key.
+#[must_use]
+pub(crate) fn scroll_key_for_section(section: &str) -> Option<String> {
+    match section.trim().to_ascii_lowercase().as_str() {
+        "hdr" => Some("displays-hdr-section".to_owned()),
+        _ => None,
+    }
+}
+
+impl SettingsPage {
     /// Logical left-rail [`NavSection`] containing this page.
     #[must_use]
     pub const fn section(self) -> NavSection {

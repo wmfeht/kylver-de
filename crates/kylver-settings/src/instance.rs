@@ -32,8 +32,18 @@ const MAX_LINE_BYTES: u64 = 64 * 1024;
 /// Inbound focus/navigation command delivered to the running settings event loop.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FocusRequest {
-    /// Optional target page slug (e.g. `"appearance"`, `"notifications"`).
+    /// Optional target page or deep-link string (e.g. `"appearance"`, `"displays#hdr:DP-1"`).
     pub page: Option<String>,
+}
+
+impl FocusRequest {
+    /// Parses [`Self::page`] into a structured [`crate::state::PageTarget`] if present and valid.
+    #[must_use]
+    pub fn target(&self) -> Option<crate::state::PageTarget> {
+        self.page
+            .as_deref()
+            .and_then(crate::state::parse_page_target)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -116,6 +116,10 @@ impl Frames {
             has_ctm_color_override: false,
             supports_async_flip: false,
             tearing_policy: kylver_gpu::TearingPolicy::Off,
+            hdr_enabled: false,
+            output_transfer: kylver_gpu::ScanoutTransfer::Sdr,
+            output_primaries: kylver_gpu::ScanoutPrimaries::Rec709,
+            has_output_hdr_shader_override: false,
         };
         assert_eq!(
             self.scene.evaluate_output_scanout(state, &scanout_caps),

@@ -4,9 +4,10 @@ use std::collections::HashMap;
 
 use kylver_core::{OutputId, Rect};
 use kylver_gpu::{
-    BlurPassStats, CaptureCropRect, CaptureReadbackResult, ExternalTextureRef, GpuError,
-    MemfdPanelHost, OutputTransform, SceneFrame, SceneItem, SceneLoadOp, SceneQuad, SceneResources,
-    SceneTextureKey, logical_rect_to_physical_transformed,
+    BlurPassStats, CaptureCropRect, CaptureReadbackF16Result, CaptureReadbackResult,
+    DRM_FORMAT_ABGR8888, ExternalTextureRef, GpuError, MemfdPanelHost, OutputTargetEncoding,
+    OutputTransform, QuadColorUniforms, SceneFrame, SceneItem, SceneLoadOp, SceneQuad,
+    SceneResources, SceneTextureKey, fourcc_to_client_format, logical_rect_to_physical_transformed,
 };
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
 
@@ -15,13 +16,19 @@ use crate::{capture::CAPTURE_OVERLAY_PANEL_KEY, state::KylverState};
 use super::{
     FrameRenderTarget, StageBSceneHost,
     cursor::{push_software_cursor_item, scale_to_scale_120},
+    hdr_resolve::{
+        OutputHdrFrameState, compute_output_capture_tonemap_params, output_uses_hdr_scene,
+    },
     lock_render::SpecialFrameTarget,
     output_viewport::{
         IntermediateResolveTarget, OutputSceneViewport, encode_intermediate_to_target_pass,
     },
     panels::{panel_belongs_to_output, panel_geometry_rect},
     quads::screen_pose,
-    targets::{FrozenOutputFrame, PooledRenderTarget, RenderTargetDesc, submit_stage_b_commands},
+    targets::{
+        FrozenOutputFrame, PooledRenderTarget, RenderTargetDesc, encode_hdr_resolve_pass_inner,
+        return_stage2_hdr_target, select_stage2_hdr_target, submit_stage_b_commands,
+    },
     types::{
         FROZEN_CAPTURE_VIEW_ID, OutputRenderTargetSpec, StageBFrameReport, StageBRenderOptions,
     },
@@ -57,6 +64,8 @@ fn collect_frozen_capture_specs(state: &KylverState, max_dim: u32) -> Vec<Output
                 transform: OutputTransform::Normal,
                 mirror_source: None,
                 color_matrix: None,
+                target_encoding: kylver_gpu::OutputTargetEncoding::SdrSrgb,
+                hdr_swap_rb: false,
             }
         })
         .collect();
@@ -157,9 +166,14 @@ impl StageBSceneHost {
         &mut self,
         state: &mut KylverState,
         panel_host: &mut MemfdPanelHost,
-        variant: (OutputRenderTargetSpec, &'static str, bool),
+        variant: (
+            OutputRenderTargetSpec,
+            wgpu::TextureFormat,
+            &'static str,
+            bool,
+        ),
     ) -> Result<PooledRenderTarget, GpuError> {
-        let (target_spec, label, include_cursor) = variant;
+        let (target_spec, format, label, include_cursor) = variant;
         let (phys_w, phys_h) = target_spec.physical_size;
         let generation = self.allocate_target_generation();
         let target = PooledRenderTarget::new(
@@ -168,21 +182,56 @@ impl StageBSceneHost {
                 label,
                 width: phys_w,
                 height: phys_h,
-                format: wgpu::TextureFormat::Rgba8Unorm,
+                format,
                 generation,
             },
         );
-        let request = FrameRenderTarget::from(&target).output(
-            target_spec,
-            StageBRenderOptions {
-                include_cursor,
-                exclude_capture_ui: true,
-                only_window: None,
-                target_source_key: None,
-            },
-        );
+        let request = FrameRenderTarget::from(&target)
+            .output(
+                target_spec,
+                StageBRenderOptions {
+                    include_cursor,
+                    exclude_capture_ui: true,
+                    only_window: None,
+                    target_source_key: None,
+                },
+            )
+            .with_offscreen_capture(true);
         self.render_frame(state, panel_host, request)?;
         Ok(target)
+    }
+
+    fn tonemap_frozen_hdr_to_sdr(
+        &mut self,
+        panel_host: &MemfdPanelHost,
+        src: &PooledRenderTarget,
+        tonemap: Option<kylver_gpu::HdrCaptureTonemapParams>,
+        label: &'static str,
+    ) -> Result<PooledRenderTarget, GpuError> {
+        let dst_format = fourcc_to_client_format(DRM_FORMAT_ABGR8888)
+            .ok_or_else(|| GpuError::DmabufImport("AB24 missing from format table".to_owned()))?;
+        let generation = self.allocate_target_generation();
+        let dst = PooledRenderTarget::new(
+            panel_host.context().device(),
+            RenderTargetDesc {
+                label,
+                width: src.width,
+                height: src.height,
+                format: dst_format.wgpu_format,
+                generation,
+            },
+        );
+        self.dmabuf_capture_blitter.blit_to_texture(
+            panel_host.context(),
+            &src.texture,
+            src.format,
+            (src.width, src.height),
+            CaptureCropRect::full(src.width, src.height),
+            &dst.texture,
+            dst_format,
+            tonemap,
+        )?;
+        Ok(dst)
     }
 
     fn encode_frozen_scene_pass(
@@ -191,14 +240,22 @@ impl StageBSceneHost {
         encoder: &mut wgpu::CommandEncoder,
         pass_args: (
             &OutputSceneViewport,
+            &OutputHdrFrameState,
             &wgpu::TextureView,
             wgpu::TextureFormat,
             &[SceneItem<'_>],
         ),
     ) -> Result<(), GpuError> {
-        let (viewport, active_view, target_format, pending_items) = pass_args;
+        let (viewport, hdr_ctx, active_view, scene_format, pending_items) = pass_args;
         let (out_w, out_h) = viewport.spec.physical_size;
-        let Some(frozen) = self.frozen_outputs.get(&viewport.scene_output_id) else {
+        let frozen_src = if hdr_ctx.uses_hdr_scene {
+            self.frozen_hdr_outputs
+                .get(&viewport.scene_output_id)
+                .or_else(|| self.frozen_outputs.get(&viewport.scene_output_id))
+        } else {
+            self.frozen_outputs.get(&viewport.scene_output_id)
+        };
+        let Some(frozen) = frozen_src else {
             return Err(GpuError::InvalidDimensions {
                 width: out_w,
                 height: out_h,
@@ -219,6 +276,7 @@ impl StageBSceneHost {
             output_transform: viewport.scene_transform,
             color_matrix: None,
             clear_color: FROZEN_CLEAR_COLOR,
+            hdr_chrome: hdr_ctx.frame_hdr_chrome(),
             items: pending_items,
         };
         let mut resources = SceneResources {
@@ -234,7 +292,7 @@ impl StageBSceneHost {
             panel_host_ref.context(),
             encoder,
             active_view,
-            target_format,
+            scene_format,
             &frame,
             &mut resources,
             SceneLoadOp::Clear,
@@ -247,55 +305,101 @@ impl StageBSceneHost {
         encoder: &mut wgpu::CommandEncoder,
         pass_ctx: (
             &OutputSceneViewport,
-            &SpecialFrameTarget<'_>,
+            &OutputHdrFrameState,
+            &mut SpecialFrameTarget<'_>,
             &[SceneItem<'_>],
         ),
     ) -> Result<(usize, bool), GpuError> {
-        let (viewport, target, pending_items) = pass_ctx;
+        let (viewport, hdr_ctx, target, pending_items) = pass_ctx;
         let ctx = panel_host_ref.context();
-        let use_intermediate =
-            viewport.mirror_letterbox.is_some() || viewport.active_color_matrix.is_some();
-        let taken_intermediate = use_intermediate.then(|| {
-            self.take_or_create_intermediate_target(ctx, viewport.scene_phys_size, target.format)
-        });
+        let (scene_format, use_intermediate, use_slot_hdr, taken_intermediate) =
+            if hdr_ctx.uses_hdr_scene {
+                let sel = select_stage2_hdr_target(
+                    &mut self.intermediate_target,
+                    target.hdr_scene_target.as_deref_mut(),
+                    &mut self.next_target_generation,
+                    ctx,
+                    viewport,
+                    target.format,
+                    true,
+                );
+                (
+                    sel.scene_format,
+                    sel.use_intermediate,
+                    sel.use_slot_hdr,
+                    sel.taken,
+                )
+            } else {
+                let use_inter =
+                    viewport.mirror_letterbox.is_some() || viewport.active_color_matrix.is_some();
+                let taken = use_inter.then(|| {
+                    self.take_or_create_intermediate_target(
+                        ctx,
+                        viewport.scene_phys_size,
+                        target.format,
+                    )
+                });
+                (target.format, use_inter, false, taken)
+            };
         let active_view = taken_intermediate.as_ref().map_or(target.view, |i| &i.view);
 
         let pass_res = self.encode_frozen_scene_pass(
             panel_host_ref,
             encoder,
-            (viewport, active_view, target.format, pending_items),
+            (viewport, hdr_ctx, active_view, scene_format, pending_items),
         );
-        if let Err(err) = pass_res {
-            if let Some(inter) = taken_intermediate {
+        let Some(inter) = taken_intermediate else {
+            pass_res?;
+            return Ok((1, use_intermediate));
+        };
+        let frozen_peak_nits = self
+            .frozen_hdr_outputs
+            .get(&viewport.scene_output_id)
+            .map_or(hdr_ctx.capture_sdr_white_nits, |f| f.source_max_nits);
+        let resolve_res = if hdr_ctx.uses_hdr_scene {
+            let res = pass_res.and_then(|()| {
+                encode_hdr_resolve_pass_inner(
+                    &mut self.hdr_output_pass,
+                    (ctx, encoder),
+                    (hdr_ctx, viewport, frozen_peak_nits),
+                    (&inter.view, target.view, target.format, None),
+                )
+            });
+            return_stage2_hdr_target(
+                &mut self.intermediate_target,
+                target.hdr_scene_target.as_deref_mut(),
+                use_slot_hdr,
+                inter,
+            );
+            res
+        } else {
+            if let Err(err) = pass_res {
                 self.intermediate_target = Some(inter);
+                return Err(err);
             }
-            return Err(err);
-        }
-
-        let mut scene_passes_encoded = 1_usize;
-        if let Some(inter) = taken_intermediate {
             let resolve_target = IntermediateResolveTarget {
                 view: target.view,
                 format: target.format,
                 clear_color: FROZEN_CLEAR_COLOR,
             };
-            let final_res = encode_intermediate_to_target_pass(
+            let res = encode_intermediate_to_target_pass(
                 &mut self.compositor,
                 (ctx, encoder),
                 viewport,
                 (&inter, &resolve_target),
-            );
+            )
+            .map(|()| 1);
             self.intermediate_target = Some(inter);
-            final_res?;
-            scene_passes_encoded += 1;
-        }
-        Ok((scene_passes_encoded, use_intermediate))
+            res
+        };
+        Ok((1 + resolve_res?, use_intermediate))
     }
 
     fn build_frozen_scene_items<'a>(
         state: &'a KylverState,
         panel_host_ref: &MemfdPanelHost,
         viewport: &OutputSceneViewport,
+        backdrop_color_uniforms: Option<QuadColorUniforms>,
         software_cursor_metrics: Option<(u32, u32, i32, i32)>,
     ) -> Vec<SceneItem<'a>> {
         let mut pending_items: Vec<SceneItem<'a>> = Vec::with_capacity(4);
@@ -305,9 +409,11 @@ impl StageBSceneHost {
             viewport.src_logical_size[0],
             viewport.src_logical_size[1],
         );
+        let mut backdrop_quad = SceneQuad::new(screen_pose(backdrop_rect, 1.0));
+        backdrop_quad.color_uniforms = backdrop_color_uniforms;
         pending_items.push(SceneItem::TexturedQuad {
             texture: SceneTextureKey::ExternalView(FROZEN_CAPTURE_VIEW_ID),
-            quad: SceneQuad::new(screen_pose(backdrop_rect, 1.0)),
+            quad: backdrop_quad,
         });
         push_live_capture_panels(&mut pending_items, state, panel_host_ref, viewport);
 
@@ -324,7 +430,7 @@ impl StageBSceneHost {
         &mut self,
         state: &mut KylverState,
         panel_host: &mut MemfdPanelHost,
-        target: SpecialFrameTarget<'_>,
+        mut target: SpecialFrameTarget<'_>,
     ) -> Result<StageBFrameReport, GpuError> {
         let max_tex_dim = panel_host
             .context()
@@ -333,6 +439,7 @@ impl StageBSceneHost {
             .max_texture_dimension_2d
             .max(1);
         let viewport = OutputSceneViewport::resolve(state, target.spec, max_tex_dim);
+        let hdr_ctx = OutputHdrFrameState::resolve(state, target.spec, target.is_offscreen_capture);
 
         self.compositor.begin_frame();
         self.backdrop_blur.begin_frame();
@@ -360,16 +467,29 @@ impl StageBSceneHost {
             None
         };
 
+        let backdrop_uniforms = if hdr_ctx.uses_hdr_scene {
+            if self
+                .frozen_hdr_outputs
+                .contains_key(&viewport.scene_output_id)
+            {
+                Some(QuadColorUniforms::linear_bt2020_passthrough())
+            } else {
+                Some(hdr_ctx.chrome_premul)
+            }
+        } else {
+            None
+        };
         let pending_items = Self::build_frozen_scene_items(
             state,
             panel_host_ref,
             &viewport,
+            backdrop_uniforms,
             software_cursor_metrics,
         );
         let (scene_passes_encoded, used_intermediate_blur_target) = self.encode_frozen_passes(
             panel_host_ref,
             &mut encoder,
-            (&viewport, &target, &pending_items),
+            (&viewport, &hdr_ctx, &mut target, &pending_items),
         )?;
         let submitted_command_buffers =
             submit_stage_b_commands(ctx, encoder.finish(), &[], target.hooks)?;
@@ -392,16 +512,17 @@ impl StageBSceneHost {
     /// Returns `true` if at least one output currently has a frozen screenshot texture cached.
     #[must_use]
     pub(crate) fn has_frozen_frames(&self) -> bool {
-        !self.frozen_outputs.is_empty()
+        !self.frozen_outputs.is_empty() || !self.frozen_hdr_outputs.is_empty()
     }
 
     /// Releases all frozen screenshot GPU textures and evicts any cached external bind group.
     /// Returns `true` if any frozen textures were present and cleared.
     pub(crate) fn clear_frozen_frames(&mut self) -> bool {
-        if self.frozen_outputs.is_empty() {
+        if self.frozen_outputs.is_empty() && self.frozen_hdr_outputs.is_empty() {
             return false;
         }
         self.frozen_outputs.clear();
+        self.frozen_hdr_outputs.clear();
         let _ = self
             .compositor
             .evict_texture(SceneTextureKey::ExternalView(FROZEN_CAPTURE_VIEW_ID));
@@ -409,7 +530,8 @@ impl StageBSceneHost {
     }
 
     /// Snapshots all enabled non-mirrored outputs (or the focused output fallback) into dedicated
-    /// `Rgba8Unorm` GPU textures with `exclude_capture_ui: true` before `capture-overlay` takes
+    /// GPU textures (`Rgba16Float` linear BT.2020 + tone-mapped `Rgba8Unorm` on HDR outputs,
+    /// `Rgba8Unorm` on SDR outputs) with `exclude_capture_ui: true` before `capture-overlay` takes
     /// focus. Also captures a freeze-time cursor variant for any output under the pointer so
     /// toggling "Include cursor" captures the exact pre-overlay cursor.
     ///
@@ -432,39 +554,118 @@ impl StageBSceneHost {
         let specs = collect_frozen_capture_specs(state, max_dim);
         let multi_output = state.core.outputs().len() > 1;
         let pointer_loc = state.pointer_location;
-        let mut captured: HashMap<OutputId, FrozenOutputFrame> =
+        let mut captured_sdr: HashMap<OutputId, FrozenOutputFrame> =
             HashMap::with_capacity(specs.len());
+        let mut captured_hdr: HashMap<OutputId, FrozenOutputFrame> = HashMap::new();
 
-        for target_spec in specs {
-            let base = self.render_frozen_target_variant(
-                state,
-                panel_host,
-                (target_spec, "kylver-stage-b-frozen-base", false),
-            )?;
-            let with_cursor =
-                if pointer_near_spec(pointer_loc, target_spec.logical_rect, multi_output) {
+        for mut target_spec in specs {
+            let is_hdr = output_uses_hdr_scene(state, target_spec);
+            let want_cursor =
+                pointer_near_spec(pointer_loc, target_spec.logical_rect, multi_output);
+            if is_hdr {
+                target_spec.target_encoding = OutputTargetEncoding::HdrLinearBt2020;
+                let tonemap =
+                    compute_output_capture_tonemap_params(state, target_spec.output_id, None);
+                let hdr_base = self.render_frozen_target_variant(
+                    state,
+                    panel_host,
+                    (
+                        target_spec,
+                        wgpu::TextureFormat::Rgba16Float,
+                        "kylver-stage-b-frozen-hdr-base",
+                        false,
+                    ),
+                )?;
+                let hdr_with_cursor = if want_cursor {
                     Some(self.render_frozen_target_variant(
                         state,
                         panel_host,
-                        (target_spec, "kylver-stage-b-frozen-cursor", true),
+                        (
+                            target_spec,
+                            wgpu::TextureFormat::Rgba16Float,
+                            "kylver-stage-b-frozen-hdr-cursor",
+                            true,
+                        ),
                     )?)
                 } else {
                     None
                 };
-            captured.insert(
-                target_spec.output_id,
-                FrozenOutputFrame {
-                    base,
-                    with_cursor,
-                    scale: target_spec.scale,
-                },
-            );
+                let sdr_base = self.tonemap_frozen_hdr_to_sdr(
+                    panel_host,
+                    &hdr_base,
+                    tonemap,
+                    "kylver-stage-b-frozen-base",
+                )?;
+                let sdr_with_cursor = match hdr_with_cursor.as_ref() {
+                    Some(cur) => Some(self.tonemap_frozen_hdr_to_sdr(
+                        panel_host,
+                        cur,
+                        tonemap,
+                        "kylver-stage-b-frozen-cursor",
+                    )?),
+                    None => None,
+                };
+                let source_max_nits = tonemap.map_or(203.0, |t| t.source_max_nits);
+                captured_hdr.insert(
+                    target_spec.output_id,
+                    FrozenOutputFrame {
+                        base: hdr_base,
+                        with_cursor: hdr_with_cursor,
+                        scale: target_spec.scale,
+                        source_max_nits,
+                    },
+                );
+                captured_sdr.insert(
+                    target_spec.output_id,
+                    FrozenOutputFrame {
+                        base: sdr_base,
+                        with_cursor: sdr_with_cursor,
+                        scale: target_spec.scale,
+                        source_max_nits,
+                    },
+                );
+            } else {
+                let base = self.render_frozen_target_variant(
+                    state,
+                    panel_host,
+                    (
+                        target_spec,
+                        wgpu::TextureFormat::Rgba8Unorm,
+                        "kylver-stage-b-frozen-base",
+                        false,
+                    ),
+                )?;
+                let with_cursor = if want_cursor {
+                    Some(self.render_frozen_target_variant(
+                        state,
+                        panel_host,
+                        (
+                            target_spec,
+                            wgpu::TextureFormat::Rgba8Unorm,
+                            "kylver-stage-b-frozen-cursor",
+                            true,
+                        ),
+                    )?)
+                } else {
+                    None
+                };
+                captured_sdr.insert(
+                    target_spec.output_id,
+                    FrozenOutputFrame {
+                        base,
+                        with_cursor,
+                        scale: target_spec.scale,
+                        source_max_nits: 203.0,
+                    },
+                );
+            }
         }
 
         let _ = self
             .compositor
             .evict_texture(SceneTextureKey::ExternalView(FROZEN_CAPTURE_VIEW_ID));
-        self.frozen_outputs = captured;
+        self.frozen_outputs = captured_sdr;
+        self.frozen_hdr_outputs = captured_hdr;
         Ok(())
     }
 
@@ -488,6 +689,34 @@ impl StageBSceneHost {
             frozen.scale,
         );
         Some(self.capture_readback.read_region_sync(
+            panel_host.context(),
+            &target.texture,
+            target.format,
+            (target.width, target.height),
+            phys_crop,
+        ))
+    }
+
+    /// Reads a linear optical BT.2020 FP16 screenshot crop directly from the output's frozen HDR
+    /// snapshot texture when frozen HDR screenshot mode is active.
+    pub(crate) fn read_frozen_screenshot_f16_sync(
+        &mut self,
+        panel_host: &MemfdPanelHost,
+        request: FrozenScreenshot,
+    ) -> Option<Result<CaptureReadbackF16Result, GpuError>> {
+        let frozen = self.frozen_hdr_outputs.get(&request.output_id)?;
+        let target = if request.include_cursor {
+            frozen.with_cursor.as_ref().unwrap_or(&frozen.base)
+        } else {
+            &frozen.base
+        };
+        let phys_crop = scale_frozen_crop(
+            request.crop,
+            request.logical_output_dims,
+            (target.width, target.height),
+            frozen.scale,
+        );
+        Some(self.capture_readback.read_region_f16_sync(
             panel_host.context(),
             &target.texture,
             target.format,

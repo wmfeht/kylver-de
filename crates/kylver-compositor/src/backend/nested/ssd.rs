@@ -149,7 +149,9 @@ fn apply_chrome_action(
 }
 
 fn pointer_reserved(state: &KylverState) -> bool {
-    let modal = state.core.is_overview_active() || state.core.is_locked();
+    let modal = state.core.is_overview_active()
+        || state.core.is_locked()
+        || state.shell.exclusive_keyboard_surface().is_some();
     if modal || state.core.active_grab().is_some() {
         return true;
     }

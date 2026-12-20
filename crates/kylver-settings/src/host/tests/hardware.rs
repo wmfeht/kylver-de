@@ -64,6 +64,9 @@ fn check_displays_round_trip(host: &InMemorySettingsHost) {
             enabled: None,
             vrr: Some(VrrMode::FullscreenOnly),
             tearing: Some(kylver_protocol::ipc::TearingPolicy::Fullscreen),
+            hdr: None,
+            confirm: false,
+            suppress_confirm_popover: false,
         })
         .expect("apply monitor set");
     assert_eq!(updated_dp.scale_120, 150);

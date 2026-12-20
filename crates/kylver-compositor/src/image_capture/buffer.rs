@@ -5,13 +5,14 @@ pub(super) fn emit_session_constraints(
     session: &ExtImageCopyCaptureSessionV1,
     size: (u32, u32),
     advertise_dmabuf: bool,
+    allow_hdr: bool,
 ) {
     session.buffer_size(size.0.max(1), size.1.max(1));
     for fmt in SUPPORTED_SHM_FORMATS {
         session.shm_format(fmt);
     }
     if advertise_dmabuf {
-        emit_dmabuf_constraints(state, session);
+        emit_dmabuf_constraints(state, session, allow_hdr);
     }
     session.done();
 }
@@ -24,12 +25,19 @@ fn encode_modifiers(modifiers: &[u64]) -> Vec<u8> {
     bytes
 }
 
-fn emit_dmabuf_constraints(state: &KylverState, session: &ExtImageCopyCaptureSessionV1) {
+fn emit_dmabuf_constraints(
+    state: &KylverState,
+    session: &ExtImageCopyCaptureSessionV1,
+    allow_hdr: bool,
+) {
     if !state.capture_dmabuf_formats().is_empty()
         && let Some(dev_t) = state.capture_dmabuf_dev_t()
     {
         session.dmabuf_device(dev_t.to_ne_bytes().to_vec());
         for fmt in state.capture_dmabuf_formats() {
+            if !allow_hdr && kylver_gpu::is_hdr_capture_dmabuf_fourcc(fmt.fourcc) {
+                continue;
+            }
             session.dmabuf_format(fmt.fourcc, encode_modifiers(&fmt.modifiers));
         }
     }
@@ -40,6 +48,7 @@ pub(super) fn validate_frame_buffer(
     buffer: &WlBuffer,
     expected_size: (u32, u32),
     allow_dmabuf: bool,
+    allow_hdr: bool,
 ) -> Result<(), &'static str> {
     if !buffer.is_alive() {
         return Err("attached wl_buffer is no longer alive");
@@ -49,7 +58,7 @@ pub(super) fn validate_frame_buffer(
         if !allow_dmabuf {
             return Err("DMA-BUF buffers are not advertised for this capture session");
         }
-        return validate_dmabuf_constraints(state, dmabuf, expected_size);
+        return validate_dmabuf_constraints(state, dmabuf, expected_size, allow_hdr);
     }
 
     validate_shm_constraints(buffer, expected_size)
@@ -109,6 +118,7 @@ pub(super) fn validate_dmabuf_constraints(
     state: &KylverState,
     dmabuf: &Dmabuf,
     expected_size: (u32, u32),
+    allow_hdr: bool,
 ) -> Result<(), &'static str> {
     if state.capture_dmabuf_formats().is_empty() || state.capture_dmabuf_dev_t().is_none() {
         return Err("DMA-BUF capture is not available");
@@ -123,12 +133,19 @@ pub(super) fn validate_dmabuf_constraints(
     if num_planes == 0 || num_planes > MAX_DMABUF_PLANES {
         return Err("unsupported DMA-BUF plane count");
     }
-    validate_dmabuf_format(state, dmabuf)
+    validate_dmabuf_format(state, dmabuf, allow_hdr)
 }
 
-fn validate_dmabuf_format(state: &KylverState, dmabuf: &Dmabuf) -> Result<(), &'static str> {
+fn validate_dmabuf_format(
+    state: &KylverState,
+    dmabuf: &Dmabuf,
+    allow_hdr: bool,
+) -> Result<(), &'static str> {
     let fmt = dmabuf.format();
     let fourcc = fmt.code as u32;
+    if !allow_hdr && kylver_gpu::is_hdr_capture_dmabuf_fourcc(fourcc) {
+        return Err("HDR DMA-BUF formats are not advertised for SDR capture outputs");
+    }
     let modifier = u64::from(fmt.modifier);
     let supported = state.capture_dmabuf_formats().iter().any(|entry| {
         entry.fourcc == fourcc

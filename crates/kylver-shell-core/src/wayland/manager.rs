@@ -1,24 +1,40 @@
 //! Requests to the shell manager and translation of its events.
 
+use std::ffi::CStr;
 use std::fs::File;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 
-use kylver_protocol::ipc::{CaptureEventPayload, CompositorSnapshot};
+use kylver_protocol::ipc::{CaptureEventPayload, CompositorSnapshot, HdrPopoverStateSnapshot};
 use kylver_protocol::wayland::client::kylver_shell_manager_v1::Event;
-use kylver_protocol::wayland::pack_u64;
+use kylver_protocol::wayland::{pack_u64, unpack_u64};
 use rustix::fs::{MemfdFlags, memfd_create};
 use wayland_client::Proxy;
 
 use super::{DpmsMode, KylverShellManagerV1, WaylandEvent, WaylandShellState};
 
 /// Maximum byte length accepted for a `memfd`-backed shell event (`state_snapshot_fd` /
-/// `theme_changed_fd`) sent by the compositor (4 MiB).
+/// `theme_changed_fd` / `hdr_state_snapshot_fd`) sent by the compositor (4 MiB).
 const MAX_SHELL_EVENT_BYTES: usize = 4 * 1024 * 1024;
-/// Conservative byte ceiling for inline Wayland string `shell_reply` messages.
-/// Wayland's wire ring buffer caps single messages at 4096 bytes; larger replies automatically
-/// stream over a `memfd` via `shell_reply_fd` so `kylver-shell` never triggers `ECONNRESET`.
+/// Conservative byte ceiling for inline Wayland string messages.
+/// Wayland's wire ring buffer caps single messages at 4096 bytes; larger replies and output HDR
+/// patches automatically stream over a `memfd` so `kylver-shell` never triggers `ECONNRESET`.
 const MAX_INLINE_SHELL_REPLY_BYTES: usize = 3072;
+/// Maximum byte length of `save_window_hdr.label` sent inline on the Wayland wire.
+const MAX_HDR_LABEL_BYTES: usize = 256;
+/// Maximum byte length accepted for `hdr_revert_pending.error_message`.
+const MAX_HDR_ERROR_BYTES: usize = 1024;
+
+fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
 
 fn read_shell_event_memfd(memfd: OwnedFd, byte_size: u32, label: &str) -> std::io::Result<String> {
     let size = usize::try_from(byte_size).map_err(|_| {
@@ -41,15 +57,14 @@ fn read_shell_event_memfd(memfd: OwnedFd, byte_size: u32, label: &str) -> std::i
     String::from_utf8(buf).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
 
-fn write_shell_reply_memfd(bytes: &[u8]) -> std::io::Result<(File, u32)> {
+fn write_payload_memfd(bytes: &[u8], name: &CStr) -> std::io::Result<(File, u32)> {
     let byte_size = u32::try_from(bytes.len()).map_err(|_| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "shell_reply payload exceeds u32 byte length",
+            "wayland memfd payload exceeds u32 byte length",
         )
     })?;
-    let fd =
-        memfd_create(c"kylver-shell-reply", MemfdFlags::CLOEXEC).map_err(std::io::Error::from)?;
+    let fd = memfd_create(name, MemfdFlags::CLOEXEC).map_err(std::io::Error::from)?;
     let file = File::from(fd);
     file.set_len(u64::from(byte_size))?;
     file.write_all_at(bytes, 0)?;
@@ -125,7 +140,7 @@ impl WaylandShellState {
             manager.shell_reply(seq, u32::from(ok), json_payload.to_owned());
             return;
         }
-        match write_shell_reply_memfd(bytes) {
+        match write_payload_memfd(bytes, c"kylver-shell-reply") {
             Ok((file, byte_size)) => {
                 manager.shell_reply_fd(seq, u32::from(ok), file.as_fd(), byte_size);
             }
@@ -314,11 +329,159 @@ impl WaylandShellState {
             },
         )
     }
+
+    /// Applies a live Tier 3 HDR session override patch on `window_id` (`v7`).
+    ///
+    /// Returns `false` when unbound, below v7, or `patch_json` exceeds 3072 bytes.
+    #[must_use]
+    pub fn set_window_hdr(&self, window_id: u64, patch_json: &str) -> bool {
+        if patch_json.len() > MAX_INLINE_SHELL_REPLY_BYTES {
+            tracing::warn!(
+                bytes = patch_json.len(),
+                cap = MAX_INLINE_SHELL_REPLY_BYTES,
+                "set_window_hdr patch_json exceeds inline wire cap; dropping request"
+            );
+            return false;
+        }
+        let (lo, hi) = pack_u64(window_id);
+        self.send_versioned(RequestVersion::Required(7), "set_window_hdr", |manager| {
+            manager.set_window_hdr(lo, hi, patch_json.to_owned());
+        })
+    }
+
+    /// Persists a window's effective HDR overrides as an `"app"` or `"window"` rule (`v7`).
+    ///
+    /// Truncates `label` UTF-8-safely to at most 256 bytes before queuing on the wire.
+    #[must_use]
+    pub fn save_window_hdr(
+        &self,
+        window_id: u64,
+        scope: &str,
+        label: &str,
+        output_scoped: bool,
+    ) -> bool {
+        let (lo, hi) = pack_u64(window_id);
+        let safe_scope = truncate_utf8_bytes(scope, 64);
+        let safe_label = truncate_utf8_bytes(label, MAX_HDR_LABEL_BYTES);
+        self.send_versioned(RequestVersion::Required(7), "save_window_hdr", |manager| {
+            manager.save_window_hdr(
+                lo,
+                hi,
+                safe_scope.to_owned(),
+                safe_label.to_owned(),
+                u32::from(output_scoped),
+            );
+        })
+    }
+
+    /// Resets a window's live HDR session override and optionally deletes its saved rule (`v7`).
+    #[must_use]
+    pub fn reset_window_hdr(&self, window_id: u64, delete_saved: bool) -> bool {
+        let (lo, hi) = pack_u64(window_id);
+        self.send_versioned(RequestVersion::Required(7), "reset_window_hdr", |manager| {
+            manager.reset_window_hdr(lo, hi, u32::from(delete_saved));
+        })
+    }
+
+    /// Updates an output's HDR calibration/defaults (`v7`), streaming over `set_output_hdr_fd`
+    /// whenever `patch_json` exceeds 3072 bytes.
+    #[must_use]
+    pub fn set_output_hdr(&self, output_name: &str, patch_json: &str) -> bool {
+        let bytes = patch_json.as_bytes();
+        let mut sent = false;
+        let version_ok =
+            self.send_versioned(RequestVersion::Required(7), "set_output_hdr", |manager| {
+                if bytes.len() <= MAX_INLINE_SHELL_REPLY_BYTES {
+                    manager.set_output_hdr(output_name.to_owned(), patch_json.to_owned());
+                    sent = true;
+                    return;
+                }
+                match write_payload_memfd(bytes, c"kylver-output-hdr") {
+                    Ok((file, byte_size)) => {
+                        manager.set_output_hdr_fd(output_name.to_owned(), file.as_fd(), byte_size);
+                        sent = true;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            output = output_name,
+                            bytes = bytes.len(),
+                            error = %err,
+                            "failed to allocate memfd for large set_output_hdr payload"
+                        );
+                    }
+                }
+            });
+        version_ok && sent
+    }
+
+    /// Updates an output's HDR calibration/defaults via an explicit `memfd` (`v7`).
+    #[must_use]
+    pub fn set_output_hdr_fd(
+        &self,
+        output_name: &str,
+        memfd: BorrowedFd<'_>,
+        byte_size: u32,
+    ) -> bool {
+        self.send_versioned(
+            RequestVersion::Required(7),
+            "set_output_hdr_fd",
+            |manager| {
+                manager.set_output_hdr_fd(output_name.to_owned(), memfd, byte_size);
+            },
+        )
+    }
+
+    /// Toggles binary HDR mode on `output_name` (`v7`).
+    #[must_use]
+    pub fn set_output_hdr_enabled(&self, output_name: &str, enabled: bool) -> bool {
+        self.send_versioned(
+            RequestVersion::Required(7),
+            "set_output_hdr_enabled",
+            |manager| {
+                manager.set_output_hdr_enabled(output_name.to_owned(), u32::from(enabled));
+            },
+        )
+    }
+
+    /// Confirms (`keep = true`) or reverts (`keep = false`) a pending 15s HDR switch (`v7`).
+    #[must_use]
+    pub fn confirm_output_hdr(&self, output_name: &str, keep: bool) -> bool {
+        self.send_versioned(
+            RequestVersion::Required(7),
+            "confirm_output_hdr",
+            |manager| {
+                manager.confirm_output_hdr(output_name.to_owned(), u32::from(keep));
+            },
+        )
+    }
+
+    /// Engages or clears live before/after A/B HDR comparison bypass for `window_id` (`v7`).
+    #[must_use]
+    pub fn set_hdr_ab_compare(&self, window_id: u64, bypass: bool) -> bool {
+        let (lo, hi) = pack_u64(window_id);
+        self.send_versioned(
+            RequestVersion::Required(7),
+            "set_hdr_ab_compare",
+            |manager| {
+                manager.set_hdr_ab_compare(lo, hi, u32::from(bypass));
+            },
+        )
+    }
 }
 
 fn snapshot_event(json: &str, label: &str) -> Option<WaylandEvent> {
     match serde_json::from_str::<CompositorSnapshot>(json) {
         Ok(snapshot) => Some(WaylandEvent::StateSnapshot(Box::new(snapshot))),
+        Err(err) => {
+            tracing::warn!(error = %err, "ignoring malformed {label} payload");
+            None
+        }
+    }
+}
+
+fn hdr_snapshot_event(json: &str, label: &str) -> Option<WaylandEvent> {
+    match serde_json::from_str::<HdrPopoverStateSnapshot>(json) {
+        Ok(snapshot) => Some(WaylandEvent::HdrStateSnapshot(Box::new(snapshot))),
         Err(err) => {
             tracing::warn!(error = %err, "ignoring malformed {label} payload");
             None
@@ -396,6 +559,38 @@ pub(super) fn translate_event(event: Event) -> Option<WaylandEvent> {
             desktop_id,
             target_workspace,
         }),
+        Event::HdrPopoverCommand {
+            action,
+            target_window_id_lo,
+            target_window_id_hi,
+            output_name,
+        } => {
+            let raw_id = unpack_u64(target_window_id_lo, target_window_id_hi);
+            Some(WaylandEvent::HdrPopoverCommand {
+                action,
+                target_window_id: (raw_id != 0).then_some(raw_id),
+                output_name,
+            })
+        }
+        Event::HdrStateSnapshot { json_payload } => {
+            hdr_snapshot_event(&json_payload, "hdr_state_snapshot")
+        }
+        Event::HdrStateSnapshotFd { memfd, byte_size } => {
+            event_payload(memfd, byte_size, "hdr_state_snapshot_fd")
+                .and_then(|json| hdr_snapshot_event(&json, "hdr_state_snapshot_fd"))
+        }
+        Event::HdrRevertPending {
+            output_name,
+            remaining_secs,
+            error_message,
+        } => {
+            let truncated = truncate_utf8_bytes(&error_message, MAX_HDR_ERROR_BYTES);
+            Some(WaylandEvent::HdrRevertPending {
+                output_name,
+                remaining_secs: u8::try_from(remaining_secs).unwrap_or(u8::MAX),
+                error_message: (!truncated.is_empty()).then(|| truncated.to_owned()),
+            })
+        }
         _ => None,
     }
 }

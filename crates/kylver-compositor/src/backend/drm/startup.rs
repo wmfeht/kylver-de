@@ -48,6 +48,13 @@ use super::{
     dpms_lid::{load_power_button_action_default, poll_drm_logind},
     formats::drm_node_id_from_drm_node,
     gamma::sync_drm_gamma_and_night_light,
+    hdr::{
+        clear_slot_crtc_atomic,
+        validator::{
+            CrtcFreeHdrProbe, DrmValidatorSnapshot, build_drm_output_validator,
+            connector_is_hdr_capable_crtc_free, refresh_drm_validator_snapshot,
+        },
+    },
     input::{KeyboardLedTracker, drain_pending_libinput_events, flush_pending_drm_keyboard_leds},
     modes::{
         OutputSummarySpec, build_output_summary_for_connector, mode_refresh_mhz, non_empty_str,
@@ -55,6 +62,7 @@ use super::{
     },
     outputs_reconcile::{
         OutputSlotBuildSpec, OutputSlotDevices, create_drm_output_slot, select_crtc_candidates,
+        slot_is_hdr_capable,
     },
     runtime::{DrmLoopReadiness, DrmOutputSlot, DrmRuntime, DrmWgpuMaintenance, LateLatchTimer},
     session_events::{DrmCalloopSources, register_all_calloop_sources},
@@ -245,7 +253,12 @@ fn open_drm_hardware() -> anyhow::Result<(DrmHardwareSetup, DrmStartupNotifiers)
         bail!("no connected DRM output found");
     }
 
-    let enabled_candidates = select_crtc_candidates(&discovered, &saved_monitors, &HashSet::new());
+    let enabled_candidates = select_crtc_candidates(
+        &discovered,
+        &saved_monitors,
+        &HashSet::new(),
+        &HashSet::new(),
+    );
     let allocations = allocate_connector_crtcs(&enabled_candidates, &[]);
     if allocations.is_empty() {
         bail!("no connected DRM output with an available CRTC found");
@@ -400,6 +413,8 @@ fn log_initialized_slot(
 struct StartupConnectorPlan<'a> {
     disc: &'a DiscoveredConnector,
     summary_spec: OutputSummarySpec,
+    hdr_enabled: bool,
+    force_hdr_capable: bool,
     explicitly_disabled: bool,
 }
 
@@ -416,10 +431,15 @@ fn build_startup_connector_plan<'a>(
     state: &KylverState,
     first_configured: bool,
 ) -> StartupConnectorPlan<'a> {
+    let serial = non_empty_str(&disc.serial);
     let saved_cfg = hw
         .saved_monitors
-        .get_for_output(&disc.name, non_empty_str(&disc.serial))
+        .get_for_output(&disc.name, serial)
         .cloned();
+    let force_hdr_capable = state
+        .hdr_store
+        .output_config_for(&disc.name, serial)
+        .is_some_and(|c| c.force_hdr_capable);
     let (mode, scale_120, transform) = resolve_connector_mode_and_scale(disc, saved_cfg.as_ref());
     let (x, y) = match saved_cfg.as_ref().and_then(|c| c.x.zip(c.y)) {
         Some(pos) => pos,
@@ -445,6 +465,8 @@ fn build_startup_connector_plan<'a>(
             tearing: saved_cfg.as_ref().map_or(TearingPolicy::Off, |c| c.tearing),
             async_flip_capable: driver_async_capable,
         },
+        hdr_enabled: saved_cfg.as_ref().is_some_and(|c| c.hdr),
+        force_hdr_capable,
         explicitly_disabled: saved_cfg.as_ref().and_then(|c| c.enabled) == Some(false),
     }
 }
@@ -482,6 +504,8 @@ fn init_allocated_startup_output(
     let build_transform = plan.summary_spec.transform;
     let build_tearing = plan.summary_spec.tearing;
     let build_vrr = plan.summary_spec.vrr;
+    let build_hdr = plan.hdr_enabled;
+    let build_force_hdr = plan.force_hdr_capable;
     let summary = build_output_summary_for_connector(plan.disc, plan.summary_spec);
     let output_id = if !ctx.first_configured {
         ctx.state.configure_primary_output(summary);
@@ -503,6 +527,8 @@ fn init_allocated_startup_output(
         mirror_of: ctx.state.outputs.get(output_id).and_then(|m| m.mirror_of),
         tearing_policy: build_tearing,
         vrr_mode: build_vrr,
+        hdr_enabled: build_hdr,
+        force_hdr_capable: build_force_hdr,
     };
     let devices = OutputSlotDevices {
         drm: &mut ctx.hw.dev.drm,
@@ -513,11 +539,21 @@ fn init_allocated_startup_output(
     match create_drm_output_slot(devices, build_spec) {
         Ok(slot) => {
             let slot_async_capable = slot.async_flip_capable(ctx.hw.dev.async_flip_caps);
+            let can_hdr = slot_is_hdr_capable(
+                &slot,
+                ctx.hw.dev.drm.is_atomic(),
+                ctx.hw.panel_host.context().supports_dmabuf_export(),
+                ctx.hw.panel_host.context().drm_format_modifiers(),
+                build_force_hdr,
+            );
             if let Some(managed) = ctx.state.outputs.get_mut(output_id) {
                 managed.info.async_flip_capable = slot_async_capable;
+                managed.info.hdr_capable = can_hdr;
+                managed.info.hdr_enabled = slot.hdr_enabled;
             }
             ctx.state
                 .set_output_gamma_size(output_id, slot.gamma.gamma_size());
+            ctx.state.set_output_hdr_active(output_id, slot.hdr_enabled);
             let _ = ctx.state.set_output_vrr_state(
                 output_id,
                 slot.vrr.is_capable(),
@@ -545,9 +581,23 @@ fn init_overflow_startup_output(
     }
     plan.summary_spec.enabled = false;
     plan.summary_spec.focused = false;
-    let summary = build_output_summary_for_connector(plan.disc, plan.summary_spec);
+    let mut summary = build_output_summary_for_connector(plan.disc, plan.summary_spec);
+    let hdr_ctrl = super::hdr::DrmHdrController::probe(&ctx.hw.dev.drm, plan.disc.connector);
+    summary.hdr_capable = connector_is_hdr_capable_crtc_free(
+        &ctx.hw.dev.drm,
+        CrtcFreeHdrProbe {
+            is_atomic: ctx.hw.dev.drm.is_atomic(),
+            supports_dmabuf_export: ctx.hw.panel_host.context().supports_dmabuf_export(),
+            hdr_props_supported: hdr_ctrl.is_supported(),
+            edid_is_hdr_capable: plan.disc.edid_hdr_caps.is_hdr_capable(),
+            force_hdr_capable: plan.force_hdr_capable,
+            possible_crtcs: &plan.disc.possible_crtcs,
+            vulkan_modifiers: ctx.hw.panel_host.context().drm_format_modifiers(),
+        },
+    );
     let output_id = ctx.state.add_output(summary);
     ctx.state.set_output_gamma_size(output_id, 0);
+    ctx.state.set_output_hdr_active(output_id, false);
     ctx.out
         .overflow_connectors
         .insert(output_id, plan.disc.clone());
@@ -901,7 +951,64 @@ fn build_and_prime_drm_runtime(
         consumed_ssd_buttons: HashSet::new(),
         session_active: true,
         last_inactive_frame_cb: Instant::now(),
+        vt_switch_hdr_recovery_deadline: None,
+        validator_snapshot: None,
     };
+    let validator_snapshot =
+        std::rc::Rc::new(std::cell::RefCell::new(DrmValidatorSnapshot::default()));
+    rt.validator_snapshot = Some(std::rc::Rc::clone(&validator_snapshot));
+    refresh_drm_validator_snapshot(&rt);
+    rt.state
+        .output_management
+        .set_validator(Some(build_drm_output_validator(
+            rt.drm_fd.clone(),
+            rt.gbm.clone(),
+            std::rc::Rc::clone(&validator_snapshot),
+        )));
+    let resolver_snapshot = std::rc::Rc::clone(&validator_snapshot);
+    let resolver_drm_fd = rt.drm_fd.clone();
+    rt.state.set_hdr_capability_resolver(Some(Box::new(
+        move |output_id, _summary, force_hdr_capable| {
+            let snap = resolver_snapshot.borrow();
+            if let Some(active) = snap.active_slots.iter().find(|s| s.output_id == output_id) {
+                let has_10bit = super::formats::negotiate_scanout_format_for_hdr(
+                    &active.primary_plane_formats,
+                    &snap.vulkan_modifiers,
+                    snap.supports_dmabuf_export,
+                    true,
+                )
+                .is_some();
+                return super::hdr::HdrCapabilityInputs {
+                    is_atomic: snap.is_atomic,
+                    supports_dmabuf_export: snap.supports_dmabuf_export,
+                    hdr_props_supported: active.hdr_props.is_supported(),
+                    has_shared_10bit_pq_format: has_10bit,
+                    edid_is_hdr_capable: active.edid_is_hdr_capable,
+                    force_hdr_capable,
+                }
+                .is_hdr_capable();
+            }
+            if let Some(overflow) = snap
+                .overflow_connectors
+                .iter()
+                .find(|o| o.output_id == output_id)
+            {
+                return connector_is_hdr_capable_crtc_free(
+                    &resolver_drm_fd,
+                    CrtcFreeHdrProbe {
+                        is_atomic: snap.is_atomic,
+                        supports_dmabuf_export: snap.supports_dmabuf_export,
+                        hdr_props_supported: overflow.hdr_props.is_supported(),
+                        edid_is_hdr_capable: overflow.edid_is_hdr_capable,
+                        force_hdr_capable,
+                        possible_crtcs: &overflow.possible_crtcs,
+                        vulkan_modifiers: &snap.vulkan_modifiers,
+                    },
+                );
+            }
+            false
+        },
+    )));
     drain_pending_libinput_events(&mut rt);
     let _ = poll_drm_logind(&mut rt, false, Instant::now());
     flush_pending_drm_keyboard_leds(&mut rt);
@@ -1087,11 +1194,17 @@ pub(super) fn teardown_drm_session(mut bundle: DrmSessionBundle) {
     // 2. Gracefully stop any compositor-owned kylver-shell and built-in locker child processes.
     bundle.locker_supervisor.shutdown(Duration::from_secs(2));
     bundle.shell_supervisor.shutdown(Duration::from_secs(2));
-    // 3. Release cursors, reset hardware CTM & gamma on every CRTC, and signal pending syncs.
+    // 3. Revert unconfirmed HDR outputs, flush hdr.toml, release cursors, reset CTM/gamma/HDR.
+    bundle.rt.state.shutdown_hdr_state();
     for slot in bundle.rt.outputs.values_mut() {
         slot.hw_cursor.release();
         slot.ctm.reset(&bundle.rt.drm, slot.crtc);
         slot.gamma.reset(&bundle.rt.drm, slot.crtc);
+        if bundle.rt.session_active {
+            clear_slot_crtc_atomic(&bundle.rt.drm, slot, true);
+        } else {
+            slot.hdr.destroy_active_blob(&bundle.rt.drm);
+        }
     }
     bundle.rt.pending_release_syncs.signal_all_and_clear();
     // 4. Drop control IPC server (flushes pending responses & removes socket) and Wayland listener.

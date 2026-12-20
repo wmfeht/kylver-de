@@ -5,7 +5,9 @@ use super::{
     output_render_target_spec, region::OutputMapping, write_rgba_to_shm_argb8888,
 };
 use crate::{backend::scene::OutputRenderTargetSpec, output_registry::ManagedOutput};
-use kylver_gpu::{CaptureReadbackResult, DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888};
+use kylver_gpu::{
+    CaptureReadbackResult, DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, is_hdr_capture_dmabuf_fourcc,
+};
 use smithay::{
     reexports::{
         wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_frame_v1::{
@@ -142,8 +144,12 @@ impl ScreencopyFrameSpec {
 
         frame_res.buffer(wl_shm::Format::Argb8888, width, height, stride);
         if frame_res.version() >= 3 {
+            let output_is_hdr =
+                crate::backend::scene::output_id_is_hdr(state, self.target_output_id);
             for fmt in state.capture_dmabuf_formats() {
-                if matches!(fmt.fourcc, DRM_FORMAT_ARGB8888 | DRM_FORMAT_XRGB8888) {
+                let sdr_ok = matches!(fmt.fourcc, DRM_FORMAT_ARGB8888 | DRM_FORMAT_XRGB8888);
+                let hdr_ok = output_is_hdr && is_hdr_capture_dmabuf_fourcc(fmt.fourcc);
+                if sdr_ok || hdr_ok {
                     frame_res.linux_dmabuf(fmt.fourcc, width, height);
                 }
             }

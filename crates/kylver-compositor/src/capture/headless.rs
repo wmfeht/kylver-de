@@ -105,6 +105,7 @@ fn synthetic_capture(region: [i32; 4]) -> CaptureReadbackResult {
         width,
         height,
         rgba: synthetic_rgba_frame(width, height),
+        pixel_format: kylver_gpu::CapturePixelFormat::Rgba8Opaque,
     }
 }
 

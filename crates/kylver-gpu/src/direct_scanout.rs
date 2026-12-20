@@ -20,6 +20,7 @@ pub use decision::{DirectScanoutDecision, DirectScanoutFallbackReason, MultiPlan
 pub use stats::DirectScanoutStats;
 pub use surface::{
     OutputScanoutCaps, OutputTransform, ScanoutCandidateSurface, ScanoutFormatModifier,
+    ScanoutPrimaries, ScanoutTransfer,
 };
 use surface::{fully_opaque, transform_matches};
 
@@ -224,6 +225,7 @@ pub fn evaluate_multi_plane_scanout(
     // 2. Resolve all visible overlays before evaluating the primary surface.
     let overlays = match promote_overlays(
         caps.output_size,
+        caps.hdr_enabled,
         overlay_planes,
         blockers,
         promotable_overlays,
@@ -262,6 +264,7 @@ fn obstructs_scanout(blocker: &OverlayBlocker, size: Size) -> bool {
 
 fn promote_overlays(
     size: Size,
+    hdr_enabled: bool,
     planes: &[OverlayPlaneCaps],
     blockers: &[OverlayBlocker],
     candidates: &[OverlayPromotionCandidate],
@@ -273,6 +276,11 @@ fn promote_overlays(
         to_promote.push(candidate);
     }
     append_unmatched(candidates, &used, size, &mut to_promote)?;
+    // On HDR outputs, 8-bit sRGB overlay planes cannot be color-managed accurately without
+    // mainline PLANE_COLOR_PIPELINE; fail closed to GPU compositing whenever any overlay is visible.
+    if hdr_enabled && let Some(first) = to_promote.first() {
+        return Err(first.kind);
+    }
     // Reject duplicate `panel_id` entries so two hardware overlay planes can never alias one panel.
     for (idx, cand) in to_promote.iter().enumerate() {
         if to_promote[..idx]
@@ -368,7 +376,7 @@ fn evaluate_global_blockers(
         return Some(DirectScanoutFallbackReason::CaptureInProgress);
     }
 
-    if caps.has_ctm_color_override {
+    if caps.has_ctm_color_override || (caps.hdr_enabled && caps.has_output_hdr_shader_override) {
         return Some(DirectScanoutFallbackReason::ColorTransformRequiresComposite);
     }
 
@@ -444,6 +452,14 @@ fn evaluate_primary_candidate(
 
     if !fully_opaque(candidate) {
         return Err(DirectScanoutFallbackReason::NotOpaque);
+    }
+
+    if candidate.surface_transfer != caps.output_transfer
+        || candidate.surface_primaries != caps.output_primaries
+        || candidate.surface_range_limited
+        || candidate.has_window_hdr_override
+    {
+        return Err(DirectScanoutFallbackReason::ColorSpaceOrHdrTransformRequiresComposite);
     }
 
     check_surface_content(candidate)?;
@@ -694,6 +710,10 @@ mod tests {
             has_ctm_color_override: false,
             supports_async_flip: false,
             tearing_policy: TearingPolicy::Off,
+            hdr_enabled: false,
+            output_transfer: super::ScanoutTransfer::Sdr,
+            output_primaries: super::ScanoutPrimaries::Rec709,
+            has_output_hdr_shader_override: false,
         }
     }
 
@@ -714,6 +734,10 @@ mod tests {
             has_active_animation_or_crossfade: false,
             requires_explicit_sync: true,
             wants_async_flip: false,
+            surface_transfer: super::ScanoutTransfer::Sdr,
+            surface_primaries: super::ScanoutPrimaries::Rec709,
+            surface_range_limited: false,
+            has_window_hdr_override: false,
         }
     }
 
@@ -2281,6 +2305,95 @@ mod tests {
             assert_eq!(
                 stats.last_decision.is_some_and(|d| d.allow_async_flip()),
                 expected_primary_only
+            );
+        }
+    }
+
+    #[test]
+    fn hdr_direct_scanout_color_matching_and_overlay_promotion_rules() {
+        let mut caps = sample_caps();
+        caps.hdr_enabled = true;
+        caps.output_transfer = super::ScanoutTransfer::St2084Pq;
+        caps.output_primaries = super::ScanoutPrimaries::Bt2020;
+
+        let mut cand = fullscreen_game_candidate();
+        cand.surface_transfer = super::ScanoutTransfer::St2084Pq;
+        cand.surface_primaries = super::ScanoutPrimaries::Bt2020;
+        assert!(
+            evaluate_direct_scanout(&caps, std::slice::from_ref(&cand), &[]).is_direct_scanout()
+        );
+
+        // Reject mismatched transfer, primaries, limited range, or active window HDR override.
+        for mutate in [
+            |c: &mut ScanoutCandidateSurface| c.surface_transfer = super::ScanoutTransfer::Other,
+            |c: &mut ScanoutCandidateSurface| c.surface_primaries = super::ScanoutPrimaries::Rec709,
+            |c: &mut ScanoutCandidateSurface| c.surface_range_limited = true,
+            |c: &mut ScanoutCandidateSurface| c.has_window_hdr_override = true,
+        ] {
+            let mut bad = cand.clone();
+            mutate(&mut bad);
+            assert_eq!(
+                evaluate_direct_scanout(&caps, &[bad], &[]).fallback_reason(),
+                Some(DirectScanoutFallbackReason::ColorSpaceOrHdrTransformRequiresComposite)
+            );
+        }
+
+        // Output HDR shader override blocks scanout only when hdr_enabled == true.
+        caps.has_output_hdr_shader_override = true;
+        assert_eq!(
+            evaluate_direct_scanout(&caps, std::slice::from_ref(&cand), &[]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::ColorTransformRequiresComposite)
+        );
+        caps.has_output_hdr_shader_override = false;
+
+        // HDR outputs must forbid promoting 8-bit sRGB overlay planes.
+        let planes = [OverlayPlaneCaps {
+            plane_index: 1,
+            formats: vec![ScanoutFormatModifier::new(
+                DRM_FORMAT_ARGB8888,
+                DRM_FORMAT_MOD_LINEAR,
+            )],
+            supports_alpha: true,
+        }];
+        let hud_blocker = overlay(
+            OverlayBlockerKind::HudOrOsd,
+            Rect::new(20.0, 20.0, 120.0, 40.0),
+        );
+        let hud_cand = OverlayPromotionCandidate {
+            panel_id: 7,
+            kind: OverlayBlockerKind::HudOrOsd,
+            rect: Rect::new(20.0, 20.0, 120.0, 40.0),
+            blur_px: 0,
+            opacity_u8: 255,
+            format: ScanoutFormatModifier::new(DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR),
+            has_dmabuf: true,
+        };
+        assert_eq!(
+            evaluate_multi_plane_scanout(&caps, &planes, &[cand], &[hud_blocker], &[hud_cand])
+                .fallback_reason(),
+            Some(DirectScanoutFallbackReason::ObstructedByOverlay(
+                OverlayBlockerKind::HudOrOsd
+            ))
+        );
+
+        // SDR symmetry: output HDR shader override is ignored when hdr_enabled == false, while
+        // non-SDR transfer or primaries still fail closed with ColorSpaceOrHdrTransformRequiresComposite.
+        let mut sdr_caps = sample_caps();
+        sdr_caps.has_output_hdr_shader_override = true;
+        let sdr_cand = fullscreen_game_candidate();
+        assert!(
+            evaluate_direct_scanout(&sdr_caps, std::slice::from_ref(&sdr_cand), &[])
+                .is_direct_scanout()
+        );
+        for mutate in [
+            |c: &mut ScanoutCandidateSurface| c.surface_transfer = super::ScanoutTransfer::Other,
+            |c: &mut ScanoutCandidateSurface| c.surface_primaries = super::ScanoutPrimaries::Other,
+        ] {
+            let mut bad = sdr_cand.clone();
+            mutate(&mut bad);
+            assert_eq!(
+                evaluate_direct_scanout(&sdr_caps, &[bad], &[]).fallback_reason(),
+                Some(DirectScanoutFallbackReason::ColorSpaceOrHdrTransformRequiresComposite)
             );
         }
     }

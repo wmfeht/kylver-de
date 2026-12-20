@@ -6,6 +6,7 @@ pub mod bar;
 pub mod capture_hud;
 pub mod capture_overlay;
 pub mod decoration_bridge;
+pub mod hdr_popover;
 pub mod lock_screen;
 pub mod luau_bar;
 pub mod luau_modal;
@@ -99,6 +100,11 @@ pub use capture_overlay::{
     CAPTURE_OVERLAY_SLICES, CaptureOverlay, CaptureOverlayState, CaptureTargetKind,
 };
 pub use decoration_bridge::{resolve_color_ref, resolve_shell_decoration_chrome};
+pub use hdr_popover::{
+    HDR_POPOVER_BASE_RADIUS_PX, HDR_POPOVER_CARD_WIDTH, HDR_POPOVER_MARGIN_PX, HDR_POPOVER_SLICES,
+    HDR_POPOVER_TOP_OFFSET_PX, HdrControlRow, HdrDockSide, HdrPopoverState, HdrPopoverSurface,
+    HdrPopoverTab,
+};
 pub use lock_screen::{
     AUTH_CARD_WIDTH, AVATAR_SIZE_PX, LockScreenPalette, LockScreenView, MIN_LOCK_CONTRAST_RATIO,
     PASSWORD_FIELD_HEIGHT, composite_srgb_over, linear_contrast_ratio, lock_screen_font_setup,

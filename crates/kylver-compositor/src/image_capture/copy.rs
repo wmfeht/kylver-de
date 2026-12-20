@@ -14,6 +14,7 @@ struct PendingCopy {
     buffer: WlBuffer,
     kind: SessionKind,
     current_size: (u32, u32),
+    current_is_hdr: bool,
     geom: ResolvedTargetGeometry,
 }
 
@@ -93,11 +94,16 @@ impl KylverState {
             return None;
         }
 
-        let Some((target, kind, current_size, stopped)) = self
-            .image_capture
-            .sessions
-            .get(&session_id)
-            .map(|s| (s.target.clone(), s.kind, s.current_size, s.stopped))
+        let Some((target, kind, current_size, current_is_hdr, stopped)) =
+            self.image_capture.sessions.get(&session_id).map(|s| {
+                (
+                    s.target.clone(),
+                    s.kind,
+                    s.current_size,
+                    s.current_is_hdr,
+                    s.stopped,
+                )
+            })
         else {
             frame_res.failed(FailureReason::Stopped);
             return None;
@@ -119,6 +125,7 @@ impl KylverState {
             buffer,
             kind,
             current_size,
+            current_is_hdr,
             geom,
         })
     }
@@ -140,7 +147,7 @@ impl KylverState {
     fn copy_content(&mut self, copy: &PendingCopy, pass: &mut RenderPass<'_>, paint_cursors: bool) {
         let geom = &copy.geom;
         let live_size = (geom.crop.width, geom.crop.height);
-        if !self.validate_copy(copy, live_size, true) {
+        if !self.validate_copy(copy, live_size, true, geom.output_is_hdr) {
             return;
         }
         let opts = StageBRenderOptions {
@@ -204,7 +211,7 @@ impl KylverState {
             }
         };
 
-        if !self.validate_copy(copy, live_size, false) {
+        if !self.validate_copy(copy, live_size, false, false) {
             return;
         }
         match write_rgba_to_shm_argb8888(&copy.buffer, &rgba, live_size.0, live_size.1) {
@@ -228,10 +235,13 @@ impl KylverState {
         copy: &PendingCopy,
         live_size: (u32, u32),
         allow_dmabuf: bool,
+        allow_hdr: bool,
     ) -> bool {
-        if live_size != copy.current_size {
+        if live_size != copy.current_size || allow_hdr != copy.current_is_hdr {
             self.sync_single_session_constraints(copy.session_id);
-        } else if validate_frame_buffer(self, &copy.buffer, live_size, allow_dmabuf).is_ok() {
+        } else if validate_frame_buffer(self, &copy.buffer, live_size, allow_dmabuf, allow_hdr)
+            .is_ok()
+        {
             return true;
         }
         copy.resource.failed(FailureReason::BufferConstraints);
@@ -301,7 +311,11 @@ fn blit_dmabuf_for_image_copy(
     dmabuf: &Dmabuf,
 ) -> Result<(), FailureReason> {
     let crop = request.target.crop;
-    if validate_dmabuf_constraints(request.state, dmabuf, (crop.width, crop.height)).is_err() {
+    let allow_hdr =
+        crate::backend::scene::output_id_is_hdr(request.state, request.target.spec.output_id);
+    if validate_dmabuf_constraints(request.state, dmabuf, (crop.width, crop.height), allow_hdr)
+        .is_err()
+    {
         return Err(FailureReason::BufferConstraints);
     }
 

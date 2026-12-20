@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use crate::surface::ShellDispatcher;
 
-use super::panels::{guard_panel_call, sync_panel_input_region};
+use super::panels::{guard_panel_call, sync_panel_blur_rect, sync_panel_input_region};
 use super::transport::HostTransport;
 use super::{HostRuntime, MountedPanel};
 
@@ -57,6 +57,7 @@ fn step_panel(
                     .attach_ring(panel.driver.ring_fd(), panel.driver.ring_byte_size());
             }
             sync_panel_input_region(panel);
+            sync_panel_blur_rect(panel);
             panel.wayland.commit_frame(&meta);
             panel.in_flight_seq = Some(meta.frame_seq);
         }

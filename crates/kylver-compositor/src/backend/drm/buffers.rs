@@ -162,7 +162,7 @@ impl<T> ClientFramebufferCache<T> {
 
 /// A single KMS dumb buffer + DRM framebuffer handle for the software-Vulkan CPU fallback path.
 pub(super) struct CpuDumbSlot {
-    pub(super) buffer: DumbBuffer,
+    pub(super) buffer: std::sync::Mutex<DumbBuffer>,
     pub(super) fb: framebuffer::Handle,
     drm_fd: DrmDeviceFd,
 }
@@ -172,7 +172,9 @@ impl Drop for CpuDumbSlot {
         if let Err(err) = self.drm_fd.destroy_framebuffer(self.fb) {
             warn!(fb = ?self.fb, error = %err, "failed to destroy CPU fallback DRM framebuffer");
         }
-        if let Err(err) = self.drm_fd.destroy_dumb_buffer(self.buffer) {
+        if let Ok(buffer) = self.buffer.get_mut()
+            && let Err(err) = self.drm_fd.destroy_dumb_buffer(*buffer)
+        {
             warn!(error = %err, "failed to destroy CPU fallback DRM dumb buffer");
         }
     }
@@ -181,7 +183,7 @@ impl Drop for CpuDumbSlot {
 /// Lazily allocated triple-buffered KMS dumb buffer ring used only when software Vulkan
 /// (`!ctx.supports_dmabuf_export()`) or driver DMA-BUF import rejection falls back to CPU readback.
 pub(super) struct CpuDumbRing {
-    slots: Vec<CpuDumbSlot>,
+    slots: Vec<Arc<CpuDumbSlot>>,
     size: (u32, u32),
     cursor: usize,
 }
@@ -211,7 +213,8 @@ impl CpuDumbRing {
         }
         self.clear();
         for _ in 0..CPU_DUMB_SLOT_COUNT {
-            self.slots.push(allocate_cpu_dumb_slot(drm_fd, size)?);
+            self.slots
+                .push(Arc::new(allocate_cpu_dumb_slot(drm_fd, size)?));
         }
         self.size = size;
         self.cursor = 0;
@@ -222,14 +225,10 @@ impl CpuDumbRing {
         &mut self,
         busy_a: Option<usize>,
         busy_b: Option<usize>,
-    ) -> Option<(usize, &mut CpuDumbSlot)> {
+    ) -> Option<(usize, Arc<CpuDumbSlot>)> {
         let idx = select_free_dumb_slot_index(self.slots.len(), self.cursor, busy_a, busy_b)?;
         self.cursor = (idx + 1) % self.slots.len();
-        self.slots.get_mut(idx).map(|slot| (idx, slot))
-    }
-
-    pub(super) fn slot_mut(&mut self, index: usize) -> Option<&mut CpuDumbSlot> {
-        self.slots.get_mut(index)
+        self.slots.get(idx).map(|slot| (idx, Arc::clone(slot)))
     }
 }
 
@@ -245,7 +244,7 @@ fn allocate_cpu_dumb_slot(drm_fd: &DrmDeviceFd, size: (u32, u32)) -> anyhow::Res
         }
     };
     Ok(CpuDumbSlot {
-        buffer,
+        buffer: std::sync::Mutex::new(buffer),
         fb,
         drm_fd: drm_fd.clone(),
     })
@@ -294,6 +293,7 @@ pub(super) fn import_dmabuf_into_scanout_swapchain<'a>(
     ctx: &VulkanHostContext,
     slot_key: u64,
     dmabuf: &Dmabuf,
+    allow_swap_rb: bool,
 ) -> Result<&'a ScanoutSlot, GpuError> {
     let size = dmabuf.size();
     let width = u32::try_from(size.w.max(0)).unwrap_or(0);
@@ -319,7 +319,7 @@ pub(super) fn import_dmabuf_into_scanout_swapchain<'a>(
         modifier,
         planes: &planes,
     };
-    swapchain.import_slot(ctx, slot_key, &desc)
+    swapchain.import_slot_with_swap_rb(ctx, slot_key, &desc, allow_swap_rb)
 }
 
 pub(super) fn restore_color_attachment_layout(ctx: &VulkanHostContext, view: &wgpu::TextureView) {

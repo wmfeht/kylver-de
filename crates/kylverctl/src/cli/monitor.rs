@@ -3,7 +3,7 @@
 use clap::Subcommand;
 use kylver_protocol::ipc::{ControlRequest, MonitorCommand, TearingPolicy};
 
-use super::parse_non_empty;
+use super::{input::parse_cli_bool, parse_non_empty};
 
 /// Subcommands under `kylverctl monitor`.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
@@ -18,7 +18,8 @@ pub enum MonitorSubcommand {
         name: Option<String>,
     },
 
-    /// Apply and persist display resolution, refresh rate, fractional scale, rotation, or layout.
+    /// Apply and persist display resolution, refresh rate, fractional scale, rotation, layout, or
+    /// HDR mode.
     Set {
         /// Target connector name (e.g. `DP-1`, `eDP-1`).
         #[arg(value_name = "NAME", value_parser = parse_non_empty)]
@@ -63,6 +64,28 @@ pub enum MonitorSubcommand {
         /// Asynchronous page-flip (tearing) policy (`off`, `fullscreen`, or `always`).
         #[arg(long, value_parser = parse_tearing_policy)]
         tearing: Option<TearingPolicy>,
+
+        /// Binary HDR mode toggle (`on` or `off`).
+        #[arg(long, value_name = "on|off", value_parser = parse_cli_bool)]
+        hdr: Option<bool>,
+
+        /// Skip the 15-second revert confirmation guard when enabling HDR.
+        #[arg(long)]
+        confirm: bool,
+    },
+
+    /// Confirm a pending 15-second HDR display confirmation and persist `monitors.toml`.
+    Confirm {
+        /// Target connector name (e.g. `DP-1`, `eDP-1`).
+        #[arg(value_name = "NAME", value_parser = parse_non_empty)]
+        name: String,
+    },
+
+    /// Immediately revert a pending 15-second HDR display confirmation back to SDR.
+    Revert {
+        /// Target connector name (e.g. `DP-1`, `eDP-1`).
+        #[arg(value_name = "NAME", value_parser = parse_non_empty)]
+        name: String,
     },
 }
 
@@ -85,6 +108,8 @@ impl MonitorSubcommand {
                 mirror_of,
                 vrr,
                 tearing,
+                hdr,
+                confirm,
             } => MonitorCommand::Set {
                 name: name.clone(),
                 width: *width,
@@ -98,7 +123,12 @@ impl MonitorSubcommand {
                 enabled: None,
                 vrr: *vrr,
                 tearing: *tearing,
+                hdr: *hdr,
+                confirm: *confirm,
+                suppress_confirm_popover: false,
             },
+            Self::Confirm { name } => MonitorCommand::Confirm { name: name.clone() },
+            Self::Revert { name } => MonitorCommand::Revert { name: name.clone() },
         };
         ControlRequest::Monitor { command }
     }

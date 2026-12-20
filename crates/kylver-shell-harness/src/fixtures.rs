@@ -348,6 +348,7 @@ fn apply_capture_fixture(hub: &ServiceHub, profile: FixtureProfile) {
     ) {
         hub.record_capture_event(CaptureEventPayload::ScreenshotSaved {
             path: "/tmp/kylver-shot-1040.png".to_owned(),
+            hdr_path: None,
             width: 2560,
             height: 1440,
             copied_to_clipboard: true,

@@ -371,7 +371,7 @@ impl KylverState {
             .find(|panel| panel.surface == *surface)
             .and_then(|panel| {
                 panel
-                    .output_id
+                    .effective_output_id()
                     .and_then(|oid| self.outputs.get(oid))
                     .filter(|out| out.is_independent())
                     .or_else(|| self.focused_output())

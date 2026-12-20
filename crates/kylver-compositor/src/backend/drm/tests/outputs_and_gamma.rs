@@ -229,6 +229,7 @@ fn make_pending_output_change(
         mirror_of: mirror_of.map(str::to_owned),
         vrr: VrrMode::Off,
         tearing,
+        hdr: false,
     }
 }
 

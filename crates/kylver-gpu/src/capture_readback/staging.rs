@@ -98,11 +98,34 @@ impl CroppedTexture<'_> {
         buffer: &wgpu::Buffer,
         meta: CopyMetadata,
     ) -> Result<CaptureReadbackResult, GpuError> {
+        self.submit_and_wait_map(ctx, buffer, meta, "kylver-capture-readback-sync")?;
+        let result = read_mapped_buffer(buffer, meta)?;
+        buffer.unmap();
+        Ok(result)
+    }
+
+    pub(super) fn read_f16_sync(
+        &self,
+        ctx: &VulkanHostContext,
+        buffer: &wgpu::Buffer,
+        meta: CopyMetadata,
+    ) -> Result<super::CaptureReadbackF16Result, GpuError> {
+        self.submit_and_wait_map(ctx, buffer, meta, "kylver-capture-readback-f16-sync")?;
+        let result = read_mapped_buffer_f16(buffer, meta)?;
+        buffer.unmap();
+        Ok(result)
+    }
+
+    fn submit_and_wait_map(
+        &self,
+        ctx: &VulkanHostContext,
+        buffer: &wgpu::Buffer,
+        meta: CopyMetadata,
+        label: &'static str,
+    ) -> Result<(), GpuError> {
         let mut encoder = ctx
             .device()
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("kylver-capture-readback-sync"),
-            });
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
         self.encode_copy(&mut encoder, buffer, meta.padded_bytes_per_row);
         let submission = ctx.queue().submit(Some(encoder.finish()));
 
@@ -130,22 +153,14 @@ impl CroppedTexture<'_> {
             .take();
 
         match map_result {
-            Some(Ok(())) => {}
-            Some(Err(err)) => {
-                return Err(GpuError::Poll(format!(
-                    "synchronous capture staging buffer map failed: {err}"
-                )));
-            }
-            None => {
-                return Err(GpuError::Poll(
-                    "synchronous capture staging buffer map callback did not fire".to_owned(),
-                ));
-            }
+            Some(Ok(())) => Ok(()),
+            Some(Err(err)) => Err(GpuError::Poll(format!(
+                "synchronous capture staging buffer map failed: {err}"
+            ))),
+            None => Err(GpuError::Poll(
+                "synchronous capture staging buffer map callback did not fire".to_owned(),
+            )),
         }
-
-        let result = read_mapped_buffer(buffer, meta)?;
-        buffer.unmap();
-        Ok(result)
     }
 }
 
@@ -182,16 +197,45 @@ fn read_mapped_buffer(
         .slice(0..meta.required_bytes)
         .get_mapped_range()
         .map_err(|err| GpuError::Poll(format!("failed to access mapped capture range: {err}")))?;
-    let rgba = unpack_rows_to_opaque_rgba(&mapped, meta);
+    let rgba = unpack_rows(&mapped, meta);
     drop(mapped);
     Ok(CaptureReadbackResult {
         width: meta.width,
         height: meta.height,
         rgba,
+        pixel_format: meta.pixel_format,
     })
 }
 
-fn unpack_rows_to_opaque_rgba(mapped: &[u8], meta: CopyMetadata) -> Vec<u8> {
+fn read_mapped_buffer_f16(
+    buffer: &wgpu::Buffer,
+    meta: CopyMetadata,
+) -> Result<super::CaptureReadbackF16Result, GpuError> {
+    let mapped = buffer
+        .slice(0..meta.required_bytes)
+        .get_mapped_range()
+        .map_err(|err| {
+            GpuError::Poll(format!("failed to access mapped f16 capture range: {err}"))
+        })?;
+    let row_bytes = (meta.width as usize) * 8;
+    let padded_row = meta.padded_bytes_per_row as usize;
+    let mut rgba_f16 = Vec::with_capacity((meta.width as usize) * (meta.height as usize) * 4);
+    for row in 0..(meta.height as usize) {
+        let src_start = row * padded_row;
+        let src_row = &mapped[src_start..src_start + row_bytes];
+        for pair in src_row.as_chunks::<2>().0 {
+            rgba_f16.push(u16::from_le_bytes(*pair));
+        }
+    }
+    drop(mapped);
+    Ok(super::CaptureReadbackF16Result {
+        width: meta.width,
+        height: meta.height,
+        rgba_f16,
+    })
+}
+
+fn unpack_rows(mapped: &[u8], meta: CopyMetadata) -> Vec<u8> {
     let CopyMetadata {
         width,
         height,
@@ -228,6 +272,10 @@ fn unpack_rows_to_opaque_rgba(mapped: &[u8], meta: CopyMetadata) -> Vec<u8> {
                     dst_px[2] = src_px[0];
                     dst_px[3] = u8::MAX;
                 }
+            }
+            // Verbatim 4-bpp copy: never overwrite byte 3, which holds the top 6 bits of Blue.
+            CapturePixelFormat::Rgb10a2Raw => {
+                dst_row.copy_from_slice(src_row);
             }
         }
     }

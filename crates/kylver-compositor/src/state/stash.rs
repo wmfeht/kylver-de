@@ -62,6 +62,8 @@ impl KylverState {
     /// transitions hold at `WaylandSuspended` until a fresh `sync_activity_snapshot` arrives.
     pub fn on_shell_activity_disconnected(&mut self) {
         self.stash.on_shell_disconnected();
+        self.clear_hdr_ab_compare_and_notify();
+        self.clear_active_hdr_popover_target();
     }
 
     /// Flushes outgoing Wayland events to all clients, explicitly probing per-client flush status

@@ -155,6 +155,8 @@ pub(crate) fn output_render_target_spec(managed: &ManagedOutput) -> OutputRender
         transform: OutputTransform::from_quarter_turns(managed.info.transform),
         mirror_source: managed.mirror_of,
         color_matrix: None,
+        target_encoding: kylver_gpu::OutputTargetEncoding::SdrSrgb,
+        hdr_swap_rb: false,
     }
 }
 

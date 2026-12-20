@@ -26,7 +26,7 @@ const MAX_INSTALLED_APP_PICKER_ITEMS: usize = 60;
 
 static INSTALLED_APPS_CACHE: OnceLock<Vec<DesktopApp>> = OnceLock::new();
 
-fn cached_installed_apps() -> &'static [DesktopApp] {
+pub(super) fn cached_installed_apps() -> &'static [DesktopApp] {
     INSTALLED_APPS_CACHE
         .get_or_init(|| load_desktop_apps(None))
         .as_slice()

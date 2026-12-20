@@ -1,0 +1,147 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="frog_color_management_v1">
+  <copyright>
+    Copyright © 2023 Joshua Ashton for Valve Software
+    Copyright © 2023 Xaver Hugl
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice (including the next
+    paragraph) shall be included in all copies or substantial portions of the
+    Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+  </copyright>
+
+  <description summary="experimental color management protocol">
+    Experimental color management protocol used by older Proton/DXVK/Gamescope
+    and mpv builds to describe HDR surface color spaces and metadata.
+    Server-only compatibility shim in kylver-de.
+  </description>
+
+  <interface name="frog_color_management_factory_v1" version="1">
+    <description summary="color management factory">
+      Global factory interface allowing clients to create a
+      `frog_color_managed_surface` helper bound to a `wl_surface`.
+    </description>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the factory">
+        Destroys the factory object without affecting already created surfaces.
+      </description>
+    </request>
+
+    <request name="get_color_managed_surface">
+      <description summary="create a color-managed surface helper">
+        Creates a `frog_color_managed_surface` object associated with `surface`.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface" summary="target surface"/>
+      <arg name="callback" type="new_id" interface="frog_color_managed_surface" summary="new color-managed surface"/>
+    </request>
+  </interface>
+
+  <interface name="frog_color_managed_surface" version="1">
+    <description summary="color-managed surface">
+      Associates a transfer function, container primaries, render intent, and
+      static HDR mastering metadata with a `wl_surface`.
+    </description>
+
+    <enum name="transfer_function">
+      <description summary="known transfer functions"/>
+      <entry name="undefined" value="0" summary="unspecified transfer function"/>
+      <entry name="srgb" value="1" summary="sRGB piecewise transfer function"/>
+      <entry name="gamma_22" value="2" summary="pure gamma 2.2 transfer function"/>
+      <entry name="st2084_pq" value="3" summary="SMPTE ST 2084 PQ transfer function"/>
+      <entry name="scrgb_linear" value="4" summary="extended linear scRGB (80 nit reference white)"/>
+    </enum>
+
+    <enum name="primaries">
+      <description summary="known container color volume primaries"/>
+      <entry name="undefined" value="0" summary="unspecified primaries"/>
+      <entry name="rec709" value="1" summary="ITU-R BT.709 / sRGB primaries"/>
+      <entry name="rec2020" value="2" summary="ITU-R BT.2020 primaries"/>
+    </enum>
+
+    <enum name="render_intent">
+      <description summary="rendering intent"/>
+      <entry name="perceptual" value="0" summary="perceptual rendering intent"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the color-managed surface">
+        Destroys this object and removes associated frog color metadata from the surface.
+      </description>
+    </request>
+
+    <request name="set_known_transfer_function">
+      <description summary="set known transfer function">
+        Sets the surface transfer function for future commits.
+      </description>
+      <arg name="transfer_function" type="uint" enum="transfer_function" summary="transfer function"/>
+    </request>
+
+    <request name="set_known_container_color_volume">
+      <description summary="set known container color volume primaries">
+        Sets the surface container color volume primaries for future commits.
+      </description>
+      <arg name="primaries" type="uint" enum="primaries" summary="container primaries"/>
+    </request>
+
+    <request name="set_render_intent">
+      <description summary="set render intent">
+        Sets the preferred rendering intent for future commits.
+      </description>
+      <arg name="render_intent" type="uint" enum="render_intent" summary="render intent"/>
+    </request>
+
+    <request name="set_hdr_metadata">
+      <description summary="set static HDR metadata">
+        Supplies SMPTE ST 2086 / CTA-861 static HDR metadata for future commits.
+        Chromaticities are encoded in units of 0.00002, min luminance in 0.0001 cd/m^2,
+        and max mastering luminance / MaxCLL / MaxFALL in 1 cd/m^2.
+      </description>
+      <arg name="mastering_display_primary_red_x" type="uint" summary="red primary X (0.00002 units)"/>
+      <arg name="mastering_display_primary_red_y" type="uint" summary="red primary Y (0.00002 units)"/>
+      <arg name="mastering_display_primary_green_x" type="uint" summary="green primary X (0.00002 units)"/>
+      <arg name="mastering_display_primary_green_y" type="uint" summary="green primary Y (0.00002 units)"/>
+      <arg name="mastering_display_primary_blue_x" type="uint" summary="blue primary X (0.00002 units)"/>
+      <arg name="mastering_display_primary_blue_y" type="uint" summary="blue primary Y (0.00002 units)"/>
+      <arg name="mastering_white_point_x" type="uint" summary="white point X (0.00002 units)"/>
+      <arg name="mastering_white_point_y" type="uint" summary="white point Y (0.00002 units)"/>
+      <arg name="max_display_mastering_luminance" type="uint" summary="max mastering luminance (cd/m^2)"/>
+      <arg name="min_display_mastering_luminance" type="uint" summary="min mastering luminance (0.0001 cd/m^2)"/>
+      <arg name="max_cll" type="uint" summary="MaxCLL (cd/m^2)"/>
+      <arg name="max_fall" type="uint" summary="MaxFALL (cd/m^2)"/>
+    </request>
+
+    <event name="preferred_metadata">
+      <description summary="notify client of preferred output HDR metadata">
+        Advertises the target output's preferred static HDR metadata in the same
+        fixed-point units as `set_hdr_metadata`.
+      </description>
+      <arg name="mastering_display_primary_red_x" type="uint" summary="red primary X (0.00002 units)"/>
+      <arg name="mastering_display_primary_red_y" type="uint" summary="red primary Y (0.00002 units)"/>
+      <arg name="mastering_display_primary_green_x" type="uint" summary="green primary X (0.00002 units)"/>
+      <arg name="mastering_display_primary_green_y" type="uint" summary="green primary Y (0.00002 units)"/>
+      <arg name="mastering_display_primary_blue_x" type="uint" summary="blue primary X (0.00002 units)"/>
+      <arg name="mastering_display_primary_blue_y" type="uint" summary="blue primary Y (0.00002 units)"/>
+      <arg name="mastering_white_point_x" type="uint" summary="white point X (0.00002 units)"/>
+      <arg name="mastering_white_point_y" type="uint" summary="white point Y (0.00002 units)"/>
+      <arg name="max_display_mastering_luminance" type="uint" summary="max mastering luminance (cd/m^2)"/>
+      <arg name="min_display_mastering_luminance" type="uint" summary="min mastering luminance (0.0001 cd/m^2)"/>
+      <arg name="max_cll" type="uint" summary="MaxCLL (cd/m^2)"/>
+      <arg name="max_fall" type="uint" summary="MaxFALL (cd/m^2)"/>
+    </event>
+  </interface>
+</protocol>

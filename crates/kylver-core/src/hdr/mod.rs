@@ -1,0 +1,30 @@
+//! Pure HDR rule matching, 3-tier per-`(window, output)` profile resolution, and colorimetric
+//! math (CIE xy -> BT.2020, white-normalized Bradford Night Light, ST 2084 PQ, BT.2390-10, and
+//! SDR EOTF/OETF helpers). Re-exports all schema types from [`kylver_tokens::hdr`].
+
+mod color;
+mod matcher;
+mod resolver;
+
+#[cfg(test)]
+mod tests;
+
+pub use kylver_tokens::hdr::*;
+
+pub use self::color::{
+    BT2020_PRIMARIES, ChromaticityXy, ColorPrimaries, D65_WHITE, DISPLAY_P3_PRIMARIES, Mat3,
+    PQ_MAX_NITS, REC709_PRIMARIES, bradford_adapt_xyz_matrix, bt2020_to_rec709_matrix,
+    bt2390_eetf_nits, decode_sdr_eotf_rgb, decode_sdr_eotf_scalar, display_p3_to_bt2020_matrix,
+    encode_sdr_oetf_rgb, encode_sdr_oetf_scalar, identity_mat3, invert_mat3, kelvin_to_xy,
+    linear_to_pq, linear_to_pq_unclamped, mul_mat3, mul_mat3_vec3, night_light_bt2020_matrix,
+    pq_to_linear, primaries_to_bt2020_matrix, primaries_to_xyz_matrix, rec709_to_bt2020_matrix,
+    sdr_gamut_to_bt2020_matrix,
+};
+pub use self::matcher::{
+    RuleMatchRank, WindowMatchInput, find_winning_rule, glob_match_unicode, match_matcher,
+    match_pattern, match_rule, output_scope_matches,
+};
+pub use self::resolver::{
+    OutputEdidCalibration, SessionHdrOverride, effective_output_calibration,
+    overlay_session_override, resolve_output_defaults, resolve_window_hdr,
+};

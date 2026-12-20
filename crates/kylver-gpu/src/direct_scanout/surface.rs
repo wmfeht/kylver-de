@@ -80,6 +80,31 @@ impl OutputTransform {
     }
 }
 
+/// Surface or output transfer function classification for Direct Scanout matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ScanoutTransfer {
+    /// Standard SDR (sRGB / Rec.709).
+    #[default]
+    Sdr,
+    /// Native SMPTE ST 2084 PQ.
+    St2084Pq,
+    /// Any transfer function requiring shader conversion (`HLG`, `ExtendedLinear` scRGB, `gamma22`,
+    /// `bt1886`, `set_tf_power`, etc.).
+    Other,
+}
+
+/// Surface or output color primaries classification for Direct Scanout matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ScanoutPrimaries {
+    /// ITU-R BT.709 / sRGB primaries.
+    #[default]
+    Rec709,
+    /// ITU-R BT.2020 primaries.
+    Bt2020,
+    /// Any other primaries (`DisplayP3`, custom CIE xy, etc.) requiring shader conversion.
+    Other,
+}
+
 /// Per-output KMS primary plane and hardware scanout capabilities.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OutputScanoutCaps {
@@ -102,6 +127,15 @@ pub struct OutputScanoutCaps {
     pub supports_async_flip: bool,
     /// Per-output user tearing policy (`Off`, `Fullscreen`, or `Always`).
     pub tearing_policy: TearingPolicy,
+    /// Whether strict binary HDR mode is enabled on this output.
+    pub hdr_enabled: bool,
+    /// Active output transfer function (`Sdr` when `!hdr_enabled`, `St2084Pq` when `hdr_enabled`).
+    pub output_transfer: ScanoutTransfer,
+    /// Active output primaries (`Rec709` when `!hdr_enabled`, `Bt2020` when `hdr_enabled`).
+    pub output_primaries: ScanoutPrimaries,
+    /// Whether output-level HDR shader processing is active (`hdr_enabled && (dimmer != 1.0 ||
+    /// output_max_nits_clamp.is_some() || night_light_active)`).
+    pub has_output_hdr_shader_override: bool,
 }
 
 impl OutputScanoutCaps {
@@ -157,6 +191,14 @@ pub struct ScanoutCandidateSurface {
     pub requires_explicit_sync: bool,
     /// Whether the surface committed `wp_tearing_control_v1::PresentationHint::Async`.
     pub wants_async_flip: bool,
+    /// Surface transfer function classification.
+    pub surface_transfer: ScanoutTransfer,
+    /// Surface color primaries classification.
+    pub surface_primaries: ScanoutPrimaries,
+    /// Whether the surface uses ITU narrow (limited) color range.
+    pub surface_range_limited: bool,
+    /// Whether per-window HDR trims, color override, or active tone mapping require GPU compositing.
+    pub has_window_hdr_override: bool,
 }
 
 impl ScanoutCandidateSurface {
