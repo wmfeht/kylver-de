@@ -6,6 +6,13 @@ An opinionated, unified Wayland desktop environment for Linux, built in Rust on 
 
 Kylver ships the compositor, desktop shell, Settings app, XDG Desktop Portal backend, lock screen, and CLI as one cohesive stack—so you get a fast, animated, HDR-capable Wayland desktop out of the box without stitching together separate bars, launchers, notification daemons, and shell scripts.
 
+<p align="center">
+  <a href="docs/screenshots/calendar.webp"><img src="docs/screenshots/calendar.webp" width="49%" alt="Floating status bar and calendar over a sunset mountain wallpaper"></a>
+  <a href="docs/screenshots/appearance.webp"><img src="docs/screenshots/appearance.webp" width="49%" alt="Kylver Settings showing the Appearance page in a floating window"></a><br>
+  <a href="docs/screenshots/launcher.webp"><img src="docs/screenshots/launcher.webp" width="49%" alt="Kylver launcher with search, app categories, and pinned shortcuts"></a>
+  <a href="docs/screenshots/tiling.webp"><img src="docs/screenshots/tiling.webp" width="49%" alt="Master layout with Neovim on the left and an image viewer and terminal stacked on the right"></a>
+</p>
+
 ## What You Get
 
 - **Tiling, scrolling, and floating layouts** — Switch per workspace between `master`, `dwindle`, `scroll` (column-based, with tab stacks and preset widths), and `floating`, with layout-aware Server-Side Decorations (full titlebars for floating windows, tab strips for stacked columns, crisp borders for tiled windows).
