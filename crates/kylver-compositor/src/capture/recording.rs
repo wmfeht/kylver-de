@@ -50,8 +50,18 @@ impl CaptureManager {
         let path = recording_path(request.save_path)?;
         let width = u32::try_from(region[2].max(2)).unwrap_or(2);
         let height = u32::try_from(region[3].max(2)).unwrap_or(2);
+        let is_hdr10 = matches!(
+            (self.recording_color_mode, self.recording_output_is_hdr),
+            (
+                kylver_tokens::hdr::RecordingColorMode::Hdr10
+                    | kylver_tokens::hdr::RecordingColorMode::Auto,
+                true
+            )
+        );
         let encoder = if env.headless {
             "headless-mock".to_owned()
+        } else if is_hdr10 {
+            ffmpeg::probe_ffmpeg_hdr10_encoder()
         } else {
             self.detect_encoder()
         };
@@ -72,6 +82,7 @@ impl CaptureManager {
             audio: request.audio,
             fps,
             include_cursor: request.include_cursor,
+            is_hdr10,
             output_path: path,
             encoder,
             started_at,

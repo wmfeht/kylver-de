@@ -1,7 +1,10 @@
 //! Vulkan protocol advertisement and Stage B GPU lifetime and reset.
 
 use super::{NestedInputAdapter, SurfaceRecoveryState, surface::NestedSurfaceHost};
-use crate::{backend::scene::StageBSceneHost, state::KylverState};
+use crate::{
+    backend::scene::{PooledRenderTarget, StageBSceneHost},
+    state::KylverState,
+};
 use anyhow::Context;
 use kylver_core::Size;
 use kylver_gpu::{MemfdPanelHost, VulkanHostContext};
@@ -106,6 +109,7 @@ pub(super) struct Graphics {
     pub(super) surface_host: NestedSurfaceHost,
     pub(super) scene: StageBSceneHost,
     pub(super) panel_host: MemfdPanelHost,
+    pub(super) hdr_scene_target: Option<PooledRenderTarget>,
     pub(super) recovery: SurfaceRecoveryState,
 }
 
@@ -127,6 +131,7 @@ impl Graphics {
             surface_host,
             scene,
             panel_host,
+            hdr_scene_target: None,
             recovery: SurfaceRecoveryState::new(),
         })
     }
@@ -145,10 +150,13 @@ impl Graphics {
             surface_host,
             scene,
             panel_host,
+            hdr_scene_target,
             recovery,
         } = self;
         warn!(target: super::LOG_TARGET, "initiating Stage B nested GPU_LOST recovery");
-        // Drop the old surface first so its swapchain releases cleanly before `VkDevice` teardown.
+        // Drop the old surface and HDR scene target first so resources release cleanly before
+        // `VkDevice` teardown.
+        *hdr_scene_target = None;
         surface_host.drop_surface();
 
         scene

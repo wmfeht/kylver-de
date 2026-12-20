@@ -3,7 +3,7 @@
 use super::super::ActiveRecording;
 use super::{CaptureManager, WgpuCaptureCtx, clamp_region_to_crop};
 use crate::backend::scene::StageBRenderOptions;
-use kylver_gpu::CaptureReadbackResult;
+use kylver_gpu::{CapturePixelFormat, CaptureReadbackResult};
 use std::{
     sync::{atomic::Ordering, mpsc},
     time::Instant,
@@ -38,8 +38,14 @@ impl WgpuCaptureCtx<'_> {
             only_window: rec.only_window,
             target_source_key: None,
         };
+        let is_hdr10 = rec.is_hdr10;
         let (scene, request) = self.focused_capture(output_dims, crop, opts);
-        match scene.start_capture_region_async_for_state(request) {
+        let start_res = if is_hdr10 {
+            scene.start_capture_region_hdr10_async_for_state(request)
+        } else {
+            scene.start_capture_region_async_for_state(request)
+        };
+        match start_res {
             Ok(Some(_ticket)) => {
                 manager
                     .pending_async_recording_sessions
@@ -91,14 +97,28 @@ impl WgpuCaptureCtx<'_> {
 
 impl ActiveRecording {
     fn send_readback(&self, frame_session: Option<u64>, result: CaptureReadbackResult) {
-        let expected_bytes = (self.width as usize)
-            .saturating_mul(self.height as usize)
-            .saturating_mul(4);
         let session_matches = frame_session == Some(self.session_id);
-        let dims_match = result.width == self.width
-            && result.height == self.height
-            && result.rgba.len() == expected_bytes;
-        if !session_matches || !dims_match {
+        let dims_match = result.width == self.width && result.height == self.height;
+        let payload = if self.is_hdr10 {
+            let expected_raw = (self.width as usize)
+                .saturating_mul(self.height as usize)
+                .saturating_mul(4);
+            if result.pixel_format != CapturePixelFormat::Rgb10a2Raw
+                || result.rgba.len() != expected_raw
+            {
+                None
+            } else {
+                Some(unpack_rgb10a2_to_rgba64le(&result.rgba))
+            }
+        } else {
+            let expected_bytes = (self.width as usize)
+                .saturating_mul(self.height as usize)
+                .saturating_mul(4);
+            (result.pixel_format != CapturePixelFormat::Rgb10a2Raw
+                && result.rgba.len() == expected_bytes)
+                .then_some(result.rgba)
+        };
+        let Some(frame_bytes) = payload.filter(|_| session_matches && dims_match) else {
             debug!(
                 ?frame_session,
                 active_session = self.session_id,
@@ -106,16 +126,37 @@ impl ActiveRecording {
                 frame_h = result.height,
                 expected_w = self.width,
                 expected_h = self.height,
-                "dropping stale or dimension-mismatched async wgpu recording frame"
+                is_hdr10 = self.is_hdr10,
+                "dropping stale or dimension/format-mismatched async wgpu recording frame"
             );
             return;
-        }
+        };
 
         let Some(tx) = &self.frame_tx else {
             return;
         };
-        if let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(result.rgba) {
+        if let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(frame_bytes) {
             self.alive.store(false, Ordering::Relaxed);
         }
     }
+}
+
+pub(in crate::capture) fn unpack_rgb10a2_to_rgba64le(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len().saturating_mul(2));
+    for chunk in raw.as_chunks::<4>().0 {
+        let word = u32::from_le_bytes(*chunk);
+        let r10 = word & 0x3ff;
+        let g10 = (word >> 10) & 0x3ff;
+        let b10 = (word >> 20) & 0x3ff;
+        let a2 = (word >> 30) & 0x3;
+        let r16 = ((r10 << 6) | (r10 >> 4)) as u16;
+        let g16 = ((g10 << 6) | (g10 >> 4)) as u16;
+        let b16 = ((b10 << 6) | (b10 >> 4)) as u16;
+        let a16 = (a2 * 21_845) as u16;
+        out.extend_from_slice(&r16.to_le_bytes());
+        out.extend_from_slice(&g16.to_le_bytes());
+        out.extend_from_slice(&b16.to_le_bytes());
+        out.extend_from_slice(&a16.to_le_bytes());
+    }
+    out
 }

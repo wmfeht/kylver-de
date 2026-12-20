@@ -2,20 +2,23 @@
 
 use super::{
     AsyncCaptureCompletion, CaptureManager, FrozenCapturePhase, KylverState, PendingScreenshot,
-    region::clamp_region_to_crop,
+    hdr_png::HdrScreenshotParams, region::clamp_region_to_crop,
 };
 use crate::backend::scene::{
     CaptureRequest, FrozenScreenshot, OutputRenderTargetSpec, SceneCaptureTarget,
-    StageBRenderOptions, StageBSceneHost,
+    StageBRenderOptions, StageBSceneHost, output_id_is_hdr, window_is_native_hdr,
 };
 use kylver_core::OutputId;
-use kylver_gpu::{CaptureCropRect, CaptureReadbackResult, GpuError, MemfdPanelHost};
+use kylver_gpu::{
+    CaptureCropRect, CaptureReadbackF16Result, CaptureReadbackResult, GpuError, MemfdPanelHost,
+};
 use kylver_protocol::ipc::CaptureOverlayMode;
+use kylver_tokens::hdr::ScreenshotColorMode;
 use std::time::Instant;
 use tracing::warn;
 
 mod frames;
-mod video;
+pub(super) mod video;
 
 pub(super) struct WgpuCaptureCtx<'a> {
     pub(super) state: &'a mut KylverState,
@@ -116,6 +119,11 @@ impl WgpuCaptureCtx<'_> {
     fn screenshots(&mut self, manager: &mut CaptureManager, dims: (u32, u32)) {
         for req in std::mem::take(&mut manager.pending_screenshots) {
             let use_frozen = req.only_window.is_none() && manager.is_frozen();
+            let output_id = self.state.core.focused_output();
+            if output_id_is_hdr(self.state, output_id) {
+                self.handle_hdr_screenshot(req, dims, use_frozen, output_id, manager);
+                continue;
+            }
             match self.read_screenshot(&req, dims, use_frozen) {
                 Ok(result) => req.encode(result, manager.async_tx.clone()),
                 Err(err) => {
@@ -125,6 +133,127 @@ impl WgpuCaptureCtx<'_> {
                 }
             }
         }
+    }
+
+    fn hdr_screenshot_params(&self, output_id: OutputId) -> HdrScreenshotParams {
+        let capture_cfg = self.state.hdr_store.capture();
+        let output = self.state.outputs.get(output_id);
+        let name = output.map_or("", |o| o.info.name.as_str());
+        let serial = output
+            .map(|o| o.info.serial.as_str())
+            .filter(|s| !s.trim().is_empty());
+        let edid = output
+            .map(|o| crate::color_management::edid_calibration_from_summary(&o.info))
+            .unwrap_or_default();
+        let output_cfg = self.state.hdr_store.output_config_for(name, serial);
+        let cal = self
+            .state
+            .hdr_store
+            .effective_calibration(name, serial, edid);
+        let (sdr_default, _) =
+            kylver_core::hdr::resolve_output_defaults(self.state.hdr_store.defaults(), output_cfg);
+        let sdr_white_nits = capture_cfg
+            .sdr_tonemap_white_nits
+            .as_option()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(cal.desktop_sdr_white_nits);
+        HdrScreenshotParams {
+            mode: capture_cfg.screenshot_mode,
+            sdr_white_nits,
+            sdr_oetf: sdr_default.eotf,
+            display_peak_nits: cal.effective_peak_nits,
+            display_min_nits: cal.min_luminance_nits,
+        }
+    }
+
+    fn handle_hdr_screenshot(
+        &mut self,
+        req: PendingScreenshot,
+        dims: (u32, u32),
+        use_frozen: bool,
+        output_id: OutputId,
+        manager: &CaptureManager,
+    ) {
+        let params = self.hdr_screenshot_params(output_id);
+        let bypass_sdr_window = req.only_window.is_some_and(|wid| {
+            self.state
+                .hdr_store
+                .capture()
+                .bypass_sdr_to_hdr_on_window_capture
+                && !window_is_native_hdr(self.state, wid, output_id)
+        });
+        if params.mode == ScreenshotColorMode::SdrOnly && bypass_sdr_window {
+            match self.read_screenshot(&req, dims, false) {
+                Ok(result) => req.encode(result, manager.async_tx.clone()),
+                Err(err) => {
+                    let _ = manager.async_tx.send(AsyncCaptureCompletion::Error {
+                        message: format!("wgpu SDR-bypass screenshot failed: {err}"),
+                    });
+                }
+            }
+            return;
+        }
+        let f16_frame = match self.read_screenshot_f16(&req, dims, use_frozen) {
+            Ok(f) => f,
+            Err(err) => {
+                let _ = manager.async_tx.send(AsyncCaptureCompletion::Error {
+                    message: format!("wgpu HDR screenshot capture failed: {err}"),
+                });
+                return;
+            }
+        };
+        let sdr_bypass = if params.mode == ScreenshotColorMode::Both && bypass_sdr_window {
+            let crop = clamp_region_to_crop(req.region, dims.0, dims.1);
+            let opts = StageBRenderOptions {
+                include_cursor: req.include_cursor,
+                exclude_capture_ui: true,
+                only_window: req.only_window,
+                target_source_key: None,
+            };
+            let (scene, request) = self.focused_capture(dims, crop, opts);
+            match scene.capture_sdr_bypass_window_sync(request) {
+                Ok(r) => Some(r),
+                Err(err) => {
+                    let _ = manager.async_tx.send(AsyncCaptureCompletion::Error {
+                        message: format!("wgpu SDR-bypass companion capture failed: {err}"),
+                    });
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        req.encode_hdr(f16_frame, sdr_bypass, params, manager.async_tx.clone());
+    }
+
+    fn read_screenshot_f16(
+        &mut self,
+        req: &PendingScreenshot,
+        output_dims: (u32, u32),
+        frozen: bool,
+    ) -> Result<CaptureReadbackF16Result, GpuError> {
+        let crop = clamp_region_to_crop(req.region, output_dims.0, output_dims.1);
+        if frozen
+            && let Some(result) = self.scene.read_frozen_screenshot_f16_sync(
+                self.panel_host,
+                FrozenScreenshot {
+                    output_id: self.state.core.focused_output(),
+                    logical_output_dims: output_dims,
+                    crop,
+                    include_cursor: req.include_cursor,
+                },
+            )
+        {
+            return result;
+        }
+        let opts = StageBRenderOptions {
+            include_cursor: req.include_cursor,
+            exclude_capture_ui: true,
+            only_window: req.only_window,
+            target_source_key: None,
+        };
+        let (scene, request) = self.focused_capture(output_dims, crop, opts);
+        scene.capture_region_f16_sync_for_output(request)
     }
 
     fn capture_request(

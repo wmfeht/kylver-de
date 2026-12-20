@@ -424,6 +424,7 @@ impl StageBSceneHost {
             dmabuf_format: None,
             buffer_transform: extracted.buffer_transform,
             is_opaque: rgba[3] == u8::MAX,
+            single_pixel_u32: Some([spb.r, spb.g, spb.b, spb.a]),
             held_buffer: None,
         };
         if is_fallback {
@@ -462,6 +463,7 @@ impl StageBSceneHost {
                 dmabuf_format: Some((fourcc, modifier)),
                 buffer_transform: extracted.buffer_transform,
                 is_opaque: extracted.is_opaque || imported.format().is_opaque,
+                single_pixel_u32: None,
                 held_buffer: extracted.held_buffer,
             }),
             Err(err) => {
@@ -528,6 +530,7 @@ impl StageBSceneHost {
             dmabuf_format: None,
             buffer_transform: extracted.buffer_transform,
             is_opaque: extracted.is_opaque || cached.format().is_opaque,
+            single_pixel_u32: None,
             held_buffer: None,
         })
     }
@@ -636,6 +639,7 @@ impl StageBSceneHost {
                     dmabuf_format: None,
                     buffer_transform: extracted.buffer_transform,
                     is_opaque: extracted.is_opaque || format_is_opaque,
+                    single_pixel_u32: None,
                     held_buffer: None,
                 };
                 if extracted.commit.is_none() {

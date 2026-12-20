@@ -22,6 +22,7 @@ fn make_shm_resolved_buffer(
         dmabuf_format: None,
         buffer_transform: OutputTransform::Normal,
         is_opaque: true,
+        single_pixel_u32: None,
         held_buffer: None,
     }
 }

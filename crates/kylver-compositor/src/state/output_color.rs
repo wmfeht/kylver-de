@@ -224,10 +224,6 @@ impl KylverState {
     /// - (b) PID match against focused X11 window, else visible X11 window intersecting or nearest
     ///   to `or_win`'s logical rect (matching PID first, then `WM_CLASS`)
     /// - (c) `None` (caller falls back to Output Default).
-    #[expect(
-        dead_code,
-        reason = "consumed by WI-3A scene HDR pass when resolving XWayland override-redirect popup owners"
-    )]
     #[must_use]
     pub(crate) fn resolve_override_redirect_parent_window(
         &self,

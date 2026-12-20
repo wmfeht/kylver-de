@@ -1055,3 +1055,47 @@ fn stale_output_capture_source_stops_sessions_after_output_enters_mirror_mode() 
         "cursor session inner capture session on stale source for mirrored output must immediately emit stopped()"
     );
 }
+
+#[test]
+fn image_copy_filters_hdr_dmabuf_by_output_hdr_mode() {
+    use std::os::fd::OwnedFd;
+
+    use kylver_gpu::{
+        CaptureDmabufFormat, DRM_FORMAT_ABGR16161616F, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR,
+        DRM_FORMAT_XBGR2101010,
+    };
+    use smithay::backend::allocator::{Fourcc, Modifier, dmabuf::Dmabuf};
+
+    let (_display, mut state) = init_test_compositor(64, 64);
+    state.set_capture_dmabuf_dev_t(Some(226 * 256 + 128));
+    state.set_capture_dmabuf_formats(vec![
+        CaptureDmabufFormat {
+            fourcc: DRM_FORMAT_ARGB8888,
+            modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+        },
+        CaptureDmabufFormat {
+            fourcc: DRM_FORMAT_XBGR2101010,
+            modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+        },
+        CaptureDmabufFormat {
+            fourcc: DRM_FORMAT_ABGR16161616F,
+            modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+        },
+    ]);
+
+    let file = tempfile::tempfile().expect("temp dmabuf");
+    file.set_len(64 * 64 * 4).expect("size dmabuf");
+    let mut builder = Dmabuf::builder(
+        (64, 64),
+        Fourcc::try_from(DRM_FORMAT_XBGR2101010).expect("XB30 fourcc"),
+        Modifier::Linear,
+        smithay::backend::allocator::dmabuf::DmabufFlags::empty(),
+    );
+    assert!(builder.add_plane(OwnedFd::from(file), 0, 0, 64 * 4));
+    let xb30 = builder.build().expect("build xb30 dmabuf");
+
+    // SDR output rejects XB30.
+    assert!(validate_dmabuf_constraints(&state, &xb30, (64, 64), false).is_err());
+    // HDR output accepts XB30.
+    assert!(validate_dmabuf_constraints(&state, &xb30, (64, 64), true).is_ok());
+}

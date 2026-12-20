@@ -46,6 +46,7 @@ pub(super) fn resolve_target_geometry(
                 target_spec,
                 crop: CaptureCropRect::new(0, 0, phys_w, phys_h),
                 only_window: None,
+                output_is_hdr: crate::backend::scene::output_id_is_hdr(state, managed.id),
             })
         }
         CaptureSourceTarget::Toplevel(win_id) => resolve_window_geometry(state, *win_id),
@@ -123,6 +124,7 @@ fn resolve_window_geometry(
         target_spec,
         crop,
         only_window: Some(win_id),
+        output_is_hdr: crate::backend::scene::output_id_is_hdr(state, managed.id),
     })
 }
 

@@ -44,6 +44,7 @@ use std::{
 
 mod completions;
 mod frozen;
+mod hdr_png;
 mod headless;
 mod lock_abort;
 mod paths;
@@ -114,6 +115,7 @@ struct ScreencopyFrameSpec {
 enum AsyncCaptureCompletion {
     ScreenshotSaved {
         path: String,
+        hdr_path: Option<String>,
         width: u32,
         height: u32,
         png_bytes: Option<Vec<u8>>,
@@ -141,6 +143,7 @@ struct ActiveRecording {
     audio: CaptureAudioMode,
     fps: u32,
     include_cursor: bool,
+    is_hdr10: bool,
     output_path: PathBuf,
     encoder: String,
     started_at: Instant,
@@ -170,6 +173,8 @@ pub struct CaptureManager {
     frozen_started_at: Option<Instant>,
     frozen_overlay_seen_visible: bool,
     frozen_release_requested: bool,
+    recording_color_mode: kylver_tokens::hdr::RecordingColorMode,
+    recording_output_is_hdr: bool,
 }
 
 impl Default for CaptureManager {
@@ -199,7 +204,19 @@ impl CaptureManager {
             frozen_started_at: None,
             frozen_overlay_seen_visible: false,
             frozen_release_requested: false,
+            recording_color_mode: kylver_tokens::hdr::RecordingColorMode::Sdr,
+            recording_output_is_hdr: false,
         }
+    }
+
+    /// Updates the HDR10 recording policy applied to subsequently started recordings.
+    pub fn set_recording_hdr_policy(
+        &mut self,
+        mode: kylver_tokens::hdr::RecordingColorMode,
+        output_is_hdr: bool,
+    ) {
+        self.recording_color_mode = mode;
+        self.recording_output_is_hdr = output_is_hdr;
     }
 
     /// Executes or queues a [`CaptureAction`] from IPC, D-Bus, keybinds, or `kylver-shell`.
@@ -353,6 +370,10 @@ impl KylverState {
         include_software_cursor: bool,
         process_primary_work: bool,
     ) {
+        let target_oid = rendered_output_id.unwrap_or_else(|| self.core.focused_output());
+        let target_is_hdr = crate::backend::scene::output_id_is_hdr(self, target_oid);
+        self.capture
+            .set_recording_hdr_policy(self.hdr_store.capture().recording_color_mode, target_is_hdr);
         let has_in_flight_async =
             process_primary_work && scene.capture_readback.in_flight_count() > 0;
         let has_due = if process_primary_work {

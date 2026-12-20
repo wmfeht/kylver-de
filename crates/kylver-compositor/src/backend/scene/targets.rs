@@ -85,32 +85,60 @@ pub(super) struct FrozenOutputFrame {
 }
 
 impl StageBSceneHost {
-    pub(super) fn take_or_create_capture_target(
+    pub(super) fn take_or_create_capture_target_for_format(
         &mut self,
         ctx: &VulkanHostContext,
         width: u32,
         height: u32,
+        format: wgpu::TextureFormat,
     ) -> Result<PooledRenderTarget, GpuError> {
         if width == 0 || height == 0 {
             return Err(GpuError::InvalidDimensions { width, height });
         }
-        let format = wgpu::TextureFormat::Rgba8Unorm;
-        if let Some(existing) = self.capture_target.take()
+        let (slot, label) = match format {
+            wgpu::TextureFormat::Rgba8Unorm => {
+                (&mut self.capture_target, "kylver-stage-b-capture-target")
+            }
+            wgpu::TextureFormat::Rgba16Float => (
+                &mut self.capture_hdr_target,
+                "kylver-stage-b-capture-hdr-target",
+            ),
+            wgpu::TextureFormat::Rgb10a2Unorm => (
+                &mut self.capture_pq10_target,
+                "kylver-stage-b-capture-pq10-target",
+            ),
+            other => {
+                return Err(GpuError::SurfacePresent(format!(
+                    "unsupported offscreen capture target format {other:?}"
+                )));
+            }
+        };
+        if let Some(existing) = slot.take()
             && existing.matches(width, height, format)
         {
             return Ok(existing);
         }
-        let generation = self.allocate_target_generation();
+        let generation = self.next_target_generation;
+        self.next_target_generation = self.next_target_generation.wrapping_add(1).max(1);
         Ok(PooledRenderTarget::new(
             ctx.device(),
             RenderTargetDesc {
-                label: "kylver-stage-b-capture-target",
+                label,
                 width,
                 height,
                 format,
                 generation,
             },
         ))
+    }
+
+    pub(super) fn return_capture_target(&mut self, target: PooledRenderTarget) {
+        match target.format {
+            wgpu::TextureFormat::Rgba8Unorm => self.capture_target = Some(target),
+            wgpu::TextureFormat::Rgba16Float => self.capture_hdr_target = Some(target),
+            wgpu::TextureFormat::Rgb10a2Unorm => self.capture_pq10_target = Some(target),
+            _ => {}
+        }
     }
 
     pub(super) fn take_or_create_intermediate_target(
@@ -246,6 +274,11 @@ pub(super) fn can_reuse_rendered_output(query: &CaptureReuseQuery<'_>) -> bool {
     let Some((tex, fmt)) = common_reuse_preconditions(query) else {
         return false;
     };
+    if fmt == wgpu::TextureFormat::Rgba16Float {
+        return tex
+            .usage()
+            .contains(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC);
+    }
     tex.usage().contains(wgpu::TextureUsages::COPY_SRC)
         && CapturePixelFormat::from_wgpu_format(fmt).is_ok()
 }

@@ -21,6 +21,8 @@ mod decorations_quads;
 mod frame_request;
 mod frozen_render;
 mod ghost_icons;
+mod hdr_helpers;
+mod hdr_resolve;
 mod lock_render;
 mod output_viewport;
 mod panels;
@@ -47,9 +49,9 @@ use kylver_core::{OutputId, WindowId, WindowPose};
 use kylver_gpu::{
     AsyncCaptureReadback, BackdropBlurPipeline, ClientBufferId, DecorationRenderHost,
     DecorationSurfaceId, DirectScanoutDecision, DirectScanoutFallbackReason, DirectScanoutStats,
-    DmabufCaptureBlitter, DmabufImportCache, GpuError, MemfdPanelHost, OverlayBlocker,
-    ScanoutCandidateSurface, SceneCompositor, SceneTextureKey, ShmPixelFormat, ShmTextureCache,
-    SinglePixelTextureCache, VulkanHostContext,
+    DmabufCaptureBlitter, DmabufImportCache, GpuError, HdrOutputEncodePass, MemfdPanelHost,
+    OverlayBlocker, ScanoutCandidateSurface, SceneCompositor, SceneTextureKey, ShmPixelFormat,
+    ShmTextureCache, SinglePixelTextureCache, VulkanHostContext,
 };
 use kylver_ssd::{SsdMetrics, SsdNegotiationPolicy, SsdSceneBuilder, SsdWindowSpec};
 use kylver_tokens::SemanticTokens;
@@ -81,6 +83,8 @@ pub use self::crossfade::{compute_pad_strips, crossfade_old_alpha};
 pub use self::cursor::{default_cursor_rgba, rasterize_cursor_rgba};
 pub use self::frame_request::{FrameRenderRequest, FrameRenderTarget};
 pub(crate) use self::frozen_render::FrozenScreenshot;
+pub(crate) use self::hdr_helpers::window_is_native_hdr;
+pub(crate) use self::hdr_resolve::output_id_is_hdr;
 pub use self::scanout::ScanoutRequest;
 pub(crate) use self::targets::has_visible_capture_ui;
 pub use self::types::{
@@ -154,7 +158,11 @@ pub struct StageBSceneHost {
     pub(crate) wallpaper_sync_runs: u64,
     intermediate_target: Option<PooledRenderTarget>,
     capture_target: Option<PooledRenderTarget>,
+    capture_hdr_target: Option<PooledRenderTarget>,
+    capture_pq10_target: Option<PooledRenderTarget>,
+    hdr_output_pass: Option<HdrOutputEncodePass>,
     frozen_outputs: HashMap<OutputId, FrozenOutputFrame>,
+    frozen_hdr_outputs: HashMap<OutputId, FrozenOutputFrame>,
     next_target_generation: u64,
     cached_theme: Option<(u64, SemanticTokens, SsdMetrics)>,
     ssd_instance_scratch: Vec<Instance>,
@@ -229,7 +237,11 @@ impl StageBSceneHost {
             wallpaper_sync_runs: 0,
             intermediate_target: None,
             capture_target: None,
+            capture_hdr_target: None,
+            capture_pq10_target: None,
+            hdr_output_pass: None,
             frozen_outputs: HashMap::new(),
+            frozen_hdr_outputs: HashMap::new(),
             next_target_generation: 1,
             cached_theme: None,
             ssd_instance_scratch: Vec::new(),
@@ -477,7 +489,11 @@ impl StageBSceneHost {
         self.decoration_host.clear();
         self.intermediate_target = None;
         self.capture_target = None;
+        self.capture_hdr_target = None;
+        self.capture_pq10_target = None;
+        self.hdr_output_pass = None;
         self.frozen_outputs.clear();
+        self.frozen_hdr_outputs.clear();
 
         panel_host.handle_gpu_reset()?;
         self.compositor.reset_for_gpu_lost(panel_host.context())?;

@@ -37,6 +37,7 @@ macro_rules! delegate_probe {
 
 mod clipboard;
 mod duplicate;
+mod hdr;
 mod mirror;
 mod region;
 mod scaling;

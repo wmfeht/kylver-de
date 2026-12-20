@@ -403,13 +403,6 @@ pub(crate) fn surface_color_description(surface: &WlSurface) -> Option<SurfaceCo
 }
 
 /// Returns the committed [`SurfaceColorRepresentation`] attached to `surface`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by WI-3A scene HDR pass when decoding surface alpha and range"
-    )
-)]
 #[must_use]
 pub(crate) fn surface_color_representation(surface: &WlSurface) -> SurfaceColorRepresentation {
     with_states(surface, |states| {

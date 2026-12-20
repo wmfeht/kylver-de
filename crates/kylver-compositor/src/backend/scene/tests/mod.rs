@@ -8,6 +8,7 @@ mod decorations;
 mod explicit_sync;
 mod geometry_transforms;
 mod glassy_bar;
+mod hdr;
 mod lock_and_ime;
 mod overview;
 mod pixel_snapping;

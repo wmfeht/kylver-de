@@ -16,8 +16,9 @@ use crate::{ssd_input::SsdCursorIcon, state::KylverState};
 use super::{
     cursor::push_software_cursor_item,
     decorations_quads::{DecorationSubquadSpec, push_decoration_subquad_item},
+    hdr_resolve::{OutputHdrFrameState, resolve_ime_parent_window_id},
     output_viewport::OutputSceneViewport,
-    quads::{clip_rect_with_uv, push_surface_tree_items, screen_pose},
+    quads::{clip_rect_with_uv, push_surface_tree_items_with_hdr, screen_pose},
     types::{
         OVERVIEW_FILTER_BAR_TOP_MARGIN, OVERVIEW_SCRIM_COLOR, OverviewCardRenderPlan,
         OverviewSectionRenderPlan, SyncedSurfaceBuffers, VISUAL_BELL_FLASH_MAX_ALPHA,
@@ -345,6 +346,7 @@ pub(super) fn emit_ime_popups_layer(
     items: &mut Vec<SceneItem<'_>>,
     state: &KylverState,
     viewport: &OutputSceneViewport,
+    hdr_ctx: &OutputHdrFrameState,
     synced_and_isolated: (&SyncedSurfaceBuffers, bool),
 ) {
     let (synced, isolating_window) = synced_and_isolated;
@@ -359,11 +361,13 @@ pub(super) fn emit_ime_popups_layer(
         state.ime.visible_popups()
     };
     for popup in ime_popups {
-        push_surface_tree_items(
+        let parent_win = resolve_ime_parent_window_id(state, &popup.surface);
+        push_surface_tree_items_with_hdr(
             items,
             popup.surface.wl_surface(),
             ((popup.origin.x, popup.origin.y), 1.0),
             synced,
+            (hdr_ctx, state, parent_win),
         );
     }
 }
@@ -373,6 +377,7 @@ pub(super) struct CursorAndDndEmitCtx<'a> {
     pub(super) state: &'a KylverState,
     pub(super) synced: &'a SyncedSurfaceBuffers,
     pub(super) viewport: &'a OutputSceneViewport,
+    pub(super) hdr_ctx: &'a OutputHdrFrameState,
     pub(super) software_cursor_metrics: Option<(u32, u32, i32, i32)>,
     pub(super) ssd_hover_cursor: SsdCursorIcon,
     pub(super) overview_active: bool,
@@ -403,7 +408,13 @@ fn try_emit_client_cursor(
         local_pointer.y.round() as i32 - hotspot.y,
     );
     let before = items.len();
-    push_surface_tree_items(items, cursor_surface, (origin, 1.0), ctx.synced);
+    push_surface_tree_items_with_hdr(
+        items,
+        cursor_surface,
+        (origin, 1.0),
+        ctx.synced,
+        (ctx.hdr_ctx, ctx.state, None),
+    );
     items.len() > before
 }
 
@@ -425,7 +436,13 @@ fn emit_dnd_icon_item(
         local_pointer.x.round() as i32 + dnd_icon.offset.x,
         local_pointer.y.round() as i32 + dnd_icon.offset.y,
     );
-    push_surface_tree_items(items, &dnd_icon.surface, (origin, 1.0), ctx.synced);
+    push_surface_tree_items_with_hdr(
+        items,
+        &dnd_icon.surface,
+        (origin, 1.0),
+        ctx.synced,
+        (ctx.hdr_ctx, ctx.state, None),
+    );
 }
 
 fn is_cursor_hidden_on_frame(ctx: &CursorAndDndEmitCtx<'_>, force_default: bool) -> bool {

@@ -2,8 +2,9 @@
 
 use kylver_core::{Rect, SessionLockPhase};
 use kylver_gpu::{
-    BlurPassStats, GpuError, ImportedClientTexture, MemfdPanelHost, PanelId, SceneFrame, SceneItem,
-    SceneLoadOp, SceneQuad, SceneResources, SceneTextureKey, VulkanHostContext,
+    BlurPassStats, GpuError, HdrOutputEncodePass, ImportedClientTexture, MemfdPanelHost,
+    OutputTargetEncoding, PanelId, SceneFrame, SceneItem, SceneLoadOp, SceneQuad, SceneResources,
+    SceneTextureKey, VulkanHostContext, logical_rect_to_physical_transformed,
 };
 use smithay::{
     input::pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
@@ -21,13 +22,15 @@ use crate::state::KylverState;
 use super::{
     StageBSceneHost,
     cursor::{push_software_cursor_item, scale_to_scale_120},
+    hdr_resolve::OutputHdrFrameState,
     output_viewport::{
         IntermediateResolveTarget, OutputSceneViewport, encode_intermediate_to_target_pass,
     },
     panels::{should_skip_rune_surface, sync_single_memfd_target},
-    quads::{push_surface_tree_items, screen_pose},
-    targets::PooledRenderTarget,
-    targets::submit_stage_b_commands,
+    quads::{push_surface_tree_items_with_hdr, screen_pose},
+    targets::{
+        PooledRenderTarget, submit_stage_b_commands, take_or_create_intermediate_target_fields,
+    },
     types::{
         OutputRenderTargetSpec, StageBFrameReport, StageBRenderOptions, StageBSubmitHooks,
         SyncedSurfaceBuffers,
@@ -44,6 +47,7 @@ pub(super) struct SpecialFrameTarget<'a> {
     pub(super) options: StageBRenderOptions,
     pub(super) hooks: StageBSubmitHooks<'a>,
     pub(super) hdr_scene_target: Option<&'a mut Option<PooledRenderTarget>>,
+    pub(super) is_offscreen_capture: bool,
 }
 
 fn active_lock_cursor_surface(
@@ -84,6 +88,7 @@ struct LockFrameItemsCtx<'a> {
 fn push_lock_cursor_items(
     items: &mut Vec<SceneItem<'_>>,
     state: &KylverState,
+    hdr_ctx: &OutputHdrFrameState,
     cursor_ctx: LockCursorEmitCtx<'_>,
     synced: &SyncedSurfaceBuffers,
 ) {
@@ -111,7 +116,13 @@ fn push_lock_cursor_items(
             local_pointer.y.round() as i32 - hotspot.y,
         );
         let before = items.len();
-        push_surface_tree_items(items, cursor_surface, (origin, 1.0), synced);
+        push_surface_tree_items_with_hdr(
+            items,
+            cursor_surface,
+            (origin, 1.0),
+            synced,
+            (hdr_ctx, state, None),
+        );
         if items.len() > before {
             return;
         }
@@ -212,23 +223,110 @@ impl StageBSceneHost {
         final_res
     }
 
+    pub(super) fn encode_special_hdr_resolve(
+        &mut self,
+        ctx_and_enc: (&VulkanHostContext, &mut wgpu::CommandEncoder),
+        hdr_and_vp: (&OutputHdrFrameState, &OutputSceneViewport, f32),
+        inter: &PooledRenderTarget,
+        target: &SpecialFrameTarget<'_>,
+    ) -> Result<usize, GpuError> {
+        let (ctx, encoder) = ctx_and_enc;
+        let (hdr_ctx, viewport, source_max_nits) = hdr_and_vp;
+        let mirror_lb_phys = viewport.mirror_letterbox.map(|lb| {
+            let phys = logical_rect_to_physical_transformed(
+                lb.dst_rect,
+                viewport.target_logical,
+                viewport.spec.physical_size,
+                viewport.effective_scale,
+                viewport.spec.transform,
+            );
+            [phys.x, phys.y, phys.width, phys.height]
+        });
+        let params = hdr_ctx.encode_params(
+            viewport.spec,
+            mirror_lb_phys,
+            viewport.spec.transform,
+            source_max_nits,
+        );
+        if self.hdr_output_pass.is_none() {
+            self.hdr_output_pass = Some(HdrOutputEncodePass::new(ctx)?);
+        }
+        let Some(pass) = self.hdr_output_pass.as_mut() else {
+            return Ok(0);
+        };
+        pass.begin_frame();
+        let encoded = pass.encode(
+            ctx,
+            encoder,
+            &inter.view,
+            target.view,
+            target.format,
+            &params,
+            None,
+        )?;
+        Ok(usize::from(encoded))
+    }
+
     fn encode_locked_passes(
         &mut self,
         panel_host_ref: &MemfdPanelHost,
         encoder: &mut wgpu::CommandEncoder,
         pass_ctx: (
             &OutputSceneViewport,
-            &SpecialFrameTarget<'_>,
+            &OutputHdrFrameState,
+            &mut SpecialFrameTarget<'_>,
             &[SceneItem<'_>],
         ),
     ) -> Result<(usize, bool), GpuError> {
-        let (viewport, target, pending_items) = pass_ctx;
+        let (viewport, hdr_ctx, target, pending_items) = pass_ctx;
         let ctx = panel_host_ref.context();
-        let use_intermediate =
-            viewport.mirror_letterbox.is_some() || viewport.active_color_matrix.is_some();
-        let taken_intermediate = use_intermediate.then(|| {
-            self.take_or_create_intermediate_target(ctx, viewport.scene_phys_size, target.format)
-        });
+        let (scene_format, use_intermediate, use_slot_hdr, taken_intermediate) =
+            if hdr_ctx.uses_hdr_scene {
+                let direct_linear = viewport.spec.target_encoding
+                    == OutputTargetEncoding::HdrLinearBt2020
+                    && viewport.mirror_letterbox.is_none()
+                    && target.format == wgpu::TextureFormat::Rgba16Float;
+                if direct_linear {
+                    (wgpu::TextureFormat::Rgba16Float, false, false, None)
+                } else if viewport.mirror_letterbox.is_none()
+                    && let Some(slot_opt) = target.hdr_scene_target.as_deref_mut()
+                {
+                    let taken = take_or_create_intermediate_target_fields(
+                        slot_opt,
+                        &mut self.next_target_generation,
+                        ctx,
+                        (
+                            viewport.scene_phys_size.0,
+                            viewport.scene_phys_size.1,
+                            wgpu::TextureFormat::Rgba16Float,
+                        ),
+                    );
+                    (wgpu::TextureFormat::Rgba16Float, false, true, Some(taken))
+                } else {
+                    let taken = take_or_create_intermediate_target_fields(
+                        &mut self.intermediate_target,
+                        &mut self.next_target_generation,
+                        ctx,
+                        (
+                            viewport.scene_phys_size.0,
+                            viewport.scene_phys_size.1,
+                            wgpu::TextureFormat::Rgba16Float,
+                        ),
+                    );
+                    (wgpu::TextureFormat::Rgba16Float, true, false, Some(taken))
+                }
+            } else {
+                let use_inter =
+                    viewport.mirror_letterbox.is_some() || viewport.active_color_matrix.is_some();
+                let taken = use_inter.then(|| {
+                    self.take_or_create_intermediate_target(
+                        ctx,
+                        viewport.scene_phys_size,
+                        target.format,
+                    )
+                });
+                (target.format, use_inter, false, taken)
+            };
         let active_view = taken_intermediate.as_ref().map_or(target.view, |t| &t.view);
 
         let frame = SceneFrame {
@@ -239,7 +337,7 @@ impl StageBSceneHost {
             output_transform: viewport.scene_transform,
             color_matrix: None,
             clear_color: LOCK_CLEAR_COLOR,
-            hdr_chrome: None,
+            hdr_chrome: hdr_ctx.frame_hdr_chrome(),
             items: pending_items,
         };
         let mut resources = SceneResources {
@@ -255,22 +353,42 @@ impl StageBSceneHost {
             ctx,
             encoder,
             active_view,
-            target.format,
+            scene_format,
             &frame,
             &mut resources,
             SceneLoadOp::Clear,
         );
         if let Err(err) = pass_res {
             if let Some(inter) = taken_intermediate {
-                self.intermediate_target = Some(inter);
+                if use_slot_hdr && let Some(slot_opt) = target.hdr_scene_target.as_deref_mut() {
+                    *slot_opt = Some(inter);
+                } else {
+                    self.intermediate_target = Some(inter);
+                }
             }
             return Err(err);
         }
 
         let mut scene_passes_encoded = 1_usize;
         if let Some(inter) = taken_intermediate {
-            self.resolve_locked_intermediate((ctx, encoder), (viewport, target), inter)?;
-            scene_passes_encoded += 1;
+            let resolve_res = if hdr_ctx.uses_hdr_scene {
+                let res = self.encode_special_hdr_resolve(
+                    (ctx, encoder),
+                    (hdr_ctx, viewport, hdr_ctx.capture_sdr_white_nits),
+                    &inter,
+                    target,
+                );
+                if use_slot_hdr && let Some(slot_opt) = target.hdr_scene_target.as_deref_mut() {
+                    *slot_opt = Some(inter);
+                } else {
+                    self.intermediate_target = Some(inter);
+                }
+                res
+            } else {
+                self.resolve_locked_intermediate((ctx, encoder), (viewport, target), inter)
+                    .map(|()| 1)
+            };
+            scene_passes_encoded += resolve_res?;
         }
         Ok((scene_passes_encoded, use_intermediate))
     }
@@ -279,6 +397,7 @@ impl StageBSceneHost {
         state: &'a KylverState,
         panel_host_ref: &MemfdPanelHost,
         viewport: &OutputSceneViewport,
+        hdr_ctx: &OutputHdrFrameState,
         lock_ctx: LockFrameItemsCtx<'_>,
     ) -> Vec<SceneItem<'a>> {
         let LockFrameItemsCtx {
@@ -304,7 +423,13 @@ impl StageBSceneHost {
                 });
             }
         } else if let Some(lock_wl) = committed_lock_surface {
-            push_surface_tree_items(&mut pending_items, lock_wl, ((0, 0), 1.0), synced);
+            push_surface_tree_items_with_hdr(
+                &mut pending_items,
+                lock_wl,
+                ((0, 0), 1.0),
+                synced,
+                (hdr_ctx, state, None),
+            );
         }
 
         let local_pointer = viewport.local_pointer(state.pointer_location);
@@ -314,6 +439,7 @@ impl StageBSceneHost {
             push_lock_cursor_items(
                 &mut pending_items,
                 state,
+                hdr_ctx,
                 LockCursorEmitCtx {
                     active_lock_client,
                     lock_cursor_surface,
@@ -408,13 +534,14 @@ impl StageBSceneHost {
         encoder: &mut wgpu::CommandEncoder,
         ctx_in: (
             &OutputSceneViewport,
-            &SpecialFrameTarget<'_>,
+            &OutputHdrFrameState,
+            &mut SpecialFrameTarget<'_>,
             Option<&WlSurface>,
             Option<PanelId>,
         ),
     ) -> Result<(SyncedSurfaceBuffers, usize, bool), GpuError> {
         let (state, panel_host_ref) = state_and_panels;
-        let (viewport, target, committed_lock_surface, lock_rune_panel_id) = ctx_in;
+        let (viewport, hdr_ctx, target, committed_lock_surface, lock_rune_panel_id) = ctx_in;
         let ctx = panel_host_ref.context();
         let active_lock_client = state.session_lock.active_client_id();
         let include_cursor = target.options.include_cursor;
@@ -442,6 +569,7 @@ impl StageBSceneHost {
             state,
             panel_host_ref,
             viewport,
+            hdr_ctx,
             LockFrameItemsCtx {
                 lock_rune_panel_id,
                 committed_lock_surface,
@@ -451,8 +579,11 @@ impl StageBSceneHost {
                 synced: &synced,
             },
         );
-        let (scene_passes_encoded, used_intermediate) =
-            self.encode_locked_passes(panel_host_ref, encoder, (viewport, target, &pending_items))?;
+        let (scene_passes_encoded, used_intermediate) = self.encode_locked_passes(
+            panel_host_ref,
+            encoder,
+            (viewport, hdr_ctx, target, &pending_items),
+        )?;
         Ok((synced, scene_passes_encoded, used_intermediate))
     }
 
@@ -460,7 +591,7 @@ impl StageBSceneHost {
         &mut self,
         state: &mut KylverState,
         panel_host: &mut MemfdPanelHost,
-        target: SpecialFrameTarget<'_>,
+        mut target: SpecialFrameTarget<'_>,
     ) -> Result<StageBFrameReport, GpuError> {
         let max_tex_dim = panel_host
             .context()
@@ -487,6 +618,7 @@ impl StageBSceneHost {
                 (&mut encoder, viewport.scene_output_id),
             )?;
 
+        let hdr_ctx = OutputHdrFrameState::resolve(state, target.spec, target.is_offscreen_capture);
         let panel_host_ref: &MemfdPanelHost = &*panel_host;
         let (synced, scene_passes_encoded, used_intermediate) = self
             .prepare_and_encode_locked_scene(
@@ -494,7 +626,8 @@ impl StageBSceneHost {
                 &mut encoder,
                 (
                     &viewport,
-                    &target,
+                    &hdr_ctx,
+                    &mut target,
                     committed_lock_surface.as_ref(),
                     lock_rune_panel_id,
                 ),

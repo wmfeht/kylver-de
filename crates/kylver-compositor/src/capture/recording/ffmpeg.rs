@@ -26,6 +26,30 @@ pub(super) fn probe_ffmpeg_encoder() -> String {
     "libx264".to_owned()
 }
 
+pub(super) fn probe_ffmpeg_hdr10_encoder() -> String {
+    let output = crate::rlimit::command("ffmpeg")
+        .args(["-hide_banner", "-encoders"])
+        .env_remove("WAYLAND_SOCKET")
+        .output();
+    let Ok(out) = output else {
+        return "libx265".to_owned();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    if text.contains("hevc_nvenc") && Path::new("/dev/nvidia0").exists() {
+        return "hevc_nvenc".to_owned();
+    }
+    if text.contains("hevc_vaapi") && Path::new("/dev/dri/renderD128").exists() {
+        return "hevc_vaapi".to_owned();
+    }
+    if text.contains("libx265") {
+        return "libx265".to_owned();
+    }
+    if text.contains("libsvtav1") {
+        return "libsvtav1".to_owned();
+    }
+    "libx265".to_owned()
+}
+
 fn resolve_default_pulse_monitor() -> Option<String> {
     let out = crate::rlimit::command("pactl")
         .args(["get-default-sink"])
@@ -49,6 +73,7 @@ pub(super) fn spawn_ffmpeg_recorder(recording: &super::ActiveRecording) -> Resul
         height,
         fps,
         audio,
+        is_hdr10,
         ref output_path,
         ref encoder,
         ..
@@ -59,6 +84,7 @@ pub(super) fn spawn_ffmpeg_recorder(recording: &super::ActiveRecording) -> Resul
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
+    let input_pix_fmt = if is_hdr10 { "rgba64le" } else { "rgba" };
     cmd.args([
         "-y",
         "-hide_banner",
@@ -67,7 +93,7 @@ pub(super) fn spawn_ffmpeg_recorder(recording: &super::ActiveRecording) -> Resul
         "-f",
         "rawvideo",
         "-pixel_format",
-        "rgba",
+        input_pix_fmt,
         "-video_size",
         &format!("{width}x{height}"),
         "-framerate",
@@ -77,7 +103,11 @@ pub(super) fn spawn_ffmpeg_recorder(recording: &super::ActiveRecording) -> Resul
     ]);
 
     audio_inputs(&mut cmd, audio);
-    video_codec(&mut cmd, encoder);
+    if is_hdr10 {
+        video_codec_hdr10(&mut cmd, encoder);
+    } else {
+        video_codec(&mut cmd, encoder);
+    }
     if audio != CaptureAudioMode::None {
         cmd.args(["-c:a", "aac", "-b:a", "192k"]);
     }
@@ -165,4 +195,83 @@ fn video_codec(cmd: &mut Command, encoder: &str) {
             ]);
         }
     }
+}
+
+fn video_codec_hdr10(cmd: &mut Command, encoder: &str) {
+    match encoder {
+        "hevc_nvenc" => {
+            cmd.args([
+                "-c:v",
+                "hevc_nvenc",
+                "-preset",
+                "p4",
+                "-tune",
+                "hq",
+                "-profile:v",
+                "main10",
+                "-pix_fmt",
+                "p010le",
+                "-rc",
+                "vbr",
+                "-cq",
+                "20",
+                "-tag:v",
+                "hvc1",
+            ]);
+        }
+        "hevc_vaapi" => {
+            cmd.args([
+                "-vaapi_device",
+                "/dev/dri/renderD128",
+                "-vf",
+                "format=p010le,hwupload",
+                "-c:v",
+                "hevc_vaapi",
+                "-profile:v",
+                "main10",
+                "-qp",
+                "22",
+                "-tag:v",
+                "hvc1",
+            ]);
+        }
+        "libsvtav1" => {
+            cmd.args([
+                "-c:v",
+                "libsvtav1",
+                "-preset",
+                "6",
+                "-crf",
+                "24",
+                "-pix_fmt",
+                "yuv420p10le",
+            ]);
+        }
+        _ => {
+            cmd.args([
+                "-c:v",
+                "libx265",
+                "-preset",
+                "medium",
+                "-crf",
+                "20",
+                "-pix_fmt",
+                "yuv420p10le",
+                "-x265-params",
+                "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+                "-tag:v",
+                "hvc1",
+            ]);
+        }
+    }
+    cmd.args([
+        "-color_primaries",
+        "bt2020",
+        "-color_trc",
+        "smpte2084",
+        "-colorspace",
+        "bt2020nc",
+        "-color_range",
+        "tv",
+    ]);
 }

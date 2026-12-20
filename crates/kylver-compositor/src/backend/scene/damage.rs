@@ -3,7 +3,7 @@
 use std::hash::{Hash as _, Hasher as _};
 
 use kylver_core::Rect;
-use kylver_gpu::{OutputTransform, PhysicalRect, SceneTextureKey};
+use kylver_gpu::{OutputTransform, PhysicalRect, QuadColorUniforms, SceneTextureKey};
 use kylver_ssd::RenderMode;
 use smithay::{
     backend::renderer::utils::{CommitCounter, with_renderer_surface_state},
@@ -49,6 +49,7 @@ pub(super) struct SurfaceDamageSpec<'a> {
     pub(super) uv_rect: Rect,
     pub(super) opacity: f32,
     pub(super) corner_radius_px: f32,
+    pub(super) color_uniforms: Option<QuadColorUniforms>,
 }
 
 pub(super) fn collect_surface_damage_since(
@@ -165,6 +166,13 @@ fn compute_surface_state_hash(spec: &SurfaceDamageSpec<'_>, surface_commit: Opti
     fnv1a_mix_u64(&mut state_hash, u64::from(resolved.is_opaque));
     fnv1a_mix_u64(&mut state_hash, u64::from(spec.opacity.to_bits()));
     fnv1a_mix_u64(&mut state_hash, u64::from(spec.corner_radius_px.to_bits()));
+    if let Some(raw_spb) = resolved.single_pixel_u32 {
+        fnv1a_mix_u64(&mut state_hash, 0x51B0_0001);
+        for c in raw_spb {
+            fnv1a_mix_u64(&mut state_hash, u64::from(c));
+        }
+    }
+    super::hdr_resolve::hash_quad_color_uniforms(&mut state_hash, spec.color_uniforms);
 
     // Double/triple-buffered Wayland DMA-BUF and `wl_shm` clients cycle `wl_buffer` IDs on every
     // frame while posting incremental sub-surface damage; only include `texture_key` in the
