@@ -493,6 +493,7 @@ fn mix_scene_item(
             pose,
             corner_radius_px,
             color,
+            ..
         } => {
             h.mix_u64(1);
             h.mix_pose(pose);

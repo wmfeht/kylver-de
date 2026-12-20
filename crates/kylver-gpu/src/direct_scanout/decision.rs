@@ -37,6 +37,9 @@ pub enum DirectScanoutFallbackReason {
     /// Session is currently locked (`ext-session-lock-v1`), forcing GPU compositing so pre-lock
     /// client framebuffers can never remain scanned out.
     SessionLocked,
+    /// Surface transfer function, primaries, limited range, or HDR profile transform requires GPU
+    /// compositing.
+    ColorSpaceOrHdrTransformRequiresComposite,
 }
 
 impl fmt::Display for DirectScanoutFallbackReason {
@@ -70,6 +73,9 @@ impl fmt::Display for DirectScanoutFallbackReason {
                 f.write_str("candidate requires explicit sync unavailable on this output")
             }
             Self::SessionLocked => f.write_str("session is locked"),
+            Self::ColorSpaceOrHdrTransformRequiresComposite => {
+                f.write_str("surface color space or HDR transform requires GPU compositing")
+            }
         }
     }
 }

@@ -237,6 +237,7 @@ impl StageBSceneHost {
             output_transform: viewport.scene_transform,
             color_matrix: None,
             clear_color: LOCK_CLEAR_COLOR,
+            hdr_chrome: None,
             items: pending_items,
         };
         let mut resources = SceneResources {

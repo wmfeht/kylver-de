@@ -162,6 +162,8 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                     pose: child_pose_sharing_pivot(&prep.pose, clipped),
                     corner_radius_px: 0.0,
                     color: self.pad_color,
+                    clip_rect: None,
+                    color_uniforms: None,
                 });
             }
         }
@@ -389,6 +391,8 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                 pose: child_pose_sharing_pivot(&prep.pose, scrim_rect),
                 corner_radius_px: prep.content_radius_px,
                 color: MODAL_PARENT_SCRIM_COLOR,
+                clip_rect: None,
+                color_uniforms: None,
             });
         }
     }
@@ -406,6 +410,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                 pose: prep.pose.clone(),
                 instances: &self.ssd_instances[ssd.start..ssd.end],
                 content_revision: Some(ssd.content_revision),
+                color_uniforms: None,
             }));
         } else if let Some(plan) = prep.deco_plan {
             self.push_window_deco_pass(items, plan.overlay, (prep.visual_rect, prep.pose.opacity));
@@ -427,6 +432,8 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                 pose: screen_pose(preview_rect, 1.0),
                 corner_radius_px: 0.0,
                 color: self.drop_preview_color,
+                clip_rect: None,
+                color_uniforms: None,
             });
             *drop_preview_emitted = true;
         }

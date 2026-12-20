@@ -213,6 +213,10 @@ fn evaluate_slot_scanout_decision(
         has_ctm_color_override: slot.has_ctm_color_override,
         supports_async_flip: slot.async_flip_capable(rt.async_flip_caps),
         tearing_policy: slot.tearing_policy,
+        hdr_enabled: false,
+        output_transfer: kylver_gpu::ScanoutTransfer::Sdr,
+        output_primaries: kylver_gpu::ScanoutPrimaries::Rec709,
+        has_output_hdr_shader_override: false,
     };
     evaluate_drm_multi_plane_scanout(MultiPlaneScanoutEvalInput {
         state: &rt.state,

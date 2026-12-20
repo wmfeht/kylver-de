@@ -174,6 +174,7 @@ impl StageBSceneHost {
             output_transform: cfg.viewport.scene_transform,
             color_matrix: None,
             clear_color: cfg.clear_color,
+            hdr_chrome: None,
             items: &state.pass_items,
         };
         let deco_external_views: Vec<(u64, ExternalTextureRef<'_>)> = self
@@ -221,6 +222,7 @@ impl StageBSceneHost {
             state.pass_items.push(SceneItem::PhysicalTexturedQuad {
                 texture: SceneTextureKey::CachedBackdrop(hit_quad.key),
                 phys_rect: hit_quad.phys_rect,
+                color_uniforms: None,
             });
             return Ok(());
         }
@@ -244,6 +246,7 @@ impl StageBSceneHost {
             state.pass_items.push(SceneItem::PhysicalTexturedQuad {
                 texture: SceneTextureKey::CachedBackdrop(quad.key),
                 phys_rect: quad.phys_rect,
+                color_uniforms: None,
             });
         } else {
             let _ = self

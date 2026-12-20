@@ -209,6 +209,8 @@ pub(super) fn emit_overview_backdrop_and_stage(
         pose: screen_pose(Rect::new(0.0, 0.0, src_logical_w, src_logical_h), 1.0),
         corner_radius_px: 0.0,
         color: OVERVIEW_SCRIM_COLOR,
+        clip_rect: None,
+        color_uniforms: None,
     });
     emit_overview_sections(items, ctx);
     emit_overview_card_frames(items, ctx);
@@ -282,6 +284,8 @@ fn emit_visual_bell_flash(items: &mut Vec<SceneItem<'_>>, ctx: &OverviewEmitCtx<
             pose: screen_pose(Rect::new(0.0, 0.0, w, h), 1.0),
             corner_radius_px: 0.0,
             color: [1.0, 1.0, 1.0, bell_alpha * VISUAL_BELL_FLASH_MAX_ALPHA],
+            clip_rect: None,
+            color_uniforms: None,
         });
     }
 }

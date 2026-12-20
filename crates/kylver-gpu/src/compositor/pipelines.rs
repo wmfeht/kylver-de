@@ -2,7 +2,9 @@
 
 use std::num::NonZeroU64;
 
-use super::draws::QuadUniforms;
+use super::hdr_output::HDR_OUTPUT_WGSL;
+use super::hdr_output::HdrOutputUniforms;
+use super::hdr_uniforms::HdrQuadUniforms;
 use super::{COLOR_MATRIX_WGSL, ColorMatrixUniforms, SCENE_WGSL};
 
 pub(super) struct ShaderSpec {
@@ -21,7 +23,7 @@ pub(super) struct ShaderSpec {
 
 pub(super) const SCENE: ShaderSpec = ShaderSpec {
     source: SCENE_WGSL,
-    size: size_of::<QuadUniforms>() as u64,
+    size: size_of::<HdrQuadUniforms>() as u64,
     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
     filter: wgpu::FilterMode::Linear,
     shader_label: "kylver-scene-wgsl",
@@ -45,6 +47,20 @@ pub(super) const COLOR_MATRIX: ShaderSpec = ShaderSpec {
     sampler_label: "kylver-color-matrix-nearest-sampler",
     slab_label: "kylver-color-matrix-uniform-slab",
     uniform_group_label: "kylver-color-matrix-uniform-bg",
+};
+
+pub(super) const HDR_OUTPUT: ShaderSpec = ShaderSpec {
+    source: HDR_OUTPUT_WGSL,
+    size: size_of::<HdrOutputUniforms>() as u64,
+    visibility: wgpu::ShaderStages::FRAGMENT,
+    filter: wgpu::FilterMode::Linear,
+    shader_label: "kylver-hdr-output-wgsl",
+    uniform_layout_label: "kylver-hdr-output-uniform-bgl",
+    texture_layout_label: "kylver-hdr-output-texture-bgl",
+    pipeline_layout_label: "kylver-hdr-output-pipeline-layout",
+    sampler_label: "kylver-hdr-output-linear-sampler",
+    slab_label: "kylver-hdr-output-uniform-slab",
+    uniform_group_label: "kylver-hdr-output-uniform-bg",
 };
 
 pub(super) struct PipelineBindings {
@@ -143,12 +159,23 @@ pub(super) enum PipelineKind {
     // Scissored clears replace even transparent pixels inside a Load pass.
     Clear,
     ColorMatrix,
+    HdrOutput,
 }
 
 impl PipelineBindings {
     pub(super) fn create_pipeline(
         &self,
         device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        kind: PipelineKind,
+    ) -> wgpu::RenderPipeline {
+        self.create_pipeline_with_shader(device, &self.shader, format, kind)
+    }
+
+    pub(super) fn create_pipeline_with_shader(
+        &self,
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
         format: wgpu::TextureFormat,
         kind: PipelineKind,
     ) -> wgpu::RenderPipeline {
@@ -162,6 +189,7 @@ impl PipelineBindings {
                 Some(wgpu::BlendState::REPLACE),
             ),
             PipelineKind::ColorMatrix => ("kylver-color-matrix-pipeline", None),
+            PipelineKind::HdrOutput => ("kylver-hdr-output-pipeline", None),
         };
         let (vs, fs, primitive) = match kind {
             PipelineKind::ColorMatrix => (
@@ -169,6 +197,7 @@ impl PipelineBindings {
                 "fs_color_matrix",
                 wgpu::PrimitiveState::default(),
             ),
+            PipelineKind::HdrOutput => ("vs_main", "fs_main", wgpu::PrimitiveState::default()),
             PipelineKind::Scene | PipelineKind::Clear => (
                 "vs_main",
                 "fs_main",
@@ -182,7 +211,7 @@ impl PipelineBindings {
             label: Some(label),
             layout: Some(&self.pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &self.shader,
+                module: shader,
                 entry_point: Some(vs),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 buffers: &[],
@@ -192,7 +221,7 @@ impl PipelineBindings {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
-                module: &self.shader,
+                module: shader,
                 entry_point: Some(fs),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
