@@ -81,8 +81,8 @@ flowchart LR
 See [docs/architecture/](docs/architecture/README.md) for detailed design documents and research findings:
 
 - [Workspace Architecture & Crate Layering](docs/architecture/workspace.md)
-- [ADR-001: Process Boundary, In-Compositor SSD, and `kylver_shell_v1`](docs/architecture/adr-001-shell-boundary-and-protocol.md)
-- [Embedding Rune Out-of-Process in a Smithay Compositor: Findings & Optimization Roadmap](docs/architecture/poc-rune-out-of-process.md)
+- [ADR-001: Process Boundary, In-Compositor SSD, and `kylver_shell_v1`](docs/architecture/decisions/adr-001-shell-boundary-and-protocol.md)
+- [Embedding Rune Out-of-Process in a Smithay Compositor: Findings & Optimization Roadmap](docs/architecture/decisions/poc-rune-out-of-process.md)
 
 ## Session Lifecycle & Shell Ownership
 

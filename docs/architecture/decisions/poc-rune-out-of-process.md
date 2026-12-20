@@ -1,7 +1,7 @@
 # Embedding Rune Out-of-Process in a Smithay Compositor: Findings & Optimization Roadmap
 
 - **Status:** Historical (PoC findings; production optimizations from §5 have shipped in `kylver-gpu`, `kylver-compositor`, and `kylver-shell`)
-- **Related:** [ADR-001: Shell Boundary & Protocol](./adr-001-shell-boundary-and-protocol.md), [Workspace Architecture](./workspace.md)
+- **Related:** [ADR-001: Shell Boundary & Protocol](./adr-001-shell-boundary-and-protocol.md), [Workspace Architecture](../workspace.md)
 
 This document summarizes the architectural findings, benchmark measurements, Vulkan/DRM interop lessons, and initial production optimization priorities from the `rune-smithay-poc` proof of concept.
 
