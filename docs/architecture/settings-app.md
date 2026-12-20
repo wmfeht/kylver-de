@@ -3,7 +3,7 @@
 - **Status:** Implemented (15-Page Grouped Control Center)
 - **Reference Implementation:** `../runeshell` (`crates/startmenu-app/src/settings/`, `crates/runeshell-core/src/settings_host.rs`)
 - **Target Scope:** `protocols/kylver-rune-surface-v1.xml`, `kylver-tokens`, `kylver-protocol`, `kylver-kit`, `kylver-luau`, `kylver-services`, `kylver-compositor`, `kylver-shell-core`, `kylver-shell-ui`, `kylverctl`, `crates/kylver-settings`, `data/kylver-settings.desktop`
-- **Related:** [Workspace Architecture](./workspace.md), [ADR-001: Shell Boundary & In-Compositor SSD](./adr-001-shell-boundary-and-protocol.md)
+- **Related:** [Workspace Architecture](./workspace.md), [ADR-001: Shell Boundary & In-Compositor SSD](./adr-001-shell-boundary-and-protocol.md), [Multi-Monitor Identity & Topology](./multi-monitor-identity-and-topology.md), [Window Rules & Transparency](./window-rules-and-transparency.md)
 
 ---
 
@@ -117,11 +117,12 @@ flowchart LR
         Single --> UI
     end
 
-    subgraph Disk["User Config (~/.config/kylver/ & ~/.config/autostart/)"]
-        ThemeToml["theme.toml + themes/*.toml"]
+    subgraph Disk["User Config (~/.config/kylver/, ~/.local/state/kylver/ & ~/.config/autostart/)"]
+        ThemeToml["theme.toml + themes/*.toml\n+ ~/.local/state/kylver/wallpapers.toml"]
         ShellToml["shell.toml"]
-        KeysToml["keybinds.toml"]
+        KeysToml["keybinds.toml · layouts.toml"]
         PinsToml["pins.toml"]
+        RulesDir["rules/*.toml"]
         HardwareToml["input.toml · monitors.toml · night_light.toml"]
         AutostartDir["$XDG_CONFIG_HOME/autostart/*.desktop"]
         LuauFiles["workflows/ · layouts/\ndecorations/ · extensions/"]
@@ -293,7 +294,7 @@ Fifteen left-rail navigation pages organized into **4 logical sections** (`NAV_G
 | **THEME** | Current theme | `82×30` 4-pill swatch + name + `"Edit theme.toml"` icon button | Live active theme | Read-only + Editor launch |
 | | Shell theme variant | Segmented buttons | Default / Darker / Lighter / Contrast, remembered per theme for shell surfaces, lock screen and Settings. App Sync uses the base palette and its own tone. | `shell.toml` `[theme_variants]`, e.g. `nord = "darker"` |
 | | Theme Library | Search (`190px`) + `All / Light / Dark` + scrollable swatch cards (`max_h: 296px`) | 6 built-in presets + `~/.config/kylver/themes/*.toml` + `/usr/share/kylver/themes/*.toml` | `theme.toml` `preset = "<slug>"` |
-| | Desktop wallpaper | Filename readout + fit mode (`Cover / Contain / Stretch / Center`) + `"Open Picker"` + `"Clear"` | `WallpaperFit` | `wallpapers.toml` via `WallpaperCommand` |
+| | Desktop wallpaper | Filename readout + fit mode (`Cover / Contain / Stretch / Center`) + *(planned `#294`)* mode toggle (`Same / Per-monitor / Span`) & target monitor selector + `"Open Picker"` + `"Clear"` | `WallpaperFit` | `~/.local/state/kylver/wallpapers.toml` (per-theme) via `WallpaperCommand` |
 | | Window decoration pack | `choice_menu` + `"Edit"` icon button | Discovered packs (`kylver.default`, `kylver.neon`, `kylver.minimal`, user packs) | `theme.toml` `decoration` / `DecorationCommand::Set` |
 | **TEXT** | Interface font | Searchable `FontPicker` | `Default` + installed system families | `theme.toml` `[typography] sans` |
 | | Monospace font | Searchable `FontPicker` | `Default` + installed system families | `theme.toml` `[typography] mono` |
@@ -311,6 +312,7 @@ Fifteen left-rail navigation pages organized into **4 logical sections** (`NAV_G
 | | Frosted glass *(indented)* | Switch | `bool` | `theme.toml` `[transparency] frosted_glass` |
 | | Backdrop blur *(indented)* | Slider + Field | `0–64 px`, step `1px` | `theme.toml` `[transparency] backdrop_blur` |
 | | Unfocused window multiplier *(indented)* | Slider + Field (snap `1.0×`) | `0.00–2.00×`, step `0.05` | `theme.toml` `[transparency] unfocused_multiplier` |
+| | Per-application transparency rules *(planned `#301`)* | Rule list & editor (opt-in only; unruled windows remain opaque) | `mode = "compositor" \| "native"`, active opacity, `unfocused_multiplier`, blur, `fullscreen_exempt` | `~/.config/kylver/rules/<id>.toml` (`[transparency]` section only; removes file when no sections remain) |
 | **EFFECTS & MOTION** | Element glow | Switch | `bool` | `theme.toml` `[effects] glow_enabled` |
 | | Apply to bar *(indented)* | Switch | `bool` | `theme.toml` `[effects] bar_glow` |
 | | Glow blur / spread *(indented)* | Sliders + Fields | Blur `0–48 px`, Spread `-12..24 px` | `theme.toml` `[effects] glow_*` |
@@ -443,10 +445,11 @@ Focused exclusively on **declarative key-chord rebinding** for built-in actions 
 | Section | Setting Row | Control | Range / Options | Persistence / IPC |
 | :--- | :--- | :--- | :--- | :--- |
 | **15s REVERT SAFETY BANNER** *(conditional)* | Unconfirmed display change guard | Live countdown banner (`"Keep these display settings? Reverting in Ns…"`) + `"Keep Changes"` + `"Revert Now"` buttons | `15 s` automatic revert (`DisplayRevertPending`), ticks at `1 s` even while unfocused | `MonitorCommand::Set` / `monitors.toml` |
-| **ARRANGEMENT** | Monitor layout canvas | Interactive `monitor_arrangement_canvas` with click selection, `24px` magnetic edge snap (`snap_monitor_position`), quick-align buttons, and staged `"Apply"` / `"Reset"` bar | All connected `OutputSummary` displays | `ControlRequest::Monitor` (`MonitorCommand::Set`) & `monitors.toml` |
+| **ARRANGEMENT** | Monitor layout canvas | Interactive `monitor_arrangement_canvas` with click selection, `24px` magnetic edge snap (`snap_monitor_position`), quick-align buttons, *(planned)* shared Layer-0 contiguous compaction (zero overlap, edge-connected, `(0, 0)` origin), and staged `"Apply"` / `"Reset"` bar | All connected `OutputSummary` displays matched via KWin-style identity cascade | `ControlRequest::Monitor` (`MonitorCommand::Set`) & `monitors.toml` (`[[monitors]]` + `[[setups]]`) |
 | **SELECTED DISPLAY** | Resolution & refresh rate, scale, rotation, mirror, enabled | Mode `choice_menu`, scale segmented/stepper (`scale_120`), rotation (`0° / 90° / 180° / 270°`), mirror selector, output toggle (guards last active output) | Staged in `display_draft_outputs`; applied atomically with 15s revert guard | `kylver` compositor IPC & `monitors.toml` |
 | **BRIGHTNESS** | Internal panel backlight & external monitor DDC/CI | Slider + numeric field (`1–100%` sysfs backlight; `0–100%` per-connector DDC/CI) | Auto-hides unavailable controls gracefully | Internal sysfs backlight via `kylver_services::monitor` in `LiveSettingsHost`; external DDC/CI via `kylver-shell` `"settings"` IPC (`monitors-brightness`, `monitor-set-brightness`) |
 | **NIGHT LIGHT & COLOR** | Night Light enable, mode, Kelvin temperature, schedule & transition | Switch, mode (`off / manual / schedule / solar`), Kelvin slider (`1700–6500 K`) with live swatch, schedule start/end & transition minutes | Live hardware CTM status badge | `kylver` compositor IPC & `night_light.toml` |
+| | Per-window HDR rules *(planned)* | Rule list & editor | Sparse SDR-to-HDR / native HDR patches | `~/.config/kylver/rules/<id>.toml` (`[hdr]` section only; migrates `hdr.toml` `[[window_rules]]`) |
 
 ### Page 8: Input (`input`)
 
@@ -534,6 +537,7 @@ Focused exclusively on **declarative key-chord rebinding** for built-in actions 
 | Standard keybind chords, resize step & lock-screen key allowlist | `keybinds.toml` | **Yes** (Keybinds page chord capture) | `"Edit keybinds.toml"` on About |
 | XKB keyboard layouts, pointer profile, touchpad DWT, cursor theme/size | `input.toml` | **Yes** (Input page) | `"Open input.toml"` on Input |
 | Multi-monitor layout, scale, rotation & Night Light Kelvin/schedule | `monitors.toml`, `night_light.toml` | **Yes** (Displays & Color page w/ 15s revert guard) | Atomic persistence via compositor IPC |
+| Per-window rules (placement, opt-in transparency, HDR) *(planned)* | `rules/*.toml` | **Yes** (distributed across Appearance, Displays & Color, Workspace pages; single file per rule) | Atomic section-only patch; removes file only when no sections remain |
 | XDG login autostart apps & system overrides | `$XDG_CONFIG_HOME/autostart/*.desktop` | **Yes** (Startup Apps page) | Sparse atomic `.desktop` files |
 | Extension enable/disable + simple scalar/list `settings_schema` | `shell.toml` + `manifest.toml` | **Yes** (Extensions page) | `"Edit .luau"` on every extension |
 | **Fancy keybind behavior / custom handlers / conditional logic** | `workflows/keybinds/keybinds.luau` | **No (Out of Scope)** | **1-click `"Open keybinds.luau in Editor"`** |
@@ -595,7 +599,7 @@ Pure data module in `kylver-luau`:
 All 15 UI pages interact exclusively through `Arc<dyn KylverSettingsHost>` (`LiveSettingsHost` in production, `InMemorySettingsHost` in offline headless tests). Rather than initializing duplicate `tokio`, D-Bus, NetworkManager, BlueZ, or PipeWire daemons in `kylver-settings`, `LiveSettingsHost` talks over `kylver.sock` to the compositor and `kylver-shell`'s `ServiceHub`, while performing local file/sysfs operations directly:
 
 - **Local Config, Autostart & Sysfs Backlight:**
-  - Atomic local TOML stores (`ThemeStore`, `ShellConfig`, `PinStore`, `KeybindOverrides`, `InputConfigStore`) paired with `ConfigWatcher` live reloads (`theme.toml`, `themes/*.toml`, `wallpapers.toml`, `shell.toml`, `keybinds.toml`, `pins.toml`, `input.toml`, `monitors.toml`, `night_light.toml`, and `$XDG_CONFIG_HOME/autostart/*.desktop`).
+  - Atomic local TOML stores (`ThemeStore`, `ShellConfig`, `PinStore`, `KeybindOverrides`, `InputConfigStore`) paired with `ConfigWatcher` live reloads (`theme.toml`, `themes/*.toml`, `~/.local/state/kylver/wallpapers.toml`, `shell.toml`, `keybinds.toml`, `layouts.toml`, `pins.toml`, `rules/*.toml`, `input.toml`, `monitors.toml`, `night_light.toml`, and `$XDG_CONFIG_HOME/autostart/*.desktop`).
   - **XDG Autostart (`kylver_services::autostart`):** `LiveSettingsHost` reads `/etc/xdg/autostart/` + `$XDG_CONFIG_HOME/autostart/` and writes atomic user `.desktop` files / sparse system overrides directly (no `autostart-*` IPC verbs on `ServiceHub`).
   - **Internal Panel Backlight (`kylver_services::monitor`):** `LiveSettingsHost` reads and writes sysfs laptop panel backlight directly via `read_backlight_status` / `set_backlight_percent`.
 - **Compositor IPC (`kylver.sock`):** Status, bar visibility, workspace layout, decoration packs, wallpaper fit/clear/picker, workflow/decoration reload, `MonitorCommand` multi-monitor apply/query, Night Light CTM & schedule apply, and input reload.

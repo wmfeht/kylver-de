@@ -2,7 +2,7 @@
 
 - **Status:** Proposed
 - **Scope:** `kylver-core`, `kylver-luau`, `kylver-ssd`, `kylver-gpu`, `kylver-protocol`, `kylver-services`, `kylver-shell`, `kylver-compositor`, `kylverctl`, `protocols/kylver-shell-v1.xml`, `workflows/keybinds/keybinds.luau`, `layouts/scroll/layout.luau`
-- **Related:** [Overview Filtering & Vertical Workspace Slide Animation](./overview-filtering-and-workspace-slide.md), [ADR-001: Shell Boundary & In-Compositor SSD](./adr-001-shell-boundary-and-protocol.md), [Workspace Architecture](./workspace.md)
+- **Related:** [Overview Filtering & Vertical Workspace Slide Animation](./overview-filtering-and-workspace-slide.md), [ADR-001: Shell Boundary & In-Compositor SSD](./adr-001-shell-boundary-and-protocol.md), [Workspace Architecture](./workspace.md), [Multi-Monitor Identity & Topology](./multi-monitor-identity-and-topology.md)
 
 ---
 
@@ -32,7 +32,7 @@ This document specifies a comprehensive redesign of `kylver-de`'s `Mod+O` overvi
 | **`Mod+O` toggle while active** | **Cancel back to origin:** Pressing `Mod+O` while already in overview cancels back to `origin_output`/`origin_workspace`/`origin_window` without rearranging `dwindle`/`master` slot `0`. |
 | **`Mod+S` & `Mod+W` in overview** | **`Mod+S`** toggles stash on the selected window card; **`Mod+W`** (plus `Delete` / middle-click) attempts to close the selected window (resuming first if frozen) while staying in overview. Keep-active exemptions combine automatic media/PipeWire/inhibitor/capture/multi-PID detection with a user-configurable `app_id` allowlist. |
 | **Vertical camera centering** | **Vertically center active workspace:** On open (unfiltered), the current workspace's section is centered vertically in the viewport (with earlier workspaces above and later workspaces + Stash below). Moving/swapping up or down glides the vertical camera to keep the focused section/row centered. |
-| **Multi-monitor scope** | **Global (all monitors):** `Mod+O` shows workspaces across all connected outputs (with a subtle monitor badge when `outputs.len() > 1`); `Enter` focuses that monitor+workspace, `Shift+Enter` pulls into the focused monitor's active workspace. |
+| **Multi-monitor scope (`#292`)** | **Global, grouped by workspace `n` (not by monitor):** `Mod+O` groups windows into `WORKSPACE 1`, `WORKSPACE 2`, …, `STASH` across all independent outputs. Within each `WORKSPACE k` group, windows on the **current (focused) monitor appear at the top/front**, followed by windows on other monitors (deterministic output order) with per-card monitor badges (`WS k · <output>`) when `outputs.len() > 1`. `Enter` focuses that monitor and switches it to workspace `k` (or switches all monitors to `k` in Linked mode); `Shift+Enter` pulls into the focused monitor's active workspace. |
 
 ### Non-Goals
 
@@ -202,33 +202,33 @@ In `kylver-compositor`, a window's last committed GPU texture (imported DMA-BUF 
 
 ### 3.1 Section Structure & Visual Anatomy
 
-Opening `Mod+O` enters a full-screen dimmed overview stage on the focused monitor displaying **all workspaces across all monitors**, vertically stacked into clearly segmented sections:
+Opening `Mod+O` enters a full-screen dimmed overview stage on the focused monitor displaying **all workspaces across all independent monitors**, vertically stacked into sections grouped by **workspace number (`WORKSPACE 1`, `WORKSPACE 2`, …, `STASH`)** — not grouped by monitor. Under per-monitor workspaces ([`#292`](https://github.com/wmfeht/kylver-de/issues/292)), windows sharing workspace index `k` across multiple monitors appear in the same `WORKSPACE k` group with the **current (focused) monitor's windows ordered at the top/front**, followed by other monitors' windows (in deterministic output order):
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
 │  [🔍 filter query...                                         3 / 12]       │  ← Filter HUD (shown when query non-empty)
 │                                                                            │
-│  WORKSPACE 1  (DP-1 • ACTIVE) ──────────────────────────────────────────── │  ← Section divider (matches reference image)
+│  WORKSPACE 1  (ACTIVE) ─────────────────────────────────────────────────── │  ← Section divider grouped by workspace n
 │  ┌──────────────┐   ┌──────────────┐   ┌──────────────┐   ┌──────────────┐ │
 │  │  ┌────────┐  │   │              │   │  ┌────────┐  │   │   ┌──────┐   │ │  ← Uniform square preview slots
-│  │  │  16:9  │  │   │    1:1       │   │  │  16:9  │  │   │   │ 9:16 │   │ │    (aspect-preserving contain,
-│  │  └────────┘  │   │              │   │  └────────┘  │   │   └──────┘   │ │     centered vertically & horizontally)
+│  │  │  16:9  │  │   │    1:1       │   │  │  16:9  │  │   │   │ 9:16 │   │ │    (focused monitor first,
+│  │  └────────┘  │   │              │   │  └────────┘  │   │   └──────┘   │ │     then other monitors)
 │  └──────────────┘   └──────────────┘   └──────────────┘   └──────────────┘ │
-│   [icon] Firefox     [icon] Foot        [icon] Code        [icon] Notes    │  ← Aligned underneath label pills
+│  Firefox · DP-1     Foot · DP-1        Code · DP-1        Notes · DP-2     │  ← Per-card monitor badge when >1 output
 │  ┌──────────────┐   ┌──────────────┐                                       │
 │  │  ┌────────┐  │   │  ┌────────┐  │                                       │  ← Wrapped row 2 for WS 1
 │  │  │  16:9  │  │   │  │  16:9  │  │                                       │
 │  │  └────────┘  │   │  └────────┘  │                                       │
 │  └──────────────┘   └──────────────┘                                       │
-│   [icon] Slack       [icon] Spotify                                        │
+│  Slack · DP-2       Spotify · DP-2                                         │
 │                                                                            │
-│  WORKSPACE 2  (DP-2) ───────────────────────────────────────────────────── │
+│  WORKSPACE 2 ───────────────────────────────────────────────────────────── │
 │  ┌──────────────┐   ┌──────────────┐                                       │
 │  │  ┌────────┐  │   │  ┌────────┐  │                                       │
 │  │  │  16:9  │  │   │  │  16:9  │  │                                       │
 │  │  └────────┘  │   │  └────────┘  │                                       │
 │  └──────────────┘   └──────────────┘                                       │
-│   [icon] Blender     [icon] GIMP                                           │
+│  Blender · DP-1     GIMP · DP-2                                            │
 │                                                                            │
 │  STASH ─────────────────────────────────────────────────────────────────── │  ← Always last (hidden when empty)
 │  ┌──────────────┐                                                          │
@@ -244,20 +244,20 @@ Opening `Mod+O` enters a full-screen dimmed overview stage on the focused monito
 
 Each section divider (shown in unfiltered browse mode) mirrors the reference aesthetic (`PINNED ──────────` without any collapse/uncollapse chevron):
 - **Left:** Uppercase tracked label (`11px`, weight `600`, letter-spacing `+0.08em`, `look.text_muted`, or `look.text_accent` for the active workspace):
-  - Single-monitor: `WORKSPACE 1`, `WORKSPACE 2`, ..., `STASH`.
-  - Active workspace suffix: subtle muted dot/pill `ACTIVE` (or accent tint on the label).
-  - Multi-monitor (`outputs.len() > 1`): append connector tag in muted text, e.g., `WORKSPACE 2 · DP-2`.
+  - `WORKSPACE 1`, `WORKSPACE 2`, ..., `STASH`.
+  - Active workspace suffix (focused monitor's active index): subtle muted dot/pill `ACTIVE` (or accent tint on the label).
+  - Multi-monitor (`outputs.len() > 1`): keep section headers grouped by workspace number and show the per-card monitor badge (`WS k · <output>`) on each card's label pill.
 - **Right:** A `1px` horizontal hairline divider (`look.border_subtle.alpha(0.55)`) stretching cleanly from `12px` after the label to the right edge of the grid container.
 - **No collapse/uncollapse button or chevron.**
 
 #### Unfiltered Workspace Inclusion & Ordering (Including Empty Desktop)
 
 1. **`Mod+O` always opens even when `0` windows exist** across all workspaces and Stash—removing the legacy empty-overview early return / auto-close guard—so the user can always view Stash or start typing to launch a ghost app card.
-2. Collect all 1-based workspace IDs that currently contain at least one non-stashed window, **plus** the focused monitor's active workspace (`origin_workspace`) even if it currently has `0` windows.
+2. Collect all 1-based workspace IDs that currently contain at least one non-stashed window on any independent monitor, **plus** the focused monitor's active workspace (`origin_workspace`) even if it currently has `0` windows.
 3. Sort workspace sections in **ascending numeric order** (`1, 2, 3, ...`).
 4. If `origin_workspace` is empty and no filter is active, render its section header (`WORKSPACE N · ACTIVE`) followed by a subtle compact inline empty-state strip (`"Empty workspace — type to search windows or launch an app"`).
 5. Append the `STASH` section at the very bottom **iff** `!stash_order.is_empty()`.
-6. Within each workspace section, order windows using `LayoutEngine::overview_order(ws, &input)` with fallback to `state.workspace_window_order(ws)`.
+6. Within each `WORKSPACE k` section, place windows from the **current (focused) monitor at the top/front**, followed by windows from other independent monitors in deterministic output order. Within each `(output, k)` slice, order windows using `LayoutEngine::overview_order(ws, &input)` with fallback to that output's workspace window order. Confirming (`Enter`) a window on another monitor focuses that monitor and switches it to workspace `k` (or switches all monitors to `k` in Linked mode).
 
 ### 3.2 Uniform Square Preview Cells & Wrapping Grid Geometry
 
