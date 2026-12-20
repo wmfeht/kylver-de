@@ -8,6 +8,7 @@
 - **Quarantined `unsafe`**: keep `unsafe` Rust rare, minimal, and isolated to dedicated FFI/GPU/buffer boundaries with `#[expect(unsafe_code, reason = "...")]` and `// SAFETY:` comments.
 - **Quality gates**: run `mise run check` before finishing. Run tests via `mise run test` (not bare `cargo test`) so they stay headless and isolated from the host Wayland/D-Bus session.
 - **License headers**: add `SPDX-License-Identifier: MIT` to all new source files (after `--!strict` in `.luau`, after the shebang in scripts).
+- **No plan identifiers**: never reference ephemeral plan labels (e.g., `Wave 1`, `Stage 1`, `Phase 2`, `WP-01`, `WI-3A`) in code, comments, or docs; only GitHub issue or PR references (e.g., `#123`) are permitted when tracking context is needed.
 
 ## CodeScene Code Health
 
