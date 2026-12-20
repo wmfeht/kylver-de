@@ -57,3 +57,7 @@ flowchart LR
   - **Terminals & CLI:** `kylver.ghostty` (`SIGUSR2`), `kylver.kitty` (`SIGUSR1`), `kylver.alacritty`, `kylver.foot`, `kylver.btop` (`SIGUSR2`), `kylver.tmux`, `kylver.opencode-cli`.
   - **Editors:** `kylver.neovim`, `kylver.zed`, `kylver.vscode`.
   - **Desktop apps:** `kylver.obsidian`, `kylver.opencode-desktop`, `kylver.strata`.
+
+## 5. Known Gaps to Revisit
+
+- **Theme & window decoration coupling:** Theme definitions and window decoration assignment are currently disjointed and slated for a dedicated cleanup pass. Built-in theme presets are compiled in Rust (`crates/kylver-tokens/src/presets.rs`, all defaulting to `kylver.default`) alongside TOML overrides (`data/themes/`, `~/.config/kylver/theme.toml`), while decoration packs live separately as Luau plugins (`decorations/`) referenced by a single `decoration` ID string. Per-theme decoration defaults, global user overrides, and shell-surface inheritance (`effects.shell_inherit_decorations`, `effects.bar_decoration_effects`, and `kylver-shell-ui::decoration_bridge`) lack a unified model for how themes declare, bundle, or override window and shell decorations when switching themes.
