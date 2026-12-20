@@ -21,15 +21,17 @@ pub mod scanout_target;
 pub use atlas_mirror::{ATLAS_PAGE_MAX_HEIGHT, ATLAS_PAGE_WIDTH, ATLAS_START_ROWS, MirrorAtlas};
 pub use backdrop_blur::{
     BackdropBlurPipeline, BackdropBlurRegion, BackdropCacheKey, BackdropContentFingerprint,
-    BlurPassStats, CachedBackdropQuad, MAX_BLUR_RADIUS_PX, MAX_SHADOW_RADIUS_PX,
+    BlurColorTarget, BlurPassStats, CachedBackdropQuad, MAX_BLUR_RADIUS_PX, MAX_SHADOW_RADIUS_PX,
     backdrop_blur_halo_px, compute_scissor_rect, logical_rect_to_physical_transformed,
 };
 pub use capture_readback::{
     AsyncCaptureReadback, CAPTURE_BLIT_WGSL, CaptureBlitPlan, CaptureBlitReport,
-    CaptureBlitStrategy, CaptureCropRect, CaptureDmabufFormat, CapturePixelFormat,
-    CaptureReadbackResult, CaptureSlotTicket, DEFAULT_CAPTURE_SLOT_COUNT, DmabufCaptureBlitter,
-    aligned_bytes_per_row, capture_dmabuf_formats_from_modifiers,
-    is_supported_capture_dmabuf_fourcc, select_capture_blit_plan, validate_capture_dmabuf_desc,
+    CaptureBlitStrategy, CaptureColorTransform, CaptureCropRect, CaptureDmabufFormat,
+    CapturePixelFormat, CaptureReadbackF16Result, CaptureReadbackResult, CaptureSlotTicket,
+    DEFAULT_CAPTURE_SLOT_COUNT, DmabufCaptureBlitter, HdrCaptureTonemapParams,
+    aligned_bytes_per_row, aligned_bytes_per_row_for_bpp, capture_dmabuf_formats_from_modifiers,
+    is_hdr_capture_dmabuf_fourcc, is_supported_capture_dmabuf_fourcc, select_capture_blit_plan,
+    validate_capture_dmabuf_desc,
 };
 pub use client_import::{
     ClientBufferId, ClientDmabufDesc, DEFAULT_SINGLE_PIXEL_CACHE_CAPACITY, DmabufImportCache,
@@ -39,12 +41,23 @@ pub use client_import::{
     record_foreign_queue_release,
 };
 pub use compositor::{
-    COLOR_MATRIX_WGSL, ColorMatrixPass, ColorMatrixUniforms, ExternalTextureRef, OutputNdcBasis,
-    PhysicalRect, RoundedClipRect, SCENE_WGSL, SceneCompositor, SceneCompositorStats, SceneFrame,
-    SceneItem, SceneLoadOp, SceneQuad, SceneQuadFlags, SceneResources, SceneTextureKey,
-    SsdDrawItem, compute_output_ndc_basis, f16_to_f32, hidpi_ssd_surface_size,
-    is_identity_color_matrix, readback_texture_rgb10a2, readback_texture_rgba,
-    readback_texture_rgba_f32, sanitize_scissor_rects, unpack_rgb10a2,
+    ALPHA_MODE_PREMULTIPLIED_ELECTRICAL, ALPHA_MODE_PREMULTIPLIED_OPTICAL, ALPHA_MODE_STRAIGHT,
+    COLOR_FLAG_ALPHA_MODE_MASK, COLOR_FLAG_HDR_PASSTHROUGH_UNCLIPPED, COLOR_FLAG_LIMITED_RANGE,
+    COLOR_FLAG_OUTPUT_IS_SDR, COLOR_FLAG_TARGET_IS_SRGB_FORMAT, COLOR_MATRIX_WGSL, ColorMatrixPass,
+    ColorMatrixUniforms, DEFAULT_EXT_LINEAR_PRIMARY_MAX_NITS, ExternalTextureRef, HDR_OUTPUT_WGSL,
+    HDR_TONE_MAP_BT2390_EETF, HDR_TONE_MAP_HARD_CLIP, HDR_TONE_MAP_PASSTHROUGH,
+    HDR_TONE_MAP_SPLINE_ROLLOFF, HdrOutputEncodeParams, HdrOutputEncodePass, HdrOutputUniforms,
+    HdrQuadUniforms, INPUT_KIND_DESKTOP_CHROME_SDR, INPUT_KIND_EXT_LINEAR, INPUT_KIND_HLG,
+    INPUT_KIND_LINEAR_BT2020_PASSTHROUGH, INPUT_KIND_PQ, INPUT_KIND_SDR, ITM_MODE_AUTO_HDR,
+    ITM_MODE_HIGHLIGHT_ROLLOUT, ITM_MODE_OFF, LIMITED_RANGE_8BIT_OFFSET, LIMITED_RANGE_8BIT_SCALE,
+    LIMITED_RANGE_10BIT_OFFSET, LIMITED_RANGE_10BIT_SCALE, OutputNdcBasis, OutputTargetEncoding,
+    PhysicalRect, QuadColorUniforms, RoundedClipRect, SCENE_HDR_WGSL, SCENE_WGSL, SDR_EOTF_GAMMA22,
+    SDR_EOTF_GAMMA24, SDR_EOTF_POWER, SDR_EOTF_SRGB_PIECEWISE, SceneCompositor,
+    SceneCompositorStats, SceneFrame, SceneItem, SceneLoadOp, ScenePipelineMode, SceneQuad,
+    SceneQuadFlags, SceneResources, SceneTextureKey, SsdDrawItem, compute_output_ndc_basis,
+    f16_to_f32, hidpi_ssd_surface_size, is_identity_color_matrix, linearize_clear_color,
+    readback_texture_rgb10a2, readback_texture_rgba, readback_texture_rgba_f32,
+    sanitize_scissor_rects, unpack_rgb10a2,
 };
 pub use decoration_host::{DecorationDrawOutput, DecorationRenderHost, DecorationSurfaceId};
 pub use device::{
@@ -54,9 +67,9 @@ pub use direct_scanout::{
     DirectScanoutDecision, DirectScanoutFallbackReason, DirectScanoutStats,
     HardwareCursorCandidate, HardwareCursorCaps, MultiPlaneScanoutDecision, OutputScanoutCaps,
     OutputTransform, OverlayBlocker, OverlayBlockerKind, OverlayPlaneAssignment, OverlayPlaneCaps,
-    OverlayPromotionCandidate, ScanoutCandidateSurface, ScanoutFormatModifier, TearingPolicy,
-    evaluate_direct_scanout, evaluate_hardware_cursor, evaluate_multi_plane_scanout,
-    fullscreen_tolerance_for_scale,
+    OverlayPromotionCandidate, ScanoutCandidateSurface, ScanoutFormatModifier, ScanoutPrimaries,
+    ScanoutTransfer, TearingPolicy, evaluate_direct_scanout, evaluate_hardware_cursor,
+    evaluate_multi_plane_scanout, fullscreen_tolerance_for_scale,
 };
 pub use dmabuf_bridge::{
     CaptureModifierCaps, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID,

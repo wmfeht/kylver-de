@@ -45,6 +45,7 @@ impl PendingScreenshot {
             rgba,
             width,
             height,
+            ..
         } = frame;
         let _ = thread::Builder::new()
             .name("kylver-png-encode".to_owned())

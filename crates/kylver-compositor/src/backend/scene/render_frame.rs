@@ -419,6 +419,8 @@ impl StageBSceneHost {
                 pose: screen_pose(preview_rect, 1.0),
                 corner_radius_px: 0.0,
                 color: prepared.colors.drop_preview_color,
+                clip_rect: None,
+                color_uniforms: None,
             });
         }
         emit_bell_and_overview_huds(&mut pending_items, &ov_ctx);

@@ -14,6 +14,7 @@ use std::fmt;
 
 use kylver_core::Rect;
 use kylver_protocol::shm_ring::PanelGlassSpec;
+use kylver_tokens::hdr::SdrEotfMode;
 use kylver_tokens::{Rgba, SurfaceEffectsTokens, TransparencyTokens};
 
 use crate::device::VulkanHostContext;
@@ -30,6 +31,25 @@ use cache::{CachedPanelBackdrop, CachedRegionSignature};
 pub use geometry::compute_scissor_rect;
 use geometry::{OutputGeometry, sanitize_output_scale};
 use resources::{ScratchTargets, SharedResources};
+
+/// Color-space encoding contract used by [`BackdropBlurPipeline`] when linearizing glass tints,
+/// shadow colors, and clamping bright background taps.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum BlurColorTarget {
+    /// Legacy SDR path: linearize sRGB tints/shadows only when `target_format.is_srgb()`, with no
+    /// HDR tap luminance ceiling.
+    #[default]
+    AutoFromFormat,
+    /// Linear optical BT.2020 `Rgba16Float` path (`1.0 = 1.0 cd/m²`): linearize tints/shadows
+    /// through `sdr_eotf` -> BT.2020 × `white_nits` without `[0, 1]` clamping, and clamp horizontal
+    /// blur taps to `1.5 * white_nits` so frosted glass stays legible over HDR highlights.
+    HdrLinearBt2020 {
+        /// Desktop chrome SDR reference white luminance in cd/m².
+        white_nits: f32,
+        /// Output default SDR decode curve matching desktop chrome.
+        sdr_eotf: SdrEotfMode,
+    },
+}
 
 /// Maps an axis-aligned rectangle `rect` from output-local logical coordinates (`0..logical_size`)
 /// into physical framebuffer coordinates (`0..phys_size`) under `output_scale` and `transform`.
@@ -360,6 +380,7 @@ pub struct BackdropBlurPipeline {
     scratch: Option<ScratchTargets>,
     shared: Option<SharedResources>,
     cached_panels: HashMap<BackdropCacheKey, CachedPanelBackdrop>,
+    color_target: BlurColorTarget,
     scratch_allocation_count: u64,
     cached_backdrop_allocation_count: u64,
 }
@@ -370,6 +391,7 @@ impl fmt::Debug for BackdropBlurPipeline {
             .field("has_shared_resources", &self.shared.is_some())
             .field("has_scratch_textures", &self.scratch.is_some())
             .field("scratch_dimensions", &self.scratch_dimensions())
+            .field("color_target", &self.color_target)
             .field("scratch_allocation_count", &self.scratch_allocation_count)
             .field("cached_panels", &self.cached_panels.len())
             .field(
@@ -394,9 +416,22 @@ impl BackdropBlurPipeline {
             scratch: None,
             shared: None,
             cached_panels: HashMap::new(),
+            color_target: BlurColorTarget::AutoFromFormat,
             scratch_allocation_count: 0,
             cached_backdrop_allocation_count: 0,
         }
+    }
+
+    /// Configures the [`BlurColorTarget`] applied to subsequent blur/shadow renders and cache
+    /// signature checks.
+    pub fn set_color_target(&mut self, target: BlurColorTarget) {
+        self.color_target = target;
+    }
+
+    /// Returns the currently configured [`BlurColorTarget`].
+    #[must_use]
+    pub const fn color_target(&self) -> BlurColorTarget {
+        self.color_target
     }
 
     /// Returns `true` if ping-pong scratch textures are currently allocated.
@@ -455,6 +490,7 @@ impl BackdropBlurPipeline {
             target_format,
             phys_region,
             content_fingerprint,
+            self.color_target,
         );
         self.matching_quad(key, sig)
     }

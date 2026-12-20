@@ -7,21 +7,28 @@ use crate::dmabuf_bridge::{
 };
 use crate::error::GpuError;
 use crate::format_table::{
-    ClientFormatInfo, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888, fourcc_to_client_format,
+    ClientFormatInfo, DRM_FORMAT_ABGR2101010, DRM_FORMAT_ABGR16161616F, DRM_FORMAT_XBGR8888,
+    DRM_FORMAT_XBGR2101010, DRM_FORMAT_XBGR16161616F, DRM_FORMAT_XRGB8888, fourcc_to_client_format,
 };
 use crate::scanout_target::ScanoutDmabufDesc;
 
-/// Supported 8-bit Linux DRM FourCC codes for zero-copy GPU-to-DMA-BUF capture blits in canonical
-/// advertisement order.
-const CAPTURE_DMABUF_FOURCCS: [u32; 4] = [
+/// Supported Linux DRM FourCC codes for zero-copy GPU-to-DMA-BUF capture blits in canonical
+/// advertisement order (8-bit SDR first so legacy clients default to SDR, followed by native
+/// 10-bit PQ `XB30`/`AB30` and FP16 `AB4H`/`XB4H`; strictly excludes `XR30`/`AR30`).
+const CAPTURE_DMABUF_FOURCCS: [u32; 8] = [
     DRM_FORMAT_ARGB8888,
     DRM_FORMAT_XRGB8888,
     DRM_FORMAT_ABGR8888,
     DRM_FORMAT_XBGR8888,
+    DRM_FORMAT_XBGR2101010,
+    DRM_FORMAT_ABGR2101010,
+    DRM_FORMAT_ABGR16161616F,
+    DRM_FORMAT_XBGR16161616F,
 ];
 
-/// Filters probed Vulkan [`DrmFormatModifier`] entries into the renderable 8-bit capture formats
-/// (`ARGB8888`, `XRGB8888`, `ABGR8888`, `XBGR8888`) suitable for [`super::DmabufCaptureBlitter`].
+/// Filters probed Vulkan [`DrmFormatModifier`] entries into the renderable capture formats
+/// (`ARGB8888`, `XRGB8888`, `ABGR8888`, `XBGR8888`, `XB30`, `AB30`, `AB4H`, `XB4H`) suitable for
+/// [`super::DmabufCaptureBlitter`].
 ///
 /// Returns an empty list whenever `supports_dmabuf_export` is `false` (for example on `llvmpipe`
 /// software Vulkan or headless fallback contexts), allowing callers to cleanly advertise `wl_shm`
@@ -67,14 +74,27 @@ fn renderable_modifiers(fourcc: u32, modifiers: &[DrmFormatModifier]) -> Vec<u64
     supported_mods
 }
 
-/// Returns `true` if `fourcc` is one of the 8-bit 4-channel capture formats supported by
-/// [`super::DmabufCaptureBlitter`] (`ARGB8888`, `XRGB8888`, `ABGR8888`, `XBGR8888`).
+/// Returns `true` if `fourcc` is one of the HDR capture DMA-BUF formats (`XB30`, `AB30`, `AB4H`,
+/// or `XB4H`). Strictly excludes `XR30` and `AR30`.
+#[must_use]
+pub const fn is_hdr_capture_dmabuf_fourcc(fourcc: u32) -> bool {
+    matches!(
+        fourcc,
+        DRM_FORMAT_XBGR2101010
+            | DRM_FORMAT_ABGR2101010
+            | DRM_FORMAT_ABGR16161616F
+            | DRM_FORMAT_XBGR16161616F
+    )
+}
+
+/// Returns `true` if `fourcc` is supported by [`super::DmabufCaptureBlitter`] (8-bit SDR
+/// `AR24`/`XR24`/`AB24`/`XB24` or HDR `XB30`/`AB30`/`AB4H`/`XB4H`; strictly excludes `XR30`/`AR30`).
 #[must_use]
 pub const fn is_supported_capture_dmabuf_fourcc(fourcc: u32) -> bool {
     matches!(
         fourcc,
         DRM_FORMAT_ARGB8888 | DRM_FORMAT_XRGB8888 | DRM_FORMAT_ABGR8888 | DRM_FORMAT_XBGR8888
-    )
+    ) || is_hdr_capture_dmabuf_fourcc(fourcc)
 }
 
 /// Validates a client-supplied destination [`ScanoutDmabufDesc`] against `crop` and

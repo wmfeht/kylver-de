@@ -186,6 +186,7 @@ pub(super) fn encode_intermediate_to_target_pass(
             output_transform: viewport.spec.transform,
             color_matrix: viewport.active_color_matrix,
             clear_color: [0.0, 0.0, 0.0, 1.0],
+            hdr_chrome: None,
             items: &blit_item,
         };
         return encode_intermediate_blit(compositor, (ctx, encoder), inter, (target, &blit_frame));

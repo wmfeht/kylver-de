@@ -111,12 +111,18 @@ impl StageBSceneHost {
         dst: &ScanoutDmabufDesc<'_>,
     ) -> Result<CaptureBlitReport, GpuError> {
         let crop = request.target.crop;
-        let blit = |host: &mut Self,
-                    panels: &MemfdPanelHost,
-                    (tex, fmt, size): CaptureTexture<'_>| {
-            host.dmabuf_capture_blitter
-                .blit_to_dmabuf(panels.context(), tex, fmt, size, crop, dst)
-        };
+        let blit =
+            |host: &mut Self, panels: &MemfdPanelHost, (tex, fmt, size): CaptureTexture<'_>| {
+                host.dmabuf_capture_blitter.blit_to_dmabuf(
+                    panels.context(),
+                    tex,
+                    fmt,
+                    size,
+                    crop,
+                    dst,
+                    None,
+                )
+            };
         let query = request.reuse_query();
         if let Some(src) = query.rendered_output
             && can_reuse_rendered_output_for_dmabuf(&query, dst.fourcc)

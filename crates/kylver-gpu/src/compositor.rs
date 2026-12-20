@@ -17,6 +17,8 @@ mod color_matrix;
 mod draws;
 mod geometry;
 mod gpu_state;
+mod hdr_output;
+mod hdr_uniforms;
 mod pass_encoder;
 mod pipelines;
 mod readback;
@@ -43,6 +45,23 @@ pub use color_matrix::{
     COLOR_MATRIX_WGSL, ColorMatrixPass, ColorMatrixUniforms, is_identity_color_matrix,
 };
 pub use geometry::{OutputNdcBasis, PhysicalRect, hidpi_ssd_surface_size, sanitize_scissor_rects};
+pub use hdr_output::{
+    HDR_OUTPUT_WGSL, HdrOutputEncodeParams, HdrOutputEncodePass, HdrOutputUniforms,
+    OutputTargetEncoding,
+};
+pub use hdr_uniforms::{
+    ALPHA_MODE_PREMULTIPLIED_ELECTRICAL, ALPHA_MODE_PREMULTIPLIED_OPTICAL, ALPHA_MODE_STRAIGHT,
+    COLOR_FLAG_ALPHA_MODE_MASK, COLOR_FLAG_HDR_PASSTHROUGH_UNCLIPPED, COLOR_FLAG_LIMITED_RANGE,
+    COLOR_FLAG_OUTPUT_IS_SDR, COLOR_FLAG_TARGET_IS_SRGB_FORMAT,
+    DEFAULT_EXT_LINEAR_PRIMARY_MAX_NITS, HDR_TONE_MAP_BT2390_EETF, HDR_TONE_MAP_HARD_CLIP,
+    HDR_TONE_MAP_PASSTHROUGH, HDR_TONE_MAP_SPLINE_ROLLOFF, HdrQuadUniforms,
+    INPUT_KIND_DESKTOP_CHROME_SDR, INPUT_KIND_EXT_LINEAR, INPUT_KIND_HLG,
+    INPUT_KIND_LINEAR_BT2020_PASSTHROUGH, INPUT_KIND_PQ, INPUT_KIND_SDR, ITM_MODE_AUTO_HDR,
+    ITM_MODE_HIGHLIGHT_ROLLOUT, ITM_MODE_OFF, LIMITED_RANGE_8BIT_OFFSET, LIMITED_RANGE_8BIT_SCALE,
+    LIMITED_RANGE_10BIT_OFFSET, LIMITED_RANGE_10BIT_SCALE, QuadColorUniforms, SDR_EOTF_GAMMA22,
+    SDR_EOTF_GAMMA24, SDR_EOTF_POWER, SDR_EOTF_SRGB_PIECEWISE, ScenePipelineMode,
+    linearize_clear_color,
+};
 pub use readback::{
     f16_to_f32, readback_texture_rgb10a2, readback_texture_rgba, readback_texture_rgba_f32,
     unpack_rgb10a2,
@@ -54,6 +73,9 @@ pub use scene::{
 
 /// WGSL source for the unified textured + solid-fill scene compositor shader.
 pub const SCENE_WGSL: &str = include_str!("shaders/scene.wgsl");
+
+/// WGSL source for the linear optical BT.2020 HDR and color-managed SDR scene shader.
+pub const SCENE_HDR_WGSL: &str = include_str!("shaders/scene_hdr.wgsl");
 
 struct PassTarget<'a> {
     ctx: &'a VulkanHostContext,
