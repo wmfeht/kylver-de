@@ -239,3 +239,23 @@ fn bars_remounted_after_hotplug_drop_stale_configured_geometry() {
     )));
     assert_eq!(bar_output(&host), (1920.0, 1080.0, 1.0));
 }
+
+#[test]
+fn late_global_remove_preserves_replacement_outputs_configured_geometry() {
+    let (mut host, _) = new_test_host(DisplayCutouts::empty());
+    host.handle_output_change(OutputChangeEvent::Added(integer_scale_estimate()));
+    // Replacement global appears and is configured before the old global is removed.
+    host.handle_output_change(OutputChangeEvent::Added(OutputInfo::new(
+        8, "HDMI-A-1", 1920.0, 1080.0, 2.0, 120_000,
+    )));
+    configure_hdmi_at_1_5x(&mut host);
+    host.handle_output_change(OutputChangeEvent::Removed {
+        global_name: 7,
+        connector_name: "HDMI-A-1".into(),
+    });
+    host.handle_output_change(OutputChangeEvent::Updated(OutputInfo::new(
+        8, "HDMI-A-1", 1920.0, 1080.0, 2.0, 120_000,
+    )));
+    let table = host.outputs.get(&8).expect("replacement output");
+    assert_eq!((table.logical_width, table.scale), (2560.0, 1.5));
+}

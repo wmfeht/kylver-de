@@ -58,7 +58,13 @@ impl<T: HostTransport> HostRuntime<T> {
                 global_name,
                 connector_name,
             } => {
-                self.configured_geometry.remove(&connector_name);
+                let still_present = self
+                    .outputs
+                    .iter()
+                    .any(|(&id, info)| id != global_name && info.connector_name == connector_name);
+                if !still_present {
+                    self.configured_geometry.remove(&connector_name);
+                }
                 self.remove_output(global_name, &connector_name);
             }
         }
