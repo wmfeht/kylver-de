@@ -38,9 +38,10 @@ use super::{
     },
     dpms_lid::{
         DrmPowerKeyAction, classify_drm_power_key_action, handle_lid_switch_toggle,
-        sync_core_dpms_mode, wake_drm_slots,
+        should_reprobe_empty_outputs_on_input, sync_core_dpms_mode, wake_drm_slots,
     },
-    runtime::DrmRuntime,
+    outputs_reconcile::reconcile_drm_outputs,
+    runtime::{DrmOutputSlot, DrmRuntime},
 };
 use crate::{
     dpms::{InputWakeKind, classify_evdev_key_wake},
@@ -365,7 +366,13 @@ pub(super) fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputIn
     }
 
     let (woke_dpms, swallowed) = process_dpms_wake_and_swallow(rt, wake_kind, key_info, now);
-    if swallowed || try_intercept_ssd_button_event(rt, &event) {
+    if swallowed {
+        if woke_dpms {
+            rt.state.notify_user_activity(now);
+        }
+        return;
+    }
+    if try_intercept_ssd_button_event(rt, &event) {
         return;
     }
 
@@ -517,6 +524,23 @@ fn process_dpms_wake_and_swallow(
     if rt.dpms.should_wake_on_input(wake_kind) {
         woke_dpms = wake_drm_slots(rt, Some(wake_kind), None, now);
         if woke_dpms {
+            sync_core_dpms_mode(rt, DpmsMode::On);
+        }
+    }
+    if !woke_dpms
+        && should_reprobe_empty_outputs_on_input(
+            rt.session_active,
+            rt.outputs.is_empty(),
+            wake_kind,
+            rt.last_empty_output_reprobe,
+            now,
+        )
+    {
+        rt.last_empty_output_reprobe = Some(now);
+        reconcile_drm_outputs(rt, true);
+        if rt.outputs.values().any(DrmOutputSlot::is_active) {
+            woke_dpms = true;
+            rt.dpms.record_wake(now, rt.state.core.is_locked());
             sync_core_dpms_mode(rt, DpmsMode::On);
         }
     }

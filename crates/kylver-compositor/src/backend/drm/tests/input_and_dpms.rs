@@ -546,3 +546,91 @@ fn keyboard_led_tracker_flushes_reapplies_on_resume_and_removes_devices() {
         )
     );
 }
+
+#[test]
+fn sleep_resume_and_reconcile_dpms_sync_policies_cover_all_combinations() {
+    assert_eq!(
+        (
+            should_reconcile_and_restore_on_sleep_resume(false, false),
+            should_reconcile_and_restore_on_sleep_resume(false, true),
+            should_reconcile_and_restore_on_sleep_resume(true, false),
+            should_reconcile_and_restore_on_sleep_resume(true, true),
+        ),
+        (false, false, false, true)
+    );
+
+    let cases = [
+        (false, false, false, false),
+        (false, true, false, false),
+        (true, false, false, false),
+        (true, true, true, false),
+        (true, true, false, true),
+    ];
+    for (activated, any_active, core_on, expected) in cases {
+        assert_eq!(
+            should_sync_core_dpms_on_after_reconcile(activated, any_active, core_on),
+            expected,
+            "activated={activated} any_active={any_active} core_on={core_on}"
+        );
+    }
+}
+
+#[test]
+fn empty_output_input_reprobe_gates_on_session_wake_kind_and_cooldown() {
+    use crate::dpms::InputWakeKind;
+
+    let t0 = Instant::now();
+    // Inactive session, non-empty outputs, or non-wake events never reprobe.
+    assert!(!should_reprobe_empty_outputs_on_input(
+        false,
+        true,
+        InputWakeKind::Keyboard,
+        None,
+        t0,
+    ));
+    assert!(!should_reprobe_empty_outputs_on_input(
+        true,
+        false,
+        InputWakeKind::Keyboard,
+        None,
+        t0,
+    ));
+    for ignored in [
+        InputWakeKind::PowerOffKey,
+        InputWakeKind::LidClose,
+        InputWakeKind::Other,
+    ] {
+        assert!(!should_reprobe_empty_outputs_on_input(
+            true, true, ignored, None, t0
+        ));
+    }
+
+    // Wake-eligible inputs trigger immediately when no previous probe exists, then respect cooldown.
+    for wake in [
+        InputWakeKind::Keyboard,
+        InputWakeKind::Pointer,
+        InputWakeKind::Touch,
+        InputWakeKind::Tablet,
+        InputWakeKind::LidOpen,
+    ] {
+        assert!(should_reprobe_empty_outputs_on_input(
+            true, true, wake, None, t0
+        ));
+    }
+    let before_cooldown = t0 + EMPTY_OUTPUT_REPROBE_COOLDOWN - Duration::from_millis(1);
+    let at_cooldown = t0 + EMPTY_OUTPUT_REPROBE_COOLDOWN;
+    assert!(!should_reprobe_empty_outputs_on_input(
+        true,
+        true,
+        InputWakeKind::Keyboard,
+        Some(t0),
+        before_cooldown,
+    ));
+    assert!(should_reprobe_empty_outputs_on_input(
+        true,
+        true,
+        InputWakeKind::Keyboard,
+        Some(t0),
+        at_cooldown,
+    ));
+}

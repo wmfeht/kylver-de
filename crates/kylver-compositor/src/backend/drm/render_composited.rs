@@ -746,6 +746,7 @@ fn submit_and_finalize_dmabuf_slot(
             match err {
                 super::hdr::commit::HdrPlaneCommitError::Busy => CompositedFrameError::Busy,
                 super::hdr::commit::HdrPlaneCommitError::Failed(msg) => {
+                    slot.escalate_modeset_after_kms_error();
                     CompositedFrameError::RetryLater(format!(
                         "DRM HDR commit failed for composited GBM frame: {msg}"
                     ))
@@ -760,6 +761,7 @@ fn submit_and_finalize_dmabuf_slot(
             if is_drm_error_busy(&err) {
                 CompositedFrameError::Busy
             } else {
+                slot.escalate_modeset_after_kms_error();
                 CompositedFrameError::RetryLater(format!(
                     "DRM commit/page_flip failed for composited GBM frame: {err}"
                 ))

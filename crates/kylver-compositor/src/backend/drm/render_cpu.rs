@@ -371,6 +371,7 @@ fn submit_cpu_fallback_to_kms(
             return Ok(());
         }
         Err(err) => {
+            slot.escalate_modeset_after_kms_error();
             return Err(GpuError::ScanoutTarget(format!(
                 "DRM commit/page_flip failed for CPU fallback: {err}"
             )));

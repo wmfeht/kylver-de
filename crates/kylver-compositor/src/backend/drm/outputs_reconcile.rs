@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::Context;
-use kylver_core::{OutputId, Size};
+use kylver_core::{DpmsMode, OutputId, Size};
 use kylver_gpu::{
     BackdropBlurPipeline, DirectScanoutStats, OutputTransform, OverlayPlaneCaps, PanelId,
     ScanoutCpuFallback, ScanoutSwapchain, TearingPolicy, VulkanHostContext,
@@ -24,7 +24,7 @@ use smithay::{
     },
     reexports::drm::control::{Mode, connector, crtc, plane, property},
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::{
     buffers::CpuDumbRing,
@@ -35,7 +35,10 @@ use super::{
     cursor_hw::{DrmHardwareCursor, DrmHardwareCursorConfig},
     cursor_plan::DrmCursorPlaneAtomicProps,
     cursor_sync::sync_all_hw_cursors,
-    dpms_lid::{has_enabled_external_display, power_off_drm_slots},
+    dpms_lid::{
+        has_enabled_external_display, power_off_drm_slots,
+        should_sync_core_dpms_on_after_reconcile, sync_core_dpms_mode,
+    },
     formats::{
         collect_primary_plane_formats, extract_overlay_planes, negotiate_scanout_format,
         negotiate_scanout_format_for_hdr, query_plane_supported_transforms,
@@ -390,7 +393,19 @@ pub(super) fn create_drm_output_slot(
             )
         })?;
     let controllers = probe_slot_controllers(&devices, &drm_surface, &spec);
-    Ok(assemble_drm_output_slot(spec, drm_surface, controllers))
+    let slot = assemble_drm_output_slot(spec, drm_surface, controllers);
+    if let Err(err) = slot
+        .dpms_prop
+        .set_power(devices.drm, slot.connector, OutputPowerState::On)
+    {
+        debug!(
+            output_id = ?slot.output_id,
+            connector = %slot.name,
+            error = %err,
+            "best-effort DRM connector DPMS=On property update failed on slot creation"
+        );
+    }
+    Ok(slot)
 }
 
 fn assemble_drm_output_slot(
@@ -533,10 +548,10 @@ pub(super) fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
     teardown_disconnected_outputs(rt, &connected_by_handle);
     refresh_existing_connected_slots(rt, &connected_by_handle);
     refresh_existing_overflow_connectors(rt, &connected_by_handle);
-    reconcile_disabled_slots(rt, &connected_by_handle, &allocated_map);
-    promote_overflow_connectors(rt, &connected_by_handle, &allocated_map);
-    initialize_new_connectors(rt, &discovered, &allocated_map);
-    finalize_reconciled_outputs(rt, force_probe);
+    let rescued_any = reconcile_disabled_slots(rt, &connected_by_handle, &allocated_map);
+    let promoted_any = promote_overflow_connectors(rt, &connected_by_handle, &allocated_map);
+    let attached_any = initialize_new_connectors(rt, &discovered, &allocated_map);
+    finalize_reconciled_outputs(rt, force_probe, rescued_any || promoted_any || attached_any);
 }
 
 fn compute_reconcile_crtc_allocations(
@@ -1102,14 +1117,16 @@ fn reconcile_disabled_slots(
     rt: &mut DrmRuntime,
     connected_by_handle: &HashMap<connector::Handle, &DiscoveredConnector>,
     allocated_map: &HashMap<connector::Handle, crtc::Handle>,
-) {
+) -> bool {
     let (demote, rescue) = classify_all_disabled_slots(rt, connected_by_handle, allocated_map);
     for (slot_id, disc) in demote {
         demote_disabled_slot_to_overflow(rt, slot_id, disc);
     }
+    let rescued_any = !rescue.is_empty();
     for slot_id in rescue {
         rescue_disabled_slot_in_place(rt, slot_id);
     }
+    rescued_any
 }
 
 fn classify_all_disabled_slots(
@@ -1342,7 +1359,7 @@ fn promote_overflow_connectors(
     rt: &mut DrmRuntime,
     connected_by_handle: &HashMap<connector::Handle, &DiscoveredConnector>,
     allocated_map: &HashMap<connector::Handle, crtc::Handle>,
-) {
+) -> bool {
     let promotable: Vec<(OutputId, crtc::Handle, DiscoveredConnector)> = rt
         .overflow_connectors
         .iter()
@@ -1352,9 +1369,11 @@ fn promote_overflow_connectors(
             Some((output_id, crtc_handle, disc.clone()))
         })
         .collect();
+    let mut promoted_any = false;
     for (output_id, crtc_handle, disc) in promotable {
-        promote_single_overflow_connector(rt, output_id, crtc_handle, &disc);
+        promoted_any |= promote_single_overflow_connector(rt, output_id, crtc_handle, &disc);
     }
+    promoted_any
 }
 
 fn promote_single_overflow_connector(
@@ -1362,7 +1381,7 @@ fn promote_single_overflow_connector(
     output_id: OutputId,
     crtc_handle: crtc::Handle,
     disc: &DiscoveredConnector,
-) {
+) -> bool {
     let mut defs = resolve_connector_defaults(rt, disc);
     // Preserve live `OutputRegistry` fields (e.g. unconfirmed HDR enable or deferred mode change).
     if let Some(live) = rt.state.outputs.get(output_id).map(|m| &m.info) {
@@ -1447,6 +1466,7 @@ fn promote_single_overflow_connector(
                 ?crtc_handle,
                 "promoted previously CRTC-starved DRM display onto newly available CRTC"
             );
+            true
         }
         Err(err) => {
             warn!(
@@ -1456,6 +1476,7 @@ fn promote_single_overflow_connector(
                 error = %err,
                 "failed to promote overflow DRM connector onto free CRTC"
             );
+            false
         }
     }
 }
@@ -1464,7 +1485,7 @@ fn initialize_new_connectors(
     rt: &mut DrmRuntime,
     discovered: &[DiscoveredConnector],
     allocated_map: &HashMap<connector::Handle, crtc::Handle>,
-) {
+) -> bool {
     let known_connectors: HashSet<connector::Handle> = rt
         .outputs
         .values()
@@ -1472,13 +1493,14 @@ fn initialize_new_connectors(
         .chain(rt.overflow_connectors.values().map(|d| d.connector))
         .collect();
 
+    let mut attached_any = false;
     for disc in discovered {
         if known_connectors.contains(&disc.connector) {
             continue;
         }
         let defs = resolve_connector_defaults(rt, disc);
         if let Some(&crtc_handle) = allocated_map.get(&disc.connector) {
-            attach_new_active_connector(rt, disc, crtc_handle, &defs);
+            attached_any |= attach_new_active_connector(rt, disc, crtc_handle, &defs);
         } else {
             register_new_overflow_connector(
                 rt,
@@ -1488,6 +1510,7 @@ fn initialize_new_connectors(
             );
         }
     }
+    attached_any
 }
 
 fn attach_new_active_connector(
@@ -1495,7 +1518,7 @@ fn attach_new_active_connector(
     disc: &DiscoveredConnector,
     crtc_handle: crtc::Handle,
     defs: &ResolvedConnectorDefaults,
-) {
+) -> bool {
     let summary = build_output_summary_for_connector(
         disc,
         summary_spec_from_defaults(defs, true, rt.outputs.is_empty()),
@@ -1526,6 +1549,7 @@ fn attach_new_active_connector(
     match slot_res {
         Ok(slot) => {
             finish_hotplugged_slot(rt, (defs.x, defs.y), defs.force_hdr_capable, slot);
+            true
         }
         Err(err) => {
             warn!(
@@ -1536,6 +1560,7 @@ fn attach_new_active_connector(
                 "failed to initialize hotplugged DRM output; leaving disabled"
             );
             disable_failed_hotplug_output(rt, output_id, disc);
+            false
         }
     }
 }
@@ -1629,9 +1654,19 @@ fn register_new_overflow_connector(
     rt.overflow_connectors.insert(output_id, disc.clone());
 }
 
-fn finalize_reconciled_outputs(rt: &mut DrmRuntime, force_probe: bool) {
+fn finalize_reconciled_outputs(rt: &mut DrmRuntime, force_probe: bool, activated_any_slot: bool) {
+    if !rt.outputs.is_empty() {
+        rt.last_empty_output_reprobe = None;
+    }
     sync_reconciled_slot_dpms_and_mirrors(rt);
     apply_reconciled_clamshell_policy(rt, force_probe);
+    if should_sync_core_dpms_on_after_reconcile(
+        activated_any_slot,
+        rt.outputs.values().any(DrmOutputSlot::is_active),
+        rt.state.core.is_dpms_on(),
+    ) {
+        sync_core_dpms_mode(rt, DpmsMode::On);
+    }
     refresh_drm_validator_snapshot(rt);
     rt.state.pointer_location = rt.state.clamp_pointer(rt.state.pointer_location);
     rt.state.sync_cursor_output_membership();

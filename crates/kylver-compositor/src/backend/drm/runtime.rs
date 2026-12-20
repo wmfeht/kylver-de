@@ -434,6 +434,16 @@ impl DrmOutputSlot {
     pub(super) fn desired_vrr(&self, state: &KylverState) -> bool {
         self.vrr.desired_enabled(self.vrr_evaluation_context(state))
     }
+
+    /// Re-arms a blocking `ALLOW_MODESET` retry (and unified HDR modeset when in HDR) after a
+    /// non-`EBUSY` KMS commit/page-flip rejection so a dropped CRTC state never leaves an output
+    /// stuck black.
+    pub(super) const fn escalate_modeset_after_kms_error(&mut self) {
+        self.first_frame = true;
+        if self.hdr_enabled {
+            self.hdr_needs_modeset_commit = true;
+        }
+    }
 }
 
 /// Tracks per-turn non-blocking `wgpu::Device::poll(wgpu::PollType::Poll)` maintenance state on
@@ -711,6 +721,9 @@ pub(super) struct DrmRuntime {
     pub(super) last_inactive_frame_cb: Instant,
     /// Fallback recovery timer armed when `change_vt()` succeeds while active HDR slots were reset.
     pub(super) vt_switch_hdr_recovery_deadline: Option<Instant>,
+    /// Last monotonic instant when user input triggered a full DRM connector re-probe because zero
+    /// output slots were registered.
+    pub(super) last_empty_output_reprobe: Option<Instant>,
     /// Shared live snapshot read by the installed synchronous `OutputConfigValidator`.
     pub(super) validator_snapshot: Option<SharedDrmValidatorSnapshot>,
 }

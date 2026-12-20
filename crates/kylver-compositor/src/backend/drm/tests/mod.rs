@@ -51,8 +51,10 @@ use super::{
         DrmAsyncFlipAttemptArgs, can_attempt_drm_async_flip, should_blacklist_async_flip_format,
     },
     dpms_lid::{
-        DrmPowerKeyAction, classify_drm_power_key_action, compute_drm_wait_timeout,
-        compute_locked_frame_submitted, promote_locked_frame_on_vblank, should_lock_on_vt_return,
+        DrmPowerKeyAction, EMPTY_OUTPUT_REPROBE_COOLDOWN, classify_drm_power_key_action,
+        compute_drm_wait_timeout, compute_locked_frame_submitted, promote_locked_frame_on_vblank,
+        should_lock_on_vt_return, should_reconcile_and_restore_on_sleep_resume,
+        should_reprobe_empty_outputs_on_input, should_sync_core_dpms_on_after_reconcile,
     },
     explicit_sync::{
         collect_composited_explicit_sync_points, collect_inactive_workspace_explicit_sync_roots,

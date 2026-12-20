@@ -954,6 +954,7 @@ fn build_and_prime_drm_runtime(
         session_active: true,
         last_inactive_frame_cb: Instant::now(),
         vt_switch_hdr_recovery_deadline: None,
+        last_empty_output_reprobe: None,
         validator_snapshot: None,
     };
     let validator_snapshot =

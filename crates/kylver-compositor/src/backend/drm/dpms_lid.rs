@@ -20,16 +20,57 @@ use crate::{
     dpms::{
         DrmLockPowerPolicy, InputWakeKind, LidCloseOutcome, LidStateSource, LidStateTransition,
         OutputPowerState, evaluate_lid_close_policy, has_external_connected_display,
-        should_keep_internal_clamshell_off,
+        should_keep_internal_clamshell_off, should_wake_on_input,
     },
     logind::LogindLidUpdate,
     monitors::is_internal_connector,
 };
 
+/// Minimum cooldown between input-triggered full DRM connector re-probes while zero output slots
+/// are registered (e.g. a monitor dropped off during deep sleep without delivering a follow-up
+/// `udev` `Changed` event).
+pub(super) const EMPTY_OUTPUT_REPROBE_COOLDOWN: Duration = Duration::from_secs(1);
+
 /// Pure policy check returning `true` when `SessionEvent::ActivateSession` must lock the session
 /// before presenting an unlocked frame.
 pub(super) const fn should_lock_on_vt_return(lock_on_vt_return: bool, is_locked: bool) -> bool {
     lock_on_vt_return && !is_locked
+}
+
+/// Pure policy check returning `true` when `PrepareForSleep(false)` must reconcile connectors and
+/// re-arm output power/modeset state immediately (e.g. `s2idle` resume without `PauseSession` /
+/// `ActivateSession`).
+pub(super) const fn should_reconcile_and_restore_on_sleep_resume(
+    resumed_from_sleep: bool,
+    session_active: bool,
+) -> bool {
+    resumed_from_sleep && session_active
+}
+
+/// Pure policy check returning `true` when hotplugging, promoting, or rescuing an active DRM slot
+/// should synchronize `core.is_dpms_on()` back to `On` and notify `kylver-shell`.
+pub(super) const fn should_sync_core_dpms_on_after_reconcile(
+    activated_any_slot: bool,
+    any_active_output: bool,
+    core_dpms_on: bool,
+) -> bool {
+    activated_any_slot && any_active_output && !core_dpms_on
+}
+
+/// Pure policy check returning `true` when wake-eligible user input should trigger a rate-limited
+/// full DRM connector re-probe while zero output slots are registered.
+pub(super) fn should_reprobe_empty_outputs_on_input(
+    session_active: bool,
+    outputs_empty: bool,
+    wake_kind: InputWakeKind,
+    last_probe: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if !session_active || !outputs_empty || !should_wake_on_input(wake_kind) {
+        return false;
+    }
+    last_probe
+        .is_none_or(|prev| now.saturating_duration_since(prev) >= EMPTY_OUTPUT_REPROBE_COOLDOWN)
 }
 
 /// Computes the earliest `calloop` wait timeout from `base` and any optional wakeup deadlines
@@ -513,6 +554,15 @@ pub(super) fn poll_drm_logind(
         .poll(&mut rt.state, frame_submitted_while_locked, now);
     if let Some(lid_update) = outcome.lid_update {
         handle_logind_lid_update(rt, lid_update, now);
+    }
+    if should_reconcile_and_restore_on_sleep_resume(outcome.resumed_from_sleep, rt.session_active) {
+        info!(
+            "logind reported system resume while DRM session is active; reconciling connectors and re-arming outputs"
+        );
+        let _ = rt.state.take_pending_dpms_apply();
+        rt.last_core_dpms_on = rt.state.core.is_dpms_on();
+        rt.state.notify_user_activity(now);
+        super::session_events::reconcile_and_restore_outputs_on_resume(rt);
     }
     outcome.handled_any
 }
