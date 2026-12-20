@@ -34,13 +34,13 @@ pub(super) struct WgpuCaptureCtx<'a> {
 }
 
 impl WgpuCaptureCtx<'_> {
-    pub(super) fn process(&mut self, manager: &mut CaptureManager) {
+    pub(super) fn process(&mut self, manager: &mut CaptureManager) -> bool {
         if self.process_primary_work {
             self.drain_async_wgpu_recording_frames(manager);
         }
         if self.state.core.is_locked() {
             self.abort_for_lock(manager);
-            return;
+            return false;
         }
         if self.process_primary_work && manager.has_pending_freeze() {
             self.freeze_overlay(manager);
@@ -62,10 +62,11 @@ impl WgpuCaptureCtx<'_> {
         );
         if primary {
             if self.finalize_hdr10_if_output_turned_sdr(manager) {
-                return;
+                return true;
             }
-            self.record_if_due(manager, output_dims);
+            return self.record_if_due(manager, output_dims);
         }
+        false
     }
 
     fn abort_for_lock(&mut self, manager: &mut CaptureManager) {

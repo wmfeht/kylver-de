@@ -4,7 +4,7 @@
 
 use super::{
     ActiveRecording, AsyncCaptureCompletion, CaptureActionOutcome, CaptureManager,
-    paths::recording_path, resolve_target_region,
+    ResolvedWindowRecording, paths::recording_path, resolve_target_region,
 };
 use kylver_core::Size as CoreSize;
 use kylver_protocol::ipc::{CaptureAudioMode, CaptureEventPayload, CaptureTarget, WindowSummary};
@@ -24,6 +24,7 @@ mod worker;
 
 pub(super) struct RecordingRequest {
     pub(super) target: CaptureTarget,
+    pub(super) window_recording: Option<ResolvedWindowRecording>,
     pub(super) include_cursor: bool,
     pub(super) audio: CaptureAudioMode,
     pub(super) fps: u32,
@@ -45,13 +46,25 @@ impl CaptureManager {
         if self.active_recording.is_some() {
             return Err("a screen recording is already active".to_owned());
         }
-        let (region, only_window) =
-            resolve_target_region(request.target, env.output_size, env.windows, true)?;
+        let (region, only_window, width, height, resolved_output_id) =
+            if let Some(win_rec) = request.window_recording {
+                (
+                    win_rec.logical_region,
+                    Some(win_rec.window_id),
+                    win_rec.physical_crop.width.max(2),
+                    win_rec.physical_crop.height.max(2),
+                    Some(win_rec.output_id),
+                )
+            } else {
+                let (region, only_window) =
+                    resolve_target_region(request.target, env.output_size, env.windows, true)?;
+                let width = u32::try_from(region[2].max(2)).unwrap_or(2);
+                let height = u32::try_from(region[3].max(2)).unwrap_or(2);
+                (region, only_window, width, height, None)
+            };
         let fps = request.fps.clamp(10, 120);
 
         let path = recording_path(request.save_path)?;
-        let width = u32::try_from(region[2].max(2)).unwrap_or(2);
-        let height = u32::try_from(region[3].max(2)).unwrap_or(2);
         let want_hdr10 = matches!(
             (self.recording_color_mode, self.recording_output_is_hdr),
             (
@@ -76,8 +89,8 @@ impl CaptureManager {
         } else {
             (false, self.detect_sdr_encoder(), None)
         };
-        let target_output_id = self
-            .recording_target_output_id
+        let target_output_id = resolved_output_id
+            .or(self.recording_target_output_id)
             .unwrap_or(kylver_core::OutputId(1));
         let (display_peak_nits, display_min_nits, max_fall_nits) = self.recording_mastering_nits;
 
@@ -139,8 +152,8 @@ impl CaptureManager {
         let path_str = rec.output_path.to_string_lossy().into_owned();
         let duration_ms = u64::try_from(rec.started_at.elapsed().as_millis()).unwrap_or(0);
         let frames = rec.frames_written.load(Ordering::Relaxed);
-        let width = u32::try_from(rec.region[2].max(2)).unwrap_or(2);
-        let height = u32::try_from(rec.region[3].max(2)).unwrap_or(2);
+        let width = rec.width.max(2);
+        let height = rec.height.max(2);
 
         // Detach worker join onto a short background reaper if ffmpeg needs a moment to flush
         // moov atom, so the compositor event loop never stalls during stop.
@@ -169,6 +182,19 @@ impl CaptureManager {
                 height,
             }),
         })
+    }
+
+    pub(crate) fn stop_recording_for_removed_window(
+        &mut self,
+        window_id: kylver_core::WindowId,
+    ) -> Option<CaptureEventPayload> {
+        if !self.is_recording_window(window_id) {
+            return None;
+        }
+        match self.stop_recording() {
+            Ok(CaptureActionOutcome::Ok { event, .. }) => event,
+            _ => None,
+        }
     }
 
     fn detect_sdr_encoder(&mut self) -> String {
@@ -260,4 +286,29 @@ fn now_unix_ms() -> u64 {
         .ok()
         .and_then(|d| u64::try_from(d.as_millis()).ok())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+impl CaptureManager {
+    pub(crate) fn replace_recording_frame_tx_for_test(&mut self) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(4);
+        if let Some(rec) = self.active_recording.as_mut() {
+            rec.frame_tx = Some(tx);
+        }
+        rx
+    }
+
+    pub(crate) fn active_recording_meta_for_test(
+        &self,
+    ) -> Option<(kylver_core::OutputId, [i32; 4], u32, u32, bool)> {
+        self.active_recording
+            .as_ref()
+            .map(|r| (r.target_output_id, r.region, r.width, r.height, r.is_hdr10))
+    }
+
+    pub(crate) fn make_recording_due_for_test(&mut self) {
+        if let Some(rec) = self.active_recording.as_mut() {
+            rec.next_frame_at = Instant::now();
+        }
+    }
 }

@@ -59,8 +59,8 @@ impl CaptureManager {
         if let Some(rec) = self.active_recording.as_mut()
             && Instant::now() >= rec.next_frame_at
         {
-            let w = u32::try_from(rec.region[2].max(2)).unwrap_or(2);
-            let h = u32::try_from(rec.region[3].max(2)).unwrap_or(2);
+            let w = rec.width.max(2);
+            let h = rec.height.max(2);
             let now = Instant::now();
             rec.next_frame_at = (rec.next_frame_at + rec.frame_interval).max(now);
             if let Some(tx) = &rec.frame_tx {
