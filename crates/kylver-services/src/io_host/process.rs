@@ -39,6 +39,34 @@ impl Drop for AbortOnDrop {
     }
 }
 
+struct ProcessGroupGuard {
+    pgid: Option<i32>,
+    armed: bool,
+}
+
+impl ProcessGroupGuard {
+    fn new(child: &tokio::process::Child) -> Self {
+        Self {
+            pgid: child.id().and_then(|id| i32::try_from(id).ok()),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(raw_pid) = self.pgid
+        {
+            kill_process_group_id(raw_pid);
+        }
+    }
+}
+
 /// Request specification for [`process_run`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessRunSpec {
@@ -97,6 +125,7 @@ pub struct ProcessSpawnSpec {
 /// Returns [`ServiceError::Io`] if spawning or writing stdin fails.
 pub async fn process_run(spec: ProcessRunSpec) -> Result<ProcessRunResult, ServiceError> {
     let mut child = spawn_piped(&spec)?;
+    let mut pg_guard = ProcessGroupGuard::new(&child);
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
@@ -112,6 +141,7 @@ pub async fn process_run(spec: ProcessRunSpec) -> Result<ProcessRunResult, Servi
         .map(|task| AbortOnDrop(task.abort_handle()));
     let timeout = clamped_process_timeout(spec.timeout_ms);
     let status = wait_for_exit(&mut child, timeout).await?;
+    pg_guard.disarm();
     let timed_out = status.is_none();
     if let Some(task) = stdin_task {
         if timed_out {
@@ -205,17 +235,20 @@ async fn wait_for_exit(
 }
 
 #[cfg(unix)]
-fn kill_process_tree(child: &tokio::process::Child) {
-    if let Some(raw_pid) = child.id()
-        && let Ok(pid_i32) = i32::try_from(raw_pid)
-        && let Some(pgid) = rustix::process::Pid::from_raw(pid_i32)
-    {
+fn kill_process_group_id(raw_pid: i32) {
+    if let Some(pgid) = rustix::process::Pid::from_raw(raw_pid) {
         let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
     }
 }
 
 #[cfg(not(unix))]
-fn kill_process_tree(_child: &tokio::process::Child) {}
+fn kill_process_group_id(_raw_pid: i32) {}
+
+fn kill_process_tree(child: &tokio::process::Child) {
+    if let Some(raw_pid) = child.id().and_then(|id| i32::try_from(id).ok()) {
+        kill_process_group_id(raw_pid);
+    }
+}
 
 async fn finish_capture(
     task: tokio::task::JoinHandle<Vec<u8>>,

@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use mlua::{Function, Lua, Table, Value};
 
-use super::{ApiContext, host_err, to_lua_value};
+use super::{
+    ApiContext, MAX_WIDGET_PROCESS_TIMEOUT_MS, PROCESS_REAP_GRACE_MS, host_err, to_lua_value,
+};
 use crate::ext_manifest::ExtensionCapability;
 use crate::host_bridge::{ProcessRunRequest, ProcessSpawnRequest};
 
@@ -162,8 +165,12 @@ pub(super) fn build_process_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<T
                     Value::Table(tbl) => run_from_table(&tbl, opts.as_ref().or(args.as_ref()))?,
                     other => return Err(command_error("shell.process.run", &other)),
                 };
+                let bounded_timeout = req.timeout_ms.map(|ms| {
+                    let clamped = ms.clamp(1, MAX_WIDGET_PROCESS_TIMEOUT_MS);
+                    Duration::from_millis(clamped.saturating_add(PROCESS_REAP_GRACE_MS))
+                });
                 let out = c
-                    .with_host_io(|| c.host.process_run(&c.ext_id, req))
+                    .with_host_io_bounded(bounded_timeout, || c.host.process_run(&c.ext_id, req))
                     .map_err(host_err)?;
                 to_lua_value(lua, &out)
             })?,

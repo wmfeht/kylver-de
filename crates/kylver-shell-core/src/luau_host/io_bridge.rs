@@ -5,19 +5,14 @@
 use std::time::Duration;
 
 use kylver_luau::{
-    HostError, HostResult, HttpRequest, HttpResponse, ProcessRunOutput, ProcessRunRequest,
-    ProcessSpawnRequest,
+    HTTP_TIMEOUT_GRACE_MS, HostError, HostResult, HttpRequest, HttpResponse,
+    MAX_WIDGET_HTTP_TIMEOUT_MS, MAX_WIDGET_PROCESS_TIMEOUT_MS, MIN_WIDGET_HTTP_TIMEOUT_MS,
+    PROCESS_REAP_GRACE_MS, ProcessRunOutput, ProcessRunRequest, ProcessSpawnRequest,
 };
 use kylver_services::io_host;
 use kylver_services::io_host::{HttpHostRequest, ProcessRunSpec, ProcessSpawnSpec};
 
 use super::{DEFAULT_BRIDGE_OP_TIMEOUT, RealHostBridge, service_err_to_host};
-
-const MAX_WIDGET_PROCESS_TIMEOUT_MS: u64 = 15_000;
-const PROCESS_REAP_GRACE_MS: u64 = 750;
-const MIN_WIDGET_HTTP_TIMEOUT_MS: u64 = 100;
-const MAX_WIDGET_HTTP_TIMEOUT_MS: u64 = 15_000;
-const HTTP_TIMEOUT_GRACE_MS: u64 = 500;
 
 fn clamped_process_timeout_ms(requested: Option<u64>) -> u64 {
     requested

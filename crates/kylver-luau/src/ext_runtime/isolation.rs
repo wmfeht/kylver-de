@@ -8,8 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::ext_api::{ExtensionBindings, check_topic_capability};
@@ -148,6 +147,7 @@ pub struct ExtensionHandle {
     in_flight_since: Arc<Mutex<Option<Instant>>>,
     dirty_pending: Arc<AtomicBool>,
     pending_events: Arc<Mutex<BTreeMap<String, serde_json::Value>>>,
+    pending_config: Arc<Mutex<Option<serde_json::Value>>>,
 }
 
 impl std::fmt::Debug for ExtensionHandle {
@@ -190,6 +190,7 @@ impl ExtensionHandle {
             in_flight_since: Arc::new(Mutex::new(None)),
             dirty_pending: Arc::new(AtomicBool::new(false)),
             pending_events: Arc::new(Mutex::new(BTreeMap::new())),
+            pending_config: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -379,6 +380,20 @@ impl ExtensionHandle {
         items
     }
 
+    /// Re-inserts drained pending events after a thread spawn failure without overwriting newer
+    /// keys already queued.
+    pub(super) fn requeue_pending_events(&self, items: Vec<(String, serde_json::Value)>) {
+        let mut queue = self
+            .pending_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (topic, payload) in items {
+            if queue.len() < MAX_PENDING_EVENTS_PER_EXT {
+                queue.entry(topic).or_insert(payload);
+            }
+        }
+    }
+
     /// Returns `true` when coalesced events are waiting to be drained.
     #[must_use]
     pub fn has_pending_events(&self) -> bool {
@@ -387,6 +402,48 @@ impl ExtensionHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_empty()
+    }
+
+    /// Stores the latest configuration update while this extension is busy (latest-wins).
+    pub fn enqueue_pending_config(&self, config: serde_json::Value) {
+        *self
+            .pending_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(config);
+    }
+
+    /// Takes the queued latest configuration update, if any.
+    #[must_use]
+    pub fn take_pending_config(&self) -> Option<serde_json::Value> {
+        self.pending_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Re-inserts a drained configuration update only if no newer update has arrived.
+    pub(super) fn requeue_pending_config(&self, config: serde_json::Value) {
+        let mut slot = self
+            .pending_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(config);
+        }
+    }
+
+    /// Returns `true` when a pending configuration update is waiting to be drained.
+    #[must_use]
+    pub fn has_pending_config(&self) -> bool {
+        self.pending_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Returns `true` when either pending events or a pending config update are queued.
+    pub(super) fn has_pending_work(&self) -> bool {
+        self.has_pending_events() || self.has_pending_config()
     }
 
     /// Overrides the stale detection threshold for in-flight updates (primarily for tests).
@@ -398,6 +455,10 @@ impl ExtensionHandle {
 
     /// Evaluates `render_bar` synchronously on this extension's private mutex (panic-contained).
     pub fn render_bar(&self, monitor_ctx: &MonitorCtx) -> Option<ViewNode> {
+        self.render_bar_inner(monitor_ctx).0
+    }
+
+    fn render_bar_inner(&self, monitor_ctx: &MonitorCtx) -> (Option<ViewNode>, bool) {
         let result = catch_unwind(AssertUnwindSafe(|| {
             let mut ext = self.lock_instance();
             self.flush_dirty_locked(&mut ext);
@@ -408,15 +469,16 @@ impl ExtensionHandle {
                 self.interrupt_budget,
                 self.wall_budget,
             );
+            let is_active = matches!(ext.status, ExtensionStatus::Active);
             self.record_bar_render_health(&ext, monitor_ctx, &out);
-            out
+            (out, is_active)
         }));
         match result {
-            Ok(node) => node,
+            Ok(outcome) => outcome,
             Err(payload) => {
                 let msg = panic_message(payload.as_ref());
                 self.record_panic("render_bar", &msg);
-                Some(ViewNode::error_badge(&self.id, &msg))
+                (Some(ViewNode::error_badge(&self.id, &msg)), false)
             }
         }
     }
@@ -463,7 +525,7 @@ impl ExtensionHandle {
         &self,
         monitor_ctx: &MonitorCtx,
         wait_budget: Duration,
-        on_complete: impl FnOnce() + Send + 'static,
+        on_complete: impl Fn() + Send + Sync + 'static,
     ) -> BarRenderOutcome {
         if let Some(fast) = self.try_cached_bar_fast(monitor_ctx) {
             return fast;
@@ -471,33 +533,23 @@ impl ExtensionHandle {
         let Some(guard) = self.try_acquire_in_flight() else {
             return self.stale_outcome(&monitor_ctx.monitor_name, "update already running");
         };
-        let (tx, rx) = mpsc::sync_channel(1);
-        let timed_out = Arc::new(AtomicBool::new(false));
-        let timed_out_worker = Arc::clone(&timed_out);
-        let worker_handle = self.clone();
         let worker_ctx = monitor_ctx.clone();
-        let thread_name = format!("kylver-bar-{}", self.id);
-        let spawned = thread::Builder::new().name(thread_name).spawn(move || {
-            let node = worker_handle.render_bar(&worker_ctx);
-            let timed_out_now = timed_out_worker.load(Ordering::Acquire);
-            // Release in-flight before waking the caller so immediate follow-up renders/actions
-            // never observe a finished worker as still busy.
-            drop(guard);
-            let _ = tx.send(node);
-            hooks::finish_timed_worker(&worker_handle, timed_out_now, true, on_complete);
-        });
-        if let Err(err) = spawned {
-            let reason = format!("failed to spawn widget worker: {err}");
-            self.mark_stale(&reason);
-            return BarRenderOutcome::Stale(Some(
+        let req = hooks::TimedWorkerRequest {
+            handle: self.clone(),
+            guard,
+            thread_name: format!("kylver-bar-{}", self.id),
+            wait_budget,
+            timeout_label: "render",
+            work: move |handle: &ExtensionHandle| handle.render_bar_inner(&worker_ctx),
+            on_complete: Arc::new(on_complete),
+        };
+        match hooks::run_timed_worker(req) {
+            hooks::TimedWorkerOutcome::Ready(node) => BarRenderOutcome::Ready(node),
+            hooks::TimedWorkerOutcome::TimedOut(reason) => BarRenderOutcome::Stale(Some(
                 self.stale_bar_fallback(&monitor_ctx.monitor_name, &reason),
-            ));
-        }
-        match rx.recv_timeout(wait_budget) {
-            Ok(node) => BarRenderOutcome::Ready(node),
-            Err(_) => {
-                timed_out.store(true, Ordering::Release);
-                let reason = format!("render timed out after {}ms", wait_budget.as_millis());
+            )),
+            hooks::TimedWorkerOutcome::SpawnFailed(err) => {
+                let reason = format!("failed to spawn widget worker: {err}");
                 self.mark_stale(&reason);
                 BarRenderOutcome::Stale(Some(
                     self.stale_bar_fallback(&monitor_ctx.monitor_name, &reason),
@@ -548,10 +600,13 @@ impl ExtensionHandle {
     }
 
     fn stale_outcome(&self, monitor_name: &str, default_reason: &str) -> BarRenderOutcome {
-        let reason = self
-            .stale_reason()
-            .unwrap_or_else(|| default_reason.to_owned());
-        BarRenderOutcome::Stale(Some(self.stale_bar_fallback(monitor_name, &reason)))
+        if let Some(reason) = self.stale_reason() {
+            return BarRenderOutcome::Stale(Some(self.stale_bar_fallback(monitor_name, &reason)));
+        }
+        let node = self
+            .last_good_bar(monitor_name)
+            .unwrap_or_else(|| ViewNode::stale_badge(&self.id, default_reason));
+        BarRenderOutcome::Stale(Some(node))
     }
 
     fn flush_dirty_locked(&self, ext: &mut ExtensionInstance) {
@@ -593,10 +648,15 @@ impl ExtensionHandle {
         health.sync_from(ext);
         if matches!(ext.status, ExtensionStatus::Active) {
             health.clear_stale();
-            if let Some(node) = out.clone() {
-                health
-                    .last_good_bar
-                    .insert(monitor_ctx.monitor_name.clone(), node);
+            match out {
+                Some(node) => {
+                    health
+                        .last_good_bar
+                        .insert(monitor_ctx.monitor_name.clone(), node.clone());
+                }
+                None => {
+                    health.last_good_bar.remove(&monitor_ctx.monitor_name);
+                }
             }
         }
     }

@@ -555,8 +555,44 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    fn is_process_exited(raw_pid: i32) -> bool {
+        let Some(pid) = rustix::process::Pid::from_raw(raw_pid) else {
+            return true;
+        };
+        if matches!(
+            rustix::process::test_kill_process(pid),
+            Err(rustix::io::Errno::SRCH)
+        ) {
+            return true;
+        }
+        std::fs::read_to_string(format!("/proc/{raw_pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                let after_comm = stat.rsplit_once(')')?.1;
+                after_comm.split_whitespace().next().map(|s| s == "Z")
+            })
+            .unwrap_or(false)
+    }
+
+    #[cfg(unix)]
+    fn wait_for_grandchild_exit(pid_file: &std::path::Path) {
+        let raw = std::fs::read_to_string(pid_file).expect("grandchild pid file written");
+        let pid: i32 = raw.trim().parse().expect("valid grandchild pid");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !is_process_exited(pid) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "grandchild pid {pid} remained alive after process_run exited"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn process_run_kills_grandchild_holding_pipes_on_timeout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("grandchild.pid");
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -564,14 +600,23 @@ mod tests {
             .expect("rt");
 
         rt.block_on(async {
+            let mut env = BTreeMap::new();
+            env.insert(
+                "PID_FILE".to_owned(),
+                pid_file.to_string_lossy().into_owned(),
+            );
             let started = std::time::Instant::now();
             let res = process_run(ProcessRunSpec {
                 program: "sh".to_owned(),
-                args: vec!["-c".to_owned(), "echo before; sleep 30 & wait".to_owned()],
+                args: vec![
+                    "-c".to_owned(),
+                    "sleep 30 & echo $! > \"$PID_FILE.tmp\" && mv \"$PID_FILE.tmp\" \"$PID_FILE\"; echo before; wait"
+                        .to_owned(),
+                ],
                 stdin: None,
-                timeout_ms: Some(100),
+                timeout_ms: Some(250),
                 cwd: None,
-                env: BTreeMap::new(),
+                env,
             })
             .await
             .expect("process_run timed out cleanly");
@@ -583,5 +628,45 @@ mod tests {
                 started.elapsed()
             );
         });
+        #[cfg(unix)]
+        wait_for_grandchild_exit(&pid_file);
+    }
+
+    #[test]
+    fn process_run_drop_kills_grandchild_when_outer_timeout_fires() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("outer-grandchild.pid");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        rt.block_on(async {
+            let mut env = BTreeMap::new();
+            env.insert(
+                "PID_FILE".to_owned(),
+                pid_file.to_string_lossy().into_owned(),
+            );
+            let outer = tokio::time::timeout(
+                Duration::from_millis(250),
+                process_run(ProcessRunSpec {
+                    program: "sh".to_owned(),
+                    args: vec![
+                        "-c".to_owned(),
+                        "sleep 30 & echo $! > \"$PID_FILE.tmp\" && mv \"$PID_FILE.tmp\" \"$PID_FILE\"; wait"
+                            .to_owned(),
+                    ],
+                    stdin: None,
+                    timeout_ms: Some(5_000),
+                    cwd: None,
+                    env,
+                }),
+            )
+            .await;
+            assert!(outer.is_err(), "outer timeout must cancel process_run");
+        });
+        #[cfg(unix)]
+        wait_for_grandchild_exit(&pid_file);
     }
 }

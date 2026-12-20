@@ -108,8 +108,7 @@ const FAST_BRIDGE_OP_TIMEOUT: Duration = Duration::from_millis(1_500);
 /// Default upper bound for `try_block_on` host bridge waits so stalled services never hang a
 /// widget worker indefinitely.
 const DEFAULT_BRIDGE_OP_TIMEOUT: Duration = Duration::from_secs(5);
-/// Explicit upper bound for interactive PolicyKit/PAM submission waits.
-const POLKIT_SUBMIT_TIMEOUT: Duration = Duration::from_secs(60);
+use kylver_luau::POLKIT_SUBMIT_TIMEOUT;
 
 /// Production [`HostBridge`] connecting [`ExtensionManager`] to [`ServiceHub`],
 /// [`ShellDispatcher`], [`PopupCoordinator`], [`ActiveModalState`], and OS I/O helpers.

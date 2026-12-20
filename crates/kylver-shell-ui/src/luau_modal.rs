@@ -185,7 +185,14 @@ impl LuauModalSurface {
                 ));
             }
         };
-        handle.try_render_modal(modal_ctx)
+        let disp = self.dispatcher.clone();
+        handle.render_modal_with_timeout(
+            modal_ctx,
+            kylver_luau::DEFAULT_BAR_RENDER_WAIT,
+            move || {
+                disp.dispatch(ShellAction::RequestRedraw);
+            },
+        )
     }
 
     fn backdrop(&self, spec: &ModalSpec, look: &kylver_kit::look::KylverLook) -> El {

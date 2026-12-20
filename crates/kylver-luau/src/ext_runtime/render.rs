@@ -4,6 +4,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::*;
 
+#[derive(Clone, Copy)]
 pub(super) enum Surface {
     Panel,
     Hud,

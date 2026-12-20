@@ -28,7 +28,11 @@ pub use decoration::{
     DecorationPluginRegistry, LuauDecorationPlugin, MINIMAL_DECORATION_ID, NEON_DECORATION_ID,
 };
 pub use error::{HostError, HostResult, LuauError};
-pub use ext_api::{ExtensionBindings, register_shell_module};
+pub use ext_api::{
+    ExtensionBindings, HTTP_TIMEOUT_GRACE_MS, MAX_WIDGET_HTTP_TIMEOUT_MS,
+    MAX_WIDGET_PROCESS_TIMEOUT_MS, MIN_WIDGET_HTTP_TIMEOUT_MS, POLKIT_SUBMIT_TIMEOUT,
+    PROCESS_REAP_GRACE_MS, register_shell_module,
+};
 pub use ext_manifest::{
     EnumOption, ExtensionCapability, ExtensionKind, ExtensionManifest, MAX_SCHEMA_DEPTH,
     ManifestSource, ModalChrome, ModalKeyPolicy, ModalPlacement, ModalSpec, SettingFieldKind,

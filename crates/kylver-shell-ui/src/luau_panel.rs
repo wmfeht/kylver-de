@@ -250,7 +250,14 @@ impl LuauPanelSurface {
                 ));
             }
         };
-        handle.try_render_panel(panel_ctx)
+        let disp = self.dispatcher.clone();
+        handle.render_panel_with_timeout(
+            panel_ctx,
+            kylver_luau::DEFAULT_BAR_RENDER_WAIT,
+            move || {
+                disp.dispatch(ShellAction::RequestRedraw);
+            },
+        )
     }
 }
 
@@ -537,7 +544,14 @@ impl ShellComponent for LuauHudSurface {
         let mut root = el().key("luau-hud-root").w_full().h_full();
 
         for handle in hud_handles {
-            if let Some(view_node) = handle.try_render_hud(&overlay_ctx) {
+            let disp = self.dispatcher.clone();
+            if let Some(view_node) = handle.render_hud_with_timeout(
+                &overlay_ctx,
+                kylver_luau::DEFAULT_BAR_RENDER_WAIT,
+                move || {
+                    disp.dispatch(ShellAction::RequestRedraw);
+                },
+            ) {
                 let render_ctx =
                     RenderViewCtx::panel(&look, handle.id().to_owned(), Arc::clone(&action_sink))
                         .with_image_pool(Arc::clone(&self.image_pool));

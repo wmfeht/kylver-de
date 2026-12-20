@@ -2,11 +2,15 @@
 
 use super::*;
 
+const POST_BOUNDED_CLEANUP_GRACE: Duration = Duration::from_millis(150);
+
 #[derive(Debug, Default)]
 struct InterruptBudgetState {
     started_at: Option<Instant>,
     budget: Duration,
+    base_wall_budget: Duration,
     wall_budget: Duration,
+    wall_extension_used: bool,
     paused_total: Duration,
     pause_depth: usize,
     paused_since: Option<Instant>,
@@ -38,19 +42,59 @@ impl InterruptBudgetState {
         None
     }
 
-    fn wall_exceeded(&mut self) -> bool {
+    fn begin_host_call(
+        &mut self,
+        explicit_timeout: Option<Duration>,
+    ) -> Result<Duration, Duration> {
         let Some(started) = self.started_at else {
-            return false;
+            return Ok(Duration::ZERO);
         };
         if self.wall_timed_out {
-            return true;
+            return Err(self.wall_budget);
         }
-        if started.elapsed() >= self.wall_budget {
+        let elapsed = started.elapsed();
+        let repeated_bounded_over_base = explicit_timeout.is_some()
+            && self.wall_extension_used
+            && elapsed >= self.base_wall_budget;
+        if elapsed >= self.wall_budget || repeated_bounded_over_base {
             self.timed_out = true;
             self.wall_timed_out = true;
-            return true;
+            return Err(self.wall_budget);
         }
-        false
+        Ok(elapsed)
+    }
+
+    fn finish_host_call(
+        &mut self,
+        elapsed_before: Duration,
+        explicit_timeout: Option<Duration>,
+    ) -> Option<Duration> {
+        let started = self.started_at?;
+        if self.wall_timed_out {
+            return Some(self.wall_budget);
+        }
+        let elapsed = started.elapsed();
+        if elapsed < self.wall_budget {
+            return None;
+        }
+        if let Some(timeout) = explicit_timeout
+            && !self.wall_extension_used
+            && timeout > self.base_wall_budget
+        {
+            self.wall_extension_used = true;
+            let call_elapsed = elapsed.saturating_sub(elapsed_before);
+            let granted = call_elapsed.min(timeout);
+            let extended = elapsed_before
+                .saturating_add(granted)
+                .saturating_add(POST_BOUNDED_CLEANUP_GRACE);
+            self.wall_budget = self.wall_budget.max(extended);
+            if elapsed < self.wall_budget {
+                return None;
+            }
+        }
+        self.timed_out = true;
+        self.wall_timed_out = true;
+        Some(self.wall_budget)
     }
 }
 
@@ -74,10 +118,12 @@ impl InterruptBudget {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let effective_wall = wall_budget.max(budget);
         *s = InterruptBudgetState {
             started_at: Some(Instant::now()),
             budget,
-            wall_budget: wall_budget.max(budget),
+            base_wall_budget: effective_wall,
+            wall_budget: effective_wall,
             ..Default::default()
         };
     }
@@ -128,12 +174,25 @@ impl InterruptBudget {
             .exceeded_reason()
     }
 
-    pub(crate) fn check_wall_exceeded(&self) -> Option<Duration> {
-        let mut s = self
-            .state
+    pub(crate) fn begin_host_call(
+        &self,
+        explicit_timeout: Option<Duration>,
+    ) -> Result<Duration, Duration> {
+        self.state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        s.wall_exceeded().then_some(s.wall_budget)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .begin_host_call(explicit_timeout)
+    }
+
+    pub(crate) fn finish_host_call(
+        &self,
+        elapsed_before: Duration,
+        explicit_timeout: Option<Duration>,
+    ) -> Option<Duration> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finish_host_call(elapsed_before, explicit_timeout)
     }
 
     fn timeout_snapshot(&self) -> (bool, bool) {

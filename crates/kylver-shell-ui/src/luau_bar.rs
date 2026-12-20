@@ -41,12 +41,21 @@ mod surface;
 /// Slices subscribed to by [`LuauStatusBar`] so bar extensions refresh on any relevant state update.
 pub const LUAU_BAR_SLICES: &[ServiceSlice] = &ServiceSlice::ALL;
 
+#[derive(Debug, Clone)]
+struct CachedBarExtMeta {
+    id: String,
+    source: ManifestSource,
+    section: BarSection,
+    priority: i64,
+}
+
 /// Composes active [`ExtensionKind::Bar`] Luau extensions into either [`crate::bar::StatusBar`]
 /// via [`Self::right_indicators_hook`] or a standalone [`LuauStatusBar`].
 #[derive(Clone)]
 pub struct LuauBarExtensions {
     bar_key: Arc<str>,
     extensions: Arc<Mutex<ExtensionManager>>,
+    bar_meta_cache: Arc<Mutex<Vec<CachedBarExtMeta>>>,
     bar_anchors: Arc<BarAnchorRegistry>,
     tooltip_anchors: Arc<TooltipAnchorCache>,
     image_pool: Arc<ScaledImagePool>,
@@ -73,9 +82,10 @@ impl LuauBarExtensions {
         bar_anchors: Arc<BarAnchorRegistry>,
         dispatcher: ShellDispatcher,
     ) -> Self {
-        Self {
+        let composer = Self {
             bar_key: "status-bar-root".into(),
             extensions,
+            bar_meta_cache: Arc::new(Mutex::new(Vec::new())),
             bar_anchors,
             tooltip_anchors: Arc::new(TooltipAnchorCache::for_bar(dispatcher.clone())),
             image_pool: default_image_cache(),
@@ -83,7 +93,9 @@ impl LuauBarExtensions {
             render_wait: DEFAULT_BAR_RENDER_WAIT,
             dispatcher,
             output_local_layout: false,
-        }
+        };
+        let _ = composer.active_bar_meta();
+        composer
     }
 
     /// Overrides the maximum time the UI thread waits for a dirty bar widget render before
@@ -94,16 +106,47 @@ impl LuauBarExtensions {
         self
     }
 
+    fn active_bar_meta(&self) -> Vec<CachedBarExtMeta> {
+        let mgr = match self.extensions.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return self
+                    .bar_meta_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+            }
+        };
+        let meta: Vec<CachedBarExtMeta> = mgr
+            .list_extensions()
+            .into_iter()
+            .filter(|ext| {
+                ext.status == ExtensionStatus::Active && ext.manifest.has_kind(ExtensionKind::Bar)
+            })
+            .map(|ext| CachedBarExtMeta {
+                section: resolve_extension_section(&ext.manifest.defaults),
+                priority: ext
+                    .manifest
+                    .defaults
+                    .get("priority")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0),
+                id: ext.id,
+                source: ext.source,
+            })
+            .collect();
+        *self
+            .bar_meta_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = meta.clone();
+        meta
+    }
+
     /// Returns `true` if at least one active [`ExtensionKind::Bar`] extension is currently loaded.
     #[must_use]
     pub fn has_bar_extensions(&self) -> bool {
-        let mgr = self
-            .extensions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        mgr.list_extensions().into_iter().any(|ext| {
-            ext.status == ExtensionStatus::Active && ext.manifest.has_kind(ExtensionKind::Bar)
-        })
+        !self.active_bar_meta().is_empty()
     }
 
     /// Returns active [`ExtensionKind::Bar`] extension IDs assigned to `section`, ordered by
@@ -127,17 +170,7 @@ impl LuauBarExtensions {
         section: BarSection,
         layout: Option<&BarLayoutConfig>,
     ) -> Vec<String> {
-        let mgr = self
-            .extensions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let active_bar_exts: Vec<_> = mgr
-            .list_extensions()
-            .into_iter()
-            .filter(|ext| {
-                ext.status == ExtensionStatus::Active && ext.manifest.has_kind(ExtensionKind::Bar)
-            })
-            .collect();
+        let active_bar_exts = self.active_bar_meta();
         let active_bar_ids: HashSet<&str> =
             active_bar_exts.iter().map(|ext| ext.id.as_str()).collect();
         let zone = section_to_bar_zone(section);
@@ -166,16 +199,8 @@ impl LuauBarExtensions {
             .into_iter()
             .filter(|ext| default_layout.contains(&ext.id).is_none())
             .filter(|ext| !(ext.source == ManifestSource::Bundled && ext.id.starts_with("kylver.")))
-            .filter(|ext| resolve_extension_section(&ext.manifest.defaults) == section)
-            .map(|ext| {
-                let prio = ext
-                    .manifest
-                    .defaults
-                    .get("priority")
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or(0);
-                (prio, ext.id)
-            })
+            .filter(|ext| ext.section == section)
+            .map(|ext| (ext.priority, ext.id))
             .collect();
         custom_matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         resolved.extend(custom_matches.into_iter().map(|(_, id)| id));

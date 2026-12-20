@@ -135,7 +135,7 @@ pub(super) fn apply_update_to_instance(
         .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
         guard.check_timeout()
     })();
-    finish_callback(ext, ext_id, budget, call_res)
+    finish_callback(ext, ext_id, budget, wall_budget, call_res)
 }
 
 pub(super) struct IpcRequest<'a> {
@@ -205,6 +205,7 @@ pub(super) fn finish_callback<T>(
     ext: &mut ExtensionInstance,
     ext_id: &str,
     budget: Duration,
+    wall_budget: Duration,
     call_res: CallResult<T>,
 ) -> Result<T, LuauError> {
     ext.dirty = true;
@@ -214,9 +215,14 @@ pub(super) fn finish_callback<T>(
         Err((timed_out, message, traceback)) => {
             record_extension_error(ext, &message, &traceback);
             if timed_out {
+                let effective = if message.contains("wall-clock") {
+                    wall_budget
+                } else {
+                    budget
+                };
                 Err(LuauError::InterruptTimeout {
                     extension_id: ext_id.to_owned(),
-                    budget_ms: budget.as_millis() as u64,
+                    budget_ms: effective.as_millis() as u64,
                 })
             } else {
                 Err(LuauError::ExtensionRuntime {

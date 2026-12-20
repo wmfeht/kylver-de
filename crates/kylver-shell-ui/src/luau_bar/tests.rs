@@ -705,3 +705,36 @@ return M
         .recv_timeout(Duration::from_secs(2))
         .expect("RequestRedraw emitted when slow worker finishes");
 }
+
+#[test]
+fn bar_metadata_queries_do_not_block_when_extensions_mutex_is_held() {
+    let tmp = TempDir::new().expect("tempdir");
+    install_prioritized_widgets(&tmp);
+
+    let mut mgr = ExtensionManager::with_dirs(
+        Arc::new(NoopHostBridge),
+        Some(tmp.path().to_path_buf()),
+        None,
+    );
+    assert!(mgr.discover_and_load().is_empty());
+
+    let shared = Arc::new(Mutex::new(mgr));
+    let composer = LuauBarExtensions::new(
+        Arc::clone(&shared),
+        Arc::new(BarAnchorRegistry::new()),
+        ShellDispatcher::noop(),
+    );
+
+    // Hold the manager mutex on the same thread; non-blocking queries must return cached metadata
+    // immediately without deadlocking.
+    let _held = shared.lock().expect("hold manager mutex");
+    assert!(composer.has_bar_extensions());
+    assert_eq!(
+        composer.extension_ids_for_section_with_layout(BarSection::Right, None),
+        vec!["test.beta".to_owned(), "test.alpha".to_owned()]
+    );
+    assert_eq!(
+        composer.extension_ids_for_section_with_layout(BarSection::Left, None),
+        vec!["test.gamma".to_owned()]
+    );
+}

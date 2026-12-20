@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use mlua::{Function, Lua, Table, Value};
 
 use super::arguments::lua_value_to_bytes;
-use super::{ApiContext, host_err, to_lua_value};
+use super::{
+    ApiContext, HTTP_TIMEOUT_GRACE_MS, MAX_WIDGET_HTTP_TIMEOUT_MS, MIN_WIDGET_HTTP_TIMEOUT_MS,
+    host_err, to_lua_value,
+};
 use crate::ext_manifest::ExtensionCapability;
 use crate::host_bridge::HttpRequest;
 
@@ -123,8 +127,12 @@ pub(super) fn build_http_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Tabl
                     .map(|o| o.get::<Option<u64>>("timeout_ms"))
                     .transpose()?
                     .flatten();
+                let bounded_timeout = timeout_ms.map(|ms| {
+                    let clamped = ms.clamp(MIN_WIDGET_HTTP_TIMEOUT_MS, MAX_WIDGET_HTTP_TIMEOUT_MS);
+                    Duration::from_millis(clamped.saturating_add(HTTP_TIMEOUT_GRACE_MS))
+                });
                 let resp = c
-                    .with_host_io(|| {
+                    .with_host_io_bounded(bounded_timeout, || {
                         c.host.http_get(
                             &c.ext_id,
                             HttpRequest {

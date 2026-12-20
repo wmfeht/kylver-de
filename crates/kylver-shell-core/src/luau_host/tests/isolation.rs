@@ -172,3 +172,122 @@ return M
     let _ = release_tx.send(());
     hub.stop();
 }
+
+#[test]
+fn config_update_while_busy_is_applied_after_worker_finishes() {
+    let tmp = TempDir::new().expect("tempdir");
+    let slow_dir = tmp.path().join("slow_cfg");
+    std::fs::create_dir_all(&slow_dir).expect("mkdir slow_cfg");
+    std::fs::write(
+        slow_dir.join("manifest.toml"),
+        r#"
+id = "test.slow"
+name = "Slow Config"
+version = "0.1.0"
+kinds = ["bar"]
+capabilities = ["compositor"]
+"#,
+    )
+    .expect("manifest");
+    std::fs::write(
+        slow_dir.join("init.luau"),
+        r#"
+local M = {}
+function M.init()
+    shell.compositor.on_change()
+    return { label = "initial" }
+end
+function M.on_event(state, topic)
+    if topic == "compositor.changed" then
+        pcall(shell.compositor.workspaces)
+        return true
+    end
+    return false
+end
+function M.on_config_changed(state, cfg)
+    if cfg and cfg.label then
+        state.label = cfg.label
+    end
+end
+function M.render_bar(state)
+    return ui.text(state.label)
+end
+return M
+"#,
+    )
+    .expect("script");
+
+    let (raw_bridge, hub, _rx) = make_bridge();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let bridge = Arc::new(BlockingServiceBridge {
+        inner: Arc::new(raw_bridge),
+        block_slow: Arc::new(AtomicBool::new(true)),
+        entered: Arc::new(Mutex::new(Some(entered_tx))),
+        release: Arc::new(Mutex::new(Some(release_rx))),
+    });
+
+    let mut mgr = ExtensionManager::with_dirs(bridge.clone(), Some(tmp.path().to_path_buf()), None);
+    assert!(mgr.discover_and_load().is_empty());
+    let ext_arc = Arc::new(Mutex::new(mgr));
+    let _guard =
+        wire_service_events_to_extensions(&hub, Arc::clone(&ext_arc), ShellDispatcher::noop());
+
+    hub.update_compositor_snapshot(kylver_protocol::ipc::CompositorSnapshot::default());
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("slow widget entered gate");
+
+    let handle = ext_arc
+        .lock()
+        .expect("outer lock")
+        .extension_handle("test.slow")
+        .expect("handle");
+
+    // Queue two shell.toml config updates while the widget is busy (latest-wins).
+    hub.update_config(|cfg| {
+        let _ = cfg
+            .extensions
+            .set_extension_setting("test.slow", "label", json!("v1"));
+    })
+    .expect("update config v1");
+    hub.update_config(|cfg| {
+        let _ = cfg
+            .extensions
+            .set_extension_setting("test.slow", "label", json!("v2"));
+    })
+    .expect("update config v2");
+
+    let queue_deadline = Instant::now() + Duration::from_secs(2);
+    while !handle.has_pending_config() && Instant::now() < queue_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        handle.has_pending_config(),
+        "config update arriving while busy must be stored in pending_config"
+    );
+
+    bridge.block_slow.store(false, Ordering::Release);
+    let _ = release_tx.send(());
+
+    let apply_deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_v2 = false;
+    while Instant::now() < apply_deadline {
+        if !handle.is_in_flight()
+            && !handle.has_pending_config()
+            && matches!(
+                handle.render_bar(&kylver_luau::MonitorCtx::default()),
+                Some(kylver_luau::ViewNode::Text { text, .. }) if text == "v2"
+            )
+        {
+            saw_v2 = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        saw_v2,
+        "latest config update (v2) must be applied after busy worker completes"
+    );
+    hub.stop();
+}

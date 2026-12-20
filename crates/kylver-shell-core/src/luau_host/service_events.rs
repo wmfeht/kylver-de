@@ -214,25 +214,8 @@ fn dispatch_config_updates(
 ) {
     for (handle, value) in updates {
         let disp = dispatcher.clone();
-        let worker_handle = handle.clone();
-        let Some(guard) = handle.try_acquire_in_flight() else {
-            tracing::debug!(
-                target: LOG_TARGET,
-                ext_id = %handle.id(),
-                "deferring config update while widget update is in flight"
-            );
-            continue;
-        };
-        let thread_name = format!("kylver-cfg-{}", handle.id());
-        let _ = thread::Builder::new().name(thread_name).spawn(move || {
-            let _in_flight = guard;
-            if let Err(err) = worker_handle.on_config_changed(value) {
-                tracing::warn!(target: LOG_TARGET,
-                    ext_id = %worker_handle.id(),
-                    error = %err,
-                    "failed to notify extension of shell.toml setting update"
-                );
-            } else {
+        let _ = handle.spawn_config_if_idle(value, move |changed| {
+            if changed {
                 disp.dispatch(ShellAction::RequestRedraw);
             }
         });
