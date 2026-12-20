@@ -2,7 +2,7 @@
 //! explicit-sync staging, post-capture release barriers, and atomic `FB_DAMAGE_CLIPS` KMS flip.
 
 use std::{
-    os::fd::{AsFd, AsRawFd, OwnedFd},
+    os::fd::{AsFd, OwnedFd},
     time::Instant,
 };
 
@@ -584,11 +584,44 @@ fn resolve_dmabuf_in_fence(
     }
 }
 
+/// Maximum time to wait in userspace for the GPU render-complete sync_file before falling back
+/// to `wait_wgpu_idle` prior to a blocking `ALLOW_MODESET` atomic commit.
+const MODESET_IN_FENCE_WAIT_MS: u32 = 500;
+
 fn wait_wgpu_idle(rt: &DrmRuntime) {
     let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
         submission_index: None,
         timeout: None,
     });
+}
+
+fn wait_dmabuf_in_fence_before_modeset(
+    rt: &DrmRuntime,
+    connector_name: &str,
+    in_fence: Option<OwnedFd>,
+) {
+    let Some(fence_fd) = in_fence else {
+        return;
+    };
+    match crate::syncobj::poll_fd_ready(fence_fd.as_fd(), Some(MODESET_IN_FENCE_WAIT_MS)) {
+        Ok(true) => {}
+        Ok(false) => {
+            warn!(
+                connector = %connector_name,
+                timeout_ms = MODESET_IN_FENCE_WAIT_MS,
+                "timed out waiting for GPU render fence before modeset commit; waiting for wgpu idle"
+            );
+            wait_wgpu_idle(rt);
+        }
+        Err(err) => {
+            warn!(
+                connector = %connector_name,
+                error = %err,
+                "failed polling GPU render fence before modeset commit; waiting for wgpu idle"
+            );
+            wait_wgpu_idle(rt);
+        }
+    }
 }
 
 struct DmabufCommitArgs {
@@ -621,7 +654,7 @@ fn submit_and_finalize_dmabuf_slot(
     );
 
     if slot.hdr_needs_modeset_commit {
-        let in_fence_fd = args.in_fence.as_ref().map(|fd| i64::from(fd.as_raw_fd()));
+        wait_dmabuf_in_fence_before_modeset(rt, &slot.name, args.in_fence);
         let outcome = match submit_unified_modeset_commit(
             rt,
             slot,
@@ -629,7 +662,6 @@ fn submit_and_finalize_dmabuf_slot(
                 fb: args.fb_handle,
                 output_size: args.output_u32,
                 primary_transform: primary_plan.kms_transform,
-                in_fence_fd,
             },
         ) {
             Ok(outcome) => outcome,

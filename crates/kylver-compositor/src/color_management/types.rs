@@ -391,15 +391,25 @@ impl Cacheable for ColorRepresentationSurfaceCachedState {
     }
 }
 
+/// Returns the committed [`SurfaceColorDescription`] from already-locked [`SurfaceData`].
+///
+/// Use this inside Smithay surface-tree traversals (e.g. `with_surface_tree_downward`) that
+/// already hold `PrivateSurfaceData`'s lock, where calling [`surface_color_description`]
+/// (`with_states`) would self-deadlock on the non-reentrant surface mutex.
+#[must_use]
+pub(crate) fn surface_color_description_from_states(
+    states: &SurfaceData,
+) -> Option<SurfaceColorDescription> {
+    let mut guard = states
+        .cached_state
+        .get::<ColorManagementSurfaceCachedState>();
+    guard.current().description
+}
+
 /// Returns the committed [`SurfaceColorDescription`] attached to `surface`, if any.
 #[must_use]
 pub(crate) fn surface_color_description(surface: &WlSurface) -> Option<SurfaceColorDescription> {
-    with_states(surface, |states| {
-        let mut guard = states
-            .cached_state
-            .get::<ColorManagementSurfaceCachedState>();
-        guard.current().description
-    })
+    with_states(surface, surface_color_description_from_states)
 }
 
 /// Returns the committed [`SurfaceColorRepresentation`] attached to `surface`.

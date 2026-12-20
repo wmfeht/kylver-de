@@ -3,6 +3,7 @@
 //! `Option<DrmSurface>` escape hatch, and fail-closed `HDR -> SDR` revert helper.
 
 use kylver_core::Size;
+use kylver_tokens::hdr::OutputBpc;
 use smithay::{
     backend::{
         allocator::{
@@ -48,11 +49,15 @@ impl std::fmt::Display for HdrPlaneCommitError {
 }
 
 /// Parameters for the unified first-frame `PAGE_FLIP_EVENT | ALLOW_MODESET` modeset commit.
+///
+/// Callers must wait for GPU completion in userspace before calling
+/// [`submit_unified_modeset_commit`]; the blocking `ALLOW_MODESET` commit always submits
+/// `IN_FENCE_FD = -1` so the kernel never stalls on a sync_file inside the modeset path.
+#[derive(Debug, Clone, Copy)]
 pub(in crate::backend::drm) struct UnifiedModesetCommitParams {
     pub(in crate::backend::drm) fb: framebuffer::Handle,
     pub(in crate::backend::drm) output_size: (u32, u32),
     pub(in crate::backend::drm) primary_transform: Transform,
-    pub(in crate::backend::drm) in_fence_fd: Option<i64>,
 }
 
 /// Outcome returned by [`submit_unified_modeset_commit`].
@@ -167,43 +172,23 @@ pub(in crate::backend::drm) fn submit_unified_modeset_commit(
         .map_err(|err| UnifiedModesetError::Failed(format!("MODE_ID blob failed: {err}")))?;
     let (output_bpc, metadata_bytes) =
         compute_slot_hdr_metadata_config(rt, slot.output_id, &slot.name, &slot.edid_hdr_caps);
-    let owned_meta_blob = if slot.hdr_enabled {
-        Some(create_hdr_metadata_blob(&rt.drm, &metadata_bytes)?)
+    let owned_meta = if slot.hdr_enabled {
+        Some((
+            create_hdr_metadata_blob(&rt.drm, &metadata_bytes)?,
+            metadata_bytes,
+        ))
     } else {
         None
     };
 
-    let mut req = AtomicModeReq::new();
     let crtc_props = CrtcAtomicProps::probe(&rt.drm, slot.crtc);
-    if let Some(prop) = crtc_props.active {
-        req.add_property(slot.crtc, prop, property::Value::Boolean(true));
-    }
-    if let Some(prop) = crtc_props.mode_id {
-        req.add_property(slot.crtc, prop, mode_blob.value());
-    }
-    if let Some(prop) = crtc_props.vrr_enabled {
-        req.add_property(slot.crtc, prop, property::Value::Boolean(false));
-    }
-    if slot.hdr_enabled {
-        crtc_props.add_clear_color_luts(&mut req, slot.crtc);
-    }
-
-    if let Some(conn_crtc_prop) = slot.hdr.props().crtc_id_prop {
-        req.add_property(
-            slot.connector,
-            conn_crtc_prop,
-            property::Value::CRTC(Some(slot.crtc)),
-        );
-    }
-    if slot.hdr_enabled {
-        let meta_id = owned_meta_blob.unwrap_or(0);
-        slot.hdr
-            .props()
-            .add_enable_props(&mut req, slot.connector, output_bpc, meta_id);
-    } else if slot.hdr.has_any_prop() {
-        slot.hdr.props().add_reset_props(&mut req, slot.connector);
-    }
-
+    let mut req = AtomicModeReq::new();
+    add_modeset_crtc_and_connector_props(
+        &mut req,
+        slot,
+        crtc_props,
+        (mode_blob.value(), output_bpc, owned_meta.map(|(id, _)| id)),
+    );
     PlaneAtomicProps::probe(&rt.drm, surface_plane).add_fullscreen_fb(
         &mut req,
         surface_plane,
@@ -212,7 +197,7 @@ pub(in crate::backend::drm) fn submit_unified_modeset_commit(
         params.output_size,
         params.primary_transform,
         Some(property::Value::Blob(0)),
-        params.in_fence_fd,
+        None,
     );
     // Explicitly detach cursor and CRTC-attached overlays on both HDR ON and HDR OFF modesets.
     if let Some(cursor_plane) = slot.hw_cursor.cursor_plane() {
@@ -226,7 +211,7 @@ pub(in crate::backend::drm) fn submit_unified_modeset_commit(
     let commit_res = rt.drm.atomic_commit(flags, req);
     drop(mode_blob);
     if let Err(err) = commit_res {
-        if let Some(blob_id) = owned_meta_blob {
+        if let Some((blob_id, _)) = owned_meta {
             let _ = rt.drm.destroy_property_blob(blob_id);
         }
         return if is_io_error_busy(&err) {
@@ -238,11 +223,67 @@ pub(in crate::backend::drm) fn submit_unified_modeset_commit(
         };
     }
 
-    if let Some(blob_id) = owned_meta_blob {
+    Ok(finalize_unified_modeset_commit(
+        rt, slot, crtc_props, owned_meta,
+    ))
+}
+
+fn add_modeset_crtc_and_connector_props(
+    req: &mut AtomicModeReq,
+    slot: &DrmOutputSlot,
+    crtc_props: CrtcAtomicProps,
+    blobs: (property::Value<'static>, OutputBpc, Option<u64>),
+) {
+    let (mode_blob, output_bpc, hdr_meta_blob) = blobs;
+    if let Some(prop) = crtc_props.active {
+        req.add_property(slot.crtc, prop, property::Value::Boolean(true));
+    }
+    if let Some(prop) = crtc_props.mode_id {
+        req.add_property(slot.crtc, prop, mode_blob);
+    }
+    if let Some(prop) = crtc_props.vrr_enabled {
+        req.add_property(slot.crtc, prop, property::Value::Boolean(false));
+    }
+    if slot.hdr_enabled {
+        crtc_props.add_clear_color_luts(req, slot.crtc);
+    }
+    if let Some(conn_crtc_prop) = slot.hdr.props().crtc_id_prop {
+        req.add_property(
+            slot.connector,
+            conn_crtc_prop,
+            property::Value::CRTC(Some(slot.crtc)),
+        );
+    }
+    if slot.hdr_enabled {
+        let meta_id = hdr_meta_blob.unwrap_or(0);
         slot.hdr
-            .replace_active_metadata_blob(&rt.drm, blob_id, metadata_bytes);
-    } else {
-        slot.hdr.destroy_active_blob(&rt.drm);
+            .props()
+            .add_enable_props(req, slot.connector, output_bpc, meta_id);
+    } else if slot.hdr.has_any_prop() {
+        slot.hdr.props().add_reset_props(req, slot.connector);
+    }
+}
+
+fn finalize_unified_modeset_commit(
+    rt: &mut DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    crtc_props: CrtcAtomicProps,
+    owned_meta: Option<(u64, [u8; HDR_OUTPUT_METADATA_LEN])>,
+) -> UnifiedModesetOutcome {
+    match owned_meta {
+        Some((blob_id, metadata_bytes)) => {
+            slot.hdr
+                .replace_active_metadata_blob(&rt.drm, blob_id, metadata_bytes);
+        }
+        None => slot.hdr.destroy_active_blob(&rt.drm),
+    }
+    if slot.hdr_enabled {
+        if crtc_props.ctm.is_some() {
+            slot.ctm.mark_cleared_atomically(&rt.drm);
+        }
+        if crtc_props.gamma_lut.is_some() {
+            slot.gamma.mark_cleared_atomically(&rt.drm, slot.crtc);
+        }
     }
     if let Some(surface) = slot.drm_surface.as_ref() {
         let _ = surface.reset_state();
@@ -257,11 +298,10 @@ pub(in crate::backend::drm) fn submit_unified_modeset_commit(
     slot.vrr.reset_committed_state();
     slot.vrr.mark_committed(false);
     slot.hw_cursor.mark_atomic_cursor_detached();
-    let cursor_failed = slot.hw_cursor.is_active();
-    Ok(UnifiedModesetOutcome {
+    UnifiedModesetOutcome {
         rearmed_recovery,
-        cursor_failed,
-    })
+        cursor_failed: slot.hw_cursor.is_active(),
+    }
 }
 
 fn create_hdr_metadata_blob(

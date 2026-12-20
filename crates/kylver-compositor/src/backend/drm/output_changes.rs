@@ -607,8 +607,13 @@ pub(super) fn reset_slot_buffers_after_modeset(
     let _ = compositor.evict_cached_backdrops_for_output(slot.output_id.0);
     slot.damage_tracker.invalidate_full();
     slot.primary_plane_has_damage_clips = false;
-    slot.hw_cursor.reinitialize();
-    if !preserve_in_flight_vblank {
+    if preserve_in_flight_vblank {
+        // Keep currently attached cursor dumb buffers alive until the upcoming atomic modeset
+        // detaches the cursor plane so we never trigger `DRM_IOCTL_MODE_RMFB` on a live plane FB
+        // while an in-flight flip or modeset is pending.
+        slot.hw_cursor.invalidate_for_live_modeset();
+    } else {
+        slot.hw_cursor.reinitialize();
         slot.current_frame = None;
         slot.pending_frame = None;
         pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
