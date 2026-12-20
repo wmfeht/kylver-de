@@ -58,6 +58,18 @@ pub(super) fn sync_panel_input_region(panel: &mut MountedPanel) {
     }
 }
 
+pub(super) fn sync_panel_blur_rect(panel: &mut MountedPanel) {
+    let Some(raw) = guard_panel_call(&panel.panel_id, "blur_rect", || panel.driver.blur_rect())
+    else {
+        return;
+    };
+    let next = raw.filter(|r| r.width > 0 && r.height > 0);
+    if panel.last_blur_rect != next {
+        panel.wayland.set_blur_rect(next.unwrap_or_default());
+        panel.last_blur_rect = next;
+    }
+}
+
 impl<T: HostTransport> HostRuntime<T> {
     pub(super) fn recover_from_panel_panic(&mut self, panel_id: &str) {
         if panel_id == LUAU_PANEL_SURFACE_ID {
@@ -166,6 +178,7 @@ impl<T: HostTransport> HostRuntime<T> {
             last_keyboard_mode: None,
             last_visible: None,
             last_input_region: None,
+            last_blur_rect: None,
             last_frame_time: Instant::now(),
             in_flight_seq: None,
             wayland: wayland_panel,
