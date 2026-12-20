@@ -17,7 +17,7 @@ use kylver_protocol::{
     wayland::server::kylver_shell_manager_v1::KylverShellManagerV1,
 };
 use rustix::fs::{MemfdFlags, memfd_create};
-use smithay::reexports::wayland_server::Client;
+use smithay::reexports::wayland_server::{Client, Resource};
 use tracing::{debug, warn};
 
 use super::ShellProtocolState;
@@ -27,11 +27,14 @@ use crate::state::KylverState;
 const MAX_SHELL_REPLY_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum byte length accepted for a `kylver_shell_manager_v1.sync_app_catalog_fd` payload (2 MiB).
 pub(super) const MAX_APP_CATALOG_BYTES: usize = 2 * 1024 * 1024;
-/// Conservative byte ceiling for inline Wayland string events (`state_snapshot`, `theme_changed`).
+/// Maximum byte length accepted for a `kylver_shell_manager_v1.set_output_hdr_fd` payload (256 KiB).
+const MAX_HDR_PATCH_FD_BYTES: usize = 256 * 1024;
+/// Conservative byte ceiling for inline Wayland string messages (`state_snapshot`, `theme_changed`,
+/// `hdr_state_snapshot`, `set_window_hdr`, `set_output_hdr`).
 /// `wayland-backend`'s server socket uses a fixed 4096-byte outgoing buffer (`DEFAULT_MAX_BUFFER_SIZE`)
 /// and silently disconnects the client (`DisconnectReason::ConnectionClosed`) on any message that
 /// exceeds it. Larger payloads automatically stream over a `memfd` via `*_fd` events.
-const MAX_INLINE_SHELL_EVENT_BYTES: usize = 3072;
+pub(super) const MAX_INLINE_SHELL_REPLY_BYTES: usize = 3072;
 
 fn write_shell_event_memfd(name: &CStr, bytes: &[u8]) -> std::io::Result<(File, u32)> {
     let byte_size = u32::try_from(bytes.len()).map_err(|_| {
@@ -50,6 +53,7 @@ fn write_shell_event_memfd(name: &CStr, bytes: &[u8]) -> std::io::Result<(File, 
 enum ShellEvent {
     Snapshot,
     Theme,
+    HdrSnapshot,
 }
 
 pub(super) fn send_state_snapshot(manager: &KylverShellManagerV1, json: &str) {
@@ -60,12 +64,19 @@ pub(super) fn send_theme_changed(manager: &KylverShellManagerV1, toml_payload: &
     send_event(manager, ShellEvent::Theme, toml_payload);
 }
 
+pub(super) fn send_hdr_state_snapshot(manager: &KylverShellManagerV1, json: &str) {
+    if manager.version() >= 7 {
+        send_event(manager, ShellEvent::HdrSnapshot, json);
+    }
+}
+
 fn send_event(manager: &KylverShellManagerV1, event: ShellEvent, payload: &str) {
     let bytes = payload.as_bytes();
-    if bytes.len() <= MAX_INLINE_SHELL_EVENT_BYTES {
+    if bytes.len() <= MAX_INLINE_SHELL_REPLY_BYTES {
         match event {
             ShellEvent::Snapshot => manager.state_snapshot(payload.to_owned()),
             ShellEvent::Theme => manager.theme_changed(payload.to_owned()),
+            ShellEvent::HdrSnapshot => manager.hdr_state_snapshot(payload.to_owned()),
         }
         return;
     }
@@ -73,31 +84,25 @@ fn send_event(manager: &KylverShellManagerV1, event: ShellEvent, payload: &str) 
 }
 
 fn send_large_event(manager: &KylverShellManagerV1, event: ShellEvent, bytes: &[u8]) {
-    let name = match event {
-        ShellEvent::Snapshot => c"kylver-state-snapshot",
-        ShellEvent::Theme => c"kylver-theme-changed",
+    let (name, label) = match event {
+        ShellEvent::Snapshot => (c"kylver-state-snapshot", "state_snapshot"),
+        ShellEvent::Theme => (c"kylver-theme-changed", "theme_changed"),
+        ShellEvent::HdrSnapshot => (c"kylver-hdr-state-snapshot", "hdr_state_snapshot"),
     };
     match write_shell_event_memfd(name, bytes) {
         Ok((file, byte_size)) => match event {
             ShellEvent::Snapshot => manager.state_snapshot_fd(file.as_fd(), byte_size),
             ShellEvent::Theme => manager.theme_changed_fd(file.as_fd(), byte_size),
+            ShellEvent::HdrSnapshot => manager.hdr_state_snapshot_fd(file.as_fd(), byte_size),
         },
-        Err(err) => match event {
-            ShellEvent::Snapshot => {
-                warn!(
-                    bytes = bytes.len(),
-                    error = %err,
-                    "failed to allocate memfd for large state_snapshot; dropping update to protect shell connection"
-                );
-            }
-            ShellEvent::Theme => {
-                warn!(
-                    bytes = bytes.len(),
-                    error = %err,
-                    "failed to allocate memfd for large theme_changed; dropping update to protect shell connection"
-                );
-            }
-        },
+        Err(err) => {
+            warn!(
+                event = label,
+                bytes = bytes.len(),
+                error = %err,
+                "failed to allocate memfd for large shell event; dropping update to protect shell connection"
+            );
+        }
     }
 }
 
@@ -123,6 +128,15 @@ fn read_bounded_memfd(
 
 pub(super) fn read_shell_reply_memfd(memfd: OwnedFd, byte_size: u32) -> anyhow::Result<String> {
     read_bounded_memfd(memfd, byte_size, MAX_SHELL_REPLY_BYTES, "shell_reply_fd")
+}
+
+pub(super) fn read_hdr_patch_memfd(memfd: OwnedFd, byte_size: u32) -> anyhow::Result<String> {
+    read_bounded_memfd(
+        memfd,
+        byte_size,
+        MAX_HDR_PATCH_FD_BYTES,
+        "set_output_hdr_fd",
+    )
 }
 
 pub(super) fn shell_reply(

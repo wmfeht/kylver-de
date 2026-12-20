@@ -7,8 +7,11 @@ use smithay::reexports::wayland_server::Resource;
 
 use super::{
     ShellProtocolState,
-    payloads::{send_state_snapshot, send_theme_changed},
+    payloads::{send_hdr_state_snapshot, send_state_snapshot, send_theme_changed},
 };
+
+const MAX_HDR_REVERT_ERROR_BYTES: usize = 1024;
+const MAX_HDR_OUTPUT_NAME_BYTES: usize = 256;
 
 pub(super) struct ShellCommand<'a> {
     pub seq: u32,
@@ -145,5 +148,53 @@ impl ShellProtocolState {
             }
         }
         sent
+    }
+
+    /// Broadcasts `kylver_shell_manager_v1.hdr_popover_command` to live v7+ shell managers.
+    pub fn send_hdr_popover_command(
+        &mut self,
+        action: &str,
+        target_window_id: Option<u64>,
+        output_name: &str,
+    ) {
+        self.managers.retain(|(_, mgr)| mgr.is_alive());
+        let (lo, hi) = kylver_protocol::wayland::pack_u64(target_window_id.unwrap_or(0));
+        let safe_output = crate::hdr_store::truncate_utf8(output_name, MAX_HDR_OUTPUT_NAME_BYTES);
+        for (_, manager) in &self.managers {
+            if manager.version() >= 7 {
+                manager.hdr_popover_command(action.to_owned(), lo, hi, safe_output.to_owned());
+            }
+        }
+    }
+
+    /// Broadcasts `hdr_state_snapshot` (or `hdr_state_snapshot_fd` above 3072 bytes) to live v7+
+    /// shell managers.
+    pub fn send_hdr_state_snapshot(&mut self, json: &str) {
+        self.managers.retain(|(_, mgr)| mgr.is_alive());
+        for (_, manager) in &self.managers {
+            send_hdr_state_snapshot(manager, json);
+        }
+    }
+
+    /// Broadcasts `kylver_shell_manager_v1.hdr_revert_pending` (with `error_message` truncated
+    /// UTF-8-safely to 1024 bytes) to live v7+ shell managers.
+    pub fn send_hdr_revert_pending(
+        &mut self,
+        output_name: &str,
+        remaining_secs: u8,
+        error_message: &str,
+    ) {
+        self.managers.retain(|(_, mgr)| mgr.is_alive());
+        let safe_output = crate::hdr_store::truncate_utf8(output_name, MAX_HDR_OUTPUT_NAME_BYTES);
+        let safe_error = crate::hdr_store::truncate_utf8(error_message, MAX_HDR_REVERT_ERROR_BYTES);
+        for (_, manager) in &self.managers {
+            if manager.version() >= 7 {
+                manager.hdr_revert_pending(
+                    safe_output.to_owned(),
+                    u32::from(remaining_secs),
+                    safe_error.to_owned(),
+                );
+            }
+        }
     }
 }

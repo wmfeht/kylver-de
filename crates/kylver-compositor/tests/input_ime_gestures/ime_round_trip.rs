@@ -309,6 +309,10 @@ fn assert_composited(server: &Server, scene_host: &mut StageBSceneHost) {
         has_ctm_color_override: false,
         supports_async_flip: false,
         tearing_policy: TearingPolicy::Off,
+        hdr_enabled: false,
+        output_transfer: kylver_gpu::ScanoutTransfer::Sdr,
+        output_primaries: kylver_gpu::ScanoutPrimaries::Rec709,
+        has_output_hdr_shader_override: false,
     };
     assert_eq!(
         scene_host.evaluate_output_scanout(&server.state, &scanout_caps),

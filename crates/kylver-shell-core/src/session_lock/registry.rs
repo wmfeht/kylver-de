@@ -55,7 +55,7 @@ impl WaylandLockState {
             "kylver_rune_surface_manager_v1" if self.rune_manager.is_none() => {
                 self.rune_manager = Some(registry.bind::<KylverRuneSurfaceManagerV1, _, _>(
                     name,
-                    version.min(1),
+                    version.min(2),
                     qh,
                     (),
                 ));

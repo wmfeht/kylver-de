@@ -309,10 +309,14 @@ fn required_capability(action: &Action) -> Capability {
         Action::ResizeFocused { .. } | Action::ResizeMaster { .. } => Capability::WindowResize,
         Action::Spawn { .. } | Action::OpenSettings { .. } => Capability::ProcessSpawn,
         Action::Quit | Action::LockSession | Action::OpenPowerMenu => Capability::SessionControl,
-        Action::Audio(_) | Action::Media(_) | Action::Brightness(_) => Capability::HardwareControl,
-        Action::OpenShellModal { .. } | Action::ToggleBar | Action::Notifications(_) => {
-            Capability::ShellControl
-        }
+        Action::Audio(_)
+        | Action::Media(_)
+        | Action::Brightness(_)
+        | Action::ToggleFocusedOutputHdr => Capability::HardwareControl,
+        Action::OpenShellModal { .. }
+        | Action::ToggleBar
+        | Action::Notifications(_)
+        | Action::ToggleHdrPopover => Capability::ShellControl,
         _ => Capability::WindowManage,
     }
 }

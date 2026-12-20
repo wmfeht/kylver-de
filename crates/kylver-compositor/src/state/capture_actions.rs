@@ -58,6 +58,20 @@ impl KylverState {
         if self.core.is_locked() {
             return Err("session is locked".to_owned());
         }
+        let focused_oid = self.core.focused_output();
+        let focused_is_hdr = crate::backend::scene::output_id_is_hdr(self, focused_oid);
+        let (cal, _, _, _) =
+            crate::backend::scene::resolve_output_hdr_calibration(self, focused_oid);
+        self.capture.set_recording_target_context(
+            focused_oid,
+            self.hdr_store.capture().recording_color_mode,
+            focused_is_hdr,
+            (
+                cal.effective_peak_nits,
+                cal.min_luminance_nits,
+                cal.max_frame_avg_luminance_nits,
+            ),
+        );
         let output_size = self.core.output_size();
         let windows = self.window_summaries();
         let socket = self.socket_name.clone();

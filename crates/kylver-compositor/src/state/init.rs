@@ -76,10 +76,12 @@ use tracing::warn;
 
 use crate::{
     capture::CaptureManager,
+    color_management::ColorManagementState,
     data_control::ClipboardPersistenceStore,
     foreign_toplevel::ForeignToplevelRegistry,
     frame_scheduling::FrameSchedulingConfig,
     gamma_control::{ColorControlArbiter, GammaControlState},
+    hdr_store::HdrConfigStore,
     idle::IdleTracker,
     image_capture::ImageCopyCaptureManager,
     ime::ImeState,
@@ -225,7 +227,10 @@ state_parts! {
         image_capture: ImageCopyCaptureManager,
         perf: PerfMonitor,
         monitor_store: MonitorConfigStore,
+        hdr_store: HdrConfigStore,
+        hdr_watcher: Option<ThemeWatcher>,
         gamma_control: GammaControlState,
+        color_management: ColorManagementState,
         color_arbiter: ColorControlArbiter,
         night_light: NightLightManager,
         foreign_toplevels: ForeignToplevelRegistry,
@@ -246,7 +251,9 @@ state_parts! {
         cursor_generation, device_scroll_factors, device_mapped_outputs,
         shell_restart_count, xwayland_restart_count, pending_shell_restart,
         last_night_light_snapshot_push, headless_mode, default_top_inset,
-        modifiers, nested_alt_mod, keyboard_locks, pending_led_state, active_key_repeat, suppressed_keys,
+        modifiers, nested_alt_mod, keyboard_locks, pending_led_state, active_key_repeat,
+        suppressed_keys, suppressed_pointer_buttons, suppressed_tablet_buttons,
+        suppressed_tablet_tip,
         modal_windows, pending_toplevel_placement, unmapped_wayland_toplevels,
         pending_compositor_resize_serial, suppress_compositor_resize_serial_for,
         pending_resize_anchors, last_visual_bell, system_bell_count, pending_bell_event,
@@ -267,6 +274,10 @@ state_parts! {
         windows, surface_to_window, x11_to_window, override_redirect_windows,
         last_pointer_surface_local, should_quit, inactive_sync_commit, pending_vt_switch,
         buffer_ids, evicted_client_buffers, overview_pan_drag, active_swipe, tab_badge_cache,
+        pending_display_confirmations, hdr_capability_resolver, last_force_hdr_capable,
+        pending_hdr_revert_events, pending_hdr_popover_commands,
+        hdr_state_dirty_for_popover, active_hdr_popover_target, hdr_popover_close_emitted,
+        simulated_nested_hdr,
     }
     test_defaults {
         decoration_sync_count, tab_badge_refresh_count, test_unsignaled_sync_windows,
@@ -379,12 +390,13 @@ fn init_protocol_globals(display_handle: &DisplayHandle) -> ProtocolGlobals {
     );
     crate::idle::register_idle_notify_global(display_handle);
     crate::session_lock::register_session_lock_global(display_handle);
-    let _ = display_handle.create_global::<KylverState, KylverShellManagerV1, ()>(6, ());
-    let _ = display_handle.create_global::<KylverState, KylverRuneSurfaceManagerV1, ()>(1, ());
+    let _ = display_handle.create_global::<KylverState, KylverShellManagerV1, ()>(7, ());
+    let _ = display_handle.create_global::<KylverState, KylverRuneSurfaceManagerV1, ()>(2, ());
     let _ = display_handle.create_global::<KylverState, ZwlrScreencopyManagerV1, ()>(3, ());
     crate::image_capture::register_image_capture_globals(display_handle);
     let _ = display_handle.create_global::<KylverState, ZwlrOutputManagerV1, ()>(4, ());
     let _ = display_handle.create_global::<KylverState, ZwlrGammaControlManagerV1, ()>(1, ());
+    crate::color_management::register_color_management_globals(display_handle);
 
     ProtocolGlobals {
         compositor_state: CompositorState::new_v6::<KylverState>(display_handle),
@@ -695,6 +707,17 @@ fn init_runtime(
 }
 
 fn init_desktop_services() -> DesktopServices {
+    #[cfg(test)]
+    let (hdr_store, hdr_watcher) = (HdrConfigStore::in_memory(), None);
+    #[cfg(not(test))]
+    let (hdr_store, hdr_watcher) = {
+        let store = HdrConfigStore::load_default();
+        let watcher = store
+            .path()
+            .map(Path::to_path_buf)
+            .and_then(|path| init_single_file_watcher(path, "hdr.toml"));
+        (store, watcher)
+    };
     DesktopServices {
         shell: ShellProtocolState::new(),
         shell_ownership_mode: ShellOwnershipMode::Disabled,
@@ -704,7 +727,10 @@ fn init_desktop_services() -> DesktopServices {
         image_capture: ImageCopyCaptureManager::new(),
         perf: PerfMonitor::new(),
         monitor_store: MonitorConfigStore::load_default(),
+        hdr_store,
+        hdr_watcher,
         gamma_control: GammaControlState::new(),
+        color_management: ColorManagementState::new(),
         color_arbiter: ColorControlArbiter,
         night_light: NightLightManager::load_default(),
         foreign_toplevels: ForeignToplevelRegistry::new(),

@@ -188,11 +188,22 @@ fn preserved_tearing(state: &KylverState, next: &OutputSummary) -> TearingPolicy
     }
 }
 
+fn preserved_hdr(state: &KylverState, next: &OutputSummary) -> bool {
+    let serial = (!next.serial.trim().is_empty()).then_some(next.serial.as_str());
+    state
+        .monitor_store
+        .get_for_output(&next.name, serial)
+        .is_some_and(|cfg| cfg.hdr)
+}
+
 fn persist_update(state: &mut KylverState, item: &PlannedHeadUpdate) {
     let preserved_tearing = preserved_tearing(state, &item.next_summary);
+    let saved_hdr = preserved_hdr(state, &item.next_summary);
     if let Some(managed) = state.outputs.get_mut(item.output_id) {
         let mut pending = item.pending_change.clone();
         pending.tearing = preserved_tearing;
+        // Preserve live post-reconfigure HDR (keeps HDR active mid-countdown, clears on disable).
+        pending.hdr = managed.info.hdr_enabled;
         managed.info.tearing = preserved_tearing;
         managed.pending_change = Some(pending);
     }
@@ -211,6 +222,7 @@ fn persist_update(state: &mut KylverState, item: &PlannedHeadUpdate) {
             .then(|| item.next_summary.serial.clone()),
         tearing: preserved_tearing,
         vrr: item.next_summary.vrr,
+        hdr: saved_hdr,
     };
     if let Err(err) = state.monitor_store.upsert_and_save(saved) {
         warn!(error = %err, "failed to persist monitors.toml during zwlr_output_management apply");

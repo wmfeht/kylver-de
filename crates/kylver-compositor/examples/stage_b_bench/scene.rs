@@ -170,6 +170,7 @@ fn scene_items<'a>(
             pose: pose.clone(),
             instances: inst.as_slice(),
             content_revision: Some(*rev),
+            color_uniforms: None,
         }));
     }
     items.push(SceneItem::TexturedQuad {

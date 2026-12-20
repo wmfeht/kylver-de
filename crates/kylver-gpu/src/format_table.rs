@@ -30,6 +30,13 @@ pub const DRM_FORMAT_ABGR2101010: u32 = u32::from_le_bytes(*b"AB30");
 /// [`DRM_FORMAT_ABGR2101010`]).
 pub const DRM_FORMAT_XBGR2101010: u32 = u32::from_le_bytes(*b"XB30");
 
+/// DRM FourCC for little-endian `R16G16B16A16F` (`AB4H`, 64-bit half-float RGBA).
+pub const DRM_FORMAT_ABGR16161616F: u32 = u32::from_le_bytes(*b"AB4H");
+
+/// DRM FourCC for little-endian `R16G16B16X16F` (`XB4H`, opaque variant of
+/// [`DRM_FORMAT_ABGR16161616F`]).
+pub const DRM_FORMAT_XBGR16161616F: u32 = u32::from_le_bytes(*b"XB4H");
+
 /// Wayland `wl_shm::Format::Argb8888` wire code (`0`).
 pub const WL_SHM_FORMAT_ARGB8888: u32 = 0;
 
@@ -127,6 +134,20 @@ pub const CLIENT_FORMAT_TABLE: &[ClientFormatInfo] = &[
         is_opaque: true,
         bytes_per_pixel: 4,
     },
+    ClientFormatInfo {
+        fourcc: DRM_FORMAT_ABGR16161616F,
+        vk_format: vk::Format::R16G16B16A16_SFLOAT,
+        wgpu_format: wgpu::TextureFormat::Rgba16Float,
+        is_opaque: false,
+        bytes_per_pixel: 8,
+    },
+    ClientFormatInfo {
+        fourcc: DRM_FORMAT_XBGR16161616F,
+        vk_format: vk::Format::R16G16B16A16_SFLOAT,
+        wgpu_format: wgpu::TextureFormat::Rgba16Float,
+        is_opaque: true,
+        bytes_per_pixel: 8,
+    },
 ];
 
 /// Maps a Linux DRM FourCC code to its [`ClientFormatInfo`], returning `None` for unsupported
@@ -190,7 +211,8 @@ pub const fn wgpu_format_to_client_format(
 /// Maps a `(wgpu::TextureFormat, is_opaque)` pair to its canonical Linux DRM FourCC code.
 ///
 /// Both UNORM and sRGB 8-bit formats map to their corresponding DRM FourCC family (`AR24`/`XR24`
-/// for BGRA, `AB24`/`XB24` for RGBA), while `Rgb10a2Unorm` maps to `AB30`/`XB30`.
+/// for BGRA, `AB24`/`XB24` for RGBA), `Rgb10a2Unorm` maps to `AB30`/`XB30`, and `Rgba16Float` maps
+/// to `AB4H`/`XB4H`.
 #[must_use]
 pub const fn wgpu_format_to_fourcc(format: wgpu::TextureFormat, is_opaque: bool) -> Option<u32> {
     match (format, is_opaque) {
@@ -208,6 +230,8 @@ pub const fn wgpu_format_to_fourcc(format: wgpu::TextureFormat, is_opaque: bool)
         }
         (wgpu::TextureFormat::Rgb10a2Unorm, false) => Some(DRM_FORMAT_ABGR2101010),
         (wgpu::TextureFormat::Rgb10a2Unorm, true) => Some(DRM_FORMAT_XBGR2101010),
+        (wgpu::TextureFormat::Rgba16Float, false) => Some(DRM_FORMAT_ABGR16161616F),
+        (wgpu::TextureFormat::Rgba16Float, true) => Some(DRM_FORMAT_XBGR16161616F),
         _ => None,
     }
 }
@@ -315,16 +339,16 @@ mod tests {
     use ash::vk;
 
     use super::{
-        CLIENT_FORMAT_TABLE, DRM_FORMAT_ABGR8888, DRM_FORMAT_ABGR2101010, DRM_FORMAT_ARGB8888,
-        DRM_FORMAT_ARGB2101010, DRM_FORMAT_XBGR8888, DRM_FORMAT_XBGR2101010, DRM_FORMAT_XRGB8888,
-        DRM_FORMAT_XRGB2101010, ShmPixelFormat, WL_SHM_FORMAT_ARGB8888, WL_SHM_FORMAT_XRGB8888,
-        fourcc_to_client_format, vk_format_to_client_format, wgpu_format_to_client_format,
-        wgpu_format_to_fourcc,
+        CLIENT_FORMAT_TABLE, DRM_FORMAT_ABGR8888, DRM_FORMAT_ABGR2101010, DRM_FORMAT_ABGR16161616F,
+        DRM_FORMAT_ARGB8888, DRM_FORMAT_ARGB2101010, DRM_FORMAT_XBGR8888, DRM_FORMAT_XBGR2101010,
+        DRM_FORMAT_XBGR16161616F, DRM_FORMAT_XRGB8888, DRM_FORMAT_XRGB2101010, ShmPixelFormat,
+        WL_SHM_FORMAT_ARGB8888, WL_SHM_FORMAT_XRGB8888, fourcc_to_client_format,
+        vk_format_to_client_format, wgpu_format_to_client_format, wgpu_format_to_fourcc,
     };
 
     #[test]
-    fn fourcc_table_maps_all_eight_supported_formats_and_opaque_flags() {
-        assert_eq!(CLIENT_FORMAT_TABLE.len(), 8);
+    fn fourcc_table_maps_all_ten_supported_formats_and_opaque_flags() {
+        assert_eq!(CLIENT_FORMAT_TABLE.len(), 10);
 
         let expected = [
             (
@@ -333,6 +357,7 @@ mod tests {
                 vk::Format::B8G8R8A8_UNORM,
                 wgpu::TextureFormat::Bgra8Unorm,
                 false,
+                4,
             ),
             (
                 (DRM_FORMAT_ABGR8888, *b"AB24"),
@@ -340,6 +365,7 @@ mod tests {
                 vk::Format::R8G8B8A8_UNORM,
                 wgpu::TextureFormat::Rgba8Unorm,
                 false,
+                4,
             ),
             (
                 (DRM_FORMAT_ARGB2101010, *b"AR30"),
@@ -347,6 +373,7 @@ mod tests {
                 vk::Format::A2R10G10B10_UNORM_PACK32,
                 wgpu::TextureFormat::Rgb10a2Unorm,
                 true,
+                4,
             ),
             (
                 (DRM_FORMAT_ABGR2101010, *b"AB30"),
@@ -354,9 +381,18 @@ mod tests {
                 vk::Format::A2B10G10R10_UNORM_PACK32,
                 wgpu::TextureFormat::Rgb10a2Unorm,
                 false,
+                4,
+            ),
+            (
+                (DRM_FORMAT_ABGR16161616F, *b"AB4H"),
+                (DRM_FORMAT_XBGR16161616F, *b"XB4H"),
+                vk::Format::R16G16B16A16_SFLOAT,
+                wgpu::TextureFormat::Rgba16Float,
+                false,
+                8,
             ),
         ];
-        for (alpha, opaque, vk_fmt, wgpu_fmt, swaps_rb) in expected {
+        for (alpha, opaque, vk_fmt, wgpu_fmt, swaps_rb, bpp) in expected {
             for ((fourcc, ascii), is_opaque) in [(alpha, false), (opaque, true)] {
                 let info = fourcc_to_client_format(fourcc).expect("format must be in table");
                 assert_eq!(info.fourcc, fourcc);
@@ -364,7 +400,7 @@ mod tests {
                 assert_eq!(info.vk_format, vk_fmt);
                 assert_eq!(info.wgpu_format, wgpu_fmt);
                 assert_eq!(info.is_opaque, is_opaque);
-                assert_eq!(info.bytes_per_pixel, 4);
+                assert_eq!(info.bytes_per_pixel, bpp);
                 assert_eq!(info.swaps_red_blue(), swaps_rb);
 
                 // Reverse lookup by (vk::Format, is_opaque) must round-trip cleanly.
@@ -414,6 +450,14 @@ mod tests {
         );
         assert_eq!(
             wgpu_format_to_fourcc(wgpu::TextureFormat::Rgba16Float, false),
+            Some(DRM_FORMAT_ABGR16161616F)
+        );
+        assert_eq!(
+            wgpu_format_to_fourcc(wgpu::TextureFormat::Rgba16Float, true),
+            Some(DRM_FORMAT_XBGR16161616F)
+        );
+        assert_eq!(
+            wgpu_format_to_fourcc(wgpu::TextureFormat::Rgba32Float, false),
             None
         );
 
@@ -421,6 +465,12 @@ mod tests {
             .expect("Bgra8Unorm opaque maps to XRGB8888");
         assert_eq!(info.fourcc, DRM_FORMAT_XRGB8888);
         assert!(info.is_opaque);
+
+        let fp16_info = wgpu_format_to_client_format(wgpu::TextureFormat::Rgba16Float, true)
+            .expect("Rgba16Float opaque maps to XBGR16161616F");
+        assert_eq!(fp16_info.fourcc, DRM_FORMAT_XBGR16161616F);
+        assert!(fp16_info.is_opaque);
+        assert_eq!(fp16_info.bytes_per_pixel, 8);
 
         assert_eq!(
             vk_format_to_client_format(vk::Format::B8G8R8A8_SRGB, false),
@@ -432,6 +482,14 @@ mod tests {
         );
         assert_eq!(
             vk_format_to_client_format(vk::Format::R16G16B16A16_SFLOAT, false),
+            fourcc_to_client_format(DRM_FORMAT_ABGR16161616F)
+        );
+        assert_eq!(
+            vk_format_to_client_format(vk::Format::R16G16B16A16_SFLOAT, true),
+            fourcc_to_client_format(DRM_FORMAT_XBGR16161616F)
+        );
+        assert_eq!(
+            vk_format_to_client_format(vk::Format::R16G16B16A16_UNORM, false),
             None
         );
     }

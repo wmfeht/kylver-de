@@ -148,6 +148,10 @@ impl XwmHandler for KylverState {
             && let Some(&win_id) = self.x11_to_window.get(&window.window_id())
         {
             let _ = self.sync_window_size_hints(win_id);
+        } else if matches!(property, WmWindowProperty::TransientFor)
+            && let Some(&win_id) = self.x11_to_window.get(&window.window_id())
+        {
+            self.notify_window_hdr_changed(win_id);
         }
     }
 

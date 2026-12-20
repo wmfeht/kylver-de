@@ -33,8 +33,8 @@ use super::{
         plan_hardware_cursor, submit_drm_cursor_plane_move, sync_cursor_theme_for_generation,
     },
     cursor_sync::{
-        CursorPackSpec, inspect_cursor_surface_spec, pack_argb8888_premul_cursor,
-        pointer_obstructed_above_windows,
+        CursorHdrEncoding, CursorHdrUploadKey, CursorPackSpec, inspect_cursor_surface_spec,
+        pack_argb8888_premul_cursor_hdr, pointer_obstructed_above_windows,
     },
     transforms::{
         BufferHotspotTransform, LogicalPointTransform, PlaneTransformPlan,
@@ -89,6 +89,7 @@ pub(super) struct OutputCursorSyncSpec {
     pub(super) physical_size: (u32, u32),
     pub(super) scale_120: u32,
     pub(super) output_transform: OutputTransform,
+    pub(super) hdr_encoding: CursorHdrEncoding,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +97,7 @@ struct CursorUploadKey {
     icon: CursorIcon,
     scale_120: u32,
     pre_rotate: OutputTransform,
+    hdr: CursorHdrUploadKey,
 }
 
 /// KMS hardware cursor plane (`DRM_PLANE_TYPE_CURSOR`) controller with 100% safe double-buffered
@@ -199,7 +201,11 @@ impl DrmHardwareCursor {
         })
     }
 
-    fn upload_named_icon(&mut self, key: CursorUploadKey) -> NamedCursorUpload {
+    fn upload_named_icon(
+        &mut self,
+        key: CursorUploadKey,
+        hdr_encoding: CursorHdrEncoding,
+    ) -> NamedCursorUpload {
         if self.is_cached_upload(key) {
             return NamedCursorUpload::Uploaded {
                 width: self.uploaded_size.0,
@@ -222,7 +228,7 @@ impl DrmHardwareCursor {
         let Some(target_slot) = self.select_upload_slot() else {
             return NamedCursorUpload::Unavailable;
         };
-        if !self.pack_sprite_into_slot(target_slot, &sprite, key) {
+        if !self.pack_sprite_into_slot(target_slot, &sprite, key, hdr_encoding) {
             return NamedCursorUpload::Unavailable;
         }
 
@@ -278,6 +284,7 @@ impl DrmHardwareCursor {
         target_slot: usize,
         sprite: &crate::cursor_theme::CursorSprite,
         key: CursorUploadKey,
+        hdr_encoding: CursorHdrEncoding,
     ) -> bool {
         let Some(slot) = self.storage[target_slot].as_mut() else {
             return false;
@@ -290,9 +297,12 @@ impl DrmHardwareCursor {
             dst_pitch: slot.buffer.pitch(),
         };
         let pack_res = match self.drm_fd.map_dumb_buffer(&mut slot.buffer) {
-            Ok(mut mapping) => {
-                pack_argb8888_premul_cursor(&sprite.argb8888_premul, &mut mapping, pack_spec)
-            }
+            Ok(mut mapping) => pack_argb8888_premul_cursor_hdr(
+                &sprite.argb8888_premul,
+                &mut mapping,
+                pack_spec,
+                hdr_encoding,
+            ),
             Err(err) => Err(format!("map_dumb_buffer failed: {err}")),
         };
         if let Err(err) = pack_res {
@@ -306,6 +316,21 @@ impl DrmHardwareCursor {
             return false;
         }
         true
+    }
+
+    /// Invalidates cached sprite upload and applied KMS cursor state without destroying or
+    /// `RMFB`-ing dumb buffers that may still be attached to the cursor plane on a live CRTC.
+    ///
+    /// When no dumb buffers are allocated yet, falls back to [`Self::reinitialize`].
+    pub(super) fn invalidate_for_live_modeset(&mut self) {
+        if self.storage[0].is_none() && self.storage[1].is_none() {
+            self.reinitialize();
+            return;
+        }
+        self.uploaded_key = None;
+        self.uploaded_scale_120 = 0;
+        self.applied_legacy_hotspot = None;
+        self.last_applied_atomic = None;
     }
 
     pub(super) fn reinitialize(&mut self) {
@@ -327,13 +352,15 @@ impl DrmHardwareCursor {
         self.storage = [Some(slot0), slot1];
         self.active_slot = 0;
 
+        let default_hdr = CursorHdrEncoding::default();
         let default_key = CursorUploadKey {
             icon: CursorIcon::Default,
             scale_120: 120,
             pre_rotate: OutputTransform::Normal,
+            hdr: default_hdr.upload_key(),
         };
         if !matches!(
-            self.upload_named_icon(default_key),
+            self.upload_named_icon(default_key, default_hdr),
             NamedCursorUpload::Uploaded { .. }
         ) {
             self.storage = [None, None];
@@ -422,8 +449,12 @@ impl DrmHardwareCursor {
 
         let transform_plan = self.resolve_transform_plan(spec.output_transform);
         let ctx = resolve_cursor_policy(state, spec.ssd_cursor);
-        let (named_spec, named_upload_ok) =
-            self.upload_named_if_needed(&ctx, spec.scale_120, transform_plan.pre_rotate);
+        let (named_spec, named_upload_ok) = self.upload_named_if_needed(
+            &ctx,
+            spec.scale_120,
+            transform_plan.pre_rotate,
+            spec.hdr_encoding,
+        );
         let surface_info = inspect_effective_surface(&ctx);
 
         let source = classify_cursor_status(
@@ -478,15 +509,20 @@ impl DrmHardwareCursor {
         ctx: &ResolvedCursorPolicy,
         scale_120: u32,
         pre_rotate: OutputTransform,
+        hdr_encoding: CursorHdrEncoding,
     ) -> (Option<(u32, u32, i32, i32)>, bool) {
         let Some(icon) = ctx.named_icon_to_upload() else {
             return (None, true);
         };
-        let upload = self.upload_named_icon(CursorUploadKey {
-            icon,
-            scale_120,
-            pre_rotate,
-        });
+        let upload = self.upload_named_icon(
+            CursorUploadKey {
+                icon,
+                scale_120,
+                pre_rotate,
+                hdr: hdr_encoding.upload_key(),
+            },
+            hdr_encoding,
+        );
         unpack_named_cursor_upload(upload)
     }
 
@@ -597,6 +633,16 @@ impl DrmHardwareCursor {
             } else {
                 None
             };
+        }
+    }
+
+    /// Marks the hardware cursor plane explicitly detached after a unified modeset commit sent
+    /// `FB_ID = 0, CRTC_ID = 0`, ensuring Frame 2 re-attaches it cleanly instead of sending only
+    /// `CRTC_X`/`CRTC_Y`.
+    pub(super) fn mark_atomic_cursor_detached(&mut self) {
+        if !self.is_legacy {
+            self.tracker.plane_attached = false;
+            self.last_applied_atomic = None;
         }
     }
 

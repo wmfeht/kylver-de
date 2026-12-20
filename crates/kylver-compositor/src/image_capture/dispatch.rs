@@ -186,10 +186,11 @@ fn check_session_buffer(
     session_id: ImageCopySessionId,
     buffer: &WlBuffer,
 ) -> Result<bool, FailureReason> {
-    let Some((current_size, is_cursor, stopped, is_due_now)) =
+    let Some((current_size, current_is_hdr, is_cursor, stopped, is_due_now)) =
         state.image_capture.sessions.get(&session_id).map(|s| {
             (
                 s.current_size,
+                s.current_is_hdr,
                 s.is_cursor(),
                 s.stopped,
                 s.dirty || !s.has_delivered_frame,
@@ -201,7 +202,9 @@ fn check_session_buffer(
     if stopped {
         return Err(FailureReason::Stopped);
     }
-    if let Err(reason) = validate_frame_buffer(state, buffer, current_size, !is_cursor) {
+    if let Err(reason) =
+        validate_frame_buffer(state, buffer, current_size, !is_cursor, current_is_hdr)
+    {
         debug!(
             reason,
             ?current_size,

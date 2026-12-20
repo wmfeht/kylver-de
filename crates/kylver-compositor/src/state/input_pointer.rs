@@ -397,6 +397,7 @@ impl KylverState {
             return;
         }
         self.record_pointer_motion_target(under.as_ref(), self.pointer_location);
+        let constraint_target = under.clone();
         let serial = SERIAL_COUNTER.next_serial();
         let pointer = self.pointer.clone();
         pointer.motion(
@@ -409,6 +410,11 @@ impl KylverState {
             },
         );
         pointer.frame(self);
+        if !self.dnd_active
+            && let Some((ref target, origin)) = constraint_target
+        {
+            self.try_activate_pointer_constraint(target, origin);
+        }
     }
 
     /// Refreshes pointer focus (or active `DnDGrab` target surface) at the current pointer
@@ -422,7 +428,10 @@ impl KylverState {
         }
         let serial = SERIAL_COUNTER.next_serial();
         let under = self.surface_under_pointer();
-        self.record_pointer_motion_target(under.as_ref(), self.pointer_location);
+        if !self.pointer.is_grabbed() {
+            self.record_pointer_motion_target(under.as_ref(), self.pointer_location);
+        }
+        let constraint_target = under.clone();
         let pointer = self.pointer.clone();
         pointer.motion(
             self,
@@ -434,6 +443,11 @@ impl KylverState {
             },
         );
         pointer.frame(self);
+        if !self.dnd_active
+            && let Some((ref target, origin)) = constraint_target
+        {
+            self.try_activate_pointer_constraint(target, origin);
+        }
     }
 
     /// Cancels an active client-initiated drag-and-drop session (e.g. when pressing `Escape`),

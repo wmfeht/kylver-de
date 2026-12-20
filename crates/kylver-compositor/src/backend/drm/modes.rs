@@ -414,12 +414,29 @@ fn fallback_match_saved_mode(
     )
 }
 
+/// Converts parsed EDID HDR static luminance fields to `OutputSummary` values:
+/// `(edid_max_luminance_nits, edid_max_fall_nits, edid_min_luminance_10000th_nits)`.
+#[must_use]
+pub(super) fn edid_hdr_luminance_summary(
+    caps: &crate::edid::EdidHdrCapabilities,
+) -> (Option<u32>, Option<u32>, Option<u32>) {
+    let round_pos_u32 = |v: f32| (v.is_finite() && v > 0.0).then(|| v.round() as u32);
+    let max_lum = caps.max_luminance_nits().and_then(round_pos_u32);
+    let max_fall = caps.max_frame_avg_luminance_nits().and_then(round_pos_u32);
+    let min_lum_10000th = caps
+        .min_luminance_nits()
+        .and_then(|v| (v.is_finite() && v >= 0.0).then(|| (v * 10_000.0).round() as u32));
+    (max_lum, max_fall, min_lum_10000th)
+}
+
 pub(super) fn build_output_summary_for_connector(
     disc: &DiscoveredConnector,
     spec: OutputSummarySpec,
 ) -> OutputSummary {
     let (mode_w, mode_h) = spec.mode.size();
     let refresh_mhz = clamp_refresh_mhz(mode_refresh_mhz(&spec.mode));
+    let (edid_max_luminance_nits, edid_max_fall_nits, edid_min_luminance_10000th_nits) =
+        edid_hdr_luminance_summary(&disc.edid_hdr_caps);
     OutputSummary {
         name: disc.name.clone(),
         width: u32::from(mode_w),
@@ -445,6 +462,9 @@ pub(super) fn build_output_summary_for_connector(
         vrr_active: false,
         tearing: spec.tearing,
         async_flip_capable: spec.async_flip_capable,
+        edid_max_luminance_nits,
+        edid_max_fall_nits,
+        edid_min_luminance_10000th_nits,
         ..OutputSummary::default()
     }
 }

@@ -356,7 +356,7 @@ fn remaining_timeout(timeout_ms: Option<u32>, deadline: Option<Instant>) -> Opti
 /// Polls a file descriptor for readability (`POLLIN` / error / hangup) with an optional millisecond
 /// timeout (`Some(0)` for non-blocking, `None` for infinite), retrying on `EINTR` with remaining
 /// timeout and returning `EBADF` if `POLLNVAL` is reported.
-fn poll_fd_ready(fd: BorrowedFd<'_>, timeout_ms: Option<u32>) -> io::Result<bool> {
+pub(crate) fn poll_fd_ready(fd: BorrowedFd<'_>, timeout_ms: Option<u32>) -> io::Result<bool> {
     let deadline = timeout_ms
         .filter(|&ms| ms > 0)
         .map(|ms| Instant::now() + Duration::from_millis(u64::from(ms)));

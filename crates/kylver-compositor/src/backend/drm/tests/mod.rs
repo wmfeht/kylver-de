@@ -113,6 +113,7 @@ mod cursor_policy;
 mod explicit_sync;
 mod formats_and_buffers;
 mod frame_callbacks;
+mod hdr;
 mod input_and_dpms;
 mod outputs_and_gamma;
 mod runtime_and_scheduling;

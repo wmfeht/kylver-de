@@ -5,7 +5,7 @@ use super::*;
 #[test]
 fn workspace_slots_include_minimum_five_plus_higher_occupied_workspace() {
     let snap = demo_snapshot(1, false, BarBackgroundMode::Opaque);
-    let slots = build_workspace_slots(&snap.compositor, DEFAULT_MIN_WORKSPACES);
+    let slots = build_workspace_slots(&snap.compositor, None, DEFAULT_MIN_WORKSPACES);
     let ids: Vec<u32> = slots.iter().map(|s| s.id).collect();
     assert_eq!(ids, vec![1, 2, 3, 4, 5, 7]);
     assert_active_workspace(&slots[0]);
@@ -117,7 +117,7 @@ fn workspace_slots_omit_empty_inactive_higher_workspaces_but_keep_occupied_activ
         ..CompositorSnapshot::default()
     };
     let compositor = KylverCompositorSnapshot::from_protocol(proto);
-    let slots = build_workspace_slots(&compositor, DEFAULT_MIN_WORKSPACES);
+    let slots = build_workspace_slots(&compositor, None, DEFAULT_MIN_WORKSPACES);
     let ids: Vec<u32> = slots.iter().map(|s| s.id).collect();
     // 1..=5 always shown; 6 is empty+inactive+non-urgent and MUST be omitted;
     // 7 (occupied), 8 (urgent), and 9 (active) MUST remain.
@@ -174,7 +174,7 @@ fn stashed_window_does_not_create_phantom_workspace_pill_or_inflate_window_count
         ..CompositorSnapshot::default()
     });
 
-    let pills = build_workspace_slots(&snap, 1);
+    let pills = build_workspace_slots(&snap, None, 1);
     assert!(
         pills.iter().all(|p| p.id != 2),
         "stashed window on WS 2 must not create a phantom occupied WS 2 pill: {pills:?}"
@@ -275,4 +275,88 @@ fn reduced_context(output: OutputInfo) -> SurfaceContext {
         1.0,
         true,
     )
+}
+
+fn visible_workspace(id: u32, active: bool, window_count: usize) -> WorkspaceSnapshot {
+    WorkspaceSnapshot {
+        id,
+        name: id.to_string(),
+        layout_id: "master".to_owned(),
+        window_count,
+        active,
+        urgent: false,
+    }
+}
+
+fn output_showing(name: &str, active_workspace: u32, focused: bool) -> OutputSummary {
+    OutputSummary {
+        name: name.to_owned(),
+        active_workspace,
+        focused,
+        ..OutputSummary::default()
+    }
+}
+
+/// eDP-1 shows (focused) workspace 2 and HDMI-A-1 shows workspace 1, so the compositor reports
+/// both as `active`, plus workspace 7 visible nowhere but occupied.
+fn two_output_compositor() -> KylverCompositorSnapshot {
+    KylverCompositorSnapshot::from_protocol(CompositorSnapshot {
+        active_workspace: 2,
+        active_layout: "master".to_owned(),
+        workspaces: vec![
+            visible_workspace(1, true, 0),
+            visible_workspace(2, true, 2),
+            visible_workspace(7, false, 1),
+        ],
+        outputs: vec![
+            output_showing("eDP-1", 2, true),
+            output_showing("HDMI-A-1", 1, false),
+        ],
+        ..CompositorSnapshot::default()
+    })
+}
+
+fn active_ids(slots: &[WorkspacePillItem]) -> Vec<u32> {
+    slots.iter().filter(|s| s.active).map(|s| s.id).collect()
+}
+
+#[test]
+fn workspace_slots_mark_only_the_bars_own_output_workspace_active() {
+    let compositor = two_output_compositor();
+    let edp = build_workspace_slots(&compositor, Some("eDP-1"), DEFAULT_MIN_WORKSPACES);
+    let hdmi = build_workspace_slots(&compositor, Some("HDMI-A-1"), DEFAULT_MIN_WORKSPACES);
+    assert_eq!(active_ids(&edp), vec![2]);
+    assert_eq!(active_ids(&hdmi), vec![1]);
+    // Both bars list the same pills; only the highlight differs.
+    let ids = |slots: &[WorkspacePillItem]| slots.iter().map(|s| s.id).collect::<Vec<_>>();
+    assert_eq!(ids(&edp), vec![1, 2, 3, 4, 5, 7]);
+    assert_eq!(ids(&edp), ids(&hdmi));
+}
+
+#[test]
+fn workspace_slots_fall_back_to_focused_workspace_without_a_known_output() {
+    let compositor = two_output_compositor();
+    let unknown = build_workspace_slots(&compositor, Some("DP-9"), DEFAULT_MIN_WORKSPACES);
+    let none = build_workspace_slots(&compositor, None, DEFAULT_MIN_WORKSPACES);
+    assert_eq!(active_ids(&unknown), vec![2]);
+    assert_eq!(active_ids(&none), vec![2]);
+}
+
+#[test]
+fn workspace_slots_keep_a_pill_for_a_high_workspace_visible_on_another_output() {
+    let compositor = KylverCompositorSnapshot::from_protocol(CompositorSnapshot {
+        active_workspace: 1,
+        workspaces: vec![visible_workspace(1, true, 0), visible_workspace(9, true, 0)],
+        outputs: vec![
+            output_showing("eDP-1", 1, true),
+            output_showing("HDMI-A-1", 9, false),
+        ],
+        ..CompositorSnapshot::default()
+    });
+    let edp = build_workspace_slots(&compositor, Some("eDP-1"), DEFAULT_MIN_WORKSPACES);
+    let ws9 = edp
+        .iter()
+        .find(|s| s.id == 9)
+        .expect("WS 9 pill on eDP-1 bar");
+    assert!(!ws9.active, "WS 9 is shown on HDMI-A-1, not eDP-1");
 }

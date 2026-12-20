@@ -476,3 +476,73 @@ fn assert_explicit_dmabuf(cfg: &StreamConfig, fixated_dmabuf: &ParsedVideoFormat
         p.key == spa_sys::SPA_PARAM_BUFFERS_dataType && p.value == Value::Int(dmabuf_bit)
     }));
 }
+
+#[test]
+fn shm_format_pod_advertises_non_mandatory_bt709_srgb_full_range_colorimetry() {
+    let cfg = sample_stream_config();
+    let stream_pods = build_stream_format_pods(&cfg).expect("build stream format pods");
+    assert_eq!(stream_pods.len(), 1);
+    let pod = Pod::from_bytes(&stream_pods[0]).expect("valid SHM pod bytes");
+
+    let mut info = pipewire::spa::param::video::VideoInfoRaw::new();
+    info.parse(pod).expect("VideoInfoRaw parses SHM pod");
+    assert_eq!(info.color_range(), spa_sys::SPA_VIDEO_COLOR_RANGE_0_255);
+    assert_eq!(info.transfer_function(), spa_sys::SPA_VIDEO_TRANSFER_SRGB);
+    assert_eq!(
+        info.color_primaries(),
+        spa_sys::SPA_VIDEO_COLOR_PRIMARIES_BT709
+    );
+
+    let (_, Value::Object(obj)) =
+        PodDeserializer::deserialize_any_from(pod.as_bytes()).expect("deserialize SHM pod")
+    else {
+        panic!("expected SPA Object");
+    };
+
+    for (key, expected_id) in [
+        (
+            FormatProperties::VideoColorRange.as_raw(),
+            spa_sys::SPA_VIDEO_COLOR_RANGE_0_255,
+        ),
+        (
+            FormatProperties::VideoTransferFunction.as_raw(),
+            spa_sys::SPA_VIDEO_TRANSFER_SRGB,
+        ),
+        (
+            FormatProperties::VideoColorPrimaries.as_raw(),
+            spa_sys::SPA_VIDEO_COLOR_PRIMARIES_BT709,
+        ),
+    ] {
+        let prop = obj
+            .properties
+            .iter()
+            .find(|p| p.key == key)
+            .unwrap_or_else(|| panic!("missing SPA colorimetry property key {key}"));
+        assert_eq!(prop.value, Value::Id(pipewire::spa::utils::Id(expected_id)));
+        assert!(
+            !prop.flags.contains(PropertyFlags::MANDATORY),
+            "colorimetry property {key} must not set SPA_POD_PROP_FLAG_MANDATORY"
+        );
+    }
+
+    // Verify dual-offer build_video_format_pods() attaches the same hints on the SHM fallback pod.
+    let both_pods = build_video_format_pods(&cfg).expect("build both format pods");
+    assert_eq!(both_pods.len(), 2);
+    let fallback_pod = Pod::from_bytes(&both_pods[1]).expect("valid SHM fallback pod");
+    let mut fallback_info = pipewire::spa::param::video::VideoInfoRaw::new();
+    fallback_info
+        .parse(fallback_pod)
+        .expect("VideoInfoRaw parses SHM fallback pod");
+    assert_eq!(
+        fallback_info.color_range(),
+        spa_sys::SPA_VIDEO_COLOR_RANGE_0_255
+    );
+    assert_eq!(
+        fallback_info.transfer_function(),
+        spa_sys::SPA_VIDEO_TRANSFER_SRGB
+    );
+    assert_eq!(
+        fallback_info.color_primaries(),
+        spa_sys::SPA_VIDEO_COLOR_PRIMARIES_BT709
+    );
+}

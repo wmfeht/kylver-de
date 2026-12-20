@@ -139,14 +139,17 @@ pub(in crate::host) fn diagnostics(host: &InMemorySettingsHost) -> SettingsDiagn
         extensions_dir: root.join("extensions"),
         sync_config_path: root.join("sync.toml"),
         sync_dir: root.join("sync"),
+        hdr_config_path: root.join("hdr.toml"),
         config_dir: root,
     }
 }
 
 pub(in crate::host) fn reload_all(host: &InMemorySettingsHost) -> HostResult {
-    let mut g = host.lock();
-    g.reload_all_calls = g.reload_all_calls.saturating_add(1);
-    Ok(())
+    {
+        let mut g = host.lock();
+        g.reload_all_calls = g.reload_all_calls.saturating_add(1);
+    }
+    host.hdr_reload()
 }
 
 pub(in crate::host) fn reset_defaults(
@@ -177,6 +180,8 @@ pub(in crate::host) fn reset_defaults(
         }
         Some("keybinds") => host.reset_all_keybinds(),
         None => {
+            // Intentionally preserves hardware display calibration (`[[outputs]]` in `hdr.toml`
+            // and `monitors.toml`).
             host.reset_theme_overrides()?;
             let mut g = host.lock();
             g.shell_config = ShellConfig::default();

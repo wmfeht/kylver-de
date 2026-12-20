@@ -47,6 +47,7 @@ impl<'a> RgbaBlits<'a> {
             self.expected.crop,
             dst,
             format,
+            None,
         )
     }
 
@@ -132,7 +133,9 @@ pub(super) fn check_srgb_ramps(ctx: &VulkanHostContext, size: (u32, u32), crop: 
     let mut blitter = DmabufCaptureBlitter::new();
     let mut blit = |src: &wgpu::Texture, src_format, dst_format| {
         let plan = blitter
-            .blit_to_texture(ctx, src, src_format, size, crop, &dst_bgra, dst_format)
+            .blit_to_texture(
+                ctx, src, src_format, size, crop, &dst_bgra, dst_format, None,
+            )
             .expect("sRGB ShaderBlit");
         assert_eq!(plan.strategy, CaptureBlitStrategy::ShaderBlit);
         assert!(plan.encode_srgb);

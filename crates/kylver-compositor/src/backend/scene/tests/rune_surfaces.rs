@@ -50,7 +50,7 @@ impl HandleEvent<WlRegistry> for RuneClient {
             "wl_compositor" => self.compositor = Some(registry.bind(name, version.min(6), qh, ())),
             "xdg_wm_base" => self.wm_base = Some(registry.bind(name, version.min(6), qh, ())),
             "kylver_rune_surface_manager_v1" => {
-                self.rune_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                self.rune_manager = Some(registry.bind(name, version.min(2), qh, ()));
             }
             _ => {}
         }
@@ -207,6 +207,30 @@ impl RuneSurfaceHarness {
         self.pump();
     }
 
+    /// Commits one full-surface rect rendered at `scale_120` (physical-pixel instances),
+    /// declaring that scale first.
+    fn commit_solid_rect_at_scale(&mut self, fill: [f32; 4], scale_120: u32) {
+        let scale = scale_120 as f32 / 120.0;
+        let inst = Instance {
+            rect: [0.0, 0.0, 320.0 * scale, 200.0 * scale],
+            radii: [0.0; 4],
+            fill,
+            border: [0.0; 4],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            uv: [0.0; 4],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        };
+        self.writer
+            .write_slot_instances(0, bytemuck::bytes_of(&inst))
+            .expect("write slot 0");
+        self.rune_surface.set_render_scale(scale_120);
+        self.rune_surface
+            .commit_frame(0, 1, 1, 0, 0, 64, 32, 320, 200, 0, 255, 0);
+        self.surface.commit();
+        self.pump();
+    }
+
     fn settle_spawn(&mut self) {
         for _ in 0..200 {
             self.state.last_tick = self
@@ -355,4 +379,53 @@ fn stage_b_rune_surface_translucent_glass_keeps_opaque_foreground_full_alpha() {
         center[1] >= 220 && center[0] <= 40 && center[3] == 255,
         "opaque foreground inside translucent kylver_rune_surface_v1 (glass_opacity_u8=64) must stay full brightness green, got {center:?}"
     );
+}
+
+#[test]
+fn stage_b_rune_surface_renders_at_its_declared_scale_and_draws_at_logical_size() {
+    let _gpu = scene_gpu_guard();
+    let ctx = VulkanHostContext::new()
+        .or_else(|_| VulkanHostContext::new_headless_fallback())
+        .expect("init VulkanHostContext");
+    let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+    let mut scene = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+
+    let mut h = RuneSurfaceHarness::setup("kylver-stage-b-rune-scale-test", "stage-b-rune-scale");
+    // A client rendering at 2x: its instances cover 640x400 physical pixels of a 320x200 window.
+    h.commit_solid_rect_at_scale([0.05, 0.90, 0.15, 1.0], 240);
+    let panel_id = h
+        .state
+        .rune_surfaces
+        .surfaces()
+        .next()
+        .expect("rune surface record")
+        .id;
+    h.settle_spawn();
+
+    let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+    let (target_tex, target_view) = create_offscreen_target(panel_host.context(), 320, 200, usage);
+    scene
+        .render_frame_into_view(
+            &mut h.state,
+            &mut panel_host,
+            &target_view,
+            Some(&target_tex),
+            wgpu::TextureFormat::Rgba8Unorm,
+            (320, 200),
+            StageBRenderOptions::display(),
+        )
+        .expect("render scaled kylver_rune_surface_v1");
+    let panel = panel_host.panel(panel_id).expect("panel texture");
+    assert_eq!((panel.width(), panel.height()), (640, 400));
+
+    // Drawn at its logical size: the whole window is the rect, not its magnified top-left.
+    let rgba =
+        readback_texture_rgba(panel_host.context(), &target_tex, 320, 200).expect("readback");
+    for (x, y) in [(160, 100), (300, 185)] {
+        let px = pixel_at(&rgba, 320, x, y);
+        assert!(
+            px[1] > 180 && px[1] > px[0].saturating_add(100),
+            "expected the green surface at ({x}, {y}), got {px:?}"
+        );
+    }
 }

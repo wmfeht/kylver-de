@@ -4,6 +4,7 @@
 
 mod actions;
 mod doctor;
+mod hdr;
 mod input;
 mod layout_decoration;
 mod monitor;
@@ -106,6 +107,7 @@ fn format_human(request: &ControlRequest, message: Option<&str>, data: Option<&V
                 InputCommand::LayoutNext | InputCommand::LayoutPrev | InputCommand::LayoutSet { .. },
         } => input::format_input_layout_change(request, message, data),
         ControlRequest::Sync { command } => sync::format_sync_response(command, message, data),
+        ControlRequest::Hdr { command } => hdr::format_hdr_response(command, message, data),
         _ => format_action_confirmation(request, message, data),
     }
 }

@@ -60,6 +60,16 @@ fn approx_erf(x: f32) -> f32 {
     return s * (1.0 - poly * exp(-ax * ax));
 }
 
+fn clamp_blur_tap(sample: vec4<f32>, max_blur_nits: f32) -> vec4<f32> {
+    if (max_blur_nits <= 0.0) {
+        return sample;
+    }
+    let rgb = max(sample.rgb, vec3<f32>(0.0));
+    let y_2020 = dot(rgb, vec3<f32>(0.2627, 0.6780, 0.0593));
+    let scale = min(1.0, max_blur_nits / max(y_2020, 1e-5));
+    return vec4<f32>(rgb * scale, sample.a);
+}
+
 // Separable 1D Gaussian blur using CPU-precomputed normalized linear-filter tap offsets/weights
 // (zero `exp()` or division inside the fragment loop). Scissor-clipped on the host to each
 // region's half-resolution padded bounding box.
@@ -72,8 +82,12 @@ fn fs_blur(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let step_uv = u.blur_params.xy;
     let tap_count = i32(clamp(u.blur_params.z, 0.0, 16.0));
     let center_weight = u.blur_params.w;
+    let max_blur_nits = u.shadow_params.x;
 
-    var acc = textureSampleLevel(src_tex, src_sampler, clamp(base_uv, uv_min, uv_max), 0.0) * center_weight;
+    var acc = clamp_blur_tap(
+        textureSampleLevel(src_tex, src_sampler, clamp(base_uv, uv_min, uv_max), 0.0),
+        max_blur_nits,
+    ) * center_weight;
 
     for (var k: i32 = 0; k < 8; k = k + 1) {
         let base_idx = k * 2;
@@ -82,14 +96,26 @@ fn fs_blur(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         }
         let pack = u.taps[k];
         let delta_a = step_uv * pack.x;
-        let s_pos_a = textureSampleLevel(src_tex, src_sampler, clamp(base_uv + delta_a, uv_min, uv_max), 0.0);
-        let s_neg_a = textureSampleLevel(src_tex, src_sampler, clamp(base_uv - delta_a, uv_min, uv_max), 0.0);
+        let s_pos_a = clamp_blur_tap(
+            textureSampleLevel(src_tex, src_sampler, clamp(base_uv + delta_a, uv_min, uv_max), 0.0),
+            max_blur_nits,
+        );
+        let s_neg_a = clamp_blur_tap(
+            textureSampleLevel(src_tex, src_sampler, clamp(base_uv - delta_a, uv_min, uv_max), 0.0),
+            max_blur_nits,
+        );
         acc = acc + (s_pos_a + s_neg_a) * pack.y;
 
         if (base_idx + 1 < tap_count) {
             let delta_b = step_uv * pack.z;
-            let s_pos_b = textureSampleLevel(src_tex, src_sampler, clamp(base_uv + delta_b, uv_min, uv_max), 0.0);
-            let s_neg_b = textureSampleLevel(src_tex, src_sampler, clamp(base_uv - delta_b, uv_min, uv_max), 0.0);
+            let s_pos_b = clamp_blur_tap(
+                textureSampleLevel(src_tex, src_sampler, clamp(base_uv + delta_b, uv_min, uv_max), 0.0),
+                max_blur_nits,
+            );
+            let s_neg_b = clamp_blur_tap(
+                textureSampleLevel(src_tex, src_sampler, clamp(base_uv - delta_b, uv_min, uv_max), 0.0),
+                max_blur_nits,
+            );
             acc = acc + (s_pos_b + s_neg_b) * pack.w;
         }
     }

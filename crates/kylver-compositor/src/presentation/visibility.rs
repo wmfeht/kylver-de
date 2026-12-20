@@ -90,7 +90,7 @@ impl PendingPresentationFeedbacks {
                 continue;
             }
             if let Some((target, focused)) = output
-                && panel.output_id.unwrap_or(focused) != target
+                && panel.effective_output_id().unwrap_or(focused) != target
             {
                 continue;
             }

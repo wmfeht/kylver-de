@@ -2,7 +2,7 @@
 
 //! Events consumed by the shell, including conversions from the input state machines.
 
-use kylver_protocol::ipc::{CaptureEventPayload, CompositorSnapshot};
+use kylver_protocol::ipc::{CaptureEventPayload, CompositorSnapshot, HdrPopoverStateSnapshot};
 use kylver_services::IdleNotificationKind;
 use rune::{KeyEvent, KeyModifierState, Mods, PointerButton, TouchPhase};
 use wayland_client::backend::ObjectId;
@@ -73,6 +73,26 @@ pub enum WaylandEvent {
         desktop_id: String,
         /// 1-based target workspace where the launched application should open.
         target_workspace: u32,
+    },
+    /// Compositor requested opening, toggling, or closing `HdrPopoverSurface` (`v7`).
+    HdrPopoverCommand {
+        /// Popover action (`"toggle"`, `"open"`, or `"close"`).
+        action: String,
+        /// Target window ID (`None` when the wire `(0, 0)` sentinel was sent).
+        target_window_id: Option<u64>,
+        /// Target output connector name.
+        output_name: String,
+    },
+    /// Compositor pushed an updated [`HdrPopoverStateSnapshot`] (`v7`).
+    HdrStateSnapshot(Box<HdrPopoverStateSnapshot>),
+    /// Compositor ticked or cleared a 15-second HDR revert confirmation countdown (`v7`).
+    HdrRevertPending {
+        /// Connector name awaiting confirmation.
+        output_name: String,
+        /// Remaining seconds before automatic revert (`0` = cleared or reverted).
+        remaining_secs: u8,
+        /// Optional atomic validation or modeset error message (`<= 1024` bytes).
+        error_message: Option<String>,
     },
     /// `ext-idle-notify-v1` reported an idle or resumed transition for a registered stage.
     IdleChanged {

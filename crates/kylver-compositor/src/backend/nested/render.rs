@@ -282,13 +282,19 @@ impl NestedBackend {
             Some(&frame.texture),
             self.graphics.surface_host.format(),
         );
-        let request = target.output(
+        let is_hdr = crate::backend::scene::output_id_is_hdr(&self.state, target_spec.output_id);
+        let mut request = target.output(
             target_spec,
             StageBRenderOptions {
                 include_cursor: false,
                 ..StageBRenderOptions::display()
             },
         );
+        if is_hdr {
+            request = request.with_hdr_scene_target(&mut self.graphics.hdr_scene_target);
+        } else {
+            self.graphics.hdr_scene_target = None;
+        }
         let render_res = self.graphics.scene.render_frame(
             &mut self.state,
             &mut self.graphics.panel_host,
@@ -298,16 +304,25 @@ impl NestedBackend {
 
         match render_res {
             Ok(_report) => {
-                // Reuse the rendered swapchain texture directly when `COPY_SRC` is
-                // supported (before `present()` consumes `frame`).
-                self.state.process_wgpu_captures(
-                    &mut self.graphics.scene,
-                    &mut self.graphics.panel_host,
+                // Reuse the linear BT.2020 `Rgba16Float` scene target in HDR mode (or the
+                // rendered swapchain texture directly in SDR mode) before `present()` consumes
+                // `frame`.
+                let capture_src = if is_hdr {
+                    self.graphics
+                        .hdr_scene_target
+                        .as_ref()
+                        .map(|t| (&t.texture, t.format, (t.width, t.height)))
+                } else {
                     Some((
                         &frame.texture,
                         self.graphics.surface_host.format(),
                         self.graphics.surface_host.size(),
-                    )),
+                    ))
+                };
+                self.state.process_wgpu_captures(
+                    &mut self.graphics.scene,
+                    &mut self.graphics.panel_host,
+                    capture_src,
                     false,
                 );
 

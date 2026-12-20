@@ -32,7 +32,10 @@ type WorkspacesState = {
 	config: WorkspacesConfig,
 	snapshot_workspace_count: number?,
 	live_workspace_count: number?,
+	-- The compositor's focused workspace.
 	active_workspace: number,
+	-- Workspace shown on each output, keyed by connector name (e.g. "HDMI-A-1").
+	output_workspaces: { [string]: number },
 	active_layout: string,
 	available_layouts: { string },
 	workspaces_by_id: { [number]: WorkspaceEntry },
@@ -140,6 +143,7 @@ local function apply_workspaces_list(state: WorkspacesState, raw_list: { Workspa
 	end
 	local by_id: { [number]: WorkspaceEntry } = {}
 	local list: { WorkspaceEntry } = {}
+	local first_active: WorkspaceEntry? = nil
 	for _, item in ipairs(raw_list) do
 		if type(item) == "table" and type(item.id) == "number" then
 			local id = math.floor(item.id)
@@ -155,19 +159,46 @@ local function apply_workspaces_list(state: WorkspacesState, raw_list: { Workspa
 			}
 			by_id[id] = entry
 			table.insert(list, entry)
-			if entry.active then
-				state.active_workspace = id
-				if entry.layout_id ~= "" then
-					state.active_layout = entry.layout_id
-				end
+			-- `active` marks a workspace visible on any output, so with several outputs more
+			-- than one is set. The first is only a fallback: apply_snapshot then applies the
+			-- compositor's focused workspace when it reports one.
+			if entry.active and first_active == nil then
+				first_active = entry
 			end
 		end
 	end
 	table.sort(list, function(a: WorkspaceEntry, b: WorkspaceEntry): boolean
 		return a.id < b.id
 	end)
+	if first_active ~= nil then
+		state.active_workspace = first_active.id
+		if first_active.layout_id ~= "" then
+			state.active_layout = first_active.layout_id
+		end
+	end
 	state.workspaces_by_id = by_id
 	state.workspaces_list = list
+end
+
+-- The snapshot's `active_workspace` is the focused workspace object; older payloads send its id.
+local function focused_workspace_id(raw: any): number?
+	local id = if type(raw) == "table" then raw.id else raw
+	if type(id) == "number" and id > 0 then
+		return math.floor(id)
+	end
+	return nil
+end
+
+local function output_workspace_map(raw_outputs: any): { [string]: number }
+	local map: { [string]: number } = {}
+	for _, out in ipairs(raw_outputs) do
+		if type(out) == "table" and type(out.name) == "string" and type(out.active_workspace) == "number" then
+			if out.active_workspace > 0 then
+				map[out.name] = math.floor(out.active_workspace)
+			end
+		end
+	end
+	return map
 end
 
 local function apply_snapshot(state: WorkspacesState, snap: any)
@@ -185,8 +216,15 @@ local function apply_snapshot(state: WorkspacesState, snap: any)
 			state.live_workspace_count = snap_ws_count
 		end
 	end
-	if type(snap.active_workspace) == "number" and snap.active_workspace > 0 then
-		state.active_workspace = math.floor(snap.active_workspace)
+	if type(snap.workspaces) == "table" then
+		apply_workspaces_list(state, snap.workspaces)
+	end
+	local focused = focused_workspace_id(snap.active_workspace)
+	if focused ~= nil then
+		state.active_workspace = focused
+	end
+	if type(snap.outputs) == "table" then
+		state.output_workspaces = output_workspace_map(snap.outputs)
 	end
 	if type(snap.active_layout) == "string" and snap.active_layout ~= "" then
 		state.active_layout = snap.active_layout
@@ -201,9 +239,6 @@ local function apply_snapshot(state: WorkspacesState, snap: any)
 		if #layouts > 0 then
 			state.available_layouts = layouts
 		end
-	end
-	if type(snap.workspaces) == "table" then
-		apply_workspaces_list(state, snap.workspaces)
 	end
 end
 
@@ -225,15 +260,22 @@ local function refresh_compositor(state: WorkspacesState)
 	end
 end
 
-local function compute_display_slots(state: WorkspacesState): { DisplaySlot }
+-- The workspace highlighted on `monitor_name`'s bar: the one that output shows, or the focused
+-- workspace when the output is unknown.
+local function monitor_workspace(state: WorkspacesState, monitor_name: string?): number
+	local shown = if monitor_name ~= nil then state.output_workspaces[monitor_name] else nil
+	return shown or state.active_workspace
+end
+
+local function compute_display_slots(state: WorkspacesState, monitor_name: string?): { DisplaySlot }
 	local slots: { DisplaySlot } = {}
 	local seen: { [number]: boolean } = {}
-	local active_id = state.active_workspace
+	local active_id = monitor_workspace(state, monitor_name)
 
 	local slot_floor = effective_slot_count(state)
 	for id = 1, slot_floor do
 		local ws = state.workspaces_by_id[id]
-		local is_active = (active_id == id) or (ws ~= nil and ws.active)
+		local is_active = active_id == id
 		local occupied = ws ~= nil and ws.window_count > 0
 		local urgent = ws ~= nil and ws.urgent
 		local ws_layout = if ws ~= nil and ws.layout_id ~= "" then ws.layout_id else state.active_layout
@@ -256,7 +298,7 @@ local function compute_display_slots(state: WorkspacesState): { DisplaySlot }
 				label = if ws.name ~= "" then ws.name else tostring(ws.id),
 				layout_id = if ws.layout_id ~= "" then ws.layout_id else state.active_layout,
 				occupied = ws.window_count > 0,
-				active = ws.active or ws.id == active_id,
+				active = ws.id == active_id,
 				urgent = ws.urgent,
 			})
 		end
@@ -358,6 +400,7 @@ function M.init(ctx: InitCtx): WorkspacesState
 		snapshot_workspace_count = nil,
 		live_workspace_count = cfg.workspace_count,
 		active_workspace = 1,
+		output_workspaces = {},
 		active_layout = DEFAULT_LAYOUT,
 		available_layouts = { "master", "dwindle", "scroll", "floating" },
 		workspaces_by_id = {},
@@ -433,7 +476,7 @@ function M.render_bar(state: WorkspacesState, monitor_ctx: MonitorCtx): ViewNode
 		then monitor_ctx.bar_thickness
 		else 28
 
-	local slots = compute_display_slots(state)
+	local slots = compute_display_slots(state, monitor_name)
 	local extent, labeled = slot_metrics(monitor_ctx, #slots, state.config.show_layout_badge)
 	local width = if vertical then bar_thickness else extent
 	local height = if vertical then extent else bar_thickness
@@ -502,13 +545,14 @@ function M.on_action(state: WorkspacesState, action_id: string, payload: JsonVal
 		if delta == 0 then
 			return
 		end
-		local slots = compute_display_slots(state)
+		local monitor = if type(data.monitor) == "string" then data.monitor else nil
+		local slots = compute_display_slots(state, monitor)
 		if #slots == 0 then
 			return
 		end
 		local current_idx = 1
 		for idx, slot in ipairs(slots) do
-			if slot.active or slot.id == state.active_workspace then
+			if slot.active then
 				current_idx = idx
 				break
 			end
@@ -516,7 +560,7 @@ function M.on_action(state: WorkspacesState, action_id: string, payload: JsonVal
 		local step = if delta > 0 then 1 else -1
 		local target_idx = math.clamp(current_idx + step, 1, #slots)
 		local target = slots[target_idx]
-		if target ~= nil and target.id ~= state.active_workspace then
+		if target ~= nil and not target.active then
 			switch_to_workspace(state, target.id)
 		end
 	end

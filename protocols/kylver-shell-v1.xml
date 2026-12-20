@@ -16,7 +16,7 @@
     (`wl_output`), clipboard (`wl_data_device`), and IME (`text-input-v3`).
   </description>
 
-  <interface name="kylver_shell_manager_v1" version="6">
+  <interface name="kylver_shell_manager_v1" version="7">
     <description summary="privileged manager global for Kylver shell panels and control">
       Bound exclusively by the trusted `kylver-shell` process to register shell
       panels, issue compositor workspace/layout/window actions, receive live
@@ -249,6 +249,86 @@
       <arg name="json_payload" type="string" summary="JSON-encoded ActivitySnapshot"/>
     </request>
 
+    <request name="set_window_hdr" since="7">
+      <description summary="apply live per-window HDR session override">
+        Applies a sparse JSON patch (`SdrToHdrPatch` / `HdrContentPatch`) as a live
+        in-memory session override on `(window_id_lo, window_id_hi)` with zero disk I/O.
+      </description>
+      <arg name="window_id_lo" type="uint" summary="low 32 bits of the 64-bit window id"/>
+      <arg name="window_id_hi" type="uint" summary="high 32 bits of the 64-bit window id"/>
+      <arg name="patch_json" type="string" summary="UTF-8 JSON window HDR patch (up to 3072 bytes)"/>
+    </request>
+
+    <request name="save_window_hdr" since="7">
+      <description summary="persist a window's effective HDR override into hdr.toml">
+        Promotes the effective HDR override for `(window_id_lo, window_id_hi)` to a
+        persisted rule scoped to `scope` (`"app"` or `"window"`), optionally scoped
+        to the window's active output when `output_scoped` is non-zero.
+      </description>
+      <arg name="window_id_lo" type="uint" summary="low 32 bits of the 64-bit window id"/>
+      <arg name="window_id_hi" type="uint" summary="high 32 bits of the 64-bit window id"/>
+      <arg name="scope" type="string" summary="rule scope: app or window"/>
+      <arg name="label" type="string" summary="optional human-readable rule label (up to 256 bytes)"/>
+      <arg name="output_scoped" type="uint" summary="non-zero to scope the rule to the current output"/>
+    </request>
+
+    <request name="reset_window_hdr" since="7">
+      <description summary="reset a window's HDR session override and optionally delete its saved rule">
+        Clears any live session override on `(window_id_lo, window_id_hi)`. When
+        `delete_saved` is non-zero and the window is not inheriting from an ancestor,
+        deletes the window's active persisted rule from `hdr.toml`.
+      </description>
+      <arg name="window_id_lo" type="uint" summary="low 32 bits of the 64-bit window id"/>
+      <arg name="window_id_hi" type="uint" summary="high 32 bits of the 64-bit window id"/>
+      <arg name="delete_saved" type="uint" summary="non-zero to also delete the active non-inherited saved rule"/>
+    </request>
+
+    <request name="set_output_hdr" since="7">
+      <description summary="update live output HDR calibration and defaults">
+        Applies a sparse JSON `OutputHdrPatch` to `output_name` with debounced persistence.
+      </description>
+      <arg name="output_name" type="string" summary="Wayland output connector name"/>
+      <arg name="patch_json" type="string" summary="UTF-8 JSON OutputHdrPatch (up to 3072 bytes)"/>
+    </request>
+
+    <request name="set_output_hdr_fd" since="7">
+      <description summary="update live output HDR calibration and defaults via memfd">
+        Memfd fallback for `set_output_hdr` when the UTF-8 JSON `OutputHdrPatch`
+        exceeds Wayland's inline wire buffer limit.
+      </description>
+      <arg name="output_name" type="string" summary="Wayland output connector name"/>
+      <arg name="memfd" type="fd" summary="memfd containing UTF-8 JSON OutputHdrPatch starting at offset 0"/>
+      <arg name="byte_size" type="uint" summary="exact byte length of the UTF-8 JSON payload"/>
+    </request>
+
+    <request name="set_output_hdr_enabled" since="7">
+      <description summary="toggle binary HDR mode on a display output">
+        Enables or disables HDR on `output_name`, validated atomically and guarded
+        by a 15-second compositor-authoritative revert timer when enabling HDR.
+      </description>
+      <arg name="output_name" type="string" summary="Wayland output connector name"/>
+      <arg name="enabled" type="uint" summary="non-zero to enable HDR, zero to disable"/>
+    </request>
+
+    <request name="confirm_output_hdr" since="7">
+      <description summary="confirm or revert a pending HDR display confirmation">
+        Confirms (`keep != 0`, persisting `monitors.toml`) or immediately reverts
+        (`keep == 0`) a pending HDR modeset confirmation timer on `output_name`.
+      </description>
+      <arg name="output_name" type="string" summary="Wayland output connector name"/>
+      <arg name="keep" type="uint" summary="non-zero to keep HDR and persist, zero to revert"/>
+    </request>
+
+    <request name="set_hdr_ab_compare" since="7">
+      <description summary="toggle live before/after HDR A/B comparison bypass">
+        Enables or clears live A/B bypass on `(window_id_lo, window_id_hi)` so the user
+        can compare mapped vs default output while holding Space in the HDR popover.
+      </description>
+      <arg name="window_id_lo" type="uint" summary="low 32 bits of the 64-bit window id"/>
+      <arg name="window_id_hi" type="uint" summary="high 32 bits of the 64-bit window id"/>
+      <arg name="bypass" type="uint" summary="non-zero to bypass overrides, zero to restore"/>
+    </request>
+
     <event name="state_snapshot">
       <description summary="push updated compositor state snapshot to the shell">
         Delivers a JSON-encoded `CompositorSnapshot` whenever workspace, layout,
@@ -359,9 +439,49 @@
       <arg name="desktop_id" type="string" summary="Desktop entry ID from AppCatalogEntry"/>
       <arg name="target_workspace" type="uint" summary="1-based workspace where the newly mapped window should open"/>
     </event>
+
+    <event name="hdr_popover_command" since="7">
+      <description summary="open, close, or toggle the live HDR controls popover">
+        Instructs `kylver-shell` to execute `action` (`"toggle"`, `"open"`, or `"close"`)
+        for `HdrPopoverSurface` targeting `(target_window_id_lo, target_window_id_hi)` on
+        `output_name`. `(0, 0)` represents no target window (open on Display Output tab).
+      </description>
+      <arg name="action" type="string" summary="popover command: toggle, open, or close"/>
+      <arg name="target_window_id_lo" type="uint" summary="low 32 bits of target window id (0 when none)"/>
+      <arg name="target_window_id_hi" type="uint" summary="high 32 bits of target window id (0 when none)"/>
+      <arg name="output_name" type="string" summary="target output connector name"/>
+    </event>
+
+    <event name="hdr_state_snapshot" since="7">
+      <description summary="push live HDR popover state snapshot to the shell">
+        Delivers a UTF-8 JSON `HdrPopoverStateSnapshot` on popover open and whenever
+        HDR state mutates while visible.
+      </description>
+      <arg name="json_payload" type="string" summary="JSON-encoded HdrPopoverStateSnapshot"/>
+    </event>
+
+    <event name="hdr_state_snapshot_fd" since="7">
+      <description summary="push live HDR popover state snapshot to the shell via memfd">
+        Memfd fallback for `hdr_state_snapshot` when the UTF-8 JSON payload exceeds
+        Wayland's inline wire buffer limit.
+      </description>
+      <arg name="memfd" type="fd" summary="memfd containing UTF-8 JSON HdrPopoverStateSnapshot bytes at offset 0"/>
+      <arg name="byte_size" type="uint" summary="exact byte length of the UTF-8 JSON payload"/>
+    </event>
+
+    <event name="hdr_revert_pending" since="7">
+      <description summary="update pending HDR revert countdown state for an output">
+        Broadcasts remaining seconds on the compositor-authoritative 15-second HDR
+        revert confirmation guard (`0` when cleared or reverted) along with an
+        optional error message (up to 1024 bytes).
+      </description>
+      <arg name="output_name" type="string" summary="Wayland output connector name"/>
+      <arg name="remaining_secs" type="uint" summary="seconds remaining before automatic revert (0 when cleared)"/>
+      <arg name="error_message" type="string" summary="optional error description (up to 1024 bytes, empty if none)"/>
+    </event>
   </interface>
 
-  <interface name="kylver_shell_panel_v1" version="1">
+  <interface name="kylver_shell_panel_v1" version="7">
     <description summary="out-of-process Rune shell panel surface">
       Represents a single shell surface backed by a double-buffered `memfd` ring
       carrying Rune draw instances and incremental R8 glyph atlas rows.
@@ -433,6 +553,19 @@
         Unmaps the panel, releases exclusive zones and grabs, and frees the
         attached `memfd` ring reference in the compositor.
       </description>
+    </request>
+
+    <request name="set_blur_rect" since="7">
+      <description summary="scope frosted-glass blur and shadow to a panel-local sub-rectangle">
+        Restricts backdrop blur and drop shadow to the panel-local logical rectangle
+        `(x, y, width, height)` with corner radius `corner_radius_px`. Setting
+        `width == 0` or `height == 0` clears the custom blur rectangle.
+      </description>
+      <arg name="x" type="int" summary="panel-local logical X offset"/>
+      <arg name="y" type="int" summary="panel-local logical Y offset"/>
+      <arg name="width" type="uint" summary="logical width in pixels (0 clears custom rect)"/>
+      <arg name="height" type="uint" summary="logical height in pixels (0 clears custom rect)"/>
+      <arg name="corner_radius_px" type="uint" summary="card corner radius in logical pixels"/>
     </request>
 
     <event name="configure">

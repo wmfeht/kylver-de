@@ -24,6 +24,7 @@ impl<T: HostTransport> HostRuntime<T> {
         };
         match action {
             "show" => {
+                self.dismiss_hdr_popover();
                 let args: Vec<String> = route.into_iter().map(str::to_owned).collect();
 
                 self.send_launcher_command(LauncherCommand::Show, &args);

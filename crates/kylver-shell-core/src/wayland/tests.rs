@@ -139,6 +139,19 @@ fn quit_session_returns_false_when_manager_is_unbound() {
         !state.sync_activity_snapshot("{}"),
         "sync_activity_snapshot must return false when kylver_shell_manager_v1 is unbound"
     );
+    assert_unbound_hdr_requests(&state);
+}
+
+fn assert_unbound_hdr_requests(state: &WaylandShellState) {
+    assert!(!state.set_window_hdr(1, "{}"));
+    assert!(!state.save_window_hdr(1, "app", "Label", false));
+    assert!(!state.reset_window_hdr(1, false));
+    assert!(!state.set_output_hdr("DP-1", "{}"));
+    let tmp = tempfile::tempfile().expect("tmp fd");
+    assert!(!state.set_output_hdr_fd("DP-1", std::os::fd::AsFd::as_fd(&tmp), 0));
+    assert!(!state.set_output_hdr_enabled("DP-1", true));
+    assert!(!state.confirm_output_hdr("DP-1", true));
+    assert!(!state.set_hdr_ab_compare(1, true));
 }
 
 fn assert_unbound_power_requests(state: &WaylandShellState) {
@@ -162,14 +175,16 @@ fn registry_dispatch_negotiates_shell_manager_version_and_gates_quit_session() {
         expected_v4,
         expected_v5,
         expected_v6,
+        expected_v7,
     ) in [
-        (1_u32, 1_u32, false, false, false, false, false),
-        (2, 2, true, false, false, false, false),
-        (3, 3, true, true, false, false, false),
-        (4, 4, true, true, true, false, false),
-        (5, 5, true, true, true, true, false),
-        (6, 6, true, true, true, true, true),
-        (7, 6, true, true, true, true, true),
+        (1_u32, 1_u32, false, false, false, false, false, false),
+        (2, 2, true, false, false, false, false, false),
+        (3, 3, true, true, false, false, false, false),
+        (4, 4, true, true, true, false, false, false),
+        (5, 5, true, true, true, true, false, false),
+        (6, 6, true, true, true, true, true, false),
+        (7, 7, true, true, true, true, true, true),
+        (8, 7, true, true, true, true, true, true),
     ] {
         let mut h = DispatchHarness::new();
         h.global(1, "kylver_shell_manager_v1", advertised_version);
@@ -205,7 +220,52 @@ fn registry_dispatch_negotiates_shell_manager_version_and_gates_quit_session() {
             expected_v6,
             "advertised version {advertised_version} should return sync_activity_snapshot={expected_v6}"
         );
+        assert_hdr_support(state, advertised_version, expected_v7);
     }
+}
+
+fn assert_hdr_support(state: &WaylandShellState, advertised_version: u32, expected_v7: bool) {
+    assert_eq!(
+        state.set_window_hdr(42, "{}"),
+        expected_v7,
+        "advertised version {advertised_version} set_window_hdr"
+    );
+    assert_eq!(
+        state.save_window_hdr(42, "app", "Game", false),
+        expected_v7,
+        "advertised version {advertised_version} save_window_hdr"
+    );
+    assert_eq!(
+        state.reset_window_hdr(42, true),
+        expected_v7,
+        "advertised version {advertised_version} reset_window_hdr"
+    );
+    assert_eq!(
+        state.set_output_hdr("DP-1", "{}"),
+        expected_v7,
+        "advertised version {advertised_version} set_output_hdr"
+    );
+    let tmp = tempfile::tempfile().expect("tmp fd");
+    assert_eq!(
+        state.set_output_hdr_fd("DP-1", std::os::fd::AsFd::as_fd(&tmp), 0),
+        expected_v7,
+        "advertised version {advertised_version} set_output_hdr_fd"
+    );
+    assert_eq!(
+        state.set_output_hdr_enabled("DP-1", true),
+        expected_v7,
+        "advertised version {advertised_version} set_output_hdr_enabled"
+    );
+    assert_eq!(
+        state.confirm_output_hdr("DP-1", true),
+        expected_v7,
+        "advertised version {advertised_version} confirm_output_hdr"
+    );
+    assert_eq!(
+        state.set_hdr_ab_compare(42, true),
+        expected_v7,
+        "advertised version {advertised_version} set_hdr_ab_compare"
+    );
 }
 
 fn assert_power_support(state: &WaylandShellState, advertised_version: u32, expected_v4: bool) {
@@ -555,4 +615,148 @@ fn text_input_v3_stale_leave_preserves_new_surface_and_enable_disable_resets_pre
         ti.on_done(3).is_empty(),
         "Disable must clear active_preedit so an empty done does not emit a stale Preedit(None)"
     );
+}
+
+#[test]
+fn v7_hdr_wire_guards_and_blur_rect_gating() {
+    let mut h6 = DispatchHarness::new();
+    h6.global(1, "wl_compositor", 5);
+    h6.global(2, "kylver_shell_manager_v1", 6);
+    let panel_v6 = h6
+        .state
+        .create_panel("hdr-popover", None, PanelRole::Panel, SurfaceLayer::Overlay)
+        .expect("create v6 panel");
+    assert_eq!(panel_v6.version(), 6);
+    assert!(
+        !panel_v6.set_blur_rect(10, 20, 372, 480, 14),
+        "set_blur_rect must be gated off on panel v6"
+    );
+
+    let mut h7 = DispatchHarness::new();
+    h7.global(1, "wl_compositor", 5);
+    h7.global(2, "kylver_shell_manager_v1", 7);
+    let panel_v7 = h7
+        .state
+        .create_panel("hdr-popover", None, PanelRole::Panel, SurfaceLayer::Overlay)
+        .expect("create v7 panel");
+    assert_eq!(panel_v7.version(), 7);
+    assert!(panel_v7.set_blur_rect(10, 20, 372, 480, 14));
+
+    let oversized = "x".repeat(3073);
+    assert!(
+        !h7.state.set_window_hdr(7, &oversized),
+        "set_window_hdr must reject payloads larger than 3072 bytes"
+    );
+    let large_output_patch = format!("{{\"note\":\"{}\"}}", "a".repeat(3200));
+    assert!(
+        h7.state.set_output_hdr("DP-1", &large_output_patch),
+        "set_output_hdr must fall back to set_output_hdr_fd above 3072 bytes"
+    );
+
+    let multibyte_label = "é".repeat(200); // 400 bytes, 2-byte UTF-8 chars
+    assert!(
+        h7.state
+            .save_window_hdr(7, "window", &multibyte_label, true),
+        "save_window_hdr must truncate multibyte labels safely without panicking"
+    );
+}
+
+#[test]
+fn v7_hdr_events_translate_sentinels_snapshots_and_truncated_errors() {
+    use std::io::Write as _;
+
+    use kylver_protocol::ipc::HdrPopoverStateSnapshot;
+    use kylver_protocol::wayland::client::kylver_shell_manager_v1::Event as ManagerEvent;
+    use kylver_protocol::wayland::pack_u64;
+
+    let cmd_none = manager::translate_event(ManagerEvent::HdrPopoverCommand {
+        action: "open".to_owned(),
+        target_window_id_lo: 0,
+        target_window_id_hi: 0,
+        output_name: "DP-1".to_owned(),
+    });
+    assert!(matches!(
+        cmd_none,
+        Some(WaylandEvent::HdrPopoverCommand {
+            action,
+            target_window_id: None,
+            output_name,
+        }) if action == "open" && output_name == "DP-1"
+    ));
+
+    let (lo, hi) = pack_u64(0x1234_5678_9abc_def0);
+    let cmd_some = manager::translate_event(ManagerEvent::HdrPopoverCommand {
+        action: "toggle".to_owned(),
+        target_window_id_lo: lo,
+        target_window_id_hi: hi,
+        output_name: "DP-2".to_owned(),
+    });
+    assert!(matches!(
+        cmd_some,
+        Some(WaylandEvent::HdrPopoverCommand {
+            target_window_id: Some(0x1234_5678_9abc_def0),
+            ..
+        })
+    ));
+
+    let snap = HdrPopoverStateSnapshot {
+        target_window_id: Some(42),
+        target_window_title: "Cyberpunk 2077".to_owned(),
+        output_name: "DP-1".to_owned(),
+        ..HdrPopoverStateSnapshot::default()
+    };
+    let json = serde_json::to_string(&snap).expect("serialize snapshot");
+    let inline = manager::translate_event(ManagerEvent::HdrStateSnapshot {
+        json_payload: json.clone(),
+    });
+    assert!(matches!(
+        inline,
+        Some(WaylandEvent::HdrStateSnapshot(s)) if s.target_window_id == Some(42)
+    ));
+
+    let mut file = tempfile::tempfile().expect("tmp memfd");
+    file.write_all(json.as_bytes()).expect("write json");
+    let fd_ev = manager::translate_event(ManagerEvent::HdrStateSnapshotFd {
+        memfd: OwnedFd::from(file),
+        byte_size: json.len() as u32,
+    });
+    assert!(matches!(
+        fd_ev,
+        Some(WaylandEvent::HdrStateSnapshot(s)) if s.target_window_title == "Cyberpunk 2077"
+    ));
+
+    let long_err = "漢".repeat(400); // 1200 bytes (3-byte UTF-8 chars)
+    let revert = manager::translate_event(ManagerEvent::HdrRevertPending {
+        output_name: "DP-1".to_owned(),
+        remaining_secs: 15,
+        error_message: long_err,
+    });
+    match revert {
+        Some(WaylandEvent::HdrRevertPending {
+            output_name,
+            remaining_secs,
+            error_message,
+        }) => {
+            assert_eq!(output_name, "DP-1");
+            assert_eq!(remaining_secs, 15);
+            let msg = error_message.expect("non-empty error");
+            assert!(msg.len() <= 1024);
+            assert!(std::str::from_utf8(msg.as_bytes()).is_ok());
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    let cleared = manager::translate_event(ManagerEvent::HdrRevertPending {
+        output_name: "DP-1".to_owned(),
+        remaining_secs: 0,
+        error_message: String::new(),
+    });
+    assert!(matches!(
+        cleared,
+        Some(WaylandEvent::HdrRevertPending {
+            remaining_secs: 0,
+            error_message: None,
+            ..
+        })
+    ));
 }

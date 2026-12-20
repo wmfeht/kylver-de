@@ -8,8 +8,8 @@ use std::time::Instant;
 use crate::luau_host::{LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID};
 use crate::overlay_host::LogicalRect;
 use crate::surface::{
-    DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, OutputInfo, PanelRole, SurfaceContext,
-    TOOLTIP_SURFACE_ID,
+    DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, HDR_POPOVER_SURFACE_ID, OutputInfo, PanelRole,
+    SurfaceContext, TOOLTIP_SURFACE_ID,
 };
 
 use super::panels::guard_panel_call;
@@ -50,6 +50,9 @@ impl<T: HostTransport> HostRuntime<T> {
     }
 
     pub(super) fn request_action_panel_visibility(&mut self, panel_id: &str, visible: bool) {
+        if visible && panel_id == LUAU_MODAL_SURFACE_ID {
+            self.dismiss_hdr_popover();
+        }
         if visible && panel_id == LUAU_PANEL_SURFACE_ID {
             let has_active_popout = self
                 .popups
@@ -109,6 +112,8 @@ impl<T: HostTransport> HostRuntime<T> {
                 .dismiss();
         } else if panel_id == LUAU_MODAL_SURFACE_ID {
             let _ = self.active_modal.clear();
+        } else if panel_id == HDR_POPOVER_SURFACE_ID {
+            self.clear_hdr_ab_bypass();
         }
         panel_id != TOOLTIP_SURFACE_ID && (cleared_hover || matched_tooltip_source)
     }

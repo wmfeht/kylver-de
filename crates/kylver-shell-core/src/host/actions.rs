@@ -66,6 +66,13 @@ impl<T: HostTransport> HostRuntime<T> {
             RunCommand { command, terminal } => self.run_command(&command, terminal),
             Quit => self.should_quit = true,
             QuitSession => self.quit_session(),
+            hdr @ (SetWindowHdr { .. }
+            | SaveWindowHdr { .. }
+            | ResetWindowHdr { .. }
+            | SetOutputHdr { .. }
+            | SetOutputHdrEnabled { .. }
+            | ConfirmOutputHdr { .. }
+            | SetHdrAbCompare { .. }) => self.hdr_action(hdr),
         }
     }
 

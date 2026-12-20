@@ -192,7 +192,10 @@ fn cross_page_search_filtering_and_match_detection() {
         !matches_appearance,
         "Discord must not match Appearance page"
     );
-    assert_eq!(matching, vec![SettingsPage::Notifications]);
+    assert_eq!(
+        matching,
+        vec![SettingsPage::Notifications, SettingsPage::Displays]
+    );
 
     // Rendering Appearance while searching for "discord" exercises the cross-page empty hint.
     let commit = rt

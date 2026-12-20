@@ -1,0 +1,64 @@
+id = "kylver.opencode-desktop"
+name = "OpenCode Desktop"
+version = "0.1.0"
+kind = "sync"
+entry = "sync.luau"
+category = "desktop"
+description = "Generates a live-reloaded Kylver theme payload for OpenCode Desktop (Rune) at ~/.config/opencode/kylver-desktop-theme.json."
+default_mode = "auto"
+
+templates = [
+    "templates/kylver-desktop-theme.json.tmpl",
+]
+
+[detect]
+binaries = ["opencode-dev", "opencode-desktop"]
+paths = [
+    "$XDG_DATA_HOME/rune-opencode",
+    "$XDG_DATA_HOME/rune-opencode.stable",
+]
+
+[permissions]
+writes = [
+    "$XDG_CONFIG_HOME/opencode/kylver-desktop-theme.json",
+]
+reads = []
+gsettings_schemas = []
+signals = []
+commands = []
+dbus = []
+
+[defaults]
+surface_style = "layered"
+accent_source = "surface"
+strata_chrome = true
+
+[[settings_schema]]
+key = "surface_style"
+label = "Surface Layering Style"
+description = "Control how Kylver surface elevation tokens map to OpenCode Desktop's window, sidebar, and card layers."
+section = "Appearance"
+type = "enum"
+options = [
+    { value = "layered", label = "Layered", description = "Deep sidebar/chrome on surface.bar, main canvas on surface.base, stepped raised layers" },
+    { value = "raised", label = "Raised Chrome", description = "Main canvas on surface.base with raised chrome layers" },
+    { value = "unified", label = "Unified", description = "Keep deep and base surfaces unified on surface.base" },
+]
+
+[[settings_schema]]
+key = "accent_source"
+label = "Accent Color Source"
+description = "Choose whether OpenCode Desktop's interactive accent derives from Kylver's surface accent or text accent token."
+section = "Colors"
+type = "enum"
+options = [
+    { value = "surface", label = "Surface Accent", description = "Use theme surface.accent (matches desktop focus rings and buttons)" },
+    { value = "text", label = "Text Accent", description = "Use theme text.accent (optimized for inline readability)" },
+]
+
+[[settings_schema]]
+key = "strata_chrome"
+label = "Strata Chrome Style"
+description = "Apply Strata-style muted borders, accent icons and hover tints, transparent neutral buttons, and flat elevation."
+section = "Appearance"
+type = "bool"

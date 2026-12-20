@@ -18,7 +18,13 @@ use kylver_tokens::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod hdr;
 mod listener;
+
+pub use self::hdr::{
+    HdrCommand, HdrPopoverAction, HdrPopoverStateSnapshot, HdrPresetTarget,
+    HdrRevertPendingSnapshot, HdrSaveScope,
+};
 
 const DEFAULT_SOCKET_NAME: &str = "kylver.sock";
 const SOCKET_ENV: &str = "KYLVER_SOCKET";
@@ -433,6 +439,9 @@ pub enum CaptureEventPayload {
     ScreenshotSaved {
         /// Saved PNG file path.
         path: String,
+        /// Optional companion 16-bit ST 2084 PQ HDR PNG file path when `screenshot_mode = "both"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hdr_path: Option<String>,
         /// Captured image width in pixels.
         width: u32,
         /// Captured image height in pixels.
@@ -718,6 +727,28 @@ pub enum MonitorCommand {
         /// Optional asynchronous page-flip (tearing) policy (`"off"`, `"fullscreen"`, or `"always"`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tearing: Option<TearingPolicy>,
+        /// Optional binary HDR mode toggle (`Some(true)` enables HDR with 15s revert guard unless
+        /// `confirm` is set).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hdr: Option<bool>,
+        /// Skip the 15-second revert confirmation guard when enabling HDR (CLI `--confirm` or
+        /// restoring already-confirmed settings).
+        #[serde(default)]
+        confirm: bool,
+        /// Suppress opening `HdrPopoverSurface` on HDR enable (used by `kylver-settings` which
+        /// renders its own confirmation banner).
+        #[serde(default)]
+        suppress_confirm_popover: bool,
+    },
+    /// Confirm a pending 15-second HDR display confirmation and persist `monitors.toml`.
+    Confirm {
+        /// Target connector name (e.g. `"DP-1"`).
+        name: String,
+    },
+    /// Immediately revert a pending 15-second HDR display confirmation back to SDR.
+    Revert {
+        /// Target connector name (e.g. `"DP-1"`).
+        name: String,
     },
 }
 
@@ -1329,6 +1360,10 @@ pub struct SyncRunReport {
 /// Control request sent over the `kylver` Unix domain socket (typically by `kylverctl`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "preserves unboxed ControlRequest::Hdr { command: HdrCommand } wire/API shape specified in §4.4"
+)]
 pub enum ControlRequest {
     /// Health check.
     Ping,
@@ -1506,6 +1541,11 @@ pub enum ControlRequest {
         /// Sync operation to execute.
         command: SyncCommand,
     },
+    /// Query or mutate per-output/per-window HDR settings, rules, presets, and capture mode.
+    Hdr {
+        /// HDR operation to execute.
+        command: HdrCommand,
+    },
     /// Shut down the compositor session cleanly.
     Quit,
 }
@@ -1624,6 +1664,27 @@ pub struct WindowSummary {
     /// `"process_frozen"`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub suspend_state: String,
+    /// Connector name of the primary output displaying this window.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub output_name: String,
+    /// Whether this window currently submits native HDR content.
+    #[serde(default)]
+    pub content_is_hdr: bool,
+    /// Surface transfer function label (e.g. `"PQ"`, `"HLG"`, `"scRGB"`, `"sRGB"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub content_transfer: String,
+    /// Surface primaries label (e.g. `"BT.2020"`, `"Display-P3"`, `"Rec.709"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub content_primaries: String,
+    /// Surface-declared peak luminance in cd/m², when provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_max_nits: Option<u32>,
+    /// Active HDR override source (`"output-default"`, `"saved-rule"`, or `"session-override"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hdr_override_source: String,
+    /// Whether this window has a saved rule or live session HDR override active.
+    #[serde(default)]
+    pub has_hdr_override: bool,
 }
 
 /// Single supported display mode reported for an output.
@@ -1718,6 +1779,33 @@ pub struct OutputSummary {
     /// this output (`DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP` / `DRM_CAP_ASYNC_PAGE_FLIP`).
     #[serde(default)]
     pub async_flip_capable: bool,
+    /// Whether this output supports binary HDR scanout (EDID CTA-861 or `force_hdr_capable`).
+    #[serde(default)]
+    pub hdr_capable: bool,
+    /// Whether binary HDR mode is enabled on this output.
+    #[serde(default)]
+    pub hdr_enabled: bool,
+    /// Whether 10-bit ST 2084 PQ HDR scanout is actively running on this output.
+    #[serde(default)]
+    pub hdr_active: bool,
+    /// EDID CTA-861 maximum display luminance in cd/m², if advertised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edid_max_luminance_nits: Option<u32>,
+    /// EDID CTA-861 maximum frame-average luminance (`MaxFALL`) in cd/m², if advertised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edid_max_fall_nits: Option<u32>,
+    /// EDID CTA-861 minimum display luminance in ten-thousandths of a nit (`0.0001 cd/m²`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edid_min_luminance_10000th_nits: Option<u32>,
+    /// Effective calibrated peak luminance in cd/m² (`0` when unreported/SDR).
+    #[serde(default)]
+    pub effective_peak_nits: u32,
+    /// Active output bit depth per channel (e.g. `8`, `10`, or `12`).
+    #[serde(default)]
+    pub output_bpc: u8,
+    /// Remaining seconds on a pending compositor-authoritative HDR revert timer, if active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr_revert_remaining_secs: Option<u8>,
 }
 
 impl Default for OutputSummary {
@@ -1749,6 +1837,15 @@ impl Default for OutputSummary {
             vrr_active: false,
             tearing: TearingPolicy::Off,
             async_flip_capable: false,
+            hdr_capable: false,
+            hdr_enabled: false,
+            hdr_active: false,
+            edid_max_luminance_nits: None,
+            edid_max_fall_nits: None,
+            edid_min_luminance_10000th_nits: None,
+            effective_peak_nits: 0,
+            output_bpc: 0,
+            hdr_revert_remaining_secs: None,
         }
     }
 }

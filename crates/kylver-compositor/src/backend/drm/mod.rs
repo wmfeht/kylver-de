@@ -32,6 +32,7 @@ mod explicit_sync;
 mod formats;
 mod frame_callbacks;
 mod gamma;
+mod hdr;
 mod input;
 mod modes;
 mod output_changes;
@@ -63,12 +64,22 @@ const PANEL_RENDERER_IDLE_RECLAIM_FRAMES: u64 = 120;
 /// example while an earlier non-blocking cursor-plane-only commit is finishing on the CRTC).
 const DRM_EBUSY_RETRY_DELAY: Duration = Duration::from_millis(2);
 
-/// Preferred scanout FourCCs in priority order for GBM swapchain allocation.
+/// Preferred SDR scanout FourCCs in priority order for GBM swapchain allocation.
 const PREFERRED_SCANOUT_FOURCCS: [Fourcc; 4] = [
     Fourcc::Xrgb8888,
     Fourcc::Argb8888,
     Fourcc::Xbgr8888,
     Fourcc::Abgr8888,
+];
+
+/// Preferred 10-bit integer HDR PQ scanout FourCCs in priority order (FP16 excluded in v1).
+///
+/// Prefers native `Rgb10a2Unorm` channel order (`XB30`/`AB30`) before `XR30`/`AR30` fallback.
+const PREFERRED_HDR_SCANOUT_FOURCCS: [Fourcc; 4] = [
+    Fourcc::Xbgr2101010,
+    Fourcc::Abgr2101010,
+    Fourcc::Xrgb2101010,
+    Fourcc::Argb2101010,
 ];
 
 /// Launches the bare-metal Linux DRM/KMS compositor backend.

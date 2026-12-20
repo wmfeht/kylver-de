@@ -111,9 +111,14 @@ fn has_non_attr_visual_dirty(states: &SurfaceData, is_subsurface: bool) -> bool 
             return true;
         }
     }
-    let mut ct = states.cached_state.get::<ContentTypeSurfaceCachedState>();
-    let cur_ct = *ct.current().content_type();
-    *ct.pending().content_type() != cur_ct
+    {
+        let mut ct = states.cached_state.get::<ContentTypeSurfaceCachedState>();
+        let cur_ct = *ct.current().content_type();
+        if *ct.pending().content_type() != cur_ct {
+            return true;
+        }
+    }
+    crate::color_management::has_pending_color_state_dirty(states)
 }
 
 fn record_pending_commit_info(states: &SurfaceData, info: PendingCommitInfo) {
@@ -198,10 +203,13 @@ impl CompositorHandler for KylverState {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        self.color_management
+            .validate_committed_representation(surface);
         self.handle_surface_commit(surface);
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
+        self.color_management.on_surface_destroyed(&surface.id());
         self.unmapped_wayland_toplevels.remove(&surface.id());
         let removed_inhibitor = self.idle_tracker.remove_surface(surface);
         if removed_inhibitor || self.idle_tracker.inhibitor_surface_count() > 0 {

@@ -398,6 +398,7 @@ impl XdgShellHandler for KylverState {
         let Some(&id) = self.surface_to_window.get(&surface.wl_surface().id()) else {
             return;
         };
+        self.notify_window_hdr_changed(id);
         if self.maybe_rescue_overview_close_modal_for_child(id) {
             return;
         }

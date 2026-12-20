@@ -234,6 +234,7 @@ impl LockSurfaceSlot {
         let now_inst = frame.now_inst;
         let is_primary = frame.is_primary;
         let shake_active = frame.shake_active;
+        let render_scale_120 = (frame.scale * 120.0).round().max(1.0) as u32;
         frame.update_rune(runtime, *wallpaper_disabled);
         // Respect `kylver_rune_surface_v1.frame_done` backpressure (matching
         // `ShellHost` and `kylver-settings`): stepping a second frame before the
@@ -254,6 +255,9 @@ impl LockSurfaceSlot {
             rune_surface.attach_ring(runtime.ring_fd(), runtime.ring_byte_size());
         }
         let wants_next = meta.wants_next_frame || (is_primary && shake_active);
+        if wayland_client::Proxy::version(rune_surface) >= 2 {
+            rune_surface.set_render_scale(render_scale_120);
+        }
         rune_surface.commit_frame(
             meta.slot_idx,
             meta.frame_seq,

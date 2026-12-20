@@ -3,10 +3,14 @@
 //! Settings page snapshots and catalog entries.
 
 use kylver_luau::KeybindCategory;
-use kylver_protocol::ipc::{InputDeviceSummary, NightLightSnapshot, OutputSummary};
+use kylver_protocol::ipc::{InputDeviceSummary, NightLightSnapshot, OutputSummary, WindowSummary};
 use kylver_services::{
     AppInhibitor, BacklightStatus, BarLayoutConfig, DEFAULT_CHARGE_LIMIT_PERCENT, EditorTarget,
     IdleMonitorStatus, NetworkSnapshot, PowerSnapshot,
+};
+use kylver_tokens::hdr::{
+    CaptureHdrConfig, HdrDefaultsConfig, HdrPreset, OutputHdrConfig, ResolvedWindowHdr,
+    WindowHdrRule, builtin_hdr_presets,
 };
 use kylver_tokens::{InputConfig, SemanticTokens, ThemeCatalogInfo};
 use serde::{Deserialize, Serialize};
@@ -197,6 +201,8 @@ pub struct SettingsDiagnostics {
     pub sync_config_path: PathBuf,
     /// Path to `sync/`.
     pub sync_dir: PathBuf,
+    /// Path to `hdr.toml`.
+    pub hdr_config_path: PathBuf,
 }
 
 const fn default_night_light_day_k() -> u32 {
@@ -339,6 +345,55 @@ pub struct DisplaysSnapshot {
     /// External DDC/CI monitor brightness percentages keyed by connector name (e.g. `"DP-1"`).
     #[serde(default)]
     pub ddc_brightness: BTreeMap<String, u32>,
+}
+
+/// Complete HDR defaults, per-output calibration, capture policy, saved rules, open windows,
+/// and built-in presets surfaced on the Displays & Color page.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HdrSettingsSnapshot {
+    /// Whether nested development simulated HDR preview mode is active.
+    #[serde(default)]
+    pub simulate_nested: bool,
+    /// Global `[defaults]` SDR -> HDR and native HDR content mapping defaults.
+    #[serde(default)]
+    pub defaults: HdrDefaultsConfig,
+    /// Global `[capture]` screenshot and recording/streaming HDR policy.
+    #[serde(default)]
+    pub capture: CaptureHdrConfig,
+    /// Per-connector HDR calibration and default overrides keyed by Wayland connector name.
+    #[serde(default)]
+    pub outputs: BTreeMap<String, OutputHdrConfig>,
+    /// Persisted `[[window_rules]]` entries in `hdr.toml` order.
+    #[serde(default)]
+    pub window_rules: Vec<WindowHdrRule>,
+    /// Live top-level windows reported by compositor status (for accordion & add-profile picker).
+    #[serde(default)]
+    pub open_windows: Vec<WindowSummary>,
+    /// Cached resolved HDR profiles for windows with active session overrides or open drawers.
+    #[serde(default)]
+    pub window_profiles: BTreeMap<u64, ResolvedWindowHdr>,
+    /// Built-in HDR preset definitions displayed as quick-select pills.
+    #[serde(default = "builtin_hdr_presets")]
+    pub presets: Vec<HdrPreset>,
+    /// Whether the live compositor answered `HdrCommand::Status`.
+    #[serde(default)]
+    pub loaded: bool,
+}
+
+impl Default for HdrSettingsSnapshot {
+    fn default() -> Self {
+        Self {
+            simulate_nested: false,
+            defaults: HdrDefaultsConfig::default(),
+            capture: CaptureHdrConfig::default(),
+            outputs: BTreeMap::new(),
+            window_rules: Vec::new(),
+            open_windows: Vec::new(),
+            window_profiles: BTreeMap::new(),
+            presets: builtin_hdr_presets(),
+            loaded: false,
+        }
+    }
 }
 
 /// Summary of a saved NetworkManager connection profile.

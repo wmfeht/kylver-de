@@ -18,8 +18,6 @@ use kylver_services::{
     BatterySnapshot, BatteryState, PamAuthenticator, ServiceHub, ServicePaths, ShellConfig,
     SystemPamAuthenticator, ThemeService,
 };
-#[cfg(test)]
-use kylver_shell_core::PanelDriver;
 use kylver_shell_core::{
     CAPTURE_HUD_SURFACE_ID, ComponentPanelDriver, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH,
     DisplayCutouts, ExtensionEventGuard, ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID,
@@ -29,10 +27,13 @@ use kylver_shell_core::{
     discover_user_extensions_dir, spawn_extension_hot_reload_with_bridge,
     sync_shell_config_to_extensions, wire_service_events_to_extensions,
 };
+#[cfg(test)]
+use kylver_shell_core::{HDR_POPOVER_SURFACE_ID, PanelDriver};
 use kylver_shell_ui::{
-    CaptureHudSurface, CaptureOverlay, LuauBarExtensions, LuauHudSurface, LuauModalSurface,
-    LuauPanelSurface, NotificationToastSurface, StartMenu, TooltipSurface, ZoneIndicatorsHook,
-    lock_screen_font_setup, lock_screen_view, status_bar_factory_with_zone_indicators_and_anchors,
+    CaptureHudSurface, CaptureOverlay, HdrPopoverSurface, LuauBarExtensions, LuauHudSurface,
+    LuauModalSurface, LuauPanelSurface, NotificationToastSurface, StartMenu, TooltipSurface,
+    ZoneIndicatorsHook, lock_screen_font_setup, lock_screen_view,
+    status_bar_factory_with_zone_indicators_and_anchors,
 };
 use tempfile::NamedTempFile;
 use tracing::{info, warn};
@@ -197,6 +198,13 @@ impl PanelMounts<'_> {
             .push(capture_overlay.spec().panel_id.clone());
         self.host.register_panel(Box::new(capture_overlay));
         self.mount(CAPTURE_HUD_SURFACE_ID, Box::new(CaptureHudSurface::new()))?;
+
+        let hdr_popover = HdrPopoverSurface::new(self.dispatcher.clone())
+            .context("failed to initialize HDR popover panel runtime")?;
+        #[cfg(test)]
+        self.mounted_panel_ids
+            .push(hdr_popover.spec().panel_id.clone());
+        self.host.register_panel(Box::new(hdr_popover));
 
         // Built-in status bar buttons need floating tooltips even without extensions.
         let tooltips = self.host.tooltips();
@@ -839,6 +847,13 @@ return ext
             default_bundle
                 .mounted_panel_ids
                 .iter()
+                .any(|id| id == HDR_POPOVER_SURFACE_ID),
+            "default shell bundle must mount `{HDR_POPOVER_SURFACE_ID}`"
+        );
+        assert!(
+            default_bundle
+                .mounted_panel_ids
+                .iter()
                 .any(|id| id == LUAU_HUD_SURFACE_ID),
             "default shell bundle must mount `{LUAU_HUD_SURFACE_ID}`"
         );
@@ -871,6 +886,13 @@ return ext
                 .any(|id| id == TOOLTIP_SURFACE_ID),
             "`--no-extensions` bundle must STILL mount `{TOOLTIP_SURFACE_ID}`: {:?}",
             no_ext_bundle.mounted_panel_ids
+        );
+        assert!(
+            no_ext_bundle
+                .mounted_panel_ids
+                .iter()
+                .any(|id| id == HDR_POPOVER_SURFACE_ID),
+            "`--no-extensions` bundle must STILL mount `{HDR_POPOVER_SURFACE_ID}`"
         );
         assert!(
             !no_ext_bundle

@@ -24,7 +24,7 @@ use tracing::{debug, warn};
 use crate::client_import::{DmabufPlaneDesc, MAX_DMABUF_PLANES};
 use crate::device::{VulkanHostContext, VulkanInteropHandles};
 use crate::error::GpuError;
-use crate::format_table::ClientFormatInfo;
+use crate::format_table::{ClientFormatInfo, DRM_FORMAT_ABGR16161616F};
 use crate::scanout_target::ScanoutDmabufDesc;
 
 mod barriers;
@@ -47,12 +47,12 @@ pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 /// Invalid / implicit DRM format modifier sentinel (`DRM_FORMAT_MOD_INVALID`).
 pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
-/// Maps a `wgpu::TextureFormat` used by Rune offscreen targets to its matching Vulkan `vk::Format`
-/// and Linux DRM FourCC.
+/// Maps a `wgpu::TextureFormat` used by offscreen or HDR targets to its matching Vulkan
+/// `vk::Format` and Linux DRM FourCC.
 ///
 /// # Errors
-/// Returns [`GpuError::DmabufExport`] if `format` is not one of the supported 8-bit RGBA/BGRA
-/// formats for DMA-BUF export.
+/// Returns [`GpuError::DmabufExport`] if `format` is not one of the supported 8-bit RGBA/BGRA or
+/// FP16 `Rgba16Float` formats for DMA-BUF export.
 pub fn wgpu_format_to_vk_and_drm(
     format: wgpu::TextureFormat,
 ) -> Result<(vk::Format, u32), GpuError> {
@@ -61,6 +61,9 @@ pub fn wgpu_format_to_vk_and_drm(
         wgpu::TextureFormat::Rgba8UnormSrgb => Ok((vk::Format::R8G8B8A8_SRGB, DRM_FORMAT_ABGR8888)),
         wgpu::TextureFormat::Bgra8Unorm => Ok((vk::Format::B8G8R8A8_UNORM, DRM_FORMAT_ARGB8888)),
         wgpu::TextureFormat::Bgra8UnormSrgb => Ok((vk::Format::B8G8R8A8_SRGB, DRM_FORMAT_ARGB8888)),
+        wgpu::TextureFormat::Rgba16Float => {
+            Ok((vk::Format::R16G16B16A16_SFLOAT, DRM_FORMAT_ABGR16161616F))
+        }
         other => Err(GpuError::DmabufExport(format!(
             "unsupported texture format {other:?} for DMA-BUF export"
         ))),

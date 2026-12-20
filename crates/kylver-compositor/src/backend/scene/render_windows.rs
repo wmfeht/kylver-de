@@ -29,12 +29,16 @@ use super::{
         DecorationPassDrawSpec, DecorationSubquadSpec, push_decoration_pass_items,
         push_decoration_subquad_item,
     },
+    hdr_resolve::{
+        OutputHdrFrameState, build_surface_scene_item, is_10bit_resolved_buffer,
+        surface_desc_is_hdr, window_is_native_hdr,
+    },
     output_viewport::OutputSceneViewport,
     quads::{
         NativeCropParams, PixelSnapFlags, SurfaceQuadLayout, build_root_surface_quad,
         build_subsurface_quad, child_pose_sharing_pivot, clip_rect_with_uv,
         collect_surface_tree_back_to_front, compute_native_cropped_quad,
-        compute_native_cropped_quad_f32, push_surface_tree_items,
+        compute_native_cropped_quad_f32, push_surface_tree_items_with_hdr,
         resolve_surface_logical_draw_size, screen_pose, should_snap_window_to_pixel_grid,
         snap_coord_to_physical_grid, snap_window_pose_and_content_rect, unscale_clip_for_pose,
     },
@@ -51,6 +55,7 @@ pub(super) struct WindowEmitCtx<'a, 's> {
     pub(super) panel_host: &'s MemfdPanelHost,
     pub(super) synced: &'s SyncedSurfaceBuffers,
     pub(super) viewport: &'s OutputSceneViewport,
+    pub(super) hdr_ctx: &'a OutputHdrFrameState,
     pub(super) window_ssd_specs: &'s HashMap<WindowId, (SsdWindowSpec, Option<PendingSsdDraw>)>,
     pub(super) ssd_instances: &'a [Instance],
     pub(super) ssd_metrics: SsdMetrics,
@@ -164,6 +169,8 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                     pose: child_pose_sharing_pivot(&prep.pose, clipped),
                     corner_radius_px: 0.0,
                     color: self.pad_color,
+                    clip_rect: None,
+                    color_uniforms: None,
                 });
             }
         }
@@ -172,17 +179,22 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
     fn try_push_rune_window_surface(
         &self,
         items: &mut Vec<SceneItem<'_>>,
+        win_id: WindowId,
         wl_surface: &WlSurface,
         layout: &SurfaceQuadLayout<'_>,
     ) -> bool {
         let Some(rune_surf) = self.state.rune_surfaces.surface(&wl_surface.id()) else {
             return false;
         };
-        let Some(panel_surf) = self.panel_host.panel(rune_surf.id) else {
+        if self.panel_host.panel(rune_surf.id).is_none() {
+            return true;
+        }
+        // The texture is in physical pixels; lay the quad out at the committed logical size.
+        let Some(logical) = rune_surf.logical_size() else {
             return true;
         };
-        let rune_w = i32::try_from(panel_surf.width().max(1)).unwrap_or(1) as f32;
-        let rune_h = i32::try_from(panel_surf.height().max(1)).unwrap_or(1) as f32;
+        let rune_w = logical.width as f32;
+        let rune_h = logical.height as f32;
         let Some((draw_rect, uv_rect)) = compute_native_cropped_quad_f32(NativeCropParams {
             content_rect: layout.content_rect,
             surface_size: (rune_w, rune_h),
@@ -203,6 +215,9 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                 ));
             }
             quad.uv_rect = final_uv;
+            quad.color_uniforms =
+                self.hdr_ctx
+                    .surface_color_uniforms(self.state, Some(win_id), wl_surface, false);
             items.push(SceneItem::TexturedQuad {
                 texture: SceneTextureKey::ShellPanel(rune_surf.id),
                 quad,
@@ -214,6 +229,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
     fn push_wayland_surface_tree(
         &self,
         items: &mut Vec<SceneItem<'_>>,
+        win_id: WindowId,
         wl_surface: &WlSurface,
         layout: &SurfaceQuadLayout<'_>,
     ) {
@@ -227,11 +243,13 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             } else {
                 build_subsurface_quad(layout, resolved, sub_offset)
             };
-            if let Some(quad) = quad {
-                items.push(SceneItem::TexturedQuad {
-                    texture: resolved.texture_key,
-                    quad,
-                });
+            if let Some(mut quad) = quad {
+                let is_10bit = is_10bit_resolved_buffer(resolved);
+                quad.color_uniforms =
+                    self.hdr_ctx
+                        .surface_color_uniforms(self.state, Some(win_id), &surf, is_10bit);
+                let is_hdr = surface_desc_is_hdr(&surf);
+                items.push(build_surface_scene_item(resolved, quad, is_hdr));
             }
         }
     }
@@ -270,11 +288,11 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             snap_pixel_grid: prep.snap_pixel_grid,
         };
         if matches!(window, ManagedWindow::Wayland(_))
-            && self.try_push_rune_window_surface(items, &wl_surface, &layout)
+            && self.try_push_rune_window_surface(items, win_id, &wl_surface, &layout)
         {
             return;
         }
-        self.push_wayland_surface_tree(items, &wl_surface, &layout);
+        self.push_wayland_surface_tree(items, win_id, &wl_surface, &layout);
     }
 
     fn push_window_resize_crossfade(
@@ -307,6 +325,13 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             }
             quad.uv_rect = final_uv;
             quad.opacity_override = Some(fade.alpha * prep.pose.opacity);
+            let win_cfg = self.hdr_ctx.window_configs(self.state, win_id);
+            quad.color_uniforms = self.hdr_ctx.resolve_color_uniforms_from_meta(
+                Some(win_cfg),
+                fade.color_desc,
+                fade.color_repr,
+                fade.is_10bit_buffer,
+            );
             items.push(SceneItem::TexturedQuad {
                 texture: fade.texture_key,
                 quad,
@@ -391,6 +416,8 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                 pose: child_pose_sharing_pivot(&prep.pose, scrim_rect),
                 corner_radius_px: prep.content_radius_px,
                 color: MODAL_PARENT_SCRIM_COLOR,
+                clip_rect: None,
+                color_uniforms: None,
             });
         }
     }
@@ -403,11 +430,18 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
     ) {
         let (prep, _) = prep_and_clip;
         if let Some(ssd) = prep.pending_ssd {
+            let win_is_hdr =
+                window_is_native_hdr(self.state, ssd.window_id, self.hdr_ctx.output_id);
             items.push(SceneItem::SsdOverlay(SsdDrawItem {
                 window_id: ssd.window_id,
                 pose: prep.pose.clone(),
                 instances: &self.ssd_instances[ssd.start..ssd.end],
                 content_revision: Some(ssd.content_revision),
+                color_uniforms: self.hdr_ctx.ssd_color_uniforms(
+                    self.state,
+                    ssd.window_id,
+                    win_is_hdr,
+                ),
             }));
         } else if let Some(plan) = prep.deco_plan {
             self.push_window_deco_pass(items, plan.overlay, (prep.visual_rect, prep.pose.opacity));
@@ -429,6 +463,8 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                 pose: screen_pose(preview_rect, 1.0),
                 corner_radius_px: 0.0,
                 color: self.drop_preview_color,
+                clip_rect: None,
+                color_uniforms: None,
             });
             *drop_preview_emitted = true;
         }
@@ -506,11 +542,12 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                 let popup_geo_loc = popup.geometry().loc;
                 let px = win_x + popup_loc.x - popup_geo_loc.x;
                 let py = win_y + popup_loc.y - popup_geo_loc.y;
-                push_surface_tree_items(
+                push_surface_tree_items_with_hdr(
                     items,
                     popup.wl_surface(),
                     ((px, py), item.pose.opacity),
                     self.synced,
+                    (self.hdr_ctx, self.state, Some(item.id)),
                 );
             }
         }
@@ -538,6 +575,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         {
             return;
         }
+        let parent_win = self.state.resolve_override_redirect_parent_window(or_win);
         for (surf, sub_offset) in collect_surface_tree_back_to_front(&wl_surface, (0, 0)) {
             let Some(resolved) = self.synced.get(&surf) else {
                 continue;
@@ -554,10 +592,12 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                 1.0,
             ));
             quad.uv_rect = resolved.src_uv;
-            items.push(SceneItem::TexturedQuad {
-                texture: resolved.texture_key,
-                quad,
-            });
+            let is_10bit = is_10bit_resolved_buffer(resolved);
+            quad.color_uniforms = self
+                .hdr_ctx
+                .surface_color_uniforms(self.state, parent_win, &surf, is_10bit);
+            let is_hdr = surface_desc_is_hdr(&surf);
+            items.push(build_surface_scene_item(resolved, quad, is_hdr));
         }
     }
 

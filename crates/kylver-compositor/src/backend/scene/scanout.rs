@@ -291,6 +291,10 @@ fn build_scanout_candidate(
         has_active_animation_or_crossfade: has_animation,
         requires_explicit_sync,
         wants_async_flip: crate::presentation::surface_wants_async_flip(&wl_surface),
+        surface_transfer: kylver_gpu::ScanoutTransfer::Sdr,
+        surface_primaries: kylver_gpu::ScanoutPrimaries::Rec709,
+        surface_range_limited: false,
+        has_window_hdr_override: false,
     })
 }
 

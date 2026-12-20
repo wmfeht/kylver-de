@@ -88,7 +88,7 @@ fn mod_key(chord: &KeyChord, ctx: &WorkflowContext) -> Option<Action> {
 
 fn ctrl_key(chord: &KeyChord) -> Option<Action> {
     if chord.modifiers.shift {
-        return None;
+        return (chord.key == "h").then_some(Action::ToggleFocusedOutputHdr);
     }
     match chord.key.as_str() {
         "tab" => Some(Action::FocusWorkspacePrevious),
@@ -138,6 +138,7 @@ fn window_key(chord: &KeyChord) -> Option<Action> {
         (false, "t") => Action::ToggleFocusedFloating,
         (false, "f") => Action::ToggleFullscreen,
         (false, "comma") => Action::OpenSettings { page: None },
+        (false, "h") => Action::ToggleHdrPopover,
         (true, "r") => Action::ToggleScreenRecording,
         _ => return workspace_key(chord),
     })

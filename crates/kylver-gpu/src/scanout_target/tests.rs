@@ -12,7 +12,7 @@ use super::render_tests::{
     assert_rgb, clear_cpu_target, make_live_vulkan_test_scanout_slot, merged_clear, render_loopback,
 };
 use super::{
-    ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutModifierCaps, ScanoutSwapchain,
+    ScanoutContents, ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutModifierCaps, ScanoutSwapchain,
     copy_packed_pixels_to_strided, encode_composited_acquire_barriers,
     encode_composited_release_barriers, record_composited_acquire_barriers,
     record_composited_release_barriers, scanout_acquire_barrier, scanout_release_barrier,
@@ -24,7 +24,10 @@ use crate::dmabuf_bridge::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DmabufPanelTarget,
 };
 use crate::error::GpuError;
-use crate::format_table::{DRM_FORMAT_ARGB2101010, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888};
+use crate::format_table::{
+    DRM_FORMAT_ABGR16161616F, DRM_FORMAT_ARGB2101010, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888,
+    DRM_FORMAT_XRGB2101010,
+};
 
 fn dummy_memfd(name: &str) -> std::os::fd::OwnedFd {
     rustix::fs::memfd_create(name, rustix::fs::MemfdFlags::CLOEXEC)
@@ -67,8 +70,80 @@ fn validate_scanout_desc_rejects_invalid_dimensions_formats_and_planes() {
         ..valid
     });
     // Valid XRGB8888 linear descriptor passes.
-    let info = validate_scanout_desc(&valid, 8192).expect("valid XRGB8888 scanout desc");
+    let info = validate_scanout_desc(&valid, 8192, false).expect("valid XRGB8888 scanout desc");
     assert_eq!(info.wgpu_format, wgpu::TextureFormat::Bgra8Unorm);
+
+    // XR30/AR30 require `allow_swap_rb = true`.
+    for fourcc in [DRM_FORMAT_ARGB2101010, DRM_FORMAT_XRGB2101010] {
+        let swap_desc = ScanoutDmabufDesc { fourcc, ..valid };
+        assert_invalid_scanout(swap_desc);
+        let swap_info =
+            validate_scanout_desc(&swap_desc, 8192, true).expect("swap_rb allowed for HDR");
+        assert!(swap_info.swaps_red_blue());
+        assert_eq!(swap_info.wgpu_format, wgpu::TextureFormat::Rgb10a2Unorm);
+    }
+
+    // AB4H uses 8 bytes/pixel so width * 4 stride (256) is rejected while width * 8 (512) passes.
+    let fp16_short = ScanoutDmabufDesc {
+        fourcc: DRM_FORMAT_ABGR16161616F,
+        ..valid
+    };
+    assert_invalid_scanout(fp16_short);
+    let fp16_valid = ScanoutDmabufDesc {
+        fourcc: DRM_FORMAT_ABGR16161616F,
+        planes: &[DmabufPlaneDesc {
+            stride: 64 * 8,
+            ..plane
+        }],
+        ..valid
+    };
+    let fp16_info = validate_scanout_desc(&fp16_valid, 8192, false).expect("valid AB4H desc");
+    assert_eq!(fp16_info.bytes_per_pixel, 8);
+    assert_eq!(fp16_info.wgpu_format, wgpu::TextureFormat::Rgba16Float);
+}
+
+#[test]
+fn swap_rb_fallback_tiling_requires_color_attachment_on_both_formats() {
+    use super::import::swap_rb_tiling_supports_color_attachment;
+
+    let color = vk::FormatFeatureFlags::COLOR_ATTACHMENT;
+    let sampled = vk::FormatFeatureFlags::SAMPLED_IMAGE;
+    let both_linear = vk::FormatProperties {
+        linear_tiling_features: color,
+        optimal_tiling_features: sampled,
+        buffer_features: vk::FormatFeatureFlags::empty(),
+    };
+    let only_optimal = vk::FormatProperties {
+        linear_tiling_features: sampled,
+        optimal_tiling_features: color,
+        buffer_features: vk::FormatFeatureFlags::empty(),
+    };
+    let both_tilings = vk::FormatProperties {
+        linear_tiling_features: color,
+        optimal_tiling_features: color,
+        buffer_features: vk::FormatFeatureFlags::empty(),
+    };
+
+    assert!(swap_rb_tiling_supports_color_attachment(
+        &both_linear,
+        &both_tilings,
+        vk::ImageTiling::LINEAR
+    ));
+    assert!(!swap_rb_tiling_supports_color_attachment(
+        &both_linear,
+        &only_optimal,
+        vk::ImageTiling::LINEAR
+    ));
+    assert!(!swap_rb_tiling_supports_color_attachment(
+        &both_linear,
+        &both_tilings,
+        vk::ImageTiling::OPTIMAL
+    ));
+    assert!(swap_rb_tiling_supports_color_attachment(
+        &only_optimal,
+        &both_tilings,
+        vk::ImageTiling::OPTIMAL
+    ));
 }
 
 #[test]
@@ -79,6 +154,7 @@ fn validate_scanout_modifier_props_checks_color_attachment_planes_and_disjoint()
             drm_format_modifier_plane_count: 1,
             drm_format_modifier_tiling_features: vk::FormatFeatureFlags::COLOR_ATTACHMENT
                 | vk::FormatFeatureFlags::SAMPLED_IMAGE
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
                 | vk::FormatFeatureFlags::TRANSFER_SRC,
         },
         vk::DrmFormatModifierPropertiesEXT {
@@ -98,9 +174,15 @@ fn validate_scanout_modifier_props_checks_color_attachment_planes_and_disjoint()
             drm_format_modifier_tiling_features: vk::FormatFeatureFlags::COLOR_ATTACHMENT
                 | vk::FormatFeatureFlags::DISJOINT,
         },
+        vk::DrmFormatModifierPropertiesEXT {
+            drm_format_modifier: 0x0100_0000_0000_0004,
+            drm_format_modifier_plane_count: 1,
+            drm_format_modifier_tiling_features: vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE,
+        },
     ];
 
-    // Full-featured linear modifier passes with sampled + transfer_src.
+    // Full-featured linear modifier passes with sampled (with linear filter) + transfer_src.
     assert_eq!(
         validate_scanout_modifier_props(DRM_FORMAT_MOD_LINEAR, 1, false, &props)
             .expect("linear modifier valid"),
@@ -117,6 +199,16 @@ fn validate_scanout_modifier_props_checks_color_attachment_planes_and_disjoint()
         ScanoutModifierCaps {
             supports_sampled: false,
             supports_transfer_src: true,
+        }
+    );
+
+    // SAMPLED_IMAGE without SAMPLED_IMAGE_FILTER_LINEAR disables supports_sampled.
+    assert_eq!(
+        validate_scanout_modifier_props(0x0100_0000_0000_0004, 1, false, &props)
+            .expect("renderable modifier without linear filter remains valid"),
+        ScanoutModifierCaps {
+            supports_sampled: false,
+            supports_transfer_src: false,
         }
     );
 
@@ -174,10 +266,20 @@ fn scanout_swapchain_rejects_headless_fallback_and_tracks_len_clear() {
 #[test]
 fn scanout_barriers_honor_queue_family_and_layout_transitions() {
     let img = vk::Image::null();
-    let acq = scanout_acquire_barrier(img, 2);
+    let acq = scanout_acquire_barrier(img, 2, ScanoutContents::Discard);
     assert_eq!(acq.old_layout, vk::ImageLayout::UNDEFINED);
     assert_eq!(acq.new_layout, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
     assert_families(&acq, vk::QUEUE_FAMILY_FOREIGN_EXT, 2);
+
+    // A slot holding a frame is acquired from the layout its release left it in, never from
+    // UNDEFINED, so damage-clipped LoadOp::Load rendering keeps untouched pixels.
+    let acq_keep = scanout_acquire_barrier(img, 2, ScanoutContents::Preserve);
+    assert_eq!(acq_keep.old_layout, rel_layout_after_release());
+    assert_eq!(
+        acq_keep.new_layout,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+    );
+    assert_families(&acq_keep, vk::QUEUE_FAMILY_FOREIGN_EXT, 2);
 
     let rel = scanout_release_barrier(img, 2);
     assert_eq!(rel.old_layout, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
@@ -185,7 +287,8 @@ fn scanout_barriers_honor_queue_family_and_layout_transitions() {
     assert_families(&rel, 2, vk::QUEUE_FAMILY_FOREIGN_EXT);
 
     // IGNORED must set both src and dst queue family indices to IGNORED (VUID 04070).
-    let acq_ign = build_scanout_acquire_barrier(img, vk::QUEUE_FAMILY_IGNORED, 2);
+    let acq_ign =
+        build_scanout_acquire_barrier(img, vk::QUEUE_FAMILY_IGNORED, 2, ScanoutContents::Discard);
     assert_eq!(acq_ign.src_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
     assert_eq!(acq_ign.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
 
@@ -303,6 +406,7 @@ fn scanout_swapchain_hardware_dmabuf_loopback_renders_and_verifies_pixels() {
     let slot = imported.expect("import exported DMA-BUF as ScanoutSlot");
     assert_eq!(slot.slot_key(), 7);
     assert_eq!(slot.size(), (width, height));
+    assert!(!slot.swaps_red_blue());
     assert_eq!(swapchain.len(), 1);
 
     // Cache hit must return existing slot without growing swapchain.
@@ -315,6 +419,45 @@ fn scanout_swapchain_hardware_dmabuf_loopback_renders_and_verifies_pixels() {
     render_loopback(&ctx, slot, width, height);
     swapchain.clear();
     assert_eq!(swapchain.len(), 0);
+    assert!(swapchain.is_empty());
+}
+
+#[test]
+fn import_slot_with_swap_rb_gates_xr30_and_disallows_sdr_cache_reuse() {
+    use crate::format_table::DRM_FORMAT_XRGB2101010;
+
+    let ctx = VulkanHostContext::new_headless_fallback().expect("headless fallback ctx");
+    let fd = dummy_memfd("kylver-scanout-xr30-gate");
+    let xr30_desc = ScanoutDmabufDesc {
+        width: 64,
+        height: 32,
+        fourcc: DRM_FORMAT_XRGB2101010,
+        modifier: DRM_FORMAT_MOD_INVALID,
+        planes: &[DmabufPlaneDesc {
+            fd: fd.as_fd(),
+            offset: 0,
+            stride: 256,
+        }],
+    };
+
+    let mut swapchain = ScanoutSwapchain::new();
+    let sdr_err = swapchain
+        .import_slot(&ctx, 11, &xr30_desc)
+        .expect_err("default import_slot must reject XR30 (allow_swap_rb=false)");
+    assert!(
+        matches!(&sdr_err, GpuError::ScanoutTarget(msg) if msg.contains("red/blue channel swizzle")),
+        "expected allow_swap_rb rejection, got: {sdr_err}"
+    );
+
+    // Passing `allow_swap_rb = true` must advance past the swap-R/B policy check into modifier /
+    // external-memory import (which fails on headless fallback rather than the swap-R/B gate).
+    let hdr_err = swapchain
+        .import_slot_with_swap_rb(&ctx, 11, &xr30_desc, true)
+        .expect_err("headless fallback cannot back a real Vulkan DMA-BUF import");
+    assert!(
+        matches!(&hdr_err, GpuError::ScanoutTarget(msg) if !msg.contains("red/blue channel swizzle")),
+        "expected HDR XR30 validation to pass swap-R/B check, got: {hdr_err}"
+    );
     assert!(swapchain.is_empty());
 }
 
@@ -332,7 +475,7 @@ fn composited_barrier_batches_merge_scanout_and_client_dmabufs_and_deduplicate()
     // 3. Merged scanout + client DMA-BUF batch combines both into ONE vkCmdPipelineBarrier,
     //    deduplicating repeated client images and any collision with the scanout image.
     let merged_acq = build_composited_acquire_barriers(
-        Some(scanout_img),
+        Some((scanout_img, ScanoutContents::Discard)),
         &[client_a, scanout_img, client_a, client_b, vk::Image::null()],
         vk::QUEUE_FAMILY_FOREIGN_EXT,
         qf,
@@ -460,7 +603,7 @@ fn encode_composited_barriers_live_vulkan_records_merged_pre_and_post_encoders()
 fn assert_invalid_dimensions(valid: ScanoutDmabufDesc<'_>, plane: DmabufPlaneDesc<'_>) {
     let zero_w = ScanoutDmabufDesc { width: 0, ..valid };
     assert!(matches!(
-        validate_scanout_desc(&zero_w, 8192),
+        validate_scanout_desc(&zero_w, 8192, false),
         Err(GpuError::InvalidDimensions {
             width: 0,
             height: 64
@@ -469,7 +612,7 @@ fn assert_invalid_dimensions(valid: ScanoutDmabufDesc<'_>, plane: DmabufPlaneDes
 
     let zero_h = ScanoutDmabufDesc { height: 0, ..valid };
     assert!(matches!(
-        validate_scanout_desc(&zero_h, 8192),
+        validate_scanout_desc(&zero_h, 8192, false),
         Err(GpuError::InvalidDimensions {
             width: 64,
             height: 0
@@ -486,14 +629,14 @@ fn assert_invalid_dimensions(valid: ScanoutDmabufDesc<'_>, plane: DmabufPlaneDes
         ..valid
     };
     assert!(matches!(
-        validate_scanout_desc(&too_large, 8192),
+        validate_scanout_desc(&too_large, 8192, false),
         Err(GpuError::InvalidDimensions { .. })
     ));
 }
 
 fn assert_invalid_scanout(desc: ScanoutDmabufDesc<'_>) {
     assert!(matches!(
-        validate_scanout_desc(&desc, 8192),
+        validate_scanout_desc(&desc, 8192, false),
         Err(GpuError::ScanoutTarget(_))
     ));
 }
@@ -543,7 +686,7 @@ fn assert_empty_batches(qf: u32) {
     );
     assert!(
         build_composited_acquire_barriers(
-            Some(vk::Image::null()),
+            Some((vk::Image::null(), ScanoutContents::Preserve)),
             &[vk::Image::null()],
             vk::QUEUE_FAMILY_FOREIGN_EXT,
             qf,
@@ -554,9 +697,13 @@ fn assert_empty_batches(qf: u32) {
 
 fn assert_scanout_batches(scanout_img: vk::Image, qf: u32) {
     // 2. Scanout-only batch uses COLOR_ATTACHMENT_OUTPUT only.
-    let scanout_only_acq =
-        build_composited_acquire_barriers(Some(scanout_img), &[], vk::QUEUE_FAMILY_FOREIGN_EXT, qf)
-            .expect("scanout-only acquire batch");
+    let scanout_only_acq = build_composited_acquire_barriers(
+        Some((scanout_img, ScanoutContents::Discard)),
+        &[],
+        vk::QUEUE_FAMILY_FOREIGN_EXT,
+        qf,
+    )
+    .expect("scanout-only acquire batch");
     assert_stages(
         &scanout_only_acq,
         vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -593,4 +740,59 @@ fn assert_image_layout(
 ) {
     assert_eq!(barrier.image, image);
     assert_eq!(barrier.new_layout, layout);
+}
+
+/// The layout a scanout release barrier leaves the image in for KMS.
+fn rel_layout_after_release() -> vk::ImageLayout {
+    scanout_release_barrier(vk::Image::null(), 2).new_layout
+}
+
+#[test]
+fn composited_acquire_preserves_scanout_contents_once_a_frame_was_released() {
+    use ash::vk::Handle;
+
+    let scanout_img = vk::Image::from_raw(0x3003);
+    let qf = 1_u32;
+    let acquire = |contents| {
+        build_composited_acquire_barriers(
+            Some((scanout_img, contents)),
+            &[],
+            vk::QUEUE_FAMILY_FOREIGN_EXT,
+            qf,
+        )
+        .expect("scanout acquire batch")
+        .barriers[0]
+            .old_layout
+    };
+    assert_eq!(
+        acquire(ScanoutContents::Discard),
+        vk::ImageLayout::UNDEFINED
+    );
+    assert_eq!(
+        acquire(ScanoutContents::Preserve),
+        rel_layout_after_release()
+    );
+}
+
+#[test]
+fn scanout_slot_holds_defined_contents_only_after_a_release_is_encoded() {
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    if ctx.interop().is_none() {
+        return;
+    }
+    let slot = make_live_vulkan_test_scanout_slot(&ctx);
+    assert!(!slot.has_defined_contents(), "a fresh slot holds no frame");
+
+    let _acquire = encode_composited_acquire_barriers(&ctx, Some(&slot), &[]);
+    assert!(
+        !slot.has_defined_contents(),
+        "acquiring alone must not mark the slot as holding a frame"
+    );
+
+    let release = encode_composited_release_barriers(&ctx, Some(&slot), &[]);
+    assert!(release.is_some(), "release encoder must be produced");
+    assert!(
+        slot.has_defined_contents(),
+        "a released slot must be acquired preserving its pixels next time"
+    );
 }

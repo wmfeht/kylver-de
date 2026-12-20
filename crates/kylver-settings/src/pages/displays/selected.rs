@@ -151,6 +151,11 @@ pub(super) fn selected_display_section(
     ) {
         rows.push(Some(tearing_row(look, selected)));
     }
+    if matches(
+        "displays display monitor hdr high dynamic range pq st2084 bt2020 10-bit 12-bit edid nits",
+    ) {
+        rows.push(Some(hdr_toggle_row(state, look, selected)));
+    }
     if !rows.is_empty() {
         rows.push(Some(draft_actions_footer(
             look,
@@ -876,4 +881,61 @@ fn tearing_description(selected: &OutputSummary, is_mirrored: bool) -> &'static 
     } else {
         "Allow immediate fullscreen Direct Scanout page flips to reduce latency (Off: VSync, Fullscreen: apps requesting tearing, Always: force fullscreen tearing)."
     }
+}
+
+fn hdr_toggle_row(state: &SettingsState, look: &KylverLook, selected: &OutputSummary) -> El {
+    let forced = state.hdr_output_config(&selected.name).force_hdr_capable;
+    let capable = selected.hdr_capable || forced;
+    let disabled = !selected.enabled || !capable;
+    let desc = if !capable {
+        "No CTA-861 HDR metadata detected. Enable 'Allow unverified HDR' below to override."
+    } else if !selected.enabled {
+        "Enable this display to toggle High Dynamic Range (HDR)."
+    } else if selected.hdr_active {
+        "10-bit ST 2084 PQ BT.2020 HDR output is actively running on this display."
+    } else if selected.hdr_enabled {
+        "HDR staged or pending confirmation via the compositor 15-second safety timer."
+    } else {
+        "Enable binary HDR mode (ST 2084 PQ, BT.2020). Confirmed via a 15-second safety countdown."
+    };
+
+    let mut pills = row().gap(6.0).items_center();
+    if capable {
+        pills = pills.child(badge_pill(look, "BT.2020", BadgeTone::Muted));
+        let bpc = if selected.output_bpc >= 10 {
+            selected.output_bpc
+        } else {
+            10
+        };
+        pills = pills.child(badge_pill(look, format!("{bpc}-bit"), BadgeTone::Muted));
+        if let Some(peak) = selected.edid_max_luminance_nits {
+            pills = pills.child(badge_pill(
+                look,
+                format!("EDID {peak} nit"),
+                BadgeTone::Accent,
+            ));
+        } else if forced {
+            pills = pills.child(badge_pill(look, "EDID Override", BadgeTone::Warning));
+        }
+    } else {
+        pills = pills.child(badge_pill(look, "Unsupported", BadgeTone::Muted));
+    }
+
+    let conn = selected.name.clone();
+    let toggle = crate::controls::switch_control(
+        look,
+        format!("displays-hdr-toggle-{}", selected.name),
+        &format!("High Dynamic Range on {}", selected.name),
+        selected.hdr_enabled && capable,
+        disabled,
+        move |s, on, _| {
+            s.update_display_draft(&conn, |out| out.hdr_enabled = on);
+        },
+    );
+
+    option_row(
+        look,
+        RowSpec::new("displays-hdr", "High Dynamic Range (HDR)", desc).disabled(disabled),
+        row().gap(10.0).items_center().child(pills).child(toggle),
+    )
 }

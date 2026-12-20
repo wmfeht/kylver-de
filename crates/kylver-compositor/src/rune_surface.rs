@@ -108,6 +108,8 @@ pub struct RuneSurfaceRecord {
     pub wants_next_frame: bool,
     /// Sequence number of the last acknowledged frame.
     pub last_frame_seq: Option<u32>,
+    /// Render scale (1/120ths) declared by `set_render_scale`, if the client sent one.
+    pub render_scale_120: Option<u32>,
 }
 
 impl RuneSurfaceRecord {
@@ -121,6 +123,27 @@ impl RuneSurfaceRecord {
         let width = i32::try_from(self.logical_width).ok()?;
         let height = i32::try_from(self.logical_height).ok()?;
         Some(Size::new(width, height))
+    }
+
+    /// The scale (in 1/120ths) the client renders its Rune instances at: the one it declared
+    /// with `set_render_scale`, else the `wp_fractional_scale_v1` preferred scale last sent for
+    /// the surface, else `120`.
+    #[must_use]
+    pub fn render_scale_120(&self) -> u32 {
+        if let Some(scale) = self.render_scale_120 {
+            return scale;
+        }
+        if !self.surface.is_alive() {
+            return 120;
+        }
+        let scale = smithay::wayland::compositor::with_states(&self.surface, |states| {
+            smithay::wayland::fractional_scale::with_fractional_scale(states, |fs| {
+                fs.preferred_scale()
+            })
+        });
+        scale
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map_or(120, |s| (s * 120.0).round().clamp(60.0, 1200.0) as u32)
     }
 
     /// Re-opens a fresh [`ShmRingReader`] from the retained `memfd` descriptor (used when
@@ -228,6 +251,7 @@ impl Dispatch<KylverRuneSurfaceManagerV1, ()> for KylverState {
                     last_glass: PanelGlassSpec::default(),
                     wants_next_frame: false,
                     last_frame_seq: None,
+                    render_scale_120: None,
                 };
                 state.rune_surfaces.insert_surface(record);
                 state.needs_redraw = true;
@@ -311,6 +335,11 @@ impl Dispatch<KylverRuneSurfaceV1, RuneSurfaceResourceData> for KylverState {
                 };
 
                 target.commit_frame(state, meta, (logical_width, logical_height));
+            }
+            kylver_rune_surface_v1::Request::SetRenderScale { scale_120 } => {
+                if let Some(record) = state.rune_surfaces.by_panel_id_mut(data.panel_id) {
+                    record.render_scale_120 = Some(scale_120.clamp(60, 1200));
+                }
             }
             kylver_rune_surface_v1::Request::Destroy
                 if state

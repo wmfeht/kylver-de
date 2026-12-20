@@ -19,8 +19,8 @@ use crate::luau_host::{LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID};
 use crate::overlay_host::{TOOLTIP_OFFSET_PX, compute_request_tooltip_rect};
 use crate::signals::ShutdownSignalWatcher;
 use crate::surface::{
-    CAPTURE_OVERLAY_SURFACE_ID, DpmsMode, OutputChangeEvent, PanelImeState, PanelRole,
-    SurfaceLayer, TOOLTIP_SURFACE_ID,
+    CAPTURE_OVERLAY_SURFACE_ID, DpmsMode, HDR_POPOVER_SURFACE_ID, OutputChangeEvent, PanelBlurRect,
+    PanelImeState, PanelRole, SurfaceLayer, TOOLTIP_SURFACE_ID,
 };
 use crate::wayland::{KeyRepeatInfo, WaylandEvent, WaylandShellState};
 
@@ -71,6 +71,14 @@ struct MockRecords {
     idle_timeouts: Vec<(IdleNotificationKind, u32)>,
     cleared_idle_timeouts: Vec<IdleNotificationKind>,
     text_input_syncs: Vec<PanelImeState>,
+    blur_rects: Vec<(String, PanelBlurRect)>,
+    window_hdr_sets: Vec<(u64, String)>,
+    window_hdr_saves: Vec<(u64, String, String, bool)>,
+    window_hdr_resets: Vec<(u64, bool)>,
+    output_hdr_sets: Vec<(String, String)>,
+    output_hdr_enabled: Vec<(String, bool)>,
+    output_hdr_confirms: Vec<(String, bool)>,
+    hdr_ab_compares: Vec<(u64, bool)>,
 }
 
 struct MockPanelHandle {
@@ -133,6 +141,14 @@ impl PanelTransport for MockPanelHandle {
                 self.panel_id.clone(),
                 rects.map(<[(i32, i32, i32, i32)]>::to_vec),
             ));
+    }
+
+    fn set_blur_rect(&self, rect: PanelBlurRect) {
+        self.records
+            .lock()
+            .expect("records lock")
+            .blur_rects
+            .push((self.panel_id.clone(), rect));
     }
 
     fn commit_frame(&self, meta: &FrameCommitMeta) {
@@ -365,6 +381,75 @@ impl HostTransport for MockHostTransport {
             });
         true
     }
+
+    fn set_window_hdr(&self, window_id: u64, patch_json: &str) -> bool {
+        self.records
+            .lock()
+            .expect("records lock")
+            .window_hdr_sets
+            .push((window_id, patch_json.to_owned()));
+        true
+    }
+
+    fn save_window_hdr(
+        &self,
+        window_id: u64,
+        scope: &str,
+        label: &str,
+        output_scoped: bool,
+    ) -> bool {
+        self.records
+            .lock()
+            .expect("records lock")
+            .window_hdr_saves
+            .push((window_id, scope.to_owned(), label.to_owned(), output_scoped));
+        true
+    }
+
+    fn reset_window_hdr(&self, window_id: u64, delete_saved: bool) -> bool {
+        self.records
+            .lock()
+            .expect("records lock")
+            .window_hdr_resets
+            .push((window_id, delete_saved));
+        true
+    }
+
+    fn set_output_hdr(&self, output_name: &str, patch_json: &str) -> bool {
+        self.records
+            .lock()
+            .expect("records lock")
+            .output_hdr_sets
+            .push((output_name.to_owned(), patch_json.to_owned()));
+        true
+    }
+
+    fn set_output_hdr_enabled(&self, output_name: &str, enabled: bool) -> bool {
+        self.records
+            .lock()
+            .expect("records lock")
+            .output_hdr_enabled
+            .push((output_name.to_owned(), enabled));
+        true
+    }
+
+    fn confirm_output_hdr(&self, output_name: &str, keep: bool) -> bool {
+        self.records
+            .lock()
+            .expect("records lock")
+            .output_hdr_confirms
+            .push((output_name.to_owned(), keep));
+        true
+    }
+
+    fn set_hdr_ab_compare(&self, window_id: u64, bypass: bool) -> bool {
+        self.records
+            .lock()
+            .expect("records lock")
+            .hdr_ab_compares
+            .push((window_id, bypass));
+        true
+    }
 }
 
 #[derive(Default)]
@@ -440,6 +525,7 @@ fn new_test_host_with_hub(
         idle_daemon,
         launcher_panel_id: DEFAULT_LAUNCHER_PANEL_ID.to_owned(),
         outputs: BTreeMap::new(),
+        configured_geometry: BTreeMap::new(),
         panels: BTreeMap::new(),
         latest_snapshot: snap,
         last_slices: slices,
@@ -455,6 +541,7 @@ fn new_test_host_with_hub(
         tooltip_source_panel_id: None,
         focused_keyboard_panel: None,
         focused_ime_panel: None,
+        hdr_ab_bypass_window: None,
         should_quit: false,
         session_quit_requested: false,
         settings_socket_override: None,
@@ -488,5 +575,6 @@ type TestHost = HostRuntime<MockHostTransport>;
 type Records = Arc<Mutex<MockRecords>>;
 
 mod hardware;
+mod hdr;
 mod history;
 mod tooltip_outputs;

@@ -5,6 +5,7 @@
 use std::os::fd::BorrowedFd;
 
 use kylver_protocol::shm_ring::FrameCommitMeta;
+use wayland_client::Proxy;
 use wayland_client::backend::ObjectId;
 
 use super::{WaylandPanelHandle, WaylandShellState};
@@ -29,6 +30,40 @@ impl WaylandPanelHandle {
             u32::from(meta.glass.opacity_u8),
             u32::from(meta.wants_next_frame),
         );
+    }
+
+    /// Returns the negotiated `kylver_shell_panel_v1` protocol version.
+    #[must_use]
+    pub fn version(&self) -> u32 {
+        self.panel.version()
+    }
+
+    /// Sets or clears a panel-local frosted-glass blur rectangle on `kylver_shell_panel_v1` v7+.
+    ///
+    /// Returns `true` when the request was sent, or `false` when destroyed or negotiated below v7.
+    #[must_use]
+    pub fn set_blur_rect(
+        &self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        corner_radius_px: u32,
+    ) -> bool {
+        if self.destroyed {
+            return false;
+        }
+        if self.panel.version() < 7 {
+            tracing::debug!(
+                panel_id = %self.panel_id,
+                version = self.panel.version(),
+                "kylver_shell_panel_v1 bound below v7; skipping set_blur_rect"
+            );
+            return false;
+        }
+        self.panel
+            .set_blur_rect(x, y, width, height, corner_radius_px);
+        true
     }
 
     /// Destroys the `kylver_shell_panel_v1` and `wl_surface` objects cleanly.

@@ -28,6 +28,7 @@ impl LoopData {
         }
         self.hardware_poll_cadence = None;
         self.last_hardware_poll = None;
+        self.last_hdr_revert_poll = None;
         self.last_polled_page = None;
     }
 
@@ -91,6 +92,7 @@ impl LoopData {
                 self.hardware_poll_token = None;
                 self.hardware_poll_cadence = None;
                 self.last_hardware_poll = None;
+                self.last_hdr_revert_poll = None;
                 self.last_polled_page = None;
                 TimeoutAction::Drop
             }
@@ -108,9 +110,31 @@ impl LoopData {
         }
         self.last_hardware_poll = Some(now);
         self.last_polled_page = Some(page);
+
+        let (has_pending, has_compositor_hdr) = self.runtime.inspect_state(|s| {
+            let pending = s.display_revert_pending.as_ref();
+            (
+                pending.is_some(),
+                pending.is_some_and(|p| !p.compositor_hdr_outputs.is_empty()),
+            )
+        });
+        if !has_pending {
+            self.last_hdr_revert_poll = None;
+        }
+        let poll_hdr_now =
+            should_poll_hdr_revert(has_compositor_hdr, self.last_hdr_revert_poll, now);
+        if poll_hdr_now {
+            self.last_hdr_revert_poll = Some(now);
+        }
+
         let _ = self.runtime.update_state(|state, _| {
-            let mut changed = state.tick_display_revert_countdown(now);
-            if state.window_active {
+            let mut changed = false;
+            if poll_hdr_now {
+                changed |= state.poll_displays();
+            }
+            changed |= state.tick_display_revert_countdown(now);
+            let skip_displays_refresh = poll_hdr_now && state.page == SettingsPage::Displays;
+            if state.window_active && !skip_displays_refresh {
                 changed |= state.refresh_active_hardware_page();
             }
             changed
@@ -122,4 +146,13 @@ impl LoopData {
         self.last_polled_page = Some(next_page);
         Some(next_interval)
     }
+}
+
+pub(crate) fn should_poll_hdr_revert(
+    has_compositor_hdr: bool,
+    last_poll: Option<Instant>,
+    now: Instant,
+) -> bool {
+    has_compositor_hdr
+        && last_poll.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1))
 }

@@ -29,17 +29,25 @@ impl KylverState {
     }
 
     pub(super) fn sync_single_session_constraints(&mut self, session_id: ImageCopySessionId) {
-        let Some((target, is_cursor, current_size, stopped, resource_destroyed, resource)) =
-            self.image_capture.sessions.get(&session_id).map(|s| {
-                (
-                    s.target.clone(),
-                    s.is_cursor(),
-                    s.current_size,
-                    s.stopped,
-                    s.resource_destroyed,
-                    s.resource.clone(),
-                )
-            })
+        let Some((
+            target,
+            is_cursor,
+            current_size,
+            current_is_hdr,
+            stopped,
+            resource_destroyed,
+            resource,
+        )) = self.image_capture.sessions.get(&session_id).map(|s| {
+            (
+                s.target.clone(),
+                s.is_cursor(),
+                s.current_size,
+                s.current_is_hdr,
+                s.stopped,
+                s.resource_destroyed,
+                s.resource.clone(),
+            )
+        })
         else {
             return;
         };
@@ -52,17 +60,19 @@ impl KylverState {
             return;
         };
         let new_size = self.live_capture_size(&geom, is_cursor);
-        if new_size == current_size {
+        let new_is_hdr = !is_cursor && geom.output_is_hdr;
+        if new_size == current_size && new_is_hdr == current_is_hdr {
             return;
         }
         if let Some(session) = self.image_capture.sessions.get_mut(&session_id) {
             session.current_size = new_size;
+            session.current_is_hdr = new_is_hdr;
             session.dirty = true;
         }
         if !resource_destroyed && resource.is_alive() {
-            emit_session_constraints(self, &resource, new_size, !is_cursor);
+            emit_session_constraints(self, &resource, new_size, !is_cursor, new_is_hdr);
         }
-        self.check_parked_buffer(session_id, new_size, !is_cursor);
+        self.check_parked_buffer(session_id, new_size, !is_cursor, new_is_hdr);
     }
 
     fn check_parked_buffer(
@@ -70,6 +80,7 @@ impl KylverState {
         session_id: ImageCopySessionId,
         new_size: (u32, u32),
         allow_dmabuf: bool,
+        allow_hdr: bool,
     ) {
         let Some(id) = self
             .image_capture
@@ -85,11 +96,9 @@ impl KylverState {
         if !frame.pending_capture || frame.completed {
             return;
         }
-        if frame
-            .attached_buffer
-            .as_ref()
-            .is_some_and(|buf| validate_frame_buffer(self, buf, new_size, allow_dmabuf).is_ok())
-        {
+        if frame.attached_buffer.as_ref().is_some_and(|buf| {
+            validate_frame_buffer(self, buf, new_size, allow_dmabuf, allow_hdr).is_ok()
+        }) {
             return;
         }
         if let Some(frame) = self.image_capture.frames.get_mut(&id) {

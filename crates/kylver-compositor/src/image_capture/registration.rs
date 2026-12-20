@@ -8,12 +8,14 @@ impl ImageCopySession {
         target: CaptureSourceTarget,
         kind: SessionKind,
         current_size: (u32, u32),
+        current_is_hdr: bool,
     ) -> Self {
         Self {
             resource,
             target,
             kind,
             current_size,
+            current_is_hdr,
             dirty: true,
             has_delivered_frame: false,
             live_frame: None,
@@ -52,7 +54,8 @@ pub(super) fn create_content_session(
     };
 
     let size = (geom.crop.width, geom.crop.height);
-    emit_session_constraints(state, &session_res, size, true);
+    let allow_hdr = geom.output_is_hdr;
+    emit_session_constraints(state, &session_res, size, true, allow_hdr);
 
     let is_toplevel = matches!(target, CaptureSourceTarget::Toplevel(_));
     state.image_capture.sessions.insert(
@@ -62,6 +65,7 @@ pub(super) fn create_content_session(
             target,
             SessionKind::Content { paint_cursors },
             size,
+            allow_hdr,
         ),
     );
     if is_toplevel {
@@ -142,13 +146,13 @@ pub(super) fn create_cursor_capture(
     let sprite = resolve_current_cursor_sprite(&state.cursor_status)
         .unwrap_or_else(|| fallback_cursor_sprite(CursorIcon::Default));
     let size = (sprite.width.max(1), sprite.height.max(1));
-    emit_session_constraints(state, &session_res, size, false);
+    emit_session_constraints(state, &session_res, size, false, false);
 
     if let Some(cs) = state.image_capture.cursor_sessions.get_mut(&cursor_data.id) {
         cs.inner_session_id = Some(session_id);
     }
     state.image_capture.sessions.insert(
         session_id,
-        ImageCopySession::new(session_res, target, SessionKind::Cursor, size),
+        ImageCopySession::new(session_res, target, SessionKind::Cursor, size, false),
     );
 }

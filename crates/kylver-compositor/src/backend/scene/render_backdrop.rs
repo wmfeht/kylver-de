@@ -7,8 +7,8 @@ use std::collections::HashSet;
 
 use kylver_gpu::{
     BackdropCacheKey, BlurPassStats, ClientBufferId, ExternalTextureRef, GpuError, MemfdPanelHost,
-    PhysicalRect, SceneFrame, SceneItem, SceneLoadOp, SceneQuad, SceneResources, SceneTextureKey,
-    VulkanHostContext,
+    PhysicalRect, QuadColorUniforms, SceneFrame, SceneItem, SceneLoadOp, SceneQuad, SceneResources,
+    SceneTextureKey, VulkanHostContext,
 };
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::PanelLayer;
 
@@ -46,7 +46,10 @@ pub(super) fn emit_panel_layer_items(
         dmabuf_cache: &ctx.host.dmabuf_cache,
         shm_cache: &ctx.host.shm_cache,
         buffer_commit_revs: &ctx.host.buffer_commit_revs,
-        wallpaper_slots: &ctx.host.wallpaper_slots,
+        wallpaper_slots: ctx
+            .host
+            .wallpapers
+            .slots(kylver_core::OutputId(ctx.output_id_raw)),
         cursor_generation: ctx.host.cursor_generation,
         panel_host: ctx.panel_host,
         deco_external_gens: ctx.deco_external_gens,
@@ -88,7 +91,11 @@ pub(super) fn emit_panel_layer_items(
             });
         }
         let mut quad = SceneQuad::new(screen_pose(panel.rect, 1.0));
-        quad.corner_radius_px = panel.blur_region.corner_radius_px;
+        quad.corner_radius_px = if panel.blur_region.rect == panel.rect {
+            panel.blur_region.corner_radius_px
+        } else {
+            0.0
+        };
         pending_items.push(SceneItem::TexturedQuad {
             texture: SceneTextureKey::ShellPanel(panel.panel_id),
             quad,
@@ -104,6 +111,7 @@ pub(super) struct Stage2PassConfig<'a> {
     pub(super) active_view: &'a wgpu::TextureView,
     pub(super) target_format: wgpu::TextureFormat,
     pub(super) clear_color: [f32; 4],
+    pub(super) hdr_chrome: Option<QuadColorUniforms>,
     pub(super) blur_source_key: Option<(u64, u64)>,
     pub(super) partial_render_damage: Option<&'a [PhysicalRect]>,
 }
@@ -176,6 +184,7 @@ impl StageBSceneHost {
             output_transform: cfg.viewport.scene_transform,
             color_matrix: None,
             clear_color: cfg.clear_color,
+            hdr_chrome: cfg.hdr_chrome,
             items: &state.pass_items,
         };
         let deco_external_views: Vec<(u64, ExternalTextureRef<'_>)> = self
@@ -223,6 +232,7 @@ impl StageBSceneHost {
             state.pass_items.push(SceneItem::PhysicalTexturedQuad {
                 texture: SceneTextureKey::CachedBackdrop(hit_quad.key),
                 phys_rect: hit_quad.phys_rect,
+                color_uniforms: None,
             });
             return Ok(());
         }
@@ -246,6 +256,7 @@ impl StageBSceneHost {
             state.pass_items.push(SceneItem::PhysicalTexturedQuad {
                 texture: SceneTextureKey::CachedBackdrop(quad.key),
                 phys_rect: quad.phys_rect,
+                color_uniforms: None,
             });
         } else {
             let _ = self

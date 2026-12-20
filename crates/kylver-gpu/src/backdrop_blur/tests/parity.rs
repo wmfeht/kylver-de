@@ -140,6 +140,8 @@ impl Case {
                 },
                 corner_radius_px: 0.0,
                 color: [0.95, 0.15, 0.20, 1.0],
+                clip_rect: None,
+                color_uniforms: None,
             },
             SceneItem::SolidRect {
                 pose: WindowPose {
@@ -148,6 +150,8 @@ impl Case {
                 },
                 corner_radius_px: 0.0,
                 color: [0.10, 0.85, 0.30, 1.0],
+                clip_rect: None,
+                color_uniforms: None,
             },
             SceneItem::SolidRect {
                 pose: WindowPose {
@@ -156,6 +160,8 @@ impl Case {
                 },
                 corner_radius_px: 0.0,
                 color: [0.15, 0.30, 0.95, 1.0],
+                clip_rect: None,
+                color_uniforms: None,
             },
             SceneItem::SolidRect {
                 pose: WindowPose {
@@ -164,6 +170,8 @@ impl Case {
                 },
                 corner_radius_px: 0.0,
                 color: [0.95, 0.80, 0.10, 1.0],
+                clip_rect: None,
+                color_uniforms: None,
             },
         ]
     }
@@ -198,6 +206,7 @@ impl Case {
             output_transform: self.transform,
             color_matrix: None,
             clear_color: [0.1, 0.1, 0.1, 1.0],
+            hdr_chrome: None,
             items,
         }
     }
@@ -320,6 +329,7 @@ impl Frame<'_> {
         let overlay_items = [SceneItem::PhysicalTexturedQuad {
             texture: SceneTextureKey::CachedBackdrop(quad.key),
             phys_rect: quad.phys_rect,
+            color_uniforms: None,
         }];
         let overlay_frame = SceneFrame {
             items: &overlay_items,
@@ -359,6 +369,7 @@ impl Frame<'_> {
         single_pass_items.push(SceneItem::PhysicalTexturedQuad {
             texture: SceneTextureKey::CachedBackdrop(hit_quad.key),
             phys_rect: hit_quad.phys_rect,
+            color_uniforms: None,
         });
         let frame = case.frame(&single_pass_items);
         let mut res = SceneResources {

@@ -18,8 +18,8 @@ use kylver_services::{ServiceSlice, ShellSnapshot};
 use rune::{Cx, El, KeyEvent, KeyModifierState, Mods, PointerButton, TouchPhase, Tx};
 use serde::{Deserialize, Serialize};
 pub use spec::{
-    CAPTURE_HUD_SURFACE_ID, CAPTURE_OVERLAY_SURFACE_ID, SurfacePlacement, SurfaceSpec,
-    TOOLTIP_SURFACE_ID, bar_edge_span, base_bar_thickness,
+    CAPTURE_HUD_SURFACE_ID, CAPTURE_OVERLAY_SURFACE_ID, HDR_POPOVER_SURFACE_ID, SurfacePlacement,
+    SurfaceSpec, TOOLTIP_SURFACE_ID, bar_edge_span, base_bar_thickness,
 };
 pub use wire::{
     BarEdge, DpmsMode, KeyboardMode, PanelRole, SurfaceLayer, bar_edge_to_protocol, parse_bar_edge,
@@ -216,6 +216,22 @@ pub struct PanelImeState {
     pub cursor_rect: Option<[i32; 4]>,
 }
 
+/// Panel-local logical rectangle and corner radius passed to `kylver_shell_panel_v1.set_blur_rect`
+/// (`v7`) to confine frosted-glass blur and drop shadow to a card inside a fullscreen overlay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PanelBlurRect {
+    /// Left offset from the panel origin in logical pixels.
+    pub x: i32,
+    /// Top offset from the panel origin in logical pixels.
+    pub y: i32,
+    /// Rectangle width in logical pixels (`0` clears the custom blur rect).
+    pub width: u32,
+    /// Rectangle height in logical pixels (`0` clears the custom blur rect).
+    pub height: u32,
+    /// Corner radius in logical pixels.
+    pub corner_radius_px: u32,
+}
+
 /// Object-safe runtime driver hosted by [`crate::ShellHost`] for each mounted shell panel.
 ///
 /// Implemented automatically by [`crate::RunePanelComponent`] (for stateful concrete Rune
@@ -364,6 +380,12 @@ pub trait PanelDriver: 'static {
     /// coordinates (`None` = entire panel geometry accepts input; `Some(vec![])` = full
     /// click-through; `Some(rects)` = union of interactive rectangles).
     fn input_region(&self) -> Option<Vec<LogicalRect>> {
+        None
+    }
+
+    /// Returns this panel's custom frosted-glass blur rectangle in panel-local logical
+    /// coordinates (`None` clears any custom rect on `kylver_shell_panel_v1` v7+).
+    fn blur_rect(&self) -> Option<PanelBlurRect> {
         None
     }
 }

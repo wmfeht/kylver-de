@@ -44,7 +44,11 @@ pub(super) fn render_status_bar<S: StatusBarActionSink>(
         params,
         transform,
     };
-    let slots = build_workspace_slots(&ctx.snapshot.compositor, params.min_workspaces);
+    let slots = build_workspace_slots(
+        &ctx.snapshot.compositor,
+        ctx.output_name(),
+        params.min_workspaces,
+    );
     let title = bar.title_mode(slots.len());
     let extensions = bar.extensions();
     let zones = bar.zones::<S>(extensions, slots, title);

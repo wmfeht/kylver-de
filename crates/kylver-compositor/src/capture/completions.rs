@@ -47,6 +47,7 @@ impl CaptureManager {
         match msg {
             AsyncCaptureCompletion::ScreenshotSaved {
                 path,
+                hdr_path,
                 width,
                 height,
                 ..
@@ -54,6 +55,7 @@ impl CaptureManager {
                 self.last_screenshot_path = Some(path.clone());
                 Some(CaptureEventPayload::ScreenshotSaved {
                     path,
+                    hdr_path,
                     width,
                     height,
                     copied_to_clipboard,

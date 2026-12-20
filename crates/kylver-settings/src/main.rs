@@ -9,12 +9,12 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 #[command(name = "kylver-settings", version, about)]
 struct Cli {
-    /// Optional settings page to open (`appearance`, `bar`, `launcher`, `notifications`,
-    /// `keybinds`, `extensions`, `displays`, `input`, `audio`, `network`, `bluetooth`,
-    /// `power-lock`, `startup`, `system`, `about`).
+    /// Optional settings page or deep-link to open (e.g. `displays`, `hdr`, `displays#hdr:DP-1`,
+    /// `appearance`, `bar`, `launcher`, `notifications`, `keybinds`, `extensions`, `input`,
+    /// `audio`, `network`, `bluetooth`, `power-lock`, `startup`, `system`, `about`).
     page: Option<String>,
 
-    /// Optional settings page specified via `--page <PAGE>` flag (overrides positional `page`).
+    /// Optional settings page or deep-link specified via `--page <PAGE>` flag (overrides positional `page`).
     #[arg(long = "page", value_name = "PAGE")]
     page_flag: Option<String>,
 }

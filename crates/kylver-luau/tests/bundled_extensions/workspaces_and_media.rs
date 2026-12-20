@@ -76,6 +76,85 @@ fn shrink_and_clamp_workspace_count(mgr: &mut ExtensionManager, monitor_ctx: &Mo
     );
 }
 
+#[test]
+fn kylver_workspaces_highlights_only_each_monitors_own_workspace() {
+    let host = Arc::new(RealisticMockHostBridge::default());
+    let mut mgr = bundled_manager(host);
+    let errors = mgr.discover_and_load();
+    assert!(errors.is_empty(), "load errors: {errors:?}");
+
+    // eDP-1 shows the focused workspace 1 and HDMI-A-1 shows 4, so the compositor marks both
+    // `active`. The snapshot carries the focused workspace as an object, like the shell sends it.
+    mgr.deliver_event(
+        "compositor.changed",
+        json!({
+            "active_workspace": { "id": 1, "name": "1", "layout_id": "master", "window_count": 1, "active": true, "urgent": false },
+            "active_layout": "master",
+            "workspace_count": 5,
+            "workspaces": [
+                { "id": 1, "name": "1", "layout_id": "master", "window_count": 1, "active": true, "urgent": false },
+                { "id": 4, "name": "4", "layout_id": "master", "window_count": 2, "active": true, "urgent": false }
+            ],
+            "outputs": [
+                { "name": "eDP-1", "active_workspace": 1 },
+                { "name": "HDMI-A-1", "active_workspace": 4 }
+            ]
+        }),
+    );
+    for (monitor, expected) in [
+        ("eDP-1", vec!["ws-1"]),
+        ("HDMI-A-1", vec!["ws-4"]),
+        ("DP-9", vec!["ws-1"]),
+    ] {
+        let bar = mgr
+            .render_bar("kylver.workspaces", &monitor_ctx(monitor))
+            .expect("render bar");
+        assert_eq!(collect_active_ws_keys(&bar), expected, "bar on {monitor}");
+    }
+}
+
+fn monitor_ctx(name: &str) -> MonitorCtx {
+    MonitorCtx {
+        monitor_name: name.to_owned(),
+        bar_thickness: 30.0,
+        vertical: false,
+        ..MonitorCtx::default()
+    }
+}
+
+fn collect_active_ws_keys(node: &ViewNode) -> Vec<String> {
+    let mut keys = Vec::new();
+    visit_ws_buttons(node, &mut |key, active| {
+        if active {
+            keys.push(key.to_owned());
+        }
+    });
+    keys
+}
+
+fn visit_ws_buttons(node: &ViewNode, visit: &mut dyn FnMut(&str, bool)) {
+    match node {
+        ViewNode::Row { children, .. }
+        | ViewNode::Col { children, .. }
+        | ViewNode::Scroll { children, .. } => {
+            for child in children {
+                visit_ws_buttons(child, visit);
+            }
+        }
+        ViewNode::BarIconButton { props, active, .. } => {
+            if let Some(key) = props
+                .events
+                .key
+                .as_deref()
+                .filter(|key| key.starts_with("ws-") && *key != "ws-layout-badge")
+            {
+                visit(key, *active);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_ws_keys(node: &ViewNode) -> Vec<String> {
     let mut keys = Vec::new();
     collect_workspace_buttons(node, &mut keys);

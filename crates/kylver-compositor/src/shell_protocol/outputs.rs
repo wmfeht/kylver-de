@@ -2,6 +2,8 @@
 
 //! Per-output insets, configuration and membership of pinned and floating panels.
 
+use std::time::Instant;
+
 use kylver_core::{OutputId, OutputInsets};
 use kylver_gpu::PanelId;
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::Edge;
@@ -28,6 +30,7 @@ impl<'a> PanelOutput<'a> {
 
     pub(super) fn configure(&self, panel: &mut ShellPanelRecord) {
         panel.output_name = Some(self.name.to_owned());
+        panel.scale_120 = self.scale_120;
         if panel.resource.is_alive() {
             panel.resource.configure(
                 self.width,
@@ -52,7 +55,8 @@ impl ShellProtocolState {
     }
 
     /// Computes the per-edge exclusive zone [`OutputInsets`] contributed by visible panels bound
-    /// to `output_id` (plus unpinned `output_id == None` panels when `output_id == focused_output`).
+    /// to `output_id` (plus unpinned panels without a transient override when
+    /// `output_id == focused_output`).
     #[must_use]
     pub fn exclusive_insets_for_output(
         &self,
@@ -68,7 +72,7 @@ impl ShellProtocolState {
             if !panel.visible {
                 continue;
             }
-            let effective_output = panel.output_id.unwrap_or(focused_output);
+            let effective_output = panel.effective_output_id().unwrap_or(focused_output);
             if effective_output != output_id {
                 continue;
             }
@@ -87,8 +91,8 @@ impl ShellProtocolState {
 
     /// Closes and removes all panels explicitly pinned to `output_id` (emitting
     /// `kylver_shell_panel_v1.closed` for every live panel resource), returning the removed
-    /// [`PanelId`]s. Unpinned panels (`output_id == None`) are left untouched so they can be
-    /// re-anchored to the newly focused output via [`Self::reanchor_unpinned_panels`].
+    /// [`PanelId`]s. Unpinned panels (`output_id == None`, including transiently pinned overlays)
+    /// are left untouched so callers can close/re-anchor them cleanly.
     pub fn close_panels_for_output(&mut self, output_id: OutputId) -> Vec<PanelId> {
         let doomed: Vec<PanelId> = self
             .panels
@@ -111,12 +115,22 @@ impl ShellProtocolState {
         target_output: &Output,
         output: PanelOutput<'_>,
         all_outputs: &[&Output],
+        now: Instant,
     ) {
-        for panel in self
-            .panels
-            .values_mut()
-            .filter(|panel| panel.output_id.is_none())
-        {
+        for panel in self.panels.values_mut() {
+            if panel.output_id.is_some() {
+                continue;
+            }
+            if panel.pinned_output_override.is_some() {
+                if panel.visible {
+                    continue;
+                }
+                if panel.pinned_open_deadline.is_some_and(|d| now < d) {
+                    continue;
+                }
+                panel.pinned_output_override = None;
+                panel.pinned_open_deadline = None;
+            }
             reanchor(panel, target_output, all_outputs);
             output.configure(panel);
         }

@@ -8,7 +8,7 @@ use kylver_protocol::shm_ring::FrameCommitMeta;
 use kylver_services::IdleNotificationKind;
 use wayland_client::backend::ObjectId;
 
-use crate::surface::{BarEdge, DpmsMode, KeyboardMode, PanelRole, SurfaceLayer};
+use crate::surface::{BarEdge, DpmsMode, KeyboardMode, PanelBlurRect, PanelRole, SurfaceLayer};
 use crate::wayland::{
     KeyRepeatInfo, WaylandClientError, WaylandEvent, WaylandPanelHandle, WaylandShellState,
 };
@@ -39,6 +39,7 @@ pub(super) trait PanelTransport {
     fn set_keyboard_interactivity(&self, mode: KeyboardMode);
     fn set_visible(&self, visible: bool);
     fn set_input_region(&self, rects: Option<&[(i32, i32, i32, i32)]>);
+    fn set_blur_rect(&self, rect: PanelBlurRect);
     fn commit_frame(&self, meta: &FrameCommitMeta);
 }
 
@@ -69,6 +70,17 @@ impl PanelTransport for WaylandPanelHandle {
 
     fn set_input_region(&self, rects: Option<&[(i32, i32, i32, i32)]>) {
         WaylandPanelHandle::set_input_region(self, rects);
+    }
+
+    fn set_blur_rect(&self, rect: PanelBlurRect) {
+        let _ = WaylandPanelHandle::set_blur_rect(
+            self,
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+            rect.corner_radius_px,
+        );
     }
 
     fn commit_frame(&self, meta: &FrameCommitMeta) {
@@ -113,6 +125,19 @@ pub(super) trait HostTransport {
         secure: bool,
         cursor_rect: Option<[i32; 4]>,
     ) -> bool;
+    fn set_window_hdr(&self, window_id: u64, patch_json: &str) -> bool;
+    fn save_window_hdr(
+        &self,
+        window_id: u64,
+        scope: &str,
+        label: &str,
+        output_scoped: bool,
+    ) -> bool;
+    fn reset_window_hdr(&self, window_id: u64, delete_saved: bool) -> bool;
+    fn set_output_hdr(&self, output_name: &str, patch_json: &str) -> bool;
+    fn set_output_hdr_enabled(&self, output_name: &str, enabled: bool) -> bool;
+    fn confirm_output_hdr(&self, output_name: &str, keep: bool) -> bool;
+    fn set_hdr_ab_compare(&self, window_id: u64, bypass: bool) -> bool;
 }
 
 impl HostTransport for WaylandShellState {
@@ -237,5 +262,39 @@ impl HostTransport for WaylandShellState {
         cursor_rect: Option<[i32; 4]>,
     ) -> bool {
         WaylandShellState::sync_text_input(self, enabled, secure, cursor_rect)
+    }
+
+    fn set_window_hdr(&self, window_id: u64, patch_json: &str) -> bool {
+        WaylandShellState::set_window_hdr(self, window_id, patch_json)
+    }
+
+    fn save_window_hdr(
+        &self,
+        window_id: u64,
+        scope: &str,
+        label: &str,
+        output_scoped: bool,
+    ) -> bool {
+        WaylandShellState::save_window_hdr(self, window_id, scope, label, output_scoped)
+    }
+
+    fn reset_window_hdr(&self, window_id: u64, delete_saved: bool) -> bool {
+        WaylandShellState::reset_window_hdr(self, window_id, delete_saved)
+    }
+
+    fn set_output_hdr(&self, output_name: &str, patch_json: &str) -> bool {
+        WaylandShellState::set_output_hdr(self, output_name, patch_json)
+    }
+
+    fn set_output_hdr_enabled(&self, output_name: &str, enabled: bool) -> bool {
+        WaylandShellState::set_output_hdr_enabled(self, output_name, enabled)
+    }
+
+    fn confirm_output_hdr(&self, output_name: &str, keep: bool) -> bool {
+        WaylandShellState::confirm_output_hdr(self, output_name, keep)
+    }
+
+    fn set_hdr_ab_compare(&self, window_id: u64, bypass: bool) -> bool {
+        WaylandShellState::set_hdr_ab_compare(self, window_id, bypass)
     }
 }

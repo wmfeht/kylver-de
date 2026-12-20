@@ -184,6 +184,59 @@ pub enum ShellAction {
     /// v2 `quit_session`), falling back to exiting `kylver-shell` when connected to a v1
     /// compositor.
     QuitSession,
+    /// Apply a live Tier 3 HDR session override patch on `window_id` (`kylver_shell_manager_v1` v7).
+    SetWindowHdr {
+        /// Target 64-bit compositor window ID.
+        window_id: u64,
+        /// Sparse JSON patch (`{"sdr": ..., "hdr": ...}`, `<= 3072` bytes).
+        patch_json: String,
+    },
+    /// Persist a window's effective HDR overrides as an `app` or `window` rule (`v7`).
+    SaveWindowHdr {
+        /// Target 64-bit compositor window ID.
+        window_id: u64,
+        /// Rule scope (`"app"` or `"window"`).
+        scope: String,
+        /// Human-readable rule label (UTF-8-truncated to `<= 256` bytes on the wire).
+        label: String,
+        /// Scope rule strictly to the target window's current output when `true`.
+        output_scoped: bool,
+    },
+    /// Reset a window's live session override and optionally delete its saved rule (`v7`).
+    ResetWindowHdr {
+        /// Target 64-bit compositor window ID.
+        window_id: u64,
+        /// Delete the window's own non-inherited saved rule when `true`.
+        delete_saved: bool,
+    },
+    /// Apply a sparse `OutputHdrPatch` JSON payload to `output_name` (`v7`, `_fd` fallback).
+    SetOutputHdr {
+        /// Target output connector name.
+        output_name: String,
+        /// JSON-encoded `OutputHdrPatch`.
+        patch_json: String,
+    },
+    /// Toggle binary HDR mode on `output_name` (`v7`, guarded by 15s revert confirmation).
+    SetOutputHdrEnabled {
+        /// Target output connector name.
+        output_name: String,
+        /// Desired binary HDR state.
+        enabled: bool,
+    },
+    /// Confirm (`keep = true`) or revert (`keep = false`) a pending 15s HDR confirmation (`v7`).
+    ConfirmOutputHdr {
+        /// Target output connector name.
+        output_name: String,
+        /// `true` to keep HDR and persist `monitors.toml`, `false` to revert immediately.
+        keep: bool,
+    },
+    /// Engage or clear live before/after A/B HDR comparison bypass for `window_id` (`v7`).
+    SetHdrAbCompare {
+        /// Target 64-bit compositor window ID.
+        window_id: u64,
+        /// `true` to bypass window overrides and preview the output default.
+        bypass: bool,
+    },
 }
 
 impl ShellAction {

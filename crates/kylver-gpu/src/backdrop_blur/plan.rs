@@ -2,11 +2,12 @@
 
 //! Build the uniform batch and retain transient scene bindings through pass encoding.
 use bytemuck::{Pod, Zeroable};
+use kylver_core::hdr::{decode_sdr_eotf_rgb, mul_mat3_vec3, rec709_to_bt2020_matrix};
 
 use super::geometry::{BlurGeometry, Crop, Effects, scissor_to_uv_bounds};
 use super::{
-    BackdropBlurPipeline, BackdropBlurRegion, BlurPassStats, RenderInput, ScratchTargets,
-    SharedResources, finite_offset, sanitize_corner_radius, sanitize_shadow_radius,
+    BackdropBlurPipeline, BackdropBlurRegion, BlurColorTarget, BlurPassStats, RenderInput,
+    ScratchTargets, SharedResources, finite_offset, sanitize_corner_radius, sanitize_shadow_radius,
 };
 
 #[repr(C)]
@@ -74,7 +75,12 @@ pub(super) fn compute_gaussian_taps(radius: u32, sigma: f32) -> (f32, u32, [[f32
 }
 
 impl BlurUniforms {
-    fn base(input: &RenderInput<'_>, region: &BackdropBlurRegion, crop: Option<Crop>) -> Self {
+    fn base(
+        input: &RenderInput<'_>,
+        region: &BackdropBlurRegion,
+        crop: Option<Crop>,
+        color_target: BlurColorTarget,
+    ) -> Self {
         let (out_w, out_h) = input.output_size;
         let target_format = input.target_format;
         let opacity = f32::from(region.opacity_u8) / 255.0;
@@ -83,9 +89,10 @@ impl BlurUniforms {
         let shadow_offset = region.shadow_offset.map(finite_offset);
         let shadow_radius = sanitize_shadow_radius(region.shadow_radius_px);
 
-        let target_is_srgb = target_format.is_srgb();
-        let sanitized_tint = sanitize_color_for_target(region.tint_rgba, target_is_srgb);
-        let sanitized_shadow = sanitize_color_for_target(region.shadow_color, target_is_srgb);
+        let sanitized_tint =
+            sanitize_color_for_target(region.tint_rgba, target_format, color_target);
+        let sanitized_shadow =
+            sanitize_color_for_target(region.shadow_color, target_format, color_target);
 
         let mut base_uniforms = BlurUniforms {
             rect: [
@@ -155,11 +162,20 @@ impl PassBatch {
         geometry: &BlurGeometry,
         region: &BackdropBlurRegion,
         base: BlurUniforms,
+        color_target: BlurColorTarget,
     ) -> [u32; 3] {
         let (scratch_w, scratch_h) = geometry.size;
         let (center_weight, tap_count, taps) =
             compute_gaussian_taps(geometry.radius, geometry.sigma);
         let [_, _, corner_radius, opacity] = base.output_and_style;
+        let max_blur_nits = match color_target {
+            BlurColorTarget::HdrLinearBt2020 { white_nits, .. }
+                if white_nits.is_finite() && white_nits > 0.0 =>
+            {
+                1.5 * white_nits
+            }
+            _ => 0.0,
+        };
         let horizontal = BlurUniforms {
             rect: [
                 region.rect.x,
@@ -169,6 +185,8 @@ impl PassBatch {
             ],
             output_and_style: [scratch_w as f32, scratch_h as f32, corner_radius, opacity],
             blur_params: [1.0 / scratch_w as f32, 0.0, tap_count as f32, center_weight],
+            // Pack the 1.5x chrome-white tap ceiling in the unused horizontal slot (0.0 on SDR/vertical).
+            shadow_params: [max_blur_nits, 0.0, 0.0, 0.0],
             taps,
             ..base
         };
@@ -176,6 +194,7 @@ impl PassBatch {
         let v = self.push(BlurUniforms {
             blur_params: [0.0, 1.0 / scratch_h as f32, tap_count as f32, center_weight],
             uv_bounds: scissor_to_uv_bounds(geometry.horizontal, scratch_w, scratch_h),
+            shadow_params: [0.0; 4],
             ..horizontal
         });
         let c = self.push(BlurUniforms {
@@ -231,9 +250,10 @@ impl BackdropBlurPipeline {
         } = plan;
         let ctx = input.ctx;
         let target_format = input.target_format;
+        let color_target = self.color_target;
         let shared = self.shared.get_or_insert_with(|| SharedResources::new(ctx));
         shared.ensure_format_pipelines(ctx.device(), target_format);
-        let base = BlurUniforms::base(input, region, crop);
+        let base = BlurUniforms::base(input, region, crop, color_target);
         let mut batch = PassBatch {
             uniforms: [BlurUniforms::zeroed(); 4],
             len: 0,
@@ -258,7 +278,7 @@ impl BackdropBlurPipeline {
                 self.scratch_allocation_count = self.scratch_allocation_count.saturating_add(1);
             }
             let (cached_source_idx, transient_source_bg) = shared.scene_binding(input);
-            let [h_slot, v_slot, c_slot] = batch.add_blur(&geometry, region, base);
+            let [h_slot, v_slot, c_slot] = batch.add_blur(&geometry, region, base, color_target);
             stats.blur_passes_executed = 2;
             stats.total_blur_pixels =
                 u64::from(geometry.horizontal[2]) * u64::from(geometry.horizontal[3]);
@@ -297,19 +317,40 @@ fn srgb_channel_to_linear(c: f32) -> f32 {
     }
 }
 
-fn sanitize_color_for_target(rgba: [f32; 4], target_is_srgb: bool) -> [f32; 4] {
+fn sanitize_color_for_target(
+    rgba: [f32; 4],
+    target_format: wgpu::TextureFormat,
+    color_target: BlurColorTarget,
+) -> [f32; 4] {
     let r = sanitize_unit_f32(rgba[0]);
     let g = sanitize_unit_f32(rgba[1]);
     let b = sanitize_unit_f32(rgba[2]);
     let a = sanitize_unit_f32(rgba[3]);
-    if target_is_srgb {
-        [
+    match color_target {
+        BlurColorTarget::HdrLinearBt2020 {
+            white_nits,
+            sdr_eotf,
+        } => {
+            let safe_white = if white_nits.is_finite() && white_nits > 0.0 {
+                white_nits
+            } else {
+                203.0
+            };
+            let lin_709 = decode_sdr_eotf_rgb([r, g, b], sdr_eotf);
+            let lin_2020 = mul_mat3_vec3(rec709_to_bt2020_matrix(), lin_709);
+            [
+                lin_2020[0].max(0.0) * safe_white,
+                lin_2020[1].max(0.0) * safe_white,
+                lin_2020[2].max(0.0) * safe_white,
+                a,
+            ]
+        }
+        BlurColorTarget::AutoFromFormat if target_format.is_srgb() => [
             srgb_channel_to_linear(r),
             srgb_channel_to_linear(g),
             srgb_channel_to_linear(b),
             a,
-        ]
-    } else {
-        [r, g, b, a]
+        ],
+        BlurColorTarget::AutoFromFormat => [r, g, b, a],
     }
 }

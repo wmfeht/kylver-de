@@ -227,6 +227,8 @@ fn fractional_scale_1_5x_composites_quads_and_crisp_sdf_corners_at_exact_physica
         },
         corner_radius_px: 20.0,
         color: [0.0, 1.0, 0.0, 1.0],
+        clip_rect: None,
+        color_uniforms: None,
     }];
     let frame = SceneFrame {
         output_width: phys_w,
@@ -236,6 +238,7 @@ fn fractional_scale_1_5x_composites_quads_and_crisp_sdf_corners_at_exact_physica
         output_transform: OutputTransform::Normal,
         color_matrix: None,
         clear_color: [0.0, 0.0, 0.0, 1.0],
+        hdr_chrome: None,
         items: &items,
     };
     let mut res = SceneResources::default();
@@ -315,6 +318,7 @@ fn output_transforms_rotate_90_180_270_and_flipped_map_top_left_quadrant_to_expe
             output_transform: transform,
             color_matrix: None,
             clear_color: [0.0, 0.0, 0.0, 1.0],
+            hdr_chrome: None,
             items: &items,
         };
         let mut res = SceneResources::default();
@@ -354,6 +358,7 @@ fn color_matrix_pass_attenuates_3400k_identically_and_none_or_identity_is_zero_p
         output_transform: OutputTransform::Normal,
         color_matrix: None,
         clear_color: [0.2, 0.4, 0.8, 1.0],
+        hdr_chrome: None,
         items: &items,
     };
     let mut res = SceneResources::default();
@@ -468,6 +473,7 @@ fn pixel_snapped_fractional_scale_quad_renders_crisp_1px_stripes_without_linear_
         output_transform: OutputTransform::Normal,
         color_matrix: None,
         clear_color: [0.0, 0.0, 0.0, 1.0],
+        hdr_chrome: None,
         items: &unsnapped_items,
     };
     let unsnapped_rgba = compositor

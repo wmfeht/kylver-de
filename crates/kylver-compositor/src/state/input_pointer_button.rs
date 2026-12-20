@@ -269,6 +269,13 @@ impl KylverState {
         if self.pointer.is_grabbed() || self.has_active_pointer_constraint() {
             return false;
         }
+        let under_surface = self
+            .surface_under_pointer()
+            .and_then(|(target, _)| target.wl_surface().map(std::borrow::Cow::into_owned));
+        if self.dismiss_topmost_hdr_popover_if_outside(under_surface.as_ref()) {
+            self.suppressed_pointer_buttons.insert(input.button);
+            return true;
+        }
         self.sync_pointer_output_focus(self.pointer_location);
         if self.try_handle_tab_indicator_click(input.button, input.serial) {
             return true;
@@ -305,6 +312,9 @@ impl KylverState {
 
     /// Handles a pointer button press/release (shared between live backends and headless tests).
     pub fn apply_pointer_button(&mut self, button: u32, state: ButtonState, time_msec: u32) {
+        if state == ButtonState::Released && self.suppressed_pointer_buttons.remove(&button) {
+            return;
+        }
         if state == ButtonState::Pressed {
             self.notify_user_activity(Instant::now());
         }

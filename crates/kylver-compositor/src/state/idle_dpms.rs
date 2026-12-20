@@ -50,7 +50,7 @@ impl KylverState {
         }
         if let Some(panel) = self.shell.panel_for_surface(root) {
             return panel.visible
-                && panel.output_id.is_none_or(|oid| {
+                && panel.effective_output_id().is_none_or(|oid| {
                     self.outputs
                         .get(oid)
                         .is_some_and(ManagedOutput::is_independent)
@@ -226,9 +226,15 @@ impl KylverState {
     /// Broadcasts `kylver_shell_manager_v1.lock_state_changed(locked, secure)` to v4+ shell
     /// managers whenever `(self.core.is_locked(), self.is_session_lock_secure())` transitions.
     pub(crate) fn sync_lock_state_broadcast(&mut self) {
+        let prev = self.last_broadcast_lock_state;
         let current = (self.core.is_locked(), self.is_session_lock_secure());
-        if current != self.last_broadcast_lock_state {
+        if current != prev {
             self.last_broadcast_lock_state = current;
+            if current.0 && !prev.0 {
+                // `enforce_lock_entry_lockdown` already invokes `clear_lock_transient_input_state`,
+                // so guard against emitting a duplicate `"close"` command here.
+                self.close_hdr_popover_if_active();
+            }
             self.shell
                 .broadcast_lock_state_changed(current.0, current.1);
         }

@@ -479,6 +479,9 @@ fn stage_b_off_workspace_resize_crossfade_expires_cleanly() {
             old_surface_size: (400, 300),
             old_src_uv: Rect::new(0.0, 0.0, 1.0, 1.0),
             old_geo_offset: (0, 0).into(),
+            old_color_desc: None,
+            old_color_repr: crate::color_management::SurfaceColorRepresentation::default(),
+            old_is_10bit_buffer: false,
             _held_buffer: None,
             started_at,
             duration: RESIZE_CROSSFADE_DURATION,
@@ -500,22 +503,92 @@ fn stage_b_sync_wallpaper_skips_steady_state_and_detects_revision_or_size_change
     let mut state = make_master_layout_state(&display, "kylver-stage-b-wallpaper-fastpath");
 
     assert!(!host.sync_wallpaper(&state));
-    assert_eq!(host.wallpaper_sync_runs, 1);
+    assert_eq!(host.wallpapers.sync_runs, 1);
 
     for _ in 0..10 {
         assert!(!host.sync_wallpaper(&state));
     }
-    assert_eq!(host.wallpaper_sync_runs, 1);
+    assert_eq!(host.wallpapers.sync_runs, 1);
 
     let _ = state.theme_store.reload();
     assert!(!host.sync_wallpaper(&state));
-    assert_eq!(host.wallpaper_sync_runs, 2);
+    assert_eq!(host.wallpapers.sync_runs, 2);
     assert!(!host.sync_wallpaper(&state));
-    assert_eq!(host.wallpaper_sync_runs, 2);
+    assert_eq!(host.wallpapers.sync_runs, 2);
 
-    state.dispatch(Action::OutputResized(Size::new(1920, 1080)));
+    let name = state.primary_output_info().expect("primary").name.clone();
+    state
+        .apply_monitor_set(
+            &name,
+            Some(1920),
+            Some(1080),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("resize output");
     assert!(!host.sync_wallpaper(&state));
-    assert_eq!(host.wallpaper_sync_runs, 3);
+    assert_eq!(host.wallpapers.sync_runs, 3);
     assert!(!host.sync_wallpaper(&state));
-    assert_eq!(host.wallpaper_sync_runs, 3);
+    assert_eq!(host.wallpapers.sync_runs, 3);
+}
+
+#[test]
+fn stage_b_wallpaper_is_per_output_and_focus_changes_do_not_resync_it() {
+    let _gpu = scene_gpu_guard();
+    let Some((_panel_host, mut host)) = init_headless_host_pair() else {
+        return;
+    };
+    let display: Display<KylverState> = Display::new().expect("create Wayland display");
+    let mut state = make_master_layout_state(&display, "kylver-stage-b-wallpaper-per-output");
+    let first = state.primary_output().expect("primary").id;
+    let second = state.add_output(kylver_protocol::ipc::OutputSummary {
+        name: "HDMI-A-1".to_owned(),
+        width: 3840,
+        height: 2160,
+        x: 4000,
+        y: 0,
+        enabled: true,
+        scale_120: 180,
+        refresh_mhz: 60_000,
+        ..Default::default()
+    });
+
+    let _ = host.sync_wallpaper(&state);
+    assert_eq!(host.wallpapers.sync_runs, 2, "one wallpaper per output");
+    let [a0, a1] = super::super::output_wallpapers::wallpaper_buffer_ids(first);
+    let [b0, b1] = super::super::output_wallpapers::wallpaper_buffer_ids(second);
+    assert!(
+        host.wallpapers
+            .slots(first)
+            .iter()
+            .map(|s| s.0)
+            .eq([a0, a1])
+    );
+    assert!(
+        host.wallpapers
+            .slots(second)
+            .iter()
+            .map(|s| s.0)
+            .eq([b0, b1])
+    );
+
+    // Moving focus between outputs must not re-decode either wallpaper.
+    state.dispatch(Action::FocusOutput { id: second });
+    let _ = host.sync_wallpaper(&state);
+    state.dispatch(Action::FocusOutput { id: first });
+    let _ = host.sync_wallpaper(&state);
+    assert_eq!(host.wallpapers.sync_runs, 2);
+
+    // Removing an output drops its wallpaper.
+    state.remove_output(second);
+    let _ = host.sync_wallpaper(&state);
+    assert!(host.wallpapers.slots(second).is_empty());
+    assert!(!host.wallpapers.slots(first).is_empty());
 }

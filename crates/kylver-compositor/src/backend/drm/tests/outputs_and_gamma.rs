@@ -172,6 +172,36 @@ fn drm_gamma_controller_blob_lifecycle_dedup_and_zero_leak_error_cleanup() {
 }
 
 #[test]
+fn drm_gamma_controller_mark_cleared_atomically_destroys_blob_without_ioctl() {
+    let drm = FakeGammaDrmDevice::new();
+    let crtc = test_crtc(44);
+    let prop = property::Handle::from(NonZeroU32::new(89).expect("non-zero prop"));
+    let mut ctrl = DrmGammaController::from_probed_for_test(Some(prop), 256);
+
+    let mut lut = GammaLut::identity(256);
+    lut.blue[255] = 0x8000;
+    assert!(ctrl.apply_lut(&drm, crtc, &lut).expect("apply lut"));
+    assert_eq!(ctrl.active_blob_id(), Some(200));
+    assert_eq!(drm.state.borrow().set_prop_calls.len(), 1);
+
+    // Unified HDR atomic modeset clears `GAMMA_LUT = 0` atomically: `mark_cleared_atomically`
+    // must destroy owned blob 200 without issuing any legacy `set_property` ioctl.
+    ctrl.mark_cleared_atomically(&drm, crtc);
+    assert_eq!(ctrl.active_blob_id(), None);
+    {
+        let st = drm.state.borrow();
+        assert_eq!(st.set_prop_calls.len(), 1);
+        assert!(st.live_blobs.is_empty());
+        assert_eq!(st.destroyed_blobs, vec![200]);
+    }
+
+    // Re-applying the same LUT after returning to SDR must re-create a blob and commit.
+    assert!(ctrl.apply_lut(&drm, crtc, &lut).expect("reapply lut"));
+    assert_eq!(ctrl.active_blob_id(), Some(201));
+    assert_eq!(drm.state.borrow().set_prop_calls.len(), 2);
+}
+
+#[test]
 fn drm_gamma_controller_falls_back_to_legacy_set_gamma_and_resets_to_identity() {
     let drm = FakeGammaDrmDevice::new();
     let crtc = test_crtc(43);
@@ -231,6 +261,7 @@ fn make_pending_output_change(
         mirror_of: mirror_of.map(str::to_owned),
         vrr: VrrMode::Off,
         tearing,
+        hdr: false,
     }
 }
 

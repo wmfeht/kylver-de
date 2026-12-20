@@ -4,24 +4,25 @@
 //
 // Copies a validated pixel crop rectangle from a composited 2D scene texture into a
 // destination capture render target in a single fullscreen pass, supporting optional
-// red/blue channel swizzle, opaque alpha forcing (for XRGB8888 / XBGR8888 targets),
-// and linear-to-sRGB encoding when the source texture uses an sRGB format while the
-// destination DMA-BUF uses UNORM storage.
+// red/blue channel swizzle, opaque alpha forcing (for XRGB8888 / XBGR8888 / XB30 / XB4H),
+// linear-to-sRGB encoding for *Srgb -> *Unorm SDR blits, HDR -> SDR BT.2390 tone mapping with
+// inverse-matched SDR OETF, and HDR -> ST 2084 PQ10 encoding.
 
 const FLAG_SWAP_RB: u32 = 1u;
 const FLAG_FORCE_OPAQUE: u32 = 2u;
 const FLAG_ENCODE_SRGB: u32 = 4u;
+const FLAG_HDR_TO_SDR_TONEMAP: u32 = 8u;
+const FLAG_HDR_TO_PQ10: u32 = 16u;
 
 struct CaptureBlitUniforms {
-    // Crop origin `(x, y)` in source texture texels.
     crop_origin: vec2<u32>,
-    // Source texture dimensions `(width, height)` in texels (defensive clamping).
     src_size: vec2<u32>,
-    // Bitmask of `FLAG_*` constants.
     flags: u32,
+    sdr_oetf_mode: u32,
     _pad0: u32,
     _pad1: u32,
-    _pad2: u32,
+    // `[sdr_white_nits, source_max_nits, sdr_oetf_gamma, 0.0]`.
+    hdr_params: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -32,19 +33,9 @@ var src_tex: texture_2d<f32>;
 
 @vertex
 fn vs_main(@builtin(vertex_index) vertex_index: u32) -> @builtin(position) vec4<f32> {
-    // Oversized fullscreen triangle covering NDC `[-1, 1] x [-1, 1]` in 3 vertices:
-    // 0 -> (-1, -1), 1 -> (3, -1), 2 -> (-1, 3).
     let x = f32((vertex_index & 1u) << 2u) - 1.0;
     let y = f32((vertex_index & 2u) << 1u) - 1.0;
     return vec4<f32>(x, y, 0.0, 1.0);
-}
-
-fn linear_channel_to_srgb(c: f32) -> f32 {
-    let clamped = clamp(c, 0.0, 1.0);
-    if (clamped <= 0.0031308) {
-        return clamped * 12.92;
-    }
-    return 1.055 * pow(clamped, 1.0 / 2.4) - 0.055;
 }
 
 @fragment
@@ -57,14 +48,34 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     let src_px = min(u.crop_origin + dst_px, max_coord);
     var color = textureLoad(src_tex, vec2<i32>(src_px), 0);
 
-    if ((u.flags & FLAG_ENCODE_SRGB) != 0u) {
+    if ((u.flags & (FLAG_HDR_TO_SDR_TONEMAP | FLAG_HDR_TO_PQ10)) != 0u) {
+        let bits = bitcast<vec4<u32>>(color);
+        let non_finite = (bits & vec4<u32>(0x7f800000u)) == vec4<u32>(0x7f800000u);
+        color = select(color, vec4<f32>(0.0), non_finite);
+        let a = clamp(color.a, 0.0, 1.0);
+        var straight = select(color.rgb, select(vec3<f32>(0.0), color.rgb / max(a, 1e-5), a > 1e-5), a < 1.0);
+        straight = max(straight, vec3<f32>(0.0));
+
+        if ((u.flags & FLAG_HDR_TO_SDR_TONEMAP) != 0u) {
+            let sdr_white = max(u.hdr_params.x, 1.0);
+            let source_max = max(u.hdr_params.y, 0.0);
+            let mapped = bt2390_eetf_rgb(straight, source_max, sdr_white);
+            let lin_709 = bt2020_to_rec709_clamped(mapped / sdr_white);
+            let encoded = encode_sdr_oetf(lin_709, u.sdr_oetf_mode, u.hdr_params.z);
+            color = vec4<f32>(clamp(encoded, vec3<f32>(0.0), vec3<f32>(1.0)) * a, a);
+        } else {
+            let pq = linear_to_pq_vec3(clamp(straight, vec3<f32>(0.0), vec3<f32>(PQ_MAX_NITS)) / PQ_MAX_NITS);
+            color = vec4<f32>(pq * a, a);
+        }
+    } else if ((u.flags & FLAG_ENCODE_SRGB) != 0u) {
         color = vec4<f32>(
-            linear_channel_to_srgb(color.r),
-            linear_channel_to_srgb(color.g),
-            linear_channel_to_srgb(color.b),
+            encode_srgb_piecewise_scalar(color.r),
+            encode_srgb_piecewise_scalar(color.g),
+            encode_srgb_piecewise_scalar(color.b),
             color.a,
         );
     }
+
     if ((u.flags & FLAG_SWAP_RB) != 0u) {
         color = vec4<f32>(color.b, color.g, color.r, color.a);
     }

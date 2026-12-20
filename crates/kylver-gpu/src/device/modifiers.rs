@@ -3,20 +3,11 @@
 //! DRM format advertisement for the selected Vulkan device.
 use super::{DrmFormatModifier, VulkanHostCapabilities, VulkanInteropHandles};
 use crate::dmabuf_bridge::{DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR};
+use crate::format_table::{
+    DRM_FORMAT_ABGR2101010, DRM_FORMAT_ABGR16161616F, DRM_FORMAT_ARGB2101010, DRM_FORMAT_XBGR8888,
+    DRM_FORMAT_XBGR2101010, DRM_FORMAT_XBGR16161616F, DRM_FORMAT_XRGB8888, DRM_FORMAT_XRGB2101010,
+};
 use ash::vk;
-
-/// DRM FourCC for little-endian `B8G8R8X8` (`XR24`, opaque variant of `ARGB8888`).
-const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
-/// DRM FourCC for little-endian `R8G8B8X8` (`XB24`, opaque variant of `ABGR8888`).
-const DRM_FORMAT_XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
-/// DRM FourCC for little-endian `A2R10G10B10` (`AR30`).
-const DRM_FORMAT_ARGB2101010: u32 = u32::from_le_bytes(*b"AR30");
-/// DRM FourCC for little-endian `X2R10G10B10` (`XR30`, opaque variant of `ARGB2101010`).
-const DRM_FORMAT_XRGB2101010: u32 = u32::from_le_bytes(*b"XR30");
-/// DRM FourCC for little-endian `A2B10G10R10` (`AB30`).
-const DRM_FORMAT_ABGR2101010: u32 = u32::from_le_bytes(*b"AB30");
-/// DRM FourCC for little-endian `X2B10G10R10` (`XB30`, opaque variant of `ABGR2101010`).
-const DRM_FORMAT_XBGR2101010: u32 = u32::from_le_bytes(*b"XB30");
 
 /// Core compositor Vulkan formats and their corresponding Linux DRM FourCC codes queried at
 /// device initialization for `zwp_linux_dmabuf_v1` advertisement and DRM scanout swapchains.
@@ -37,7 +28,17 @@ const PROBED_DRM_FORMATS: &[(vk::Format, &[u32])] = &[
         vk::Format::A2B10G10R10_UNORM_PACK32,
         &[DRM_FORMAT_ABGR2101010, DRM_FORMAT_XBGR2101010],
     ),
+    (
+        vk::Format::R16G16B16A16_SFLOAT,
+        &[DRM_FORMAT_ABGR16161616F, DRM_FORMAT_XBGR16161616F],
+    ),
 ];
+
+fn is_sampleable_with_linear_filter(features: vk::FormatFeatureFlags) -> bool {
+    features.contains(
+        vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+    )
+}
 
 /// Converts raw Vulkan `VkDrmFormatModifierPropertiesEXT` entries into usable
 /// [`DrmFormatModifier`] descriptors for all `fourccs` backed by the queried `vk::Format`.
@@ -48,7 +49,7 @@ fn drm_format_modifiers_from_vk_props(
     let mut out = Vec::new();
     for prop in raw_props {
         let features = prop.drm_format_modifier_tiling_features;
-        let sampleable = features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE);
+        let sampleable = is_sampleable_with_linear_filter(features);
         let renderable = features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT);
         if !sampleable && !renderable {
             continue;
@@ -72,7 +73,7 @@ fn linear_drm_format_modifiers_from_features(
     fourccs: &[u32],
     linear_features: vk::FormatFeatureFlags,
 ) -> Vec<DrmFormatModifier> {
-    let sampleable = linear_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE);
+    let sampleable = is_sampleable_with_linear_filter(linear_features);
     let renderable = linear_features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT);
     if !sampleable && !renderable {
         return Vec::new();
@@ -176,27 +177,53 @@ pub(super) fn query_drm_format_modifiers(
 mod tests {
     use super::*;
     #[test]
+    fn probed_drm_formats_include_fp16_hdr_fourccs() {
+        assert!(PROBED_DRM_FORMATS.contains(&(
+            vk::Format::R16G16B16A16_SFLOAT,
+            &[DRM_FORMAT_ABGR16161616F, DRM_FORMAT_XBGR16161616F],
+        )));
+    }
+
+    #[test]
     fn drm_format_modifiers_from_vk_props_filters_unusable_and_expands_fourccs() {
         let tiled_modifier = 0x0100_0000_0000_0001_u64;
+        let no_linear_filter_mod = 0x0100_0000_0000_0002_u64;
         let raw_props = [
             // Unusable modifier (neither sampleable nor renderable): must be skipped.
             vk::DrmFormatModifierPropertiesEXT::default()
                 .drm_format_modifier(0xDEAD_BEEF)
                 .drm_format_modifier_plane_count(1)
                 .drm_format_modifier_tiling_features(vk::FormatFeatureFlags::TRANSFER_SRC),
-            // Linear: both sampleable and renderable.
+            // SAMPLED_IMAGE without SAMPLED_IMAGE_FILTER_LINEAR: must be skipped.
+            vk::DrmFormatModifierPropertiesEXT::default()
+                .drm_format_modifier(0xDEAD_0001)
+                .drm_format_modifier_plane_count(1)
+                .drm_format_modifier_tiling_features(vk::FormatFeatureFlags::SAMPLED_IMAGE),
+            // Linear: both sampleable (with linear filter) and renderable.
             vk::DrmFormatModifierPropertiesEXT::default()
                 .drm_format_modifier(DRM_FORMAT_MOD_LINEAR)
                 .drm_format_modifier_plane_count(1)
                 .drm_format_modifier_tiling_features(
                     vk::FormatFeatureFlags::SAMPLED_IMAGE
+                        | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
                         | vk::FormatFeatureFlags::COLOR_ATTACHMENT,
                 ),
-            // Tiled: sampleable only.
+            // Tiled: sampleable (with linear filter) only.
             vk::DrmFormatModifierPropertiesEXT::default()
                 .drm_format_modifier(tiled_modifier)
                 .drm_format_modifier_plane_count(2)
-                .drm_format_modifier_tiling_features(vk::FormatFeatureFlags::SAMPLED_IMAGE),
+                .drm_format_modifier_tiling_features(
+                    vk::FormatFeatureFlags::SAMPLED_IMAGE
+                        | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+                ),
+            // SAMPLED_IMAGE + COLOR_ATTACHMENT without linear filter: renderable only.
+            vk::DrmFormatModifierPropertiesEXT::default()
+                .drm_format_modifier(no_linear_filter_mod)
+                .drm_format_modifier_plane_count(1)
+                .drm_format_modifier_tiling_features(
+                    vk::FormatFeatureFlags::SAMPLED_IMAGE
+                        | vk::FormatFeatureFlags::COLOR_ATTACHMENT,
+                ),
         ];
 
         let parsed = drm_format_modifiers_from_vk_props(
@@ -230,6 +257,18 @@ mod tests {
                     sampleable: true,
                     renderable: false,
                 },
+                DrmFormatModifier {
+                    fourcc: DRM_FORMAT_ARGB8888,
+                    modifier: no_linear_filter_mod,
+                    sampleable: false,
+                    renderable: true,
+                },
+                DrmFormatModifier {
+                    fourcc: DRM_FORMAT_XRGB8888,
+                    modifier: no_linear_filter_mod,
+                    sampleable: false,
+                    renderable: true,
+                },
             ]
         );
     }
@@ -240,6 +279,13 @@ mod tests {
             linear_drm_format_modifiers_from_features(
                 &[DRM_FORMAT_ABGR8888],
                 vk::FormatFeatureFlags::TRANSFER_DST,
+            )
+            .is_empty()
+        );
+        assert!(
+            linear_drm_format_modifiers_from_features(
+                &[DRM_FORMAT_ABGR8888],
+                vk::FormatFeatureFlags::SAMPLED_IMAGE,
             )
             .is_empty()
         );
@@ -255,6 +301,21 @@ mod tests {
                 modifier: DRM_FORMAT_MOD_LINEAR,
                 sampleable: false,
                 renderable: true,
+            }]
+        );
+
+        let sample_linear = linear_drm_format_modifiers_from_features(
+            &[DRM_FORMAT_ABGR8888],
+            vk::FormatFeatureFlags::SAMPLED_IMAGE
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+        );
+        assert_eq!(
+            sample_linear,
+            vec![DrmFormatModifier {
+                fourcc: DRM_FORMAT_ABGR8888,
+                modifier: DRM_FORMAT_MOD_LINEAR,
+                sampleable: true,
+                renderable: false,
             }]
         );
     }

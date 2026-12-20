@@ -285,6 +285,7 @@ struct ResolvedTargetGeometry {
     target_spec: OutputRenderTargetSpec,
     crop: CaptureCropRect,
     only_window: Option<WindowId>,
+    output_is_hdr: bool,
 }
 
 struct ImageCopySession {
@@ -292,6 +293,7 @@ struct ImageCopySession {
     target: CaptureSourceTarget,
     kind: SessionKind,
     current_size: (u32, u32),
+    current_is_hdr: bool,
     dirty: bool,
     has_delivered_frame: bool,
     live_frame: Option<ImageCopyFrameId>,

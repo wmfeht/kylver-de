@@ -144,6 +144,9 @@ impl<T: HostTransport> HostRuntime<T> {
                 // shell panels for rendering, pointer hit-testing, and exclusive keyboard focus,
                 // while excluding `capture-overlay` itself from captured frames.
                 self.held_repeat = None;
+                // Dismiss hdr-popover so its exclusive keyboard grab and A/B bypass never clash
+                // with capture selection.
+                self.dismiss_hdr_popover();
 
                 let mode = serde_json::from_str::<serde_json::Value>(args_json)
                     .ok()

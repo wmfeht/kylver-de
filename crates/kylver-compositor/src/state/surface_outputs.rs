@@ -432,7 +432,7 @@ impl KylverState {
     pub(super) fn sync_panel_output_memberships(&self) {
         for panel in self.shell.panels() {
             let target = panel
-                .output_id
+                .effective_output_id()
                 .and_then(|oid| self.outputs.get(oid))
                 .filter(|out| out.is_independent())
                 .or_else(|| self.focused_output())
@@ -492,6 +492,7 @@ impl KylverState {
         !self.core.is_overview_active()
             && self.core.active_grab().is_none()
             && !self.pointer.is_grabbed()
+            && self.shell.exclusive_keyboard_surface().is_none()
     }
 
     pub(super) fn sync_pointer_output_focus(&mut self, pos: Point<f64, Logical>) {

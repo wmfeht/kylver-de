@@ -8,6 +8,7 @@ use kylver_core::{Rect, WindowId, WindowPose};
 use rune::render::Instance;
 use rune::text::Atlas;
 
+use super::hdr_uniforms::QuadColorUniforms;
 use crate::backdrop_blur::{BackdropBlurPipeline, BackdropCacheKey};
 use crate::client_import::{
     ClientBufferId, DmabufImportCache, ShmTextureCache, SinglePixelTextureCache,
@@ -85,6 +86,9 @@ pub struct SceneQuad {
     pub opacity_override: Option<f32>,
     /// Sampling and pixel-format conversion flags.
     pub flags: SceneQuadFlags,
+    /// Optional per-quad HDR/color-management uniforms (selects `scene_hdr.wgsl` when `Some` on
+    /// SDR outputs or overrides default desktop-chrome parameters on `Rgba16Float` targets).
+    pub color_uniforms: Option<QuadColorUniforms>,
 }
 
 impl SceneQuad {
@@ -103,6 +107,7 @@ impl SceneQuad {
                 swap_rb: false,
                 straight_alpha: false,
             },
+            color_uniforms: None,
         }
     }
 
@@ -148,6 +153,9 @@ pub struct SsdDrawItem<'a> {
     /// When `Some(rev)`, skips per-frame `bytemuck::cast_slice` / `memcmp` instance comparisons in
     /// `O(1)` whenever `rev` matches the surface's last rendered revision.
     pub content_revision: Option<u64>,
+    /// Optional per-SSD HDR/color-management uniforms (matches the owning window's resolved SDR
+    /// EOTF and white level on HDR outputs so titlebars sit flush against app headers).
+    pub color_uniforms: Option<QuadColorUniforms>,
 }
 
 impl fmt::Debug for SsdDrawItem<'_> {
@@ -157,6 +165,7 @@ impl fmt::Debug for SsdDrawItem<'_> {
             .field("pose", &self.pose)
             .field("instance_count", &self.instances.len())
             .field("content_revision", &self.content_revision)
+            .field("has_color_uniforms", &self.color_uniforms.is_some())
             .finish()
     }
 }
@@ -173,8 +182,14 @@ pub enum SceneItem<'a> {
         pose: WindowPose,
         /// Corner radius in window-local pixels (`0.0` = sharp corners).
         corner_radius_px: f32,
-        /// Straight RGBA fill color `[r, g, b, a]` in `[0.0, 1.0]`.
+        /// Straight RGBA fill color `[r, g, b, a]` in `[0.0, 1.0]` (or explicit `alpha_mode` when
+        /// `color_uniforms` is `Some`).
         color: [f32; 4],
+        /// Optional rounded-rectangle clip mask in the quad's unscaled logical space (used by HDR
+        /// single-pixel buffers clipped to their parent window corners).
+        clip_rect: Option<RoundedClipRect>,
+        /// Optional per-rect HDR/color-management uniforms.
+        color_uniforms: Option<QuadColorUniforms>,
     },
     /// Textured quad (client windows, resize crossfades, popups, panels, software cursor).
     TexturedQuad {
@@ -199,6 +214,9 @@ pub enum SceneItem<'a> {
         texture: SceneTextureKey,
         /// Destination rectangle `[x, y, width, height]` in physical framebuffer pixels.
         phys_rect: [u32; 4],
+        /// Optional HDR/color-management uniforms (defaults to `LinearBt2020NitsPassthrough` on
+        /// `Rgba16Float` targets).
+        color_uniforms: Option<QuadColorUniforms>,
     },
 }
 
@@ -226,6 +244,10 @@ pub struct SceneFrame<'a> {
     /// Output clear color in straight RGBA `[r, g, b, a]` (used when opening the render pass with
     /// [`SceneLoadOp::Clear`]).
     pub clear_color: [f32; 4],
+    /// Optional desktop-chrome HDR uniform block defining the output's default SDR EOTF and
+    /// `desktop_sdr_white_nits` when rendering into an `Rgba16Float` HDR scene target (used for
+    /// `clear_color` linearization, scissored clears, and chrome items omitting `color_uniforms`).
+    pub hdr_chrome: Option<QuadColorUniforms>,
     /// Back-to-front ordered scene items to composite.
     pub items: &'a [SceneItem<'a>],
 }
@@ -240,6 +262,7 @@ impl Default for SceneFrame<'_> {
             output_transform: OutputTransform::Normal,
             color_matrix: None,
             clear_color: [0.0, 0.0, 0.0, 1.0],
+            hdr_chrome: None,
             items: &[],
         }
     }
@@ -264,6 +287,7 @@ impl<'a> SceneFrame<'a> {
             output_transform: OutputTransform::Normal,
             color_matrix: None,
             clear_color,
+            hdr_chrome: None,
             items,
         }
     }

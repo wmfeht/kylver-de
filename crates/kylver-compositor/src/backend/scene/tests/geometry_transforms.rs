@@ -34,6 +34,7 @@ fn make_native_buffer(
         dmabuf_format: None,
         buffer_transform: OutputTransform::Normal,
         is_opaque: true,
+        single_pixel_u32: None,
         held_buffer: None,
     }
 }
@@ -107,6 +108,10 @@ fn scanout_caps_for_transform(transform: OutputTransform) -> OutputScanoutCaps {
         has_ctm_color_override: false,
         supports_async_flip: false,
         tearing_policy: kylver_gpu::TearingPolicy::Off,
+        hdr_enabled: false,
+        output_transfer: kylver_gpu::ScanoutTransfer::Sdr,
+        output_primaries: kylver_gpu::ScanoutPrimaries::Rec709,
+        has_output_hdr_shader_override: false,
     }
 }
 
@@ -120,6 +125,8 @@ fn output_render_target_spec_and_logical_to_physical_scanout_rect_cover_scale_an
         transform: OutputTransform::Rotate90,
         mirror_source: None,
         color_matrix: None,
+        target_encoding: kylver_gpu::OutputTargetEncoding::SdrSrgb,
+        hdr_swap_rb: false,
     };
     assert_approx(spec.effective_scale(), 1.5, 1e-6, "effective_scale");
     let derived = spec.effective_logical_size();
@@ -230,6 +237,8 @@ fn render_output_frame_applies_color_matrix_and_mirror_pillarbox_bars() {
         transform: OutputTransform::Normal,
         mirror_source: Some(OutputId::DEFAULT),
         color_matrix: Some(ctm_3400.matrix.map(|v| v as f32)),
+        target_encoding: kylver_gpu::OutputTargetEncoding::SdrSrgb,
+        hdr_swap_rb: false,
     };
     let opts = StageBRenderOptions {
         include_cursor: false,

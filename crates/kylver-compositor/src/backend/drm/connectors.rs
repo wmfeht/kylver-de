@@ -18,7 +18,7 @@ use smithay::{
 use tracing::{debug, warn};
 
 use super::modes::{DrmModeCandidate, build_mode_summaries, select_best_mode};
-use crate::edid::{ParsedEdid, parse_edid};
+use crate::edid::{EdidHdrCapabilities, ParsedEdid, parse_edid};
 
 /// Pure connector candidate descriptor consumed by [`allocate_connector_crtcs`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +44,7 @@ pub(super) struct DiscoveredConnector {
     pub(super) serial: String,
     pub(super) description: String,
     pub(super) vrr_capable: bool,
+    pub(super) edid_hdr_caps: EdidHdrCapabilities,
 }
 
 impl DiscoveredConnector {
@@ -459,6 +460,10 @@ fn assemble_discovered_connector(
     let edid = read_connector_edid(drm, conn_handle);
     let (physical_width_mm, physical_height_mm) =
         resolve_connector_physical_mm(conn, edid.as_ref());
+    let edid_hdr_caps = edid
+        .as_ref()
+        .map(|parsed| parsed.hdr_caps.clone())
+        .unwrap_or_default();
     let (make, model, serial, description) = resolve_connector_edid_strings(edid, &spec.name);
     let vrr_capable = connector_is_vrr_capable(drm, conn_handle);
 
@@ -475,6 +480,7 @@ fn assemble_discovered_connector(
         serial,
         description,
         vrr_capable,
+        edid_hdr_caps,
     }
 }
 

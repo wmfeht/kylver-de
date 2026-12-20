@@ -6,8 +6,9 @@ use std::collections::HashMap;
 
 use kylver_core::WindowId;
 
-use super::SceneTextureKey;
+use super::hdr_uniforms::ScenePipelineMode;
 use super::pipelines::{PipelineBindings, PipelineKind, SCENE};
+use super::{SCENE_HDR_WGSL, SceneTextureKey};
 use crate::{GpuError, VulkanHostContext};
 
 /// Initial number of draw slots pre-allocated in the dynamic uniform slab buffer.
@@ -93,10 +94,12 @@ impl BindGroupCache {
 /// Owned GPU state rebuilt cleanly on initialization and `GPU_LOST` recovery.
 pub(super) struct GpuState {
     // Field order keeps views/bind groups/pipelines dropped ahead of underlying textures/buffers.
-    pub(super) pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
-    pub(super) clear_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    pub(super) pipelines: HashMap<(wgpu::TextureFormat, ScenePipelineMode), wgpu::RenderPipeline>,
+    pub(super) clear_pipelines:
+        HashMap<(wgpu::TextureFormat, ScenePipelineMode), wgpu::RenderPipeline>,
 
     bindings: PipelineBindings,
+    hdr_shader: Option<wgpu::ShaderModule>,
     pub(super) uniform_bind_group: wgpu::BindGroup,
     pub(super) uniform_buffer: wgpu::Buffer,
     pub(super) uniform_capacity: usize,
@@ -125,6 +128,7 @@ impl GpuState {
             pipelines: HashMap::new(),
             clear_pipelines: HashMap::new(),
             bindings,
+            hdr_shader: None,
             uniform_bind_group,
             uniform_buffer,
             uniform_capacity,
@@ -139,23 +143,59 @@ impl GpuState {
         self.bindings.stride
     }
 
-    /// Scissored clears also need a `REPLACE` pipeline so transparent colors
-    /// overwrite damaged pixels exactly as a full `LoadOp::Clear` would.
-    pub(super) fn ensure_pipelines(
+    /// Lazily compiles and caches the scene (and optional scissored-clear `REPLACE`) pipeline
+    /// for `(format, mode)`.
+    pub(super) fn ensure_pipeline_mode(
         &mut self,
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
+        mode: ScenePipelineMode,
         scissored_clear: bool,
     ) {
-        self.pipelines.entry(format).or_insert_with(|| {
-            self.bindings
-                .create_pipeline(device, format, PipelineKind::Scene)
-        });
-        if scissored_clear {
-            self.clear_pipelines.entry(format).or_insert_with(|| {
-                self.bindings
-                    .create_pipeline(device, format, PipelineKind::Clear)
+        let key = (format, mode);
+        let needs_scene = !self.pipelines.contains_key(&key);
+        let needs_clear = scissored_clear && !self.clear_pipelines.contains_key(&key);
+        if !needs_scene && !needs_clear {
+            return;
+        }
+        if mode.uses_hdr_shader() {
+            let shader = self.hdr_shader.get_or_insert_with(|| {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("kylver-scene-hdr-wgsl"),
+                    source: wgpu::ShaderSource::Wgsl(SCENE_HDR_WGSL.into()),
+                })
             });
+            if needs_scene {
+                let pipeline = self.bindings.create_pipeline_with_shader(
+                    device,
+                    shader,
+                    format,
+                    PipelineKind::Scene,
+                );
+                self.pipelines.insert(key, pipeline);
+            }
+            if needs_clear {
+                let pipeline = self.bindings.create_pipeline_with_shader(
+                    device,
+                    shader,
+                    format,
+                    PipelineKind::Clear,
+                );
+                self.clear_pipelines.insert(key, pipeline);
+            }
+            return;
+        }
+        if needs_scene {
+            let pipeline = self
+                .bindings
+                .create_pipeline(device, format, PipelineKind::Scene);
+            self.pipelines.insert(key, pipeline);
+        }
+        if needs_clear {
+            let pipeline = self
+                .bindings
+                .create_pipeline(device, format, PipelineKind::Clear);
+            self.clear_pipelines.insert(key, pipeline);
         }
     }
 

@@ -27,6 +27,7 @@ pub(super) mod bluetooth;
 pub(super) mod decorations;
 pub(super) mod displays;
 pub(super) mod extensions;
+pub(super) mod hdr;
 pub(super) mod input;
 pub(super) mod keybinds;
 pub(super) mod maintenance;

@@ -112,6 +112,15 @@ fn monitor_requests_round_trip() {
             enabled: Some(true),
             vrr: Some(VrrMode::FullscreenOnly),
             tearing: Some(TearingPolicy::Fullscreen),
+            hdr: Some(true),
+            confirm: true,
+            suppress_confirm_popover: false,
+        },
+        MonitorCommand::Confirm {
+            name: "DP-1".to_owned(),
+        },
+        MonitorCommand::Revert {
+            name: "DP-1".to_owned(),
         },
     ] {
         assert_round_trip(&ControlRequest::Monitor { command });
@@ -319,6 +328,9 @@ fn legacy_monitor_set_defaults_vrr_and_tearing_to_none() {
                 enabled: None,
                 vrr: None,
                 tearing: None,
+                hdr: None,
+                confirm: false,
+                suppress_confirm_popover: false,
             },
         }
     );

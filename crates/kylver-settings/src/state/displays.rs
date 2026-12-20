@@ -1,37 +1,174 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use kylver_protocol::ipc::OutputSummary;
+use kylver_protocol::ipc::{OutputSummary, TearingPolicy, VrrMode};
 
 use super::{
     DISPLAY_REVERT_TIMEOUT_SECS, DisplayRevertPending, SettingsState, default_selected_display,
 };
-use crate::host::{DisplaysSnapshot, NightLightSettings};
+use crate::host::{DisplaysSnapshot, NightLightSettings, build_monitor_set_command};
+
+type EditableFields<'a> = (
+    u32,
+    u32,
+    u32,
+    u32,
+    u8,
+    i32,
+    i32,
+    Option<&'a str>,
+    bool,
+    VrrMode,
+    TearingPolicy,
+    bool,
+);
+
+type NonHdrEditableFields<'a> = (
+    u32,
+    u32,
+    u32,
+    u32,
+    u8,
+    i32,
+    i32,
+    Option<&'a str>,
+    bool,
+    VrrMode,
+    TearingPolicy,
+);
+
+fn normalized_mirror(output: &OutputSummary) -> Option<&str> {
+    output
+        .mirror_of
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn is_independent(output: &OutputSummary) -> bool {
+    output.enabled && normalized_mirror(output).is_none()
+}
+
+fn editable_fields(output: &OutputSummary) -> EditableFields<'_> {
+    (
+        output.width,
+        output.height,
+        output.refresh_mhz,
+        output.scale_120,
+        output.transform,
+        output.x,
+        output.y,
+        normalized_mirror(output),
+        output.enabled,
+        output.vrr,
+        output.tearing,
+        output.hdr_enabled,
+    )
+}
+
+fn non_hdr_editable_fields(output: &OutputSummary) -> NonHdrEditableFields<'_> {
+    (
+        output.width,
+        output.height,
+        output.refresh_mhz,
+        output.scale_120,
+        output.transform,
+        output.x,
+        output.y,
+        normalized_mirror(output),
+        output.enabled,
+        output.vrr,
+        output.tearing,
+    )
+}
+
+fn editable_differs(a: &OutputSummary, b: &OutputSummary) -> bool {
+    editable_fields(a) != editable_fields(b)
+}
+
+fn non_hdr_editable_differs(a: &OutputSummary, b: &OutputSummary) -> bool {
+    non_hdr_editable_fields(a) != non_hdr_editable_fields(b)
+}
+
+fn sync_readonly_telemetry(dst: &mut OutputSummary, src: &OutputSummary) {
+    dst.vrr_active = src.vrr_active;
+    dst.hdr_capable = src.hdr_capable;
+    dst.hdr_active = src.hdr_active;
+    dst.edid_max_luminance_nits = src.edid_max_luminance_nits;
+    dst.edid_max_fall_nits = src.edid_max_fall_nits;
+    dst.edid_min_luminance_10000th_nits = src.edid_min_luminance_10000th_nits;
+    dst.effective_peak_nits = src.effective_peak_nits;
+    dst.output_bpc = src.output_bpc;
+    dst.hdr_revert_remaining_secs = src.hdr_revert_remaining_secs;
+}
+
+fn pending_hdr_outputs(outputs: &[OutputSummary]) -> (BTreeSet<String>, Option<u8>) {
+    let mut set = BTreeSet::new();
+    let mut max_secs: Option<u8> = None;
+    for out in outputs {
+        if let Some(secs) = out.hdr_revert_remaining_secs {
+            set.insert(out.name.clone());
+            max_secs = Some(max_secs.map_or(secs, |cur| cur.max(secs)));
+        }
+    }
+    (set, max_secs)
+}
+
+fn record_first_err(first_err: &mut Option<String>, result: Result<OutputSummary, String>) {
+    if let Err(err) = result {
+        tracing::warn!(error = %err, "kylver-settings monitor command failed");
+        if first_err.is_none() {
+            *first_err = Some(err);
+        }
+    }
+}
+
+fn revert_sort_rank(output: &OutputSummary) -> u8 {
+    if is_independent(output) {
+        0
+    } else if output.enabled {
+        1
+    } else {
+        2
+    }
+}
 
 impl SettingsState {
     /// Refreshes [`Self::displays`] from [`Self::host`], preserving staged draft edits if the user
-    /// has unapplied changes in [`Self::display_draft_outputs`].
+    /// has unapplied changes in [`Self::display_draft_outputs`] and synchronizing compositor HDR
+    /// revert state.
     pub fn refresh_displays(&mut self) {
+        let prev_live = self.displays.outputs.clone();
         let had_unsaved_draft = self.display_draft_has_changes();
         self.displays = self.host.load_displays();
         self.reconcile_display_draft(had_unsaved_draft);
+        let _ = self.sync_compositor_hdr_revert_state(&prev_live);
     }
 
-    pub(super) fn poll_displays(&mut self) -> bool {
+    pub(crate) fn poll_displays(&mut self) -> bool {
+        let prev_live = self.displays.outputs.clone();
         let next = self.host.load_displays();
         if next == self.displays {
-            return false;
+            return self.sync_compositor_hdr_revert_state(&prev_live);
         }
         let had_unsaved_draft = self.display_draft_has_changes();
         self.displays = next;
         self.reconcile_display_draft(had_unsaved_draft);
+        let _ = self.sync_compositor_hdr_revert_state(&prev_live);
         true
     }
 
     fn reconcile_display_draft(&mut self, had_unsaved_draft: bool) {
         if !had_unsaved_draft || self.display_draft_outputs.is_empty() {
             self.display_draft_outputs = self.displays.outputs.clone();
+        } else {
+            for draft in &mut self.display_draft_outputs {
+                if let Some(live) = self.displays.outputs.iter().find(|o| o.name == draft.name) {
+                    sync_readonly_telemetry(draft, live);
+                }
+            }
         }
         if self
             .selected_display_connector
@@ -40,6 +177,77 @@ impl SettingsState {
         {
             self.selected_display_connector = default_selected_display(&self.displays.outputs);
         }
+    }
+
+    /// Synchronizes [`Self::display_revert_pending`] against compositor-authoritative
+    /// `hdr_revert_remaining_secs` telemetry after refreshing [`Self::displays`].
+    pub(crate) fn sync_compositor_hdr_revert_state(&mut self, prev_live: &[OutputSummary]) -> bool {
+        let (active_hdr, max_hdr_secs) = pending_hdr_outputs(&self.displays.outputs);
+        let Some(pending) = self.display_revert_pending.as_mut() else {
+            if active_hdr.is_empty() {
+                return false;
+            }
+            let mut previous_outputs = self.displays.outputs.clone();
+            for out in &mut previous_outputs {
+                if active_hdr.contains(&out.name) {
+                    out.hdr_enabled = false;
+                    out.hdr_active = false;
+                    out.hdr_revert_remaining_secs = None;
+                }
+            }
+            self.display_revert_pending = Some(DisplayRevertPending {
+                previous_outputs,
+                remaining_secs: max_hdr_secs.unwrap_or(DISPLAY_REVERT_TIMEOUT_SECS),
+                last_tick: Instant::now(),
+                compositor_hdr_outputs: active_hdr,
+                pre_hdr_local_revert_outputs: BTreeSet::new(),
+                has_local_non_hdr_changes: false,
+            });
+            return true;
+        };
+
+        let mut changed = pending.compositor_hdr_outputs != active_hdr;
+        let prev_compositor = pending.compositor_hdr_outputs.clone();
+        changed |=
+            Self::record_entering_hdr_outputs(pending, &active_hdr, &prev_compositor, prev_live);
+        changed |= prune_settled_hdr_outputs(
+            pending,
+            &active_hdr,
+            &prev_compositor,
+            &self.displays.outputs,
+        );
+        pending.compositor_hdr_outputs = active_hdr;
+        changed |= sync_pending_countdown(pending, max_hdr_secs);
+        changed |= recompute_local_non_hdr_flag(pending, &self.displays.outputs);
+
+        if pending.compositor_hdr_outputs.is_empty() && !pending.has_local_non_hdr_changes {
+            self.display_revert_pending = None;
+            return true;
+        }
+        changed
+    }
+
+    fn record_entering_hdr_outputs(
+        pending: &mut DisplayRevertPending,
+        active_hdr: &BTreeSet<String>,
+        prev_compositor: &BTreeSet<String>,
+        prev_live: &[OutputSummary],
+    ) -> bool {
+        if !pending.has_local_non_hdr_changes {
+            return false;
+        }
+        let mut changed = false;
+        for name in active_hdr.difference(prev_compositor) {
+            let had_non_hdr_diff = prev_live
+                .iter()
+                .find(|o| o.name == *name)
+                .zip(pending.previous_outputs.iter().find(|b| b.name == *name))
+                .is_some_and(|(prev, base)| non_hdr_editable_differs(prev, base));
+            if had_non_hdr_diff && pending.pre_hdr_local_revert_outputs.insert(name.clone()) {
+                changed = true;
+            }
+        }
+        changed
     }
 
     // ── Displays & Color Page Mutations ───────────────────────────────────────
@@ -77,8 +285,8 @@ impl SettingsState {
             .or_else(|| self.displays.outputs.first())
     }
 
-    /// Returns `true` when editable fields of [`Self::display_draft_outputs`] differ from live
-    /// [`Self::displays`]` outputs` (ignoring runtime-only `vrr_active` telemetry).
+    /// Returns `true` when staged editable fields of [`Self::display_draft_outputs`] differ from
+    /// live [`Self::displays`]` outputs` (ignoring read-only VRR/HDR telemetry).
     #[must_use]
     pub fn display_draft_has_changes(&self) -> bool {
         if self.display_draft_outputs.len() != self.displays.outputs.len() {
@@ -87,13 +295,7 @@ impl SettingsState {
         self.display_draft_outputs
             .iter()
             .zip(&self.displays.outputs)
-            .any(|(draft, live)| {
-                let mut d = draft.clone();
-                let mut l = live.clone();
-                d.vrr_active = false;
-                l.vrr_active = false;
-                d != l
-            })
+            .any(|(draft, live)| draft.name != live.name || editable_differs(draft, live))
     }
 
     /// Discards unapplied display draft edits, resetting [`Self::display_draft_outputs`] back to
@@ -120,59 +322,153 @@ impl SettingsState {
     /// Applies [`Self::display_draft_outputs`] via [`Self::host`] and arms a 15-second
     /// [`DisplayRevertPending`] safety countdown so unconfirmed display changes auto-revert.
     ///
-    /// If a revert countdown is already active, preserves the original confirmed baseline layout
-    /// so subsequent unconfirmed edits still revert to the last known-good configuration.
+    /// Preserves the true confirmed SDR baseline when a prior countdown mirrored compositor-owned
+    /// HDR confirmations without local non-HDR edits.
     pub fn apply_display_draft(&mut self) {
-        let previous = self.display_revert_pending.as_ref().map_or_else(
-            || self.displays.outputs.clone(),
-            |pending| pending.previous_outputs.clone(),
-        );
-        match self.host.save_display_layout(&self.display_draft_outputs) {
+        let previous_outputs = match self.display_revert_pending.as_ref() {
+            Some(pending) if !pending.has_local_non_hdr_changes => {
+                let mut baseline = self.displays.outputs.clone();
+                for out in &mut baseline {
+                    if pending.compositor_hdr_outputs.contains(&out.name) {
+                        out.hdr_enabled = false;
+                        out.hdr_active = false;
+                        out.hdr_revert_remaining_secs = None;
+                    }
+                }
+                baseline
+            }
+            Some(pending) => pending.previous_outputs.clone(),
+            None => self.displays.outputs.clone(),
+        };
+        let staged = self.display_draft_outputs.clone();
+        match self.host.save_display_layout(&staged) {
             Ok(()) => {
                 self.save_error = None;
                 self.status_banner = None;
-                self.display_revert_pending = Some(DisplayRevertPending {
-                    previous_outputs: previous,
-                    remaining_secs: DISPLAY_REVERT_TIMEOUT_SECS,
-                    last_tick: Instant::now(),
-                });
                 self.displays = self.host.load_displays();
                 self.display_draft_outputs = self.displays.outputs.clone();
+                let (compositor_hdr_outputs, _) = pending_hdr_outputs(&self.displays.outputs);
+                let pre_hdr_local_revert_outputs = compute_pre_hdr_local_outputs(
+                    &compositor_hdr_outputs,
+                    &staged,
+                    &previous_outputs,
+                );
+                let has_local_non_hdr_changes = !pre_hdr_local_revert_outputs.is_empty()
+                    || staged.iter().any(|out| {
+                        !compositor_hdr_outputs.contains(&out.name)
+                            && previous_outputs
+                                .iter()
+                                .find(|base| base.name == out.name)
+                                .is_some_and(|base| editable_differs(out, base))
+                    });
+                if compositor_hdr_outputs.is_empty() && !has_local_non_hdr_changes {
+                    self.display_revert_pending = None;
+                } else {
+                    self.display_revert_pending = Some(DisplayRevertPending {
+                        previous_outputs,
+                        remaining_secs: DISPLAY_REVERT_TIMEOUT_SECS,
+                        last_tick: Instant::now(),
+                        compositor_hdr_outputs,
+                        pre_hdr_local_revert_outputs,
+                        has_local_non_hdr_changes,
+                    });
+                }
             }
             Err(err) => {
                 tracing::warn!(error = %err, "kylver-settings display layout apply failed");
                 self.save_error = Some(err);
                 self.status_banner = None;
+                let _ = self.poll_displays();
             }
         }
     }
 
-    /// Confirms the applied display layout and cancels any active revert countdown.
+    /// Confirms the applied display layout and any pending compositor HDR confirmations.
     pub fn keep_display_changes(&mut self) {
-        self.display_revert_pending = None;
-        self.save_error = None;
-        self.status_banner = Some("Display changes kept".to_owned());
+        let Some(pending) = self.display_revert_pending.take() else {
+            return;
+        };
+        let mut first_err = None;
+        for name in &pending.compositor_hdr_outputs {
+            record_first_err(&mut first_err, self.host.confirm_monitor(name));
+        }
+        match first_err {
+            None => {
+                self.save_error = None;
+                self.status_banner = Some("Display changes kept".to_owned());
+            }
+            Some(err) => {
+                self.record_host_result(Err(err), None);
+            }
+        }
+        self.refresh_displays();
     }
 
-    /// Reverts the active display layout back to the snapshot captured before
-    /// [`Self::apply_display_draft`].
+    /// Reverts the active display layout back to the confirmed baseline using Phase 2 only for
+    /// purely compositor-owned HDR countdowns and strict 3-phase ordering when local non-HDR
+    /// changes remain.
     pub fn revert_display_changes(&mut self) {
         let Some(pending) = self.display_revert_pending.take() else {
             return;
         };
+        let mut first_err = None;
+        if pending.has_local_non_hdr_changes {
+            // Phase 1: restore independent non-HDR-pending outputs so swaps never drop the last
+            // active display.
+            for output in &pending.previous_outputs {
+                if !pending.compositor_hdr_outputs.contains(&output.name) && is_independent(output)
+                {
+                    record_first_err(
+                        &mut first_err,
+                        self.host
+                            .apply_monitor_command(build_monitor_set_command(output, true, true)),
+                    );
+                }
+            }
+        }
+        // Phase 2: revert every pending compositor HDR confirmation.
+        for name in &pending.compositor_hdr_outputs {
+            record_first_err(&mut first_err, self.host.revert_monitor(name));
+        }
+        if pending.has_local_non_hdr_changes {
+            // Phase 3: restore non-compositor outputs plus pre-HDR locally edited outputs whose
+            // live state still differs from `previous_outputs` (independent -> mirrored -> disabled).
+            let live_after_p2 = self.host.load_displays().outputs;
+            let mut phase3: Vec<&OutputSummary> = pending
+                .previous_outputs
+                .iter()
+                .filter(|output| {
+                    let in_scope = !pending.compositor_hdr_outputs.contains(&output.name)
+                        || pending.pre_hdr_local_revert_outputs.contains(&output.name);
+                    in_scope
+                        && live_after_p2
+                            .iter()
+                            .find(|live| live.name == output.name)
+                            .is_none_or(|live| editable_differs(live, output))
+                })
+                .collect();
+            phase3.sort_by_key(|o| revert_sort_rank(o));
+            for output in phase3 {
+                record_first_err(
+                    &mut first_err,
+                    self.host
+                        .apply_monitor_command(build_monitor_set_command(output, true, true)),
+                );
+            }
+        }
         self.record_host_result(
-            self.host.save_display_layout(&pending.previous_outputs),
+            first_err.map_or(Ok(()), Err),
             Some("Reverted display settings to previous configuration".to_owned()),
         );
+        let prev_live = self.displays.outputs.clone();
         self.displays = self.host.load_displays();
         self.display_draft_outputs = self.displays.outputs.clone();
+        let _ = self.sync_compositor_hdr_revert_state(&prev_live);
     }
 
     /// Advances any active [`Self::display_revert_pending`] countdown using `now`, automatically
-    /// reverting unconfirmed display changes when remaining seconds reach `0`.
-    ///
-    /// Advances `last_tick` by whole seconds (`Duration::from_secs(elapsed_secs)`) so sub-second
-    /// polling remainders never drift the 15-second countdown.
+    /// reverting local non-HDR edits (or polling compositor state on pure HDR countdowns) when
+    /// remaining seconds reach `0`.
     ///
     /// Returns `true` when countdown state changed and the UI should redraw.
     pub fn tick_display_revert_countdown(&mut self, now: Instant) -> bool {
@@ -187,7 +483,11 @@ impl SettingsState {
         pending.last_tick += Duration::from_secs(elapsed_secs);
         pending.remaining_secs = pending.remaining_secs.saturating_sub(step);
         if pending.remaining_secs == 0 {
-            self.revert_display_changes();
+            if pending.has_local_non_hdr_changes {
+                self.revert_display_changes();
+            } else {
+                let _ = self.poll_displays();
+            }
         }
         true
     }
@@ -239,4 +539,93 @@ impl SettingsState {
         });
         self.record_display_update(result, |displays, updated| displays.night_light = updated);
     }
+}
+
+fn prune_settled_hdr_outputs(
+    pending: &mut DisplayRevertPending,
+    active_hdr: &BTreeSet<String>,
+    prev_compositor: &BTreeSet<String>,
+    refreshed: &[OutputSummary],
+) -> bool {
+    let mut changed = false;
+    for name in prev_compositor.difference(active_hdr) {
+        if pending.pre_hdr_local_revert_outputs.remove(name) {
+            changed = true;
+        }
+        if let (Some(live), Some(base)) = (
+            refreshed.iter().find(|o| o.name == *name),
+            pending
+                .previous_outputs
+                .iter_mut()
+                .find(|b| b.name == *name),
+        ) {
+            if !non_hdr_editable_differs(live, base) {
+                if *base != *live {
+                    *base = live.clone();
+                    changed = true;
+                }
+            } else if base.hdr_enabled != live.hdr_enabled {
+                base.hdr_enabled = live.hdr_enabled;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn sync_pending_countdown(pending: &mut DisplayRevertPending, max_hdr_secs: Option<u8>) -> bool {
+    let Some(max_secs) = max_hdr_secs else {
+        return false;
+    };
+    if !pending.has_local_non_hdr_changes {
+        if pending.remaining_secs != max_secs {
+            pending.remaining_secs = max_secs;
+            pending.last_tick = Instant::now();
+            return true;
+        }
+        return false;
+    }
+    if max_secs > pending.remaining_secs {
+        pending.remaining_secs = max_secs;
+        pending.last_tick = Instant::now();
+        return true;
+    }
+    false
+}
+
+fn recompute_local_non_hdr_flag(
+    pending: &mut DisplayRevertPending,
+    refreshed: &[OutputSummary],
+) -> bool {
+    let any_non_compositor_diff = refreshed.iter().any(|out| {
+        !pending.compositor_hdr_outputs.contains(&out.name)
+            && pending
+                .previous_outputs
+                .iter()
+                .find(|base| base.name == out.name)
+                .is_some_and(|base| editable_differs(out, base))
+    });
+    let next_local = pending.has_local_non_hdr_changes
+        && (!pending.pre_hdr_local_revert_outputs.is_empty() || any_non_compositor_diff);
+    let changed = pending.has_local_non_hdr_changes != next_local;
+    pending.has_local_non_hdr_changes = next_local;
+    changed
+}
+
+fn compute_pre_hdr_local_outputs(
+    compositor_hdr_outputs: &BTreeSet<String>,
+    staged: &[OutputSummary],
+    previous_outputs: &[OutputSummary],
+) -> BTreeSet<String> {
+    compositor_hdr_outputs
+        .iter()
+        .filter(|name| {
+            staged
+                .iter()
+                .find(|out| out.name == **name)
+                .zip(previous_outputs.iter().find(|base| base.name == **name))
+                .is_some_and(|(s, b)| non_hdr_editable_differs(s, b))
+        })
+        .cloned()
+        .collect()
 }

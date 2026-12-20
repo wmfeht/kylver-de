@@ -359,3 +359,105 @@ fn dispatch_key_with_policy_enforces_lockscreen_allowlist_and_repeat_filtering()
 fn brightness(target: BrightnessTarget, delta_pct: i8) -> Action {
     Action::Brightness(BrightnessAction::Step { target, delta_pct })
 }
+
+#[test]
+fn hdr_keybinds_fallback_lock_suppression_and_capabilities() {
+    let ctx = test_ctx();
+    let workflows_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
+    let bundled = WorkflowRegistry::discover(vec![workflows_root]);
+    let fallback = WorkflowRegistry::discover(Vec::new());
+
+    let popover = KeyChord::parse("Mod+H").expect("parse Mod+H");
+    let output_toggle = KeyChord::parse("Mod+Ctrl+Shift+H").expect("parse Mod+Ctrl+Shift+H");
+
+    // Built-in catalog entries exist under SystemOverlays with allow_when_locked = false.
+    let popover_spec =
+        crate::keybinds::builtin_keybind_by_id("hdr_popover_toggle").expect("popover spec");
+    assert_eq!(popover_spec.default_chord, "Mod+H");
+    assert!(!popover_spec.allow_when_locked);
+    assert_eq!(
+        popover_spec.category,
+        crate::keybinds::KeybindCategory::SystemOverlays
+    );
+    let output_spec =
+        crate::keybinds::builtin_keybind_by_id("hdr_output_toggle").expect("output spec");
+    assert_eq!(output_spec.default_chord, "Mod+Ctrl+Shift+H");
+    assert!(!output_spec.allow_when_locked);
+    assert_eq!(
+        output_spec.category,
+        crate::keybinds::KeybindCategory::SystemOverlays
+    );
+
+    // Bundled workflow and fallback both resolve Mod+H and Mod+Ctrl+Shift+H.
+    assert_eq!(
+        bundled.dispatch_key(&popover, &ctx),
+        Some(vec![Action::ToggleHdrPopover])
+    );
+    assert_eq!(
+        fallback.dispatch_key(&popover, &ctx),
+        Some(vec![Action::ToggleHdrPopover])
+    );
+    assert_eq!(
+        bundled.dispatch_key(&output_toggle, &ctx),
+        Some(vec![Action::ToggleFocusedOutputHdr])
+    );
+    assert_eq!(
+        fallback.dispatch_key(&output_toggle, &ctx),
+        Some(vec![Action::ToggleFocusedOutputHdr])
+    );
+
+    // Both remain strictly suppressed while session is locked.
+    assert_eq!(
+        bundled.dispatch_key_with_policy(&popover, &ctx, true, false),
+        None
+    );
+    assert_eq!(
+        bundled.dispatch_key_with_policy(&output_toggle, &ctx, true, false),
+        None
+    );
+
+    // Capability checks: shell.control for popover, hardware.control for output toggle.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_init_plugin(
+        tmp.path(),
+        r#"
+id = "test.unprivileged_hdr"
+name = "Unprivileged HDR"
+version = "0.1.0"
+kind = "workflow"
+entry = "init.luau"
+capabilities = ["window.manage"]
+"#,
+        r#"
+local M = {}
+function M.setup(kylver)
+    kylver.bind("Mod+H", function(_ctx)
+        return { kylver.action.toggle_hdr_popover() }
+    end)
+    kylver.bind("Mod+Ctrl+Shift+H", function(_ctx)
+        return { kylver.action.toggle_focused_output_hdr() }
+    end)
+end
+return M
+"#,
+    );
+    let unpriv = LuauWorkflowPlugin::load_dir(tmp.path()).expect("load unprivileged HDR plugin");
+    assert!(matches!(
+        unpriv
+            .trigger(&popover, &ctx)
+            .expect_err("popover needs shell.control"),
+        LuauError::CapabilityDenied {
+            capability: "shell.control",
+            ..
+        }
+    ));
+    assert!(matches!(
+        unpriv
+            .trigger(&output_toggle, &ctx)
+            .expect_err("output toggle needs hardware.control"),
+        LuauError::CapabilityDenied {
+            capability: "hardware.control",
+            ..
+        }
+    ));
+}

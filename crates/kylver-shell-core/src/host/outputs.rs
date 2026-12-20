@@ -5,27 +5,99 @@
 use std::time::Instant;
 
 use crate::surface::{
-    DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, OutputChangeEvent, OutputInfo, PanelRole,
-    TOOLTIP_SURFACE_ID,
+    DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, HDR_POPOVER_SURFACE_ID, OutputChangeEvent,
+    OutputInfo, PanelRole, TOOLTIP_SURFACE_ID,
 };
 
 use super::panels::guard_panel_call;
 use super::transport::HostTransport;
 use super::{HostRuntime, MountedPanel, PanelConfigure, PanelLayout};
 
+/// An output's logical size and fractional scale as the compositor last configured them for a
+/// panel on it (`kylver_shell_panel_v1.configure`).
+///
+/// `wl_output` only carries an integer scale, which Smithay rounds up (1.25x and 1.5x both
+/// advertise `2`), so a logical size derived from it is wrong for fractional scales. The
+/// configured geometry is exact and takes precedence for that connector.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ConfiguredGeometry {
+    logical_width: f32,
+    logical_height: f32,
+    scale: f32,
+}
+
+impl ConfiguredGeometry {
+    fn from_configure(configure: &PanelConfigure<'_>) -> Option<Self> {
+        let valid = configure.width > 0 && configure.height > 0 && configure.scale_120 > 0;
+        valid.then(|| Self {
+            logical_width: configure.width as f32,
+            logical_height: configure.height as f32,
+            scale: configure.scale_120 as f32 / 120.0,
+        })
+    }
+
+    fn apply_to(self, info: &mut OutputInfo) {
+        info.logical_width = self.logical_width;
+        info.logical_height = self.logical_height;
+        info.scale = self.scale;
+    }
+}
+
 impl<T: HostTransport> HostRuntime<T> {
     pub(super) fn handle_output_change(&mut self, change: OutputChangeEvent) {
         match change {
             OutputChangeEvent::Added(info) => {
+                let info = self.with_configured_geometry(info);
                 self.outputs.insert(info.global_name, info);
                 self.reconcile_bar_outputs();
             }
 
-            OutputChangeEvent::Updated(info) => self.update_output(info),
+            OutputChangeEvent::Updated(info) => {
+                let info = self.with_configured_geometry(info);
+                self.update_output(info);
+            }
             OutputChangeEvent::Removed {
                 global_name,
                 connector_name,
-            } => self.remove_output(global_name, &connector_name),
+            } => {
+                let still_present = self
+                    .outputs
+                    .iter()
+                    .any(|(&id, info)| id != global_name && info.connector_name == connector_name);
+                if !still_present {
+                    self.configured_geometry.remove(&connector_name);
+                }
+                self.remove_output(global_name, &connector_name);
+            }
+        }
+    }
+
+    /// Replaces `info`'s integer-scale estimate with the compositor-configured logical size and
+    /// fractional scale for its connector, when one is known.
+    fn with_configured_geometry(&self, mut info: OutputInfo) -> OutputInfo {
+        if let Some(geometry) = self.configured_geometry.get(&info.connector_name) {
+            geometry.apply_to(&mut info);
+        }
+        info
+    }
+
+    /// Records the configured geometry for `connector` and corrects the host's output table, so
+    /// bars mounted later, popups, and tooltips use the exact logical size.
+    fn record_configured_geometry(&mut self, connector: &str, configure: &PanelConfigure<'_>) {
+        let Some(geometry) = ConfiguredGeometry::from_configure(configure) else {
+            return;
+        };
+        if connector.is_empty() {
+            return;
+        }
+        self.configured_geometry
+            .insert(connector.to_owned(), geometry);
+        if let Some(info) = self
+            .outputs
+            .values_mut()
+            .find(|o| o.connector_name == connector)
+        {
+            geometry.apply_to(info);
         }
     }
 
@@ -74,12 +146,15 @@ impl<T: HostTransport> HostRuntime<T> {
             .panels
             .iter()
             .filter(|(id, p)| {
-                id.as_str() != TOOLTIP_SURFACE_ID && p.output_global_name == Some(global_name)
+                id.as_str() != TOOLTIP_SURFACE_ID
+                    && id.as_str() != HDR_POPOVER_SURFACE_ID
+                    && p.output_global_name == Some(global_name)
             })
             .map(|(id, _)| id.clone())
             .collect();
 
         self.detach_output_tooltip(global_name, &doomed);
+        self.detach_output_hdr_popover(global_name);
         for id in doomed {
             self.remove_output_panel(&id);
         }
@@ -118,6 +193,20 @@ impl<T: HostTransport> HostRuntime<T> {
         }
     }
 
+    fn detach_output_hdr_popover(&mut self, global_name: u32) {
+        let on_removed_output = self
+            .panels
+            .get(HDR_POPOVER_SURFACE_ID)
+            .and_then(|p| p.output.as_ref())
+            .is_some_and(|o| o.global_name == global_name);
+        if on_removed_output {
+            self.dismiss_hdr_popover();
+            if let Some(panel) = self.panels.get_mut(HDR_POPOVER_SURFACE_ID) {
+                panel.output = None;
+            }
+        }
+    }
+
     fn remove_output_panel(&mut self, id: &str) {
         self.clear_hover(id);
         self.clear_panel_focus(id);
@@ -140,6 +229,7 @@ impl<T: HostTransport> HostRuntime<T> {
             return;
         };
         let output = self.configured_output(&panel, configure);
+        self.record_configured_geometry(&output.connector_name, &configure);
         let layout = PanelLayout {
             output_size: output.logical_size(),
             floating: self.latest_snapshot.config.bar.floating,

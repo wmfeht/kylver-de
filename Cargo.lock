@@ -1729,6 +1729,7 @@ dependencies = [
  "kylver-ssd",
  "kylver-tokens",
  "notify",
+ "png",
  "rune",
  "rustix 1.1.6",
  "serde",

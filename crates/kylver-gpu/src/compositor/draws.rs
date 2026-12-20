@@ -8,9 +8,13 @@ use tracing::trace;
 
 use super::geometry::{PassGeometry, PhysicalSize, drawable_rect};
 use super::gpu_state::{BindGroupKey, TextureBinding};
+use super::hdr_uniforms::{
+    ALPHA_MODE_PREMULTIPLIED_ELECTRICAL, ALPHA_MODE_STRAIGHT, HdrQuadUniforms, QuadColorUniforms,
+    ScenePipelineMode, resolve_color_uniforms, select_pipeline_mode,
+};
 use super::{
-    OutputNdcBasis, PhysicalRect, SceneCompositor, SceneFrame, SceneItem, SceneLoadOp, SceneQuad,
-    SceneQuadFlags, SceneResources, SceneTextureKey,
+    OutputNdcBasis, PhysicalRect, RoundedClipRect, SceneCompositor, SceneFrame, SceneItem,
+    SceneLoadOp, SceneQuad, SceneQuadFlags, SceneResources, SceneTextureKey,
 };
 use crate::client_import::ImportedClientTexture;
 
@@ -33,7 +37,7 @@ const FLAG_CLIP_RECT: u32 = 16;
 
 /// Uniform payload matching `QuadUniforms` in `crates/kylver-gpu/src/shaders/scene.wgsl`.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub(super) struct QuadUniforms {
     ndc_x_axis: [f32; 2],
     ndc_y_axis: [f32; 2],
@@ -112,20 +116,27 @@ impl QuadUniforms {
             flags: quad.flags.to_bitmask(),
             ..Self::logical(&quad.pose, basis)
         };
-        if let Some(clip) = quad.clip_rect {
-            if !drawable_rect(&clip.rect) {
-                return None;
-            }
-            uniforms.flags |= FLAG_CLIP_RECT;
-            uniforms.clip_rect = [
-                clip.rect.x - quad.pose.rect.x,
-                clip.rect.y - quad.pose.rect.y,
-                clip.rect.width,
-                clip.rect.height,
-            ];
-            uniforms.clip_corner_radius_px = sanitize_radius(clip.corner_radius_px);
+        if let Some(clip) = quad.clip_rect
+            && !uniforms.apply_clip_rect(&quad.pose, clip)
+        {
+            return None;
         }
         Some(uniforms)
+    }
+
+    fn apply_clip_rect(&mut self, pose: &WindowPose, clip: RoundedClipRect) -> bool {
+        if !drawable_rect(&clip.rect) {
+            return false;
+        }
+        self.flags |= FLAG_CLIP_RECT;
+        self.clip_rect = [
+            clip.rect.x - pose.rect.x,
+            clip.rect.y - pose.rect.y,
+            clip.rect.width,
+            clip.rect.height,
+        ];
+        self.clip_corner_radius_px = sanitize_radius(clip.corner_radius_px);
+        true
     }
 
     fn physical([px, py, pw, ph]: [u32; 4], size: PhysicalSize, fmt_flags: SceneQuadFlags) -> Self {
@@ -184,7 +195,7 @@ impl SceneCompositor {
         &mut self,
         pass: &DrawInputs<'_>,
         load_op: SceneLoadOp,
-    ) -> Option<usize> {
+    ) -> Option<(usize, ScenePipelineMode)> {
         self.uniform_staging.clear();
         self.prepared_draws.clear();
         for item in pass.frame.items {
@@ -193,8 +204,24 @@ impl SceneCompositor {
         if !pass.geometry.clear_scissors(load_op) {
             return None;
         }
-        self.push_uniform(&QuadUniforms::clear(pass.frame, &pass.geometry.basis));
-        Some(self.prepared_draws.len())
+        let clear_mode = if pass.target_format == wgpu::TextureFormat::Rgba16Float {
+            ScenePipelineMode::HdrScene
+        } else {
+            ScenePipelineMode::SdrFast
+        };
+        let clear_color_uniforms = resolve_color_uniforms(
+            pass.target_format,
+            clear_mode,
+            pass.frame.hdr_chrome,
+            None,
+            ALPHA_MODE_STRAIGHT,
+            false,
+        );
+        self.push_uniform(
+            &QuadUniforms::clear(pass.frame, &pass.geometry.basis),
+            clear_color_uniforms,
+        );
+        Some((self.prepared_draws.len(), clear_mode))
     }
 
     fn stage_item(&mut self, pass: &DrawInputs<'_>, item: &SceneItem<'_>) {
@@ -209,7 +236,9 @@ impl SceneCompositor {
         } else {
             None
         };
-        let Some((uniforms, binding)) = pass.resolve(item, &self.ssd) else {
+        let Some((uniforms, color_uniforms, pipeline_mode, binding)) =
+            pass.resolve(item, &self.ssd)
+        else {
             return;
         };
         let bind_group_index = binding.map(|binding| {
@@ -221,20 +250,22 @@ impl SceneCompositor {
             }
             index
         });
-        self.push_uniform(&uniforms);
+        self.push_uniform(&uniforms, color_uniforms);
         self.prepared_draws.push(PreparedDraw {
             slot_index: self.prepared_draws.len(),
             bind_group_index,
             bounds,
+            pipeline_mode,
         });
     }
 
-    fn push_uniform(&mut self, uniforms: &QuadUniforms) {
+    fn push_uniform(&mut self, uniforms: &QuadUniforms, color: QuadColorUniforms) {
         let stride = self.gpu.uniform_stride() as usize;
         let dst = &mut self.uniform_staging;
         let start = dst.len();
         dst.resize(start + stride, 0);
-        let bytes = bytemuck::bytes_of(uniforms);
+        let packed = HdrQuadUniforms::new(*uniforms, color);
+        let bytes = bytemuck::bytes_of(&packed);
         dst[start..start + bytes.len()].copy_from_slice(bytes);
     }
 }
@@ -244,10 +275,12 @@ pub(super) struct PreparedDraw {
     pub(super) slot_index: usize,
     pub(super) bind_group_index: Option<usize>,
     pub(super) bounds: Option<PhysicalRect>,
+    pub(super) pipeline_mode: ScenePipelineMode,
 }
 
 pub(super) struct DrawInputs<'a> {
     pub(super) device: &'a wgpu::Device,
+    pub(super) target_format: wgpu::TextureFormat,
     pub(super) geometry: &'a PassGeometry,
     pub(super) frame: &'a SceneFrame<'a>,
     pub(super) resources: &'a SceneResources<'a>,
@@ -258,22 +291,43 @@ impl DrawInputs<'_> {
         &'a self,
         item: &SceneItem<'_>,
         ssd: &'a super::SsdGpuHost,
-    ) -> Option<(QuadUniforms, Option<TextureBinding<'a>>)> {
+    ) -> Option<(
+        QuadUniforms,
+        QuadColorUniforms,
+        ScenePipelineMode,
+        Option<TextureBinding<'a>>,
+    )> {
         let basis = &self.geometry.basis;
         match item {
             SceneItem::SolidRect {
                 pose,
                 corner_radius_px,
                 color,
-            } => Some((
-                QuadUniforms {
+                clip_rect,
+                color_uniforms,
+            } => {
+                let mut uniforms = QuadUniforms {
                     corner_radius_px: sanitize_radius(*corner_radius_px),
                     solid_color: *color,
                     flags: FLAG_SOLID_COLOR,
                     ..QuadUniforms::logical(pose, basis)
-                },
-                None,
-            )),
+                };
+                if let Some(clip) = clip_rect
+                    && !uniforms.apply_clip_rect(pose, *clip)
+                {
+                    return None;
+                }
+                let mode = select_pipeline_mode(self.target_format, color_uniforms.as_ref());
+                let resolved_color = resolve_color_uniforms(
+                    self.target_format,
+                    mode,
+                    self.frame.hdr_chrome,
+                    *color_uniforms,
+                    ALPHA_MODE_STRAIGHT,
+                    false,
+                );
+                Some((uniforms, resolved_color, mode, None))
+            }
             SceneItem::TexturedQuad { texture, quad } => {
                 let mut uniforms = QuadUniforms::textured(quad, basis)?;
                 let Some((binding, flags)) = self.texture(*texture) else {
@@ -285,7 +339,16 @@ impl DrawInputs<'_> {
                     return None;
                 };
                 uniforms.flags |= flags.to_bitmask();
-                Some((uniforms, Some(binding)))
+                let mode = select_pipeline_mode(self.target_format, quad.color_uniforms.as_ref());
+                let resolved_color = resolve_color_uniforms(
+                    self.target_format,
+                    mode,
+                    self.frame.hdr_chrome,
+                    quad.color_uniforms,
+                    ALPHA_MODE_PREMULTIPLIED_ELECTRICAL,
+                    false,
+                );
+                Some((uniforms, resolved_color, mode, Some(binding)))
             }
             SceneItem::SsdOverlay(item) => {
                 let (view, generation) = ssd.view(item.window_id)?;
@@ -294,9 +357,27 @@ impl DrawInputs<'_> {
                     view,
                     generation,
                 };
-                Some((QuadUniforms::logical(&item.pose, basis), Some(binding)))
+                let mode = select_pipeline_mode(self.target_format, item.color_uniforms.as_ref());
+                let resolved_color = resolve_color_uniforms(
+                    self.target_format,
+                    mode,
+                    self.frame.hdr_chrome,
+                    item.color_uniforms,
+                    ALPHA_MODE_PREMULTIPLIED_ELECTRICAL,
+                    false,
+                );
+                Some((
+                    QuadUniforms::logical(&item.pose, basis),
+                    resolved_color,
+                    mode,
+                    Some(binding),
+                ))
             }
-            SceneItem::PhysicalTexturedQuad { texture, phys_rect } => {
+            SceneItem::PhysicalTexturedQuad {
+                texture,
+                phys_rect,
+                color_uniforms,
+            } => {
                 let Some((binding, flags)) = self.texture(*texture) else {
                     trace!(
                         target: "kylver_gpu::compositor",
@@ -305,8 +386,19 @@ impl DrawInputs<'_> {
                     );
                     return None;
                 };
+                let mode = select_pipeline_mode(self.target_format, color_uniforms.as_ref());
+                let resolved_color = resolve_color_uniforms(
+                    self.target_format,
+                    mode,
+                    self.frame.hdr_chrome,
+                    *color_uniforms,
+                    ALPHA_MODE_PREMULTIPLIED_ELECTRICAL,
+                    true,
+                );
                 Some((
                     QuadUniforms::physical(*phys_rect, self.geometry.size, flags),
+                    resolved_color,
+                    mode,
                     Some(binding),
                 ))
             }

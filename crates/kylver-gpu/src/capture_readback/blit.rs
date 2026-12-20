@@ -4,7 +4,7 @@
 use super::CapturePixelFormat;
 use super::{
     CAPTURE_BLIT_WGSL, CaptureBlitPlan, CaptureBlitStrategy, CaptureCropRect, GpuError,
-    VulkanHostContext,
+    HdrCaptureTonemapParams, VulkanHostContext,
 };
 use crate::dmabuf_bridge::{CaptureTargetAccessMode, ImportedCaptureTarget};
 use bytemuck::{Pod, Zeroable};
@@ -16,14 +16,23 @@ struct CaptureBlitUniforms {
     crop_origin: [u32; 2],
     src_size: [u32; 2],
     flags: u32,
-    _pad: [u32; 3],
+    sdr_oetf_mode: u32,
+    _pad0: [u32; 2],
+    hdr_params: [f32; 4],
 }
+
+const _: () = {
+    assert!(size_of::<CaptureBlitUniforms>() == 48);
+    assert!(size_of::<CaptureBlitUniforms>().is_multiple_of(16));
+};
 
 pub(super) struct CaptureBlitPipelines {
     bind_group_layout: wgpu::BindGroupLayout,
     uniform_buffer: wgpu::Buffer,
     pipeline_bgra8: wgpu::RenderPipeline,
     pipeline_rgba8: wgpu::RenderPipeline,
+    pipeline_rgb10a2: wgpu::RenderPipeline,
+    pipeline_rgba16f: wgpu::RenderPipeline,
 }
 
 impl fmt::Debug for CaptureBlitPipelines {
@@ -95,11 +104,32 @@ impl CaptureBlitPipelines {
             (wgpu::TextureFormat::Rgba8Unorm, "kylver-capture-blit-rgba8"),
         );
 
+        let pipeline_rgb10a2 = create_capture_blit_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            (
+                wgpu::TextureFormat::Rgb10a2Unorm,
+                "kylver-capture-blit-rgb10a2",
+            ),
+        );
+        let pipeline_rgba16f = create_capture_blit_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            (
+                wgpu::TextureFormat::Rgba16Float,
+                "kylver-capture-blit-rgba16f",
+            ),
+        );
+
         Self {
             bind_group_layout,
             uniform_buffer,
             pipeline_bgra8,
             pipeline_rgba8,
+            pipeline_rgb10a2,
+            pipeline_rgba16f,
         }
     }
 
@@ -107,6 +137,8 @@ impl CaptureBlitPipelines {
         match format {
             wgpu::TextureFormat::Bgra8Unorm => Ok(&self.pipeline_bgra8),
             wgpu::TextureFormat::Rgba8Unorm => Ok(&self.pipeline_rgba8),
+            wgpu::TextureFormat::Rgb10a2Unorm => Ok(&self.pipeline_rgb10a2),
+            wgpu::TextureFormat::Rgba16Float => Ok(&self.pipeline_rgba16f),
             other => Err(GpuError::DmabufImport(format!(
                 "unsupported capture blit destination wgpu format {other:?}"
             ))),
@@ -163,6 +195,7 @@ pub(super) struct BlitCommands<'a> {
     pub(super) dst_view: &'a wgpu::TextureView,
     pub(super) dst_wgpu_format: wgpu::TextureFormat,
     pub(super) plan: CaptureBlitPlan,
+    pub(super) hdr_tonemap: Option<HdrCaptureTonemapParams>,
 }
 
 impl BlitCommands<'_> {
@@ -176,17 +209,28 @@ impl BlitCommands<'_> {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("kylver-capture-dmabuf-blit"),
             });
+        self.encode_into(ctx, &mut encoder, cache, false)?;
+        Ok(encoder.finish())
+    }
 
+    pub(super) fn encode_into(
+        &self,
+        ctx: &VulkanHostContext,
+        encoder: &mut wgpu::CommandEncoder,
+        cache: &mut Option<CaptureBlitPipelines>,
+        per_call_uniforms: bool,
+    ) -> Result<(), GpuError> {
         match self.plan.strategy {
-            CaptureBlitStrategy::DirectCopy => self.copy(&mut encoder),
+            CaptureBlitStrategy::DirectCopy => {
+                self.copy(encoder);
+                Ok(())
+            }
             CaptureBlitStrategy::ShaderBlit => {
                 let pipelines =
                     cache.get_or_insert_with(|| CaptureBlitPipelines::new(ctx.device()));
-                self.draw(ctx, &mut encoder, pipelines)?;
+                self.draw(ctx, encoder, pipelines, per_call_uniforms)
             }
         }
-
-        Ok(encoder.finish())
     }
 
     fn copy(&self, encoder: &mut wgpu::CommandEncoder) {
@@ -221,17 +265,49 @@ impl BlitCommands<'_> {
         ctx: &VulkanHostContext,
         encoder: &mut wgpu::CommandEncoder,
         pipelines: &CaptureBlitPipelines,
+        per_call_uniforms: bool,
     ) -> Result<(), GpuError> {
         let pipeline = pipelines.pipeline_for(self.dst_wgpu_format)?;
-
+        let hdr = self.hdr_tonemap.unwrap_or_default();
+        let sdr_white = crate::compositor::sanitize_positive(
+            hdr.sdr_white_nits,
+            kylver_tokens::hdr::DEFAULT_SDR_WHITE_NITS,
+        );
+        let source_max = crate::compositor::sanitize_positive(hdr.source_max_nits, sdr_white);
+        let sdr_gamma =
+            crate::compositor::sanitize_positive(hdr.sdr_oetf_gamma, 2.2).clamp(1.0, 10.0);
         let uniforms = CaptureBlitUniforms {
             crop_origin: [self.crop.x, self.crop.y],
             src_size: [self.src_size.0, self.src_size.1],
             flags: self.plan.shader_flags(),
-            _pad: [0; 3],
+            sdr_oetf_mode: hdr.sdr_oetf_mode,
+            _pad0: [0; 2],
+            hdr_params: [sdr_white, source_max, sdr_gamma, 0.0],
         };
-        ctx.queue()
-            .write_buffer(&pipelines.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        let uniform_bytes = bytemuck::bytes_of(&uniforms);
+        let owned_uniform_buf = if per_call_uniforms {
+            let buf = ctx.device().create_buffer(&wgpu::BufferDescriptor {
+                label: Some("kylver-capture-blit-uniforms-once"),
+                size: uniform_bytes.len() as u64,
+                usage: wgpu::BufferUsages::UNIFORM,
+                mapped_at_creation: true,
+            });
+            buf.slice(..)
+                .get_mapped_range_mut()
+                .map_err(|err| {
+                    GpuError::Poll(format!("failed to map capture blit uniform buffer: {err}"))
+                })?
+                .copy_from_slice(uniform_bytes);
+            buf.unmap();
+            Some(buf)
+        } else {
+            ctx.queue()
+                .write_buffer(&pipelines.uniform_buffer, 0, uniform_bytes);
+            None
+        };
+        let bound_uniform = owned_uniform_buf
+            .as_ref()
+            .unwrap_or(&pipelines.uniform_buffer);
 
         let src_view = self
             .src_texture
@@ -242,7 +318,7 @@ impl BlitCommands<'_> {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: pipelines.uniform_buffer.as_entire_binding(),
+                    resource: bound_uniform.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -326,6 +402,8 @@ pub(super) fn validate_source_texture_for_blit(
             src_texture.format()
         )));
     }
-    let _ = CapturePixelFormat::from_wgpu_format(src_format)?;
+    if src_format != wgpu::TextureFormat::Rgba16Float {
+        let _ = CapturePixelFormat::from_wgpu_format(src_format)?;
+    }
     Ok(())
 }

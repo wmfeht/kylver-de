@@ -2,7 +2,7 @@
 
 //! Software-Vulkan (`llvmpipe`) and DMA-BUF-rejection CPU dumb-buffer scanout fallback path.
 
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use kylver_gpu::{
     AcquireSyncHandle, DRM_FORMAT_XRGB8888, GpuError, OutputTransform,
@@ -16,10 +16,15 @@ use tracing::{debug, warn};
 
 use super::{
     DRM_EBUSY_RETRY_DELAY,
+    buffers::CpuDumbSlot,
     cursor_plan::is_drm_error_busy,
     explicit_sync::{
         attach_composited_release_syncs, collect_composited_explicit_sync_points_for_output,
         prepare_composited_acquire_waits, signal_all_client_releases,
+    },
+    hdr::commit::{
+        UnifiedModesetCommitParams, UnifiedModesetError, revert_slot_hdr_to_sdr_fail_closed,
+        submit_unified_modeset_commit,
     },
     planes::{CompositedPlanesSpec, queue_composited_planes},
     render::CompositedRenderContext,
@@ -44,7 +49,7 @@ pub(super) fn render_composited_cpu_fallback_frame_for_slot(
     ctx: CompositedRenderContext,
 ) -> Result<(), GpuError> {
     let output_u32 = slot.physical_size_u32();
-    let (slot_index, fb_handle) = prepare_cpu_dumb_and_target(rt, slot, output_u32)?;
+    let (slot_index, dumb_slot, fb_handle) = prepare_cpu_dumb_and_target(rt, slot, output_u32)?;
 
     let scene_output_id = slot.mirror_of.unwrap_or(slot.output_id);
     let client_syncs = collect_composited_explicit_sync_points_for_output(
@@ -72,15 +77,20 @@ pub(super) fn render_composited_cpu_fallback_frame_for_slot(
         client_syncs,
     )?;
 
-    copy_xrgb_pixels_into_dumb_slot(rt, slot, (slot_index, output_u32), &xrgb_pixels)?;
-    submit_cpu_fallback_to_kms(rt, slot, ctx, (slot_index, fb_handle, output_u32))
+    copy_xrgb_pixels_into_dumb_slot(rt, &dumb_slot, output_u32, &xrgb_pixels)?;
+    submit_cpu_fallback_to_kms(
+        rt,
+        slot,
+        ctx,
+        (slot_index, dumb_slot, fb_handle, output_u32),
+    )
 }
 
 fn prepare_cpu_dumb_and_target(
     rt: &DrmRuntime,
     slot: &mut DrmOutputSlot,
     output_u32: (u32, u32),
-) -> Result<(usize, framebuffer::Handle), GpuError> {
+) -> Result<(usize, Arc<CpuDumbSlot>, framebuffer::Handle), GpuError> {
     slot.cpu_dumb_ring
         .ensure_allocated(&rt.drm_fd, output_u32)
         .map_err(|err| GpuError::ScanoutTarget(err.to_string()))?;
@@ -93,13 +103,13 @@ fn prepare_cpu_dumb_and_target(
         .pending_frame
         .as_ref()
         .and_then(PresentedFrame::dumb_slot_index);
-    let (slot_index, fb_handle) = slot
+    let (slot_index, dumb_slot) = slot
         .cpu_dumb_ring
         .acquire_free_slot(busy_a, busy_b)
-        .map(|(idx, dumb)| (idx, dumb.fb))
         .ok_or_else(|| {
             GpuError::ScanoutTarget("all CPU fallback KMS dumb buffer slots are busy".to_owned())
         })?;
+    let fb_handle = dumb_slot.fb;
 
     let _ = slot.cpu_fallback.ensure_target(
         rt.panel_host.context(),
@@ -112,7 +122,7 @@ fn prepare_cpu_dumb_and_target(
             "CPU fallback render target missing after ensure_target".to_owned(),
         ));
     }
-    Ok((slot_index, fb_handle))
+    Ok((slot_index, dumb_slot, fb_handle))
 }
 
 fn prepare_cpu_acquire_waits(
@@ -240,19 +250,18 @@ fn wait_if_not_device_lost(rt: &DrmRuntime, err: &GpuError) {
 
 fn copy_xrgb_pixels_into_dumb_slot(
     rt: &DrmRuntime,
-    slot: &mut DrmOutputSlot,
-    target: (usize, (u32, u32)),
+    dumb_slot: &Arc<CpuDumbSlot>,
+    output_u32: (u32, u32),
     xrgb_pixels: &[u8],
 ) -> Result<(), GpuError> {
-    let (slot_index, (out_w, out_h)) = target;
-    let dumb_slot = slot
-        .cpu_dumb_ring
-        .slot_mut(slot_index)
-        .ok_or_else(|| GpuError::ScanoutTarget("CPU fallback dumb slot disappeared".to_owned()))?;
-    let pitch = dumb_slot.buffer.pitch();
+    let (out_w, out_h) = output_u32;
+    let mut buffer_guard = dumb_slot.buffer.lock().map_err(|_| {
+        GpuError::ScanoutTarget("CPU fallback dumb buffer mutex poisoned".to_owned())
+    })?;
+    let pitch = buffer_guard.pitch();
     let mut mapping = rt
         .drm_fd
-        .map_dumb_buffer(&mut dumb_slot.buffer)
+        .map_dumb_buffer(&mut buffer_guard)
         .map_err(|err| GpuError::ScanoutTarget(format!("map_dumb_buffer failed: {err}")))?;
     copy_packed_pixels_to_strided(xrgb_pixels, out_w, out_h, &mut mapping, pitch)?;
     Ok(())
@@ -262,9 +271,9 @@ fn submit_cpu_fallback_to_kms(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
     ctx: CompositedRenderContext,
-    target: (usize, framebuffer::Handle, (u32, u32)),
+    target: (usize, Arc<CpuDumbSlot>, framebuffer::Handle, (u32, u32)),
 ) -> Result<(), GpuError> {
-    let (slot_index, fb_handle, output_u32) = target;
+    let (slot_index, dumb_slot, fb_handle, output_u32) = target;
     let output_transform = OutputTransform::from_quarter_turns(slot.transform);
     let primary_plan = resolve_plane_transform_for_buffer(
         output_transform,
@@ -279,8 +288,64 @@ fn submit_cpu_fallback_to_kms(
         false,
         false,
     );
+    if slot.hdr_needs_modeset_commit {
+        let outcome = match submit_unified_modeset_commit(
+            rt,
+            slot,
+            UnifiedModesetCommitParams {
+                fb: fb_handle,
+                output_size: output_u32,
+                primary_transform: primary_plan.kms_transform,
+            },
+        ) {
+            Ok(outcome) => outcome,
+            Err(UnifiedModesetError::Detached) => {
+                // Escape hatch left `slot.drm_surface = None`; `render_drm_output_frame` will run
+                // full detached-slot teardown without a redundant HDR->SDR revert.
+                return Ok(());
+            }
+            Err(UnifiedModesetError::Busy) => {
+                debug!(
+                    connector = %slot.name,
+                    "DRM CPU-fallback modeset commit returned EBUSY; keeping output dirty"
+                );
+                slot.busy_retry_at = Some(Instant::now() + DRM_EBUSY_RETRY_DELAY);
+                slot.needs_redraw = true;
+                return Ok(());
+            }
+            Err(UnifiedModesetError::Failed(msg)) => {
+                if slot.hdr_enabled {
+                    revert_slot_hdr_to_sdr_fail_closed(rt, slot);
+                    return Ok(());
+                }
+                return Err(GpuError::ScanoutTarget(msg));
+            }
+        };
+        record_cpu_fallback_submitted(
+            rt,
+            slot,
+            ctx,
+            (slot_index, dumb_slot, feedbacks, outcome.cursor_failed),
+        );
+        if outcome.rearmed_recovery {
+            slot.needs_redraw = true;
+            slot.first_frame = true;
+        } else {
+            slot.hdr_needs_modeset_commit = false;
+            if slot.desired_vrr(&rt.state) {
+                slot.needs_redraw = true;
+            }
+        }
+        return Ok(());
+    }
+
+    let Some(surface) = slot.drm_surface.as_ref() else {
+        return Err(GpuError::ScanoutTarget(
+            "DrmSurface missing during CPU fallback submit".to_owned(),
+        ));
+    };
     let cursor_failed = match queue_composited_planes(
-        &slot.drm_surface,
+        surface,
         &mut slot.vrr,
         &mut slot.hw_cursor,
         CompositedPlanesSpec {
@@ -312,7 +377,12 @@ fn submit_cpu_fallback_to_kms(
         }
     };
 
-    record_cpu_fallback_submitted(rt, slot, ctx, (slot_index, feedbacks, cursor_failed));
+    record_cpu_fallback_submitted(
+        rt,
+        slot,
+        ctx,
+        (slot_index, dumb_slot, feedbacks, cursor_failed),
+    );
     Ok(())
 }
 
@@ -320,14 +390,17 @@ fn record_cpu_fallback_submitted(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
     ctx: CompositedRenderContext,
-    submitted: (usize, PendingPresentationFeedbacks, bool),
+    submitted: (usize, Arc<CpuDumbSlot>, PendingPresentationFeedbacks, bool),
 ) {
-    let (slot_index, feedbacks, cursor_failed) = submitted;
+    let (slot_index, dumb_slot, feedbacks, cursor_failed) = submitted;
     slot.primary_plane_has_damage_clips = false;
     slot.damage_tracker.invalidate_full();
     slot.active_overlay_planes.clear();
     slot.pending_frame = Some(PresentedFrame::new(
-        PresentedBuffer::CompositedDumb { slot_index },
+        PresentedBuffer::CompositedDumb {
+            slot_index,
+            _slot: dumb_slot,
+        },
         feedbacks,
     ));
     slot.vblank_pending = true;

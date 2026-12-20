@@ -24,6 +24,7 @@ use super::{
     StageBSceneHost,
     backdrop::panel_needs_backdrop,
     cursor::scale_to_scale_120,
+    hdr_resolve::{OutputHdrFrameState, compute_scene_hdr_peak_nits},
     output_viewport::OutputSceneViewport,
     panels::{PanelDrawSpec, PanelOutputFilter, collect_visible_panel_draws_for_output},
     types::{
@@ -59,6 +60,8 @@ pub(super) struct PreparedFrameScene {
     pub(super) now: Instant,
     pub(super) theme_revision: u64,
     pub(super) viewport: OutputSceneViewport,
+    pub(super) hdr_ctx: OutputHdrFrameState,
+    pub(super) scene_hdr_peak_nits: f32,
     pub(super) dirty_panels_encoded: usize,
     pub(super) software_cursor_metrics: Option<(u32, u32, i32, i32)>,
     pub(super) wallpaper_draws: Vec<(ClientBufferId, f32)>,
@@ -306,15 +309,21 @@ impl StageBSceneHost {
         &mut self,
         ctx: &VulkanHostContext,
         state: &mut KylverState,
-        asset_args: (u64, f32, StageBRenderOptions, Instant),
+        asset_args: (
+            u64,
+            f32,
+            StageBRenderOptions,
+            Instant,
+            kylver_core::OutputId,
+        ),
     ) -> Result<SyncedFrameAssets, GpuError> {
-        let (ctx_gen, scene_scale, options, now) = asset_args;
+        let (ctx_gen, scene_scale, options, now, output) = asset_args;
         let software_cursor_metrics =
             self.upload_frame_software_cursor(ctx, state, (options.include_cursor, scene_scale))?;
         self.ssd_builder.set_scale(scene_scale);
         let _ = self.sync_window_decorations(ctx, ctx_gen, state);
         let wallpaper_draws = if options.only_window.is_none() {
-            self.upload_active_wallpaper_layers(ctx, state)
+            self.upload_active_wallpaper_layers(ctx, state, output)
         } else {
             Vec::new()
         };
@@ -368,13 +377,17 @@ impl StageBSceneHost {
             &mut wgpu::CommandEncoder,
             OutputRenderTargetSpec,
             StageBRenderOptions,
+            bool,
         ),
     ) -> Result<PreparedFrameScene, GpuError> {
-        let (encoder, spec, options) = encoder_and_req;
+        let (encoder, spec, options, is_offscreen_capture) = encoder_and_req;
         let now = Instant::now();
         let theme_revision = self.refresh_cached_theme(state);
+        let hdr_ctx = OutputHdrFrameState::resolve(state, spec, is_offscreen_capture);
         self.compositor.begin_frame();
         self.backdrop_blur.begin_frame();
+        self.backdrop_blur
+            .set_color_target(hdr_ctx.blur_color_target());
         self.prune_live_windows_scratch(state);
 
         let dirty_panels_encoded = self.sync_and_encode_shell_panels(state, panel_host, encoder)?;
@@ -391,6 +404,7 @@ impl StageBSceneHost {
                 viewport.scene_scale,
                 options,
                 now,
+                viewport.scene_output_id,
             ),
         )?;
 
@@ -411,11 +425,18 @@ impl StageBSceneHost {
         );
         self.prune_stale_output_backdrops(spec.output_id.0, &style.panel_specs, options);
         let active_fades = self.collect_active_fades(&ordered_windows, now);
+        let scene_hdr_peak_nits = if hdr_ctx.uses_hdr_scene {
+            compute_scene_hdr_peak_nits(state, &hdr_ctx, options.only_window)
+        } else {
+            hdr_ctx.capture_sdr_white_nits
+        };
 
         Ok(PreparedFrameScene {
             now,
             theme_revision,
             viewport,
+            hdr_ctx,
+            scene_hdr_peak_nits,
             dirty_panels_encoded,
             software_cursor_metrics: assets.software_cursor_metrics,
             wallpaper_draws: assets.wallpaper_draws,

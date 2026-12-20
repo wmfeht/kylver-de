@@ -5,8 +5,9 @@
 use kylver_luau::KeybindOverrides;
 use kylver_services::ShellConfig;
 use kylver_tokens::{SemanticTokens, ThemeSnapshot, ThemeTone};
+use std::collections::BTreeMap;
 
-use crate::host::{NotificationsRuntimeStatus, default_bar_layout};
+use crate::host::{HdrSettingsSnapshot, NotificationsRuntimeStatus, default_bar_layout};
 
 mod audio;
 mod desktop;
@@ -51,6 +52,11 @@ pub(super) fn initial_state() -> InMemoryInner {
         },
         input_config: hardware::input_config(),
         displays: hardware::displays(),
+        hdr: HdrSettingsSnapshot {
+            loaded: true,
+            ..HdrSettingsSnapshot::default()
+        },
+        hdr_session_overrides: BTreeMap::new(),
         network: network::network(),
         bluetooth: network::bluetooth(),
         audio: audio::audio(),
@@ -70,11 +76,17 @@ pub(super) fn initial_state() -> InMemoryInner {
         audio_test_sounds: 0,
         command_history_clears: 0,
         sync_reload_calls: 0,
+        hdr_reload_calls: 0,
         extension_reloads: Vec::new(),
         reset_defaults_calls: Vec::new(),
         editor_opens: Vec::new(),
         sync_run_calls: Vec::new(),
         sync_revert_calls: Vec::new(),
         sync_preview_calls: Vec::new(),
+        monitor_commands: Vec::new(),
+        hdr_commands: Vec::new(),
+        fail_monitor_set_for: BTreeMap::new(),
+        fail_confirm_monitors: BTreeMap::new(),
+        fail_revert_monitors: BTreeMap::new(),
     }
 }

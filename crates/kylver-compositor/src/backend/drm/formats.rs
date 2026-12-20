@@ -3,8 +3,9 @@
 //! DRM/GBM scanout format & modifier negotiation, plane capability queries, and dmabuf helpers.
 
 use kylver_gpu::{
-    DRM_FORMAT_ABGR8888, DRM_FORMAT_ABGR2101010, DRM_FORMAT_ARGB8888, DRM_FORMAT_ARGB2101010,
-    DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888,
+    DRM_FORMAT_ABGR8888, DRM_FORMAT_ABGR2101010, DRM_FORMAT_ABGR16161616F, DRM_FORMAT_ARGB8888,
+    DRM_FORMAT_ARGB2101010, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888,
+    DRM_FORMAT_XBGR2101010, DRM_FORMAT_XBGR16161616F, DRM_FORMAT_XRGB8888, DRM_FORMAT_XRGB2101010,
     DrmFormatModifier, DrmNodeId, ExportedDmabuf, OutputTransform, OverlayPlaneCaps,
     ScanoutFormatModifier,
 };
@@ -32,7 +33,7 @@ use smithay::{
 };
 use tracing::debug;
 
-use super::PREFERRED_SCANOUT_FOURCCS;
+use super::{PREFERRED_HDR_SCANOUT_FOURCCS, PREFERRED_SCANOUT_FOURCCS};
 
 /// Negotiated GBM swapchain pixel format and modifier list for a KMS primary plane.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,21 +226,33 @@ pub(super) fn drm_node_id_from_rdev(dev_id: u64) -> DrmNodeId {
     DrmNodeId::new(i64::from(dev_major(dev_id)), i64::from(dev_minor(dev_id)))
 }
 
-/// Returns the opaque counterpart of an alpha DRM FourCC (e.g. `AR24 -> XR24`, `AB24 -> XB24`).
-const fn opaque_fourcc(fourcc: Fourcc) -> Fourcc {
+/// Returns the opaque counterpart of an alpha DRM FourCC (e.g. `AR24 -> XR24`, `AB30 -> XB30`,
+/// `AR30 -> XR30`, `AB4H -> XB4H`).
+pub(super) const fn opaque_fourcc(fourcc: Fourcc) -> Fourcc {
     match fourcc {
         Fourcc::Argb8888 => Fourcc::Xrgb8888,
         Fourcc::Abgr8888 => Fourcc::Xbgr8888,
+        Fourcc::Abgr2101010 => Fourcc::Xbgr2101010,
+        Fourcc::Argb2101010 => Fourcc::Xrgb2101010,
+        Fourcc::Abgr16161616f => Fourcc::Xbgr16161616f,
         other => other,
     }
 }
 
-/// Returns the pair of DRM FourCCs sharing the same underlying Vulkan 8-bit format (`B8G8R8A8` or
-/// `R8G8B8A8`).
-const fn fourcc_family_codes(fourcc: Fourcc) -> [u32; 2] {
+/// Returns the pair of DRM FourCCs sharing the same underlying Vulkan format.
+pub(super) const fn fourcc_family_codes(fourcc: Fourcc) -> [u32; 2] {
     match fourcc {
         Fourcc::Argb8888 | Fourcc::Xrgb8888 => [DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888],
         Fourcc::Abgr8888 | Fourcc::Xbgr8888 => [DRM_FORMAT_XBGR8888, DRM_FORMAT_ABGR8888],
+        Fourcc::Abgr2101010 | Fourcc::Xbgr2101010 => {
+            [DRM_FORMAT_XBGR2101010, DRM_FORMAT_ABGR2101010]
+        }
+        Fourcc::Argb2101010 | Fourcc::Xrgb2101010 => {
+            [DRM_FORMAT_XRGB2101010, DRM_FORMAT_ARGB2101010]
+        }
+        Fourcc::Abgr16161616f | Fourcc::Xbgr16161616f => {
+            [DRM_FORMAT_XBGR16161616F, DRM_FORMAT_ABGR16161616F]
+        }
         other => [other as u32, other as u32],
     }
 }
@@ -295,6 +308,40 @@ pub(super) const fn is_intel_ccs_modifier(modifier: u64) -> bool {
             | I915_FORMAT_MOD_4_TILED_LNL_CCS
             | I915_FORMAT_MOD_4_TILED_BMG_CCS
     )
+}
+
+/// Negotiates scanout format & modifiers for either SDR (`hdr_enabled == false`, falling back to
+/// linear `XR24` on software rasterizers) or strict 10-bit PQ HDR (`hdr_enabled == true`,
+/// requiring `supports_dmabuf_export` and returning `None` if no 10-bit PQ format overlaps — never
+/// degrading HDR to 8-bit `XR24`).
+pub(super) fn negotiate_scanout_format_for_hdr(
+    primary_plane_formats: &[ScanoutFormatModifier],
+    vulkan_modifiers: &[DrmFormatModifier],
+    supports_dmabuf_export: bool,
+    hdr_enabled: bool,
+) -> Option<ScanoutFormatSelection> {
+    if !hdr_enabled {
+        return Some(negotiate_scanout_format(
+            primary_plane_formats,
+            vulkan_modifiers,
+            supports_dmabuf_export,
+        ));
+    }
+    if !supports_dmabuf_export {
+        return None;
+    }
+
+    let mut ccs_only_fallback: Option<ScanoutFormatSelection> = None;
+    for fourcc in PREFERRED_HDR_SCANOUT_FOURCCS {
+        match match_fourcc_scanout_selection(fourcc, primary_plane_formats, vulkan_modifiers) {
+            Some(FourccModifierMatch::NonCcs(selection)) => return Some(selection),
+            Some(FourccModifierMatch::CcsOnly(selection)) => {
+                let _ = ccs_only_fallback.get_or_insert(selection);
+            }
+            None => {}
+        }
+    }
+    ccs_only_fallback
 }
 
 /// Pure DRM/GBM scanout swapchain format and modifier negotiation across KMS primary plane
@@ -433,6 +480,16 @@ fn collect_vulkan_renderable_modifiers_for_fourcc(
         if matches_renderable && !mods.contains(&f.modifier) {
             mods.push(f.modifier);
         }
+    }
+    // `XR30`/`AR30` require Vulkan `MUTABLE_FORMAT` views between `A2R10G10B10_UNORM_PACK32` and
+    // `A2B10G10R10_UNORM_PACK32`, so both formats must report `COLOR_ATTACHMENT` for each modifier.
+    if matches!(fourcc, Fourcc::Xrgb2101010 | Fourcc::Argb2101010) {
+        let ab30_family = [DRM_FORMAT_XBGR2101010, DRM_FORMAT_ABGR2101010];
+        mods.retain(|modifier| {
+            vulkan_modifiers
+                .iter()
+                .any(|f| f.renderable && ab30_family.contains(&f.fourcc) && f.modifier == *modifier)
+        });
     }
     mods
 }

@@ -4,8 +4,8 @@
 
 use kylver_luau::{LockscreenKeybindPolicy, format_key_chord, validate_chord};
 use kylver_protocol::ipc::{
-    MonitorCommand, OutputSummary, SyncPreviewReport, SyncRunReport, SyncStatusSnapshot,
-    SyncTargetMode, SyncTargetRunOutcome, SyncToneOverride,
+    HdrPresetTarget, HdrSaveScope, MonitorCommand, OutputSummary, SyncPreviewReport, SyncRunReport,
+    SyncStatusSnapshot, SyncTargetMode, SyncTargetRunOutcome, SyncToneOverride,
 };
 use kylver_services::bluetooth::validate_bluetooth_address;
 use kylver_services::{
@@ -13,16 +13,20 @@ use kylver_services::{
     MIN_CHARGE_LIMIT_PERCENT, NewAutostartSpec, PipeWireSnapshot, ShellConfig,
     SyncPluginDescriptor,
 };
+use kylver_tokens::hdr::{
+    CaptureHdrConfig, CaptureHdrPatch, HdrContentPatch, OutputHdrConfig, OutputHdrPatch,
+    ResolvedWindowHdr, SdrToHdrPatch, WindowHdrRule,
+};
 use kylver_tokens::{InputConfig, ThemeOverride, ThemeSnapshot, ThemeTone, WallpaperFit};
 use serde_json::Value;
 use std::path::Path;
 
 use super::audio::{AudioTarget, DefaultDevice};
 use crate::host::{
-    DecorationPackSummary, DisplaysSnapshot, ExtensionSettingsDescriptor, InputConfigSnapshot,
-    KeybindEntry, LuauConfigEntry, NetworkSettingsSnapshot, NightLightSettings,
-    NotificationsRuntimeStatus, PinnedItemSummary, PowerLockSnapshot, SettingsDiagnostics,
-    ThemeCatalogEntry,
+    DecorationPackSummary, DisplaysSnapshot, ExtensionSettingsDescriptor, HdrSettingsSnapshot,
+    InputConfigSnapshot, KeybindEntry, LuauConfigEntry, NetworkSettingsSnapshot,
+    NightLightSettings, NotificationsRuntimeStatus, PinnedItemSummary, PowerLockSnapshot,
+    SettingsDiagnostics, ThemeCatalogEntry,
 };
 
 // Rust requires a single impl per trait and type. Declare the contract once, grouped by
@@ -368,6 +372,117 @@ settings_host! {
         /// # Errors
         /// Returns a human-readable error string if IPC fails or the compositor rejects the settings.
         fn set_night_light(&self, settings: &NightLightSettings) -> Result<NightLightSettings, String>;
+
+        /// Confirms a pending 15-second HDR display confirmation on connector `name`.
+        ///
+        /// # Errors
+        /// Returns a human-readable error string if IPC fails or the compositor rejects the confirm.
+        fn confirm_monitor(&self, name: &str) -> Result<OutputSummary, String>;
+
+        /// Immediately reverts a pending 15-second HDR display confirmation on connector `name`.
+        ///
+        /// # Errors
+        /// Returns a human-readable error string if IPC fails or the compositor rejects the revert.
+        fn revert_monitor(&self, name: &str) -> Result<OutputSummary, String>;
+    }
+
+    hdr {
+        /// Loads HDR status, defaults, capture policy, per-output calibration, rules, open windows,
+        /// and built-in presets.
+        fn load_hdr_settings(&self) -> HdrSettingsSnapshot;
+
+        /// Queries calibration and default overrides for a single output connector.
+        ///
+        /// # Errors
+        /// Returns a human-readable error string if IPC fails or the output payload is invalid.
+        fn hdr_output_get(&self, output: &str) -> Result<OutputHdrConfig, String>;
+
+        /// Applies a sparse [`OutputHdrPatch`] onto output connector `output`.
+        ///
+        /// # Errors
+        /// Returns a human-readable error string if validation or IPC fails.
+        fn hdr_output_set(&self, output: &str, patch: &OutputHdrPatch) -> Result<(), String>;
+
+        /// Updates global `[defaults.sdr]` and/or `[defaults.hdr]` in `hdr.toml`.
+        ///
+        /// # Errors
+        /// Returns a human-readable error string if validation or IPC fails.
+        fn hdr_defaults_set(
+            &self,
+            sdr: Option<&SdrToHdrPatch>,
+            hdr: Option<&HdrContentPatch>,
+        ) -> Result<(), String>;
+
+        /// Returns current `[capture]` HDR screenshot and recording configuration.
+        ///
+        /// # Errors
+        /// Returns a human-readable error string if IPC fails or the payload is invalid.
+        fn hdr_capture_get(&self) -> Result<CaptureHdrConfig, String>;
+
+        /// Updates `[capture]` HDR screenshot and recording configuration.
+        ///
+        /// # Errors
+        /// Returns a human-readable error string if validation or IPC fails.
+        fn hdr_capture_set(&self, patch: &CaptureHdrPatch) -> Result<(), String>;
+
+        /// Queries resolved HDR profile and provenance for `window_id` (or the focused window).
+        ///
+        /// # Errors
+        /// Returns a human-readable error string if IPC fails or the window payload is invalid.
+        fn hdr_window_get(&self, window_id: Option<u64>) -> Result<ResolvedWindowHdr, String>;
+
+        /// Applies a live Tier 3 session override patch onto `window_id` (or the focused window).
+        ///
+        /// # Errors
+        /// Returns a human-readable error string if validation or IPC fails.
+        fn hdr_window_set(
+            &self,
+            window_id: Option<u64>,
+            sdr: Option<&SdrToHdrPatch>,
+            hdr: Option<&HdrContentPatch>,
+        ) -> Result<(), String>;
+
+        /// Persists a window's effective HDR overrides as an `app` or `window` rule in `hdr.toml`.
+        ///
+        /// # Errors
+        /// Returns a human-readable error string if IPC fails.
+        fn hdr_window_save(
+            &self,
+            window_id: Option<u64>,
+            scope: HdrSaveScope,
+            label: Option<&str>,
+            output_scoped: bool,
+        ) -> Result<(), String>;
+
+        /// Clears a window's live session override and optionally deletes its saved rule.
+        ///
+        /// # Errors
+        /// Returns a human-readable error string if IPC fails.
+        fn hdr_window_reset(&self, window_id: Option<u64>, delete_saved: bool) -> Result<(), String>;
+
+        /// Inserts or updates a persisted [`WindowHdrRule`] by `id`.
+        ///
+        /// # Errors
+        /// Returns a human-readable error string if validation or IPC fails.
+        fn hdr_rule_upsert(&self, rule: &WindowHdrRule) -> Result<(), String>;
+
+        /// Deletes a persisted [`WindowHdrRule`] by `id`.
+        ///
+        /// # Errors
+        /// Returns a human-readable error string if IPC fails.
+        fn hdr_rule_delete(&self, id: &str) -> Result<(), String>;
+
+        /// Applies a built-in HDR preset to defaults, an output, or a live window.
+        ///
+        /// # Errors
+        /// Returns a human-readable error string if the preset is unknown or IPC fails.
+        fn hdr_preset_apply(&self, target: &HdrPresetTarget, slug: &str) -> Result<(), String>;
+
+        /// Requests an immediate reload of `hdr.toml` on the compositor.
+        ///
+        /// # Errors
+        /// Returns a human-readable error string if IPC fails.
+        fn hdr_reload(&self) -> Result<(), String>;
     }
 
     network {

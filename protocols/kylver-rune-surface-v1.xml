@@ -18,7 +18,7 @@
     animations, SDF corner clipping, Rune SSD, overview, and input focus.
   </description>
 
-  <interface name="kylver_rune_surface_manager_v1" version="1">
+  <interface name="kylver_rune_surface_manager_v1" version="2">
     <description summary="unprivileged manager global for memfd Rune window surfaces">
       Bound by any Wayland client to attach a double-buffered `memfd` Rune ring
       directly to an existing `wl_surface` (typically backed by an
@@ -60,7 +60,7 @@
     </event>
   </interface>
 
-  <interface name="kylver_rune_surface_v1" version="1">
+  <interface name="kylver_rune_surface_v1" version="2">
     <description summary="memfd-backed Rune rendering attachment for a wl_surface">
       Represents a double-buffered `memfd` ring carrying 128-byte Rune draw
       instances and incremental R8 glyph atlas rows for a single `wl_surface`.
@@ -94,6 +94,18 @@
       <arg name="glass_blur_px" type="uint" summary="frosted-glass blur radius in logical pixels"/>
       <arg name="glass_opacity_u8" type="uint" summary="surface opacity in 0..=255"/>
       <arg name="wants_next_frame" type="uint" summary="non-zero if another animation frame is requested"/>
+    </request>
+
+    <request name="set_render_scale" since="2">
+      <description summary="declare the scale the client renders instances at">
+        Declares the scale, in 1/120ths, at which the client renders its Rune
+        instances (physical pixels = logical size x scale). The compositor
+        sizes the surface's render target accordingly and draws it at the
+        logical size from commit_frame. Takes effect from the next
+        commit_frame. Clients that never send it are assumed to render at the
+        surface's wp_fractional_scale_v1 preferred scale.
+      </description>
+      <arg name="scale_120" type="uint" summary="render scale numerator over 120"/>
     </request>
 
     <request name="destroy" type="destructor">

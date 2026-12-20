@@ -17,6 +17,8 @@ use super::{
     cursor_sync::sync_all_hw_cursors,
     direct_scanout::{DirectScanoutRequest, try_direct_scanout_frame_for_slot},
     frame_callbacks::pointer_belongs_to_output,
+    hdr::{HDR_MODESET_RETRY_BACKOFF, commit::revert_slot_hdr_to_sdr_fail_closed},
+    outputs_reconcile::{reconcile_drm_outputs, teardown_detached_slot_after_escape_failure},
     render_composited::render_composited_dmabuf_frame_for_slot,
     render_cpu::render_composited_cpu_fallback_frame_for_slot,
     runtime::{CompositedFrameError, DrmOutputSlot, DrmRuntime},
@@ -159,6 +161,16 @@ pub(super) fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) 
     slot.last_direct_scanout_format = None;
 
     let need_gpu_lost_recovery = render_slot_composited_with_fallback(rt, &mut slot, render_ctx);
+    if slot.drm_surface.is_none() {
+        teardown_detached_slot_after_escape_failure(rt, output_id, slot);
+        if rt.session_active {
+            reconcile_drm_outputs(rt, true);
+        }
+        if need_gpu_lost_recovery {
+            recover_drm_gpu_lost(rt);
+        }
+        return;
+    }
     reinsert_slot_and_sync_vrr(rt, output_id, slot);
     if need_gpu_lost_recovery {
         recover_drm_gpu_lost(rt);
@@ -205,6 +217,11 @@ fn evaluate_slot_scanout_decision(
             reason: DirectScanoutFallbackReason::NotFullscreen,
         };
     }
+    if slot.hdr_needs_modeset_commit {
+        return MultiPlaneScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::ColorSpaceOrHdrTransformRequiresComposite,
+        };
+    }
     let caps = OutputScanoutCaps {
         output_size: slot.physical_size,
         scale: slot.scale_f32(),
@@ -212,9 +229,21 @@ fn evaluate_slot_scanout_decision(
         primary_plane_formats: slot.primary_plane_formats.clone(),
         supports_explicit_sync: slot.supports_in_fence && rt.explicit_sync.is_explicit(),
         has_hardware_cursor: slot.hw_cursor.is_active(),
-        has_ctm_color_override: slot.has_ctm_color_override,
+        has_ctm_color_override: !slot.hdr_enabled && slot.has_ctm_color_override,
         supports_async_flip: slot.async_flip_capable(rt.async_flip_caps),
         tearing_policy: slot.tearing_policy,
+        hdr_enabled: slot.hdr_enabled,
+        output_transfer: if slot.hdr_enabled {
+            kylver_gpu::ScanoutTransfer::St2084Pq
+        } else {
+            kylver_gpu::ScanoutTransfer::Sdr
+        },
+        output_primaries: if slot.hdr_enabled {
+            kylver_gpu::ScanoutPrimaries::Bt2020
+        } else {
+            kylver_gpu::ScanoutPrimaries::Rec709
+        },
+        has_output_hdr_shader_override: slot.output_hdr_shader_override_active(&rt.state),
     };
     evaluate_drm_multi_plane_scanout(MultiPlaneScanoutEvalInput {
         state: &rt.state,
@@ -294,7 +323,10 @@ fn render_slot_composited_with_fallback(
                 error = %err,
                 "failed to render DRM CPU-fallback frame"
             );
-            slot.needs_redraw = false;
+            slot.needs_redraw = slot.hdr_needs_modeset_commit;
+            if slot.first_frame || slot.hdr_needs_modeset_commit {
+                slot.busy_retry_at = Some(Instant::now() + HDR_MODESET_RETRY_BACKOFF);
+            }
         }
     }
     need_gpu_lost_recovery
@@ -309,14 +341,25 @@ fn try_dmabuf_composited_path(
         Ok(()) => (true, false),
         Err(CompositedFrameError::DeviceLost) => (true, true),
         Err(CompositedFrameError::FallbackToCpu(reason)) => {
-            warn!(
-                output_id = ?slot.output_id,
-                connector = %slot.name,
-                reason = %reason,
-                "DMA-BUF scanout slot path unavailable; falling back to CPU dumb-buffer scanout"
-            );
+            if slot.hdr_enabled {
+                warn!(
+                    output_id = ?slot.output_id,
+                    connector = %slot.name,
+                    reason = %reason,
+                    "HDR DMA-BUF scanout path failed; reverting fail-closed to SDR before CPU fallback"
+                );
+                revert_slot_hdr_to_sdr_fail_closed(rt, slot);
+            } else {
+                warn!(
+                    output_id = ?slot.output_id,
+                    connector = %slot.name,
+                    reason = %reason,
+                    "DMA-BUF scanout slot path unavailable; falling back to CPU dumb-buffer scanout"
+                );
+            }
             (false, false)
         }
+        Err(CompositedFrameError::HdrRevertedToSdr) => (true, false),
         Err(CompositedFrameError::Busy) => {
             debug!(
                 output_id = ?slot.output_id,
@@ -334,7 +377,10 @@ fn try_dmabuf_composited_path(
                 reason = %reason,
                 "failed to render composited DRM DMA-BUF frame"
             );
-            slot.needs_redraw = false;
+            slot.needs_redraw = slot.hdr_needs_modeset_commit;
+            if slot.first_frame || slot.hdr_needs_modeset_commit {
+                slot.busy_retry_at = Some(Instant::now() + HDR_MODESET_RETRY_BACKOFF);
+            }
             (true, false)
         }
     }
@@ -375,6 +421,7 @@ pub(super) fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
         Some(&primary_formats),
         Some(rt.render_node.dev_id()),
     );
+    super::hdr::validator::refresh_drm_validator_snapshot(rt);
     let _ = rt.state.update_drm_syncobj_device(rt.drm_fd.clone());
     rt.state.shell.send_gpu_reset();
     rt.state.rune_surfaces.send_gpu_reset();
@@ -386,6 +433,9 @@ fn reset_all_slots_for_gpu_lost(rt: &mut DrmRuntime) {
     let mut reset_vrr_ids: Vec<(OutputId, bool)> = Vec::new();
     for (&output_id, slot) in &mut rt.outputs {
         slot.discard_pending_feedbacks();
+        // Drop per-slot linear HDR scene target strictly BEFORE `rt.scene.reset_for_gpu_lost`
+        // destroys the old `VkDevice`.
+        slot.hdr_scene_target = None;
         slot.scanout_swapchain.clear();
         slot.cpu_fallback.clear();
         slot.backdrop_blur.invalidate();
@@ -400,6 +450,10 @@ fn reset_all_slots_for_gpu_lost(rt: &mut DrmRuntime) {
         slot.rejected_async_flip_formats.clear();
         slot.scheduler.reset_vblank_phase();
         slot.vrr.reset_committed_state();
+        if slot.hdr_enabled {
+            slot.hdr.invalidate_cache();
+            slot.hdr_needs_modeset_commit = true;
+        }
         reset_vrr_ids.push((output_id, slot.vrr.is_capable()));
     }
     for (output_id, capable) in reset_vrr_ids {

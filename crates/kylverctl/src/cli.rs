@@ -14,10 +14,12 @@ use kylver_protocol::ipc::{
 };
 use kylver_tokens::{MAX_ROUNDNESS, MIN_ROUNDNESS, SemanticTokens, clamp_roundness};
 
+mod hdr;
 mod input;
 mod monitor;
 mod night_light;
 
+pub use hdr::*;
 pub use input::*;
 pub use monitor::MonitorSubcommand;
 pub use night_light::*;
@@ -160,6 +162,13 @@ pub enum Command {
         command: NightLightSubcommand,
     },
 
+    /// Inspect and configure HDR output calibration, per-window profiles, rules, and capture mode.
+    Hdr {
+        /// HDR operation to run.
+        #[command(subcommand)]
+        command: HdrSubcommand,
+    },
+
     /// Inspect and dispatch commands to out-of-process `kylver-shell` panels.
     Shell {
         /// Shell action to run.
@@ -251,6 +260,7 @@ impl Command {
             Self::Wallpaper { command } => command.to_request(),
             Self::Monitor { command } => command.to_request(),
             Self::NightLight { command } => command.to_request(),
+            Self::Hdr { command } => command.to_request(),
             Self::Shell { command } => command.to_request(),
             Self::Settings { page } => ControlRequest::Settings { page: page.clone() },
             Self::Workflow { command } => command.to_request(),

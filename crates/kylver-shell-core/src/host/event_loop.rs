@@ -175,6 +175,7 @@ impl ShellHost {
             idle_daemon,
             launcher_panel_id: self.launcher_panel_id,
             outputs: initial_outputs,
+            configured_geometry: BTreeMap::new(),
             panels: BTreeMap::new(),
             latest_snapshot: initial_snapshot,
             last_slices: initial_slices,
@@ -190,6 +191,7 @@ impl ShellHost {
             tooltip_source_panel_id: None,
             focused_keyboard_panel: None,
             focused_ime_panel: None,
+            hdr_ab_bypass_window: None,
             should_quit: false,
             session_quit_requested: false,
             #[cfg(test)]

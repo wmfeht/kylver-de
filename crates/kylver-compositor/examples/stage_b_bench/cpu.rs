@@ -89,6 +89,10 @@ fn output_caps(
         has_ctm_color_override: false,
         supports_async_flip: false,
         tearing_policy: kylver_gpu::TearingPolicy::Off,
+        hdr_enabled: false,
+        output_transfer: kylver_gpu::ScanoutTransfer::Sdr,
+        output_primaries: kylver_gpu::ScanoutPrimaries::Rec709,
+        has_output_hdr_shader_override: false,
     }
 }
 
@@ -109,6 +113,10 @@ fn fullscreen_candidate() -> ScanoutCandidateSurface {
         has_active_animation_or_crossfade: false,
         requires_explicit_sync: true,
         wants_async_flip: false,
+        surface_transfer: kylver_gpu::ScanoutTransfer::Sdr,
+        surface_primaries: kylver_gpu::ScanoutPrimaries::Rec709,
+        surface_range_limited: false,
+        has_window_hdr_override: false,
     }
 }
 

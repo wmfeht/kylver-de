@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_gpu::ShmPixelFormat;
+
 use super::*;
 
 fn init_headless_panel_and_scene() -> (MemfdPanelHost, StageBSceneHost) {
@@ -54,6 +56,10 @@ fn stage_b_evict_client_buffers_cleans_caches_and_scanout_reports_no_candidate_w
         has_ctm_color_override: false,
         supports_async_flip: false,
         tearing_policy: kylver_gpu::TearingPolicy::Off,
+        hdr_enabled: false,
+        output_transfer: kylver_gpu::ScanoutTransfer::Sdr,
+        output_primaries: kylver_gpu::ScanoutPrimaries::Rec709,
+        has_output_hdr_shader_override: false,
     };
     assert_eq!(
         scene_host.evaluate_output_scanout(&state, &caps),

@@ -8,6 +8,7 @@ use super::color_matrix::ColorMatrixScratch;
 use super::draws::{DrawInputs, PreparedDraw, clamp_opacity};
 use super::geometry::PassGeometry;
 use super::gpu_state::GpuState;
+use super::hdr_uniforms::{QuadColorUniforms, ScenePipelineMode, linearize_clear_color};
 use super::ssd_host::SsdPass;
 use super::{
     PassTarget, PhysicalRect, SceneCompositor, SceneFrame, SceneItem, SceneLoadOp, SceneResources,
@@ -64,9 +65,6 @@ impl EncodePassCtx<'_, '_> {
         let device = ctx.device();
         let format = self.target.target_format;
         let geometry = PassGeometry::new(self.frame, damage);
-        scene
-            .gpu
-            .ensure_pipelines(device, format, geometry.clear_scissors(self.load_op));
 
         // Atlas fan-out and SSD rasterization precede even the zero-damage fast path.
         self.prepare_overlays(scene, geometry.basis.effective_output_scale)?;
@@ -78,11 +76,22 @@ impl EncodePassCtx<'_, '_> {
 
         let inputs = DrawInputs {
             device,
+            target_format: format,
             geometry: &geometry,
             frame: self.frame,
             resources: self.resources,
         };
-        let clear_slot = scene.stage_draws(&inputs, self.load_op);
+        let clear_info = scene.stage_draws(&inputs, self.load_op);
+        let clear_slot = clear_info.map(|(slot, _)| slot);
+        let clear_mode = clear_info.map(|(_, mode)| mode);
+        ensure_used_pipelines(
+            &mut scene.gpu,
+            device,
+            format,
+            &scene.prepared_draws,
+            clear_mode,
+        );
+
         let base_slot = scene.upload_uniforms(ctx, clear_slot.is_some());
         let commands = RenderCommands {
             gpu: &scene.gpu,
@@ -93,11 +102,11 @@ impl EncodePassCtx<'_, '_> {
         let load = self.attachment_load(&geometry);
         let mut pass = begin_pass(self.target.encoder, target_view, load);
         let count = if let Some(scissors) = geometry.scissors {
-            let count = commands.draw_partial(&mut pass, &scissors, clear_slot)?;
+            let count = commands.draw_partial(&mut pass, &scissors, clear_info)?;
             scene.record_partial_pass(scissors.len());
             count
         } else {
-            commands.draw_region(&mut pass, scene.gpu.pipelines.get(&format), None)?
+            commands.draw_region(&mut pass, None)?
         };
         drop(pass);
         scene.stats.draws_last_frame = scene.stats.draws_last_frame.saturating_add(count);
@@ -149,6 +158,16 @@ impl EncodePassCtx<'_, '_> {
             return wgpu::LoadOp::Load;
         }
         let frame = self.frame;
+        if self.target.target_format == wgpu::TextureFormat::Rgba16Float {
+            let (white_nits, eotf) = QuadColorUniforms::chrome_clear_params(frame.hdr_chrome);
+            let [r, g, b, a] = linearize_clear_color(frame.clear_color, white_nits, eotf);
+            return wgpu::LoadOp::Clear(wgpu::Color {
+                r: f64::from(r),
+                g: f64::from(g),
+                b: f64::from(b),
+                a: f64::from(a),
+            });
+        }
         // `frame.clear_color` is documented as straight RGBA; premultiply RGB by alpha
         // to match the premultiplied-alpha target and `PREMULTIPLIED_ALPHA_BLENDING`.
         let a = clamp_opacity(frame.clear_color[3]);
@@ -158,6 +177,37 @@ impl EncodePassCtx<'_, '_> {
             b: f64::from(frame.clear_color[2] * a),
             a: f64::from(a),
         })
+    }
+}
+
+fn ensure_used_pipelines(
+    gpu: &mut GpuState,
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    draws: &[PreparedDraw],
+    clear_mode: Option<ScenePipelineMode>,
+) {
+    let mut seen_sdr_fast = false;
+    let mut seen_hdr_scene = false;
+    let mut seen_sdr_tonemap = false;
+    for draw in draws {
+        match draw.pipeline_mode {
+            ScenePipelineMode::SdrFast => seen_sdr_fast = true,
+            ScenePipelineMode::HdrScene => seen_hdr_scene = true,
+            ScenePipelineMode::SdrWithHdrTonemap => seen_sdr_tonemap = true,
+        }
+    }
+    if seen_sdr_fast {
+        gpu.ensure_pipeline_mode(device, format, ScenePipelineMode::SdrFast, false);
+    }
+    if seen_hdr_scene {
+        gpu.ensure_pipeline_mode(device, format, ScenePipelineMode::HdrScene, false);
+    }
+    if seen_sdr_tonemap {
+        gpu.ensure_pipeline_mode(device, format, ScenePipelineMode::SdrWithHdrTonemap, false);
+    }
+    if let Some(mode) = clear_mode {
+        gpu.ensure_pipeline_mode(device, format, mode, true);
     }
 }
 
@@ -243,23 +293,27 @@ impl RenderCommands<'_> {
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         scissors: &[PhysicalRect],
-        clear_slot: Option<usize>,
+        clear_info: Option<(usize, ScenePipelineMode)>,
     ) -> Result<usize, GpuError> {
-        let clear_dyn_offset = clear_slot.map(|idx| self.offset(idx)).transpose()?;
-        let pipeline = self.gpu.pipelines.get(&self.format);
-        let clear_pipeline = self.gpu.clear_pipelines.get(&self.format);
+        let clear_data = match clear_info {
+            Some((idx, mode)) => Some((
+                self.offset(idx)?,
+                self.gpu.clear_pipelines.get(&(self.format, mode)),
+            )),
+            None => None,
+        };
         let mut emitted = 0_usize;
         for scissor in scissors {
             pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
 
-            if let (Some(cp), Some(clear_off)) = (clear_pipeline, clear_dyn_offset) {
+            if let Some((clear_off, Some(cp))) = clear_data {
                 pass.set_pipeline(cp);
                 pass.set_bind_group(0, &self.gpu.uniform_bind_group, &[clear_off]);
                 pass.set_bind_group(1, &self.gpu.solid_bind_group, &[]);
                 pass.draw(0..4, 0..1);
             }
 
-            emitted = emitted.saturating_add(self.draw_region(pass, pipeline, Some(*scissor))?);
+            emitted = emitted.saturating_add(self.draw_region(pass, Some(*scissor))?);
         }
         Ok(emitted)
     }
@@ -267,16 +321,12 @@ impl RenderCommands<'_> {
     fn draw_region(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
-        pipeline: Option<&wgpu::RenderPipeline>,
         scissor: Option<PhysicalRect>,
     ) -> Result<usize, GpuError> {
-        let Some(pipeline) = pipeline else {
-            return Ok(0);
-        };
         if self.draws.is_empty() {
             return Ok(0);
         }
-        pass.set_pipeline(pipeline);
+        let mut active_mode: Option<ScenePipelineMode> = None;
         let mut last_bound_tex = None;
         let mut emitted = 0_usize;
         for draw in self.draws {
@@ -284,6 +334,14 @@ impl RenderCommands<'_> {
                 && !bounds.intersects(rect)
             {
                 continue;
+            }
+            if active_mode != Some(draw.pipeline_mode) {
+                let Some(pipeline) = self.gpu.pipelines.get(&(self.format, draw.pipeline_mode))
+                else {
+                    continue;
+                };
+                pass.set_pipeline(pipeline);
+                active_mode = Some(draw.pipeline_mode);
             }
             let offset = self.offset(draw.slot_index)?;
             pass.set_bind_group(0, &self.gpu.uniform_bind_group, &[offset]);

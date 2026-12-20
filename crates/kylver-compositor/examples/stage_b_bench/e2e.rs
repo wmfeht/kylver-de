@@ -417,6 +417,10 @@ impl<'a> FrameBench<'a> {
             has_ctm_color_override: false,
             supports_async_flip: false,
             tearing_policy: kylver_gpu::TearingPolicy::Off,
+            hdr_enabled: false,
+            output_transfer: kylver_gpu::ScanoutTransfer::Sdr,
+            output_primaries: kylver_gpu::ScanoutPrimaries::Rec709,
+            has_output_hdr_shader_override: false,
         };
         let samples_5a = measure_samples(WARMUP_ITERS, MEASURED_ITERS, 1, || {
             let dec = self

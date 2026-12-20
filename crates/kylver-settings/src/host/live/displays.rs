@@ -55,6 +55,24 @@ pub(in crate::host) fn save_display_layout(
     Ok(())
 }
 
+pub(in crate::host) fn confirm_monitor(
+    host: &LiveSettingsHost,
+    name: &str,
+) -> HostResult<OutputSummary> {
+    host.apply_monitor_command(MonitorCommand::Confirm {
+        name: name.to_owned(),
+    })
+}
+
+pub(in crate::host) fn revert_monitor(
+    host: &LiveSettingsHost,
+    name: &str,
+) -> HostResult<OutputSummary> {
+    host.apply_monitor_command(MonitorCommand::Revert {
+        name: name.to_owned(),
+    })
+}
+
 pub(in crate::host) fn set_backlight_percent(
     host: &LiveSettingsHost,
     percent: u32,

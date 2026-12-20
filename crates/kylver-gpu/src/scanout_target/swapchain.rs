@@ -6,6 +6,7 @@ use super::{
 };
 use ash::vk;
 use std::fmt;
+use std::sync::atomic::Ordering;
 
 impl fmt::Debug for ScanoutSlot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -18,6 +19,7 @@ impl fmt::Debug for ScanoutSlot {
             .field("modifier", &format_args!("{:#x}", self.modifier))
             .field("supports_sampling", &self.supports_sampling)
             .field("supports_copy_src", &self.supports_copy_src)
+            .field("swaps_red_blue", &self.swaps_red_blue)
             .finish_non_exhaustive()
     }
 }
@@ -104,6 +106,26 @@ impl ScanoutSlot {
         self.supports_copy_src
     }
 
+    /// Returns `true` once a release barrier has handed a rendered frame in this slot to KMS, so
+    /// its pixels must survive the next acquire for damage-clipped partial rendering.
+    #[must_use]
+    pub fn has_defined_contents(&self) -> bool {
+        self.contents_defined.load(Ordering::Acquire)
+    }
+
+    /// Records that this slot now holds a rendered frame (its image was released in `GENERAL`).
+    pub(super) fn mark_contents_defined(&self) {
+        self.contents_defined.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` when this slot's backing format (`XR30`/`AR30`) swaps red and blue channels
+    /// relative to `wgpu::TextureFormat::Rgb10a2Unorm` and requires `swap_rb = true` during HDR
+    /// output encoding.
+    #[must_use]
+    pub const fn swaps_red_blue(&self) -> bool {
+        self.swaps_red_blue
+    }
+
     fn matches_desc(&self, desc: &ScanoutDmabufDesc<'_>) -> bool {
         self.width == desc.width
             && self.height == desc.height
@@ -153,16 +175,34 @@ impl ScanoutSwapchain {
         slot_key: u64,
         desc: &ScanoutDmabufDesc<'_>,
     ) -> Result<&ScanoutSlot, GpuError> {
+        self.import_slot_with_swap_rb(ctx, slot_key, desc, false)
+    }
+
+    /// Variant of [`Self::import_slot`] allowing `XR30`/`AR30` (`swaps_red_blue()`) scanout
+    /// targets when `allow_swap_rb` is `true` (strictly for HDR outputs driven by
+    /// `HdrOutputEncodePass`).
+    ///
+    /// # Errors
+    /// Same as [`Self::import_slot`]; rejects `swaps_red_blue()` formats when `allow_swap_rb` is
+    /// `false`.
+    pub fn import_slot_with_swap_rb(
+        &mut self,
+        ctx: &VulkanHostContext,
+        slot_key: u64,
+        desc: &ScanoutDmabufDesc<'_>,
+        allow_swap_rb: bool,
+    ) -> Result<&ScanoutSlot, GpuError> {
         if ctx.gpu_lost() {
             return Err(GpuError::DeviceLost);
         }
 
         if let Some(existing_idx) = self.slots.iter().position(|s| s.slot_key == slot_key) {
-            if self.slots[existing_idx].matches_desc(desc) {
+            let existing = &self.slots[existing_idx];
+            if existing.matches_desc(desc) && (!existing.swaps_red_blue() || allow_swap_rb) {
                 return Ok(&self.slots[existing_idx]);
             }
             let max_dim = ctx.device().limits().max_texture_dimension_2d;
-            let format_info = validate_scanout_desc(desc, max_dim)?;
+            let format_info = validate_scanout_desc(desc, max_dim, allow_swap_rb)?;
             let mut replacement = import_scanout_slot(ctx, slot_key, desc, format_info)?;
             replacement.generation = self.next_generation;
             self.next_generation = self.next_generation.wrapping_add(1).max(1);
@@ -171,7 +211,7 @@ impl ScanoutSwapchain {
         }
 
         let max_dim = ctx.device().limits().max_texture_dimension_2d;
-        let format_info = validate_scanout_desc(desc, max_dim)?;
+        let format_info = validate_scanout_desc(desc, max_dim, allow_swap_rb)?;
         let mut imported = import_scanout_slot(ctx, slot_key, desc, format_info)?;
         imported.generation = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1).max(1);

@@ -2,6 +2,7 @@
 
 mod blits;
 mod dmabuf;
+mod hdr;
 mod pixels;
 mod ring;
 
@@ -515,6 +516,7 @@ fn select_capture_blit_plan_matrix_chooses_direct_copy_or_shader_blit() {
         swap_rb: false,
         force_opaque: false,
         encode_srgb: false,
+        color_transform: super::CaptureColorTransform::PassThrough,
     };
     assert_eq!(
         plan(wgpu::TextureFormat::Bgra8Unorm, argb).expect("Bgra8 -> AR24"),
@@ -582,6 +584,7 @@ fn llvmpipe_and_headless_report_empty_capture_dmabuf_formats_and_fail_dmabuf_bli
             (32, 24),
             CaptureCropRect::full(32, 24),
             &dst,
+            None,
         ),
         Err(GpuError::DmabufImport(_))
     ));

@@ -70,11 +70,13 @@ use smithay::{
 
 use crate::{
     capture::CaptureManager,
+    color_management::ColorManagementState,
     data_control::ClipboardPersistenceStore,
     focus::FocusTarget,
     foreign_toplevel::ForeignToplevelRegistry,
     frame_scheduling::FrameSchedulingConfig,
     gamma_control::{ColorControlArbiter, GammaControlState},
+    hdr_store::HdrConfigStore,
     idle::IdleTracker,
     image_capture::ImageCopyCaptureManager,
     ime::ImeState,
@@ -109,6 +111,7 @@ mod effects;
 mod frames;
 mod ghost_catalog;
 mod gpu_resources;
+mod hdr_popover;
 mod idle_dpms;
 mod init;
 mod input_constraints;
@@ -150,6 +153,7 @@ use config_input::build_input_watcher;
 use init::build_kylver_state;
 #[cfg(test)]
 use modals::resolve_acyclic_modal_parent;
+pub use monitor_config::{HdrCapabilityResolver, PendingDisplayConfirmation};
 pub(crate) use shell_panels::shell_panel_contains_input_point;
 pub use surface_geometry::{
     effective_window_geometry, resolve_committed_surface_size, surface_tree_bounding_box,
@@ -279,6 +283,10 @@ pub struct KylverState {
     pub perf: PerfMonitor,
     /// Persisted `~/.config/kylver/monitors.toml` display configuration store.
     pub monitor_store: MonitorConfigStore,
+    /// Persisted `~/.config/kylver/hdr.toml` HDR configuration store and Tier 3 session state.
+    pub hdr_store: HdrConfigStore,
+    /// Live `notify` filesystem watcher for `~/.config/kylver/hdr.toml` hot-reloads.
+    pub hdr_watcher: Option<ThemeWatcher>,
     /// Multi-output registry owning all connected Smithay `wl_output` globals and logical geometry.
     pub outputs: OutputRegistry,
     /// Standard `zwlr_output_management_v1` (v4) protocol server state.
@@ -286,6 +294,28 @@ pub struct KylverState {
     /// Standard `zwlr_gamma_control_v1` (v1) protocol server state and queued
     /// [`crate::gamma_control::PendingGammaUpdate`]s.
     pub gamma_control: GammaControlState,
+    /// Wayland `wp_color_manager_v1` (v1–v3), `wp_color_representation_manager_v1`, and
+    /// `frog_color_management_factory_v1` protocol server state.
+    pub color_management: ColorManagementState,
+    /// Per-output compositor-authoritative 15-second HDR confirmation/revert guards.
+    pub pending_display_confirmations: HashMap<OutputId, PendingDisplayConfirmation>,
+    /// Optional backend callback recomputing effective `hdr_capable` from hardware/EDID + override.
+    hdr_capability_resolver: Option<HdrCapabilityResolver>,
+    /// Tracks last applied `force_hdr_capable` value per output when no backend resolver is set.
+    last_force_hdr_capable: HashMap<OutputId, bool>,
+    /// Queued `(output_name, remaining_secs, error_message)` notifications for shell v7.
+    pending_hdr_revert_events: Vec<(String, u8, String)>,
+    /// Queued `(action, target_window_id, output_name)` popover commands for shell v7.
+    pending_hdr_popover_commands: Vec<(String, Option<u64>, String)>,
+    /// Set when HDR state mutated and `hdr_state_snapshot` should be pushed if popover is visible.
+    pub hdr_state_dirty_for_popover: bool,
+    /// Active `(target_window_id, output_id)` for the currently open/pinned `hdr-popover`.
+    active_hdr_popover_target: Option<(Option<WindowId>, OutputId)>,
+    /// Set once `"close"` has been emitted for the current visible `hdr-popover` session so
+    /// consecutive lock-entry hooks do not emit duplicate `"close"` events prior to client ACK.
+    pub(crate) hdr_popover_close_emitted: bool,
+    /// Simulated HDR preview flag toggled on the nested backend via IPC.
+    pub simulated_nested_hdr: bool,
     /// Pure Gamma ↔ Night Light arbitration policy evaluator.
     pub color_arbiter: ColorControlArbiter,
     /// Compositor Night Light scheduler, persisted `night_light.toml` store, and toggle ramp.
@@ -319,6 +349,15 @@ pub struct KylverState {
     /// (keybind, overview, VT switch, DnD cancel, or locked-session allowlist) so their matching
     /// `KeyState::Released` event is also suppressed instead of leaking to clients.
     suppressed_keys: HashSet<Keycode>,
+    /// Pointer button codes whose `Pressed` event dismissed `hdr-popover` outside its surface so
+    /// their matching `Released` event is consumed early without leaking to clients.
+    suppressed_pointer_buttons: HashSet<u32>,
+    /// Raw stylus barrel button codes whose `Pressed` event dismissed `hdr-popover` outside its
+    /// surface so their matching `Released` event is consumed early without leaking to clients.
+    suppressed_tablet_buttons: HashSet<u32>,
+    /// Tracks whether a stylus tip `Down` dismissed `hdr-popover` outside its surface so the
+    /// matching `Up` (and its `tool.motion`) is suppressed cleanly.
+    suppressed_tablet_tip: bool,
     /// Wayland display handle for flushing and globals.
     pub display_handle: DisplayHandle,
     /// Socket name (`WAYLAND_DISPLAY`) bound by this compositor instance.

@@ -47,6 +47,8 @@ mod polling;
 mod startup;
 use events::{KeyboardKey, WindowEvent};
 use keyboard::{ModifierMask, XkbState};
+#[cfg(test)]
+pub(crate) use polling::should_poll_hdr_revert;
 pub use startup::run_wayland_settings;
 
 /// Maximum logical width or height accepted from compositor configures (matches server cap).
@@ -222,6 +224,7 @@ struct LoopData {
     held_key: Option<HeldKey>,
     last_frame_at: Instant,
     last_hardware_poll: Option<Instant>,
+    last_hdr_revert_poll: Option<Instant>,
     last_polled_page: Option<SettingsPage>,
     hardware_poll_token: Option<RegistrationToken>,
     hardware_poll_cadence: Option<Duration>,
@@ -332,7 +335,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandAppState {
                 "kylver_rune_surface_manager_v1" => {
                     state
                         .rune_manager
-                        .get_or_insert_with(|| registry.bind(name, version.min(1), qh, ()));
+                        .get_or_insert_with(|| registry.bind(name, version.min(2), qh, ()));
                 }
                 "wl_seat" if state.seat.is_none() => {
                     state.seat =

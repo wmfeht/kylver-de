@@ -24,6 +24,7 @@ fn make_shm_resolved_buffer(
         dmabuf_format: None,
         buffer_transform: OutputTransform::Normal,
         is_opaque: true,
+        single_pixel_u32: None,
         held_buffer: None,
     }
 }
@@ -412,6 +413,8 @@ fn stage_b_resting_window_snaps_fractional_origin_and_scale_for_crisp_1px_stripe
         transform: OutputTransform::Normal,
         mirror_source: None,
         color_matrix: None,
+        target_encoding: kylver_gpu::OutputTargetEncoding::SdrSrgb,
+        hdr_swap_rb: false,
     };
     render_and_assert_stripes(
         (&mut scene_host, &mut panel_host, &mut state),

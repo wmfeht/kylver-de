@@ -19,7 +19,7 @@ use crate::host::ExtensionHealth;
 use crate::state::SettingsState;
 
 /// Searchable keywords for global settings search across the About & Diagnostics page.
-pub const SEARCH_KEYWORDS: &str = "about diagnostics version kylver smithay vulkan wgpu rune memfd luau extensions active disabled errors paths theme.toml themes shell.toml keybinds.toml layouts.toml pins.toml workflows layouts decorations shortcut kylverctl reload all reset defaults maintenance";
+pub const SEARCH_KEYWORDS: &str = "about diagnostics version kylver smithay vulkan wgpu rune memfd luau extensions active disabled errors paths theme.toml themes shell.toml keybinds.toml layouts.toml pins.toml hdr.toml workflows layouts decorations shortcut kylverctl reload all reset defaults maintenance";
 
 /// Returns `true` if `needle` (already lowercased) matches any entry on this page.
 #[must_use]
@@ -236,7 +236,7 @@ type ConfigPath<'a> = (&'static str, &'static str, &'static str, &'a Path, bool)
 
 fn config_paths(state: &SettingsState) -> impl Iterator<Item = ConfigPath<'_>> {
     let diag = &state.diagnostics;
-    let settings: [ConfigPath; 6] = [
+    let settings: [ConfigPath; 7] = [
         (
             "about-path-theme",
             "theme.toml",
@@ -277,6 +277,13 @@ fn config_paths(state: &SettingsState) -> impl Iterator<Item = ConfigPath<'_>> {
             "pins.toml",
             "Pinned applications and shortcuts shown in the Launcher.",
             &diag.pins_path,
+            false,
+        ),
+        (
+            "about-path-hdr",
+            "hdr.toml",
+            "HDR display calibration, tone mapping defaults, capture policy, and per-window profiles.",
+            &diag.hdr_config_path,
             false,
         ),
     ];

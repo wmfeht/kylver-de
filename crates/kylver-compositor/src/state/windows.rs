@@ -73,7 +73,7 @@ impl KylverState {
     /// [`Self::MAX_SURFACE_PARENT_DEPTH`] steps, returning `None` if the parent chain exceeds the
     /// safety bound.
     #[must_use]
-    pub(super) fn resolve_surface_root(&self, surface: &WlSurface) -> Option<WlSurface> {
+    pub(crate) fn resolve_surface_root(&self, surface: &WlSurface) -> Option<WlSurface> {
         let mut cur = surface.clone();
         for _ in 0..Self::MAX_SURFACE_PARENT_DEPTH {
             let next = if let Some(parent) = get_parent(&cur) {
@@ -96,7 +96,7 @@ impl KylverState {
     /// Resolves the managed [`WindowId`] owning `surface`, walking subsurface parents and
     /// `xdg_popup` chains up to [`Self::MAX_SURFACE_PARENT_DEPTH`] steps.
     #[must_use]
-    pub(super) fn window_id_for_surface(&self, surface: &WlSurface) -> Option<WindowId> {
+    pub(crate) fn window_id_for_surface(&self, surface: &WlSurface) -> Option<WindowId> {
         let root = self.resolve_surface_root(surface)?;
         self.surface_to_window.get(&root.id()).copied()
     }
@@ -424,6 +424,8 @@ impl KylverState {
         let was_focused = self.core.focused_window() == Some(id);
         let was_modal = self.modal_windows.remove(&id);
         let modal_parent = was_modal.then(|| self.modal_parent_window(id)).flatten();
+        // Snapshot direct transient children BEFORE removing `id` so surviving dialogs refresh.
+        let transient_children = self.transient_children_of(id);
         self.pending_toplevel_placement.remove(&id);
         self.pending_compositor_resize_serial.remove(&id);
         self.pending_resize_anchors.remove(&id);
@@ -439,6 +441,10 @@ impl KylverState {
             self.restore_focus_after_modal(modal_parent, was_focused);
         }
         self.dispatch(Action::WindowRemoved { id });
+        self.hdr_store.remove_window_state(id);
+        for child_id in transient_children {
+            self.notify_window_hdr_changed(child_id);
+        }
         match removed_window {
             Some(ManagedWindow::Wayland(toplevel)) => Some(toplevel),
             _ => None,

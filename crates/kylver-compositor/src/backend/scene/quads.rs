@@ -486,13 +486,19 @@ pub(super) fn surface_has_subsurfaces(root: &WlSurface) -> bool {
     found.get()
 }
 
-pub(super) fn push_surface_tree_items(
+pub(super) fn push_surface_tree_items_with_hdr(
     items: &mut Vec<SceneItem<'_>>,
     root: &WlSurface,
     origin_and_opacity: ((i32, i32), f32),
     synced: &SyncedSurfaceBuffers,
+    hdr: (
+        &super::hdr_resolve::OutputHdrFrameState,
+        &crate::state::KylverState,
+        Option<kylver_core::WindowId>,
+    ),
 ) {
     let (origin, opacity) = origin_and_opacity;
+    let (hdr_ctx, state, owner_window_id) = hdr;
     for (surf, loc) in collect_surface_tree_back_to_front(root, origin) {
         let Some(resolved) = synced.get(&surf) else {
             continue;
@@ -504,9 +510,12 @@ pub(super) fn push_surface_tree_items(
             opacity,
         ));
         quad.uv_rect = resolved.src_uv;
-        items.push(SceneItem::TexturedQuad {
-            texture: resolved.texture_key,
-            quad,
-        });
+        let is_10bit = super::hdr_resolve::is_10bit_resolved_buffer(resolved);
+        quad.color_uniforms =
+            hdr_ctx.surface_color_uniforms(state, owner_window_id, &surf, is_10bit);
+        let is_hdr = super::hdr_resolve::surface_desc_is_hdr(&surf);
+        items.push(super::hdr_resolve::build_surface_scene_item(
+            resolved, quad, is_hdr,
+        ));
     }
 }
