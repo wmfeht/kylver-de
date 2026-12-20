@@ -10,7 +10,7 @@ use super::{
     frame_callbacks::flush_overlay_frame_dones,
     gamma::sync_drm_gamma_and_night_light,
     hdr::{
-        clear_slot_crtc_atomic, commit::rebuild_slot_swapchain_for_polarity,
+        clear_slot_crtc_atomic, commit::rebuild_slot_swapchain_with_sdr_fallback,
         scanout_polarity_matches, validator::refresh_drm_validator_snapshot,
     },
     modes::{ModeMatchQuery, find_matching_drm_mode, mode_refresh_mhz},
@@ -352,25 +352,16 @@ fn apply_slot_enable_or_update(
     outcome.hdr_active = Some(next_hdr);
 
     if hdr_toggled || format_polarity_mismatch {
-        if !rebuild_slot_swapchain_for_polarity(
+        let effective_hdr = rebuild_slot_swapchain_with_sdr_fallback(
             slot,
             &rt.gbm,
             &vulkan_modifiers,
             supports_dmabuf_export,
             next_hdr,
-        ) && next_hdr
-        {
-            slot.hdr_enabled = false;
-            outcome.hdr_active = Some(false);
-            let _ = rebuild_slot_swapchain_for_polarity(
-                slot,
-                &rt.gbm,
-                &vulkan_modifiers,
-                supports_dmabuf_export,
-                false,
-            );
-        }
-        if !slot.hdr_enabled {
+        );
+        slot.hdr_enabled = effective_hdr;
+        outcome.hdr_active = Some(effective_hdr);
+        if !effective_hdr {
             slot.hdr_scene_target = None;
         }
         slot.hdr_needs_modeset_commit = true;
@@ -507,8 +498,16 @@ fn switch_slot_mode_for_change(
             slot.hdr_needs_modeset_commit = true;
             if let Some(surface) = slot.drm_surface.as_ref() {
                 let _ = surface.use_vrr(false);
-                if (mode_differs || pending_differs) && surface.use_mode(target_mode).is_err() {
-                    slot.deferred_hdr_mode_sync = Some(target_mode);
+                if mode_differs || pending_differs {
+                    if surface.use_mode(target_mode).is_err() {
+                        // Retry SDR reset + `use_mode` strictly at `!slot.vblank_pending` in
+                        // `pre_commit_hdr_sdr_sync_and_escape`.
+                        slot.deferred_hdr_mode_sync = Some(target_mode);
+                    } else {
+                        slot.deferred_hdr_mode_sync = None;
+                    }
+                } else {
+                    slot.deferred_hdr_mode_sync = None;
                 }
             }
             slot.current_mode = target_mode;

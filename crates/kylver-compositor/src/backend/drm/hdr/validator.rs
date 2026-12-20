@@ -204,6 +204,43 @@ pub(in crate::backend::drm) fn order_validation_changes(
     (disables, enables)
 }
 
+/// Pure CRTC reservation helper used by [`seed_occupied_crtcs`] and unit tests without requiring
+/// `drm::control::Mode` values.
+pub(in crate::backend::drm) fn seed_occupied_crtc_handles(
+    slots: &[(&str, crtc::Handle, bool)],
+    disables: &[&PendingOutputChange],
+    enables: &[&PendingOutputChange],
+) -> HashSet<crtc::Handle> {
+    let mut occupied: HashSet<crtc::Handle> = slots
+        .iter()
+        .filter(|(name, _, enabled)| *enabled || enables.iter().any(|c| c.name == *name))
+        .map(|(_, crtc, _)| *crtc)
+        .collect();
+    for change in disables {
+        if let Some((name, crtc, _)) = slots.iter().find(|(name, _, _)| *name == change.name)
+            && !enables.iter().any(|c| c.name == *name)
+        {
+            occupied.remove(crtc);
+        }
+    }
+    occupied
+}
+
+/// Seeds initially occupied CRTCs for dry-run validation, reserving CRTCs for any active slot
+/// that is currently enabled OR being re-enabled in the same batch before removing disabled slots,
+/// so an overflow connector cannot steal a disabled active slot's CRTC during re-enable.
+pub(in crate::backend::drm) fn seed_occupied_crtcs(
+    active_slots: &[ValidatorActiveSlot],
+    disables: &[&PendingOutputChange],
+    enables: &[&PendingOutputChange],
+) -> HashSet<crtc::Handle> {
+    let tuples: Vec<(&str, crtc::Handle, bool)> = active_slots
+        .iter()
+        .map(|s| (s.name.as_str(), s.crtc, s.enabled))
+        .collect();
+    seed_occupied_crtc_handles(&tuples, disables, enables)
+}
+
 /// Builds a shared `OutputConfigValidator` bound to `drm_fd`, `gbm`, and `snapshot`.
 pub(in crate::backend::drm) fn build_drm_output_validator(
     drm_fd: DrmDeviceFd,
@@ -232,12 +269,7 @@ fn validate_changes_with_snapshot(
     let (disables, enables) = order_validation_changes(changes);
     let mut req = AtomicModeReq::new();
     let mut resources = TempValidationResources::new();
-    let mut occupied_crtcs: HashSet<crtc::Handle> = snap
-        .active_slots
-        .iter()
-        .filter(|s| s.enabled)
-        .map(|s| s.crtc)
-        .collect();
+    let mut occupied_crtcs = seed_occupied_crtcs(&snap.active_slots, &disables, &enables);
     let active_by_name: HashMap<&str, &ValidatorActiveSlot> = snap
         .active_slots
         .iter()
@@ -252,7 +284,6 @@ fn validate_changes_with_snapshot(
     for change in disables {
         if let Some(slot) = active_by_name.get(change.name.as_str()) {
             add_disable_slot_to_req(drm_fd, &mut req, slot);
-            occupied_crtcs.remove(&slot.crtc);
         }
     }
 
@@ -729,6 +760,46 @@ pub(in crate::backend::drm) fn parse_in_formats_blob(blob: &[u8]) -> Vec<Scanout
     out
 }
 
+/// Shared inputs for CRTC-free 5-part HDR capability checks across startup, overflow refresh, and
+/// the dynamic `HdrCapabilityResolver`.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::backend::drm) struct CrtcFreeHdrProbe<'a> {
+    pub(in crate::backend::drm) is_atomic: bool,
+    pub(in crate::backend::drm) supports_dmabuf_export: bool,
+    pub(in crate::backend::drm) hdr_props_supported: bool,
+    pub(in crate::backend::drm) edid_is_hdr_capable: bool,
+    pub(in crate::backend::drm) force_hdr_capable: bool,
+    pub(in crate::backend::drm) possible_crtcs: &'a [crtc::Handle],
+    pub(in crate::backend::drm) vulkan_modifiers: &'a [DrmFormatModifier],
+}
+
+/// Evaluates the 5-part HDR capability contract without allocating a `DrmSurface`.
+pub(in crate::backend::drm) fn connector_is_hdr_capable_crtc_free(
+    drm: &impl ControlDevice,
+    probe: CrtcFreeHdrProbe<'_>,
+) -> bool {
+    let has_shared_10bit_pq_format = probe.possible_crtcs.iter().any(|&crtc_handle| {
+        find_primary_plane_for_crtc(drm, crtc_handle).is_some_and(|(_, formats)| {
+            negotiate_scanout_format_for_hdr(
+                &formats,
+                probe.vulkan_modifiers,
+                probe.supports_dmabuf_export,
+                true,
+            )
+            .is_some()
+        })
+    });
+    HdrCapabilityInputs {
+        is_atomic: probe.is_atomic,
+        supports_dmabuf_export: probe.supports_dmabuf_export,
+        hdr_props_supported: probe.hdr_props_supported,
+        has_shared_10bit_pq_format,
+        edid_is_hdr_capable: probe.edid_is_hdr_capable,
+        force_hdr_capable: probe.force_hdr_capable,
+    }
+    .is_hdr_capable()
+}
+
 /// Evaluates the 5-part HDR capability check for a connector without requiring a `DrmSurface`.
 pub(in crate::backend::drm) fn overflow_connector_is_hdr_capable(
     rt: &DrmRuntime,
@@ -736,31 +807,24 @@ pub(in crate::backend::drm) fn overflow_connector_is_hdr_capable(
     force_hdr_capable: bool,
 ) -> bool {
     let hdr_ctrl = DrmHdrController::probe(&rt.drm, disc.connector);
-    let vulkan_modifiers = rt.panel_host.context().drm_format_modifiers();
-    let supports_dmabuf_export = rt.panel_host.context().supports_dmabuf_export();
-    let has_shared_10bit_pq_format = disc.possible_crtcs.iter().any(|&crtc_handle| {
-        find_primary_plane_for_crtc(&rt.drm, crtc_handle).is_some_and(|(_, formats)| {
-            negotiate_scanout_format_for_hdr(
-                &formats,
-                vulkan_modifiers,
-                supports_dmabuf_export,
-                true,
-            )
-            .is_some()
-        })
-    });
-    HdrCapabilityInputs {
-        is_atomic: rt.drm.is_atomic(),
-        supports_dmabuf_export,
-        hdr_props_supported: hdr_ctrl.is_supported(),
-        has_shared_10bit_pq_format,
-        edid_is_hdr_capable: disc.edid_hdr_caps.is_hdr_capable(),
-        force_hdr_capable,
-    }
-    .is_hdr_capable()
+    connector_is_hdr_capable_crtc_free(
+        &rt.drm,
+        CrtcFreeHdrProbe {
+            is_atomic: rt.drm.is_atomic(),
+            supports_dmabuf_export: rt.panel_host.context().supports_dmabuf_export(),
+            hdr_props_supported: hdr_ctrl.is_supported(),
+            edid_is_hdr_capable: disc.edid_hdr_caps.is_hdr_capable(),
+            force_hdr_capable,
+            possible_crtcs: &disc.possible_crtcs,
+            vulkan_modifiers: rt.panel_host.context().drm_format_modifiers(),
+        },
+    )
 }
 
 /// Refreshes the shared [`DrmValidatorSnapshot`] from the current live [`DrmRuntime`] state.
+///
+/// Note: `hdr_metadata_bytes` and `output_bpc` are computed here from `hdr_store` + EDID whenever
+/// outputs change; live metadata commits use `compute_slot_hdr_metadata_config` directly.
 pub(in crate::backend::drm) fn refresh_drm_validator_snapshot(rt: &DrmRuntime) {
     let Some(ref shared) = rt.validator_snapshot else {
         return;

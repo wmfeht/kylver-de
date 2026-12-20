@@ -43,13 +43,16 @@ use super::{
     gamma::{DrmGammaController, sync_drm_gamma_and_night_light},
     hdr::{
         DrmHdrController, HdrCapabilityInputs, clear_slot_crtc_atomic,
-        commit::{rebuild_slot_swapchain_for_polarity, refresh_hdr_metadata_after_edid_change},
+        commit::{
+            rebuild_slot_swapchain_for_polarity, rebuild_slot_swapchain_with_sdr_fallback,
+            refresh_hdr_metadata_after_edid_change,
+        },
         is_hdr_scanout_fourcc, scanout_polarity_matches,
         validator::{overflow_connector_is_hdr_capable, refresh_drm_validator_snapshot},
     },
     modes::{
-        OutputSummarySpec, build_output_summary_for_connector, mode_refresh_mhz, non_empty_str,
-        resolve_connector_mode_and_scale,
+        OutputSummarySpec, build_output_summary_for_connector, edid_hdr_luminance_summary,
+        mode_refresh_mhz, non_empty_str, resolve_connector_mode_and_scale,
     },
     output_changes::reset_slot_buffers_after_modeset,
     planes::probe_plane_fb_damage_clips_prop,
@@ -676,6 +679,8 @@ fn refresh_existing_overflow_connectors(
             .is_some_and(|c| c.force_hdr_capable);
         let hdr_capable = overflow_connector_is_hdr_capable(rt, disc, force_hdr_capable);
         if let Some(mut summary) = rt.state.outputs.get(output_id).map(|m| m.info.clone()) {
+            let (max_lum, max_fall, min_lum_10000th) =
+                edid_hdr_luminance_summary(&disc.edid_hdr_caps);
             summary.available_modes = disc.mode_summaries();
             summary.make = disc.make.clone();
             summary.model = disc.model.clone();
@@ -683,6 +688,9 @@ fn refresh_existing_overflow_connectors(
             summary.description = disc.description.clone();
             summary.physical_width_mm = disc.physical_width_mm;
             summary.physical_height_mm = disc.physical_height_mm;
+            summary.edid_max_luminance_nits = max_lum;
+            summary.edid_max_fall_nits = max_fall;
+            summary.edid_min_luminance_10000th_nits = min_lum_10000th;
             summary.hdr_capable = hdr_capable;
             if !hdr_capable && summary.hdr_enabled {
                 summary.hdr_enabled = false;
@@ -1034,6 +1042,7 @@ fn update_registry_after_slot_refresh(
     let Some(mut summary) = rt.state.outputs.get(output_id).map(|m| m.info.clone()) else {
         return;
     };
+    let (max_lum, max_fall, min_lum_10000th) = edid_hdr_luminance_summary(&disc.edid_hdr_caps);
     summary.available_modes = disc.mode_summaries();
     summary.make = disc.make.clone();
     summary.model = disc.model.clone();
@@ -1041,6 +1050,9 @@ fn update_registry_after_slot_refresh(
     summary.description = disc.description.clone();
     summary.physical_width_mm = disc.physical_width_mm;
     summary.physical_height_mm = disc.physical_height_mm;
+    summary.edid_max_luminance_nits = max_lum;
+    summary.edid_max_fall_nits = max_fall;
+    summary.edid_min_luminance_10000th_nits = min_lum_10000th;
     if let Some((capable, active)) = outcome.updated_vrr_state {
         summary.vrr_capable = capable;
         summary.vrr_active = active;
@@ -1187,23 +1199,13 @@ fn rescue_disabled_slot_in_place(rt: &mut DrmRuntime, slot_id: OutputId) {
         );
         let mut next_hdr = managed_hdr_req && rescued_can_hdr;
         if !scanout_polarity_matches(slot.scanout_config.fourcc, next_hdr) {
-            if !rebuild_slot_swapchain_for_polarity(
+            next_hdr = rebuild_slot_swapchain_with_sdr_fallback(
                 slot,
                 &rt.gbm,
                 &vulkan_modifiers,
                 supports_dmabuf_export,
                 next_hdr,
-            ) && next_hdr
-            {
-                next_hdr = false;
-                let _ = rebuild_slot_swapchain_for_polarity(
-                    slot,
-                    &rt.gbm,
-                    &vulkan_modifiers,
-                    supports_dmabuf_export,
-                    false,
-                );
-            }
+            );
             slot.scanout_swapchain.clear();
             slot.backdrop_blur.invalidate();
             let _ = rt

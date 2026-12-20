@@ -629,6 +629,11 @@ fn submit_and_finalize_dmabuf_slot(
             },
         ) {
             Ok(outcome) => outcome,
+            Err(UnifiedModesetError::Detached) => {
+                // Escape hatch left `slot.drm_surface = None`; `render_drm_output_frame` will run
+                // full detached-slot teardown without a redundant HDR->SDR revert.
+                return Err(CompositedFrameError::HdrRevertedToSdr);
+            }
             Err(UnifiedModesetError::Busy) => {
                 slot.damage_tracker.invalidate_full();
                 return Err(CompositedFrameError::Busy);

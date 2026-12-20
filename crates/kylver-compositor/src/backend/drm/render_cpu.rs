@@ -298,6 +298,11 @@ fn submit_cpu_fallback_to_kms(
             },
         ) {
             Ok(outcome) => outcome,
+            Err(UnifiedModesetError::Detached) => {
+                // Escape hatch left `slot.drm_surface = None`; `render_drm_output_frame` will run
+                // full detached-slot teardown without a redundant HDR->SDR revert.
+                return Ok(());
+            }
             Err(UnifiedModesetError::Busy) => {
                 debug!(
                     connector = %slot.name,

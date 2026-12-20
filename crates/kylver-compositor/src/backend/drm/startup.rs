@@ -51,8 +51,8 @@ use super::{
     hdr::{
         clear_slot_crtc_atomic,
         validator::{
-            DrmValidatorSnapshot, build_drm_output_validator, find_primary_plane_for_crtc,
-            refresh_drm_validator_snapshot,
+            CrtcFreeHdrProbe, DrmValidatorSnapshot, build_drm_output_validator,
+            connector_is_hdr_capable_crtc_free, refresh_drm_validator_snapshot,
         },
     },
     input::{KeyboardLedTracker, drain_pending_libinput_events, flush_pending_drm_keyboard_leds},
@@ -583,28 +583,18 @@ fn init_overflow_startup_output(
     plan.summary_spec.focused = false;
     let mut summary = build_output_summary_for_connector(plan.disc, plan.summary_spec);
     let hdr_ctrl = super::hdr::DrmHdrController::probe(&ctx.hw.dev.drm, plan.disc.connector);
-    let vulkan_modifiers = ctx.hw.panel_host.context().drm_format_modifiers();
-    let supports_dmabuf_export = ctx.hw.panel_host.context().supports_dmabuf_export();
-    let has_shared_10bit = plan.disc.possible_crtcs.iter().any(|&c| {
-        find_primary_plane_for_crtc(&ctx.hw.dev.drm, c).is_some_and(|(_, formats)| {
-            super::formats::negotiate_scanout_format_for_hdr(
-                &formats,
-                vulkan_modifiers,
-                supports_dmabuf_export,
-                true,
-            )
-            .is_some()
-        })
-    });
-    summary.hdr_capable = super::hdr::HdrCapabilityInputs {
-        is_atomic: ctx.hw.dev.drm.is_atomic(),
-        supports_dmabuf_export,
-        hdr_props_supported: hdr_ctrl.is_supported(),
-        has_shared_10bit_pq_format: has_shared_10bit,
-        edid_is_hdr_capable: plan.disc.edid_hdr_caps.is_hdr_capable(),
-        force_hdr_capable: plan.force_hdr_capable,
-    }
-    .is_hdr_capable();
+    summary.hdr_capable = connector_is_hdr_capable_crtc_free(
+        &ctx.hw.dev.drm,
+        CrtcFreeHdrProbe {
+            is_atomic: ctx.hw.dev.drm.is_atomic(),
+            supports_dmabuf_export: ctx.hw.panel_host.context().supports_dmabuf_export(),
+            hdr_props_supported: hdr_ctrl.is_supported(),
+            edid_is_hdr_capable: plan.disc.edid_hdr_caps.is_hdr_capable(),
+            force_hdr_capable: plan.force_hdr_capable,
+            possible_crtcs: &plan.disc.possible_crtcs,
+            vulkan_modifiers: ctx.hw.panel_host.context().drm_format_modifiers(),
+        },
+    );
     let output_id = ctx.state.add_output(summary);
     ctx.state.set_output_gamma_size(output_id, 0);
     ctx.state.set_output_hdr_active(output_id, false);
@@ -1003,26 +993,18 @@ fn build_and_prime_drm_runtime(
                 .iter()
                 .find(|o| o.output_id == output_id)
             {
-                let has_10bit = overflow.possible_crtcs.iter().any(|&c| {
-                    find_primary_plane_for_crtc(&resolver_drm_fd, c).is_some_and(|(_, formats)| {
-                        super::formats::negotiate_scanout_format_for_hdr(
-                            &formats,
-                            &snap.vulkan_modifiers,
-                            snap.supports_dmabuf_export,
-                            true,
-                        )
-                        .is_some()
-                    })
-                });
-                return super::hdr::HdrCapabilityInputs {
-                    is_atomic: snap.is_atomic,
-                    supports_dmabuf_export: snap.supports_dmabuf_export,
-                    hdr_props_supported: overflow.hdr_props.is_supported(),
-                    has_shared_10bit_pq_format: has_10bit,
-                    edid_is_hdr_capable: overflow.edid_is_hdr_capable,
-                    force_hdr_capable,
-                }
-                .is_hdr_capable();
+                return connector_is_hdr_capable_crtc_free(
+                    &resolver_drm_fd,
+                    CrtcFreeHdrProbe {
+                        is_atomic: snap.is_atomic,
+                        supports_dmabuf_export: snap.supports_dmabuf_export,
+                        hdr_props_supported: overflow.hdr_props.is_supported(),
+                        edid_is_hdr_capable: overflow.edid_is_hdr_capable,
+                        force_hdr_capable,
+                        possible_crtcs: &overflow.possible_crtcs,
+                        vulkan_modifiers: &snap.vulkan_modifiers,
+                    },
+                );
             }
             false
         },

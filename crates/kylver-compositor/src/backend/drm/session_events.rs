@@ -444,6 +444,7 @@ fn handle_session_activate(rt: &mut DrmRuntime) {
     info!(
         "libseat session activated; resuming DRM, reapplying libinput settings, reconciling outputs, and restoring color state"
     );
+    rt.vt_switch_hdr_recovery_deadline = None;
     rt.locked_frame_submitted = false;
     for slot in rt.outputs.values_mut() {
         slot.locked_frame_pending = false;

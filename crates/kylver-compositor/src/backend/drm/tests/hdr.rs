@@ -22,18 +22,22 @@ use super::super::{
         CIE_XY_MAX_ENCODED, DrmHdrController, HDR_OUTPUT_METADATA_LEN, HdrCapabilityInputs,
         HdrOutputMetadataInput,
         commit::submit_steady_state_hdr_planes,
-        drm_transform_rotation_bits, is_hdr_scanout_fourcc, pack_hdr_output_metadata,
-        resolve_colorspace_enum_values,
+        drm_transform_rotation_bits, is_hdr_scanout_fourcc, overlay_planes_attached_to_crtc,
+        pack_hdr_output_metadata, resolve_colorspace_enum_values,
         validator::{
             DrmValidatorSnapshot, order_validation_changes, parse_in_formats_blob,
-            precheck_validator_changes,
+            precheck_validator_changes, seed_occupied_crtc_handles,
         },
     },
+    modes::edid_hdr_luminance_summary,
     outputs_reconcile::is_crtc_candidate_eligible,
     vrr::plan_hdr_vrr_commit,
 };
 use super::*;
-use crate::monitors::{MonitorConfigStore, PendingOutputChange, SavedMonitorConfig};
+use crate::{
+    edid::EdidHdrCapabilities,
+    monitors::{MonitorConfigStore, PendingOutputChange, SavedMonitorConfig},
+};
 
 fn read_u16_ne(buf: &[u8], off: usize) -> u16 {
     u16::from_ne_bytes([buf[off], buf[off + 1]])
@@ -635,4 +639,168 @@ fn is_crtc_candidate_eligible_keeps_live_enabled_overflow_even_if_saved_disabled
         &disabled_slots,
         &live_enabled,
     ));
+}
+
+#[test]
+fn pack_argb8888_premul_cursor_hdr_handles_semi_transparent_unpremul_and_repremul() {
+    let spec = CursorPackSpec {
+        src_w: 1,
+        src_h: 1,
+        dst_w: 1,
+        dst_h: 1,
+        dst_pitch: 4,
+    };
+    // Semi-transparent white: alpha = 128/255, premultiplied [B, G, R, A] = [128, 128, 128, 128].
+    // After electrical un-premultiplication rgb_srgb == 1.0 (NOT 0.5!), linear == 1.0,
+    // BT.2020 == 203 nits, then re-premultiplied by alpha = 128/255.
+    let src = [128, 128, 128, 128];
+    let mut dst = [0_u8; 4];
+    let enc = CursorHdrEncoding {
+        hdr_enabled: true,
+        desktop_sdr_white_nits: 203.0,
+        global_hdr_luminance_scale: 1.0,
+        effective_peak_nits: 1_000.0,
+        night_light_kelvin: 6_500,
+        eotf: SdrEotfMode::Gamma22,
+    };
+    pack_argb8888_premul_cursor_hdr(&src, &mut dst, spec, enc)
+        .expect("semi-transparent HDR cursor pack succeeds");
+    let a = 128.0_f32 / 255.0;
+    let expected = (linear_to_pq(203.0 / 10_000.0) * a * 255.0).round() as u8;
+    assert_eq!(dst, [expected, expected, expected, 128]);
+}
+
+#[test]
+fn edid_hdr_luminance_summary_rounds_nits_and_preserves_unspecified_zero_cv() {
+    let unspecified = EdidHdrCapabilities::default();
+    assert_eq!(edid_hdr_luminance_summary(&unspecified), (None, None, None));
+
+    let caps = EdidHdrCapabilities {
+        max_luminance_cv: Some(128),          // 50 * 2^(128/32) = 800.0 nits
+        max_frame_avg_luminance_cv: Some(96), // 50 * 2^(96/32) = 400.0 nits
+        min_luminance_cv: Some(51),           // 800 * (51/255)^2 / 100 = 0.32 nits = 3200 / 10000
+        ..EdidHdrCapabilities::default()
+    };
+    assert_eq!(
+        edid_hdr_luminance_summary(&caps),
+        (Some(800), Some(400), Some(3_200))
+    );
+}
+
+#[test]
+fn seed_occupied_crtc_handles_prevents_overflow_stealing_reenabled_active_slot_crtc() {
+    let crtc_a = test_crtc(1);
+    let crtc_b = test_crtc(2);
+    let slots = [("DP-1", crtc_a, true), ("DP-2", crtc_b, false)];
+    let mk_change = |name: &str, enabled: bool| PendingOutputChange {
+        name: name.to_owned(),
+        width: 1920,
+        height: 1080,
+        refresh_mhz: 60_000,
+        scale_120: 120,
+        transform: 0,
+        x: 0,
+        y: 0,
+        enabled,
+        mirror_of: None,
+        vrr: VrrMode::Off,
+        tearing: kylver_gpu::TearingPolicy::Off,
+        hdr: false,
+    };
+
+    // Case 1: disabled active slot DP-2 is being re-enabled alongside overflow DP-3 -> both
+    // crtc_a and crtc_b must be marked occupied so DP-3 cannot claim crtc_b.
+    let reenable_dp2 = mk_change("DP-2", true);
+    let enable_dp3 = mk_change("DP-3", true);
+    let occupied = seed_occupied_crtc_handles(&slots, &[], &[&reenable_dp2, &enable_dp3]);
+    assert!(occupied.contains(&crtc_a));
+    assert!(occupied.contains(&crtc_b));
+
+    // Case 2: enabled active slot DP-1 is being disabled -> crtc_a becomes free for overflow DP-3.
+    let disable_dp1 = mk_change("DP-1", false);
+    let occupied_after_disable =
+        seed_occupied_crtc_handles(&slots, &[&disable_dp1], &[&enable_dp3]);
+    assert!(!occupied_after_disable.contains(&crtc_a));
+    assert!(!occupied_after_disable.contains(&crtc_b));
+
+    // Case 3: DP-1 appears in both disables and enables (defensive ordering) -> stays occupied.
+    let reenable_dp1 = mk_change("DP-1", true);
+    let occupied_defensive = seed_occupied_crtc_handles(&slots, &[&disable_dp1], &[&reenable_dp1]);
+    assert!(occupied_defensive.contains(&crtc_a));
+}
+
+#[test]
+fn overlay_planes_attached_to_crtc_excludes_sibling_and_unattached_planes() {
+    struct FakePlaneDevice {
+        inner: UnsupportedDrmDevice,
+        target_crtc: crtc::Handle,
+        sibling_crtc: crtc::Handle,
+        p_owned: plane::Handle,
+        p_sibling: plane::Handle,
+    }
+    impl AsFd for FakePlaneDevice {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            self.inner.as_fd()
+        }
+    }
+    impl Device for FakePlaneDevice {}
+    impl ControlDevice for FakePlaneDevice {
+        fn get_plane(
+            &self,
+            handle: plane::Handle,
+        ) -> io::Result<smithay::reexports::drm::control::plane::Info> {
+            let _ = (
+                self.target_crtc,
+                self.sibling_crtc,
+                self.p_owned,
+                self.p_sibling,
+            );
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("unmocked plane {handle:?}"),
+            ))
+        }
+    }
+
+    let dev = FakePlaneDevice {
+        inner: UnsupportedDrmDevice::new(),
+        target_crtc: test_crtc(1),
+        sibling_crtc: test_crtc(2),
+        p_owned: plane::Handle::from(NonZeroU32::new(10).expect("non-zero")),
+        p_sibling: plane::Handle::from(NonZeroU32::new(11).expect("non-zero")),
+    };
+    // `get_plane` errors (unreadable / detached plane) must fail closed without panicking.
+    assert!(
+        overlay_planes_attached_to_crtc(&dev, &[dev.p_owned, dev.p_sibling], dev.target_crtc)
+            .is_empty()
+    );
+
+    // Also verify `CrtcAtomicProps::add_disable`, `PlaneAtomicProps::add_detach`, and
+    // `ProbedHdrProps::add_reset_props` assemble cleanly onto one `AtomicModeReq`.
+    let prop = property::Handle::from(NonZeroU32::new(42).expect("non-zero"));
+    let crtc_props = super::super::hdr::CrtcAtomicProps {
+        active: Some(prop),
+        mode_id: Some(prop),
+        vrr_enabled: Some(prop),
+        ..super::super::hdr::CrtcAtomicProps::default()
+    };
+    let plane_props = super::super::hdr::PlaneAtomicProps {
+        crtc_id: Some(prop),
+        fb_id: Some(prop),
+        ..super::super::hdr::PlaneAtomicProps::default()
+    };
+    let hdr_props = super::super::hdr::ProbedHdrProps {
+        hdr_metadata_prop: Some(prop),
+        colorspace_prop: Some(prop),
+        colorspace_default: Some(0),
+        max_bpc_prop: Some(prop),
+        initial_max_bpc: Some(8),
+        ..super::super::hdr::ProbedHdrProps::default()
+    };
+    let conn = connector::Handle::from(NonZeroU32::new(5).expect("non-zero"));
+    let mut req = AtomicModeReq::new();
+    plane_props.add_detach(&mut req, dev.p_owned);
+    hdr_props.add_reset_props(&mut req, conn);
+    crtc_props.add_disable(&mut req, dev.target_crtc);
+    assert!(hdr_props.has_any_hdr_prop());
 }

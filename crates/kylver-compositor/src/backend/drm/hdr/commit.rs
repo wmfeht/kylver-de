@@ -68,6 +68,10 @@ pub(in crate::backend::drm) struct UnifiedModesetOutcome {
 
 /// Errors produced by [`submit_unified_modeset_commit`].
 pub(in crate::backend::drm) enum UnifiedModesetError {
+    /// Pre-commit escape hatch failed to recreate `DrmSurface`, leaving `slot.drm_surface = None`
+    /// so the caller should skip fail-closed SDR revert and let `render_drm_output_frame` tear the
+    /// detached slot down cleanly.
+    Detached,
     Busy,
     Failed(String),
 }
@@ -75,12 +79,12 @@ pub(in crate::backend::drm) enum UnifiedModesetError {
 /// Performs pre-commit SDR sync & the `Option<DrmSurface>` deadlock escape hatch strictly at
 /// `!slot.vblank_pending` before issuing a unified HDR modeset commit.
 ///
-/// Returns `Ok(true)` if the surface is ready to commit, or `Ok(false)` if `create_surface`
-/// failed and left `slot.drm_surface = None` (caller should tear down the detached slot).
+/// Returns `true` if the surface is ready to commit, or `false` if `create_surface` failed and
+/// left `slot.drm_surface = None`.
 pub(super) fn pre_commit_hdr_sdr_sync_and_escape(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
-) -> Result<bool, String> {
+) -> bool {
     let needs_sync = slot.deferred_hdr_mode_sync.is_some()
         || (slot.hdr_enabled
             && slot
@@ -88,7 +92,7 @@ pub(super) fn pre_commit_hdr_sdr_sync_and_escape(
                 .as_ref()
                 .is_some_and(|s| s.vrr_enabled() || s.pending_mode() != slot.current_mode));
     if !needs_sync {
-        return Ok(slot.drm_surface.is_some());
+        return slot.drm_surface.is_some();
     }
 
     slot.hdr.reset(&rt.drm, slot.connector);
@@ -111,7 +115,7 @@ pub(super) fn pre_commit_hdr_sdr_sync_and_escape(
         .as_ref()
         .is_some_and(|s| s.pending_mode() != slot.current_mode || s.vrr_enabled());
     if !still_wedged {
-        return Ok(true);
+        return true;
     }
 
     clear_slot_crtc_atomic(&rt.drm, slot, false);
@@ -122,7 +126,7 @@ pub(super) fn pre_commit_hdr_sdr_sync_and_escape(
     {
         Ok(surface) => {
             slot.drm_surface = Some(surface);
-            Ok(true)
+            true
         }
         Err(err) => {
             warn!(
@@ -132,7 +136,7 @@ pub(super) fn pre_commit_hdr_sdr_sync_and_escape(
                 "failed to recreate DrmSurface in pre-commit HDR escape hatch"
             );
             slot.discard_pending_feedbacks();
-            Ok(false)
+            false
         }
     }
 }
@@ -144,15 +148,11 @@ pub(in crate::backend::drm) fn submit_unified_modeset_commit(
     slot: &mut DrmOutputSlot,
     params: UnifiedModesetCommitParams,
 ) -> Result<UnifiedModesetOutcome, UnifiedModesetError> {
-    if !pre_commit_hdr_sdr_sync_and_escape(rt, slot).unwrap_or(false) {
-        return Err(UnifiedModesetError::Failed(
-            "DrmSurface detached during pre-commit HDR escape hatch".to_owned(),
-        ));
+    if !pre_commit_hdr_sdr_sync_and_escape(rt, slot) {
+        return Err(UnifiedModesetError::Detached);
     }
     let Some(surface_plane) = slot.drm_surface.as_ref().map(|s| s.plane()) else {
-        return Err(UnifiedModesetError::Failed(
-            "DrmSurface missing during unified modeset commit".to_owned(),
-        ));
+        return Err(UnifiedModesetError::Detached);
     };
 
     let attached_overlays =
@@ -387,6 +387,36 @@ pub(in crate::backend::drm) fn revert_slot_hdr_to_sdr_fail_closed(
         );
     }
     rt.state.notify_color_management_output_changed(output_id);
+}
+
+/// Rebuilds a slot's `scanout_config` and `gbm_swapchain` for `desired_hdr`, falling back cleanly
+/// to SDR (`false`) when 10-bit PQ format negotiation fails. Returns the effective `hdr_enabled`.
+pub(in crate::backend::drm) fn rebuild_slot_swapchain_with_sdr_fallback(
+    slot: &mut DrmOutputSlot,
+    gbm: &smithay::backend::allocator::gbm::GbmDevice<smithay::backend::drm::DrmDeviceFd>,
+    vulkan_modifiers: &[kylver_gpu::DrmFormatModifier],
+    supports_dmabuf_export: bool,
+    desired_hdr: bool,
+) -> bool {
+    if rebuild_slot_swapchain_for_polarity(
+        slot,
+        gbm,
+        vulkan_modifiers,
+        supports_dmabuf_export,
+        desired_hdr,
+    ) {
+        return desired_hdr;
+    }
+    if desired_hdr {
+        let _ = rebuild_slot_swapchain_for_polarity(
+            slot,
+            gbm,
+            vulkan_modifiers,
+            supports_dmabuf_export,
+            false,
+        );
+    }
+    false
 }
 
 /// Rebuilds a slot's `scanout_config` and `gbm_swapchain` for `hdr_enabled` polarity at its

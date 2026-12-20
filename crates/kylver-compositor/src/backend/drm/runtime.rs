@@ -325,7 +325,8 @@ impl DrmOutputSlot {
             .effective_calibration(&self.name, serial.as_deref(), edid_cal)
     }
 
-    /// Resolves this output's default SDR EOTF and output-level HDR shader override state.
+    /// Returns `true` when output-level HDR shader processing is active (global dimmer != `1.0`,
+    /// explicit output peak clamp, or Night Light below `6500 K`).
     pub(super) fn output_hdr_shader_override_active(&self, state: &KylverState) -> bool {
         if !self.hdr_enabled {
             return false;
