@@ -76,7 +76,17 @@ _kylver_source_stamp() {
 }
 
 _kylver_source_hashes() {
-  find . -path ./target -prune -o -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum
+  local target_dir="${CARGO_TARGET_DIR:-target}" pwd_real target_real target_rel=""
+  pwd_real="$(pwd -P)"
+  target_real="$(realpath -m -- "$target_dir")"
+  case "$target_real" in
+    "$pwd_real"/*) target_rel="./${target_real#"$pwd_real"/}" ;;
+  esac
+  if [[ -n "$target_rel" && "$target_rel" != "./target" ]]; then
+    find . \( -path ./target -o -path "$target_rel" \) -prune -o -type f -print0
+  else
+    find . -path ./target -prune -o -type f -print0
+  fi | LC_ALL=C sort -z | xargs -0r sha256sum -z
 }
 
 _kylver_touch_changed_sources() {
@@ -84,15 +94,21 @@ _kylver_touch_changed_sources() {
   stamp="$(_kylver_source_stamp)"
   # No record (first build, or a target dir from before this check): treat every file as changed.
   [[ -f "$stamp" ]] || stamp=/dev/null
-  _kylver_source_hashes | LC_ALL=C sort | LC_ALL=C comm -13 <(LC_ALL=C sort "$stamp") - \
-    | cut -c67- | tr '\n' '\0' | xargs -0r touch --
+  _kylver_source_hashes | LC_ALL=C sort -z | LC_ALL=C comm -z -13 <(LC_ALL=C sort -z "$stamp") - \
+    | cut -z -c67- | xargs -0r touch -c --
 }
 
 _kylver_record_source_hashes() {
-  local stamp
+  local stamp tmp
   stamp="$(_kylver_source_stamp)"
   mkdir -p "$(dirname "$stamp")"
-  _kylver_source_hashes >"$stamp"
+  tmp="${stamp}.tmp.$$"
+  if _kylver_source_hashes >"$tmp"; then
+    mv -f "$tmp" "$stamp"
+  else
+    rm -f "$tmp"
+    return 1
+  fi
 }
 
 prepare() {
