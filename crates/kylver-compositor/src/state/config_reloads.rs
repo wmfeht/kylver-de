@@ -194,10 +194,11 @@ impl KylverState {
             .as_ref()
             .is_some_and(ThemeWatcher::poll_changed);
         if changed {
+            let prev_force = self.capture_force_hdr_capable_flags();
             match self.hdr_store.reload_if_external_change() {
                 crate::hdr_store::HdrReloadOutcome::Reloaded => {
                     info!("detected external hdr.toml change; reloaded HDR configuration");
-                    self.recompute_all_output_hdr_capabilities();
+                    self.recompute_all_output_hdr_capabilities(Some(&prev_force));
                     self.notify_all_hdr_state_changed();
                 }
                 crate::hdr_store::HdrReloadOutcome::IgnoredSelfWrite

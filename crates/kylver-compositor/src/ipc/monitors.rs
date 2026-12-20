@@ -233,9 +233,10 @@ fn hdr_status(state: &KylverState) -> ControlResponse {
 }
 
 fn hdr_reload(state: &mut KylverState) -> ControlResponse {
+    let prev_force = state.capture_force_hdr_capable_flags();
     match state.hdr_store.reload_force() {
         Ok(_) => {
-            state.recompute_all_output_hdr_capabilities();
+            state.recompute_all_output_hdr_capabilities(Some(&prev_force));
             state.notify_all_hdr_state_changed();
             ControlResponse::ok("Reloaded hdr.toml")
         }
@@ -339,7 +340,7 @@ fn hdr_output_set(
         Err(err) => return ControlResponse::err(err),
     };
     if prev_force != updated.force_hdr_capable {
-        let _ = state.recompute_output_hdr_capability(oid);
+        let _ = state.recompute_output_hdr_capability(oid, Some(prev_force));
     }
     state.notify_color_management_output_changed(oid);
     state.hdr_state_dirty_for_popover = true;

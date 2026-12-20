@@ -700,9 +700,30 @@ impl KylverState {
         self.hdr_capability_resolver = resolver;
     }
 
+    /// Snapshots each connected output's current persisted `force_hdr_capable` flag prior to a
+    /// `hdr.toml` mutation or reload so unseeded `true -> false` transitions tear down HDR.
+    #[must_use]
+    pub fn capture_force_hdr_capable_flags(&self) -> std::collections::HashMap<OutputId, bool> {
+        self.outputs
+            .iter()
+            .map(|m| {
+                let serial = (!m.info.serial.trim().is_empty()).then_some(m.info.serial.as_str());
+                let force = self
+                    .hdr_store
+                    .output_config_for(&m.info.name, serial)
+                    .is_some_and(|c| c.force_hdr_capable);
+                (m.id, force)
+            })
+            .collect()
+    }
+
     /// Recomputes effective `hdr_capable` for `id` after a `force_hdr_capable` change or
     /// `hdr.toml` reload, tearing down HDR immediately if capability is lost.
-    pub fn recompute_output_hdr_capability(&mut self, id: OutputId) -> bool {
+    pub fn recompute_output_hdr_capability(
+        &mut self,
+        id: OutputId,
+        prev_force_hint: Option<bool>,
+    ) -> bool {
         let Some(summary) = self.outputs.get(id).map(|m| m.info.clone()) else {
             return false;
         };
@@ -711,10 +732,8 @@ impl KylverState {
             .hdr_store
             .output_config_for(&summary.name, serial)
             .is_some_and(|c| c.force_hdr_capable);
-        let prev_force = self
-            .last_force_hdr_capable
-            .insert(id, force)
-            .unwrap_or(false);
+        let prev_tracked = self.last_force_hdr_capable.insert(id, force);
+        let prev_force = prev_force_hint.or(prev_tracked).unwrap_or(false);
 
         if let Some(resolver) = self.hdr_capability_resolver.as_ref() {
             let capable = resolver(id, &summary, force);
@@ -735,11 +754,16 @@ impl KylverState {
         false
     }
 
-    /// Recomputes effective `hdr_capable` for every connected output.
-    pub fn recompute_all_output_hdr_capabilities(&mut self) {
+    /// Recomputes effective `hdr_capable` for every connected output, using optional pre-reload
+    /// `prev_force_hints` captured via [`Self::capture_force_hdr_capable_flags`].
+    pub fn recompute_all_output_hdr_capabilities(
+        &mut self,
+        prev_force_hints: Option<&std::collections::HashMap<OutputId, bool>>,
+    ) {
         let ids: Vec<OutputId> = self.outputs.iter().map(|m| m.id).collect();
         for id in ids {
-            let _ = self.recompute_output_hdr_capability(id);
+            let hint = prev_force_hints.and_then(|map| map.get(&id).copied());
+            let _ = self.recompute_output_hdr_capability(id, hint);
         }
     }
 
@@ -1187,5 +1211,43 @@ mod hdr_tests {
         );
         let reverted = state.revert_output_hdr("DP-1").expect("revert dp1");
         assert!(!reverted.hdr_enabled);
+    }
+
+    #[test]
+    fn unseeded_force_hdr_capable_true_to_false_tears_down_hdr_and_removal_clears_cache() {
+        let (tmp, _d, mut state, out1, _out2) = make_state_with_pair();
+        let hdr_path = tmp.path().join("hdr.toml");
+        std::fs::write(
+            &hdr_path,
+            "[[outputs]]\nname = \"DP-1\"\nforce_hdr_capable = true\n",
+        )
+        .expect("write initial hdr.toml");
+        state.hdr_store = crate::hdr_store::HdrConfigStore::load_from_path(&hdr_path);
+        // Intentionally leave `last_force_hdr_capable` empty (simulating fresh startup).
+        assert!(state.last_force_hdr_capable.is_empty());
+        let _ = state.set_output_hdr_enabled("DP-1", true).expect("arm dp1");
+
+        let prev_flags = state.capture_force_hdr_capable_flags();
+        assert_eq!(prev_flags.get(&out1).copied(), Some(true));
+
+        // Flip `force_hdr_capable` to false on disk and reload.
+        std::fs::write(
+            &hdr_path,
+            "[[outputs]]\nname = \"DP-1\"\nforce_hdr_capable = false\n",
+        )
+        .expect("update hdr.toml");
+        let _ = state.hdr_store.reload_force().expect("reload");
+        state.recompute_all_output_hdr_capabilities(Some(&prev_flags));
+
+        assert!(!state.outputs.get(out1).expect("out1").info.hdr_capable);
+        assert!(!state.outputs.get(out1).expect("out1").info.hdr_enabled);
+        assert!(state.pending_display_confirmations.is_empty());
+        assert_eq!(
+            state.last_force_hdr_capable.get(&out1).copied(),
+            Some(false)
+        );
+
+        let _ = state.remove_output(out1);
+        assert!(!state.last_force_hdr_capable.contains_key(&out1));
     }
 }

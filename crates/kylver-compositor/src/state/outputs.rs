@@ -141,6 +141,7 @@ impl KylverState {
         let (removed, unmirrored) = self.outputs.remove_output(&self.display_handle, id)?;
         let _ = self.gamma_control.handle_output_removed(id);
         self.color_management.mark_output_inert(id);
+        self.last_force_hdr_capable.remove(&id);
         self.prune_pending_confirmation_for(id, &removed.info.name);
         self.clear_output_vblank(id);
         self.image_capture.handle_output_removed(&removed.info.name);
