@@ -23,8 +23,8 @@ use super::{
         prepare_composited_acquire_waits, signal_all_client_releases,
     },
     hdr::commit::{
-        UnifiedModesetCommitParams, UnifiedModesetError, revert_slot_hdr_to_sdr_fail_closed,
-        submit_unified_modeset_commit,
+        UnifiedModesetCommitParams, UnifiedModesetError, UnifiedModesetFailureAction,
+        handle_unified_modeset_failure, submit_unified_modeset_commit,
     },
     planes::{CompositedPlanesSpec, queue_composited_planes},
     render::CompositedRenderContext,
@@ -321,19 +321,11 @@ fn submit_cpu_fallback_to_kms(
                 return Ok(());
             }
             Err(UnifiedModesetError::Failed(msg)) => {
-                if !rt.session_active {
-                    return Ok(());
-                }
-                if slot.hdr_enabled && slot.kms_error_escalation.is_hdr_recovery_pending() {
-                    slot.escalate_modeset_after_kms_error(rt.session_active, false, Instant::now());
-                    return Err(GpuError::ScanoutTarget(msg));
-                }
-                if slot.hdr_enabled {
-                    revert_slot_hdr_to_sdr_fail_closed(rt, slot);
-                    return Ok(());
-                }
-                slot.escalate_modeset_after_kms_error(rt.session_active, false, Instant::now());
-                return Err(GpuError::ScanoutTarget(msg));
+                return match handle_unified_modeset_failure(rt, slot, Instant::now()) {
+                    UnifiedModesetFailureAction::Inactive
+                    | UnifiedModesetFailureAction::RevertHdrToSdr => Ok(()),
+                    UnifiedModesetFailureAction::RetryLater => Err(GpuError::ScanoutTarget(msg)),
+                };
             }
         };
         record_cpu_fallback_submitted(

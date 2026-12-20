@@ -34,8 +34,8 @@ use super::{
     },
     hdr::{
         commit::{
-            UnifiedModesetCommitParams, UnifiedModesetError, revert_slot_hdr_to_sdr_fail_closed,
-            submit_unified_modeset_commit,
+            UnifiedModesetCommitParams, UnifiedModesetError, UnifiedModesetFailureAction,
+            handle_unified_modeset_failure, submit_unified_modeset_commit,
         },
         expected_scanout_wgpu_format,
     },
@@ -682,19 +682,17 @@ fn submit_and_finalize_dmabuf_slot(
             }
             Err(UnifiedModesetError::Failed(msg)) => {
                 slot.damage_tracker.invalidate_full();
-                if !rt.session_active {
-                    return Err(CompositedFrameError::Inactive);
-                }
-                if slot.hdr_enabled && slot.kms_error_escalation.is_hdr_recovery_pending() {
-                    slot.escalate_modeset_after_kms_error(rt.session_active, false, Instant::now());
-                    return Err(CompositedFrameError::RetryLater(msg));
-                }
-                if slot.hdr_enabled {
-                    revert_slot_hdr_to_sdr_fail_closed(rt, slot);
-                    return Err(CompositedFrameError::HdrRevertedToSdr);
-                }
-                slot.escalate_modeset_after_kms_error(rt.session_active, false, Instant::now());
-                return Err(CompositedFrameError::RetryLater(msg));
+                return Err(
+                    match handle_unified_modeset_failure(rt, slot, Instant::now()) {
+                        UnifiedModesetFailureAction::Inactive => CompositedFrameError::Inactive,
+                        UnifiedModesetFailureAction::RetryLater => {
+                            CompositedFrameError::RetryLater(msg)
+                        }
+                        UnifiedModesetFailureAction::RevertHdrToSdr => {
+                            CompositedFrameError::HdrRevertedToSdr
+                        }
+                    },
+                );
             }
         };
 

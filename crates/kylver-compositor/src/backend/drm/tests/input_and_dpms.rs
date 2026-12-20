@@ -893,6 +893,127 @@ fn kms_error_escalation_handles_sdr_hdr_budget_reset_and_inactive_skip() {
 }
 
 #[test]
+fn unified_modeset_failure_reverts_hdr_on_budget_exhaustion_with_fresh_sdr_budget() {
+    struct FakeSlot {
+        esc: KmsErrorEscalationState,
+        hdr_enabled: bool,
+        first: bool,
+        hdr_modeset: bool,
+        redraw: bool,
+        retry_at: Option<Instant>,
+    }
+
+    impl FakeSlot {
+        fn escalate(&mut self, now: Instant) -> bool {
+            escalate_modeset_flags_after_kms_error(
+                &mut self.esc,
+                KmsModesetEscalationTarget {
+                    hdr_enabled: self.hdr_enabled,
+                    first_frame: &mut self.first,
+                    hdr_needs_modeset_commit: &mut self.hdr_modeset,
+                    needs_redraw: &mut self.redraw,
+                    busy_retry_at: &mut self.retry_at,
+                },
+                true,
+                false,
+                now,
+            )
+        }
+
+        fn fail_modeset(
+            &mut self,
+            session_active: bool,
+            now: Instant,
+        ) -> UnifiedModesetFailureAction {
+            decide_unified_modeset_failure(
+                session_active,
+                self.hdr_enabled,
+                self.esc.is_hdr_recovery_pending(),
+                || self.escalate(now),
+            )
+        }
+    }
+
+    let t0 = Instant::now();
+    let mut slot = FakeSlot {
+        esc: KmsErrorEscalationState::new(),
+        hdr_enabled: true,
+        first: false,
+        hdr_modeset: true,
+        redraw: true,
+        retry_at: None,
+    };
+
+    // Inactive session skips escalation and HDR revert without consuming budget.
+    assert_eq!(
+        slot.fail_modeset(false, t0),
+        UnifiedModesetFailureAction::Inactive
+    );
+    assert_eq!(slot.esc.attempts(), 0);
+
+    // Initial HDR modeset failure (no pending HDR recovery) reverts immediately to SDR.
+    assert_eq!(
+        slot.fail_modeset(true, t0),
+        UnifiedModesetFailureAction::RevertHdrToSdr
+    );
+    assert_eq!(slot.esc.attempts(), 0);
+
+    // Steady-state HDR error arms pending recovery (attempt 1 of MAX).
+    assert!(slot.escalate(t0));
+    assert!(slot.esc.is_hdr_recovery_pending());
+
+    // Remaining HDR recovery attempts retry in HDR; exhaustion falls through to SDR revert.
+    for idx in 1..MAX_KMS_ERROR_ESCALATIONS {
+        let action = slot.fail_modeset(true, t0 + Duration::from_millis(u64::from(idx)));
+        assert_eq!(action, UnifiedModesetFailureAction::RetryLater);
+        assert!(slot.hdr_enabled && slot.hdr_modeset && slot.redraw && slot.retry_at.is_some());
+    }
+    assert_eq!(
+        slot.fail_modeset(true, t0 + Duration::from_secs(1)),
+        UnifiedModesetFailureAction::RevertHdrToSdr
+    );
+    assert!(slot.esc.is_exhausted() && !slot.hdr_modeset && !slot.redraw);
+
+    // Fail-closed SDR revert flips to SDR, re-arms modeset redraw, and resets retry budget.
+    arm_sdr_revert_retry_state(SdrRevertRetryState {
+        hdr_enabled: &mut slot.hdr_enabled,
+        hdr_needs_modeset_commit: &mut slot.hdr_modeset,
+        needs_redraw: &mut slot.redraw,
+        busy_retry_at: &mut slot.retry_at,
+        escalation: &mut slot.esc,
+    });
+    assert_eq!(
+        (
+            slot.hdr_enabled,
+            slot.hdr_modeset,
+            slot.redraw,
+            slot.retry_at,
+            slot.esc.attempts(),
+            slot.esc.is_exhausted(),
+            slot.esc.is_hdr_recovery_pending(),
+        ),
+        (false, true, true, None, 0, false, false)
+    );
+
+    // The fail-closed SDR modeset receives a fresh bounded budget, then stops without reverting.
+    for idx in 0..MAX_KMS_ERROR_ESCALATIONS {
+        let now = t0 + Duration::from_secs(2) + Duration::from_millis(u64::from(idx));
+        assert_eq!(
+            slot.fail_modeset(true, now),
+            UnifiedModesetFailureAction::RetryLater
+        );
+        assert!(slot.retry_at.is_some());
+    }
+    assert_eq!(
+        slot.fail_modeset(true, t0 + Duration::from_secs(3)),
+        UnifiedModesetFailureAction::RetryLater
+    );
+    assert!(slot.esc.is_exhausted());
+    assert_eq!(slot.retry_at, None);
+    assert!(!slot.redraw);
+}
+
+#[test]
 fn swallowed_wake_keystroke_notifies_idle_monitors_via_wayland_resumed() {
     use idle_fixture::{IdleEv, IdleFixture};
 
@@ -1058,6 +1179,41 @@ fn sleep_resume_and_lid_close_preserve_dpms_off_without_desync() {
     ));
     assert!(should_keep_slot_off_on_resume(preserve_open, true, "eDP-1"));
     assert!(!should_keep_slot_off_on_resume(preserve_open, true, "DP-1"));
+    assert_eq!(fixture.take_events(), vec![IdleEv::Resumed]);
+
+    // Resume with lid closed and an external display present (e.g. discovered by pre-policy
+    // connector reconcile) powers core DPMS back On while keeping the internal panel off.
+    let t_idle2 = t_idle + Duration::from_secs(10);
+    fixture.state.poll_idle_notifications(t_idle2);
+    assert_eq!(fixture.take_events(), vec![IdleEv::Idled]);
+    fixture.state.dispatch(Action::SetDpms(DpmsMode::Off));
+    let _ = fixture.state.take_pending_dpms_apply();
+    last_core_dpms_on = false;
+
+    let preserve_clamshell = apply_sleep_resume_dpms_state(
+        &mut fixture.state,
+        &mut last_core_dpms_on,
+        SleepResumeDpmsInput {
+            lid_closed: true,
+            lid_close_action: LidCloseAction::LockAndSuspend,
+            has_external_display: true,
+            lid_turned_dpms_off: false,
+        },
+        t_idle2 + Duration::from_secs(1),
+    );
+    assert!(!preserve_clamshell);
+    assert!(fixture.state.core.is_dpms_on());
+    assert!(last_core_dpms_on);
+    assert!(should_keep_slot_off_on_resume(
+        preserve_clamshell,
+        true,
+        "eDP-1"
+    ));
+    assert!(!should_keep_slot_off_on_resume(
+        preserve_clamshell,
+        true,
+        "DP-1"
+    ));
     assert_eq!(fixture.take_events(), vec![IdleEv::Resumed]);
 }
 

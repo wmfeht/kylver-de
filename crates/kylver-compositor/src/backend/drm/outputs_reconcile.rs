@@ -1275,7 +1275,6 @@ fn rescue_disabled_slot_in_place(rt: &mut DrmRuntime, slot_id: OutputId) {
             "rescued previously disabled DRM output slot after last active display disconnected"
         );
     }
-    let _ = rt.state.set_output_powered_for_lock(slot_id, true);
     if let Some(mut summary) = rt.state.outputs.get(slot_id).map(|m| m.info.clone()) {
         summary.enabled = true;
         summary.vrr_active = false;
@@ -1469,7 +1468,6 @@ fn promote_single_overflow_connector(
                 slot.vrr.is_capable(),
                 slot.vrr.is_active(),
             );
-            let _ = rt.state.set_output_powered_for_lock(output_id, true);
             rt.crtc_to_output.insert(crtc_handle, output_id);
             rt.outputs.insert(output_id, slot);
             info!(
@@ -1718,8 +1716,15 @@ fn power_on_non_suppressed_reconciled_slots(
         return;
     }
     for &output_id in activated_slot_ids {
+        let is_active = rt
+            .outputs
+            .get(&output_id)
+            .is_some_and(DrmOutputSlot::is_active);
+        if !is_active {
+            continue;
+        }
+        let _ = rt.state.set_output_powered_for_lock(output_id, true);
         if let Some(slot) = rt.outputs.get(&output_id)
-            && slot.is_active()
             && let Err(err) =
                 slot.dpms_prop
                     .set_power(&rt.drm, slot.connector, OutputPowerState::On)

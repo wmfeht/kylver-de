@@ -125,6 +125,15 @@ pub(super) fn apply_lid_opened_empty_output_recovery(
     reprobed
 }
 
+fn reprobe_outputs_and_record_wake(rt: &mut DrmRuntime, now: Instant) -> bool {
+    super::outputs_reconcile::reconcile_drm_outputs(rt, true);
+    if rt.outputs.values().any(DrmOutputSlot::is_active) {
+        rt.dpms.record_wake(now, rt.state.core.is_locked());
+        return true;
+    }
+    false
+}
+
 /// Triggers a cooldown-gated full DRM connector re-probe when `wake_kind` arrives while the
 /// session is active and zero output slots are registered. Returns `true` if at least one active
 /// DRM output slot became available.
@@ -145,9 +154,7 @@ pub(super) fn try_reprobe_empty_outputs_on_wake(
     if !ran {
         return false;
     }
-    super::outputs_reconcile::reconcile_drm_outputs(rt, true);
-    if rt.outputs.values().any(DrmOutputSlot::is_active) {
-        rt.dpms.record_wake(now, rt.state.core.is_locked());
+    if reprobe_outputs_and_record_wake(rt, now) {
         sync_core_dpms_mode(rt, DpmsMode::On);
         return true;
     }
@@ -663,6 +670,7 @@ pub(super) fn poll_drm_logind(
         );
         rt.dpms.clear_wake_key_swallow();
         rt.vt_switch_hdr_recovery_deadline = None;
+        super::outputs_reconcile::reconcile_drm_outputs_for_resume(rt, true);
         let has_external_display = has_enabled_external_display(rt);
         let preserve_dpms_off = apply_sleep_resume_dpms_state(
             &mut rt.state,
@@ -675,7 +683,7 @@ pub(super) fn poll_drm_logind(
             },
             now,
         );
-        super::session_events::reconcile_and_restore_outputs_on_resume(rt, preserve_dpms_off);
+        super::session_events::restore_outputs_on_resume(rt, preserve_dpms_off);
     }
     outcome.handled_any
 }
@@ -749,10 +757,7 @@ fn handle_lid_opened(rt: &mut DrmRuntime, now: Instant) {
             || should_reprobe = true,
         );
         if should_reprobe {
-            super::outputs_reconcile::reconcile_drm_outputs(rt, true);
-            if rt.outputs.values().any(DrmOutputSlot::is_active) {
-                rt.dpms.record_wake(now, rt.state.core.is_locked());
-            }
+            let _ = reprobe_outputs_and_record_wake(rt, now);
         }
     } else if rt.session_active {
         rt.state.notify_user_activity(now);

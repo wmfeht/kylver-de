@@ -464,6 +464,15 @@ fn restore_session_outputs_on_activate(rt: &mut DrmRuntime, preserve_dpms_off: b
     flush_overlay_frame_dones(&rt.state, pending_overlay_dones);
 }
 
+/// Resets surface/swapchain/color caches, re-arms output power and modeset state, and refreshes
+/// HDR validator, cursor, and gamma/Night Light state after resume connector reconciliation.
+pub(super) fn restore_outputs_on_resume(rt: &mut DrmRuntime, preserve_dpms_off: bool) {
+    restore_session_outputs_on_activate(rt, preserve_dpms_off);
+    super::hdr::validator::refresh_drm_validator_snapshot(rt);
+    sync_all_hw_cursors(rt);
+    sync_drm_gamma_and_night_light(rt);
+}
+
 /// Re-probes DRM connectors, resets surface/swapchain/color caches, and re-arms output power and
 /// modeset state after VT reactivation or `PrepareForSleep(false)` resume.
 pub(super) fn reconcile_and_restore_outputs_on_resume(
@@ -471,10 +480,7 @@ pub(super) fn reconcile_and_restore_outputs_on_resume(
     preserve_dpms_off: bool,
 ) {
     reconcile_drm_outputs_for_resume(rt, preserve_dpms_off);
-    restore_session_outputs_on_activate(rt, preserve_dpms_off);
-    super::hdr::validator::refresh_drm_validator_snapshot(rt);
-    sync_all_hw_cursors(rt);
-    sync_drm_gamma_and_night_light(rt);
+    restore_outputs_on_resume(rt, preserve_dpms_off);
 }
 
 fn handle_session_activate(rt: &mut DrmRuntime) {

@@ -76,7 +76,13 @@ use super::{
         has_visible_pending_frame_callbacks_for_output, send_visible_frame_callbacks_for_output,
         surface_tree_has_frame_callbacks,
     },
-    hdr::HDR_MODESET_RETRY_BACKOFF,
+    hdr::{
+        HDR_MODESET_RETRY_BACKOFF,
+        commit::{
+            SdrRevertRetryState, UnifiedModesetFailureAction, arm_sdr_revert_retry_state,
+            decide_unified_modeset_failure,
+        },
+    },
     input::{
         KeyboardLedDevice, KeyboardLedTracker, classify_drm_input_wake,
         finalize_swallowed_wake_input, led_state_to_libinput_leds,
