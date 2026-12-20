@@ -424,6 +424,12 @@ impl BackdropBlurPipeline {
 
     /// Configures the [`BlurColorTarget`] applied to subsequent blur/shadow renders and cache
     /// signature checks.
+    ///
+    /// # Multi-Output Invariant
+    /// Callers that share a single [`BackdropBlurPipeline`] instance across multiple outputs
+    /// (such as `StageBSceneHost`) **must** call `set_color_target(...)` before rendering or
+    /// looking up cached backdrops for each output so HDR outputs never inherit SDR tint/tap
+    /// settings (or vice versa).
     pub fn set_color_target(&mut self, target: BlurColorTarget) {
         self.color_target = target;
     }

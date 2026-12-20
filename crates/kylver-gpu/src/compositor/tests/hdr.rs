@@ -8,15 +8,16 @@ use crate::backdrop_blur::{
 };
 use crate::capture_readback::CAPTURE_BLIT_WGSL;
 use crate::compositor::{
-    ALPHA_MODE_PREMULTIPLIED_ELECTRICAL, ALPHA_MODE_PREMULTIPLIED_OPTICAL, ALPHA_MODE_STRAIGHT,
-    COLOR_FLAG_OUTPUT_IS_SDR, HDR_OUTPUT_WGSL, HdrOutputEncodeParams, HdrOutputEncodePass,
-    HdrOutputUniforms, HdrQuadUniforms, OutputTargetEncoding, PhysicalRect, QuadColorUniforms,
-    SCENE_HDR_WGSL, ScenePipelineMode, readback_texture_rgb10a2, readback_texture_rgba_f32,
+    ALPHA_MODE_PREMULTIPLIED_ELECTRICAL, ALPHA_MODE_STRAIGHT, COLOR_FLAG_OUTPUT_IS_SDR,
+    HDR_OUTPUT_WGSL, HdrOutputEncodeParams, HdrOutputEncodePass, HdrOutputUniforms,
+    HdrQuadUniforms, OutputTargetEncoding, PhysicalRect, QuadColorUniforms, SCENE_HDR_WGSL,
+    ScenePipelineMode, readback_texture_rgb10a2, readback_texture_rgba_f32,
 };
-use kylver_core::hdr::{bt2020_to_rec709_matrix, identity_mat3, rec709_to_bt2020_matrix};
+use kylver_core::hdr::{bt2020_to_rec709_matrix, rec709_to_bt2020_matrix};
 use kylver_tokens::hdr::{DEFAULT_SDR_WHITE_NITS, SdrEotfMode, SdrToHdrConfig};
 
 const BLUR_WGSL: &str = include_str!("../../shaders/blur.wgsl");
+const HDR_COMMON_WGSL: &str = include_str!("../../shaders/hdr_common.wgsl");
 
 fn f32_to_f16_bits(value: f32) -> u16 {
     let bits = value.to_bits();
@@ -156,6 +157,7 @@ fn uniform_sizes_and_wgsl_uniform_layout_have_no_array_f32_4() {
         assert!(size_of::<HdrOutputUniforms>() == 112);
     }
     for (name, wgsl) in [
+        ("hdr_common.wgsl", HDR_COMMON_WGSL),
         ("scene_hdr.wgsl", SCENE_HDR_WGSL),
         ("hdr_output.wgsl", HDR_OUTPUT_WGSL),
         ("capture_blit.wgsl", CAPTURE_BLIT_WGSL),
@@ -382,6 +384,20 @@ fn ssd_and_app_30_255_share_exact_gamma22_luminance_with_zero_seam() {
     let (ssd_tex, ssd_view) = create_rgba_texture_solid(&ctx, (8, 8), [30, 30, 30, 255]);
     let _keep = ssd_tex;
     let ext = [external(42, &ssd_view)];
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| {
+            el().w_full()
+                .h_full()
+                .fill(Color::srgba_u8(30, 30, 30, 255))
+        },
+        (8.0, 8.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_font_smoothing(FontSmoothing::Off);
+    rt.set_transparent(true);
+    let _ = rt.frame(0.0);
+    let ssd_instances = rt.instances.clone();
     let items = [
         SceneItem::SolidRect {
             pose: WindowPose {
@@ -403,9 +419,19 @@ fn ssd_and_app_30_255_share_exact_gamma22_luminance_with_zero_seam() {
                 })
             },
         },
+        SceneItem::SsdOverlay(SsdDrawItem {
+            window_id: WindowId(77),
+            pose: WindowPose {
+                rect: Rect::new(16.0, 0.0, 8.0, 8.0),
+                ..WindowPose::default()
+            },
+            instances: &ssd_instances,
+            content_revision: Some(1),
+            color_uniforms: Some(chrome_u),
+        }),
     ];
     let frame = SceneFrame {
-        output_width: 16,
+        output_width: 24,
         output_height: 8,
         hdr_chrome: Some(chrome_u),
         items: &items,
@@ -413,16 +439,22 @@ fn ssd_and_app_30_255_share_exact_gamma22_luminance_with_zero_seam() {
     };
     let mut res = SceneResources {
         external_views: &ext,
+        ssd_atlas: Some(&mut rt.text.atlas),
         ..SceneResources::default()
     };
     let (tex, _) = encode_scene_to_f16(&ctx, &mut compositor, &frame, &mut res);
-    let px = readback_texture_rgba_f32(&ctx, &tex, 16, 8).expect("readback f32");
-    let app_px = px[4 * 16 + 4];
-    let ssd_px = px[4 * 16 + 12];
+    let px = readback_texture_rgba_f32(&ctx, &tex, 24, 8).expect("readback f32");
+    let app_px = px[4 * 24 + 4];
+    let tex_px = px[4 * 24 + 12];
+    let ssd_px = px[4 * 24 + 20];
     for ch in 0..3 {
         assert!(
-            (app_px[ch] - ssd_px[ch]).abs() < 1e-2,
-            "30/255 seam detected on ch {ch}: app={app_px:?} ssd={ssd_px:?}"
+            (app_px[ch] - tex_px[ch]).abs() <= 1e-3,
+            "30/255 textured seam detected on ch {ch}: app={app_px:?} tex={tex_px:?}"
+        );
+        assert!(
+            (app_px[ch] - ssd_px[ch]).abs() <= 1e-3,
+            "30/255 SsdOverlay seam detected on ch {ch}: app={app_px:?} ssd={ssd_px:?}"
         );
     }
 }
@@ -621,6 +653,4 @@ fn hdr_scissored_transparent_clear_overwrites_damaged_pixels_to_zero() {
         [0.0, 0.0, 0.0, 0.0],
         "transparent scissored clear must overwrite damaged pixel to 0"
     );
-    let _ = identity_mat3();
-    let _ = ALPHA_MODE_PREMULTIPLIED_OPTICAL;
 }

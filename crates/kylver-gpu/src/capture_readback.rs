@@ -699,7 +699,10 @@ impl AsyncCaptureReadback {
 // ============================================================================
 
 /// Embedded WGSL source for the single-pass zero-copy GPU capture blit shader.
-pub const CAPTURE_BLIT_WGSL: &str = include_str!("shaders/capture_blit.wgsl");
+pub const CAPTURE_BLIT_WGSL: &str = concat!(
+    include_str!("shaders/hdr_common.wgsl"),
+    include_str!("shaders/capture_blit.wgsl"),
+);
 
 /// Shader bitflag requesting red/blue channel swizzle in [`CAPTURE_BLIT_WGSL`].
 const BLIT_FLAG_SWAP_RB: u32 = 1;

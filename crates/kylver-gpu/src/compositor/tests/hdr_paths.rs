@@ -12,12 +12,10 @@ use crate::compositor::{
     readback_texture_rgb10a2, readback_texture_rgba_f32,
 };
 use kylver_core::hdr::{
-    bt2390_eetf_nits, identity_mat3, linear_to_pq, night_light_bt2020_matrix,
+    bt2390_eetf_nits, identity_mat3, linear_to_pq, night_light_bt2020_matrix, pq_to_linear,
     rec709_to_bt2020_matrix,
 };
-use kylver_tokens::hdr::{
-    DEFAULT_SDR_WHITE_NITS, HdrContentConfig, SdrEotfMode, SdrToHdrConfig, ToneMapOperator,
-};
+use kylver_tokens::hdr::{HdrContentConfig, SdrEotfMode, SdrToHdrConfig, ToneMapOperator};
 
 #[test]
 fn limited_range_expansion_runs_before_electrical_unpremultiply_and_black_lift_is_opt_in() {
@@ -103,7 +101,7 @@ fn contrast_pivot_is_white_pinned_and_bt2390_spline_hlg_and_step_b4_guard_work()
     let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
     let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
 
-    // 1. White-pinned SDR contrast (0.5x and 2.0x) keeps 0->0 and 1->203 nits invariant.
+    // 1. White-pinned SDR contrast (0.5x and 2.0x) keeps 0->0, 0.18->0.18, and 1->1 invariant.
     for contrast in [0.5_f32, 2.0_f32] {
         let cfg = SdrToHdrConfig {
             sdr_white_nits: 203.0,
@@ -115,26 +113,57 @@ fn contrast_pivot_is_white_pinned_and_bt2390_spline_hlg_and_step_b4_guard_work()
             rec709_to_bt2020_matrix(),
             ALPHA_MODE_STRAIGHT,
         );
-        let items = [SceneItem::SolidRect {
-            pose: WindowPose {
-                rect: Rect::new(0.0, 0.0, 4.0, 4.0),
-                ..WindowPose::default()
+        let p_elec = 0.18_f32.powf(1.0 / 2.2);
+        let items = [
+            SceneItem::SolidRect {
+                pose: WindowPose {
+                    rect: Rect::new(0.0, 0.0, 2.0, 2.0),
+                    ..WindowPose::default()
+                },
+                corner_radius_px: 0.0,
+                color: [0.0, 0.0, 0.0, 1.0],
+                clip_rect: None,
+                color_uniforms: Some(u),
             },
-            corner_radius_px: 0.0,
-            color: [1.0, 1.0, 1.0, 1.0],
-            clip_rect: None,
-            color_uniforms: Some(u),
-        }];
+            SceneItem::SolidRect {
+                pose: WindowPose {
+                    rect: Rect::new(2.0, 0.0, 2.0, 2.0),
+                    ..WindowPose::default()
+                },
+                corner_radius_px: 0.0,
+                color: [p_elec, p_elec, p_elec, 1.0],
+                clip_rect: None,
+                color_uniforms: Some(u),
+            },
+            SceneItem::SolidRect {
+                pose: WindowPose {
+                    rect: Rect::new(4.0, 0.0, 2.0, 2.0),
+                    ..WindowPose::default()
+                },
+                corner_radius_px: 0.0,
+                color: [1.0, 1.0, 1.0, 1.0],
+                clip_rect: None,
+                color_uniforms: Some(u),
+            },
+        ];
         let (out, _) = encode_scene_to_f16(
             &ctx,
             &mut compositor,
-            &unscaled((4, 4), [0.0; 4], &items),
+            &unscaled((6, 2), [0.0; 4], &items),
             &mut SceneResources::default(),
         );
-        let white = readback_texture_rgba_f32(&ctx, &out, 4, 4).expect("f32")[5];
+        let px = readback_texture_rgba_f32(&ctx, &out, 6, 2).expect("f32");
+        assert_eq!(px[0][0], 0.0, "contrast {contrast} must pin black to 0.0");
         assert!(
-            (white[0] - 203.0).abs() < 1.0,
-            "contrast {contrast} must pin white to 203 nits, got {white:?}"
+            (px[2][0] - 0.18 * 203.0).abs() < 0.5,
+            "contrast {contrast} must pin pivot 0.18 to {:.2} nits, got {:?}",
+            0.18 * 203.0,
+            px[2]
+        );
+        assert!(
+            (px[4][0] - 203.0).abs() < 1.0,
+            "contrast {contrast} must pin white to 203 nits, got {:?}",
+            px[4]
         );
     }
 
@@ -211,8 +240,71 @@ fn contrast_pivot_is_white_pinned_and_bt2390_spline_hlg_and_step_b4_guard_work()
         "Step B4 must leave >target_peak Passthrough highlight untouched, got {pass_px:?}"
     );
 
-    // 4. SplineRolloff & BT.2390 compress 4000 nits toward 1000 nits; CPU BT.2390 bypass matches.
+    // 4. SplineRolloff & BT.2390 GPU rolloff + identity bypass when source_max_eff <= target_peak.
     assert_eq!(bt2390_eetf_nits(500.0, 1000.0, 1000.0), 500.0);
+    let bt_cfg = HdrContentConfig {
+        tone_map: ToneMapOperator::Bt2390Eetf,
+        ..HdrContentConfig::default()
+    };
+    let bt_roll_u = QuadColorUniforms::from_hdr_config(
+        INPUT_KIND_PQ,
+        &bt_cfg,
+        identity_mat3(),
+        4000.0,
+        1000.0,
+        ALPHA_MODE_STRAIGHT,
+    );
+    assert_eq!(bt_roll_u.tone_map_mode, HDR_TONE_MAP_BT2390_EETF);
+    let bt_bypass_u = QuadColorUniforms::from_hdr_config(
+        INPUT_KIND_PQ,
+        &bt_cfg,
+        identity_mat3(),
+        1000.0,
+        1000.0,
+        ALPHA_MODE_STRAIGHT,
+    );
+    let pq_4000 = linear_to_pq(4000.0 / 10_000.0);
+    let pq_500 = linear_to_pq(500.0 / 10_000.0);
+    let bt_items = [
+        SceneItem::SolidRect {
+            pose: WindowPose {
+                rect: Rect::new(0.0, 0.0, 2.0, 2.0),
+                ..WindowPose::default()
+            },
+            corner_radius_px: 0.0,
+            color: [pq_4000, pq_4000, pq_4000, 1.0],
+            clip_rect: None,
+            color_uniforms: Some(bt_roll_u),
+        },
+        SceneItem::SolidRect {
+            pose: WindowPose {
+                rect: Rect::new(2.0, 0.0, 2.0, 2.0),
+                ..WindowPose::default()
+            },
+            corner_radius_px: 0.0,
+            color: [pq_500, pq_500, pq_500, 1.0],
+            clip_rect: None,
+            color_uniforms: Some(bt_bypass_u),
+        },
+    ];
+    let (bt_out, _) = encode_scene_to_f16(
+        &ctx,
+        &mut compositor,
+        &unscaled((4, 2), [0.0; 4], &bt_items),
+        &mut SceneResources::default(),
+    );
+    let bt_px = readback_texture_rgba_f32(&ctx, &bt_out, 4, 2).expect("f32");
+    assert!(
+        bt_px[0][0] > 700.0 && bt_px[0][0] <= 1001.0,
+        "BT.2390 GPU rolloff 4000->1000 got {:?}",
+        bt_px[0]
+    );
+    assert!(
+        (bt_px[2][0] - 500.0).abs() < 2.0,
+        "BT.2390 GPU bypass 500 nits got {:?}",
+        bt_px[2]
+    );
+
     let spline_cfg = HdrContentConfig {
         tone_map: ToneMapOperator::SplineRolloff,
         rolloff_knee: 0.75,
@@ -226,7 +318,6 @@ fn contrast_pivot_is_white_pinned_and_bt2390_spline_hlg_and_step_b4_guard_work()
         1000.0,
         ALPHA_MODE_STRAIGHT,
     );
-    let pq_4000 = linear_to_pq(4000.0 / 10_000.0);
     let sp_items = [SceneItem::SolidRect {
         pose: WindowPose {
             rect: Rect::new(0.0, 0.0, 4.0, 4.0),
@@ -248,7 +339,6 @@ fn contrast_pivot_is_white_pinned_and_bt2390_spline_hlg_and_step_b4_guard_work()
         sp_px[0] > 750.0 && sp_px[0] < 1000.0,
         "SplineRolloff got {sp_px:?}"
     );
-    let _ = HDR_TONE_MAP_BT2390_EETF;
 }
 
 #[test]
@@ -352,12 +442,67 @@ fn night_light_xr30_swap_mirror_letterbox_and_partial_damage_spatial_dither() {
         &HdrOutputEncodeParams {
             encoding: OutputTargetEncoding::HdrLinearBt2020,
             output_size: (16, 16),
+            global_hdr_luminance_scale: 0.5,
+            night_light_matrix: nl,
+            effective_peak_nits: 10_000.0,
             ..HdrOutputEncodeParams::default()
         },
         None,
     );
     let nl_px = readback_texture_rgba_f32(&ctx, &nl_tex, 16, 16).expect("f32");
-    assert!((nl_px[0][0] - 50.0).abs() < 0.5);
+    assert!(
+        (nl_px[0][0] - 50.0).abs() < 0.5 && (nl_px[0][1] - 12.5).abs() < 0.5,
+        "HdrLinearBt2020 must ignore dimmer/Night Light: {:?}",
+        nl_px[0]
+    );
+
+    // 1b. Night Light + 0.5x dimmer actually warm and attenuate HdrPqScanout and SdrSrgb.
+    let (_gray_tex, gray_view) =
+        create_rgba16f_texture(&ctx, (4, 4), &[[1000.0_f32, 1000.0, 1000.0, 1.0]; 16]);
+    let pq_dim_nl = run_hdr_output(
+        &ctx,
+        &mut pass,
+        &gray_view,
+        wgpu::TextureFormat::Rgb10a2Unorm,
+        &HdrOutputEncodeParams {
+            encoding: OutputTargetEncoding::HdrPqScanout,
+            output_size: (4, 4),
+            global_hdr_luminance_scale: 0.5,
+            night_light_matrix: nl,
+            effective_peak_nits: 1000.0,
+            dither_scale: 0.0,
+            ..HdrOutputEncodeParams::default()
+        },
+        None,
+    );
+    let pd = readback_texture_rgb10a2(&ctx, &pq_dim_nl, 4, 4).expect("pq10")[0];
+    let pd_r_nits = pq_to_linear(f32::from(pd[0]) / 1023.0) * 10_000.0;
+    assert!(
+        (pd_r_nits - 500.0).abs() < 20.0 && pd[0] > pd[1] && pd[1] > pd[2],
+        "HdrPqScanout dimmer 0.5 + Night Light expected ~500 nits R>G>B, got {pd:?} ({pd_r_nits:.1} nits)"
+    );
+    let sdr_dim_nl = run_hdr_output(
+        &ctx,
+        &mut pass,
+        &gray_view,
+        wgpu::TextureFormat::Rgba8Unorm,
+        &HdrOutputEncodeParams {
+            encoding: OutputTargetEncoding::SdrSrgb,
+            output_size: (4, 4),
+            global_hdr_luminance_scale: 0.5,
+            night_light_matrix: nl,
+            capture_sdr_white_nits: 203.0,
+            source_max_nits: 1000.0,
+            ..HdrOutputEncodeParams::default()
+        },
+        None,
+    );
+    let sd = readback_texture_rgba(&ctx, &sdr_dim_nl, 4, 4).expect("rgba");
+    assert!(
+        sd[0] > sd[1] && sd[1] > sd[2],
+        "SdrSrgb Night Light must warm neutral white R>G>B, got {:?}",
+        &sd[0..4]
+    );
 
     // 2. XR30 R/B swap on HdrPqScanout.
     let swapped = run_hdr_output(
@@ -461,5 +606,4 @@ fn night_light_xr30_swap_mirror_letterbox_and_partial_damage_spatial_dither() {
         full_px, part_px,
         "spatial-only TPDF dithering must match full-screen encode bit-exactly across scissors"
     );
-    let _ = DEFAULT_SDR_WHITE_NITS;
 }

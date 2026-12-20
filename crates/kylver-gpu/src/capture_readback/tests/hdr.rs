@@ -326,3 +326,110 @@ fn read_region_f16_sync_and_hdr_capture_blit_tonemap_and_raw_pq10_round_trip() {
         assert_eq!(word >> 30, 3, "XB30 alpha must be 2-bit opaque 3");
     }
 }
+
+#[test]
+fn hdr_capture_blit_srgb_piecewise_and_xb4h_opaque_alpha() {
+    let ctx = capture_context();
+    let mut readback = AsyncCaptureReadback::new();
+    let mut blitter = DmabufCaptureBlitter::new();
+    let codes = [10_u8, 20, 30, 255];
+    let white = 203.0_f32;
+    let eotf = SdrEotfMode::SrgbPiecewise;
+    let srgb_pixels: Vec<[f32; 4]> = codes
+        .iter()
+        .map(|&c| {
+            let nits = decode_sdr_eotf_scalar(f32::from(c) / 255.0, eotf) * white;
+            [nits, nits, nits, 1.0]
+        })
+        .collect();
+    let src_srgb = upload_f16_texture(&ctx, (4, 1), &srgb_pixels);
+    let dst_sdr = ctx.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("hdr-cap-srgb-pw"),
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let ab8 = fourcc_to_client_format(DRM_FORMAT_ABGR8888).expect("AB24");
+    let _plan = blitter
+        .blit_to_texture(
+            &ctx,
+            &src_srgb,
+            wgpu::TextureFormat::Rgba16Float,
+            (4, 1),
+            CaptureCropRect::full(4, 1),
+            &dst_sdr,
+            ab8,
+            Some(HdrCaptureTonemapParams::from_eotf(white, white, eotf)),
+        )
+        .expect("SrgbPiecewise HdrToSdrTonemap");
+    let out_sdr = readback
+        .read_region_sync(
+            &ctx,
+            &dst_sdr,
+            wgpu::TextureFormat::Rgba8Unorm,
+            (4, 1),
+            CaptureCropRect::full(4, 1),
+        )
+        .expect("readback sdr");
+    for (i, &exp) in codes.iter().enumerate() {
+        let got = out_sdr.rgba[i * 4];
+        assert!(
+            got.abs_diff(exp) <= 1,
+            "HdrToSdrTonemap SrgbPiecewise idx {i}: expected {exp}, got {got}"
+        );
+    }
+
+    // GPU XB4H opaque ShaderBlit must force alpha = 1.0 even when source alpha = 0.25.
+    let src_alpha = upload_f16_texture(&ctx, (4, 2), &[[100.0, 200.0, 300.0, 0.25]; 8]);
+    let dst_xb4h = ctx.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("hdr-cap-xb4h"),
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 2,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let xb4h = fourcc_to_client_format(DRM_FORMAT_XBGR16161616F).expect("XB4H");
+    let plan_xb4h = blitter
+        .blit_to_texture(
+            &ctx,
+            &src_alpha,
+            wgpu::TextureFormat::Rgba16Float,
+            (4, 2),
+            CaptureCropRect::full(4, 2),
+            &dst_xb4h,
+            xb4h,
+            None,
+        )
+        .expect("XB4H ShaderBlit");
+    assert_eq!(plan_xb4h.strategy, CaptureBlitStrategy::ShaderBlit);
+    assert!(plan_xb4h.force_opaque);
+    let out_xb4h = readback
+        .read_region_f16_sync(
+            &ctx,
+            &dst_xb4h,
+            wgpu::TextureFormat::Rgba16Float,
+            (4, 2),
+            CaptureCropRect::full(4, 2),
+        )
+        .expect("readback xb4h");
+    assert!(
+        (f16_to_f32(out_xb4h.rgba_f16[0]) - 100.0).abs() < 0.5
+            && (f16_to_f32(out_xb4h.rgba_f16[3]) - 1.0).abs() < 1e-3,
+        "XB4H ShaderBlit must force alpha = 1.0 and preserve RGB"
+    );
+}

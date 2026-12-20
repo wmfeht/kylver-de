@@ -49,6 +49,7 @@ pub use hdr_output::{
     HDR_OUTPUT_WGSL, HdrOutputEncodeParams, HdrOutputEncodePass, HdrOutputUniforms,
     OutputTargetEncoding,
 };
+pub(crate) use hdr_uniforms::sanitize_positive;
 pub use hdr_uniforms::{
     ALPHA_MODE_PREMULTIPLIED_ELECTRICAL, ALPHA_MODE_PREMULTIPLIED_OPTICAL, ALPHA_MODE_STRAIGHT,
     COLOR_FLAG_ALPHA_MODE_MASK, COLOR_FLAG_HDR_PASSTHROUGH_UNCLIPPED, COLOR_FLAG_LIMITED_RANGE,
@@ -75,7 +76,10 @@ pub use scene::{
 pub const SCENE_WGSL: &str = include_str!("shaders/scene.wgsl");
 
 /// WGSL source for the linear optical BT.2020 HDR and color-managed SDR scene shader.
-pub const SCENE_HDR_WGSL: &str = include_str!("shaders/scene_hdr.wgsl");
+pub const SCENE_HDR_WGSL: &str = concat!(
+    include_str!("shaders/hdr_common.wgsl"),
+    include_str!("shaders/scene_hdr.wgsl"),
+);
 
 struct PassTarget<'a> {
     ctx: &'a VulkanHostContext,

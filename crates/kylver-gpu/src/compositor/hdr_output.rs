@@ -13,12 +13,15 @@ use kylver_tokens::hdr::{
 };
 
 use super::geometry::{PhysicalRect, sanitize_scissor_rects};
-use super::hdr_uniforms::QuadColorUniforms;
+use super::hdr_uniforms::{QuadColorUniforms, sanitize_positive};
 use super::pipelines::{HDR_OUTPUT, PipelineBindings, PipelineKind};
 use crate::{GpuError, OutputTransform, VulkanHostContext};
 
 /// Embedded WGSL source for [`HdrOutputEncodePass`].
-pub const HDR_OUTPUT_WGSL: &str = include_str!("../shaders/hdr_output.wgsl");
+pub const HDR_OUTPUT_WGSL: &str = concat!(
+    include_str!("../shaders/hdr_common.wgsl"),
+    include_str!("../shaders/hdr_output.wgsl"),
+);
 
 /// Encode mode `0`: ST 2084 PQ scanout / HDR10 recording.
 const ENCODE_MODE_HDR_PQ: u32 = 0;
@@ -45,6 +48,10 @@ pub enum OutputTargetEncoding {
     HdrPqScanout,
     /// Preserve linear optical BT.2020 nits (`Rgba16Float` frozen/capture target, applying mirror
     /// letterboxing and orientation transform only when mirrored).
+    ///
+    /// Callers preserving unclipped `Passthrough` highlights above `1000.0` cd/m² MUST override
+    /// [`HdrOutputEncodeParams::effective_peak_nits`] (for example to `output_peak` or `10_000.0`)
+    /// rather than leaving it at the `1000.0` cd/m² default.
     HdrLinearBt2020,
     /// Resolve to SDR Rec.709 using scene-peak BT.2390 and inverse-matched SDR OETF (or native
     /// SDR output when `hdr_enabled == false`).
@@ -99,6 +106,10 @@ pub struct HdrOutputEncodeParams {
     /// Global software HDR dimmer clamped strictly to `0.25..=1.00`.
     pub global_hdr_luminance_scale: f32,
     /// Output peak luminance ceiling in cd/m² (lower bound is always strictly `0.0`).
+    ///
+    /// Defaults to `1000.0` cd/m²; callers using [`OutputTargetEncoding::HdrLinearBt2020`] to
+    /// preserve `Passthrough` highlights above `1000.0` cd/m² MUST set this explicitly (e.g. to
+    /// `output_peak` or `10_000.0`) so Step 4 does not clip highlights at the default ceiling.
     pub effective_peak_nits: f32,
     /// White-normalized row-major 3×3 linear BT.2020 Night Light matrix.
     pub night_light_matrix: Mat3,
@@ -403,13 +414,5 @@ const fn transform_code(transform: OutputTransform) -> u32 {
         OutputTransform::Flipped90 => 5,
         OutputTransform::Flipped180 => 6,
         OutputTransform::Flipped270 => 7,
-    }
-}
-
-fn sanitize_positive(value: f32, fallback: f32) -> f32 {
-    if value.is_finite() && value > 0.0 {
-        value
-    } else {
-        fallback
     }
 }

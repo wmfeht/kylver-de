@@ -67,6 +67,7 @@ fn create_rgba_texture(
 mod clipping;
 mod damage;
 mod hdr;
+mod hdr_coverage;
 mod hdr_paths;
 mod output;
 mod panels;

@@ -265,6 +265,12 @@ impl QuadColorUniforms {
         let (eotf_mode, power_gamma) = Self::sdr_eotf_params(cfg.eotf);
         let [r0, r1, r2] = Self::mat3_to_rows(primaries_to_bt2020);
         let white = sanitize_positive(cfg.sdr_white_nits, DEFAULT_SDR_WHITE_NITS);
+        let contrast = sanitize_positive(cfg.contrast, 1.0);
+        let saturation = sanitize_non_negative(cfg.saturation, 1.0);
+        let black_offset = sanitize_finite(cfg.black_level_offset, 0.0);
+        let itm_knee = sanitize_finite(cfg.itm_knee, 0.75).clamp(0.0, 0.9999);
+        let itm_peak = sanitize_positive(cfg.itm_peak_nits, white).max(white);
+        let itm_strength = sanitize_non_negative(cfg.itm_strength, 0.6).min(1.0);
         let itm_mode = match cfg.inverse_tone_map {
             InverseToneMapMode::Off => ITM_MODE_OFF,
             InverseToneMapMode::HighlightRollout => ITM_MODE_HIGHLIGHT_ROLLOUT,
@@ -275,13 +281,8 @@ impl QuadColorUniforms {
             sdr_eotf_mode: eotf_mode,
             tone_map_mode: itm_mode,
             color_flags: alpha_mode & COLOR_FLAG_ALPHA_MODE_MASK,
-            params_a: [white, power_gamma, cfg.contrast, cfg.saturation],
-            params_b: [
-                cfg.black_level_offset,
-                cfg.itm_knee,
-                cfg.itm_peak_nits.max(white),
-                cfg.itm_strength,
-            ],
+            params_a: [white, power_gamma, contrast, saturation],
+            params_b: [black_offset, itm_knee, itm_peak, itm_strength],
             primaries_row0: r0,
             primaries_row1: r1,
             primaries_row2: r2,
@@ -291,6 +292,9 @@ impl QuadColorUniforms {
     }
 
     /// Builds Path B (`input_kind` in `1..=3`) uniforms from an [`HdrContentConfig`].
+    ///
+    /// For [`INPUT_KIND_HLG`], `source_max_nits` is ignored in favor of `target_peak_nits` so Step
+    /// B3 never double-tone-maps HLG content unless positive `exposure_ev` pushes it above peak.
     #[must_use]
     pub fn from_hdr_config(
         input_kind: u32,
@@ -301,9 +305,18 @@ impl QuadColorUniforms {
         alpha_mode: u32,
     ) -> Self {
         let [r0, r1, r2] = Self::mat3_to_rows(primaries_to_bt2020);
-        let exposure_gain = cfg.exposure_ev.exp2();
+        let exposure_gain = sanitize_positive(cfg.exposure_ev.exp2(), 1.0);
         let target_peak = sanitize_positive(target_peak_nits, 1000.0);
-        let source_max_eff = sanitize_positive(source_max_nits, target_peak) * exposure_gain;
+        let base_source_max = if input_kind == INPUT_KIND_HLG {
+            target_peak
+        } else {
+            sanitize_positive(source_max_nits, target_peak)
+        };
+        let source_max_eff = sanitize_positive(base_source_max * exposure_gain, target_peak);
+        let midtone_gamma = sanitize_positive(cfg.midtone_gamma, 1.0);
+        let rolloff_knee = sanitize_finite(cfg.rolloff_knee, 0.75).clamp(0.50, 0.95);
+        let saturation = sanitize_non_negative(cfg.saturation, 1.0);
+        let black_offset = sanitize_finite(cfg.black_level_offset, 0.0);
         let tone_map_mode = match cfg.tone_map {
             ToneMapOperator::Passthrough => HDR_TONE_MAP_PASSTHROUGH,
             ToneMapOperator::Bt2390Eetf => HDR_TONE_MAP_BT2390_EETF,
@@ -319,14 +332,9 @@ impl QuadColorUniforms {
             sdr_eotf_mode: SDR_EOTF_SRGB_PIECEWISE,
             tone_map_mode,
             color_flags,
-            params_a: [
-                exposure_gain,
-                cfg.midtone_gamma,
-                cfg.rolloff_knee,
-                cfg.saturation,
-            ],
+            params_a: [exposure_gain, midtone_gamma, rolloff_knee, saturation],
             params_b: [
-                cfg.black_level_offset,
+                black_offset,
                 source_max_eff,
                 target_peak,
                 DEFAULT_EXT_LINEAR_PRIMARY_MAX_NITS,
@@ -436,12 +444,24 @@ pub fn linearize_clear_color(
     ]
 }
 
-fn sanitize_positive(value: f32, fallback: f32) -> f32 {
+pub(crate) fn sanitize_positive(value: f32, fallback: f32) -> f32 {
     if value.is_finite() && value > 0.0 {
         value
     } else {
         fallback
     }
+}
+
+fn sanitize_non_negative(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() && value >= 0.0 {
+        value
+    } else {
+        fallback
+    }
+}
+
+fn sanitize_finite(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() { value } else { fallback }
 }
 
 pub(super) fn select_pipeline_mode(

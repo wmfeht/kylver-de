@@ -267,18 +267,20 @@ impl BlitCommands<'_> {
     ) -> Result<(), GpuError> {
         let pipeline = pipelines.pipeline_for(self.dst_wgpu_format)?;
         let hdr = self.hdr_tonemap.unwrap_or_default();
+        let sdr_white = crate::compositor::sanitize_positive(
+            hdr.sdr_white_nits,
+            kylver_tokens::hdr::DEFAULT_SDR_WHITE_NITS,
+        );
+        let source_max = crate::compositor::sanitize_positive(hdr.source_max_nits, sdr_white);
+        let sdr_gamma =
+            crate::compositor::sanitize_positive(hdr.sdr_oetf_gamma, 2.2).clamp(1.0, 10.0);
         let uniforms = CaptureBlitUniforms {
             crop_origin: [self.crop.x, self.crop.y],
             src_size: [self.src_size.0, self.src_size.1],
             flags: self.plan.shader_flags(),
             sdr_oetf_mode: hdr.sdr_oetf_mode,
             _pad0: [0; 2],
-            hdr_params: [
-                hdr.sdr_white_nits,
-                hdr.source_max_nits,
-                hdr.sdr_oetf_gamma,
-                0.0,
-            ],
+            hdr_params: [sdr_white, source_max, sdr_gamma, 0.0],
         };
         let uniform_bytes = bytemuck::bytes_of(&uniforms);
         let owned_uniform_buf = if per_call_uniforms {

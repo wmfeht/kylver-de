@@ -2375,5 +2375,26 @@ mod tests {
                 OverlayBlockerKind::HudOrOsd
             ))
         );
+
+        // SDR symmetry: output HDR shader override is ignored when hdr_enabled == false, while
+        // non-SDR transfer or primaries still fail closed with ColorSpaceOrHdrTransformRequiresComposite.
+        let mut sdr_caps = sample_caps();
+        sdr_caps.has_output_hdr_shader_override = true;
+        let sdr_cand = fullscreen_game_candidate();
+        assert!(
+            evaluate_direct_scanout(&sdr_caps, std::slice::from_ref(&sdr_cand), &[])
+                .is_direct_scanout()
+        );
+        for mutate in [
+            |c: &mut ScanoutCandidateSurface| c.surface_transfer = super::ScanoutTransfer::Other,
+            |c: &mut ScanoutCandidateSurface| c.surface_primaries = super::ScanoutPrimaries::Other,
+        ] {
+            let mut bad = sdr_cand.clone();
+            mutate(&mut bad);
+            assert_eq!(
+                evaluate_direct_scanout(&sdr_caps, &[bad], &[]).fallback_reason(),
+                Some(DirectScanoutFallbackReason::ColorSpaceOrHdrTransformRequiresComposite)
+            );
+        }
     }
 }
