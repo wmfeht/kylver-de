@@ -2,225 +2,139 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-An opinionated, unified Wayland desktop environment built in Rust on [Smithay](https://github.com/Smithay/smithay), Vulkan (`ash`), `wgpu`, and Rune UI.
+An opinionated, unified Wayland desktop environment for Linux, built in Rust on [Smithay](https://github.com/Smithay/smithay), Vulkan (`ash`), `wgpu`, Rune UI, and sandboxed Luau.
 
-> **Status:** Stage B single-pass Vulkan/`wgpu` desktop environment implemented — bare-metal DRM/KMS + zero-copy Direct Scanout, nested `winit` + `wgpu::Surface`, and headless backends (zero GLES/EGL), in-compositor Rune SSD (`kylver-ssd`), out-of-process GPU-free Rune shell (`kylver-shell`) with sandboxed Luau extensions and frosted-glass backdrop blur, native `wgpu` screenshots/recordings/`zwlr_screencopy_v1`, and `kylverctl` D-Bus/IPC control.
+Kylver ships the compositor, desktop shell, Settings app, XDG Desktop Portal backend, lock screen, and CLI as one cohesive stack—so you get a fast, animated, HDR-capable Wayland desktop out of the box without stitching together separate bars, launchers, notification daemons, and shell scripts.
 
-## Guiding Principles
+## What You Get
 
-### 1. Unified Vertical Stack
-Own both the compositor and the desktop shell (bar, centered launcher, notifications, and window chrome) as one tightly coupled stack, eliminating `wlr-layer-shell` and pruning unused Wayland protocols. The shell runs as a separate, GPU-free supervised process for crash isolation and streams `rune::render::Instance` buffers and incremental glyph atlas rows over `memfd` into the compositor's single-pass Vulkan/`wgpu` pipeline.
+- **Tiling, scrolling, and floating layouts** — Switch per workspace between `master`, `dwindle`, `scroll` (column-based, with tab stacks and preset widths), and `floating`, with layout-aware Server-Side Decorations (full titlebars for floating windows, tab strips for stacked columns, crisp borders for tiled windows).
+- **Integrated desktop shell** — 5-zone status bar, centered Start Menu launcher (apps, open windows, recent files, inline calculator, `>` command runner), quick settings, dock, notifications & DND, OSDs, clipboard history, emoji/theme/wallpaper pickers, native lock screen (PAM), and native PolicyKit1 & ScreenCast modals.
+- **Global Overview (`Mod+O`) & Window Stash (`Mod+S`)** — Multi-workspace visual overview with fuzzy search and ghost app-launcher cards when no open window matches. Stash windows out of your workspace rotation with safe Wayland `Suspended` throttling and optional isolated `systemd` scope freezing (automatically keeping audio, media, clipboard, tray, and terminal apps alive).
+- **Standalone Settings app (`Mod+,`)** — 15-page Control Center covering Appearance, Bar, Launcher, Notifications, Keybinds, Extensions, Displays & Color (with a 15-second revert safety banner), Input, Audio, Network/VPN, Bluetooth, Power & Lock, Startup Apps, and Diagnostics.
+- **Built-in capture & desktop portals** — Native screenshots, region overlay, screen recording (SDR & HDR10), color picker, and an out-of-process PipeWire `ScreenCast` / `Settings` / `GlobalShortcuts` portal backend.
+- **External app theme sync (`kylver-sync`)** — Propagates your active theme, fonts, cursor, and ANSI palette to 16 first-party targets (GTK, Qt, Xresources, Ghostty, Kitty, Alacritty, Foot, btop, tmux, Neovim, Zed, VS Code, Obsidian, OpenCode, Strata) with dry-run previews, conflict detection, and clean revert.
 
-### 2. Rust + Smithay + Vulkan / `wgpu`
-Use **Smithay** for Wayland, DRM/KMS, and input protocol plumbing. Initialize **Vulkan** directly via `ash` to control DMA-BUF imports, DRM format modifiers, and explicit sync (`linux-drm-syncobj-v1`), then wrap that Vulkan device into `wgpu` via `wgpu-hal` so client surfaces and Rune UI render together in a single zero-copy pass.
+## What Makes Kylver Different
 
-### 3. Elm-Style Reducer & Spring Reconciler
-Drive all compositor and shell state transitions through a pure loop:
+A few architectural choices set Kylver apart from typical Linux compositor + bar setups:
 
-```text
-(State, Action) -> (DesiredState, Effects[])
-```
+- **A compositor render server for GPU-free UI *(similar to macOS's WindowServer / Core Animation render server)***
+  Instead of every bar, popup, and settings window initializing its own Vulkan/EGL context and eating hundreds of megabytes of VRAM, `kylver-shell` and `kylver-settings` run out-of-process with **0 MiB client GPU memory**. They compute layout, text shaping, and springs on the CPU and stream compact draw instances and incremental glyph atlas rows over Linux `memfd` into `kylver`'s single Vulkan/`wgpu` render pass. You get crash isolation, real frosted-glass backdrop blur over live windows, and automatic bypass to zero-copy **Direct Scanout** whenever a fullscreen game or video is unobstructed.
+- **Linear-light HDR compositing with per-window control *(similar to macOS's XDR / EDR display pipeline)***
+  Rather than treating HDR as an all-or-nothing mode switch that washes out the desktop, Kylver composites SDR and HDR windows together in a unified linear-light Vulkan/`wgpu` scene space (`wp_color_manager_v1` and `frog_color_management_v1`). You can calibrate per-output SDR white level and display peak brightness, tune SDR-to-HDR or native HDR rendering per window live via `Mod+H` (with instant A/B comparison), offload Night Light to hardware CRTC CTM without breaking Direct Scanout, and capture dual SDR/HDR screenshots or HDR10 recordings.
+- **Pure Elm state + critically damped springs**
+  Compositor state transitions run through a pure `(State, Action) -> (DesiredState, Effects[])` reducer while critically damped springs smoothly reconcile window poses and vertical workspace slides—handling rapid mid-flight reversals cleanly while snapping 1:1 during pointer drags and resizes.
+- **Sandboxed `--!strict` Luau instead of bash glue**
+  Layouts, window decorations, shell extensions (23 bundled), keybind workflows, and external theme sync targets (16 bundled) are all written in statically checked Luau running under strict execution budgets and static capability allowlists—never arbitrary shell hooks.
+- **One semantic theme, zero config migrations**
+  A single dark-first semantic token schema and `0–200%` parametric roundness slider drive window chrome, shell panels, Settings, and external app sync. Immutable defaults live in `/usr/share/kylver/` and user overrides live sparsely in `~/.config/kylver/`.
 
-The Rust host executes emitted side effects asynchronously and continuously reconciles `current_visual_state` toward `DesiredState` using critically damped springs—while snapping 1:1 with zero lag during live pointer drags and resizes.
+For the full technical deep dive, see the [Architecture Documentation](docs/architecture/README.md).
 
-### 4. Transform-Rich `WindowPose` & Luau Layouts
-Sandboxed **Luau** layout plugins emit a transform-rich `WindowPose` rather than flat integer rectangles:
+## What to Expect
 
-- `rect`
-- `scale`
-- `anchor` (normalized)
-- `rotation`
-- `z_index`
-- `opacity`
-- `decorations`
+- **Platform & hardware:** 64-bit Linux (`x86_64` or `aarch64`), Wayland-only (XWayland is supported for X11 apps), with a Vulkan-capable GPU (bare-metal DRM/KMS or nested inside an existing desktop). Zero GLES/EGL fallback.
+- **Project maturity:** Daily-driver capable for Linux enthusiasts comfortable building from source or via the Arch Linux `PKGBUILD`, with active iteration underway. You should expect occasional rough edges while upcoming work lands—most notably the finalized designs in `docs/proposals/` for [multi-monitor identity & topology](docs/proposals/multi-monitor-identity-and-topology.md) and [unified `rules/*.toml` window rules & transparency](docs/proposals/window-rules-and-transparency.md), as well as an upcoming cleanup of theme-to-decoration assignment.
 
-Scaling and peripheral shrinking happen purely in the `wgpu` transform pass—avoiding expensive client reflows—while normalized anchors let edge windows expand inward over neighbors without cursor oscillation. Floating, tiling, and experimental layouts all share this single contract.
+## Getting Started
 
-### 5. Layout-Aware Rune SSD
-Render Server-Side Decorations directly in **Rune**—full titlebars for floating windows, tab strips for stacked/tabbed containers, and 1px borders for tiling—automatically inheriting compositor transforms and semantic theme tokens.
+Prerequisites: Linux with a Vulkan render node, standard Wayland/DRM/PAM/PipeWire development libraries, and [mise](https://mise.jdx.dev/) (which installs the pinned Rust toolchain, `cargo-deny`, `typos`, Luau, and `luau-lsp`).
 
-### 6. Semantic Tokens & Parametric Roundness
-Drive the **Kylver shell** and window chrome from a single dark-first semantic token schema:
-
-- `surface.*`
-- `border.*`
-- `text.*`
-- `type.*`
-- `space.*`
-- `motion.*`
-
-A `0–200%` parametric roundness multiplier is enforced consistently via concentric inner-radius math and compositor-level `wgpu` SDF clipping.
-
-### 7. Zero-Bash Desktop Glue & Standard Packaging
-Replace shell-script desktop glue with:
-
-- A native Rust control daemon and CLI (`kylverctl`) using `zbus` for D-Bus and atomic TOML theme reloads.
-- Capability-gated **Luau** for user workflows and automation.
-- `systemd --user` for session and daemon supervision.
-- Standard distro packaging with immutable defaults in `/usr/share/` and user overrides strictly in `~/.config/`, eliminating configuration migration scripts.
-
-## High-Level Architecture
-
-```mermaid
-flowchart LR
-    Inputs["Wayland / DRM / Input (Smithay)"] --> Reducer["Pure Reducer\n(State, Action) -> (DesiredState, Effects[])"]
-    Luau["Sandboxed Luau\nLayout Plugins (WindowPose)"] --> Reducer
-    Control["kylverctl / D-Bus (zbus)\n& Atomic TOML Tokens"] --> Reducer
-    Shell["Kylver Shell Process (GPU-free)\nRune Instance + Atlas memfd Stream"] --> Pipeline
-
-    Reducer --> Effects["Async Rust Effect Host"]
-    Reducer --> Spring["Critically Damped\nSpring Reconciler"]
-
-    Spring --> Pipeline["Single-Pass GPU Pipeline\nash + wgpu-hal -> wgpu + Rune Renderer\n(Direct Scanout Bypass when Unobstructed)"]
-    Tokens["Semantic Tokens &\nParametric Roundness (SDF)"] --> Pipeline
-    Pipeline --> Output["Client Surfaces + Kylver Shell + Rune SSD"]
-```
-
-## Architecture Docs
-
-See [docs/architecture/](docs/architecture/README.md) for detailed design documents and research findings:
-
-- [Workspace Architecture & Crate Layering](docs/architecture/workspace.md)
-- [ADR-001: Process Boundary, In-Compositor SSD, and `kylver_shell_v1`](docs/architecture/decisions/adr-001-shell-boundary-and-protocol.md)
-- [Embedding Rune Out-of-Process in a Smithay Compositor: Findings & Optimization Roadmap](docs/architecture/decisions/poc-rune-out-of-process.md)
-
-## Session Lifecycle & Shell Ownership
-
-`kylver` supports two active shell ownership modes (plus `--no-shell` for headless/testing runs):
-
-| Mode | Trigger | How `kylver-shell` Connects & Recovers |
-| --- | --- | --- |
-| **`CompositorOwned`** (default) | `kylver`, `mise run dev`, `kylver --session --no-systemd` | The compositor spawns `kylver-shell` directly over a pre-authenticated `WAYLAND_SOCKET` pair and supervises crashes with bounded exponential backoff (`250ms` → `4s`, resetting after `30s` healthy uptime) and a `5`-crash / `60s` circuit breaker. Recover manually with `kylverctl shell restart`. |
-| **`ExternalSystemd`** | `kylver --external-shell` (used by `systemd/kylver.service`) | `systemd --user` owns `kylver-shell.service` alongside `kylver.service` under `kylver-session.target`. The compositor never spawns a shell child and authenticates incoming connections on `WAYLAND_DISPLAY` via `SO_PEERCRED` (matching UID + canonical `/proc/<pid>/exe`). Restart via `systemctl --user restart kylver-shell.service`. |
-
-### Login Entrypoint (`kylver --session`)
-
-`kylver --session` (invoked by `wayland-sessions/kylver.desktop` for GDM / SDDM / greetd or directly from a Linux TTY) bootstraps a complete login session:
-
-- When `systemd --user` and `kylver.service` are available, it imports login environment variables, starts `kylver-session.target`, and waits cleanly until session logout (`SIGTERM` / `kylver_shell_manager_v1.quit_session`).
-- When `systemd --user` is unavailable or `--no-systemd` is passed, it falls back seamlessly to standalone in-process `CompositorOwned` supervision with optional native XDG autostart (`--no-autostart` to disable) and `gnome-keyring-daemon` unlocking (`--no-keyring` to disable).
-
-## Diagnostics & Installation
+### Try it safely in a nested window
 
 ```bash
-# Run environment, asset, packaging, hardware/seat, systemd/D-Bus, and live IPC diagnostics
-kylverctl doctor           # human-readable report (--json for machine output, --strict to fail on warnings)
+# Install the pinned toolchain
+mise install
 
-# Manually reset the crash-loop circuit breaker and restart a compositor-owned kylver-shell
-kylverctl shell restart
+# Launch an isolated nested dev compositor window (with a terminal)
+# In nested mode, Alt works as Mod alongside Super (Alt+Shift+E quits)
+mise run dev
+```
 
-# Build and install locally into ~/.local and ~/.config/systemd/user (pure-Rust crates/xtask)
-mise run install-local     # supports --dry-run, --skip-build, --enable-systemd
-mise run uninstall-local   # reversible uninstall (--purge-config also removes ~/.config/kylver)
+### Install locally or build an Arch Linux package
 
-# Stage an FHS distribution install (e.g. Arch PKGBUILD $pkgdir)
+```bash
+# Build and install into ~/.local and ~/.config/systemd/user
+mise run install-local          # supports --dry-run, --skip-build, --enable-systemd
+mise run uninstall-local        # reversible (--purge-config also removes ~/.config/kylver)
+
+# Build a native Arch Linux package (or containerized via Docker/Podman)
+mise run pkg:arch
+mise run pkg:arch:container
+
+# Stage an FHS distro install (e.g. for custom packaging)
 mise run install-destdir -- --destdir /tmp/kylver-stage --prefix /usr
 ```
 
-## Default shortcuts
+### Start a login session & check health
 
-`Mod` is **Super**. The nested development backend also accepts **Alt** when the host
-owns Super. Write `Mod` in `~/.config/kylver/keybinds.toml`; overrides apply across layouts.
-`Mod+/` shows the shortcut list.
+Select **Kylver** in GDM / SDDM / greetd (`kylver.desktop`), or run `kylver --session` from a Linux TTY. When `systemd --user` is available, Kylver starts `kylver-session.target` (`kylver.service`, `kylver-shell.service`, and `xdg-desktop-portal-kylver.service`); otherwise it falls back cleanly to standalone supervision (`--no-systemd`).
 
-Master, dwindle, floating and scroll share these shortcuts. Hold `Mod` for each:
+```bash
+# Verify binaries, Vulkan/seat readiness, systemd/D-Bus units, assets, and live IPC
+kylverctl doctor                # --json for scripts, --strict to fail on warnings
+
+# Restart a compositor-owned shell (in systemd mode, use systemctl --user restart kylver-shell)
+kylverctl shell restart
+```
+
+## Default Shortcuts
+
+`Mod` is **Super** (the nested dev backend also accepts **Alt** when your host owns Super). Customize shortcuts in Settings (`Mod+,`) or `~/.config/kylver/keybinds.toml`. Press `Mod+/` at any time for the in-desktop shortcut list.
+
+Hold `Mod` unless noted:
 
 | Action | Keys |
 | --- | --- |
-| Terminal / launcher | Enter / Space |
-| Close | W or Q |
-| Focus / move tiled window or column | Arrows / Shift+Arrows |
-| Float / fullscreen | T / F |
-| Resize width / height | − or = / Shift+− or Shift+= (Ctrl triples the step) |
-| Move / resize with the mouse | Left drag / right drag |
-| Cycle layout / open overview | L / O |
-| Cycle windows | Backspace (Shift reverses) |
-| Next / previous workspace | Tab / Shift+Tab |
-| Return to last workspace | Ctrl+Tab |
-| Switch workspace / send window | 1–0 / Shift+1–0 |
-| Settings / emoji | Comma / Period |
-| Clipboard / record | Shift+V / Shift+R |
+| Terminal / Launcher | `Enter` / `Space` |
+| Global Overview / Stash window | `O` / `S` |
+| Close window | `W` or `Q` |
+| Focus / move tiled window or column | `Arrows` / `Shift+Arrows` |
+| Float / Fullscreen | `T` (or `V`) / `F` |
+| Resize width / height | `-` or `=` / `Shift+-` or `Shift+=` (`Ctrl` triples step) |
+| Move / resize with mouse | `Left drag` / `Right drag` |
+| Cycle layout / cycle windows | `L` / `Backspace` (`Shift` reverses) |
+| Next / previous / last workspace | `Tab` / `Shift+Tab` / `Ctrl+Tab` |
+| Switch workspace / send window | `1–0` / `Shift+1–0` |
+| HDR quick popover / toggle output HDR | `H` / `Ctrl+Shift+H` |
+| Settings / Emoji picker | `,` / `.` |
+| Theme picker / Wallpaper picker | `Shift+T` / `Shift+W` |
+| Screenshot overlay / Toggle recording | `Print` (or `Shift+S`) / `Shift+R` |
+| Clipboard history / Power menu | `Shift+V` / `Shift+P` |
+| Lock session / Quit session | `Esc` / `Shift+E` |
 
-On scroll, `Mod+G` toggles column tabs, `Mod+R` cycles widths, `Mod+Ctrl+M`
-maximizes a column, and `Mod+[` / `Mod+]` move windows into or out of adjacent
-columns. `Mod+Ctrl+1–0` sends a whole column to a workspace.
-In the launcher, `Ctrl+1–9` opens pinned items.
+On the **`scroll`** layout: `Mod+G` toggles column tabs, `Mod+R` cycles preset widths, `Mod+Ctrl+M` maximizes a column, `Mod+[` / `Mod+]` move windows into or out of adjacent columns, and `Mod+Ctrl+1–0` moves a whole column to a workspace. In the launcher, `Ctrl+1–9` opens pinned items.
 
-## Development
+## Customization
 
-Tooling and quality checks are managed with [mise](https://mise.jdx.dev/):
+- **Settings UI (`Mod+,`):** Configure themes, roundness, bar layout, keybinds, displays/HDR, audio, network, Bluetooth, power/lock, startup apps, extension settings, and `kylver-sync` targets.
+- **Files:** User overrides live in `~/.config/kylver/` (`theme.toml`, `shell.toml`, `keybinds.toml`, `hdr.toml`, `sync.toml`, `monitors.toml`, `input.toml`, plus custom Luau plugins under `layouts/`, `decorations/`, `extensions/`, `workflows/`, `sync/`). Editing any bundled `.luau` script from Settings safely copies it into `~/.config/kylver/` first.
+- **CLI (`kylverctl`):** Control layouts, workspaces, stashed windows, themes, external sync previews/reverts, captures, and diagnostics from scripts or your terminal.
+
+## Development & Architecture
 
 ```bash
-# Install the pinned toolchain, including Luau and luau-lsp
-mise install
-
-# Run all local pre-push checks (fmt, compile, clippy, doc, headless test, deny, typos, luau-check)
+# Run all pre-push quality gates (fmt, compile, clippy, doc, headless test, deny, typos, luau-check)
 mise run check
-
-# Launch an isolated nested dev compositor window (with terminal auto-spawned)
-# Alt+Return (terminal), Alt+Slash (shortcuts), Alt+Shift+E (quit)
-mise run dev
 
 # Run headless Wayland compositor integration tests (never touches host display)
 mise run test-compositor
 
-# Individual checks
-mise run fmt
-mise run compile
-mise run clippy
-mise run test
-mise run deny
-mise run typos
-mise run luau-check
+# Run the offline Rune shell/bar/widget development harness
+mise run harness
 
-# Build all release binaries (kylver, kylver-shell, kylver-settings, kylverctl)
+# Build release binaries (kylver, kylver-portal, kylver-shell, kylver-settings, kylverctl)
 mise run build
 ```
 
-`luau-check` compiles the bundled plugins and runs `luau-lsp analyze` with
-each plugin family's host definitions from `types/`. The standalone
-`luau-analyze` CLI cannot load these definitions. `luau-lsp.json` makes
-imports from `init.luau` resolve inside the plugin directory, as they do
-in Kylver's sandbox.
-
-### Nested compositor benchmark
-
-The nested backend wakes on host input, Wayland connections (including sandbox
-listeners) and requests, control connections, XWayland and shutdown signals. It
-flushes protocol replies before acquiring a surface texture. The 16 ms frame clock
-paces drawing and frame callbacks; the 4 ms fallback for in-flight control requests
-only shortens the wait for services. Each turn accepts at most 32 connections per
-main listener. The Wayland library drains already-connected clients in a single
-dispatch call, so an unbounded request stream or blocking GPU work can still delay
-the next turn.
-
-```bash
-mise run bench-compositors -- --runs 4 --json target/compositor-samples.json
-```
-
-Requires Linux, Python 3, Sway, niri, Hyprland (Lua configuration) and a GPU render
-node (`--device /dev/dri/renderD128` by default). The runner creates private homes,
-Wayland sockets and disconnected D-Bus addresses. Headless Sway hosts niri, which
-provides the `xdg_wm_base` version required by Hyprland. Each pair runs release
-Kylver and installed Hyprland sequentially, reversing order every pair. Both use
-Master, no desktop shell or X11 clients, and a verified 1280×720 60 Hz output.
-
-The table shows pooled medians and nearest-rank p95 for the client timings. Each run measures:
-
-- Startup through a client registry and output check, then compositor-only idle CPU
-  (100% = one core, two seconds after one second settling) and proportional memory (PSS).
-- 100 sequential Wayland sync round trips and 120 full-damage 640×360 shared-memory
-  commits to frame callback, after 30 warmups.
-- 30 cycles opening a second toplevel alongside the first, 225 ms apart. Initial
-  configure and first callback are timed from creation. The client targets close
-  at 125 ms and synchronizes before the next cycle.
-
-Frame callbacks signal when the client may draw again. They do not measure presentation
-or input-to-photon latency. The nested event loops and host pacing affect these numbers;
-use them for nested comparisons, not bare-metal DRM performance.
+- [Architecture Overview & Reading Guide](docs/architecture/README.md)
+- [Workspace & Crate Layering](docs/architecture/workspace.md)
+- [Compositor, Elm Core & GPU Pipeline](docs/architecture/compositor-and-rendering.md)
+- [Out-of-Process Shell, Settings App & Protocols](docs/architecture/shell-and-protocols.md)
+- [Semantic Tokens, External Sync & Luau Platform](docs/architecture/theming-and-plugins.md)
+- [Session Lifecycle, Security, Portals & Packaging](docs/architecture/session-and-portals.md)
 
 ## License
 
-Kylver is licensed under the [MIT License](LICENSE). See
-[third-party notices](THIRD_PARTY_LICENSES.md) for bundled assets, embedded
-fonts and vendored dependencies.
+Kylver is licensed under the [MIT License](LICENSE). See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for bundled assets, embedded fonts, and vendored dependencies.
