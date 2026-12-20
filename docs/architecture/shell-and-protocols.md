@@ -15,7 +15,7 @@ flowchart LR
         SetUI["15-Page Control Center\n(CpuPanelRuntime)"] --> Ring2["ShmRingWriter\n(memfd: Instance[] + dirty R8 atlas)"]
     end
 
-    SetUI <-->|"\"settings\" IPC bridge\n(zero duplicate daemons)"| Svc
+    SetUI <-->|"settings IPC bridge\n(zero duplicate daemons)"| Svc
     Ring1 -->|"kylver_shell_v1 (v7, privileged)"| Comp["kylver Compositor\n(MemfdPanelHost -> single-pass wgpu)"]
     Ring2 -->|"kylver_rune_surface_v1 (v2, unprivileged)"| Comp
 ```
