@@ -26,10 +26,6 @@ pub const fn unpack_u64(lo: u32, hi: u32) -> u64 {
 /// Client-side `kylver_shell_v1` and `kylver_rune_surface_v1` Wayland protocol bindings generated
 /// from `protocols/kylver-shell-v1.xml` and `protocols/kylver-rune-surface-v1.xml`.
 #[cfg(feature = "client")]
-#[expect(
-    missing_docs,
-    reason = "wayland-scanner generated protocol bindings omit docs on internal statics and enums"
-)]
 pub mod client {
     use wayland_client;
     use wayland_client::protocol::*;
@@ -62,10 +58,6 @@ pub mod client {
 /// Server-side `kylver_shell_v1` and `kylver_rune_surface_v1` Wayland protocol bindings generated
 /// from `protocols/kylver-shell-v1.xml` and `protocols/kylver-rune-surface-v1.xml`.
 #[cfg(feature = "server")]
-#[expect(
-    missing_docs,
-    reason = "wayland-scanner generated protocol bindings omit docs on internal statics and enums"
-)]
 pub mod server {
     use wayland_server;
     use wayland_server::protocol::*;
@@ -98,10 +90,6 @@ pub mod server {
 /// Server-only `frog_color_management_v1` compatibility bindings generated from
 /// `protocols/frog-color-management-v1.xml`.
 #[cfg(feature = "server")]
-#[expect(
-    missing_docs,
-    reason = "wayland-scanner generated protocol bindings omit docs on internal statics and enums"
-)]
 pub mod frog_color_management {
     use wayland_server;
     use wayland_server::protocol::*;
