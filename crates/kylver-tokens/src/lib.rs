@@ -6,6 +6,7 @@
 pub mod ansi;
 pub mod color;
 pub mod error;
+pub mod hdr;
 pub mod input;
 pub mod loader;
 pub mod paths;
@@ -17,6 +18,7 @@ pub mod wallpaper;
 pub use ansi::AnsiPalette;
 pub use color::{LIGHT_LUMINANCE_THRESHOLD, Rgba};
 pub use error::TokenError;
+pub use hdr::*;
 pub use input::{
     AccelProfile, ClickMethod, CursorConfig, CursorConfigOverride, DEFAULT_ACCEL_SPEED,
     DEFAULT_CURSOR_SIZE, DEFAULT_OVERVIEW_SWIPE_FINGERS, DEFAULT_REPEAT_DELAY_MS,

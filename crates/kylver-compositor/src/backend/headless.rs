@@ -1130,6 +1130,9 @@ mod tests {
                 enabled: Some(false),
                 vrr: None,
                 tearing: None,
+                hdr: None,
+                confirm: false,
+                suppress_confirm_popover: false,
             },
         }
     }

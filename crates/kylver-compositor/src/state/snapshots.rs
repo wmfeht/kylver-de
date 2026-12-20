@@ -201,6 +201,7 @@ impl KylverState {
                     geometry,
                     stashed: win_state.stashed,
                     suspend_state: win_state.stash_suspend_state.as_str().to_owned(),
+                    ..WindowSummary::default()
                 })
             })
             .collect()

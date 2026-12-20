@@ -98,6 +98,9 @@ impl MonitorSubcommand {
                 enabled: None,
                 vrr: *vrr,
                 tearing: *tearing,
+                hdr: None,
+                confirm: false,
+                suppress_confirm_popover: false,
             },
         };
         ControlRequest::Monitor { command }

@@ -22,6 +22,7 @@ pub(super) fn handle(state: &mut KylverState, command: MonitorCommand) -> Contro
             enabled,
             vrr,
             tearing,
+            ..
         } => match state.apply_monitor_set(
             &name,
             width,
@@ -39,6 +40,9 @@ pub(super) fn handle(state: &mut KylverState, command: MonitorCommand) -> Contro
             Ok(updated) => monitor_updated(updated),
             Err(err) => ControlResponse::err(err),
         },
+        MonitorCommand::Confirm { .. } | MonitorCommand::Revert { .. } => {
+            ControlResponse::err("HDR monitor confirmation is not yet implemented")
+        }
     }
 }
 

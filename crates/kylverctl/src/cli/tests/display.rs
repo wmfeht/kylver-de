@@ -157,6 +157,9 @@ fn monitor_geometry_scale_and_tearing() {
                 enabled: None,
                 vrr: None,
                 tearing: Some(TearingPolicy::Fullscreen),
+                hdr: None,
+                confirm: false,
+                suppress_confirm_popover: false,
             },
         },
     );
@@ -191,6 +194,9 @@ fn monitor_vrr_modes() {
                     enabled: None,
                     vrr: Some(mode),
                     tearing: None,
+                    hdr: None,
+                    confirm: false,
+                    suppress_confirm_popover: false,
                 },
             },
         );

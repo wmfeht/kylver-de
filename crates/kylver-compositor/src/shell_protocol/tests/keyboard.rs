@@ -97,7 +97,7 @@ fn manager_v5_keyboard_layout_switching_and_snapshot_broadcast() {
         (&conn, &mut queue, &mut client),
         4,
     );
-    assert_eq!(client.advertised_version, Some(6));
+    assert_eq!(client.advertised_version, Some(7));
     let mgr = client.manager.clone().expect("v5 manager bound");
 
     let initial = client.snapshots.last().expect("initial snapshot");

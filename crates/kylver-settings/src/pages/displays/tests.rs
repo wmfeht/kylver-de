@@ -56,6 +56,7 @@ fn make_output(
         vrr_active: false,
         tearing: TearingPolicy::Off,
         async_flip_capable: false,
+        ..OutputSummary::default()
     }
 }
 

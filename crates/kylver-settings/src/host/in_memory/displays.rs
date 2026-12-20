@@ -31,6 +31,7 @@ pub(in crate::host) fn apply_monitor_command(
             enabled,
             vrr,
             tearing,
+            ..
         } => {
             let out = editable_output(outputs, name.trim(), enabled)?;
             out.width = width.unwrap_or(out.width);
@@ -54,6 +55,9 @@ pub(in crate::host) fn apply_monitor_command(
             update_vrr(out);
             out.tearing = tearing.unwrap_or(out.tearing);
             Ok(out.clone())
+        }
+        MonitorCommand::Confirm { name } | MonitorCommand::Revert { name } => {
+            get_output(outputs, Some(name.as_str()))
         }
     }
 }

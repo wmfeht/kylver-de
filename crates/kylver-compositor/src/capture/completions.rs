@@ -52,6 +52,7 @@ impl CaptureManager {
                 self.last_screenshot_path = Some(path.clone());
                 Some(CaptureEventPayload::ScreenshotSaved {
                     path,
+                    hdr_path: None,
                     width,
                     height,
                     copied_to_clipboard,
