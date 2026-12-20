@@ -323,13 +323,21 @@ fn render_slot_composited_with_fallback(
                 error = %err,
                 "failed to render DRM CPU-fallback frame"
             );
-            slot.needs_redraw = slot.hdr_needs_modeset_commit;
-            if slot.first_frame || slot.hdr_needs_modeset_commit {
-                slot.busy_retry_at = Some(Instant::now() + HDR_MODESET_RETRY_BACKOFF);
-            }
+            schedule_modeset_retry_if_armed(slot, rt.session_active);
         }
     }
     need_gpu_lost_recovery
+}
+
+fn schedule_modeset_retry_if_armed(slot: &mut DrmOutputSlot, session_active: bool) {
+    slot.needs_redraw = slot.hdr_needs_modeset_commit;
+    if session_active
+        && !slot.kms_error_escalation.is_exhausted()
+        && (slot.first_frame || slot.hdr_needs_modeset_commit)
+        && slot.busy_retry_at.is_none()
+    {
+        slot.busy_retry_at = Some(Instant::now() + HDR_MODESET_RETRY_BACKOFF);
+    }
 }
 
 fn try_dmabuf_composited_path(
@@ -370,6 +378,14 @@ fn try_dmabuf_composited_path(
             slot.needs_redraw = true;
             (true, false)
         }
+        Err(CompositedFrameError::Inactive) => {
+            debug!(
+                output_id = ?slot.output_id,
+                connector = %slot.name,
+                "DRM device inactive during composited commit; skipping retry and escalation"
+            );
+            (true, false)
+        }
         Err(CompositedFrameError::RetryLater(reason)) => {
             warn!(
                 output_id = ?slot.output_id,
@@ -377,10 +393,7 @@ fn try_dmabuf_composited_path(
                 reason = %reason,
                 "failed to render composited DRM DMA-BUF frame"
             );
-            slot.needs_redraw = slot.hdr_needs_modeset_commit;
-            if slot.first_frame || slot.hdr_needs_modeset_commit {
-                slot.busy_retry_at = Some(Instant::now() + HDR_MODESET_RETRY_BACKOFF);
-            }
+            schedule_modeset_retry_if_armed(slot, rt.session_active);
             (true, false)
         }
     }

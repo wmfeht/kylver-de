@@ -547,32 +547,518 @@ fn keyboard_led_tracker_flushes_reapplies_on_resume_and_removes_devices() {
     );
 }
 
+mod idle_fixture {
+    use std::{os::unix::net::UnixStream, sync::Arc};
+
+    use kylver_core::Size;
+    use smithay::reexports::wayland_server::Display;
+    use wayland_client::{
+        Connection, Dispatch, EventQueue, QueueHandle,
+        protocol::{wl_registry, wl_seat},
+    };
+    use wayland_protocols::ext::idle_notify::v1::client::{
+        ext_idle_notification_v1::{self, ExtIdleNotificationV1},
+        ext_idle_notifier_v1::ExtIdleNotifierV1,
+    };
+
+    use crate::state::{ClientState, KylverState};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum IdleEv {
+        Idled,
+        Resumed,
+    }
+
+    #[derive(Default)]
+    struct ClientData {
+        seat: Option<wl_seat::WlSeat>,
+        notifier: Option<ExtIdleNotifierV1>,
+        events: Vec<IdleEv>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for ClientData {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            (): &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_seat" => state.seat = Some(registry.bind(name, version.min(7), qh, ())),
+                    "ext_idle_notifier_v1" => {
+                        state.notifier = Some(registry.bind(name, version.min(2), qh, ()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    impl Dispatch<wl_seat::WlSeat, ()> for ClientData {
+        fn event(
+            _: &mut Self,
+            _: &wl_seat::WlSeat,
+            _: wl_seat::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<ExtIdleNotifierV1, ()> for ClientData {
+        fn event(
+            _: &mut Self,
+            _: &ExtIdleNotifierV1,
+            _: <ExtIdleNotifierV1 as wayland_client::Proxy>::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<ExtIdleNotificationV1, ()> for ClientData {
+        fn event(
+            state: &mut Self,
+            _: &ExtIdleNotificationV1,
+            event: ext_idle_notification_v1::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                ext_idle_notification_v1::Event::Idled => state.events.push(IdleEv::Idled),
+                ext_idle_notification_v1::Event::Resumed => state.events.push(IdleEv::Resumed),
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) struct IdleFixture {
+        pub(super) display: Display<KylverState>,
+        pub(super) state: KylverState,
+        _server_client: smithay::reexports::wayland_server::Client,
+        conn: Connection,
+        queue: EventQueue<ClientData>,
+        data: ClientData,
+        _notif: ExtIdleNotificationV1,
+    }
+
+    impl IdleFixture {
+        pub(super) fn new(label: &str) -> Self {
+            let mut display: Display<KylverState> = Display::new().expect("display");
+            let mut state = KylverState::new(
+                display.handle(),
+                label.to_owned(),
+                Size::new(800, 600),
+                true,
+                None,
+                None,
+                None,
+            )
+            .expect("init KylverState");
+            state.headless_mode = true;
+            let (srv, cli) = UnixStream::pair().expect("socketpair");
+            let server_client = display
+                .handle()
+                .insert_client(srv, Arc::new(ClientState::default()))
+                .expect("insert client");
+            let conn = Connection::from_socket(cli).expect("client connection");
+            let mut queue = conn.new_event_queue::<ClientData>();
+            let qh = queue.handle();
+            let mut data = ClientData::default();
+            let _registry = conn.display().get_registry(&qh, ());
+            pump_io(&mut display, &mut state, &conn, &mut queue, &mut data);
+            let seat = data.seat.clone().expect("wl_seat bound");
+            let notifier = data.notifier.clone().expect("ext_idle_notifier_v1 bound");
+            let notif = notifier.get_input_idle_notification(1_000, &seat, &qh, ());
+            pump_io(&mut display, &mut state, &conn, &mut queue, &mut data);
+            Self {
+                display,
+                state,
+                _server_client: server_client,
+                conn,
+                queue,
+                data,
+                _notif: notif,
+            }
+        }
+
+        pub(super) fn pump(&mut self) {
+            pump_io(
+                &mut self.display,
+                &mut self.state,
+                &self.conn,
+                &mut self.queue,
+                &mut self.data,
+            );
+        }
+
+        pub(super) fn take_events(&mut self) -> Vec<IdleEv> {
+            self.pump();
+            std::mem::take(&mut self.data.events)
+        }
+    }
+
+    fn pump_io(
+        display: &mut Display<KylverState>,
+        state: &mut KylverState,
+        conn: &Connection,
+        queue: &mut EventQueue<ClientData>,
+        data: &mut ClientData,
+    ) {
+        for _ in 0..3 {
+            let _ = conn.flush();
+            let _ = display.dispatch_clients(state);
+            let _ = display.flush_clients();
+            let _ = queue.dispatch_pending(data);
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            let _ = queue.dispatch_pending(data);
+        }
+    }
+}
+
 #[test]
-fn sleep_resume_and_reconcile_dpms_sync_policies_cover_all_combinations() {
+fn kms_error_escalation_handles_sdr_hdr_budget_reset_and_inactive_skip() {
+    use std::io;
+
+    use smithay::backend::drm::DrmError;
+
+    let t0 = Instant::now();
+
+    // Inactive error classification recognizes DeviceInactive, EACCES, and PermissionDenied only.
+    let eacces = io::Error::from_raw_os_error(13);
+    let perm = io::Error::new(io::ErrorKind::PermissionDenied, "denied");
+    let ebusy = io::Error::from_raw_os_error(16);
+    let einval = io::Error::from_raw_os_error(22);
+    assert!(is_io_error_inactive(&eacces));
+    assert!(is_io_error_inactive(&perm));
+    assert!(!is_io_error_inactive(&ebusy));
+    assert!(!is_io_error_inactive(&einval));
+    assert!(is_drm_error_inactive(&DrmError::DeviceInactive));
+    assert!(!is_drm_error_inactive(&DrmError::TestFailed(test_crtc(1))));
+
+    // Inactive session or DeviceInactive/EACCES skips escalation without mutating flags.
+    let mut esc = KmsErrorEscalationState::new();
+    let (mut first, mut hdr_modeset, mut redraw, mut retry_at) = (false, false, false, None);
+    assert!(!escalate_modeset_flags_after_kms_error(
+        &mut esc,
+        KmsModesetEscalationTarget {
+            hdr_enabled: true,
+            first_frame: &mut first,
+            hdr_needs_modeset_commit: &mut hdr_modeset,
+            needs_redraw: &mut redraw,
+            busy_retry_at: &mut retry_at,
+        },
+        false,
+        false,
+        t0,
+    ));
+    assert!(!escalate_modeset_flags_after_kms_error(
+        &mut esc,
+        KmsModesetEscalationTarget {
+            hdr_enabled: true,
+            first_frame: &mut first,
+            hdr_needs_modeset_commit: &mut hdr_modeset,
+            needs_redraw: &mut redraw,
+            busy_retry_at: &mut retry_at,
+        },
+        true,
+        true,
+        t0,
+    ));
     assert_eq!(
         (
-            should_reconcile_and_restore_on_sleep_resume(false, false),
-            should_reconcile_and_restore_on_sleep_resume(false, true),
-            should_reconcile_and_restore_on_sleep_resume(true, false),
-            should_reconcile_and_restore_on_sleep_resume(true, true),
+            first,
+            hdr_modeset,
+            retry_at,
+            esc.attempts(),
+            esc.is_exhausted()
         ),
-        (false, false, false, true)
+        (false, false, None, 0, false)
     );
 
-    let cases = [
-        (false, false, false, false),
-        (false, true, false, false),
-        (true, false, false, false),
-        (true, true, true, false),
-        (true, true, false, true),
-    ];
-    for (activated, any_active, core_on, expected) in cases {
+    // SDR escalation sets first_frame only, applies exponential backoff, exhausts, then resets.
+    let expected_ms = [100_u64, 200, 400];
+    assert_eq!(MAX_KMS_ERROR_ESCALATIONS as usize, expected_ms.len());
+    for (idx, ms) in expected_ms.iter().enumerate() {
+        let now = t0 + Duration::from_millis(idx as u64);
+        assert!(escalate_modeset_flags_after_kms_error(
+            &mut esc,
+            KmsModesetEscalationTarget {
+                hdr_enabled: false,
+                first_frame: &mut first,
+                hdr_needs_modeset_commit: &mut hdr_modeset,
+                needs_redraw: &mut redraw,
+                busy_retry_at: &mut retry_at,
+            },
+            true,
+            false,
+            now,
+        ));
+        assert!(first);
+        assert!(!hdr_modeset);
+        assert!(!esc.is_hdr_recovery_pending());
+        assert_eq!(retry_at, Some(now + Duration::from_millis(*ms)));
         assert_eq!(
-            should_sync_core_dpms_on_after_reconcile(activated, any_active, core_on),
-            expected,
-            "activated={activated} any_active={any_active} core_on={core_on}"
+            retry_at.expect("retry deadline").duration_since(now),
+            HDR_MODESET_RETRY_BACKOFF.saturating_mul(1_u32 << idx)
         );
     }
+    redraw = true;
+    assert!(!escalate_modeset_flags_after_kms_error(
+        &mut esc,
+        KmsModesetEscalationTarget {
+            hdr_enabled: false,
+            first_frame: &mut first,
+            hdr_needs_modeset_commit: &mut hdr_modeset,
+            needs_redraw: &mut redraw,
+            busy_retry_at: &mut retry_at,
+        },
+        true,
+        false,
+        t0 + Duration::from_secs(1),
+    ));
+    assert_eq!(
+        (first, hdr_modeset, redraw, retry_at, esc.is_exhausted()),
+        (false, false, false, None, true)
+    );
+
+    // Reset (on VBlank/resume/DPMS wake) restores budget cleanly; HDR sets hdr_needs_modeset_commit
+    // and clears it once exhausted.
+    esc.reset();
+    assert_eq!(
+        (
+            esc.attempts(),
+            esc.is_exhausted(),
+            esc.is_hdr_recovery_pending()
+        ),
+        (0, false, false)
+    );
+    for _ in 0..MAX_KMS_ERROR_ESCALATIONS {
+        assert!(escalate_modeset_flags_after_kms_error(
+            &mut esc,
+            KmsModesetEscalationTarget {
+                hdr_enabled: true,
+                first_frame: &mut first,
+                hdr_needs_modeset_commit: &mut hdr_modeset,
+                needs_redraw: &mut redraw,
+                busy_retry_at: &mut retry_at,
+            },
+            true,
+            false,
+            t0,
+        ));
+        assert_eq!(
+            (first, hdr_modeset, esc.is_hdr_recovery_pending()),
+            (true, true, true)
+        );
+    }
+    redraw = true;
+    assert!(!escalate_modeset_flags_after_kms_error(
+        &mut esc,
+        KmsModesetEscalationTarget {
+            hdr_enabled: true,
+            first_frame: &mut first,
+            hdr_needs_modeset_commit: &mut hdr_modeset,
+            needs_redraw: &mut redraw,
+            busy_retry_at: &mut retry_at,
+        },
+        true,
+        false,
+        t0 + Duration::from_secs(2),
+    ));
+    assert_eq!(
+        (
+            first,
+            hdr_modeset,
+            redraw,
+            retry_at,
+            esc.is_exhausted(),
+            esc.is_hdr_recovery_pending()
+        ),
+        (false, false, false, None, true, false)
+    );
+}
+
+#[test]
+fn swallowed_wake_keystroke_notifies_idle_monitors_via_wayland_resumed() {
+    use idle_fixture::{IdleEv, IdleFixture};
+
+    let mut fixture = IdleFixture::new("kylver-drm-swallow-wake-test");
+    let t_idle = Instant::now() + Duration::from_secs(5);
+    fixture.state.poll_idle_notifications(t_idle);
+    assert_eq!(fixture.take_events(), vec![IdleEv::Idled]);
+
+    // A swallowed release or non-waking event must not emit a spurious Resumed.
+    finalize_swallowed_wake_input(&mut fixture.state, false, t_idle + Duration::from_secs(1));
+    assert!(fixture.take_events().is_empty());
+
+    // A swallowed first wake keystroke that woke DPMS must reset idle timers and emit Resumed.
+    finalize_swallowed_wake_input(&mut fixture.state, true, t_idle + Duration::from_secs(2));
+    assert_eq!(fixture.take_events(), vec![IdleEv::Resumed]);
+}
+
+#[test]
+fn lid_open_empty_output_reprobe_triggers_once_per_cooldown_and_notifies_activity() {
+    use crate::dpms::InputWakeKind;
+    use idle_fixture::{IdleEv, IdleFixture};
+
+    let mut fixture = IdleFixture::new("kylver-drm-lid-open-reprobe-test");
+    let t0 = Instant::now();
+    let t_idle = t0 + Duration::from_secs(5);
+    fixture.state.poll_idle_notifications(t_idle);
+    assert_eq!(fixture.take_events(), vec![IdleEv::Idled]);
+
+    let mut last_probe = None;
+    let mut probe_count = 0_u32;
+
+    // Inactive session skips both reprobe and activity notification.
+    assert!(!apply_lid_opened_empty_output_recovery(
+        &mut fixture.state,
+        false,
+        true,
+        &mut last_probe,
+        t_idle,
+        || probe_count += 1,
+    ));
+    assert_eq!((probe_count, last_probe), (0, None));
+    assert!(fixture.take_events().is_empty());
+
+    // Non-empty outputs skip reprobe while still notifying activity on lid open.
+    assert!(!apply_lid_opened_empty_output_recovery(
+        &mut fixture.state,
+        true,
+        false,
+        &mut last_probe,
+        t_idle + Duration::from_millis(10),
+        || probe_count += 1,
+    ));
+    assert_eq!((probe_count, last_probe), (0, None));
+    assert_eq!(fixture.take_events(), vec![IdleEv::Resumed]);
+
+    // Idle again, then trigger LidOpen with empty outputs: reprobe runs and emits Resumed.
+    let t_idle2 = t_idle + Duration::from_secs(5);
+    fixture.state.poll_idle_notifications(t_idle2);
+    assert_eq!(fixture.take_events(), vec![IdleEv::Idled]);
+    let t_open = t_idle2 + Duration::from_secs(1);
+    assert!(apply_lid_opened_empty_output_recovery(
+        &mut fixture.state,
+        true,
+        true,
+        &mut last_probe,
+        t_open,
+        || probe_count += 1,
+    ));
+    assert_eq!((probe_count, last_probe), (1, Some(t_open)));
+    assert_eq!(fixture.take_events(), vec![IdleEv::Resumed]);
+
+    // Inside cooldown, reprobe is suppressed; at cooldown boundary, it runs again.
+    let before = t_open + EMPTY_OUTPUT_REPROBE_COOLDOWN - Duration::from_millis(1);
+    let at = t_open + EMPTY_OUTPUT_REPROBE_COOLDOWN;
+    assert!(!maybe_run_empty_output_reprobe(
+        true,
+        true,
+        InputWakeKind::LidOpen,
+        &mut last_probe,
+        before,
+        || probe_count += 1,
+    ));
+    assert_eq!(probe_count, 1);
+    assert!(maybe_run_empty_output_reprobe(
+        true,
+        true,
+        InputWakeKind::LidOpen,
+        &mut last_probe,
+        at,
+        || probe_count += 1,
+    ));
+    assert_eq!((probe_count, last_probe), (2, Some(at)));
+}
+
+#[test]
+fn sleep_resume_and_lid_close_preserve_dpms_off_without_desync() {
+    use idle_fixture::{IdleEv, IdleFixture};
+    use kylver_core::{Action, DpmsMode, LidCloseAction};
+
+    let mut fixture = IdleFixture::new("kylver-drm-resume-dpms-test");
+    let t_idle = Instant::now() + Duration::from_secs(5);
+    fixture.state.poll_idle_notifications(t_idle);
+    assert_eq!(fixture.take_events(), vec![IdleEv::Idled]);
+
+    // Simulate single-panel lid close (LockOnly / LockAndSuspend) having turned core DPMS off.
+    fixture.state.dispatch(Action::SetDpms(DpmsMode::Off));
+    let _ = fixture.state.take_pending_dpms_apply();
+    let mut last_core_dpms_on = false;
+
+    let preserve = apply_sleep_resume_dpms_state(
+        &mut fixture.state,
+        &mut last_core_dpms_on,
+        SleepResumeDpmsInput {
+            lid_closed: true,
+            lid_close_action: LidCloseAction::LockOnly,
+            has_external_display: false,
+            lid_turned_dpms_off: true,
+        },
+        t_idle + Duration::from_secs(1),
+    );
+    assert!(preserve);
+    assert!(!fixture.state.core.is_dpms_on());
+    assert!(!last_core_dpms_on);
+    assert!(should_keep_slot_off_on_resume(preserve, false, "eDP-1"));
+    assert!(fixture.take_events().is_empty());
+
+    // Spurious s2idle wake while lid stays closed and DPMS is already off preserves DPMS-off.
+    let preserve_spurious = apply_sleep_resume_dpms_state(
+        &mut fixture.state,
+        &mut last_core_dpms_on,
+        SleepResumeDpmsInput {
+            lid_closed: true,
+            lid_close_action: LidCloseAction::LockAndSuspend,
+            has_external_display: false,
+            lid_turned_dpms_off: false,
+        },
+        t_idle + Duration::from_secs(2),
+    );
+    assert!(preserve_spurious);
+    assert!(!fixture.state.core.is_dpms_on());
+    assert!(!last_core_dpms_on);
+    assert!(fixture.take_events().is_empty());
+
+    // Normal resume with lid open re-enables core DPMS, syncs last_core_dpms_on, and emits Resumed.
+    let preserve_open = apply_sleep_resume_dpms_state(
+        &mut fixture.state,
+        &mut last_core_dpms_on,
+        SleepResumeDpmsInput {
+            lid_closed: false,
+            lid_close_action: LidCloseAction::LockAndSuspend,
+            has_external_display: false,
+            lid_turned_dpms_off: false,
+        },
+        t_idle + Duration::from_secs(3),
+    );
+    assert!(!preserve_open);
+    assert!(fixture.state.core.is_dpms_on());
+    assert!(last_core_dpms_on);
+    assert!(!should_keep_slot_off_on_resume(
+        preserve_open,
+        false,
+        "eDP-1"
+    ));
+    assert!(should_keep_slot_off_on_resume(preserve_open, true, "eDP-1"));
+    assert!(!should_keep_slot_off_on_resume(preserve_open, true, "DP-1"));
+    assert_eq!(fixture.take_events(), vec![IdleEv::Resumed]);
 }
 
 #[test]

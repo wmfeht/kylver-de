@@ -42,19 +42,21 @@ use super::{
         OutputCursorMotionSnapshot, PointerMotionCommitContext, PointerMotionCommitPlan,
         atomic_cursor_has_pending_update, build_atomic_cursor_plane_state, classify_cursor_status,
         cursor_plane_origin, downgrade_cursor_transform_support, is_drm_error_busy,
-        is_io_error_busy, plan_hardware_cursor, plan_output_cursor_motion_commit,
-        select_cursor_owner_output_iter, should_use_cursor_plane_only_commit,
-        submit_drm_cursor_plane_move, sync_cursor_theme_for_generation,
+        is_drm_error_inactive, is_io_error_busy, is_io_error_inactive, plan_hardware_cursor,
+        plan_output_cursor_motion_commit, select_cursor_owner_output_iter,
+        should_use_cursor_plane_only_commit, submit_drm_cursor_plane_move,
+        sync_cursor_theme_for_generation,
     },
     cursor_sync::{CursorPackSpec, pack_rgba_to_argb8888_cursor, pointer_obstructed_above_windows},
     direct_scanout::{
         DrmAsyncFlipAttemptArgs, can_attempt_drm_async_flip, should_blacklist_async_flip_format,
     },
     dpms_lid::{
-        DrmPowerKeyAction, EMPTY_OUTPUT_REPROBE_COOLDOWN, classify_drm_power_key_action,
-        compute_drm_wait_timeout, compute_locked_frame_submitted, promote_locked_frame_on_vblank,
-        should_lock_on_vt_return, should_reconcile_and_restore_on_sleep_resume,
-        should_reprobe_empty_outputs_on_input, should_sync_core_dpms_on_after_reconcile,
+        DrmPowerKeyAction, EMPTY_OUTPUT_REPROBE_COOLDOWN, SleepResumeDpmsInput,
+        apply_lid_opened_empty_output_recovery, apply_sleep_resume_dpms_state,
+        classify_drm_power_key_action, compute_drm_wait_timeout, compute_locked_frame_submitted,
+        maybe_run_empty_output_reprobe, promote_locked_frame_on_vblank, should_lock_on_vt_return,
+        should_reprobe_empty_outputs_on_input,
     },
     explicit_sync::{
         collect_composited_explicit_sync_points, collect_inactive_workspace_explicit_sync_roots,
@@ -74,8 +76,10 @@ use super::{
         has_visible_pending_frame_callbacks_for_output, send_visible_frame_callbacks_for_output,
         surface_tree_has_frame_callbacks,
     },
+    hdr::HDR_MODESET_RETRY_BACKOFF,
     input::{
-        KeyboardLedDevice, KeyboardLedTracker, classify_drm_input_wake, led_state_to_libinput_leds,
+        KeyboardLedDevice, KeyboardLedTracker, classify_drm_input_wake,
+        finalize_swallowed_wake_input, led_state_to_libinput_leds,
     },
     modes::{
         DrmModeCandidate, ModeTimingSpec, build_mode_summaries, compute_mode_refresh_mhz,
@@ -87,11 +91,16 @@ use super::{
     },
     outputs_reconcile::{DisabledSlotReconcileAction, classify_disabled_slot_reconcile_action},
     planes::probe_plane_fb_damage_clips_prop,
-    runtime::{DrmAsyncFlipIdleCbState, DrmLoopReadiness, DrmWgpuMaintenance, LateLatchTimer},
+    runtime::{
+        DrmAsyncFlipIdleCbState, DrmLoopReadiness, DrmWgpuMaintenance, KmsErrorEscalationState,
+        KmsModesetEscalationTarget, LateLatchTimer, MAX_KMS_ERROR_ESCALATIONS,
+        escalate_modeset_flags_after_kms_error,
+    },
     scanout_eval::{
         MultiPlaneScanoutEvalInput, evaluate_drm_multi_plane_scanout,
         has_potential_direct_scanout_candidate_for_output,
     },
+    session_events::should_keep_slot_off_on_resume,
     transforms::{
         BufferHotspotTransform, LogicalPointTransform, PlaneTransformPlan,
         map_buffer_hotspot_for_transform, map_point_logical_to_physical,

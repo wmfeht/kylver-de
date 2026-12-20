@@ -17,7 +17,7 @@ use tracing::{debug, warn};
 use super::{
     DRM_EBUSY_RETRY_DELAY,
     buffers::CpuDumbSlot,
-    cursor_plan::is_drm_error_busy,
+    cursor_plan::{is_drm_error_busy, is_drm_error_inactive},
     explicit_sync::{
         attach_composited_release_syncs, collect_composited_explicit_sync_points_for_output,
         prepare_composited_acquire_waits, signal_all_client_releases,
@@ -313,11 +313,26 @@ fn submit_cpu_fallback_to_kms(
                 slot.needs_redraw = true;
                 return Ok(());
             }
+            Err(UnifiedModesetError::Inactive) => {
+                debug!(
+                    connector = %slot.name,
+                    "DRM CPU-fallback modeset commit skipped because device is inactive"
+                );
+                return Ok(());
+            }
             Err(UnifiedModesetError::Failed(msg)) => {
+                if !rt.session_active {
+                    return Ok(());
+                }
+                if slot.hdr_enabled && slot.kms_error_escalation.is_hdr_recovery_pending() {
+                    slot.escalate_modeset_after_kms_error(rt.session_active, false, Instant::now());
+                    return Err(GpuError::ScanoutTarget(msg));
+                }
                 if slot.hdr_enabled {
                     revert_slot_hdr_to_sdr_fail_closed(rt, slot);
                     return Ok(());
                 }
+                slot.escalate_modeset_after_kms_error(rt.session_active, false, Instant::now());
                 return Err(GpuError::ScanoutTarget(msg));
             }
         };
@@ -370,8 +385,15 @@ fn submit_cpu_fallback_to_kms(
             slot.needs_redraw = true;
             return Ok(());
         }
+        Err(err) if is_drm_error_inactive(&err) => {
+            debug!(
+                connector = %slot.name,
+                "DRM CPU-fallback commit skipped escalation because device is inactive"
+            );
+            return Ok(());
+        }
         Err(err) => {
-            slot.escalate_modeset_after_kms_error();
+            slot.escalate_modeset_after_kms_error(rt.session_active, false, Instant::now());
             return Err(GpuError::ScanoutTarget(format!(
                 "DRM commit/page_flip failed for CPU fallback: {err}"
             )));

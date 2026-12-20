@@ -27,7 +27,7 @@ use super::{
         ensure_slot_framebuffer, import_dmabuf_into_scanout_swapchain,
         restore_color_attachment_layout,
     },
-    cursor_plan::is_drm_error_busy,
+    cursor_plan::{is_drm_error_busy, is_drm_error_inactive},
     explicit_sync::{
         attach_release_sync_fd_to_clients, collect_composited_explicit_sync_points_for_output,
         prepare_composited_acquire_waits, signal_all_client_releases,
@@ -676,12 +676,24 @@ fn submit_and_finalize_dmabuf_slot(
                 slot.damage_tracker.invalidate_full();
                 return Err(CompositedFrameError::Busy);
             }
+            Err(UnifiedModesetError::Inactive) => {
+                slot.damage_tracker.invalidate_full();
+                return Err(CompositedFrameError::Inactive);
+            }
             Err(UnifiedModesetError::Failed(msg)) => {
                 slot.damage_tracker.invalidate_full();
+                if !rt.session_active {
+                    return Err(CompositedFrameError::Inactive);
+                }
+                if slot.hdr_enabled && slot.kms_error_escalation.is_hdr_recovery_pending() {
+                    slot.escalate_modeset_after_kms_error(rt.session_active, false, Instant::now());
+                    return Err(CompositedFrameError::RetryLater(msg));
+                }
                 if slot.hdr_enabled {
                     revert_slot_hdr_to_sdr_fail_closed(rt, slot);
                     return Err(CompositedFrameError::HdrRevertedToSdr);
                 }
+                slot.escalate_modeset_after_kms_error(rt.session_active, false, Instant::now());
                 return Err(CompositedFrameError::RetryLater(msg));
             }
         };
@@ -745,8 +757,9 @@ fn submit_and_finalize_dmabuf_slot(
             slot.damage_tracker.invalidate_full();
             match err {
                 super::hdr::commit::HdrPlaneCommitError::Busy => CompositedFrameError::Busy,
+                super::hdr::commit::HdrPlaneCommitError::Inactive => CompositedFrameError::Inactive,
                 super::hdr::commit::HdrPlaneCommitError::Failed(msg) => {
-                    slot.escalate_modeset_after_kms_error();
+                    slot.escalate_modeset_after_kms_error(rt.session_active, false, Instant::now());
                     CompositedFrameError::RetryLater(format!(
                         "DRM HDR commit failed for composited GBM frame: {msg}"
                     ))
@@ -760,8 +773,10 @@ fn submit_and_finalize_dmabuf_slot(
             slot.damage_tracker.invalidate_full();
             if is_drm_error_busy(&err) {
                 CompositedFrameError::Busy
+            } else if is_drm_error_inactive(&err) {
+                CompositedFrameError::Inactive
             } else {
-                slot.escalate_modeset_after_kms_error();
+                slot.escalate_modeset_after_kms_error(rt.session_active, false, Instant::now());
                 CompositedFrameError::RetryLater(format!(
                     "DRM commit/page_flip failed for composited GBM frame: {err}"
                 ))

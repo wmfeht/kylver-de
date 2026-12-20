@@ -15,7 +15,7 @@ use tracing::{debug, warn};
 
 use super::{
     cursor_hw::DrmHardwareCursor,
-    cursor_plan::is_drm_error_busy,
+    cursor_plan::{is_drm_error_busy, is_drm_error_inactive},
     hdr::commit::{HdrPlaneCommitError, submit_steady_state_hdr_planes},
     vrr::{
         DrmVrrController, PreparedVrrCommit, VrrPlaneSubmitOptions, plan_hdr_vrr_commit,
@@ -256,7 +256,10 @@ pub(super) fn queue_hdr_composited_planes<'a>(
         Err(err)
             if cursor_active
                 && !drm_surface.is_legacy()
-                && !matches!(err, HdrPlaneCommitError::Busy) =>
+                && !matches!(
+                    err,
+                    HdrPlaneCommitError::Busy | HdrPlaneCommitError::Inactive
+                ) =>
         {
             let downgraded = hw_cursor.handle_atomic_commit_error();
             if downgraded {
@@ -280,7 +283,10 @@ fn can_retry_without_atomic_cursor(
     drm_surface: &DrmSurface,
     err: &DrmError,
 ) -> bool {
-    cursor_active && !drm_surface.is_legacy() && !is_drm_error_busy(err)
+    cursor_active
+        && !drm_surface.is_legacy()
+        && !is_drm_error_busy(err)
+        && !is_drm_error_inactive(err)
 }
 
 fn log_atomic_cursor_fallback_error(downgraded_rotation: bool, err: &DrmError) {

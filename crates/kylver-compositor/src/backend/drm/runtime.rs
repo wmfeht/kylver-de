@@ -47,7 +47,7 @@ use super::{
     cursor_hw::DrmHardwareCursor,
     formats::ScanoutFormatSelection,
     gamma::DrmGammaController,
-    hdr::{DrmHdrController, validator::SharedDrmValidatorSnapshot},
+    hdr::{DrmHdrController, HDR_MODESET_RETRY_BACKOFF, validator::SharedDrmValidatorSnapshot},
     input::KeyboardLedTracker,
     modes::mode_refresh_mhz,
     scanout_eval::{
@@ -177,6 +177,110 @@ impl DrmAsyncFlipIdleCbState {
     }
 }
 
+/// Maximum consecutive non-`EBUSY` KMS error escalations allowed per output slot before automatic
+/// `ALLOW_MODESET` retries stop until a successful VBlank, session resume, or DPMS wake.
+pub(super) const MAX_KMS_ERROR_ESCALATIONS: u32 = 3;
+
+/// Per-slot bounded retry and backoff tracker for non-`EBUSY` KMS commit/page-flip escalations.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct KmsErrorEscalationState {
+    attempts: u32,
+    hdr_recovery_pending: bool,
+    exhausted: bool,
+}
+
+impl KmsErrorEscalationState {
+    pub(super) const fn new() -> Self {
+        Self {
+            attempts: 0,
+            hdr_recovery_pending: false,
+            exhausted: false,
+        }
+    }
+
+    pub(super) const fn is_exhausted(self) -> bool {
+        self.exhausted
+    }
+
+    pub(super) const fn is_hdr_recovery_pending(self) -> bool {
+        self.hdr_recovery_pending
+    }
+
+    #[cfg(test)]
+    pub(super) const fn attempts(self) -> u32 {
+        self.attempts
+    }
+
+    /// Records a non-`EBUSY` KMS error and returns the exponential backoff delay when another
+    /// `ALLOW_MODESET` retry should be armed, or `None` once the retry budget is exhausted.
+    pub(super) fn record_failure(
+        &mut self,
+        base_backoff: Duration,
+        hdr_enabled: bool,
+    ) -> Option<Duration> {
+        if self.attempts >= MAX_KMS_ERROR_ESCALATIONS {
+            self.exhausted = true;
+            self.hdr_recovery_pending = false;
+            return None;
+        }
+        let shift = self.attempts.min(4);
+        self.attempts = self.attempts.saturating_add(1);
+        if hdr_enabled {
+            self.hdr_recovery_pending = true;
+        }
+        Some(base_backoff.saturating_mul(1_u32 << shift))
+    }
+
+    /// Clears escalation counters and pending HDR recovery state.
+    pub(super) fn reset(&mut self) {
+        self.attempts = 0;
+        self.hdr_recovery_pending = false;
+        self.exhausted = false;
+    }
+}
+
+/// Mutable slot retry flags updated by [`escalate_modeset_flags_after_kms_error`].
+pub(super) struct KmsModesetEscalationTarget<'a> {
+    pub(super) hdr_enabled: bool,
+    pub(super) first_frame: &'a mut bool,
+    pub(super) hdr_needs_modeset_commit: &'a mut bool,
+    pub(super) needs_redraw: &'a mut bool,
+    pub(super) busy_retry_at: &'a mut Option<Instant>,
+}
+
+/// Applies bounded KMS error-escalation policy to a slot's modeset/retry flags.
+///
+/// Returns `true` when an `ALLOW_MODESET` retry was armed with backoff, or `false` when skipped
+/// (inactive session / `DeviceInactive` / `EACCES`) or when the retry budget is exhausted
+/// (clearing `first_frame`, `hdr_needs_modeset_commit`, `needs_redraw`, and `busy_retry_at` so
+/// persistent KMS errors stop spinning at 10 Hz).
+pub(super) fn escalate_modeset_flags_after_kms_error(
+    escalation: &mut KmsErrorEscalationState,
+    target: KmsModesetEscalationTarget<'_>,
+    session_active: bool,
+    is_inactive_error: bool,
+    now: Instant,
+) -> bool {
+    if !session_active || is_inactive_error {
+        return false;
+    }
+    if let Some(backoff) = escalation.record_failure(HDR_MODESET_RETRY_BACKOFF, target.hdr_enabled)
+    {
+        *target.first_frame = true;
+        if target.hdr_enabled {
+            *target.hdr_needs_modeset_commit = true;
+        }
+        *target.busy_retry_at = Some(now + backoff);
+        true
+    } else {
+        *target.first_frame = false;
+        *target.hdr_needs_modeset_commit = false;
+        *target.needs_redraw = false;
+        *target.busy_retry_at = None;
+        false
+    }
+}
+
 /// Per-output DRM/KMS runtime state owning its dedicated CRTC, `DrmSurface`, swapchains,
 /// hardware cursor, VRR/CTM/gamma/content-type controllers, backdrop blur cache, damage tracker,
 /// and VBlank pacing state.
@@ -259,6 +363,8 @@ pub(super) struct DrmOutputSlot {
     pub(super) sync_sdr_pending_mode: Option<Mode>,
     /// Target HDR mode awaiting pre-commit SDR reset + `use_mode` sync at `!slot.vblank_pending`.
     pub(super) deferred_hdr_mode_sync: Option<Mode>,
+    /// Bounded retry/backoff tracker for non-`EBUSY` KMS error escalations.
+    pub(super) kms_error_escalation: KmsErrorEscalationState,
 }
 
 impl DrmOutputSlot {
@@ -435,14 +541,39 @@ impl DrmOutputSlot {
         self.vrr.desired_enabled(self.vrr_evaluation_context(state))
     }
 
-    /// Re-arms a blocking `ALLOW_MODESET` retry (and unified HDR modeset when in HDR) after a
-    /// non-`EBUSY` KMS commit/page-flip rejection so a dropped CRTC state never leaves an output
-    /// stuck black.
-    pub(super) const fn escalate_modeset_after_kms_error(&mut self) {
-        self.first_frame = true;
-        if self.hdr_enabled {
-            self.hdr_needs_modeset_commit = true;
+    /// Re-arms a bounded `ALLOW_MODESET` retry (and unified HDR modeset when in HDR) after a
+    /// non-`EBUSY` KMS commit/page-flip rejection so a transient dropped CRTC state recovers
+    /// without spinning indefinitely or immediately reverting HDR to SDR.
+    pub(super) fn escalate_modeset_after_kms_error(
+        &mut self,
+        session_active: bool,
+        is_inactive_error: bool,
+        now: Instant,
+    ) -> bool {
+        let was_exhausted = self.kms_error_escalation.is_exhausted();
+        let armed = escalate_modeset_flags_after_kms_error(
+            &mut self.kms_error_escalation,
+            KmsModesetEscalationTarget {
+                hdr_enabled: self.hdr_enabled,
+                first_frame: &mut self.first_frame,
+                hdr_needs_modeset_commit: &mut self.hdr_needs_modeset_commit,
+                needs_redraw: &mut self.needs_redraw,
+                busy_retry_at: &mut self.busy_retry_at,
+            },
+            session_active,
+            is_inactive_error,
+            now,
+        );
+        if !armed && !was_exhausted && self.kms_error_escalation.is_exhausted() {
+            warn!(
+                output_id = ?self.output_id,
+                connector = %self.name,
+                hdr_enabled = self.hdr_enabled,
+                max_escalations = MAX_KMS_ERROR_ESCALATIONS,
+                "exhausted KMS error-escalation retry budget; stopping automatic ALLOW_MODESET retries until VBlank, resume, or DPMS wake"
+            );
         }
+        armed
     }
 }
 
@@ -760,6 +891,7 @@ pub(super) enum CompositedFrameError {
     FallbackToCpu(String),
     HdrRevertedToSdr,
     Busy,
+    Inactive,
     RetryLater(String),
 }
 

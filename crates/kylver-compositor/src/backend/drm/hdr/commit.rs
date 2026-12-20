@@ -24,8 +24,8 @@ use tracing::{debug, warn};
 
 use super::{
     CrtcAtomicProps, HDR_OUTPUT_METADATA_LEN, PlaneAtomicProps, ScopedPropertyBlob,
-    clear_slot_crtc_atomic, is_io_error_busy, overlay_planes_attached_to_crtc,
-    validator::compute_slot_hdr_metadata_config,
+    clear_slot_crtc_atomic, is_io_error_busy, is_io_error_inactive,
+    overlay_planes_attached_to_crtc, validator::compute_slot_hdr_metadata_config,
 };
 use crate::backend::drm::{
     formats::negotiate_scanout_format_for_hdr,
@@ -38,6 +38,7 @@ use crate::backend::drm::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::backend::drm) enum HdrPlaneCommitError {
     Busy,
+    Inactive,
     Failed(String),
 }
 
@@ -45,6 +46,7 @@ impl std::fmt::Display for HdrPlaneCommitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Busy => f.write_str("DRM atomic commit returned EBUSY"),
+            Self::Inactive => f.write_str("DRM device inactive or permission denied"),
             Self::Failed(msg) => f.write_str(msg),
         }
     }
@@ -80,6 +82,7 @@ pub(in crate::backend::drm) enum UnifiedModesetError {
     /// detached slot down cleanly.
     Detached,
     Busy,
+    Inactive,
     Failed(String),
 }
 
@@ -218,6 +221,8 @@ pub(in crate::backend::drm) fn submit_unified_modeset_commit(
         }
         return if is_io_error_busy(&err) {
             Err(UnifiedModesetError::Busy)
+        } else if is_io_error_inactive(&err) {
+            Err(UnifiedModesetError::Inactive)
         } else {
             Err(UnifiedModesetError::Failed(format!(
                 "unified atomic modeset commit failed: {err}"
@@ -530,6 +535,8 @@ pub(in crate::backend::drm) fn submit_steady_state_hdr_planes<'a>(
     let map_io_err = |source: std::io::Error| -> HdrPlaneCommitError {
         if is_io_error_busy(&source) {
             HdrPlaneCommitError::Busy
+        } else if is_io_error_inactive(&source) {
+            HdrPlaneCommitError::Inactive
         } else {
             HdrPlaneCommitError::Failed(format!("steady-state HDR atomic_commit failed: {source}"))
         }
@@ -545,7 +552,10 @@ pub(in crate::backend::drm) fn submit_steady_state_hdr_planes<'a>(
                 Ok(())
             }
             Err(err)
-                if vrr_commit.toggled && vrr_commit.target_enabled && !is_io_error_busy(&err) =>
+                if vrr_commit.toggled
+                    && vrr_commit.target_enabled
+                    && !is_io_error_busy(&err)
+                    && !is_io_error_inactive(&err) =>
             {
                 retry_hdr_vrr_off(drm, vrr, flags_modeset, build_req(false)).map_err(map_io_err)
             }
@@ -558,14 +568,20 @@ pub(in crate::backend::drm) fn submit_steady_state_hdr_planes<'a>(
             vrr.mark_committed(vrr_commit.target_enabled);
             Ok(())
         }
-        Err(err) if vrr_commit.toggled && !is_io_error_busy(&err) => {
+        Err(err)
+            if vrr_commit.toggled && !is_io_error_busy(&err) && !is_io_error_inactive(&err) =>
+        {
             match drm.atomic_commit(flags_modeset, build_req(vrr_commit.target_enabled)) {
                 Ok(()) => {
                     vrr.mark_requires_modeset();
                     vrr.mark_committed(vrr_commit.target_enabled);
                     Ok(())
                 }
-                Err(ms_err) if vrr_commit.target_enabled && !is_io_error_busy(&ms_err) => {
+                Err(ms_err)
+                    if vrr_commit.target_enabled
+                        && !is_io_error_busy(&ms_err)
+                        && !is_io_error_inactive(&ms_err) =>
+                {
                     retry_hdr_vrr_off(drm, vrr, flags_modeset, build_req(false)).map_err(map_io_err)
                 }
                 Err(ms_err) => Err(map_io_err(ms_err)),

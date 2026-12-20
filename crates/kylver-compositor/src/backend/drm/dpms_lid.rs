@@ -37,24 +37,121 @@ pub(super) const fn should_lock_on_vt_return(lock_on_vt_return: bool, is_locked:
     lock_on_vt_return && !is_locked
 }
 
-/// Pure policy check returning `true` when `PrepareForSleep(false)` must reconcile connectors and
-/// re-arm output power/modeset state immediately (e.g. `s2idle` resume without `PauseSession` /
-/// `ActivateSession`).
-pub(super) const fn should_reconcile_and_restore_on_sleep_resume(
-    resumed_from_sleep: bool,
-    session_active: bool,
-) -> bool {
-    resumed_from_sleep && session_active
+/// Inputs governing whether `PrepareForSleep(false)` resume must preserve DPMS-off instead of
+/// powering slots back on and waking idle monitors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SleepResumeDpmsInput {
+    pub(super) lid_closed: bool,
+    pub(super) lid_close_action: kylver_core::LidCloseAction,
+    pub(super) has_external_display: bool,
+    pub(super) lid_turned_dpms_off: bool,
 }
 
-/// Pure policy check returning `true` when hotplugging, promoting, or rescuing an active DRM slot
-/// should synchronize `core.is_dpms_on()` back to `On` and notify `kylver-shell`.
-pub(super) const fn should_sync_core_dpms_on_after_reconcile(
-    activated_any_slot: bool,
-    any_active_output: bool,
-    core_dpms_on: bool,
+/// Reconciles `core.is_dpms_on()`, `last_core_dpms_on`, and idle activity on `PrepareForSleep(false)`.
+///
+/// Returns `true` when output restoration must keep all slots powered off so a lid-close
+/// `LockOnly` / `LockAndSuspend` policy on a single-panel laptop is neither overwritten nor
+/// desynchronized from `core.is_dpms_on()`.
+pub(super) fn apply_sleep_resume_dpms_state(
+    state: &mut crate::state::KylverState,
+    last_core_dpms_on: &mut bool,
+    input: SleepResumeDpmsInput,
+    now: Instant,
 ) -> bool {
-    activated_any_slot && any_active_output && !core_dpms_on
+    let _ = state.take_pending_dpms_apply();
+    let preserve_dpms_off = input.lid_turned_dpms_off
+        || (!state.core.is_dpms_on()
+            && input.lid_closed
+            && !matches!(input.lid_close_action, kylver_core::LidCloseAction::Ignore)
+            && !input.has_external_display);
+    if preserve_dpms_off {
+        *last_core_dpms_on = state.core.is_dpms_on();
+    } else {
+        if !state.core.is_dpms_on() {
+            state.dispatch(Action::SetDpms(DpmsMode::On));
+            let _ = state.take_pending_dpms_apply();
+        }
+        *last_core_dpms_on = state.core.is_dpms_on();
+        state.notify_user_activity(now);
+    }
+    preserve_dpms_off
+}
+
+/// Runs `reprobe` and records `now` in `last_probe` iff [`should_reprobe_empty_outputs_on_input`]
+/// permits an empty-output connector re-probe for `wake_kind`.
+pub(super) fn maybe_run_empty_output_reprobe(
+    session_active: bool,
+    outputs_empty: bool,
+    wake_kind: InputWakeKind,
+    last_probe: &mut Option<Instant>,
+    now: Instant,
+    reprobe: impl FnOnce(),
+) -> bool {
+    if !should_reprobe_empty_outputs_on_input(
+        session_active,
+        outputs_empty,
+        wake_kind,
+        *last_probe,
+        now,
+    ) {
+        return false;
+    }
+    *last_probe = Some(now);
+    reprobe();
+    true
+}
+
+/// Executes the cooldown-gated empty-output re-probe and activity notification used when
+/// `Switch::Lid` opens while zero DRM output slots are registered.
+pub(super) fn apply_lid_opened_empty_output_recovery(
+    state: &mut crate::state::KylverState,
+    session_active: bool,
+    outputs_empty: bool,
+    last_probe: &mut Option<Instant>,
+    now: Instant,
+    reprobe: impl FnOnce(),
+) -> bool {
+    let reprobed = maybe_run_empty_output_reprobe(
+        session_active,
+        outputs_empty,
+        InputWakeKind::LidOpen,
+        last_probe,
+        now,
+        reprobe,
+    );
+    if session_active {
+        state.notify_user_activity(now);
+    }
+    reprobed
+}
+
+/// Triggers a cooldown-gated full DRM connector re-probe when `wake_kind` arrives while the
+/// session is active and zero output slots are registered. Returns `true` if at least one active
+/// DRM output slot became available.
+pub(super) fn try_reprobe_empty_outputs_on_wake(
+    rt: &mut DrmRuntime,
+    wake_kind: InputWakeKind,
+    now: Instant,
+) -> bool {
+    let mut ran = false;
+    let _ = maybe_run_empty_output_reprobe(
+        rt.session_active,
+        rt.outputs.is_empty(),
+        wake_kind,
+        &mut rt.last_empty_output_reprobe,
+        now,
+        || ran = true,
+    );
+    if !ran {
+        return false;
+    }
+    super::outputs_reconcile::reconcile_drm_outputs(rt, true);
+    if rt.outputs.values().any(DrmOutputSlot::is_active) {
+        rt.dpms.record_wake(now, rt.state.core.is_locked());
+        sync_core_dpms_mode(rt, DpmsMode::On);
+        return true;
+    }
+    false
 }
 
 /// Pure policy check returning `true` when wake-eligible user input should trigger a rate-limited
@@ -319,6 +416,7 @@ fn power_off_single_slot(
     slot.primary_plane_has_damage_clips = false;
     slot.damage_tracker.invalidate_full();
     slot.busy_retry_at = None;
+    slot.kms_error_escalation.reset();
     slot.locked_frame_pending = false;
     slot.locked_frame_presented = false;
     slot.session_lock_frame_pending = false;
@@ -465,6 +563,7 @@ fn wake_single_slot(
     slot.scheduler.reset_vblank_phase();
     slot.vrr.reset_committed_state();
     slot.busy_retry_at = None;
+    slot.kms_error_escalation.reset();
     slot.locked_frame_pending = false;
     slot.locked_frame_presented = false;
     slot.session_lock_frame_pending = false;
@@ -552,17 +651,31 @@ pub(super) fn poll_drm_logind(
     let outcome = rt
         .logind
         .poll(&mut rt.state, frame_submitted_while_locked, now);
+    let mut lid_turned_dpms_off = false;
     if let Some(lid_update) = outcome.lid_update {
+        let was_on = rt.state.core.is_dpms_on();
         handle_logind_lid_update(rt, lid_update, now);
+        lid_turned_dpms_off = was_on && !rt.state.core.is_dpms_on();
     }
-    if should_reconcile_and_restore_on_sleep_resume(outcome.resumed_from_sleep, rt.session_active) {
+    if outcome.resumed_from_sleep && rt.session_active {
         info!(
             "logind reported system resume while DRM session is active; reconciling connectors and re-arming outputs"
         );
-        let _ = rt.state.take_pending_dpms_apply();
-        rt.last_core_dpms_on = rt.state.core.is_dpms_on();
-        rt.state.notify_user_activity(now);
-        super::session_events::reconcile_and_restore_outputs_on_resume(rt);
+        rt.dpms.clear_wake_key_swallow();
+        rt.vt_switch_hdr_recovery_deadline = None;
+        let has_external_display = has_enabled_external_display(rt);
+        let preserve_dpms_off = apply_sleep_resume_dpms_state(
+            &mut rt.state,
+            &mut rt.last_core_dpms_on,
+            SleepResumeDpmsInput {
+                lid_closed: rt.dpms.is_lid_closed(),
+                lid_close_action: rt.lock_policy.lid_close_action,
+                has_external_display,
+                lid_turned_dpms_off,
+            },
+            now,
+        );
+        super::session_events::reconcile_and_restore_outputs_on_resume(rt, preserve_dpms_off);
     }
     outcome.handled_any
 }
@@ -624,7 +737,26 @@ fn apply_lid_state_transition(rt: &mut DrmRuntime, transition: LidStateTransitio
 
 fn handle_lid_opened(rt: &mut DrmRuntime, now: Instant) {
     info!("laptop lid opened; waking sleeping DRM outputs");
-    let _ = wake_drm_slots(rt, Some(InputWakeKind::LidOpen), None, now);
+    let woke = wake_drm_slots(rt, Some(InputWakeKind::LidOpen), None, now);
+    if !woke {
+        let mut should_reprobe = false;
+        let _ = apply_lid_opened_empty_output_recovery(
+            &mut rt.state,
+            rt.session_active,
+            rt.outputs.is_empty(),
+            &mut rt.last_empty_output_reprobe,
+            now,
+            || should_reprobe = true,
+        );
+        if should_reprobe {
+            super::outputs_reconcile::reconcile_drm_outputs(rt, true);
+            if rt.outputs.values().any(DrmOutputSlot::is_active) {
+                rt.dpms.record_wake(now, rt.state.core.is_locked());
+            }
+        }
+    } else if rt.session_active {
+        rt.state.notify_user_activity(now);
+    }
     sync_core_dpms_mode(rt, DpmsMode::On);
     rt.mark_all_enabled_outputs_dirty();
 }

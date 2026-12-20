@@ -38,7 +38,7 @@ use super::{
         drain_pending_libinput_events, handle_drm_input, reapply_drm_keyboard_leds_on_resume,
         sync_drm_device_registry,
     },
-    outputs_reconcile::reconcile_drm_outputs,
+    outputs_reconcile::{reconcile_drm_outputs, reconcile_drm_outputs_for_resume},
     runtime::{DrmOutputSlot, DrmRuntime, slot_frame_interval},
 };
 use crate::{
@@ -342,9 +342,22 @@ fn reset_slot_for_resume(
     slot.vblank_pending = false;
     slot.scheduler.reset_vblank_phase();
     slot.busy_retry_at = None;
+    slot.kms_error_escalation.reset();
+}
+
+/// Returns `true` when resume output restoration should keep a slot powered off because either
+/// global DPMS was just turned off by lid-close policy (`preserve_dpms_off`) or clamshell policy
+/// suppresses an internal laptop panel.
+pub(super) fn should_keep_slot_off_on_resume(
+    preserve_dpms_off: bool,
+    keep_internal_clamshell_off: bool,
+    connector_name: &str,
+) -> bool {
+    preserve_dpms_off || (keep_internal_clamshell_off && is_internal_connector(connector_name))
 }
 
 struct ResumePowerContext {
+    preserve_dpms_off: bool,
     keep_internal_clamshell_off: bool,
     now: Instant,
 }
@@ -359,7 +372,11 @@ fn restore_resumed_slot_power(
     if !slot.enabled {
         return None;
     }
-    let keep_off = ctx.keep_internal_clamshell_off && is_internal_connector(&slot.name);
+    let keep_off = should_keep_slot_off_on_resume(
+        ctx.preserve_dpms_off,
+        ctx.keep_internal_clamshell_off,
+        &slot.name,
+    );
     if keep_off {
         super::hdr::clear_slot_crtc_atomic(&rt.drm, slot, false);
         let _ = slot
@@ -397,7 +414,7 @@ fn restore_resumed_slot_power(
     Some(true)
 }
 
-fn restore_session_outputs_on_activate(rt: &mut DrmRuntime) {
+fn restore_session_outputs_on_activate(rt: &mut DrmRuntime, preserve_dpms_off: bool) {
     let _ = rt.logind.request_lid_state_refresh();
     let now = Instant::now();
     let has_external = has_external_connected_display(
@@ -407,6 +424,7 @@ fn restore_session_outputs_on_activate(rt: &mut DrmRuntime) {
             .map(|s| s.name.as_str()),
     );
     let power_ctx = ResumePowerContext {
+        preserve_dpms_off,
         keep_internal_clamshell_off: should_keep_internal_clamshell_off(
             rt.dpms.is_lid_closed(),
             rt.lock_policy.lid_close_action,
@@ -448,9 +466,12 @@ fn restore_session_outputs_on_activate(rt: &mut DrmRuntime) {
 
 /// Re-probes DRM connectors, resets surface/swapchain/color caches, and re-arms output power and
 /// modeset state after VT reactivation or `PrepareForSleep(false)` resume.
-pub(super) fn reconcile_and_restore_outputs_on_resume(rt: &mut DrmRuntime) {
-    reconcile_drm_outputs(rt, true);
-    restore_session_outputs_on_activate(rt);
+pub(super) fn reconcile_and_restore_outputs_on_resume(
+    rt: &mut DrmRuntime,
+    preserve_dpms_off: bool,
+) {
+    reconcile_drm_outputs_for_resume(rt, preserve_dpms_off);
+    restore_session_outputs_on_activate(rt, preserve_dpms_off);
     super::hdr::validator::refresh_drm_validator_snapshot(rt);
     sync_all_hw_cursors(rt);
     sync_drm_gamma_and_night_light(rt);
@@ -468,7 +489,10 @@ fn handle_session_activate(rt: &mut DrmRuntime) {
         slot.session_lock_frame_pending = false;
     }
     reapply_input_and_lock_on_activate(rt);
-    reconcile_and_restore_outputs_on_resume(rt);
+    // Preserve DPMS-off when a drained `Switch::Lid` close policy (`LockOnly` / `LockAndSuspend`)
+    // just turned `core.is_dpms_on()` off during this activation turn.
+    let preserve_dpms_off = !rt.state.core.is_dpms_on();
+    reconcile_and_restore_outputs_on_resume(rt, preserve_dpms_off);
     let _ = rt.state.update_drm_syncobj_device(rt.drm_fd.clone());
 }
 
@@ -522,6 +546,7 @@ fn promote_vblank_slot_frame(
     };
     slot.vblank_pending = false;
     slot.busy_retry_at = None;
+    slot.kms_error_escalation.reset();
     promote_locked_frame_on_vblank(
         &mut slot.locked_frame_pending,
         &mut slot.locked_frame_presented,
