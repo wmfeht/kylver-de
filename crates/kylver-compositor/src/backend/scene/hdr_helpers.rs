@@ -29,7 +29,7 @@ use smithay::{
 use crate::{
     color_management::{
         SurfaceAlphaMode, SurfaceColorDescription, SurfacePrimaries, SurfaceTransferFunction,
-        surface_color_description,
+        surface_color_description, surface_color_description_from_states,
     },
     state::KylverState,
     xwayland::ManagedWindow,
@@ -168,8 +168,8 @@ fn accumulate_surface_tree_peak(
         root,
         (),
         |_, _, ()| TraversalAction::DoChildren(()),
-        |surf, _, ()| {
-            let desc = surface_color_description(surf);
+        |_surf, states, ()| {
+            let desc = surface_color_description_from_states(states);
             if classify_hdr_input(hdr_cfg.color_override, desc).is_some() {
                 let target_peak = hdr_cfg
                     .target_peak_nits

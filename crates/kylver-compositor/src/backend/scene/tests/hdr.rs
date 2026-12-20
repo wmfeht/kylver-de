@@ -10,8 +10,8 @@ use kylver_tokens::{SemanticTokens, hdr::SdrEotfMode};
 use super::{
     super::{
         hdr_helpers::{
-            build_surface_scene_item, hash_quad_color_uniforms, hdr_single_pixel_solid_item,
-            window_is_native_hdr,
+            build_surface_scene_item, compute_scene_hdr_peak_nits, hash_quad_color_uniforms,
+            hdr_single_pixel_solid_item, window_is_native_hdr,
         },
         hdr_resolve::{OutputHdrFrameState, output_uses_hdr_scene},
         panels::build_panel_draw_spec_with_custom_blur_for_test,
@@ -562,4 +562,101 @@ fn hdr_pq_scanout_partial_damage_lock_frozen_and_gpu_lost_reset() {
     assert!(host.capture_hdr_target.is_none());
     assert!(host.capture_pq10_target.is_none());
     assert!(host.frozen_hdr_outputs.is_empty());
+}
+
+fn spawn_mapped_window_with_subsurface(
+    display: &mut Display<KylverState>,
+    state: &mut KylverState,
+) -> (
+    Connection,
+    EventQueue<BasicXdgShmClient>,
+    BasicXdgShmClient,
+    smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+) {
+    use std::os::fd::AsFd as _;
+
+    use rustix::fs::{MemfdFlags, memfd_create};
+    use smithay::reexports::wayland_server::Resource as _;
+    use wayland_client::protocol::wl_shm::Format as ShmFormat;
+
+    let (conn, mut eq, mut cstate) = connect_basic_xdg_client(display, state);
+    let qh = eq.handle();
+    let compositor = cstate.compositor.clone().expect("wl_compositor");
+    let subcompositor = cstate.subcompositor.clone().expect("wl_subcompositor");
+    let shm = cstate.shm.clone().expect("wl_shm");
+    let wm_base = cstate.wm_base.clone().expect("xdg_wm_base");
+
+    let memfd = memfd_create(c"kylver-hdr-peak-test", MemfdFlags::CLOEXEC).expect("memfd_create");
+    let pool_file = std::fs::File::from(memfd);
+    let pool_bytes = 64_i32 * 64 * 4;
+    pool_file.set_len(pool_bytes as u64).expect("set_len");
+    let pool = shm.create_pool(pool_file.as_fd(), pool_bytes, &qh, ());
+    let buf = pool.create_buffer(0, 64, 64, 64 * 4, ShmFormat::Argb8888, &qh, ());
+
+    let root_wl = compositor.create_surface(&qh, ());
+    let xdg = wm_base.get_xdg_surface(&root_wl, &qh, ());
+    let _toplevel = xdg.get_toplevel(&qh, ());
+    root_wl.commit();
+    pump_wayland_client((display, state), (&conn, &mut eq, &mut cstate), 4);
+
+    let child_wl = compositor.create_surface(&qh, ());
+    let child_sub = subcompositor.get_subsurface(&child_wl, &root_wl, &qh, ());
+    child_sub.set_desync();
+    child_wl.attach(Some(&buf), 0, 0);
+    child_wl.commit();
+    root_wl.attach(Some(&buf), 0, 0);
+    root_wl.commit();
+    pump_wayland_client((display, state), (&conn, &mut eq, &mut cstate), 4);
+    settle_springs(state, 120);
+
+    let root_server = state
+        .windows
+        .values()
+        .next()
+        .and_then(ManagedWindow::wl_surface)
+        .expect("mapped root wl_surface");
+    let child_server = collect_surface_tree_back_to_front(&root_server, (0, 0))
+        .into_iter()
+        .map(|(s, _)| s)
+        .find(|s| s.id() != root_server.id())
+        .expect("mapped child subsurface");
+    (conn, eq, cstate, child_server)
+}
+
+#[test]
+fn compute_scene_hdr_peak_nits_traverses_mapped_window_and_subsurface_without_deadlock() {
+    let (mut display, mut state) = make_hdr_test_state(1280, 720);
+    let out_id = state.core.focused_output();
+    if let Some(out) = state.outputs.get_mut(out_id) {
+        out.info.hdr_enabled = true;
+    }
+    let (_conn, _eq, _cstate, child_server) =
+        spawn_mapped_window_with_subsurface(&mut display, &mut state);
+
+    let spec = OutputRenderTargetSpec {
+        logical_rect: Rect::new(0.0, 0.0, 1280.0, 720.0),
+        physical_size: (1280, 720),
+        ..make_output_spec(out_id, OutputTargetEncoding::HdrPqScanout)
+    };
+    let hdr_ctx = OutputHdrFrameState::resolve(&state, spec, false);
+
+    // Pure SDR window + subsurface must not self-deadlock on PrivateSurfaceData's mutex.
+    let sdr_peak = compute_scene_hdr_peak_nits(&state, &hdr_ctx, None);
+    assert!((sdr_peak - hdr_ctx.capture_sdr_white_nits).abs() < 1e-3);
+
+    // Tag the subsurface with an HDR PQ color description and verify its peak is picked up.
+    with_states(&child_server, |states| {
+        let mut cm = states
+            .cached_state
+            .get::<crate::color_management::ColorManagementSurfaceCachedState>();
+        cm.current().description = Some(pq_test_desc(800));
+    });
+
+    let hdr_peak = compute_scene_hdr_peak_nits(&state, &hdr_ctx, None);
+    let expected = 800.0_f32.min(hdr_ctx.effective_peak_nits);
+    assert!(expected > hdr_ctx.capture_sdr_white_nits + 100.0);
+    assert!(
+        (hdr_peak - expected).abs() < 1e-3,
+        "expected {expected}, got {hdr_peak}"
+    );
 }

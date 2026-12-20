@@ -53,7 +53,8 @@ pub use types::{
     SurfaceColorRepresentation, SurfacePrimaries, SurfaceTransferFunction,
 };
 pub(crate) use types::{
-    has_pending_color_state_dirty, surface_color_description, surface_color_representation,
+    has_pending_color_state_dirty, surface_color_description,
+    surface_color_description_from_states, surface_color_representation,
 };
 
 /// Registers `wp_color_manager_v1` (v3), `wp_color_representation_manager_v1` (v1), and
