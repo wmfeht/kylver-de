@@ -617,6 +617,18 @@ impl VideoOffer {
                     FormatProperties::VideoSize.as_raw(),
                     Value::Rectangle(self.size),
                 ),
+                Property::new(
+                    FormatProperties::VideoColorRange.as_raw(),
+                    Value::Id(Id(spa_sys::SPA_VIDEO_COLOR_RANGE_0_255)),
+                ),
+                Property::new(
+                    FormatProperties::VideoTransferFunction.as_raw(),
+                    Value::Id(Id(spa_sys::SPA_VIDEO_TRANSFER_SRGB)),
+                ),
+                Property::new(
+                    FormatProperties::VideoColorPrimaries.as_raw(),
+                    Value::Id(Id(spa_sys::SPA_VIDEO_COLOR_PRIMARIES_BT709)),
+                ),
                 self.fr_props[0].clone(),
                 self.fr_props[1].clone(),
             ],
@@ -634,7 +646,8 @@ impl VideoOffer {
 ///    Callers should populate [`StreamConfig::dmabuf_formats`] only when DMA-BUF capture buffers
 ///    will actually be produced by the stream.
 /// 2. An SHM (`SPA_DATA_MemFd` / `SPA_DATA_MemPtr`) fallback format pod advertising `BGRx`,
-///    `BGRA`, and `RGBA` without `SPA_FORMAT_VIDEO_modifier`.
+///    `BGRA`, and `RGBA` without `SPA_FORMAT_VIDEO_modifier`, with optional (non-mandatory)
+///    full-range BT.709 / sRGB colorimetry hints.
 pub fn build_video_format_pods(cfg: &StreamConfig) -> Result<Vec<Vec<u8>>, PwError> {
     if cfg.width == 0 || cfg.height == 0 {
         return Err(PwError::Pool(PoolError::InvalidGeometry {

@@ -307,3 +307,545 @@ fn rejects_missing_theme_arguments() {
         &["theme", "roundness"],
     ]);
 }
+
+#[test]
+fn monitor_hdr_confirm_and_revert_commands() {
+    assert_request(
+        &["monitor", "set", "DP-1", "--hdr", "on"],
+        ControlRequest::Monitor {
+            command: MonitorCommand::Set {
+                name: "DP-1".to_owned(),
+                width: None,
+                height: None,
+                refresh_mhz: None,
+                scale_120: None,
+                transform: None,
+                x: None,
+                y: None,
+                mirror_of: None,
+                enabled: None,
+                vrr: None,
+                tearing: None,
+                hdr: Some(true),
+                confirm: false,
+                suppress_confirm_popover: false,
+            },
+        },
+    );
+    assert_request(
+        &["monitor", "set", "DP-1", "--hdr", "off", "--confirm"],
+        ControlRequest::Monitor {
+            command: MonitorCommand::Set {
+                name: "DP-1".to_owned(),
+                width: None,
+                height: None,
+                refresh_mhz: None,
+                scale_120: None,
+                transform: None,
+                x: None,
+                y: None,
+                mirror_of: None,
+                enabled: None,
+                vrr: None,
+                tearing: None,
+                hdr: Some(false),
+                confirm: true,
+                suppress_confirm_popover: false,
+            },
+        },
+    );
+    assert_request(
+        &["monitor", "confirm", "DP-1"],
+        ControlRequest::Monitor {
+            command: MonitorCommand::Confirm {
+                name: "DP-1".to_owned(),
+            },
+        },
+    );
+    assert_request(
+        &["monitor", "revert", "DP-1"],
+        ControlRequest::Monitor {
+            command: MonitorCommand::Revert {
+                name: "DP-1".to_owned(),
+            },
+        },
+    );
+    assert_rejected(&[
+        &["monitor", "set", "DP-1", "--hdr", "maybe"],
+        &["monitor", "confirm"],
+        &["monitor", "revert", "  "],
+    ]);
+}
+
+#[test]
+fn hdr_status_reload_simulate_popover_and_presets() {
+    use kylver_protocol::ipc::{HdrCommand, HdrPopoverAction, HdrPresetTarget};
+
+    assert_request(
+        &["hdr", "status", "--json"],
+        ControlRequest::Hdr {
+            command: HdrCommand::Status,
+        },
+    );
+    assert!(
+        parse(&["hdr", "status", "--json"])
+            .expect("parse --json")
+            .json
+    );
+    assert_request(
+        &["hdr", "reload"],
+        ControlRequest::Hdr {
+            command: HdrCommand::Reload,
+        },
+    );
+    assert_request(
+        &["hdr", "simulate-nested", "on"],
+        ControlRequest::Hdr {
+            command: HdrCommand::SimulateNested { enabled: true },
+        },
+    );
+    assert_request(
+        &["hdr", "simulate-nested", "off"],
+        ControlRequest::Hdr {
+            command: HdrCommand::SimulateNested { enabled: false },
+        },
+    );
+    assert_request(
+        &["hdr", "popover"],
+        ControlRequest::Hdr {
+            command: HdrCommand::Popover {
+                action: HdrPopoverAction::Toggle,
+                window_id: None,
+            },
+        },
+    );
+    assert_request(
+        &["hdr", "popover", "open", "--window", "42"],
+        ControlRequest::Hdr {
+            command: HdrCommand::Popover {
+                action: HdrPopoverAction::Open,
+                window_id: Some(42),
+            },
+        },
+    );
+    assert_request(
+        &["hdr", "presets", "list"],
+        ControlRequest::Hdr {
+            command: HdrCommand::PresetList,
+        },
+    );
+    assert_request(
+        &["hdr", "presets", "apply", "cinema", "--window", "7"],
+        ControlRequest::Hdr {
+            command: HdrCommand::PresetApply {
+                target: HdrPresetTarget::Window { window_id: 7 },
+                slug: "cinema".to_owned(),
+            },
+        },
+    );
+    assert_request(
+        &["hdr", "presets", "apply", "vivid", "--output", "DP-1"],
+        ControlRequest::Hdr {
+            command: HdrCommand::PresetApply {
+                target: HdrPresetTarget::Output {
+                    name: "DP-1".to_owned(),
+                },
+                slug: "vivid".to_owned(),
+            },
+        },
+    );
+    assert_request(
+        &["hdr", "presets", "apply", "default", "--defaults"],
+        ControlRequest::Hdr {
+            command: HdrCommand::PresetApply {
+                target: HdrPresetTarget::Defaults,
+                slug: "default".to_owned(),
+            },
+        },
+    );
+}
+
+#[test]
+fn hdr_output_capture_and_defaults_flags() {
+    use kylver_protocol::ipc::HdrCommand;
+    use kylver_tokens::hdr::{
+        CaptureHdrPatch, ClearableF32, HdrContentPatch, HdrMetadataMode, HdrPatchField, OutputBpc,
+        OutputHdrPatch, OutputPatchField, RecordingColorMode, ScreenshotColorMode, SdrEotfMode,
+        SdrPatchField, SdrToHdrPatch,
+    };
+
+    assert_request(
+        &["hdr", "output", "get", "DP-1"],
+        ControlRequest::Hdr {
+            command: HdrCommand::OutputGet {
+                output: "DP-1".to_owned(),
+            },
+        },
+    );
+    assert_request(
+        &[
+            "hdr",
+            "output",
+            "set",
+            "DP-1",
+            "--peak-nits",
+            "auto",
+            "--max-fall",
+            "320",
+            "--min-nits",
+            "0.0001",
+            "--metadata-mode",
+            "manual",
+            "--bpc",
+            "10",
+            "--brightness-scale",
+            "0.65",
+            "--peak-cap",
+            "off",
+            "--desktop-white-nits",
+            "180",
+            "--link-desktop",
+            "false",
+            "--force-capable",
+            "true",
+            "--sdr-black-level",
+            "-0.01",
+            "--exposure-ev",
+            "-0.5",
+            "--clear",
+            "peak-nits,sdr-white",
+            "--clear",
+            "tone-map",
+        ],
+        ControlRequest::Hdr {
+            command: HdrCommand::OutputSet {
+                output: "DP-1".to_owned(),
+                patch: OutputHdrPatch {
+                    peak_luminance_nits: Some(ClearableF32::Auto),
+                    max_frame_avg_luminance_nits: Some(ClearableF32::Value(320.0)),
+                    min_luminance_nits: Some(ClearableF32::Value(0.0001)),
+                    output_max_nits_clamp: Some(ClearableF32::Auto),
+                    hdr_metadata_mode: Some(HdrMetadataMode::Manual),
+                    output_bpc: Some(OutputBpc::Bpc10),
+                    global_hdr_luminance_scale: Some(0.65),
+                    desktop_sdr_white_nits: Some(180.0),
+                    link_desktop_to_sdr_default: Some(false),
+                    force_hdr_capable: Some(true),
+                    sdr_defaults: Some(SdrToHdrPatch {
+                        black_level_offset: Some(-0.01),
+                        clear_fields: vec![SdrPatchField::SdrWhiteNits],
+                        ..SdrToHdrPatch::default()
+                    }),
+                    hdr_defaults: Some(HdrContentPatch {
+                        exposure_ev: Some(-0.5),
+                        clear_fields: vec![HdrPatchField::ToneMap],
+                        ..HdrContentPatch::default()
+                    }),
+                    clear_fields: vec![OutputPatchField::PeakLuminanceNits],
+                },
+            },
+        },
+    );
+    assert_request(
+        &["hdr", "capture", "get"],
+        ControlRequest::Hdr {
+            command: HdrCommand::CaptureGet,
+        },
+    );
+    assert_request(
+        &[
+            "hdr",
+            "capture",
+            "set",
+            "--screenshot-mode",
+            "hdr-only",
+            "--recording-mode",
+            "hdr10",
+            "--sdr-tonemap-white",
+            "auto",
+            "--bypass-sdr-window",
+            "false",
+        ],
+        ControlRequest::Hdr {
+            command: HdrCommand::CaptureSet {
+                patch: CaptureHdrPatch {
+                    screenshot_mode: Some(ScreenshotColorMode::HdrOnly),
+                    recording_color_mode: Some(RecordingColorMode::Hdr10),
+                    sdr_tonemap_white_nits: Some(ClearableF32::Auto),
+                    bypass_sdr_to_hdr_on_window_capture: Some(false),
+                },
+            },
+        },
+    );
+    assert_request(
+        &[
+            "hdr",
+            "defaults",
+            "set",
+            "--eotf",
+            "custom:2.3",
+            "--clear",
+            "hdr-black-level",
+        ],
+        ControlRequest::Hdr {
+            command: HdrCommand::DefaultsSet {
+                sdr: Some(SdrToHdrPatch {
+                    eotf: Some(SdrEotfMode::Custom { gamma: 2.3 }),
+                    ..SdrToHdrPatch::default()
+                }),
+                hdr: Some(HdrContentPatch {
+                    clear_fields: vec![HdrPatchField::BlackLevelOffset],
+                    ..HdrContentPatch::default()
+                }),
+            },
+        },
+    );
+}
+
+#[test]
+fn hdr_window_and_rules_commands() {
+    use kylver_protocol::ipc::{HdrCommand, HdrSaveScope};
+    use kylver_tokens::hdr::{
+        ClearableF32, HdrContentPatch, HdrPatchField, InverseToneMapMode, MatchPattern,
+        SdrEotfMode, SdrGamutMapping, SdrPatchField, SdrToHdrPatch, SurfaceColorOverride,
+        ToneMapOperator, WindowHdrMatcher, WindowHdrRule,
+    };
+
+    assert_request(
+        &[
+            "hdr",
+            "window",
+            "set",
+            "--window",
+            "99",
+            "--sdr-white",
+            "240",
+            "--eotf",
+            "gamma24",
+            "--sdr-black-level",
+            "-0.01",
+            "--sdr-contrast",
+            "1.1",
+            "--sdr-saturation",
+            "1.05",
+            "--gamut",
+            "p3",
+            "--gamut-expansion",
+            "0.7",
+            "--itm",
+            "autohdr",
+            "--itm-peak",
+            "600",
+            "--itm-knee",
+            "0.72",
+            "--itm-strength",
+            "0.8",
+            "--exposure-ev",
+            "-0.5",
+            "--target-peak",
+            "auto",
+            "--tone-map",
+            "spline",
+            "--rolloff-knee",
+            "0.8",
+            "--midtone-gamma",
+            "1.15",
+            "--hdr-black-level",
+            "-0.005",
+            "--hdr-saturation",
+            "1.2",
+            "--source-max-nits",
+            "1000",
+            "--color-override",
+            "pq",
+            "--clear",
+            "sdr-white",
+            "--clear",
+            "exposure-ev",
+        ],
+        ControlRequest::Hdr {
+            command: HdrCommand::WindowSet {
+                window_id: Some(99),
+                sdr: Some(SdrToHdrPatch {
+                    sdr_white_nits: Some(240.0),
+                    eotf: Some(SdrEotfMode::Gamma24),
+                    black_level_offset: Some(-0.01),
+                    contrast: Some(1.1),
+                    saturation: Some(1.05),
+                    gamut_mapping: Some(SdrGamutMapping::ExpandedP3),
+                    gamut_expansion: Some(0.7),
+                    inverse_tone_map: Some(InverseToneMapMode::AutoHdr),
+                    itm_peak_nits: Some(600.0),
+                    itm_knee: Some(0.72),
+                    itm_strength: Some(0.8),
+                    clear_fields: vec![SdrPatchField::SdrWhiteNits],
+                }),
+                hdr: Some(HdrContentPatch {
+                    exposure_ev: Some(-0.5),
+                    target_peak_nits: Some(ClearableF32::Auto),
+                    tone_map: Some(ToneMapOperator::SplineRolloff),
+                    rolloff_knee: Some(0.8),
+                    midtone_gamma: Some(1.15),
+                    black_level_offset: Some(-0.005),
+                    saturation: Some(1.2),
+                    source_max_nits_override: Some(ClearableF32::Value(1000.0)),
+                    color_override: Some(SurfaceColorOverride::ForceHdrPqBt2020),
+                    clear_fields: vec![HdrPatchField::ExposureEv],
+                }),
+            },
+        },
+    );
+    assert_request(
+        &[
+            "hdr",
+            "window",
+            "save",
+            "--window",
+            "99",
+            "--scope",
+            "window",
+            "--label",
+            "My Game",
+            "--output-scoped",
+        ],
+        ControlRequest::Hdr {
+            command: HdrCommand::WindowSave {
+                window_id: Some(99),
+                scope: HdrSaveScope::Window,
+                label: Some("My Game".to_owned()),
+                output_scoped: true,
+            },
+        },
+    );
+    assert_request(
+        &["hdr", "window", "reset", "--window", "99", "--delete-saved"],
+        ControlRequest::Hdr {
+            command: HdrCommand::WindowReset {
+                window_id: Some(99),
+                delete_saved: true,
+            },
+        },
+    );
+    assert_request(
+        &[
+            "hdr",
+            "rules",
+            "upsert",
+            "--id",
+            "app:mpv",
+            "--app-id",
+            "mpv",
+            "--title-glob",
+            "*HDR*",
+            "--exposure-ev",
+            "-0.25",
+        ],
+        ControlRequest::Hdr {
+            command: HdrCommand::RuleUpsert {
+                rule: WindowHdrRule {
+                    id: "app:mpv".to_owned(),
+                    label: String::new(),
+                    enabled: true,
+                    matcher: WindowHdrMatcher {
+                        app_id: MatchPattern::Exact("mpv".to_owned()),
+                        title: Some(MatchPattern::Glob("*HDR*".to_owned())),
+                        output_name: None,
+                        output_serial: None,
+                    },
+                    sdr: SdrToHdrPatch::default(),
+                    hdr: HdrContentPatch {
+                        exposure_ev: Some(-0.25),
+                        ..HdrContentPatch::default()
+                    },
+                    session_gen: 0,
+                },
+            },
+        },
+    );
+    let rule_json = r#"{"id":"json:1","matcher":{"app_id":{"mode":"exact","value":"mpv"}},"hdr":{"exposure_ev":-0.5}}"#;
+    assert_request(
+        &["hdr", "rules", "upsert", "--rule-json", rule_json],
+        ControlRequest::Hdr {
+            command: HdrCommand::RuleUpsert {
+                rule: WindowHdrRule {
+                    id: "json:1".to_owned(),
+                    label: String::new(),
+                    enabled: true,
+                    matcher: WindowHdrMatcher {
+                        app_id: MatchPattern::Exact("mpv".to_owned()),
+                        title: None,
+                        output_name: None,
+                        output_serial: None,
+                    },
+                    sdr: SdrToHdrPatch::default(),
+                    hdr: HdrContentPatch {
+                        exposure_ev: Some(-0.5),
+                        ..HdrContentPatch::default()
+                    },
+                    session_gen: 0,
+                },
+            },
+        },
+    );
+    let tmp_file = tempfile::NamedTempFile::new().expect("temp rule file");
+    std::fs::write(tmp_file.path(), rule_json).expect("write rule json");
+    assert_request(
+        &[
+            "hdr",
+            "rules",
+            "upsert",
+            "--file",
+            tmp_file.path().to_str().expect("utf8 path"),
+        ],
+        ControlRequest::Hdr {
+            command: HdrCommand::RuleUpsert {
+                rule: WindowHdrRule {
+                    id: "json:1".to_owned(),
+                    label: String::new(),
+                    enabled: true,
+                    matcher: WindowHdrMatcher {
+                        app_id: MatchPattern::Exact("mpv".to_owned()),
+                        title: None,
+                        output_name: None,
+                        output_serial: None,
+                    },
+                    sdr: SdrToHdrPatch::default(),
+                    hdr: HdrContentPatch {
+                        exposure_ev: Some(-0.5),
+                        ..HdrContentPatch::default()
+                    },
+                    session_gen: 0,
+                },
+            },
+        },
+    );
+    assert_request(
+        &["hdr", "rules", "delete", "app:mpv"],
+        ControlRequest::Hdr {
+            command: HdrCommand::RuleDelete {
+                id: "app:mpv".to_owned(),
+            },
+        },
+    );
+    assert_rejected(&[
+        &["hdr", "output", "set", "DP-1", "--brightness-scale", "0.24"],
+        &["hdr", "output", "set", "DP-1", "--brightness-scale", "1.1"],
+        &["hdr", "window", "set", "--exposure-ev", "-2.5"],
+        &["hdr", "window", "set", "--sdr-black-level", "-0.03"],
+        &["hdr", "window", "set", "--eotf", "custom:1.2"],
+        &["hdr", "window", "set", "--clear", "black-level"],
+        &["hdr", "window", "set", "--clear", "peak-nits"],
+        &[
+            "hdr",
+            "rules",
+            "upsert",
+            "--rule-json",
+            rule_json,
+            "--sdr-white",
+            "300",
+        ],
+        &[
+            "hdr", "presets", "apply", "vivid", "--window", "1", "--output", "DP-1",
+        ],
+    ]);
+}
