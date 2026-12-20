@@ -555,6 +555,7 @@ impl HeadlessSetup {
             data.display
                 .dispatch_clients(&mut data.state)
                 .context("Wayland client dispatch failed")?;
+            data.state.color_management.flush_pending_info_done();
             let _ = data.state.poll_clipboard_persistence();
             let _ = data.state.poll_session_lock();
             register_pending_security_contexts(&self.event_loop.handle(), &mut data.state);
@@ -581,6 +582,7 @@ impl HeadlessSetup {
                 .flush_display_clients(&mut data.display)
                 .context("Wayland client flush failed")?;
         }
+        self.data.state.shutdown_hdr_state();
         Ok(())
     }
 

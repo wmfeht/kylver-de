@@ -281,6 +281,18 @@ impl OutputManagementState {
         self.validator = validator;
     }
 
+    /// Runs the installed backend dry-run validator against `changes`, returning `Ok(())` when no
+    /// validator is registered.
+    ///
+    /// # Errors
+    /// Propagates the backend validator's error message when the proposed configuration fails.
+    pub(crate) fn validate_changes(&self, changes: &[PendingOutputChange]) -> Result<(), String> {
+        match self.validator.as_ref() {
+            Some(validator) => validator(changes),
+            None => Ok(()),
+        }
+    }
+
     /// Returns the number of currently bound live `zwlr_output_manager_v1` clients.
     #[must_use]
     pub fn bound_manager_count(&self) -> usize {

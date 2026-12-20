@@ -91,6 +91,7 @@ impl NestedBackend {
                 scheduler.wait(self.wait_interval(&pace))?;
             }
         }
+        self.state.shutdown_hdr_state();
         Ok(())
     }
 
@@ -203,6 +204,7 @@ impl NestedBackend {
         self.display
             .dispatch_clients(&mut self.state)
             .context("Wayland client dispatch failed")?;
+        self.state.color_management.flush_pending_info_done();
 
         self.session
             .security_contexts

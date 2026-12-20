@@ -94,7 +94,7 @@ pub(super) fn handle_request(state: &mut KylverState, request: ControlRequest) -
         Dpms { action, output } => session::dpms(state, action, output),
         Input { command } => input_commands::handle(state, command),
         Sync { command } => return shell::sync(state, command),
-        Hdr { .. } => ControlResponse::err("HDR IPC commands are not yet implemented"),
+        Hdr { command } => monitors::hdr(state, command),
         Quit => {
             state.dispatch(Action::Quit);
             ControlResponse::ok("Compositor shutdown requested")
