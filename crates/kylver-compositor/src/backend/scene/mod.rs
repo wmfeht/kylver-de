@@ -25,6 +25,7 @@ mod hdr_helpers;
 mod hdr_resolve;
 mod lock_render;
 mod output_viewport;
+mod output_wallpapers;
 mod panels;
 mod quads;
 mod render_api;
@@ -50,8 +51,8 @@ use kylver_gpu::{
     AsyncCaptureReadback, BackdropBlurPipeline, ClientBufferId, DecorationRenderHost,
     DecorationSurfaceId, DirectScanoutDecision, DirectScanoutFallbackReason, DirectScanoutStats,
     DmabufCaptureBlitter, DmabufImportCache, GpuError, HdrOutputEncodePass, MemfdPanelHost,
-    OverlayBlocker, ScanoutCandidateSurface, SceneCompositor, SceneTextureKey, ShmPixelFormat,
-    ShmTextureCache, SinglePixelTextureCache, VulkanHostContext,
+    OverlayBlocker, ScanoutCandidateSurface, SceneCompositor, SceneTextureKey, ShmTextureCache,
+    SinglePixelTextureCache, VulkanHostContext,
 };
 use kylver_ssd::{SsdMetrics, SsdNegotiationPolicy, SsdSceneBuilder, SsdWindowSpec};
 use kylver_tokens::SemanticTokens;
@@ -60,21 +61,18 @@ use smithay::{
     backend::renderer::utils::CommitCounter,
     reexports::wayland_server::{backend::ObjectId, protocol::wl_surface::WlSurface},
 };
-use tracing::warn;
 
-use crate::{
-    cursor_theme::CursorThemeCache, ssd_input::SsdHoverState, state::KylverState,
-    wallpaper::WallpaperRenderer,
-};
+use crate::{cursor_theme::CursorThemeCache, ssd_input::SsdHoverState, state::KylverState};
 
 use self::cursor::UploadedSoftwareCursor;
 use self::ghost_icons::GhostIconCache;
+use self::output_wallpapers::OutputWallpapers;
 use self::targets::FrozenOutputFrame;
 pub(crate) use self::targets::PooledRenderTarget;
 use self::types::{
     ActiveCrossfadeDraw, DecorationSyncKey, FROZEN_CAPTURE_VIEW_ID, OverviewCardRenderPlan,
     OverviewSectionRenderPlan, PendingSsdDraw, StageBResizeCrossfade, StageBWindowSnapshot,
-    WALLPAPER_BUFFER_IDS, WindowDecorationPlan,
+    WindowDecorationPlan,
 };
 use self::window_layout::OrderedVisibleWindow;
 
@@ -106,8 +104,8 @@ pub struct StageBSceneHost {
     /// In-compositor GPU host for Luau decorations (9-slice borders/shadows, gradient rings,
     /// overview label pills, Niri tab strip indicators, and overview filter/empty-state HUDs).
     pub decoration_host: DecorationRenderHost,
-    /// Compositor-native async still-image wallpaper decoder and crossfade state machine.
-    pub wallpaper: WallpaperRenderer,
+    /// Compositor-native async still-image wallpaper decoders and crossfades, one per output.
+    wallpapers: OutputWallpapers,
     /// Zero-copy imported client DMA-BUF texture cache.
     pub dmabuf_cache: DmabufImportCache,
     /// Uploaded `wl_shm` CPU-backed client texture cache (plus software pointer cursor & wallpaper).
@@ -138,7 +136,6 @@ pub struct StageBSceneHost {
     cursor_theme: CursorThemeCache,
     cursor_generation: u64,
     uploaded_cursor: Option<UploadedSoftwareCursor>,
-    wallpaper_slots: [(ClientBufferId, Option<u64>); 2],
     window_decorations: HashMap<WindowId, WindowDecorationPlan>,
     overview_section_plans: Vec<OverviewSectionRenderPlan>,
     overview_card_plans: Vec<OverviewCardRenderPlan>,
@@ -151,11 +148,8 @@ pub struct StageBSceneHost {
     next_deco_view_id: u64,
     deco_ctx_generation: u64,
     last_deco_sync_key: Option<DecorationSyncKey>,
-    last_wallpaper_sync_key: Option<(u64, u32, u32)>,
     #[cfg(test)]
     pub(crate) deco_sync_full_runs: u64,
-    #[cfg(test)]
-    pub(crate) wallpaper_sync_runs: u64,
     intermediate_target: Option<PooledRenderTarget>,
     capture_target: Option<PooledRenderTarget>,
     capture_hdr_target: Option<PooledRenderTarget>,
@@ -188,15 +182,11 @@ impl StageBSceneHost {
     /// Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true`, or
     /// [`GpuError::RendererInit`] if initializing [`DecorationRenderHost`] fails.
     pub fn new(ctx: &VulkanHostContext) -> Result<Self, GpuError> {
-        let wallpaper_slots = [
-            (WALLPAPER_BUFFER_IDS[0], None),
-            (WALLPAPER_BUFFER_IDS[1], None),
-        ];
         Ok(Self {
             compositor: SceneCompositor::new(ctx)?,
             backdrop_blur: BackdropBlurPipeline::new(),
             decoration_host: DecorationRenderHost::new_internal_texture(ctx)?,
-            wallpaper: WallpaperRenderer::new(),
+            wallpapers: OutputWallpapers::default(),
             dmabuf_cache: DmabufImportCache::new(),
             shm_cache: ShmTextureCache::new(),
             single_pixel_cache: SinglePixelTextureCache::new(),
@@ -217,7 +207,6 @@ impl StageBSceneHost {
             cursor_theme: CursorThemeCache::from_env(),
             cursor_generation: u64::MAX,
             uploaded_cursor: None,
-            wallpaper_slots,
             window_decorations: HashMap::new(),
             overview_section_plans: Vec::new(),
             overview_card_plans: Vec::new(),
@@ -230,11 +219,8 @@ impl StageBSceneHost {
             next_deco_view_id: FROZEN_CAPTURE_VIEW_ID + 1,
             deco_ctx_generation: 0,
             last_deco_sync_key: None,
-            last_wallpaper_sync_key: None,
             #[cfg(test)]
             deco_sync_full_runs: 0,
-            #[cfg(test)]
-            wallpaper_sync_runs: 0,
             intermediate_target: None,
             capture_target: None,
             capture_hdr_target: None,
@@ -278,45 +264,26 @@ impl StageBSceneHost {
         !self.crossfades.is_empty()
     }
 
-    /// Polls and synchronizes the compositor-native desktop wallpaper decoder and crossfade state
-    /// against `state`'s active theme tokens and output size.
+    /// Polls and synchronizes each output's compositor-native wallpaper decoder and crossfade
+    /// against `state`'s active theme tokens and that output's physical size, evicting the
+    /// textures of outputs that went away.
     ///
     /// Returns `true` if a newly decoded wallpaper or crossfade step requires a redraw.
     pub fn sync_wallpaper(&mut self, state: &KylverState) -> bool {
-        let out = state.core.output_size();
-        let out_w = u32::try_from(out.width.max(1)).unwrap_or(1);
-        let out_h = u32::try_from(out.height.max(1)).unwrap_or(1);
-        let snap = state.theme_store.snapshot();
-        let sync_key = (snap.revision, out_w, out_h);
-        if !self.wallpaper.has_pending_work() && self.last_wallpaper_sync_key == Some(sync_key) {
-            return false;
+        let result = self.wallpapers.sync(state);
+        for buf in result.retired_buffers {
+            let _ = self.shm_cache.evict(buf);
+            let _ = self
+                .compositor
+                .evict_texture(SceneTextureKey::ShmBuffer(buf));
         }
-        self.last_wallpaper_sync_key = Some(sync_key);
-        #[cfg(test)]
-        {
-            self.wallpaper_sync_runs = self.wallpaper_sync_runs.saturating_add(1);
-        }
-        let bg = snap.tokens.surface.base;
-        let bg_rgba = [
-            (bg.r.clamp(0.0, 1.0) * 255.0).round() as u8,
-            (bg.g.clamp(0.0, 1.0) * 255.0).round() as u8,
-            (bg.b.clamp(0.0, 1.0) * 255.0).round() as u8,
-            255,
-        ];
-        let changed = self.wallpaper.sync(
-            snap.tokens.wallpaper.as_deref(),
-            snap.tokens.wallpaper_fit,
-            out_w,
-            out_h,
-            bg_rgba,
-        );
-        changed || self.wallpaper.is_animating()
+        result.needs_redraw || self.wallpapers.is_animating()
     }
 
     /// Returns `true` while a wallpaper background decode or crossfade transition is active.
     #[must_use]
     pub fn has_active_wallpaper_animation(&self) -> bool {
-        self.wallpaper.is_animating()
+        self.wallpapers.is_animating()
     }
 
     /// Clears all cached Luau decoration plans and external-view bindings (used on `GPU_LOST`).
@@ -369,28 +336,11 @@ impl StageBSceneHost {
         &mut self,
         ctx: &VulkanHostContext,
         state: &KylverState,
+        output: OutputId,
     ) -> Vec<(ClientBufferId, f32)> {
         let _ = self.sync_wallpaper(state);
-        let layers = self.wallpaper.active_layers();
-        if layers.is_empty() {
-            return Vec::new();
-        }
-        let active_gens: [Option<u64>; 2] = [
-            layers.first().map(|l| l.generation),
-            layers.get(1).map(|l| l.generation),
-        ];
-        let mut draws = Vec::with_capacity(layers.len());
-        for layer in &layers {
-            if let Some(buf_id) = ensure_wallpaper_layer_slot(
-                &mut self.wallpaper_slots,
-                &mut self.shm_cache,
-                ctx,
-                (layer, active_gens),
-            ) {
-                draws.push((buf_id, layer.alpha));
-            }
-        }
-        draws
+        self.wallpapers
+            .upload_layers(output, &mut self.shm_cache, ctx)
     }
 
     /// Records a runtime Direct Scanout fallback (e.g. KMS framebuffer export failure, atomic
@@ -481,8 +431,7 @@ impl StageBSceneHost {
         self.crossfades.clear();
         self.cursor_generation = u64::MAX;
         self.uploaded_cursor = None;
-        self.wallpaper_slots[0].1 = None;
-        self.wallpaper_slots[1].1 = None;
+        self.wallpapers.invalidate_gpu_slots();
         self.clear_decorations();
         // Drop all GPU backing textures owned by `decoration_host` BEFORE `panel_host` tears down
         // the old `VulkanHostContext` / `VkDevice`.
@@ -502,40 +451,6 @@ impl StageBSceneHost {
         self.deco_ctx_generation = panel_host.context_generation();
         Ok(())
     }
-}
-
-fn ensure_wallpaper_layer_slot(
-    wallpaper_slots: &mut [(ClientBufferId, Option<u64>); 2],
-    shm_cache: &mut ShmTextureCache,
-    ctx: &VulkanHostContext,
-    layer_and_gens: (&crate::wallpaper::WallpaperLayerDraw<'_>, [Option<u64>; 2]),
-) -> Option<ClientBufferId> {
-    let (layer, active_gens) = layer_and_gens;
-    if let Some(idx) = wallpaper_slots
-        .iter()
-        .position(|&(_, cached)| cached == Some(layer.generation))
-    {
-        return Some(wallpaper_slots[idx].0);
-    }
-    let idx = wallpaper_slots
-        .iter()
-        .position(|&(_, cached)| cached.is_none_or(|g| !active_gens.contains(&Some(g))))
-        .unwrap_or(0);
-    let buf_id = wallpaper_slots[idx].0;
-    if let Err(err) = shm_cache.upload_full(
-        ctx,
-        buf_id,
-        layer.width,
-        layer.height,
-        layer.width.saturating_mul(4),
-        ShmPixelFormat::Abgr8888,
-        layer.rgba,
-    ) {
-        warn!(error = %err, "failed to upload decoded wallpaper RGBA8 texture");
-        return None;
-    }
-    wallpaper_slots[idx].1 = Some(layer.generation);
-    Some(buf_id)
 }
 
 fn texture_key_in_set(key: SceneTextureKey, id_set: &HashSet<ClientBufferId>) -> bool {

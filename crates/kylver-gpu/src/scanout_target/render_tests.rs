@@ -6,6 +6,7 @@ use super::{
 use crate::compositor::readback_texture_rgba;
 use crate::format_table::fourcc_to_client_format;
 use ash::vk;
+use std::sync::atomic::AtomicBool;
 
 fn scanout_pass(
     ctx: &VulkanHostContext,
@@ -96,6 +97,7 @@ pub(super) fn make_live_vulkan_test_scanout_slot(ctx: &VulkanHostContext) -> Sca
         supports_copy_src: true,
         swaps_red_blue: false,
         generation: 1,
+        contents_defined: AtomicBool::new(false),
     }
 }
 

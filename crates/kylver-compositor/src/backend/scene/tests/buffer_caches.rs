@@ -1,3 +1,5 @@
+use kylver_gpu::ShmPixelFormat;
+
 use super::*;
 
 fn init_headless_panel_and_scene() -> (MemfdPanelHost, StageBSceneHost) {

@@ -184,11 +184,15 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         let Some(rune_surf) = self.state.rune_surfaces.surface(&wl_surface.id()) else {
             return false;
         };
-        let Some(panel_surf) = self.panel_host.panel(rune_surf.id) else {
+        if self.panel_host.panel(rune_surf.id).is_none() {
+            return true;
+        }
+        // The texture is in physical pixels; lay the quad out at the committed logical size.
+        let Some(logical) = rune_surf.logical_size() else {
             return true;
         };
-        let rune_w = i32::try_from(panel_surf.width().max(1)).unwrap_or(1) as f32;
-        let rune_h = i32::try_from(panel_surf.height().max(1)).unwrap_or(1) as f32;
+        let rune_w = logical.width as f32;
+        let rune_h = logical.height as f32;
         let Some((draw_rect, uv_rect)) = compute_native_cropped_quad_f32(NativeCropParams {
             content_rect: layout.content_rect,
             surface_size: (rune_w, rune_h),

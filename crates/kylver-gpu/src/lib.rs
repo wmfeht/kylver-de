@@ -96,8 +96,8 @@ pub use panel_host::{
     PanelTargetMode,
 };
 pub use scanout_target::{
-    ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutModifierCaps, ScanoutSlot, ScanoutSwapchain,
-    copy_packed_pixels_to_strided, encode_composited_acquire_barriers,
+    ScanoutContents, ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutModifierCaps, ScanoutSlot,
+    ScanoutSwapchain, copy_packed_pixels_to_strided, encode_composited_acquire_barriers,
     encode_composited_release_barriers, encode_scanout_acquire, encode_scanout_release,
     record_composited_acquire_barriers, record_composited_release_barriers, record_scanout_acquire,
     record_scanout_release, scanout_acquire_barrier, scanout_release_barrier,

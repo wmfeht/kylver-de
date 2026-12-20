@@ -448,3 +448,46 @@ fn toggle_focused_output_hdr_and_monitor_set_open_popover_unless_suppressed() {
         vec![("open".to_owned(), 0, "DP-1".to_owned())]
     );
 }
+
+#[test]
+fn hdr_popover_transient_pin_updates_panel_scale_for_physical_sizing() {
+    let (_tmp, mut display, mut state, dp1, dp2) = make_hdr_state("kylver-hdr-pin-scale");
+    state.outputs.get_mut(dp1).expect("dp1").info.scale_120 = 120;
+    state.outputs.get_mut(dp2).expect("dp2").info.scale_120 = 180;
+    state.dispatch(Action::FocusOutput { id: dp1 });
+
+    let (conn, mut queue, mut client) = connect_client(&mut display, &mut state, 7);
+    let qh = queue.handle();
+    let hdr_panel = mount_panel(
+        &client,
+        &qh,
+        HDR_POPOVER_PANEL_KEY,
+        ClientRole::Panel,
+        ClientLayer::Overlay,
+    );
+    hdr_panel.set_geometry(0, 0, 400, 300);
+
+    let mut f = Fixture {
+        display: &mut display,
+        state: &mut state,
+        conn: &conn,
+        queue: &mut queue,
+        client: &mut client,
+    };
+    f.pump();
+    assert_eq!(
+        f.state
+            .shell
+            .hdr_popover_panel()
+            .expect("hdr")
+            .physical_size(),
+        (400, 300)
+    );
+
+    f.state
+        .dispatch_hdr_popover_command("open", None, Some(dp2));
+    f.pump();
+    let rec = f.state.shell.hdr_popover_panel().expect("hdr");
+    assert_eq!(rec.scale_120, 180);
+    assert_eq!(rec.physical_size(), (600, 450));
+}

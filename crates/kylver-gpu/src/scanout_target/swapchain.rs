@@ -4,6 +4,7 @@ use super::{
 };
 use ash::vk;
 use std::fmt;
+use std::sync::atomic::Ordering;
 
 impl fmt::Debug for ScanoutSlot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -101,6 +102,18 @@ impl ScanoutSlot {
     #[must_use]
     pub const fn supports_copy_src(&self) -> bool {
         self.supports_copy_src
+    }
+
+    /// Returns `true` once a release barrier has handed a rendered frame in this slot to KMS, so
+    /// its pixels must survive the next acquire for damage-clipped partial rendering.
+    #[must_use]
+    pub fn has_defined_contents(&self) -> bool {
+        self.contents_defined.load(Ordering::Acquire)
+    }
+
+    /// Records that this slot now holds a rendered frame (its image was released in `GENERAL`).
+    pub(super) fn mark_contents_defined(&self) {
+        self.contents_defined.store(true, Ordering::Release);
     }
 
     /// Returns `true` when this slot's backing format (`XR30`/`AR30`) swaps red and blue channels

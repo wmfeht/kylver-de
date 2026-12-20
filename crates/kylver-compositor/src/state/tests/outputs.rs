@@ -297,3 +297,102 @@ fn apply_monitor_set_persists_and_preserves_tearing_policy_and_capability() {
         TearingPolicy::Off,
     );
 }
+
+fn output_origin(state: &KylverState, name: &str) -> (i32, i32) {
+    let out = state.outputs.output_by_name(name).expect("output");
+    (out.info.x, out.info.y)
+}
+
+#[test]
+fn apply_monitor_set_scale_keeps_right_neighbour_flush_and_persists_its_position() {
+    let mut mon = Monitor::new("eDP-1", Size::new(2560, 1600));
+    mon.state.add_output(OutputSummary {
+        name: "HDMI-A-1".to_owned(),
+        width: 3840,
+        height: 2160,
+        x: 2560,
+        y: 0,
+        enabled: true,
+        scale_120: 120,
+        refresh_mhz: 60_000,
+        ..OutputSummary::default()
+    });
+
+    // eDP-1 at 1.25x is 2048 logical wide: HDMI-A-1 must follow its right edge.
+    mon.apply(Update {
+        scale: Some(150),
+        ..Update::default()
+    })
+    .expect("scale 1.25x");
+    assert_eq!(output_origin(&mon.state, "HDMI-A-1"), (2048, 0));
+    let saved = MonitorConfigStore::load_from_path(&mon.path);
+    assert_eq!(
+        saved.get("HDMI-A-1").expect("persisted neighbour").x,
+        Some(2048)
+    );
+
+    // And back to 1.0x restores the original arrangement.
+    mon.apply(Update {
+        scale: Some(120),
+        ..Update::default()
+    })
+    .expect("scale 1.0x");
+    assert_eq!(output_origin(&mon.state, "HDMI-A-1"), (2560, 0));
+    let primary = mon.initial.name.clone();
+    assert_eq!(output_origin(&mon.state, &primary), (0, 0));
+}
+
+#[test]
+fn apply_monitor_set_with_explicit_position_does_not_reflow_neighbours() {
+    let mut mon = Monitor::new("eDP-1", Size::new(2560, 1600));
+    mon.state.add_output(OutputSummary {
+        name: "HDMI-A-1".to_owned(),
+        width: 3840,
+        height: 2160,
+        x: 2560,
+        y: 0,
+        enabled: true,
+        scale_120: 120,
+        refresh_mhz: 60_000,
+        ..OutputSummary::default()
+    });
+    mon.apply(Update {
+        scale: Some(150),
+        position: Some((0, 0)),
+        ..Update::default()
+    })
+    .expect("scale with explicit position");
+    assert_eq!(output_origin(&mon.state, "HDMI-A-1"), (2560, 0));
+}
+
+#[test]
+fn reflow_does_not_persist_unconfirmed_hdr_on_neighbour() {
+    let mut mon = Monitor::new("eDP-1", Size::new(2560, 1600));
+    mon.state.add_output(OutputSummary {
+        name: "HDMI-A-1".to_owned(),
+        width: 3840,
+        height: 2160,
+        x: 2560,
+        y: 0,
+        enabled: true,
+        hdr_capable: true,
+        scale_120: 120,
+        refresh_mhz: 60_000,
+        ..OutputSummary::default()
+    });
+    // Arm HDR on HDMI-A-1 without confirming it.
+    mon.state
+        .set_output_hdr_enabled("HDMI-A-1", true)
+        .expect("arm hdr");
+    // Rescaling eDP-1 reflows HDMI-A-1 and persists its new x=2048, keeping hdr=false on disk.
+    mon.apply(Update {
+        scale: Some(150),
+        ..Update::default()
+    })
+    .expect("scale eDP-1");
+    assert_eq!(output_origin(&mon.state, "HDMI-A-1"), (2048, 0));
+    let saved = MonitorConfigStore::load_from_path(&mon.path);
+    let hdmi = saved.get("HDMI-A-1").expect("persisted neighbour");
+    assert_eq!(hdmi.x, Some(2048));
+    assert!(!hdmi.hdr, "unconfirmed HDR must not be persisted by reflow");
+}

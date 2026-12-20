@@ -67,12 +67,57 @@ optdepends=(
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')
 
+# makepkg extracts the deterministic source tarball with every mtime at the epoch, so a kept
+# $srcdir's cargo target dir would look newer than any edit and cargo would silently reuse stale
+# binaries. After each successful build, record every source file's hash; before the next one,
+# give the files that changed since a fresh mtime so cargo rebuilds exactly those crates.
+_kylver_source_stamp() {
+  printf '%s/.kylver-source-sha256' "${CARGO_TARGET_DIR:-target}"
+}
+
+_kylver_source_hashes() {
+  local target_dir="${CARGO_TARGET_DIR:-target}" pwd_real target_real target_rel=""
+  pwd_real="$(pwd -P)"
+  target_real="$(realpath -m -- "$target_dir")"
+  case "$target_real" in
+    "$pwd_real"/*) target_rel="./${target_real#"$pwd_real"/}" ;;
+  esac
+  if [[ -n "$target_rel" && "$target_rel" != "./target" ]]; then
+    find . \( -path ./target -o -path "$target_rel" \) -prune -o -type f -print0
+  else
+    find . -path ./target -prune -o -type f -print0
+  fi | LC_ALL=C sort -z | xargs -0r sha256sum -z
+}
+
+_kylver_touch_changed_sources() {
+  local stamp
+  stamp="$(_kylver_source_stamp)"
+  # No record (first build, or a target dir from before this check): treat every file as changed.
+  [[ -f "$stamp" ]] || stamp=/dev/null
+  _kylver_source_hashes | LC_ALL=C sort -z | LC_ALL=C comm -z -13 <(LC_ALL=C sort -z "$stamp") - \
+    | cut -z -c67- | xargs -0r touch -c --
+}
+
+_kylver_record_source_hashes() {
+  local stamp tmp
+  stamp="$(_kylver_source_stamp)"
+  mkdir -p "$(dirname "$stamp")"
+  tmp="${stamp}.tmp.$$"
+  if _kylver_source_hashes >"$tmp"; then
+    mv -f "$tmp" "$stamp"
+  else
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
 prepare() {
   cd "$pkgname-$pkgver"
   if command -v rustup >/dev/null 2>&1; then
     export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
   fi
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+  _kylver_touch_changed_sources
 }
 
 build() {
@@ -88,6 +133,7 @@ build() {
     -p kylver-settings \
     -p kylverctl \
     -p xtask
+  _kylver_record_source_hashes
 }
 
 check() {

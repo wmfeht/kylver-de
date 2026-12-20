@@ -333,6 +333,10 @@ impl LoopData {
                 }
                 let w = self.logical_width.max(1);
                 let h = self.logical_height.max(1);
+                if wayland_client::Proxy::version(&self.rune_surface) >= 2 {
+                    self.rune_surface
+                        .set_render_scale((self.scale * 120.0).round().max(1.0) as u32);
+                }
                 self.rune_surface.commit_frame(
                     meta.slot_idx,
                     meta.frame_seq,

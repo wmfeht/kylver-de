@@ -523,6 +523,7 @@ fn new_test_host_with_hub(
         idle_daemon,
         launcher_panel_id: DEFAULT_LAUNCHER_PANEL_ID.to_owned(),
         outputs: BTreeMap::new(),
+        configured_geometry: BTreeMap::new(),
         panels: BTreeMap::new(),
         latest_snapshot: snap,
         last_slices: slices,

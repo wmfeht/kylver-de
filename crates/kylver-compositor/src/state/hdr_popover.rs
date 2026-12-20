@@ -172,6 +172,7 @@ impl KylverState {
             panel.pinned_output_override = Some(out_id);
             panel.pinned_open_deadline = Some(Instant::now() + HDR_POPOVER_PIN_OPEN_DEADLINE);
             panel.output_name = Some(out_name.clone());
+            panel.scale_120 = scale_120;
             // Emit `configure` strictly ahead of `hdr_popover_command` so the client lays out at
             // the pinned output's dimensions and scale before showing.
             if panel.resource.is_alive() {

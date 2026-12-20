@@ -18,7 +18,8 @@ pub struct WorkspacePillItem {
     pub id: u32,
     /// Number of windows currently placed on this workspace.
     pub window_count: usize,
-    /// `true` when this workspace is currently active on the compositor.
+    /// `true` when this workspace is the one shown on the bar's output (or, for a bar without a
+    /// known output, the compositor's focused workspace).
     pub active: bool,
     /// `true` when a window on this workspace requests urgent attention.
     pub urgent: bool,
@@ -38,19 +39,22 @@ impl WorkspacePillItem {
     }
 }
 
-/// Builds the ordered workspace pill list (`1..=min_workspaces` plus any higher active or occupied
-/// workspaces) from `compositor`.
+/// Builds the ordered workspace pill list (`1..=min_workspaces` plus any higher visible or occupied
+/// workspaces) from `compositor` for the bar on `output_name`.
+///
+/// Only the workspace shown on `output_name` is marked active. A workspace visible on another
+/// output still gets a pill, but not the active style. Without a known output (or one the
+/// compositor doesn't report), the compositor's focused workspace is active.
 #[must_use]
 pub fn build_workspace_slots(
     compositor: &KylverCompositorSnapshot,
+    output_name: Option<&str>,
     min_workspaces: u32,
 ) -> Vec<WorkspacePillItem> {
     let floor = min_workspaces.max(1);
-    let active_id = compositor
-        .active_workspace()
-        .map(|ws| ws.id)
-        .filter(|&id| id > 0)
-        .unwrap_or_else(|| compositor.active_workspace_id());
+    let active_id = output_name
+        .and_then(|name| compositor.output_active_workspace_id(name))
+        .unwrap_or_else(|| focused_workspace_id(compositor));
 
     let mut slots: BTreeMap<_, _> = (1..=floor)
         .map(|id| (id, WorkspacePillItem::empty(id, active_id)))
@@ -70,6 +74,14 @@ pub fn build_workspace_slots(
     slots.into_values().collect()
 }
 
+fn focused_workspace_id(compositor: &KylverCompositorSnapshot) -> u32 {
+    compositor
+        .active_workspace()
+        .map(|ws| ws.id)
+        .filter(|&id| id > 0)
+        .unwrap_or_else(|| compositor.active_workspace_id())
+}
+
 fn merge_workspaces(
     slots: &mut BTreeMap<u32, WorkspacePillItem>,
     compositor: &KylverCompositorSnapshot,
@@ -80,8 +92,10 @@ fn merge_workspaces(
         if ws.id == 0 {
             continue;
         }
-        let is_active = ws.active || ws.id == active_id;
-        let needs_slot = is_active || ws.window_count > 0 || ws.urgent;
+        // `ws.active` means "visible on some output": it keeps the pill, but only the bar's own
+        // output's workspace is styled active.
+        let is_active = ws.id == active_id;
+        let needs_slot = is_active || ws.active || ws.window_count > 0 || ws.urgent;
         if ws.id > floor && !needs_slot {
             continue;
         }

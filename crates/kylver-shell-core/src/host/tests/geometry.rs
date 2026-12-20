@@ -183,3 +183,79 @@ fn check_right(host: &TestHost, dp1: &OutputInfo) {
         }
     );
 }
+
+/// What `wl_output` alone implies for a 3840x2160 output at 1.5x: Smithay advertises the scale
+/// rounded up to `2`, so the registry derives 1920x1080.
+fn integer_scale_estimate() -> OutputInfo {
+    OutputInfo::new(7, "HDMI-A-1", 1920.0, 1080.0, 2.0, 120_000)
+}
+
+fn configure_hdmi_at_1_5x(host: &mut HostRuntime<MockHostTransport>) {
+    host.handle_panel_configure(
+        "bar:HDMI-A-1",
+        PanelConfigure {
+            width: 2560,
+            height: 1440,
+            scale_120: 180,
+            output_name: "HDMI-A-1",
+        },
+    );
+}
+
+fn bar_output(host: &HostRuntime<MockHostTransport>) -> (f32, f32, f32) {
+    let out = host.panels["bar:HDMI-A-1"]
+        .output
+        .as_ref()
+        .expect("bar output");
+    (out.logical_width, out.logical_height, out.scale)
+}
+
+#[test]
+fn fractional_configure_survives_later_integer_scale_output_updates() {
+    let (mut host, _) = new_test_host(DisplayCutouts::empty());
+    host.handle_output_change(OutputChangeEvent::Added(integer_scale_estimate()));
+    configure_hdmi_at_1_5x(&mut host);
+    assert_eq!(bar_output(&host), (2560.0, 1440.0, 1.5));
+
+    // The wl_output update for the same scale change arrives after the configure.
+    host.handle_output_change(OutputChangeEvent::Updated(integer_scale_estimate()));
+    assert_eq!(bar_output(&host), (2560.0, 1440.0, 1.5));
+    let table = host.outputs.get(&7).expect("output table entry");
+    assert_eq!((table.logical_width, table.scale), (2560.0, 1.5));
+}
+
+#[test]
+fn bars_remounted_after_hotplug_drop_stale_configured_geometry() {
+    let (mut host, _) = new_test_host(DisplayCutouts::empty());
+    host.handle_output_change(OutputChangeEvent::Added(integer_scale_estimate()));
+    configure_hdmi_at_1_5x(&mut host);
+    host.handle_output_change(OutputChangeEvent::Removed {
+        global_name: 7,
+        connector_name: "HDMI-A-1".into(),
+    });
+    // A different display on the same connector, before its first configure.
+    host.handle_output_change(OutputChangeEvent::Added(OutputInfo::new(
+        8, "HDMI-A-1", 1920.0, 1080.0, 1.0, 60_000,
+    )));
+    assert_eq!(bar_output(&host), (1920.0, 1080.0, 1.0));
+}
+
+#[test]
+fn late_global_remove_preserves_replacement_outputs_configured_geometry() {
+    let (mut host, _) = new_test_host(DisplayCutouts::empty());
+    host.handle_output_change(OutputChangeEvent::Added(integer_scale_estimate()));
+    // Replacement global appears and is configured before the old global is removed.
+    host.handle_output_change(OutputChangeEvent::Added(OutputInfo::new(
+        8, "HDMI-A-1", 1920.0, 1080.0, 2.0, 120_000,
+    )));
+    configure_hdmi_at_1_5x(&mut host);
+    host.handle_output_change(OutputChangeEvent::Removed {
+        global_name: 7,
+        connector_name: "HDMI-A-1".into(),
+    });
+    host.handle_output_change(OutputChangeEvent::Updated(OutputInfo::new(
+        8, "HDMI-A-1", 1920.0, 1080.0, 2.0, 120_000,
+    )));
+    let table = host.outputs.get(&8).expect("replacement output");
+    assert_eq!((table.logical_width, table.scale), (2560.0, 1.5));
+}

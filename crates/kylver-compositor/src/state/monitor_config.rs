@@ -11,7 +11,10 @@ use tracing::warn;
 
 use crate::{
     color_management::edid_calibration_from_summary,
-    monitors::{PendingOutputChange, SavedMonitorConfig, TearingPolicy, VrrMode},
+    monitors::{
+        PendingOutputChange, SavedMonitorConfig, TearingPolicy, VrrMode, logical_output_size,
+        reflow::{LogicalOutputRect, resolve_reflow_positions},
+    },
 };
 
 use super::KylverState;
@@ -421,6 +424,10 @@ impl KylverState {
         };
         self.apply_monitor_policy_fields(&mut next, &policy_update)?;
 
+        let old_rect =
+            (prev.enabled && next.enabled && prev.mirror_of.is_none() && next.mirror_of.is_none())
+                .then(|| logical_rect(&prev));
+
         // Run synchronous backend atomic validator strictly before mutating OutputRegistry.
         if let Err(err) = self.run_output_config_validator(&next) {
             if policy_update.hdr == Some(true) {
@@ -451,7 +458,56 @@ impl KylverState {
             self.notify_color_management_output_changed(target_id);
             self.hdr_state_dirty_for_popover = true;
         }
+        if let Some(old_rect) = old_rect
+            && x.is_none()
+            && y.is_none()
+        {
+            self.reflow_neighbours(target_id, old_rect, &updated);
+        }
         Ok(updated)
+    }
+
+    /// Moves the other independent outputs that lay past `target_id`'s old right or bottom edge
+    /// by its logical size change, so a monitor that sat flush against it stays flush (a scale,
+    /// mode or rotation change otherwise resizes it from its top-left corner and leaves a gap).
+    fn reflow_neighbours(
+        &mut self,
+        target_id: OutputId,
+        old_rect: LogicalOutputRect,
+        updated: &OutputSummary,
+    ) {
+        let new_size = logical_rect(updated).size;
+        let neighbours: Vec<(OutputId, OutputSummary, LogicalOutputRect)> = self
+            .outputs
+            .iter()
+            .filter(|out| out.id != target_id && out.info.enabled && out.info.mirror_of.is_none())
+            .map(|out| (out.id, out.info.clone(), logical_rect(&out.info)))
+            .collect();
+        let rects: Vec<LogicalOutputRect> = neighbours.iter().map(|(_, _, r)| *r).collect();
+        let positions = resolve_reflow_positions(old_rect, new_size, &rects);
+        let moves: Vec<(OutputId, OutputSummary)> = neighbours
+            .into_iter()
+            .zip(positions)
+            .filter_map(|((id, mut info, _), next_pos)| {
+                let (x, y) = next_pos?;
+                info.x = x;
+                info.y = y;
+                Some((id, info))
+            })
+            .collect();
+        for (id, info) in moves {
+            match self.reconfigure_output(id, info) {
+                Ok(moved) => {
+                    self.queue_pending_output_change(id, &moved);
+                    let confirmed_hdr =
+                        moved.hdr_enabled && !self.pending_display_confirmations.contains_key(&id);
+                    self.persist_confirmed_monitor(&moved, confirmed_hdr);
+                }
+                Err(err) => {
+                    warn!(output = ?id, error = %err, "failed to reflow neighbouring monitor")
+                }
+            }
+        }
     }
 
     #[expect(
@@ -1000,6 +1056,14 @@ impl KylverState {
     #[must_use]
     pub fn take_pending_output_change(&mut self) -> Option<PendingOutputChange> {
         self.outputs.take_pending_change()
+    }
+}
+
+fn logical_rect(info: &OutputSummary) -> LogicalOutputRect {
+    LogicalOutputRect {
+        x: info.x,
+        y: info.y,
+        size: logical_output_size(info.width, info.height, info.scale_120, info.transform),
     }
 }
 

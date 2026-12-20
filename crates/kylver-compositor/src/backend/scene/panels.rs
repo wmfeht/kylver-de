@@ -70,7 +70,7 @@ impl MemfdSurfaceTarget for ShellPanelRecord {
     }
 
     fn target_size(&self) -> (u32, u32) {
-        (self.geometry.width.max(1), self.geometry.height.max(1))
+        self.physical_size()
     }
 
     fn should_defer_frame_done(&self) -> bool {
@@ -114,9 +114,15 @@ impl MemfdSurfaceTarget for RuneSurfaceRecord {
     }
 
     fn target_size(&self) -> (u32, u32) {
+        // The client renders physical pixels at the preferred scale we sent it, like shell
+        // panels; a logical-sized target would clip and magnify it on scaled outputs.
+        let (w, h) = crate::shell_protocol::physical_panel_size(
+            (self.logical_width, self.logical_height),
+            self.render_scale_120(),
+        );
         (
-            self.logical_width.clamp(1, MAX_RUNE_SURFACE_DIMENSION),
-            self.logical_height.clamp(1, MAX_RUNE_SURFACE_DIMENSION),
+            w.clamp(1, MAX_RUNE_SURFACE_DIMENSION),
+            h.clamp(1, MAX_RUNE_SURFACE_DIMENSION),
         )
     }
 

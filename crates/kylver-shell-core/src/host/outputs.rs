@@ -11,19 +11,91 @@ use super::panels::guard_panel_call;
 use super::transport::HostTransport;
 use super::{HostRuntime, MountedPanel, PanelConfigure, PanelLayout};
 
+/// An output's logical size and fractional scale as the compositor last configured them for a
+/// panel on it (`kylver_shell_panel_v1.configure`).
+///
+/// `wl_output` only carries an integer scale, which Smithay rounds up (1.25x and 1.5x both
+/// advertise `2`), so a logical size derived from it is wrong for fractional scales. The
+/// configured geometry is exact and takes precedence for that connector.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ConfiguredGeometry {
+    logical_width: f32,
+    logical_height: f32,
+    scale: f32,
+}
+
+impl ConfiguredGeometry {
+    fn from_configure(configure: &PanelConfigure<'_>) -> Option<Self> {
+        let valid = configure.width > 0 && configure.height > 0 && configure.scale_120 > 0;
+        valid.then(|| Self {
+            logical_width: configure.width as f32,
+            logical_height: configure.height as f32,
+            scale: configure.scale_120 as f32 / 120.0,
+        })
+    }
+
+    fn apply_to(self, info: &mut OutputInfo) {
+        info.logical_width = self.logical_width;
+        info.logical_height = self.logical_height;
+        info.scale = self.scale;
+    }
+}
+
 impl<T: HostTransport> HostRuntime<T> {
     pub(super) fn handle_output_change(&mut self, change: OutputChangeEvent) {
         match change {
             OutputChangeEvent::Added(info) => {
+                let info = self.with_configured_geometry(info);
                 self.outputs.insert(info.global_name, info);
                 self.reconcile_bar_outputs();
             }
 
-            OutputChangeEvent::Updated(info) => self.update_output(info),
+            OutputChangeEvent::Updated(info) => {
+                let info = self.with_configured_geometry(info);
+                self.update_output(info);
+            }
             OutputChangeEvent::Removed {
                 global_name,
                 connector_name,
-            } => self.remove_output(global_name, &connector_name),
+            } => {
+                let still_present = self
+                    .outputs
+                    .iter()
+                    .any(|(&id, info)| id != global_name && info.connector_name == connector_name);
+                if !still_present {
+                    self.configured_geometry.remove(&connector_name);
+                }
+                self.remove_output(global_name, &connector_name);
+            }
+        }
+    }
+
+    /// Replaces `info`'s integer-scale estimate with the compositor-configured logical size and
+    /// fractional scale for its connector, when one is known.
+    fn with_configured_geometry(&self, mut info: OutputInfo) -> OutputInfo {
+        if let Some(geometry) = self.configured_geometry.get(&info.connector_name) {
+            geometry.apply_to(&mut info);
+        }
+        info
+    }
+
+    /// Records the configured geometry for `connector` and corrects the host's output table, so
+    /// bars mounted later, popups, and tooltips use the exact logical size.
+    fn record_configured_geometry(&mut self, connector: &str, configure: &PanelConfigure<'_>) {
+        let Some(geometry) = ConfiguredGeometry::from_configure(configure) else {
+            return;
+        };
+        if connector.is_empty() {
+            return;
+        }
+        self.configured_geometry
+            .insert(connector.to_owned(), geometry);
+        if let Some(info) = self
+            .outputs
+            .values_mut()
+            .find(|o| o.connector_name == connector)
+        {
+            geometry.apply_to(info);
         }
     }
 
@@ -155,6 +227,7 @@ impl<T: HostTransport> HostRuntime<T> {
             return;
         };
         let output = self.configured_output(&panel, configure);
+        self.record_configured_geometry(&output.connector_name, &configure);
         let layout = PanelLayout {
             output_size: output.logical_size(),
             floating: self.latest_snapshot.config.bar.floating,

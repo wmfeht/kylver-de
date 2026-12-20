@@ -17,12 +17,13 @@ mod swapchain;
 mod validation;
 
 use std::fmt;
+use std::sync::atomic::AtomicBool;
 
 pub use barriers::{
-    encode_composited_acquire_barriers, encode_composited_release_barriers, encode_scanout_acquire,
-    encode_scanout_release, record_composited_acquire_barriers, record_composited_release_barriers,
-    record_scanout_acquire, record_scanout_release, scanout_acquire_barrier,
-    scanout_release_barrier,
+    ScanoutContents, encode_composited_acquire_barriers, encode_composited_release_barriers,
+    encode_scanout_acquire, encode_scanout_release, record_composited_acquire_barriers,
+    record_composited_release_barriers, record_scanout_acquire, record_scanout_release,
+    scanout_acquire_barrier, scanout_release_barrier,
 };
 pub use swapchain::ScanoutSwapchain;
 pub use validation::validate_scanout_modifier_props;
@@ -85,6 +86,11 @@ pub struct ScanoutSlot {
     supports_copy_src: bool,
     swaps_red_blue: bool,
     generation: u64,
+    /// Set once a release barrier has left a rendered frame in `raw_image` (in `GENERAL`), so the
+    /// next acquire must preserve it for damage-clipped `LoadOp::Load` rendering instead of
+    /// transitioning from `UNDEFINED`, which lets drivers discard the contents (RADV does with
+    /// DCC-compressed scanout modifiers).
+    contents_defined: AtomicBool,
 }
 
 /// Pure, zero-`unsafe` internal render target and CPU pixel readback helper for software Vulkan

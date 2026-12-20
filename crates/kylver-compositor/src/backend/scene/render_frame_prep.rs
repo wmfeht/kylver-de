@@ -307,15 +307,21 @@ impl StageBSceneHost {
         &mut self,
         ctx: &VulkanHostContext,
         state: &mut KylverState,
-        asset_args: (u64, f32, StageBRenderOptions, Instant),
+        asset_args: (
+            u64,
+            f32,
+            StageBRenderOptions,
+            Instant,
+            kylver_core::OutputId,
+        ),
     ) -> Result<SyncedFrameAssets, GpuError> {
-        let (ctx_gen, scene_scale, options, now) = asset_args;
+        let (ctx_gen, scene_scale, options, now, output) = asset_args;
         let software_cursor_metrics =
             self.upload_frame_software_cursor(ctx, state, (options.include_cursor, scene_scale))?;
         self.ssd_builder.set_scale(scene_scale);
         let _ = self.sync_window_decorations(ctx, ctx_gen, state);
         let wallpaper_draws = if options.only_window.is_none() {
-            self.upload_active_wallpaper_layers(ctx, state)
+            self.upload_active_wallpaper_layers(ctx, state, output)
         } else {
             Vec::new()
         };
@@ -396,6 +402,7 @@ impl StageBSceneHost {
                 viewport.scene_scale,
                 options,
                 now,
+                viewport.scene_output_id,
             ),
         )?;
 

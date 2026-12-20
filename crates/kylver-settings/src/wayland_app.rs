@@ -333,7 +333,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandAppState {
                 "kylver_rune_surface_manager_v1" => {
                     state
                         .rune_manager
-                        .get_or_insert_with(|| registry.bind(name, version.min(1), qh, ()));
+                        .get_or_insert_with(|| registry.bind(name, version.min(2), qh, ()));
                 }
                 "wl_seat" if state.seat.is_none() => {
                     state.seat =

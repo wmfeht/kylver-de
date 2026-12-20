@@ -298,3 +298,17 @@ fn check_scale_and_insets(client: &MultiPanelClient, state: &KylverState, out2_i
         OutputInsets::new(0, 48, 0, 0)
     );
 }
+
+#[test]
+fn panel_render_targets_are_sized_in_physical_pixels_at_the_configured_scale() {
+    use crate::shell_protocol::panels::physical_panel_size;
+
+    // A 2048x30 logical bar on a 2560-wide panel at 1.25x renders 2560x38 physical pixels.
+    assert_eq!(physical_panel_size((2048, 30), 150), (2560, 38));
+    // 1.5x on a 3840-wide output: 2560x30 logical.
+    assert_eq!(physical_panel_size((2560, 30), 180), (3840, 45));
+    // Unscaled and integer scales stay exact; degenerate input still yields a 1x1 target.
+    assert_eq!(physical_panel_size((2560, 30), 120), (2560, 30));
+    assert_eq!(physical_panel_size((1920, 30), 240), (3840, 60));
+    assert_eq!(physical_panel_size((0, 0), 0), (1, 1));
+}

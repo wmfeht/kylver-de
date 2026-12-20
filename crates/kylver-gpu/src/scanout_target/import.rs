@@ -1,5 +1,6 @@
 //! Import a validated scanout descriptor and hand ownership to wgpu-hal.
 use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd};
+use std::sync::atomic::AtomicBool;
 
 use super::{
     ClientFormatInfo, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DmabufPlaneDesc, GpuError,
@@ -336,6 +337,7 @@ pub(super) fn import_scanout_slot(
         supports_copy_src,
         swaps_red_blue: format_info.swaps_red_blue(),
         generation: 0,
+        contents_defined: AtomicBool::new(false),
     })
 }
 

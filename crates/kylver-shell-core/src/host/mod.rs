@@ -312,6 +312,8 @@ struct HostRuntime<T: HostTransport> {
     idle_daemon: IdleDaemon,
     launcher_panel_id: String,
     outputs: BTreeMap<u32, OutputInfo>,
+    /// Exact output geometry from panel `configure` events, keyed by connector name.
+    configured_geometry: BTreeMap<String, outputs::ConfiguredGeometry>,
     panels: BTreeMap<String, MountedPanel>,
     latest_snapshot: Arc<ShellSnapshot>,
     last_slices: SliceRevisions,
@@ -366,6 +368,7 @@ struct PanelLayout {
     floating: bool,
 }
 
+#[derive(Clone, Copy)]
 struct PanelConfigure<'a> {
     width: u32,
     height: u32,
