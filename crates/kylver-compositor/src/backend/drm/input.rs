@@ -38,7 +38,7 @@ use super::{
     },
     dpms_lid::{
         DrmPowerKeyAction, classify_drm_power_key_action, handle_lid_switch_toggle,
-        sync_core_dpms_mode, wake_drm_slots,
+        sync_core_dpms_mode, try_reprobe_empty_outputs_on_wake, wake_drm_slots,
     },
     runtime::DrmRuntime,
 };
@@ -365,11 +365,27 @@ pub(super) fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputIn
     }
 
     let (woke_dpms, swallowed) = process_dpms_wake_and_swallow(rt, wake_kind, key_info, now);
-    if swallowed || try_intercept_ssd_button_event(rt, &event) {
+    if swallowed {
+        finalize_swallowed_wake_input(&mut rt.state, woke_dpms, now);
+        return;
+    }
+    if try_intercept_ssd_button_event(rt, &event) {
         return;
     }
 
     dispatch_regular_drm_input(rt, event, woke_dpms);
+}
+
+/// Notifies `ext-idle-notify-v1` monitors when a swallowed first wake keystroke woke DPMS so
+/// idle timers reset even though the keystroke itself is withheld from focused surfaces.
+pub(super) fn finalize_swallowed_wake_input(
+    state: &mut crate::state::KylverState,
+    woke_dpms: bool,
+    now: Instant,
+) {
+    if woke_dpms {
+        state.notify_user_activity(now);
+    }
 }
 
 fn has_non_shift_modifier(rt: &DrmRuntime) -> bool {
@@ -519,6 +535,9 @@ fn process_dpms_wake_and_swallow(
         if woke_dpms {
             sync_core_dpms_mode(rt, DpmsMode::On);
         }
+    }
+    if !woke_dpms && try_reprobe_empty_outputs_on_wake(rt, wake_kind, now) {
+        woke_dpms = true;
     }
 
     // When waking while locked, consume the very first wake keystroke (unless an explicit

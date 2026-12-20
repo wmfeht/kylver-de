@@ -263,6 +263,12 @@ pub(super) fn is_io_error_busy(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::ResourceBusy || err.raw_os_error() == Some(16)
 }
 
+/// Returns `true` when `err` represents `EACCES` (`errno == 13`) / `PermissionDenied` racing with
+/// VT pause or DRM master loss.
+pub(super) fn is_io_error_inactive(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(13)
+}
+
 /// Returns `true` when a Smithay [`DrmError`] wraps a transient kernel `EBUSY` response from
 /// `drmModeAtomicCommit` / `drmModePageFlip`.
 pub(super) fn is_drm_error_busy(err: &DrmError) -> bool {
@@ -270,6 +276,13 @@ pub(super) fn is_drm_error_busy(err: &DrmError) -> bool {
         err,
         DrmError::Access(access) if is_io_error_busy(&access.source)
     )
+}
+
+/// Returns `true` when a Smithay [`DrmError`] indicates the DRM device is inactive or lost master
+/// (e.g. racing with VT pause).
+pub(super) fn is_drm_error_inactive(err: &DrmError) -> bool {
+    matches!(err, DrmError::DeviceInactive)
+        || matches!(err, DrmError::Access(access) if is_io_error_inactive(&access.source))
 }
 
 /// Submits a cursor-plane-only atomic KMS commit updating only `CRTC_X` and `CRTC_Y` using

@@ -38,3 +38,8 @@ pub(super) const VT_SWITCH_HDR_RECOVERY_TIMEOUT: Duration = Duration::from_milli
 pub(super) fn is_io_error_busy(err: &std::io::Error) -> bool {
     super::cursor_plan::is_io_error_busy(err)
 }
+
+/// Re-export inactive/permission-denied classification for HDR submodules.
+pub(super) fn is_io_error_inactive(err: &std::io::Error) -> bool {
+    super::cursor_plan::is_io_error_inactive(err)
+}

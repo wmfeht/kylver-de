@@ -4,6 +4,8 @@
 //! direct `rt.drm.atomic_commit` HDR flip/VRR path, order-safe `HDR -> SDR` convergence with
 //! `Option<DrmSurface>` escape hatch, and fail-closed `HDR -> SDR` revert helper.
 
+use std::time::Instant;
+
 use kylver_core::Size;
 use kylver_tokens::hdr::OutputBpc;
 use smithay::{
@@ -24,12 +26,12 @@ use tracing::{debug, warn};
 
 use super::{
     CrtcAtomicProps, HDR_OUTPUT_METADATA_LEN, PlaneAtomicProps, ScopedPropertyBlob,
-    clear_slot_crtc_atomic, is_io_error_busy, overlay_planes_attached_to_crtc,
-    validator::compute_slot_hdr_metadata_config,
+    clear_slot_crtc_atomic, is_io_error_busy, is_io_error_inactive,
+    overlay_planes_attached_to_crtc, validator::compute_slot_hdr_metadata_config,
 };
 use crate::backend::drm::{
     formats::negotiate_scanout_format_for_hdr,
-    runtime::{DrmOutputSlot, DrmRuntime},
+    runtime::{DrmOutputSlot, DrmRuntime, KmsErrorEscalationState},
     vrr::{DrmVrrController, PreparedVrrCommit},
 };
 
@@ -38,6 +40,7 @@ use crate::backend::drm::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::backend::drm) enum HdrPlaneCommitError {
     Busy,
+    Inactive,
     Failed(String),
 }
 
@@ -45,6 +48,7 @@ impl std::fmt::Display for HdrPlaneCommitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Busy => f.write_str("DRM atomic commit returned EBUSY"),
+            Self::Inactive => f.write_str("DRM device inactive or permission denied"),
             Self::Failed(msg) => f.write_str(msg),
         }
     }
@@ -80,6 +84,7 @@ pub(in crate::backend::drm) enum UnifiedModesetError {
     /// detached slot down cleanly.
     Detached,
     Busy,
+    Inactive,
     Failed(String),
 }
 
@@ -218,6 +223,8 @@ pub(in crate::backend::drm) fn submit_unified_modeset_commit(
         }
         return if is_io_error_busy(&err) {
             Err(UnifiedModesetError::Busy)
+        } else if is_io_error_inactive(&err) {
+            Err(UnifiedModesetError::Inactive)
         } else {
             Err(UnifiedModesetError::Failed(format!(
                 "unified atomic modeset commit failed: {err}"
@@ -374,6 +381,82 @@ fn post_commit_hdr_to_sdr_convergence(rt: &mut DrmRuntime, slot: &mut DrmOutputS
     }
 }
 
+/// Action decided when a unified `ALLOW_MODESET` commit returns [`UnifiedModesetError::Failed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::backend::drm) enum UnifiedModesetFailureAction {
+    /// Session is inactive; skip escalation and SDR revert.
+    Inactive,
+    /// A bounded `ALLOW_MODESET` retry was armed (or an SDR slot exhausted its budget).
+    RetryLater,
+    /// HDR recovery was not pending or its bounded retry budget was exhausted; revert HDR to SDR.
+    RevertHdrToSdr,
+}
+
+/// Resolves the [`UnifiedModesetError::Failed`] policy for a slot.
+///
+/// While `hdr_enabled && hdr_recovery_pending`, invokes `escalate` to consume one bounded retry
+/// attempt and returns [`UnifiedModesetFailureAction::RetryLater`] while retries remain; when
+/// `escalate` returns `false` (budget exhausted), falls through to
+/// [`UnifiedModesetFailureAction::RevertHdrToSdr`]. Non-HDR slots invoke `escalate` and return
+/// [`UnifiedModesetFailureAction::RetryLater`].
+pub(in crate::backend::drm) fn decide_unified_modeset_failure(
+    session_active: bool,
+    hdr_enabled: bool,
+    hdr_recovery_pending: bool,
+    escalate: impl FnOnce() -> bool,
+) -> UnifiedModesetFailureAction {
+    if !session_active {
+        return UnifiedModesetFailureAction::Inactive;
+    }
+    if hdr_enabled {
+        if hdr_recovery_pending && escalate() {
+            return UnifiedModesetFailureAction::RetryLater;
+        }
+        return UnifiedModesetFailureAction::RevertHdrToSdr;
+    }
+    let _ = escalate();
+    UnifiedModesetFailureAction::RetryLater
+}
+
+/// Applies the shared [`UnifiedModesetError::Failed`] policy to `slot`, executing fail-closed
+/// `HDR -> SDR` revert when HDR recovery is not pending or its bounded retry budget is exhausted.
+pub(in crate::backend::drm) fn handle_unified_modeset_failure(
+    rt: &mut DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    now: Instant,
+) -> UnifiedModesetFailureAction {
+    let action = decide_unified_modeset_failure(
+        rt.session_active,
+        slot.hdr_enabled,
+        slot.kms_error_escalation.is_hdr_recovery_pending(),
+        || slot.escalate_modeset_after_kms_error(rt.session_active, false, now),
+    );
+    if action == UnifiedModesetFailureAction::RevertHdrToSdr {
+        revert_slot_hdr_to_sdr_fail_closed(rt, slot);
+    }
+    action
+}
+
+/// Mutable modeset and escalation fields reset on fail-closed `HDR -> SDR` revert.
+pub(in crate::backend::drm) struct SdrRevertRetryState<'a> {
+    pub(in crate::backend::drm) hdr_enabled: &'a mut bool,
+    pub(in crate::backend::drm) hdr_needs_modeset_commit: &'a mut bool,
+    pub(in crate::backend::drm) needs_redraw: &'a mut bool,
+    pub(in crate::backend::drm) busy_retry_at: &'a mut Option<Instant>,
+    pub(in crate::backend::drm) escalation: &'a mut KmsErrorEscalationState,
+}
+
+/// Clears HDR polarity, arms the fail-closed SDR modeset redraw, and resets KMS error escalation
+/// so the SDR revert gets a fresh bounded retry budget (bounded because this only runs on
+/// `hdr_enabled: true -> false`).
+pub(in crate::backend::drm) fn arm_sdr_revert_retry_state(state: SdrRevertRetryState<'_>) {
+    *state.hdr_enabled = false;
+    *state.hdr_needs_modeset_commit = true;
+    *state.needs_redraw = true;
+    *state.busy_retry_at = None;
+    state.escalation.reset();
+}
+
 /// Executes fail-closed `HDR -> SDR` revert when `FallbackToCpu` or a non-`EBUSY` modeset commit
 /// error occurs on an active HDR slot.
 pub(in crate::backend::drm) fn revert_slot_hdr_to_sdr_fail_closed(
@@ -388,7 +471,13 @@ pub(in crate::backend::drm) fn revert_slot_hdr_to_sdr_fail_closed(
         "reverting HDR output to SDR fail-closed after runtime scanout/modeset error"
     );
 
-    slot.hdr_enabled = false;
+    arm_sdr_revert_retry_state(SdrRevertRetryState {
+        hdr_enabled: &mut slot.hdr_enabled,
+        hdr_needs_modeset_commit: &mut slot.hdr_needs_modeset_commit,
+        needs_redraw: &mut slot.needs_redraw,
+        busy_retry_at: &mut slot.busy_retry_at,
+        escalation: &mut slot.kms_error_escalation,
+    });
     slot.hdr_scene_target = None;
     rebuild_slot_swapchain_for_polarity(
         slot,
@@ -406,9 +495,6 @@ pub(in crate::backend::drm) fn revert_slot_hdr_to_sdr_fail_closed(
     slot.damage_tracker.invalidate_full();
     slot.last_night_light_sync = None;
     slot.sync_sdr_pending_mode = Some(slot.current_mode);
-    slot.hdr_needs_modeset_commit = true;
-    slot.needs_redraw = true;
-    slot.busy_retry_at = None;
 
     if let Some(mut summary) = rt.state.outputs.get(output_id).map(|m| m.info.clone()) {
         summary.hdr_enabled = false;
@@ -530,6 +616,8 @@ pub(in crate::backend::drm) fn submit_steady_state_hdr_planes<'a>(
     let map_io_err = |source: std::io::Error| -> HdrPlaneCommitError {
         if is_io_error_busy(&source) {
             HdrPlaneCommitError::Busy
+        } else if is_io_error_inactive(&source) {
+            HdrPlaneCommitError::Inactive
         } else {
             HdrPlaneCommitError::Failed(format!("steady-state HDR atomic_commit failed: {source}"))
         }
@@ -545,7 +633,10 @@ pub(in crate::backend::drm) fn submit_steady_state_hdr_planes<'a>(
                 Ok(())
             }
             Err(err)
-                if vrr_commit.toggled && vrr_commit.target_enabled && !is_io_error_busy(&err) =>
+                if vrr_commit.toggled
+                    && vrr_commit.target_enabled
+                    && !is_io_error_busy(&err)
+                    && !is_io_error_inactive(&err) =>
             {
                 retry_hdr_vrr_off(drm, vrr, flags_modeset, build_req(false)).map_err(map_io_err)
             }
@@ -558,14 +649,20 @@ pub(in crate::backend::drm) fn submit_steady_state_hdr_planes<'a>(
             vrr.mark_committed(vrr_commit.target_enabled);
             Ok(())
         }
-        Err(err) if vrr_commit.toggled && !is_io_error_busy(&err) => {
+        Err(err)
+            if vrr_commit.toggled && !is_io_error_busy(&err) && !is_io_error_inactive(&err) =>
+        {
             match drm.atomic_commit(flags_modeset, build_req(vrr_commit.target_enabled)) {
                 Ok(()) => {
                     vrr.mark_requires_modeset();
                     vrr.mark_committed(vrr_commit.target_enabled);
                     Ok(())
                 }
-                Err(ms_err) if vrr_commit.target_enabled && !is_io_error_busy(&ms_err) => {
+                Err(ms_err)
+                    if vrr_commit.target_enabled
+                        && !is_io_error_busy(&ms_err)
+                        && !is_io_error_inactive(&ms_err) =>
+                {
                     retry_hdr_vrr_off(drm, vrr, flags_modeset, build_req(false)).map_err(map_io_err)
                 }
                 Err(ms_err) => Err(map_io_err(ms_err)),

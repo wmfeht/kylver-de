@@ -538,7 +538,7 @@ fn init_allocated_startup_output(
         gbm: &ctx.hw.dev.gbm,
         vulkan_ctx: ctx.hw.panel_host.context(),
     };
-    match create_drm_output_slot(devices, build_spec) {
+    match create_drm_output_slot(devices, build_spec, true) {
         Ok(slot) => {
             let slot_async_capable = slot.async_flip_capable(ctx.hw.dev.async_flip_caps);
             let can_hdr = slot_is_hdr_capable(
@@ -954,6 +954,7 @@ fn build_and_prime_drm_runtime(
         session_active: true,
         last_inactive_frame_cb: Instant::now(),
         vt_switch_hdr_recovery_deadline: None,
+        last_empty_output_reprobe: None,
         validator_snapshot: None,
     };
     let validator_snapshot =
