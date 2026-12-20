@@ -381,7 +381,7 @@ pub struct OutputColorPlan {
 pub struct ColorControlArbiter;
 
 impl ColorControlArbiter {
-    /// Resolves the per-output color pipeline plan for `output_id`.
+    /// Resolves the per-output color pipeline plan for `output_id` (SDR convenience wrapper).
     #[must_use]
     pub fn resolve(
         &self,
@@ -397,22 +397,30 @@ impl ColorControlArbiter {
             hw_ctm_supported,
         )
     }
+
+    /// Resolves the per-output color pipeline plan for `output_id`, disabling CRTC CTM and
+    /// `GAMMA_LUT` when `hdr_enabled` is `true` so linear BT.2020 Night Light runs in GPU encode.
+    #[must_use]
+    pub fn resolve_with_hdr(
+        &self,
+        output_id: OutputId,
+        gamma_owner_active: bool,
+        night_light_kelvin: u32,
+        hw_ctm_supported: bool,
+        hdr_enabled: bool,
+    ) -> OutputColorPlan {
+        resolve_output_color_policy_with_hdr(
+            output_id,
+            gamma_owner_active,
+            night_light_kelvin,
+            hw_ctm_supported,
+            hdr_enabled,
+        )
+    }
 }
 
 /// Pure arbitration function between external `zwlr_gamma_control_v1` clients and built-in Night
-/// Light.
-///
-/// Policy contract:
-/// - When `gamma_owner_active == true`: `gamma_lut = ClientLut`, `ctm_matrix = IDENTITY` (Night
-///   Light yields so external tools such as `wlsunset`, `gammastep`, or `colord` have uncorrupted
-///   control), `shader_ctm = None`, `has_ctm_color_override = false`.
-/// - When `gamma_owner_active == false` and `night_light_kelvin != 6500`: `gamma_lut = Identity`;
-///   if `hw_ctm_supported`, `ctm_matrix = ColorTransformMatrix::from_kelvin(night_light_kelvin)`,
-///   `shader_ctm = None`, `has_ctm_color_override = false` (keeping Direct Scanout eligible);
-///   otherwise `ctm_matrix = IDENTITY`, `shader_ctm = Some(from_kelvin)`,
-///   `has_ctm_color_override = true`.
-/// - When neutral (`6500 K`) and no gamma client owns the output: `gamma_lut = Identity`,
-///   `ctm_matrix = IDENTITY`, `shader_ctm = None`, `has_ctm_color_override = false`.
+/// Light (SDR path forwarding `hdr_enabled = false`).
 #[must_use]
 pub fn resolve_output_color_policy(
     output_id: OutputId,
@@ -420,6 +428,55 @@ pub fn resolve_output_color_policy(
     night_light_kelvin: u32,
     hw_ctm_supported: bool,
 ) -> OutputColorPlan {
+    resolve_output_color_policy_with_hdr(
+        output_id,
+        gamma_owner_active,
+        night_light_kelvin,
+        hw_ctm_supported,
+        false,
+    )
+}
+
+/// Pure arbitration function between external `zwlr_gamma_control_v1` clients, built-in Night
+/// Light, and binary per-output HDR mode.
+///
+/// Policy contract:
+/// - When `hdr_enabled == true`: CRTC `GAMMA_LUT` and `CTM` are strictly disabled (`Identity` /
+///   `IDENTITY`) because raw KMS CTM/gamma operate on nonlinear ST 2084 PQ pixels; when Night Light
+///   is non-neutral, `shader_ctm = Some(ctm)` and `has_ctm_color_override = true` so Night Light
+///   runs in linear BT.2020 inside `HdrOutputEncodePass` and Direct Scanout yields cleanly.
+/// - When `gamma_owner_active == true` (and SDR): `gamma_lut = ClientLut`, `ctm_matrix = IDENTITY`,
+///   `shader_ctm = None`, `has_ctm_color_override = false`.
+/// - When SDR with no gamma owner and non-neutral Kelvin: hardware CTM when supported, else shader
+///   fallback.
+#[must_use]
+pub fn resolve_output_color_policy_with_hdr(
+    output_id: OutputId,
+    gamma_owner_active: bool,
+    night_light_kelvin: u32,
+    hw_ctm_supported: bool,
+    hdr_enabled: bool,
+) -> OutputColorPlan {
+    if hdr_enabled {
+        let ctm = ColorTransformMatrix::from_kelvin(night_light_kelvin);
+        if night_light_kelvin == NEUTRAL_TEMPERATURE_K || ctm.is_identity() {
+            return OutputColorPlan {
+                output_id,
+                gamma_lut: GammaLutPolicy::Identity,
+                ctm_matrix: ColorTransformMatrix::IDENTITY,
+                shader_ctm: None,
+                has_ctm_color_override: false,
+            };
+        }
+        return OutputColorPlan {
+            output_id,
+            gamma_lut: GammaLutPolicy::Identity,
+            ctm_matrix: ColorTransformMatrix::IDENTITY,
+            shader_ctm: Some(ctm),
+            has_ctm_color_override: true,
+        };
+    }
+
     if gamma_owner_active {
         return OutputColorPlan {
             output_id,
@@ -480,6 +537,7 @@ pub struct GammaControlState {
     next_id: u64,
     default_gamma_size: u32,
     output_gamma_sizes: BTreeMap<OutputId, u32>,
+    output_hdr_active: BTreeSet<OutputId>,
     active_owners: BTreeMap<OutputId, ActiveGammaOwner>,
     controls: HashMap<GammaControlId, GammaControlRecord>,
     pending_updates: BTreeMap<OutputId, PendingGammaUpdate>,
@@ -501,11 +559,33 @@ impl GammaControlState {
             next_id: 1,
             default_gamma_size: DEFAULT_GAMMA_LUT_SIZE,
             output_gamma_sizes: BTreeMap::new(),
+            output_hdr_active: BTreeSet::new(),
             active_owners: BTreeMap::new(),
             controls: HashMap::new(),
             pending_updates: BTreeMap::new(),
             night_light_resume_needed: BTreeSet::new(),
         }
+    }
+
+    /// Marks whether output `output_id` is currently running in binary HDR mode.
+    ///
+    /// When `active` is `true`, revokes any active `zwlr_gamma_control_v1` owner (emitting
+    /// `failed`, queueing [`PendingGammaUpdate::Reset`], and preserving hardware `gamma_size`).
+    /// Returns `true` if an active owner was revoked.
+    pub fn set_output_hdr_active(&mut self, output_id: OutputId, active: bool) -> bool {
+        if active {
+            self.output_hdr_active.insert(output_id);
+            self.revoke_owner(output_id)
+        } else {
+            self.output_hdr_active.remove(&output_id);
+            false
+        }
+    }
+
+    /// Returns `true` when `output_id` currently runs in binary HDR mode (gamma control disabled).
+    #[must_use]
+    pub fn is_output_hdr_active(&self, output_id: OutputId) -> bool {
+        self.output_hdr_active.contains(&output_id)
     }
 
     /// Sets the hardware gamma LUT ramp length for `output_id` (`0` marks gamma control as
@@ -595,14 +675,16 @@ impl GammaControlState {
     ///
     /// Returns `true` if an active owner was revoked.
     pub fn handle_output_disabled(&mut self, output_id: OutputId) -> bool {
+        self.output_hdr_active.remove(&output_id);
         self.revoke_owner(output_id)
     }
 
     /// Handles an output being removed/unplugged: revokes any active owner and forgets its
-    /// configured hardware gamma size.
+    /// configured hardware gamma size and HDR active state.
     ///
     /// Returns `true` if an active owner was revoked.
     pub fn handle_output_removed(&mut self, output_id: OutputId) -> bool {
+        self.output_hdr_active.remove(&output_id);
         self.output_gamma_sizes.remove(&output_id);
         self.revoke_owner(output_id)
     }
@@ -747,12 +829,14 @@ impl GammaControlState {
         let gamma_size_u32 = self.gamma_size_for(output_id);
         let gamma_size = usize::try_from(gamma_size_u32).unwrap_or(usize::MAX);
         let unsupported = gamma_size == 0 || gamma_size > MAX_GAMMA_LUT_SIZE;
+        let hdr_active = self.output_hdr_active.contains(&output_id);
         let already_owned = self.active_owners.contains_key(&output_id);
 
-        if unsupported || already_owned {
+        if unsupported || hdr_active || already_owned {
             debug!(
                 ?output_id,
                 gamma_size_u32,
+                hdr_active,
                 already_owned,
                 "rejecting zwlr_gamma_control_v1 request with failed event"
             );
@@ -1568,5 +1652,62 @@ mod tests {
         c2.pump(&mut display, &mut comp);
         assert_eq!(log2.lock().expect("lock").gamma_size, Some(1024));
         assert!(!log2.lock().expect("lock").failed);
+    }
+
+    #[test]
+    fn hdr_active_revokes_gamma_owner_preserves_size_and_disables_crtc_ctm_and_gamma() {
+        let (mut display, mut comp, out_id) = gamma_display("kylver-gamma-hdr-test");
+        comp.set_output_gamma_size(out_id, 1024);
+
+        let mut c1 = ClientHarness::connect(&mut display);
+        c1.pump(&mut display, &mut comp);
+        let mgr1 = c1.bind_gamma_manager();
+        let (ctrl1, log1) = c1.get_gamma_control(mgr1);
+        c1.pump(&mut display, &mut comp);
+        let lut = GammaLut::identity(1024);
+        let fd = c1.send_lut(ctrl1, "gamma-1024", &lut);
+        c1.pump(&mut display, &mut comp);
+        drop(fd);
+        assert!(comp.outputs.get(out_id).expect("out").info.gamma_controlled);
+        let _ = comp.take_pending_gamma_updates();
+
+        // Activating HDR revokes owner, preserves gamma_size, clears gamma_controlled, and blocks new clients.
+        comp.set_output_hdr_active(out_id, true);
+        c1.pump(&mut display, &mut comp);
+        assert!(log1.lock().expect("lock").failed);
+        assert!(!comp.gamma_control.has_owner(out_id));
+        assert!(!comp.outputs.get(out_id).expect("out").info.gamma_controlled);
+        assert_eq!(comp.gamma_control.gamma_size_for(out_id), 1024);
+        assert_eq!(
+            comp.take_pending_gamma_update_for(out_id),
+            Some(PendingGammaUpdate::Reset)
+        );
+
+        let plan_hdr = comp.resolve_output_color_policy(out_id, 3400, true);
+        assert_eq!(plan_hdr.gamma_lut, GammaLutPolicy::Identity);
+        assert_eq!(plan_hdr.ctm_matrix, ColorTransformMatrix::IDENTITY);
+        assert!(plan_hdr.shader_ctm.is_some());
+        assert!(plan_hdr.has_ctm_color_override);
+
+        let mut c2 = ClientHarness::connect(&mut display);
+        c2.pump(&mut display, &mut comp);
+        let mgr2 = c2.bind_gamma_manager();
+        let (_ctrl2, log2) = c2.get_gamma_control(mgr2);
+        c2.pump(&mut display, &mut comp);
+        assert!(log2.lock().expect("lock").failed);
+
+        // Disabling output clears hdr_active while preserving gamma_size.
+        let _ = comp.gamma_control.handle_output_disabled(out_id);
+        assert!(!comp.gamma_control.is_output_hdr_active(out_id));
+        assert_eq!(comp.gamma_control.gamma_size_for(out_id), 1024);
+
+        // Removing output clears both hdr_active and custom gamma_size.
+        comp.set_output_hdr_active(out_id, true);
+        let _ = comp.gamma_control.handle_output_removed(out_id);
+        assert!(!comp.gamma_control.is_output_hdr_active(out_id));
+        assert_eq!(
+            comp.gamma_control.gamma_size_for(out_id),
+            DEFAULT_GAMMA_LUT_SIZE
+        );
     }
 }

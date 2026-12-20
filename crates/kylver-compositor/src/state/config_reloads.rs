@@ -188,6 +188,27 @@ impl KylverState {
         }
     }
 
+    fn poll_hdr_watcher(&mut self) {
+        let changed = self
+            .hdr_watcher
+            .as_ref()
+            .is_some_and(ThemeWatcher::poll_changed);
+        if changed {
+            match self.hdr_store.reload_if_external_change() {
+                crate::hdr_store::HdrReloadOutcome::Reloaded => {
+                    info!("detected external hdr.toml change; reloaded HDR configuration");
+                    self.notify_all_hdr_state_changed();
+                }
+                crate::hdr_store::HdrReloadOutcome::IgnoredSelfWrite
+                | crate::hdr_store::HdrReloadOutcome::Unchanged
+                | crate::hdr_store::HdrReloadOutcome::ReloadFailed => {}
+            }
+        }
+        let now = Instant::now();
+        let _ = self.hdr_store.poll_debounced_write(now);
+        let _ = self.tick_display_confirmations(now);
+    }
+
     /// Polls the filesystem watcher (throttled to ~4 Hz) and live-reloads `.luau` layout and
     /// workflow plugins when edited on disk.
     pub fn poll_plugin_reloads(&mut self) {
@@ -219,6 +240,7 @@ impl KylverState {
 
         self.poll_theme_watcher();
         self.poll_input_watcher();
+        self.poll_hdr_watcher();
 
         if self
             .shell_config_watcher

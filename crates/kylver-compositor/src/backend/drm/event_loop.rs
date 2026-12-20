@@ -397,6 +397,7 @@ fn dispatch_ready_clients_and_bridges(
             .display
             .dispatch_clients(&mut bundle.rt.state)
             .context("Wayland client dispatch failed")?;
+        bundle.rt.state.color_management.flush_pending_info_done();
         register_pending_syncobj_sources(&mut bundle.rt);
         register_pending_security_contexts(&mut bundle.rt);
     }

@@ -140,6 +140,8 @@ impl KylverState {
 
         let (removed, unmirrored) = self.outputs.remove_output(&self.display_handle, id)?;
         let _ = self.gamma_control.handle_output_removed(id);
+        self.color_management.mark_output_inert(id);
+        self.prune_pending_confirmation_for(id, &removed.info.name);
         self.clear_output_vblank(id);
         self.image_capture.handle_output_removed(&removed.info.name);
 
@@ -211,9 +213,13 @@ impl KylverState {
     ) {
         if !reconf.enabled {
             self.session_lock.handle_output_removed(id);
+            self.prune_pending_confirmation_for(id, &reconf.summary.name);
         }
         if !reconf.is_independent {
             let _ = self.gamma_control.handle_output_disabled(id);
+        }
+        if !reconf.is_independent || reconf.name_changed {
+            self.color_management.mark_output_inert(id);
         }
         self.invalidate_capture_for_reconfigure(reconf, old_name);
         let gamma_active = reconf.is_independent && self.gamma_control.has_active_lut(id);

@@ -4,6 +4,7 @@
 use std::time::Instant;
 
 use kylver_core::{Action, CloseOverviewMode, WindowId};
+use smithay::reexports::wayland_server::Resource;
 use tracing::info;
 
 use crate::xwayland::ManagedWindow;
@@ -92,17 +93,24 @@ impl KylverState {
     }
 
     /// Resolves the immediate transient/modal parent window for either a Wayland `xdg_toplevel`
-    /// (`xdg_toplevel::set_parent`) or an XWayland `X11Surface` (`WM_TRANSIENT_FOR`).
-    fn transient_parent_window(&self, window_id: WindowId) -> Option<WindowId> {
-        match self.windows.get(&window_id)? {
-            ManagedWindow::Wayland(_) => self.modal_parent_window(window_id),
-            ManagedWindow::X11(x11) => {
-                let parent_x11_id = x11.is_transient_for()?;
-                let parent_id = *self.x11_to_window.get(&parent_x11_id)?;
-                (parent_id != window_id && self.core.window(parent_id).is_some())
-                    .then_some(parent_id)
+    /// (`xdg_toplevel::set_parent`) or an XWayland `X11Surface` (`WM_TRANSIENT_FOR`), breaking any
+    /// directed cycle deterministically through the shared DAG resolver.
+    #[must_use]
+    pub(crate) fn transient_parent_window(&self, window_id: WindowId) -> Option<WindowId> {
+        super::modals::resolve_acyclic_modal_parent(window_id, |id| {
+            match self.windows.get(&id)? {
+                ManagedWindow::Wayland(toplevel) => {
+                    let parent_surface = toplevel.parent()?;
+                    let parent_id = *self.surface_to_window.get(&parent_surface.id())?;
+                    (parent_id != id && self.core.window(parent_id).is_some()).then_some(parent_id)
+                }
+                ManagedWindow::X11(x11) => {
+                    let parent_x11_id = x11.is_transient_for()?;
+                    let parent_id = *self.x11_to_window.get(&parent_x11_id)?;
+                    (parent_id != id && self.core.window(parent_id).is_some()).then_some(parent_id)
+                }
             }
-        }
+        })
     }
 
     pub(crate) fn maybe_rescue_overview_close_modal_for_child(

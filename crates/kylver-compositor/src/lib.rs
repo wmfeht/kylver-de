@@ -5,6 +5,7 @@
 pub mod autostart;
 pub mod backend;
 pub mod capture;
+pub mod color_management;
 pub mod ctm;
 pub mod cursor_theme;
 pub mod data_control;
@@ -15,6 +16,7 @@ pub mod focus;
 pub mod foreign_toplevel;
 pub mod frame_scheduling;
 pub mod gamma_control;
+pub mod hdr_store;
 pub mod idle;
 pub mod image_capture;
 pub mod ime;
