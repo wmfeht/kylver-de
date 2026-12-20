@@ -570,7 +570,7 @@ impl DrmOutputSlot {
                 connector = %self.name,
                 hdr_enabled = self.hdr_enabled,
                 max_escalations = MAX_KMS_ERROR_ESCALATIONS,
-                "exhausted KMS error-escalation retry budget; stopping automatic ALLOW_MODESET retries until VBlank, resume, or DPMS wake"
+                "exhausted KMS error-escalation retry budget; stopping automatic ALLOW_MODESET retries until VBlank, resume, DPMS wake, or fail-closed SDR revert"
             );
         }
         armed

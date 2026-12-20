@@ -53,7 +53,8 @@ use super::{
     },
     dpms_lid::{
         DrmPowerKeyAction, EMPTY_OUTPUT_REPROBE_COOLDOWN, SleepResumeDpmsInput,
-        apply_lid_opened_empty_output_recovery, apply_sleep_resume_dpms_state,
+        SleepResumeLidUpdateInput, apply_lid_opened_empty_output_recovery,
+        apply_sleep_resume_dpms_state, apply_sleep_resume_with_lid_update,
         classify_drm_power_key_action, compute_drm_wait_timeout, compute_locked_frame_submitted,
         maybe_run_empty_output_reprobe, promote_locked_frame_on_vblank, should_lock_on_vt_return,
         should_reprobe_empty_outputs_on_input,

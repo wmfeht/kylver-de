@@ -41,6 +41,7 @@ pub(super) const fn should_lock_on_vt_return(lock_on_vt_return: bool, is_locked:
 /// powering slots back on and waking idle monitors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SleepResumeDpmsInput {
+    pub(super) core_dpms_was_on: bool,
     pub(super) lid_closed: bool,
     pub(super) lid_close_action: kylver_core::LidCloseAction,
     pub(super) has_external_display: bool,
@@ -60,11 +61,15 @@ pub(super) fn apply_sleep_resume_dpms_state(
 ) -> bool {
     let _ = state.take_pending_dpms_apply();
     let preserve_dpms_off = input.lid_turned_dpms_off
-        || (!state.core.is_dpms_on()
+        || (!input.core_dpms_was_on
             && input.lid_closed
             && !matches!(input.lid_close_action, kylver_core::LidCloseAction::Ignore)
             && !input.has_external_display);
     if preserve_dpms_off {
+        if state.core.is_dpms_on() {
+            state.dispatch(Action::SetDpms(DpmsMode::Off));
+            let _ = state.take_pending_dpms_apply();
+        }
         *last_core_dpms_on = state.core.is_dpms_on();
     } else {
         if !state.core.is_dpms_on() {
@@ -75,6 +80,104 @@ pub(super) fn apply_sleep_resume_dpms_state(
         state.notify_user_activity(now);
     }
     preserve_dpms_off
+}
+
+/// Side effects required when a `PrepareForSleep(false)` resume and a `logind` lid-state
+/// transition are processed together after connector reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SleepResumeLidDecision {
+    pub(super) lock_session: bool,
+    pub(super) request_suspend: bool,
+    pub(super) lid_turned_dpms_off: bool,
+}
+
+/// Inputs for [`apply_sleep_resume_with_lid_update`] after `reconcile_drm_outputs_for_resume`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SleepResumeLidUpdateInput {
+    pub(super) core_dpms_was_on: bool,
+    pub(super) lid_update: Option<LogindLidUpdate>,
+    pub(super) lid_close_action: kylver_core::LidCloseAction,
+    pub(super) has_external_display: bool,
+}
+
+/// Result of applying a combined `PrepareForSleep(false)` resume and optional `logind` lid update
+/// against reconciled connector topology.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SleepResumeApplyOutcome {
+    pub(super) preserve_dpms_off: bool,
+    pub(super) request_suspend: bool,
+}
+
+/// Resolves the combined `PrepareForSleep(false)` resume and lid-state transition policy strictly
+/// from the reconciled `has_external_display` topology without inspecting temporary `dpms_off`
+/// slot flags produced by pre-policy connector reconciliation.
+pub(super) fn resolve_sleep_resume_lid_decision(
+    transition: Option<LidStateTransition>,
+    lid_close_action: kylver_core::LidCloseAction,
+    has_external_display: bool,
+) -> SleepResumeLidDecision {
+    if transition != Some(LidStateTransition::Closed) {
+        return SleepResumeLidDecision {
+            lock_session: false,
+            request_suspend: false,
+            lid_turned_dpms_off: false,
+        };
+    }
+    match evaluate_lid_close_policy(lid_close_action, has_external_display) {
+        LidCloseOutcome::DisableInternalPanel | LidCloseOutcome::Ignore => SleepResumeLidDecision {
+            lock_session: false,
+            request_suspend: false,
+            lid_turned_dpms_off: false,
+        },
+        LidCloseOutcome::LockOnly => SleepResumeLidDecision {
+            lock_session: true,
+            request_suspend: false,
+            lid_turned_dpms_off: !has_external_display,
+        },
+        LidCloseOutcome::LockAndSuspend => SleepResumeLidDecision {
+            lock_session: true,
+            request_suspend: true,
+            lid_turned_dpms_off: true,
+        },
+    }
+}
+
+/// Applies an authoritative `logind` lid update and `PrepareForSleep(false)` DPMS policy against
+/// the reconciled connector topology.
+pub(super) fn apply_sleep_resume_with_lid_update(
+    state: &mut crate::state::KylverState,
+    dpms: &mut crate::dpms::DpmsController,
+    last_core_dpms_on: &mut bool,
+    input: SleepResumeLidUpdateInput,
+    now: Instant,
+) -> SleepResumeApplyOutcome {
+    let transition = input
+        .lid_update
+        .and_then(|update| record_logind_lid_update(dpms, update));
+    let decision = resolve_sleep_resume_lid_decision(
+        transition,
+        input.lid_close_action,
+        input.has_external_display,
+    );
+    if decision.lock_session && !state.core.is_locked() {
+        state.dispatch(Action::LockSession);
+    }
+    let preserve_dpms_off = apply_sleep_resume_dpms_state(
+        state,
+        last_core_dpms_on,
+        SleepResumeDpmsInput {
+            core_dpms_was_on: input.core_dpms_was_on,
+            lid_closed: dpms.is_lid_closed(),
+            lid_close_action: input.lid_close_action,
+            has_external_display: input.has_external_display,
+            lid_turned_dpms_off: decision.lid_turned_dpms_off,
+        },
+        now,
+    );
+    SleepResumeApplyOutcome {
+        preserve_dpms_off,
+        request_suspend: decision.request_suspend,
+    }
 }
 
 /// Runs `reprobe` and records `now` in `last_probe` iff [`should_reprobe_empty_outputs_on_input`]
@@ -655,15 +758,12 @@ pub(super) fn poll_drm_logind(
     frame_submitted_while_locked: bool,
     now: Instant,
 ) -> bool {
+    // Capture DPMS state before `LogindBridge::poll()` because `PrepareForSleep(false)`
+    // unconditionally dispatches `Action::SetDpms(DpmsMode::On)`.
+    let core_dpms_was_on = rt.state.core.is_dpms_on();
     let outcome = rt
         .logind
         .poll(&mut rt.state, frame_submitted_while_locked, now);
-    let mut lid_turned_dpms_off = false;
-    if let Some(lid_update) = outcome.lid_update {
-        let was_on = rt.state.core.is_dpms_on();
-        handle_logind_lid_update(rt, lid_update, now);
-        lid_turned_dpms_off = was_on && !rt.state.core.is_dpms_on();
-    }
     if outcome.resumed_from_sleep && rt.session_active {
         info!(
             "logind reported system resume while DRM session is active; reconciling connectors and re-arming outputs"
@@ -672,36 +772,51 @@ pub(super) fn poll_drm_logind(
         rt.vt_switch_hdr_recovery_deadline = None;
         super::outputs_reconcile::reconcile_drm_outputs_for_resume(rt, true);
         let has_external_display = has_enabled_external_display(rt);
-        let preserve_dpms_off = apply_sleep_resume_dpms_state(
+        let applied = apply_sleep_resume_with_lid_update(
             &mut rt.state,
+            &mut rt.dpms,
             &mut rt.last_core_dpms_on,
-            SleepResumeDpmsInput {
-                lid_closed: rt.dpms.is_lid_closed(),
+            SleepResumeLidUpdateInput {
+                core_dpms_was_on,
+                lid_update: outcome.lid_update,
                 lid_close_action: rt.lock_policy.lid_close_action,
                 has_external_display,
-                lid_turned_dpms_off,
             },
             now,
         );
-        super::session_events::restore_outputs_on_resume(rt, preserve_dpms_off);
+        super::session_events::restore_outputs_on_resume(rt, applied.preserve_dpms_off);
+        if applied.request_suspend && !rt.logind.suspend() {
+            debug!("lid-close LockAndSuspend requested on resume while LogindBridge is offline");
+        }
+    } else if let Some(lid_update) = outcome.lid_update {
+        handle_logind_lid_update(rt, lid_update, now);
     }
     outcome.handled_any
+}
+
+fn record_logind_lid_update(
+    dpms: &mut crate::dpms::DpmsController,
+    update: LogindLidUpdate,
+) -> Option<LidStateTransition> {
+    match update {
+        LogindLidUpdate::Synced(closed) => {
+            Some(dpms.apply_lid_state(LidStateSource::LogindSync, closed))
+        }
+        LogindLidUpdate::Changed(closed) => {
+            Some(dpms.apply_lid_state(LidStateSource::LogindSignal, closed))
+        }
+        LogindLidUpdate::Unavailable => {
+            dpms.clear_logind_lid_authority();
+            None
+        }
+    }
 }
 
 /// Applies an authoritative `org.freedesktop.login1.Manager.LidClosed` update (or loss of
 /// `logind` monitoring) to [`crate::dpms::DpmsController`] and the active DRM outputs.
 fn handle_logind_lid_update(rt: &mut DrmRuntime, update: LogindLidUpdate, now: Instant) {
-    let transition = match update {
-        LogindLidUpdate::Synced(closed) => {
-            rt.dpms.apply_lid_state(LidStateSource::LogindSync, closed)
-        }
-        LogindLidUpdate::Changed(closed) => rt
-            .dpms
-            .apply_lid_state(LidStateSource::LogindSignal, closed),
-        LogindLidUpdate::Unavailable => {
-            rt.dpms.clear_logind_lid_authority();
-            return;
-        }
+    let Some(transition) = record_logind_lid_update(&mut rt.dpms, update) else {
+        return;
     };
     if !rt.session_active {
         debug!(

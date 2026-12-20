@@ -1127,6 +1127,7 @@ fn sleep_resume_and_lid_close_preserve_dpms_off_without_desync() {
         &mut fixture.state,
         &mut last_core_dpms_on,
         SleepResumeDpmsInput {
+            core_dpms_was_on: false,
             lid_closed: true,
             lid_close_action: LidCloseAction::LockOnly,
             has_external_display: false,
@@ -1140,11 +1141,16 @@ fn sleep_resume_and_lid_close_preserve_dpms_off_without_desync() {
     assert!(should_keep_slot_off_on_resume(preserve, false, "eDP-1"));
     assert!(fixture.take_events().is_empty());
 
-    // Spurious s2idle wake while lid stays closed and DPMS is already off preserves DPMS-off.
+    // Spurious s2idle wake via real LogindBridge::poll() path: `PrepareForSleep(false)` flips
+    // `core.is_dpms_on()` to `true` and queues pending DPMS=On even though `core_dpms_was_on`
+    // was `false` while lid stays closed.
+    fixture.state.dispatch(Action::SetDpms(DpmsMode::On));
+    assert!(fixture.state.core.is_dpms_on());
     let preserve_spurious = apply_sleep_resume_dpms_state(
         &mut fixture.state,
         &mut last_core_dpms_on,
         SleepResumeDpmsInput {
+            core_dpms_was_on: false,
             lid_closed: true,
             lid_close_action: LidCloseAction::LockAndSuspend,
             has_external_display: false,
@@ -1155,6 +1161,7 @@ fn sleep_resume_and_lid_close_preserve_dpms_off_without_desync() {
     assert!(preserve_spurious);
     assert!(!fixture.state.core.is_dpms_on());
     assert!(!last_core_dpms_on);
+    assert!(fixture.state.take_pending_dpms_apply().is_none());
     assert!(fixture.take_events().is_empty());
 
     // Normal resume with lid open re-enables core DPMS, syncs last_core_dpms_on, and emits Resumed.
@@ -1162,6 +1169,7 @@ fn sleep_resume_and_lid_close_preserve_dpms_off_without_desync() {
         &mut fixture.state,
         &mut last_core_dpms_on,
         SleepResumeDpmsInput {
+            core_dpms_was_on: false,
             lid_closed: false,
             lid_close_action: LidCloseAction::LockAndSuspend,
             has_external_display: false,
@@ -1194,6 +1202,7 @@ fn sleep_resume_and_lid_close_preserve_dpms_off_without_desync() {
         &mut fixture.state,
         &mut last_core_dpms_on,
         SleepResumeDpmsInput {
+            core_dpms_was_on: false,
             lid_closed: true,
             lid_close_action: LidCloseAction::LockAndSuspend,
             has_external_display: true,
@@ -1215,6 +1224,250 @@ fn sleep_resume_and_lid_close_preserve_dpms_off_without_desync() {
         "DP-1"
     ));
     assert_eq!(fixture.take_events(), vec![IdleEv::Resumed]);
+}
+
+#[test]
+fn sleep_resume_with_lid_changed_resolves_from_reconciled_topology() {
+    use crate::{
+        dpms::{DpmsController, LidStateSource, should_keep_internal_clamshell_off},
+        logind::LogindLidUpdate,
+    };
+    use idle_fixture::{IdleEv, IdleFixture};
+    use kylver_core::{Action, DpmsMode, LidCloseAction};
+
+    struct Case {
+        initial_lid_closed: bool,
+        core_dpms_was_on: bool,
+        lid_update: LogindLidUpdate,
+        lid_close_action: LidCloseAction,
+        has_external_display: bool,
+        expect_lid_closed: bool,
+        expect_locked: bool,
+        expect_preserve_off: bool,
+        expect_suspend: bool,
+        expect_resumed_event: bool,
+    }
+
+    let cases = [
+        // Docked `Changed(true)` in clamshell mode never suspends or preserves global DPMS off.
+        Case {
+            initial_lid_closed: false,
+            core_dpms_was_on: false,
+            lid_update: LogindLidUpdate::Changed(true),
+            lid_close_action: LidCloseAction::LockAndSuspend,
+            has_external_display: true,
+            expect_lid_closed: true,
+            expect_locked: false,
+            expect_preserve_off: false,
+            expect_suspend: false,
+            expect_resumed_event: true,
+        },
+        // Docked `LockOnly` locks session without falsely shutting down global DPMS due to
+        // temporary `dpms_off = true` slots left by pre-policy connector reconciliation.
+        Case {
+            initial_lid_closed: false,
+            core_dpms_was_on: false,
+            lid_update: LogindLidUpdate::Changed(true),
+            lid_close_action: LidCloseAction::LockOnly,
+            has_external_display: true,
+            expect_lid_closed: true,
+            expect_locked: true,
+            expect_preserve_off: false,
+            expect_suspend: false,
+            expect_resumed_event: true,
+        },
+        Case {
+            initial_lid_closed: false,
+            core_dpms_was_on: false,
+            lid_update: LogindLidUpdate::Changed(true),
+            lid_close_action: LidCloseAction::DisableInternalPanel,
+            has_external_display: true,
+            expect_lid_closed: true,
+            expect_locked: false,
+            expect_preserve_off: false,
+            expect_suspend: false,
+            expect_resumed_event: true,
+        },
+        // Undocked `Changed(true)` locks, preserves DPMS off, and requests suspend only for
+        // `LockAndSuspend` even after `LogindBridge::poll()` flipped core DPMS to On.
+        Case {
+            initial_lid_closed: false,
+            core_dpms_was_on: false,
+            lid_update: LogindLidUpdate::Changed(true),
+            lid_close_action: LidCloseAction::LockAndSuspend,
+            has_external_display: false,
+            expect_lid_closed: true,
+            expect_locked: true,
+            expect_preserve_off: true,
+            expect_suspend: true,
+            expect_resumed_event: false,
+        },
+        Case {
+            initial_lid_closed: false,
+            core_dpms_was_on: true,
+            lid_update: LogindLidUpdate::Changed(true),
+            lid_close_action: LidCloseAction::LockOnly,
+            has_external_display: false,
+            expect_lid_closed: true,
+            expect_locked: true,
+            expect_preserve_off: true,
+            expect_suspend: false,
+            expect_resumed_event: false,
+        },
+        Case {
+            initial_lid_closed: false,
+            core_dpms_was_on: false,
+            lid_update: LogindLidUpdate::Changed(true),
+            lid_close_action: LidCloseAction::DisableInternalPanel,
+            has_external_display: false,
+            expect_lid_closed: true,
+            expect_locked: true,
+            expect_preserve_off: true,
+            expect_suspend: false,
+            expect_resumed_event: false,
+        },
+        Case {
+            initial_lid_closed: false,
+            core_dpms_was_on: false,
+            lid_update: LogindLidUpdate::Changed(true),
+            lid_close_action: LidCloseAction::Ignore,
+            has_external_display: false,
+            expect_lid_closed: true,
+            expect_locked: false,
+            expect_preserve_off: false,
+            expect_suspend: false,
+            expect_resumed_event: true,
+        },
+        // Lid opened (`Changed(false)`) in the same poll as resume clears lid_closed, keeps DPMS
+        // on, and wakes idle monitors.
+        Case {
+            initial_lid_closed: true,
+            core_dpms_was_on: false,
+            lid_update: LogindLidUpdate::Changed(false),
+            lid_close_action: LidCloseAction::LockAndSuspend,
+            has_external_display: false,
+            expect_lid_closed: false,
+            expect_locked: false,
+            expect_preserve_off: false,
+            expect_suspend: false,
+            expect_resumed_event: true,
+        },
+        // `Synced(true)` preserves DPMS-off when undocked and uses clamshell when docked.
+        Case {
+            initial_lid_closed: false,
+            core_dpms_was_on: false,
+            lid_update: LogindLidUpdate::Synced(true),
+            lid_close_action: LidCloseAction::LockAndSuspend,
+            has_external_display: false,
+            expect_lid_closed: true,
+            expect_locked: false,
+            expect_preserve_off: true,
+            expect_suspend: false,
+            expect_resumed_event: false,
+        },
+        Case {
+            initial_lid_closed: false,
+            core_dpms_was_on: false,
+            lid_update: LogindLidUpdate::Synced(true),
+            lid_close_action: LidCloseAction::LockAndSuspend,
+            has_external_display: true,
+            expect_lid_closed: true,
+            expect_locked: false,
+            expect_preserve_off: false,
+            expect_suspend: false,
+            expect_resumed_event: true,
+        },
+    ];
+
+    for (idx, case) in cases.iter().enumerate() {
+        let mut fixture = IdleFixture::new(&format!("kylver-drm-resume-lid-{idx}"));
+        let t_idle = Instant::now() + Duration::from_secs(5);
+        fixture.state.poll_idle_notifications(t_idle);
+        assert_eq!(fixture.take_events(), vec![IdleEv::Idled]);
+
+        // Simulate `LogindBridge::poll()` unconditionally dispatching `SetDpms(On)`.
+        fixture.state.dispatch(Action::SetDpms(DpmsMode::On));
+        let mut last_core_dpms_on = case.core_dpms_was_on;
+        let mut dpms = DpmsController::new();
+        if case.initial_lid_closed {
+            let _ = dpms.apply_lid_state(LidStateSource::LogindSync, true);
+        }
+
+        let applied = apply_sleep_resume_with_lid_update(
+            &mut fixture.state,
+            &mut dpms,
+            &mut last_core_dpms_on,
+            SleepResumeLidUpdateInput {
+                core_dpms_was_on: case.core_dpms_was_on,
+                lid_update: Some(case.lid_update),
+                lid_close_action: case.lid_close_action,
+                has_external_display: case.has_external_display,
+            },
+            t_idle + Duration::from_secs(1),
+        );
+
+        assert_eq!(dpms.is_lid_closed(), case.expect_lid_closed, "case {idx}");
+        assert!(dpms.is_logind_lid_authoritative(), "case {idx}");
+        assert_eq!(
+            fixture.state.core.is_locked(),
+            case.expect_locked,
+            "case {idx}"
+        );
+        assert_eq!(
+            applied.preserve_dpms_off, case.expect_preserve_off,
+            "case {idx}"
+        );
+        assert_eq!(applied.request_suspend, case.expect_suspend, "case {idx}");
+        assert_eq!(
+            fixture.state.core.is_dpms_on(),
+            !case.expect_preserve_off,
+            "case {idx}"
+        );
+        assert_eq!(last_core_dpms_on, !case.expect_preserve_off, "case {idx}");
+        assert!(
+            fixture.state.take_pending_dpms_apply().is_none(),
+            "case {idx}"
+        );
+        let expected_events = if case.expect_resumed_event {
+            vec![IdleEv::Resumed]
+        } else {
+            vec![]
+        };
+        assert_eq!(fixture.take_events(), expected_events, "case {idx}");
+
+        let keep_internal_off = should_keep_internal_clamshell_off(
+            dpms.is_lid_closed(),
+            case.lid_close_action,
+            case.has_external_display,
+        );
+        if case.has_external_display && !case.expect_preserve_off {
+            assert!(
+                should_keep_slot_off_on_resume(
+                    applied.preserve_dpms_off,
+                    keep_internal_off,
+                    "eDP-1"
+                ),
+                "case {idx}"
+            );
+            assert!(
+                !should_keep_slot_off_on_resume(
+                    applied.preserve_dpms_off,
+                    keep_internal_off,
+                    "DP-1"
+                ),
+                "case {idx}"
+            );
+        } else if !case.expect_preserve_off {
+            assert!(
+                !should_keep_slot_off_on_resume(
+                    applied.preserve_dpms_off,
+                    keep_internal_off,
+                    "eDP-1"
+                ),
+                "case {idx}"
+            );
+        }
+    }
 }
 
 #[test]
