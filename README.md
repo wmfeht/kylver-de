@@ -8,7 +8,7 @@ Kylver ships the compositor, desktop shell, Settings app, XDG Desktop Portal bac
 
 <p align="center">
   <a href="docs/screenshots/calendar.webp"><img src="docs/screenshots/calendar.webp" width="49%" alt="Floating status bar and calendar over a sunset mountain wallpaper"></a>
-  <a href="docs/screenshots/appearance.webp"><img src="docs/screenshots/appearance.webp" width="49%" alt="Kylver Settings showing the Appearance page in a floating window"></a><br>
+  <a href="docs/screenshots/floating.webp"><img src="docs/screenshots/floating.webp" width="49%" alt="Floating layout with an image preview overlapping Strata’s wallpaper grid in 10xer mode"></a><br>
   <a href="docs/screenshots/launcher.webp"><img src="docs/screenshots/launcher.webp" width="49%" alt="Kylver launcher with search, app categories, and pinned shortcuts"></a>
   <a href="docs/screenshots/tiling.webp"><img src="docs/screenshots/tiling.webp" width="49%" alt="Master layout with Neovim on the left and an image viewer and terminal stacked on the right"></a>
 </p>
