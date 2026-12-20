@@ -8,9 +8,11 @@ use kylver_gpu::{
     DRM_FORMAT_MOD_INVALID, DirectScanoutFallbackReason, MemfdPanelHost, MemfdPanelSurface,
     MultiPlaneScanoutDecision, OutputScanoutCaps, OutputTransform, OverlayBlocker,
     OverlayBlockerKind, OverlayPlaneCaps, OverlayPromotionCandidate, ScanoutCandidateSurface,
-    ScanoutFormatModifier, evaluate_multi_plane_scanout, fourcc_to_client_format,
+    ScanoutFormatModifier, ScanoutPrimaries, ScanoutTransfer, evaluate_multi_plane_scanout,
+    fourcc_to_client_format,
 };
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::{PanelLayer, PanelRole};
+use kylver_tokens::hdr::{SurfaceColorOverride, ToneMapOperator};
 use smithay::{
     backend::{allocator::Buffer as AllocatorBuffer, renderer::utils::with_renderer_surface_state},
     desktop::PopupManager,
@@ -35,6 +37,11 @@ use super::{
 use crate::{
     backend::scene::{CURSOR_HEIGHT, CURSOR_WIDTH, StageBSceneHost},
     capture::{CAPTURE_HUD_PANEL_KEY, CAPTURE_OVERLAY_PANEL_KEY},
+    color_management::{
+        ColorRepresentationSurfaceCachedState, SurfaceColorDescription, SurfaceColorRange,
+        SurfacePrimaries, SurfaceTransferFunction, edid_calibration_from_summary,
+        surface_color_description,
+    },
     presentation::surface_wants_async_flip,
     shell_protocol::ShellPanelRecord,
     ssd_input::build_ssd_window_spec_with_policy,
@@ -110,7 +117,7 @@ pub(super) fn panel_belongs_to_output_drm(
     if state.core.outputs().len() <= 1 {
         return true;
     }
-    if let Some(pinned_id) = panel.output_id {
+    if let Some(pinned_id) = panel.effective_output_id() {
         return pinned_id == output_id;
     }
     match panel.output_name.as_deref() {
@@ -421,6 +428,9 @@ fn build_window_scanout_candidate(
         pose.rect.height,
     );
 
+    let (surface_transfer, surface_primaries, surface_range_limited, has_window_hdr_override) =
+        classify_surface_scanout_color(input, win_id, &wl_surface);
+
     Some(ScanoutCandidateSurface {
         window_id: win_id,
         buffer_id: buffer_id.0,
@@ -437,11 +447,132 @@ fn build_window_scanout_candidate(
         has_active_animation_or_crossfade: has_animation,
         requires_explicit_sync,
         wants_async_flip: surface_wants_async_flip(&wl_surface),
-        surface_transfer: kylver_gpu::ScanoutTransfer::Sdr,
-        surface_primaries: kylver_gpu::ScanoutPrimaries::Rec709,
-        surface_range_limited: false,
-        has_window_hdr_override: false,
+        surface_transfer,
+        surface_primaries,
+        surface_range_limited,
+        has_window_hdr_override,
     })
+}
+
+fn classify_surface_scanout_color(
+    input: &MultiPlaneScanoutEvalInput<'_>,
+    win_id: WindowId,
+    wl_surface: &WlSurface,
+) -> (ScanoutTransfer, ScanoutPrimaries, bool, bool) {
+    let color_desc = surface_color_description(wl_surface);
+    let color_repr = with_states(wl_surface, |states| {
+        let mut guard = states
+            .cached_state
+            .get::<ColorRepresentationSurfaceCachedState>();
+        guard.current().representation
+    });
+    let (transfer, primaries) = match color_desc {
+        Some(desc) => (
+            map_scanout_transfer(desc.transfer),
+            map_scanout_primaries(desc.primaries),
+        ),
+        None => (ScanoutTransfer::Sdr, ScanoutPrimaries::Rec709),
+    };
+    let range_limited = matches!(color_repr.range, SurfaceColorRange::Limited);
+    let has_override = window_has_hdr_scanout_override(input, win_id, color_desc.as_ref());
+    (transfer, primaries, range_limited, has_override)
+}
+
+const fn map_scanout_transfer(tf: SurfaceTransferFunction) -> ScanoutTransfer {
+    match tf {
+        SurfaceTransferFunction::SrgbPiecewise | SurfaceTransferFunction::CompoundPower24 => {
+            ScanoutTransfer::Sdr
+        }
+        SurfaceTransferFunction::St2084Pq => ScanoutTransfer::St2084Pq,
+        SurfaceTransferFunction::Gamma22
+        | SurfaceTransferFunction::Bt1886
+        | SurfaceTransferFunction::Power(_)
+        | SurfaceTransferFunction::ExtLinear
+        | SurfaceTransferFunction::Hlg => ScanoutTransfer::Other,
+    }
+}
+
+const fn map_scanout_primaries(primaries: SurfacePrimaries) -> ScanoutPrimaries {
+    match primaries {
+        SurfacePrimaries::Rec709 => ScanoutPrimaries::Rec709,
+        SurfacePrimaries::Bt2020 => ScanoutPrimaries::Bt2020,
+        SurfacePrimaries::DisplayP3 | SurfacePrimaries::Custom(_) => ScanoutPrimaries::Other,
+    }
+}
+
+fn window_has_hdr_scanout_override(
+    input: &MultiPlaneScanoutEvalInput<'_>,
+    win_id: WindowId,
+    color_desc: Option<&SurfaceColorDescription>,
+) -> bool {
+    let (hdr_cfg, effective_target_peak_nits) =
+        resolve_effective_hdr_cfg_for_scanout(input.state, win_id, input.output_id);
+    if !input.caps.hdr_enabled {
+        return color_desc.is_some_and(SurfaceColorDescription::is_hdr)
+            || hdr_cfg.color_override != SurfaceColorOverride::Auto;
+    }
+
+    let has_trim = hdr_cfg.exposure_ev != 0.0
+        || hdr_cfg.midtone_gamma != 1.0
+        || hdr_cfg.black_level_offset != 0.0
+        || hdr_cfg.saturation != 1.0
+        || hdr_cfg.color_override != SurfaceColorOverride::Auto;
+    if has_trim {
+        return true;
+    }
+
+    let source_max = hdr_cfg
+        .source_max_nits_override
+        .as_option()
+        .or_else(|| color_desc.and_then(|d| d.declared_max_nits().map(|n| n as f32)))
+        .unwrap_or(1_000.0);
+    let source_max_eff = source_max * 2.0_f32.powf(hdr_cfg.exposure_ev);
+    match hdr_cfg.tone_map {
+        ToneMapOperator::Passthrough => false,
+        ToneMapOperator::SplineRolloff => true,
+        ToneMapOperator::Bt2390Eetf | ToneMapOperator::HardClip => {
+            source_max_eff > effective_target_peak_nits
+        }
+    }
+}
+
+fn resolve_effective_hdr_cfg_for_scanout(
+    state: &KylverState,
+    win_id: WindowId,
+    output_id: OutputId,
+) -> (kylver_tokens::hdr::HdrContentConfig, f32) {
+    let (name, serial, edid_cal) = state
+        .outputs
+        .get(output_id)
+        .map(|m| {
+            let s = (!m.info.serial.trim().is_empty()).then(|| m.info.serial.clone());
+            (
+                m.info.name.clone(),
+                s,
+                edid_calibration_from_summary(&m.info),
+            )
+        })
+        .unwrap_or_default();
+    let cal = state
+        .hdr_store
+        .effective_calibration(&name, serial.as_deref(), edid_cal);
+    let (_, default_hdr) = kylver_core::hdr::resolve_output_defaults(
+        state.hdr_store.defaults(),
+        state.hdr_store.output_config_for(&name, serial.as_deref()),
+    );
+    let default_target_peak = default_hdr
+        .target_peak_nits
+        .as_option()
+        .unwrap_or(cal.effective_peak_nits)
+        .max(cal.min_luminance_nits + 10.0);
+    let Some(resolved) = state.resolve_window_hdr_on_output(win_id, output_id) else {
+        return (default_hdr, default_target_peak);
+    };
+    if resolved.effective_ab_bypass {
+        (default_hdr, default_target_peak)
+    } else {
+        (resolved.resolved.hdr, resolved.resolved.effective_peak_nits)
+    }
 }
 
 fn managed_window_has_popups(managed: &ManagedWindow) -> bool {

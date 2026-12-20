@@ -483,6 +483,17 @@ fn sync_slot_gamma_and_night_light(
     let gamma_updated = apply_slot_pending_gamma(&rt.drm, slot, output_id, pending_gamma);
     let force_resync = resumed || gamma_updated;
     let sync_key = (gamma_owner_active, kelvin);
+    if slot.hdr_enabled {
+        let prev_ctm_active = slot.has_ctm_color_override;
+        slot.ctm.reset(&rt.drm, slot.crtc);
+        slot.shader_ctm = None;
+        slot.has_ctm_color_override = false;
+        if force_resync || prev_ctm_active || slot.last_night_light_sync != Some(sync_key) {
+            slot.last_night_light_sync = Some(sync_key);
+            slot.needs_redraw = true;
+        }
+        return false;
+    }
     if !force_resync && slot.last_night_light_sync == Some(sync_key) {
         return slot.ctm.is_active();
     }
@@ -512,6 +523,14 @@ fn apply_slot_pending_gamma(
     let Some(update) = pending_gamma else {
         return false;
     };
+    if slot.hdr_enabled && matches!(update, PendingGammaUpdate::Set(_)) {
+        debug!(
+            ?output_id,
+            connector = %slot.name,
+            "ignoring zwlr_gamma_control_v1 LUT upload while output is in HDR mode"
+        );
+        return false;
+    }
     if let Err(err) = slot.gamma.apply_pending_update(drm, slot.crtc, update) {
         warn!(
             ?output_id,

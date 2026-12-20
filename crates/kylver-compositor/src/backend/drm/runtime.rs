@@ -40,11 +40,12 @@ use smithay::{
 use tracing::warn;
 
 use super::{
-    buffers::{ClientFramebufferCache, CpuDumbRing},
+    buffers::{ClientFramebufferCache, CpuDumbRing, CpuDumbSlot},
     connectors::DiscoveredConnector,
     cursor_hw::DrmHardwareCursor,
     formats::ScanoutFormatSelection,
     gamma::DrmGammaController,
+    hdr::{DrmHdrController, validator::SharedDrmValidatorSnapshot},
     input::KeyboardLedTracker,
     modes::mode_refresh_mhz,
     scanout_eval::{
@@ -53,7 +54,11 @@ use super::{
     vrr::{DrmVrrController, VrrEvaluationContext},
 };
 use crate::{
-    backend::{damage::OutputDamageTracker, scene::StageBSceneHost},
+    backend::{
+        damage::OutputDamageTracker,
+        scene::{PooledRenderTarget, StageBSceneHost},
+    },
+    color_management::edid_calibration_from_summary,
     ctm::{ColorTransformMatrix, DrmCtmController},
     dbus::DbusBridge,
     dpms::{DpmsController, DrmConnectorDpms, DrmLockPowerPolicy},
@@ -90,6 +95,7 @@ pub(super) enum PresentedBuffer {
     },
     CompositedDumb {
         slot_index: usize,
+        _slot: Arc<CpuDumbSlot>,
     },
     DirectScanout {
         _fb: Arc<GbmFramebuffer>,
@@ -133,7 +139,7 @@ impl PresentedFrame {
 
     pub(super) const fn dumb_slot_index(&self) -> Option<usize> {
         match &self.buffer {
-            PresentedBuffer::CompositedDumb { slot_index } => Some(*slot_index),
+            PresentedBuffer::CompositedDumb { slot_index, .. } => Some(*slot_index),
             PresentedBuffer::CompositedGbm { .. } | PresentedBuffer::DirectScanout { .. } => None,
         }
     }
@@ -177,7 +183,7 @@ pub(super) struct DrmOutputSlot {
     pub(super) name: String,
     pub(super) connector: connector::Handle,
     pub(super) crtc: crtc::Handle,
-    pub(super) drm_surface: DrmSurface,
+    pub(super) drm_surface: Option<DrmSurface>,
     pub(super) available_modes: Vec<Mode>,
     pub(super) current_mode: Mode,
     pub(super) physical_size: Size,
@@ -238,6 +244,19 @@ pub(super) struct DrmOutputSlot {
     pub(super) pending_overlay_frame_dones: Vec<(PanelId, u32, u32)>,
     /// Most recently probed EDID HDR static capabilities for change detection during refreshes.
     pub(super) edid_hdr_caps: EdidHdrCapabilities,
+    /// Connector HDR property controller (`Colorspace`, optional `"max bpc"`, `HDR_OUTPUT_METADATA`).
+    pub(super) hdr: DrmHdrController,
+    /// Whether this output slot is currently running in binary 10-bit PQ HDR mode.
+    pub(super) hdr_enabled: bool,
+    /// Lazily allocated linear optical BT.2020 `Rgba16Float` scene target owned on the slot so
+    /// captures can borrow `&slot.hdr_scene_target` alongside `&mut rt.scene`.
+    pub(super) hdr_scene_target: Option<PooledRenderTarget>,
+    /// True when the next frame must execute the unified `PAGE_FLIP_EVENT | ALLOW_MODESET` commit.
+    pub(super) hdr_needs_modeset_commit: bool,
+    /// Target SDR mode awaiting post-commit `use_mode` convergence after an `HDR -> SDR` swap.
+    pub(super) sync_sdr_pending_mode: Option<Mode>,
+    /// Target HDR mode awaiting pre-commit SDR reset + `use_mode` sync at `!slot.vblank_pending`.
+    pub(super) deferred_hdr_mode_sync: Option<Mode>,
 }
 
 impl DrmOutputSlot {
@@ -245,6 +264,32 @@ impl DrmOutputSlot {
     /// in DPMS off).
     pub(super) const fn is_active(&self) -> bool {
         self.enabled && !self.dpms_off
+    }
+
+    /// Returns `true` when this slot uses legacy (non-atomic) KMS or has been detached.
+    pub(super) fn surface_is_legacy(&self) -> bool {
+        self.drm_surface.as_ref().is_none_or(DrmSurface::is_legacy)
+    }
+
+    /// Returns `true` when the backing [`DrmSurface`] reports active scanout state.
+    pub(super) fn surface_is_active(&self) -> bool {
+        self.drm_surface.as_ref().is_some_and(DrmSurface::is_active)
+    }
+
+    /// Returns the primary plane handle of the backing [`DrmSurface`], if attached.
+    pub(super) fn surface_plane(&self) -> Option<plane::Handle> {
+        self.drm_surface.as_ref().map(DrmSurface::plane)
+    }
+
+    /// Returns `true` when a unified modeset commit is queued or (on SDR) Smithay reports a pending
+    /// commit. Bypasses Smithay 0.7's stale `commit_pending()` bug across steady-state HDR frames.
+    pub(super) fn has_pending_modeset_commit(&self) -> bool {
+        self.hdr_needs_modeset_commit
+            || (!self.hdr_enabled
+                && self
+                    .drm_surface
+                    .as_ref()
+                    .is_some_and(DrmSurface::commit_pending))
     }
 
     /// Clears per-frame asynchronous tearing state and disarms any pending post-flip idle callback
@@ -257,9 +302,69 @@ impl DrmOutputSlot {
     /// Returns `true` when this DRM surface and primary plane can submit asynchronous tearing
     /// page flips.
     pub(super) fn async_flip_capable(&self, caps: DrmAsyncFlipCaps) -> bool {
-        let is_legacy = self.drm_surface.is_legacy();
+        let is_legacy = self.surface_is_legacy();
         caps.supports_for_surface(is_legacy)
             && (is_legacy || self.primary_async_props.fb_id.is_some())
+    }
+
+    /// Computes post-invariant effective HDR display calibration for this slot.
+    pub(super) fn effective_hdr_calibration(
+        &self,
+        state: &KylverState,
+    ) -> kylver_core::hdr::EffectiveOutputCalibration {
+        let (serial, edid_cal) = state
+            .outputs
+            .get(self.output_id)
+            .map(|m| {
+                let s = (!m.info.serial.trim().is_empty()).then(|| m.info.serial.clone());
+                (s, edid_calibration_from_summary(&m.info))
+            })
+            .unwrap_or_default();
+        state
+            .hdr_store
+            .effective_calibration(&self.name, serial.as_deref(), edid_cal)
+    }
+
+    /// Returns `true` when output-level HDR shader processing is active (global dimmer != `1.0`,
+    /// explicit output peak clamp, or Night Light below `6500 K`).
+    pub(super) fn output_hdr_shader_override_active(&self, state: &KylverState) -> bool {
+        if !self.hdr_enabled {
+            return false;
+        }
+        let cal = self.effective_hdr_calibration(state);
+        let serial = state
+            .outputs
+            .get(self.output_id)
+            .and_then(|m| (!m.info.serial.trim().is_empty()).then_some(m.info.serial.as_str()));
+        let has_peak_clamp = state
+            .hdr_store
+            .output_config_for(&self.name, serial)
+            .is_some_and(|c| {
+                matches!(
+                    c.output_max_nits_clamp,
+                    kylver_tokens::hdr::ClearableF32::Value(_)
+                )
+            });
+        let night_light_active = state.night_light.effective_kelvin() < 6500;
+        (cal.global_hdr_luminance_scale - 1.0).abs() > f32::EPSILON
+            || has_peak_clamp
+            || night_light_active
+    }
+
+    /// Returns this output's default SDR decode EOTF mode (used by PQ hardware cursor encoding).
+    pub(super) fn output_default_sdr_eotf(
+        &self,
+        state: &KylverState,
+    ) -> kylver_tokens::hdr::SdrEotfMode {
+        let serial = state
+            .outputs
+            .get(self.output_id)
+            .and_then(|m| (!m.info.serial.trim().is_empty()).then_some(m.info.serial.as_str()));
+        let (sdr_defaults, _) = kylver_core::hdr::resolve_output_defaults(
+            state.hdr_store.defaults(),
+            state.hdr_store.output_config_for(&self.name, serial),
+        );
+        sdr_defaults.eotf
     }
 
     /// Discards any `wp_presentation_feedback` callbacks queued on the pending frame without
@@ -602,6 +707,10 @@ pub(super) struct DrmRuntime {
     pub(super) consumed_ssd_buttons: HashSet<u32>,
     pub(super) session_active: bool,
     pub(super) last_inactive_frame_cb: Instant,
+    /// Fallback recovery timer armed when `change_vt()` succeeds while active HDR slots were reset.
+    pub(super) vt_switch_hdr_recovery_deadline: Option<Instant>,
+    /// Shared live snapshot read by the installed synchronous `OutputConfigValidator`.
+    pub(super) validator_snapshot: Option<SharedDrmValidatorSnapshot>,
 }
 
 impl DrmRuntime {
@@ -634,6 +743,7 @@ impl DrmRuntime {
 pub(super) enum CompositedFrameError {
     DeviceLost,
     FallbackToCpu(String),
+    HdrRevertedToSdr,
     Busy,
     RetryLater(String),
 }
@@ -687,6 +797,15 @@ pub(super) fn slot_direct_scanout_tearing_active(
     )
 }
 
+/// Returns `true` when an active HDR slot must be suppressed while awaiting `PauseSession` after
+/// `apply_pending_vt_switch` already reset connector HDR signaling to SDR.
+pub(super) const fn slot_suppressed_for_vt_switch_hdr(
+    rt_deadline: Option<Instant>,
+    slot: &DrmOutputSlot,
+) -> bool {
+    rt_deadline.is_some() && slot.hdr_enabled
+}
+
 pub(super) fn slot_bypass_late_latch(
     state: &KylverState,
     slot: &DrmOutputSlot,
@@ -696,7 +815,7 @@ pub(super) fn slot_bypass_late_latch(
         slot_direct_scanout_tearing_active(state, slot, async_flip_caps);
     let vrr_active_or_entering = slot.vrr.is_active() || slot.desired_vrr(state);
     LateLatchBypassContext {
-        first_frame: slot.first_frame,
+        first_frame: slot.first_frame || slot.hdr_needs_modeset_commit,
         vrr_enabled: vrr_active_or_entering,
         direct_scanout_tearing_active,
         session_lock_pending: state.session_lock.is_output_pending_locked(slot.output_id),

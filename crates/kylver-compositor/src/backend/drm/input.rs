@@ -734,13 +734,55 @@ fn refresh_ssd_hover_after_input(rt: &mut DrmRuntime) -> bool {
     }
 }
 
+fn read_current_active_vt() -> Option<i32> {
+    if let Ok(raw) = std::fs::read_to_string("/sys/class/tty/tty0/active")
+        && let Some(num) = raw.trim().strip_prefix("tty")
+        && let Ok(vt) = num.parse::<i32>()
+    {
+        return Some(vt);
+    }
+    std::env::var("XDG_VTNR")
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+}
+
 fn apply_pending_vt_switch(rt: &mut DrmRuntime) -> bool {
     let Some(vt) = rt.state.take_pending_vt_switch() else {
         return false;
     };
+    if read_current_active_vt() == Some(vt) {
+        debug!(vt, "ignoring no-op VT switch to currently active VT");
+        return false;
+    }
+
+    let mut reset_any_hdr = false;
+    if rt.session_active {
+        for slot in rt.outputs.values_mut() {
+            if !slot.is_active() || !slot.hdr_enabled {
+                continue;
+            }
+            slot.hdr.reset(&rt.drm, slot.connector);
+            if let Some(surface) = slot.drm_surface.as_ref() {
+                let _ = surface.use_vrr(false);
+            }
+            reset_any_hdr = true;
+        }
+    }
+
     info!(vt, "switching virtual terminal via libseat");
     if let Err(err) = rt.session.change_vt(vt) {
         warn!(vt, error = %err, "failed to switch virtual terminal");
+        if reset_any_hdr {
+            for slot in rt.outputs.values_mut() {
+                if slot.is_active() && slot.hdr_enabled {
+                    slot.hdr_needs_modeset_commit = true;
+                    slot.needs_redraw = true;
+                }
+            }
+        }
+    } else if reset_any_hdr {
+        rt.vt_switch_hdr_recovery_deadline =
+            Some(std::time::Instant::now() + super::hdr::VT_SWITCH_HDR_RECOVERY_TIMEOUT);
     }
     true
 }

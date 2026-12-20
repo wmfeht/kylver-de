@@ -184,6 +184,7 @@ fn pause_output_slot(
     slot.ctm.reset(drm, slot.crtc);
     slot.gamma.reset(drm, slot.crtc);
     slot.content_type.reset(drm, slot.connector);
+    slot.hdr.destroy_active_blob(drm);
     slot.vrr.reset_committed_state();
     slot.shader_ctm = None;
     slot.has_ctm_color_override = false;
@@ -211,6 +212,7 @@ fn handle_session_pause(rt: &mut DrmRuntime) {
         outputs = rt.outputs.len(),
         "libseat session paused; releasing cursors, resetting input/CTM/gamma, and suspending libinput + DRM"
     );
+    rt.vt_switch_hdr_recovery_deadline = None;
     rt.state.reset_input_state_for_session_pause();
     rt.locked_frame_submitted = false;
     let mut pending_overlay_dones = Vec::new();
@@ -228,6 +230,7 @@ fn handle_session_pause(rt: &mut DrmRuntime) {
     rt.libinput_context.suspend();
     rt.drm.pause();
     rt.session_active = false;
+    super::hdr::validator::refresh_drm_validator_snapshot(rt);
     let _ = rt.state.set_session_lock_presentation_paused(true);
     rt.dpms.clear_wake_key_swallow();
     rt.consumed_ssd_buttons.clear();
@@ -278,13 +281,32 @@ fn reset_slot_for_resume(
     slot: &mut DrmOutputSlot,
     pending_overlay_dones: &mut Vec<(kylver_gpu::PanelId, u32, u32)>,
 ) {
-    if let Err(err) = slot.drm_surface.reset_state() {
-        warn!(
-            output_id = ?slot.output_id,
-            connector = %slot.name,
-            error = %err,
-            "failed to reset DRM surface state on VT resume"
-        );
+    use smithay::reexports::drm::control::Device as ControlDevice;
+    if let Some(surface) = slot.drm_surface.as_ref() {
+        if !surface.is_legacy() {
+            for &overlay in &slot.overlay_plane_handles {
+                let owner = drm.get_plane(overlay).ok().and_then(|info| info.crtc());
+                if owner.is_none() || owner == Some(slot.crtc) {
+                    let _ = surface.clear_plane(overlay);
+                }
+            }
+        }
+        if let Err(err) = surface.reset_state() {
+            warn!(
+                output_id = ?slot.output_id,
+                connector = %slot.name,
+                error = %err,
+                "failed to reset DRM surface state on VT resume"
+            );
+        }
+    }
+    // Clear stale HDR connector signaling left by another VT/session on all SDR slots regardless
+    // of clamshell `keep_off`.
+    if !slot.hdr_enabled
+        && !slot.surface_is_legacy()
+        && slot.hdr.has_non_default_kernel_state(drm, slot.connector)
+    {
+        slot.hdr.reset(drm, slot.connector);
     }
     // Invalidate cached hardware CTM and connector content-type state even when waking from
     // S3/suspend without a prior `PauseSession` so the next frame re-programs hardware cleanly.
@@ -333,7 +355,7 @@ fn restore_resumed_slot_power(
     }
     let keep_off = ctx.keep_internal_clamshell_off && is_internal_connector(&slot.name);
     if keep_off {
-        let _ = slot.drm_surface.clear();
+        super::hdr::clear_slot_crtc_atomic(&rt.drm, slot, false);
         let _ = slot
             .dpms_prop
             .set_power(&rt.drm, slot.connector, OutputPowerState::Off);
@@ -348,8 +370,20 @@ fn restore_resumed_slot_power(
         .set_power(&rt.drm, slot.connector, OutputPowerState::On);
     slot.dpms_off = false;
     slot.hw_cursor.reinitialize();
-    slot.gamma
-        .reapply_or_reset(&rt.drm, slot.crtc, active_lut.as_ref());
+    if slot.hdr_enabled {
+        if slot.drm_surface.as_ref().is_some_and(|s| s.vrr_enabled()) {
+            slot.hdr.reset(&rt.drm, slot.connector);
+            if let Some(surface) = slot.drm_surface.as_ref() {
+                let _ = surface.use_vrr(false);
+            }
+        }
+        slot.gamma.reset(&rt.drm, slot.crtc);
+        slot.hdr.invalidate_cache();
+        slot.hdr_needs_modeset_commit = true;
+    } else {
+        slot.gamma
+            .reapply_or_reset(&rt.drm, slot.crtc, active_lut.as_ref());
+    }
     slot.needs_redraw = true;
     slot.first_frame = true;
     rt.dpms
@@ -410,6 +444,7 @@ fn handle_session_activate(rt: &mut DrmRuntime) {
     info!(
         "libseat session activated; resuming DRM, reapplying libinput settings, reconciling outputs, and restoring color state"
     );
+    rt.vt_switch_hdr_recovery_deadline = None;
     rt.locked_frame_submitted = false;
     for slot in rt.outputs.values_mut() {
         slot.locked_frame_pending = false;
@@ -419,6 +454,7 @@ fn handle_session_activate(rt: &mut DrmRuntime) {
     reapply_input_and_lock_on_activate(rt);
     reconcile_drm_outputs(rt, true);
     restore_session_outputs_on_activate(rt);
+    super::hdr::validator::refresh_drm_validator_snapshot(rt);
     let _ = rt.state.update_drm_syncobj_device(rt.drm_fd.clone());
     sync_all_hw_cursors(rt);
     sync_drm_gamma_and_night_light(rt);
@@ -465,11 +501,13 @@ fn promote_vblank_slot_frame(
     // Promote ONLY this output's queued framebuffer to active scanout, releasing its previous
     // on-screen buffer back to its `Swapchain` (or releasing its direct-scanout client
     // `wl_buffer`) strictly after VBlank swap.
-    let mut promoted = slot.pending_frame.take();
-    let pending_feedbacks = promoted
-        .as_mut()
-        .map(|frame| std::mem::take(&mut frame.feedbacks));
-    slot.current_frame = promoted;
+    let pending_feedbacks = if let Some(mut promoted) = slot.pending_frame.take() {
+        let feedbacks = std::mem::take(&mut promoted.feedbacks);
+        slot.current_frame = Some(promoted);
+        Some(feedbacks)
+    } else {
+        None
+    };
     slot.vblank_pending = false;
     slot.busy_retry_at = None;
     promote_locked_frame_on_vblank(
