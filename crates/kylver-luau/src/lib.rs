@@ -35,8 +35,10 @@ pub use ext_manifest::{
     SettingFieldSchema, resolve_and_validate_settings, validate_settings_schema,
 };
 pub use ext_runtime::{
-    DEFAULT_INTERRUPT_BUDGET, ExtensionDiagnostics, ExtensionManager, ExtensionStatus,
-    ExtensionSummary, ModalCtx, ModalOpenOutcome, MonitorCtx, OverlayCtx, PanelCtx,
+    BarRenderOutcome, DEFAULT_BAR_RENDER_WAIT, DEFAULT_INTERRUPT_BUDGET, DEFAULT_WALL_BUDGET,
+    DEFAULT_WIDGET_STALE_TIMEOUT, ExtensionDiagnostics, ExtensionHandle, ExtensionManager,
+    ExtensionStatus, ExtensionSummary, InFlightGuard, ModalCtx, ModalOpenOutcome, MonitorCtx,
+    OverlayCtx, PanelCtx,
 };
 pub use ext_watcher::{ExtensionReloadEvent, ExtensionWatcher};
 pub use host_bridge::{

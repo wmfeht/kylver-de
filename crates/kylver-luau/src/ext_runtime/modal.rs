@@ -11,12 +11,12 @@ impl ExtensionManager {
             return None;
         }
         if let Some(ext) = self.extensions.get(needle)
-            && ext.manifest.has_kind(ExtensionKind::Modal)
+            && ext.handle.has_kind(ExtensionKind::Modal)
         {
-            return Some(ext.manifest.id.clone());
+            return Some(ext.handle.id().to_owned());
         }
         for (id, ext) in &self.extensions {
-            if let Some(spec) = ext.manifest.effective_modal_spec()
+            if let Some(spec) = ext.handle.modal_spec()
                 && spec.commands.iter().any(|cmd| cmd == needle)
             {
                 return Some(id.clone());
@@ -30,7 +30,7 @@ impl ExtensionManager {
     pub fn modal_spec(&self, ext_id: &str) -> Option<ModalSpec> {
         self.extensions
             .get(ext_id)
-            .and_then(|ext| ext.manifest.effective_modal_spec())
+            .and_then(|ext| ext.handle.modal_spec())
     }
 
     /// Invokes a modal extension's optional `on_open(state, args, modal_ctx)` hook.
@@ -44,30 +44,18 @@ impl ExtensionManager {
         args: serde_json::Value,
         ctx: &ModalCtx,
     ) -> Option<ModalOpenOutcome> {
-        self.modal_hook(ext_id, "on_open", |hook| {
-            let lua = hook.lua;
-            let lua_args = to_lua_value(lua, &args).map_err(|e| split_lua_error(&e, false))?;
-            let lua_ctx = to_lua_value(lua, ctx).map_err(|e| split_lua_error(&e, false))?;
-
-            let guard = hook.guard();
-            let ret = hook
-                .function
-                .call::<Value>((hook.state, lua_args, lua_ctx))
-                .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
-            guard.check_timeout()?;
-            open_outcome(ret, &guard)
-        })
+        let ext = self.extensions.get_mut(ext_id)?;
+        let out = ext.handle.on_modal_open(args, ctx);
+        ext.sync_from_handle();
+        out
     }
 
     /// Invokes a modal extension's optional `on_close(state, reason)` hook.
     pub fn on_modal_close(&mut self, ext_id: &str, reason: &str) {
-        self.modal_hook(ext_id, "on_close", |hook| {
-            let guard = hook.guard();
-            hook.function
-                .call::<()>((hook.state, reason))
-                .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
-            guard.check_timeout()
-        });
+        if let Some(ext) = self.extensions.get_mut(ext_id) {
+            ext.handle.try_on_modal_close(reason);
+            ext.sync_from_handle();
+        }
     }
 
     /// Dispatches a keyboard event to a modal extension's optional
@@ -85,73 +73,12 @@ impl ExtensionManager {
         ext_id: &str,
         key_event: serde_json::Value,
     ) -> (bool, Option<String>) {
-        self.modal_hook(ext_id, "on_key", |hook| {
-            let lua_event =
-                to_lua_value(hook.lua, &key_event).map_err(|e| split_lua_error(&e, false))?;
-            let guard = hook.guard();
-            let (ret, target) = hook
-                .function
-                .call::<(Value, Value)>((hook.state, lua_event))
-                .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
-            guard.check_timeout()?;
-            let reveal = match target {
-                Value::String(key) => key.to_str().ok().map(|s| s.to_owned()),
-                _ => None,
-            };
-            Ok((matches!(ret, Value::Boolean(true)), reveal))
-        })
-        .unwrap_or_default()
-    }
-
-    fn modal_hook<T: Default>(
-        &mut self,
-        ext_id: &str,
-        name: &str,
-        invoke: impl FnOnce(ModalHook<'_>) -> CallResult<T>,
-    ) -> Option<T> {
-        let budget = self.interrupt_budget;
-        let ext = self.extensions.get_mut(ext_id)?;
-        if !ext.manifest.has_kind(ExtensionKind::Modal) {
-            return None;
-        }
-
-        if !matches!(ext.status, ExtensionStatus::Active) {
-            return None;
-        }
-        let lua = ext.lua.as_ref()?;
-
-        let call_res = (|| {
-            let module: Table = lua
-                .named_registry_value(MODULE_KEY)
-                .map_err(|e| split_lua_error(&e, false))?;
-            let state: Value = lua
-                .named_registry_value(STATE_KEY)
-                .map_err(|e| split_lua_error(&e, false))?;
-            let Some(function) = module
-                .get::<Option<Function>>(name)
-                .map_err(|e| split_lua_error(&e, false))?
-            else {
-                return Ok(T::default());
-            };
-            invoke(ModalHook {
-                lua,
-                tracker: &ext.interrupt_budget,
-                budget,
-                function,
-                state,
-            })
-        })();
-
-        ext.dirty = true;
-        ext.bar_cache.clear();
-
-        match call_res {
-            Ok(outcome) => Some(outcome),
-            Err((_, message, traceback)) => {
-                record_extension_error(ext, &message, &traceback);
-                None
-            }
-        }
+        let Some(ext) = self.extensions.get_mut(ext_id) else {
+            return (false, None);
+        };
+        let out = ext.handle.try_on_modal_key_with_reveal(key_event);
+        ext.sync_from_handle();
+        out
     }
 
     pub(super) fn validate_modal_command_uniqueness(
@@ -165,7 +92,7 @@ impl ExtensionManager {
             if other_id == &manifest.id {
                 continue;
             }
-            let Some(other_spec) = other_ext.manifest.effective_modal_spec() else {
+            let Some(other_spec) = other_ext.handle.modal_spec() else {
                 continue;
             };
             check_collisions(manifest, &spec, other_id, &other_spec)?;
@@ -174,20 +101,72 @@ impl ExtensionManager {
     }
 }
 
-struct ModalHook<'a> {
-    lua: &'a Lua,
-    tracker: &'a Arc<InterruptBudget>,
+pub(super) fn modal_hook_on_instance<T: Default>(
+    ext: &mut ExtensionInstance,
+    name: &str,
     budget: Duration,
-    function: Function,
-    state: Value,
-}
-impl<'a> ModalHook<'a> {
-    fn guard(&self) -> InterruptGuard<'a> {
-        InterruptGuard::new(self.lua, self.tracker, self.budget)
+    wall_budget: Duration,
+    invoke: impl FnOnce(ModalHook<'_>) -> CallResult<T>,
+) -> Option<T> {
+    if !ext.manifest.has_kind(ExtensionKind::Modal) {
+        return None;
+    }
+
+    if !matches!(ext.status, ExtensionStatus::Active) {
+        return None;
+    }
+    let lua = ext.lua.as_ref()?;
+
+    let call_res = (|| {
+        let module: Table = lua
+            .named_registry_value(MODULE_KEY)
+            .map_err(|e| split_lua_error(&e, false))?;
+        let state: Value = lua
+            .named_registry_value(STATE_KEY)
+            .map_err(|e| split_lua_error(&e, false))?;
+        let Some(function) = module
+            .get::<Option<Function>>(name)
+            .map_err(|e| split_lua_error(&e, false))?
+        else {
+            return Ok(T::default());
+        };
+        invoke(ModalHook {
+            lua,
+            tracker: &ext.interrupt_budget,
+            budget,
+            wall_budget,
+            function,
+            state,
+        })
+    })();
+
+    ext.dirty = true;
+    ext.bar_cache.clear();
+
+    match call_res {
+        Ok(outcome) => Some(outcome),
+        Err((_, message, traceback)) => {
+            record_extension_error(ext, &message, &traceback);
+            None
+        }
     }
 }
 
-fn open_outcome(ret: Value, guard: &InterruptGuard<'_>) -> CallResult<ModalOpenOutcome> {
+pub(super) struct ModalHook<'a> {
+    pub(super) lua: &'a Lua,
+    tracker: &'a Arc<InterruptBudget>,
+    budget: Duration,
+    wall_budget: Duration,
+    pub(super) function: Function,
+    pub(super) state: Value,
+}
+impl<'a> ModalHook<'a> {
+    pub(super) fn guard(&self) -> InterruptGuard<'a> {
+        InterruptGuard::new(self.lua, self.tracker, self.budget, self.wall_budget)
+    }
+}
+
+pub(super) fn open_outcome(ret: Value, guard: &InterruptGuard<'_>) -> CallResult<ModalOpenOutcome> {
     match ret {
         Value::Nil => Ok(ModalOpenOutcome::default()),
         Value::Boolean(allowed) => Ok(ModalOpenOutcome {

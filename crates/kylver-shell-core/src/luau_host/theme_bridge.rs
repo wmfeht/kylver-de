@@ -177,24 +177,22 @@ fn notify_thumbnail(
     dispatcher: &ShellDispatcher,
     payload: Value,
 ) {
-    let touched = match catch_unwind(AssertUnwindSafe(|| {
-        let mut mgr = ext_arc
+    let handles = match catch_unwind(AssertUnwindSafe(|| {
+        let mgr = ext_arc
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        mgr.deliver_event("theme.thumbnail_ready", payload)
+        mgr.extension_handles()
     })) {
-        Ok(ids) => ids,
+        Ok(list) => list,
         Err(err_payload) => {
             tracing::error!(target: LOG_TARGET,
                 panic = %panic_payload_message(err_payload.as_ref()),
-                "isolated panic delivering theme.thumbnail_ready event"
+                "isolated panic reading extension handles for theme.thumbnail_ready"
             );
-            Vec::new()
+            return;
         }
     };
-    if !touched.is_empty() {
-        dispatcher.dispatch(ShellAction::RequestRedraw);
-    }
+    super::service_events::fan_out_event(&handles, "theme.thumbnail_ready", &payload, dispatcher);
 }
 
 fn extract_background_query(params: &Value) -> (Option<&str>, bool) {

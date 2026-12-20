@@ -105,8 +105,7 @@ fn build_tcp(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             "close",
             lua.create_function(move |_, handle: String| {
                 c.require_cap(ExtensionCapability::SocketTcp, "shell.socket.tcp.close")?;
-                c.host
-                    .socket_tcp_close(&c.ext_id, &handle)
+                c.with_host_io(|| c.host.socket_tcp_close(&c.ext_id, &handle))
                     .map_err(host_err)
             })?,
         )?;
@@ -169,8 +168,7 @@ fn build_unix(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             "close",
             lua.create_function(move |_, handle: String| {
                 c.require_cap(ExtensionCapability::SocketUnix, "shell.socket.unix.close")?;
-                c.host
-                    .socket_unix_close(&c.ext_id, &handle)
+                c.with_host_io(|| c.host.socket_unix_close(&c.ext_id, &handle))
                     .map_err(host_err)
             })?,
         )?;

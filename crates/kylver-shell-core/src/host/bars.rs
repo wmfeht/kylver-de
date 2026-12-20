@@ -91,10 +91,18 @@ impl<T: HostTransport> HostRuntime<T> {
     pub(super) fn notify_bar_unmounted(&self, panel: &MountedPanel) {
         // Dropping the surface does not deliver a pointer leave or finish layout springs.
         if let (Some(extensions), Some(output)) = (&self.extensions, &panel.output) {
-            extensions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .deliver_event("bar.unmounted", serde_json::json!(output.connector_name));
+            let handles = match extensions.try_lock() {
+                Ok(mgr) => mgr.extension_handles(),
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().extension_handles(),
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            };
+            let payload = serde_json::json!(output.connector_name);
+            crate::luau_host::fan_out_bar_event(
+                &handles,
+                "bar.unmounted",
+                &payload,
+                &self.dispatcher,
+            );
         }
     }
 

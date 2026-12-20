@@ -8,10 +8,14 @@
 mod process;
 mod sockets;
 pub use process::{
-    ProcessRunResult, ProcessRunSpec, ProcessSpawnSpec, clipboard_copy, clipboard_read,
-    process_run, process_spawn_detached, reap_detached_children,
+    DEFAULT_PROCESS_TIMEOUT_MS, MAX_PROCESS_TIMEOUT_MS, ProcessRunResult, ProcessRunSpec,
+    ProcessSpawnSpec, clipboard_copy, clipboard_read, process_run, process_spawn_detached,
+    reap_detached_children,
 };
-pub use sockets::{MAX_OPEN_SOCKETS, TcpSocketManager, UnixSocketManager};
+pub use sockets::{
+    DEFAULT_SOCKET_RECV_TIMEOUT_MS, MAX_OPEN_SOCKETS, MAX_SOCKET_RECV_TIMEOUT_MS, TcpSocketManager,
+    UnixSocketManager,
+};
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -520,6 +524,64 @@ mod tests {
             mgr.close(&h2).expect("close 2");
             mgr.close(&h3).expect("close 3");
             server.abort();
+        });
+    }
+
+    #[test]
+    fn process_and_socket_timeouts_are_clamped_to_bounded_range() {
+        assert_eq!(
+            process::clamped_process_timeout(None),
+            Duration::from_millis(DEFAULT_PROCESS_TIMEOUT_MS)
+        );
+        assert_eq!(
+            process::clamped_process_timeout(Some(0)),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            process::clamped_process_timeout(Some(u64::MAX)),
+            Duration::from_millis(MAX_PROCESS_TIMEOUT_MS)
+        );
+        assert_eq!(
+            sockets::clamped_socket_timeout(None),
+            Duration::from_millis(DEFAULT_SOCKET_RECV_TIMEOUT_MS)
+        );
+        assert_eq!(
+            sockets::clamped_socket_timeout(Some(0)),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            sockets::clamped_socket_timeout(Some(u64::MAX)),
+            Duration::from_millis(MAX_SOCKET_RECV_TIMEOUT_MS)
+        );
+    }
+
+    #[test]
+    fn process_run_kills_grandchild_holding_pipes_on_timeout() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        rt.block_on(async {
+            let started = std::time::Instant::now();
+            let res = process_run(ProcessRunSpec {
+                program: "sh".to_owned(),
+                args: vec!["-c".to_owned(), "echo before; sleep 30 & wait".to_owned()],
+                stdin: None,
+                timeout_ms: Some(100),
+                cwd: None,
+                env: BTreeMap::new(),
+            })
+            .await
+            .expect("process_run timed out cleanly");
+            assert!(res.timed_out);
+            assert_eq!(res.exit_code, -1);
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "timeout with grandchild holding pipes took {:?}",
+                started.elapsed()
+            );
         });
     }
 }

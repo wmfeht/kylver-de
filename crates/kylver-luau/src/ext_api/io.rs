@@ -18,7 +18,8 @@ pub(super) fn build_fs_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table>
             "exists",
             lua.create_function(move |_, path: String| {
                 c.require_cap(ExtensionCapability::Fs, "shell.fs.exists")?;
-                c.host.fs_exists(&c.ext_id, &path).map_err(host_err)
+                c.with_host_io(|| c.host.fs_exists(&c.ext_id, &path))
+                    .map_err(host_err)
             })?,
         )?;
     }
@@ -31,8 +32,7 @@ pub(super) fn build_fs_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table>
                     c.require_cap(ExtensionCapability::Fs, "shell.fs.watch")?;
                     let resolved_topic = topic.unwrap_or_else(|| format!("fs.changed:{path}"));
                     let watch_id = c
-                        .host
-                        .fs_watch(&c.ext_id, &path, &resolved_topic)
+                        .with_host_io(|| c.host.fs_watch(&c.ext_id, &path, &resolved_topic))
                         .map_err(host_err)?;
                     c.subscribe(lua, resolved_topic, cb)?;
                     Ok(watch_id)
@@ -46,7 +46,7 @@ pub(super) fn build_fs_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table>
             "xdg_paths",
             lua.create_function(move |lua, ()| {
                 c.require_cap(ExtensionCapability::Fs, "shell.fs.xdg_paths")?;
-                let paths = c.host.xdg_paths().map_err(host_err)?;
+                let paths = c.with_host_io(|| c.host.xdg_paths()).map_err(host_err)?;
                 to_lua_value(lua, &paths)
             })?,
         )?;

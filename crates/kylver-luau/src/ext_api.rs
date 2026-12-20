@@ -78,8 +78,14 @@ struct ApiContext {
 
 impl ApiContext {
     fn with_host_io<T>(&self, f: impl FnOnce() -> HostResult<T>) -> HostResult<T> {
+        if let Some(wall) = self.interrupt_budget.check_wall_exceeded() {
+            return Err(HostError::OperationFailed(format!(
+                "Luau execution exceeded wall-clock budget ({}ms)",
+                wall.as_millis()
+            )));
+        }
         let _pause = self.interrupt_budget.pause();
-        match catch_unwind(AssertUnwindSafe(f)) {
+        let outcome = match catch_unwind(AssertUnwindSafe(f)) {
             Ok(result) => result,
             Err(payload) => {
                 let detail = panic_payload_to_string(payload.as_ref());
@@ -92,7 +98,14 @@ impl ApiContext {
                     "host call panicked: {detail}"
                 )))
             }
+        };
+        if let Some(wall) = self.interrupt_budget.check_wall_exceeded() {
+            return Err(HostError::OperationFailed(format!(
+                "Luau execution exceeded wall-clock budget ({}ms)",
+                wall.as_millis()
+            )));
         }
+        outcome
     }
 
     fn require_cap(&self, cap: ExtensionCapability, api: &str) -> mlua::Result<()> {
@@ -419,7 +432,8 @@ fn build_ipc_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             "register",
             lua.create_function(move |lua, (target, handler): (String, Option<Function>)| {
                 c.require_cap(ExtensionCapability::Ipc, "shell.ipc.register")?;
-                c.host.ipc_register(&c.ext_id, &target).map_err(host_err)?;
+                c.with_host_io(|| c.host.ipc_register(&c.ext_id, &target))
+                    .map_err(host_err)?;
                 if let Ok(mut guard) = c.bindings.lock() {
                     guard.ipc_targets.insert(target.clone());
                 }
@@ -469,8 +483,7 @@ fn build_tz_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                     None => serde_json::Value::Null,
                 };
                 let res = c
-                    .host
-                    .tz_query(&c.ext_id, &action, json_params)
+                    .with_host_io(|| c.host.tz_query(&c.ext_id, &action, json_params))
                     .map_err(host_err)?;
                 to_lua_json(lua, &res)
             })?,

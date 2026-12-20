@@ -241,22 +241,16 @@ impl LuauPanelSurface {
     }
 
     fn panel_node(&self, owner_id: &str, panel_ctx: &PanelCtx) -> Option<kylver_luau::ViewNode> {
-        let mut mgr = self
-            .extensions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            mgr.render_panel(owner_id, panel_ctx)
-        })) {
-            Ok(node) => node,
-            Err(_) => {
-                tracing::error!(
-                    extension = %owner_id,
-                    "isolated panic inside Luau extension render_panel"
-                );
-                None
+        let handle = match crate::luau_renderer::try_extension_handle(&self.extensions, owner_id) {
+            Ok(handle) => handle?,
+            Err(()) => {
+                return Some(kylver_luau::ViewNode::stale_badge(
+                    owner_id,
+                    "extension manager busy",
+                ));
             }
-        }
+        };
+        handle.try_render_panel(panel_ctx)
     }
 }
 
@@ -321,26 +315,16 @@ impl ShellComponent for LuauPanelSurface {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .active_popout_owner()
             .map(str::to_owned);
-        if let Some(ext_id) = owner {
-            let mut mgr = self
-                .extensions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                mgr.dispatch_action(&ext_id, "key", key_event_to_json(key))
-            })) {
-                Ok(Ok(())) => {
-                    dispatcher.dispatch(ShellAction::RequestRedraw);
-                    return true;
-                }
-                Ok(Err(_)) => {}
-                Err(_) => {
-                    tracing::error!(
-                        extension = %ext_id,
-                        "isolated panic inside Luau panel key handler"
-                    );
-                }
-            }
+        if let Some(ext_id) = owner
+            && let Ok(Some(h)) =
+                crate::luau_renderer::try_extension_handle(&self.extensions, &ext_id)
+            && matches!(
+                h.try_dispatch_action("key", key_event_to_json(key)),
+                Ok(true)
+            )
+        {
+            dispatcher.dispatch(ShellAction::RequestRedraw);
+            return true;
         }
         false
     }
@@ -531,19 +515,19 @@ impl ShellComponent for LuauHudSurface {
             reduce_motion: !look.animations,
         };
 
-        let hud_ids: Vec<String> = {
-            let mgr = self
-                .extensions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            mgr.list_extensions()
+        let hud_handles: Vec<_> = match self.extensions.try_lock() {
+            Ok(mgr) => mgr
+                .extension_handles()
                 .into_iter()
-                .filter(|ext| {
-                    ext.status == ExtensionStatus::Active
-                        && ext.manifest.has_kind(ExtensionKind::Hud)
-                })
-                .map(|ext| ext.id)
-                .collect()
+                .filter(|h| h.status() == ExtensionStatus::Active && h.has_kind(ExtensionKind::Hud))
+                .collect(),
+            Err(std::sync::TryLockError::Poisoned(p)) => p
+                .into_inner()
+                .extension_handles()
+                .into_iter()
+                .filter(|h| h.status() == ExtensionStatus::Active && h.has_kind(ExtensionKind::Hud))
+                .collect(),
+            Err(std::sync::TryLockError::WouldBlock) => Vec::new(),
         };
 
         let action_sink: Arc<dyn LuauActionSink> = Arc::new(ExtensionActionSink::new(
@@ -552,28 +536,11 @@ impl ShellComponent for LuauHudSurface {
         ));
         let mut root = el().key("luau-hud-root").w_full().h_full();
 
-        for ext_id in hud_ids {
-            let maybe_node = {
-                let mut mgr = self
-                    .extensions
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    mgr.render_hud(&ext_id, &overlay_ctx)
-                })) {
-                    Ok(node) => node,
-                    Err(_) => {
-                        tracing::error!(
-                            extension = %ext_id,
-                            "isolated panic inside Luau extension render_hud"
-                        );
-                        None
-                    }
-                }
-            };
-            if let Some(view_node) = maybe_node {
-                let render_ctx = RenderViewCtx::panel(&look, ext_id, Arc::clone(&action_sink))
-                    .with_image_pool(Arc::clone(&self.image_pool));
+        for handle in hud_handles {
+            if let Some(view_node) = handle.try_render_hud(&overlay_ctx) {
+                let render_ctx =
+                    RenderViewCtx::panel(&look, handle.id().to_owned(), Arc::clone(&action_sink))
+                        .with_image_pool(Arc::clone(&self.image_pool));
                 root = root.child(render_view_node(&view_node, &render_ctx));
             }
         }

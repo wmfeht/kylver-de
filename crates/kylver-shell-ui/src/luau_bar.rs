@@ -11,8 +11,9 @@
 //!   extensions across all 5 bar zones (`left`, `center-begin`, `center`, `center-end`, `right`),
 //!   falling back gracefully to [`crate::bar::StatusBar`] when no bar extensions are active.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::bar::chrome::BarMetrics;
 use crate::bar::status_bar::{
@@ -23,7 +24,10 @@ use crate::luau_renderer::{
     TooltipAnchorCache, default_image_cache, render_view_node_for,
 };
 use kylver_kit::look::KylverLook;
-use kylver_luau::{ExtensionKind, ExtensionManager, ExtensionStatus, ManifestSource, MonitorCtx};
+use kylver_luau::{
+    DEFAULT_BAR_RENDER_WAIT, ExtensionKind, ExtensionManager, ExtensionStatus, ManifestSource,
+    MonitorCtx, ViewNode,
+};
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::{BarLayoutConfig, BarZone, ServiceSlice};
 use kylver_shell_core::{
@@ -46,6 +50,8 @@ pub struct LuauBarExtensions {
     bar_anchors: Arc<BarAnchorRegistry>,
     tooltip_anchors: Arc<TooltipAnchorCache>,
     image_pool: Arc<ScaledImagePool>,
+    last_nodes: Arc<Mutex<HashMap<(String, String), ViewNode>>>,
+    render_wait: Duration,
     dispatcher: ShellDispatcher,
     output_local_layout: bool,
 }
@@ -73,9 +79,19 @@ impl LuauBarExtensions {
             bar_anchors,
             tooltip_anchors: Arc::new(TooltipAnchorCache::for_bar(dispatcher.clone())),
             image_pool: default_image_cache(),
+            last_nodes: Arc::new(Mutex::new(HashMap::new())),
+            render_wait: DEFAULT_BAR_RENDER_WAIT,
             dispatcher,
             output_local_layout: false,
         }
+    }
+
+    /// Overrides the maximum time the UI thread waits for a dirty bar widget render before
+    /// falling back to stale/last-good output while the worker completes in the background.
+    #[must_use]
+    pub const fn with_render_wait(mut self, wait: Duration) -> Self {
+        self.render_wait = wait;
+        self
     }
 
     /// Returns `true` if at least one active [`ExtensionKind::Bar`] extension is currently loaded.
@@ -304,23 +320,38 @@ impl LuauBarExtensions {
         elements
     }
 
-    fn render_node(&self, ext_id: &str, monitor_ctx: &MonitorCtx) -> Option<kylver_luau::ViewNode> {
-        let mut mgr = self
-            .extensions
+    fn render_node(&self, ext_id: &str, monitor_ctx: &MonitorCtx) -> Option<ViewNode> {
+        let cache_key = (ext_id.to_owned(), monitor_ctx.monitor_name.clone());
+        let handle = match crate::luau_renderer::try_extension_handle(&self.extensions, ext_id) {
+            Ok(handle) => handle?,
+            Err(()) => {
+                return self
+                    .last_nodes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&cache_key)
+                    .cloned()
+                    .map(|node| node.with_stale_hint(ext_id, "extension manager busy"));
+            }
+        };
+        let disp = self.dispatcher.clone();
+        let outcome = handle.render_bar_with_timeout(monitor_ctx, self.render_wait, move || {
+            disp.dispatch(kylver_shell_core::ShellAction::RequestRedraw);
+        });
+        let node = outcome.into_node();
+        let mut last = self
+            .last_nodes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            mgr.render_bar(ext_id, monitor_ctx)
-        })) {
-            Ok(node) => node,
-            Err(_) => {
-                tracing::error!(
-                    extension = %ext_id,
-                    "isolated panic inside Luau extension render_bar; skipping widget"
-                );
-                None
+        match &node {
+            Some(rendered) => {
+                last.insert(cache_key, rendered.clone());
+            }
+            None => {
+                last.remove(&cache_key);
             }
         }
+        node
     }
 }
 

@@ -129,30 +129,31 @@ pub fn sync_shell_config_to_extensions(
     changed
 }
 
-pub(super) fn sync_extensions_config_diff(
+pub(super) fn sync_enabled_and_collect_changes(
     mgr: &mut ExtensionManager,
     prev_cfg: &ShellConfig,
     next_cfg: &ShellConfig,
-) -> bool {
+) -> (bool, Vec<(kylver_luau::ExtensionHandle, Value)>) {
     let prev = &prev_cfg.extensions;
     let next = &next_cfg.extensions;
     let ws_count_changed = kylver_services::clamp_workspace_count(prev_cfg.workspace_count)
         != kylver_services::clamp_workspace_count(next_cfg.workspace_count);
     if prev == next && !ws_count_changed {
-        return false;
+        return (false, Vec::new());
     }
 
-    let mut changed = sync_enabled(mgr, next, Source::Reload);
-
-    for ext in mgr.list_extensions() {
-        if !matches!(ext.status, ExtensionStatus::Active) {
+    let changed = sync_enabled(mgr, next, Source::Reload);
+    let mut updates = Vec::new();
+    for handle in mgr.extension_handles() {
+        if !matches!(handle.status(), ExtensionStatus::Active) {
             continue;
         }
-        let prev_val = extension_effective_config_json(prev_cfg, &ext.id);
-        let next_val = extension_effective_config_json(next_cfg, &ext.id);
+        let id = handle.id();
+        let prev_val = extension_effective_config_json(prev_cfg, id);
+        let next_val = extension_effective_config_json(next_cfg, id);
         if prev_val != next_val {
-            changed |= notify_settings(mgr, &ext.id, next_val, Source::Reload);
+            updates.push((handle, next_val));
         }
     }
-    changed
+    (changed, updates)
 }

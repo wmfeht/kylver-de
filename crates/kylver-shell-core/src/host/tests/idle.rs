@@ -135,7 +135,15 @@ fn check_wayland_release(mut runtime: TestHost, records: &Records, remaining: &s
     publish_holds(&mut runtime, &[], false);
     rx.recv_timeout(Duration::from_secs(2))
         .expect("widget redraw");
-    assert_eq!(widget_tip(&extensions), remaining);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let tip = widget_tip(&extensions);
+        if tip == remaining || std::time::Instant::now() >= deadline {
+            assert_eq!(tip, remaining);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let rec = records.lock().expect("records");
     assert_eq!(rec.dpms_calls, []);
     assert!(runtime.hub.idle().monitor_status().dpms_off);

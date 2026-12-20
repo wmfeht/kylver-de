@@ -97,7 +97,7 @@ fn sanitize_luau_timer_ms(raw: f64) -> u64 {
 }
 
 fn schedule_timer_with_fallback(ctx: &ApiContext, spec: TimerSpec) -> mlua::Result<String> {
-    match ctx.host.timer_schedule(&ctx.ext_id, spec.clone()) {
+    match ctx.with_host_io(|| ctx.host.timer_schedule(&ctx.ext_id, spec.clone())) {
         Ok(id) => Ok(id),
         Err(HostError::Unsupported(_)) => {
             let mut queue = ctx
@@ -121,7 +121,7 @@ pub(super) fn build_timer_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Tab
             "cancel",
             lua.create_function(move |_, timer_id: String| {
                 c.require_cap(ExtensionCapability::Timer, "shell.timer.cancel")?;
-                match c.host.timer_cancel(&c.ext_id, &timer_id) {
+                match c.with_host_io(|| c.host.timer_cancel(&c.ext_id, &timer_id)) {
                     Ok(removed) => Ok(removed),
                     Err(HostError::Unsupported(_)) => {
                         let mut queue = c

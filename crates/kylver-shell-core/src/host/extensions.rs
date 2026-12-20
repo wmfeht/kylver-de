@@ -91,17 +91,22 @@ impl<T: HostTransport> HostRuntime<T> {
                 cfg.extensions.set_disabled(ext_id, !enabled);
             })
             .map_err(|err| format!("failed to persist shell.toml: {err}"))?;
-        {
+        let reenabled_handle = {
             let mut mgr = ext_arc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             mgr.set_enabled(ext_id, enabled)
                 .map_err(|err| err.to_string())?;
             if enabled {
-                let persisted = extension_effective_config_json(&updated_cfg, ext_id);
-                if persisted.as_object().is_some_and(|m| !m.is_empty()) {
-                    let _ = mgr.on_config_changed(ext_id, persisted);
-                }
+                mgr.extension_handle(ext_id)
+            } else {
+                None
+            }
+        };
+        if let Some(handle) = reenabled_handle {
+            let persisted = extension_effective_config_json(&updated_cfg, ext_id);
+            if persisted.as_object().is_some_and(|m| !m.is_empty()) {
+                let _ = handle.on_config_changed(persisted);
             }
         }
         if !enabled {
@@ -153,7 +158,7 @@ impl<T: HostTransport> HostRuntime<T> {
             .as_ref()
             .ok_or_else(|| "extension manager is not available".to_owned())?
             .clone();
-        {
+        let reloaded_handle = {
             let mut mgr = ext_arc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -162,12 +167,16 @@ impl<T: HostTransport> HostRuntime<T> {
             let shell_cfg = self.hub.snapshot().config;
             if shell_cfg.extensions.is_disabled(ext_id) {
                 let _ = mgr.set_enabled(ext_id, false);
+                None
             } else {
-                let persisted = extension_effective_config_json(&shell_cfg, ext_id);
-                if persisted.as_object().is_some_and(|m| !m.is_empty()) {
-                    let _ = mgr.on_config_changed(ext_id, persisted);
-                }
+                mgr.extension_handle(ext_id)
+                    .map(|h| (h, extension_effective_config_json(&shell_cfg, ext_id)))
             }
+        };
+        if let Some((handle, persisted)) = reloaded_handle
+            && persisted.as_object().is_some_and(|m| !m.is_empty())
+        {
+            let _ = handle.on_config_changed(persisted);
         }
         self.refresh_visible_panels();
         Ok(serde_json::json!({ "ok": true }))
@@ -201,13 +210,16 @@ impl<T: HostTransport> HostRuntime<T> {
             })
             .map_err(|err| format!("failed to persist shell.toml: {err}"))?;
         let new_settings = extension_effective_config_json(&updated_cfg, ext_id);
-        {
-            let mut mgr = ext_arc
+        let handle = {
+            let mgr = ext_arc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            mgr.on_config_changed(ext_id, new_settings)
-                .map_err(|err| err.to_string())?;
-        }
+            mgr.extension_handle(ext_id)
+                .ok_or_else(|| format!("unknown extension `{ext_id}`"))?
+        };
+        handle
+            .on_config_changed(new_settings)
+            .map_err(|err| err.to_string())?;
         self.refresh_visible_panels();
         Ok(serde_json::json!({ "ok": true }))
     }

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-//! Offline policy and service translation for process and HTTP requests.
+//! Offline policy and bounded service translation for process and HTTP requests.
+
+use std::time::Duration;
 
 use kylver_luau::{
     HostError, HostResult, HttpRequest, HttpResponse, ProcessRunOutput, ProcessRunRequest,
@@ -9,7 +11,25 @@ use kylver_luau::{
 use kylver_services::io_host;
 use kylver_services::io_host::{HttpHostRequest, ProcessRunSpec, ProcessSpawnSpec};
 
-use super::{RealHostBridge, service_err_to_host};
+use super::{DEFAULT_BRIDGE_OP_TIMEOUT, RealHostBridge, service_err_to_host};
+
+const MAX_WIDGET_PROCESS_TIMEOUT_MS: u64 = 15_000;
+const PROCESS_REAP_GRACE_MS: u64 = 750;
+const MIN_WIDGET_HTTP_TIMEOUT_MS: u64 = 100;
+const MAX_WIDGET_HTTP_TIMEOUT_MS: u64 = 15_000;
+const HTTP_TIMEOUT_GRACE_MS: u64 = 500;
+
+fn clamped_process_timeout_ms(requested: Option<u64>) -> u64 {
+    requested
+        .unwrap_or(io_host::DEFAULT_PROCESS_TIMEOUT_MS)
+        .clamp(1, MAX_WIDGET_PROCESS_TIMEOUT_MS)
+}
+
+fn clamped_http_timeout_ms(requested: Option<u64>) -> u64 {
+    requested
+        .unwrap_or(DEFAULT_BRIDGE_OP_TIMEOUT.as_millis() as u64)
+        .clamp(MIN_WIDGET_HTTP_TIMEOUT_MS, MAX_WIDGET_HTTP_TIMEOUT_MS)
+}
 
 impl RealHostBridge {
     pub(super) fn run_process(&self, request: ProcessRunRequest) -> HostResult<ProcessRunOutput> {
@@ -18,16 +38,18 @@ impl RealHostBridge {
                 "process_run disabled in offline sandbox".to_owned(),
             ));
         }
+        let timeout_ms = clamped_process_timeout_ms(request.timeout_ms);
         let spec = ProcessRunSpec {
             program: request.program,
             args: request.args,
             stdin: request.stdin,
-            timeout_ms: request.timeout_ms,
+            timeout_ms: Some(timeout_ms),
             cwd: request.cwd,
             env: request.env,
         };
+        let outer_timeout = Duration::from_millis(timeout_ms.saturating_add(PROCESS_REAP_GRACE_MS));
         let result = self
-            .try_block_on(io_host::process_run(spec))?
+            .try_block_on_timeout(outer_timeout, "process.run", io_host::process_run(spec))?
             .map_err(service_err_to_host)?;
         Ok(ProcessRunOutput {
             exit_code: result.exit_code,
@@ -59,13 +81,17 @@ impl RealHostBridge {
             ));
         }
         let rt = self.hub.runtime_handle();
+        let timeout_ms = clamped_http_timeout_ms(request.timeout_ms);
         let req = HttpHostRequest {
             url: request.url,
             headers: request.headers,
-            timeout_ms: request.timeout_ms,
+            timeout_ms: Some(timeout_ms),
         };
+        let outer_timeout = Duration::from_millis(timeout_ms.saturating_add(HTTP_TIMEOUT_GRACE_MS));
         let resp = self
-            .try_block_on(async move { io_host::http_get(&rt, req).await })?
+            .try_block_on_timeout(outer_timeout, "http.get", async move {
+                io_host::http_get(&rt, req).await
+            })?
             .map_err(service_err_to_host)?;
         Ok(HttpResponse {
             status: resp.status,
@@ -84,9 +110,13 @@ impl RealHostBridge {
         let cache_dir = self.cache_dir.clone();
         let url_owned = url.to_owned();
         let path = self
-            .try_block_on(async move {
-                io_host::http_download_cached(&rt, &cache_dir, &url_owned, ttl_secs).await
-            })?
+            .try_block_on_timeout(
+                DEFAULT_BRIDGE_OP_TIMEOUT,
+                "http.download_cached",
+                async move {
+                    io_host::http_download_cached(&rt, &cache_dir, &url_owned, ttl_secs).await
+                },
+            )?
             .map_err(service_err_to_host)?;
         Ok(path.to_string_lossy().into_owned())
     }

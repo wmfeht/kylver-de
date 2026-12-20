@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use zeroize::Zeroize;
 
 use super::arguments::{extract_str, extract_str_at};
-use super::{RealHostBridge, serialize_json, service_err_to_host};
+use super::{POLKIT_SUBMIT_TIMEOUT, RealHostBridge, serialize_json, service_err_to_host};
 
 impl RealHostBridge {
     pub(super) fn handle_polkit_call(&self, method: &str, mut params: Value) -> HostResult<Value> {
@@ -22,11 +22,13 @@ impl RealHostBridge {
                 let extracted = self.extract_polkit_submit_args(&mut params);
                 zeroize_json_value(&mut params);
                 let (cookie, username, mut password) = extracted?;
-                let res = self.try_block_on(self.hub.polkit().submit(
-                    &cookie,
-                    &username,
-                    std::mem::take(&mut password),
-                ));
+                let res = self.try_block_on_timeout(
+                    POLKIT_SUBMIT_TIMEOUT,
+                    "polkit.submit",
+                    self.hub
+                        .polkit()
+                        .submit(&cookie, &username, std::mem::take(&mut password)),
+                );
                 password.zeroize();
                 let outcome = res?.map_err(service_err_to_host)?;
                 Ok(match outcome {

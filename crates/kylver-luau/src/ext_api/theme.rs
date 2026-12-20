@@ -13,7 +13,7 @@ pub(super) fn build_theme_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Tab
         t.set(
             "tokens",
             lua.create_function(move |lua, ()| {
-                let val = c.host.theme_tokens().map_err(host_err)?;
+                let val = c.with_host_io(|| c.host.theme_tokens()).map_err(host_err)?;
                 to_lua_json(lua, &val)
             })?,
         )?;

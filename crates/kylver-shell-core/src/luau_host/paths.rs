@@ -9,7 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use kylver_luau::{HostError, HostResult, XdgPaths};
 
-use super::{MAX_FS_READ_BYTES, MAX_FS_WRITE_BYTES, RealHostBridge};
+use std::path::Path;
+
+use super::{FAST_BRIDGE_OP_TIMEOUT, MAX_FS_READ_BYTES, MAX_FS_WRITE_BYTES, RealHostBridge};
 
 impl RealHostBridge {
     pub(super) fn validate_fs_path(&self, raw: &str) -> HostResult<PathBuf> {
@@ -103,45 +105,12 @@ fn expand_tilde(raw: &str, home: &str) -> PathBuf {
 impl RealHostBridge {
     pub(super) fn read_file(&self, path: &str) -> HostResult<Vec<u8>> {
         let target = self.validate_fs_path(path)?;
-        let meta = std::fs::metadata(&target).map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                HostError::NotFound(target.display().to_string())
-            } else {
-                HostError::OperationFailed(format!("stat {}: {err}", target.display()))
-            }
-        })?;
-        if !meta.is_file() {
-            return Err(HostError::InvalidArgument(format!(
-                "path {} is not a regular file",
-                target.display()
-            )));
-        }
-        if meta.len() > MAX_FS_READ_BYTES {
-            return Err(HostError::InvalidArgument(format!(
-                "file {} exceeds {MAX_FS_READ_BYTES} byte read limit",
-                target.display()
-            )));
-        }
-        let file = File::open(&target).map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                HostError::NotFound(target.display().to_string())
-            } else {
-                HostError::OperationFailed(format!("open {}: {err}", target.display()))
-            }
-        })?;
-        let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
-        file.take(MAX_FS_READ_BYTES + 1)
-            .read_to_end(&mut buf)
-            .map_err(|err| {
-                HostError::OperationFailed(format!("read {}: {err}", target.display()))
-            })?;
-        if (buf.len() as u64) > MAX_FS_READ_BYTES {
-            return Err(HostError::InvalidArgument(format!(
-                "file {} exceeds {MAX_FS_READ_BYTES} byte read limit",
-                target.display()
-            )));
-        }
-        Ok(buf)
+        self.try_block_on_timeout(
+            FAST_BRIDGE_OP_TIMEOUT,
+            "fs.read",
+            self.hub.spawn_blocking(move || read_file_blocking(&target)),
+        )?
+        .map_err(|err| HostError::OperationFailed(format!("fs.read task failed: {err}")))?
     }
 
     pub(super) fn write_file(&self, path: &str, data: &[u8]) -> HostResult<()> {
@@ -151,20 +120,71 @@ impl RealHostBridge {
             )));
         }
         let target = self.validate_fs_path(path)?;
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|err| {
-                HostError::OperationFailed(format!("mkdir {}: {err}", parent.display()))
-            })?;
-        }
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let tmp = target.with_extension(format!("tmp.{}.{stamp}", std::process::id()));
-        std::fs::write(&tmp, data)
-            .map_err(|err| HostError::OperationFailed(format!("write {}: {err}", tmp.display())))?;
-        std::fs::rename(&tmp, &target).map_err(|err| {
-            let _ = std::fs::remove_file(&tmp);
-            HostError::OperationFailed(format!("rename {}: {err}", target.display()))
-        })
+        let bytes = data.to_vec();
+        self.try_block_on_timeout(
+            FAST_BRIDGE_OP_TIMEOUT,
+            "fs.write_atomic",
+            self.hub
+                .spawn_blocking(move || write_file_blocking(&target, &bytes)),
+        )?
+        .map_err(|err| HostError::OperationFailed(format!("fs.write_atomic task failed: {err}")))?
     }
+}
+
+fn read_file_blocking(target: &Path) -> HostResult<Vec<u8>> {
+    let meta = std::fs::metadata(target).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            HostError::NotFound(target.display().to_string())
+        } else {
+            HostError::OperationFailed(format!("stat {}: {err}", target.display()))
+        }
+    })?;
+    if !meta.is_file() {
+        return Err(HostError::InvalidArgument(format!(
+            "path {} is not a regular file",
+            target.display()
+        )));
+    }
+    if meta.len() > MAX_FS_READ_BYTES {
+        return Err(HostError::InvalidArgument(format!(
+            "file {} exceeds {MAX_FS_READ_BYTES} byte read limit",
+            target.display()
+        )));
+    }
+    let file = File::open(target).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            HostError::NotFound(target.display().to_string())
+        } else {
+            HostError::OperationFailed(format!("open {}: {err}", target.display()))
+        }
+    })?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    file.take(MAX_FS_READ_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| HostError::OperationFailed(format!("read {}: {err}", target.display())))?;
+    if (buf.len() as u64) > MAX_FS_READ_BYTES {
+        return Err(HostError::InvalidArgument(format!(
+            "file {} exceeds {MAX_FS_READ_BYTES} byte read limit",
+            target.display()
+        )));
+    }
+    Ok(buf)
+}
+
+fn write_file_blocking(target: &Path, data: &[u8]) -> HostResult<()> {
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            HostError::OperationFailed(format!("mkdir {}: {err}", parent.display()))
+        })?;
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = target.with_extension(format!("tmp.{}.{stamp}", std::process::id()));
+    std::fs::write(&tmp, data)
+        .map_err(|err| HostError::OperationFailed(format!("write {}: {err}", tmp.display())))?;
+    std::fs::rename(&tmp, target).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        HostError::OperationFailed(format!("rename {}: {err}", target.display()))
+    })
 }

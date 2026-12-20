@@ -71,6 +71,7 @@ pub use hot_reload::{
 use modal_cache::ModalRegistryCache;
 pub use overlays::{ActiveModal, ActiveModalState};
 use paths::resolve_host_xdg_paths;
+pub(crate) use service_events::fan_out_event as fan_out_bar_event;
 pub use service_events::{
     ExtensionEventGuard, service_event_topic, slice_to_domain, slices_changed,
     wire_service_events_to_extensions,
@@ -102,8 +103,13 @@ const MAX_FS_READ_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_FS_WRITE_BYTES: usize = 2 * 1024 * 1024;
 /// Default anchored popup panel card size when an extension manifest omits explicit hints.
 const DEFAULT_LUAU_PANEL_SIZE: (f32, f32) = (360.0, 420.0);
-/// Tight upper bound for synchronous D-Bus/sysfs waits executed from the shell UI thread.
+/// Tight upper bound for synchronous D-Bus/sysfs/fs waits executed from widget workers.
 const FAST_BRIDGE_OP_TIMEOUT: Duration = Duration::from_millis(1_500);
+/// Default upper bound for `try_block_on` host bridge waits so stalled services never hang a
+/// widget worker indefinitely.
+const DEFAULT_BRIDGE_OP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Explicit upper bound for interactive PolicyKit/PAM submission waits.
+const POLKIT_SUBMIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Production [`HostBridge`] connecting [`ExtensionManager`] to [`ServiceHub`],
 /// [`ShellDispatcher`], [`PopupCoordinator`], [`ActiveModalState`], and OS I/O helpers.
@@ -425,11 +431,16 @@ impl HostBridge for RealHostBridge {
                 "ExtensionManager not attached to RealHostBridge".to_owned(),
             ));
         };
-        let mut mgr = mgr_arc
-            .try_lock()
-            .map_err(|_| HostError::OperationFailed("re-entrant IPC call blocked".to_owned()))?;
-        let res = mgr
-            .on_ipc(&owner, action, args)
+        let handle = {
+            let mgr = mgr_arc.try_lock().map_err(|_| {
+                HostError::OperationFailed("re-entrant IPC call blocked".to_owned())
+            })?;
+            mgr.extension_handle(&owner).ok_or_else(|| {
+                HostError::OperationFailed(format!("IPC target '{target}' is not registered"))
+            })?
+        };
+        let res = handle
+            .try_on_ipc(&owner, action, args)
             .map_err(|err| HostError::OperationFailed(err.to_string()))?;
         self.dispatcher.dispatch(ShellAction::RequestRedraw);
         Ok(res)
@@ -463,7 +474,12 @@ impl HostBridge for RealHostBridge {
 
     fn fs_exists(&self, _ext_id: &str, path: &str) -> HostResult<bool> {
         let target = self.validate_fs_path(path)?;
-        Ok(target.exists())
+        self.try_block_on_timeout(
+            FAST_BRIDGE_OP_TIMEOUT,
+            "fs.exists",
+            self.hub.spawn_blocking(move || target.exists()),
+        )?
+        .map_err(|err| HostError::OperationFailed(format!("fs.exists task failed: {err}")))
     }
 
     fn xdg_paths(&self) -> HostResult<XdgPaths> {

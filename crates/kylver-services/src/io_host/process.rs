@@ -13,8 +13,31 @@ use tokio::process::Command;
 
 use crate::ServiceError;
 
+/// Default timeout applied to [`process_run`] when `timeout_ms` is omitted (5 seconds).
+pub const DEFAULT_PROCESS_TIMEOUT_MS: u64 = 5_000;
+/// Maximum permitted timeout for [`process_run`] (30 seconds).
+pub const MAX_PROCESS_TIMEOUT_MS: u64 = 30_000;
 const MAX_PROCESS_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const POST_EXIT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
+const POST_KILL_WAIT_GRACE: Duration = Duration::from_millis(500);
+
+/// Clamps an optional process timeout into `1ms..=MAX_PROCESS_TIMEOUT_MS`.
+#[must_use]
+pub(super) fn clamped_process_timeout(timeout_ms: Option<u64>) -> Duration {
+    Duration::from_millis(
+        timeout_ms
+            .unwrap_or(DEFAULT_PROCESS_TIMEOUT_MS)
+            .clamp(1, MAX_PROCESS_TIMEOUT_MS),
+    )
+}
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// Request specification for [`process_run`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,11 +100,18 @@ pub async fn process_run(spec: ProcessRunSpec) -> Result<ProcessRunResult, Servi
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    // Drain both pipes concurrently with stdin to avoid deadlocking on large payloads.
+    // Drain both pipes concurrently with stdin to avoid deadlocking on large payloads, and abort
+    // all helper tasks if this future is dropped by an outer timeout.
     let stdout_task = tokio::spawn(capture_pipe(stdout_pipe));
     let stderr_task = tokio::spawn(capture_pipe(stderr_pipe));
+    let _stdout_guard = AbortOnDrop(stdout_task.abort_handle());
+    let _stderr_guard = AbortOnDrop(stderr_task.abort_handle());
     let stdin_task = write_input(&mut child, spec.stdin);
-    let status = wait_for_exit(&mut child, spec.timeout_ms).await?;
+    let _stdin_guard = stdin_task
+        .as_ref()
+        .map(|task| AbortOnDrop(task.abort_handle()));
+    let timeout = clamped_process_timeout(spec.timeout_ms);
+    let status = wait_for_exit(&mut child, timeout).await?;
     let timed_out = status.is_none();
     if let Some(task) = stdin_task {
         if timed_out {
@@ -123,6 +153,8 @@ fn spawn_piped(spec: &ProcessRunSpec) -> std::io::Result<tokio::process::Child> 
         })
         .env_remove("WAYLAND_SOCKET")
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     if let Some(cwd) = &spec.cwd
         && !cwd.trim().is_empty()
@@ -159,23 +191,31 @@ fn write_input(
 
 async fn wait_for_exit(
     child: &mut tokio::process::Child,
-    timeout_ms: Option<u64>,
+    timeout: Duration,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {
-    let wait_res = if let Some(ms) = timeout_ms {
-        match tokio::time::timeout(Duration::from_millis(ms.max(1)), child.wait()).await {
-            Ok(status_res) => Some(status_res?),
-            Err(_) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                None
-            }
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(status_res) => Ok(Some(status_res?)),
+        Err(_) => {
+            kill_process_tree(child);
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(POST_KILL_WAIT_GRACE, child.wait()).await;
+            Ok(None)
         }
-    } else {
-        Some(child.wait().await?)
-    };
-
-    Ok(wait_res)
+    }
 }
+
+#[cfg(unix)]
+fn kill_process_tree(child: &tokio::process::Child) {
+    if let Some(raw_pid) = child.id()
+        && let Ok(pid_i32) = i32::try_from(raw_pid)
+        && let Some(pgid) = rustix::process::Pid::from_raw(pid_i32)
+    {
+        let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_tree(_child: &tokio::process::Child) {}
 
 async fn finish_capture(
     task: tokio::task::JoinHandle<Vec<u8>>,

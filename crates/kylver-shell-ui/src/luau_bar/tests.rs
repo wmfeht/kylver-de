@@ -560,3 +560,148 @@ fn luau_status_bar_dynamically_inherits_bar_glass_spec_and_font_families() {
         .expect("LuauStatusBar font_families");
     assert!(sans.contains("Ubuntu"));
 }
+
+#[test]
+fn stalled_bar_widget_falls_back_to_stale_without_blocking_sibling() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    struct GatedBridge {
+        block: AtomicBool,
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+    impl kylver_luau::HostBridge for GatedBridge {
+        fn compositor_call(
+            &self,
+            ext_id: &str,
+            _method: &str,
+            _params: serde_json::Value,
+        ) -> kylver_luau::HostResult<serde_json::Value> {
+            if ext_id == "acme.slow" && self.block.load(Ordering::Acquire) {
+                if let Some(tx) = self.entered.lock().expect("entered").take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.lock().expect("release").take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+            Ok(serde_json::json!(["ok"]))
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let slow_dir = tmp.path().join("slow");
+    let fast_dir = tmp.path().join("fast");
+    std::fs::create_dir_all(&slow_dir).expect("mkdir slow");
+    std::fs::create_dir_all(&fast_dir).expect("mkdir fast");
+    std::fs::write(
+        slow_dir.join("manifest.toml"),
+        r#"
+id = "acme.slow"
+name = "Slow"
+version = "0.1.0"
+kinds = ["bar"]
+capabilities = ["compositor"]
+"#,
+    )
+    .expect("slow manifest");
+    std::fs::write(
+        slow_dir.join("init.luau"),
+        r#"
+local M = {}
+function M.render_bar()
+    local res = shell.compositor.workspaces()
+    return ui.text("slow-" .. tostring(res[1]))
+end
+return M
+"#,
+    )
+    .expect("slow script");
+    std::fs::write(
+        fast_dir.join("manifest.toml"),
+        r#"
+id = "acme.fast"
+name = "Fast"
+version = "0.1.0"
+kinds = ["bar"]
+"#,
+    )
+    .expect("fast manifest");
+    std::fs::write(
+        fast_dir.join("init.luau"),
+        r#"
+local M = {}
+function M.render_bar()
+    return ui.text("fast-ok")
+end
+return M
+"#,
+    )
+    .expect("fast script");
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let bridge = Arc::new(GatedBridge {
+        block: AtomicBool::new(false),
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(Some(release_rx)),
+    });
+    let mut mgr = ExtensionManager::with_dirs(bridge.clone(), Some(tmp.path().to_path_buf()), None);
+    assert!(mgr.discover_and_load().is_empty());
+    let shared = Arc::new(Mutex::new(mgr));
+    let (disp_tx, disp_rx) = mpsc::channel();
+    let composer = LuauBarExtensions::new(
+        Arc::clone(&shared),
+        Arc::new(BarAnchorRegistry::new()),
+        ShellDispatcher::from_mpsc(disp_tx),
+    )
+    .with_render_wait(Duration::from_millis(30));
+
+    let ctx = kylver_luau::MonitorCtx::default();
+    assert!(matches!(
+        composer.render_node("acme.slow", &ctx),
+        Some(kylver_luau::ViewNode::Text { text, .. }) if text == "slow-ok"
+    ));
+    assert!(matches!(
+        composer.render_node("acme.fast", &ctx),
+        Some(kylver_luau::ViewNode::Text { text, .. }) if text == "fast-ok"
+    ));
+
+    // Gate slow widget and invalidate only its cache.
+    bridge.block.store(true, Ordering::Release);
+    shared
+        .lock()
+        .expect("lock")
+        .invalidate_bar_cache("acme.slow");
+
+    let started = Instant::now();
+    let slow_node = composer.render_node("acme.slow", &ctx);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "stalled bar widget must not block render_node past render_wait"
+    );
+    match slow_node.expect("last-good node") {
+        kylver_luau::ViewNode::Text { text, props, .. } => {
+            assert_eq!(text, "slow-ok");
+            assert!(props.style.opacity.unwrap_or(1.0) <= 0.65);
+        }
+        other => panic!("expected preserved Text node, got {other:?}"),
+    }
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("slow render entered gate");
+
+    // Sibling bar widget still renders fresh output immediately.
+    assert!(matches!(
+        composer.render_node("acme.fast", &ctx),
+        Some(kylver_luau::ViewNode::Text { text, .. }) if text == "fast-ok"
+    ));
+
+    bridge.block.store(false, Ordering::Release);
+    let _ = release_tx.send(());
+    let _ = disp_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("RequestRedraw emitted when slow worker finishes");
+}

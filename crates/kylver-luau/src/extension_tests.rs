@@ -10,6 +10,7 @@ use tempfile::TempDir;
 
 use crate::*;
 
+mod isolation;
 mod lifecycle;
 mod lock;
 mod rendering;

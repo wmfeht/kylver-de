@@ -41,6 +41,7 @@ mod brightness;
 mod desktop;
 mod extensions;
 mod input_method;
+mod isolation;
 mod keybinds;
 mod keyboard;
 mod layout_events;
