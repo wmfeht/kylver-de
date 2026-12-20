@@ -504,7 +504,7 @@ impl KylverState {
             return false;
         }
 
-        if policy.hdr == Some(false) || policy.enabled == Some(false) {
+        if policy.hdr == Some(false) {
             if self
                 .pending_display_confirmations
                 .remove(&target_id)
@@ -513,6 +513,22 @@ impl KylverState {
                 self.queue_hdr_revert_event(updated.name.clone(), 0, String::new());
             }
             return false;
+        }
+
+        if policy.enabled == Some(false) {
+            if self
+                .pending_display_confirmations
+                .remove(&target_id)
+                .is_some()
+            {
+                self.queue_hdr_revert_event(updated.name.clone(), 0, String::new());
+                return false;
+            }
+            let serial = (!updated.serial.trim().is_empty()).then_some(updated.serial.as_str());
+            return self
+                .monitor_store
+                .get_for_output(&updated.name, serial)
+                .is_some_and(|cfg| cfg.hdr);
         }
 
         if confirm && updated.hdr_enabled {
@@ -1258,5 +1274,109 @@ mod hdr_tests {
 
         let _ = state.remove_output(out1);
         assert!(!state.last_force_hdr_capable.contains_key(&out1));
+    }
+
+    #[test]
+    fn disable_with_hdr_none_preserves_confirmed_hdr_and_prunes_unconfirmed() {
+        let (_tmp, _d, mut state, out1, _out2) = make_state_with_pair();
+        state.outputs.get_mut(out1).expect("out1").info.hdr_capable = true;
+
+        // 1. Confirmed HDR must persist in monitors.toml when disabling with `hdr: None`.
+        let _ = state
+            .apply_monitor_set_with_hdr(
+                "DP-1",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(true),
+                None,
+                None,
+                Some(true),
+                true,
+                true,
+            )
+            .expect("confirm hdr on dp1");
+        let _ = state
+            .apply_monitor_set_with_hdr(
+                "DP-1",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(false),
+                None,
+                None,
+                None,
+                false,
+                true,
+            )
+            .expect("disable dp1 with hdr=None");
+        assert!(
+            state
+                .monitor_store
+                .get_for_output("DP-1", None)
+                .is_some_and(|c| c.hdr),
+            "confirmed hdr=true must remain saved in monitors.toml after disable with hdr=None"
+        );
+        assert!(!state.outputs.get(out1).expect("out1").info.hdr_active);
+
+        // 2. Unconfirmed HDR must be pruned and save hdr=false when disabled with `hdr: None`.
+        let _ = state
+            .apply_monitor_set_with_hdr(
+                "DP-1",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(true),
+                None,
+                None,
+                Some(false),
+                false,
+                true,
+            )
+            .expect("re-enable dp1 sdr");
+        let _ = state.set_output_hdr_enabled("DP-1", true).expect("arm dp1");
+        assert!(state.pending_display_confirmations.contains_key(&out1));
+        let _ = state
+            .apply_monitor_set_with_hdr(
+                "DP-1",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(false),
+                None,
+                None,
+                None,
+                false,
+                true,
+            )
+            .expect("disable unconfirmed dp1");
+        assert!(!state.pending_display_confirmations.contains_key(&out1));
+        assert!(
+            state
+                .monitor_store
+                .get_for_output("DP-1", None)
+                .is_some_and(|c| !c.hdr),
+            "unconfirmed hdr must not persist as hdr=true on disable"
+        );
     }
 }

@@ -596,7 +596,7 @@ pub(super) const fn windows_scrgb_desc() -> SurfaceColorDescription {
         transfer: SurfaceTransferFunction::ExtLinear,
         primaries: SurfacePrimaries::Rec709,
         min_lum_nits: 0.0,
-        max_lum_nits: 10_000.0,
+        max_lum_nits: 80.0,
         reference_lum_nits: 203.0,
         target_primaries: REC709_PRIMARIES,
         target_min_lum_nits: 0.0,

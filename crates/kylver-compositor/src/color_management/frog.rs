@@ -238,6 +238,7 @@ fn build_frog_desc(rec: &FrogSurfaceRecord) -> Option<SurfaceColorDescription> {
     });
     let max_lum_nits = match transfer {
         SurfaceTransferFunction::St2084Pq => rec.pending_min_lum + 10_000.0,
+        SurfaceTransferFunction::ExtLinear => 80.0,
         _ => rec.pending_max_lum.max(rec.pending_min_lum + 1.0),
     };
     let target_max_lum_nits = rec.pending_max_lum.max(rec.pending_min_lum + 1.0);

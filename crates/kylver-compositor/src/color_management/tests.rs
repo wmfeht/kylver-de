@@ -424,6 +424,8 @@ fn color_output_info_events_weak_output_inertness_and_copy_semantics() {
     let desc = surface_color_description(&server_surf).expect("committed desc");
     assert_eq!(desc.transfer, SurfaceTransferFunction::ExtLinear);
     assert!(desc.is_windows_scrgb);
+    assert_eq!(desc.max_lum_nits, 80.0);
+    assert_eq!(desc.target_max_lum_nits, 10_000.0);
     let repr = surface_color_representation(&server_surf);
     assert_eq!(repr.alpha_mode, SurfaceAlphaMode::PremultipliedOptical);
     assert_eq!(repr.range, SurfaceColorRange::Limited);
@@ -734,7 +736,7 @@ fn frog_color_management_global_updates_shared_surface_color_description() {
     let _ = backend
         .send_request(
             Message {
-                sender_id: frog_surf_id,
+                sender_id: frog_surf_id.clone(),
                 opcode: 4,
                 args: [
                     Argument::Uint(35400),
@@ -775,4 +777,24 @@ fn frog_color_management_global_updates_shared_surface_color_description() {
     assert_eq!(desc.transfer, SurfaceTransferFunction::St2084Pq);
     assert_eq!(desc.primaries, super::types::SurfacePrimaries::Bt2020);
     assert_eq!(desc.max_cll_nits, Some(1000));
+
+    // Switch to scrgb_linear (4) with existing max_display_mastering_luminance = 1000:
+    // primary max_lum_nits must stay 80.0 while target_max_lum_nits tracks 1000.0.
+    let _ = backend
+        .send_request(
+            Message {
+                sender_id: frog_surf_id,
+                opcode: 1,
+                args: [Argument::Uint(4)].into_iter().collect(),
+            },
+            None,
+            None,
+        )
+        .expect("set scrgb_linear tf");
+    surf.commit();
+    flush_round(&mut d, &mut s, &mut eq, &mut cl);
+    let scrgb_desc = surface_color_description(&server_surf).expect("frog scrgb desc committed");
+    assert_eq!(scrgb_desc.transfer, SurfaceTransferFunction::ExtLinear);
+    assert_eq!(scrgb_desc.max_lum_nits, 80.0);
+    assert_eq!(scrgb_desc.target_max_lum_nits, 1000.0);
 }

@@ -117,7 +117,15 @@ pub(in crate::host) fn hdr_window_get(
 ) -> HostResult<ResolvedWindowHdr> {
     let val = send_hdr(host, HdrCommand::WindowGet { window_id })?
         .ok_or_else(|| "Compositor returned no HDR window profile".to_owned())?;
-    let resolved_val = val.get("resolved").unwrap_or(&val);
+    let resolved_val = if let Some(inner) = val.get("resolved_window") {
+        inner
+    } else if let Some(inner) = val.get("resolved") {
+        inner
+    } else if val.get("output_config").is_some() || val.get("output_name").is_some() {
+        return Err("HDR window profile snapshot is missing `resolved_window`".to_owned());
+    } else {
+        &val
+    };
     serde_json::from_value::<ResolvedWindowHdr>(resolved_val.clone())
         .map_err(|err| format!("Invalid HDR window profile payload: {err}"))
 }
@@ -251,27 +259,56 @@ fn parse_status_payload(host: &LiveSettingsHost, val: &Value, snap: &mut HdrSett
     parse_status_outputs(host, obj.get("output_configs"), obj.get("outputs"), snap);
 }
 
+fn find_output_config_for<'a>(
+    configs: &'a [OutputHdrConfig],
+    name: &str,
+    serial: Option<&str>,
+) -> Option<&'a OutputHdrConfig> {
+    if let Some(s) = serial.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(found) = configs.iter().find(|c| c.serial.trim() == s)
+    {
+        return Some(found);
+    }
+    configs
+        .iter()
+        .find(|c| c.name == name && c.serial.trim().is_empty())
+}
+
 fn parse_status_outputs(
     host: &LiveSettingsHost,
     output_configs_val: Option<&Value>,
     outputs_val: Option<&Value>,
     snap: &mut HdrSettingsSnapshot,
 ) {
-    if let Some(configs) = output_configs_val.and_then(Value::as_array) {
-        for entry in configs {
-            if let Ok(cfg) = serde_json::from_value::<OutputHdrConfig>(entry.clone())
-                && !cfg.name.is_empty()
-            {
-                snap.outputs.insert(cfg.name.clone(), cfg);
-            }
+    let parsed_configs: Vec<OutputHdrConfig> = output_configs_val
+        .and_then(Value::as_array)
+        .map(|configs| {
+            configs
+                .iter()
+                .filter_map(|entry| serde_json::from_value::<OutputHdrConfig>(entry.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    for cfg in &parsed_configs {
+        if !cfg.name.is_empty() && cfg.serial.trim().is_empty() {
+            snap.outputs.insert(cfg.name.clone(), cfg.clone());
         }
     }
     let Some(arr) = outputs_val.and_then(Value::as_array) else {
+        for cfg in parsed_configs {
+            if !cfg.name.is_empty() {
+                snap.outputs.entry(cfg.name.clone()).or_insert(cfg);
+            }
+        }
         return;
     };
     for entry in arr {
         let entry_name = entry
             .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let entry_serial = entry
+            .get("serial")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty());
         if let Some(cfg_val) = entry.get("config")
@@ -287,11 +324,18 @@ fn parse_status_outputs(
                 continue;
             }
         }
-        if let Some(name) = entry_name
-            && !snap.outputs.contains_key(name)
-            && let Ok(cfg) = hdr_output_get(host, name)
-        {
-            snap.outputs.insert(name.to_owned(), cfg);
+        if let Some(name) = entry_name {
+            if let Some(matched) = find_output_config_for(&parsed_configs, name, entry_serial) {
+                let mut cfg = matched.clone();
+                cfg.name = name.to_owned();
+                snap.outputs.insert(name.to_owned(), cfg);
+                continue;
+            }
+            if !snap.outputs.contains_key(name)
+                && let Ok(cfg) = hdr_output_get(host, name)
+            {
+                snap.outputs.insert(name.to_owned(), cfg);
+            }
         }
     }
 }
@@ -301,9 +345,10 @@ fn load_offline_hdr_toml(host: &LiveSettingsHost, snap: &mut HdrSettingsSnapshot
     let Ok(raw) = fs::read_to_string(path) else {
         return;
     };
-    let Ok(file) = toml::from_str::<HdrConfigFile>(&raw) else {
+    let Ok(mut file) = toml::from_str::<HdrConfigFile>(&raw) else {
         return;
     };
+    let _ = kylver_tokens::hdr::sanitize_config_file(&mut file);
     snap.capture = file.capture;
     snap.defaults = file.defaults;
     for cfg in file.outputs {
@@ -477,5 +522,93 @@ mod tests {
                 .any(|c| matches!(c, HdrCommand::OutputGet { .. })),
             "output_configs entry must avoid redundant OutputGet: {cmds:?}"
         );
+    }
+
+    #[test]
+    fn hdr_window_get_reads_resolved_window_from_snapshot_and_rejects_missing_key() {
+        let (_tmp, host, _seen) = spawn_mock_compositor(|req| match req {
+            ControlRequest::Hdr {
+                command: HdrCommand::WindowGet { window_id: Some(7) },
+            } => ControlResponse::Ok {
+                message: None,
+                data: Some(serde_json::json!({
+                    "output_name": "DP-1",
+                    "output_config": { "name": "DP-1" },
+                    "resolved_window": {
+                        "source": "session-override",
+                        "matched_rule_id": "win:7",
+                        "effective_peak_nits": 950.0,
+                        "ab_compare_bypass": true,
+                        "sdr": { "sdr_white_nits": 280.0 },
+                        "hdr": { "exposure_ev": 0.5 }
+                    }
+                })),
+            },
+            ControlRequest::Hdr {
+                command: HdrCommand::WindowGet { window_id: Some(8) },
+            } => ControlResponse::Ok {
+                message: None,
+                data: Some(serde_json::json!({
+                    "output_name": "DP-1",
+                    "output_config": { "name": "DP-1" }
+                })),
+            },
+            _ => ControlResponse::Err {
+                message: "unexpected".to_owned(),
+            },
+        });
+
+        let got = hdr_window_get(&host, Some(7)).expect("parse snapshot resolved_window");
+        assert_eq!(got.matched_rule_id.as_deref(), Some("win:7"));
+        assert!((got.sdr.sdr_white_nits - 280.0).abs() < 1e-3);
+        assert!((got.hdr.exposure_ev - 0.5).abs() < 1e-3);
+        assert!((got.effective_peak_nits - 950.0).abs() < 1e-3);
+        assert!(got.ab_compare_bypass);
+
+        let err = hdr_window_get(&host, Some(8))
+            .expect_err("snapshot missing resolved_window must not silently default");
+        assert!(err.contains("resolved_window"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn parse_status_outputs_matches_serial_first_and_offline_load_sanitizes() {
+        let (tmp, host, _seen) = spawn_mock_compositor(|req| match req {
+            ControlRequest::Hdr {
+                command: HdrCommand::Status,
+            } => ControlResponse::Ok {
+                message: None,
+                data: Some(serde_json::json!({
+                    "output_configs": [
+                        { "name": "DP-1", "serial": "OLED-1", "peak_luminance_nits": 1200.0 },
+                        { "name": "DP-1", "serial": "IPS-2", "peak_luminance_nits": 400.0 }
+                    ],
+                    "outputs": [
+                        { "name": "DP-5", "serial": "OLED-1", "hdr_capable": true }
+                    ]
+                })),
+            },
+            _ => ControlResponse::Err {
+                message: "unexpected".to_owned(),
+            },
+        });
+        let snap = load_hdr_settings(&host);
+        let dp5 = snap
+            .outputs
+            .get("DP-5")
+            .expect("matched by serial onto DP-5");
+        assert_eq!(dp5.peak_luminance_nits, ClearableF32::Value(1200.0));
+        assert!(!snap.outputs.contains_key("DP-1"));
+
+        let hdr_path = tmp.path().join("hdr.toml");
+        std::fs::write(
+            &hdr_path,
+            "[defaults.sdr]\nsdr_white_nits = 99999.0\n[defaults.hdr]\nexposure_ev = nan\n",
+        )
+        .expect("write raw hdr.toml");
+        let mut offline = HdrSettingsSnapshot::default();
+        load_offline_hdr_toml(&host, &mut offline);
+        assert!(offline.defaults.sdr.sdr_white_nits <= 1000.0);
+        assert!(offline.defaults.hdr.exposure_ev.is_finite());
+        assert_eq!(offline.defaults.hdr.exposure_ev, 0.0);
     }
 }

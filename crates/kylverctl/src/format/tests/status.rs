@@ -582,6 +582,40 @@ fn formats_hdr_status_queries_and_confirmations() {
         &["Source: output-default", "exposure: +0.00 EV"],
     );
 
+    let snap_human = format_response(
+        &ControlRequest::Hdr {
+            command: HdrCommand::WindowGet { window_id: Some(7) },
+        },
+        &ControlResponse::ok_data(
+            "window",
+            serde_json::json!({
+                "output_name": "DP-1",
+                "output_config": { "name": "DP-1" },
+                "resolved_window": {
+                    "source": "saved-rule",
+                    "matched_rule_id": "app:mpv",
+                    "effective_peak_nits": 1000.0,
+                    "ab_compare_bypass": true,
+                    "sdr": { "sdr_white_nits": 160.0 },
+                    "hdr": { "exposure_ev": 0.25 }
+                }
+            }),
+        ),
+        false,
+    )
+    .expect("window get snapshot human");
+    assert_contains(
+        &snap_human,
+        &[
+            "Source: saved-rule",
+            "rule: app:mpv",
+            "sdr-white: 160 nits",
+            "exposure: +0.25 EV",
+            "peak: 1000 nits",
+            "ab-bypass: yes",
+        ],
+    );
+
     let rules_human = format_response(
         &ControlRequest::Hdr {
             command: HdrCommand::RuleList,

@@ -237,7 +237,17 @@ fn append_capture_summary(out: &mut String, cfg: &CaptureHdrConfig) {
 }
 
 fn format_window_get(message: Option<&str>, data: Option<&Value>) -> String {
-    let resolved_val = data.and_then(|v| v.get("resolved").or(Some(v)));
+    let resolved_val = data.and_then(|v| {
+        if let Some(inner) = v.get("resolved_window") {
+            Some(inner)
+        } else if let Some(inner) = v.get("resolved") {
+            Some(inner)
+        } else if v.get("output_config").is_some() || v.get("output_name").is_some() {
+            None
+        } else {
+            Some(v)
+        }
+    });
     let Some(resolved) =
         resolved_val.and_then(|v| serde_json::from_value::<ResolvedWindowHdr>(v.clone()).ok())
     else {

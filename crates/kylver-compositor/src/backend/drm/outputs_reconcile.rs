@@ -999,6 +999,8 @@ fn apply_replacement_mode_to_slot(
                 let _ = surface.use_vrr(false);
                 if surface.use_mode(replacement).is_err() {
                     slot.deferred_hdr_mode_sync = Some(replacement);
+                } else {
+                    slot.deferred_hdr_mode_sync = None;
                 }
             }
         }

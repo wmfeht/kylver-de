@@ -331,8 +331,8 @@ impl HdrConfigStore {
             validate_hdr_patch(patch)?;
         }
         let mut next = self.config.clone();
-        let base_sdr = next.defaults.sdr;
-        let base_hdr = next.defaults.hdr;
+        let base_sdr = kylver_tokens::hdr::SdrToHdrConfig::default();
+        let base_hdr = kylver_tokens::hdr::HdrContentConfig::default();
         if let Some(patch) = sdr {
             patch.apply_to(&mut next.defaults.sdr, &base_sdr);
         }

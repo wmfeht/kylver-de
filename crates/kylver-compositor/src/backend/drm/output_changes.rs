@@ -525,6 +525,7 @@ fn switch_slot_mode_for_change(
         }
         (true, true) => {
             if !mode_differs && !pending_differs {
+                slot.deferred_hdr_mode_sync = None;
                 return false;
             }
             slot.hdr_needs_modeset_commit = true;
@@ -532,6 +533,8 @@ fn switch_slot_mode_for_change(
                 let _ = surface.use_vrr(false);
                 if surface.use_mode(target_mode).is_err() {
                     slot.deferred_hdr_mode_sync = Some(target_mode);
+                } else {
+                    slot.deferred_hdr_mode_sync = None;
                 }
             }
             slot.current_mode = target_mode;

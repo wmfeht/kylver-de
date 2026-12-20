@@ -419,6 +419,7 @@ pub(super) fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
         Some(&primary_formats),
         Some(rt.render_node.dev_id()),
     );
+    super::hdr::validator::refresh_drm_validator_snapshot(rt);
     let _ = rt.state.update_drm_syncobj_device(rt.drm_fd.clone());
     rt.state.shell.send_gpu_reset();
     rt.state.rune_surfaces.send_gpu_reset();

@@ -9,8 +9,8 @@ use kylver_core::{
 };
 use kylver_protocol::ipc::HdrSaveScope;
 use kylver_tokens::hdr::{
-    ClearableF32, HdrPatchField, HdrRuleSource, MatchPattern, OutputHdrPatch, SdrEotfMode,
-    SdrPatchField, SdrToHdrPatch, WindowHdrMatcher, WindowHdrRule,
+    ClearableF32, HdrContentPatch, HdrPatchField, HdrRuleSource, MatchPattern, OutputHdrPatch,
+    SdrEotfMode, SdrPatchField, SdrToHdrPatch, ToneMapOperator, WindowHdrMatcher, WindowHdrRule,
 };
 use tempfile::TempDir;
 
@@ -628,4 +628,44 @@ fn a_b_c_where_b_breaks_inheritance_from_a_live_session_override() {
         Some("Settings")
     );
     assert_eq!(res_c.resolved.effective_session_gen, None);
+}
+
+#[test]
+fn update_defaults_clear_fields_resets_to_canonical_defaults() {
+    let mut store = HdrConfigStore::in_memory();
+    let updated = store
+        .update_defaults(
+            Some(&SdrToHdrPatch {
+                contrast: Some(1.4),
+                ..SdrToHdrPatch::default()
+            }),
+            Some(&HdrContentPatch {
+                tone_map: Some(ToneMapOperator::HardClip),
+                ..HdrContentPatch::default()
+            }),
+        )
+        .expect("set custom defaults");
+    assert_eq!(updated.sdr.contrast, 1.4);
+    assert_eq!(updated.hdr.tone_map, ToneMapOperator::HardClip);
+
+    let reset = store
+        .update_defaults(
+            Some(&SdrToHdrPatch {
+                clear_fields: vec![SdrPatchField::Contrast],
+                ..SdrToHdrPatch::default()
+            }),
+            Some(&HdrContentPatch {
+                clear_fields: vec![HdrPatchField::ToneMap],
+                ..HdrContentPatch::default()
+            }),
+        )
+        .expect("clear custom defaults");
+    assert_eq!(
+        reset.sdr.contrast,
+        kylver_tokens::hdr::SdrToHdrConfig::default().contrast
+    );
+    assert_eq!(
+        reset.hdr.tone_map,
+        kylver_tokens::hdr::HdrContentConfig::default().tone_map
+    );
 }
