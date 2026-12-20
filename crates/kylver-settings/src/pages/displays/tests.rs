@@ -272,6 +272,9 @@ fn headless_cpu_runtime_renders_displays_page_normal_and_with_revert_banner() {
         previous_outputs: prev_outputs,
         remaining_secs: DISPLAY_REVERT_TIMEOUT_SECS,
         last_tick: Instant::now(),
+        compositor_hdr_outputs: BTreeSet::new(),
+        pre_hdr_local_revert_outputs: BTreeSet::new(),
+        has_local_non_hdr_changes: true,
     });
 
     let mut rt_revert = CpuPanelRuntime::new(

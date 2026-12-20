@@ -19,9 +19,10 @@ use rune::{TextEdit, Tx};
 use crate::controls::{MonitorCanvasState, NumberFieldState, SliderFieldState, settings_bar};
 use crate::font_picker::{FontPickerState, FontSlot};
 use crate::host::{
-    DecorationPackSummary, DisplaysSnapshot, ExtensionSettingsDescriptor, InputConfigSnapshot,
-    KeybindEntry, KylverSettingsHost, LuauConfigEntry, NetworkSettingsSnapshot, PinnedItemSummary,
-    PowerLockSnapshot, SettingsDiagnostics, ThemeCatalogEntry,
+    DecorationPackSummary, DisplaysSnapshot, ExtensionSettingsDescriptor, HdrSettingsSnapshot,
+    InputConfigSnapshot, KeybindEntry, KylverSettingsHost, LuauConfigEntry,
+    NetworkSettingsSnapshot, PinnedItemSummary, PowerLockSnapshot, SettingsDiagnostics,
+    ThemeCatalogEntry,
 };
 use crate::pages::bar::{ActiveBarWidgetDrag, BarWidgetDragState};
 use crate::watcher::ConfigChange;
@@ -32,6 +33,7 @@ mod devices;
 mod displays;
 mod extensions;
 mod fields;
+mod hdr;
 mod keyboard;
 mod navigation;
 mod poll;
@@ -39,7 +41,10 @@ mod sync;
 mod system;
 
 pub use keyboard::key_event_to_chord;
-pub use navigation::{NAV_ENTRIES, NAV_GROUPS, NavEntry, NavGroup, NavSection, SettingsPage};
+pub use navigation::{
+    NAV_ENTRIES, NAV_GROUPS, NavEntry, NavGroup, NavSection, PageTarget, SettingsPage,
+    parse_page_target,
+};
 pub use sync::is_safe_sync_target_id;
 
 /// Duration in seconds before unconfirmed display configuration changes automatically revert.
@@ -55,6 +60,14 @@ pub struct DisplayRevertPending {
     pub remaining_secs: u8,
     /// Timestamp of the last countdown tick (or initial apply).
     pub last_tick: Instant,
+    /// Connectors currently awaiting compositor-authoritative HDR confirmation.
+    pub compositor_hdr_outputs: BTreeSet<String>,
+    /// Outputs whose non-HDR editable fields already differed from `previous_outputs` during an
+    /// active unconfirmed countdown before entering `compositor_hdr_outputs`.
+    pub pre_hdr_local_revert_outputs: BTreeSet<String>,
+    /// Whether unconfirmed local non-HDR display edits remain pending (`false` when mirroring a
+    /// purely compositor-initiated HDR confirmation).
+    pub has_local_non_hdr_changes: bool,
 }
 
 /// Polarity filter for the Appearance Theme Library.
@@ -101,6 +114,24 @@ pub struct SettingsState {
     pub input_config: InputConfigSnapshot,
     /// Cached display outputs, Night Light settings, backlight, and DDC/CI brightness.
     pub displays: DisplaysSnapshot,
+    /// Cached HDR defaults, calibration, capture settings, window rules, and presets.
+    pub hdr: HdrSettingsSnapshot,
+    /// Search filter input for the Per-Window HDR Profiles accordion.
+    pub hdr_windows_query: TextEdit,
+    /// Currently expanded row key in the Per-Window HDR Profiles accordion (`rule:<id>` or `win:<id>`).
+    pub selected_hdr_rule_id: Option<String>,
+    /// Whether the inline `"+ Add Window Profile"` creator form is expanded.
+    pub hdr_add_profile_open: bool,
+    /// Draft app ID / glob matcher for creating a custom HDR window profile.
+    pub hdr_draft_app_id: String,
+    /// Draft optional window title matcher for creating a custom HDR window profile.
+    pub hdr_draft_title: String,
+    /// Draft human-readable label for creating a custom HDR window profile.
+    pub hdr_draft_label: String,
+    /// Whether a newly created custom HDR profile scopes to the selected output.
+    pub hdr_draft_output_scoped: bool,
+    /// Post-layout scroll anchor key drained in [`Self::poll`] / focus handling.
+    pub pending_scroll_target: Option<String>,
     /// Cached NetworkManager devices, Wi-Fi networks, saved profiles, VPNs, and link metadata.
     pub network: NetworkSettingsSnapshot,
     /// Cached BlueZ adapter and paired/nearby Bluetooth devices.
@@ -256,9 +287,10 @@ pub struct SettingsState {
 }
 
 impl SettingsState {
-    /// Creates a new [`SettingsState`] populated from `host` and opened on `initial_page`.
+    /// Creates a new [`SettingsState`] populated from `host` and opened on `initial_target`.
     #[must_use]
-    pub fn new(host: Arc<dyn KylverSettingsHost>, initial_page: SettingsPage) -> Self {
+    pub fn new(host: Arc<dyn KylverSettingsHost>, initial_target: impl Into<PageTarget>) -> Self {
+        let target: PageTarget = initial_target.into();
         let theme_snapshot = host.theme_snapshot();
         let theme_catalog = host.theme_catalog();
         let shell_config = host.shell_config();
@@ -272,6 +304,7 @@ impl SettingsState {
         let diagnostics = host.diagnostics();
         let input_config = host.load_input_config();
         let displays = host.load_displays();
+        let hdr = host.load_hdr_settings();
         let network = host.load_network();
         let bluetooth = host.load_bluetooth();
         let audio = host.load_audio();
@@ -288,7 +321,7 @@ impl SettingsState {
         let bg_trans_pct = f64::from(((1.0 - t.transparency.surface_opacity) * 100.0).round());
         let raised_trans_pct = f64::from(((1.0 - t.transparency.raised_opacity) * 100.0).round());
 
-        Self {
+        let mut state = Self {
             host,
             look,
             window_inner_gap: fields::window_gap(f64::from(t.space.inner_gap)),
@@ -321,6 +354,15 @@ impl SettingsState {
             diagnostics,
             input_config,
             displays,
+            hdr,
+            hdr_windows_query: TextEdit::new(""),
+            selected_hdr_rule_id: None,
+            hdr_add_profile_open: false,
+            hdr_draft_app_id: String::new(),
+            hdr_draft_title: String::new(),
+            hdr_draft_label: String::new(),
+            hdr_draft_output_scoped: false,
+            pending_scroll_target: None,
             network,
             bluetooth,
             audio,
@@ -336,7 +378,7 @@ impl SettingsState {
             sync_preview_modal_open: false,
             sync_feedback: None,
             window_active: true,
-            page: initial_page,
+            page: target.page,
             search_query: TextEdit::new(""),
             theme_query: TextEdit::new(""),
             theme_filter: ThemeFilter::All,
@@ -375,7 +417,40 @@ impl SettingsState {
             status_banner: None,
             should_close: false,
             pending_font_sync: false,
+        };
+        let _ = state.sync_compositor_hdr_revert_state(&[]);
+        state.apply_page_target(&target);
+        state
+    }
+
+    /// Applies a cold- or hot-launch [`PageTarget`], clearing global search whenever `section` is
+    /// specified, pre-selecting the requested (or first HDR-capable) display connector, and arming
+    /// [`Self::pending_scroll_target`].
+    pub fn apply_page_target(&mut self, target: &PageTarget) {
+        if target.section.is_some() {
+            self.search_query.clear();
         }
+        self.navigate_to(target.page);
+        if target.page == SettingsPage::Displays {
+            if let Some(conn) = target.connector.as_deref()
+                && self.displays.outputs.iter().any(|o| o.name == conn)
+            {
+                self.select_display(conn);
+            } else if target.section.as_deref() == Some("hdr")
+                && let Some(first_hdr) = self
+                    .displays
+                    .outputs
+                    .iter()
+                    .find(|o| o.hdr_capable)
+                    .map(|o| o.name.clone())
+            {
+                self.select_display(&first_hdr);
+            }
+        }
+        self.pending_scroll_target = target
+            .section
+            .as_deref()
+            .and_then(navigation::scroll_key_for_section);
     }
 
     /// Computes the live [`PanelGlassSpec`] emitted on `kylver_rune_surface_v1.commit_frame` so
@@ -511,6 +586,7 @@ impl SettingsState {
         self.diagnostics = self.host.diagnostics();
         self.refresh_input();
         self.refresh_displays();
+        self.refresh_hdr();
         self.refresh_network();
         self.refresh_bluetooth();
         self.refresh_audio();
@@ -532,6 +608,7 @@ impl SettingsState {
         match change {
             ConfigChange::Input => self.refresh_input(),
             ConfigChange::Monitors => self.refresh_displays(),
+            ConfigChange::Hdr => self.refresh_hdr(),
             ConfigChange::Autostart => self.refresh_autostart(),
             ConfigChange::SyncConfig => self.refresh_sync(),
             ConfigChange::Sync => {

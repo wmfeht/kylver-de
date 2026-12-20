@@ -200,7 +200,15 @@ fn external_display() -> OutputSummary {
         vrr_active: false,
         tearing: kylver_protocol::ipc::TearingPolicy::Off,
         async_flip_capable: true,
-        ..OutputSummary::default()
+        hdr_capable: true,
+        hdr_enabled: false,
+        hdr_active: false,
+        edid_max_luminance_nits: Some(1000),
+        edid_max_fall_nits: Some(400),
+        edid_min_luminance_10000th_nits: Some(1),
+        effective_peak_nits: 1000,
+        output_bpc: 10,
+        hdr_revert_remaining_secs: None,
     }
 }
 pub(super) fn power_lock() -> PowerLockSnapshot {

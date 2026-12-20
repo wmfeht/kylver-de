@@ -10,7 +10,9 @@ mod snapshots;
 mod theme_ops;
 mod trait_def;
 
-pub(crate) use display::{build_night_light_commands, order_display_layout_commands};
+pub(crate) use display::{
+    build_monitor_set_command, build_night_light_commands, order_display_layout_commands,
+};
 pub use extensions::{
     ExtensionHealth, ExtensionSettingsDescriptor, parse_shell_extensions_payload,
 };

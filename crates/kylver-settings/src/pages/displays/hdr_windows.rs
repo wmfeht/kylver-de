@@ -1,0 +1,487 @@
+//! Per-Window HDR Profiles searchable accordion matching `pages/extensions.rs`, supporting
+//! saved `[[window_rules]]`, live unsaved session overrides, per-field `clear_fields` reset dots,
+//! profile creation, and editor handoff.
+
+use kylver_kit::{IconName, KylverLook};
+use kylver_protocol::ipc::{HdrSaveScope, WindowSummary};
+use kylver_tokens::hdr::WindowHdrRule;
+use rune::{Color, Cursor, El, col, el, row, text};
+use rune_kit::headless::Disclosure;
+
+use super::hdr_window_drawers::{rule_override_drawer, session_window_drawer};
+use crate::controls::{
+    BadgeTone, RowSpec, action_button, badge_pill, danger_action_button, group_card,
+    keyed_draft_text_field, row_desc_font, row_title_font, search_field, switch_control,
+    switch_row,
+};
+use crate::state::SettingsState;
+
+pub(super) fn windows_section(
+    state: &SettingsState,
+    matches: &impl Fn(&str) -> bool,
+) -> Option<El> {
+    if !matches("hdr per-window profiles rules overrides session app title editor mod+h") {
+        return None;
+    }
+    let look = &state.look;
+    let query = state.hdr_windows_query.text.trim().to_ascii_lowercase();
+    let mut rows = vec![Some(toolbar_row(state, look))];
+    if state.hdr_add_profile_open {
+        rows.push(Some(add_profile_panel(state, look)));
+    }
+
+    let mut matched_any = false;
+    for rule in &state.hdr.window_rules {
+        if !rule_matches_query(rule, &query) {
+            continue;
+        }
+        matched_any = true;
+        rows.push(Some(saved_rule_accordion_row(state, look, rule)));
+    }
+
+    for win in &state.hdr.open_windows {
+        if !win.has_hdr_override || win.hdr_override_source != "session-override" {
+            continue;
+        }
+        if !window_matches_query(win, &query) {
+            continue;
+        }
+        matched_any = true;
+        rows.push(Some(session_window_accordion_row(state, look, win)));
+    }
+
+    if !matched_any {
+        rows.push(Some(empty_profiles_row(look, !query.is_empty())));
+    }
+    group_card(look, rows)
+}
+
+fn toolbar_row(state: &SettingsState, look: &KylverLook) -> El {
+    let search = el().w(240.0).min_w(140.0).child(search_field(
+        state,
+        look,
+        "hdr-windows-search",
+        "Filter window profiles",
+        |s| &s.hdr_windows_query,
+        |s| &mut s.hdr_windows_query,
+        None,
+    ));
+    let add_btn = action_button(
+        look,
+        "hdr-windows-add-btn".to_owned(),
+        "+ Add Window Profile",
+        Some(IconName::Plus),
+        true,
+        false,
+        |s, _| {
+            s.hdr_add_profile_open = !s.hdr_add_profile_open;
+        },
+    );
+    let edit_btn = action_button(
+        look,
+        "hdr-windows-open-editor".to_owned(),
+        "Open hdr.toml in Editor",
+        Some(IconName::FileCode),
+        false,
+        false,
+        |s, _| s.open_hdr_config_in_editor(),
+    );
+
+    col()
+        .key("hdr-windows-toolbar")
+        .w_full()
+        .px(18.0)
+        .py(12.0)
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .items_center()
+                .child(search)
+                .child(el().grow(1.0))
+                .child(badge_pill(look, "Live Popover: Mod+H", BadgeTone::Muted)),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(add_btn)
+                .child(edit_btn),
+        )
+}
+
+fn add_profile_panel(state: &SettingsState, look: &KylverLook) -> El {
+    let mut panel = col()
+        .key("hdr-add-profile-panel")
+        .w_full()
+        .px(18.0)
+        .py(14.0)
+        .gap(10.0)
+        .fill(look.kit.alpha(look.kit.c.bg_accent, 0.06));
+
+    if !state.hdr.open_windows.is_empty() {
+        panel = panel.child(
+            text("Quick-add from open windows")
+                .font(row_desc_font(look))
+                .color(look.kit.c.text_muted),
+        );
+        for win in &state.hdr.open_windows {
+            let win_clone = win.clone();
+            let conn_pill = connector_hdr_badge(state, look, &win.output_name);
+            let label = if win.title.trim().is_empty() {
+                win.app_id.clone()
+            } else {
+                format!("{} ({})", win.title, win.app_id)
+            };
+            panel = panel.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .child(look.icon_el(IconName::AppWindow, 14.0, look.kit.c.icon_accent))
+                    .child(
+                        text(label)
+                            .font(row_desc_font(look))
+                            .color(look.kit.c.text_base)
+                            .grow(1.0)
+                            .truncate(),
+                    )
+                    .child(conn_pill)
+                    .child(action_button(
+                        look,
+                        format!("hdr-add-open-win-{}", win.id),
+                        "Add",
+                        Some(IconName::Plus),
+                        false,
+                        false,
+                        move |s, _| s.add_hdr_profile_from_window(&win_clone, false),
+                    )),
+            );
+        }
+    }
+
+    let app_field = keyed_draft_text_field(
+        state,
+        look,
+        "hdr-draft-app-id".to_owned(),
+        "App ID or glob".to_owned(),
+        "App ID or glob (e.g. mpv, steam_app_*)".to_owned(),
+        280.0,
+    );
+    let title_field = keyed_draft_text_field(
+        state,
+        look,
+        "hdr-draft-title".to_owned(),
+        "Optional title matcher".to_owned(),
+        "Optional title matcher".to_owned(),
+        280.0,
+    );
+    let label_field = keyed_draft_text_field(
+        state,
+        look,
+        "hdr-draft-label".to_owned(),
+        "Optional display label".to_owned(),
+        "Optional display label".to_owned(),
+        280.0,
+    );
+    let scope_desc = state.selected_display_connector.as_deref().map_or_else(
+        || "Scope this rule to the currently selected display.".to_owned(),
+        |name| format!("Scope this rule strictly to {name}."),
+    );
+
+    panel
+        .child(app_field)
+        .child(title_field)
+        .child(label_field)
+        .child(switch_row(
+            look,
+            RowSpec::new("hdr-draft-scope-output", "Output-scoped rule", &scope_desc),
+            state.hdr_draft_output_scoped,
+            |s, on, _| s.hdr_draft_output_scoped = on,
+        ))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(action_button(
+                    look,
+                    "hdr-draft-create".to_owned(),
+                    "Create Profile",
+                    Some(IconName::Check),
+                    true,
+                    false,
+                    |s, _| s.add_custom_hdr_profile(),
+                ))
+                .child(action_button(
+                    look,
+                    "hdr-draft-cancel".to_owned(),
+                    "Cancel",
+                    Some(IconName::Close),
+                    false,
+                    false,
+                    |s, _| s.hdr_add_profile_open = false,
+                )),
+        )
+}
+
+fn saved_rule_accordion_row(state: &SettingsState, look: &KylverLook, rule: &WindowHdrRule) -> El {
+    let row_key = format!("rule:{}", rule.id);
+    let drawer_key = format!("hdr-rule-drawer-{}", rule.id);
+    let expanded = state.selected_hdr_rule_id.as_deref() == Some(row_key.as_str());
+    let title_str = if rule.label.trim().is_empty() {
+        rule.matcher.app_id.as_str().to_owned()
+    } else {
+        rule.label.clone()
+    };
+    let matcher_kind = match (&rule.matcher.title, rule.matcher.is_output_scoped()) {
+        (Some(_), true) => "App + Title \u{00B7} Output",
+        (Some(_), false) => "App + Title",
+        (None, true) => "App \u{00B7} Output",
+        (None, false) => "App",
+    };
+    let connector = rule.matcher.output_name.as_deref().unwrap_or("");
+    let rule_id_toggle = rule.id.clone();
+    let rule_id_del = rule.id.clone();
+    let header_title = row()
+        .gap(8.0)
+        .items_center()
+        .child(look.icon_el(IconName::AppWindow, 15.0, look.kit.c.icon_accent))
+        .child(
+            text(title_str.clone())
+                .font(row_title_font(look))
+                .color(look.kit.c.text_base)
+                .shrink()
+                .truncate(),
+        )
+        .child(badge_pill(look, matcher_kind, BadgeTone::Muted))
+        .child(connector_hdr_badge(state, look, connector));
+
+    let trailing = row()
+        .gap(8.0)
+        .items_center()
+        .child(switch_control(
+            look,
+            format!("hdr-rule-enable-{}", rule.id),
+            &format!("Enable HDR rule {title_str}"),
+            rule.enabled,
+            false,
+            move |s, on, _| s.toggle_hdr_rule_enabled(&rule_id_toggle, on),
+        ))
+        .child(danger_action_button(
+            look,
+            format!("hdr-rule-delete-{}", rule.id),
+            "Delete",
+            Some(IconName::Trash),
+            false,
+            move |s, _| s.delete_hdr_rule(&rule_id_del),
+        ));
+
+    let key_for_toggle = row_key.clone();
+    let trigger = accordion_trigger(
+        look,
+        expanded,
+        header_title,
+        rule.matcher.app_id.as_str(),
+        trailing,
+    );
+    let (trig_el, content_el) = Disclosure::new(format!("hdr-row-{}", rule.id), expanded)
+        .trigger_key(format!("hdr-trigger-{}", rule.id))
+        .content_key(&drawer_key)
+        .label(format!("{title_str} HDR overrides"))
+        .trigger(trigger)
+        .content_with(|| rule_override_drawer(state, rule))
+        .on_toggle_tx(move |s: &mut SettingsState, _| s.toggle_hdr_accordion_row(&key_for_toggle))
+        .build_parts();
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .clip_rounded(0.0)
+        .fill(if expanded {
+            look.kit.alpha(look.kit.c.bg_accent, 0.08)
+        } else {
+            Color::TRANSPARENT
+        })
+        .child(trig_el)
+        .children(content_el)
+}
+
+fn session_window_accordion_row(
+    state: &SettingsState,
+    look: &KylverLook,
+    win: &WindowSummary,
+) -> El {
+    let row_key = format!("win:{}", win.id);
+    let drawer_key = format!("hdr-win-drawer-{}", win.id);
+    let expanded = state.selected_hdr_rule_id.as_deref() == Some(row_key.as_str());
+    let title_str = if win.title.trim().is_empty() {
+        win.app_id.clone()
+    } else {
+        win.title.clone()
+    };
+    let win_id_save = win.id;
+    let win_id_reset = win.id;
+    let header_title = row()
+        .gap(8.0)
+        .items_center()
+        .child(look.icon_el(IconName::AppWindow, 15.0, look.kit.c.icon_accent))
+        .child(
+            text(title_str.clone())
+                .font(row_title_font(look))
+                .color(look.kit.c.text_base)
+                .shrink()
+                .truncate(),
+        )
+        .child(badge_pill(look, "Session", BadgeTone::Accent))
+        .child(connector_hdr_badge(state, look, &win.output_name));
+
+    let trailing = row()
+        .gap(8.0)
+        .items_center()
+        .child(action_button(
+            look,
+            format!("hdr-win-save-{}", win.id),
+            "Save",
+            Some(IconName::Check),
+            true,
+            false,
+            move |s, _| s.save_hdr_window(win_id_save, HdrSaveScope::App, None, false),
+        ))
+        .child(action_button(
+            look,
+            format!("hdr-win-reset-{}", win.id),
+            "Reset",
+            Some(IconName::Refresh),
+            false,
+            false,
+            move |s, _| s.reset_hdr_window(win_id_reset, false),
+        ));
+
+    let key_for_toggle = row_key.clone();
+    let trigger = accordion_trigger(look, expanded, header_title, &win.app_id, trailing);
+    let (trig_el, content_el) = Disclosure::new(format!("hdr-win-row-{}", win.id), expanded)
+        .trigger_key(format!("hdr-win-trigger-{}", win.id))
+        .content_key(&drawer_key)
+        .label(format!("{title_str} session HDR overrides"))
+        .trigger(trigger)
+        .content_with(|| session_window_drawer(state, win.id))
+        .on_toggle_tx(move |s: &mut SettingsState, _| s.toggle_hdr_accordion_row(&key_for_toggle))
+        .build_parts();
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .clip_rounded(0.0)
+        .fill(if expanded {
+            look.kit.alpha(look.kit.c.bg_accent, 0.08)
+        } else {
+            Color::TRANSPARENT
+        })
+        .child(trig_el)
+        .children(content_el)
+}
+
+fn accordion_trigger(look: &KylverLook, expanded: bool, title: El, sub: &str, trailing: El) -> El {
+    let c = &look.kit.c;
+    let chevron = if expanded {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    };
+    row()
+        .w_full()
+        .min_w(0.0)
+        .px(18.0)
+        .py(12.0)
+        .gap(10.0)
+        .items_center()
+        .hover(look.kit.alpha(c.bg_accent, 0.08))
+        .cursor(Cursor::Pointer)
+        .child(look.icon_el(chevron, 16.0, c.icon_accent))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(title)
+                .child(
+                    text(sub.to_owned())
+                        .font(row_desc_font(look))
+                        .color(c.text_muted)
+                        .truncate(),
+                ),
+        )
+        .child(trailing)
+}
+
+fn connector_hdr_badge(state: &SettingsState, look: &KylverLook, connector: &str) -> El {
+    if connector.trim().is_empty() {
+        return badge_pill(look, "All outputs", BadgeTone::Muted);
+    }
+    let hdr_on = state
+        .displays
+        .outputs
+        .iter()
+        .find(|o| o.name == connector)
+        .is_some_and(|o| o.enabled && o.hdr_enabled);
+    if hdr_on {
+        badge_pill(
+            look,
+            format!("{connector} \u{00B7} HDR ON"),
+            BadgeTone::Accent,
+        )
+    } else {
+        badge_pill(look, format!("{connector} \u{00B7} SDR"), BadgeTone::Muted)
+    }
+}
+
+fn empty_profiles_row(look: &KylverLook, filtered: bool) -> El {
+    let msg = if filtered {
+        "No HDR window profiles match your filter."
+    } else {
+        "No saved per-window HDR rules or active session overrides. Press Mod+H in any window or click + Add Window Profile."
+    };
+    row().w_full().px(18.0).py(16.0).child(
+        text(msg)
+            .font(row_desc_font(look))
+            .color(look.kit.c.text_muted)
+            .wrap(),
+    )
+}
+
+fn rule_matches_query(rule: &WindowHdrRule, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    rule.id.to_ascii_lowercase().contains(query)
+        || rule.label.to_ascii_lowercase().contains(query)
+        || rule
+            .matcher
+            .app_id
+            .as_str()
+            .to_ascii_lowercase()
+            .contains(query)
+        || rule
+            .matcher
+            .title
+            .as_ref()
+            .is_some_and(|t| t.as_str().to_ascii_lowercase().contains(query))
+        || rule
+            .matcher
+            .output_name
+            .as_deref()
+            .is_some_and(|o| o.to_ascii_lowercase().contains(query))
+}
+
+fn window_matches_query(win: &WindowSummary, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    win.app_id.to_ascii_lowercase().contains(query)
+        || win.title.to_ascii_lowercase().contains(query)
+        || win.output_name.to_ascii_lowercase().contains(query)
+}
