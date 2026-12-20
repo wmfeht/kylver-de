@@ -3,7 +3,9 @@ use crate::host::{
     copy_theme_file_on_edit, format_theme_display_name,
 };
 use kylver_luau::WorkspaceLayoutConfig;
-use kylver_protocol::ipc::{CompositorSnapshot, ControlRequest, DecorationCommand, ThemeCommand};
+use kylver_protocol::ipc::{
+    CompositorSnapshot, ControlRequest, DecorationCommand, HdrCommand, ThemeCommand,
+};
 use kylver_services::{
     EditorTarget, ShellConfig, detect_editor_display_name,
     open_in_editor as services_open_in_editor,
@@ -151,6 +153,7 @@ pub(in crate::host) fn diagnostics(host: &LiveSettingsHost) -> SettingsDiagnosti
         .clone()
         .unwrap_or_else(|| config_dir.join("sync.toml"));
     let sync_dir = config_dir.join("sync");
+    let hdr_config_path = config_dir.join("hdr.toml");
 
     SettingsDiagnostics {
         compositor_connected,
@@ -170,6 +173,7 @@ pub(in crate::host) fn diagnostics(host: &LiveSettingsHost) -> SettingsDiagnosti
         extensions_dir: config_dir.join("extensions"),
         sync_config_path,
         sync_dir,
+        hdr_config_path,
         config_dir,
         theme_path,
         themes_dir,
@@ -191,6 +195,9 @@ pub(in crate::host) fn reload_all(host: &LiveSettingsHost) -> HostResult {
     });
     let _ = host.send_ipc(&ControlRequest::WorkflowReload);
     let _ = host.send_ipc(&ControlRequest::ShellReload);
+    let _ = host.send_ipc(&ControlRequest::Hdr {
+        command: HdrCommand::Reload,
+    });
     Ok(())
 }
 
@@ -214,6 +221,8 @@ pub(in crate::host) fn reset_defaults(host: &LiveSettingsHost, scope: Option<&st
         }
         Some("keybinds") => host.reset_all_keybinds(),
         None => {
+            // Intentionally preserves hardware display calibration (`[[outputs]]` in `hdr.toml`
+            // and `monitors.toml`); per-section reset buttons handle HDR calibration explicitly.
             host.reset_theme_overrides()?;
             host.save_shell_config(&ShellConfig::default())?;
             host.reset_all_keybinds()?;

@@ -46,6 +46,7 @@ impl SettingsState {
     fn query_focused(&self) -> bool {
         self.search_query.focused
             || self.theme_query.focused
+            || self.hdr_windows_query.focused
             || self.font_picker_sans.query_focused()
             || self.font_picker_mono.query_focused()
     }
@@ -96,6 +97,11 @@ impl SettingsState {
         if self.pending_font_sync {
             self.pending_font_sync = false;
             self.sync_font_families(tx);
+            changed = true;
+        }
+
+        if let Some(target_key) = self.pending_scroll_target.take() {
+            tx.scroll_into_view_in("settings-page-scroll", &target_key);
             changed = true;
         }
 

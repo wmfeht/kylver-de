@@ -1,17 +1,20 @@
 //! Deterministic settings state and observation of recorded host calls.
 
 use kylver_luau::KeybindOverrides;
+use kylver_protocol::ipc::{HdrCommand, MonitorCommand, OutputSummary, WindowSummary};
 use kylver_services::{
     AutostartEntry, BluetoothSnapshot, EditorTarget, PipeWireSnapshot, ShellConfig,
     SyncPluginDescriptor,
 };
+use kylver_tokens::hdr::{HdrContentPatch, SdrToHdrPatch};
 use kylver_tokens::{ThemeSnapshot, ThemeTone};
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use crate::host::{
-    DecorationPackSummary, DisplaysSnapshot, ExtensionSettingsDescriptor, InputConfigSnapshot,
-    NetworkSettingsSnapshot, NotificationsRuntimeStatus, PinnedItemSummary, PowerLockSnapshot,
-    ThemeCatalogEntry,
+    DecorationPackSummary, DisplaysSnapshot, ExtensionSettingsDescriptor, HdrSettingsSnapshot,
+    InputConfigSnapshot, NetworkSettingsSnapshot, NotificationsRuntimeStatus, PinnedItemSummary,
+    PowerLockSnapshot, ThemeCatalogEntry,
 };
 
 pub(super) mod audio;
@@ -21,6 +24,7 @@ pub(super) mod decorations;
 pub(super) mod displays;
 pub(super) mod extensions;
 mod fixtures;
+pub(super) mod hdr;
 pub(super) mod input;
 pub(super) mod keybinds;
 pub(super) mod maintenance;
@@ -46,6 +50,8 @@ struct InMemoryInner {
     notifications_status: NotificationsRuntimeStatus,
     input_config: InputConfigSnapshot,
     displays: DisplaysSnapshot,
+    hdr: HdrSettingsSnapshot,
+    hdr_session_overrides: BTreeMap<u64, (SdrToHdrPatch, HdrContentPatch)>,
     network: NetworkSettingsSnapshot,
     bluetooth: BluetoothSnapshot,
     audio: PipeWireSnapshot,
@@ -65,12 +71,18 @@ struct InMemoryInner {
     audio_test_sounds: u32,
     command_history_clears: u32,
     sync_reload_calls: u32,
+    hdr_reload_calls: u32,
     extension_reloads: Vec<String>,
     reset_defaults_calls: Vec<Option<String>>,
     editor_opens: Vec<EditorTarget>,
     sync_run_calls: Vec<(Option<String>, bool)>,
     sync_revert_calls: Vec<String>,
     sync_preview_calls: Vec<Option<String>>,
+    monitor_commands: Vec<MonitorCommand>,
+    hdr_commands: Vec<HdrCommand>,
+    fail_monitor_set_for: BTreeMap<String, String>,
+    fail_confirm_monitors: BTreeMap<String, String>,
+    fail_revert_monitors: BTreeMap<String, String>,
 }
 
 /// Deterministic in-memory [`super::KylverSettingsHost`] pre-populated with realistic fixtures for
@@ -195,5 +207,83 @@ impl InMemorySettingsHost {
     #[must_use]
     pub fn sync_reload_calls(&self) -> u32 {
         self.lock().sync_reload_calls
+    }
+
+    /// Returns how many times `hdr_reload` was called in tests.
+    #[must_use]
+    pub fn hdr_reload_calls(&self) -> u32 {
+        self.lock().hdr_reload_calls
+    }
+
+    /// Returns all [`MonitorCommand`]s dispatched through this host in order.
+    #[must_use]
+    pub fn recorded_monitor_commands(&self) -> Vec<MonitorCommand> {
+        self.lock().monitor_commands.clone()
+    }
+
+    /// Clears recorded [`MonitorCommand`] history.
+    pub fn clear_recorded_monitor_commands(&self) {
+        self.lock().monitor_commands.clear();
+    }
+
+    /// Returns all [`HdrCommand`]s dispatched through this host in order.
+    #[must_use]
+    pub fn recorded_hdr_commands(&self) -> Vec<HdrCommand> {
+        self.lock().hdr_commands.clone()
+    }
+
+    /// Mutates the in-memory [`DisplaysSnapshot`] directly to simulate external compositor events.
+    pub fn mutate_displays(&self, mutate: impl FnOnce(&mut DisplaysSnapshot)) {
+        mutate(&mut self.lock().displays);
+    }
+
+    /// Replaces open windows exposed via [`HdrSettingsSnapshot::open_windows`].
+    pub fn set_hdr_open_windows(&self, windows: Vec<WindowSummary>) {
+        self.lock().hdr.open_windows = windows;
+    }
+
+    /// Replaces an output entry in the in-memory displays fixture (or appends it if absent).
+    pub fn upsert_display_output(&self, output: OutputSummary) {
+        let mut g = self.lock();
+        if let Some(existing) = g
+            .displays
+            .outputs
+            .iter_mut()
+            .find(|o| o.name == output.name)
+        {
+            *existing = output;
+        } else {
+            g.displays.outputs.push(output);
+        }
+    }
+
+    /// Injects an error when `MonitorCommand::Set` targets `name`.
+    pub fn set_monitor_set_error(&self, name: &str, message: Option<String>) {
+        let mut g = self.lock();
+        if let Some(msg) = message {
+            g.fail_monitor_set_for.insert(name.to_owned(), msg);
+        } else {
+            g.fail_monitor_set_for.remove(name);
+        }
+    }
+
+    /// Injects an error when `confirm_monitor` targets `name`.
+    pub fn set_confirm_monitor_error(&self, name: &str, message: Option<String>) {
+        let mut g = self.lock();
+        if let Some(msg) = message {
+            g.fail_confirm_monitors.insert(name.to_owned(), msg);
+        } else {
+            g.fail_confirm_monitors.remove(name);
+        }
+    }
+
+    /// Injects an error when `revert_monitor` targets `name`.
+    pub fn set_revert_monitor_error(&self, name: &str, message: Option<String>) {
+        let mut g = self.lock();
+        if let Some(msg) = message {
+            g.fail_revert_monitors.insert(name.to_owned(), msg);
+        } else {
+            g.fail_revert_monitors.remove(name);
+        }
     }
 }

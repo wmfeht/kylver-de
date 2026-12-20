@@ -45,6 +45,8 @@ mod polling;
 mod startup;
 use events::{KeyboardKey, WindowEvent};
 use keyboard::{ModifierMask, XkbState};
+#[cfg(test)]
+pub(crate) use polling::should_poll_hdr_revert;
 pub use startup::run_wayland_settings;
 
 /// Maximum logical width or height accepted from compositor configures (matches server cap).
@@ -220,6 +222,7 @@ struct LoopData {
     held_key: Option<HeldKey>,
     last_frame_at: Instant,
     last_hardware_poll: Option<Instant>,
+    last_hdr_revert_poll: Option<Instant>,
     last_polled_page: Option<SettingsPage>,
     hardware_poll_token: Option<RegistrationToken>,
     hardware_poll_cadence: Option<Duration>,

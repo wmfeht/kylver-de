@@ -17,11 +17,12 @@ use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1
 
 use super::{
     ACTIVE_TICK, CpuPanelRuntime, IDLE_POLL_TICK, KeyRepeatInfo, KylverRuneSurfaceV1, LoopData,
-    MAX_SURFACE_DIMENSION, MISSING_COMPOSITOR_ERROR, SettingsPage, SettingsState, WaylandAppState,
-    wl_surface, xdg_surface, xdg_toplevel,
+    MAX_SURFACE_DIMENSION, MISSING_COMPOSITOR_ERROR, SettingsState, WaylandAppState, wl_surface,
+    xdg_surface, xdg_toplevel,
 };
 use crate::host::{KylverSettingsHost, LiveSettingsHost};
 use crate::instance::{FocusRequest, SingleInstanceServer};
+use crate::state::PageTarget;
 use crate::view::view;
 use crate::watcher::{ConfigChange, ConfigWatcher};
 use crate::{APP_ID, MIN_HEIGHT, MIN_WIDTH};
@@ -31,7 +32,7 @@ use crate::{APP_ID, MIN_HEIGHT, MIN_WIDTH};
 /// # Errors
 /// Returns an actionable error if connecting to Wayland fails or if the running compositor does
 /// not advertise `kylver_rune_surface_manager_v1`.
-pub fn run_wayland_settings(initial_page: SettingsPage) -> Result<()> {
+pub fn run_wayland_settings(initial_target: PageTarget) -> Result<()> {
     let conn = Connection::connect_to_env()
         .context("failed to connect to Wayland display (is WAYLAND_DISPLAY set?)")?;
     let mut event_queue: EventQueue<WaylandAppState> = conn.new_event_queue();
@@ -59,7 +60,7 @@ pub fn run_wayland_settings(initial_page: SettingsPage) -> Result<()> {
     let initial_w = wayland.pending_width.clamp(1, MAX_SURFACE_DIMENSION);
     let initial_h = wayland.pending_height.clamp(1, MAX_SURFACE_DIMENSION);
 
-    let runtime = create_runtime(initial_page, initial_w, initial_h, &rune_surface)?;
+    let runtime = create_runtime(initial_target, initial_w, initial_h, &rune_surface)?;
     let (_instance_guard, instance_rx) = start_instance_server();
     let (_watcher_guard, watcher_rx) = start_watcher();
     let mut event_loop: EventLoop<'static, LoopData> =
@@ -87,6 +88,7 @@ pub fn run_wayland_settings(initial_page: SettingsPage) -> Result<()> {
         held_key: None,
         last_frame_at: Instant::now(),
         last_hardware_poll: None,
+        last_hdr_revert_poll: None,
         last_polled_page: None,
         hardware_poll_token: None,
         hardware_poll_cadence: None,
@@ -182,7 +184,7 @@ fn create_window(wayland: &WaylandAppState, qh: &QueueHandle<WaylandAppState>) -
 }
 
 fn create_runtime(
-    initial_page: SettingsPage,
+    initial_target: PageTarget,
     initial_w: u32,
     initial_h: u32,
     rune_surface: &KylverRuneSurfaceV1,
@@ -190,7 +192,7 @@ fn create_runtime(
     // Initialize fonts, live host, SettingsState, and GPU-free CpuPanelRuntime.
     let fonts = shell_fonts();
     let host: Arc<dyn KylverSettingsHost> = Arc::new(LiveSettingsHost::new(Some(fonts)));
-    let state = SettingsState::new(host, initial_page);
+    let state = SettingsState::new(host, initial_target);
     let initial_families = state.look.families.clone();
 
     let mut runtime = CpuPanelRuntime::new(

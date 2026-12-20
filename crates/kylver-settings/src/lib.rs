@@ -33,8 +33,8 @@ pub use controls::{
 };
 pub use host::{
     BASE_FONT_SIZE_STOPS, DecorationPackSummary, DisplaysSnapshot, ExtensionHealth,
-    ExtensionSettingsDescriptor, InMemorySettingsHost, InputConfigSnapshot, KeybindEntry,
-    KylverSettingsHost, LiveSettingsHost, LuauConfigEntry, NetworkSettingsSnapshot,
+    ExtensionSettingsDescriptor, HdrSettingsSnapshot, InMemorySettingsHost, InputConfigSnapshot,
+    KeybindEntry, KylverSettingsHost, LiveSettingsHost, LuauConfigEntry, NetworkSettingsSnapshot,
     NightLightSettings, NotificationsRuntimeStatus, PinnedItemSummary, PowerLockSnapshot,
     SavedNetworkProfile, SettingsDiagnostics, ThemeCatalogEntry, copy_theme_file_on_edit,
     default_bar_layout, discover_cursor_themes, discover_cursor_themes_in,
@@ -50,7 +50,8 @@ pub use pages::bar::{
 pub use schema_form::SchemaFormTarget;
 pub use state::{
     DISPLAY_REVERT_TIMEOUT_SECS, DisplayRevertPending, NAV_ENTRIES, NAV_GROUPS, NavEntry, NavGroup,
-    NavSection, SettingsPage, SettingsState, ThemeFilter, key_event_to_chord,
+    NavSection, PageTarget, SettingsPage, SettingsState, ThemeFilter, key_event_to_chord,
+    parse_page_target,
 };
 pub use view::view;
 pub use watcher::{ConfigChange, ConfigWatcher, classify_path};
@@ -59,14 +60,15 @@ pub use wayland_app::{
     run_wayland_settings,
 };
 
-/// Launches the standalone GPU-free Kylver Settings window, optionally targeting `initial_page`.
+/// Launches the standalone GPU-free Kylver Settings window, optionally targeting a page or
+/// deep-link (`page#section[:connector]`).
 ///
 /// # Errors
 /// Returns an error if connecting to the Kylver Wayland compositor fails or the event loop exits
 /// with an error.
-pub fn run_settings(initial_page: Option<&str>) -> anyhow::Result<()> {
-    let page = initial_page
-        .and_then(SettingsPage::parse)
-        .unwrap_or(SettingsPage::Appearance);
-    run_wayland_settings(page)
+pub fn run_settings(initial_target: Option<&str>) -> anyhow::Result<()> {
+    let target = initial_target
+        .and_then(parse_page_target)
+        .unwrap_or_default();
+    run_wayland_settings(target)
 }

@@ -22,6 +22,11 @@ use crate::host::NightLightSettings;
 use crate::state::{DisplayRevertPending, SettingsState};
 
 mod arrangement;
+mod hdr;
+mod hdr_capture;
+mod hdr_mapping;
+mod hdr_window_drawers;
+mod hdr_windows;
 mod lighting;
 mod selected;
 
@@ -36,7 +41,7 @@ pub use selected::{
 };
 
 /// Searchable keywords for global settings search across the Displays & Color page.
-pub const SEARCH_KEYWORDS: &str = "displays display monitors monitor arrangement position align snap left right top center resolution refresh rate hz high refresh 120hz 144hz 240hz vrr variable refresh rate adaptive sync freesync gsync scale scaling rotation transform orientation mirror duplicate tearing screen tearing async page flip vsync low latency gaming brightness backlight ddc internal external night light color temperature kelvin warm amber schedule sunset sunrise custom manual ctm";
+pub const SEARCH_KEYWORDS: &str = "displays display monitors monitor arrangement position align snap left right top center resolution refresh rate hz high refresh 120hz 144hz 240hz vrr variable refresh rate adaptive sync freesync gsync scale scaling rotation transform orientation mirror duplicate tearing screen tearing async page flip vsync low latency gaming brightness backlight ddc internal external night light color temperature kelvin warm amber schedule sunset sunrise custom manual ctm hdr high dynamic range pq st2084 bt2020 10-bit sdr white nits gamma 2.2 2.4 eotf tone mapping bt2390 inverse tone map autohdr peak luminance calibration per-window screenshot streaming recording discord";
 
 const SLIDER_PREVIEW_WIDTH: f32 = 176.0;
 
@@ -135,6 +140,29 @@ fn append_sections(
         "NIGHT LIGHT & COLOR TEMPERATURE",
         night_light_section(state, look, &matches),
     );
+    if let Some(sel) = selected {
+        sections.append_keyed(
+            "displays-hdr-section",
+            "HDR OUTPUT & CALIBRATION",
+            hdr::calibration_section(state, sel, &matches_display, menu_layer),
+        );
+        sections.append(
+            "DEFAULT SDR \u{2192} HDR MAPPING",
+            hdr::sdr_mapping_section(state, sel, &matches_display),
+        );
+        sections.append(
+            "DEFAULT HDR CONTENT OUTPUT",
+            hdr::hdr_content_section(state, sel, &matches_display),
+        );
+    }
+    sections.append(
+        "HDR CAPTURE & STREAMING",
+        hdr::capture_section(state, &matches),
+    );
+    sections.append(
+        "PER-WINDOW HDR PROFILES",
+        hdr_windows::windows_section(state, &matches, menu_layer),
+    );
 }
 
 struct DisplaySections<'a> {
@@ -147,6 +175,15 @@ impl DisplaySections<'_> {
     fn append(&mut self, title: &str, card: Option<El>) {
         if let Some(card) = card {
             self.out.push(section_heading(self.look, title, self.first));
+            self.first = false;
+            self.out.push(card);
+        }
+    }
+
+    fn append_keyed(&mut self, heading_key: &str, title: &str, card: Option<El>) {
+        if let Some(card) = card {
+            self.out
+                .push(section_heading(self.look, title, self.first).key(heading_key.to_owned()));
             self.first = false;
             self.out.push(card);
         }
@@ -374,5 +411,7 @@ fn disabled_slider_preview(look: &KylverLook, value: f64, range: Range, unit: &s
         )
 }
 
+#[cfg(test)]
+mod hdr_tests;
 #[cfg(test)]
 mod tests;
