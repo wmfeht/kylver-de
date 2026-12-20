@@ -4,6 +4,7 @@
 // Track protocol XML files so Cargo automatically regenerates `wayland-scanner` bindings on edits.
 const _: &[u8] = include_bytes!("../../../protocols/kylver-shell-v1.xml");
 const _: &[u8] = include_bytes!("../../../protocols/kylver-rune-surface-v1.xml");
+#[cfg(feature = "server")]
 const _: &[u8] = include_bytes!("../../../protocols/frog-color-management-v1.xml");
 
 /// Splits a 64-bit identifier into `(low, high)` 32-bit unsigned halves for Wayland wire requests.

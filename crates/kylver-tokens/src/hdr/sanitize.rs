@@ -34,6 +34,118 @@ impl fmt::Display for HdrSanitizeWarning {
     }
 }
 
+macro_rules! for_sdr_f32_fields {
+    ($cb:ident, $($args:tt)*) => {
+        $cb!($($args)*, sdr_white_nits, DEFAULT_SDR_WHITE_NITS, MIN_SDR_WHITE_NITS, MAX_SDR_WHITE_NITS);
+        $cb!($($args)*, black_level_offset, 0.0, MIN_BLACK_LEVEL_OFFSET, MAX_BLACK_LEVEL_OFFSET);
+        $cb!($($args)*, contrast, 1.0, MIN_SDR_CONTRAST, MAX_SDR_CONTRAST);
+        $cb!($($args)*, saturation, 1.0, MIN_SATURATION, MAX_SATURATION);
+        $cb!($($args)*, gamut_expansion, DEFAULT_GAMUT_EXPANSION, 0.0, 1.0);
+        $cb!($($args)*, itm_peak_nits, DEFAULT_ITM_PEAK_NITS, MIN_SDR_WHITE_NITS, MAX_HDR_PEAK_NITS);
+        $cb!($($args)*, itm_knee, DEFAULT_ROLLOFF_KNEE, MIN_ROLLOFF_KNEE, MAX_ROLLOFF_KNEE);
+        $cb!($($args)*, itm_strength, DEFAULT_ITM_STRENGTH, 0.0, 1.0);
+    };
+}
+
+macro_rules! for_hdr_f32_fields {
+    ($cb:ident, $($args:tt)*) => {
+        $cb!($($args)*, exposure_ev, 0.0, MIN_EXPOSURE_EV, MAX_EXPOSURE_EV);
+        $cb!($($args)*, rolloff_knee, DEFAULT_ROLLOFF_KNEE, MIN_ROLLOFF_KNEE, MAX_ROLLOFF_KNEE);
+        $cb!($($args)*, midtone_gamma, 1.0, MIN_MIDTONE_GAMMA, MAX_MIDTONE_GAMMA);
+        $cb!($($args)*, black_level_offset, 0.0, MIN_BLACK_LEVEL_OFFSET, MAX_BLACK_LEVEL_OFFSET);
+        $cb!($($args)*, saturation, 1.0, MIN_SATURATION, MAX_SATURATION);
+    };
+}
+
+macro_rules! for_hdr_clearable_fields {
+    ($cb:ident, $($args:tt)*) => {
+        $cb!($($args)*, target_peak_nits, MIN_HDR_PEAK_NITS, MAX_HDR_PEAK_NITS);
+        $cb!($($args)*, source_max_nits_override, MIN_HDR_PEAK_NITS, MAX_HDR_PEAK_NITS);
+    };
+}
+
+macro_rules! for_output_clearable_fields {
+    ($cb:ident, $($args:tt)*) => {
+        $cb!($($args)*, peak_luminance_nits, MIN_HDR_PEAK_NITS, MAX_HDR_PEAK_NITS);
+        $cb!($($args)*, max_frame_avg_luminance_nits, MIN_MAX_FALL_NITS, MAX_MAX_FALL_NITS);
+        $cb!($($args)*, min_luminance_nits, MIN_DISPLAY_MIN_NITS, MAX_DISPLAY_MIN_NITS);
+        $cb!($($args)*, output_max_nits_clamp, MIN_HDR_PEAK_NITS, MAX_HDR_PEAK_NITS);
+    };
+}
+
+macro_rules! for_output_f32_fields {
+    ($cb:ident, $($args:tt)*) => {
+        $cb!($($args)*, global_hdr_luminance_scale, 1.0, MIN_GLOBAL_HDR_SCALE, MAX_GLOBAL_HDR_SCALE);
+        $cb!($($args)*, desktop_sdr_white_nits, DEFAULT_SDR_WHITE_NITS, MIN_DESKTOP_SDR_WHITE_NITS, MAX_DESKTOP_SDR_WHITE_NITS);
+    };
+}
+
+macro_rules! check_opt_f32_step {
+    ($patch:expr, $field:ident, $_default:expr, $min:expr, $max:expr) => {
+        check_opt_f32(stringify!($field), $patch.$field, $min, $max)?;
+    };
+}
+
+macro_rules! check_opt_clearable_step {
+    ($patch:expr, $field:ident, $min:expr, $max:expr) => {
+        check_opt_clearable(stringify!($field), $patch.$field, $min, $max)?;
+    };
+}
+
+macro_rules! sanitize_f32_step {
+    ($cfg:expr, $prefix:expr, $warnings:expr, $field:ident, $default:expr, $min:expr, $max:expr) => {
+        sanitize_f32(
+            &mut $cfg.$field,
+            $default,
+            $min,
+            $max,
+            $prefix,
+            stringify!($field),
+            $warnings,
+        );
+    };
+}
+
+macro_rules! sanitize_opt_f32_step {
+    ($patch:expr, $prefix:expr, $warnings:expr, $field:ident, $default:expr, $min:expr, $max:expr) => {
+        sanitize_opt_f32(
+            &mut $patch.$field,
+            $default,
+            $min,
+            $max,
+            $prefix,
+            stringify!($field),
+            $warnings,
+        );
+    };
+}
+
+macro_rules! sanitize_clearable_step {
+    ($cfg:expr, $prefix:expr, $warnings:expr, $field:ident, $min:expr, $max:expr) => {
+        sanitize_clearable(
+            &mut $cfg.$field,
+            $min,
+            $max,
+            $prefix,
+            stringify!($field),
+            $warnings,
+        );
+    };
+}
+
+macro_rules! sanitize_opt_clearable_step {
+    ($patch:expr, $prefix:expr, $warnings:expr, $field:ident, $min:expr, $max:expr) => {
+        sanitize_opt_clearable(
+            &mut $patch.$field,
+            $min,
+            $max,
+            $prefix,
+            stringify!($field),
+            $warnings,
+        );
+    };
+}
+
 /// Validates an [`SdrToHdrPatch`] received over IPC or CLI, rejecting non-finite or out-of-range
 /// floats immediately.
 ///
@@ -41,47 +153,10 @@ impl fmt::Display for HdrSanitizeWarning {
 /// Returns a human-readable validation error string if any supplied float is `NaN`, `±Inf`, or
 /// outside its allowed range.
 pub fn validate_sdr_patch(patch: &SdrToHdrPatch) -> Result<(), String> {
-    check_opt_f32(
-        "sdr_white_nits",
-        patch.sdr_white_nits,
-        MIN_SDR_WHITE_NITS,
-        MAX_SDR_WHITE_NITS,
-    )?;
     if let Some(SdrEotfMode::Custom { gamma }) = patch.eotf {
         check_f32("eotf.gamma", gamma, MIN_CUSTOM_GAMMA, MAX_CUSTOM_GAMMA)?;
     }
-    check_opt_f32(
-        "black_level_offset",
-        patch.black_level_offset,
-        MIN_BLACK_LEVEL_OFFSET,
-        MAX_BLACK_LEVEL_OFFSET,
-    )?;
-    check_opt_f32(
-        "contrast",
-        patch.contrast,
-        MIN_SDR_CONTRAST,
-        MAX_SDR_CONTRAST,
-    )?;
-    check_opt_f32(
-        "saturation",
-        patch.saturation,
-        MIN_SATURATION,
-        MAX_SATURATION,
-    )?;
-    check_opt_f32("gamut_expansion", patch.gamut_expansion, 0.0, 1.0)?;
-    check_opt_f32(
-        "itm_peak_nits",
-        patch.itm_peak_nits,
-        MIN_SDR_WHITE_NITS,
-        MAX_HDR_PEAK_NITS,
-    )?;
-    check_opt_f32(
-        "itm_knee",
-        patch.itm_knee,
-        MIN_ROLLOFF_KNEE,
-        MAX_ROLLOFF_KNEE,
-    )?;
-    check_opt_f32("itm_strength", patch.itm_strength, 0.0, 1.0)?;
+    for_sdr_f32_fields!(check_opt_f32_step, patch);
     Ok(())
 }
 
@@ -91,48 +166,8 @@ pub fn validate_sdr_patch(patch: &SdrToHdrPatch) -> Result<(), String> {
 /// Returns a human-readable validation error string if any supplied float is `NaN`, `±Inf`, or
 /// outside its allowed range.
 pub fn validate_hdr_patch(patch: &HdrContentPatch) -> Result<(), String> {
-    check_opt_f32(
-        "exposure_ev",
-        patch.exposure_ev,
-        MIN_EXPOSURE_EV,
-        MAX_EXPOSURE_EV,
-    )?;
-    check_opt_clearable(
-        "target_peak_nits",
-        patch.target_peak_nits,
-        MIN_HDR_PEAK_NITS,
-        MAX_HDR_PEAK_NITS,
-    )?;
-    check_opt_f32(
-        "rolloff_knee",
-        patch.rolloff_knee,
-        MIN_ROLLOFF_KNEE,
-        MAX_ROLLOFF_KNEE,
-    )?;
-    check_opt_f32(
-        "midtone_gamma",
-        patch.midtone_gamma,
-        MIN_MIDTONE_GAMMA,
-        MAX_MIDTONE_GAMMA,
-    )?;
-    check_opt_f32(
-        "black_level_offset",
-        patch.black_level_offset,
-        MIN_BLACK_LEVEL_OFFSET,
-        MAX_BLACK_LEVEL_OFFSET,
-    )?;
-    check_opt_f32(
-        "saturation",
-        patch.saturation,
-        MIN_SATURATION,
-        MAX_SATURATION,
-    )?;
-    check_opt_clearable(
-        "source_max_nits_override",
-        patch.source_max_nits_override,
-        MIN_HDR_PEAK_NITS,
-        MAX_HDR_PEAK_NITS,
-    )?;
+    for_hdr_f32_fields!(check_opt_f32_step, patch);
+    for_hdr_clearable_fields!(check_opt_clearable_step, patch);
     Ok(())
 }
 
@@ -142,42 +177,8 @@ pub fn validate_hdr_patch(patch: &HdrContentPatch) -> Result<(), String> {
 /// Returns a human-readable validation error string if any supplied float or nested patch is
 /// invalid.
 pub fn validate_output_patch(patch: &OutputHdrPatch) -> Result<(), String> {
-    check_opt_clearable(
-        "peak_luminance_nits",
-        patch.peak_luminance_nits,
-        MIN_HDR_PEAK_NITS,
-        MAX_HDR_PEAK_NITS,
-    )?;
-    check_opt_clearable(
-        "max_frame_avg_luminance_nits",
-        patch.max_frame_avg_luminance_nits,
-        MIN_MAX_FALL_NITS,
-        MAX_MAX_FALL_NITS,
-    )?;
-    check_opt_clearable(
-        "min_luminance_nits",
-        patch.min_luminance_nits,
-        MIN_DISPLAY_MIN_NITS,
-        MAX_DISPLAY_MIN_NITS,
-    )?;
-    check_opt_clearable(
-        "output_max_nits_clamp",
-        patch.output_max_nits_clamp,
-        MIN_HDR_PEAK_NITS,
-        MAX_HDR_PEAK_NITS,
-    )?;
-    check_opt_f32(
-        "global_hdr_luminance_scale",
-        patch.global_hdr_luminance_scale,
-        MIN_GLOBAL_HDR_SCALE,
-        MAX_GLOBAL_HDR_SCALE,
-    )?;
-    check_opt_f32(
-        "desktop_sdr_white_nits",
-        patch.desktop_sdr_white_nits,
-        MIN_DESKTOP_SDR_WHITE_NITS,
-        MAX_DESKTOP_SDR_WHITE_NITS,
-    )?;
+    for_output_clearable_fields!(check_opt_clearable_step, patch);
+    for_output_f32_fields!(check_opt_f32_step, patch);
     if let Some(ref sdr) = patch.sdr_defaults {
         validate_sdr_patch(sdr)?;
     }
@@ -240,9 +241,10 @@ pub fn sanitize_config_file(cfg: &mut HdrConfigFile) -> Vec<HdrSanitizeWarning> 
         sanitize_output_config(output, &prefix, &mut warnings);
     }
     for (idx, rule) in cfg.window_rules.iter_mut().enumerate() {
-        let prefix = format!("window_rules[{idx}]");
-        sanitize_sdr_patch(&mut rule.sdr, &format!("{prefix}.sdr"), &mut warnings);
-        sanitize_hdr_patch(&mut rule.hdr, &format!("{prefix}.hdr"), &mut warnings);
+        let sdr_prefix = format!("window_rules[{idx}].sdr");
+        let hdr_prefix = format!("window_rules[{idx}].hdr");
+        sanitize_sdr_patch(&mut rule.sdr, &sdr_prefix, &mut warnings);
+        sanitize_hdr_patch(&mut rule.hdr, &hdr_prefix, &mut warnings);
         // Tombstones are strictly in-memory Tier 3 state and never belong on disk.
         rule.sdr.clear_fields.clear();
         rule.hdr.clear_fields.clear();
@@ -256,80 +258,18 @@ pub fn sanitize_sdr_config(
     prefix: &str,
     warnings: &mut Vec<HdrSanitizeWarning>,
 ) {
-    sanitize_f32(
-        &mut cfg.sdr_white_nits,
-        DEFAULT_SDR_WHITE_NITS,
-        MIN_SDR_WHITE_NITS,
-        MAX_SDR_WHITE_NITS,
-        &format!("{prefix}.sdr_white_nits"),
-        warnings,
-    );
     if let SdrEotfMode::Custom { ref mut gamma } = cfg.eotf {
         sanitize_f32(
             gamma,
             DEFAULT_CUSTOM_GAMMA,
             MIN_CUSTOM_GAMMA,
             MAX_CUSTOM_GAMMA,
-            &format!("{prefix}.eotf.gamma"),
+            prefix,
+            "eotf.gamma",
             warnings,
         );
     }
-    sanitize_f32(
-        &mut cfg.black_level_offset,
-        0.0,
-        MIN_BLACK_LEVEL_OFFSET,
-        MAX_BLACK_LEVEL_OFFSET,
-        &format!("{prefix}.black_level_offset"),
-        warnings,
-    );
-    sanitize_f32(
-        &mut cfg.contrast,
-        1.0,
-        MIN_SDR_CONTRAST,
-        MAX_SDR_CONTRAST,
-        &format!("{prefix}.contrast"),
-        warnings,
-    );
-    sanitize_f32(
-        &mut cfg.saturation,
-        1.0,
-        MIN_SATURATION,
-        MAX_SATURATION,
-        &format!("{prefix}.saturation"),
-        warnings,
-    );
-    sanitize_f32(
-        &mut cfg.gamut_expansion,
-        DEFAULT_GAMUT_EXPANSION,
-        0.0,
-        1.0,
-        &format!("{prefix}.gamut_expansion"),
-        warnings,
-    );
-    sanitize_f32(
-        &mut cfg.itm_peak_nits,
-        DEFAULT_ITM_PEAK_NITS,
-        MIN_SDR_WHITE_NITS,
-        MAX_HDR_PEAK_NITS,
-        &format!("{prefix}.itm_peak_nits"),
-        warnings,
-    );
-    sanitize_f32(
-        &mut cfg.itm_knee,
-        DEFAULT_ROLLOFF_KNEE,
-        MIN_ROLLOFF_KNEE,
-        MAX_ROLLOFF_KNEE,
-        &format!("{prefix}.itm_knee"),
-        warnings,
-    );
-    sanitize_f32(
-        &mut cfg.itm_strength,
-        DEFAULT_ITM_STRENGTH,
-        0.0,
-        1.0,
-        &format!("{prefix}.itm_strength"),
-        warnings,
-    );
+    for_sdr_f32_fields!(sanitize_f32_step, cfg, prefix, warnings);
 }
 
 /// Leniently sanitizes a resolved [`HdrContentConfig`] in place.
@@ -338,60 +278,8 @@ pub fn sanitize_hdr_config(
     prefix: &str,
     warnings: &mut Vec<HdrSanitizeWarning>,
 ) {
-    sanitize_f32(
-        &mut cfg.exposure_ev,
-        0.0,
-        MIN_EXPOSURE_EV,
-        MAX_EXPOSURE_EV,
-        &format!("{prefix}.exposure_ev"),
-        warnings,
-    );
-    sanitize_clearable(
-        &mut cfg.target_peak_nits,
-        MIN_HDR_PEAK_NITS,
-        MAX_HDR_PEAK_NITS,
-        &format!("{prefix}.target_peak_nits"),
-        warnings,
-    );
-    sanitize_f32(
-        &mut cfg.rolloff_knee,
-        DEFAULT_ROLLOFF_KNEE,
-        MIN_ROLLOFF_KNEE,
-        MAX_ROLLOFF_KNEE,
-        &format!("{prefix}.rolloff_knee"),
-        warnings,
-    );
-    sanitize_f32(
-        &mut cfg.midtone_gamma,
-        1.0,
-        MIN_MIDTONE_GAMMA,
-        MAX_MIDTONE_GAMMA,
-        &format!("{prefix}.midtone_gamma"),
-        warnings,
-    );
-    sanitize_f32(
-        &mut cfg.black_level_offset,
-        0.0,
-        MIN_BLACK_LEVEL_OFFSET,
-        MAX_BLACK_LEVEL_OFFSET,
-        &format!("{prefix}.black_level_offset"),
-        warnings,
-    );
-    sanitize_f32(
-        &mut cfg.saturation,
-        1.0,
-        MIN_SATURATION,
-        MAX_SATURATION,
-        &format!("{prefix}.saturation"),
-        warnings,
-    );
-    sanitize_clearable(
-        &mut cfg.source_max_nits_override,
-        MIN_HDR_PEAK_NITS,
-        MAX_HDR_PEAK_NITS,
-        &format!("{prefix}.source_max_nits_override"),
-        warnings,
-    );
+    for_hdr_f32_fields!(sanitize_f32_step, cfg, prefix, warnings);
+    for_hdr_clearable_fields!(sanitize_clearable_step, cfg, prefix, warnings);
 }
 
 /// Leniently sanitizes an [`OutputHdrConfig`] in place.
@@ -400,60 +288,12 @@ pub fn sanitize_output_config(
     prefix: &str,
     warnings: &mut Vec<HdrSanitizeWarning>,
 ) {
-    sanitize_clearable(
-        &mut cfg.peak_luminance_nits,
-        MIN_HDR_PEAK_NITS,
-        MAX_HDR_PEAK_NITS,
-        &format!("{prefix}.peak_luminance_nits"),
-        warnings,
-    );
-    sanitize_clearable(
-        &mut cfg.max_frame_avg_luminance_nits,
-        MIN_MAX_FALL_NITS,
-        MAX_MAX_FALL_NITS,
-        &format!("{prefix}.max_frame_avg_luminance_nits"),
-        warnings,
-    );
-    sanitize_clearable(
-        &mut cfg.min_luminance_nits,
-        MIN_DISPLAY_MIN_NITS,
-        MAX_DISPLAY_MIN_NITS,
-        &format!("{prefix}.min_luminance_nits"),
-        warnings,
-    );
-    sanitize_clearable(
-        &mut cfg.output_max_nits_clamp,
-        MIN_HDR_PEAK_NITS,
-        MAX_HDR_PEAK_NITS,
-        &format!("{prefix}.output_max_nits_clamp"),
-        warnings,
-    );
-    sanitize_f32(
-        &mut cfg.global_hdr_luminance_scale,
-        1.0,
-        MIN_GLOBAL_HDR_SCALE,
-        MAX_GLOBAL_HDR_SCALE,
-        &format!("{prefix}.global_hdr_luminance_scale"),
-        warnings,
-    );
-    sanitize_f32(
-        &mut cfg.desktop_sdr_white_nits,
-        DEFAULT_SDR_WHITE_NITS,
-        MIN_DESKTOP_SDR_WHITE_NITS,
-        MAX_DESKTOP_SDR_WHITE_NITS,
-        &format!("{prefix}.desktop_sdr_white_nits"),
-        warnings,
-    );
-    sanitize_sdr_patch(
-        &mut cfg.sdr_defaults,
-        &format!("{prefix}.sdr_defaults"),
-        warnings,
-    );
-    sanitize_hdr_patch(
-        &mut cfg.hdr_defaults,
-        &format!("{prefix}.hdr_defaults"),
-        warnings,
-    );
+    for_output_clearable_fields!(sanitize_clearable_step, cfg, prefix, warnings);
+    for_output_f32_fields!(sanitize_f32_step, cfg, prefix, warnings);
+    let sdr_prefix = format!("{prefix}.sdr_defaults");
+    let hdr_prefix = format!("{prefix}.hdr_defaults");
+    sanitize_sdr_patch(&mut cfg.sdr_defaults, &sdr_prefix, warnings);
+    sanitize_hdr_patch(&mut cfg.hdr_defaults, &hdr_prefix, warnings);
     cfg.sdr_defaults.clear_fields.clear();
     cfg.hdr_defaults.clear_fields.clear();
 }
@@ -468,7 +308,8 @@ pub fn sanitize_capture_config(
         &mut cfg.sdr_tonemap_white_nits,
         MIN_DESKTOP_SDR_WHITE_NITS,
         MAX_DESKTOP_SDR_WHITE_NITS,
-        &format!("{prefix}.sdr_tonemap_white_nits"),
+        prefix,
+        "sdr_tonemap_white_nits",
         warnings,
     );
 }
@@ -479,80 +320,18 @@ pub fn sanitize_sdr_patch(
     prefix: &str,
     warnings: &mut Vec<HdrSanitizeWarning>,
 ) {
-    sanitize_opt_f32(
-        &mut patch.sdr_white_nits,
-        DEFAULT_SDR_WHITE_NITS,
-        MIN_SDR_WHITE_NITS,
-        MAX_SDR_WHITE_NITS,
-        &format!("{prefix}.sdr_white_nits"),
-        warnings,
-    );
     if let Some(SdrEotfMode::Custom { ref mut gamma }) = patch.eotf {
         sanitize_f32(
             gamma,
             DEFAULT_CUSTOM_GAMMA,
             MIN_CUSTOM_GAMMA,
             MAX_CUSTOM_GAMMA,
-            &format!("{prefix}.eotf.gamma"),
+            prefix,
+            "eotf.gamma",
             warnings,
         );
     }
-    sanitize_opt_f32(
-        &mut patch.black_level_offset,
-        0.0,
-        MIN_BLACK_LEVEL_OFFSET,
-        MAX_BLACK_LEVEL_OFFSET,
-        &format!("{prefix}.black_level_offset"),
-        warnings,
-    );
-    sanitize_opt_f32(
-        &mut patch.contrast,
-        1.0,
-        MIN_SDR_CONTRAST,
-        MAX_SDR_CONTRAST,
-        &format!("{prefix}.contrast"),
-        warnings,
-    );
-    sanitize_opt_f32(
-        &mut patch.saturation,
-        1.0,
-        MIN_SATURATION,
-        MAX_SATURATION,
-        &format!("{prefix}.saturation"),
-        warnings,
-    );
-    sanitize_opt_f32(
-        &mut patch.gamut_expansion,
-        DEFAULT_GAMUT_EXPANSION,
-        0.0,
-        1.0,
-        &format!("{prefix}.gamut_expansion"),
-        warnings,
-    );
-    sanitize_opt_f32(
-        &mut patch.itm_peak_nits,
-        DEFAULT_ITM_PEAK_NITS,
-        MIN_SDR_WHITE_NITS,
-        MAX_HDR_PEAK_NITS,
-        &format!("{prefix}.itm_peak_nits"),
-        warnings,
-    );
-    sanitize_opt_f32(
-        &mut patch.itm_knee,
-        DEFAULT_ROLLOFF_KNEE,
-        MIN_ROLLOFF_KNEE,
-        MAX_ROLLOFF_KNEE,
-        &format!("{prefix}.itm_knee"),
-        warnings,
-    );
-    sanitize_opt_f32(
-        &mut patch.itm_strength,
-        DEFAULT_ITM_STRENGTH,
-        0.0,
-        1.0,
-        &format!("{prefix}.itm_strength"),
-        warnings,
-    );
+    for_sdr_f32_fields!(sanitize_opt_f32_step, patch, prefix, warnings);
 }
 
 /// Leniently sanitizes an [`HdrContentPatch`] in place.
@@ -561,60 +340,8 @@ pub fn sanitize_hdr_patch(
     prefix: &str,
     warnings: &mut Vec<HdrSanitizeWarning>,
 ) {
-    sanitize_opt_f32(
-        &mut patch.exposure_ev,
-        0.0,
-        MIN_EXPOSURE_EV,
-        MAX_EXPOSURE_EV,
-        &format!("{prefix}.exposure_ev"),
-        warnings,
-    );
-    sanitize_opt_clearable(
-        &mut patch.target_peak_nits,
-        MIN_HDR_PEAK_NITS,
-        MAX_HDR_PEAK_NITS,
-        &format!("{prefix}.target_peak_nits"),
-        warnings,
-    );
-    sanitize_opt_f32(
-        &mut patch.rolloff_knee,
-        DEFAULT_ROLLOFF_KNEE,
-        MIN_ROLLOFF_KNEE,
-        MAX_ROLLOFF_KNEE,
-        &format!("{prefix}.rolloff_knee"),
-        warnings,
-    );
-    sanitize_opt_f32(
-        &mut patch.midtone_gamma,
-        1.0,
-        MIN_MIDTONE_GAMMA,
-        MAX_MIDTONE_GAMMA,
-        &format!("{prefix}.midtone_gamma"),
-        warnings,
-    );
-    sanitize_opt_f32(
-        &mut patch.black_level_offset,
-        0.0,
-        MIN_BLACK_LEVEL_OFFSET,
-        MAX_BLACK_LEVEL_OFFSET,
-        &format!("{prefix}.black_level_offset"),
-        warnings,
-    );
-    sanitize_opt_f32(
-        &mut patch.saturation,
-        1.0,
-        MIN_SATURATION,
-        MAX_SATURATION,
-        &format!("{prefix}.saturation"),
-        warnings,
-    );
-    sanitize_opt_clearable(
-        &mut patch.source_max_nits_override,
-        MIN_HDR_PEAK_NITS,
-        MAX_HDR_PEAK_NITS,
-        &format!("{prefix}.source_max_nits_override"),
-        warnings,
-    );
+    for_hdr_f32_fields!(sanitize_opt_f32_step, patch, prefix, warnings);
+    for_hdr_clearable_fields!(sanitize_opt_clearable_step, patch, prefix, warnings);
 }
 
 fn check_f32(field: &str, value: f32, min: f32, max: f32) -> Result<(), String> {
@@ -651,19 +378,20 @@ fn sanitize_f32(
     default: f32,
     min: f32,
     max: f32,
-    field: &str,
+    prefix: &str,
+    name: &str,
     warnings: &mut Vec<HdrSanitizeWarning>,
 ) {
     if !slot.is_finite() {
         warnings.push(HdrSanitizeWarning {
-            field: field.to_owned(),
+            field: format!("{prefix}.{name}"),
             message: format!("non-finite value {} replaced with default {default}", *slot),
         });
         *slot = default;
     } else if *slot < min || *slot > max {
         let clamped = slot.clamp(min, max);
         warnings.push(HdrSanitizeWarning {
-            field: field.to_owned(),
+            field: format!("{prefix}.{name}"),
             message: format!("value {} clamped to {clamped} ({min}..={max})", *slot),
         });
         *slot = clamped;
@@ -675,11 +403,12 @@ fn sanitize_opt_f32(
     default: f32,
     min: f32,
     max: f32,
-    field: &str,
+    prefix: &str,
+    name: &str,
     warnings: &mut Vec<HdrSanitizeWarning>,
 ) {
     if let Some(val) = slot {
-        sanitize_f32(val, default, min, max, field, warnings);
+        sanitize_f32(val, default, min, max, prefix, name, warnings);
     }
 }
 
@@ -687,20 +416,21 @@ fn sanitize_clearable(
     slot: &mut ClearableF32,
     min: f32,
     max: f32,
-    field: &str,
+    prefix: &str,
+    name: &str,
     warnings: &mut Vec<HdrSanitizeWarning>,
 ) {
     if let ClearableF32::Value(val) = *slot {
         if !val.is_finite() {
             warnings.push(HdrSanitizeWarning {
-                field: field.to_owned(),
+                field: format!("{prefix}.{name}"),
                 message: format!("non-finite value {val} reset to \"auto\""),
             });
             *slot = ClearableF32::Auto;
         } else if val < min || val > max {
             let clamped = val.clamp(min, max);
             warnings.push(HdrSanitizeWarning {
-                field: field.to_owned(),
+                field: format!("{prefix}.{name}"),
                 message: format!("value {val} clamped to {clamped} ({min}..={max})"),
             });
             *slot = ClearableF32::Value(clamped);
@@ -712,10 +442,11 @@ fn sanitize_opt_clearable(
     slot: &mut Option<ClearableF32>,
     min: f32,
     max: f32,
-    field: &str,
+    prefix: &str,
+    name: &str,
     warnings: &mut Vec<HdrSanitizeWarning>,
 ) {
     if let Some(val) = slot {
-        sanitize_clearable(val, min, max, field, warnings);
+        sanitize_clearable(val, min, max, prefix, name, warnings);
     }
 }

@@ -261,3 +261,72 @@ fn builtin_presets_cover_all_five_slugs_and_pass_validation() {
     assert!(hdr_preset_by_slug("CINEMA").is_some());
     assert!(hdr_preset_by_slug("unknown").is_none());
 }
+
+#[test]
+fn strict_validators_reject_invalid_rules_and_non_finite_or_out_of_range_patches() {
+    let valid_rule = WindowHdrRule {
+        id: "app:demo".to_owned(),
+        label: "Demo".to_owned(),
+        enabled: true,
+        matcher: WindowHdrMatcher {
+            app_id: MatchPattern::Exact("demo".to_owned()),
+            title: None,
+            output_name: None,
+            output_serial: None,
+        },
+        sdr: SdrToHdrPatch::default(),
+        hdr: HdrContentPatch::default(),
+        session_gen: 0,
+    };
+    assert!(validate_window_rule(&valid_rule).is_ok());
+
+    let mut empty_id = valid_rule.clone();
+    empty_id.id = "   ".to_owned();
+    assert!(validate_window_rule(&empty_id).is_err());
+
+    let mut empty_matcher = valid_rule;
+    empty_matcher.matcher.app_id = MatchPattern::Glob(" ".to_owned());
+    empty_matcher.matcher.title = Some(MatchPattern::Exact(String::new()));
+    assert!(validate_window_rule(&empty_matcher).is_err());
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 10.0, 2000.0] {
+        let sdr = SdrToHdrPatch {
+            sdr_white_nits: Some(bad),
+            ..SdrToHdrPatch::default()
+        };
+        assert!(validate_sdr_patch(&sdr).is_err(), "sdr white={bad}");
+    }
+    let bad_gamma = SdrToHdrPatch {
+        eotf: Some(SdrEotfMode::Custom { gamma: 3.5 }),
+        ..SdrToHdrPatch::default()
+    };
+    assert!(validate_sdr_patch(&bad_gamma).is_err());
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -3.0, 3.0] {
+        let hdr = HdrContentPatch {
+            exposure_ev: Some(bad),
+            ..HdrContentPatch::default()
+        };
+        assert!(validate_hdr_patch(&hdr).is_err(), "exposure={bad}");
+    }
+    let bad_peak = HdrContentPatch {
+        target_peak_nits: Some(ClearableF32::Value(50.0)),
+        ..HdrContentPatch::default()
+    };
+    assert!(validate_hdr_patch(&bad_peak).is_err());
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 40.0, 800.0] {
+        let cap = CaptureHdrPatch {
+            sdr_tonemap_white_nits: Some(ClearableF32::Value(bad)),
+            ..CaptureHdrPatch::default()
+        };
+        assert!(validate_capture_patch(&cap).is_err(), "capture={bad}");
+    }
+    assert!(
+        validate_capture_patch(&CaptureHdrPatch {
+            sdr_tonemap_white_nits: Some(ClearableF32::Auto),
+            ..CaptureHdrPatch::default()
+        })
+        .is_ok()
+    );
+}

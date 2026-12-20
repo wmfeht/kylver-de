@@ -9,6 +9,116 @@ use super::types::{
     deserialize_present_clearable_f32,
 };
 
+fn set_and_unclear<T: Copy, F: Copy + PartialEq>(
+    dst: &mut Option<T>,
+    src: Option<T>,
+    clears: &mut Vec<F>,
+    field: F,
+    track_clears: bool,
+) {
+    if let Some(value) = src {
+        *dst = Some(value);
+        if track_clears {
+            clears.retain(|&existing| existing != field);
+        }
+    }
+}
+
+macro_rules! impl_clearable_patch {
+    (
+        patch = $patch:ident,
+        config = $cfg:ident,
+        field_enum = $field_enum:ident,
+        diff_fn = $diff_fn:ident,
+        fields = [ $( ($field:ident, $variant:ident) ),+ $(,)? ]
+    ) => {
+        impl $patch {
+            /// Returns `true` when no field is set and [`Self::clear_fields`] is empty.
+            #[must_use]
+            pub const fn is_empty(&self) -> bool {
+                $( self.$field.is_none() && )+ self.clear_fields.is_empty()
+            }
+
+            /// Returns the bitmask of fields explicitly set to `Some(_)` in this patch.
+            #[must_use]
+            pub const fn set_field_bits(&self) -> u32 {
+                let mut bits = 0_u32;
+                $(
+                    if self.$field.is_some() {
+                        bits |= $field_enum::$variant.bit();
+                    }
+                )+
+                bits
+            }
+
+            /// Clears a single field back to `None`.
+            pub const fn unset_field(&mut self, field: $field_enum) {
+                match field {
+                    $( $field_enum::$variant => self.$field = None, )+
+                }
+            }
+
+            /// Overlays `self` onto `target`, resetting [`Self::clear_fields`] from
+            /// `output_default`.
+            pub fn apply_to(&self, target: &mut $cfg, output_default: &$cfg) {
+                for &field in &self.clear_fields {
+                    match field {
+                        $( $field_enum::$variant => target.$field = output_default.$field, )+
+                    }
+                }
+                $(
+                    if let Some(value) = self.$field {
+                        target.$field = value;
+                    }
+                )+
+            }
+
+            /// Merges `incoming` into `self` while preserving `clear_fields` tombstones for live
+            /// Tier 3 session overrides.
+            pub fn merge_preserving_clears(&mut self, incoming: &Self) {
+                for &field in &incoming.clear_fields {
+                    self.unset_field(field);
+                    if !self.clear_fields.contains(&field) {
+                        self.clear_fields.push(field);
+                    }
+                }
+                self.overlay_values(incoming, true);
+            }
+
+            /// Merges `incoming` into `self` and strips `clear_fields` so tombstones are never
+            /// persisted to disk in `hdr.toml` or output defaults.
+            pub fn merge_stripping_clears(&mut self, incoming: &Self) {
+                for &field in &incoming.clear_fields {
+                    self.unset_field(field);
+                }
+                self.overlay_values(incoming, false);
+                self.clear_fields.clear();
+            }
+
+            fn overlay_values(&mut self, incoming: &Self, track_clears: bool) {
+                $(
+                    set_and_unclear(
+                        &mut self.$field,
+                        incoming.$field,
+                        &mut self.clear_fields,
+                        $field_enum::$variant,
+                        track_clears,
+                    );
+                )+
+            }
+        }
+
+        /// Computes a sparse patch containing fields where `effective` differs from `base`.
+        #[must_use]
+        pub fn $diff_fn(effective: &$cfg, base: &$cfg) -> $patch {
+            $patch {
+                $( $field: (effective.$field != base.$field).then_some(effective.$field), )+
+                clear_fields: Vec::new(),
+            }
+        }
+    };
+}
+
 /// Field identifier for explicit per-field unset in [`SdrToHdrPatch::clear_fields`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -90,279 +200,25 @@ pub struct SdrToHdrPatch {
     pub clear_fields: Vec<SdrPatchField>,
 }
 
-impl SdrToHdrPatch {
-    /// Returns `true` when no field is set and [`Self::clear_fields`] is empty.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.sdr_white_nits.is_none()
-            && self.eotf.is_none()
-            && self.black_level_offset.is_none()
-            && self.contrast.is_none()
-            && self.saturation.is_none()
-            && self.gamut_mapping.is_none()
-            && self.gamut_expansion.is_none()
-            && self.inverse_tone_map.is_none()
-            && self.itm_peak_nits.is_none()
-            && self.itm_knee.is_none()
-            && self.itm_strength.is_none()
-            && self.clear_fields.is_empty()
-    }
-
-    /// Returns the bitmask of fields explicitly set to `Some(_)` in this patch.
-    #[must_use]
-    pub const fn set_field_bits(&self) -> u32 {
-        let mut bits = 0_u32;
-        if self.sdr_white_nits.is_some() {
-            bits |= SdrPatchField::SdrWhiteNits.bit();
-        }
-        if self.eotf.is_some() {
-            bits |= SdrPatchField::Eotf.bit();
-        }
-        if self.black_level_offset.is_some() {
-            bits |= SdrPatchField::BlackLevelOffset.bit();
-        }
-        if self.contrast.is_some() {
-            bits |= SdrPatchField::Contrast.bit();
-        }
-        if self.saturation.is_some() {
-            bits |= SdrPatchField::Saturation.bit();
-        }
-        if self.gamut_mapping.is_some() {
-            bits |= SdrPatchField::GamutMapping.bit();
-        }
-        if self.gamut_expansion.is_some() {
-            bits |= SdrPatchField::GamutExpansion.bit();
-        }
-        if self.inverse_tone_map.is_some() {
-            bits |= SdrPatchField::InverseToneMap.bit();
-        }
-        if self.itm_peak_nits.is_some() {
-            bits |= SdrPatchField::ItmPeakNits.bit();
-        }
-        if self.itm_knee.is_some() {
-            bits |= SdrPatchField::ItmKnee.bit();
-        }
-        if self.itm_strength.is_some() {
-            bits |= SdrPatchField::ItmStrength.bit();
-        }
-        bits
-    }
-
-    /// Clears a single field back to `None`.
-    pub const fn unset_field(&mut self, field: SdrPatchField) {
-        match field {
-            SdrPatchField::SdrWhiteNits => self.sdr_white_nits = None,
-            SdrPatchField::Eotf => self.eotf = None,
-            SdrPatchField::BlackLevelOffset => self.black_level_offset = None,
-            SdrPatchField::Contrast => self.contrast = None,
-            SdrPatchField::Saturation => self.saturation = None,
-            SdrPatchField::GamutMapping => self.gamut_mapping = None,
-            SdrPatchField::GamutExpansion => self.gamut_expansion = None,
-            SdrPatchField::InverseToneMap => self.inverse_tone_map = None,
-            SdrPatchField::ItmPeakNits => self.itm_peak_nits = None,
-            SdrPatchField::ItmKnee => self.itm_knee = None,
-            SdrPatchField::ItmStrength => self.itm_strength = None,
-        }
-    }
-
-    /// Overlays `self` onto `target`, optionally resetting [`Self::clear_fields`] from `output_default`.
-    pub fn apply_to(&self, target: &mut SdrToHdrConfig, output_default: &SdrToHdrConfig) {
-        for &field in &self.clear_fields {
-            reset_sdr_field(target, output_default, field);
-        }
-        apply_sdr_some_fields(target, self);
-    }
-
-    /// Merges `incoming` into `self` while preserving `clear_fields` tombstones for live Tier 3
-    /// session overrides.
-    pub fn merge_preserving_clears(&mut self, incoming: &Self) {
-        for &field in &incoming.clear_fields {
-            self.unset_field(field);
-            if !self.clear_fields.contains(&field) {
-                self.clear_fields.push(field);
-            }
-        }
-        overlay_sdr_patch_values(self, incoming, true);
-    }
-
-    /// Merges `incoming` into `self` and strips `clear_fields` so tombstones are never persisted
-    /// to disk in `hdr.toml` or output defaults.
-    pub fn merge_stripping_clears(&mut self, incoming: &Self) {
-        for &field in &incoming.clear_fields {
-            self.unset_field(field);
-        }
-        overlay_sdr_patch_values(self, incoming, false);
-        self.clear_fields.clear();
-    }
-}
-
-fn reset_sdr_field(target: &mut SdrToHdrConfig, default: &SdrToHdrConfig, field: SdrPatchField) {
-    match field {
-        SdrPatchField::SdrWhiteNits => target.sdr_white_nits = default.sdr_white_nits,
-        SdrPatchField::Eotf => target.eotf = default.eotf,
-        SdrPatchField::BlackLevelOffset => target.black_level_offset = default.black_level_offset,
-        SdrPatchField::Contrast => target.contrast = default.contrast,
-        SdrPatchField::Saturation => target.saturation = default.saturation,
-        SdrPatchField::GamutMapping => target.gamut_mapping = default.gamut_mapping,
-        SdrPatchField::GamutExpansion => target.gamut_expansion = default.gamut_expansion,
-        SdrPatchField::InverseToneMap => target.inverse_tone_map = default.inverse_tone_map,
-        SdrPatchField::ItmPeakNits => target.itm_peak_nits = default.itm_peak_nits,
-        SdrPatchField::ItmKnee => target.itm_knee = default.itm_knee,
-        SdrPatchField::ItmStrength => target.itm_strength = default.itm_strength,
-    }
-}
-
-fn apply_sdr_some_fields(target: &mut SdrToHdrConfig, patch: &SdrToHdrPatch) {
-    if let Some(v) = patch.sdr_white_nits {
-        target.sdr_white_nits = v;
-    }
-    if let Some(v) = patch.eotf {
-        target.eotf = v;
-    }
-    if let Some(v) = patch.black_level_offset {
-        target.black_level_offset = v;
-    }
-    if let Some(v) = patch.contrast {
-        target.contrast = v;
-    }
-    if let Some(v) = patch.saturation {
-        target.saturation = v;
-    }
-    if let Some(v) = patch.gamut_mapping {
-        target.gamut_mapping = v;
-    }
-    if let Some(v) = patch.gamut_expansion {
-        target.gamut_expansion = v;
-    }
-    if let Some(v) = patch.inverse_tone_map {
-        target.inverse_tone_map = v;
-    }
-    if let Some(v) = patch.itm_peak_nits {
-        target.itm_peak_nits = v;
-    }
-    if let Some(v) = patch.itm_knee {
-        target.itm_knee = v;
-    }
-    if let Some(v) = patch.itm_strength {
-        target.itm_strength = v;
-    }
-}
-
-fn set_and_unclear_sdr<T: Copy>(
-    dst: &mut Option<T>,
-    src: Option<T>,
-    clears: &mut Vec<SdrPatchField>,
-    field: SdrPatchField,
-    track_clears: bool,
-) {
-    if let Some(v) = src {
-        *dst = Some(v);
-        if track_clears {
-            clears.retain(|&f| f != field);
-        }
-    }
-}
-
-fn overlay_sdr_patch_values(dst: &mut SdrToHdrPatch, src: &SdrToHdrPatch, track: bool) {
-    let clears = &mut dst.clear_fields;
-    set_and_unclear_sdr(
-        &mut dst.sdr_white_nits,
-        src.sdr_white_nits,
-        clears,
-        SdrPatchField::SdrWhiteNits,
-        track,
-    );
-    set_and_unclear_sdr(&mut dst.eotf, src.eotf, clears, SdrPatchField::Eotf, track);
-    set_and_unclear_sdr(
-        &mut dst.black_level_offset,
-        src.black_level_offset,
-        clears,
-        SdrPatchField::BlackLevelOffset,
-        track,
-    );
-    set_and_unclear_sdr(
-        &mut dst.contrast,
-        src.contrast,
-        clears,
-        SdrPatchField::Contrast,
-        track,
-    );
-    set_and_unclear_sdr(
-        &mut dst.saturation,
-        src.saturation,
-        clears,
-        SdrPatchField::Saturation,
-        track,
-    );
-    set_and_unclear_sdr(
-        &mut dst.gamut_mapping,
-        src.gamut_mapping,
-        clears,
-        SdrPatchField::GamutMapping,
-        track,
-    );
-    set_and_unclear_sdr(
-        &mut dst.gamut_expansion,
-        src.gamut_expansion,
-        clears,
-        SdrPatchField::GamutExpansion,
-        track,
-    );
-    set_and_unclear_sdr(
-        &mut dst.inverse_tone_map,
-        src.inverse_tone_map,
-        clears,
-        SdrPatchField::InverseToneMap,
-        track,
-    );
-    set_and_unclear_sdr(
-        &mut dst.itm_peak_nits,
-        src.itm_peak_nits,
-        clears,
-        SdrPatchField::ItmPeakNits,
-        track,
-    );
-    set_and_unclear_sdr(
-        &mut dst.itm_knee,
-        src.itm_knee,
-        clears,
-        SdrPatchField::ItmKnee,
-        track,
-    );
-    set_and_unclear_sdr(
-        &mut dst.itm_strength,
-        src.itm_strength,
-        clears,
-        SdrPatchField::ItmStrength,
-        track,
-    );
-}
-
-/// Computes a sparse [`SdrToHdrPatch`] containing fields where `effective` differs from `base`.
-#[must_use]
-pub fn diff_sdr_config(effective: &SdrToHdrConfig, base: &SdrToHdrConfig) -> SdrToHdrPatch {
-    SdrToHdrPatch {
-        sdr_white_nits: (effective.sdr_white_nits != base.sdr_white_nits)
-            .then_some(effective.sdr_white_nits),
-        eotf: (effective.eotf != base.eotf).then_some(effective.eotf),
-        black_level_offset: (effective.black_level_offset != base.black_level_offset)
-            .then_some(effective.black_level_offset),
-        contrast: (effective.contrast != base.contrast).then_some(effective.contrast),
-        saturation: (effective.saturation != base.saturation).then_some(effective.saturation),
-        gamut_mapping: (effective.gamut_mapping != base.gamut_mapping)
-            .then_some(effective.gamut_mapping),
-        gamut_expansion: (effective.gamut_expansion != base.gamut_expansion)
-            .then_some(effective.gamut_expansion),
-        inverse_tone_map: (effective.inverse_tone_map != base.inverse_tone_map)
-            .then_some(effective.inverse_tone_map),
-        itm_peak_nits: (effective.itm_peak_nits != base.itm_peak_nits)
-            .then_some(effective.itm_peak_nits),
-        itm_knee: (effective.itm_knee != base.itm_knee).then_some(effective.itm_knee),
-        itm_strength: (effective.itm_strength != base.itm_strength)
-            .then_some(effective.itm_strength),
-        clear_fields: Vec::new(),
-    }
-}
+impl_clearable_patch!(
+    patch = SdrToHdrPatch,
+    config = SdrToHdrConfig,
+    field_enum = SdrPatchField,
+    diff_fn = diff_sdr_config,
+    fields = [
+        (sdr_white_nits, SdrWhiteNits),
+        (eotf, Eotf),
+        (black_level_offset, BlackLevelOffset),
+        (contrast, Contrast),
+        (saturation, Saturation),
+        (gamut_mapping, GamutMapping),
+        (gamut_expansion, GamutExpansion),
+        (inverse_tone_map, InverseToneMap),
+        (itm_peak_nits, ItmPeakNits),
+        (itm_knee, ItmKnee),
+        (itm_strength, ItmStrength),
+    ]
+);
 
 /// Field identifier for explicit per-field unset in [`HdrContentPatch::clear_fields`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -444,256 +300,23 @@ pub struct HdrContentPatch {
     pub clear_fields: Vec<HdrPatchField>,
 }
 
-impl HdrContentPatch {
-    /// Returns `true` when no field is set and [`Self::clear_fields`] is empty.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.exposure_ev.is_none()
-            && self.target_peak_nits.is_none()
-            && self.tone_map.is_none()
-            && self.rolloff_knee.is_none()
-            && self.midtone_gamma.is_none()
-            && self.black_level_offset.is_none()
-            && self.saturation.is_none()
-            && self.source_max_nits_override.is_none()
-            && self.color_override.is_none()
-            && self.clear_fields.is_empty()
-    }
-
-    /// Returns the bitmask of fields explicitly set to `Some(_)` in this patch.
-    #[must_use]
-    pub const fn set_field_bits(&self) -> u32 {
-        let mut bits = 0_u32;
-        if self.exposure_ev.is_some() {
-            bits |= HdrPatchField::ExposureEv.bit();
-        }
-        if self.target_peak_nits.is_some() {
-            bits |= HdrPatchField::TargetPeakNits.bit();
-        }
-        if self.tone_map.is_some() {
-            bits |= HdrPatchField::ToneMap.bit();
-        }
-        if self.rolloff_knee.is_some() {
-            bits |= HdrPatchField::RolloffKnee.bit();
-        }
-        if self.midtone_gamma.is_some() {
-            bits |= HdrPatchField::MidtoneGamma.bit();
-        }
-        if self.black_level_offset.is_some() {
-            bits |= HdrPatchField::BlackLevelOffset.bit();
-        }
-        if self.saturation.is_some() {
-            bits |= HdrPatchField::Saturation.bit();
-        }
-        if self.source_max_nits_override.is_some() {
-            bits |= HdrPatchField::SourceMaxNitsOverride.bit();
-        }
-        if self.color_override.is_some() {
-            bits |= HdrPatchField::ColorOverride.bit();
-        }
-        bits
-    }
-
-    /// Clears a single field back to `None`.
-    pub const fn unset_field(&mut self, field: HdrPatchField) {
-        match field {
-            HdrPatchField::ExposureEv => self.exposure_ev = None,
-            HdrPatchField::TargetPeakNits => self.target_peak_nits = None,
-            HdrPatchField::ToneMap => self.tone_map = None,
-            HdrPatchField::RolloffKnee => self.rolloff_knee = None,
-            HdrPatchField::MidtoneGamma => self.midtone_gamma = None,
-            HdrPatchField::BlackLevelOffset => self.black_level_offset = None,
-            HdrPatchField::Saturation => self.saturation = None,
-            HdrPatchField::SourceMaxNitsOverride => self.source_max_nits_override = None,
-            HdrPatchField::ColorOverride => self.color_override = None,
-        }
-    }
-
-    /// Overlays `self` onto `target`, resetting [`Self::clear_fields`] from `output_default`.
-    pub fn apply_to(&self, target: &mut HdrContentConfig, output_default: &HdrContentConfig) {
-        for &field in &self.clear_fields {
-            reset_hdr_field(target, output_default, field);
-        }
-        apply_hdr_some_fields(target, self);
-    }
-
-    /// Merges `incoming` into `self` while preserving `clear_fields` tombstones for live Tier 3
-    /// session overrides.
-    pub fn merge_preserving_clears(&mut self, incoming: &Self) {
-        for &field in &incoming.clear_fields {
-            self.unset_field(field);
-            if !self.clear_fields.contains(&field) {
-                self.clear_fields.push(field);
-            }
-        }
-        overlay_hdr_patch_values(self, incoming, true);
-    }
-
-    /// Merges `incoming` into `self` and strips `clear_fields` so tombstones are never persisted.
-    pub fn merge_stripping_clears(&mut self, incoming: &Self) {
-        for &field in &incoming.clear_fields {
-            self.unset_field(field);
-        }
-        overlay_hdr_patch_values(self, incoming, false);
-        self.clear_fields.clear();
-    }
-}
-
-fn reset_hdr_field(
-    target: &mut HdrContentConfig,
-    default: &HdrContentConfig,
-    field: HdrPatchField,
-) {
-    match field {
-        HdrPatchField::ExposureEv => target.exposure_ev = default.exposure_ev,
-        HdrPatchField::TargetPeakNits => target.target_peak_nits = default.target_peak_nits,
-        HdrPatchField::ToneMap => target.tone_map = default.tone_map,
-        HdrPatchField::RolloffKnee => target.rolloff_knee = default.rolloff_knee,
-        HdrPatchField::MidtoneGamma => target.midtone_gamma = default.midtone_gamma,
-        HdrPatchField::BlackLevelOffset => target.black_level_offset = default.black_level_offset,
-        HdrPatchField::Saturation => target.saturation = default.saturation,
-        HdrPatchField::SourceMaxNitsOverride => {
-            target.source_max_nits_override = default.source_max_nits_override;
-        }
-        HdrPatchField::ColorOverride => target.color_override = default.color_override,
-    }
-}
-
-fn apply_hdr_some_fields(target: &mut HdrContentConfig, patch: &HdrContentPatch) {
-    if let Some(v) = patch.exposure_ev {
-        target.exposure_ev = v;
-    }
-    if let Some(v) = patch.target_peak_nits {
-        target.target_peak_nits = v;
-    }
-    if let Some(v) = patch.tone_map {
-        target.tone_map = v;
-    }
-    if let Some(v) = patch.rolloff_knee {
-        target.rolloff_knee = v;
-    }
-    if let Some(v) = patch.midtone_gamma {
-        target.midtone_gamma = v;
-    }
-    if let Some(v) = patch.black_level_offset {
-        target.black_level_offset = v;
-    }
-    if let Some(v) = patch.saturation {
-        target.saturation = v;
-    }
-    if let Some(v) = patch.source_max_nits_override {
-        target.source_max_nits_override = v;
-    }
-    if let Some(v) = patch.color_override {
-        target.color_override = v;
-    }
-}
-
-fn set_and_unclear_hdr<T: Copy>(
-    dst: &mut Option<T>,
-    src: Option<T>,
-    clears: &mut Vec<HdrPatchField>,
-    field: HdrPatchField,
-    track_clears: bool,
-) {
-    if let Some(v) = src {
-        *dst = Some(v);
-        if track_clears {
-            clears.retain(|&f| f != field);
-        }
-    }
-}
-
-fn overlay_hdr_patch_values(dst: &mut HdrContentPatch, src: &HdrContentPatch, track: bool) {
-    let clears = &mut dst.clear_fields;
-    set_and_unclear_hdr(
-        &mut dst.exposure_ev,
-        src.exposure_ev,
-        clears,
-        HdrPatchField::ExposureEv,
-        track,
-    );
-    set_and_unclear_hdr(
-        &mut dst.target_peak_nits,
-        src.target_peak_nits,
-        clears,
-        HdrPatchField::TargetPeakNits,
-        track,
-    );
-    set_and_unclear_hdr(
-        &mut dst.tone_map,
-        src.tone_map,
-        clears,
-        HdrPatchField::ToneMap,
-        track,
-    );
-    set_and_unclear_hdr(
-        &mut dst.rolloff_knee,
-        src.rolloff_knee,
-        clears,
-        HdrPatchField::RolloffKnee,
-        track,
-    );
-    set_and_unclear_hdr(
-        &mut dst.midtone_gamma,
-        src.midtone_gamma,
-        clears,
-        HdrPatchField::MidtoneGamma,
-        track,
-    );
-    set_and_unclear_hdr(
-        &mut dst.black_level_offset,
-        src.black_level_offset,
-        clears,
-        HdrPatchField::BlackLevelOffset,
-        track,
-    );
-    set_and_unclear_hdr(
-        &mut dst.saturation,
-        src.saturation,
-        clears,
-        HdrPatchField::Saturation,
-        track,
-    );
-    set_and_unclear_hdr(
-        &mut dst.source_max_nits_override,
-        src.source_max_nits_override,
-        clears,
-        HdrPatchField::SourceMaxNitsOverride,
-        track,
-    );
-    set_and_unclear_hdr(
-        &mut dst.color_override,
-        src.color_override,
-        clears,
-        HdrPatchField::ColorOverride,
-        track,
-    );
-}
-
-/// Computes a sparse [`HdrContentPatch`] containing fields where `effective` differs from `base`.
-#[must_use]
-pub fn diff_hdr_config(effective: &HdrContentConfig, base: &HdrContentConfig) -> HdrContentPatch {
-    HdrContentPatch {
-        exposure_ev: (effective.exposure_ev != base.exposure_ev).then_some(effective.exposure_ev),
-        target_peak_nits: (effective.target_peak_nits != base.target_peak_nits)
-            .then_some(effective.target_peak_nits),
-        tone_map: (effective.tone_map != base.tone_map).then_some(effective.tone_map),
-        rolloff_knee: (effective.rolloff_knee != base.rolloff_knee)
-            .then_some(effective.rolloff_knee),
-        midtone_gamma: (effective.midtone_gamma != base.midtone_gamma)
-            .then_some(effective.midtone_gamma),
-        black_level_offset: (effective.black_level_offset != base.black_level_offset)
-            .then_some(effective.black_level_offset),
-        saturation: (effective.saturation != base.saturation).then_some(effective.saturation),
-        source_max_nits_override: (effective.source_max_nits_override
-            != base.source_max_nits_override)
-            .then_some(effective.source_max_nits_override),
-        color_override: (effective.color_override != base.color_override)
-            .then_some(effective.color_override),
-        clear_fields: Vec::new(),
-    }
-}
+impl_clearable_patch!(
+    patch = HdrContentPatch,
+    config = HdrContentConfig,
+    field_enum = HdrPatchField,
+    diff_fn = diff_hdr_config,
+    fields = [
+        (exposure_ev, ExposureEv),
+        (target_peak_nits, TargetPeakNits),
+        (tone_map, ToneMap),
+        (rolloff_knee, RolloffKnee),
+        (midtone_gamma, MidtoneGamma),
+        (black_level_offset, BlackLevelOffset),
+        (saturation, Saturation),
+        (source_max_nits_override, SourceMaxNitsOverride),
+        (color_override, ColorOverride),
+    ]
+);
 
 /// Concrete field identifier for explicit resets in [`OutputHdrPatch::clear_fields`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -786,6 +409,21 @@ pub struct OutputHdrPatch {
     pub clear_fields: Vec<OutputPatchField>,
 }
 
+macro_rules! for_output_scalar_fields {
+    ($apply:ident) => {
+        $apply!(peak_luminance_nits, PeakLuminanceNits);
+        $apply!(max_frame_avg_luminance_nits, MaxFrameAvgLuminanceNits);
+        $apply!(min_luminance_nits, MinLuminanceNits);
+        $apply!(output_max_nits_clamp, OutputMaxNitsClamp);
+        $apply!(hdr_metadata_mode, HdrMetadataMode);
+        $apply!(output_bpc, OutputBpc);
+        $apply!(global_hdr_luminance_scale, GlobalHdrLuminanceScale);
+        $apply!(desktop_sdr_white_nits, DesktopSdrWhiteNits);
+        $apply!(link_desktop_to_sdr_default, LinkDesktopToSdrDefault);
+        $apply!(force_hdr_capable, ForceHdrCapable);
+    };
+}
+
 impl OutputHdrPatch {
     /// Applies this sparse patch onto `target`, resetting listed `clear_fields` to defaults first
     /// and unsetting nested `sdr_defaults`/`hdr_defaults` clears back to `[defaults]`.
@@ -794,7 +432,20 @@ impl OutputHdrPatch {
         for &field in &self.clear_fields {
             reset_output_field(target, &defaults, field);
         }
-        apply_output_some_fields(target, self);
+        macro_rules! copy_some {
+            ($field:ident, $variant:ident) => {
+                if let Some(value) = self.$field {
+                    target.$field = value;
+                }
+            };
+        }
+        for_output_scalar_fields!(copy_some);
+        if let Some(ref sdr_patch) = self.sdr_defaults {
+            target.sdr_defaults.merge_stripping_clears(sdr_patch);
+        }
+        if let Some(ref hdr_patch) = self.hdr_defaults {
+            target.hdr_defaults.merge_stripping_clears(hdr_patch);
+        }
     }
 }
 
@@ -803,72 +454,19 @@ fn reset_output_field(
     defaults: &OutputHdrConfig,
     field: OutputPatchField,
 ) {
+    macro_rules! match_reset {
+        ($f:ident, $v:ident) => {
+            if field == OutputPatchField::$v {
+                target.$f = defaults.$f;
+                return;
+            }
+        };
+    }
+    for_output_scalar_fields!(match_reset);
     match field {
-        OutputPatchField::PeakLuminanceNits => {
-            target.peak_luminance_nits = defaults.peak_luminance_nits;
-        }
-        OutputPatchField::MaxFrameAvgLuminanceNits => {
-            target.max_frame_avg_luminance_nits = defaults.max_frame_avg_luminance_nits;
-        }
-        OutputPatchField::MinLuminanceNits => {
-            target.min_luminance_nits = defaults.min_luminance_nits;
-        }
-        OutputPatchField::OutputMaxNitsClamp => {
-            target.output_max_nits_clamp = defaults.output_max_nits_clamp;
-        }
-        OutputPatchField::HdrMetadataMode => target.hdr_metadata_mode = defaults.hdr_metadata_mode,
-        OutputPatchField::OutputBpc => target.output_bpc = defaults.output_bpc,
-        OutputPatchField::GlobalHdrLuminanceScale => {
-            target.global_hdr_luminance_scale = defaults.global_hdr_luminance_scale;
-        }
-        OutputPatchField::DesktopSdrWhiteNits => {
-            target.desktop_sdr_white_nits = defaults.desktop_sdr_white_nits;
-        }
-        OutputPatchField::LinkDesktopToSdrDefault => {
-            target.link_desktop_to_sdr_default = defaults.link_desktop_to_sdr_default;
-        }
-        OutputPatchField::ForceHdrCapable => target.force_hdr_capable = defaults.force_hdr_capable,
         OutputPatchField::SdrDefaults => target.sdr_defaults = SdrToHdrPatch::default(),
         OutputPatchField::HdrDefaults => target.hdr_defaults = HdrContentPatch::default(),
-    }
-}
-
-fn apply_output_some_fields(target: &mut OutputHdrConfig, patch: &OutputHdrPatch) {
-    if let Some(v) = patch.peak_luminance_nits {
-        target.peak_luminance_nits = v;
-    }
-    if let Some(v) = patch.max_frame_avg_luminance_nits {
-        target.max_frame_avg_luminance_nits = v;
-    }
-    if let Some(v) = patch.min_luminance_nits {
-        target.min_luminance_nits = v;
-    }
-    if let Some(v) = patch.output_max_nits_clamp {
-        target.output_max_nits_clamp = v;
-    }
-    if let Some(v) = patch.hdr_metadata_mode {
-        target.hdr_metadata_mode = v;
-    }
-    if let Some(v) = patch.output_bpc {
-        target.output_bpc = v;
-    }
-    if let Some(v) = patch.global_hdr_luminance_scale {
-        target.global_hdr_luminance_scale = v;
-    }
-    if let Some(v) = patch.desktop_sdr_white_nits {
-        target.desktop_sdr_white_nits = v;
-    }
-    if let Some(v) = patch.link_desktop_to_sdr_default {
-        target.link_desktop_to_sdr_default = v;
-    }
-    if let Some(v) = patch.force_hdr_capable {
-        target.force_hdr_capable = v;
-    }
-    if let Some(ref sdr_patch) = patch.sdr_defaults {
-        target.sdr_defaults.merge_stripping_clears(sdr_patch);
-    }
-    if let Some(ref hdr_patch) = patch.hdr_defaults {
-        target.hdr_defaults.merge_stripping_clears(hdr_patch);
+        _ => {}
     }
 }
 

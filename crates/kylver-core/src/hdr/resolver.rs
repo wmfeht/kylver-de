@@ -2,12 +2,12 @@
 
 use kylver_tokens::hdr::{
     ClearableF32, DEFAULT_DISPLAY_MAX_FALL_NITS, DEFAULT_DISPLAY_MIN_NITS,
-    DEFAULT_DISPLAY_PEAK_NITS, EffectiveOutputCalibration, HdrContentConfig, HdrContentPatch,
-    HdrDefaultsConfig, HdrMetadataMode, HdrRuleSource, MAX_DESKTOP_SDR_WHITE_NITS,
-    MAX_DISPLAY_MIN_NITS, MAX_GLOBAL_HDR_SCALE, MAX_HDR_PEAK_NITS, MAX_MAX_FALL_NITS,
-    MIN_DESKTOP_SDR_WHITE_NITS, MIN_DISPLAY_MIN_NITS, MIN_GLOBAL_HDR_SCALE, MIN_HDR_PEAK_NITS,
-    MIN_MAX_FALL_NITS, OutputBpc, OutputHdrConfig, OverriddenFieldMask, ResolvedWindowHdr,
-    SdrToHdrConfig, SdrToHdrPatch, WindowHdrRule,
+    DEFAULT_DISPLAY_PEAK_NITS, DEFAULT_SDR_WHITE_NITS, EffectiveOutputCalibration,
+    HdrContentConfig, HdrContentPatch, HdrDefaultsConfig, HdrMetadataMode, HdrRuleSource,
+    MAX_DESKTOP_SDR_WHITE_NITS, MAX_DISPLAY_MIN_NITS, MAX_GLOBAL_HDR_SCALE, MAX_HDR_PEAK_NITS,
+    MAX_MAX_FALL_NITS, MIN_DESKTOP_SDR_WHITE_NITS, MIN_DISPLAY_MIN_NITS, MIN_GLOBAL_HDR_SCALE,
+    MIN_HDR_PEAK_NITS, MIN_MAX_FALL_NITS, OutputBpc, OutputHdrConfig, OverriddenFieldMask,
+    ResolvedWindowHdr, SdrToHdrConfig, SdrToHdrPatch, WindowHdrRule,
 };
 
 use super::matcher::{WindowMatchInput, find_winning_rule};
@@ -77,12 +77,13 @@ pub fn effective_output_calibration(
 
     let (sdr_default, _) = resolve_output_defaults(defaults, output_cfg);
     let link_desktop = output_cfg.is_none_or(|c| c.link_desktop_to_sdr_default);
+    let safe_sdr_white = finite_or(sdr_default.sdr_white_nits, DEFAULT_SDR_WHITE_NITS);
     let raw_desktop_white = if link_desktop {
-        sdr_default.sdr_white_nits
+        safe_sdr_white
     } else {
-        output_cfg.map_or(sdr_default.sdr_white_nits, |c| c.desktop_sdr_white_nits)
+        output_cfg.map_or(safe_sdr_white, |c| c.desktop_sdr_white_nits)
     };
-    let desktop_sdr_white = finite_or(raw_desktop_white, sdr_default.sdr_white_nits)
+    let desktop_sdr_white = finite_or(raw_desktop_white, safe_sdr_white)
         .clamp(MIN_DESKTOP_SDR_WHITE_NITS, MAX_DESKTOP_SDR_WHITE_NITS);
 
     let global_scale = output_cfg

@@ -356,3 +356,100 @@ fn reducer_hdr_actions_emit_effects_and_block_when_locked() {
     assert!(reduce(&mut state, Action::ToggleHdrPopover).is_empty());
     assert!(reduce(&mut state, Action::ToggleFocusedOutputHdr).is_empty());
 }
+
+#[test]
+fn custom_eotf_mirrors_negative_values_and_guards_nan_gamma() {
+    let mode = SdrEotfMode::Custom { gamma: 2.2 };
+    let linear = decode_sdr_eotf_scalar(-0.5, mode);
+    assert!(linear < 0.0, "expected negative linear value, got {linear}");
+    let round_trip = encode_sdr_oetf_scalar(linear, mode);
+    assert!((round_trip - (-0.5)).abs() < 1e-5, "got {round_trip}");
+
+    let nan_mode = SdrEotfMode::Custom { gamma: f32::NAN };
+    let safe_linear = decode_sdr_eotf_scalar(0.5, nan_mode);
+    assert!(safe_linear.is_finite());
+    assert!(encode_sdr_oetf_scalar(safe_linear, nan_mode).is_finite());
+}
+
+#[test]
+fn overlay_session_override_reverts_tombstone_to_tier1_and_ors_ab_bypass() {
+    let defaults = HdrDefaultsConfig::default();
+    let cal = effective_output_calibration(&defaults, None, OutputEdidCalibration::default());
+    let (tier1_sdr, tier1_hdr) = resolve_output_defaults(&defaults, None);
+
+    let ancestor = ResolvedWindowHdr {
+        sdr: SdrToHdrConfig {
+            sdr_white_nits: 280.0,
+            contrast: 1.35,
+            ..tier1_sdr
+        },
+        hdr: tier1_hdr,
+        source: HdrRuleSource::SessionOverride,
+        overridden_fields: OverriddenFieldMask {
+            sdr_bits: SdrPatchField::SdrWhiteNits.bit() | SdrPatchField::Contrast.bit(),
+            session_sdr_bits: SdrPatchField::SdrWhiteNits.bit() | SdrPatchField::Contrast.bit(),
+            ..OverriddenFieldMask::default()
+        },
+        ab_compare_bypass: false,
+        effective_peak_nits: cal.effective_peak_nits,
+        effective_session_gen: Some(2),
+        ..ResolvedWindowHdr::default()
+    };
+
+    let child_session = SessionHdrOverride {
+        sdr: SdrToHdrPatch {
+            clear_fields: vec![SdrPatchField::Contrast],
+            ..SdrToHdrPatch::default()
+        },
+        hdr: HdrContentPatch::default(),
+        session_gen: 7,
+        ab_compare_bypass: true,
+    };
+
+    let resolved_child = overlay_session_override(
+        ancestor.clone(),
+        &tier1_sdr,
+        &tier1_hdr,
+        cal,
+        &child_session,
+    );
+    assert_eq!(resolved_child.sdr.sdr_white_nits, 280.0);
+    assert_eq!(resolved_child.sdr.contrast, tier1_sdr.contrast);
+    assert!(
+        !resolved_child
+            .overridden_fields
+            .is_sdr_overridden(SdrPatchField::Contrast)
+    );
+    assert!(
+        resolved_child
+            .overridden_fields
+            .is_sdr_overridden(SdrPatchField::SdrWhiteNits)
+    );
+    assert!(resolved_child.ab_compare_bypass);
+    assert_eq!(resolved_child.effective_session_gen, Some(7));
+
+    // Parent bypass remains active when child session does not set bypass.
+    let mut bypassed_parent = ancestor;
+    bypassed_parent.ab_compare_bypass = true;
+    let non_bypass_child = SessionHdrOverride {
+        ab_compare_bypass: false,
+        ..SessionHdrOverride::default()
+    };
+    let merged = overlay_session_override(
+        bypassed_parent,
+        &tier1_sdr,
+        &tier1_hdr,
+        cal,
+        &non_bypass_child,
+    );
+    assert!(merged.ab_compare_bypass);
+}
+
+#[test]
+fn effective_output_calibration_guards_nan_default_sdr_white() {
+    let mut defaults = HdrDefaultsConfig::default();
+    defaults.sdr.sdr_white_nits = f32::NAN;
+    let cal = effective_output_calibration(&defaults, None, OutputEdidCalibration::default());
+    assert!(cal.desktop_sdr_white_nits.is_finite());
+    assert_eq!(cal.desktop_sdr_white_nits, DEFAULT_SDR_WHITE_NITS);
+}
