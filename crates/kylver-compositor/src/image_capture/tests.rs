@@ -1061,8 +1061,9 @@ fn image_copy_filters_hdr_dmabuf_by_output_hdr_mode() {
     use std::os::fd::OwnedFd;
 
     use kylver_gpu::{
-        CaptureDmabufFormat, DRM_FORMAT_ABGR16161616F, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR,
-        DRM_FORMAT_XBGR2101010,
+        CaptureDmabufFormat, DRM_FORMAT_ABGR2101010, DRM_FORMAT_ABGR16161616F, DRM_FORMAT_ARGB8888,
+        DRM_FORMAT_ARGB2101010, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR2101010,
+        DRM_FORMAT_XBGR16161616F, DRM_FORMAT_XRGB2101010,
     };
     use smithay::backend::allocator::{Fourcc, Modifier, dmabuf::Dmabuf};
 
@@ -1078,24 +1079,109 @@ fn image_copy_filters_hdr_dmabuf_by_output_hdr_mode() {
             modifiers: vec![DRM_FORMAT_MOD_LINEAR],
         },
         CaptureDmabufFormat {
+            fourcc: DRM_FORMAT_ABGR2101010,
+            modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+        },
+        CaptureDmabufFormat {
             fourcc: DRM_FORMAT_ABGR16161616F,
+            modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+        },
+        CaptureDmabufFormat {
+            fourcc: DRM_FORMAT_XBGR16161616F,
             modifiers: vec![DRM_FORMAT_MOD_LINEAR],
         },
     ]);
 
-    let file = tempfile::tempfile().expect("temp dmabuf");
-    file.set_len(64 * 64 * 4).expect("size dmabuf");
-    let mut builder = Dmabuf::builder(
-        (64, 64),
-        Fourcc::try_from(DRM_FORMAT_XBGR2101010).expect("XB30 fourcc"),
-        Modifier::Linear,
-        smithay::backend::allocator::dmabuf::DmabufFlags::empty(),
-    );
-    assert!(builder.add_plane(OwnedFd::from(file), 0, 0, 64 * 4));
-    let xb30 = builder.build().expect("build xb30 dmabuf");
+    let make_buf = |fourcc: u32, bpp: u64| {
+        let file = tempfile::tempfile().expect("temp dmabuf");
+        file.set_len(64 * 64 * bpp).expect("size dmabuf");
+        let mut builder = Dmabuf::builder(
+            (64, 64),
+            Fourcc::try_from(fourcc).expect("fourcc"),
+            Modifier::Linear,
+            smithay::backend::allocator::dmabuf::DmabufFlags::empty(),
+        );
+        assert!(builder.add_plane(OwnedFd::from(file), 0, 0, (64 * bpp) as u32));
+        builder.build().expect("build dmabuf")
+    };
 
-    // SDR output rejects XB30.
-    assert!(validate_dmabuf_constraints(&state, &xb30, (64, 64), false).is_err());
-    // HDR output accepts XB30.
-    assert!(validate_dmabuf_constraints(&state, &xb30, (64, 64), true).is_ok());
+    for (fourcc, bpp) in [
+        (DRM_FORMAT_XBGR2101010, 4),
+        (DRM_FORMAT_ABGR2101010, 4),
+        (DRM_FORMAT_ABGR16161616F, 8),
+        (DRM_FORMAT_XBGR16161616F, 8),
+    ] {
+        let buf = make_buf(fourcc, bpp);
+        assert!(validate_dmabuf_constraints(&state, &buf, (64, 64), false).is_err());
+        assert!(validate_dmabuf_constraints(&state, &buf, (64, 64), true).is_ok());
+    }
+    for fourcc in [DRM_FORMAT_XRGB2101010, DRM_FORMAT_ARGB2101010] {
+        let buf = make_buf(fourcc, 4);
+        assert!(validate_dmabuf_constraints(&state, &buf, (64, 64), true).is_err());
+    }
+}
+
+#[test]
+fn image_copy_toggle_hdr_to_sdr_resyncs_session_constraints() {
+    use kylver_gpu::{
+        CaptureDmabufFormat, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR2101010,
+    };
+
+    let (mut display, mut state) = init_test_compositor(128, 72);
+    let out_id = state.core.focused_output();
+    if let Some(out) = state.outputs.get_mut(out_id) {
+        out.info.hdr_enabled = true;
+    }
+    state.set_capture_dmabuf_dev_t(Some(226 * 256 + 128));
+    state.set_capture_dmabuf_formats(vec![
+        CaptureDmabufFormat {
+            fourcc: DRM_FORMAT_ARGB8888,
+            modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+        },
+        CaptureDmabufFormat {
+            fourcc: DRM_FORMAT_XBGR2101010,
+            modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+        },
+    ]);
+
+    let mut cap = connect(&mut display, &mut state);
+    let qh = cap.queue.handle();
+    let output_mgr = cap.state.output_source_mgr.clone().expect("output mgr");
+    let copy_mgr = cap.state.copy_mgr.clone().expect("copy mgr");
+    let wl_out = cap.state.outputs[0].clone();
+    let src = output_mgr.create_source(&wl_out, &qh, ());
+    let slot = cap.state.alloc_session_slot();
+    let _sess = copy_mgr.create_session(
+        &src,
+        ext_image_copy_capture_manager_v1::Options::empty(),
+        &qh,
+        slot,
+    );
+    cap.pump(&mut display, &mut state);
+
+    let sid = *state.image_capture.sessions.keys().next().expect("session");
+    assert!(state.image_capture.sessions[&sid].current_is_hdr);
+    let done_before = cap.state.sessions[slot].done_count;
+    assert!(
+        cap.state.sessions[slot]
+            .dmabuf_formats
+            .iter()
+            .any(|(fourcc, _)| *fourcc == DRM_FORMAT_XBGR2101010)
+    );
+
+    // Flip output HDR -> SDR: sync_single_session_constraints updates current_is_hdr and re-emits.
+    if let Some(out) = state.outputs.get_mut(out_id) {
+        out.info.hdr_enabled = false;
+    }
+    cap.state.sessions[slot].dmabuf_formats.clear();
+    state.sync_single_session_constraints(sid);
+    cap.pump(&mut display, &mut state);
+    assert!(!state.image_capture.sessions[&sid].current_is_hdr);
+    assert!(cap.state.sessions[slot].done_count > done_before);
+    assert!(
+        !cap.state.sessions[slot]
+            .dmabuf_formats
+            .iter()
+            .any(|(fourcc, _)| *fourcc == DRM_FORMAT_XBGR2101010)
+    );
 }

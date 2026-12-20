@@ -2,9 +2,8 @@
 
 use kylver_core::{Rect, SessionLockPhase};
 use kylver_gpu::{
-    BlurPassStats, GpuError, HdrOutputEncodePass, ImportedClientTexture, MemfdPanelHost,
-    OutputTargetEncoding, PanelId, SceneFrame, SceneItem, SceneLoadOp, SceneQuad, SceneResources,
-    SceneTextureKey, VulkanHostContext, logical_rect_to_physical_transformed,
+    BlurPassStats, GpuError, ImportedClientTexture, MemfdPanelHost, PanelId, SceneFrame, SceneItem,
+    SceneLoadOp, SceneQuad, SceneResources, SceneTextureKey, VulkanHostContext,
 };
 use smithay::{
     input::pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
@@ -29,7 +28,8 @@ use super::{
     panels::{should_skip_rune_surface, sync_single_memfd_target},
     quads::{push_surface_tree_items_with_hdr, screen_pose},
     targets::{
-        PooledRenderTarget, submit_stage_b_commands, take_or_create_intermediate_target_fields,
+        PooledRenderTarget, encode_hdr_resolve_pass_inner, return_stage2_hdr_target,
+        select_stage2_hdr_target, submit_stage_b_commands,
     },
     types::{
         OutputRenderTargetSpec, StageBFrameReport, StageBRenderOptions, StageBSubmitHooks,
@@ -223,50 +223,6 @@ impl StageBSceneHost {
         final_res
     }
 
-    pub(super) fn encode_special_hdr_resolve(
-        &mut self,
-        ctx_and_enc: (&VulkanHostContext, &mut wgpu::CommandEncoder),
-        hdr_and_vp: (&OutputHdrFrameState, &OutputSceneViewport, f32),
-        inter: &PooledRenderTarget,
-        target: &SpecialFrameTarget<'_>,
-    ) -> Result<usize, GpuError> {
-        let (ctx, encoder) = ctx_and_enc;
-        let (hdr_ctx, viewport, source_max_nits) = hdr_and_vp;
-        let mirror_lb_phys = viewport.mirror_letterbox.map(|lb| {
-            let phys = logical_rect_to_physical_transformed(
-                lb.dst_rect,
-                viewport.target_logical,
-                viewport.spec.physical_size,
-                viewport.effective_scale,
-                viewport.spec.transform,
-            );
-            [phys.x, phys.y, phys.width, phys.height]
-        });
-        let params = hdr_ctx.encode_params(
-            viewport.spec,
-            mirror_lb_phys,
-            viewport.spec.transform,
-            source_max_nits,
-        );
-        if self.hdr_output_pass.is_none() {
-            self.hdr_output_pass = Some(HdrOutputEncodePass::new(ctx)?);
-        }
-        let Some(pass) = self.hdr_output_pass.as_mut() else {
-            return Ok(0);
-        };
-        pass.begin_frame();
-        let encoded = pass.encode(
-            ctx,
-            encoder,
-            &inter.view,
-            target.view,
-            target.format,
-            &params,
-            None,
-        )?;
-        Ok(usize::from(encoded))
-    }
-
     fn encode_locked_passes(
         &mut self,
         panel_host_ref: &MemfdPanelHost,
@@ -282,39 +238,21 @@ impl StageBSceneHost {
         let ctx = panel_host_ref.context();
         let (scene_format, use_intermediate, use_slot_hdr, taken_intermediate) =
             if hdr_ctx.uses_hdr_scene {
-                let direct_linear = viewport.spec.target_encoding
-                    == OutputTargetEncoding::HdrLinearBt2020
-                    && viewport.mirror_letterbox.is_none()
-                    && target.format == wgpu::TextureFormat::Rgba16Float;
-                if direct_linear {
-                    (wgpu::TextureFormat::Rgba16Float, false, false, None)
-                } else if viewport.mirror_letterbox.is_none()
-                    && let Some(slot_opt) = target.hdr_scene_target.as_deref_mut()
-                {
-                    let taken = take_or_create_intermediate_target_fields(
-                        slot_opt,
-                        &mut self.next_target_generation,
-                        ctx,
-                        (
-                            viewport.scene_phys_size.0,
-                            viewport.scene_phys_size.1,
-                            wgpu::TextureFormat::Rgba16Float,
-                        ),
-                    );
-                    (wgpu::TextureFormat::Rgba16Float, false, true, Some(taken))
-                } else {
-                    let taken = take_or_create_intermediate_target_fields(
-                        &mut self.intermediate_target,
-                        &mut self.next_target_generation,
-                        ctx,
-                        (
-                            viewport.scene_phys_size.0,
-                            viewport.scene_phys_size.1,
-                            wgpu::TextureFormat::Rgba16Float,
-                        ),
-                    );
-                    (wgpu::TextureFormat::Rgba16Float, true, false, Some(taken))
-                }
+                let sel = select_stage2_hdr_target(
+                    &mut self.intermediate_target,
+                    target.hdr_scene_target.as_deref_mut(),
+                    &mut self.next_target_generation,
+                    ctx,
+                    viewport,
+                    target.format,
+                    true,
+                );
+                (
+                    sel.scene_format,
+                    sel.use_intermediate,
+                    sel.use_slot_hdr,
+                    sel.taken,
+                )
             } else {
                 let use_inter =
                     viewport.mirror_letterbox.is_some() || viewport.active_color_matrix.is_some();
@@ -358,39 +296,35 @@ impl StageBSceneHost {
             &mut resources,
             SceneLoadOp::Clear,
         );
-        if let Err(err) = pass_res {
-            if let Some(inter) = taken_intermediate {
-                if use_slot_hdr && let Some(slot_opt) = target.hdr_scene_target.as_deref_mut() {
-                    *slot_opt = Some(inter);
-                } else {
-                    self.intermediate_target = Some(inter);
-                }
-            }
-            return Err(err);
-        }
-
-        let mut scene_passes_encoded = 1_usize;
-        if let Some(inter) = taken_intermediate {
-            let resolve_res = if hdr_ctx.uses_hdr_scene {
-                let res = self.encode_special_hdr_resolve(
+        let Some(inter) = taken_intermediate else {
+            pass_res?;
+            return Ok((1, use_intermediate));
+        };
+        let resolve_res = if hdr_ctx.uses_hdr_scene {
+            let res = pass_res.and_then(|()| {
+                encode_hdr_resolve_pass_inner(
+                    &mut self.hdr_output_pass,
                     (ctx, encoder),
                     (hdr_ctx, viewport, hdr_ctx.capture_sdr_white_nits),
-                    &inter,
-                    target,
-                );
-                if use_slot_hdr && let Some(slot_opt) = target.hdr_scene_target.as_deref_mut() {
-                    *slot_opt = Some(inter);
-                } else {
-                    self.intermediate_target = Some(inter);
-                }
-                res
-            } else {
-                self.resolve_locked_intermediate((ctx, encoder), (viewport, target), inter)
-                    .map(|()| 1)
-            };
-            scene_passes_encoded += resolve_res?;
-        }
-        Ok((scene_passes_encoded, use_intermediate))
+                    (&inter.view, target.view, target.format, None),
+                )
+            });
+            return_stage2_hdr_target(
+                &mut self.intermediate_target,
+                target.hdr_scene_target.as_deref_mut(),
+                use_slot_hdr,
+                inter,
+            );
+            res
+        } else {
+            if let Err(err) = pass_res {
+                self.intermediate_target = Some(inter);
+                return Err(err);
+            }
+            self.resolve_locked_intermediate((ctx, encoder), (viewport, target), inter)
+                .map(|()| 1)
+        };
+        Ok((1 + resolve_res?, use_intermediate))
     }
 
     fn build_locked_scene_items<'a>(

@@ -135,6 +135,7 @@ enum AsyncCaptureCompletion {
 
 struct ActiveRecording {
     session_id: u64,
+    target_output_id: OutputId,
     target: CaptureTarget,
     only_window: Option<WindowId>,
     region: [i32; 4],
@@ -144,6 +145,9 @@ struct ActiveRecording {
     fps: u32,
     include_cursor: bool,
     is_hdr10: bool,
+    display_peak_nits: f32,
+    display_min_nits: f32,
+    max_fall_nits: f32,
     output_path: PathBuf,
     encoder: String,
     started_at: Instant,
@@ -166,7 +170,8 @@ pub struct CaptureManager {
     pending_async_recording_sessions: VecDeque<u64>,
     async_tx: mpsc::Sender<AsyncCaptureCompletion>,
     async_rx: mpsc::Receiver<AsyncCaptureCompletion>,
-    detected_encoder: Option<String>,
+    detected_sdr_encoder: Option<String>,
+    detected_hdr10_encoder: Option<Option<String>>,
     last_screenshot_path: Option<String>,
     last_recording_path: Option<String>,
     frozen_phase: FrozenCapturePhase,
@@ -175,6 +180,8 @@ pub struct CaptureManager {
     frozen_release_requested: bool,
     recording_color_mode: kylver_tokens::hdr::RecordingColorMode,
     recording_output_is_hdr: bool,
+    recording_target_output_id: Option<OutputId>,
+    recording_mastering_nits: (f32, f32, f32),
 }
 
 impl Default for CaptureManager {
@@ -197,7 +204,8 @@ impl CaptureManager {
             pending_async_recording_sessions: VecDeque::new(),
             async_tx,
             async_rx,
-            detected_encoder: None,
+            detected_sdr_encoder: None,
+            detected_hdr10_encoder: None,
             last_screenshot_path: None,
             last_recording_path: None,
             frozen_phase: FrozenCapturePhase::Inactive,
@@ -206,6 +214,8 @@ impl CaptureManager {
             frozen_release_requested: false,
             recording_color_mode: kylver_tokens::hdr::RecordingColorMode::Sdr,
             recording_output_is_hdr: false,
+            recording_target_output_id: None,
+            recording_mastering_nits: (1000.0, 0.0, 400.0),
         }
     }
 
@@ -217,6 +227,21 @@ impl CaptureManager {
     ) {
         self.recording_color_mode = mode;
         self.recording_output_is_hdr = output_is_hdr;
+    }
+
+    /// Updates the recording target output ID and mastering luminance metadata (`peak`, `min`,
+    /// `max_fall` in cd/m²) used for subsequent HDR10 recordings.
+    pub fn set_recording_target_context(
+        &mut self,
+        target_output_id: OutputId,
+        mode: kylver_tokens::hdr::RecordingColorMode,
+        output_is_hdr: bool,
+        mastering_nits: (f32, f32, f32),
+    ) {
+        self.recording_target_output_id = Some(target_output_id);
+        self.recording_color_mode = mode;
+        self.recording_output_is_hdr = output_is_hdr;
+        self.recording_mastering_nits = mastering_nits;
     }
 
     /// Executes or queues a [`CaptureAction`] from IPC, D-Bus, keybinds, or `kylver-shell`.
@@ -370,10 +395,24 @@ impl KylverState {
         include_software_cursor: bool,
         process_primary_work: bool,
     ) {
-        let target_oid = rendered_output_id.unwrap_or_else(|| self.core.focused_output());
-        let target_is_hdr = crate::backend::scene::output_id_is_hdr(self, target_oid);
-        self.capture
-            .set_recording_hdr_policy(self.hdr_store.capture().recording_color_mode, target_is_hdr);
+        // Only primary passes refresh the focused-output recording policy; secondary output slots
+        // must never overwrite `recording_output_is_hdr` or `recording_target_output_id`.
+        if process_primary_work {
+            let focused_oid = self.core.focused_output();
+            let focused_is_hdr = crate::backend::scene::output_id_is_hdr(self, focused_oid);
+            let (cal, _, _, _) =
+                crate::backend::scene::resolve_output_hdr_calibration(self, focused_oid);
+            self.capture.set_recording_target_context(
+                focused_oid,
+                self.hdr_store.capture().recording_color_mode,
+                focused_is_hdr,
+                (
+                    cal.effective_peak_nits,
+                    cal.min_luminance_nits,
+                    cal.max_frame_avg_luminance_nits,
+                ),
+            );
+        }
         let has_in_flight_async =
             process_primary_work && scene.capture_readback.in_flight_count() > 0;
         let has_due = if process_primary_work {

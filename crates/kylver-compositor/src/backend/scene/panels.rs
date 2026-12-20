@@ -549,50 +549,6 @@ fn extract_input_region_bounds(panel: &ShellPanelRecord) -> Option<(i32, i32, i3
 /// `(panel.geometry.x, panel.geometry.y)` (clamped to `panel.geometry`) keeps compositor frosted
 /// glass strictly behind the bar pill instead of blurring the shadow bleed area, and preserves
 /// rounded corners on floating Glassy bars whose expanded bleed reaches full output width.
-pub(super) fn bar_chrome_blur_rect(panel: &ShellPanelRecord) -> Rect {
-    let full = panel_geometry_rect(panel);
-    if panel.role != PanelRole::Bar {
-        return full;
-    }
-    let Some((lx, ly, lw, lh)) = extract_input_region_bounds(panel) else {
-        return full;
-    };
-
-    let x0 = panel.geometry.x.saturating_add(lx).max(panel.geometry.x);
-    let y0 = panel.geometry.y.saturating_add(ly).max(panel.geometry.y);
-    let max_x = panel.geometry.x.saturating_add(panel.geometry.width as i32);
-    let max_y = panel
-        .geometry
-        .y
-        .saturating_add(panel.geometry.height as i32);
-    let x1 = panel
-        .geometry
-        .x
-        .saturating_add(lx)
-        .saturating_add(lw)
-        .min(max_x);
-    let y1 = panel
-        .geometry
-        .y
-        .saturating_add(ly)
-        .saturating_add(lh)
-        .min(max_y);
-    if x1 <= x0 || y1 <= y0 {
-        return full;
-    }
-    Rect::new(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32)
-}
-
-fn panel_wants_shadow(
-    panel: &ShellPanelRecord,
-    is_fullscreen_panel: bool,
-    is_full_width_bar: bool,
-) -> bool {
-    let floating_layer = matches!(panel.layer, PanelLayer::Top | PanelLayer::Overlay);
-    let not_edge_spanning = !is_fullscreen_panel && !is_full_width_bar;
-    floating_layer && not_edge_spanning && !is_capture_ui_panel(panel)
-}
-
 fn clamp_panel_local_rect(
     panel: &ShellPanelRecord,
     local_x: i32,
@@ -631,19 +587,48 @@ fn clamp_panel_local_rect(
         .then(|| Rect::new(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32))
 }
 
-fn resolve_panel_blur_rect(panel: &ShellPanelRecord) -> (Rect, Option<f32>) {
-    if let Some(custom) = panel.custom_blur_rect
-        && custom.width > 0
-        && custom.height > 0
+pub(super) fn bar_chrome_blur_rect(panel: &ShellPanelRecord) -> Rect {
+    let full = panel_geometry_rect(panel);
+    if panel.role != PanelRole::Bar {
+        return full;
+    }
+    let Some((lx, ly, lw, lh)) = extract_input_region_bounds(panel) else {
+        return full;
+    };
+    clamp_panel_local_rect(panel, lx, ly, lw, lh).unwrap_or(full)
+}
+
+fn panel_wants_shadow(
+    panel: &ShellPanelRecord,
+    is_fullscreen_panel: bool,
+    is_full_width_bar: bool,
+) -> bool {
+    let floating_layer = matches!(panel.layer, PanelLayer::Top | PanelLayer::Overlay);
+    let not_edge_spanning = !is_fullscreen_panel && !is_full_width_bar;
+    floating_layer && not_edge_spanning && !is_capture_ui_panel(panel)
+}
+
+fn resolve_panel_blur_rect(
+    panel: &ShellPanelRecord,
+    custom_override: Option<(i32, i32, u32, u32, u32)>,
+) -> (Rect, Option<f32>) {
+    let custom = custom_override.or_else(|| {
+        panel
+            .custom_blur_rect
+            .map(|c| (c.x, c.y, c.width, c.height, c.corner_radius_px))
+    });
+    if let Some((cx, cy, cw, ch, cr)) = custom
+        && cw > 0
+        && ch > 0
         && let Some(clamped) = clamp_panel_local_rect(
             panel,
-            custom.x,
-            custom.y,
-            i32::try_from(custom.width).unwrap_or(i32::MAX),
-            i32::try_from(custom.height).unwrap_or(i32::MAX),
+            cx,
+            cy,
+            i32::try_from(cw).unwrap_or(i32::MAX),
+            i32::try_from(ch).unwrap_or(i32::MAX),
         )
     {
-        return (clamped, Some(custom.corner_radius_px as f32));
+        return (clamped, Some(cr as f32));
     }
     (bar_chrome_blur_rect(panel), None)
 }
@@ -654,8 +639,35 @@ pub(super) fn build_panel_draw_spec(
     tokens: &SemanticTokens,
     logical_output_size: (u32, u32),
 ) -> PanelDrawSpec {
+    build_panel_draw_spec_inner(panel, effective_glass, tokens, logical_output_size, None)
+}
+
+#[cfg(test)]
+pub(super) fn build_panel_draw_spec_with_custom_blur_for_test(
+    panel: &ShellPanelRecord,
+    effective_glass: PanelGlassSpec,
+    tokens: &SemanticTokens,
+    logical_output_size: (u32, u32),
+    custom_blur: (i32, i32, u32, u32, u32),
+) -> PanelDrawSpec {
+    build_panel_draw_spec_inner(
+        panel,
+        effective_glass,
+        tokens,
+        logical_output_size,
+        Some(custom_blur),
+    )
+}
+
+fn build_panel_draw_spec_inner(
+    panel: &ShellPanelRecord,
+    effective_glass: PanelGlassSpec,
+    tokens: &SemanticTokens,
+    logical_output_size: (u32, u32),
+    custom_override: Option<(i32, i32, u32, u32, u32)>,
+) -> PanelDrawSpec {
     let rect = panel_geometry_rect(panel);
-    let (blur_rect, custom_corner_radius) = resolve_panel_blur_rect(panel);
+    let (blur_rect, custom_corner_radius) = resolve_panel_blur_rect(panel, custom_override);
     let eval_w = if custom_corner_radius.is_some() {
         blur_rect.width
     } else {

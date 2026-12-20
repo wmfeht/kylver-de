@@ -17,7 +17,7 @@ use std::{
 };
 use tracing::info;
 
-mod ffmpeg;
+pub(super) mod ffmpeg;
 mod worker;
 
 pub(super) struct RecordingRequest {
@@ -50,7 +50,7 @@ impl CaptureManager {
         let path = recording_path(request.save_path)?;
         let width = u32::try_from(region[2].max(2)).unwrap_or(2);
         let height = u32::try_from(region[3].max(2)).unwrap_or(2);
-        let is_hdr10 = matches!(
+        let want_hdr10 = matches!(
             (self.recording_color_mode, self.recording_output_is_hdr),
             (
                 kylver_tokens::hdr::RecordingColorMode::Hdr10
@@ -58,13 +58,26 @@ impl CaptureManager {
                 true
             )
         );
-        let encoder = if env.headless {
-            "headless-mock".to_owned()
-        } else if is_hdr10 {
-            ffmpeg::probe_ffmpeg_hdr10_encoder()
+        let (is_hdr10, encoder, fallback_notice) = if env.headless {
+            (want_hdr10, "headless-mock".to_owned(), None)
+        } else if want_hdr10 {
+            if let Some(enc) = self.detect_hdr10_encoder() {
+                (true, enc, None)
+            } else {
+                let sdr_enc = self.detect_sdr_encoder();
+                let msg = format!(
+                    "No 10-bit HDR ffmpeg encoder available; falling back to SDR H.264 ({sdr_enc})"
+                );
+                tracing::warn!("{msg}");
+                (false, sdr_enc, Some(msg))
+            }
         } else {
-            self.detect_encoder()
+            (false, self.detect_sdr_encoder(), None)
         };
+        let target_output_id = self
+            .recording_target_output_id
+            .unwrap_or(kylver_core::OutputId(1));
+        let (display_peak_nits, display_min_nits, max_fall_nits) = self.recording_mastering_nits;
 
         let frames_written = Arc::new(AtomicU64::new(0));
         let alive = Arc::new(AtomicBool::new(true));
@@ -74,6 +87,7 @@ impl CaptureManager {
 
         let mut recording = ActiveRecording {
             session_id: self.next_recording_session_id,
+            target_output_id,
             target: request.target,
             only_window,
             region,
@@ -83,6 +97,9 @@ impl CaptureManager {
             fps,
             include_cursor: request.include_cursor,
             is_hdr10,
+            display_peak_nits,
+            display_min_nits,
+            max_fall_nits,
             output_path: path,
             encoder,
             started_at,
@@ -96,7 +113,19 @@ impl CaptureManager {
         };
         recording.launch(env.headless, frame_rx, &self.async_tx)?;
         self.next_recording_session_id = self.next_recording_session_id.wrapping_add(1).max(1);
-        Ok(self.active_recording.insert(recording).started_event())
+        let mut outcome = self.active_recording.insert(recording).started_event();
+        if let Some(note) = fallback_notice {
+            let _ = self
+                .async_tx
+                .send(AsyncCaptureCompletion::Error { message: note });
+            if let CaptureActionOutcome::Ok {
+                ref mut message, ..
+            } = outcome
+            {
+                message.push_str(" [SDR H.264 fallback: no 10-bit HDR encoder found]");
+            }
+        }
+        Ok(outcome)
     }
 
     pub(super) fn stop_recording(&mut self) -> Result<CaptureActionOutcome, String> {
@@ -140,13 +169,25 @@ impl CaptureManager {
         })
     }
 
-    fn detect_encoder(&mut self) -> String {
-        if let Some(ref enc) = self.detected_encoder {
+    fn detect_sdr_encoder(&mut self) -> String {
+        if let Some(ref enc) = self.detected_sdr_encoder {
             return enc.clone();
         }
         let chosen = ffmpeg::probe_ffmpeg_encoder();
         info!(encoder = %chosen, "selected ffmpeg hardware/software H.264 encoder");
-        self.detected_encoder = Some(chosen.clone());
+        self.detected_sdr_encoder = Some(chosen.clone());
+        chosen
+    }
+
+    fn detect_hdr10_encoder(&mut self) -> Option<String> {
+        if let Some(ref cached) = self.detected_hdr10_encoder {
+            return cached.clone();
+        }
+        let chosen = ffmpeg::probe_ffmpeg_hdr10_encoder();
+        if let Some(ref enc) = chosen {
+            info!(encoder = %enc, "selected ffmpeg hardware/software 10-bit HDR10 encoder");
+        }
+        self.detected_hdr10_encoder = Some(chosen.clone());
         chosen
     }
 }

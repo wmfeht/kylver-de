@@ -388,9 +388,10 @@ impl StageBSceneHost {
     fn sync_single_pixel_surface(
         &mut self,
         ctx: &VulkanHostContext,
-        surface_id: ObjectId,
+        surface: &WlSurface,
         extracted: &ExtractedSurfaceBuffer,
     ) -> Option<ResolvedSurfaceBuffer> {
+        let surface_id = surface.id();
         let spb = get_single_pixel_buffer(&extracted.wl_buffer).ok()?;
         self.clear_retired_surface(&surface_id);
         let rgba = SinglePixelTextureCache::rgba8_from_wp_u32(spb.r, spb.g, spb.b, spb.a);
@@ -398,19 +399,21 @@ impl StageBSceneHost {
         if is_fallback {
             extracted.wl_buffer.release();
         }
-        match self
-            .single_pixel_cache
-            .get_or_create_with_evicted(ctx, rgba)
-        {
-            Ok((_, Some(evicted_rgba))) => {
-                let _ = self
-                    .compositor
-                    .evict_texture(SceneTextureKey::SinglePixel(evicted_rgba));
-            }
-            Ok((_, None)) => {}
-            Err(err) => {
-                debug!(error = %err, "single-pixel texture cache creation failed");
-                return None;
+        if !super::hdr_helpers::surface_desc_is_hdr(surface) {
+            match self
+                .single_pixel_cache
+                .get_or_create_with_evicted(ctx, rgba)
+            {
+                Ok((_, Some(evicted_rgba))) => {
+                    let _ = self
+                        .compositor
+                        .evict_texture(SceneTextureKey::SinglePixel(evicted_rgba));
+                }
+                Ok((_, None)) => {}
+                Err(err) => {
+                    debug!(error = %err, "single-pixel texture cache creation failed");
+                    return None;
+                }
             }
         }
         let resolved = ResolvedSurfaceBuffer {
@@ -423,7 +426,7 @@ impl StageBSceneHost {
             is_dmabuf: false,
             dmabuf_format: None,
             buffer_transform: extracted.buffer_transform,
-            is_opaque: rgba[3] == u8::MAX,
+            is_opaque: spb.a == u32::MAX,
             single_pixel_u32: Some([spb.r, spb.g, spb.b, spb.a]),
             held_buffer: None,
         };
@@ -698,7 +701,7 @@ impl StageBSceneHost {
         let is_fallback = extracted.commit.is_none();
 
         if get_single_pixel_buffer(&extracted.wl_buffer).is_ok() {
-            return self.sync_single_pixel_surface(ctx, surface_id, &extracted);
+            return self.sync_single_pixel_surface(ctx, surface, &extracted);
         }
 
         let buffer_id = self.resolve_surface_buffer_id(state, &surface_id, &extracted.wl_buffer);

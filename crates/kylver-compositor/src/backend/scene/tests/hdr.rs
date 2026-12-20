@@ -2,23 +2,21 @@
 
 use kylver_core::hdr::identity_mat3;
 use kylver_gpu::{
-    ALPHA_MODE_PREMULTIPLIED_ELECTRICAL, CaptureCropRect, DRM_FORMAT_XBGR2101010,
-    INPUT_KIND_DESKTOP_CHROME_SDR, INPUT_KIND_PQ, OutputTargetEncoding, QuadColorUniforms,
-    ScenePipelineMode,
+    ALPHA_MODE_PREMULTIPLIED_ELECTRICAL, CaptureCropRect, INPUT_KIND_DESKTOP_CHROME_SDR,
+    INPUT_KIND_PQ, OutputTargetEncoding, PhysicalRect, QuadColorUniforms,
 };
-use kylver_tokens::hdr::SdrEotfMode;
+use kylver_tokens::{SemanticTokens, hdr::SdrEotfMode};
 
 use super::{
     super::{
-        damage::build_surface_damage_element,
         hdr_helpers::{
-            build_surface_scene_item, compute_hdr_global_hash, hash_quad_color_uniforms,
-            hdr_single_pixel_solid_item,
+            build_surface_scene_item, hash_quad_color_uniforms, hdr_single_pixel_solid_item,
+            window_is_native_hdr,
         },
         hdr_resolve::{OutputHdrFrameState, output_uses_hdr_scene},
-        panels::build_panel_draw_spec,
+        panels::build_panel_draw_spec_with_custom_blur_for_test,
         targets::{PooledRenderTarget, RenderTargetDesc},
-        types::OutputRenderTargetSpec,
+        types::{BLUR_HDR_SCENE_SOURCE_ID, OutputRenderTargetSpec},
     },
     *,
 };
@@ -130,15 +128,12 @@ fn sdr_output_keeps_sdr_fast_and_upgrades_non_trivial_cm_cr() {
 
     let hdr_ctx = OutputHdrFrameState::resolve(&state, spec, false);
     let default_repr = SurfaceColorRepresentation::default();
-
-    // Plain untagged SDR stays on SdrFast (`None`).
     assert!(
         hdr_ctx
             .resolve_color_uniforms_from_meta(None, None, default_repr, false)
             .is_none()
     );
 
-    // Limited range upgrades to `scene_hdr.wgsl` with `output_is_sdr`.
     let limited_repr = SurfaceColorRepresentation {
         range: SurfaceColorRange::Limited,
         alpha_mode: SurfaceAlphaMode::PremultipliedElectrical,
@@ -152,7 +147,6 @@ fn sdr_output_keeps_sdr_fast_and_upgrades_non_trivial_cm_cr() {
         kylver_gpu::COLOR_FLAG_OUTPUT_IS_SDR
     );
 
-    // PQ HDR content on SDR output upgrades to Path B with `output_is_sdr`.
     let pq = hdr_ctx
         .resolve_color_uniforms_from_meta(None, Some(pq_test_desc(1000)), default_repr, false)
         .expect("PQ must upgrade");
@@ -224,6 +218,26 @@ fn hdr_single_pixel_bypasses_8bit_and_hashes_full_u32_precision() {
         }
     ));
 
+    // Straight-alpha ForceSdr fallback when 8-bit cache slot was skipped.
+    let mut fallback_quad = SceneQuad::new(pose.clone());
+    fallback_quad.color_uniforms = None;
+    let fallback_resolved = ResolvedSurfaceBuffer {
+        single_pixel_u32: Some([u32::MAX / 4, 0, 0, u32::MAX / 2]),
+        is_opaque: false,
+        ..resolved_a
+    };
+    match build_surface_scene_item(&fallback_resolved, fallback_quad, true) {
+        SceneItem::SolidRect {
+            color,
+            color_uniforms: None,
+            ..
+        } => {
+            assert!((color[0] - 0.5).abs() < 1e-3);
+            assert!((color[3] - 0.5).abs() < 1e-3);
+        }
+        _ => panic!("expected straight-alpha SolidRect fallback"),
+    }
+
     let direct = hdr_single_pixel_solid_item(pose, raw_b, None, u);
     match direct {
         SceneItem::SolidRect { color, .. } => {
@@ -241,20 +255,58 @@ fn hdr_single_pixel_bypasses_8bit_and_hashes_full_u32_precision() {
     hash_quad_color_uniforms(&mut hash_a, Some(u));
     hash_quad_color_uniforms(&mut hash_b, None);
     assert_ne!(hash_a, hash_b);
-
-    let mut h_raw_a = 0_u64;
-    let mut h_raw_b = 0_u64;
-    for c in raw_a {
-        crate::backend::scene::ghost_icons::fnv1a_mix_u64(&mut h_raw_a, u64::from(c));
-    }
-    for c in raw_b {
-        crate::backend::scene::ghost_icons::fnv1a_mix_u64(&mut h_raw_b, u64::from(c));
-    }
-    assert_ne!(h_raw_a, h_raw_b);
 }
 
 #[test]
-fn hdr_pq_scanout_round_trips_sdr_white_203_nits_and_gpu_lost_resets() {
+fn panel_custom_blur_rect_clamps_preserves_radius_and_shadow() {
+    let (mut display, mut state) = make_hdr_test_state(1280, 720);
+    let (conn, queue, client) = connect_mock_shell(&mut display, &mut state);
+    let qh = queue.handle();
+    let comp = client.compositor.as_ref().expect("wl_compositor");
+    let mgr = client.manager.as_ref().expect("shell_manager");
+    let surf = comp.create_surface(&qh, ());
+    let panel_proxy = mgr.create_panel(
+        &surf,
+        None,
+        PanelRole::Panel,
+        PanelLayer::Overlay,
+        "hdr-popover".to_owned(),
+        &qh,
+        (),
+    );
+    panel_proxy.set_geometry(100, 50, 1280, 720);
+    conn.flush().expect("flush panel");
+    display
+        .dispatch_clients(&mut state)
+        .expect("dispatch panel");
+    let rec = state
+        .shell
+        .panels()
+        .find(|p| p.panel_key == "hdr-popover")
+        .expect("hdr-popover panel");
+    let tokens = SemanticTokens::dark_default();
+    let glass = PanelGlassSpec {
+        blur_px: 16,
+        opacity_u8: 200,
+    };
+    let draw = build_panel_draw_spec_with_custom_blur_for_test(
+        rec,
+        glass,
+        &tokens,
+        (1280, 720),
+        (-20, 10, 300, 400, 14),
+    );
+    assert_eq!(draw.blur_region.rect, Rect::new(100.0, 60.0, 280.0, 400.0));
+    assert_eq!(draw.blur_region.corner_radius_px, 14.0);
+    assert!(
+        draw.blur_region.shadow_radius_px > 0.0,
+        "card blur_rect on fullscreen overlay panel must keep drop shadow"
+    );
+    assert_ne!(draw.blur_region.rect, draw.rect);
+}
+
+#[test]
+fn hdr_pq_scanout_partial_damage_lock_frozen_and_gpu_lost_reset() {
     let _gpu = scene_gpu_guard();
     let Some((mut panel_host, mut host)) = init_hdr_host_pair() else {
         return;
@@ -265,9 +317,9 @@ fn hdr_pq_scanout_round_trips_sdr_white_203_nits_and_gpu_lost_resets() {
         out.info.hdr_enabled = true;
     }
 
-    let device = panel_host.context().device();
+    let ctx = panel_host.context();
     let pq_target = PooledRenderTarget::new(
-        device,
+        ctx.device(),
         RenderTargetDesc {
             label: "test-hdr-pq10-target",
             width: 64,
@@ -277,11 +329,13 @@ fn hdr_pq_scanout_round_trips_sdr_white_203_nits_and_gpu_lost_resets() {
         },
     );
     let mut slot_hdr = None;
-    let mut spec = make_output_spec(out_id, OutputTargetEncoding::HdrPqScanout);
-    spec.target_encoding = OutputTargetEncoding::HdrPqScanout;
+    let spec = make_output_spec(out_id, OutputTargetEncoding::HdrPqScanout);
 
+    // Caller passing reserved BLUR_HDR_SCENE_SOURCE_ID is safely filtered out.
+    let mut opts = StageBRenderOptions::display();
+    opts.target_source_key = Some((BLUR_HDR_SCENE_SOURCE_ID, 999));
     let req = FrameRenderTarget::from(&pq_target)
-        .output(spec, StageBRenderOptions::display())
+        .output(spec, opts)
         .with_hdr_scene_target(&mut slot_hdr)
         .with_offscreen_capture(true);
     let report = host
@@ -294,8 +348,74 @@ fn hdr_pq_scanout_round_trips_sdr_white_203_nits_and_gpu_lost_resets() {
     assert!(slot_hdr.is_some());
     assert!(host.hdr_output_pass.is_some());
 
-    // Render white chrome quad into Rgba16Float -> HdrPqScanout and check PQ code 594 ± 1 LSB.
-    let mut readback = kylver_gpu::AsyncCaptureReadback::new();
+    // Capture frozen HDR + SDR companion and verify source_max_nits is stored.
+    host.capture_frozen_frames_for_state(&mut state, &mut panel_host)
+        .expect("capture frozen hdr frames");
+    let frozen_hdr = host
+        .frozen_hdr_outputs
+        .get(&out_id)
+        .expect("frozen hdr frame");
+    assert!(frozen_hdr.source_max_nits >= 203.0);
+    assert!(host.frozen_outputs.contains_key(&out_id));
+
+    // Render frozen output back through SpecialFrameTarget HDR resolve.
+    state.capture.request_frozen_overlay();
+    let sdr_target = PooledRenderTarget::new(
+        panel_host.context().device(),
+        RenderTargetDesc {
+            label: "test-frozen-sdr-out",
+            width: 64,
+            height: 64,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            generation: 4,
+        },
+    );
+    let frozen_report = host
+        .render_frozen_output_frame_into_view_inner(
+            &mut state,
+            &mut panel_host,
+            FrameRenderTarget::from(&sdr_target)
+                .output(
+                    make_output_spec(out_id, OutputTargetEncoding::SdrSrgb),
+                    StageBRenderOptions::display(),
+                )
+                .with_hdr_scene_target(&mut slot_hdr)
+                .into_special_target(),
+        )
+        .expect("render frozen HDR frame");
+    assert!(frozen_report.scene_passes_encoded >= 2);
+    // SDR-source -> HDR-mirror fallback path: clear frozen_hdr_outputs leaving frozen_outputs.
+    host.frozen_hdr_outputs.clear();
+    let fallback_report = host
+        .render_frozen_output_frame_into_view_inner(
+            &mut state,
+            &mut panel_host,
+            FrameRenderTarget::from(&sdr_target)
+                .output(
+                    make_output_spec(out_id, OutputTargetEncoding::SdrSrgb),
+                    StageBRenderOptions::display(),
+                )
+                .with_hdr_scene_target(&mut slot_hdr)
+                .into_special_target(),
+        )
+        .expect("render SDR frozen fallback on HDR output");
+    assert!(fallback_report.scene_passes_encoded >= 2);
+    let _ = host.clear_frozen_frames();
+
+    // Verify HDR locked frame routes through SpecialFrameTarget + HdrOutputEncodePass.
+    let lock_report = host
+        .render_locked_output_frame_into_view_inner(
+            &mut state,
+            &mut panel_host,
+            FrameRenderTarget::from(&pq_target)
+                .output(spec, StageBRenderOptions::display())
+                .with_hdr_scene_target(&mut slot_hdr)
+                .into_special_target(),
+        )
+        .expect("render locked HDR frame");
+    assert!(lock_report.scene_passes_encoded >= 2);
+
+    // White chrome quad -> HdrPqScanout (full-screen vs partial-damage parity == PQ 594 ± 1 LSB).
     let ctx = panel_host.context();
     let f16_tex = PooledRenderTarget::new(
         ctx.device(),
@@ -305,6 +425,16 @@ fn hdr_pq_scanout_round_trips_sdr_white_203_nits_and_gpu_lost_resets() {
             height: 16,
             format: wgpu::TextureFormat::Rgba16Float,
             generation: 2,
+        },
+    );
+    let pq_out = PooledRenderTarget::new(
+        ctx.device(),
+        RenderTargetDesc {
+            label: "test-hdr-pq-white-out",
+            width: 16,
+            height: 16,
+            format: wgpu::TextureFormat::Rgb10a2Unorm,
+            generation: 3,
         },
     );
     let mut encoder = ctx
@@ -339,16 +469,6 @@ fn hdr_pq_scanout_round_trips_sdr_white_203_nits_and_gpu_lost_resets() {
             kylver_gpu::SceneLoadOp::Clear,
         )
         .expect("white clear");
-    let pq_out = PooledRenderTarget::new(
-        ctx.device(),
-        RenderTargetDesc {
-            label: "test-hdr-pq-white-out",
-            width: 16,
-            height: 16,
-            format: wgpu::TextureFormat::Rgb10a2Unorm,
-            generation: 3,
-        },
-    );
     let hdr_ctx = OutputHdrFrameState::resolve(
         &state,
         make_output_spec(out_id, OutputTargetEncoding::HdrPqScanout),
@@ -366,8 +486,8 @@ fn hdr_pq_scanout_round_trips_sdr_white_203_nits_and_gpu_lost_resets() {
     );
     let pass = host.hdr_output_pass.as_mut().expect("hdr_output_pass");
     pass.begin_frame();
-    let encoded = pass
-        .encode(
+    assert!(
+        pass.encode(
             ctx,
             &mut encoder,
             &f16_tex.view,
@@ -376,58 +496,70 @@ fn hdr_pq_scanout_round_trips_sdr_white_203_nits_and_gpu_lost_resets() {
             &params,
             None,
         )
-        .expect("encode pq10");
-    assert!(encoded);
-    let sub = ctx.queue().submit([encoder.finish()]);
-    let _ = ctx.device().poll(wgpu::PollType::Wait {
-        submission_index: Some(sub),
-        timeout: None,
-    });
-    let mut enc2 = ctx
-        .device()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("hdr-pq-readback"),
-        });
+        .expect("encode full pq10")
+    );
+    // Partial-damage pass over [0..8, 0..8] must preserve identical PQ output inside scissor.
+    pass.begin_frame();
+    assert!(
+        pass.encode(
+            ctx,
+            &mut encoder,
+            &f16_tex.view,
+            &pq_out.view,
+            wgpu::TextureFormat::Rgb10a2Unorm,
+            &params,
+            Some(&[PhysicalRect::new(0, 0, 8, 8)]),
+        )
+        .expect("encode partial pq10")
+    );
+    let mut readback = kylver_gpu::AsyncCaptureReadback::new();
     let ticket = readback
         .encode_copy_raw_pq10(
             ctx,
-            &mut enc2,
+            &mut encoder,
             &pq_out.texture,
             wgpu::TextureFormat::Rgb10a2Unorm,
             (16, 16),
             CaptureCropRect::full(16, 16),
         )
         .expect("copy pq10");
-    let sub2 = ctx.queue().submit([enc2.finish()]);
+    let sub = ctx.queue().submit([encoder.finish()]);
     readback.begin_map(ticket);
     let _ = ctx.device().poll(wgpu::PollType::Wait {
-        submission_index: Some(sub2),
+        submission_index: Some(sub),
         timeout: None,
     });
     let res = readback.try_poll_ready(ctx).expect("poll").expect("ready");
-    let word = u32::from_le_bytes(res.rgba[0..4].try_into().expect("4B"));
-    let r10 = word & 0x3ff;
-    let g10 = (word >> 10) & 0x3ff;
-    let b10 = (word >> 20) & 0x3ff;
-    assert!(r10.abs_diff(594) <= 1, "expected r10 ~594, got {r10}");
-    assert!(g10.abs_diff(594) <= 1, "expected g10 ~594, got {g10}");
-    assert!(b10.abs_diff(594) <= 1, "expected b10 ~594, got {b10}");
+    for px_idx in [0_usize, 10] {
+        let word = u32::from_le_bytes(res.rgba[px_idx * 4..px_idx * 4 + 4].try_into().expect("4B"));
+        let r10 = word & 0x3ff;
+        let g10 = (word >> 10) & 0x3ff;
+        let b10 = (word >> 20) & 0x3ff;
+        assert!(r10.abs_diff(594) <= 1, "px {px_idx} r10={r10}");
+        assert!(g10.abs_diff(594) <= 1, "px {px_idx} g10={g10}");
+        assert!(b10.abs_diff(594) <= 1, "px {px_idx} b10={b10}");
+    }
 
-    // GPU_LOST teardown must clear HDR caches strictly before panel_host reset.
-    slot_hdr = None;
+    // Window A/B bypass and GPU_LOST teardown.
+    assert!(!window_is_native_hdr(
+        &state,
+        kylver_core::WindowId(999),
+        out_id
+    ));
+    assert_eq!(
+        QuadColorUniforms::desktop_chrome_sdr(
+            203.0,
+            SdrEotfMode::Gamma22,
+            ALPHA_MODE_PREMULTIPLIED_ELECTRICAL
+        )
+        .input_kind,
+        INPUT_KIND_DESKTOP_CHROME_SDR
+    );
+    drop(slot_hdr);
     host.reset_for_gpu_lost(&mut panel_host)
         .expect("reset_for_gpu_lost");
     assert!(host.hdr_output_pass.is_none());
     assert!(host.capture_hdr_target.is_none());
     assert!(host.capture_pq10_target.is_none());
     assert!(host.frozen_hdr_outputs.is_empty());
-    let _ = (
-        DRM_FORMAT_XBGR2101010,
-        INPUT_KIND_DESKTOP_CHROME_SDR,
-        ScenePipelineMode::HdrScene,
-        compute_hdr_global_hash,
-        build_surface_damage_element,
-        build_panel_draw_spec,
-        slot_hdr,
-    );
 }

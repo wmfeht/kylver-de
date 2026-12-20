@@ -4,9 +4,8 @@ use std::{collections::HashSet, time::Instant};
 
 use kylver_core::{OVERVIEW_FILTER_HUD_INSET, Rect};
 use kylver_gpu::{
-    BlurPassStats, ClientBufferId, GpuError, HdrOutputEncodePass, ImportedClientTexture,
-    MemfdPanelHost, OutputTargetEncoding, PhysicalRect, SceneItem, VulkanHostContext,
-    logical_rect_to_physical_transformed,
+    BlurPassStats, ClientBufferId, GpuError, ImportedClientTexture, MemfdPanelHost, PhysicalRect,
+    SceneItem, VulkanHostContext,
 };
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::PanelLayer;
 
@@ -33,7 +32,10 @@ use super::{
         WindowEmitCtx, emit_managed_windows_layer, emit_override_redirect_layer,
         emit_xdg_popups_layer,
     },
-    targets::{submit_stage_b_commands, take_or_create_intermediate_target_fields},
+    targets::{
+        encode_hdr_resolve_pass_inner, return_stage2_hdr_target, select_stage2_hdr_target,
+        submit_stage_b_commands, take_or_create_intermediate_target_fields,
+    },
     types::{
         BLUR_HDR_SCENE_SOURCE_ID, BLUR_INTERMEDIATE_SOURCE_ID, OutputRenderTargetSpec,
         StageBFrameReport, StageBRenderOptions, StageBSubmitHooks,
@@ -514,58 +516,6 @@ impl StageBSceneHost {
         }
     }
 
-    fn encode_hdr_resolve_pass(
-        &mut self,
-        ctx_and_enc: (&VulkanHostContext, &mut wgpu::CommandEncoder),
-        hdr_and_vp: (
-            &super::hdr_resolve::OutputHdrFrameState,
-            &OutputSceneViewport,
-            f32,
-        ),
-        source_and_target: (
-            &wgpu::TextureView,
-            &IntermediateResolveTarget<'_>,
-            Option<&[PhysicalRect]>,
-        ),
-    ) -> Result<usize, GpuError> {
-        let (ctx, encoder) = ctx_and_enc;
-        let (hdr_ctx, vp, scene_hdr_peak_nits) = hdr_and_vp;
-        let (source_view, resolve_target, damage_rects) = source_and_target;
-        let mirror_lb_phys = vp.mirror_letterbox.map(|lb| {
-            let phys = logical_rect_to_physical_transformed(
-                lb.dst_rect,
-                vp.target_logical,
-                vp.spec.physical_size,
-                vp.effective_scale,
-                vp.spec.transform,
-            );
-            [phys.x, phys.y, phys.width, phys.height]
-        });
-        let params = hdr_ctx.encode_params(
-            vp.spec,
-            mirror_lb_phys,
-            vp.spec.transform,
-            scene_hdr_peak_nits,
-        );
-        if self.hdr_output_pass.is_none() {
-            self.hdr_output_pass = Some(HdrOutputEncodePass::new(ctx)?);
-        }
-        let Some(pass) = self.hdr_output_pass.as_mut() else {
-            return Ok(0);
-        };
-        pass.begin_frame();
-        let encoded = pass.encode(
-            ctx,
-            encoder,
-            source_view,
-            resolve_target.view,
-            resolve_target.format,
-            &params,
-            damage_rects,
-        )?;
-        Ok(usize::from(encoded))
-    }
-
     fn resolve_stage2_intermediate_setup(
         &mut self,
         ctx: &VulkanHostContext,
@@ -588,52 +538,32 @@ impl StageBSceneHost {
             .texture
             .is_some_and(|tex| tex.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING));
         if hdr_ctx.uses_hdr_scene {
-            let direct_linear = vp.spec.target_encoding == OutputTargetEncoding::HdrLinearBt2020
-                && vp.mirror_letterbox.is_none()
-                && req.target.format == wgpu::TextureFormat::Rgba16Float
-                && !(any_dirty_blur && !target_supports_sampling);
-            if direct_linear {
-                let key = req.options.target_source_key.filter(|&(source_id, _)| {
-                    source_id != BLUR_INTERMEDIATE_SOURCE_ID
-                        && source_id != BLUR_HDR_SCENE_SOURCE_ID
-                });
-                return (false, false, false, None, key);
-            }
-            if vp.mirror_letterbox.is_none()
-                && let Some(slot_opt) = req.hdr_scene_target.as_deref_mut()
-            {
-                let just_alloc = slot_opt.as_ref().is_none_or(|t| {
-                    !t.matches(
-                        vp.scene_phys_size.0,
-                        vp.scene_phys_size.1,
-                        wgpu::TextureFormat::Rgba16Float,
-                    )
-                });
-                let taken = take_or_create_intermediate_target_fields(
-                    slot_opt,
-                    &mut self.next_target_generation,
-                    ctx,
-                    (
-                        vp.scene_phys_size.0,
-                        vp.scene_phys_size.1,
-                        wgpu::TextureFormat::Rgba16Float,
-                    ),
-                );
-                let key = Some((BLUR_HDR_SCENE_SOURCE_ID, taken.generation));
-                return (false, true, just_alloc, Some(taken), key);
-            }
-            let taken = take_or_create_intermediate_target_fields(
+            let allow_direct_linear = !(any_dirty_blur && !target_supports_sampling);
+            let sel = select_stage2_hdr_target(
                 &mut self.intermediate_target,
+                req.hdr_scene_target.as_deref_mut(),
                 &mut self.next_target_generation,
                 ctx,
-                (
-                    vp.scene_phys_size.0,
-                    vp.scene_phys_size.1,
-                    wgpu::TextureFormat::Rgba16Float,
-                ),
+                vp,
+                req.target.format,
+                allow_direct_linear,
             );
-            let key = Some((BLUR_HDR_SCENE_SOURCE_ID, taken.generation));
-            return (true, false, true, Some(taken), key);
+            let blur_key = sel.taken.as_ref().map_or_else(
+                || {
+                    req.options.target_source_key.filter(|&(source_id, _)| {
+                        source_id != BLUR_INTERMEDIATE_SOURCE_ID
+                            && source_id != BLUR_HDR_SCENE_SOURCE_ID
+                    })
+                },
+                |inter| Some((BLUR_HDR_SCENE_SOURCE_ID, inter.generation)),
+            );
+            return (
+                sel.use_intermediate,
+                sel.use_slot_hdr,
+                sel.just_allocated,
+                sel.taken,
+                blur_key,
+            );
         }
 
         let use_intermediate = vp.mirror_letterbox.is_some()
@@ -807,42 +737,32 @@ impl StageBSceneHost {
                         (pending_items, planned_backdrops),
                     )
                 };
-                let extra = match (stage2_res, taken_intermediate) {
-                    (Err(err), Some(inter)) => {
-                        if use_slot_hdr_target
-                            && let Some(slot_opt) = req.hdr_scene_target.as_deref_mut()
-                        {
-                            *slot_opt = Some(inter);
-                        } else {
-                            self.intermediate_target = Some(inter);
-                        }
-                        Err(err)
-                    }
-                    (Err(err), None) => Err(err),
-                    (Ok(()), Some(inter)) => {
-                        let enc_res = self.encode_hdr_resolve_pass(
-                            (ctx, stage2.encoder),
-                            (&prepared.hdr_ctx, vp, prepared.scene_hdr_peak_nits),
-                            (
-                                &inter.view,
-                                &resolve_target,
-                                if use_slot_hdr_target {
-                                    partial_render_damage.as_deref()
-                                } else {
-                                    None
-                                },
-                            ),
+                let extra = match taken_intermediate {
+                    None => stage2_res.map(|()| 0),
+                    Some(inter) => {
+                        let enc_res = stage2_res.and_then(|()| {
+                            encode_hdr_resolve_pass_inner(
+                                &mut self.hdr_output_pass,
+                                (ctx, stage2.encoder),
+                                (&prepared.hdr_ctx, vp, prepared.scene_hdr_peak_nits),
+                                (
+                                    &inter.view,
+                                    resolve_target.view,
+                                    resolve_target.format,
+                                    use_slot_hdr_target
+                                        .then_some(partial_render_damage.as_deref())
+                                        .flatten(),
+                                ),
+                            )
+                        });
+                        return_stage2_hdr_target(
+                            &mut self.intermediate_target,
+                            req.hdr_scene_target.as_deref_mut(),
+                            use_slot_hdr_target,
+                            inter,
                         );
-                        if use_slot_hdr_target
-                            && let Some(slot_opt) = req.hdr_scene_target.as_deref_mut()
-                        {
-                            *slot_opt = Some(inter);
-                        } else {
-                            self.intermediate_target = Some(inter);
-                        }
                         enc_res
                     }
-                    (Ok(()), None) => Ok(0),
                 };
                 (
                     stage2.drawn_dmabuf_set,

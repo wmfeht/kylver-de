@@ -14,6 +14,7 @@ struct PendingCopy {
     buffer: WlBuffer,
     kind: SessionKind,
     current_size: (u32, u32),
+    current_is_hdr: bool,
     geom: ResolvedTargetGeometry,
 }
 
@@ -93,11 +94,16 @@ impl KylverState {
             return None;
         }
 
-        let Some((target, kind, current_size, stopped)) = self
-            .image_capture
-            .sessions
-            .get(&session_id)
-            .map(|s| (s.target.clone(), s.kind, s.current_size, s.stopped))
+        let Some((target, kind, current_size, current_is_hdr, stopped)) =
+            self.image_capture.sessions.get(&session_id).map(|s| {
+                (
+                    s.target.clone(),
+                    s.kind,
+                    s.current_size,
+                    s.current_is_hdr,
+                    s.stopped,
+                )
+            })
         else {
             frame_res.failed(FailureReason::Stopped);
             return None;
@@ -119,6 +125,7 @@ impl KylverState {
             buffer,
             kind,
             current_size,
+            current_is_hdr,
             geom,
         })
     }
@@ -230,7 +237,7 @@ impl KylverState {
         allow_dmabuf: bool,
         allow_hdr: bool,
     ) -> bool {
-        if live_size != copy.current_size {
+        if live_size != copy.current_size || allow_hdr != copy.current_is_hdr {
             self.sync_single_session_constraints(copy.session_id);
         } else if validate_frame_buffer(self, &copy.buffer, live_size, allow_dmabuf, allow_hdr)
             .is_ok()

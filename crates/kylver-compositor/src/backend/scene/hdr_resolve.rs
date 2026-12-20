@@ -34,6 +34,47 @@ pub(super) use super::hdr_helpers::{
 };
 use super::types::OutputRenderTargetSpec;
 
+/// Resolves effective calibration, Tier 1 output defaults, and capture SDR white level for
+/// `output_id` (shared between `OutputHdrFrameState::resolve` and `capture/wgpu_readback.rs`).
+#[must_use]
+pub(crate) fn resolve_output_hdr_calibration(
+    state: &KylverState,
+    output_id: OutputId,
+) -> (
+    EffectiveOutputCalibration,
+    SdrToHdrConfig,
+    HdrContentConfig,
+    f32,
+) {
+    let output = state.outputs.get(output_id);
+    let output_name = output.map_or("", |o| o.info.name.as_str());
+    let serial = output
+        .map(|o| o.info.serial.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let edid = output
+        .map(|o| edid_calibration_from_summary(&o.info))
+        .unwrap_or_default();
+    let output_cfg = state.hdr_store.output_config_for(output_name, serial);
+    let calibration = state
+        .hdr_store
+        .effective_calibration(output_name, serial, edid);
+    let (default_sdr, default_hdr) =
+        resolve_output_defaults(state.hdr_store.defaults(), output_cfg);
+    let capture_sdr_white_nits = state
+        .hdr_store
+        .capture()
+        .sdr_tonemap_white_nits
+        .as_option()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(calibration.desktop_sdr_white_nits);
+    (
+        calibration,
+        default_sdr,
+        default_hdr,
+        capture_sdr_white_nits,
+    )
+}
+
 /// Returns `true` when rendering `spec` on `state` should route through the linear optical
 /// BT.2020 `Rgba16Float` scene pipeline (`hdr_scene_target`).
 #[must_use]
@@ -89,29 +130,10 @@ impl OutputHdrFrameState {
     ) -> Self {
         let uses_hdr_scene = output_uses_hdr_scene(state, spec);
         let output_id = spec.output_id;
-        let output = state.outputs.get(output_id);
-        let output_name = output.map_or("", |o| o.info.name.as_str());
-        let serial = output
-            .map(|o| o.info.serial.as_str())
-            .filter(|s| !s.trim().is_empty());
-        let edid = output
-            .map(|o| edid_calibration_from_summary(&o.info))
-            .unwrap_or_default();
-        let output_cfg = state.hdr_store.output_config_for(output_name, serial);
-        let calibration = state
-            .hdr_store
-            .effective_calibration(output_name, serial, edid);
-        let (default_sdr, default_hdr) =
-            resolve_output_defaults(state.hdr_store.defaults(), output_cfg);
+        let (calibration, default_sdr, default_hdr, capture_sdr_white_nits) =
+            resolve_output_hdr_calibration(state, output_id);
         let desktop_sdr_white_nits = calibration.desktop_sdr_white_nits;
         let default_sdr_eotf = default_sdr.eotf;
-        let capture_sdr_white_nits = state
-            .hdr_store
-            .capture()
-            .sdr_tonemap_white_nits
-            .as_option()
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(desktop_sdr_white_nits);
         let effective_peak_nits = calibration.effective_peak_nits;
         let is_linear_target = spec.target_encoding == OutputTargetEncoding::HdrLinearBt2020;
         let global_hdr_luminance_scale = if is_offscreen_capture || is_linear_target {
@@ -314,6 +336,30 @@ impl OutputHdrFrameState {
         ))
     }
 
+    fn build_path_b_uniforms(
+        hdr_cfg: &HdrContentConfig,
+        desc: Option<SurfaceColorDescription>,
+        (input_kind, primaries, ext_max): (u32, SurfacePrimaries, f32),
+        target_peak: f32,
+        alpha_mode: u32,
+        limited: bool,
+        is_10bit_buffer: bool,
+    ) -> QuadColorUniforms {
+        let source_max = resolve_hdr_source_max_nits(desc, hdr_cfg, target_peak);
+        let mut u = QuadColorUniforms::from_hdr_config(
+            input_kind,
+            hdr_cfg,
+            primaries_matrix_for(primaries),
+            source_max,
+            target_peak,
+            alpha_mode,
+        );
+        if input_kind == INPUT_KIND_EXT_LINEAR {
+            u = u.with_ext_linear_primary_max_nits(ext_max);
+        }
+        u.with_limited_range(limited, is_10bit_buffer)
+    }
+
     fn resolve_sdr_output_uniforms(
         &self,
         hdr_cfg: &HdrContentConfig,
@@ -335,24 +381,18 @@ impl OutputHdrFrameState {
         }
 
         let sdr_ref_nits = self.desktop_sdr_white_nits.max(80.0);
-        if let Some((input_kind, primaries, ext_max)) =
-            classify_hdr_input(hdr_cfg.color_override, desc)
-        {
-            let source_max = resolve_hdr_source_max_nits(desc, hdr_cfg, sdr_ref_nits);
-            let mut u = QuadColorUniforms::from_hdr_config(
-                input_kind,
-                hdr_cfg,
-                primaries_matrix_for(primaries),
-                source_max,
-                sdr_ref_nits,
-                alpha_mode,
-            );
-            if input_kind == INPUT_KIND_EXT_LINEAR {
-                u = u.with_ext_linear_primary_max_nits(ext_max);
-            }
+        if let Some(hdr_input) = classify_hdr_input(hdr_cfg.color_override, desc) {
             return Some(
-                u.with_limited_range(limited, is_10bit_buffer)
-                    .with_output_is_sdr(true, sdr_ref_nits),
+                Self::build_path_b_uniforms(
+                    hdr_cfg,
+                    desc,
+                    hdr_input,
+                    sdr_ref_nits,
+                    alpha_mode,
+                    limited,
+                    is_10bit_buffer,
+                )
+                .with_output_is_sdr(true, sdr_ref_nits),
             );
         }
 
@@ -389,28 +429,22 @@ impl OutputHdrFrameState {
         limited: bool,
         is_10bit_buffer: bool,
     ) -> QuadColorUniforms {
-        if let Some((input_kind, primaries, ext_max)) =
-            classify_hdr_input(hdr_cfg.color_override, desc)
-        {
+        if let Some(hdr_input) = classify_hdr_input(hdr_cfg.color_override, desc) {
             let target_peak = hdr_cfg
                 .target_peak_nits
                 .as_option()
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .unwrap_or(self.effective_peak_nits)
                 .max(self.calibration.min_luminance_nits + 10.0);
-            let source_max = resolve_hdr_source_max_nits(desc, hdr_cfg, target_peak);
-            let mut u = QuadColorUniforms::from_hdr_config(
-                input_kind,
+            return Self::build_path_b_uniforms(
                 hdr_cfg,
-                primaries_matrix_for(primaries),
-                source_max,
+                desc,
+                hdr_input,
                 target_peak,
                 alpha_mode,
+                limited,
+                is_10bit_buffer,
             );
-            if input_kind == INPUT_KIND_EXT_LINEAR {
-                u = u.with_ext_linear_primary_max_nits(ext_max);
-            }
-            return u.with_limited_range(limited, is_10bit_buffer);
         }
 
         let effective_eotf = desc

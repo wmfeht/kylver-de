@@ -6,7 +6,8 @@ use super::{
 };
 use crate::backend::scene::{
     CaptureRequest, FrozenScreenshot, OutputRenderTargetSpec, SceneCaptureTarget,
-    StageBRenderOptions, StageBSceneHost, output_id_is_hdr, window_is_native_hdr,
+    StageBRenderOptions, StageBSceneHost, output_id_is_hdr, resolve_output_hdr_calibration,
+    window_is_native_hdr,
 };
 use kylver_core::OutputId;
 use kylver_gpu::{
@@ -17,7 +18,7 @@ use kylver_tokens::hdr::ScreenshotColorMode;
 use std::time::Instant;
 use tracing::warn;
 
-mod frames;
+pub(super) mod frames;
 pub(super) mod video;
 
 pub(super) struct WgpuCaptureCtx<'a> {
@@ -58,6 +59,9 @@ impl WgpuCaptureCtx<'_> {
             |spec, buffer| self.copy_frame(spec, buffer),
         );
         if primary {
+            if self.finalize_hdr10_if_output_turned_sdr(manager) {
+                return;
+            }
             self.record_if_due(manager, output_dims);
         }
     }
@@ -137,26 +141,8 @@ impl WgpuCaptureCtx<'_> {
 
     fn hdr_screenshot_params(&self, output_id: OutputId) -> HdrScreenshotParams {
         let capture_cfg = self.state.hdr_store.capture();
-        let output = self.state.outputs.get(output_id);
-        let name = output.map_or("", |o| o.info.name.as_str());
-        let serial = output
-            .map(|o| o.info.serial.as_str())
-            .filter(|s| !s.trim().is_empty());
-        let edid = output
-            .map(|o| crate::color_management::edid_calibration_from_summary(&o.info))
-            .unwrap_or_default();
-        let output_cfg = self.state.hdr_store.output_config_for(name, serial);
-        let cal = self
-            .state
-            .hdr_store
-            .effective_calibration(name, serial, edid);
-        let (sdr_default, _) =
-            kylver_core::hdr::resolve_output_defaults(self.state.hdr_store.defaults(), output_cfg);
-        let sdr_white_nits = capture_cfg
-            .sdr_tonemap_white_nits
-            .as_option()
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(cal.desktop_sdr_white_nits);
+        let (cal, sdr_default, _, sdr_white_nits) =
+            resolve_output_hdr_calibration(self.state, output_id);
         HdrScreenshotParams {
             mode: capture_cfg.screenshot_mode,
             sdr_white_nits,
@@ -278,13 +264,15 @@ impl WgpuCaptureCtx<'_> {
         options: StageBRenderOptions,
     ) -> (&mut StageBSceneHost, CaptureRequest<'_>) {
         let output_id = self.state.core.focused_output();
+        let rendered_output_id = self.rendered_output_id;
         let (scene, mut request) = self.capture_request(SceneCaptureTarget {
             spec: OutputRenderTargetSpec::unscaled(output_id, output_dims),
             crop,
             options,
         });
-        // Primary screenshots and recording consume the focused frame even without an ID.
-        request.rendered_output_id = Some(output_id);
+        // Preserve the real rendered output ID on multi-monitor setups so a secondary output's
+        // rendered texture is never misattributed to the focused output.
+        request.rendered_output_id = rendered_output_id.or(Some(output_id));
         (scene, request)
     }
 

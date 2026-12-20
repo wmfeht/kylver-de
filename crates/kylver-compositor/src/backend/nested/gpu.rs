@@ -108,8 +108,8 @@ pub(super) fn sync_nested_window_dimensions(
 pub(super) struct Graphics {
     pub(super) surface_host: NestedSurfaceHost,
     pub(super) scene: StageBSceneHost,
-    pub(super) panel_host: MemfdPanelHost,
     pub(super) hdr_scene_target: Option<PooledRenderTarget>,
+    pub(super) panel_host: MemfdPanelHost,
     pub(super) recovery: SurfaceRecoveryState,
 }
 
@@ -130,8 +130,8 @@ impl Graphics {
         Ok(Self {
             surface_host,
             scene,
-            panel_host,
             hdr_scene_target: None,
+            panel_host,
             recovery: SurfaceRecoveryState::new(),
         })
     }

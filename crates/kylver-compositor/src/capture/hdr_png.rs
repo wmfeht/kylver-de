@@ -35,7 +35,8 @@ pub(super) struct EncodedHdrScreenshot {
     pub(super) clipboard_png: Option<Vec<u8>>,
 }
 
-/// Derives the `<stem>-hdr.png` companion path for an SDR screenshot save path.
+/// Derives the `<stem>-hdr.<ext>` companion path, appending `-hdr` unconditionally so stems
+/// already ending in `-hdr` never collide with the SDR path in `ScreenshotColorMode::Both`.
 #[must_use]
 pub(super) fn hdr_companion_path(save_path: &Path) -> PathBuf {
     let parent = save_path.parent().unwrap_or_else(|| Path::new(""));
@@ -47,12 +48,7 @@ pub(super) fn hdr_companion_path(save_path: &Path) -> PathBuf {
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("png");
-    let file_name = if stem.ends_with("-hdr") {
-        format!("{stem}.{ext}")
-    } else {
-        format!("{stem}-hdr.{ext}")
-    };
-    parent.join(file_name)
+    parent.join(format!("{stem}-hdr.{ext}"))
 }
 
 /// Encodes HDR (and/or SDR companion) PNG byte buffers and writes them to disk.
@@ -131,6 +127,33 @@ struct FrameLuminanceStats {
     p99_9_peak_nits: f32,
 }
 
+fn unpremultiply_f16_rgba(px: &[u16; 4]) -> ([f32; 3], f32) {
+    let raw_a = f16_to_f32(px[3]);
+    let alpha = if raw_a.is_finite() {
+        raw_a.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let r = safe_f16_nits(px[0]);
+    let g = safe_f16_nits(px[1]);
+    let b = safe_f16_nits(px[2]);
+    if alpha <= 0.0 {
+        ([0.0; 3], 0.0)
+    } else if alpha < 1.0 {
+        let inv = 1.0 / alpha.max(1e-5);
+        (
+            [
+                (r * inv).min(PQ_MAX_NITS),
+                (g * inv).min(PQ_MAX_NITS),
+                (b * inv).min(PQ_MAX_NITS),
+            ],
+            alpha,
+        )
+    } else {
+        ([r, g, b], 1.0)
+    }
+}
+
 fn analyze_f16_luminance(
     frame: &CaptureReadbackF16Result,
     sdr_white_nits: f32,
@@ -141,17 +164,15 @@ fn analyze_f16_luminance(
     let mut bins = [0_u64; HISTOGRAM_BINS];
     let mut total_pixels = 0_u64;
     let mut max_cll = 0.0_f32;
-    let mut sum_luma = 0.0_f64;
+    let mut sum_max_rgb = 0.0_f64;
     let log_max = PQ_MAX_NITS.ln();
 
     for px in frame.rgba_f16.as_chunks::<4>().0 {
-        let r = safe_f16_nits(px[0]);
-        let g = safe_f16_nits(px[1]);
-        let b = safe_f16_nits(px[2]);
+        let ([r, g, b], _alpha) = unpremultiply_f16_rgba(px);
         let max_rgb = r.max(g).max(b);
-        let luma = r * BT2020_LUMA[0] + g * BT2020_LUMA[1] + b * BT2020_LUMA[2];
         max_cll = max_cll.max(max_rgb);
-        sum_luma += f64::from(luma);
+        // Per §2.6 #1: MaxFALL is computed as the mean of per-pixel max(R, G, B).
+        sum_max_rgb += f64::from(max_rgb);
         let bin = if max_rgb <= 1.0 {
             0
         } else {
@@ -182,7 +203,7 @@ fn analyze_f16_luminance(
     }
     let bin_nits = (log_max * (p99_bin as f32) / (HISTOGRAM_BINS - 1) as f32).exp();
     let p99_9_peak_nits = bin_nits.max(base_white).min(ceiling);
-    let max_fall_nits = (sum_luma / total_pixels as f64) as f32;
+    let max_fall_nits = (sum_max_rgb / total_pixels as f64) as f32;
 
     FrameLuminanceStats {
         max_cll_nits: max_cll.min(PQ_MAX_NITS),
@@ -204,13 +225,12 @@ fn encode_hdr_pq16_png(
         .ok_or_else(|| "HDR PNG dimensions overflow".to_owned())?;
     let mut bytes = Vec::with_capacity(pixel_count * 8);
     for px in frame.rgba_f16.as_chunks::<4>().0 {
-        for &ch in &px[..3] {
-            let nits = safe_f16_nits(ch);
+        let (rgb, alpha) = unpremultiply_f16_rgba(px);
+        for nits in rgb {
             let pq = linear_to_pq(nits / PQ_MAX_NITS);
             let u16_val = (pq * 65_535.0).round().clamp(0.0, 65_535.0) as u16;
             bytes.extend_from_slice(&u16_val.to_be_bytes());
         }
-        let alpha = f16_to_f32(px[3]).clamp(0.0, 1.0);
         let a_u16 = (alpha * 65_535.0).round().clamp(0.0, 65_535.0) as u16;
         bytes.extend_from_slice(&a_u16.to_be_bytes());
     }
@@ -247,7 +267,7 @@ fn encode_hdr_pq16_png(
 }
 
 fn build_mdcv_chunk(display_peak_nits: f32, display_min_nits: f32) -> [u8; 24] {
-    let scale_xy = |v: f32| (f64::from(v) * 50_000.0).round().clamp(0.0, 65_535.0) as u16;
+    let scale_xy = |v: f32| (f64::from(v) * 50_000.0).round().clamp(0.0, 50_000.0) as u16;
     let peak = nits_to_png_u32(sanitize_positive(display_peak_nits, 1000.0));
     let min_lum = nits_to_png_u32(display_min_nits.max(0.0));
     let coords = [
@@ -285,8 +305,45 @@ fn nits_to_png_u32(nits: f32) -> u32 {
         .clamp(0.0, f64::from(u32::MAX)) as u32
 }
 
+/// Luminance-preserving BT.2020 -> Rec.709 gamut compression matching
+/// `kylver-gpu/src/shaders/hdr_common.wgsl:131-154`.
+fn bt2020_to_rec709_clamped(rgb_2020: [f32; 3], to_709: [[f32; 3]; 3]) -> [f32; 3] {
+    let y = (rgb_2020[0] * BT2020_LUMA[0]
+        + rgb_2020[1] * BT2020_LUMA[1]
+        + rgb_2020[2] * BT2020_LUMA[2])
+        .clamp(0.0, 1.0);
+    let mut lin = mul_mat3_vec3(to_709, rgb_2020);
+    let min_c = lin[0].min(lin[1]).min(lin[2]);
+    if min_c < 0.0 && y > min_c + 1e-6 {
+        let t = (y / (y - min_c)).clamp(0.0, 1.0);
+        lin = [
+            y + (lin[0] - y) * t,
+            y + (lin[1] - y) * t,
+            y + (lin[2] - y) * t,
+        ];
+    }
+    let max_c = lin[0].max(lin[1]).max(lin[2]);
+    if max_c > 1.0 {
+        if y < 1.0 && max_c > y + 1e-6 {
+            let t = ((1.0 - y) / (max_c - y)).clamp(0.0, 1.0);
+            lin = [
+                y + (lin[0] - y) * t,
+                y + (lin[1] - y) * t,
+                y + (lin[2] - y) * t,
+            ];
+        } else {
+            lin = [lin[0] / max_c, lin[1] / max_c, lin[2] / max_c];
+        }
+    }
+    [
+        lin[0].clamp(0.0, 1.0),
+        lin[1].clamp(0.0, 1.0),
+        lin[2].clamp(0.0, 1.0),
+    ]
+}
+
 /// Tone-maps linear optical BT.2020 `f16` pixels into 8-bit Rec.709 RGBA using P99.9-driven
-/// BT.2390 EETF and inverse-matched `sdr_oetf`.
+/// BT.2390 EETF, luminance-preserving gamut compression, and inverse-matched `sdr_oetf`.
 #[must_use]
 pub(super) fn tonemap_f16_to_sdr_rgba8(
     frame: &CaptureReadbackF16Result,
@@ -300,11 +357,7 @@ pub(super) fn tonemap_f16_to_sdr_rgba8(
     let mut out = Vec::with_capacity((frame.width as usize) * (frame.height as usize) * 4);
 
     for px in frame.rgba_f16.as_chunks::<4>().0 {
-        let mut rgb = [
-            safe_f16_nits(px[0]),
-            safe_f16_nits(px[1]),
-            safe_f16_nits(px[2]),
-        ];
+        let (mut rgb, alpha) = unpremultiply_f16_rgba(px);
         if src_max > white + 1e-3 {
             let max_c = rgb[0].max(rgb[1]).max(rgb[2]);
             if max_c > 1e-5 {
@@ -316,18 +369,12 @@ pub(super) fn tonemap_f16_to_sdr_rgba8(
             }
         }
         let norm_2020 = [rgb[0] / white, rgb[1] / white, rgb[2] / white];
-        let rec709_lin = mul_mat3_vec3(to_709, norm_2020);
-        let clamped = [
-            rec709_lin[0].clamp(0.0, 1.0),
-            rec709_lin[1].clamp(0.0, 1.0),
-            rec709_lin[2].clamp(0.0, 1.0),
-        ];
+        let clamped = bt2020_to_rec709_clamped(norm_2020, to_709);
         let encoded = encode_sdr_oetf_rgb(clamped, sdr_oetf);
         out.push((encoded[0] * 255.0).round().clamp(0.0, 255.0) as u8);
         out.push((encoded[1] * 255.0).round().clamp(0.0, 255.0) as u8);
         out.push((encoded[2] * 255.0).round().clamp(0.0, 255.0) as u8);
-        let a = f16_to_f32(px[3]).clamp(0.0, 1.0);
-        out.push((a * 255.0).round().clamp(0.0, 255.0) as u8);
+        out.push((alpha * 255.0).round().clamp(0.0, 255.0) as u8);
     }
     out
 }

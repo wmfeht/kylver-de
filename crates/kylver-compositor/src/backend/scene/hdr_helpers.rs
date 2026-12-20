@@ -83,23 +83,35 @@ pub(super) fn compute_scene_hdr_peak_nits(
     let ceiling = hdr_ctx.effective_peak_nits.max(base_white);
     let mut peak = base_white;
 
+    let output_logical = state.outputs.get(hdr_ctx.output_id).map_or_else(
+        || {
+            let sz = state.core.output_size();
+            kylver_core::Rect::new(0.0, 0.0, sz.width.max(1) as f32, sz.height.max(1) as f32)
+        },
+        |o| o.logical_rect,
+    );
     let target_ws = state
         .core
         .output(hdr_ctx.output_id)
         .map_or_else(|| state.core.active_workspace(), |o| o.active_workspace);
-
-    for (&win_id, managed) in &state.windows {
-        if let Some(target_id) = only_window
-            && win_id != target_id
-        {
+    let mut visible = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    super::window_layout::collect_visible_windows_for_output_into(
+        state,
+        super::window_layout::VisibleWindowQuery {
+            output_id: hdr_ctx.output_id,
+            target_workspace: target_ws,
+            logical_origin: (output_logical.x, output_logical.y),
+            only_window,
+        },
+        &mut visible,
+        &mut seen,
+    );
+    for vis in &visible {
+        let win_id = vis.id;
+        let Some(managed) = state.windows.get(&win_id) else {
             continue;
-        }
-        if only_window.is_none()
-            && let Some(ws) = state.core.window(win_id)
-            && (ws.stashed || ws.workspace != target_ws)
-        {
-            continue;
-        }
+        };
         let (sdr_cfg, hdr_cfg) = hdr_ctx.window_configs(state, win_id);
         peak = peak.max(sdr_cfg.sdr_white_nits.min(ceiling));
         if sdr_cfg.inverse_tone_map != InverseToneMapMode::Off {
@@ -113,6 +125,33 @@ pub(super) fn compute_scene_hdr_peak_nits(
             for (popup, _) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
                 accumulate_surface_tree_peak(popup.wl_surface(), &hdr_cfg, ceiling, &mut peak);
             }
+        }
+    }
+    if only_window.is_none() {
+        for or_win in &state.override_redirect_windows {
+            let geo = or_win.geometry();
+            let or_rect = kylver_core::Rect::new(
+                geo.loc.x as f32,
+                geo.loc.y as f32,
+                geo.size.w.max(0) as f32,
+                geo.size.h.max(0) as f32,
+            );
+            let intersects = or_rect.x < output_logical.x + output_logical.width
+                && or_rect.x + or_rect.width > output_logical.x
+                && or_rect.y < output_logical.y + output_logical.height
+                && or_rect.y + or_rect.height > output_logical.y;
+            if !intersects {
+                continue;
+            }
+            let Some(wl) = or_win.wl_surface() else {
+                continue;
+            };
+            let (_, hdr_cfg) = state
+                .resolve_override_redirect_parent_window(or_win)
+                .map_or((hdr_ctx.default_sdr, hdr_ctx.default_hdr), |pid| {
+                    hdr_ctx.window_configs(state, pid)
+                });
+            accumulate_surface_tree_peak(&wl, &hdr_cfg, ceiling, &mut peak);
         }
     }
 
@@ -161,11 +200,15 @@ pub(crate) fn window_is_native_hdr(
     let Some(managed) = state.windows.get(&window_id) else {
         return false;
     };
-    let color_override = state
-        .resolve_window_hdr_on_output(window_id, output_id)
-        .map_or(SurfaceColorOverride::Auto, |r| {
-            r.resolved.hdr.color_override
-        });
+    let color_override = match state.resolve_window_hdr_on_output(window_id, output_id) {
+        Some(r) if r.effective_ab_bypass => {
+            let (_, _, default_hdr, _) =
+                super::hdr_resolve::resolve_output_hdr_calibration(state, output_id);
+            default_hdr.color_override
+        }
+        Some(r) => r.resolved.hdr.color_override,
+        None => SurfaceColorOverride::Auto,
+    };
     let desc = managed
         .wl_surface()
         .as_ref()
@@ -299,11 +342,31 @@ pub(super) fn build_surface_scene_item(
     quad: SceneQuad,
     surface_is_hdr: bool,
 ) -> SceneItem<'static> {
-    if surface_is_hdr
-        && let Some(raw_u32) = resolved.single_pixel_u32
-        && let Some(color_uniforms) = quad.color_uniforms
-    {
-        return hdr_single_pixel_solid_item(quad.pose, raw_u32, quad.clip_rect, color_uniforms);
+    if surface_is_hdr && let Some(raw_u32) = resolved.single_pixel_u32 {
+        if let Some(color_uniforms) = quad.color_uniforms {
+            return hdr_single_pixel_solid_item(quad.pose, raw_u32, quad.clip_rect, color_uniforms);
+        }
+        // Fallback if `ForceSdr` ever renders an HDR single-pixel buffer whose 8-bit cache slot
+        // was intentionally skipped: un-premultiply straight alpha for `scene.wgsl`.
+        let denom = f64::from(u32::MAX);
+        let a = (f64::from(raw_u32[3]) / denom) as f32;
+        let straight = if a > 1e-5 {
+            [
+                ((f64::from(raw_u32[0]) / denom) as f32 / a).clamp(0.0, 1.0),
+                ((f64::from(raw_u32[1]) / denom) as f32 / a).clamp(0.0, 1.0),
+                ((f64::from(raw_u32[2]) / denom) as f32 / a).clamp(0.0, 1.0),
+                a.clamp(0.0, 1.0),
+            ]
+        } else {
+            [0.0; 4]
+        };
+        return SceneItem::SolidRect {
+            pose: quad.pose,
+            corner_radius_px: 0.0,
+            color: straight,
+            clip_rect: quad.clip_rect,
+            color_uniforms: None,
+        };
     }
     SceneItem::TexturedQuad {
         texture: resolved.texture_key,
