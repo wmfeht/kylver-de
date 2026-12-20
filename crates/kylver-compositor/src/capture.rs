@@ -61,11 +61,22 @@ mod wgpu_readback;
 pub use frozen::FrozenCapturePhase;
 pub(crate) use headless::synthetic_rgba_frame;
 use recording::{CaptureEnvironment, RecordingRequest};
-pub(crate) use region::output_render_target_spec;
 pub use region::resolve_target_region;
+pub(crate) use region::{
+    even_physical_crop, fit_fixed_size_crop, logical_rect_to_region, output_render_target_spec,
+};
 pub(crate) use screencopy::screencopy_dmabuf_flags_supported;
 pub(crate) use shm::write_rgba_to_shm_argb8888;
 use wgpu_readback::WgpuCaptureCtx;
+
+/// Pre-resolved output and physical crop for starting an isolated single-window video recording.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ResolvedWindowRecording {
+    pub(crate) window_id: WindowId,
+    pub(crate) output_id: OutputId,
+    pub(crate) logical_region: [i32; 4],
+    pub(crate) physical_crop: kylver_gpu::CaptureCropRect,
+}
 
 /// Panel key of the interactive Rune capture overlay (excluded from captured pixels).
 pub const CAPTURE_OVERLAY_PANEL_KEY: &str = "capture-overlay";
@@ -265,13 +276,31 @@ impl CaptureManager {
             windows,
             headless,
         };
-        self.dispatch_action(action, env)
+        self.dispatch_action(action, env, None)
+    }
+
+    pub(crate) fn handle_action_with_window_recording(
+        &mut self,
+        action: CaptureAction,
+        output_size: CoreSize,
+        windows: &[WindowSummary],
+        _wayland_display: &str,
+        headless: bool,
+        window_recording: Option<ResolvedWindowRecording>,
+    ) -> Result<CaptureActionOutcome, String> {
+        let env = CaptureEnvironment {
+            output_size,
+            windows,
+            headless,
+        };
+        self.dispatch_action(action, env, window_recording)
     }
 
     fn dispatch_action(
         &mut self,
         action: CaptureAction,
         env: CaptureEnvironment<'_>,
+        window_recording: Option<ResolvedWindowRecording>,
     ) -> Result<CaptureActionOutcome, String> {
         let request = match action {
             CaptureAction::Overlay { mode } => {
@@ -310,6 +339,7 @@ impl CaptureManager {
                 save_path,
             } => RecordingRequest {
                 target,
+                window_recording,
                 include_cursor,
                 audio,
                 fps,
@@ -322,6 +352,7 @@ impl CaptureManager {
                 fps,
             } => RecordingRequest {
                 target,
+                window_recording,
                 include_cursor,
                 audio,
                 fps,

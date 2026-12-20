@@ -44,6 +44,7 @@ mod mirror;
 mod region;
 mod scaling;
 mod screencopy;
+mod window_recording;
 mod wire;
 
 struct TestClient<T> {

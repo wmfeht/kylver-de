@@ -18,6 +18,7 @@ mod rune_surfaces;
 mod shm_validation;
 mod subsurface_clipping;
 mod surface_sync;
+mod window_recording;
 
 use std::{
     os::unix::net::UnixStream,

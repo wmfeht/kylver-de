@@ -32,6 +32,7 @@ mod sessions;
 use cursor::resolve_current_cursor_sprite;
 mod geometry;
 use buffer::{emit_session_constraints, validate_dmabuf_constraints, validate_frame_buffer};
+pub(crate) use geometry::resolve_window_geometry;
 use geometry::{logical_point_to_physical_transformed, resolve_target_geometry};
 use std::{
     collections::HashMap,
@@ -279,13 +280,14 @@ enum CursorSignature {
 }
 
 #[derive(Debug, Clone)]
-struct ResolvedTargetGeometry {
-    output_id: OutputId,
-    output_logical_rect: CoreRect,
-    target_spec: OutputRenderTargetSpec,
-    crop: CaptureCropRect,
-    only_window: Option<WindowId>,
-    output_is_hdr: bool,
+pub(crate) struct ResolvedTargetGeometry {
+    pub(crate) output_id: OutputId,
+    pub(crate) output_logical_rect: CoreRect,
+    pub(crate) local_logical_rect: CoreRect,
+    pub(crate) target_spec: OutputRenderTargetSpec,
+    pub(crate) crop: CaptureCropRect,
+    pub(crate) only_window: Option<WindowId>,
+    pub(crate) output_is_hdr: bool,
 }
 
 struct ImageCopySession {

@@ -3,19 +3,47 @@
 //! Nonblocking recording queue, pinned target output, pacing, verbatim 4-bpp `x2bgr10le` HDR10
 //! forwarding, mid-recording HDR-off finalization, and readback-to-session matching.
 
-use super::super::{ActiveRecording, AsyncCaptureCompletion, CaptureActionOutcome};
+use super::super::{
+    ActiveRecording, AsyncCaptureCompletion, CaptureActionOutcome, fit_fixed_size_crop,
+    logical_rect_to_region,
+};
 use super::{CaptureManager, WgpuCaptureCtx, clamp_region_to_crop};
 use crate::backend::scene::{
     OutputRenderTargetSpec, SceneCaptureTarget, StageBRenderOptions, output_id_is_hdr,
 };
-use kylver_gpu::{CapturePixelFormat, CaptureReadbackResult};
+use kylver_core::OutputId;
+use kylver_gpu::{CaptureCropRect, CapturePixelFormat, CaptureReadbackResult};
 use std::{
     sync::{atomic::Ordering, mpsc},
     time::Instant,
 };
 use tracing::{debug, info, warn};
 
+enum RecordingFrameTarget {
+    Ready(OutputRenderTargetSpec, CaptureCropRect),
+    SkipFrame,
+    FinalizeHdr10(OutputId),
+}
+
 impl WgpuCaptureCtx<'_> {
+    fn finalize_hdr10_recording(&mut self, manager: &mut CaptureManager, target_oid: OutputId) {
+        info!(
+            output_id = target_oid.0,
+            "HDR disabled on recorded output; finalizing HDR10 recording cleanly"
+        );
+        if let Ok(CaptureActionOutcome::Ok {
+            event: Some(ev), ..
+        }) = manager.stop_recording()
+        {
+            self.state.shell.send_capture_event(&ev);
+        }
+        let _ = manager.async_tx.send(AsyncCaptureCompletion::Error {
+            message:
+                "HDR was turned off on the recorded output; HDR10 recording was finalized cleanly"
+                    .to_owned(),
+        });
+    }
+
     /// Cleanly finalizes an active HDR10 recording if HDR was turned off on its pinned target
     /// output mid-session, preventing SDR bytes from entering an `x2bgr10le` PQ10 pipe.
     pub(super) fn finalize_hdr10_if_output_turned_sdr(
@@ -32,34 +60,47 @@ impl WgpuCaptureCtx<'_> {
         if !is_hdr10 || output_id_is_hdr(self.state, target_oid) {
             return false;
         }
-        info!(
-            output_id = target_oid.0,
-            "HDR disabled on recorded output; finalizing HDR10 recording cleanly"
-        );
-        if let Ok(CaptureActionOutcome::Ok {
-            event: Some(ev), ..
-        }) = manager.stop_recording()
-        {
-            self.state.shell.send_capture_event(&ev);
-        }
-        let _ = manager.async_tx.send(AsyncCaptureCompletion::Error {
-            message:
-                "HDR was turned off on the recorded output; HDR10 recording was finalized cleanly"
-                    .to_owned(),
-        });
+        self.finalize_hdr10_recording(manager, target_oid);
         true
     }
 
-    pub(super) fn record_if_due(
-        &mut self,
-        manager: &mut CaptureManager,
-        fallback_dims: (u32, u32),
-    ) {
-        let Some(rec) = manager.active_recording.as_mut() else {
-            return;
+    fn resolve_window_frame_target(
+        &self,
+        rec: &mut ActiveRecording,
+        win_id: kylver_core::WindowId,
+    ) -> RecordingFrameTarget {
+        if self.state.core.window(win_id).is_none_or(|w| w.stashed) {
+            return RecordingFrameTarget::SkipFrame;
+        }
+        let Some(geom) = crate::image_capture::resolve_window_geometry(self.state, win_id) else {
+            return RecordingFrameTarget::SkipFrame;
         };
-        if Instant::now() < rec.next_frame_at {
-            return;
+        if rec.is_hdr10 && !geom.output_is_hdr {
+            return RecordingFrameTarget::FinalizeHdr10(geom.output_id);
+        }
+        rec.target_output_id = geom.output_id;
+        rec.region = logical_rect_to_region(geom.local_logical_rect);
+        let output_dims = geom.target_spec.physical_size;
+        let Some(crop) = fit_fixed_size_crop(geom.crop, rec.width, rec.height, output_dims) else {
+            debug!(
+                expected_w = rec.width,
+                expected_h = rec.height,
+                out_w = output_dims.0,
+                out_h = output_dims.1,
+                "skipping async wgpu window recording frame: output smaller than recording pipe"
+            );
+            return RecordingFrameTarget::SkipFrame;
+        };
+        RecordingFrameTarget::Ready(geom.target_spec, crop)
+    }
+
+    fn resolve_recording_frame_target(
+        &self,
+        rec: &mut ActiveRecording,
+        fallback_dims: (u32, u32),
+    ) -> RecordingFrameTarget {
+        if let Some(win_id) = rec.only_window {
+            return self.resolve_window_frame_target(rec, win_id);
         }
         let target_oid = rec.target_output_id;
         let target_spec = self
@@ -79,10 +120,34 @@ impl WgpuCaptureCtx<'_> {
                 crop_h = crop.height,
                 "skipping async wgpu recording frame due to output/recording dimension mismatch"
             );
+            return RecordingFrameTarget::SkipFrame;
+        }
+        RecordingFrameTarget::Ready(target_spec, crop)
+    }
 
-            rec.next_frame_at = Instant::now() + rec.frame_interval;
+    pub(super) fn record_if_due(
+        &mut self,
+        manager: &mut CaptureManager,
+        fallback_dims: (u32, u32),
+    ) {
+        let Some(rec) = manager.active_recording.as_mut() else {
+            return;
+        };
+        if Instant::now() < rec.next_frame_at {
             return;
         }
+        let (target_spec, crop) = match self.resolve_recording_frame_target(rec, fallback_dims) {
+            RecordingFrameTarget::Ready(spec, crop) => (spec, crop),
+            RecordingFrameTarget::SkipFrame => {
+                rec.next_frame_at = Instant::now() + rec.frame_interval;
+                return;
+            }
+            RecordingFrameTarget::FinalizeHdr10(oid) => {
+                self.finalize_hdr10_recording(manager, oid);
+                return;
+            }
+        };
+        let target_oid = rec.target_output_id;
         let opts = StageBRenderOptions {
             include_cursor: rec.include_cursor,
             exclude_capture_ui: true,

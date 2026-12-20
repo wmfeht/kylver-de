@@ -3,10 +3,13 @@
 //! Screenshot/screen-recording capture action execution, shell wire-request decoding, and async
 //! completion polling on [`KylverState`].
 
-use kylver_protocol::ipc::{CaptureAction, CaptureEventPayload, CaptureOverlayMode};
+use kylver_core::{OutputId, WindowId};
+use kylver_protocol::ipc::{CaptureAction, CaptureEventPayload, CaptureOverlayMode, CaptureTarget};
 use tracing::warn;
 
-use crate::capture::CaptureActionOutcome;
+use crate::capture::{
+    CaptureActionOutcome, ResolvedWindowRecording, even_physical_crop, logical_rect_to_region,
+};
 
 use super::KylverState;
 
@@ -47,6 +50,82 @@ impl KylverState {
         }
         Ok(format!("Capture overlay opened ({})", mode.as_str()))
     }
+}
+
+fn window_recording_target_id(action: &CaptureAction, is_recording: bool) -> Option<WindowId> {
+    match action {
+        CaptureAction::RecordStart {
+            target: CaptureTarget::Window { id },
+            ..
+        } => Some(WindowId(*id)),
+        CaptureAction::RecordToggle {
+            target: CaptureTarget::Window { id },
+            ..
+        } if !is_recording => Some(WindowId(*id)),
+        _ => None,
+    }
+}
+
+fn rects_intersect(a: kylver_core::Rect, b: kylver_core::Rect) -> bool {
+    a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
+}
+
+impl KylverState {
+    fn resolve_window_recording_for_action(
+        &self,
+        action: &CaptureAction,
+    ) -> Result<Option<ResolvedWindowRecording>, String> {
+        let is_recording = self.capture.is_recording();
+        let Some(win_id) = window_recording_target_id(action, is_recording) else {
+            return Ok(None);
+        };
+        if matches!(action, CaptureAction::RecordStart { .. }) && is_recording {
+            return Err("a screen recording is already active".to_owned());
+        }
+        let Some(win) = self.core.window(win_id) else {
+            return Err(format!("window {} not found for capture", win_id.0));
+        };
+        if win.stashed {
+            return Err(format!("window {} is stashed", win_id.0));
+        }
+        let geom = crate::image_capture::resolve_window_geometry(self, win_id)
+            .ok_or_else(|| format!("window {} not found for capture", win_id.0))?;
+        let pose =
+            crate::backend::scene::resolve_isolated_window_pose(self, win_id, geom.output_id)
+                .ok_or_else(|| format!("window {} not found for capture", win_id.0))?;
+        if pose.rect.width <= 0.0 || pose.rect.height <= 0.0 {
+            return Err(format!(
+                "window {} has no visible geometry to capture",
+                win_id.0
+            ));
+        }
+        if !rects_intersect(pose.rect, geom.output_logical_rect) {
+            return Err("capture target does not intersect output bounds".to_owned());
+        }
+        let physical_crop = even_physical_crop(geom.crop, geom.target_spec.physical_size)?;
+        Ok(Some(ResolvedWindowRecording {
+            window_id: win_id,
+            output_id: geom.output_id,
+            logical_region: logical_rect_to_region(geom.local_logical_rect),
+            physical_crop,
+        }))
+    }
+
+    fn apply_recording_target_context(&mut self, target_oid: OutputId) {
+        let target_is_hdr = crate::backend::scene::output_id_is_hdr(self, target_oid);
+        let (cal, _, _, _) =
+            crate::backend::scene::resolve_output_hdr_calibration(self, target_oid);
+        self.capture.set_recording_target_context(
+            target_oid,
+            self.hdr_store.capture().recording_color_mode,
+            target_is_hdr,
+            (
+                cal.effective_peak_nits,
+                cal.min_luminance_nits,
+                cal.max_frame_avg_luminance_nits,
+            ),
+        );
+    }
 
     /// Executes a [`CaptureAction`] through [`Self::capture`], emitting any `capture_command` /
     /// `capture_event` updates and pushing a fresh `CompositorSnapshot` to `kylver-shell`.
@@ -58,28 +137,30 @@ impl KylverState {
         if self.core.is_locked() {
             return Err("session is locked".to_owned());
         }
-        let focused_oid = self.core.focused_output();
-        let focused_is_hdr = crate::backend::scene::output_id_is_hdr(self, focused_oid);
-        let (cal, _, _, _) =
-            crate::backend::scene::resolve_output_hdr_calibration(self, focused_oid);
-        self.capture.set_recording_target_context(
-            focused_oid,
-            self.hdr_store.capture().recording_color_mode,
-            focused_is_hdr,
-            (
-                cal.effective_peak_nits,
-                cal.min_luminance_nits,
-                cal.max_frame_avg_luminance_nits,
-            ),
-        );
+        let window_recording = match self.resolve_window_recording_for_action(&action) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                self.shell.send_capture_event(&CaptureEventPayload::Error {
+                    message: err.clone(),
+                });
+                return Err(err);
+            }
+        };
+        let target_oid =
+            window_recording.map_or_else(|| self.core.focused_output(), |w| w.output_id);
+        self.apply_recording_target_context(target_oid);
         let output_size = self.core.output_size();
         let windows = self.window_summaries();
         let socket = self.socket_name.clone();
         let headless = self.headless_mode;
-        match self
-            .capture
-            .handle_action(action, output_size, &windows, &socket, headless)
-        {
+        match self.capture.handle_action_with_window_recording(
+            action,
+            output_size,
+            &windows,
+            &socket,
+            headless,
+            window_recording,
+        ) {
             Ok(CaptureActionOutcome::OpenOverlay { mode }) => self.open_capture_overlay(mode),
             Ok(CaptureActionOutcome::Ok { message, event }) => {
                 if let Some(ev) = event {

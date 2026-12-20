@@ -26,6 +26,55 @@ pub(super) fn clamp_region_to_crop(region: [i32; 4], out_w: u32, out_h: u32) -> 
     )
 }
 
+/// Converts a clamped output-local logical rectangle into `[x, y, width, height]` integer coords.
+#[must_use]
+pub(crate) fn logical_rect_to_region(rect: CoreRect) -> [i32; 4] {
+    [
+        rect.x.round() as i32,
+        rect.y.round() as i32,
+        (rect.width.round() as i32).max(1),
+        (rect.height.round() as i32).max(1),
+    ]
+}
+
+/// Rounds a physical window crop to even dimensions `>= 2` strictly within `physical_size`.
+pub(crate) fn even_physical_crop(
+    crop: CaptureCropRect,
+    physical_size: (u32, u32),
+) -> Result<CaptureCropRect, String> {
+    let (out_w, out_h) = physical_size;
+    if out_w < 2 || out_h < 2 {
+        return Err(format!(
+            "capture output dimensions must be at least 2x2 for even-dimension video capture (got {out_w}x{out_h})"
+        ));
+    }
+    let w = (crop.width & !1).max(2).min(out_w & !1);
+    let h = (crop.height & !1).max(2).min(out_h & !1);
+    let x = crop.x.min(out_w - w);
+    let y = crop.y.min(out_h - h);
+    Ok(CaptureCropRect::new(x, y, w, h))
+}
+
+/// Places a fixed `(width, height)` video crop at `(crop.x, crop.y)`, clamped strictly inside
+/// `output_size`. Returns `None` if `output_size` is smaller than the active encoder pipe.
+#[must_use]
+pub(crate) fn fit_fixed_size_crop(
+    crop: CaptureCropRect,
+    width: u32,
+    height: u32,
+    output_size: (u32, u32),
+) -> Option<CaptureCropRect> {
+    if output_size.0 < width || output_size.1 < height {
+        return None;
+    }
+    Some(CaptureCropRect::new(
+        crop.x.min(output_size.0 - width),
+        crop.y.min(output_size.1 - height),
+        width,
+        height,
+    ))
+}
+
 /// Resolves a [`CaptureTarget`] into clamped output-local `[x, y, width, height]` bounds and an
 /// optional single-window isolation [`WindowId`].
 ///

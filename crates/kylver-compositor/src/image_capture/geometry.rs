@@ -42,9 +42,16 @@ pub(super) fn resolve_target_geometry(
                 .filter(|out| out.is_independent())?;
             let target_spec = output_render_target_spec(managed);
             let (phys_w, phys_h) = target_spec.physical_size;
+            let logical_size = managed.logical_size();
             Some(ResolvedTargetGeometry {
                 output_id: managed.id,
                 output_logical_rect: managed.logical_rect,
+                local_logical_rect: CoreRect::new(
+                    0.0,
+                    0.0,
+                    logical_size.width.max(1) as f32,
+                    logical_size.height.max(1) as f32,
+                ),
                 target_spec,
                 crop: CaptureCropRect::new(0, 0, phys_w, phys_h),
                 only_window: None,
@@ -55,7 +62,9 @@ pub(super) fn resolve_target_geometry(
     }
 }
 
-fn resolve_window_geometry(
+/// Resolves the canonical output, output-local logical rectangle, and physical crop rectangle for
+/// isolated capture of `win_id` across multi-monitor, HiDPI, rotated, and off-workspace states.
+pub(crate) fn resolve_window_geometry(
     state: &KylverState,
     win_id: WindowId,
 ) -> Option<ResolvedTargetGeometry> {
@@ -123,6 +132,7 @@ fn resolve_window_geometry(
     Some(ResolvedTargetGeometry {
         output_id: managed.id,
         output_logical_rect: managed.logical_rect,
+        local_logical_rect: local_rect,
         target_spec,
         crop,
         only_window: Some(win_id),

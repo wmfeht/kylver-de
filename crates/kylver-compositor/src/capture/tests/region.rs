@@ -348,3 +348,47 @@ fn assert_odd_output_crops() {
     assert_eq!(odd_corner, [1, 1, 2, 2]);
     assert_valid_crop(odd_corner, odd_out);
 }
+
+#[test]
+fn even_physical_crop_rounds_and_clamps_to_output() {
+    let crop = region::even_physical_crop(CaptureCropRect::new(201, 101, 301, 205), (3840, 2160))
+        .expect("even crop");
+    assert_eq!(
+        (crop.x, crop.y, crop.width, crop.height),
+        (201, 101, 300, 204)
+    );
+
+    let corner = region::even_physical_crop(CaptureCropRect::new(1919, 1079, 1, 1), (1920, 1080))
+        .expect("1px corner shifts inside output");
+    assert_eq!(
+        (corner.x, corner.y, corner.width, corner.height),
+        (1918, 1078, 2, 2)
+    );
+
+    assert!(region::even_physical_crop(CaptureCropRect::new(0, 0, 1, 1), (1, 100)).is_err());
+    assert!(region::even_physical_crop(CaptureCropRect::new(0, 0, 1, 1), (100, 1)).is_err());
+}
+
+#[test]
+fn fit_fixed_size_crop_tracks_position_and_rejects_smaller_output() {
+    let moved =
+        region::fit_fixed_size_crop(CaptureCropRect::new(300, 200, 80, 60), 160, 120, (480, 320))
+            .expect("crop fits");
+    assert_eq!(
+        (moved.x, moved.y, moved.width, moved.height),
+        (300, 200, 160, 120)
+    );
+
+    let clamped =
+        region::fit_fixed_size_crop(CaptureCropRect::new(420, 280, 60, 40), 160, 120, (480, 320))
+            .expect("crop clamps to output edge");
+    assert_eq!(
+        (clamped.x, clamped.y, clamped.width, clamped.height),
+        (320, 200, 160, 120)
+    );
+
+    assert!(
+        region::fit_fixed_size_crop(CaptureCropRect::new(0, 0, 160, 120), 160, 120, (158, 120))
+            .is_none()
+    );
+}
