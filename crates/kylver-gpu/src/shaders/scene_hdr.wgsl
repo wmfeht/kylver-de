@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 // Linear optical BT.2020 HDR + color-managed SDR scene compositor shader (`scene_hdr.wgsl`).
 //
 // Shares the exact 256-byte dynamic-offset uniform binding (`@group(0) @binding(0)`) with

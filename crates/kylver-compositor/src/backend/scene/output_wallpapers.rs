@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! One decoded wallpaper per output.
 //!
 //! Every independent output gets its own [`WallpaperRenderer`], decoded and fitted to that

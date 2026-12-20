@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! `wp_color_manager_v1` (v1–v3), `wp_color_management_output_v1`,
 //! `wp_color_management_surface_v1`, and `wp_color_management_surface_feedback_v1` handlers.
 

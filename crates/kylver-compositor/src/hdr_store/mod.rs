@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Persistent `~/.config/kylver/hdr.toml` configuration store with atomic hidden-temp writes,
 //! byte-exact self-write guarding, 250 ms debounced output edits, live external reload with
 //! `session_gen` preservation, Tier 3 in-memory session overrides, and shadow-safe save/reset.

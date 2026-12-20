@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Live keybind-triggered HDR controls overlay popover (`HdrPopoverSurface`, `panel_id = "hdr-popover"`).
 //!
 //! Custom [`PanelDriver`] wrapper around [`RunePanelComponent<HdrPopoverState>`] enforcing:

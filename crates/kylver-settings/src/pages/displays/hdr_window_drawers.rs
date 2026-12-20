@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Expandable override drawer editors with clickable per-field `clear_fields` reset dots for
 //! saved HDR window rules and live session overrides.
 

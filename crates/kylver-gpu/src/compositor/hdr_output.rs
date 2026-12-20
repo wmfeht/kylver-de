@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Final HDR output encode pass (`HdrOutputEncodePass`) converting linear optical BT.2020
 //! (`Rgba16Float`, `1.0 = 1.0 cd/m²`) into 10-bit ST 2084 PQ scanout, mirrored linear BT.2020
 //! offscreen targets, or inverse-matched SDR capture/preview targets.

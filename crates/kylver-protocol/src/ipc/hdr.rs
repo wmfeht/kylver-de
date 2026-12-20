@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! HDR IPC commands and live popover state snapshot schemas re-exported by
 //! [`crate::ipc`].
 

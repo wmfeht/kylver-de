@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::{cell::RefCell, collections::HashSet, io};
 
 use kylver_core::hdr::linear_to_pq;

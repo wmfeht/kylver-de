@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! 32-byte native-endian Linux UAPI `struct hdr_output_metadata` packing, 5-part HDR capability
 //! evaluation, and 10-bit PQ scanout polarity/format helpers.
 

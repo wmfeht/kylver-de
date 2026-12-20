@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Unit tests for `kylver-core::hdr` matcher, 6-tier resolver, color math, and reducer actions.
 
 use super::*;

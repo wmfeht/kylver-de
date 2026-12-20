@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Per-quad HDR color-management uniforms (`QuadColorUniforms` 128B, `HdrQuadUniforms` 256B),
 //! pipeline mode selection, and clear-color linearization for [`super::SceneCompositor`].
 

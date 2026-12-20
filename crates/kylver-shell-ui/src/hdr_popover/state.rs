@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Reactive state, layout bounds, blur rectangle computation, and keyboard dispatch for
 //! [`super::HdrPopoverSurface`].
 

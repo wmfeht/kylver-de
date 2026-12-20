@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Headless `llvmpipe` tests covering Path A/B edge cases (limited range, contrast pivot,
 //! BT.2390, SplineRolloff, HLG `Y_s == 0`, Step B4 `select` guard, scRGB sanitization,
 //! white-normalized Night Light, XR30 R/B swap, mirror letterbox, and partial-damage TPDF).

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Colorimetric matrices, Bradford Night Light adaptation, ST 2084 PQ, BT.2390-10 EETF, and SDR
 //! EOTF/OETF helpers shared across compositor CPU encoders and GPU uniform preparation.
 

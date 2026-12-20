@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Additional HDR branch coverage tests: HLG `source_max_nits` derivation, non-finite config
 //! sanitization, `PremultipliedOptical` + deferred black trim, signed `set_tf_power` mirroring,
 //! Display-P3 primaries, 10-bit limited range, and Stage 6b `*Srgb` + `Gamma22` targets.

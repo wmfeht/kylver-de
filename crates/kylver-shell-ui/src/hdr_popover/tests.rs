@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::sync::{Arc, Mutex};
 
 use kylver_protocol::ipc::{HdrPopoverStateSnapshot, HdrRevertPendingSnapshot};

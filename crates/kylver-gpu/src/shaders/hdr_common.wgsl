@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 // Shared HDR colorimetry constants and pure WGSL helper functions prepended to
 // `scene_hdr.wgsl`, `hdr_output.wgsl`, and `capture_blit.wgsl` via `concat!(include_str!(...))`.
 

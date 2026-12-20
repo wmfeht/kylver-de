@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Native HDR content controls and collapsible Advanced section for [`super::HdrPopoverSurface`].
 
 use kylver_kit::icons::{IconName, icon_el};

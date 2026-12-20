@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Two-stage HDR `f32` sanitization: strict IPC validation and lenient disk load clamping.
 
 use std::fmt;

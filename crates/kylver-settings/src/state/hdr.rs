@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! HDR configuration state, sparse patch helpers, and per-window accordion mutations.
 
 use kylver_protocol::ipc::{HdrPresetTarget, HdrSaveScope, WindowSummary};

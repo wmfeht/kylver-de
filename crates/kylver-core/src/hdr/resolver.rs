@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure 3-tier sparse HDR profile resolver and output calibration invariant enforcement.
 
 use kylver_tokens::hdr::{

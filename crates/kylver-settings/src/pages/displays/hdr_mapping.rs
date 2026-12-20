@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Default SDR -> HDR and native HDR content mapping sections on the Displays & Color page.
 
 use std::rc::Rc;

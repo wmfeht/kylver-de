@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Server-side `kylver_shell_v1` v7 HDR request handlers with inline wire-size guards.
 
 use std::os::fd::OwnedFd;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Server-only `frog_color_management_factory_v1` compatibility adapter feeding the shared
 //! [`ColorManagementSurfaceCachedState`] on `wl_surface`.
 

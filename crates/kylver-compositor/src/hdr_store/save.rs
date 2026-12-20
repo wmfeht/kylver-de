@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Parent-child HDR lineage resolution, unified target-dominance `SaveScopeAvailability`,
 //! shadow-safe `save_window_hdr`, and safe `reset_window_hdr`.
 

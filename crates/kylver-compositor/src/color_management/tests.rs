@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 use std::{os::unix::net::UnixStream, sync::Arc};
 
 use kylver_core::Size;

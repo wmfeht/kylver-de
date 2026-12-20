@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Dual HDR10 (16-bit PQ BT.2020 PNG 3 with `cICP`/`mDCV`/`cLLI`) and P99.9 outlier-immune
 //! tone-mapped SDR companion PNG encoding.
 

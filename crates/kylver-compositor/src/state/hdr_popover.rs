@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Transient multi-monitor pinning, A/B compare cleanup, v7 event flushing, and outside-dismiss
 //! coordination for the live `hdr-popover` overlay on [`KylverState`].
 

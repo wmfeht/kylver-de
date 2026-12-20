@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! SDR -> HDR mapping controls for [`super::HdrPopoverSurface`].
 
 use kylver_kit::look::KylverLook;

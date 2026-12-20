@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! HDR inspection, calibration, per-window profile, rule, capture, and preset subcommands.
 
 use clap::Subcommand;

@@ -63,6 +63,13 @@ Kylver uses `rune`, `rune-kit` and their internal crates at
 - `subtle` 2.6.1 provides constant-time primitives.
   [BSD-3-Clause notice](data/licenses/subtle-BSD-3-Clause.txt).
 
+## Wayland protocols
+
+- `protocols/frog-color-management-v1.xml` is an experimental color management
+  protocol definition compiled into `kylver-protocol` as a server-only
+  compatibility shim.
+  [MIT notice](data/licenses/frog-color-management-MIT.txt).
+
 ## Rust dependencies
 
 `Cargo.lock` records resolved versions. Each package declares its license in

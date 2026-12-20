@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Value parsers and clear-field routing helpers for `kylverctl hdr`.
 
 use std::fs;

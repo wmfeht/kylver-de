@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Reusable visual primitives for [`super::HdrPopoverSurface`]: header, summary card, tabs,
 //! inline 15s revert banner, override dots, sliders, segmented rows, preset pills, and footer.
 

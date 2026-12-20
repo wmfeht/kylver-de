@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT -->
 <protocol name="frog_color_management_v1">
   <copyright>
     Copyright © 2023 Joshua Ashton for Valve Software
