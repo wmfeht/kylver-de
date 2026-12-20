@@ -57,6 +57,13 @@ impl ApplicationHandler for FrameEventCollector<'_> {
 
 impl NestedBackend {
     pub(super) fn run_loop(&mut self) -> anyhow::Result<()> {
+        if std::env::var_os("KYLVER_NESTED_SIMULATE_HDR").is_some_and(|v| v == "1") {
+            self.state.simulated_nested_hdr = true;
+            info!(
+                target: super::LOG_TARGET,
+                "KYLVER_NESTED_SIMULATE_HDR=1 enabled linear BT.2020 nested HDR preview"
+            );
+        }
         if let Some(sig) = self.signal_watcher.drain_signal() {
             info!(target: super::LOG_TARGET, signal = %sig,
                 "received shutdown signal during startup; stopping nested compositor"
@@ -151,6 +158,7 @@ impl NestedBackend {
 
     fn poll_outputs(&mut self) {
         self.state.poll_plugin_reloads();
+        self.state.poll_hdr_runtime_events();
         let _ = self.state.poll_capture_completions();
         while let Some(change) = self.state.take_pending_output_change() {
             if self

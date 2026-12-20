@@ -41,6 +41,7 @@ impl<'a> FrameRenderTarget<'a> {
             options,
             hooks: StageBSubmitHooks::Scanout(StageBScanoutSubmission::default()),
             hdr_scene_target: None,
+            is_offscreen_capture: false,
         }
     }
 }
@@ -58,6 +59,7 @@ pub struct FrameRenderRequest<'a> {
     pub(super) options: StageBRenderOptions,
     pub(super) hooks: StageBSubmitHooks<'a>,
     pub(super) hdr_scene_target: Option<&'a mut Option<PooledRenderTarget>>,
+    pub(super) is_offscreen_capture: bool,
 }
 
 impl<'a> FrameRenderRequest<'a> {
@@ -90,6 +92,14 @@ impl<'a> FrameRenderRequest<'a> {
         self
     }
 
+    /// Marks this render as an offscreen capture/frozen render so HDR encode forces
+    /// `global_hdr_luminance_scale = 1.0`, identity Night Light, and zero TPDF dithering.
+    #[must_use]
+    pub(super) fn with_offscreen_capture(mut self, offscreen: bool) -> Self {
+        self.is_offscreen_capture = offscreen;
+        self
+    }
+
     pub(super) fn into_special_target(self) -> SpecialFrameTarget<'a> {
         SpecialFrameTarget {
             view: self.target.view,
@@ -98,6 +108,7 @@ impl<'a> FrameRenderRequest<'a> {
             options: self.options,
             hooks: self.hooks,
             hdr_scene_target: self.hdr_scene_target,
+            is_offscreen_capture: self.is_offscreen_capture,
         }
     }
 }

@@ -52,7 +52,9 @@ pub use types::{
     SurfaceAlphaMode, SurfaceColorDescription, SurfaceColorRange, SurfaceColorRenderIntent,
     SurfaceColorRepresentation, SurfacePrimaries, SurfaceTransferFunction,
 };
-pub(crate) use types::{has_pending_color_state_dirty, surface_color_description};
+pub(crate) use types::{
+    has_pending_color_state_dirty, surface_color_description, surface_color_representation,
+};
 
 /// Registers `wp_color_manager_v1` (v3), `wp_color_representation_manager_v1` (v1), and
 /// `frog_color_management_factory_v1` (v1) globals on `display_handle`.

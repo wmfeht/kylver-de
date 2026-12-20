@@ -78,7 +78,14 @@ pub fn build_nested_output_render_spec(
             derived.height.max(1) as f32,
         )
     };
-    let color_plan = state.resolve_output_color_policy_for_night_light(output_id, false);
+    let color_matrix = if crate::backend::scene::output_id_is_hdr(state, output_id) {
+        None
+    } else {
+        state
+            .resolve_output_color_policy_for_night_light(output_id, false)
+            .shader_ctm
+            .map(|ctm| ctm.to_f32_array())
+    };
 
     OutputRenderTargetSpec {
         output_id,
@@ -87,7 +94,7 @@ pub fn build_nested_output_render_spec(
         scale,
         transform,
         mirror_source: primary.mirror_of,
-        color_matrix: color_plan.shader_ctm.map(|ctm| ctm.to_f32_array()),
+        color_matrix,
         target_encoding: kylver_gpu::OutputTargetEncoding::SdrSrgb,
         hdr_swap_rb: false,
     }

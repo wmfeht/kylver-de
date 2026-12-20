@@ -82,35 +82,65 @@ pub(super) struct FrozenOutputFrame {
     pub(super) with_cursor: Option<PooledRenderTarget>,
     /// Output scale factor used when rasterizing `base` / `with_cursor`.
     pub(super) scale: f32,
+    /// Freeze-time scene peak luminance (cd/m²) used for `SdrSrgb` resolve.
+    pub(super) source_max_nits: f32,
 }
 
 impl StageBSceneHost {
-    pub(super) fn take_or_create_capture_target(
+    pub(super) fn take_or_create_capture_target_for_format(
         &mut self,
         ctx: &VulkanHostContext,
         width: u32,
         height: u32,
+        format: wgpu::TextureFormat,
     ) -> Result<PooledRenderTarget, GpuError> {
         if width == 0 || height == 0 {
             return Err(GpuError::InvalidDimensions { width, height });
         }
-        let format = wgpu::TextureFormat::Rgba8Unorm;
-        if let Some(existing) = self.capture_target.take()
+        let (slot, label) = match format {
+            wgpu::TextureFormat::Rgba8Unorm => {
+                (&mut self.capture_target, "kylver-stage-b-capture-target")
+            }
+            wgpu::TextureFormat::Rgba16Float => (
+                &mut self.capture_hdr_target,
+                "kylver-stage-b-capture-hdr-target",
+            ),
+            wgpu::TextureFormat::Rgb10a2Unorm => (
+                &mut self.capture_pq10_target,
+                "kylver-stage-b-capture-pq10-target",
+            ),
+            other => {
+                return Err(GpuError::SurfacePresent(format!(
+                    "unsupported offscreen capture target format {other:?}"
+                )));
+            }
+        };
+        if let Some(existing) = slot.take()
             && existing.matches(width, height, format)
         {
             return Ok(existing);
         }
-        let generation = self.allocate_target_generation();
+        let generation = self.next_target_generation;
+        self.next_target_generation = self.next_target_generation.wrapping_add(1).max(1);
         Ok(PooledRenderTarget::new(
             ctx.device(),
             RenderTargetDesc {
-                label: "kylver-stage-b-capture-target",
+                label,
                 width,
                 height,
                 format,
                 generation,
             },
         ))
+    }
+
+    pub(super) fn return_capture_target(&mut self, target: PooledRenderTarget) {
+        match target.format {
+            wgpu::TextureFormat::Rgba8Unorm => self.capture_target = Some(target),
+            wgpu::TextureFormat::Rgba16Float => self.capture_hdr_target = Some(target),
+            wgpu::TextureFormat::Rgb10a2Unorm => self.capture_pq10_target = Some(target),
+            _ => {}
+        }
     }
 
     pub(super) fn take_or_create_intermediate_target(
@@ -158,6 +188,144 @@ pub(super) fn take_or_create_intermediate_target_fields(
             generation,
         },
     )
+}
+
+/// Result of selecting the Stage 2 render target for an HDR or SDR pass.
+pub(super) struct Stage2HdrTargetSelection {
+    pub(super) scene_format: wgpu::TextureFormat,
+    pub(super) use_intermediate: bool,
+    pub(super) use_slot_hdr: bool,
+    pub(super) just_allocated: bool,
+    pub(super) taken: Option<PooledRenderTarget>,
+}
+
+/// Shared 3-way HDR Stage 2 target selection used by `render_frame`, `lock_render`, and
+/// `frozen_render`: direct `HdrLinearBt2020`, persistent `slot.hdr_scene_target`, or shared
+/// `Rgba16Float` `intermediate_target`.
+pub(super) fn select_stage2_hdr_target(
+    shared_intermediate: &mut Option<PooledRenderTarget>,
+    slot_target: Option<&mut Option<PooledRenderTarget>>,
+    next_target_generation: &mut u64,
+    ctx: &VulkanHostContext,
+    vp: &super::output_viewport::OutputSceneViewport,
+    target_format: wgpu::TextureFormat,
+    allow_direct_linear: bool,
+) -> Stage2HdrTargetSelection {
+    let direct_linear = allow_direct_linear
+        && vp.spec.target_encoding == kylver_gpu::OutputTargetEncoding::HdrLinearBt2020
+        && vp.mirror_letterbox.is_none()
+        && target_format == wgpu::TextureFormat::Rgba16Float;
+    if direct_linear {
+        return Stage2HdrTargetSelection {
+            scene_format: wgpu::TextureFormat::Rgba16Float,
+            use_intermediate: false,
+            use_slot_hdr: false,
+            just_allocated: false,
+            taken: None,
+        };
+    }
+    let dims_fmt = (
+        vp.scene_phys_size.0,
+        vp.scene_phys_size.1,
+        wgpu::TextureFormat::Rgba16Float,
+    );
+    if vp.mirror_letterbox.is_none()
+        && let Some(slot_opt) = slot_target
+    {
+        let just_allocated = slot_opt
+            .as_ref()
+            .is_none_or(|t| !t.matches(dims_fmt.0, dims_fmt.1, dims_fmt.2));
+        let taken = take_or_create_intermediate_target_fields(
+            slot_opt,
+            next_target_generation,
+            ctx,
+            dims_fmt,
+        );
+        return Stage2HdrTargetSelection {
+            scene_format: wgpu::TextureFormat::Rgba16Float,
+            use_intermediate: false,
+            use_slot_hdr: true,
+            just_allocated,
+            taken: Some(taken),
+        };
+    }
+    let taken = take_or_create_intermediate_target_fields(
+        shared_intermediate,
+        next_target_generation,
+        ctx,
+        dims_fmt,
+    );
+    Stage2HdrTargetSelection {
+        scene_format: wgpu::TextureFormat::Rgba16Float,
+        use_intermediate: true,
+        use_slot_hdr: false,
+        just_allocated: true,
+        taken: Some(taken),
+    }
+}
+
+/// Returns a Stage 2 HDR target back to either the persistent per-output slot or shared pool.
+pub(super) fn return_stage2_hdr_target(
+    shared_intermediate: &mut Option<PooledRenderTarget>,
+    slot_target: Option<&mut Option<PooledRenderTarget>>,
+    use_slot_hdr: bool,
+    target: PooledRenderTarget,
+) {
+    if use_slot_hdr && let Some(slot_opt) = slot_target {
+        *slot_opt = Some(target);
+    } else {
+        *shared_intermediate = Some(target);
+    }
+}
+
+/// Shared final `HdrOutputEncodePass` resolve helper across `render_frame`, `lock_render`, and
+/// `frozen_render`.
+pub(super) fn encode_hdr_resolve_pass_inner(
+    hdr_output_pass: &mut Option<kylver_gpu::HdrOutputEncodePass>,
+    ctx_and_enc: (&VulkanHostContext, &mut wgpu::CommandEncoder),
+    hdr_and_vp: (
+        &super::hdr_resolve::OutputHdrFrameState,
+        &super::output_viewport::OutputSceneViewport,
+        f32,
+    ),
+    source_and_target: (
+        &wgpu::TextureView,
+        &wgpu::TextureView,
+        wgpu::TextureFormat,
+        Option<&[kylver_gpu::PhysicalRect]>,
+    ),
+) -> Result<usize, GpuError> {
+    let (ctx, encoder) = ctx_and_enc;
+    let (hdr_ctx, vp, source_max_nits) = hdr_and_vp;
+    let (source_view, dst_view, dst_format, damage_rects) = source_and_target;
+    let mirror_lb_phys = vp.mirror_letterbox.map(|lb| {
+        let phys = kylver_gpu::logical_rect_to_physical_transformed(
+            lb.dst_rect,
+            vp.target_logical,
+            vp.spec.physical_size,
+            vp.effective_scale,
+            vp.spec.transform,
+        );
+        [phys.x, phys.y, phys.width, phys.height]
+    });
+    let params = hdr_ctx.encode_params(vp.spec, mirror_lb_phys, vp.spec.transform, source_max_nits);
+    if hdr_output_pass.is_none() {
+        *hdr_output_pass = Some(kylver_gpu::HdrOutputEncodePass::new(ctx)?);
+    }
+    let Some(pass) = hdr_output_pass.as_mut() else {
+        return Ok(0);
+    };
+    pass.begin_frame();
+    let encoded = pass.encode(
+        ctx,
+        encoder,
+        source_view,
+        dst_view,
+        dst_format,
+        &params,
+        damage_rects,
+    )?;
+    Ok(usize::from(encoded))
 }
 
 fn submit_with_explicit_sync(
@@ -246,6 +414,11 @@ pub(super) fn can_reuse_rendered_output(query: &CaptureReuseQuery<'_>) -> bool {
     let Some((tex, fmt)) = common_reuse_preconditions(query) else {
         return false;
     };
+    if fmt == wgpu::TextureFormat::Rgba16Float {
+        return tex
+            .usage()
+            .contains(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC);
+    }
     tex.usage().contains(wgpu::TextureUsages::COPY_SRC)
         && CapturePixelFormat::from_wgpu_format(fmt).is_ok()
 }

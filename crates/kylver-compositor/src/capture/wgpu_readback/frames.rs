@@ -4,8 +4,13 @@ use super::super::{
     ScreencopyFrameSpec, output_render_target_spec, screencopy_dmabuf_flags_supported,
 };
 use super::{WgpuCaptureCtx, clamp_region_to_crop};
-use crate::backend::scene::{OutputRenderTargetSpec, SceneCaptureTarget, StageBRenderOptions};
-use kylver_gpu::{CaptureCropRect, DmabufPlaneDesc, MAX_DMABUF_PLANES, ScanoutDmabufDesc};
+use crate::backend::scene::{
+    OutputRenderTargetSpec, SceneCaptureTarget, StageBRenderOptions, output_id_is_hdr,
+};
+use kylver_gpu::{
+    CaptureCropRect, DmabufPlaneDesc, MAX_DMABUF_PLANES, ScanoutDmabufDesc,
+    is_hdr_capture_dmabuf_fourcc, is_supported_capture_dmabuf_fourcc,
+};
 use smithay::{
     backend::allocator::{Buffer as AllocatorBuffer, dmabuf::Dmabuf},
     reexports::wayland_server::protocol::wl_buffer::WlBuffer,
@@ -100,7 +105,8 @@ impl WgpuCaptureCtx<'_> {
         dmabuf: &Dmabuf,
     ) {
         let crop = target.crop;
-        let Some(planes) = validated_planes(spec, dmabuf, crop) else {
+        let output_is_hdr = output_id_is_hdr(self.state, spec.target_output_id);
+        let Some(planes) = validated_planes(self.state, spec, dmabuf, crop, output_is_hdr) else {
             spec.resource.failed();
             return;
         };
@@ -128,10 +134,30 @@ impl WgpuCaptureCtx<'_> {
     }
 }
 
+pub(in crate::capture) fn is_screencopy_dmabuf_fourcc_allowed(
+    state: &crate::state::KylverState,
+    fourcc: u32,
+    modifier: u64,
+    output_is_hdr: bool,
+) -> bool {
+    if !is_supported_capture_dmabuf_fourcc(fourcc) {
+        return false;
+    }
+    if !output_is_hdr && is_hdr_capture_dmabuf_fourcc(fourcc) {
+        return false;
+    }
+    state.capture_dmabuf_formats().iter().any(|entry| {
+        entry.fourcc == fourcc
+            && (entry.modifiers.is_empty() || entry.modifiers.contains(&modifier))
+    })
+}
+
 fn validated_planes<'a>(
+    state: &crate::state::KylverState,
     spec: &ScreencopyFrameSpec,
     dmabuf: &'a Dmabuf,
     crop: CaptureCropRect,
+    output_is_hdr: bool,
 ) -> Option<Vec<DmabufPlaneDesc<'a>>> {
     if !screencopy_dmabuf_flags_supported(dmabuf) {
         warn!(
@@ -140,6 +166,18 @@ fn validated_planes<'a>(
             "failing zwlr_screencopy DMA-BUF frame: unsupported Y_INVERT DMA-BUF flag"
         );
 
+        return None;
+    }
+    let fmt = dmabuf.format();
+    let fourcc = fmt.code as u32;
+    let modifier = u64::from(fmt.modifier);
+    if !is_screencopy_dmabuf_fourcc_allowed(state, fourcc, modifier, output_is_hdr) {
+        warn!(
+            output = %spec.target_output_name,
+            fourcc = format_args!("{fourcc:#010x}"),
+            output_is_hdr,
+            "failing zwlr_screencopy DMA-BUF frame: unsupported FourCC or HDR format on SDR output"
+        );
         return None;
     }
     let buf_w = u32::try_from(dmabuf.size().w).ok()?;

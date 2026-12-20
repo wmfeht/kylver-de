@@ -5,8 +5,8 @@ use std::collections::HashSet;
 
 use kylver_gpu::{
     BackdropCacheKey, BlurPassStats, ClientBufferId, ExternalTextureRef, GpuError, MemfdPanelHost,
-    PhysicalRect, SceneFrame, SceneItem, SceneLoadOp, SceneQuad, SceneResources, SceneTextureKey,
-    VulkanHostContext,
+    PhysicalRect, QuadColorUniforms, SceneFrame, SceneItem, SceneLoadOp, SceneQuad, SceneResources,
+    SceneTextureKey, VulkanHostContext,
 };
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::PanelLayer;
 
@@ -86,7 +86,11 @@ pub(super) fn emit_panel_layer_items(
             });
         }
         let mut quad = SceneQuad::new(screen_pose(panel.rect, 1.0));
-        quad.corner_radius_px = panel.blur_region.corner_radius_px;
+        quad.corner_radius_px = if panel.blur_region.rect == panel.rect {
+            panel.blur_region.corner_radius_px
+        } else {
+            0.0
+        };
         pending_items.push(SceneItem::TexturedQuad {
             texture: SceneTextureKey::ShellPanel(panel.panel_id),
             quad,
@@ -102,6 +106,7 @@ pub(super) struct Stage2PassConfig<'a> {
     pub(super) active_view: &'a wgpu::TextureView,
     pub(super) target_format: wgpu::TextureFormat,
     pub(super) clear_color: [f32; 4],
+    pub(super) hdr_chrome: Option<QuadColorUniforms>,
     pub(super) blur_source_key: Option<(u64, u64)>,
     pub(super) partial_render_damage: Option<&'a [PhysicalRect]>,
 }
@@ -174,7 +179,7 @@ impl StageBSceneHost {
             output_transform: cfg.viewport.scene_transform,
             color_matrix: None,
             clear_color: cfg.clear_color,
-            hdr_chrome: None,
+            hdr_chrome: cfg.hdr_chrome,
             items: &state.pass_items,
         };
         let deco_external_views: Vec<(u64, ExternalTextureRef<'_>)> = self
