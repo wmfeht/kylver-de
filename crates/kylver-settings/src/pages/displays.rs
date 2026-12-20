@@ -148,11 +148,11 @@ fn append_sections(
         );
         sections.append(
             "DEFAULT SDR \u{2192} HDR MAPPING",
-            hdr::sdr_mapping_section(state, sel, &matches),
+            hdr::sdr_mapping_section(state, sel, &matches_display),
         );
         sections.append(
             "DEFAULT HDR CONTENT OUTPUT",
-            hdr::hdr_content_section(state, sel, &matches),
+            hdr::hdr_content_section(state, sel, &matches_display),
         );
     }
     sections.append(
@@ -161,7 +161,7 @@ fn append_sections(
     );
     sections.append(
         "PER-WINDOW HDR PROFILES",
-        hdr_windows::windows_section(state, &matches),
+        hdr_windows::windows_section(state, &matches, menu_layer),
     );
 }
 

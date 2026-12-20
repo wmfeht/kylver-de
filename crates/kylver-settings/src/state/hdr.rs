@@ -146,7 +146,9 @@ impl SettingsState {
             .hdr_window_set(Some(window_id), sdr.as_ref(), hdr.as_ref());
         self.record_host_result(result, None);
         self.refresh_hdr();
-        if let Ok(profile) = self.host.hdr_window_get(Some(window_id)) {
+        if self.selected_hdr_rule_id.as_deref() != Some(&format!("win:{window_id}"))
+            && let Ok(profile) = self.host.hdr_window_get(Some(window_id))
+        {
             self.hdr.window_profiles.insert(window_id, profile);
         }
     }
@@ -270,7 +272,7 @@ impl SettingsState {
         let raw_app = self
             .draft_edits
             .get("hdr-draft-app-id")
-            .map_or(self.hdr_draft_app_id.as_str(), |e| e.text.as_str())
+            .map_or("", |e| e.text.as_str())
             .trim()
             .to_owned();
         if raw_app.is_empty() {
@@ -286,13 +288,13 @@ impl SettingsState {
         let raw_title = self
             .draft_edits
             .get("hdr-draft-title")
-            .map_or(self.hdr_draft_title.as_str(), |e| e.text.as_str())
+            .map_or("", |e| e.text.as_str())
             .trim()
             .to_owned();
         let raw_label = self
             .draft_edits
             .get("hdr-draft-label")
-            .map_or(self.hdr_draft_label.as_str(), |e| e.text.as_str())
+            .map_or("", |e| e.text.as_str())
             .trim()
             .to_owned();
         let title = (!raw_title.is_empty()).then(|| {
@@ -336,9 +338,6 @@ impl SettingsState {
             hdr: HdrContentPatch::default(),
             session_gen: 0,
         };
-        self.hdr_draft_app_id.clear();
-        self.hdr_draft_title.clear();
-        self.hdr_draft_label.clear();
         self.draft_edits.remove("hdr-draft-app-id");
         self.draft_edits.remove("hdr-draft-title");
         self.draft_edits.remove("hdr-draft-label");
@@ -346,6 +345,18 @@ impl SettingsState {
         self.hdr_add_profile_open = false;
         self.selected_hdr_rule_id = Some(format!("rule:{id}"));
         self.upsert_hdr_rule(rule);
+    }
+
+    /// Prefills the custom HDR window profile draft inputs from an installed desktop application.
+    pub fn prefill_hdr_draft(&mut self, app_id: &str, label: &str) {
+        self.draft_edits
+            .entry("hdr-draft-app-id".to_owned())
+            .or_insert_with(|| rune::TextEdit::new(""))
+            .replace_text(app_id.trim());
+        self.draft_edits
+            .entry("hdr-draft-label".to_owned())
+            .or_insert_with(|| rune::TextEdit::new(""))
+            .replace_text(label.trim());
     }
 
     /// Opens `~/.config/kylver/hdr.toml` in the resolved native text editor.

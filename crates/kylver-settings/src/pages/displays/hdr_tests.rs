@@ -890,3 +890,198 @@ fn deep_link_cold_and_hot_clear_search_and_select_connector_and_reload_all_and_s
     assert!(state.diagnostics.hdr_config_path.ends_with("hdr.toml"));
     let _ = (BTreeSet::<String>::new(), TearingPolicy::Off, VrrMode::Off);
 }
+
+#[test]
+fn phase3_revert_includes_pre_hdr_local_revert_outputs_after_phase2() {
+    let (host, mut state) = new_host_and_state();
+    // Combined local edit (3840x2160 -> 2560x1440) + HDR ON on DP-1.
+    state.update_display_draft("DP-1", |o| {
+        o.width = 2560;
+        o.height = 1440;
+        o.hdr_enabled = true;
+    });
+    state.apply_display_draft();
+    let pending = state.display_revert_pending.as_ref().expect("pending");
+    assert!(pending.has_local_non_hdr_changes);
+    assert!(pending.compositor_hdr_outputs.contains("DP-1"));
+    assert!(pending.pre_hdr_local_revert_outputs.contains("DP-1"));
+
+    host.clear_recorded_monitor_commands();
+    state.revert_display_changes();
+    let cmds = host.recorded_monitor_commands();
+    let p2_idx = cmds
+        .iter()
+        .position(|c| matches!(c, MonitorCommand::Revert { name } if name == "DP-1"))
+        .expect("Phase 2 must call revert_monitor on DP-1");
+    let p3_idx = cmds
+        .iter()
+        .position(|c| {
+            matches!(
+                c,
+                MonitorCommand::Set {
+                    name,
+                    width: Some(3840),
+                    height: Some(2160),
+                    hdr: Some(false),
+                    confirm: true,
+                    suppress_confirm_popover: true,
+                    ..
+                } if name == "DP-1"
+            )
+        })
+        .expect("Phase 3 must restore pre_hdr_local_revert_outputs DP-1 back to 3840x2160 SDR");
+    assert!(
+        p2_idx < p3_idx,
+        "Phase 2 Revert must run before Phase 3 Set: {cmds:?}"
+    );
+    let displays = host.load_displays();
+    let final_dp = find_output(&displays.outputs, "DP-1");
+    assert_eq!((final_dp.width, final_dp.height), (3840, 2160));
+    assert!(!final_dp.hdr_enabled);
+}
+
+#[test]
+fn pointer_clicking_reset_dots_clears_rule_and_session_override_fields() {
+    let (host, mut state) = new_host_and_state();
+    host.set_hdr_open_windows(vec![WindowSummary {
+        id: 77,
+        app_id: "mpv".to_owned(),
+        title: "HDR Clip".to_owned(),
+        output_name: "DP-1".to_owned(),
+        has_hdr_override: true,
+        hdr_override_source: "session-override".to_owned(),
+        ..WindowSummary::default()
+    }]);
+    state.upsert_hdr_rule(WindowHdrRule {
+        id: "mpv-rule".to_owned(),
+        label: "MPV Rule".to_owned(),
+        enabled: true,
+        matcher: WindowHdrMatcher {
+            app_id: MatchPattern::Exact("mpv".to_owned()),
+            title: None,
+            output_name: Some("DP-1".to_owned()),
+            output_serial: None,
+        },
+        sdr: SdrToHdrPatch {
+            sdr_white_nits: Some(280.0),
+            ..SdrToHdrPatch::default()
+        },
+        hdr: HdrContentPatch::default(),
+        session_gen: 0,
+    });
+    state.update_hdr_window_override(
+        77,
+        None,
+        Some(HdrContentPatch {
+            exposure_ev: Some(0.45),
+            ..HdrContentPatch::default()
+        }),
+    );
+    fn step_and_ack(rt: &mut CpuPanelRuntime<SettingsState>) {
+        for dt in [0.0, 0.5, 0.5] {
+            if let Some(meta) = rt.step_frame(dt, PanelGlassSpec::default()).expect("frame") {
+                rt.on_frame_done(meta.slot_idx, meta.frame_seq);
+            }
+        }
+    }
+
+    state.search_query.replace_text("per-window");
+    state.toggle_hdr_accordion_row("rule:mpv-rule");
+    let mut rt = CpuPanelRuntime::new(APP_ID, state, view, (SETTINGS_WIDTH, SETTINGS_HEIGHT), 1.0)
+        .expect("runtime");
+    step_and_ack(&mut rt);
+    let (x, y) = rt
+        .runtime()
+        .find("hdr-rule-mpv-rule-reset-sdr-white")
+        .expect("rule reset dot");
+    rt.pointer_move(x, y);
+    rt.pointer_button(x, y, rune::PointerButton::Primary, true);
+    step_and_ack(&mut rt);
+    rt.pointer_button(x, y, rune::PointerButton::Primary, false);
+    step_and_ack(&mut rt);
+    assert!(
+        rt.inspect_state(|s| {
+            s.hdr
+                .window_rules
+                .iter()
+                .find(|r| r.id == "mpv-rule")
+                .is_some_and(|r| r.sdr.sdr_white_nits.is_none())
+        }),
+        "clicking saved rule reset dot at ({x}, {y}) must clear sdr_white_nits"
+    );
+
+    let _ = rt.update_state(|s, _| {
+        s.toggle_hdr_accordion_row("win:77");
+        true
+    });
+    step_and_ack(&mut rt);
+    let (wx, wy) = rt
+        .runtime()
+        .find("hdr-win-77-reset-exposure-ev")
+        .expect("session reset dot");
+    rt.pointer_move(wx, wy);
+    rt.pointer_button(wx, wy, rune::PointerButton::Primary, true);
+    step_and_ack(&mut rt);
+    rt.pointer_button(wx, wy, rune::PointerButton::Primary, false);
+    step_and_ack(&mut rt);
+    assert!(
+        host.recorded_hdr_commands().iter().any(|c| matches!(
+            c,
+            HdrCommand::WindowSet {
+                window_id: Some(77),
+                hdr: Some(p),
+                ..
+            } if p.clear_fields == vec![HdrPatchField::ExposureEv]
+        )),
+        "clicking session override reset dot at ({wx}, {wy}) must dispatch HdrCommand::WindowSet with clear_fields"
+    );
+}
+
+#[test]
+fn dimmer_readout_connector_search_and_installed_app_prefill_work() {
+    let scaled = hdr::dimmer_description(200.0, 0.65);
+    assert!(
+        scaled.contains("Effective scaled SDR white: 130 nit"),
+        "unexpected dimmer readout: {scaled}"
+    );
+    let full = hdr::dimmer_description(200.0, 1.0);
+    assert!(
+        !full.contains("Effective scaled SDR white"),
+        "100% scale should omit redundant scaled white readout: {full}"
+    );
+
+    // Connector-name search ("dp-1") keeps SDR/HDR mapping cards mounted.
+    let (_host, mut state) = new_host_and_state();
+    state.select_display("DP-1");
+    state.search_query.replace_text("dp-1");
+    let mut rt =
+        CpuPanelRuntime::new(APP_ID, state, view, (SETTINGS_WIDTH, 2400.0), 1.0).expect("runtime");
+    let _ = rt
+        .step_frame(0.0, PanelGlassSpec::default())
+        .expect("frame");
+    assert!(
+        rt.runtime()
+            .find("settings-row-hdr-sdr-white-DP-1")
+            .is_some()
+    );
+    assert!(
+        rt.runtime()
+            .find("settings-row-hdr-exposure-DP-1")
+            .is_some()
+    );
+
+    // Prefill helper populates draft_edits and add_custom_hdr_profile consumes them cleanly.
+    let _ = rt.update_state(|s, _| {
+        s.search_query.clear();
+        s.hdr_add_profile_open = true;
+        s.prefill_hdr_draft("vlc", "VLC Media Player");
+        s.add_custom_hdr_profile();
+        true
+    });
+    assert!(rt.inspect_state(|s| {
+        s.hdr.window_rules.iter().any(|r| {
+            r.matcher.app_id == MatchPattern::Exact("vlc".to_owned())
+                && r.label == "VLC Media Player"
+        }) && !s.draft_edits.contains_key("hdr-draft-app-id")
+    }));
+}

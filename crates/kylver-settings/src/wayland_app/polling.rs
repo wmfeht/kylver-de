@@ -90,6 +90,7 @@ impl LoopData {
                 self.hardware_poll_token = None;
                 self.hardware_poll_cadence = None;
                 self.last_hardware_poll = None;
+                self.last_hdr_revert_poll = None;
                 self.last_polled_page = None;
                 TimeoutAction::Drop
             }

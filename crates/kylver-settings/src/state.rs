@@ -122,12 +122,6 @@ pub struct SettingsState {
     pub selected_hdr_rule_id: Option<String>,
     /// Whether the inline `"+ Add Window Profile"` creator form is expanded.
     pub hdr_add_profile_open: bool,
-    /// Draft app ID / glob matcher for creating a custom HDR window profile.
-    pub hdr_draft_app_id: String,
-    /// Draft optional window title matcher for creating a custom HDR window profile.
-    pub hdr_draft_title: String,
-    /// Draft human-readable label for creating a custom HDR window profile.
-    pub hdr_draft_label: String,
     /// Whether a newly created custom HDR profile scopes to the selected output.
     pub hdr_draft_output_scoped: bool,
     /// Post-layout scroll anchor key drained in [`Self::poll`] / focus handling.
@@ -358,9 +352,6 @@ impl SettingsState {
             hdr_windows_query: TextEdit::new(""),
             selected_hdr_rule_id: None,
             hdr_add_profile_open: false,
-            hdr_draft_app_id: String::new(),
-            hdr_draft_title: String::new(),
-            hdr_draft_label: String::new(),
             hdr_draft_output_scoped: false,
             pending_scroll_target: None,
             network,

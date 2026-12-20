@@ -20,6 +20,26 @@ use crate::controls::{
 };
 use crate::state::SettingsState;
 
+struct HdrSliderSpec<'a> {
+    connector: &'a str,
+    key_prefix: &'a str,
+    title: &'a str,
+    desc: &'a str,
+    value: f64,
+    range: Range,
+    unit: &'a str,
+    indented: bool,
+}
+
+struct SegmentRowSpec<'a, T> {
+    connector: &'a str,
+    prefix: &'a str,
+    title: &'a str,
+    desc: &'a str,
+    options: &'a [(&'a str, T)],
+    current: T,
+}
+
 pub(super) fn sdr_mapping_section(
     state: &SettingsState,
     selected: &OutputSummary,
@@ -97,19 +117,21 @@ fn sdr_control_rows(state: &SettingsState, name: &str, sdr: &SdrToHdrConfig) -> 
     let mut rows = vec![
         Some(sdr_slider(
             state,
-            name,
-            "sdr-white",
-            "SDR white level",
-            "Diffuse white luminance for SDR windows (50–1000 nits).",
-            f64::from(sdr.sdr_white_nits),
-            Range::new(
-                f64::from(MIN_SDR_WHITE_NITS),
-                f64::from(MAX_SDR_WHITE_NITS),
-                1.0,
-            )
-            .page(25.0),
-            " nit",
-            false,
+            HdrSliderSpec {
+                connector: name,
+                key_prefix: "hdr-sdr-white",
+                title: "SDR white level",
+                desc: "Diffuse white luminance for SDR windows (50–1000 nits).",
+                value: f64::from(sdr.sdr_white_nits),
+                range: Range::new(
+                    f64::from(MIN_SDR_WHITE_NITS),
+                    f64::from(MAX_SDR_WHITE_NITS),
+                    1.0,
+                )
+                .page(25.0),
+                unit: " nit",
+                indented: false,
+            },
             |v| SdrToHdrPatch {
                 sdr_white_nits: Some(v as f32),
                 ..SdrToHdrPatch::default()
@@ -120,19 +142,21 @@ fn sdr_control_rows(state: &SettingsState, name: &str, sdr: &SdrToHdrConfig) -> 
     if let SdrEotfMode::Custom { gamma } = sdr.eotf {
         rows.push(Some(sdr_slider(
             state,
-            name,
-            "sdr-custom-gamma",
-            "Custom gamma",
-            "Power-law EOTF exponent (1.80–2.80).",
-            f64::from(gamma),
-            Range::new(
-                f64::from(MIN_CUSTOM_GAMMA),
-                f64::from(MAX_CUSTOM_GAMMA),
-                0.05,
-            )
-            .page(0.1),
-            "",
-            true,
+            HdrSliderSpec {
+                connector: name,
+                key_prefix: "hdr-sdr-custom-gamma",
+                title: "Custom gamma",
+                desc: "Power-law EOTF exponent (1.80–2.80).",
+                value: f64::from(gamma),
+                range: Range::new(
+                    f64::from(MIN_CUSTOM_GAMMA),
+                    f64::from(MAX_CUSTOM_GAMMA),
+                    0.05,
+                )
+                .page(0.1),
+                unit: "",
+                indented: true,
+            },
             |v| SdrToHdrPatch {
                 eotf: Some(SdrEotfMode::Custom { gamma: v as f32 }),
                 ..SdrToHdrPatch::default()
@@ -142,19 +166,21 @@ fn sdr_control_rows(state: &SettingsState, name: &str, sdr: &SdrToHdrConfig) -> 
     rows.extend([
         Some(sdr_slider(
             state,
-            name,
-            "sdr-contrast",
-            "Contrast",
-            "White-pinned mid-gray contrast exponent (0.50–2.00\u{00D7}).",
-            f64::from(sdr.contrast),
-            Range::new(
-                f64::from(MIN_SDR_CONTRAST),
-                f64::from(MAX_SDR_CONTRAST),
-                0.02,
-            )
-            .page(0.1),
-            "\u{00D7}",
-            false,
+            HdrSliderSpec {
+                connector: name,
+                key_prefix: "hdr-sdr-contrast",
+                title: "Contrast",
+                desc: "White-pinned mid-gray contrast exponent (0.50–2.00\u{00D7}).",
+                value: f64::from(sdr.contrast),
+                range: Range::new(
+                    f64::from(MIN_SDR_CONTRAST),
+                    f64::from(MAX_SDR_CONTRAST),
+                    0.02,
+                )
+                .page(0.1),
+                unit: "\u{00D7}",
+                indented: false,
+            },
             |v| SdrToHdrPatch {
                 contrast: Some(v as f32),
                 ..SdrToHdrPatch::default()
@@ -162,19 +188,21 @@ fn sdr_control_rows(state: &SettingsState, name: &str, sdr: &SdrToHdrConfig) -> 
         )),
         Some(sdr_slider(
             state,
-            name,
-            "sdr-black",
-            "Black level",
-            "Perceptual black-floor trim (-0.02 to +0.02).",
-            f64::from(sdr.black_level_offset),
-            Range::new(
-                f64::from(MIN_BLACK_LEVEL_OFFSET),
-                f64::from(MAX_BLACK_LEVEL_OFFSET),
-                0.002,
-            )
-            .page(0.005),
-            "",
-            false,
+            HdrSliderSpec {
+                connector: name,
+                key_prefix: "hdr-sdr-black",
+                title: "Black level",
+                desc: "Perceptual black-floor trim (-0.02 to +0.02).",
+                value: f64::from(sdr.black_level_offset),
+                range: Range::new(
+                    f64::from(MIN_BLACK_LEVEL_OFFSET),
+                    f64::from(MAX_BLACK_LEVEL_OFFSET),
+                    0.002,
+                )
+                .page(0.005),
+                unit: "",
+                indented: false,
+            },
             |v| SdrToHdrPatch {
                 black_level_offset: Some(v as f32),
                 ..SdrToHdrPatch::default()
@@ -182,39 +210,86 @@ fn sdr_control_rows(state: &SettingsState, name: &str, sdr: &SdrToHdrConfig) -> 
         )),
         Some(sdr_slider(
             state,
-            name,
-            "sdr-saturation",
-            "Saturation",
-            "Luminance-preserving saturation multiplier (0.50–1.50\u{00D7}).",
-            f64::from(sdr.saturation),
-            Range::new(f64::from(MIN_SATURATION), f64::from(MAX_SATURATION), 0.02).page(0.1),
-            "\u{00D7}",
-            false,
+            HdrSliderSpec {
+                connector: name,
+                key_prefix: "hdr-sdr-saturation",
+                title: "Saturation",
+                desc: "Luminance-preserving saturation multiplier (0.50–1.50\u{00D7}).",
+                value: f64::from(sdr.saturation),
+                range: Range::new(f64::from(MIN_SATURATION), f64::from(MAX_SATURATION), 0.02)
+                    .page(0.1),
+                unit: "\u{00D7}",
+                indented: false,
+            },
             |v| SdrToHdrPatch {
                 saturation: Some(v as f32),
                 ..SdrToHdrPatch::default()
             },
         )),
-        Some(sdr_gamut_row(look, name, sdr.gamut_mapping)),
+        Some(segment_row(
+            look,
+            SegmentRowSpec {
+                connector: name,
+                prefix: "hdr-gamut",
+                title: "Gamut mapping",
+                desc: "Target color gamut expansion when converting SDR Rec.709 into BT.2020.",
+                options: &[
+                    ("Rec.709", SdrGamutMapping::AccurateRec709),
+                    ("P3", SdrGamutMapping::ExpandedP3),
+                    ("Vivid", SdrGamutMapping::VividBt2020),
+                ],
+                current: sdr.gamut_mapping,
+            },
+            |mode| OutputHdrPatch {
+                sdr_defaults: Some(SdrToHdrPatch {
+                    gamut_mapping: Some(mode),
+                    ..SdrToHdrPatch::default()
+                }),
+                ..OutputHdrPatch::default()
+            },
+        )),
     ]);
     if sdr.gamut_mapping != SdrGamutMapping::AccurateRec709 {
         rows.push(Some(sdr_slider(
             state,
-            name,
-            "sdr-gamut-expansion",
-            "Gamut expansion",
-            "Blend strength toward the expanded gamut (0–100%).",
-            f64::from(sdr.gamut_expansion * 100.0),
-            Range::new(0.0, 100.0, 5.0).page(10.0),
-            "%",
-            true,
+            HdrSliderSpec {
+                connector: name,
+                key_prefix: "hdr-sdr-gamut-expansion",
+                title: "Gamut expansion",
+                desc: "Blend strength toward the expanded gamut (0–100%).",
+                value: f64::from(sdr.gamut_expansion * 100.0),
+                range: Range::new(0.0, 100.0, 5.0).page(10.0),
+                unit: "%",
+                indented: true,
+            },
             |v| SdrToHdrPatch {
                 gamut_expansion: Some((v / 100.0) as f32),
                 ..SdrToHdrPatch::default()
             },
         )));
     }
-    rows.push(Some(sdr_itm_row(look, name, sdr.inverse_tone_map)));
+    rows.push(Some(segment_row(
+        look,
+        SegmentRowSpec {
+            connector: name,
+            prefix: "hdr-itm",
+            title: "Inverse tone mapping",
+            desc: "Expand bright SDR highlights above diffuse white.",
+            options: &[
+                ("Off", InverseToneMapMode::Off),
+                ("Rollout", InverseToneMapMode::HighlightRollout),
+                ("AutoHDR", InverseToneMapMode::AutoHdr),
+            ],
+            current: sdr.inverse_tone_map,
+        },
+        |mode| OutputHdrPatch {
+            sdr_defaults: Some(SdrToHdrPatch {
+                inverse_tone_map: Some(mode),
+                ..SdrToHdrPatch::default()
+            }),
+            ..OutputHdrPatch::default()
+        },
+    )));
     if sdr.inverse_tone_map != InverseToneMapMode::Off {
         append_itm_sub_rows(state, name, sdr, &mut rows);
     }
@@ -229,14 +304,16 @@ fn append_itm_sub_rows(
 ) {
     rows.push(Some(sdr_slider(
         state,
-        name,
-        "sdr-itm-peak",
-        "ITM peak luminance",
-        "Target peak luminance for expanded highlights.",
-        f64::from(sdr.itm_peak_nits.max(sdr.sdr_white_nits)),
-        Range::new(f64::from(sdr.sdr_white_nits.max(100.0)), 1500.0, 20.0).page(100.0),
-        " nit",
-        true,
+        HdrSliderSpec {
+            connector: name,
+            key_prefix: "hdr-sdr-itm-peak",
+            title: "ITM peak luminance",
+            desc: "Target peak luminance for expanded highlights.",
+            value: f64::from(sdr.itm_peak_nits.max(sdr.sdr_white_nits)),
+            range: Range::new(f64::from(sdr.sdr_white_nits.max(100.0)), 1500.0, 20.0).page(100.0),
+            unit: " nit",
+            indented: true,
+        },
         |v| SdrToHdrPatch {
             itm_peak_nits: Some(v as f32),
             ..SdrToHdrPatch::default()
@@ -244,14 +321,16 @@ fn append_itm_sub_rows(
     )));
     rows.push(Some(sdr_slider(
         state,
-        name,
-        "sdr-itm-knee",
-        "ITM knee",
-        "Relative luminance where highlight boost starts (50–95%).",
-        f64::from(sdr.itm_knee * 100.0),
-        Range::new(50.0, 95.0, 1.0).page(5.0),
-        "%",
-        true,
+        HdrSliderSpec {
+            connector: name,
+            key_prefix: "hdr-sdr-itm-knee",
+            title: "ITM knee",
+            desc: "Relative luminance where highlight boost starts (50–95%).",
+            value: f64::from(sdr.itm_knee * 100.0),
+            range: Range::new(50.0, 95.0, 1.0).page(5.0),
+            unit: "%",
+            indented: true,
+        },
         |v| SdrToHdrPatch {
             itm_knee: Some((v / 100.0) as f32),
             ..SdrToHdrPatch::default()
@@ -260,14 +339,16 @@ fn append_itm_sub_rows(
     if sdr.inverse_tone_map == InverseToneMapMode::AutoHdr {
         rows.push(Some(sdr_slider(
             state,
-            name,
-            "sdr-itm-strength",
-            "AutoHDR strength",
-            "Chroma- and luminance-weighted AutoHDR expansion strength (0–100%).",
-            f64::from(sdr.itm_strength * 100.0),
-            Range::new(0.0, 100.0, 5.0).page(10.0),
-            "%",
-            true,
+            HdrSliderSpec {
+                connector: name,
+                key_prefix: "hdr-sdr-itm-strength",
+                title: "AutoHDR strength",
+                desc: "Chroma- and luminance-weighted AutoHDR expansion strength (0–100%).",
+                value: f64::from(sdr.itm_strength * 100.0),
+                range: Range::new(0.0, 100.0, 5.0).page(10.0),
+                unit: "%",
+                indented: true,
+            },
             |v| SdrToHdrPatch {
                 itm_strength: Some((v / 100.0) as f32),
                 ..SdrToHdrPatch::default()
@@ -291,16 +372,42 @@ pub(super) fn hdr_content_section(
     let hdr = effective_output_hdr(state, &cfg);
     let name = &selected.name;
     let mut rows = vec![
-        Some(hdr_tonemap_row(look, name, hdr.tone_map)),
+        Some(segment_row(
+            look,
+            SegmentRowSpec {
+                connector: name,
+                prefix: "hdr-tonemap",
+                title: "Tone mapping",
+                desc: "Highlight compression operator applied to native HDR surfaces.",
+                options: &[
+                    ("Passthrough", ToneMapOperator::Passthrough),
+                    ("BT.2390", ToneMapOperator::Bt2390Eetf),
+                    ("Spline", ToneMapOperator::SplineRolloff),
+                    ("Hard Clip", ToneMapOperator::HardClip),
+                ],
+                current: hdr.tone_map,
+            },
+            |op| OutputHdrPatch {
+                hdr_defaults: Some(HdrContentPatch {
+                    tone_map: Some(op),
+                    ..HdrContentPatch::default()
+                }),
+                ..OutputHdrPatch::default()
+            },
+        )),
         Some(hdr_slider(
             state,
-            name,
-            "hdr-exposure",
-            "Exposure trim",
-            "Pre-tonemap exposure adjustment (-2.00 to +2.00 EV).",
-            f64::from(hdr.exposure_ev),
-            Range::new(f64::from(MIN_EXPOSURE_EV), f64::from(MAX_EXPOSURE_EV), 0.05).page(0.25),
-            " EV",
+            HdrSliderSpec {
+                connector: name,
+                key_prefix: "hdr-exposure",
+                title: "Exposure trim",
+                desc: "Pre-tonemap exposure adjustment (-2.00 to +2.00 EV).",
+                value: f64::from(hdr.exposure_ev),
+                range: Range::new(f64::from(MIN_EXPOSURE_EV), f64::from(MAX_EXPOSURE_EV), 0.05)
+                    .page(0.25),
+                unit: " EV",
+                indented: false,
+            },
             |v| HdrContentPatch {
                 exposure_ev: Some(v as f32),
                 ..HdrContentPatch::default()
@@ -308,18 +415,21 @@ pub(super) fn hdr_content_section(
         )),
         Some(hdr_slider(
             state,
-            name,
-            "hdr-midtone-gamma",
-            "Midtone gamma",
-            "Perceptual PQ midtone gamma curve (0.70–1.40).",
-            f64::from(hdr.midtone_gamma),
-            Range::new(
-                f64::from(MIN_MIDTONE_GAMMA),
-                f64::from(MAX_MIDTONE_GAMMA),
-                0.02,
-            )
-            .page(0.1),
-            "",
+            HdrSliderSpec {
+                connector: name,
+                key_prefix: "hdr-midtone-gamma",
+                title: "Midtone gamma",
+                desc: "Perceptual PQ midtone gamma curve (0.70–1.40).",
+                value: f64::from(hdr.midtone_gamma),
+                range: Range::new(
+                    f64::from(MIN_MIDTONE_GAMMA),
+                    f64::from(MAX_MIDTONE_GAMMA),
+                    0.02,
+                )
+                .page(0.1),
+                unit: "",
+                indented: false,
+            },
             |v| HdrContentPatch {
                 midtone_gamma: Some(v as f32),
                 ..HdrContentPatch::default()
@@ -327,18 +437,21 @@ pub(super) fn hdr_content_section(
         )),
         Some(hdr_slider(
             state,
-            name,
-            "hdr-black-floor",
-            "Black floor",
-            "White-pinned PQ black floor trim (-0.02 to +0.02).",
-            f64::from(hdr.black_level_offset),
-            Range::new(
-                f64::from(MIN_BLACK_LEVEL_OFFSET),
-                f64::from(MAX_BLACK_LEVEL_OFFSET),
-                0.002,
-            )
-            .page(0.005),
-            "",
+            HdrSliderSpec {
+                connector: name,
+                key_prefix: "hdr-black-floor",
+                title: "Black floor",
+                desc: "White-pinned PQ black floor trim (-0.02 to +0.02).",
+                value: f64::from(hdr.black_level_offset),
+                range: Range::new(
+                    f64::from(MIN_BLACK_LEVEL_OFFSET),
+                    f64::from(MAX_BLACK_LEVEL_OFFSET),
+                    0.002,
+                )
+                .page(0.005),
+                unit: "",
+                indented: false,
+            },
             |v| HdrContentPatch {
                 black_level_offset: Some(v as f32),
                 ..HdrContentPatch::default()
@@ -346,13 +459,17 @@ pub(super) fn hdr_content_section(
         )),
         Some(hdr_slider(
             state,
-            name,
-            "hdr-saturation",
-            "Saturation",
-            "Linear BT.2020 saturation multiplier (0.50–1.50\u{00D7}).",
-            f64::from(hdr.saturation),
-            Range::new(f64::from(MIN_SATURATION), f64::from(MAX_SATURATION), 0.02).page(0.1),
-            "\u{00D7}",
+            HdrSliderSpec {
+                connector: name,
+                key_prefix: "hdr-saturation",
+                title: "Saturation",
+                desc: "Linear BT.2020 saturation multiplier (0.50–1.50\u{00D7}).",
+                value: f64::from(hdr.saturation),
+                range: Range::new(f64::from(MIN_SATURATION), f64::from(MAX_SATURATION), 0.02)
+                    .page(0.1),
+                unit: "\u{00D7}",
+                indented: false,
+            },
             |v| HdrContentPatch {
                 saturation: Some(v as f32),
                 ..HdrContentPatch::default()
@@ -362,18 +479,21 @@ pub(super) fn hdr_content_section(
     if hdr.tone_map == ToneMapOperator::SplineRolloff {
         rows.push(Some(hdr_slider(
             state,
-            name,
-            "hdr-rolloff-knee",
-            "Roll-off knee",
-            "Shoulder roll-off start fraction for Spline tone mapping (0.50–0.95).",
-            f64::from(hdr.rolloff_knee),
-            Range::new(
-                f64::from(MIN_ROLLOFF_KNEE),
-                f64::from(MAX_ROLLOFF_KNEE),
-                0.02,
-            )
-            .page(0.1),
-            "",
+            HdrSliderSpec {
+                connector: name,
+                key_prefix: "hdr-rolloff-knee",
+                title: "Roll-off knee",
+                desc: "Shoulder roll-off start fraction for Spline tone mapping (0.50–0.95).",
+                value: f64::from(hdr.rolloff_knee),
+                range: Range::new(
+                    f64::from(MIN_ROLLOFF_KNEE),
+                    f64::from(MAX_ROLLOFF_KNEE),
+                    0.02,
+                )
+                .page(0.1),
+                unit: "",
+                indented: true,
+            },
             |v| HdrContentPatch {
                 rolloff_knee: Some(v as f32),
                 ..HdrContentPatch::default()
@@ -383,87 +503,53 @@ pub(super) fn hdr_content_section(
     group_card(look, rows)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared SDR slider builder eliminates repetitive option_row/OutputHdrPatch wiring"
-)]
 fn sdr_slider(
     state: &SettingsState,
-    connector: &str,
-    slug: &str,
-    title: &str,
-    desc: &str,
-    value: f64,
-    range: Range,
-    unit: &str,
-    indented: bool,
+    spec: HdrSliderSpec<'_>,
     make_patch: impl Fn(f64) -> SdrToHdrPatch + 'static,
 ) -> El {
-    let look = &state.look;
-    let conn = connector.to_owned();
-    let key = format!("hdr-{slug}-{connector}");
-    let slider = keyed_slider_control(
-        state,
-        look,
-        key.clone(),
-        title.to_owned(),
-        value,
-        range,
-        unit,
-        move |s, v, _| {
-            s.update_hdr_output(
-                &conn,
-                OutputHdrPatch {
-                    sdr_defaults: Some(make_patch(v)),
-                    ..OutputHdrPatch::default()
-                },
-            );
-        },
-    );
-    let mut spec = RowSpec::new(&key, title, desc);
-    if indented {
-        spec = spec.indented();
-    }
-    option_row(look, spec, slider)
+    output_slider_row(state, spec, move |v| OutputHdrPatch {
+        sdr_defaults: Some(make_patch(v)),
+        ..OutputHdrPatch::default()
+    })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared HDR content slider builder mirrors sdr_slider"
-)]
 fn hdr_slider(
     state: &SettingsState,
-    connector: &str,
-    slug: &str,
-    title: &str,
-    desc: &str,
-    value: f64,
-    range: Range,
-    unit: &str,
+    spec: HdrSliderSpec<'_>,
     make_patch: impl Fn(f64) -> HdrContentPatch + 'static,
 ) -> El {
+    output_slider_row(state, spec, move |v| OutputHdrPatch {
+        hdr_defaults: Some(make_patch(v)),
+        ..OutputHdrPatch::default()
+    })
+}
+
+fn output_slider_row(
+    state: &SettingsState,
+    spec: HdrSliderSpec<'_>,
+    make_patch: impl Fn(f64) -> OutputHdrPatch + 'static,
+) -> El {
     let look = &state.look;
-    let conn = connector.to_owned();
-    let key = format!("{slug}-{connector}");
+    let conn = spec.connector.to_owned();
+    let key = format!("{}-{}", spec.key_prefix, spec.connector);
     let slider = keyed_slider_control(
         state,
         look,
         key.clone(),
-        title.to_owned(),
-        value,
-        range,
-        unit,
+        spec.title.to_owned(),
+        spec.value,
+        spec.range,
+        spec.unit,
         move |s, v, _| {
-            s.update_hdr_output(
-                &conn,
-                OutputHdrPatch {
-                    hdr_defaults: Some(make_patch(v)),
-                    ..OutputHdrPatch::default()
-                },
-            );
+            s.update_hdr_output(&conn, make_patch(v));
         },
     );
-    option_row(look, RowSpec::new(&key, title, desc), slider)
+    let mut row_spec = RowSpec::new(&key, spec.title, spec.desc);
+    if spec.indented {
+        row_spec = row_spec.indented();
+    }
+    option_row(look, row_spec, slider)
 }
 
 fn sdr_eotf_row(look: &KylverLook, name: &str, current: SdrEotfMode) -> El {
@@ -510,122 +596,29 @@ fn sdr_eotf_row(look: &KylverLook, name: &str, current: SdrEotfMode) -> El {
     )
 }
 
-fn sdr_gamut_row(look: &KylverLook, name: &str, current: SdrGamutMapping) -> El {
-    segment_sdr_row(
-        look,
-        name,
-        "hdr-gamut",
-        "Gamut mapping",
-        "Target color gamut expansion when converting SDR Rec.709 into BT.2020.",
-        &[
-            ("Rec.709", SdrGamutMapping::AccurateRec709),
-            ("P3", SdrGamutMapping::ExpandedP3),
-            ("Vivid", SdrGamutMapping::VividBt2020),
-        ],
-        current,
-        |mode| SdrToHdrPatch {
-            gamut_mapping: Some(mode),
-            ..SdrToHdrPatch::default()
-        },
-    )
-}
-
-fn sdr_itm_row(look: &KylverLook, name: &str, current: InverseToneMapMode) -> El {
-    segment_sdr_row(
-        look,
-        name,
-        "hdr-itm",
-        "Inverse tone mapping",
-        "Expand bright SDR highlights above diffuse white.",
-        &[
-            ("Off", InverseToneMapMode::Off),
-            ("Rollout", InverseToneMapMode::HighlightRollout),
-            ("AutoHDR", InverseToneMapMode::AutoHdr),
-        ],
-        current,
-        |mode| SdrToHdrPatch {
-            inverse_tone_map: Some(mode),
-            ..SdrToHdrPatch::default()
-        },
-    )
-}
-
-fn hdr_tonemap_row(look: &KylverLook, name: &str, current: ToneMapOperator) -> El {
-    let options = [
-        ("Passthrough", ToneMapOperator::Passthrough),
-        ("BT.2390", ToneMapOperator::Bt2390Eetf),
-        ("Spline", ToneMapOperator::SplineRolloff),
-        ("Hard Clip", ToneMapOperator::HardClip),
-    ];
-    let choices: Vec<OwnedSegmentChoice> = options
-        .into_iter()
-        .map(|(label, op)| {
-            let conn = name.to_owned();
-            (
-                label.to_owned(),
-                current == op,
-                Rc::new(move |s: &mut SettingsState, _: &mut Tx| {
-                    s.update_hdr_output(
-                        &conn,
-                        OutputHdrPatch {
-                            hdr_defaults: Some(HdrContentPatch {
-                                tone_map: Some(op),
-                                ..HdrContentPatch::default()
-                            }),
-                            ..OutputHdrPatch::default()
-                        },
-                    );
-                }) as PickHandler,
-            )
-        })
-        .collect();
-    option_row(
-        look,
-        RowSpec::new(
-            &format!("hdr-tonemap-{name}"),
-            "Tone mapping",
-            "Highlight compression operator applied to native HDR surfaces.",
-        ),
-        segmented_toggles_owned(look, &format!("hdr-tonemap-{name}"), choices),
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "generic segmented SDR row helper removes duplicate toggle boilerplate"
-)]
-fn segment_sdr_row<T: Copy + PartialEq + 'static>(
+fn segment_row<T: Copy + PartialEq + 'static>(
     look: &KylverLook,
-    name: &str,
-    prefix: &str,
-    title: &str,
-    desc: &str,
-    options: &[(&str, T)],
-    current: T,
-    make_patch: impl Fn(T) -> SdrToHdrPatch + Copy + 'static,
+    spec: SegmentRowSpec<'_, T>,
+    make_patch: impl Fn(T) -> OutputHdrPatch + Copy + 'static,
 ) -> El {
-    let choices: Vec<OwnedSegmentChoice> = options
+    let key = format!("{}-{}", spec.prefix, spec.connector);
+    let choices: Vec<OwnedSegmentChoice> = spec
+        .options
         .iter()
         .map(|&(label, mode)| {
-            let conn = name.to_owned();
+            let conn = spec.connector.to_owned();
             (
                 label.to_owned(),
-                current == mode,
+                spec.current == mode,
                 Rc::new(move |s: &mut SettingsState, _: &mut Tx| {
-                    s.update_hdr_output(
-                        &conn,
-                        OutputHdrPatch {
-                            sdr_defaults: Some(make_patch(mode)),
-                            ..OutputHdrPatch::default()
-                        },
-                    );
+                    s.update_hdr_output(&conn, make_patch(mode));
                 }) as PickHandler,
             )
         })
         .collect();
     option_row(
         look,
-        RowSpec::new(&format!("{prefix}-{name}"), title, desc),
-        segmented_toggles_owned(look, &format!("{prefix}-{name}"), choices),
+        RowSpec::new(&key, spec.title, spec.desc),
+        segmented_toggles_owned(look, &key, choices),
     )
 }

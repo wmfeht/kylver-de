@@ -1,24 +1,41 @@
 //! Per-Window HDR Profiles searchable accordion matching `pages/extensions.rs`, supporting
-//! saved `[[window_rules]]`, live unsaved session overrides, per-field `clear_fields` reset dots,
-//! profile creation, and editor handoff.
+//! saved `[[window_rules]]`, live unsaved session overrides, installed-app picker, per-field
+//! `clear_fields` reset dots, profile creation, and editor handoff.
+
+use std::borrow::Cow;
 
 use kylver_kit::{IconName, KylverLook};
 use kylver_protocol::ipc::{HdrSaveScope, WindowSummary};
+use kylver_services::DesktopApp;
 use kylver_tokens::hdr::WindowHdrRule;
 use rune::{Color, Cursor, El, col, el, row, text};
 use rune_kit::headless::Disclosure;
 
 use super::hdr_window_drawers::{rule_override_drawer, session_window_drawer};
 use crate::controls::{
-    BadgeTone, RowSpec, action_button, badge_pill, danger_action_button, group_card,
-    keyed_draft_text_field, row_desc_font, row_title_font, search_field, switch_control,
-    switch_row,
+    BadgeTone, ChoiceOption, ChoiceSpec, RowSpec, action_button, badge_pill, choice_menu,
+    danger_action_button, group_card, keyed_draft_text_field, option_row, row_desc_font,
+    row_title_font, search_field, switch_control, switch_row,
 };
+use crate::pages::startup::cached_installed_apps;
 use crate::state::SettingsState;
+
+const MAX_INSTALLED_APP_PICKER_ITEMS: usize = 60;
+
+struct AccordionShellSpec<'a> {
+    disclosure_id: String,
+    trigger_key: String,
+    drawer_key: String,
+    row_key: String,
+    a11y_label: String,
+    sub: &'a str,
+    expanded: bool,
+}
 
 pub(super) fn windows_section(
     state: &SettingsState,
     matches: &impl Fn(&str) -> bool,
+    menu_layer: &mut Vec<El>,
 ) -> Option<El> {
     if !matches("hdr per-window profiles rules overrides session app title editor mod+h") {
         return None;
@@ -27,7 +44,12 @@ pub(super) fn windows_section(
     let query = state.hdr_windows_query.text.trim().to_ascii_lowercase();
     let mut rows = vec![Some(toolbar_row(state, look))];
     if state.hdr_add_profile_open {
-        rows.push(Some(add_profile_panel(state, look)));
+        rows.push(Some(add_profile_panel(
+            state,
+            look,
+            cached_installed_apps(),
+            menu_layer,
+        )));
     }
 
     let mut matched_any = false;
@@ -112,7 +134,12 @@ fn toolbar_row(state: &SettingsState, look: &KylverLook) -> El {
         )
 }
 
-fn add_profile_panel(state: &SettingsState, look: &KylverLook) -> El {
+fn add_profile_panel(
+    state: &SettingsState,
+    look: &KylverLook,
+    installed_apps: &[DesktopApp],
+    menu_layer: &mut Vec<El>,
+) -> El {
     let mut panel = col()
         .key("hdr-add-profile-panel")
         .w_full()
@@ -160,6 +187,15 @@ fn add_profile_panel(state: &SettingsState, look: &KylverLook) -> El {
                     )),
             );
         }
+    }
+
+    if !installed_apps.is_empty() {
+        panel = panel.child(installed_app_picker_row(
+            state,
+            look,
+            installed_apps,
+            menu_layer,
+        ));
     }
 
     let app_field = keyed_draft_text_field(
@@ -227,9 +263,65 @@ fn add_profile_panel(state: &SettingsState, look: &KylverLook) -> El {
         )
 }
 
+fn installed_app_picker_row(
+    state: &SettingsState,
+    look: &KylverLook,
+    installed_apps: &[DesktopApp],
+    menu_layer: &mut Vec<El>,
+) -> El {
+    let options: Vec<ChoiceOption> = installed_apps
+        .iter()
+        .take(MAX_INSTALLED_APP_PICKER_ITEMS)
+        .map(|app| {
+            let app_id = desktop_app_matcher_id(app);
+            let label = app.name.clone();
+            let menu_label = label.clone();
+            ChoiceOption::new(menu_label, false, move |s, _| {
+                s.prefill_hdr_draft(&app_id, &label);
+            })
+        })
+        .collect();
+    let picker = choice_menu(
+        state,
+        look,
+        ChoiceSpec {
+            id: Cow::Borrowed("hdr-pick-installed-app"),
+            title: Cow::Borrowed("Pick installed application"),
+            current: "Pick Installed App\u{2026}".to_owned(),
+            disabled: false,
+            options,
+        },
+        menu_layer,
+    );
+    option_row(
+        look,
+        RowSpec::new(
+            "hdr-pick-installed-app",
+            "Installed application",
+            "Prefill app ID and label from an installed .desktop application.",
+        ),
+        picker,
+    )
+}
+
+fn desktop_app_matcher_id(app: &DesktopApp) -> String {
+    app.startup_wm_class
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || {
+                app.desktop_id
+                    .strip_suffix(".desktop")
+                    .unwrap_or(&app.desktop_id)
+                    .to_owned()
+            },
+            str::to_owned,
+        )
+}
+
 fn saved_rule_accordion_row(state: &SettingsState, look: &KylverLook, rule: &WindowHdrRule) -> El {
     let row_key = format!("rule:{}", rule.id);
-    let drawer_key = format!("hdr-rule-drawer-{}", rule.id);
     let expanded = state.selected_hdr_rule_id.as_deref() == Some(row_key.as_str());
     let title_str = if rule.label.trim().is_empty() {
         rule.matcher.app_id.as_str().to_owned()
@@ -279,34 +371,21 @@ fn saved_rule_accordion_row(state: &SettingsState, look: &KylverLook, rule: &Win
             move |s, _| s.delete_hdr_rule(&rule_id_del),
         ));
 
-    let key_for_toggle = row_key.clone();
-    let trigger = accordion_trigger(
+    accordion_shell(
         look,
-        expanded,
+        AccordionShellSpec {
+            disclosure_id: format!("hdr-row-{}", rule.id),
+            trigger_key: format!("hdr-trigger-{}", rule.id),
+            drawer_key: format!("hdr-rule-drawer-{}", rule.id),
+            row_key,
+            a11y_label: format!("{title_str} HDR overrides"),
+            sub: rule.matcher.app_id.as_str(),
+            expanded,
+        },
         header_title,
-        rule.matcher.app_id.as_str(),
         trailing,
-    );
-    let (trig_el, content_el) = Disclosure::new(format!("hdr-row-{}", rule.id), expanded)
-        .trigger_key(format!("hdr-trigger-{}", rule.id))
-        .content_key(&drawer_key)
-        .label(format!("{title_str} HDR overrides"))
-        .trigger(trigger)
-        .content_with(|| rule_override_drawer(state, rule))
-        .on_toggle_tx(move |s: &mut SettingsState, _| s.toggle_hdr_accordion_row(&key_for_toggle))
-        .build_parts();
-
-    col()
-        .w_full()
-        .min_w(0.0)
-        .clip_rounded(0.0)
-        .fill(if expanded {
-            look.kit.alpha(look.kit.c.bg_accent, 0.08)
-        } else {
-            Color::TRANSPARENT
-        })
-        .child(trig_el)
-        .children(content_el)
+        || rule_override_drawer(state, rule),
+    )
 }
 
 fn session_window_accordion_row(
@@ -315,15 +394,13 @@ fn session_window_accordion_row(
     win: &WindowSummary,
 ) -> El {
     let row_key = format!("win:{}", win.id);
-    let drawer_key = format!("hdr-win-drawer-{}", win.id);
     let expanded = state.selected_hdr_rule_id.as_deref() == Some(row_key.as_str());
     let title_str = if win.title.trim().is_empty() {
         win.app_id.clone()
     } else {
         win.title.clone()
     };
-    let win_id_save = win.id;
-    let win_id_reset = win.id;
+    let win_id = win.id;
     let header_title = row()
         .gap(8.0)
         .items_center()
@@ -343,55 +420,54 @@ fn session_window_accordion_row(
         .items_center()
         .child(action_button(
             look,
-            format!("hdr-win-save-{}", win.id),
+            format!("hdr-win-save-{win_id}"),
             "Save",
             Some(IconName::Check),
             true,
             false,
-            move |s, _| s.save_hdr_window(win_id_save, HdrSaveScope::App, None, false),
+            move |s, _| s.save_hdr_window(win_id, HdrSaveScope::App, None, false),
         ))
         .child(action_button(
             look,
-            format!("hdr-win-reset-{}", win.id),
+            format!("hdr-win-reset-{win_id}"),
             "Reset",
             Some(IconName::Refresh),
             false,
             false,
-            move |s, _| s.reset_hdr_window(win_id_reset, false),
+            move |s, _| s.reset_hdr_window(win_id, false),
         ));
 
-    let key_for_toggle = row_key.clone();
-    let trigger = accordion_trigger(look, expanded, header_title, &win.app_id, trailing);
-    let (trig_el, content_el) = Disclosure::new(format!("hdr-win-row-{}", win.id), expanded)
-        .trigger_key(format!("hdr-win-trigger-{}", win.id))
-        .content_key(&drawer_key)
-        .label(format!("{title_str} session HDR overrides"))
-        .trigger(trigger)
-        .content_with(|| session_window_drawer(state, win.id))
-        .on_toggle_tx(move |s: &mut SettingsState, _| s.toggle_hdr_accordion_row(&key_for_toggle))
-        .build_parts();
-
-    col()
-        .w_full()
-        .min_w(0.0)
-        .clip_rounded(0.0)
-        .fill(if expanded {
-            look.kit.alpha(look.kit.c.bg_accent, 0.08)
-        } else {
-            Color::TRANSPARENT
-        })
-        .child(trig_el)
-        .children(content_el)
+    accordion_shell(
+        look,
+        AccordionShellSpec {
+            disclosure_id: format!("hdr-win-row-{win_id}"),
+            trigger_key: format!("hdr-win-trigger-{win_id}"),
+            drawer_key: format!("hdr-win-drawer-{win_id}"),
+            row_key,
+            a11y_label: format!("{title_str} session HDR overrides"),
+            sub: &win.app_id,
+            expanded,
+        },
+        header_title,
+        trailing,
+        || session_window_drawer(state, win_id),
+    )
 }
 
-fn accordion_trigger(look: &KylverLook, expanded: bool, title: El, sub: &str, trailing: El) -> El {
+fn accordion_shell(
+    look: &KylverLook,
+    spec: AccordionShellSpec<'_>,
+    header_title: El,
+    trailing: El,
+    content: impl FnOnce() -> El,
+) -> El {
     let c = &look.kit.c;
-    let chevron = if expanded {
+    let chevron = if spec.expanded {
         IconName::ChevronDown
     } else {
         IconName::ChevronRight
     };
-    row()
+    let trigger = row()
         .w_full()
         .min_w(0.0)
         .px(18.0)
@@ -407,15 +483,36 @@ fn accordion_trigger(look: &KylverLook, expanded: bool, title: El, sub: &str, tr
                 .shrink()
                 .min_w(0.0)
                 .gap(2.0)
-                .child(title)
+                .child(header_title)
                 .child(
-                    text(sub.to_owned())
+                    text(spec.sub.to_owned())
                         .font(row_desc_font(look))
                         .color(c.text_muted)
                         .truncate(),
                 ),
         )
-        .child(trailing)
+        .child(trailing);
+    let key_for_toggle = spec.row_key;
+    let (trig_el, content_el) = Disclosure::new(spec.disclosure_id, spec.expanded)
+        .trigger_key(spec.trigger_key)
+        .content_key(&spec.drawer_key)
+        .label(spec.a11y_label)
+        .trigger(trigger)
+        .content_with(content)
+        .on_toggle_tx(move |s: &mut SettingsState, _| s.toggle_hdr_accordion_row(&key_for_toggle))
+        .build_parts();
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .clip_rounded(0.0)
+        .fill(if spec.expanded {
+            look.kit.alpha(c.bg_accent, 0.08)
+        } else {
+            Color::TRANSPARENT
+        })
+        .child(trig_el)
+        .children(content_el)
 }
 
 fn connector_hdr_badge(state: &SettingsState, look: &KylverLook, connector: &str) -> El {

@@ -122,13 +122,15 @@ fn luminance_rows(
     vec![
         Some(clearable_nits_row(
             state,
-            &format!("hdr-peak-{}", selected.name),
-            "Peak luminance (MaxCLL)",
-            "Maximum display peak luminance in cd/m\u{00B2} (200–10000 nits).",
-            peak_val,
-            Range::new(200.0, 10_000.0, 50.0).page(200.0),
-            " nit",
-            matches!(cfg.peak_luminance_nits, ClearableF32::Value(_)),
+            ClearableNitsSpec {
+                key: &format!("hdr-peak-{}", selected.name),
+                title: "Peak luminance (MaxCLL)",
+                desc: "Maximum display peak luminance in cd/m\u{00B2} (200–10000 nits).",
+                value: peak_val,
+                range: Range::new(200.0, 10_000.0, 50.0).page(200.0),
+                unit: " nit",
+                is_manual: matches!(cfg.peak_luminance_nits, ClearableF32::Value(_)),
+            },
             move |s, v| {
                 s.update_hdr_output(
                     &out_p,
@@ -150,13 +152,15 @@ fn luminance_rows(
         )),
         Some(clearable_nits_row(
             state,
-            &format!("hdr-maxfall-{}", selected.name),
-            "Sustained luminance (MaxFALL)",
-            "Maximum full-frame average luminance in cd/m\u{00B2} (100–4000 nits).",
-            fall_val,
-            Range::new(100.0, 4000.0, 25.0).page(100.0),
-            " nit",
-            matches!(cfg.max_frame_avg_luminance_nits, ClearableF32::Value(_)),
+            ClearableNitsSpec {
+                key: &format!("hdr-maxfall-{}", selected.name),
+                title: "Sustained luminance (MaxFALL)",
+                desc: "Maximum full-frame average luminance in cd/m\u{00B2} (100–4000 nits).",
+                value: fall_val,
+                range: Range::new(100.0, 4000.0, 25.0).page(100.0),
+                unit: " nit",
+                is_manual: matches!(cfg.max_frame_avg_luminance_nits, ClearableF32::Value(_)),
+            },
             move |s, v| {
                 s.update_hdr_output(
                     &out_f,
@@ -178,13 +182,15 @@ fn luminance_rows(
         )),
         Some(clearable_nits_row(
             state,
-            &format!("hdr-min-{}", selected.name),
-            "Black floor (Min luminance)",
-            "Minimum panel luminance in cd/m\u{00B2} (0.0000–1.0000 nits).",
-            min_val,
-            Range::new(0.0, 1.0, 0.0001).page(0.01),
-            " nit",
-            matches!(cfg.min_luminance_nits, ClearableF32::Value(_)),
+            ClearableNitsSpec {
+                key: &format!("hdr-min-{}", selected.name),
+                title: "Black floor (Min luminance)",
+                desc: "Minimum panel luminance in cd/m\u{00B2} (0.0000–1.0000 nits).",
+                value: min_val,
+                range: Range::new(0.0, 1.0, 0.0001).page(0.01),
+                unit: " nit",
+                is_manual: matches!(cfg.min_luminance_nits, ClearableF32::Value(_)),
+            },
             move |s, v| {
                 s.update_hdr_output(
                     &out_m,
@@ -207,19 +213,19 @@ fn luminance_rows(
     ]
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "clearable calibration row binds identity, numeric bounds, override state, and set/reset handlers"
-)]
-fn clearable_nits_row(
-    state: &SettingsState,
-    key: &str,
-    title: &str,
-    desc: &str,
+struct ClearableNitsSpec<'a> {
+    key: &'a str,
+    title: &'a str,
+    desc: &'a str,
     value: f64,
     range: Range,
-    unit: &str,
+    unit: &'a str,
     is_manual: bool,
+}
+
+fn clearable_nits_row(
+    state: &SettingsState,
+    spec: ClearableNitsSpec<'_>,
     on_set: impl Fn(&mut SettingsState, f64) + 'static,
     on_reset: impl Fn(&mut SettingsState) + 'static,
 ) -> El {
@@ -227,27 +233,40 @@ fn clearable_nits_row(
     let slider = keyed_slider_control(
         state,
         look,
-        key.to_owned(),
-        title.to_owned(),
-        value,
-        range,
-        unit,
+        spec.key.to_owned(),
+        spec.title.to_owned(),
+        spec.value,
+        spec.range,
+        spec.unit,
         move |s, v, _| on_set(s, v),
     );
     let reset = action_button(
         look,
-        format!("{key}-reset-edid"),
+        format!("{}-reset-edid", spec.key),
         "Reset EDID",
         Some(IconName::Refresh),
         false,
-        !is_manual,
+        !spec.is_manual,
         move |s, _| on_reset(s),
     );
     option_row(
         look,
-        RowSpec::new(key, title, desc).overridden(is_manual),
+        RowSpec::new(spec.key, spec.title, spec.desc).overridden(spec.is_manual),
         row().gap(8.0).items_center().child(slider).child(reset),
     )
+}
+
+pub(super) fn dimmer_description(sdr_white_nits: f32, scale: f32) -> String {
+    let clamped = scale.clamp(0.25, 1.0);
+    if clamped < 0.999 {
+        let effective_sdr = (sdr_white_nits * clamped).round();
+        format!(
+            "Software master HDR dimmer (25–100%). Effective scaled SDR white: {effective_sdr:.0} nit (capped at 100% to avoid clipping)."
+        )
+    } else {
+        "Software master HDR dimmer (25–100%, capped at 100% to avoid post-tonemap HDR clipping)."
+            .to_owned()
+    }
 }
 
 fn dimmer_row(
@@ -258,15 +277,7 @@ fn dimmer_row(
 ) -> El {
     let look = &state.look;
     let pct = (f64::from(cfg.global_hdr_luminance_scale.clamp(0.25, 1.0)) * 100.0).round();
-    let effective_sdr = (sdr_white_nits * cfg.global_hdr_luminance_scale.clamp(0.25, 1.0)).round();
-    let desc = if cfg.global_hdr_luminance_scale < 0.999 {
-        format!(
-            "Software master HDR dimmer (25–100%). Effective scaled SDR white: {effective_sdr:.0} nit (capped at 100% to avoid clipping)."
-        )
-    } else {
-        "Software master HDR dimmer (25–100%, capped at 100% to avoid post-tonemap HDR clipping)."
-            .to_owned()
-    };
+    let desc = dimmer_description(sdr_white_nits, cfg.global_hdr_luminance_scale);
     let conn = selected.name.clone();
     let slider = keyed_slider_control(
         state,

@@ -12,6 +12,16 @@ use rune::{Cursor, El, col, el, row, text};
 use crate::controls::{Range, keyed_slider_control, row_desc_font};
 use crate::state::SettingsState;
 
+struct OverrideSliderSpec<'a> {
+    slider_key: String,
+    dot_key: String,
+    title: &'a str,
+    value: f64,
+    range: Range,
+    unit: &'a str,
+    overridden: bool,
+}
+
 pub(super) fn rule_override_drawer(state: &SettingsState, rule: &WindowHdrRule) -> El {
     let base_sdr = state.hdr.defaults.sdr;
     let base_hdr = state.hdr.defaults.hdr;
@@ -28,18 +38,20 @@ pub(super) fn rule_override_drawer(state: &SettingsState, rule: &WindowHdrRule) 
         .gap(4.0)
         .child(override_slider_row(
             state,
-            format!("hdr-rule-{rule_id}-sdr-white"),
-            format!("hdr-rule-{rule_id}-reset-sdr-white"),
-            "SDR white",
-            f64::from(sdr.sdr_white_nits),
-            Range::new(
-                f64::from(MIN_SDR_WHITE_NITS),
-                f64::from(MAX_SDR_WHITE_NITS),
-                1.0,
-            )
-            .page(25.0),
-            " nit",
-            rule.sdr.sdr_white_nits.is_some(),
+            OverrideSliderSpec {
+                slider_key: format!("hdr-rule-{rule_id}-sdr-white"),
+                dot_key: format!("hdr-rule-{rule_id}-reset-sdr-white"),
+                title: "SDR white",
+                value: f64::from(sdr.sdr_white_nits),
+                range: Range::new(
+                    f64::from(MIN_SDR_WHITE_NITS),
+                    f64::from(MAX_SDR_WHITE_NITS),
+                    1.0,
+                )
+                .page(25.0),
+                unit: " nit",
+                overridden: rule.sdr.sdr_white_nits.is_some(),
+            },
             {
                 let id = rule_id.clone();
                 move |s, v| update_rule_sdr(s, &id, |p| p.sdr_white_nits = Some(v as f32))
@@ -51,18 +63,20 @@ pub(super) fn rule_override_drawer(state: &SettingsState, rule: &WindowHdrRule) 
         ))
         .child(override_slider_row(
             state,
-            format!("hdr-rule-{rule_id}-sdr-contrast"),
-            format!("hdr-rule-{rule_id}-reset-sdr-contrast"),
-            "SDR contrast",
-            f64::from(sdr.contrast),
-            Range::new(
-                f64::from(MIN_SDR_CONTRAST),
-                f64::from(MAX_SDR_CONTRAST),
-                0.02,
-            )
-            .page(0.1),
-            "\u{00D7}",
-            rule.sdr.contrast.is_some(),
+            OverrideSliderSpec {
+                slider_key: format!("hdr-rule-{rule_id}-sdr-contrast"),
+                dot_key: format!("hdr-rule-{rule_id}-reset-sdr-contrast"),
+                title: "SDR contrast",
+                value: f64::from(sdr.contrast),
+                range: Range::new(
+                    f64::from(MIN_SDR_CONTRAST),
+                    f64::from(MAX_SDR_CONTRAST),
+                    0.02,
+                )
+                .page(0.1),
+                unit: "\u{00D7}",
+                overridden: rule.sdr.contrast.is_some(),
+            },
             {
                 let id = rule_id.clone();
                 move |s, v| update_rule_sdr(s, &id, |p| p.contrast = Some(v as f32))
@@ -74,13 +88,16 @@ pub(super) fn rule_override_drawer(state: &SettingsState, rule: &WindowHdrRule) 
         ))
         .child(override_slider_row(
             state,
-            format!("hdr-rule-{rule_id}-exposure-ev"),
-            format!("hdr-rule-{rule_id}-reset-exposure-ev"),
-            "HDR exposure",
-            f64::from(hdr.exposure_ev),
-            Range::new(f64::from(MIN_EXPOSURE_EV), f64::from(MAX_EXPOSURE_EV), 0.05).page(0.25),
-            " EV",
-            rule.hdr.exposure_ev.is_some(),
+            OverrideSliderSpec {
+                slider_key: format!("hdr-rule-{rule_id}-exposure-ev"),
+                dot_key: format!("hdr-rule-{rule_id}-reset-exposure-ev"),
+                title: "HDR exposure",
+                value: f64::from(hdr.exposure_ev),
+                range: Range::new(f64::from(MIN_EXPOSURE_EV), f64::from(MAX_EXPOSURE_EV), 0.05)
+                    .page(0.25),
+                unit: " EV",
+                overridden: rule.hdr.exposure_ev.is_some(),
+            },
             {
                 let id = rule_id.clone();
                 move |s, v| update_rule_hdr(s, &id, |p| p.exposure_ev = Some(v as f32))
@@ -92,18 +109,20 @@ pub(super) fn rule_override_drawer(state: &SettingsState, rule: &WindowHdrRule) 
         ))
         .child(override_slider_row(
             state,
-            format!("hdr-rule-{rule_id}-midtone-gamma"),
-            format!("hdr-rule-{rule_id}-reset-midtone-gamma"),
-            "Midtone gamma",
-            f64::from(hdr.midtone_gamma),
-            Range::new(
-                f64::from(MIN_MIDTONE_GAMMA),
-                f64::from(MAX_MIDTONE_GAMMA),
-                0.02,
-            )
-            .page(0.1),
-            "",
-            rule.hdr.midtone_gamma.is_some(),
+            OverrideSliderSpec {
+                slider_key: format!("hdr-rule-{rule_id}-midtone-gamma"),
+                dot_key: format!("hdr-rule-{rule_id}-reset-midtone-gamma"),
+                title: "Midtone gamma",
+                value: f64::from(hdr.midtone_gamma),
+                range: Range::new(
+                    f64::from(MIN_MIDTONE_GAMMA),
+                    f64::from(MAX_MIDTONE_GAMMA),
+                    0.02,
+                )
+                .page(0.1),
+                unit: "",
+                overridden: rule.hdr.midtone_gamma.is_some(),
+            },
             {
                 let id = rule_id.clone();
                 move |s, v| update_rule_hdr(s, &id, |p| p.midtone_gamma = Some(v as f32))
@@ -115,18 +134,20 @@ pub(super) fn rule_override_drawer(state: &SettingsState, rule: &WindowHdrRule) 
         ))
         .child(override_slider_row(
             state,
-            format!("hdr-rule-{rule_id}-black-level"),
-            format!("hdr-rule-{rule_id}-reset-black-level"),
-            "HDR black floor",
-            f64::from(hdr.black_level_offset),
-            Range::new(
-                f64::from(MIN_BLACK_LEVEL_OFFSET),
-                f64::from(MAX_BLACK_LEVEL_OFFSET),
-                0.002,
-            )
-            .page(0.005),
-            "",
-            rule.hdr.black_level_offset.is_some(),
+            OverrideSliderSpec {
+                slider_key: format!("hdr-rule-{rule_id}-black-level"),
+                dot_key: format!("hdr-rule-{rule_id}-reset-black-level"),
+                title: "HDR black floor",
+                value: f64::from(hdr.black_level_offset),
+                range: Range::new(
+                    f64::from(MIN_BLACK_LEVEL_OFFSET),
+                    f64::from(MAX_BLACK_LEVEL_OFFSET),
+                    0.002,
+                )
+                .page(0.005),
+                unit: "",
+                overridden: rule.hdr.black_level_offset.is_some(),
+            },
             {
                 let id = rule_id.clone();
                 move |s, v| update_rule_hdr(s, &id, |p| p.black_level_offset = Some(v as f32))
@@ -138,13 +159,16 @@ pub(super) fn rule_override_drawer(state: &SettingsState, rule: &WindowHdrRule) 
         ))
         .child(override_slider_row(
             state,
-            format!("hdr-rule-{rule_id}-saturation"),
-            format!("hdr-rule-{rule_id}-reset-saturation"),
-            "HDR saturation",
-            f64::from(hdr.saturation),
-            Range::new(f64::from(MIN_SATURATION), f64::from(MAX_SATURATION), 0.02).page(0.1),
-            "\u{00D7}",
-            rule.hdr.saturation.is_some(),
+            OverrideSliderSpec {
+                slider_key: format!("hdr-rule-{rule_id}-saturation"),
+                dot_key: format!("hdr-rule-{rule_id}-reset-saturation"),
+                title: "HDR saturation",
+                value: f64::from(hdr.saturation),
+                range: Range::new(f64::from(MIN_SATURATION), f64::from(MAX_SATURATION), 0.02)
+                    .page(0.1),
+                unit: "\u{00D7}",
+                overridden: rule.hdr.saturation.is_some(),
+            },
             {
                 let id = rule_id.clone();
                 move |s, v| update_rule_hdr(s, &id, |p| p.saturation = Some(v as f32))
@@ -166,18 +190,20 @@ pub(super) fn session_window_drawer(state: &SettingsState, win_id: u64) -> El {
         .gap(4.0)
         .child(override_slider_row(
             state,
-            format!("hdr-win-{win_id}-sdr-white"),
-            format!("hdr-win-{win_id}-reset-sdr-white"),
-            "SDR white",
-            f64::from(sdr.sdr_white_nits),
-            Range::new(
-                f64::from(MIN_SDR_WHITE_NITS),
-                f64::from(MAX_SDR_WHITE_NITS),
-                1.0,
-            )
-            .page(25.0),
-            " nit",
-            mask.is_sdr_overridden(SdrPatchField::SdrWhiteNits),
+            OverrideSliderSpec {
+                slider_key: format!("hdr-win-{win_id}-sdr-white"),
+                dot_key: format!("hdr-win-{win_id}-reset-sdr-white"),
+                title: "SDR white",
+                value: f64::from(sdr.sdr_white_nits),
+                range: Range::new(
+                    f64::from(MIN_SDR_WHITE_NITS),
+                    f64::from(MAX_SDR_WHITE_NITS),
+                    1.0,
+                )
+                .page(25.0),
+                unit: " nit",
+                overridden: mask.is_sdr_overridden(SdrPatchField::SdrWhiteNits),
+            },
             move |s, v| {
                 s.update_hdr_window_override(
                     win_id,
@@ -192,13 +218,16 @@ pub(super) fn session_window_drawer(state: &SettingsState, win_id: u64) -> El {
         ))
         .child(override_slider_row(
             state,
-            format!("hdr-win-{win_id}-exposure-ev"),
-            format!("hdr-win-{win_id}-reset-exposure-ev"),
-            "HDR exposure",
-            f64::from(hdr.exposure_ev),
-            Range::new(f64::from(MIN_EXPOSURE_EV), f64::from(MAX_EXPOSURE_EV), 0.05).page(0.25),
-            " EV",
-            mask.is_hdr_overridden(HdrPatchField::ExposureEv),
+            OverrideSliderSpec {
+                slider_key: format!("hdr-win-{win_id}-exposure-ev"),
+                dot_key: format!("hdr-win-{win_id}-reset-exposure-ev"),
+                title: "HDR exposure",
+                value: f64::from(hdr.exposure_ev),
+                range: Range::new(f64::from(MIN_EXPOSURE_EV), f64::from(MAX_EXPOSURE_EV), 0.05)
+                    .page(0.25),
+                unit: " EV",
+                overridden: mask.is_hdr_overridden(HdrPatchField::ExposureEv),
+            },
             move |s, v| {
                 s.update_hdr_window_override(
                     win_id,
@@ -213,13 +242,16 @@ pub(super) fn session_window_drawer(state: &SettingsState, win_id: u64) -> El {
         ))
         .child(override_slider_row(
             state,
-            format!("hdr-win-{win_id}-saturation"),
-            format!("hdr-win-{win_id}-reset-saturation"),
-            "HDR saturation",
-            f64::from(hdr.saturation),
-            Range::new(f64::from(MIN_SATURATION), f64::from(MAX_SATURATION), 0.02).page(0.1),
-            "\u{00D7}",
-            mask.is_hdr_overridden(HdrPatchField::Saturation),
+            OverrideSliderSpec {
+                slider_key: format!("hdr-win-{win_id}-saturation"),
+                dot_key: format!("hdr-win-{win_id}-reset-saturation"),
+                title: "HDR saturation",
+                value: f64::from(hdr.saturation),
+                range: Range::new(f64::from(MIN_SATURATION), f64::from(MAX_SATURATION), 0.02)
+                    .page(0.1),
+                unit: "\u{00D7}",
+                overridden: mask.is_hdr_overridden(HdrPatchField::Saturation),
+            },
             move |s, v| {
                 s.update_hdr_window_override(
                     win_id,
@@ -234,19 +266,9 @@ pub(super) fn session_window_drawer(state: &SettingsState, win_id: u64) -> El {
         ))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "clickable override dot row binds slider key, dot reset key, bounds, override state, and both callbacks"
-)]
 fn override_slider_row(
     state: &SettingsState,
-    slider_key: String,
-    dot_key: String,
-    title: &str,
-    value: f64,
-    range: Range,
-    unit: &str,
-    overridden: bool,
+    spec: OverrideSliderSpec<'_>,
     on_change: impl Fn(&mut SettingsState, f64) + 'static,
     on_reset: impl Fn(&mut SettingsState) + 'static,
 ) -> El {
@@ -255,23 +277,23 @@ fn override_slider_row(
     let slider = keyed_slider_control(
         state,
         look,
-        slider_key.clone(),
-        title.to_owned(),
-        value,
-        range,
-        unit,
+        spec.slider_key.clone(),
+        spec.title.to_owned(),
+        spec.value,
+        spec.range,
+        spec.unit,
         move |s, v, _| on_change(s, v),
     );
     let mut label_row = row().gap(6.0).items_center().child(
-        text(title.to_owned())
+        text(spec.title.to_owned())
             .font(row_desc_font(look))
             .color(c.text_base),
     );
-    if overridden {
+    if spec.overridden {
         label_row = label_row.child(
-            el().key(dot_key)
+            el().key(spec.dot_key)
                 .role("button")
-                .label(format!("Reset {title} override"))
+                .label(format!("Reset {} override", spec.title))
                 .size(14.0, 14.0)
                 .center()
                 .cursor(Cursor::Pointer)
@@ -282,7 +304,7 @@ fn override_slider_row(
         );
     }
     row()
-        .key(format!("hdr-override-row-{slider_key}"))
+        .key(format!("hdr-override-row-{}", spec.slider_key))
         .w_full()
         .py(6.0)
         .gap(12.0)

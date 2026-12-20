@@ -214,13 +214,19 @@ fn parse_status_payload(host: &LiveSettingsHost, val: &Value, snap: &mut HdrSett
     let Some(obj) = val.as_object() else {
         return;
     };
-    if let Some(sim) = obj.get("simulate_nested").and_then(Value::as_bool) {
+    if let Some(sim) = obj
+        .get("simulate_nested")
+        .or_else(|| obj.get("simulated_nested_hdr"))
+        .and_then(Value::as_bool)
+    {
         snap.simulate_nested = sim;
     }
     if let Some(capture) = obj
         .get("capture")
         .and_then(|v| serde_json::from_value::<CaptureHdrConfig>(v.clone()).ok())
     {
+        snap.capture = capture;
+    } else if let Ok(capture) = hdr_capture_get(host) {
         snap.capture = capture;
     }
     if let Some(defaults) = obj
@@ -233,26 +239,44 @@ fn parse_status_payload(host: &LiveSettingsHost, val: &Value, snap: &mut HdrSett
         && let Ok(rules) = serde_json::from_value::<Vec<WindowHdrRule>>(rules_val.clone())
     {
         snap.window_rules = rules;
+    } else if let Ok(Some(list_val)) = send_hdr(host, HdrCommand::RuleList) {
+        let rules_val = list_val
+            .get("window_rules")
+            .or_else(|| list_val.get("rules"))
+            .unwrap_or(&list_val);
+        if let Ok(rules) = serde_json::from_value::<Vec<WindowHdrRule>>(rules_val.clone()) {
+            snap.window_rules = rules;
+        }
     }
-    parse_status_outputs(host, obj.get("outputs"), snap);
+    parse_status_outputs(host, obj.get("output_configs"), obj.get("outputs"), snap);
 }
 
 fn parse_status_outputs(
     host: &LiveSettingsHost,
+    output_configs_val: Option<&Value>,
     outputs_val: Option<&Value>,
     snap: &mut HdrSettingsSnapshot,
 ) {
+    if let Some(configs) = output_configs_val.and_then(Value::as_array) {
+        for entry in configs {
+            if let Ok(cfg) = serde_json::from_value::<OutputHdrConfig>(entry.clone())
+                && !cfg.name.is_empty()
+            {
+                snap.outputs.insert(cfg.name.clone(), cfg);
+            }
+        }
+    }
     let Some(arr) = outputs_val.and_then(Value::as_array) else {
         return;
     };
     for entry in arr {
-        let cfg_val = entry.get("config").unwrap_or(entry);
-        let parsed = serde_json::from_value::<OutputHdrConfig>(cfg_val.clone()).ok();
         let entry_name = entry
             .get("name")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty());
-        if let Some(mut cfg) = parsed {
+        if let Some(cfg_val) = entry.get("config")
+            && let Ok(mut cfg) = serde_json::from_value::<OutputHdrConfig>(cfg_val.clone())
+        {
             if cfg.name.is_empty()
                 && let Some(name) = entry_name
             {
@@ -264,6 +288,7 @@ fn parse_status_outputs(
             }
         }
         if let Some(name) = entry_name
+            && !snap.outputs.contains_key(name)
             && let Ok(cfg) = hdr_output_get(host, name)
         {
             snap.outputs.insert(name.to_owned(), cfg);
@@ -288,4 +313,169 @@ fn load_offline_hdr_toml(host: &LiveSettingsHost, snap: &mut HdrSettingsSnapshot
     }
     snap.window_rules = file.window_rules;
     snap.presets = builtin_hdr_presets();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    use kylver_services::ServicePaths;
+    use kylver_tokens::hdr::{ClearableF32, ScreenshotColorMode};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn spawn_mock_compositor(
+        responder: impl Fn(&ControlRequest) -> ControlResponse + Send + 'static,
+    ) -> (TempDir, LiveSettingsHost, Arc<Mutex<Vec<HdrCommand>>>) {
+        let tmp = TempDir::new().expect("tempdir");
+        let sock = tmp.path().join("kylver.sock");
+        let listener = UnixListener::bind(&sock).expect("bind mock socket");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = Arc::clone(&seen);
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let Ok(req) = serde_json::from_str::<ControlRequest>(line.trim()) else {
+                    continue;
+                };
+                if let ControlRequest::Hdr { ref command } = req {
+                    seen_bg.lock().expect("lock").push(command.clone());
+                }
+                let resp = responder(&req);
+                let mut out = serde_json::to_string(&resp).expect("serialize resp");
+                out.push('\n');
+                let mut writer = stream;
+                let _ = writer.write_all(out.as_bytes());
+                let _ = writer.flush();
+            }
+        });
+        let host = LiveSettingsHost::with_service_paths(
+            ServicePaths::in_dir(tmp.path()),
+            None,
+            sock,
+            None,
+        );
+        (tmp, host, seen)
+    }
+
+    #[test]
+    fn summary_outputs_without_config_fetch_output_get_capture_get_and_rule_list() {
+        let (_tmp, host, seen) = spawn_mock_compositor(|req| match req {
+            ControlRequest::Hdr {
+                command: HdrCommand::Status,
+            } => ControlResponse::Ok {
+                message: None,
+                // Summary-only shape (no "config", no "capture", no "window_rules").
+                data: Some(serde_json::json!({
+                    "simulate_nested": true,
+                    "outputs": [
+                        { "name": "DP-1", "hdr_capable": true, "hdr_enabled": true }
+                    ]
+                })),
+            },
+            ControlRequest::Hdr {
+                command: HdrCommand::OutputGet { output },
+            } => ControlResponse::Ok {
+                message: None,
+                data: Some(serde_json::json!({
+                    "config": {
+                        "name": output,
+                        "peak_luminance_nits": 1450.0,
+                        "global_hdr_luminance_scale": 0.7
+                    }
+                })),
+            },
+            ControlRequest::Hdr {
+                command: HdrCommand::CaptureGet,
+            } => ControlResponse::Ok {
+                message: None,
+                data: Some(serde_json::json!({
+                    "screenshot_mode": "hdr-only"
+                })),
+            },
+            ControlRequest::Hdr {
+                command: HdrCommand::RuleList,
+            } => ControlResponse::Ok {
+                message: None,
+                data: Some(serde_json::json!({
+                    "rules": [{
+                        "id": "mpv-1",
+                        "label": "MPV",
+                        "enabled": true,
+                        "matcher": { "app_id": { "mode": "exact", "value": "mpv" } }
+                    }]
+                })),
+            },
+            _ => ControlResponse::Err {
+                message: "unused".to_owned(),
+            },
+        });
+
+        let snap = load_hdr_settings(&host);
+        assert!(snap.loaded);
+        assert!(snap.simulate_nested);
+        let dp = snap
+            .outputs
+            .get("DP-1")
+            .expect("DP-1 fetched via OutputGet");
+        assert_eq!(dp.peak_luminance_nits, ClearableF32::Value(1450.0));
+        assert!((dp.global_hdr_luminance_scale - 0.7).abs() < 1e-4);
+        assert_eq!(snap.capture.screenshot_mode, ScreenshotColorMode::HdrOnly);
+        assert_eq!(snap.window_rules.len(), 1);
+        assert_eq!(snap.window_rules[0].id, "mpv-1");
+
+        let cmds = seen.lock().expect("lock");
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, HdrCommand::OutputGet { output } if output == "DP-1"))
+        );
+        assert!(cmds.iter().any(|c| matches!(c, HdrCommand::CaptureGet)));
+        assert!(cmds.iter().any(|c| matches!(c, HdrCommand::RuleList)));
+    }
+
+    #[test]
+    fn output_configs_array_and_simulated_nested_hdr_alias_parse_without_redundant_output_get() {
+        let (_tmp, host, seen) = spawn_mock_compositor(|req| match req {
+            ControlRequest::Hdr {
+                command: HdrCommand::Status,
+            } => ControlResponse::Ok {
+                message: None,
+                data: Some(serde_json::json!({
+                    "simulated_nested_hdr": true,
+                    "capture": { "screenshot_mode": "sdr-only" },
+                    "window_rules": [],
+                    "output_configs": [{
+                        "name": "DP-2",
+                        "peak_luminance_nits": 800.0
+                    }],
+                    "outputs": [{ "name": "DP-2", "hdr_capable": true }]
+                })),
+            },
+            _ => ControlResponse::Err {
+                message: "unexpected fallback".to_owned(),
+            },
+        });
+
+        let snap = load_hdr_settings(&host);
+        assert!(snap.loaded);
+        assert!(snap.simulate_nested);
+        assert_eq!(snap.capture.screenshot_mode, ScreenshotColorMode::SdrOnly);
+        let dp2 = snap.outputs.get("DP-2").expect("DP-2 from output_configs");
+        assert_eq!(dp2.peak_luminance_nits, ClearableF32::Value(800.0));
+        let cmds = seen.lock().expect("lock");
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, HdrCommand::OutputGet { .. })),
+            "output_configs entry must avoid redundant OutputGet: {cmds:?}"
+        );
+    }
 }
